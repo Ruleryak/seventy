@@ -200,7 +200,9 @@ class Telemetry:
             return self.samples[-1] if self.samples else None
 
     def history(self, seconds: float, points: int = 600) -> list[dict]:
-        """Samples of the last `seconds`, thinned to about `points` (means of neighbours)."""
+        """Samples of the last `seconds`, thinned to about `points`: the means of time buckets of seconds / points
+        each, counted from the epoch, so that a bucket that is complete keeps its value from one call to the next
+        (buckets counted from the start of the range would all move a little at each call, and the charts with them)."""
         since = time.time() - seconds
         if seconds <= KEEP_S:
             with self.lock:
@@ -211,5 +213,8 @@ class Telemetry:
                                                              (since,))]
         if len(rows) <= points:
             return rows
-        step = len(rows) / points
-        return [self._mean(rows[int(i * step) : max(int(i * step) + 1, int((i + 1) * step))]) for i in range(points)]
+        width = seconds / points
+        buckets: dict[int, list[dict]] = {}
+        for r in rows:
+            buckets.setdefault(int(r["t"] // width), []).append(r)
+        return [self._mean(b) for _, b in sorted(buckets.items())]

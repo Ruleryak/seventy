@@ -135,8 +135,8 @@ main { padding: 18px 20px 40px; max-width: 1500px; margin: 0 auto; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
 .tile .t-label { color: var(--text-secondary); font-size: 13px; }
-.tile .t-value { font-size: 24px; font-weight: 600; margin-top: 2px; }
-.tile .t-sub { color: var(--text-muted); font-size: 12px; }
+.tile .t-value { font-size: 24px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.tile .t-sub { color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .tile svg { display: block; margin-top: 6px; }
 
 .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); gap: 16px; }

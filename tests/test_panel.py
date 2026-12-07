@@ -760,3 +760,22 @@ def test_drafter_base_from_its_card(tmp_path):
     assert memory.drafter_for_exp("Qwen/Qwen3.6-35B-A3B") is False and memory.drafter_for_exp(None) is None
     (tmp_path / "README.md").write_text("# no front matter\n")
     assert memory.drafter_base(tmp_path) is None
+
+
+def test_history_buckets_keep_their_values_from_one_refresh_to_the_next(tmp_path, monkeypatch):
+    """The dashboard asks for the history every 2 seconds. Buckets counted from the clock keep their means when a new
+    sample arrives, so the chart lines do not move; only the newest bucket (and the oldest, as the range moves on)
+    changes."""
+    from seventy.panel import telemetry
+
+    tele = telemetry.Telemetry(tmp_path, lambda: None)
+    clock = [10_000.0]
+    monkeypatch.setattr(telemetry.time, "time", lambda: clock[0])
+    for i in range(1800):
+        tele.samples.append({"t": 10_000.0 - 3600 + 2 * i, "cpu": float(i % 7), "engine": None, "gpus": []})
+    before = {round(r["t"], 3): r["cpu"] for r in tele.history(3600, 600)}
+    tele.samples.append({"t": 10_002.0, "cpu": 50.0, "engine": None, "gpus": []})
+    clock[0] = 10_002.0
+    after = {round(r["t"], 3): r["cpu"] for r in tele.history(3600, 600)}
+    common = sorted(set(before) & set(after))[1:-1]
+    assert len(common) > 590 and all(before[t] == after[t] for t in common)

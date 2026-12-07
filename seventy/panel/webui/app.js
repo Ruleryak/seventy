@@ -127,17 +127,21 @@ async function refreshState() {
   $("btn-stop").hidden = !["starting", "ready"].includes(st.state);
   $("btn-restart").hidden = !["ready", "crashed", "cold"].includes(st.state) || !(s || state.last_good);
   const banner = $("banner");
-  if (st.state === "crashed") {
-    banner.hidden = false;
-    banner.className = "banner";
-    banner.replaceChildren(el("strong", {}, "The engine stopped: "), st.detail || "",
-      st.last_report ? el("span", {}, " · ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); show("reports"); openReport(st.last_report); } }, "error report")) : "");
-  } else if (st.state === "cold" && view === "dashboard") {
-    banner.hidden = false;
-    banner.className = "banner info";
-    banner.replaceChildren("No engine is running. ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); show("start"); } }, "Start one"),
-      state.last_good ? el("span", {}, " or ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); restart(); } }, "start the last good settings")) : "", ".");
-  } else banner.hidden = true;
+  const bannerKey = JSON.stringify([st.state, st.detail, st.last_report, view, !!state.last_good]);
+  if (banner.dataset.key !== bannerKey) {
+    banner.dataset.key = bannerKey;
+    if (st.state === "crashed") {
+      banner.hidden = false;
+      banner.className = "banner";
+      banner.replaceChildren(el("strong", {}, "The engine stopped: "), st.detail || "",
+        st.last_report ? el("span", {}, " · ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); show("reports"); openReport(st.last_report); } }, "error report")) : "");
+    } else if (st.state === "cold" && view === "dashboard") {
+      banner.hidden = false;
+      banner.className = "banner info";
+      banner.replaceChildren("No engine is running. ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); show("start"); } }, "Start one"),
+        state.last_good ? el("span", {}, " or ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); restart(); } }, "start the last good settings")) : "", ".");
+    } else banner.hidden = true;
+  }
   renderStarting(st);
 }
 
@@ -159,16 +163,19 @@ async function renderStarting(st) {
   if (s.cuda_graphs === false) skip.add("graphs");
   const order = STAGES.filter(([k]) => !skip.has(k));
   const at = order.findIndex(([k]) => k === st.stage);
-  $("stages").replaceChildren(...order.map(([k, label], i) => {
-    const cls = i < at ? "done" : i === at ? "now" : "";
-    return el("li", { class: cls }, el("span", { class: "ico" }, i < at ? "✓" : i === at ? "◌" : "·"), label,
-      i === at && st.detail ? el("span", { class: "muted" }, " — " + st.detail) : "");
-  }));
+  const key = JSON.stringify([order, at, st.detail]);
+  if ($("stages").dataset.key !== key) {
+    $("stages").dataset.key = key;
+    $("stages").replaceChildren(...order.map(([k, label], i) => {
+      const cls = i < at ? "done" : i === at ? "now" : "";
+      return el("li", { class: cls }, el("span", { class: "ico" }, i < at ? "✓" : i === at ? "◌" : "·"), label,
+        i === at && st.detail ? el("span", { class: "muted" }, " — " + st.detail) : "");
+    }));
+  }
   try {
     const text = await api("/api/log?lines=40");
     const pre = $("start-log");
-    pre.textContent = text;
-    pre.scrollTop = pre.scrollHeight;
+    if (pre.textContent !== text) { pre.textContent = text; pre.scrollTop = pre.scrollHeight; }
   } catch (_) { }
 }
 
@@ -249,8 +256,13 @@ class LineChart {
     this.x = (t) => m.l + ((t - x0) / (x1 - x0)) * (W - m.l - m.r);
     let ymax = cfg.yMax ?? 0;
     if (cfg.yMax === undefined) for (const ser of this.series) for (const v of ser.values) if (v > ymax) ymax = v;
-    const ticks = niceTicks(ymax || cfg.yFloor || 1);
+    let ticks = niceTicks(ymax || cfg.yFloor || 1);
+    /* The scale grows at once and shrinks only when the data use less than 60 % of it, so that it does not jump at
+       each refresh while the values move near a tick. */
+    const keep = this.scale && this.scale.range === this.range && ymax <= this.scale.top && ymax >= 0.6 * this.scale.top;
+    if (keep) ticks = this.scale.ticks;
     const top = ticks[ticks.length - 1];
+    this.scale = { range: this.range, top, ticks };
     this.top = top;
     this.y = (v) => H - m.b - (v / top) * (H - m.t - m.b);
     for (const tv of ticks) {
@@ -418,8 +430,9 @@ async function refreshDashboard(force) {
   const now = Date.now();
   if (!force && range > 3600 && now - lastHistory < 30000) return;
   lastHistory = now;
-  for (const c of Object.values(charts)) c.card.classList.add("loading");
+  const dim = force ? setTimeout(() => { for (const c of Object.values(charts)) c.card.classList.add("loading"); }, 250) : null;
   try { hist = await api(`/api/history?seconds=${range}&points=${range <= 900 ? 450 : 600}`); } catch (_) { }
+  clearTimeout(dim);
   for (const c of Object.values(charts)) c.card.classList.remove("loading");
   redrawCharts();
 }
@@ -443,7 +456,10 @@ function renderTiles() {
     ["Uptime", state && state.status.ready_at ? fmt.dur(Date.now() / 1000 - state.status.ready_at) : "–",
       restarts ? `${restarts} automatic restart${restarts === 1 ? "" : "s"}` : ""],
   ];
-  $("tiles").replaceChildren(...tiles.map(([l, v, s]) => el("div", { class: "tile" }, el("div", { class: "t-label" }, l), el("div", { class: "t-value" }, v), el("div", { class: "t-sub" }, s))));
+  const box = $("tiles");
+  if (box.children.length !== tiles.length)
+    box.replaceChildren(...tiles.map(() => el("div", { class: "tile" }, el("div", { class: "t-label" }), el("div", { class: "t-value" }), el("div", { class: "t-sub" }))));
+  tiles.forEach((t, i) => [...box.children[i].children].forEach((node, j) => { if (node.textContent !== t[j]) node.textContent = t[j]; }));
 }
 addEventListener("resize", () => { clearTimeout(window._rz); window._rz = setTimeout(redrawCharts, 150); });
 
@@ -1260,6 +1276,7 @@ async function loadLog() {
   const text = await api("/api/log?lines=1000").catch((e) => e.message);
   const pre = $("log");
   const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+  if (pre.textContent === (text || "No engine log yet.")) return;
   pre.textContent = text || "No engine log yet.";
   if ($("log-follow").checked && atEnd) pre.scrollTop = pre.scrollHeight;
 }
