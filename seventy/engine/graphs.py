@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from .cache import ModelCache
+from .penalties import NEUTRAL
 from .step import StepInput
 
 BUCKETS = (1, 2, 4, 8, 16, 32, 64)
@@ -56,6 +57,8 @@ class DecodeGraphs:
         self.width = max_blocks_per_seq
         self.buckets = tuple(sorted(b for b in buckets if b <= cache.num_slots + 64))
         self.graphs: dict[int, tuple[torch.cuda.CUDAGraph, StepInput, torch.Tensor]] = {}
+        self.pen: dict[int, tuple[torch.Tensor, ...]] = {}
+        self.penalties = cache.penalties(model.vocab_span)
         self.sent: dict[int, tuple] = {}
         self.slot_tables: dict[int, np.ndarray] = {}
         self.slot_len: dict[int, int] = {}
@@ -86,17 +89,31 @@ class DecodeGraphs:
         side = torch.cuda.Stream(self.device)
         for b in sorted(self.buckets, reverse=True):
             static = self._static_step(b)
+            pen = tuple(torch.full((b,), v, dtype=torch.float32, device=self.device) for v in NEUTRAL)
+            ones = torch.ones(b, dtype=torch.long, device=self.device)
+            self.pen[b] = (*pen, ones)
             side.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(side):
                 for _ in range(2):
-                    self.model.forward(static, self.cache)
+                    self._body(static, pen, ones)
             torch.cuda.current_stream(self.device).wait_stream(side)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
-                logits, _ = self.model.forward(static, self.cache)
+                logits = self._body(static, pen, ones)
             self.graphs[b] = (graph, static, logits)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
+
+    def _body(self, static: StepInput, pen: tuple[torch.Tensor, ...], ones: torch.Tensor) -> torch.Tensor:
+        """One decode step: the input token (the newest output token) joins its slot's penalty counts, then the
+        forward step, whose logits get each row's penalties (seventy.engine.penalties)."""
+        self.penalties.add(static.state_slots_t, static.token_ids[:, None], ones)
+        self.model.penalty_ctx = self.penalties.context(static.state_slots_t, None, 1, *pen)
+        try:
+            logits, _ = self.model.forward(static, self.cache)
+        finally:
+            self.model.penalty_ctx = None
+        return logits
 
     def bucket(self, n: int) -> int | None:
         return next((b for b in self.buckets if b >= n), None)
@@ -129,15 +146,25 @@ class DecodeGraphs:
             t[first:total] = ids
             self.slot_len[slot] = total
 
-    def run(self, payload: list[tuple], updates: list) -> torch.Tensor:
-        """payload: (token id, context_len, state_slot, rope delta) per sequence; updates: table_updates of the
-        sequences' block tables (every rank keeps per-slot tables). Returns the logits of the real rows."""
+    def run(self, payload: list[tuple], updates: list, rebuilds: list = ()) -> torch.Tensor:
+        """payload: (token id, context_len, state_slot, rope delta, presence, frequency, repetition) per sequence
+        (the penalties may be left out: none); updates: table_updates of the sequences' block tables (every rank
+        keeps per-slot tables); rebuilds: (slot, prompt or None, output) to set penalty counts before the step (the
+        output without its newest token, which the step adds). Returns the logits of the real rows."""
         n = len(payload)
         b = self.bucket(n)
         graph, st, logits = self.graphs[b]
         bs = self.cache.block_size
         scratch = self.cache.scratch_block
         self._apply_tables(updates)
+        for slot, prompt, output in rebuilds:
+            self.penalties.rebuild(slot, prompt, output)
+        pen = np.array([NEUTRAL] * b, dtype=np.float32)
+        for i, p in enumerate(payload):
+            if len(p) > 4:
+                pen[i] = p[4:7]
+        for t, col in zip(self.pen[b][:3], pen.T):
+            t.copy_(torch.from_numpy(np.ascontiguousarray(col)), non_blocking=True)
         ids = np.zeros(b, dtype=np.int64)
         pos = np.zeros(b, dtype=np.int64)
         ctx = np.zeros(b, dtype=np.int32)
@@ -145,7 +172,7 @@ class DecodeGraphs:
         kv = np.full(b, scratch * bs, dtype=np.int32)
         width = max(self.slot_len[p[2]] for p in payload)
         table = np.full((b, width), scratch, dtype=np.int32)
-        for i, (tok, c, slot, delta) in enumerate(payload):
+        for i, (tok, c, slot, delta, *_) in enumerate(payload):
             t = self.slot_tables[slot]
             ids[i], pos[i], ctx[i], slots[i] = tok, c + delta, c, slot
             kv[i] = t[c // bs] * bs + c % bs

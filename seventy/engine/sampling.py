@@ -29,6 +29,7 @@ class SamplingParams:
     frequency_penalty: float = 0.0
     repetition_penalty: float = 1.0
     min_tokens: int = 0
+    logit_bias: tuple[tuple[int, float], ...] = ()
 
     def check(self) -> None:
         if self.max_tokens < 1:
@@ -46,6 +47,8 @@ class SamplingParams:
         for name in ("presence_penalty", "frequency_penalty"):
             if not -2.0 <= getattr(self, name) <= 2.0:
                 raise ValueError(f"{name} must be in [-2, 2]")
+        if any(not -100.0 <= b <= 100.0 for _, b in self.logit_bias):
+            raise ValueError("logit_bias values must be in [-100, 100]")
         for n in (self.logprobs, self.prompt_logprobs):
             if n is not None and not 0 <= n <= 20:
                 raise ValueError("logprobs and prompt_logprobs must be between 0 and 20")
@@ -63,16 +66,21 @@ class TokenLogprobs:
 
 @dataclass
 class RowState:
-    """What the sampler needs to know about one row: its parameters, earlier tokens, and its random generator."""
+    """What the sampler needs to know about one row: its parameters, earlier tokens, and its random generator.
+    penalized: its logits already have its penalties (a decode graph applied them, seventy.engine.penalties)."""
 
     params: SamplingParams
     prompt: list[int]
     output: list[int]
     generator: torch.Generator | None
+    penalized: bool = False
 
 
 def _apply_penalties(logits: torch.Tensor, row: RowState) -> torch.Tensor:
+    """The logit bias, then the repetition, frequency and presence penalties of a row (vLLM's order), in place."""
     p = row.params
+    for t, b in p.logit_bias:
+        logits[t] += b
     if p.repetition_penalty != 1.0:
         seen = torch.tensor(sorted(set(row.prompt) | set(row.output)), dtype=torch.long, device=logits.device)
         if seen.numel():
@@ -122,7 +130,9 @@ def on_device(row: RowState) -> bool:
     """Whether sample_top can give a row's next token: no penalties, at least min_tokens out, and greedy or a top_k
     of 1 .. KMAX."""
     p = row.params
-    if p.repetition_penalty != 1.0 or p.presence_penalty or p.frequency_penalty or len(row.output) < p.min_tokens:
+    if len(row.output) < p.min_tokens or p.logit_bias:
+        return False
+    if not row.penalized and (p.repetition_penalty != 1.0 or p.presence_penalty or p.frequency_penalty):
         return False
     return p.temperature == 0 or 1 <= p.top_k <= KMAX
 
@@ -174,7 +184,8 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
             continue
         p = row.params
         x = logits[i].clone()
-        x = _apply_penalties(x, row)
+        if not row.penalized:
+            x = _apply_penalties(x, row)
         if len(row.output) < p.min_tokens:
             for t in (*eos_ids, *p.stop_token_ids):
                 x[t] = float("-inf")

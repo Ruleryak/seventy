@@ -38,12 +38,32 @@ class ServerConfig:
     max_images_per_request: int = 20
     max_videos_per_request: int = 1
     sampling: dict = field(default_factory=dict)
+    generation_config: str = "auto"
 
 
-def sampling_settings(model_path: Path, given: dict) -> dict:
-    """The server's sampling settings: those of the model's generation_config.json, then the values given at start
-    (None: not given)."""
-    return {**model_sampling(model_path), **{k: v for k, v in given.items() if v is not None}}
+def sampling_settings(model_path: Path, given: dict, source: str = "auto") -> dict:
+    """The server's sampling settings: those of a generation_config.json, then the values given at start (None: not
+    given). source (vLLM's --generation-config): "auto", the model's file; "vllm", none; else a folder with one."""
+    found = {} if source == "vllm" else model_sampling(model_path if source == "auto" else Path(source))
+    return {**found, **{k: v for k, v in given.items() if v is not None}}
+
+
+def logit_bias(raw, vocab: int) -> tuple[tuple[int, float], ...]:
+    """The OpenAI logit_bias field (token id, as a string or a number, to a value from -100 to 100) as pairs."""
+    if not raw:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError("logit_bias must be an object of token ids and values")
+    out = []
+    for k, v in raw.items():
+        try:
+            t, b = int(k), float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"logit_bias: {k!r}: {v!r} is not a token id and a number") from None
+        if not 0 <= t < vocab:
+            raise ValueError(f"logit_bias: token id {t} is not in the vocabulary (0 to {vocab - 1})")
+        out.append((t, b))
+    return tuple(out)
 
 
 def request_sampling(settings: dict, body: dict) -> dict:
@@ -98,7 +118,7 @@ def create_app(config: ServerConfig) -> FastAPI:
     prompt_tokens = PrefixTokenizer(tokenizer)
     encoder = qwen4_chat.Encoder.from_file(tokenizer_file) if qwen4 else None
     template = ChatTemplate(model_path) if encoder is None else None
-    defaults = sampling_settings(model_path, config.sampling)
+    defaults = sampling_settings(model_path, config.sampling, config.generation_config)
     client = EngineClient(config.engine)
     max_len = config.engine.max_model_len
     model_cfg = load_config(model_path, yarn_factor=config.engine.yarn_factor)
@@ -149,6 +169,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             presence_penalty=float(g.get("presence_penalty") or 0.0),
             frequency_penalty=float(g.get("frequency_penalty") or 0.0),
             repetition_penalty=float(g.get("repetition_penalty") or 1.0), min_tokens=int(body.get("min_tokens") or 0),
+            logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size),
         )
         p.check()
         return p

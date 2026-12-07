@@ -213,6 +213,7 @@ engine command, add them to the command line.
 | `--no-vision` | the vision tower is on | Does not load the vision tower. The engine reads text only and refuses images and videos. The vision weights' memory goes to the KV cache (about 0.9 GiB for the 27B model, divided over the GPUs). |
 | `--default-chat-template-kwargs` | none | Chat template settings for all requests, for example `'{"enable_thinking": false}'` or `'{"preserve_thinking": true}'`. A request's own `chat_template_kwargs` replace the same keys. `preserve_thinking` keeps the thinking of earlier replies in the prompt, so each agent request reads the earlier text from the prefix cache. The panel sends `{"preserve_thinking": true}` unless **Keep the thinking of earlier turns** is off. |
 | `--max-tokens-default` | the remaining context | The maximum output tokens for a request that does not set `max_tokens`. |
+| `--generation-config` | `auto` | Where the sampling values come from, as in vLLM: `auto`, the model's `generation_config.json`; `vllm`, none (the values that change nothing); or a folder with a `generation_config.json`. |
 | `--temperature` | model, else `1.0` | Sampling (see below). `0`: always the most likely token. |
 | `--top-p` | model, else `1.0` (off) | Sampling: pick only from the most likely tokens up to this total probability. |
 | `--top-k` | model, else `0` (off) | Sampling: pick only from this many of the most likely tokens. |
@@ -227,8 +228,9 @@ engine command, add them to the command line.
 Sampling: "model" is the value in the model's `generation_config.json`, as vLLM and SGLang read it. A request's own
 `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty` or `repetition_penalty` replaces the
 engine's value for that request. The panel shows the model's values and starts the engine with the values in its
-fields. With a penalty other than off, decoding is much slower: each stream samples on the CPU instead of in the CUDA
-graphs.
+fields. The penalties work as in vLLM: over the whole reply (the repetition penalty also over the prompt). A request
+can also give `logit_bias` (OpenAI API: token id to a value from -100 to 100); such a request samples outside the CUDA
+graphs, which is slower.
 
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in

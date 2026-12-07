@@ -5,10 +5,11 @@ vLLM and SGLang."""
 import json
 
 import pytest
+import torch
 
-from seventy.api.server import request_sampling, sampling_settings
+from seventy.api.server import logit_bias, request_sampling, sampling_settings
 from seventy.config import generation_sampling
-from seventy.engine.sampling import SamplingParams
+from seventy.engine.sampling import RowState, SamplingParams, _apply_penalties, on_device
 
 
 def test_generation_config_gives_only_sampling_settings():
@@ -38,3 +39,30 @@ def test_penalties_keep_the_openai_range(name):
     SamplingParams(**{name: -2.0}).check()
     with pytest.raises(ValueError, match=name):
         SamplingParams(**{name: 2.5}).check()
+
+
+def test_generation_config_source_as_in_vllm(tmp_path):
+    """--generation-config: auto (the model's file), vllm (none), or another folder's file."""
+    (tmp_path / "generation_config.json").write_text(json.dumps({"temperature": 1.0, "top_k": 20}))
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "generation_config.json").write_text(json.dumps({"temperature": 0.6, "presence_penalty": 1.5}))
+    assert sampling_settings(tmp_path, {}, "auto") == {"temperature": 1.0, "top_k": 20}
+    assert sampling_settings(tmp_path, {"top_p": 0.9}, "vllm") == {"top_p": 0.9}
+    assert sampling_settings(tmp_path, {}, str(other)) == {"temperature": 0.6, "presence_penalty": 1.5}
+
+
+def test_logit_bias_as_in_the_openai_api():
+    assert logit_bias({"5": 10, 7: -100.0}, 100) == ((5, 10.0), (7, -100.0))
+    assert logit_bias(None, 100) == ()
+    with pytest.raises(ValueError, match="vocabulary"):
+        logit_bias({"100": 1}, 100)
+    with pytest.raises(ValueError, match="token id"):
+        logit_bias({"x": 1}, 100)
+    with pytest.raises(ValueError, match="logit_bias"):
+        SamplingParams(logit_bias=((1, 101.0),)).check()
+    params = SamplingParams(logit_bias=((3, 5.0),), presence_penalty=1.0)
+    row = RowState(params, [1], [3], None)
+    x = _apply_penalties(torch.zeros(6), row)
+    assert x.tolist() == [0.0, 0.0, 0.0, 4.0, 0.0, 0.0]
+    assert not on_device(RowState(SamplingParams(temperature=0, logit_bias=((1, 1.0),)), [], [], None))

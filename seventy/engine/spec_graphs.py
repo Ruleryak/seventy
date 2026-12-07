@@ -11,6 +11,10 @@ Every rank replays the same graph on the same inputs, which come from the host (
 drawn from each request's generator), so all ranks compute the same acceptance without extra communication.
 Rows beyond the real batch point at the scratch block and slot and are greedy.
 
+Sampling penalties: the model applies each sequence's presence, frequency and repetition penalties to its logits
+before the top k (seventy.engine.penalties), from the counts of its state slot, and the graph adds the accepted
+tokens to those counts. The engine rebuilds a slot's counts before a step when they do not match the sequence.
+
 Inputs: all but the block tables live in one device buffer per bucket (the graph reads views of it). Rank 0 fills the
 matching pinned host buffer through numpy views and sends its bytes to the other ranks; every rank copies them with
 one transfer. The block tables are copied up to the widest row.
@@ -48,6 +52,7 @@ class SpecGraphs:
     def __init__(self, model, drafter, cache: ModelCache, device: torch.device, max_blocks_per_seq: int,
                  buckets: tuple[int, ...]):
         self.model, self.drafter, self.cache, self.device = model, drafter, cache, device
+        self.penalties = cache.penalties(model.vocab_span)
         self.width = max_blocks_per_seq
         self.block = drafter.cfg.block
         self.top = drafter.cfg.top_k
@@ -76,7 +81,8 @@ class SpecGraphs:
             ("q", (b, k, c), torch.float32, 0.0), ("cand", (b, k, c), torch.long, 0),
             ("u_accept", (b, k), torch.float32, 0.0), ("u_residual", (b, k + 1), torch.float32, 0.0),
             ("gumbel", (b, self.block - 1, c), torch.float32, 0.0), ("stop", (b, STOP_SLOTS), torch.long, -1),
-            ("limit", (b,), torch.long, v),
+            ("limit", (b,), torch.long, v), ("presence", (b,), torch.float32, 0.0),
+            ("frequency", (b,), torch.float32, 0.0), ("repetition", (b,), torch.float32, 1.0),
         ]
 
     def _inputs(self, b: int) -> dict[str, torch.Tensor]:
@@ -114,7 +120,12 @@ class SpecGraphs:
             max_blocks=0,
         )
         stash: dict = {}
-        (pred, vals, idx), cap = self.model.forward(step, self.cache, capture=self.layers, stash=stash, top=KMAX)
+        self.model.penalty_ctx = self.penalties.context(x["slots"], x["tokens"], blk, x["presence"], x["frequency"],
+                                                        x["repetition"])
+        try:
+            (pred, vals, idx), cap = self.model.forward(step, self.cache, capture=self.layers, stash=stash, top=KMAX)
+        finally:
+            self.model.penalty_ctx = None
         if vals.shape[-1] == KMAX and os.environ.get("SEVENTY_SPEC_ACCEPT") != "torch":
             from ..ops import kernels
 
@@ -127,6 +138,7 @@ class SpecGraphs:
                                        x["min_p"], x["u_accept"], x["u_residual"])
             n = cut_at_stops(n, new, x["stop"], x["limit"])
         self.model.commit(step, self.cache, stash, (n + 1).int())
+        self.penalties.add(x["slots"], new, n + 1)
         if self.mtp:
             d = self.drafter.after_verify(step, cap[self.layers[0]], new, n, x["starts"], x["tables"], x["delta"],
                                           x["slots"], self.cache)
@@ -166,9 +178,11 @@ class SpecGraphs:
     def pack(self, rows: list[dict]) -> tuple:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
         top_k, top_p, min_p, q, cand, u_accept, u_residual, gumbel, stop (up to STOP_SLOTS ids), limit (most new
-        tokens)} (host values), and table_key (sequence id, blocks epoch) to send only appended blocks. Returns
-        what run_packed takes (and what rank 0 sends to the other ranks): the block tables travel as updates of
-        each rank's per-slot tables, whole when a slot's sequence or block list changed, else the appended blocks."""
+        tokens), presence, frequency, repetition} (host values), table_key (sequence id, blocks epoch) to send only
+        appended blocks, and rebuild ((prompt or None, output) to set the slot's penalty counts before the step).
+        Returns what run_packed takes (and what rank 0 sends to the other ranks): the block tables travel as updates
+        of each rank's per-slot tables, whole when a slot's sequence or block list changed, else the appended
+        blocks."""
         b = self.bucket(len(rows))
         _, host_buf, views, defaults = self.packed[b]
         flat = host_buf.numpy()
@@ -186,12 +200,15 @@ class SpecGraphs:
             stops = r.get("stop", ())
             views["stop"][i, : len(stops)] = stops
             views["limit"][i] = min(r.get("limit", v), v)
+            for key, neutral in zip(("presence", "frequency", "repetition"), (0.0, 0.0, 1.0)):
+                views[key][i] = r.get(key, neutral)
             for key in ("q", "cand", "u_accept", "u_residual", "gumbel"):
                 val = r.get(key)
                 if val is not None:
                     val = val.numpy() if isinstance(val, torch.Tensor) else np.asarray(val)
                     views[key][i] = val[: views[key].shape[1]]
-        return b, len(rows), flat.tobytes(), self._table_updates(rows)
+        rebuilds = [(r["slot"], *r["rebuild"]) for r in rows if r.get("rebuild") is not None]
+        return b, len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
 
     def _table_updates(self, rows: list[dict]) -> list[tuple]:
         """(slot, first, total, ids) for each row whose block table differs from what the ranks have: the appended
@@ -223,12 +240,14 @@ class SpecGraphs:
             t[first:total] = ids
             self.slot_len[slot] = total
 
-    def run_packed(self, b: int, n: int, data: bytes, updates: list) -> dict[str, torch.Tensor]:
+    def run_packed(self, b: int, n: int, data: bytes, updates: list, rebuilds: list = ()) -> dict[str, torch.Tensor]:
         graph, x, out = self.graphs[b]
         dev_buf, host_buf, views, _ = self.packed[b]
         host_buf.numpy()[:] = np.frombuffer(data, dtype=np.uint8)
         dev_buf.copy_(host_buf, non_blocking=True)
         self._apply_tables(updates)
+        for slot, prompt, output in rebuilds:
+            self.penalties.rebuild(slot, prompt, output)
         slots = [int(s) for s in views["slots"][:n]]
         width = max(self.slot_len[s] for s in slots)
         table = np.full((b, width), self.cache.scratch_block, dtype=np.int32)
@@ -244,10 +263,8 @@ class SpecGraphs:
 
 
 def eligible(params, top_k_max: int = KMAX) -> bool:
-    """Whether a request's sampling fits the graph's device acceptance."""
-    if params.logprobs is not None or params.prompt_logprobs is not None:
-        return False
-    if params.repetition_penalty != 1.0 or params.presence_penalty or params.frequency_penalty:
+    """Whether a request's sampling fits the graph's device acceptance (penalties included)."""
+    if params.logprobs is not None or params.prompt_logprobs is not None or params.logit_bias:
         return False
     if params.temperature == 0:
         return True

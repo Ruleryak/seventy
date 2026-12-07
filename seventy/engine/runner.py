@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import pickle
 
+import numpy as np
 import torch
 
 from ..engine.cache import ModelCache
+from . import penalties
 from .graphs import DecodeGraphs
 from .scheduler import Work
 from .spec_graphs import SpecGraphs
@@ -42,6 +44,7 @@ class ModelRunner:
         self.device = device
         self.peers = list(peers)
         self.graphs: DecodeGraphs | None = None
+        self.penalized: list[bool] = []
         self.drafter = drafter
         self.mtp = drafter is not None and hasattr(drafter, "after_verify")
         self.layers = drafter.cfg.target_layers if drafter is not None else ()
@@ -119,15 +122,26 @@ class ModelRunner:
         self.cache.apply(copies)
 
     def run_decode(self, work: list[Work]) -> torch.Tensor:
-        """Decode work (one new token per sequence) through the CUDA graphs when a bucket fits."""
+        """Decode work (one new token per sequence) through the CUDA graphs when a bucket fits. self.penalized tells,
+        for each row, whether its logits already have its sampling penalties (the graphs apply them; rows that ask
+        for logprobs keep the host path)."""
         if self.graphs is None or self.graphs.bucket(len(work)) is None:
+            self.penalized = [False] * len(work)
             return self.run(work)
-        payload = [(int(w.request.token_range(w.start, w.start + 1)[0]), w.start, w.request.slot, w.request.rope_delta)
-                   for w in work]
+        payload, rebuilds, self.penalized = [], [], []
+        for w in work:
+            r, p = w.request, w.request.params
+            on = penalties.has_penalty(p) and p.logprobs is None and p.prompt_logprobs is None and not p.logit_bias
+            if on and (r.pen_slot != r.slot or r.pen_len != len(r.output) - 1):
+                rebuilds.append((r.slot, penalties.prompt_ids(r), np.asarray(r.output[:-1], dtype=np.int32)))
+            payload.append((int(r.token_range(w.start, w.start + 1)[0]), w.start, r.slot, r.rope_delta,
+                            *(penalties.values(p) if on else penalties.NEUTRAL)))
+            r.pen_slot, r.pen_len = (r.slot, len(r.output)) if on else (None, -1)
+            self.penalized.append(on)
         updates = self.graphs.table_updates([(w.request.slot, w.request.blocks, (w.request.id, w.request.blocks_epoch))
                                              for w in work])
-        self._send(("decode", payload, updates))
-        return self.graphs.run(payload, updates)
+        self._send(("decode", payload, updates, rebuilds))
+        return self.graphs.run(payload, updates, rebuilds)
 
     def run(self, work: list[Work], capture: bool = False) -> torch.Tensor:
         """FP32 logits for the rows each work item asked for ("last": its last token, "all": every token), in order.

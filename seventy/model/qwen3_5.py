@@ -405,8 +405,18 @@ class Qwen35TextModel:
             return out
         return self._gathered_logits(x)
 
+    def penalize(self, local: torch.Tensor) -> torch.Tensor:
+        """The sampling penalties of the step that a CUDA graph captures (penalty_ctx, set by the graph around its
+        forward; seventy.engine.penalties) on this rank's logits shard, in place."""
+        ctx = getattr(self, "penalty_ctx", None)
+        if ctx is not None:
+            from ..engine import penalties
+
+            penalties.apply(local, ctx)
+        return local
+
     def _gathered_logits(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.local_logits(x)
+        out = self.penalize(self.local_logits(x))
         if self.par.size == 1:
             return out
         widest = max(b - a for a, b in self.vocab_parts)
@@ -418,7 +428,7 @@ class Qwen35TextModel:
     def head_top(self, x: torch.Tensor, k: int, weight=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(argmax, top k logits, their token ids) of final hidden states x, from each rank's vocabulary shard: only
         the shards' top k values and ids (one all-gather) cross the ranks, not the full logits. weight: as head."""
-        local = self.local_logits(x) if weight is None else self.head(x, weight)
+        local = self.penalize(self.local_logits(x)) if weight is None else self.head(x, weight)
         kk = min(k, local.shape[-1])
         if not local.is_cuda or kk > 64:
             v, i = torch.topk(local, kk, dim=-1)

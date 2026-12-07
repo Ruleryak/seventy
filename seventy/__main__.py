@@ -114,6 +114,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
     wrote past its buffer (compute-sanitizer memcheck, Flash-Next GGUF without a drafter)."""
     import json
     import os
+    from pathlib import Path
 
     if args.gpus:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
@@ -176,6 +177,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     sampling = {k: getattr(args, k) for k in SAMPLING_KEYS if getattr(args, k) is not None}
+    if args.generation_config not in ("auto", "vllm") and not (Path(args.generation_config)
+                                                              / "generation_config.json").is_file():
+        print(f"seventy: no generation_config.json in {args.generation_config}", file=sys.stderr)
+        return 1
     try:
         SamplingParams(**sampling).check()
     except ValueError as e:
@@ -199,7 +204,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         default_chat_template_kwargs=json.loads(args.default_chat_template_kwargs or "{}"),
         max_tokens_default=args.max_tokens_default, max_image_pixels=args.max_image_pixels,
         max_images_per_request=args.max_images_per_request, max_videos_per_request=args.max_videos_per_request,
-        sampling=sampling,
+        sampling=sampling, generation_config=args.generation_config,
     )
     run(server, args.host, args.port)
     return 0
@@ -297,8 +302,12 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--max-tokens-default", type=int)
     sampling = eng.add_argument_group(
         "sampling", "Each request uses these values unless it gives its own. Default: the value in the model's "
-        "generation_config.json; without one, the value that changes nothing (temperature 1.0, top_p 1.0, top_k 0, "
-        "min_p 0.0, presence_penalty 0.0, frequency_penalty 0.0, repetition_penalty 1.0).")
+        "generation_config.json (see --generation-config); without one, the value that changes nothing (temperature "
+        "1.0, top_p 1.0, top_k 0, min_p 0.0, presence_penalty 0.0, frequency_penalty 0.0, repetition_penalty 1.0).")
+    sampling.add_argument("--generation-config", default="auto",
+                          help="where the values come from, as in vLLM: auto (default), the model's "
+                          "generation_config.json; vllm, none (the values that change nothing); or a folder with a "
+                          "generation_config.json")
     sampling.add_argument("--temperature", type=float, help="0: greedy")
     sampling.add_argument("--top-p", type=float, help="keep the most likely tokens up to this total probability")
     sampling.add_argument("--top-k", type=int, help="keep this many of the most likely tokens (0: all)")

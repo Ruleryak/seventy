@@ -22,7 +22,7 @@ import torch.multiprocessing as mp
 from .. import memory, upload
 from ..config import load_config, mtp_tokens_default
 from ..parallel import Parallel
-from . import distributed
+from . import distributed, penalties
 from .cache import ModelCache
 from .runner import ModelRunner
 from .sampling import RowState, SamplingParams, TokenLogprobs, logprobs_of, sample
@@ -497,9 +497,12 @@ class Engine:
             return "length"
         return None
 
-    def _sample(self, work: list[Work], logits: torch.Tensor, outputs: dict[str, RequestOutput]) -> None:
-        rows, owners, row = [], [], 0
-        for w in work:
+    def _sample(self, work: list[Work], logits: torch.Tensor, outputs: dict[str, RequestOutput],
+                penalized: list[bool] | None = None) -> None:
+        """Sample the next token of each work item that asked for logits. penalized[i]: work item i's logits
+        already have its sampling penalties (a decode graph applied them)."""
+        rows, owners, done, row = [], [], [], 0
+        for i, w in enumerate(work):
             r = w.request
             n = w.count if w.logits == "all" else (1 if w.logits == "last" else 0)
             if w.logits == "all" and r.params.prompt_logprobs is not None:
@@ -515,10 +518,11 @@ class Engine:
             if r.computed == r.length and n:
                 rows.append(row + n - 1)
                 owners.append(r)
+                done.append(bool(penalized and penalized[i]))
             row += n
         if not owners:
             return
-        states = [RowState(r.params, r.prompt, r.output, r.generator) for r in owners]
+        states = [RowState(r.params, r.prompt, r.output, r.generator, pen) for r, pen in zip(owners, done)]
         tokens, lps = sample(logits[rows].to(self.device), states, self.eos)
         for r, t, lp in zip(owners, tokens, lps):
             r.output.append(t)
@@ -541,7 +545,8 @@ class Engine:
             if self.drafter is not None:
                 self._spec_decode(plan.decode, outputs)
             else:
-                self._sample(plan.decode, self.runner.run_decode(plan.decode), outputs)
+                logits = self.runner.run_decode(plan.decode)
+                self._sample(plan.decode, logits, outputs, self.runner.penalized)
         if plan.prefill:
             self.stats["prompt_tokens"] += sum(w.count for w in plan.prefill)
             self._encode_images(plan.prefill)
@@ -681,6 +686,10 @@ class Engine:
                    "table": r.blocks, "table_key": (r.id, r.blocks_epoch),
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
                    "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit}
+            if penalties.has_penalty(p):
+                row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
+                if r.pen_slot != r.slot or r.pen_len != len(r.output):
+                    row["rebuild"] = (penalties.prompt_ids(r), np.asarray(r.output, dtype=np.int32))
             if p.temperature > 0:
                 gen = r.generator
                 row["u_accept"] = torch.rand(k, generator=gen)
@@ -715,6 +724,7 @@ class Engine:
                         break
                 if reason:
                     self.scheduler.finish(r, reason)
+                r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
             g = self.runner.spec_graphs
             verified = g.rows[g.bucket(len(work))] - 1
             self.stats["drafted_tokens"] += sum(min(len(d), verified) for d in drafts)

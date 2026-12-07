@@ -131,7 +131,16 @@ def state_bytes_per_slot(cfg: ModelConfig, tp: int = 1, extra_layers: int = 0) -
         state += len(e.ple_layers) * (e.ple_conv_kernel - 1) * e.ngram_size * e.hc_count * t.hidden_size * 4
         state += (len(t.attention_layers) + len(t.loop_attention_visits) + extra_layers) * IDX_RING * (
             e.indexer_head_dim * 2)
-    return state
+    return state + penalty_bytes_per_slot(cfg, tp)
+
+
+def penalty_bytes_per_slot(cfg: ModelConfig, tp: int = 1) -> int:
+    """Bytes of one state slot's sampling-penalty counts (int32) and prompt flags (uint8) on one rank: its vocabulary
+    shard (the widest) and one more column (seventy.engine.penalties.SlotPenalties)."""
+    from .parallel import Parallel
+
+    shard = max(b - a for a, b in (Parallel(r, tp).span(cfg.text.vocab_size, VOCAB_ALIGN) for r in range(tp)))
+    return (shard + 1) * 5
 
 
 @dataclass(frozen=True)

@@ -349,6 +349,28 @@ def topk(x: torch.Tensor, k: int, id_offset: int = 0, ids: torch.Tensor | None =
     return values, out_ids
 
 
+def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Tensor, slots: torch.Tensor,
+                    tokens: torch.Tensor | None, rows_per_seq: int, vocab_lo: int, presence: torch.Tensor,
+                    frequency: torch.Tensor, repetition: torch.Tensor) -> None:
+    """Repetition, frequency and presence penalties on FP32 logits [rows, width] of the vocabulary shard from
+    vocab_lo, in place (seventy.engine.penalties.reference_penalties is the reference). counts int32 and prompt uint8
+    [slots, >= width]: per state slot, the times each token is in the output and whether it is in the prompt. slots
+    int32 [rows / rows_per_seq]; tokens int64 [rows / rows_per_seq, rows_per_seq] (the newest token and the drafts of
+    each verify block) or None; presence, frequency, repetition FP32 [rows / rows_per_seq]."""
+    rows, width = logits.shape
+    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or counts.dtype != torch.int32
+            or prompt.dtype != torch.uint8 or counts.stride() != prompt.stride() or counts.stride(1) != 1
+            or slots.dtype != torch.int32 or (tokens is not None and (tokens.dtype != torch.long
+                                                                       or not tokens.is_contiguous()))):
+        raise ValueError("apply_penalties takes FP32 logits, int32 counts, uint8 prompt flags and int32 slots")
+    code = lib().seventy_apply_penalties(logits.data_ptr(), logits.stride(0), rows, width, counts.data_ptr(),
+                                         prompt.data_ptr(), counts.stride(0), slots.data_ptr(),
+                                         tokens.data_ptr() if tokens is not None else None, rows_per_seq, vocab_lo,
+                                         presence.data_ptr(), frequency.data_ptr(), repetition.data_ptr(),
+                                         _stream(logits))
+    check("apply_penalties", code)
+
+
 def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, drafts: torch.Tensor, q: torch.Tensor,
                 cand: torch.Tensor, temp: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor, min_p: torch.Tensor,
                 u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor

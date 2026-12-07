@@ -288,6 +288,19 @@ SEVENTY_API int seventy_prefill_attention(void *out, const void *q, const void *
                                           void *workspace, int64_t workspace_bytes, cudaStream_t stream);
 
 /*
+ * Sampling penalties (repetition, frequency, presence; vLLM's definitions) on FP32 logits [rows, width] (row stride
+ * ld) of a rank's vocabulary shard [vocab_lo, vocab_lo + width), in place (csrc/penalties.cu). counts int32 and
+ * prompt uint8 [slots, counts_ld]: per state slot, the times each token of the shard is in the output and whether it
+ * is in the prompt. slots int32 [rows / rows_per_seq]; tokens int64 [rows / rows_per_seq, rows_per_seq] (the verify
+ * block: the newest token and the drafts) or null; presence, frequency, repetition FP32 [rows / rows_per_seq].
+ */
+SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int width, const int *counts,
+                                        const uint8_t *prompt, int64_t counts_ld, const int *slots,
+                                        const int64_t *tokens, int rows_per_seq, int64_t vocab_lo,
+                                        const float *presence, const float *frequency, const float *repetition,
+                                        cudaStream_t stream);
+
+/*
  * The k <= 64 largest values of every row of x [rows, n] (FP32, row stride ld) and their ids, sorted by value
  * descending and then id ascending (csrc/topk.cu): values [rows, k], ids_out [rows, k] (int32). The id of element e
  * is ids[r * ids_ld + e] if ids is given (negative ids are skipped), else id_offset + e. Rows with fewer than k

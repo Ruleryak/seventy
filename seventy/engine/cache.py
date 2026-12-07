@@ -122,6 +122,16 @@ class ModelCache:
             self.ple_conv = torch.zeros(len(e.ple_layers), num_slots + 1, history, e.hc_count * cfg.hidden_size,
                                         dtype=torch.float32, device=device)
 
+    def penalties(self, vocab_span: tuple[int, int]):
+        """The sampling-penalty counts of every state slot for the vocabulary shard vocab_span (created at the first
+        call; seventy.engine.penalties.SlotPenalties). They are not part of a slot's state: copies, spills and
+        fetches of slots leave them, and the engine rebuilds them from the request."""
+        if getattr(self, "_penalties", None) is None:
+            from .penalties import SlotPenalties
+
+            self._penalties = SlotPenalties(self.num_slots + 1, vocab_span, self.k_all.device)
+        return self._penalties
+
     def copy_slot(self, src: int, dst: int) -> None:
         """Copy the Gated DeltaNet state and convolution history of every layer from one slot to another."""
         self.state_all[:, dst].copy_(self.state_all[:, src])

@@ -51,6 +51,7 @@ SIGNATURES = {
     "seventy_spec_accept": (_I32, [_P, _P, _P, _P, _P, _P, _I64, _P, _P, _P, _P, _P, _P, _P, _P, _P, _I32, _P, _I32,
                                    _I32, _I32, _I32, _P]),
     "seventy_drafter_walk": (_I32, [_P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _P]),
+    "seventy_apply_penalties": (_I32, [_P, _I64, _I32, _I32, _P, _P, _I64, _P, _P, _I32, _I64, _P, _P, _P, _P]),
     "seventy_ar_buffer_bytes": (_I64, [_I32, _I64]),
     "seventy_ar_alloc": (_I32, [_I32, _I64, ctypes.POINTER(ctypes.c_void_p), _P]),
     "seventy_ar_open": (_I32, [_P, ctypes.POINTER(ctypes.c_void_p)]),

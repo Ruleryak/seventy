@@ -19,7 +19,7 @@ from .sampling import KMAX, RowState, _apply_penalties, _filter
 def _plain(r: RowState) -> bool:
     p = r.params
     return (p.temperature == 0 and p.repetition_penalty == 1.0 and not p.presence_penalty
-            and not p.frequency_penalty and len(r.output) >= p.min_tokens)
+            and not p.frequency_penalty and not p.logit_bias and len(r.output) >= p.min_tokens)
 
 
 def _target_probs(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> torch.Tensor:

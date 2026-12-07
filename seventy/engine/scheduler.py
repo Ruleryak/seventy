@@ -70,13 +70,19 @@ class Request:
     images: object | None = None
     cache_key: list[int] | None = None
     snapshot_done: bool = False
+    pen_slot: int | None = None
+    pen_len: int = -1
     blocks_epoch: int = 0
 
     def __setattr__(self, name, value):
         """A new blocks list (not an append to the current one) bumps blocks_epoch, so that the spec graphs know
-        when a sequence's block table must be sent whole."""
+        when a sequence's block table must be sent whole. A slot assignment (also of the same slot again) clears
+        pen_slot: another sequence may have changed the slot's penalty counts meanwhile, so the engine rebuilds
+        them (seventy.engine.penalties)."""
         if name == "blocks" and value is not self.__dict__.get("blocks"):
             object.__setattr__(self, "blocks_epoch", self.__dict__.get("blocks_epoch", 0) + 1)
+        if name == "slot":
+            object.__setattr__(self, "pen_slot", None)
         object.__setattr__(self, name, value)
 
     @property
