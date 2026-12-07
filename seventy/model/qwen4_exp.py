@@ -292,7 +292,7 @@ class PLE:
             rows = pinned.empty((r1 - r0, src.data.shape[1]))
             for a in range(r0, r1, 1 << 22):
                 b = min(r1, a + (1 << 22))
-                rows[a - r0 : b - r0] = torch.from_numpy(np.ascontiguousarray(src.data[a:b]))
+                rows.numpy()[a - r0 : b - r0] = src.data[a:b].view(np.uint8)
             self.gpu = dict(common, rows=rows, kind=src.type)
             self.key_proj = self.value_proj = None
             self.table = None
@@ -305,8 +305,8 @@ class PLE:
             for s, (values, _) in enumerate(t.shards):
                 a, b = max(r0, t.starts[s]), min(r1, t.starts[s + 1])
                 if a < b:
-                    part = np.ascontiguousarray(values[a - t.starts[s] : b - t.starts[s]]).view(np.uint8)
-                    rows[a - r0 : b - r0] = torch.from_numpy(part.reshape(b - a, width))
+                    part = values[a - t.starts[s] : b - t.starts[s]].view(np.uint8)
+                    rows.numpy()[a - r0 : b - r0] = part.reshape(b - a, width)
             kind = "ROW_E4M3" if t.dtype == "F8_E4M3" else "ROW_BF16"
             self.gpu = dict(common, rows=rows, kind=kind, scale=t.scale)
             self.key_proj = self.value_proj = None
@@ -319,8 +319,8 @@ class PLE:
             a, b = max(r0, t.starts[s]), min(r1, t.starts[s + 1])
             if a >= b:
                 continue
-            packed[a - r0 : b - r0] = torch.from_numpy(np.ascontiguousarray(values[a - t.starts[s] : b - t.starts[s]]))
-            scales[a - r0 : b - r0] = torch.from_numpy(np.ascontiguousarray(sc[a - t.starts[s] : b - t.starts[s]]))
+            packed.numpy()[a - r0 : b - r0] = values[a - t.starts[s] : b - t.starts[s]].view(np.uint8)
+            scales.numpy()[a - r0 : b - r0] = sc[a - t.starts[s] : b - t.starts[s]].view(np.uint8)
         self.gpu = dict(common, packed=packed, scales=scales)
         self.key_proj = self.value_proj = None
         self.table = None
