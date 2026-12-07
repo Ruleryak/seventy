@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from tokenizers import Tokenizer
 
 from .. import __version__, multimodal
-from ..config import load_config
+from ..config import SAMPLING_KEYS, load_config, model_sampling
 from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
 from . import qwen4_chat
@@ -37,14 +37,18 @@ class ServerConfig:
     max_image_pixels: int | None = None
     max_images_per_request: int = 20
     max_videos_per_request: int = 1
+    sampling: dict = field(default_factory=dict)
 
 
-def _generation_defaults(model_path: Path) -> dict:
-    path = model_path / "generation_config.json"
-    if not path.is_file():
-        return {}
-    raw = json.loads(path.read_text())
-    return {k: raw[k] for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty") if k in raw}
+def sampling_settings(model_path: Path, given: dict) -> dict:
+    """The server's sampling settings: those of the model's generation_config.json, then the values given at start
+    (None: not given)."""
+    return {**model_sampling(model_path), **{k: v for k, v in given.items() if v is not None}}
+
+
+def request_sampling(settings: dict, body: dict) -> dict:
+    """The sampling settings of one request: the server's, then the request's own fields."""
+    return {**settings, **{k: body[k] for k in SAMPLING_KEYS if body.get(k) is not None}}
 
 
 def template_kwargs(defaults: dict, body: dict) -> dict:
@@ -94,7 +98,7 @@ def create_app(config: ServerConfig) -> FastAPI:
     prompt_tokens = PrefixTokenizer(tokenizer)
     encoder = qwen4_chat.Encoder.from_file(tokenizer_file) if qwen4 else None
     template = ChatTemplate(model_path) if encoder is None else None
-    defaults = _generation_defaults(model_path)
+    defaults = sampling_settings(model_path, config.sampling)
     client = EngineClient(config.engine)
     max_len = config.engine.max_model_len
     model_cfg = load_config(model_path, yarn_factor=config.engine.yarn_factor)
@@ -127,10 +131,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         return JSONResponse(status_code=status, content={"error": {"message": message, "type": kind, "code": status}})
 
     def sampling(body: dict, prompt_len: int) -> SamplingParams:
-        g = {**defaults}
-        for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty"):
-            if body.get(k) is not None:
-                g[k] = body[k]
+        g = request_sampling(defaults, body)
         limit = body.get("max_completion_tokens") or body.get("max_tokens") or config.max_tokens_default
         room = max_len - prompt_len
         max_tokens = min(int(limit), room) if limit else room
@@ -145,8 +146,8 @@ def create_app(config: ServerConfig) -> FastAPI:
             seed=body.get("seed"), stop_token_ids=tuple(body.get("stop_token_ids") or ()),
             ignore_eos=bool(body.get("ignore_eos", False)), logprobs=n_lp,
             prompt_logprobs=body.get("prompt_logprobs"),
-            presence_penalty=float(body.get("presence_penalty") or 0.0),
-            frequency_penalty=float(body.get("frequency_penalty") or 0.0),
+            presence_penalty=float(g.get("presence_penalty") or 0.0),
+            frequency_penalty=float(g.get("frequency_penalty") or 0.0),
             repetition_penalty=float(g.get("repetition_penalty") or 1.0), min_tokens=int(body.get("min_tokens") or 0),
         )
         p.check()

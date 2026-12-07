@@ -25,6 +25,8 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from ..config import SAMPLING_KEYS
+
 STAGES = ("process", "workers", "weights", "drafter", "cache", "graphs", "server", "ready")
 
 
@@ -62,6 +64,13 @@ class Settings:
     cache_entries: int = 0
     host_cache_gib: float | None = None
     max_tokens_default: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
+    repetition_penalty: float | None = None
     chat_template_kwargs: dict | None = None
     loop_adapter: str | None = None
     loop_passes: int = 1
@@ -119,6 +128,9 @@ class Settings:
             cmd += ["--host-cache-gib", f"{self.host_cache_gib:g}"]
         if self.max_tokens_default:
             cmd += ["--max-tokens-default", str(self.max_tokens_default)]
+        for key in SAMPLING_KEYS:
+            if getattr(self, key) is not None:
+                cmd += ["--" + key.replace("_", "-"), f"{getattr(self, key):g}"]
         if self.max_image_pixels:
             cmd += ["--max-image-pixels", str(self.max_image_pixels)]
         if not self.cuda_graphs:

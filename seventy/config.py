@@ -371,6 +371,23 @@ def mtp_tokens_default(architecture: str) -> int:
     return 3 if architecture in MTP_TOKENS_THREE else MTP_TOKENS
 
 
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
+                 "repetition_penalty")
+"""The sampling settings of the server: the request fields of the OpenAI API (temperature, top_p, presence_penalty,
+frequency_penalty) and of vLLM (top_k, min_p, repetition_penalty)."""
+
+
+def generation_sampling(generation: dict | None) -> dict:
+    """The sampling settings that a model's generation_config.json gives (as vLLM and SGLang read them)."""
+    return {k: generation[k] for k in SAMPLING_KEYS if (generation or {}).get(k) is not None}
+
+
+def model_sampling(path: str | Path) -> dict:
+    """generation_sampling of the generation_config.json in a checkpoint folder ({} without one)."""
+    f = Path(path) / "generation_config.json"
+    return generation_sampling(json.loads(f.read_text())) if f.is_file() else {}
+
+
 def load_config(path: str | Path, yarn_factor: float | None = None,
                 loop: tuple[str, int] | None = None) -> ModelConfig:
     """Read config.json (and generation_config.json, if present) from a checkpoint folder. yarn_factor: extend the

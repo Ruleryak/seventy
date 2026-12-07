@@ -43,6 +43,9 @@ class SamplingParams:
             raise ValueError("min_p must be in [0, 1]")
         if self.repetition_penalty <= 0:
             raise ValueError("repetition_penalty must be positive")
+        for name in ("presence_penalty", "frequency_penalty"):
+            if not -2.0 <= getattr(self, name) <= 2.0:
+                raise ValueError(f"{name} must be in [-2, 2]")
         for n in (self.logprobs, self.prompt_logprobs):
             if n is not None and not 0 <= n <= 20:
                 raise ValueError("logprobs and prompt_logprobs must be between 0 and 20")

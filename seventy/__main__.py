@@ -129,8 +129,9 @@ def cmd_engine(args: argparse.Namespace) -> int:
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
     from . import memory
     from .api.server import ServerConfig, run
-    from .config import UnsupportedModel, has_mtp, kernel_problems, load_config, loop_default_passes
+    from .config import SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems, load_config, loop_default_passes
     from .engine.engine import EngineConfig
+    from .engine.sampling import SamplingParams
     from .hub import ModelNotFound, resolve, resolve_loop_adapter, served_name
 
     tp = args.tensor_parallel or (len(args.gpus.split(",")) if args.gpus else 1)
@@ -174,6 +175,12 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy cannot split the model over {tp} GPUs:\n" + "\n".join(f"  - {p}" for p in problems),
               file=sys.stderr)
         return 1
+    sampling = {k: getattr(args, k) for k in SAMPLING_KEYS if getattr(args, k) is not None}
+    try:
+        SamplingParams(**sampling).check()
+    except ValueError as e:
+        print(f"seventy: {e}", file=sys.stderr)
+        return 1
     engine = EngineConfig(
         model=model, max_num_seqs=args.max_num_seqs,
         max_model_len=min(args.max_model_len or cfg.text.max_context, cfg.text.max_context),
@@ -192,6 +199,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         default_chat_template_kwargs=json.loads(args.default_chat_template_kwargs or "{}"),
         max_tokens_default=args.max_tokens_default, max_image_pixels=args.max_image_pixels,
         max_images_per_request=args.max_images_per_request, max_videos_per_request=args.max_videos_per_request,
+        sampling=sampling,
     )
     run(server, args.host, args.port)
     return 0
@@ -287,6 +295,21 @@ def main(argv: list[str] | None = None) -> int:
                           "available memory; 0: off)")
     eng.add_argument("--default-chat-template-kwargs", help='JSON, for example {"enable_thinking": false}')
     eng.add_argument("--max-tokens-default", type=int)
+    sampling = eng.add_argument_group(
+        "sampling", "Each request uses these values unless it gives its own. Default: the value in the model's "
+        "generation_config.json; without one, the value that changes nothing (temperature 1.0, top_p 1.0, top_k 0, "
+        "min_p 0.0, presence_penalty 0.0, frequency_penalty 0.0, repetition_penalty 1.0).")
+    sampling.add_argument("--temperature", type=float, help="0: greedy")
+    sampling.add_argument("--top-p", type=float, help="keep the most likely tokens up to this total probability")
+    sampling.add_argument("--top-k", type=int, help="keep this many of the most likely tokens (0: all)")
+    sampling.add_argument("--min-p", type=float, help="drop the tokens below this share of the most likely token's "
+                          "probability")
+    sampling.add_argument("--presence-penalty", type=float, help="-2 to 2: subtracted from the logit of each token "
+                          "that is already in the reply")
+    sampling.add_argument("--frequency-penalty", type=float, help="-2 to 2: subtracted from the logit of each token "
+                          "once for each time that it is already in the reply")
+    sampling.add_argument("--repetition-penalty", type=float, help="divides the positive logits (and multiplies the "
+                          "negative logits) of the tokens of the prompt and the reply")
     eng.add_argument("--max-image-pixels", type=int,
                      help="resize larger images down to this many pixels (default: the checkpoint's limit)")
     eng.add_argument("--max-images-per-request", type=int, default=20)

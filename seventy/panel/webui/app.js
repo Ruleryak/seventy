@@ -506,6 +506,46 @@ slider("f-pixels", { min: 262144, max: 16777216, step: 262144, empty: "max", aut
 slider("f-maxtok", { min: 0, max: 65536, step: 256, empty: "min", autoText: "No limit", label: "Default reply limit" });
 slider("f-entries", { min: 1, max: 8, label: "Saved prompts per stream" });
 slider("f-hostcache", { min: 0, max: 128, empty: "min", autoText: "Off", label: "Prefix cache in host memory" });
+slider("f-temp", { min: 0, max: 2, step: 0.05, label: "Temperature" });
+slider("f-topp", { min: 0.05, max: 1, step: 0.01, empty: "max", autoText: "Off", label: "Top-p" });
+slider("f-topk", { min: 0, max: 200, empty: "min", autoText: "Off", label: "Top-k" });
+slider("f-minp", { min: 0, max: 1, step: 0.01, empty: "min", autoText: "Off", label: "Min-p" });
+slider("f-presence", { min: -2, max: 2, step: 0.05, label: "Presence penalty" });
+slider("f-frequency", { min: -2, max: 2, step: 0.05, label: "Frequency penalty" });
+slider("f-repetition", { min: 0.5, max: 2, step: 0.01, label: "Repetition penalty" });
+
+/* Sampling: the values that each request uses unless it gives its own. The fields show the model's values from its
+   generation_config.json (else the value that changes nothing); the panel starts the engine with the values shown.
+   Top-p 1, top-k 0 and min-p 0 show as Off at the end of their sliders. */
+const SAMPLING = { temperature: "f-temp", top_p: "f-topp", top_k: "f-topk", min_p: "f-minp",
+  presence_penalty: "f-presence", frequency_penalty: "f-frequency", repetition_penalty: "f-repetition" };
+const SAMPLING_OFF = { temperature: 1, top_p: 1, top_k: 0, min_p: 0, presence_penalty: 0, frequency_penalty: 0,
+  repetition_penalty: 1 };
+const SAMPLING_PILL = new Set(["top_p", "top_k", "min_p"]);
+function modelSampling() { const m = currentModel(); return (m && m.details && m.details.sampling) || {}; }
+function setSampling(values) {
+  for (const [k, id] of Object.entries(SAMPLING)) {
+    const v = values[k] ?? SAMPLING_OFF[k];
+    $(id).value = SAMPLING_PILL.has(k) && v === SAMPLING_OFF[k] ? "" : v;
+    sliders[id].sync();
+  }
+  samplingNote();
+}
+function samplingFromForm() {
+  const out = {};
+  for (const [k, id] of Object.entries(SAMPLING)) out[k] = $(id).value === "" ? SAMPLING_OFF[k] : +$(id).value;
+  return out;
+}
+function samplingNote() {
+  const ms = modelSampling(), now = samplingFromForm();
+  const given = Object.keys(SAMPLING).filter((k) => k in ms);
+  const same = Object.keys(SAMPLING).every((k) => now[k] === (ms[k] ?? SAMPLING_OFF[k]));
+  $("sampling-note").textContent = (given.length
+    ? "The model's generation_config.json gives " + given.map((k) => `${k} ${ms[k]}`).join(", ") + "."
+    : "The model's generation_config.json gives no sampling values.") + (same ? "" : " The values below differ.");
+}
+for (const id of Object.values(SAMPLING)) $(id).addEventListener("input", samplingNote);
+$("btn-sampling").addEventListener("click", () => setSampling(modelSampling()));
 
 async function loadStart() {
   try {
@@ -553,6 +593,8 @@ async function loadStart() {
     delete ctk.preserve_thinking;
   }
   $("f-ctk").value = Object.keys(ctk).length ? JSON.stringify(ctk) : "";
+  const saved = s.model === $("f-model").value ? s : {};
+  setSampling(Object.fromEntries(Object.keys(SAMPLING).map((k) => [k, saved[k] ?? modelSampling()[k]])));
   modelNote();
   if (!targets.length) $("model-note").replaceChildren("No model on this machine yet: open ",
     el("a", { href: "#", onclick: (e) => { e.preventDefault(); show("models"); } }, "Models"), " and download a recommended model.");
@@ -738,6 +780,7 @@ function settingsFromForm() {
     expert_profile: modelCanOffload() && profileChecked() ? profileOk.path : null,
     yarn_factor: num("f-yarn") > 1 ? num("f-yarn") : null, activation_reserve: num("f-reserve"),
     cache_entries: entriesSetting(), host_cache_gib: num("f-hostcache") || 0, max_tokens_default: num("f-maxtok") || null,
+    ...samplingFromForm(),
     chat_template_kwargs: templateKwargs(),
     loop_adapter: +$("f-loop").value > 1 && modelAdapter() ? modelAdapter().path : null,
     loop_passes: +$("f-loop").value > 1 && modelAdapter() ? +$("f-loop").value : 1,
@@ -853,6 +896,30 @@ const TIPS = {
   reserve: ["Activation reserve",
     "The GPU memory the engine keeps free for its working data: the largest prompt step, the largest image and the CUDA graphs. By default the engine measures it when it starts, which is the safe choice.",
     "Set it by hand only to test: less than the measured value gives a bigger KV cache, but a long prompt or a large image can then run out of memory and stop the engine. The plan warns when the value is below its estimate."],
+  sampling: ["Sampling",
+    "How the engine picks each token of a reply. Each request uses these values unless it gives its own (the fields of the OpenAI API: temperature, top_p, presence_penalty, frequency_penalty, and of vLLM: top_k, min_p, repetition_penalty). The fields show the values of the model's generation_config.json; a value that it does not give shows the value that changes nothing.",
+    "Model's values puts the model's values back. The model card often gives other values for other uses, for example for answers without thinking."],
+  temperature: ["Temperature",
+    "Divides the logits before the engine picks a token. Below 1, the most likely tokens become more likely; above 1, less likely. 0: the engine always picks the most likely token (greedy).",
+    "Use the model card's value."],
+  topp: ["Top-p",
+    "The engine picks only from the most likely tokens whose probabilities add up to this value. At the right end of the slider it is off (1: all tokens).",
+    "Use the model card's value."],
+  topk: ["Top-k",
+    "The engine picks only from this many of the most likely tokens. At the left end of the slider it is off (0: all tokens).",
+    "Use the model card's value."],
+  minp: ["Min-p",
+    "The engine drops the tokens whose probability is below this share of the most likely token's probability. At the left end of the slider it is off (0).",
+    "Use the model card's value."],
+  presence: ["Presence penalty",
+    "Subtracted from the logit of each token that is already in the reply (the prompt does not count). 0: off. A positive value makes the model use new words; a negative value makes it repeat. Range -2 to 2.",
+    "The Qwen model cards give 0 to 2 against replies that repeat without end; a higher value can mix languages into a reply. In this version a penalty makes decoding much slower: the engine samples each stream on the CPU instead of in the CUDA graphs."],
+  frequency: ["Frequency penalty",
+    "Subtracted from the logit of each token once for each time that it is already in the reply (the prompt does not count). 0: off. Range -2 to 2.",
+    "Use the model card's value. In this version a penalty makes decoding much slower: the engine samples each stream on the CPU instead of in the CUDA graphs."],
+  repetition: ["Repetition penalty",
+    "For each token of the prompt and the reply, divides a positive logit by this value and multiplies a negative logit by it. 1: off. Above 1, the model repeats less.",
+    "Use the model card's value. It counts the prompt too: with a long prompt it makes almost every common token less likely. In this version a penalty makes decoding much slower: the engine samples each stream on the CPU instead of in the CUDA graphs."],
   maxtok: ["Default reply limit",
     "The most tokens of a reply when a request does not give max_tokens. No limit (the left end of the slider): a reply can go on until the context is full.",
     "Set a limit if your apps do not send max_tokens and you want to stop replies that run on, for example 8192."],
@@ -971,6 +1038,7 @@ $("f-model").addEventListener("change", () => {
   if (!nameByHand) $("f-name").value = defaultName();
   if ($("f-profile").value.trim()) checkProfile();
   planReserve = null;
+  setSampling(modelSampling());
   modelNote(); mtpDefault(); renderDrafters($("f-draft").value); schedulePlan();
 });
 $("f-name").addEventListener("input", () => { nameByHand = $("f-name").value !== defaultName(); });

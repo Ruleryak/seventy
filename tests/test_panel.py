@@ -634,9 +634,34 @@ def test_settings_command_has_every_engine_option():
                                                                    "preserve_thinking": False, "enable_thinking": False}
     plain = Settings(model="/m", gpus=[0], yarn_factor=1.0).command()
     for option in ("--yarn-factor", "--activation-reserve", "--cache-entries", "--max-tokens-default",
-                   "--expert-profile"):
+                   "--expert-profile", "--temperature", "--top-k", "--presence-penalty", "--repetition-penalty"):
         assert option not in plain
     assert json.loads(plain[plain.index("--default-chat-template-kwargs") + 1]) == {"preserve_thinking": True}
+
+
+def test_settings_command_has_the_sampling_settings():
+    """The sampling fields of the Start page reach the engine command under the OpenAI and vLLM field names, the
+    values that change nothing included (the panel starts the engine with the values that it shows)."""
+    s = Settings(model="/m", gpus=[0], temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=2.0,
+                 frequency_penalty=0.0, repetition_penalty=1.0)
+    cmd = s.command()
+    pairs = {cmd[i]: cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i].startswith("--")}
+    assert {k: pairs[k] for k in ("--temperature", "--top-p", "--top-k", "--min-p", "--presence-penalty",
+                                  "--frequency-penalty", "--repetition-penalty")} == {
+        "--temperature": "1", "--top-p": "0.95", "--top-k": "20", "--min-p": "0", "--presence-penalty": "2",
+        "--frequency-penalty": "0", "--repetition-penalty": "1"}
+    assert Settings.from_dict({"model": "/m", "gpus": [0], "presence_penalty": 1.5}).presence_penalty == 1.5
+
+
+def test_model_details_have_the_sampling_of_generation_config():
+    """The panel fills its sampling fields from the model's generation_config.json: only the sampling settings."""
+    from seventy.panel import models
+
+    gen = {"do_sample": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5,
+           "eos_token_id": [1, 2], "repetition_penalty": None}
+    info = models.classify(hub_config(), "r", "r", 10 << 30, True, True, gen)
+    assert info.details["sampling"] == {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}
+    assert models.classify(hub_config(), "r", "r", 10 << 30, True, True).details["sampling"] == {}
 
 
 @pytest.mark.model

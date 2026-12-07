@@ -18,8 +18,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ..api.qwen4_chat import tokenizer_path
-from ..config import (UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config, mtp_tokens_default,
-                      names_have_mtp, parse_config)
+from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
+                      mtp_tokens_default, names_have_mtp, parse_config)
 from ..memory import (HOST_TABLE, can_offload, checkpoint_bytes, drafter_base, drafter_for_exp, fp8_growth_of,
                       index_files, plan, prefix_entries, split_problems, tied_head_bytes, vision_bytes)
 
@@ -101,6 +101,7 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "streams": cfg.text.exp.hc_count if cfg.text.exp is not None else 1,
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)],
         "fits": fits(cfg, size, gpu_bytes, gpu_count) if gpu_bytes and size else None,
+        "sampling": generation_sampling(generation),
     })
 
 

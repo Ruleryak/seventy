@@ -116,6 +116,7 @@ main { padding: 18px 20px 40px; max-width: 1500px; margin: 0 auto; }
 .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
 .row.between { justify-content: space-between; margin-top: 0; }
 .row .grow { flex: 1; margin-bottom: 0; }
+.row > button { flex: none; white-space: nowrap; }
 .note { color: var(--text-secondary); font-size: 13px; margin: 4px 0 10px; }
 .error { color: var(--critical); font-size: 13px; margin-top: 8px; white-space: pre-wrap; }
 .banner {
