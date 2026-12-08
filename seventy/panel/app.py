@@ -86,7 +86,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     def engine_url() -> str | None:
         return sup.settings.url if sup.status.state == "ready" and sup.settings else None
 
-    tele = Telemetry(home, engine_url)
+    tele = Telemetry(home, engine_url, engine_pid=lambda: sup.status.pid if sup.status.state != "cold" else None,
+                     engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None)
 
     def watch_ready() -> None:
         seen = None
@@ -281,6 +282,14 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     async def live():
         return tele.latest() or {}
 
+    @app.get("/api/totals")
+    async def totals():
+        return tele.totals()
+
+    @app.post("/api/totals/reset")
+    async def reset_totals():
+        return await asyncio.to_thread(tele.reset)
+
     @app.get("/api/history")
     async def history(seconds: float = 900, points: int = 600):
         seconds = max(60.0, min(seconds, 30 * 86400))
@@ -342,6 +351,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     app.state.token = token
     app.state.need_token = need_token
     app.state.supervisor = sup
+    app.state.telemetry = tele
     return app
 
 

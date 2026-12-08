@@ -65,10 +65,10 @@ const fmt = {
     if (v < 60) return v.toFixed(v < 10 ? 2 : 1) + " s";
     return (v / 60).toFixed(1) + " min";
   },
-  dur(s) {
-    if (!s && s !== 0) return "–";
-    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
-    return h ? `${h} h ${m} min` : m ? `${m} min` : `${Math.round(s)} s`;
+  span(s) {
+    if (s < 60) return Math.max(0, Math.round(s)) + " s";
+    if (s < 3600) return Math.floor(s / 60) + " min";
+    return s < 172800 ? (s / 3600).toFixed(1) + " h" : (s / 86400).toFixed(1) + " days";
   },
   time(t, long) {
     const d = new Date(t * 1000);
@@ -101,7 +101,7 @@ function show(name) {
   if (name === "log") loadLog();
   if (name === "reports") loadReports();
   if (name === "settings") loadSettings();
-  if (name === "dashboard") refreshDashboard(true);
+  if (name === "dashboard") { refreshDashboard(true); refreshTotals(); }
 }
 for (const b of document.querySelectorAll(".tabs button")) b.addEventListener("click", () => show(b.dataset.view));
 
@@ -443,7 +443,6 @@ function renderTiles() {
   const gpus = (last && last.gpus) || [];
   const power = gpus.reduce((a, g) => a + (g.power || 0), 0);
   const info = state && state.engine;
-  const restarts = state && state.status.restarts ? state.status.restarts.length : 0;
   const drafter = state && state.status.settings ? state.status.settings.draft_model : null;
   const tiles = [
     ["Tokens per second", e ? fmt.num(e.gen_tps, 1) : "–", e ? `generated · prompt ${fmt.num(e.prompt_tps, 0)}` : "no engine"],
@@ -453,13 +452,63 @@ function renderTiles() {
     ["Tokens per step", e && e.tokens_per_step ? e.tokens_per_step.toFixed(2) : "–", info && info.draft ? (drafter === "mtp" ? "MTP verify" : "DFlash2 verify") : "no drafter"],
     ["Prefix cache reuse", e && e.cache_hit !== null && e.cache_hit !== undefined ? fmt.pct(e.cache_hit) : "–", "of prompt tokens"],
     ["GPU power", gpus.length ? Math.round(power) + " W" : "–", gpus.length ? `${gpus.length} GPUs` : ""],
-    ["Uptime", state && state.status.ready_at ? fmt.dur(Date.now() / 1000 - state.status.ready_at) : "–",
-      restarts ? `${restarts} automatic restart${restarts === 1 ? "" : "s"}` : ""],
+    ["System memory", last && last.seventy_ram ? fmt.gib(last.seventy_ram) : "–", "used by seventy"],
   ];
-  const box = $("tiles");
+  fillTiles($("tiles"), tiles);
+}
+
+function fillTiles(box, tiles) {
   if (box.children.length !== tiles.length)
     box.replaceChildren(...tiles.map(() => el("div", { class: "tile" }, el("div", { class: "t-label" }), el("div", { class: "t-value" }), el("div", { class: "t-sub" }))));
   tiles.forEach((t, i) => [...box.children[i].children].forEach((node, j) => { if (node.textContent !== t[j]) node.textContent = t[j]; }));
+}
+
+/* ---------- totals: the engine's counters since it started, or since the last reset ---------- */
+let totals = null;
+function showTotals(on) {
+  $("show-totals").checked = on;
+  $("totals-box").hidden = !on;
+  $("btn-totals-reset").hidden = !on;
+}
+showTotals(localStorage.getItem("seventy-show-totals") === "1");
+$("show-totals").addEventListener("change", () => {
+  localStorage.setItem("seventy-show-totals", $("show-totals").checked ? "1" : "0");
+  showTotals($("show-totals").checked);
+  refreshTotals();
+});
+$("btn-totals-reset").addEventListener("click", async () => {
+  try { totals = await api("/api/totals/reset", { method: "POST" }); } catch (_) { return; }
+  renderTotals();
+  refreshDashboard(true);
+});
+async function refreshTotals() {
+  if (!$("show-totals").checked) return;
+  try { totals = await api("/api/totals"); } catch (_) { totals = null; }
+  renderTotals();
+}
+function renderTotals() {
+  const t = totals;
+  const c = t ? t.totals : null;
+  const when = (s) => fmt.time(s, new Date(s * 1000).toDateString() !== new Date().toDateString());
+  const s = state && state.status.settings;
+  const hostOff = s && (s.prefix_cache === false || s.host_cache_gib === 0);
+  const restarts = state && state.status.restarts ? state.status.restarts.length : 0;
+  const prompt = c ? c.computed + c.cached : 0;
+  const rows = c ? c.verify_rows : 0;
+  const watts = c && c.energy !== null && t.energy_from && t.t > t.energy_from ? c.energy / (t.t - t.energy_from) : null;
+  const wh = c && c.energy !== null ? c.energy / 3600 : null;
+  fillTiles($("totals"), [
+    ["Tokens generated", c ? fmt.num(c.generated) : "–", c ? `${fmt.int(c.generated)} tokens` : "no engine"],
+    ["Requests", c ? fmt.int(c.requests) : "–", c ? `${fmt.int(c.aborted)} cancelled` : ""],
+    ["Uptime", t ? fmt.span(t.t - t.since) : "–",
+      restarts ? `${restarts} automatic restart${restarts === 1 ? "" : "s"}` : t ? `since ${when(t.since)}` : ""],
+    ["Prompt computed", c ? fmt.num(c.computed) : "–", c ? `${fmt.int(c.computed)} tokens` : ""],
+    ["Tokens per step", rows ? ((c.accepted + rows) / rows).toFixed(2) : "–", c ? (s && s.draft_model ? "mean of all steps" : "no drafter") : ""],
+    ["Prompt from cache", c ? fmt.num(c.cached) : "–", prompt ? `${fmt.pct(c.cached / prompt)} of the prompt` : ""],
+    ["GPU energy", wh === null ? "–" : wh >= 1000 ? (wh / 1000).toFixed(2) + " kWh" : Math.round(wh) + " Wh",
+      watts !== null ? `mean ${Math.round(watts)} W` : c ? "no energy counter" : ""],
+    ["From host memory", c ? fmt.num(c.host) : "–", hostOff ? "host cache off" : c && c.cached ? `${fmt.pct(c.host / c.cached)} of cache hits` : ""],
+  ]);
 }
 addEventListener("resize", () => { clearTimeout(window._rz); window._rz = setTimeout(redrawCharts, 150); });
 
@@ -1312,7 +1361,7 @@ $("btn-save").addEventListener("click", async () => {
 /* ---------- loops ---------- */
 async function tick() {
   await refreshState();
-  if (view === "dashboard") refreshDashboard(false);
+  if (view === "dashboard") { refreshDashboard(false); refreshTotals(); }
   if (view === "log" && $("log-follow").checked) loadLog();
   if (view === "models") {
     renderDownloads();

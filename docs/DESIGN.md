@@ -13,7 +13,7 @@ document is the reference for the code layout, the numerics and the memory model
 | Speculative decoding | DFlash2 drafters (`DFlash2DraftModel`), or the MTP layer of the model (`--draft-model mtp`). |
 | GPUs | V100 16 GB and 32 GB; 1, 2, 3 or 4 GPUs in tensor parallel; any set of GPU ids; NVLink or PCIe. Without peer-to-peer access between all GPUs, every all-reduce uses NCCL. The engine also checks at start that peer writes arrive: if they do not on a host that reports peer access, every all-reduce uses NCCL without peer-to-peer transfers. The waits of the peer-to-peer all-reduce end after 30 s: the engine then stops with an error instead of a hang. |
 | API | OpenAI-compatible HTTP: chat completions (streaming, tools, thinking on or off, images and videos), completions with logprobs and prompt logprobs, tokenize, models, Prometheus metrics. |
-| Control panel | Startup screen, GPU picker, memory plan, live dashboard with history, model downloads, engine log, crash reports, automatic restart, API key. |
+| Control panel | Startup screen, GPU picker, memory plan, live dashboard with history and totals, model downloads, engine log, crash reports, automatic restart, API key. |
 
 Other architectures are added as new model modules. The engine core does not assume one architecture.
 

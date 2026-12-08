@@ -131,6 +131,8 @@ main { padding: 18px 20px 40px; max-width: 1500px; margin: 0 auto; }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button[aria-pressed="true"] { color: var(--text-primary); font-weight: 600; background: var(--wash); }
 .seg button[aria-pressed="true"]::before { content: "✓ "; font-weight: 700; }
+.filters label.check { margin: 0; font-size: 14px; }
+.filters button { padding: 5px 11px; }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }

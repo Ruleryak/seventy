@@ -37,6 +37,59 @@ def test_parse_metrics_and_quantile():
     assert telemetry.quantile(prev, b, 0.5) is None
 
 
+def test_totals_count_from_the_engine_start_and_from_a_reset_of_the_same_run(tmp_path):
+    """The totals come from the last reading; the energy counts the engine's GPUs only, from the first reading of the
+    run. A reset applies to its engine run only: an engine that started at another time counts from zero again."""
+    tele = telemetry.Telemetry(tmp_path, lambda: None, engine_gpus=lambda: [0, 1])
+    assert tele.totals() is None
+
+    def reading(t, uptime, generated, cached, joules):
+        text = (f"seventy:generation_tokens_total {generated}\nseventy:prefix_cache_hit_tokens_total {cached}\n"
+                f"seventy:uptime_seconds {uptime}\n")
+        tele._prev_metrics = (t, *telemetry.parse_metrics(text))
+        gpus = [{"id": 0, "energy": joules / 2}, {"id": 1, "energy": joules / 2}, {"id": 2, "energy": None}]
+        tele._track_energy({"engine": {}, "gpus": gpus})
+
+    reading(1000.0, 100.0, 500, 9000, 12000.0)
+    first = tele.totals()
+    assert first["since"] == 900.0 and first["energy_from"] == 1000.0
+    assert first["totals"]["generated"] == 500 and first["totals"]["cached"] == 9000 and first["totals"]["host"] == 0
+    assert first["totals"]["energy"] == 0
+    reset = tele.reset()
+    assert reset["since"] == 1000.0 and reset["totals"]["generated"] == 0
+    reading(1060.0, 160.0, 800, 9500, 13000.0)
+    later = tele.totals()
+    assert later == {"t": 1060.0, "since": 1000.0, "energy_from": 1000.0,
+                     "totals": {**later["totals"], "generated": 300, "cached": 500, "energy": 1000}}
+    reading(1200.0, 40.0, 50, 0, 13500.0)
+    again = tele.totals()
+    assert again["since"] == 1160.0 and again["totals"]["generated"] == 50 and again["totals"]["energy"] == 0
+
+
+def test_reset_starts_the_history_again_and_the_panel_keeps_it(tmp_path, monkeypatch):
+    """After a reset the history has no sample from before it (the last sample stays, so the dashboard has a
+    reading), in memory and in SQLite, also for a new panel on the same home."""
+    tele = telemetry.Telemetry(tmp_path, lambda: None)
+    clock = [10_000.0]
+    monkeypatch.setattr(telemetry.time, "time", lambda: clock[0])
+    for i in range(10):
+        tele.samples.append({"t": 9_000.0 + 100 * i, "cpu": 1.0, "engine": None, "gpus": []})
+    tele._store(list(tele.samples)[:5])
+    tele._store(list(tele.samples)[5:])
+    assert len(tele.history(3600)) == 10
+    assert tele.reset() is None and tele.history_from == 9_900.0
+    assert [r["t"] for r in tele.history(3600)] == [9_900.0]
+    clock[0] = 20_000.0
+    again = telemetry.Telemetry(tmp_path, lambda: None)
+    assert again.history_from == 9_900.0 and [r["t"] for r in again.history(7 * 86400)] == [9_900.0]
+
+
+def test_seventy_memory_counts_this_process_and_the_engine_session():
+    """The panel process alone, then with the processes of a session (here the test's own session)."""
+    alone = hardware.seventy_memory(None)
+    assert alone > 0 and hardware.seventy_memory(os.getsid(0)) >= alone
+
+
 def test_settings_command_keeps_the_key_off_the_command_line(monkeypatch):
     monkeypatch.setenv("LD_LIBRARY_PATH", "/somewhere")
     s = Settings(model="/m", gpus=[2, 3], api_key="sk-secret", thinking=False, draft_model="/d")
@@ -451,6 +504,8 @@ def test_panel_api(tmp_path, monkeypatch):
         assert c.post("/api/downloads", json={"repo": "not a repo"}).status_code == 400
         assert c.post("/api/api_key").json()["api_key"].startswith("sk-")
         assert isinstance(c.get("/api/history?seconds=300").json(), list)
+        assert c.get("/api/totals").json() is None
+        assert c.post("/api/totals/reset").json() is None
 
 
 TREE_STUB = r'''

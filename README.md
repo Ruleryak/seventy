@@ -349,6 +349,9 @@ context):
 
 ![The Dashboard of the control panel: tokens per second, requests, time to first token, KV cache in use, tokens per verify step, GPU utilization and GPU power](docs/images/panel-dashboard-dark.png)
 
+**Show Totals** adds a row of totals since the engine started: tokens, requests, uptime, prompt tokens computed and
+from the cache, tokens per step and GPU energy. **Reset Totals** starts the totals and the charts again from zero.
+
 Keep the panel running. To run it in the background and at boot, see
 [Run the panel as a service](docs/ADVANCED.md#run-the-panel-as-a-service).
 

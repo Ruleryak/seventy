@@ -36,12 +36,15 @@
     <pre id="start-log" class="log small"></pre>
     <div class="row"><button id="btn-cancel" class="ghost danger">Cancel</button></div>
   </div>
-  <div class="filters" role="group" aria-label="Time range">
+  <div class="filters" role="group" aria-label="Dashboard options">
     <span class="muted">Range</span>
     <div id="ranges" class="seg"></div>
-    <label class="check"><input type="checkbox" id="show-tables"> Show data tables</label>
+    <label class="check"><input type="checkbox" id="show-tables"> Show Data Tables</label>
+    <label class="check"><input type="checkbox" id="show-totals"> Show Totals</label>
+    <button id="btn-totals-reset" class="ghost" type="button" hidden>Reset Totals</button>
   </div>
   <div id="tiles" class="tiles"></div>
+  <div id="totals-box" hidden><div id="totals" class="tiles"></div></div>
   <div id="charts" class="charts"></div>
 </section>
 

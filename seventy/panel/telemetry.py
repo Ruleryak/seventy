@@ -4,6 +4,12 @@ Every 2 seconds: the GPUs (NVML), the host (CPU, RAM) and, when the engine is re
 become rates against the previous reading; time-to-first-token quantiles come from the histogram's change over the
 interval. One hour of 2-second samples stays in memory; 10-second averages go to SQLite (history.sqlite in the panel
 home) and stay 30 days, so the history survives restarts of the panel and of the engine.
+
+The totals are the engine's counters of the last reading, and the energy of the engine's GPUs (NVML's energy
+counter, from the first reading of the engine run): since the engine started or, after a reset, since the reset. A
+reset also starts the history again: the dashboard gets no sample from before it. The history before the reset stays
+in SQLite until the 30 days end. A reset of the totals applies to the engine run it was made in; the next engine run
+counts from zero again.
 """
 
 from __future__ import annotations
@@ -22,6 +28,12 @@ INTERVAL = 2.0
 KEEP_S = 3600
 STORE_EVERY = 5
 RETENTION_S = 30 * 86400
+SAME_RUN_S = 10.0
+TOTALS = (("generated", "generation_tokens_total"), ("computed", "prompt_tokens_total"),
+          ("cached", "prefix_cache_hit_tokens_total"), ("host", "host_cache_hit_tokens_total"),
+          ("requests", "requests_total"), ("finished", "requests_finished_total"),
+          ("aborted", "requests_aborted_total"), ("verify_rows", "spec_verify_steps_total"),
+          ("accepted", "spec_accepted_tokens_total"))
 
 
 def parse_metrics(text: str) -> tuple[dict[str, float], dict[str, list[tuple[float, float]]]]:
@@ -65,15 +77,25 @@ def quantile(prev: list[tuple[float, float]] | None, cur: list[tuple[float, floa
 
 
 class Telemetry:
-    def __init__(self, home: Path, engine_url):
+    def __init__(self, home: Path, engine_url, engine_pid=lambda: None, engine_gpus=lambda: None):
+        """engine_url, engine_pid and engine_gpus give the URL of the ready engine, the process id of the engine (its
+        process session) and its GPU ids, or None (engine_gpus: None for all GPUs)."""
         self.home = Path(home)
         self.engine_url = engine_url
+        self.engine_pid = engine_pid
+        self.engine_gpus = engine_gpus
         self.samples: deque[dict] = deque(maxlen=int(KEEP_S / INTERVAL))
         self.lock = threading.Lock()
         self.db_path = self.home / "history.sqlite"
         with self._db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS samples (t REAL PRIMARY KEY, data TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL NOT NULL)")
+            row = db.execute("SELECT value FROM meta WHERE key = 'history_from'").fetchone()
+        self.history_from = row[0] if row else 0.0
         self._prev_metrics: tuple[float, dict, dict] | None = None
+        self._mark: dict | None = None
+        self._energy: float | None = None
+        self._run_energy: tuple[float, float | None, float] | None = None
         self._prev_cpu: tuple[int, int] | None = None
         self._pending: list[dict] = []
         self._stop = threading.Event()
@@ -146,7 +168,26 @@ class Telemetry:
         except Exception:
             sample["gpus"] = []
         sample["engine"] = self._engine(now)
+        try:
+            sample["seventy_ram"] = hardware.seventy_memory(self.engine_pid())
+        except Exception:
+            pass
+        self._track_energy(sample)
         return sample
+
+    def _track_energy(self, sample: dict) -> None:
+        """Keep the energy counter of the engine's GPUs: now, and at the first reading of the engine run."""
+        cur = self._prev_metrics
+        if sample.get("engine") is None or cur is None:
+            self._energy = None
+            return
+        ids = self.engine_gpus()
+        rows = [g for g in sample.get("gpus") or [] if ids is None or g.get("id") in ids]
+        joules = sum(g["energy"] for g in rows) if rows and all(g.get("energy") is not None for g in rows) else None
+        started = cur[0] - cur[1].get("seventy:uptime_seconds", 0.0)
+        if self._run_energy is None or abs(self._run_energy[0] - started) >= SAME_RUN_S:
+            self._run_energy = (started, joules, cur[0])
+        self._energy = joules
 
     def _loop(self) -> None:
         last_prune = 0.0
@@ -175,7 +216,8 @@ class Telemetry:
             return sum(vals) / len(vals) if vals else None
 
         out = {"t": samples[-1]["t"], "cpu": avg(s.get("cpu") for s in samples),
-               "ram_used": avg(s.get("ram_used") for s in samples)}
+               "ram_used": avg(s.get("ram_used") for s in samples),
+               "seventy_ram": avg(s.get("seventy_ram") for s in samples)}
         n_gpu = max((len(s.get("gpus") or []) for s in samples), default=0)
         out["gpus"] = []
         for i in range(n_gpu):
@@ -199,12 +241,57 @@ class Telemetry:
         with self.lock:
             return self.samples[-1] if self.samples else None
 
+    def _counts(self) -> tuple[float, float, dict] | None:
+        """(time of the last reading, engine start, counters of TOTALS and "energy" since the engine run started), or
+        None when no engine is ready. "energy" is in joules from the first reading of the run, or None where the GPUs
+        have no energy counter."""
+        cur, run, energy = self._prev_metrics, self._run_energy, self._energy
+        if cur is None:
+            return None
+        t, values, _ = cur
+        counts = {key: values.get(f"seventy:{name}", 0.0) for key, name in TOTALS}
+        started = t - values.get("seventy:uptime_seconds", 0.0)
+        same_run = run is not None and abs(run[0] - started) < SAME_RUN_S
+        counts["energy"] = energy - run[1] if same_run and energy is not None and run[1] is not None else None
+        return t, started, counts
+
+    def totals(self) -> dict | None:
+        """The counters of TOTALS and "energy" at the last reading ("t"), from "since": the last reset of this engine
+        run, else the engine start. The energy counts from "energy_from": the reset, else the first reading of the
+        run. None when no engine is ready."""
+        cur, mark, run = self._counts(), self._mark, self._run_energy
+        if cur is None:
+            return None
+        t, started, counts = cur
+        if mark is not None and abs(mark["started"] - started) < SAME_RUN_S:
+            base = mark["counts"]
+            since = {k: None if counts[k] is None or base.get(k) is None else max(0.0, counts[k] - base[k])
+                     for k in counts}
+            return {"t": t, "since": mark["t"], "energy_from": mark["t"], "totals": since}
+        energy_from = run[2] if run is not None and abs(run[0] - started) < SAME_RUN_S else None
+        return {"t": t, "since": started, "energy_from": energy_from, "totals": counts}
+
+    def reset(self) -> dict | None:
+        """Start the totals and the history again from the last reading. Returns the totals (None when no engine is
+        ready)."""
+        cur = self._counts()
+        if cur is not None:
+            self._mark = {"t": cur[0], "started": cur[1], "counts": cur[2]}
+        with self.lock:
+            last = self.samples[-1]["t"] if self.samples else time.time()
+        self.history_from = cur[0] if cur is not None else last
+        with self._db() as db:
+            db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('history_from', ?)", (self.history_from,))
+        return self.totals()
+
     def history(self, seconds: float, points: int = 600) -> list[dict]:
         """Samples of the last `seconds`, thinned to about `points`: the means of time buckets of seconds / points
         each, counted from the epoch, so that a bucket that is complete keeps its value from one call to the next
-        (buckets counted from the start of the range would all move a little at each call, and the charts with them)."""
-        since = time.time() - seconds
-        if seconds <= KEEP_S:
+        (buckets counted from the start of the range would all move a little at each call, and the charts with them).
+        Nothing from before the last reset."""
+        now = time.time()
+        since = max(now - seconds, self.history_from)
+        if since >= now - KEEP_S:
             with self.lock:
                 rows = [s for s in self.samples if s["t"] >= since]
         else:

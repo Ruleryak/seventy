@@ -167,6 +167,7 @@ class GpuSample:
     power: float
     power_limit: float
     sm_clock: int
+    energy: float | None = None
 
 
 def sample() -> list[GpuSample]:
@@ -191,5 +192,38 @@ def sample() -> list[GpuSample]:
                              int(read(nv.nvmlDeviceGetTemperature, nv.NVML_TEMPERATURE_GPU)),
                              read(nv.nvmlDeviceGetPowerUsage) / 1000.0,
                              read(nv.nvmlDeviceGetEnforcedPowerLimit) / 1000.0,
-                             int(read(nv.nvmlDeviceGetClockInfo, nv.NVML_CLOCK_SM))))
+                             int(read(nv.nvmlDeviceGetClockInfo, nv.NVML_CLOCK_SM)),
+                             _joules(read(nv.nvmlDeviceGetTotalEnergyConsumption, default=None))))
     return out
+
+
+def _joules(millijoules) -> float | None:
+    """NVML's energy counter (millijoules since the driver loaded) in joules; None where the GPU has no counter."""
+    return None if millijoules is None else millijoules / 1000.0
+
+
+def seventy_memory(session: int | None) -> int:
+    """Host memory in use by this process and by the processes of `session` (the engine's process session), in
+    bytes: resident anonymous and shared memory (RssAnon + RssShmem). The kernel can drop file pages (for example the
+    pages of the model files) when it needs memory, so they are not counted."""
+    me = os.getpid()
+    pids = [me]
+    if session:
+        for name in os.listdir("/proc"):
+            if not name.isdigit() or int(name) == me:
+                continue
+            try:
+                stat = Path(f"/proc/{name}/stat").read_text()
+                if int(stat[stat.rindex(")") + 2 :].split()[3]) == session:
+                    pids.append(int(name))
+            except (OSError, ValueError, IndexError):
+                continue
+    total = 0
+    for pid in pids:
+        try:
+            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                if line.startswith(("RssAnon:", "RssShmem:")):
+                    total += int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            continue
+    return total
