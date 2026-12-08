@@ -37,7 +37,7 @@ Create the environment and install the release:
 ```bash
 uv venv --python 3.12 ~/seventy-env &&
 uv pip install --python ~/seventy-env --torch-backend=cu129 \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v1.9.6/seventy-1.9.6-py3-none-manylinux_2_28_x86_64.whl"
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v1.9.7/seventy-1.9.7-py3-none-manylinux_2_28_x86_64.whl"
 ```
 
 All examples use the executables in `~/seventy-env`. You do not need to activate the environment.
@@ -49,7 +49,7 @@ Use this instead of uv:
 ```bash
 python3.12 -m venv ~/seventy-env &&
 ~/seventy-env/bin/python -m pip install \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v1.9.6/seventy-1.9.6-py3-none-manylinux_2_28_x86_64.whl" \
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v1.9.7/seventy-1.9.7-py3-none-manylinux_2_28_x86_64.whl" \
   --extra-index-url https://download.pytorch.org/whl/cu129
 ```
 
@@ -61,7 +61,7 @@ python3.12 -m venv ~/seventy-env &&
 
 This shows the GPUs, the driver and the kernel library. Fix any error that it shows before you start the engine.
 
-The commands above install version **1.9.6** with the library versions that were tested with it. To update, run the
+The commands above install version **1.9.7** with the library versions that were tested with it. To update, run the
 install command again with the wheel URL of the new release.
 
 ## Start with the control panel
