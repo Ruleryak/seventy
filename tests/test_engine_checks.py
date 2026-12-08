@@ -101,6 +101,169 @@ def test_usable_cpus_follows_a_cgroup_quota(tmp_path):
     assert distributed.usable_cpus(str(tmp_path)) == cores
 
 
+def test_available_host_bytes_follows_cgroup_memory_limits(tmp_path):
+    """Verify cgroup v2/v1 memory headroom, reclaimable page-cache subtraction, mountinfo roots, and zero limits.
+
+    Covers unlimited and 'max' cgroups, v2 working-set subtraction of memory.stat inactive_file (including
+    container caches exceeding limit and stale stats exceeding current), tighter ancestor limits, measured zero
+    MemAvailable vs exhausted vs unreadable cgroups, v1 working-set subtraction of total_inactive_file, finite
+    zero v1 limits, and subtree mounts with octal-escaped spaces.
+    """
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       524288000 kB\nMemAvailable:   419430400 kB\n")
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/user.slice/job.service\n")
+    cg = tmp_path / "cgroup"
+    leaf = cg / "user.slice" / "job.service"
+    leaf.mkdir(parents=True)
+
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 400 << 30
+
+    (leaf / "memory.max").write_text("max\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 400 << 30
+
+    (leaf / "memory.max").write_text(f"{48 << 30}\n")
+    (leaf / "memory.current").write_text(f"{8 << 30}\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 40 << 30
+
+    (leaf / "memory.max").write_text(f"{64 << 30}\n")
+    (leaf / "memory.current").write_text(f"{50 << 30}\n")
+    (leaf / "memory.stat").write_text(f"anon {30 << 30}\ninactive_file {20 << 30}\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 34 << 30
+
+    (leaf / "memory.current").write_text(f"{84 << 30}\n")
+    (leaf / "memory.stat").write_text(f"inactive_file {28 << 30}\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 8 << 30
+
+    (leaf / "memory.current").write_text(f"{10 << 30}\n")
+    (leaf / "memory.stat").write_text(f"inactive_file {15 << 30}\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 64 << 30
+
+    (leaf / "memory.stat").write_text("inactive_file not_a_number\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 54 << 30
+
+    (leaf / "memory.max").write_text(f"{48 << 30}\n")
+    (leaf / "memory.current").write_text(f"{8 << 30}\n")
+    (leaf / "memory.stat").unlink()
+
+    (cg / "user.slice" / "memory.max").write_text(f"{32 << 30}\n")
+    (cg / "user.slice" / "memory.current").write_text(f"{18 << 30}\n")
+    (cg / "user.slice" / "memory.stat").write_text(f"inactive_file {6 << 30}\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 20 << 30
+
+    zero_meminfo = tmp_path / "meminfo_zero"
+    zero_meminfo.write_text("MemTotal:       524288000 kB\nMemAvailable:   0 kB\n")
+    assert memory.available_host_memory(str(cg), str(proc_cg), str(zero_meminfo)) == 0
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(zero_meminfo)) == 0
+
+    (leaf / "memory.current").write_text(f"{48 << 30}\n")
+    assert memory.available_host_memory(str(cg), str(proc_cg), str(meminfo)) == 0
+    assert memory.available_host_memory(str(tmp_path / "none"), str(tmp_path / "none"), str(tmp_path / "none")) is None
+
+    (leaf / "memory.max").unlink()
+    (cg / "user.slice" / "memory.max").unlink()
+    proc_cg.write_text("3:memory:/group/leaf\n")
+    v1_root = cg / "memory"
+    v1_parent = v1_root / "group"
+    v1_leaf = v1_parent / "leaf"
+    v1_leaf.mkdir(parents=True)
+    (v1_root / "memory.limit_in_bytes").write_text(f"{1 << 62}\n")
+    (v1_parent / "memory.limit_in_bytes").write_text(f"{4 << 30}\n")
+    (v1_parent / "memory.usage_in_bytes").write_text(f"{3 << 30}\n")
+    (v1_leaf / "memory.limit_in_bytes").write_text(f"{4 << 30}\n")
+    (v1_leaf / "memory.usage_in_bytes").write_text(f"{2 << 30}\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 1 << 30
+
+    (v1_parent / "memory.usage_in_bytes").write_text(f"{4 << 30}\n")
+    (v1_parent / "memory.stat").write_text(f"inactive_file {1 << 30}\ntotal_inactive_file {3 << 30}\n")
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 2 << 30
+
+    (v1_leaf / "memory.limit_in_bytes").write_text("0\n")
+    (v1_leaf / "memory.usage_in_bytes").write_text("0\n")
+    assert memory.available_host_memory(str(cg), str(proc_cg), str(meminfo)) == 0
+    assert memory.available_host_bytes(str(cg), str(proc_cg), str(meminfo)) == 0
+
+    other_mp = tmp_path / "other_cg"
+    other_mp.mkdir()
+    sub_mp = tmp_path / "sub cg"
+    sub_job = sub_mp / "job"
+    sub_job.mkdir(parents=True)
+    (sub_mp / "memory.max").write_text("max\n")
+    (sub_job / "memory.max").write_text(f"{1 << 30}\n")
+    (sub_job / "memory.current").write_text(f"{768 << 20}\n")
+    (sub_job / "memory.stat").write_text(f"inactive_file {256 << 20}\n")
+    sub_proc = tmp_path / "sub_proc_cgroup"
+    sub_proc.write_text("0::/tenant/job\n")
+    sub_mountinfo = tmp_path / "sub_mountinfo"
+    escaped_mp = str(sub_mp).replace(" ", r"\040")
+    sub_mountinfo.write_text(
+        f"41 20 0:29 /unrelated {other_mp} rw,nosuid - cgroup2 cgroup2 rw\n"
+        f"42 20 0:30 /tenant {escaped_mp} rw,nosuid - cgroup2 cgroup2 rw\n"
+    )
+    assert memory.available_host_bytes(str(sub_mp), str(sub_proc), str(meminfo), str(sub_mountinfo)) == 512 << 20
+
+    space_leaf = tmp_path / "cg_space"
+    space_dir = space_leaf / "batch "
+    space_dir.mkdir(parents=True)
+    (space_leaf / "batch").mkdir()
+    (space_dir / "memory.max").write_text("4096\n")
+    (space_dir / "memory.current").write_text("1024\n")
+    space_proc = tmp_path / "space_proc"
+    space_proc.write_bytes(b"0::/batch \n")
+    small_meminfo = tmp_path / "small_meminfo"
+    small_meminfo.write_text("MemTotal:       2097152 kB\nMemAvailable:   1048576 kB\n")
+    assert memory.available_host_memory(str(space_leaf), str(space_proc), str(small_meminfo)) == 3072
+
+    raw_mountinfo = tmp_path / "raw_mountinfo"
+    raw_mountinfo.write_bytes(
+        b"41 20 0:29 /bad\xff " + os.fsencode(other_mp) + b"/bad\xff rw - tmpfs tmpfs rw\n"
+        + b"42 20 0:30 /tenant " + os.fsencode(sub_mp).replace(b" ", b"\\040") + b" rw,nosuid - cgroup2 cgroup2 rw\n"
+    )
+    raw_proc = tmp_path / "raw_proc"
+    raw_proc.write_bytes(b"4:pids:/ignored/\xffname\n0::/tenant/job\n")
+    assert memory.available_host_memory(str(sub_mp), str(raw_proc), str(meminfo), str(raw_mountinfo)) == 512 << 20
+
+    cr_leaf = tmp_path / "cg_cr"
+    cr_dir = cr_leaf / "batch\r"
+    cr_dir.mkdir(parents=True)
+    (cr_dir / "memory.max").write_text("4096\n")
+    (cr_dir / "memory.current").write_text("1024\n")
+    cr_proc = tmp_path / "cr_proc"
+    cr_proc.write_bytes(b"0::/batch\r\n")
+    assert memory.available_host_memory(str(cr_leaf), str(cr_proc), str(small_meminfo)) == 3072
+
+
+@pytest.mark.parametrize("ctrl", [b"\r", b"\x0b", b"\x0c"])
+def test_cgroup_mountinfo_preserves_control_bytes_in_paths(tmp_path, ctrl):
+    """Mountinfo paths containing literal CR, VT, or FF control bytes must not split on Python whitespace."""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       2097152 kB\nMemAvailable:   1048576 kB\n")
+    mp = tmp_path / os.fsdecode(b"mp" + ctrl + b"dir")
+    mp_bytes = os.fsencode(mp)
+    leaf = mp / "job"
+    leaf.mkdir(parents=True)
+    (mp / "memory.max").write_text("max\n")
+    (leaf / "memory.max").write_text("4096\n")
+    (leaf / "memory.current").write_text("1024\n")
+    proc_cg = tmp_path / "proc_cg"
+    proc_cg.write_bytes(b"0::/tenant/job\n")
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_bytes(b"42 20 0:30 /tenant " + mp_bytes + b" rw,nosuid - cgroup2 cgroup2 rw\n")
+    assert memory.available_host_memory(str(mp), str(proc_cg), str(meminfo), str(mountinfo)) == 3072
+
+
+def test_offload_check_rejects_measured_zero_host_memory(monkeypatch):
+    from seventy.engine import engine
+
+    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload: (10 << 30, 4 << 30))
+    monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
+    monkeypatch.setattr(memory, "available_host_memory", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
+    config = SimpleNamespace(model="m", draft_model=None, expert_offload=0.5, vision=True)
+    with pytest.raises(RuntimeError, match=r"0\.0 GiB is available"):
+        engine._check_weights_fit(config, [0], tiny_config(False))
+
+
 def test_share_cpus_splits_the_cpus_and_keeps_omp_num_threads(monkeypatch):
     from seventy.engine import distributed
 
