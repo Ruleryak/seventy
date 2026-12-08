@@ -90,6 +90,12 @@ def test_seventy_memory_counts_this_process_and_the_engine_session():
     assert alone > 0 and hardware.seventy_memory(os.getsid(0)) >= alone
 
 
+def test_inventory_gives_the_free_host_memory_that_the_engine_sizes_from(monkeypatch):
+    """The panel's free RAM is the engine's (less under a cgroup memory limit), so its plan matches the engine."""
+    monkeypatch.setattr(memory, "available_host_bytes", lambda: 5 << 30)
+    assert hardware.inventory().ram_available == 5 << 30
+
+
 def test_settings_command_keeps_the_key_off_the_command_line(monkeypatch):
     monkeypatch.setenv("LD_LIBRARY_PATH", "/somewhere")
     s = Settings(model="/m", gpus=[2, 3], api_key="sk-secret", thinking=False, draft_model="/d")

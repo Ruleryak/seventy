@@ -62,7 +62,7 @@ def kv_bytes_per_block(cfg: ModelConfig, block_size: int, kv_dtype: str, tp: int
 
 
 HOST_CACHE_SHARE = 0.25
-"""Share of the available host memory (MemAvailable) the host tier of the prefix cache takes by default."""
+"""Share of the available host memory (available_host_bytes) the host tier of the prefix cache takes by default."""
 HOST_SLOT_SHARE = 0.2
 """Share of the host tier for state slots (one per entry); the rest is KV blocks."""
 ENTRY_SHARE = 0.1
@@ -614,7 +614,7 @@ NGRAM_PRELOAD_SHARE = 0.5
 
 def ngram_mode(setting: str | None, table_bytes: int, available: int | None = None) -> str:
     """The n-gram table mode (preload, mapped or stream) of setting (one of NGRAM_MODES; None: auto) for a table of
-    table_bytes, with available bytes of host memory (default: MemAvailable now)."""
+    table_bytes, with available bytes of host memory (default: available_host_bytes now)."""
     setting = setting or "auto"
     if setting not in NGRAM_MODES:
         raise ValueError(f"the n-gram table mode must be one of {', '.join(NGRAM_MODES)}, not {setting}")

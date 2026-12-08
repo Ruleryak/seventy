@@ -12,6 +12,8 @@ import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .. import memory
+
 _lock = threading.Lock()
 _ready = False
 
@@ -129,7 +131,7 @@ def inventory(disk_path: str | None = None) -> Inventory:
     except Exception as e:
         driver, found, error = "", [], f"NVML is not available: {e}"
     return Inventory(driver, found, _cpu_name(), os.cpu_count() or 0, mem.get("MemTotal", 0),
-                     mem.get("MemAvailable", 0), disk, str(probe), error)
+                     memory.available_host_bytes(), disk, str(probe), error)
 
 
 def gpu_set_problems(inv: Inventory, ids: list[int]) -> list[str]:
