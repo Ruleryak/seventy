@@ -61,7 +61,13 @@ CHARTS = {
 def load(folder: Path) -> list[dict]:
     """All results files of a folder, oldest release first."""
     runs = [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
-    return sorted(runs, key=lambda r: r["date"])
+    return sorted(runs, key=lambda r: (r["date"], _version(r.get("release", ""))))
+
+
+def _version(release: str) -> tuple:
+    """A release name as numbers for ordering (1.10.0 after 1.9.8); other names sort first."""
+    parts = release.split("-")[0].split(".")
+    return tuple(int(x) for x in parts) if all(x.isdigit() for x in parts) else ()
 
 
 def method(run: dict) -> int:

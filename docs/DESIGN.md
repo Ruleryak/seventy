@@ -119,6 +119,18 @@ engine is stopped.
 | KV cache (attention layers) | INT8 with one FP32 scale per token and head (default), or FP16 |
 | Vision tower | FP16 weights and GEMM inputs, FP32 residual stream (an outlier channel reaches about 7600) |
 
+## Sampling in the graphs
+
+The decode and speculative CUDA graphs sample on the GPU, so the penalties run there too: each rank keeps, for every
+state slot, the count of each token of its vocabulary shard in the reply and a flag for each prompt token, and a
+kernel applies the repetition, frequency and presence penalties between the LM head and the top-k. The graph adds its
+accepted tokens to the counts; the host rebuilds a slot's counts when the slot changes hands. With a penalty window
+(`penalty_window`), the counts hold only the last N tokens: the host sends the tokens that leave the window in each
+step, and the kernel also takes them out for the draft rows of a verify block. A thinking budget forces its closing
+tokens in the same kernel: a row that must take a closing token gets logits that allow only that token, so the
+greedy, sampled and draft-acceptance paths all pick it. The host sampler applies the same rules (the reference that the
+tests compare against).
+
 ## Images and videos
 
 - The API process fetches (`data:` or `http(s):` URLs only), decodes and resizes each image: the checkpoint's
