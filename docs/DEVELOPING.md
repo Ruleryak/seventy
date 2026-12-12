@@ -170,8 +170,8 @@ The wheel is `dist/seventy-<version>-py3-none-manylinux_2_28_x86_64.whl`. It con
   SEVENTY_KERNELS_LIB=/path/to/libseventy_kernels.so pytest tests/test_kernel_library.py
   ```
 
-- The dependencies in `pyproject.toml` are exact pins. Before a release, update them to the versions that the
-  release tests ran with.
+- The dependencies in `pyproject.toml` are exact pins (the `test` extra: `pytest>=8.3`). Before a release, update them
+  to the versions that the release tests ran with.
 
 ## The kernel library
 
@@ -209,10 +209,10 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_DRAFTER_FC_SPLIT` | `0` | The drafter's fc weight whole on every GPU (not split over the input columns) |
 | `SEVENTY_DRAFTER_WALK` | `torch` | Drafter selector walk in PyTorch |
 | `SEVENTY_SPEC_ACCEPT` | `torch` | Speculative acceptance in PyTorch |
-| `SEVENTY_SPEC_BUCKETS` | `pow2` | Graphs of speculative steps only for 1, 2, 4 and 8 sequences (a batch of 5 to 7 sequences replays the graph of 8) |
+| `SEVENTY_SPEC_BUCKETS` | `pow2` | Graphs of speculative steps only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 5 to 7 sequences replays the graph of 8) |
 | `SEVENTY_DECODE_BUCKETS` | `pow2` | Graphs of decode steps without a drafter only for 1, 2, 4 and 8 sequences (a batch of 3 replays the graph of 4, 5 to 7 sequences the graph of 8) |
-| `SEVENTY_MOE_ROWS` | `2` | Pairs per slot of the grouped MoE GEMM (2, 4 or 8) |
-| `SEVENTY_MOE_COLS` | `2` | Output columns per warp of the grouped MoE GEMM (2, 4 or 8) |
+| `SEVENTY_MOE_ROWS` | `4` or `8` | Pairs per slot of the grouped MoE GEMM (default 2) |
+| `SEVENTY_MOE_COLS` | `4` or `8` | Output columns per warp of the grouped MoE GEMM (default 2) |
 | `SEVENTY_FP8_LINEAR` | `1` | `0` loads FP8 and MXFP8 modules as FP16 instead of keeping them for the FP8 GEMM |
 | `SEVENTY_MXFP8_ROWS` | `1` | `0` loads MXFP8 modules as FP16 (exact) instead of FP8 with one scale per row |
 | `SEVENTY_SPEC_ROW_BUDGET` | a number of rows | Rows of a speculative step before each sequence verifies fewer drafts (default 32; `0`: every sequence verifies the whole drafter block) |
@@ -222,7 +222,7 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_SIDE_STREAM` | `0` | The shared expert of each MoE layer on the main stream (not beside the routed experts) |
 | `SEVENTY_PARALLEL_PARTS` | `0` | The parts of a GGUF projection one after the other (not side by side) |
 | `SEVENTY_EMBED_HOST` | `0` | A GGUF model's block-quantized embedding table in GPU memory (not in host memory) |
-| `SEVENTY_SP_ROWS` | a number of rows | Prefill steps of Flash-Next on several GPUs split the streams by rows from this many rows (default 256; `0`: off) |
+| `SEVENTY_SP_ROWS` | a number of rows | Prefill steps of Qwen4-Exp models (Flash-Next, Qwen4-35B-A3B) on several GPUs split the streams by rows from this many rows (default 256; `0`: off) |
 
 For example, to run the engine with the earlier prefill attention:
 

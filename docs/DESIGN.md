@@ -52,7 +52,7 @@ Other architectures are added as new model modules. The engine core does not ass
 | `seventy/api/` | HTTP server, chat template, tool-call and reasoning parsers. |
 | `seventy/panel/` | Control panel server and web UI. |
 | `tests/` | Unit tests (CPU), kernel tests (GPU, small memory), model tests (slow). |
-| `bench/` | Benchmarks and serving replays. |
+| `bench/` | Speed sweeps and charts, kernel benchmarks, a logprob comparison against a server. |
 
 ## Processes
 
@@ -227,8 +227,8 @@ The planner and the engine use one memory model. Per GPU:
   CPU), `test_flash_next_verify.py` (verify and commit equal one-by-one decoding), `test_moe_kernels.py`,
   `test_qsa_kernels.py`, `test_rope.py`, `test_checkpoint_formats.py`, `test_fp8_linear.py` (kernels, formats and
   YaRN), `test_allreduce.py` (the halves of a split KV head merge to full attention), `test_flash_next_sp.py`
-  (sequence-parallel prefill against the replicated path), `test_expert_profile.py` (offloaded experts, slots, banks
-  and profiles).
+  (sequence-parallel prefill against the replicated path), `test_expert_profile.py` (expert profiles),
+  `test_moe_kernels.py` (MoE kernels and expert slots).
 
 ## Correctness
 
