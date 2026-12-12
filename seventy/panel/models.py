@@ -219,7 +219,10 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
         return check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, only)
     tell("Reading the configuration", 0, 0)
     if "config.json" not in files:
-        return ModelInfo(repo, repo, "unknown", False, size, ["the repository has no config.json"])
+        other = other_format(files)
+        reason = (f"the repository holds {other} files, the format of another engine; seventy reads safetensors "
+                  f"checkpoints and GGUF files" if other else "the repository has no config.json")
+        return ModelInfo(repo, repo, "unknown", False, size, [reason])
     fs = HfFileSystem(endpoint=endpoint or None, token=token or None)
     base = f"{repo}@{revision}" if revision else repo
     raw = json.loads(fs.read_text(f"{base}/config.json"))
@@ -277,25 +280,60 @@ GGUF_BASE_FILES = ("config.json", "generation_config.json", "tokenizer.json", "t
 keep the Hugging Face tokenizer in tokenizer-compat, and encoding_qwen4.py marks their chat encoding)."""
 
 
-def gguf_variants(files) -> dict[str, list[str]]:
-    """The model files of a GGUF repository by variant (the quantization: a folder of the repository, or the file
-    name without its shard suffix), without the MTP, DFlash, vision projector and importance matrix files."""
+GGUF_NOT_MODELS = (("mtp-", "dflash", "mmproj", "imatrix"), ("lora", "engram", "dflash"))
+"""GGUF files of a repository that are not model variants: (name starts, words anywhere in the path, any case).
+MTP layers, drafters, vision projectors, importance matrices, LoRA adapters and separate n-gram (engram) tables."""
+
+
+def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
+    """The model files of a GGUF repository by variant, without the files of GGUF_NOT_MODELS. A variant is the
+    quantization in the file name (the last part of the name without its shard suffix); a file in a folder whose
+    name holds that quantization (unsloth's layout: UD-Q4_K_XL/...) takes the folder's path, another file in a folder
+    the folder's path and the quantization. With sizes (file -> bytes), variants of less than 5 % of the largest one
+    (single small parts of a model) are left out."""
     import re
 
     out: dict[str, list[str]] = {}
     for name in sorted(files):
         p = Path(name)
-        if p.suffix != ".gguf" or p.name.startswith(("mtp-", "dflash-", "mmproj", "imatrix")):
+        starts, words = GGUF_NOT_MODELS
+        if p.suffix != ".gguf" or p.name.lower().startswith(starts) or any(w in name.lower() for w in words):
             continue
         stem = re.sub(r"-\d{5}-of-\d{5}$", "", p.stem)
-        key = p.parent.name if str(p.parent) != "." else stem.rsplit("-", 1)[-1]
+        quant = stem.rsplit("-", 1)[-1]
+        folder = str(p.parent)
+        if folder == ".":
+            key = quant
+        elif quant.lower() in p.parent.name.lower():
+            key = folder
+        else:
+            key = f"{folder}/{quant}"
         out.setdefault(key, []).append(name)
+    if sizes:
+        total = {k: sum(sizes.get(f, 0) for f in v) for k, v in out.items()}
+        largest = max(total.values(), default=0)
+        out = {k: v for k, v in out.items() if total[k] >= 0.05 * largest}
     return out
 
 
 def is_gguf_files(files) -> bool:
-    """Whether a repository with these files is a GGUF repository (GGUF files and no safetensors files)."""
-    return any(k.endswith(".gguf") for k in files) and not any(k.endswith(".safetensors") for k in files)
+    """Whether a repository with these files is a GGUF repository: GGUF files and no config.json at its top (a
+    folder of safetensors files beside the GGUF files does not count)."""
+    return any(k.endswith(".gguf") for k in files) and "config.json" not in files
+
+
+OTHER_FORMATS = {".strata": "Strata", ".basalt": "Basalt", ".mlx": "MLX", ".exl2": "ExLlamaV2", ".bin": "PyTorch"}
+"""Model file types of other engines, for a clear refusal."""
+
+
+def other_format(files: dict) -> str | None:
+    """'.ext (Engine)' of the largest file of a repository with no config.json and no GGUF files, when it is a model
+    file of another engine, else None."""
+    if not files:
+        return None
+    big = max(files, key=lambda f: files[f])
+    ext = Path(big).suffix.lower()
+    return f"{ext} ({OTHER_FORMATS[ext]})" if ext in OTHER_FORMATS else None
 
 
 def remote_is_gguf(repo: str, revision: str | None = None, endpoint: str | None = None,
@@ -373,8 +411,8 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                       gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants, each read from the
     headers of its files (architecture, block formats, MTP layer), the Hugging Face base model of its model card
-    for the configuration and the tokenizer, and for Flash-Next a separate MTP file (in the repository, or
-    ggml-org's of the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES. only: the variant whose
+    for the configuration and the tokenizer (when that model has no config.json, as a GGUF repository, its own base
+    model, and so on), and for Flash-Next a separate MTP file (in the repository, or ggml-org's of the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES. only: the variant whose
     headers are read (the other variants get only their names, files and sizes; for a download of one variant)."""
     from ..gguf import ARCHITECTURES
 
@@ -390,14 +428,24 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
         bases.append(repo)
     base, raw = None, None
     tell("Reading the configuration of the base model", 0, 0)
-    for b in bases:
+    tried: set[str] = set()
+    while bases and len(tried) < 6:
+        b = bases.pop(0)
+        if b in tried:
+            continue
+        tried.add(b)
         try:
             raw = json.loads(fs.read_text(f"{b}/config.json"))
             base = b
             break
         except Exception:
-            continue
-    by_variant = gguf_variants(files)
+            try:
+                up = getattr(HfApi(endpoint=endpoint or None, token=token or None).model_info(b), "card_data", None)
+                more = getattr(up, "base_model", None) if up is not None else None
+                bases += [more] if isinstance(more, str) else list(more or [])
+            except Exception:
+                continue
+    by_variant = gguf_variants(files, files)
     read = [f for name, shards in by_variant.items() if only is None or name == only for f in shards]
     headers = _remote_headers(fs, [f"{repo}{at}/{f}" for f in read], tell)
     variants = []
@@ -694,7 +742,7 @@ class Downloads:
                                                                        token=token or None))
             finally:
                 stop.set()
-            folder = self.gguf_dir / f"{d.repo.split('/')[-1]}-{g['variant']}"
+            folder = self.gguf_dir / f"{d.repo.split('/')[-1]}-{g['variant'].replace('/', '-')}"
             folder.mkdir(parents=True, exist_ok=True)
             for name, target in links.items():
                 link = folder / name
