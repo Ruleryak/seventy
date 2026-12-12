@@ -32,8 +32,11 @@ The empero-ai checkpoints are Qwen3.6-35B-A3B distilled from Qwen3.8.
 
 ## Qwen4-35B-A3B
 
-The panel's recommended Qwen4 model is unsloth's UD-Q4_K_XL GGUF: one 32 GB GPU and 12 GB of free host memory.
-`RadixArk/Qwen4-35B-A3B-NVFP4` also runs on one 32 GB GPU. The BF16 and FP8 checkpoints need 3 or 4 GPUs of 32 GB.
+The panel recommends two Qwen4 checkpoints. Each runs on one 32 GB GPU or more:
+- `RadixArk/Qwen4-35B-A3B-NVFP4`, the target of the DFlash2 drafter: 21 GB of free host memory.
+- unsloth's UD-Q4_K_XL GGUF: 12 GB of free host memory.
+
+The BF16 and FP8 checkpoints need 3 or 4 GPUs of 32 GB.
 
 The NVFP4 checkpoint on one GPU with the DFlash2 drafter:
 

@@ -467,6 +467,7 @@ def test_downloads_check_the_repository_first(tmp_path, monkeypatch):
     monkeypatch.setattr(hardware, "sample", lambda: [])
     bad = models.ModelInfo("o/m", "o/m", "target", False, 1, ["architecture X is not supported"])
     monkeypatch.setattr(models, "check_remote", lambda *a, **k: bad)
+    monkeypatch.setattr(models, "remote_is_gguf", lambda *a, **k: False)
     started = []
     monkeypatch.setattr(models.Downloads, "start",
                         lambda self, *a, **k: started.append(a) or models.Download("i", a[0], None, None))
@@ -475,6 +476,46 @@ def test_downloads_check_the_repository_first(tmp_path, monkeypatch):
         assert r.status_code == 422 and "architecture X" in r.json()["detail"] and not started
         assert c.post("/api/downloads", json={"repo": "o/m", "force": True}).status_code == 200 and started
         assert c.post("/api/models/check-remote", json={"repo": "o/m"}).json()["reasons"] == bad.reasons
+
+
+def test_gguf_downloads_need_a_variant_and_reuse_the_check(tmp_path, monkeypatch):
+    """A GGUF repository downloads only a chosen variant (never the whole repository, also with force). The download
+    uses an earlier check of the repository; without one, it checks only the chosen variant."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel import models
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    variants = [{"name": n, "files": [f"{n}/m.gguf"], "size": 1, "reasons": []} for n in ("Q4_K_M", "Q8_0")]
+    gguf = models.ModelInfo("o/g", "o/g", "gguf", True, 2, [],
+                            {"variants": variants, "base_model": "o/base", "mtp_file": None, "mmproj_file": None})
+    checks = []
+
+    def check(*a, **k):
+        if a[6]:
+            a[6]("Reading the headers of the GGUF files", 1, 2)
+        checks.append(a[7])
+        return gguf
+
+    monkeypatch.setattr(models, "check_remote", check)
+    monkeypatch.setattr(models, "remote_is_gguf", lambda *a, **k: True)
+    started = []
+    monkeypatch.setattr(models.Downloads, "start",
+                        lambda self, *a, **k: started.append(k["gguf"]) or models.Download("i", a[0], None, None))
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "a")) as c:
+        r = c.post("/api/downloads", json={"repo": "o/g"})
+        assert r.status_code == 422 and "2 variants (Q4_K_M, Q8_0)" in r.json()["detail"] and not started
+        r = c.post("/api/downloads", json={"repo": "o/g", "force": True})
+        assert r.status_code == 422 and "GGUF repository" in r.json()["detail"] and not started
+        assert c.post("/api/downloads", json={"repo": "o/g", "variant": "Q8_0"}).status_code == 200
+        assert started[-1]["variant"] == "Q8_0" and checks == [None]
+        assert c.get("/api/models/check-progress?id=x").json() == {}
+    checks.clear()
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "b")) as c:
+        assert c.post("/api/downloads", json={"repo": "o/g", "variant": "Q4_K_M", "check_id": "x"}).status_code == 200
+        assert started[-1]["variant"] == "Q4_K_M" and checks == ["Q4_K_M"]
 
 
 def test_panel_api(tmp_path, monkeypatch):
@@ -757,8 +798,8 @@ def test_recommended_models_are_found_installed(tmp_path):
     assert rec[models.RECOMMENDED[0]["key"]]["installed"] and rec[models.RECOMMENDED[0]["key"]]["ok"]
     assert rec[gguf["key"]]["installed"] and not rec[gguf["key"]]["ok"]
     assert not any(r["installed"] for r in rec.values() if r["drafter"])
-    assert {r["key"] for r in models.RECOMMENDED} == {"27b", "35b-a3b", "qwen4-35b-a3b", "flash-next",
-                                                      "flash-next-coder"}
+    assert {r["key"] for r in models.RECOMMENDED} == {"27b", "35b-a3b", "qwen4-35b-a3b-nvfp4", "qwen4-35b-a3b",
+                                                      "flash-next", "flash-next-coder"}
 
 
 def test_a_folder_with_missing_weight_files_is_not_ready(tmp_path):

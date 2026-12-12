@@ -198,21 +198,26 @@ def check_expert_profile(path: str, model: str) -> dict:
 
 
 def check_remote(repo: str, revision: str | None = None, endpoint: str | None = None,
-                 token: str | None = None, gpu_bytes: int = 0, gpu_count: int = 0) -> ModelInfo:
+                 token: str | None = None, gpu_bytes: int = 0, gpu_count: int = 0, progress=None,
+                 only: str | None = None) -> ModelInfo:
     """Whether seventy can serve a Hub repository, before its download: the file list, config.json and, for the MTP
     layer, model.safetensors.index.json or the header of a single model.safetensors. Nothing is written to the
-    Hugging Face cache."""
+    Hugging Face cache. progress(step, done, total) is called as the check goes on; only: for a GGUF repository, the
+    one variant whose headers are read (check_gguf_remote)."""
     from huggingface_hub import HfApi, HfFileSystem
 
     repo = repo.strip()
     if repo.count("/") != 1 or any(c.isspace() for c in repo):
         raise ValueError("a repository id looks like owner/name")
+    tell = progress or (lambda step, done, total: None)
+    tell("Reading the file list", 0, 0)
     info = HfApi(endpoint=endpoint or None, token=token or None).model_info(repo, revision=revision,
                                                                              files_metadata=True)
     files = {s.rfilename: s.size or 0 for s in info.siblings or []}
     size = sum(v for k, v in files.items() if k.endswith(".safetensors"))
-    if any(k.endswith(".gguf") for k in files) and not any(k.endswith(".safetensors") for k in files):
-        return check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count)
+    if is_gguf_files(files):
+        return check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, only)
+    tell("Reading the configuration", 0, 0)
     if "config.json" not in files:
         return ModelInfo(repo, repo, "unknown", False, size, ["the repository has no config.json"])
     fs = HfFileSystem(endpoint=endpoint or None, token=token or None)
@@ -224,7 +229,7 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
         mtp = names_have_mtp(names)
         if any(HOST_TABLE in n or n.endswith("_scale_inv") for n in names):
             try:
-                size = _remote_gpu_bytes(fs, base, files, set(names.values()))
+                size = _remote_gpu_bytes(fs, base, files, set(names.values()), tell)
             except (OSError, ValueError, KeyError):
                 pass
     elif "model.safetensors" in files:
@@ -238,12 +243,16 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     return classify(raw, repo, repo, size, tokenizer, mtp, gpu_bytes=gpu_bytes, gpu_count=gpu_count, base=base)
 
 
-def _remote_gpu_bytes(fs, base: str, files: dict, shards: set[str]) -> int:
+def _remote_gpu_bytes(fs, base: str, files: dict, shards: set[str], tell=None) -> int:
     """The bytes on the GPUs of a safetensors repository on the Hub whose GPUs do not hold its tensors as stored:
     the size of its files less the tensors that stay in host memory (memory.HOST_TABLE) plus the growth of its
     block-scaled FP8 weights to FP16 (memory.fp8_growth_of), from the headers of its files, as
-    memory.checkpoint_bytes counts a folder. If a header cannot be read, the check keeps the size of the files."""
+    memory.checkpoint_bytes counts a folder. If a header cannot be read, the check keeps the size of the files.
+    tell(step, done, total) is called after each header."""
     from concurrent.futures import ThreadPoolExecutor
+
+    tell = tell or (lambda step, done, total: None)
+    step = "Reading the headers of the safetensors files"
 
     def header(name: str) -> dict:
         with fs.open(f"{base}/{name}", "rb", block_size=0) as f:
@@ -251,9 +260,11 @@ def _remote_gpu_bytes(fs, base: str, files: dict, shards: set[str]) -> int:
             return json.loads(f.read(n))
 
     sizes: dict[str, int] = {}
+    tell(step, 0, len(shards))
     with ThreadPoolExecutor(4) as pool:
-        for h in pool.map(header, sorted(shards)):
+        for i, h in enumerate(pool.map(header, sorted(shards))):
             sizes.update((k, m["data_offsets"][1] - m["data_offsets"][0]) for k, m in h.items() if k != "__metadata__")
+            tell(step, i + 1, len(shards))
     host = sum(b for k, b in sizes.items() if HOST_TABLE in k)
     return sum(files.get(s, 0) for s in shards) - host + fp8_growth_of(sizes)
 
@@ -282,20 +293,41 @@ def gguf_variants(files) -> dict[str, list[str]]:
     return out
 
 
+def is_gguf_files(files) -> bool:
+    """Whether a repository with these files is a GGUF repository (GGUF files and no safetensors files)."""
+    return any(k.endswith(".gguf") for k in files) and not any(k.endswith(".safetensors") for k in files)
+
+
+def remote_is_gguf(repo: str, revision: str | None = None, endpoint: str | None = None,
+                   token: str | None = None) -> bool:
+    """Whether a Hub repository is a GGUF repository, from its file list."""
+    from huggingface_hub import HfApi
+
+    info = HfApi(endpoint=endpoint or None, token=token or None).model_info(repo.strip(), revision=revision)
+    return is_gguf_files([s.rfilename for s in info.siblings or []])
+
+
 def _remote_header(fs, path: str) -> tuple[dict, list]:
-    """The header of a GGUF file on the Hub, from its first bytes (16 MiB, more if the header is longer)."""
+    """The header of a GGUF file on the Hub, read from the start of the file in steps until it is complete (4 MiB
+    steps for the first or only file of a model, whose header holds the tokenizer; 1 MiB first for its later shards).
+    The tokenizer's string arrays are skipped (None)."""
+    import re
+
     from ..gguf import TruncatedHeader, read_header
 
-    size = 16 << 20
-    while True:
-        with fs.open(path, "rb", block_size=0) as f:
-            head = f.read(size)
-        try:
-            return read_header(head)
-        except TruncatedHeader:
-            if len(head) < size or size >= 256 << 20:
-                raise
-            size *= 4
+    later = re.search(r"-(\d{5})-of-\d{5}\.gguf$", path)
+    step = 1 << 20 if later and int(later.group(1)) > 1 else 4 << 20
+    head = bytearray()
+    with fs.open(path, "rb", block_size=0) as f:
+        while True:
+            more = f.read(step)
+            head += more
+            try:
+                return read_header(bytes(head), strings=False)
+            except TruncatedHeader:
+                if not more or len(head) >= 256 << 20:
+                    raise
+                step = 4 << 20
 
 
 def _gguf_gpu_bytes(tensors: list) -> tuple[int, int, list[str]]:
@@ -308,16 +340,47 @@ def _gguf_gpu_bytes(tensors: list) -> tuple[int, int, list[str]]:
     return gpu, host, unknown
 
 
+HEADER_READS = 8
+"""The GGUF headers that the check of a GGUF repository reads at the same time."""
+
+
+def _remote_headers(fs, paths: list[str], tell) -> dict[str, tuple[dict, list] | Exception]:
+    """The headers of GGUF files on the Hub (_remote_header), HEADER_READS at a time; a file whose read fails twice
+    gives the exception. tell(step, done, total) is called after each file."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def read(path: str):
+        try:
+            return _remote_header(fs, path)
+        except Exception:
+            try:
+                return _remote_header(fs, path)
+            except Exception as e:
+                return e
+
+    out: dict[str, tuple[dict, list] | Exception] = {}
+    step = "Reading the headers of the GGUF files"
+    tell(step, 0, len(paths))
+    with ThreadPoolExecutor(HEADER_READS) as pool:
+        jobs = {pool.submit(read, path): path for path in paths}
+        for job in as_completed(jobs):
+            out[jobs[job]] = job.result()
+            tell(step, len(out), len(paths))
+    return out
+
+
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
-                      gpu_count: int = 0) -> ModelInfo:
+                      gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants, each read from the
     headers of its files (architecture, block formats, MTP layer), the Hugging Face base model of its model card
     for the configuration and the tokenizer, and for Flash-Next a separate MTP file (in the repository, or
-    ggml-org's of the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES."""
+    ggml-org's of the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES. only: the variant whose
+    headers are read (the other variants get only their names, files and sizes; for a download of one variant)."""
     from ..gguf import ARCHITECTURES
 
     from huggingface_hub import HfApi, HfFileSystem
 
+    tell = tell or (lambda step, done, total: None)
     fs = HfFileSystem(endpoint=endpoint or None, token=token or None)
     at = f"@{revision}" if revision else ""
     card = getattr(info, "card_data", None)
@@ -326,6 +389,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     if "config.json" in files:
         bases.append(repo)
     base, raw = None, None
+    tell("Reading the configuration of the base model", 0, 0)
     for b in bases:
         try:
             raw = json.loads(fs.read_text(f"{b}/config.json"))
@@ -333,13 +397,22 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             break
         except Exception:
             continue
+    by_variant = gguf_variants(files)
+    read = [f for name, shards in by_variant.items() if only is None or name == only for f in shards]
+    headers = _remote_headers(fs, [f"{repo}{at}/{f}" for f in read], tell)
     variants = []
-    for name, shards in gguf_variants(files).items():
+    for name, shards in by_variant.items():
         v = {"name": name, "files": shards, "size": sum(files[f] for f in shards), "reasons": []}
+        if only is not None and name != only:
+            variants.append(v)
+            continue
         try:
             tensors, meta = [], {}
             for f in shards:
-                m, t = _remote_header(fs, f"{repo}{at}/{f}")
+                h = headers[f"{repo}{at}/{f}"]
+                if isinstance(h, Exception):
+                    raise h
+                m, t = h
                 meta = meta or m
                 tensors += t
             arch = meta.get("general.architecture")
@@ -384,7 +457,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
         try:
             cfg = parse_config(raw)
             for v in variants:
-                if not v["reasons"] and gpu_bytes and gpu_count:
+                if not v["reasons"] and "gpu_bytes" in v and gpu_bytes and gpu_count:
                     v["fits"] = fits(cfg, v["gpu_bytes"], gpu_bytes, gpu_count)
         except UnsupportedModel:
             pass
@@ -403,6 +476,11 @@ RECOMMENDED = (
      "needs": "1 GPU of 32 GB, or 2 or more (two 16 GB GPUs: without the vision tower, or 2 streams)",
      "about": "nvidia's NVFP4 of Qwen3.6-35B-A3B (experts and output head NVFP4, attention FP8), images and video, "
               "MTP layer"},
+    {"key": "qwen4-35b-a3b-nvfp4", "flavor": "Qwen4-35B-A3B", "kind": "mixture of experts, 3B active",
+     "repo": "RadixArk/Qwen4-35B-A3B-NVFP4", "variant": None, "size": 46.9e9,
+     "needs": "1 GPU of 32 GB and 21 GB of free host memory, or 2 or more GPUs",
+     "about": "RadixArk's NVFP4 of the Qwen4 architecture (experts NVFP4, its n-gram tables FP8 in host memory), "
+              "images and video, MTP layer; the target of the RadixArk DFlash2 drafter"},
     {"key": "qwen4-35b-a3b", "flavor": "Qwen4-35B-A3B", "kind": "mixture of experts, 3B active",
      "repo": "unsloth/Qwen4-35B-A3B-GGUF", "variant": "UD-Q4_K_XL", "size": 39.2e9,
      "needs": "1 GPU of 32 GB and 12 GB of free host memory, or 2 or more GPUs",

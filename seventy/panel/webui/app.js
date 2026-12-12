@@ -1233,15 +1233,19 @@ async function renderRecommended() {
 
 async function getRecommended(r, btn) {
   btn.disabled = true;
-  btn.textContent = "Starting…";
+  btn.textContent = "Checking…";
+  const id = Math.random().toString(36).slice(2);
+  const stop = watchCheck(id, (p) => { if (p && p.total) btn.textContent = `Checking… ${p.done} of ${p.total}`; });
   try {
-    await api("/api/downloads", { body: { repo: r.repo, ...(r.variant ? { variant: r.variant, mtp: true } : {}), ...(r.adapter ? { adapter: true } : {}) } });
+    await api("/api/downloads", { body: { repo: r.repo, check_id: id, ...(r.variant ? { variant: r.variant, mtp: true } : {}), ...(r.adapter ? { adapter: true } : {}) } });
   } catch (e) {
+    stop();
     btn.disabled = false;
     btn.textContent = "Download";
     btn.after(el("div", { class: "error" }, e.message));
     return;
   }
+  stop();
   renderRecommended();
   renderDownloads();
 }
@@ -1262,15 +1266,17 @@ function ggufChooser(m) {
     const fit = !v.fits ? "" : v.fits.length ? ` · fits on ${v.fits.join(", ")} GPUs` : " · needs experts in host memory on this machine";
     return `${v.name} — ${fmt.gib(v.size)} download · ${fmt.gib(v.gpu_bytes)} on the GPUs, ${fmt.gib(v.host_bytes)} in RAM${fit}${v.mtp ? " · MTP layer included" : ""}`;
   };
-  const sel = el("select", { id: "m-variant" }, ...d.variants.map((v) => el("option", { value: v.name, disabled: !!v.reasons.length }, label(v))));
-  const best = ok.find((v) => v.fits && v.fits.length) || ok[0];
-  if (best) sel.value = best.name;
+  const sel = el("select", { id: "m-variant" }, el("option", { value: "", disabled: true }, `Choose one of ${ok.length} variants…`),
+    ...d.variants.map((v) => el("option", { value: v.name, disabled: !!v.reasons.length }, label(v))));
+  sel.value = "";
+  sel.addEventListener("change", () => { $("m-variant-note").className = "note"; });
   const mtpBox = d.mtp_file ? el("label", { class: "check" }, el("input", { type: "checkbox", id: "m-mtp", checked: true }),
     ` Also download the MTP layer for faster decoding (${d.mtp_file.repo}: ${d.mtp_file.file})`) : "";
   return [el("span", { class: "badge ok" }, el("span", { class: "ico" }, "✓"), "compatible"), " ",
     `GGUF files of ${d.architecture || "the model"} · configuration and tokenizer from ${d.base_model} · ${d.vision ? `images and video (vision projector ${d.mmproj_file.file})` : "text only (the repository has no vision projector file)"}`,
     el("label", {}, "Variant (quantization)", sel), mtpBox,
-    el("div", { class: "note" }, `Download gets the chosen variant, the base model's configuration and tokenizer files${d.vision ? ", the vision projector file" : ""} and the MTP file, and makes a model folder for them.`)];
+    el("div", { class: "note" }, `Download gets the chosen variant, the base model's configuration and tokenizer files${d.vision ? ", the vision projector file" : ""} and the MTP file, and makes a model folder for them.`),
+    el("div", { class: "note", id: "m-variant-note" }, "Choose a variant, then select Download.")];
 }
 function checkLine(m) {
   const d = m.details || {};
@@ -1283,23 +1289,63 @@ function checkLine(m) {
         : "does not fit on this machine's GPUs", d.mtp === true ? "MTP layer" : d.mtp === false ? "no MTP layer" : ""];
   return [el("span", { class: "badge ok" }, el("span", { class: "ico" }, "✓"), "compatible"), " ", facts.filter(Boolean).join(" · ")];
 }
+function watchCheck(id, onStep) {
+  let busy = true;
+  (async () => {
+    while (busy) {
+      await new Promise((r) => setTimeout(r, 400));
+      const p = await api(`/api/models/check-progress?id=${id}`).catch(() => null);
+      if (busy) onStep(p);
+    }
+  })();
+  return () => { busy = false; };
+}
+async function checkRemote(repo, box) {
+  const id = Math.random().toString(36).slice(2);
+  const t0 = Date.now();
+  const show = (p) => {
+    const secs = Math.round((Date.now() - t0) / 1000);
+    const step = (p && p.step) || "Checking the repository";
+    const count = p && p.total ? ` (${p.done} of ${p.total})` : "";
+    box.replaceChildren(el("div", {}, `${step}${count}… ${secs} s`),
+      p && p.total ? el("div", { class: "meter" }, el("div", { style: `width:${(100 * p.done) / p.total}%` })) : "");
+  };
+  show(null);
+  const stop = watchCheck(id, show);
+  try { return await api("/api/models/check-remote", { body: { repo, check_id: id } }); }
+  finally { stop(); }
+}
 async function startDownload(force) {
   const repo = $("m-repo").value.trim();
   const box = $("m-check");
   if (!repo) return;
+  const listed = ggufCheck && ggufCheck.name === repo && $("m-variant");
+  if (listed && !$("m-variant").value) {
+    $("m-variant-note").className = "error";
+    $("m-variant").focus();
+    return;
+  }
+  const chosen = listed ? { variant: $("m-variant").value, mtp: !!($("m-mtp") && $("m-mtp").checked) } : null;
   box.hidden = false;
-  box.replaceChildren(force ? "Starting the download…" : "Checking the repository…");
+  if (!force && !chosen) {
+    let m;
+    try { m = await checkRemote(repo, box); }
+    catch (e) { box.replaceChildren(el("span", { class: "error" }, e.message)); return; }
+    if (m.kind === "gguf" || !m.ok) {
+      box.replaceChildren(...checkLine(m), m.kind === "gguf" ? ""
+        : el("button", { class: "ghost", onclick: () => startDownload(true) }, "Download anyway"));
+      return;
+    }
+  }
+  box.replaceChildren(`Starting the download${chosen ? ` of ${chosen.variant}` : ""}…`);
   try {
-    const extra = ggufCheck && ggufCheck.name === repo && $("m-variant")
-      ? { variant: $("m-variant").value, mtp: !!($("m-mtp") && $("m-mtp").checked) } : {};
-    await api("/api/downloads", { body: { repo, force, ...extra } });
+    await api("/api/downloads", { body: { repo, force, ...(chosen || {}) } });
     ggufCheck = null;
     $("m-repo").value = "";
     box.hidden = true;
     renderDownloads();
   } catch (e) {
-    box.replaceChildren(el("span", { class: "error" }, e.message), " ",
-      el("button", { class: "ghost", onclick: () => startDownload(true) }, "Download anyway"));
+    box.replaceChildren(el("span", { class: "error" }, e.message));
   }
 }
 $("btn-download").addEventListener("click", () => startDownload(false));
@@ -1308,8 +1354,7 @@ $("btn-check").addEventListener("click", async () => {
   const box = $("m-check");
   if (!repo) return;
   box.hidden = false;
-  box.replaceChildren("Checking the repository…");
-  try { box.replaceChildren(...checkLine(await api("/api/models/check-remote", { body: { repo } }))); }
+  try { box.replaceChildren(...checkLine(await checkRemote(repo, box))); }
   catch (e) { box.replaceChildren(el("span", { class: "error" }, e.message)); }
 });
 async function renderDownloads() {

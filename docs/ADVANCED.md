@@ -414,8 +414,9 @@ Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XX
 - A GGUF model folder holds all shards of one variant, plus the `config.json` and the tokenizer files of the Hugging
   Face model (for Qwen4 models, also `encoding_qwen4.py` and the `tokenizer-compat` folder).
 
-In the panel, on **Models**, enter the repository, select **Check**, choose a variant and select **Download**. The
-variant list gives the size of each variant on the GPUs and in host memory, and on how many of your GPUs it fits. The
+In the panel, on **Models**, enter the repository and select **Check** or **Download**. Both show the variants.
+Choose a variant and select **Download**. The variant list gives the size of each variant on the GPUs and in host
+memory, and on how many of your GPUs it fits. The
 panel downloads the variant, the configuration and tokenizer files, and an MTP file when the variant has no MTP layer,
 and makes the model folder. **Recommended models** has GGUF models with a one-click download.
 

@@ -474,3 +474,49 @@ def test_dense_weights_as_q8_0_blocks(tmp_path, monkeypatch, rows):
     torch.testing.assert_close(got, x.float() @ wq.T, rtol=2e-3, atol=2e-3)
     want = x.float() @ w.float().T
     assert (got - want).norm() / want.norm() < 0.02
+
+
+def test_remote_check_reads_the_headers_of_all_files_or_of_one_variant(tmp_path, monkeypatch):
+    """check_gguf_remote reads the header of each file of a GGUF repository (later shards of a variant in
+    smaller steps) and tells its progress; with only, it reads the files of that variant alone."""
+    import io
+
+    import huggingface_hub
+
+    from seventy.panel import models
+
+    q = random_blocks("Q8_0", 4 * 2, 1)
+    files = {}
+    for v in ("Q8_0", "Q4_K_M"):
+        for i in (1, 2):
+            path = tmp_path / f"{v}-{i}.gguf"
+            write_gguf(path, {"general.architecture": "qwen4exp"},
+                       [(f"blk.{i}.ffn_gate_exps.weight", (32, 4, 2), "Q8_0", q.tobytes())])
+            files[f"{v}/M-{v}-0000{i}-of-00002.gguf"] = path.read_bytes()
+    reads = []
+
+    class Fs:
+        def read_text(self, path):
+            raise FileNotFoundError(path)
+
+        def open(self, path, mode="rb", block_size=0):
+            class F(io.BytesIO):
+                def read(self, n=-1):
+                    reads.append((path, n))
+                    return super().read(n)
+            return F(files[path.split("/", 2)[2]])
+
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", lambda **kw: Fs())
+    info = type("I", (), {"card_data": None})()
+    sizes = {k: len(v) for k, v in files.items()}
+    steps = []
+    full = models.check_gguf_remote("o/m", info, sizes, None, None, None, tell=lambda *a: steps.append(a))
+    assert all(v["arch"] == "qwen4exp" and v["gpu_bytes"] > 0 for v in full.details["variants"])
+    assert steps[-1][1:] == (4, 4)
+    assert {n for p, n in reads if "-00002-of" in p} == {1 << 20}
+    assert {n for p, n in reads if "-00001-of" in p} == {4 << 20}
+    reads.clear()
+    one = models.check_gguf_remote("o/m", info, sizes, None, None, None, only="Q4_K_M")
+    by = {v["name"]: v for v in one.details["variants"]}
+    assert "gpu_bytes" in by["Q4_K_M"] and "gpu_bytes" not in by["Q8_0"] and not by["Q8_0"]["reasons"]
+    assert reads and all("Q4_K_M" in p for p, _ in reads)

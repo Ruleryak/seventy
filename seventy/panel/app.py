@@ -32,6 +32,8 @@ from .telemetry import Telemetry
 
 WEBUI = Path(__file__).parent / "webui"
 BUSY = ("starting", "ready", "stopping")
+CHECK_REUSE = 900.0
+"""Seconds for which a Download uses the result of an earlier check of the same repository."""
 
 
 def default_home() -> Path:
@@ -204,21 +206,47 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return (body.get("endpoint") or p["hf_endpoint"] or os.environ.get("HF_ENDPOINT") or None,
                 body.get("token") or os.environ.get("HF_TOKEN"))
 
-    async def remote_check(body: dict) -> models.ModelInfo:
+    checking: dict[str, dict] = {}
+    checked: dict[tuple, tuple[float, models.ModelInfo]] = {}
+
+    async def remote_check(body: dict, reuse: bool = False, only: str | None = None) -> models.ModelInfo:
+        """models.check_remote of body["repo"]. Its progress is in checking[body["check_id"]] while it runs. A full
+        check is kept for CHECK_REUSE seconds; reuse: give the kept check if there is one. only: if no kept check is
+        given, check only this GGUF variant (such a check is not kept)."""
         endpoint, hf_token = hub_access(body)
+        repo, revision = str(body.get("repo", "")).strip(), body.get("revision") or None
+        key = (repo, revision, endpoint, hf_token)
+        kept = checked.get(key)
+        if reuse and kept and time.monotonic() - kept[0] < CHECK_REUSE:
+            return kept[1]
         inv = await asyncio.to_thread(hardware.inventory)
         gpu_bytes = min((g.memory_total for g in inv.gpus), default=0)
+        cid = str(body.get("check_id") or "")[:64]
+
+        def tell(step: str, done: int, total: int) -> None:
+            if cid:
+                checking[cid] = {"step": step, "done": done, "total": total}
+
         try:
-            return await asyncio.to_thread(models.check_remote, str(body.get("repo", "")), body.get("revision") or None,
-                                           endpoint, hf_token, gpu_bytes, len(inv.gpus))
+            info = await asyncio.to_thread(models.check_remote, repo, revision, endpoint, hf_token, gpu_bytes,
+                                           len(inv.gpus), tell, only)
         except ValueError as e:
             raise HTTPException(400, str(e))
         except Exception as e:
             raise HTTPException(502, f"the repository cannot be checked: {type(e).__name__}: {e}"[:400])
+        finally:
+            checking.pop(cid, None)
+        if only is None:
+            checked[key] = (time.monotonic(), info)
+        return info
 
     @app.post("/api/models/check-remote")
     async def model_check_remote(body: dict):
         return vars(await remote_check(body))
+
+    @app.get("/api/models/check-progress")
+    async def model_check_progress(id: str = ""):
+        return checking.get(id) or {}
 
     @app.post("/api/plan")
     async def make_plan(body: dict):
@@ -324,17 +352,28 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             return downloads.start(repo, None, endpoint, hf_token, adapter=True).to_dict()
         info = None
         if not body.get("force") or body.get("variant"):
-            info = await remote_check(body)
+            info = await remote_check(body, reuse=True, only=body.get("variant") or None)
             if not info.ok and not body.get("force"):
                 raise HTTPException(422, f"seventy cannot serve {info.name}: " + "; ".join(info.reasons))
+        else:
+            endpoint, hf_token = hub_access(body)
+            try:
+                gguf_repo = await asyncio.to_thread(models.remote_is_gguf, str(body.get("repo", "")),
+                                                    body.get("revision") or None, endpoint, hf_token)
+            except Exception:
+                gguf_repo = False
+            if gguf_repo:
+                raise HTTPException(422, f"{body.get('repo')} is a GGUF repository: give the variant to download "
+                                         f"(Check on the Models page lists them)")
         gguf = None
         if info is not None and info.kind == "gguf":
             d = info.details
             variant = next((v for v in d["variants"] if v["name"] == body.get("variant")), None)
             if variant is None:
                 names = ", ".join(v["name"] for v in d["variants"] if not v["reasons"])
-                raise HTTPException(422, f"{info.name} has several GGUF variants ({names}): select Check and "
-                                         f"choose one")
+                raise HTTPException(422, f"{info.name} is a GGUF repository with {len(d['variants'])} variants "
+                                         f"({names}): give the variant to download (Check on the Models page lists "
+                                         f"them)")
             if variant["reasons"]:
                 raise HTTPException(422, f"variant {variant['name']}: " + "; ".join(variant["reasons"]))
             mtp = d.get("mtp_file") if body.get("mtp") and not variant.get("mtp") else None

@@ -66,8 +66,8 @@ class TruncatedHeader(ValueError):
 
 
 class _Header:
-    def __init__(self, buf: memoryview):
-        self.buf, self.pos = buf, 0
+    def __init__(self, buf: memoryview, strings: bool = True):
+        self.buf, self.pos, self.keep = buf, 0, strings
 
     def take(self, fmt: str):
         if self.pos + struct.calcsize("<" + fmt) > len(self.buf):
@@ -83,16 +83,20 @@ class _Header:
         return s
 
     def strings(self, n: int) -> list[str]:
-        """n strings in a row (a string array: a tokenizer vocabulary has hundreds of thousands)."""
+        """n strings in a row (a string array: a tokenizer vocabulary has hundreds of thousands); without
+        self.keep, the strings are skipped and the value is None."""
         buf, pos, end, out = self.buf, self.pos, len(self.buf), []
         for _ in range(n):
-            size = int.from_bytes(buf[pos : pos + 8], "little")
+            if pos + 8 > end:
+                raise TruncatedHeader("the GGUF header ends before its last field (a truncated or partial file)")
+            size = struct.unpack_from("<Q", buf, pos)[0]
             if pos + 8 + size > end:
                 raise TruncatedHeader("the GGUF header ends before its last field (a truncated or partial file)")
-            out.append(str(buf[pos + 8 : pos + 8 + size], "utf-8", "replace"))
+            if self.keep:
+                out.append(str(buf[pos + 8 : pos + 8 + size], "utf-8", "replace"))
             pos += 8 + size
         self.pos = pos
-        return out
+        return out if self.keep else None
 
     def value(self, t: int):
         if t in _VALUE_TYPES:
@@ -113,11 +117,11 @@ class _Header:
         raise ValueError(f"unknown GGUF value type {t}")
 
 
-def read_header(head: bytes) -> tuple[dict, list[tuple[str, tuple[int, ...], str | None]]]:
+def read_header(head: bytes, strings: bool = True) -> tuple[dict, list[tuple[str, tuple[int, ...], str | None]]]:
     """(metadata, [(tensor name, dims, type name or None)]) from the first bytes of a GGUF file (enough of it for
     the header; TruncatedHeader when it is cut off): for files that are not on this machine, such as a repository's
-    files before a download."""
-    h = _Header(memoryview(head))
+    files before a download. Without strings, string arrays (the tokenizer) are skipped and read as None."""
+    h = _Header(memoryview(head), strings)
     if h.take("4s") != b"GGUF":
         raise ValueError("not a GGUF file")
     if h.take("I") != 3:

@@ -323,7 +323,7 @@ In the panel:
 1. Open **Models**. Under **Recommended models**, select **Download** next to a model. What each model needs:
    - Qwen3.8-27B: one 32 GB GPU, or two 16 GB GPUs.
    - Qwen3.6-35B-A3B: one 32 GB GPU, or two 16 GB GPUs without the vision tower or with 2 streams.
-   - Qwen4-35B-A3B: one 32 GB GPU and 12 GB of free host memory.
+   - Qwen4-35B-A3B: one 32 GB GPU, and 21 GB of free host memory (NVFP4) or 12 GB (UD-Q4_K_XL GGUF).
    - Qwen3.8 Flash-Next: four 32 GB GPUs (its Coder release: one).
 
    When the download is done, the list shows **installed, ready to use**. To use a DFlash2 drafter, also select
