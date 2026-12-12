@@ -178,7 +178,8 @@ The wheel is `dist/seventy-<version>-py3-none-manylinux_2_28_x86_64.whl`. It con
 - The CUDA sources are in `csrc/`. `csrc/seventy.h` declares the C functions. Each returns 0 or an error code.
 - Python loads the library with `ctypes` (`seventy/ops/_lib.py`). To test another build of the library, set
   `SEVENTY_KERNELS_LIB` to its path.
-- Each kernel has a PyTorch reference in `seventy/ops/reference.py`, and a test in `tests/` that compares the two.
+- Each kernel has a test in `tests/` that compares it with a PyTorch reference: most references are in
+  `seventy/ops/reference.py`, the others in the tests or in the modules (for example `seventy/engine/penalties.py`).
 - For profiling, build with line information: add `--config-settings=cmake.define.SEVENTY_LINEINFO=ON` to the
   install command.
 
@@ -216,7 +217,7 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_MXFP8_ROWS` | `1` | `0` loads MXFP8 modules as FP16 (exact) instead of FP8 with one scale per row |
 | `SEVENTY_SPEC_ROW_BUDGET` | a number of rows | Rows of a speculative step before each sequence verifies fewer drafts (default 32; `0`: every sequence verifies the whole drafter block) |
 | `SEVENTY_HC_SPLIT` | `0` | Hyper-connections without the sliced first product |
-| `SEVENTY_DENSE_WK_SPLIT` | `0` | Narrow FP16 GEMMs (fewer than 3200 columns, at most 16 rows) without the k split over blocks |
+| `SEVENTY_DENSE_WK_SPLIT` | `0` | Narrow FP16 GEMMs (fewer than 3200 columns, at most 64 rows) without the k split over blocks |
 | `SEVENTY_INDEXER_SIDE` | `0` | The indexer of each attention layer on the main stream (not beside the QKV product) |
 | `SEVENTY_SIDE_STREAM` | `0` | The shared expert of each MoE layer on the main stream (not beside the routed experts) |
 | `SEVENTY_PARALLEL_PARTS` | `0` | The parts of a GGUF projection one after the other (not side by side) |

@@ -201,6 +201,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                       "set Experts in host memory to 0")
     if not 0 <= offload <= 0.95:
         errors.append("Experts in host memory is a share from 0 to 95 %")
+    if offload and s.gguf_int8:
+        errors.append("Experts in host memory work with the exact GGUF products only; turn off GGUF products with "
+                      "8-bit activations")
     if errors:
         return out
     known = {g.id: g for g in inv.gpus}

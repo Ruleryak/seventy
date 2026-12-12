@@ -141,7 +141,7 @@ def test_host_tier_size_splits_the_memory_over_ranks_slots_and_blocks(monkeypatc
     assert memory.host_tier(0.1, True, 1, 1 << 20, 64 << 20, 10**6) == (0, 0)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_model_cache_moves_blocks_and_slots_to_the_host_and_back(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("no GPU")
@@ -178,6 +178,8 @@ def test_model_cache_moves_blocks_and_slots_to_the_host_and_back(device):
         assert torch.equal(t.select(d, 2), b.select(d, 2)) and not t.select(d, 0).any()
 
 
+@pytest.mark.model
+@pytest.mark.gpu
 def test_engine_second_turn_from_the_host_matches_the_gpu_hit(model_path):
     """A conversation's second turn gives the same tokens and log-probabilities when its first turn comes back from
     the host tier as when it is still on the GPU (the same data, the same steps)."""

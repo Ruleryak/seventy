@@ -46,7 +46,7 @@ Other architectures are added as new model modules. The engine core does not ass
 | `seventy/checkpoint.py` | safetensors index, tensor lookup, slices for tensor parallel. |
 | `seventy/split.py` | How tensor parallel divides heads, the MLP and the vocabulary over the GPUs, also when they do not divide evenly. |
 | `seventy/nvfp4.py` | The NVFP4 format: unpack, dequantize, and the layout our GEMM kernels read. |
-| `seventy/ops/` | One Python function per operation. Each has a PyTorch reference implementation (`reference.py`) and a kernel path. CPU tensors always use the reference. |
+| `seventy/ops/` | One Python function per operation, with a kernel path. Most have a PyTorch reference in `reference.py`; the others are checked against PyTorch definitions in their tests. CPU tensors always use the reference. |
 | `seventy/model/` | Model definitions: the text models (`qwen3_5.py`, `qwen4_exp.py`), the mixture-of-experts MLP, the vision tower, the DFlash2 drafter, the MTP drafters. |
 | `seventy/engine/` | Scheduler, KV and state cache, model runner, sampler, speculative decoding, workers. |
 | `seventy/api/` | HTTP server, chat template, tool-call and reasoning parsers. |
@@ -77,7 +77,8 @@ API server process ──requests/tokens──────┘
 
 ## Control panel
 
-`seventy panel` (default 127.0.0.1:8270) does not load PyTorch, so it runs while the engine is stopped.
+`seventy panel` (default 127.0.0.1:8270) loads PyTorch only to check an expert profile file, so it runs while the
+engine is stopped.
 
 - Home folder: `$XDG_STATE_HOME/seventy` (else `~/.local/state/seventy`, or `--home`), mode 700. It holds the
   settings, one run folder per start (`runs/<time>/`, with the settings and the engine log), error reports,
@@ -219,8 +220,9 @@ The planner and the engine use one memory model. Per GPU:
 
 ## Correctness
 
-- Every kernel has a PyTorch reference in `seventy/ops/reference.py`. Kernel tests compare against it on small
-  shapes that use little GPU memory.
+- Most kernels have a PyTorch reference in `seventy/ops/reference.py`; the MoE, QSA, hyper-connection, PLE, GGUF,
+  top-k and penalty kernels are checked against PyTorch definitions in their tests or modules. Kernel tests compare
+  against them on small shapes that use little GPU memory.
 - Model tests compare the full model against the `transformers` implementation (test dependency only) on the
   CPU, and against the output of a known-good server.
 - Exactness proofs use one stream, where the engine is deterministic. With more streams, compare against a rerun

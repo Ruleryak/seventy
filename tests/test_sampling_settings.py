@@ -83,3 +83,21 @@ def test_thinking_budget_and_penalty_window_reach_chat_requests(tmp_path):
     assert closing_tokens(None, Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")), "a") == ((), -1)
     g = request_sampling({"thinking_budget": 8192, "penalty_window": 64}, {"thinking_budget": 4096})
     assert g["thinking_budget"] == 4096 and g["penalty_window"] == 64
+
+
+def test_engine_command_takes_a_thinking_budget_and_a_window(tmp_path, monkeypatch):
+    """`seventy engine --thinking-budget N --penalty-window M` starts (the server sets the closing tokens of each
+    chat request later) and passes both on as sampling settings; a negative budget stops it."""
+    import seventy.__main__ as cli
+    from seventy.api import server
+    from test_panel import hub_config
+
+    (tmp_path / "config.json").write_text(json.dumps(hub_config()))
+    monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
+    got = {}
+    monkeypatch.setattr(server, "run", lambda cfg, host, port: got.setdefault("cfg", cfg))
+    args = ["engine", "--model", str(tmp_path), "--generation-config", "vllm"]
+    assert cli.main(args + ["--thinking-budget", "16384", "--penalty-window", "64"]) == 0
+    assert got["cfg"].sampling == {"thinking_budget": 16384, "penalty_window": 64}
+    assert cli.main(args + ["--thinking-budget", "-1"]) == 1
+    assert cli.main(args + ["--penalty-window", "-5"]) == 1

@@ -331,14 +331,15 @@ In the panel:
 2. Open **Start**, select the model and the GPUs, review the memory plan, and select **Start engine**.
 
 The Start page selects a downloaded DFlash2 drafter that fits the model, else the MTP layer of the model (no
-download). You can change it or select **None**. See
+download). The RadixArk drafter for Qwen4 is the default only for `RadixArk/Qwen4-35B-A3B-NVFP4`. You can change it
+or select **None**. See
 [Draft with the MTP layer of the model](docs/ADVANCED.md#draft-with-the-mtp-layer-of-the-model).
 
 To download another model, enter its Hugging Face repository under **Download from Hugging Face** and select
 **Check**. The panel tells you if seventy can serve the model and on how many of your GPUs it fits. For a GGUF
 repository, it lists the variants.
 
-**Options** on the Start page has every engine option. The **?** next to each one tells what it changes.
+**Options** on the Start page has most engine options. The **?** next to each one tells what it changes.
 
 The **Start** page shows the GPUs and their NVLink links, the model, the drafter and the memory plan:
 

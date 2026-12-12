@@ -122,6 +122,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
     if args.gguf_int8:
+        if args.expert_offload:
+            print("seventy: --expert-offload works with the exact GGUF products only; leave out --gguf-int8",
+                  file=sys.stderr)
+            return 1
         os.environ["SEVENTY_GGUF_INT8"] = "1"
     if args.dense_q8:
         os.environ["SEVENTY_DENSE_Q8"] = "1"
@@ -183,7 +187,9 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy: no generation_config.json in {args.generation_config}", file=sys.stderr)
         return 1
     try:
-        SamplingParams(**sampling).check()
+        if (sampling.get("thinking_budget") or 0) < 0:
+            raise ValueError("thinking_budget must not be negative")
+        SamplingParams(**{k: v for k, v in sampling.items() if k != "thinking_budget"}).check()
     except ValueError as e:
         print(f"seventy: {e}", file=sys.stderr)
         return 1
@@ -243,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--host", default="127.0.0.1")
     eng.add_argument("--port", type=int, default=8000)
     eng.add_argument("--api-key", help="require this key (also SEVENTY_API_KEY)")
-    eng.add_argument("--gpus", help="GPU ids to use, for example 0,1,2,3 (default: all visible)")
+    eng.add_argument("--gpus", help="GPU ids to use, for example 0,1,2,3 (default: 0, one GPU)")
     eng.add_argument("--tensor-parallel", type=int, help="GPUs to split the model over (default: the number of --gpus)")
     eng.add_argument("--max-model-len", type=int,
                      help="longest context (default and limit: the model's, times --yarn-factor with it)")
@@ -259,9 +265,9 @@ def main(argv: list[str] | None = None) -> int:
                           "Looped-Qwen3.8-27B and 2 for Looped-Qwen3.8-Flash-Next; 1: the model as it is)")
     eng.add_argument("--max-num-seqs", type=int, default=8)
     eng.add_argument("--expert-offload", type=float, default=0.0,
-                     help="share (0 to 1) of each GPU's routed experts (NVFP4 mixture-of-experts models) kept in "
-                          "pinned host memory: frees GPU memory for the KV cache or for a model that does not fit. "
-                          "The most used experts stay on the GPU, and a few GPU slots per layer take turns holding "
+                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models with NVFP4 or GGUF "
+                          "experts; not with --gguf-int8) kept in pinned host memory: frees GPU memory for the KV "
+                          "cache or for a model that does not fit. The most used experts stay on the GPU, and a few GPU slots per layer take turns holding "
                           "the others; decoding is slower when the router picks experts that are in host memory")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
@@ -294,7 +300,8 @@ def main(argv: list[str] | None = None) -> int:
                      help="do not load the vision tower: text only (requests with images or videos are refused), and "
                           "its GPU memory goes to the KV cache")
     eng.add_argument("--cache-entries", type=int, default=0,
-                     help="prefix-cache entries (state slots) besides the running streams (default: three per stream)")
+                     help="prefix-cache entries (state slots) besides the running streams (default: three per stream, "
+                          "down to one when they would take more than a tenth of the memory)")
     eng.add_argument("--host-cache-gib", type=float, default=None,
                      help="host memory (GiB, all GPUs together) for prefix-cache entries that leave the GPUs, so "
                           "that they come back instead of being computed again (default: a quarter of the "
@@ -333,10 +340,11 @@ def main(argv: list[str] | None = None) -> int:
     pan = sub.add_parser("panel", help="the control panel: start, watch and stop the engine from a browser")
     pan.add_argument("--host", default="127.0.0.1", help="0.0.0.0 opens the panel to the network")
     pan.add_argument("--require-token", action="store_true",
-                     help="every request needs the UI token, which the panel prints in its URL (for a network that "
+                     help="every API request needs the UI token, which the panel prints in its URL (for a network that "
                           "other people use)")
     pan.add_argument("--port", type=int, default=8270)
-    pan.add_argument("--home", help="settings, logs and history (default: $XDG_STATE_HOME/seventy)")
+    pan.add_argument("--home", help="settings, logs and history (default: $SEVENTY_HOME, else "
+                     "$XDG_STATE_HOME/seventy, else ~/.local/state/seventy)")
     pan.set_defaults(fn=cmd_panel)
     args = parser.parse_args(argv)
     return args.fn(args)

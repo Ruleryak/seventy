@@ -7,8 +7,8 @@ downloads, network access, and the panel as a service.
 
 - Linux x86_64 with glibc 2.28 or later, for example Ubuntu 20.04, Debian 11 or RHEL 8, or later. The release notes
   list the systems that each release was tested on.
-- 1, 2, 3 or 4 NVIDIA V100 or V100S GPUs (16 GB or 32 GB). Other GPUs are not supported.
-  - On a machine with more GPUs, choose up to 4 with `--gpus`. For 3 GPUs, see [Three GPUs](#three-gpus).
+- 1, 2, 3 or 4 NVIDIA V100 or V100S GPUs (16 GB or 32 GB), or 8 (not tested). Other GPUs are not supported.
+  - On a machine with more GPUs, choose the GPUs with `--gpus`. For 3 GPUs, see [Three GPUs](#three-gpus).
   - With more than one GPU, NVLink is recommended. Without NVLink or PCIe peer-to-peer access, every all-reduce goes
     through NCCL, which is slower. `seventy info` shows the peer access that the driver reports. The engine checks
     the peer writes when it starts, and uses NCCL if they fail.
@@ -81,7 +81,7 @@ For a browser on another computer:
 ```
 
 Open the printed URL. Anyone who can reach the port can use the panel. On a shared network, add `--require-token`:
-each request then needs the token in the printed URL, so keep that URL secret. The panel token and the engine's API
+each API request then needs the token in the printed URL, so keep that URL secret. The panel token and the engine's API
 key are separate.
 
 The panel downloads models, makes the memory plan, starts and stops the engine, and shows speed, cache use and GPU
@@ -174,9 +174,10 @@ The 27B model has 4 KV heads, so on 3 GPUs each GPU keeps 2 of them. The results
 
 ### One GPU
 
-On one GPU, the stream states take a large part of the memory: about 147 MiB for each stream of the 27B model, four
-times that with the prefix cache. One stream gives about three times the KV cache of the default 8 streams. The memory
-plan of the panel gives the size for your settings.
+On one GPU, the stream states take a large part of the memory: about 147 MiB for each stream of the 27B model, and
+the prefix cache keeps up to 3 more states for each stream (fewer when they would take more than a tenth of the
+memory, see `--cache-entries`). Fewer streams give a larger KV cache. The memory plan of the panel gives the size for
+your settings.
 
 ```bash
 ~/seventy-env/bin/seventy engine \
@@ -187,15 +188,16 @@ plan of the panel gives the size for your settings.
 
 ## Tune the engine
 
-The **Options** of the panel's **Start** page have a control and a help text for each of these options. For the
-engine command, add them to the command line.
+The **Options** of the panel's **Start** page have a control and a help text for most of these options (not for
+`--generation-config` and `--tensor-parallel`; the drafter and its options are under **2. Model**). For the engine
+command, add them to the command line.
 
 | Option | Default | Effect |
 |---|---|---|
-| `--max-num-seqs` | `8` | The requests that run at the same time (streams). Each stream keeps a state in GPU memory, and the prefix cache keeps 3 more for each stream. Fewer streams give a larger KV cache. |
+| `--max-num-seqs` | `8` | The requests that run at the same time (streams). Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
 | `--max-model-len` | the model's limit (262,144 tokens) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
-| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4 or GGUF experts: the share (0 to 0.95) of each GPU's routed experts that stays in host memory. See [docs/MOE.md](MOE.md). |
+| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4 or GGUF experts: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. See [docs/MOE.md](MOE.md). |
 | `--expert-profile` | the model's built-in profile | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
 | `--activation-reserve` | measured at start | GPU memory (GiB) kept free for activations and CUDA graphs. The log shows the measured value (`keeping ... GiB free on each GPU`). A smaller `--prefill-budget` or `--max-image-pixels`, or `--no-vision`, makes it smaller. |
@@ -207,7 +209,7 @@ engine command, add them to the command line.
 | `--dense-q8` | off | Keeps the dense BF16 and FP16 weights (and a BF16 output head) in 8-bit blocks (Q8_0). This halves their GPU memory, which goes to the KV cache, and decodes one or a few streams faster. The output can change a little. Example: `RadixArk/Qwen4-35B-A3B-NVFP4` on one 32 GB GPU has 327,000 KV tokens without it and 539,000 with it. |
 | `--gguf-int8` | off | GGUF models: multiplies the weights with activations rounded to 8 bits, as llama.cpp does. Faster on some shapes; the output can change a little. |
 | `--host-cache-gib` | a quarter of the free RAM | Host memory (GiB, all GPUs together) for prefix-cache entries that leave the GPUs and for requests that wait for memory. A conversation that comes back is copied back to the GPUs instead of read again. `0` turns it off. The engine locks this memory while it runs. Under a memory limit (cgroup v1 or v2, for example a container's), the free RAM is the part of the limit that is not in use. |
-| `--no-prefix-cache` | the prefix cache is on | Stops the reuse of earlier prompt text (a system prompt, earlier turns of a chat). This frees the 3 extra states for each stream, but repeated prompt text is read again. |
+| `--no-prefix-cache` | the prefix cache is on | Stops the reuse of earlier prompt text (a system prompt, earlier turns of a chat). This frees the extra states of the prefix cache, but repeated prompt text is read again. |
 | `--prefill-budget` | `8192` | The prompt tokens in one engine step. A smaller value needs less activation memory and reads long prompts more slowly. |
 | `--no-cuda-graphs` | CUDA graphs are on | Runs without CUDA graphs. Decoding is slower. Use it only to find a problem. |
 | `--no-vision` | the vision tower is on | Does not load the vision tower. The engine reads text only and refuses images and videos. The vision weights' memory goes to the KV cache (about 0.9 GiB for the 27B model, divided over the GPUs). |
@@ -269,7 +271,7 @@ tokens per step** is the same as `--mtp-tokens`. If the model has no MTP layer, 
 
 A loop adapter runs the middle (core) layers of the model more than once for each token, with small trained layers
 between the passes. Tokens are slower, and each extra pass keeps its own KV cache and state, so the KV cache holds
-fewer tokens. One pass is the model as it is (except LoopUS, which also changes the first pass).
+fewer tokens. One pass is the model as it is.
 
 seventy downloads only the adapter files:
 

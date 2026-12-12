@@ -7,9 +7,9 @@ seventy serves three mixture-of-experts models:
 - Qwen4-35B-A3B (`Qwen4MoeForConditionalGeneration`): the Flash-Next architecture with 256 experts, 8 per token,
   3B active parameters.
 
-The **Models** page of the panel has recommended checkpoints with a one-click download. Every option of this page is
-also in **Options** on the **Start** page. The commands below use the environment of the
-[quickstart](../README.md#quickstart).
+The **Models** page of the panel has recommended checkpoints with a one-click download. The engine options of this
+page (not the environment variables) are also in **Options** on the **Start** page. The commands below use the
+environment of the [quickstart](../README.md#quickstart).
 
 ## Checkpoints
 
@@ -107,9 +107,9 @@ You can run each download again: `hf download` skips the files that it has.
 
 ### DFlash2 or MTP
 
-`RadixArk/Qwen4-35B-A3B-Dflash2` drafts a block of 7 tokens. It is faster than the MTP layer for code and math, and
-slower for chat, tool calls and other languages. When it is downloaded, the panel selects it by default only for
-`RadixArk/Qwen4-35B-A3B-NVFP4`; for the other Qwen4 checkpoints it selects the MTP layer.
+`RadixArk/Qwen4-35B-A3B-Dflash2` drafts 7 tokens per step (a block of 8). It is faster than the MTP layer for code
+and math, and slower for chat, tool calls and other languages. When it is downloaded, the panel selects it by default
+only for `RadixArk/Qwen4-35B-A3B-NVFP4`; for the other Qwen4 checkpoints it selects the MTP layer.
 
 Tokens per second of 4 streams (DFlash2 / MTP), seventy 1.9.2, the model's sampling settings, 32 prompts of each
 kind, thinking off unless noted:
@@ -145,7 +145,8 @@ Flash-Next is trained for 262,144 tokens. `--yarn-factor 2` doubles the context 
 ones too):
 
 ```bash
-~/seventy-env/bin/seventy engine --model nvidia/Qwen3.8-Flash-Next-FP4-Local --yarn-factor 2 --max-model-len 524288
+~/seventy-env/bin/seventy engine --model nvidia/Qwen3.8-Flash-Next-FP4-Local --gpus 0,1,2,3 --yarn-factor 2 \
+  --max-model-len 524288
 ```
 
 On 4 GPUs, the two GPUs that share a KV head keep half of its tokens each, so the KV cache holds about 1.8 times the
@@ -214,7 +215,8 @@ the GPUs.
   most misses. Decoding gets slower as the share grows. Flash-Next on four 16 GB GPUs needs about 60 % of its experts
   in host memory.
 - `--expert-profile FILE` places the experts by FILE and adds the counts of the run to FILE when the engine stops.
-  Run once without offload to learn the profile of your work, then use it with offload:
+  Run once without offload to learn the profile of your work, then use it with offload (GGUF experts: the counts
+  come only from runs with offload):
 
   ```bash
   ~/seventy-env/bin/seventy engine --model nvidia/Qwen3.8-Flash-Next-FP4-Local --gpus 0,1,2,3 \

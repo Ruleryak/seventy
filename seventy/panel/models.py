@@ -133,6 +133,7 @@ def check(path: str | Path) -> ModelInfo:
         try:
             cfg = load_config(p)
             info.details["moe"] = cfg.text.is_moe
+            info.details["experts"] = cfg.text.num_experts if cfg.text.is_moe else 0
             info.details["offload"] = can_offload(cfg, p)
         except (OSError, ValueError):
             pass
@@ -557,7 +558,7 @@ RECOMMENDED_DRAFTERS = (
     {"key": "dflash2-qwen4-35b-a3b", "flavor": "DFlash2 drafter", "kind": "for Qwen4-35B-A3B",
      "repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "variant": None, "size": 0.79e9,
      "needs": "its 0.8 GB of weights are split over the GPUs",
-     "about": "drafts a block of 8 tokens at a time for RadixArk/Qwen4-35B-A3B-NVFP4 (the target its card names): "
+     "about": "drafts 7 tokens per step (a block of 8) for RadixArk/Qwen4-35B-A3B-NVFP4 (the target its card names): "
               "faster than the MTP layer for code and math, slower for chat, tool calls and other languages",
      "default_with": ("RadixArk/Qwen4-35B-A3B-NVFP4",),
      "note": "This drafter is faster than the MTP layer for code and math, and slower for chat, tool calls and other "

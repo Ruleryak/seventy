@@ -570,7 +570,7 @@ slider("f-images", { min: 0, max: 64, label: "Images per request" });
 slider("f-videos", { min: 0, max: 16, label: "Videos per request" });
 slider("f-pixels", { min: 262144, max: 16777216, step: 262144, empty: "max", autoText: "Model limit", label: "Largest image" });
 slider("f-maxtok", { min: 0, max: 65536, step: 256, empty: "min", autoText: "No limit", label: "Default reply limit" });
-slider("f-entries", { min: 1, max: 8, label: "Saved prompts per stream" });
+slider("f-entries", { min: 0, max: 8, empty: "min", autoText: "Automatic", label: "Saved prompts per stream" });
 slider("f-hostcache", { min: 0, max: 128, empty: "min", autoText: "Off", label: "Prefix cache in host memory" });
 slider("f-temp", { min: 0, max: 2, step: 0.05, label: "Temperature" });
 slider("f-topp", { min: 0.05, max: 1, step: 0.01, empty: "max", autoText: "Off", label: "Top-p" });
@@ -648,7 +648,7 @@ async function loadStart() {
   if ("vision" in s) wantVision = s.vision !== false;
   if ("expert_offload" in s) $("f-offload").value = Math.round((s.expert_offload || 0) * 100);
   if (!s.yarn_factor || s.yarn_factor <= 1) $("f-yarn").value = "";
-  $("f-entries").value = s.cache_entries ? Math.min(8, Math.max(1, Math.round(s.cache_entries / (s.max_num_seqs || 8)))) : 3;
+  $("f-entries").value = s.cache_entries ? Math.min(8, Math.max(1, Math.round(s.cache_entries / (s.max_num_seqs || 8)))) : "";
   hostCacheState(s.host_cache_gib);
   keyState();
   if ($("f-profile").value.trim()) checkProfile();
@@ -869,8 +869,8 @@ function hostCacheState(saved) {
 /* The prefix cache keeps 3 earlier prompts per stream by default (cache_entries 0); another count per stream is
    sent as the total besides the running streams. */
 function entriesSetting() {
-  const per = Math.min(8, Math.max(1, +$("f-entries").value || 3));
-  return per === 3 ? 0 : per * (+$("f-seqs").value || 8);
+  if ($("f-entries").value === "") return 0;
+  return Math.min(8, Math.max(1, +$("f-entries").value)) * (+$("f-seqs").value || 8);
 }
 
 /* The expert profile file: only a path that the panel checked for this model is used (a file that is not a profile
@@ -932,7 +932,7 @@ const TIPS = {
     "How much of a new prompt the engine reads in one step. Larger values read long prompts faster.",
     "The engine keeps memory free for one step of this size, so smaller values leave a bigger KV cache, and the replies of the other streams keep flowing more smoothly while a long prompt loads. The default suits most uses."],
   ngram: ["N-gram table (Qwen4)",
-    "Qwen4 models look up rows of a large n-gram table (11 to 21 GB) for every token. The GPUs never hold it. Copy in host memory reads the table once when the model loads and keeps it in pinned memory: the fastest, but it needs that much free memory. Read from the file as used reads only the rows that requests need; the system keeps them in its cache while memory is free. Stream from the file reads the rows for each step and keeps almost nothing in memory: the slowest, for machines with little memory; a fast NVMe disk helps. Automatic copies the table when it takes at most half of the free memory, else reads it from the file as used."],
+    "Qwen4 models look up rows of a large n-gram table (11 to 41 GB) for every token. The GPUs never hold it. Copy in host memory reads the table once when the model loads and keeps it in pinned memory: the fastest, but it needs that much free memory. Read from the file as used reads only the rows that requests need; the system keeps them in its cache while memory is free. Stream from the file reads the rows for each step and keeps almost nothing in memory: the slowest, for machines with little memory; a fast NVMe disk helps. Automatic copies the table when it takes at most half of the free memory, else reads it from the file as used."],
   kv: ["KV cache format",
     "The KV cache is the model's memory of each conversation. INT8 stores it in half the memory of FP16, so it holds about twice as many tokens (longer contexts or more streams), with a very small effect on the answers.",
     "Choose FP16 only if you need the exact values and have memory to spare."],
@@ -949,7 +949,7 @@ const TIPS = {
   offload: null,
   mtp: ["MTP draft tokens per step",
     "How many tokens the model's MTP layer guesses ahead in each step. The model then checks all the guesses in one step and keeps the ones it agrees with, so a step can make several tokens.",
-    "More guesses help when the text is predictable (code, quoted text) and cost a little time when they are rejected. The default, 4, suits most uses."],
+    "More guesses help when the text is predictable (code, quoted text) and cost a little time when they are rejected. The default (4; 3 for Qwen4-35B-A3B) suits most uses."],
   mtpexperts: ["MTP drafter's experts",
     "The MTP layer of a GGUF mixture-of-experts model has its own experts. 2-bit stores them in about a quarter of the memory of 8 bits: Flash-Next's MTP layer then takes 0.7 GB of GPU memory instead of 1.7 GB, which leaves more room for the model's own experts and the KV cache.",
     "The answers do not change: the model checks every guess. With 2-bit experts a few more guesses can be rejected. On one GPU, 2-bit is usually faster overall."],
@@ -1000,7 +1000,7 @@ const TIPS = {
     "Set a limit if your apps do not send max_tokens and you want to stop replies that run on, for example 8192."],
   entries: ["Prefix cache entries",
     "How many earlier prompts (with their replies) the prefix cache keeps for each stream, besides the prompts that run now. A new request that starts with one of them reads it from the cache instead of computing it again.",
-    "Each entry takes one state slot of GPU memory (as a stream does). More entries help when many different long prompts come back often; fewer leave a bigger KV cache."],
+    "Each entry takes one state slot of GPU memory (as a stream does). More entries help when many different long prompts come back often; fewer leave a bigger KV cache. Automatic (the left end of the slider): 3 for each stream, fewer (down to 1) when they would take more than a tenth of the memory and the prefix cache in host memory is on."],
   hostcache: ["Prefix cache in host memory",
     "Prompts that the prefix cache must take off the GPUs (when the KV cache is full, or when there are more conversations than saved prompts) move to the computer's RAM instead of being dropped, and so does a stream that has to wait for memory. When the conversation comes back, the GPU copies its prompt back in a fraction of a second instead of reading it again, which takes minutes for long prompts.",
     "It starts at a quarter of the RAM that is free. The engine locks this RAM while it runs, so other programs cannot use it."],
@@ -1027,13 +1027,13 @@ const TIPS = {
     "Turn it off only to look for a problem: the engine then starts a little sooner, but decodes much more slowly."],
   prefix: ["Prefix cache",
     "Keeps the start of recent prompts, for example a system prompt, the earlier turns of a chat or an agent's list of tools. The next request that starts the same way skips reading that part again, so its reply starts much sooner.",
-    "It keeps 3 more states for each stream in GPU memory. Turn it off for a bigger KV cache if every prompt is different."],
+    "It keeps up to 3 more states for each stream in GPU memory. Turn it off for a bigger KV cache if every prompt is different."],
 };
 
 function offloadTip() {
   const m = currentModel(), d = (m && m.details) || {};
   if (!d.offload) return ["Experts in host memory", d.moe
-    ? "This model's experts cannot stay in host memory yet (only NVFP4 experts can), so this option does nothing."
+    ? "This model's experts cannot stay in host memory yet (only NVFP4 and GGUF experts can), so this option does nothing."
     : "Only mixture-of-experts models have experts. This model is dense, so this option does nothing."];
   return ["Experts in host memory",
     "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones, by the model's expert profile. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it (for example Flash-Next on 16 GB cards).",
@@ -1285,7 +1285,7 @@ function ggufChooser(m) {
   return [el("span", { class: "badge ok" }, el("span", { class: "ico" }, "✓"), "compatible"), " ",
     `GGUF files of ${d.architecture || "the model"} · configuration and tokenizer from ${d.base_model} · ${d.vision ? `images and video (vision projector ${d.mmproj_file.file})` : "text only (the repository has no vision projector file)"}`,
     el("label", {}, "Variant (quantization)", sel), mtpBox,
-    el("div", { class: "note" }, `Download gets the chosen variant, the base model's configuration and tokenizer files${d.vision ? ", the vision projector file" : ""} and the MTP file, and makes a model folder for them.`),
+    el("div", { class: "note" }, `Download gets the chosen variant, the base model's configuration and tokenizer files${d.vision ? ", the vision projector file" : ""}${d.mtp_file ? " and, if the box is ticked and the variant has no MTP layer, the MTP file" : ""}, and makes a model folder for them.`),
     el("div", { class: "note", id: "m-variant-note" }, "Choose a variant, then select Download.")];
 }
 function checkLine(m) {

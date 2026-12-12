@@ -5,7 +5,7 @@ import torch
 
 from seventy import pinned
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")]
 
 
 def test_exact_page_locked_memory_that_copies_and_outlives_its_first_tensor():
