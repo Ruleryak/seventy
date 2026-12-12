@@ -519,6 +519,7 @@ const field = {
   prefill_budget: "f-prefill", kv_cache_dtype: "f-kv", max_images_per_request: "f-images", max_videos_per_request: "f-videos",
   max_image_pixels: "f-pixels", served_model_name: "f-name", host: "f-host", port: "f-port", api_key: "f-key",
   yarn_factor: "f-yarn", activation_reserve: "f-reserve", max_tokens_default: "f-maxtok",
+  penalty_window: "f-penwin", thinking_budget: "f-thinkbudget",
   expert_profile: "f-profile", mtp_experts: "f-mtpx",
 };
 
@@ -578,6 +579,8 @@ slider("f-minp", { min: 0, max: 1, step: 0.01, empty: "min", autoText: "Off", la
 slider("f-presence", { min: -2, max: 2, step: 0.05, label: "Presence penalty" });
 slider("f-frequency", { min: -2, max: 2, step: 0.05, label: "Frequency penalty" });
 slider("f-repetition", { min: 0.5, max: 2, step: 0.01, label: "Repetition penalty" });
+slider("f-penwin", { min: 0, max: 4096, step: 32, empty: "min", autoText: "Whole reply", label: "Penalty window" });
+slider("f-thinkbudget", { min: 0, max: 65536, step: 512, empty: "min", autoText: "Off", label: "Thinking budget" });
 
 /* Sampling: the values that each request uses unless it gives its own. The fields show the model's values from its
    generation_config.json (else the value that changes nothing); the panel starts the engine with the values shown.
@@ -846,6 +849,7 @@ function settingsFromForm() {
     yarn_factor: num("f-yarn") > 1 ? num("f-yarn") : null, activation_reserve: num("f-reserve"),
     cache_entries: entriesSetting(), host_cache_gib: num("f-hostcache") || 0, max_tokens_default: num("f-maxtok") || null,
     ...samplingFromForm(),
+    penalty_window: num("f-penwin") || null, thinking_budget: num("f-thinkbudget") || null,
     chat_template_kwargs: templateKwargs(),
     loop_adapter: +$("f-loop").value > 1 && modelAdapter() ? modelAdapter().path : null,
     loop_passes: +$("f-loop").value > 1 && modelAdapter() ? +$("f-loop").value : 1,
@@ -985,6 +989,12 @@ const TIPS = {
   repetition: ["Repetition penalty",
     "For each token of the prompt and the reply, divides a positive logit by this value and multiplies a negative logit by it. 1: off. Above 1, the model repeats less.",
     "Use the model card's value. It counts the prompt too: with a long prompt it makes almost every common token less likely."],
+  penwin: ["Penalty window",
+    "The presence, frequency and repetition penalties count only the last this many tokens of the reply. Whole reply (the left end of the slider): they count the whole reply, as in vLLM and SGLang. llama.cpp counts the last 64 tokens by default. A request's own penalty_window takes the place of this value.",
+    "Over a long reply, penalties that count the whole reply grow until most common words are penalized, and the model can start to list rare words without end. A window keeps the penalty on recent repetition only. In seventy's tests with Qwen4-35B-A3B, 64 ended such word lists soonest, kept repeat loops as rare as the whole reply did, and did not change exact copies of code."],
+  thinkbudget: ["Thinking budget",
+    "When the thinking of a reply reaches this many tokens, the engine ends it: it adds a short sentence and the end tag of the thinking, and the model goes on with its answer or tool call. Off (the left end of the slider): no limit. A request's own thinking_budget takes the place of this value. Only chat requests with thinking on use it.",
+    "It stops thinking that repeats one sentence without end. Set it above the longest thinking that your work needs: in seventy's agent tests with Qwen4-35B-A3B, the thinking of normal replies stayed below 12,000 tokens, so 16,384 is a safe start."],
   maxtok: ["Default reply limit",
     "The most tokens of a reply when a request does not give max_tokens. No limit (the left end of the slider): a reply can go on until the context is full.",
     "Set a limit if your apps do not send max_tokens and you want to stop replies that run on, for example 8192."],

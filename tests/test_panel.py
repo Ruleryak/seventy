@@ -753,6 +753,10 @@ def test_settings_command_has_the_sampling_settings():
         "--temperature": "1", "--top-p": "0.95", "--top-k": "20", "--min-p": "0", "--presence-penalty": "2",
         "--frequency-penalty": "0", "--repetition-penalty": "1"}
     assert Settings.from_dict({"model": "/m", "gpus": [0], "presence_penalty": 1.5}).presence_penalty == 1.5
+    s = Settings(model="/m", gpus=[0], penalty_window=64, thinking_budget=16384)
+    cmd = s.command()
+    assert cmd[cmd.index("--penalty-window") + 1] == "64" and cmd[cmd.index("--thinking-budget") + 1] == "16384"
+    assert "--penalty-window" not in Settings(model="/m", gpus=[0], penalty_window=0).command()
 
 
 def test_model_details_have_the_sampling_of_generation_config():

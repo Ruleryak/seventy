@@ -375,6 +375,9 @@ SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "
                  "repetition_penalty")
 """The sampling settings of the server: the request fields of the OpenAI API (temperature, top_p, presence_penalty,
 frequency_penalty) and of vLLM (top_k, min_p, repetition_penalty)."""
+ENGINE_SAMPLING_KEYS = ("penalty_window", "thinking_budget")
+"""Sampling settings of the server that no generation_config.json gives: the penalty window (llama.cpp's
+penalty_last_n) and the thinking budget (the thinking_budget of Qwen's API). 0 or absent: off."""
 
 
 def generation_sampling(generation: dict | None) -> dict:

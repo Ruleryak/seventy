@@ -13,7 +13,9 @@ Rows beyond the real batch point at the scratch block and slot and are greedy.
 
 Sampling penalties: the model applies each sequence's presence, frequency and repetition penalties to its logits
 before the top k (seventy.engine.penalties), from the counts of its state slot, and the graph adds the accepted
-tokens to those counts. The engine rebuilds a slot's counts before a step when they do not match the sequence.
+tokens to those counts (and takes out the tokens that leave a penalty window). The engine rebuilds a slot's counts
+before a step when they do not match the sequence. Rows that must take a closing token of a thinking budget get
+logits that allow only that token.
 
 Inputs: all but the block tables live in one device buffer per bucket (the graph reads views of it). Rank 0 fills the
 matching pinned host buffer through numpy views and sends its bytes to the other ranks; every rank copies them with
@@ -28,6 +30,7 @@ import numpy as np
 import torch
 
 from .cache import ModelCache
+from .penalties import CLOSE_MAX, NO_FORCE
 from .spec import KMAX, STOP_SLOTS, cut_at_stops, device_accept_top
 from .step import StepInput
 
@@ -83,6 +86,9 @@ class SpecGraphs:
             ("gumbel", (b, self.block - 1, c), torch.float32, 0.0), ("stop", (b, STOP_SLOTS), torch.long, -1),
             ("limit", (b,), torch.long, v), ("presence", (b,), torch.float32, 0.0),
             ("frequency", (b,), torch.float32, 0.0), ("repetition", (b,), torch.float32, 1.0),
+            ("leaving", (b, v), torch.long, -1), ("force_off", (b,), torch.int32, NO_FORCE),
+            ("close", (b, CLOSE_MAX), torch.long, -1), ("close_len", (b,), torch.int32, 0),
+            ("think_end", (b,), torch.long, -1),
         ]
 
     def _inputs(self, b: int) -> dict[str, torch.Tensor]:
@@ -120,8 +126,9 @@ class SpecGraphs:
             max_blocks=0,
         )
         stash: dict = {}
-        self.model.penalty_ctx = self.penalties.context(x["slots"], x["tokens"], blk, x["presence"], x["frequency"],
-                                                        x["repetition"])
+        self.model.penalty_ctx = self.penalties.context(
+            x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],
+            (x["force_off"], x["close"], x["close_len"], x["think_end"]))
         try:
             (pred, vals, idx), cap = self.model.forward(step, self.cache, capture=self.layers, stash=stash, top=KMAX)
         finally:
@@ -138,7 +145,7 @@ class SpecGraphs:
                                        x["min_p"], x["u_accept"], x["u_residual"])
             n = cut_at_stops(n, new, x["stop"], x["limit"])
         self.model.commit(step, self.cache, stash, (n + 1).int())
-        self.penalties.add(x["slots"], new, n + 1)
+        self.penalties.add(x["slots"], new, n + 1, x["leaving"])
         if self.mtp:
             d = self.drafter.after_verify(step, cap[self.layers[0]], new, n, x["starts"], x["tables"], x["delta"],
                                           x["slots"], self.cache)
@@ -178,7 +185,8 @@ class SpecGraphs:
     def pack(self, rows: list[dict]) -> tuple:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
         top_k, top_p, min_p, q, cand, u_accept, u_residual, gumbel, stop (up to STOP_SLOTS ids), limit (most new
-        tokens), presence, frequency, repetition} (host values), table_key (sequence id, blocks epoch) to send only
+        tokens), presence, frequency, repetition, leaving (the tokens that leave the penalty window, one per row),
+        force_off, close, think_end (forced tokens of the thinking budget)} (host values), table_key (sequence id, blocks epoch) to send only
         appended blocks, and rebuild ((prompt or None, output) to set the slot's penalty counts before the step).
         Returns what run_packed takes (and what rank 0 sends to the other ranks): the block tables travel as updates
         of each rank's per-slot tables, whole when a slot's sequence or block list changed, else the appended
@@ -202,6 +210,13 @@ class SpecGraphs:
             views["limit"][i] = min(r.get("limit", v), v)
             for key, neutral in zip(("presence", "frequency", "repetition"), (0.0, 0.0, 1.0)):
                 views[key][i] = r.get(key, neutral)
+            if r.get("leaving") is not None:
+                views["leaving"][i] = r["leaving"][:v]
+            if r.get("close"):
+                views["force_off"][i] = r["force_off"]
+                views["close"][i, : len(r["close"])] = r["close"]
+                views["close_len"][i] = len(r["close"])
+                views["think_end"][i] = r["think_end"]
             for key in ("q", "cand", "u_accept", "u_residual", "gumbel"):
                 val = r.get(key)
                 if val is not None:

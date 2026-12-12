@@ -73,6 +73,8 @@ class Request:
     pen_slot: int | None = None
     pen_len: int = -1
     blocks_epoch: int = 0
+    think_scan: int = 0
+    think_closed: bool = False
 
     def __setattr__(self, name, value):
         """A new blocks list (not an append to the current one) bumps blocks_epoch, so that the spec graphs know

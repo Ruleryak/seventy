@@ -351,23 +351,36 @@ def topk(x: torch.Tensor, k: int, id_offset: int = 0, ids: torch.Tensor | None =
 
 def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Tensor, slots: torch.Tensor,
                     tokens: torch.Tensor | None, rows_per_seq: int, vocab_lo: int, presence: torch.Tensor,
-                    frequency: torch.Tensor, repetition: torch.Tensor) -> None:
+                    frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
+                    force: tuple[torch.Tensor, ...] | None = None) -> None:
     """Repetition, frequency and presence penalties on FP32 logits [rows, width] of the vocabulary shard from
     vocab_lo, in place (seventy.engine.penalties.reference_penalties is the reference). counts int32 and prompt uint8
     [slots, >= width]: per state slot, the times each token is in the output and whether it is in the prompt. slots
     int32 [rows / rows_per_seq]; tokens int64 [rows / rows_per_seq, rows_per_seq] (the newest token and the drafts of
-    each verify block) or None; presence, frequency, repetition FP32 [rows / rows_per_seq]."""
+    each verify block) or None; presence, frequency, repetition FP32 [rows / rows_per_seq]. leaving int64
+    [rows / rows_per_seq, rows_per_seq] or None: the tokens that leave each sequence's penalty window. force:
+    (force_off int32 [B], close int64 [B, C], close_len int32 [B], think_end int64 [B]) or None: forced tokens."""
     rows, width = logits.shape
     if (logits.dtype != torch.float32 or logits.stride(1) != 1 or counts.dtype != torch.int32
             or prompt.dtype != torch.uint8 or counts.stride() != prompt.stride() or counts.stride(1) != 1
             or slots.dtype != torch.int32 or (tokens is not None and (tokens.dtype != torch.long
                                                                        or not tokens.is_contiguous()))):
         raise ValueError("apply_penalties takes FP32 logits, int32 counts, uint8 prompt flags and int32 slots")
+    if leaving is not None and (leaving.dtype != torch.long or not leaving.is_contiguous()):
+        raise ValueError("apply_penalties takes int64 leaving tokens")
+    off = close = close_len = think_end = None
+    if force is not None:
+        off, close, close_len, think_end = force
+        if (off.dtype != torch.int32 or close.dtype != torch.long or close.stride(1) != 1
+                or close_len.dtype != torch.int32 or think_end.dtype != torch.long):
+            raise ValueError("apply_penalties takes int32 force offsets and lengths, int64 close and think_end")
+    ptr = lambda t: t.data_ptr() if t is not None else None
     code = lib().seventy_apply_penalties(logits.data_ptr(), logits.stride(0), rows, width, counts.data_ptr(),
-                                         prompt.data_ptr(), counts.stride(0), slots.data_ptr(),
-                                         tokens.data_ptr() if tokens is not None else None, rows_per_seq, vocab_lo,
-                                         presence.data_ptr(), frequency.data_ptr(), repetition.data_ptr(),
-                                         _stream(logits))
+                                         prompt.data_ptr(), counts.stride(0), slots.data_ptr(), ptr(tokens),
+                                         rows_per_seq, vocab_lo, presence.data_ptr(), frequency.data_ptr(),
+                                         repetition.data_ptr(), ptr(leaving), ptr(off), ptr(close),
+                                         close.stride(0) if close is not None else 1, ptr(close_len),
+                                         ptr(think_end), _stream(logits))
     check("apply_penalties", code)
 
 

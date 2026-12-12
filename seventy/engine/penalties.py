@@ -10,6 +10,14 @@ sequence in the slot (int32 counts) and whether the token is in its prompt (uint
 tokens of the other shards. The engine rebuilds a slot's rows from the request (rebuild) when the slot starts to hold
 a sequence with penalties, or when steps outside the graphs added tokens; the graphs add their own tokens (add). The
 model applies the penalties to its logits between the LM head and the top k (Qwen35TextModel.penalize).
+
+Penalty window (SamplingParams.penalty_window, as llama.cpp's penalty_last_n): the penalties count only the last
+tokens of the output. The slot's counts then hold the window; the host sends the tokens that leave it at each step
+(leaving), which add takes out of the counts and the kernel takes out of the rows of a verify block.
+
+Thinking budget (SamplingParams.thinking_budget): when a request's thinking reaches the budget without its end token,
+the next tokens are the closing tokens (thinking_close). The rows that must take a closing token get logits that
+allow only that token (forced, the same rule on the host and in the kernel).
 """
 
 from __future__ import annotations
@@ -21,9 +29,71 @@ PEN_FIELDS = ("presence", "frequency", "repetition")
 NEUTRAL = (0.0, 0.0, 1.0)
 
 
+CLOSE_MAX = 32
+"""Most closing tokens of a thinking budget (the graphs' close inputs are this wide)."""
+NO_FORCE = 1 << 30
+"""force_off of a sequence that takes no forced token in a step."""
+
+
 def has_penalty(params) -> bool:
     """Whether a request's sampling has a penalty that changes the logits."""
     return params.presence_penalty != 0.0 or params.frequency_penalty != 0.0 or params.repetition_penalty != 1.0
+
+
+def in_graph(params) -> bool:
+    """Whether the graphs change a request's logits: a penalty or a thinking budget."""
+    return has_penalty(params) or params.thinking_budget > 0
+
+
+def windowed(params, output):
+    """The output tokens that a request's penalties count: the last penalty_window of them, or all."""
+    w = params.penalty_window
+    return output[-w:] if w and len(output) > w else output
+
+
+def forced_token(params, output) -> int | None:
+    """The token that a request must take after output (the next closing token of its thinking budget), or None:
+    the thinking reached thinking_budget tokens without the end token, and not all closing tokens are out yet."""
+    n = params.thinking_budget
+    if n <= 0:
+        return None
+    i = len(output) - n
+    if not 0 <= i < len(params.thinking_close) or params.think_end in output[:n]:
+        return None
+    return params.thinking_close[i]
+
+
+def thinking_closed(request) -> bool:
+    """Whether a request's thinking ended by itself before its budget (its end token among the first
+    thinking_budget output tokens); scans only the tokens that are new since the last call."""
+    n = request.params.thinking_budget
+    end = min(len(request.output), n)
+    if not request.think_closed and request.think_scan < end:
+        request.think_closed = request.params.think_end in request.output[request.think_scan : end]
+        request.think_scan = end
+    return request.think_closed
+
+
+def force_inputs(request) -> tuple[int, tuple[int, ...], int]:
+    """(force_off, close, think_end) of a request for a step whose first row predicts output token len(output): the
+    row that takes close[0] (NO_FORCE: none)."""
+    p = request.params
+    if p.thinking_budget <= 0 or thinking_closed(request):
+        return NO_FORCE, (), -1
+    off = p.thinking_budget - len(request.output)
+    if off <= -len(p.thinking_close):
+        return NO_FORCE, (), -1
+    return off, tuple(p.thinking_close), p.think_end
+
+
+def leaving_tokens(params, tokens, length: int, count: int) -> list[int]:
+    """The tokens that leave a request's penalty window while count tokens join after the first length of tokens
+    (its output, then its drafts): tokens[length - window + i] for i < count (-1 before the start, or without a
+    window)."""
+    w = params.penalty_window
+    if not w:
+        return [-1] * count
+    return [tokens[k] if 0 <= (k := length - w + i) < len(tokens) else -1 for i in range(count)]
 
 
 def values(params) -> tuple[float, float, float]:
@@ -64,19 +134,28 @@ class SlotPenalties:
             ids = self.local(torch.from_numpy(np.asarray(prompt, dtype=np.int64)).to(self.device))
             self.prompt[slot][ids] = 1
 
-    def add(self, slots: torch.Tensor, tokens: torch.Tensor, count: torch.Tensor) -> None:
-        """Add the first count[b] tokens of tokens[b] to the counts of slots[b] (CUDA-graph safe)."""
+    def add(self, slots: torch.Tensor, tokens: torch.Tensor, count: torch.Tensor,
+            leaving: torch.Tensor | None = None) -> None:
+        """Add the first count[b] tokens of tokens[b] to the counts of slots[b], and take the first count[b] tokens
+        of leaving[b] (the tokens that leave a penalty window; -1: none) out of them (CUDA-graph safe)."""
         k = tokens.shape[1]
         valid = torch.arange(k, device=tokens.device)[None, :] < count[:, None]
         cols = torch.where(valid, self.local(tokens), torch.full_like(tokens, self.width))
         flat = slots.long()[:, None] * (self.width + 1) + cols
         self.counts.view(-1).scatter_add_(0, flat.view(-1), valid.view(-1).int())
+        if leaving is not None:
+            gone = (torch.arange(leaving.shape[1], device=leaving.device)[None, :] < count[:, None]) & (leaving >= 0)
+            cols = torch.where(gone, self.local(leaving), torch.full_like(leaving, self.width))
+            flat = slots.long()[:, None] * (self.width + 1) + cols
+            self.counts.view(-1).scatter_add_(0, flat.view(-1), -gone.view(-1).int())
 
     def context(self, slots: torch.Tensor, tokens: torch.Tensor | None, rows_per_seq: int, presence: torch.Tensor,
-                frequency: torch.Tensor, repetition: torch.Tensor) -> dict:
-        """What Qwen35TextModel.penalize takes, for the rows of a step (static tensors of a graph)."""
+                frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
+                force: tuple[torch.Tensor, ...] | None = None) -> dict:
+        """What Qwen35TextModel.penalize takes, for the rows of a step (static tensors of a graph). leaving: the
+        tokens that leave each sequence's window before each row; force: (force_off, close, close_len, think_end)."""
         return {"state": self, "slots": slots, "tokens": tokens, "rows_per_seq": rows_per_seq, "presence": presence,
-                "frequency": frequency, "repetition": repetition}
+                "frequency": frequency, "repetition": repetition, "leaving": leaving, "force": force}
 
 
 def apply(logits: torch.Tensor, ctx: dict) -> None:
@@ -85,18 +164,32 @@ def apply(logits: torch.Tensor, ctx: dict) -> None:
 
     s = ctx["state"]
     kernels.apply_penalties(logits, s.counts, s.prompt, ctx["slots"].int(), ctx["tokens"], ctx["rows_per_seq"],
-                            s.lo, ctx["presence"], ctx["frequency"], ctx["repetition"])
+                            s.lo, ctx["presence"], ctx["frequency"], ctx["repetition"], ctx.get("leaving"),
+                            ctx.get("force"))
 
 
 def reference_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Tensor, slots: torch.Tensor,
                         tokens: torch.Tensor | None, rows_per_seq: int, lo: int, presence: torch.Tensor,
-                        frequency: torch.Tensor, repetition: torch.Tensor) -> torch.Tensor:
+                        frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
+                        force: tuple[torch.Tensor, ...] | None = None) -> torch.Tensor:
     """seventy_apply_penalties in torch (a new tensor): row r is position r % rows_per_seq of sequence
-    r // rows_per_seq, whose output is its slot's counts plus the drafts before the position."""
+    r // rows_per_seq, whose output is its slot's counts plus the drafts before the position, less the tokens that
+    leave its window (leaving); force: the rows that take a forced token."""
     out = logits.clone()
     rows, width = logits.shape
     for r in range(rows):
         b, j = divmod(r, rows_per_seq)
+        if force is not None:
+            off, close, close_len, think_end = (int(force[0][b]), force[1][b], int(force[2][b]), int(force[3][b]))
+            if 0 <= j - off < close_len:
+                own = tokens[b].tolist() if tokens is not None else []
+                closed = any(i - 1 < off and own[i] == think_end for i in range(1, j + 1))
+                if not closed:
+                    t = int(close[j - off]) - lo
+                    out[r] = float("-inf")
+                    if 0 <= t < width:
+                        out[r, t] = 0.0
+                    continue
         p, f, rp = float(presence[b]), float(frequency[b]), float(repetition[b])
         if p == 0.0 and f == 0.0 and rp == 1.0:
             continue
@@ -105,6 +198,10 @@ def reference_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torc
             for t in tokens[b, 1 : j + 1].tolist():
                 if 0 <= t - lo < width:
                     c[t - lo] += 1
+        if leaving is not None:
+            for t in leaving[b, :j].tolist():
+                if t >= 0 and 0 <= t - lo < width:
+                    c[t - lo] -= 1
         x = out[r]
         if rp != 1.0:
             seen = (c > 0) | (prompt[int(slots[b]), :width] > 0)

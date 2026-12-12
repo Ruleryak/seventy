@@ -66,3 +66,20 @@ def test_logit_bias_as_in_the_openai_api():
     x = _apply_penalties(torch.zeros(6), row)
     assert x.tolist() == [0.0, 0.0, 0.0, 4.0, 0.0, 0.0]
     assert not on_device(RowState(SamplingParams(temperature=0, logit_bias=((1, 1.0),)), [], [], None))
+
+
+def test_thinking_budget_and_penalty_window_reach_chat_requests(tmp_path):
+    """The server's closing tokens end with the model's end tag; a chat request with thinking on gets the budget and
+    the window (the server's value, or the request's own), one with thinking off gets no budget."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    from seventy.api.server import closing_tokens, request_sampling
+
+    tok = Tokenizer(models.WordLevel({"[UNK]": 0, "a": 1, "b": 2, "</think>": 3, "\n": 4}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.add_special_tokens(["</think>"])
+    close, end = closing_tokens(None, tok, "a b")
+    assert end == 3 and close[-1] == 3 and close[:2] == (1, 2)
+    assert closing_tokens(None, Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")), "a") == ((), -1)
+    g = request_sampling({"thinking_budget": 8192, "penalty_window": 64}, {"thinking_budget": 4096})
+    assert g["thinking_budget"] == 4096 and g["penalty_window"] == 64

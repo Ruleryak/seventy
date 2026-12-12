@@ -131,12 +131,18 @@ class ModelRunner:
         payload, rebuilds, self.penalized = [], [], []
         for w in work:
             r, p = w.request, w.request.params
-            on = penalties.has_penalty(p) and p.logprobs is None and p.prompt_logprobs is None and not p.logit_bias
-            if on and (r.pen_slot != r.slot or r.pen_len != len(r.output) - 1):
-                rebuilds.append((r.slot, penalties.prompt_ids(r), np.asarray(r.output[:-1], dtype=np.int32)))
-            payload.append((int(r.token_range(w.start, w.start + 1)[0]), w.start, r.slot, r.rope_delta,
-                            *(penalties.values(p) if on else penalties.NEUTRAL)))
-            r.pen_slot, r.pen_len = (r.slot, len(r.output)) if on else (None, -1)
+            on = penalties.in_graph(p) and p.logprobs is None and p.prompt_logprobs is None and not p.logit_bias
+            counted = on and penalties.has_penalty(p)
+            if counted and (r.pen_slot != r.slot or r.pen_len != len(r.output) - 1):
+                rebuilds.append((r.slot, penalties.prompt_ids(r),
+                                 np.asarray(penalties.windowed(p, r.output[:-1]), dtype=np.int32)))
+            row = (int(r.token_range(w.start, w.start + 1)[0]), w.start, r.slot, r.rope_delta,
+                   *(penalties.values(p) if counted else penalties.NEUTRAL))
+            if on:
+                leave = penalties.leaving_tokens(p, r.output, len(r.output) - 1, 1)[0] if counted else -1
+                row += (leave, *penalties.force_inputs(r))
+            payload.append(row)
+            r.pen_slot, r.pen_len = (r.slot, len(r.output)) if counted else (None, -1)
             self.penalized.append(on)
         updates = self.graphs.table_updates([(w.request.slot, w.request.blocks, (w.request.id, w.request.blocks_epoch))
                                              for w in work])

@@ -221,6 +221,8 @@ engine command, add them to the command line.
 | `--presence-penalty` | model, else `0` (off) | Sampling, `-2` to `2`: subtracted from the logit of each token that is already in the reply. |
 | `--frequency-penalty` | model, else `0` (off) | Sampling, `-2` to `2`: subtracted from the logit of each token once for each time that it is already in the reply. |
 | `--repetition-penalty` | model, else `1.0` (off) | Sampling: divides the positive logits (multiplies the negative logits) of the tokens of the prompt and the reply. |
+| `--penalty-window` | `0` (the whole reply) | Sampling: the three penalties count only the last this many tokens of the reply, as llama.cpp's `--repeat-last-n` (llama.cpp's default is 64). |
+| `--thinking-budget` | `0` (off) | When the thinking of a chat reply reaches this many tokens, the engine ends it (see below). |
 | `--max-image-pixels` | the model's limit | Larger images are made smaller, to this number of pixels. |
 | `--max-images-per-request` | `20` | The maximum images in one request. |
 | `--max-videos-per-request` | `1` | The maximum videos in one request. |
@@ -231,6 +233,18 @@ engine's value for that request. The panel shows the model's values and starts t
 fields. The penalties work as in vLLM: over the whole reply (the repetition penalty also over the prompt). A request
 can also give `logit_bias` (OpenAI API: token id to a value from -100 to 100); such a request samples outside the CUDA
 graphs, which is slower.
+
+Penalty window: with `--penalty-window N` (or a request's `penalty_window`), the penalties count only the last N
+tokens of the reply. The repetition penalty still counts the whole prompt. Over a long reply, penalties that count
+the whole reply grow until most common words have a penalty, and the model can start to list rare words without end;
+a window keeps the penalty on recent repetition. With Qwen4-35B-A3B, a window of 64 worked best in seventy's tests.
+
+Thinking budget: with `--thinking-budget N` (or a request's `thinking_budget`, as in Qwen's API), a chat reply whose
+thinking reaches N tokens without its end tag gets the text "Considering the limited time by the user, I have to give
+the solution based on the thinking directly now." and the end tag (the stop-thinking text of the Qwen3 technical
+report). The model then writes its answer or tool call. Only chat requests with thinking on use it. The budget stops
+thinking that repeats one sentence without end; set it above the longest thinking that your work needs (with
+Qwen4-35B-A3B in agent work, 16384 is a safe start).
 
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in

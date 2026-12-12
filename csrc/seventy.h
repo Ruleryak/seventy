@@ -10,7 +10,7 @@
 #endif
 #define SEVENTY_API SEVENTY_EXTERN __attribute__((visibility("default")))
 
-#define SEVENTY_ABI_VERSION 1
+#define SEVENTY_ABI_VERSION 2
 
 /*
  * Every function returns 0 on success. A value below 10000 is a cudaError_t from the launch. A value from
@@ -293,11 +293,17 @@ SEVENTY_API int seventy_prefill_attention(void *out, const void *q, const void *
  * prompt uint8 [slots, counts_ld]: per state slot, the times each token of the shard is in the output and whether it
  * is in the prompt. slots int32 [rows / rows_per_seq]; tokens int64 [rows / rows_per_seq, rows_per_seq] (the verify
  * block: the newest token and the drafts) or null; presence, frequency, repetition FP32 [rows / rows_per_seq].
+ * leaving int64 [rows / rows_per_seq, rows_per_seq] or null: per sequence with a penalty window, the tokens that
+ * leave its window as the drafts join it (-1: none). force_off int32 [rows / rows_per_seq] or null: the row of each
+ * verify block that takes close[b, 0] (forced tokens of the thinking budget; close int64 [rows / rows_per_seq,
+ * close_ld], close_len int32 and think_end int64 [rows / rows_per_seq]).
  */
 SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int width, const int *counts,
                                         const uint8_t *prompt, int64_t counts_ld, const int *slots,
                                         const int64_t *tokens, int rows_per_seq, int64_t vocab_lo,
                                         const float *presence, const float *frequency, const float *repetition,
+                                        const int64_t *leaving, const int *force_off, const int64_t *close,
+                                        int close_ld, const int *close_len, const int64_t *think_end,
                                         cudaStream_t stream);
 
 /*

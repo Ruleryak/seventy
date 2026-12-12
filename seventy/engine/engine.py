@@ -680,7 +680,13 @@ class Engine:
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):
-                    row["rebuild"] = (penalties.prompt_ids(r), np.asarray(r.output, dtype=np.int32))
+                    row["rebuild"] = (penalties.prompt_ids(r),
+                                      np.asarray(penalties.windowed(p, r.output), dtype=np.int32))
+                if p.penalty_window:
+                    row["leaving"] = penalties.leaving_tokens(p, r.output + r.draft[:k], len(r.output), k + 1)
+            off, close, end = penalties.force_inputs(r)
+            if close:
+                row.update(force_off=off, close=close, think_end=end)
             if p.temperature > 0:
                 gen = r.generator
                 row["u_accept"] = torch.rand(k, generator=gen)

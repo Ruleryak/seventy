@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
 import time
 import uuid
@@ -16,7 +17,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from tokenizers import Tokenizer
 
 from .. import __version__, multimodal
-from ..config import SAMPLING_KEYS, load_config, model_sampling
+from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, load_config, model_sampling
 from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
 from . import qwen4_chat
@@ -68,7 +69,32 @@ def logit_bias(raw, vocab: int) -> tuple[tuple[int, float], ...]:
 
 def request_sampling(settings: dict, body: dict) -> dict:
     """The sampling settings of one request: the server's, then the request's own fields."""
-    return {**settings, **{k: body[k] for k in SAMPLING_KEYS if body.get(k) is not None}}
+    return {**settings, **{k: body[k] for k in SAMPLING_KEYS + ENGINE_SAMPLING_KEYS if body.get(k) is not None}}
+
+
+THINKING_CLOSE = os.environ.get(
+    "SEVENTY_THINKING_CLOSE",
+    "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.")
+"""The text that the thinking budget puts before the end of the thinking (the stop-thinking text of the Qwen3
+technical report, section 4.3)."""
+
+
+def closing_tokens(encoder, tokenizer, text: str = THINKING_CLOSE) -> tuple[tuple[int, ...], int]:
+    """(the tokens that close a reply's thinking: text and the end tag, the end tag's token), or ((), -1) when the
+    tokenizer has no end tag token. Qwen4 models end their thinking right after the text (<think>...</think>);
+    Qwen3.x models put a line break before the tag."""
+    from .parsing import THINK_END
+
+    if encoder is not None:
+        end = encoder.tok.token_to_id(THINK_END)
+        if end is None:
+            return (), -1
+        ids = encoder.ids([qwen4_chat.Segment(text, False)]) if text else []
+        return tuple(ids) + (end,), end
+    end = tokenizer.token_to_id(THINK_END)
+    if end is None:
+        return (), -1
+    return tuple(encode_text(tokenizer, text + "\n")) + (end,), end
 
 
 def template_kwargs(defaults: dict, body: dict) -> dict:
@@ -150,7 +176,11 @@ def create_app(config: ServerConfig) -> FastAPI:
     def error(status: int, message: str, kind: str = "invalid_request_error") -> JSONResponse:
         return JSONResponse(status_code=status, content={"error": {"message": message, "type": kind, "code": status}})
 
-    def sampling(body: dict, prompt_len: int) -> SamplingParams:
+    close, think_end = closing_tokens(encoder, tokenizer)
+
+    def sampling(body: dict, prompt_len: int, thinking: bool = False) -> SamplingParams:
+        """thinking: the prompt ends in an open thinking block (a chat request with thinking on), so a thinking budget
+        applies."""
         g = request_sampling(defaults, body)
         limit = body.get("max_completion_tokens") or body.get("max_tokens") or config.max_tokens_default
         room = max_len - prompt_len
@@ -170,7 +200,13 @@ def create_app(config: ServerConfig) -> FastAPI:
             frequency_penalty=float(g.get("frequency_penalty") or 0.0),
             repetition_penalty=float(g.get("repetition_penalty") or 1.0), min_tokens=int(body.get("min_tokens") or 0),
             logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size),
+            penalty_window=int(g.get("penalty_window") or 0),
         )
+        budget = int(g.get("thinking_budget") or 0)
+        if budget < 0:
+            raise ValueError("thinking_budget must not be negative")
+        if budget and thinking and close:
+            p.thinking_budget, p.thinking_close, p.think_end = budget, close, think_end
         p.check()
         return p
 
@@ -261,7 +297,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             return error(400, "only n = 1 is supported")
         try:
             prompt, thinking, tools, images = await asyncio.to_thread(chat_prompt, body)
-            params = sampling(body, len(prompt))
+            params = sampling(body, len(prompt), thinking)
         except (ValueError, TemplateError) as e:
             return error(400, str(e))
         if len(prompt) >= max_len:

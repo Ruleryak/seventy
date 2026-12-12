@@ -25,7 +25,7 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from ..config import SAMPLING_KEYS
+from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS
 
 STAGES = ("process", "workers", "weights", "drafter", "cache", "graphs", "server", "ready")
 
@@ -71,6 +71,8 @@ class Settings:
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
     repetition_penalty: float | None = None
+    penalty_window: int | None = None
+    thinking_budget: int | None = None
     chat_template_kwargs: dict | None = None
     loop_adapter: str | None = None
     loop_passes: int = 1
@@ -131,6 +133,9 @@ class Settings:
         for key in SAMPLING_KEYS:
             if getattr(self, key) is not None:
                 cmd += ["--" + key.replace("_", "-"), f"{getattr(self, key):g}"]
+        for key in ENGINE_SAMPLING_KEYS:
+            if getattr(self, key):
+                cmd += ["--" + key.replace("_", "-"), str(int(getattr(self, key)))]
         if self.max_image_pixels:
             cmd += ["--max-image-pixels", str(self.max_image_pixels)]
         if not self.cuda_graphs:

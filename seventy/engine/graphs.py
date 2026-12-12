@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from .cache import ModelCache
-from .penalties import NEUTRAL
+from .penalties import CLOSE_MAX, NEUTRAL, NO_FORCE
 from .step import StepInput
 
 BUCKETS = (1, 2, 4, 8, 16, 32, 64)
@@ -89,26 +89,33 @@ class DecodeGraphs:
         side = torch.cuda.Stream(self.device)
         for b in sorted(self.buckets, reverse=True):
             static = self._static_step(b)
-            pen = tuple(torch.full((b,), v, dtype=torch.float32, device=self.device) for v in NEUTRAL)
-            ones = torch.ones(b, dtype=torch.long, device=self.device)
-            self.pen[b] = (*pen, ones)
+            dev = self.device
+            pen = tuple(torch.full((b,), v, dtype=torch.float32, device=dev) for v in NEUTRAL)
+            ones = torch.ones(b, dtype=torch.long, device=dev)
+            leaving = torch.full((b, 1), -1, dtype=torch.long, device=dev)
+            force = (torch.full((b,), NO_FORCE, dtype=torch.int32, device=dev),
+                     torch.full((b, CLOSE_MAX), -1, dtype=torch.long, device=dev),
+                     torch.zeros(b, dtype=torch.int32, device=dev), torch.full((b,), -1, dtype=torch.long, device=dev))
+            self.pen[b] = (*pen, ones, leaving, force)
             side.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(side):
                 for _ in range(2):
-                    self._body(static, pen, ones)
+                    self._body(static, pen, ones, leaving, force)
             torch.cuda.current_stream(self.device).wait_stream(side)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
-                logits = self._body(static, pen, ones)
+                logits = self._body(static, pen, ones, leaving, force)
             self.graphs[b] = (graph, static, logits)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
 
-    def _body(self, static: StepInput, pen: tuple[torch.Tensor, ...], ones: torch.Tensor) -> torch.Tensor:
-        """One decode step: the input token (the newest output token) joins its slot's penalty counts, then the
-        forward step, whose logits get each row's penalties (seventy.engine.penalties)."""
-        self.penalties.add(static.state_slots_t, static.token_ids[:, None], ones)
-        self.model.penalty_ctx = self.penalties.context(static.state_slots_t, None, 1, *pen)
+    def _body(self, static: StepInput, pen: tuple[torch.Tensor, ...], ones: torch.Tensor, leaving: torch.Tensor,
+              force: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        """One decode step: the input token (the newest output token) joins its slot's penalty counts (and the token
+        that leaves its penalty window, if any, leaves them), then the forward step, whose logits get each row's
+        penalties and forced token (seventy.engine.penalties)."""
+        self.penalties.add(static.state_slots_t, static.token_ids[:, None], ones, leaving)
+        self.model.penalty_ctx = self.penalties.context(static.state_slots_t, None, 1, *pen, force=force)
         try:
             logits, _ = self.model.forward(static, self.cache)
         finally:
@@ -147,10 +154,11 @@ class DecodeGraphs:
             self.slot_len[slot] = total
 
     def run(self, payload: list[tuple], updates: list, rebuilds: list = ()) -> torch.Tensor:
-        """payload: (token id, context_len, state_slot, rope delta, presence, frequency, repetition) per sequence
-        (the penalties may be left out: none); updates: table_updates of the sequences' block tables (every rank
-        keeps per-slot tables); rebuilds: (slot, prompt or None, output) to set penalty counts before the step (the
-        output without its newest token, which the step adds). Returns the logits of the real rows."""
+        """payload: (token id, context_len, state_slot, rope delta, presence, frequency, repetition, leaving token,
+        force_off, closing tokens, think_end) per sequence (all after the rope delta may be left out: none); updates:
+        table_updates of the sequences' block tables (every rank keeps per-slot tables); rebuilds: (slot, prompt or
+        None, output) to set penalty counts before the step (the output in the window without its newest token, which
+        the step adds). Returns the logits of the real rows."""
         n = len(payload)
         b = self.bucket(n)
         graph, st, logits = self.graphs[b]
@@ -160,11 +168,24 @@ class DecodeGraphs:
         for slot, prompt, output in rebuilds:
             self.penalties.rebuild(slot, prompt, output)
         pen = np.array([NEUTRAL] * b, dtype=np.float32)
+        leave = np.full((b, 1), -1, dtype=np.int64)
+        off = np.full(b, NO_FORCE, dtype=np.int32)
+        close = np.full((b, CLOSE_MAX), -1, dtype=np.int64)
+        close_len = np.zeros(b, dtype=np.int32)
+        end = np.full(b, -1, dtype=np.int64)
         for i, p in enumerate(payload):
             if len(p) > 4:
                 pen[i] = p[4:7]
+            if len(p) > 7:
+                leave[i, 0], off[i], end[i] = p[7], p[8], p[10]
+                close[i, : len(p[9])] = p[9]
+                close_len[i] = len(p[9])
         for t, col in zip(self.pen[b][:3], pen.T):
             t.copy_(torch.from_numpy(np.ascontiguousarray(col)), non_blocking=True)
+        _, _, _, _, leaving, force = self.pen[b]
+        leaving.copy_(torch.from_numpy(leave), non_blocking=True)
+        for t, v in zip(force, (off, close, close_len, end)):
+            t.copy_(torch.from_numpy(v), non_blocking=True)
         ids = np.zeros(b, dtype=np.int64)
         pos = np.zeros(b, dtype=np.int64)
         ctx = np.zeros(b, dtype=np.int32)

@@ -1,3 +1,5 @@
+#include <math.h>
+
 #include "common.cuh"
 
 /*
@@ -12,7 +14,16 @@
  * verify block: the output of that position is the sequence's output so far (counts[slot, :], kept per state slot)
  * and the drafts before it, tokens[b, 1 .. j] (tokens[b, 0] is the newest token, already counted). tokens may be
  * null (one row per sequence, no drafts). prompt[slot, v] is 1 for the tokens of the prompt. A sequence with p = 0,
- * f = 0 and r = 1 leaves its rows as they are, at the cost of one read of its three values.
+ * f = 0 and r = 1 and no forced token leaves its rows as they are, at the cost of one read of its values.
+ *
+ * Penalty window (leaving, may be null): the counts of a sequence with a window hold only its last tokens; row j
+ * also drops leaving[b, 0 .. j), the tokens that leave the window as the drafts before row j join it (-1: none).
+ *
+ * Forced tokens (force_off, may be null; the thinking budget): row j of sequence b takes the token
+ * close[b, j - force_off[b]] when 0 <= j - force_off[b] < close_len[b]: its logit becomes 0 and every other logit
+ * -inf, so every sampler and the acceptance pick it. A draft tokens[b, i] equal to think_end[b] at a position before
+ * the forced ones (i - 1 < force_off[b]) means the thinking closed by itself: the later rows of the block take no
+ * forced token.
  */
 
 namespace seventy {
@@ -25,25 +36,48 @@ constexpr int kPenaltyChunk = 8192;
 __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, const int *counts,
                                        const uint8_t *prompt, int64_t counts_ld, const int *slots,
                                        const int64_t *tokens, int rows_per_seq, int64_t vocab_lo,
-                                       const float *presence, const float *frequency, const float *repetition) {
+                                       const float *presence, const float *frequency, const float *repetition,
+                                       const int64_t *leaving, const int *force_off, const int64_t *close,
+                                       int close_ld, const int *close_len, const int64_t *think_end) {
   const int row = blockIdx.y;
   const int b = row / rows_per_seq, j = row % rows_per_seq;
+  float *x_row = logits + static_cast<int64_t>(row) * ld;
+  const int v0 = blockIdx.x * kPenaltyChunk;
+  const int v1 = min(width, v0 + kPenaltyChunk);
+  if (force_off != nullptr) {
+    const int off = force_off[b];
+    const int idx = j - off;
+    if (idx >= 0 && idx < close_len[b]) {
+      bool closed = false;
+      if (tokens != nullptr) {
+        const int64_t *own = tokens + static_cast<int64_t>(b) * rows_per_seq;
+        for (int i = 1; i <= j; ++i) closed |= (i - 1 < off) && own[i] == think_end[b];
+      }
+      if (!closed) {
+        const int64_t forced = close[static_cast<int64_t>(b) * close_ld + idx] - vocab_lo;
+        for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x) x_row[v] = v == forced ? 0.0f : -INFINITY;
+        return;
+      }
+    }
+  }
   const float pres = presence[b], freq = frequency[b], rep = repetition[b];
   if (pres == 0.0f && freq == 0.0f && rep == 1.0f) return;
   __shared__ int64_t drafts[kPenaltyMaxRows];
+  __shared__ int64_t gone[kPenaltyMaxRows];
   const int nd = tokens != nullptr ? j : 0;
   const int64_t *own = tokens != nullptr ? tokens + static_cast<int64_t>(b) * rows_per_seq + 1 : nullptr;
-  for (int i = threadIdx.x; i < nd; i += blockDim.x) drafts[i] = own[i] - vocab_lo;
+  const int64_t *out = leaving != nullptr ? leaving + static_cast<int64_t>(b) * rows_per_seq : nullptr;
+  for (int i = threadIdx.x; i < nd; i += blockDim.x) {
+    drafts[i] = own[i] - vocab_lo;
+    gone[i] = out != nullptr && out[i] >= 0 ? out[i] - vocab_lo : -1;
+  }
   __syncthreads();
   const int64_t slot = slots[b];
   const int *c_row = counts + slot * counts_ld;
   const uint8_t *p_row = prompt + slot * counts_ld;
-  float *x_row = logits + static_cast<int64_t>(row) * ld;
-  const int v0 = blockIdx.x * kPenaltyChunk;
-  const int v1 = min(width, v0 + kPenaltyChunk);
   for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x) {
     int c = c_row[v];
-    for (int i = 0; i < nd; ++i) c += drafts[i] == v;
+    for (int i = 0; i < nd; ++i) c += (drafts[i] == v) - (gone[i] == v);
     float x = x_row[v];
     if (rep != 1.0f && (c > 0 || p_row[v])) x = x > 0.0f ? x / rep : x * rep;
     x -= freq * static_cast<float>(c);
@@ -59,16 +93,20 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
                                         const uint8_t *prompt, int64_t counts_ld, const int *slots,
                                         const int64_t *tokens, int rows_per_seq, int64_t vocab_lo,
                                         const float *presence, const float *frequency, const float *repetition,
+                                        const int64_t *leaving, const int *force_off, const int64_t *close,
+                                        int close_ld, const int *close_len, const int64_t *think_end,
                                         cudaStream_t stream) {
   using namespace seventy;
   if (logits == nullptr || counts == nullptr || prompt == nullptr || slots == nullptr || presence == nullptr ||
       frequency == nullptr || repetition == nullptr || rows < 0 || width < 1 || ld < width ||
-      counts_ld < width || rows_per_seq < 1 || rows_per_seq > kPenaltyMaxRows || rows % rows_per_seq)
+      counts_ld < width || rows_per_seq < 1 || rows_per_seq > kPenaltyMaxRows || rows % rows_per_seq ||
+      (force_off != nullptr && (close == nullptr || close_len == nullptr || think_end == nullptr || close_ld < 1)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (rows == 0) return SEVENTY_OK;
   const dim3 grid((width + kPenaltyChunk - 1) / kPenaltyChunk, rows);
   apply_penalties_kernel<<<grid, kPenaltyThreads, 0, stream>>>(logits, ld, width, counts, prompt, counts_ld, slots,
                                                                tokens, rows_per_seq, vocab_lo, presence, frequency,
-                                                               repetition);
+                                                               repetition, leaving, force_off, close, close_ld,
+                                                               close_len, think_end);
   return launch_status();
 }

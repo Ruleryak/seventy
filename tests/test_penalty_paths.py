@@ -12,7 +12,13 @@ from seventy.config import has_mtp
 pytestmark = [pytest.mark.model, pytest.mark.slow, pytest.mark.gpu]
 
 PROMPT = [9707, 11, 1052, 374, 264, 1273, 315, 279, 5662, 13, 576, 3974, 13876, 38835, 34208, 916]
-PENALTIES = ({"presence_penalty": 1.5}, {"frequency_penalty": 0.5}, {"repetition_penalty": 1.2})
+CLOSE = (11, 13, 248069)
+PENALTIES = ({"presence_penalty": 1.5}, {"frequency_penalty": 0.5}, {"repetition_penalty": 1.2},
+             {"presence_penalty": 1.5, "frequency_penalty": 0.3, "penalty_window": 24},
+             {"thinking_budget": 20, "thinking_close": CLOSE, "think_end": CLOSE[-1]},
+             {"thinking_budget": 30, "thinking_close": CLOSE, "think_end": CLOSE[-1], "presence_penalty": 1.0,
+              "penalty_window": 16})
+"""Penalties, a penalty window, and thinking budgets (closing tokens: two plain tokens and the model's </think>)."""
 
 
 def replies(path, draft, queue):
@@ -51,3 +57,6 @@ def test_graph_penalties_match_the_host_path(model_path, draft):
     for kw, (graph, host, plain) in zip(PENALTIES, results):
         assert graph == host, kw
         assert graph != plain, kw
+        if "thinking_budget" in kw:
+            n = kw["thinking_budget"]
+            assert graph[n : n + len(CLOSE)] == list(CLOSE), kw

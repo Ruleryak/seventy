@@ -130,7 +130,8 @@ def cmd_engine(args: argparse.Namespace) -> int:
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
     from . import memory
     from .api.server import ServerConfig, run
-    from .config import SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems, load_config, loop_default_passes
+    from .config import (ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems,
+                         load_config, loop_default_passes)
     from .engine.engine import EngineConfig
     from .engine.sampling import SamplingParams
     from .hub import ModelNotFound, resolve, resolve_loop_adapter, served_name
@@ -176,7 +177,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy cannot split the model over {tp} GPUs:\n" + "\n".join(f"  - {p}" for p in problems),
               file=sys.stderr)
         return 1
-    sampling = {k: getattr(args, k) for k in SAMPLING_KEYS if getattr(args, k) is not None}
+    sampling = {k: getattr(args, k) for k in SAMPLING_KEYS + ENGINE_SAMPLING_KEYS if getattr(args, k) is not None}
     if args.generation_config not in ("auto", "vllm") and not (Path(args.generation_config)
                                                               / "generation_config.json").is_file():
         print(f"seventy: no generation_config.json in {args.generation_config}", file=sys.stderr)
@@ -319,6 +320,11 @@ def main(argv: list[str] | None = None) -> int:
                           "once for each time that it is already in the reply")
     sampling.add_argument("--repetition-penalty", type=float, help="divides the positive logits (and multiplies the "
                           "negative logits) of the tokens of the prompt and the reply")
+    sampling.add_argument("--penalty-window", type=int, help="the penalties count only the last this many tokens of "
+                          "the reply, as llama.cpp's --repeat-last-n (default 0: the whole reply, as vLLM)")
+    sampling.add_argument("--thinking-budget", type=int, help="when a reply's thinking reaches this many tokens, the "
+                          "engine closes it, and the model goes on with its answer or tool call (default 0: no "
+                          "budget)")
     eng.add_argument("--max-image-pixels", type=int,
                      help="resize larger images down to this many pixels (default: the checkpoint's limit)")
     eng.add_argument("--max-images-per-request", type=int, default=20)

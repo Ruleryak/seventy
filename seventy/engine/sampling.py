@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .penalties import CLOSE_MAX, forced_token, windowed
+
 KMAX = 64
 """Most top_k for which a sampled row takes the sampler on the device (sample_top) and the device acceptance of
 speculative steps: the filters then act on the top KMAX logits only, which is exact."""
@@ -13,7 +15,12 @@ speculative steps: the filters then act on the top KMAX logits only, which is ex
 
 @dataclass
 class SamplingParams:
-    """How one request generates tokens. temperature 0 means greedy. top_k 0 and top_p 1 turn those filters off."""
+    """How one request generates tokens. temperature 0 means greedy. top_k 0 and top_p 1 turn those filters off.
+
+    penalty_window: the presence, frequency and repetition penalties count only the last this many output tokens (0:
+    all of them; llama.cpp's penalty_last_n). thinking_budget: when the first this many output tokens do not hold
+    think_end (the request's thinking is still open), the next tokens are thinking_close, whose last token is
+    think_end (0: no budget; the server sets thinking_close and think_end for requests whose thinking is on)."""
 
     max_tokens: int = 256
     temperature: float = 1.0
@@ -30,6 +37,10 @@ class SamplingParams:
     repetition_penalty: float = 1.0
     min_tokens: int = 0
     logit_bias: tuple[tuple[int, float], ...] = ()
+    penalty_window: int = 0
+    thinking_budget: int = 0
+    thinking_close: tuple[int, ...] = ()
+    think_end: int = -1
 
     def check(self) -> None:
         if self.max_tokens < 1:
@@ -49,6 +60,13 @@ class SamplingParams:
                 raise ValueError(f"{name} must be in [-2, 2]")
         if any(not -100.0 <= b <= 100.0 for _, b in self.logit_bias):
             raise ValueError("logit_bias values must be in [-100, 100]")
+        if self.penalty_window < 0:
+            raise ValueError("penalty_window must not be negative")
+        if self.thinking_budget < 0:
+            raise ValueError("thinking_budget must not be negative")
+        if self.thinking_budget and (not 1 <= len(self.thinking_close) <= CLOSE_MAX or self.think_end < 0
+                                     or self.thinking_close[-1] != self.think_end):
+            raise ValueError(f"a thinking budget needs 1 to {CLOSE_MAX} closing tokens that end with think_end")
         for n in (self.logprobs, self.prompt_logprobs):
             if n is not None and not 0 <= n <= 20:
                 raise ValueError("logprobs and prompt_logprobs must be between 0 and 20")
@@ -77,17 +95,24 @@ class RowState:
 
 
 def _apply_penalties(logits: torch.Tensor, row: RowState) -> torch.Tensor:
-    """The logit bias, then the repetition, frequency and presence penalties of a row (vLLM's order), in place."""
+    """A forced token (thinking budget: only that token stays possible), else the logit bias, then the repetition,
+    frequency and presence penalties of a row (vLLM's order) over its penalty window, in place."""
     p = row.params
+    forced = forced_token(p, row.output)
+    if forced is not None:
+        logits.fill_(float("-inf"))
+        logits[forced] = 0.0
+        return logits
     for t, b in p.logit_bias:
         logits[t] += b
+    out = windowed(p, row.output)
     if p.repetition_penalty != 1.0:
-        seen = torch.tensor(sorted(set(row.prompt) | set(row.output)), dtype=torch.long, device=logits.device)
+        seen = torch.tensor(sorted(set(row.prompt) | set(out)), dtype=torch.long, device=logits.device)
         if seen.numel():
             vals = logits[seen]
             logits[seen] = torch.where(vals > 0, vals / p.repetition_penalty, vals * p.repetition_penalty)
-    if (p.presence_penalty or p.frequency_penalty) and row.output:
-        ids, counts = torch.tensor(row.output, device=logits.device).unique(return_counts=True)
+    if (p.presence_penalty or p.frequency_penalty) and out:
+        ids, counts = torch.tensor(out, device=logits.device).unique(return_counts=True)
         logits[ids] -= p.presence_penalty + p.frequency_penalty * counts.to(logits.dtype)
     return logits
 
@@ -132,7 +157,8 @@ def on_device(row: RowState) -> bool:
     p = row.params
     if len(row.output) < p.min_tokens or p.logit_bias:
         return False
-    if not row.penalized and (p.repetition_penalty != 1.0 or p.presence_penalty or p.frequency_penalty):
+    if not row.penalized and (p.repetition_penalty != 1.0 or p.presence_penalty or p.frequency_penalty
+                              or forced_token(p, row.output) is not None):
         return False
     return p.temperature == 0 or 1 <= p.top_k <= KMAX
 
