@@ -885,3 +885,17 @@ def test_history_buckets_keep_their_values_from_one_refresh_to_the_next(tmp_path
     after = {round(r["t"], 3): r["cpu"] for r in tele.history(3600, 600)}
     common = sorted(set(before) & set(after))[1:-1]
     assert len(common) > 590 and all(before[t] == after[t] for t in common)
+
+
+def test_gguf_folders_of_two_owners_with_one_repository_name_stay_apart(tmp_path):
+    """Two owners' GGUF repositories of the same name and variant get two model folders, not one with both sets of
+    links; the first keeps the short name."""
+    from seventy.panel import models
+
+    first = models.gguf_folder(tmp_path, "AtomicChat/M-GGUF", "Q4_K_M")
+    assert first == tmp_path / "M-GGUF-Q4_K_M"
+    first.mkdir()
+    (first / models.GGUF_SOURCE).write_text("AtomicChat/M-GGUF\nQ4_K_M\n")
+    assert models.gguf_folder(tmp_path, "AtomicChat/M-GGUF", "Q4_K_M") == first
+    assert models.gguf_folder(tmp_path, "OpenUncensored/M-GGUF", "Q4_K_M") == tmp_path / "OpenUncensored-M-GGUF-Q4_K_M"
+    assert models.gguf_folder(tmp_path, "o/M-GGUF", "sub/Q4") == tmp_path / "M-GGUF-sub-Q4"

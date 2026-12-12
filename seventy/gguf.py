@@ -110,6 +110,8 @@ class _Header:
             if item in _VALUE_TYPES and item != 7:
                 fmt = _VALUE_TYPES[item]
                 size = struct.calcsize("<" + fmt)
+                if self.pos + n * size > len(self.buf):
+                    raise TruncatedHeader("the GGUF header ends before its last field (a truncated or partial file)")
                 arr = np.frombuffer(self.buf, dtype=np.dtype("<" + fmt), count=n, offset=self.pos)
                 self.pos += n * size
                 return arr

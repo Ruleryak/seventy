@@ -417,6 +417,13 @@ def test_header_of_the_first_bytes_and_the_repository_accounting(tmp_path):
     assert meta["general.architecture"] == "qwen4exp" and [t[0] for t in tensors][0] == "blk.0.ffn_gate_exps.weight"
     with pytest.raises(gguf.TruncatedHeader):
         gguf.read_header(raw[:40])
+    arrays = tmp_path / "arrays.gguf"
+    head = struct.pack("<4sIQQ", b"GGUF", 3, 0, 1) + _string("scores") + struct.pack("<IIQ", 9, 6, 1000)
+    arrays.write_bytes(head + np.zeros(1000, np.float32).tobytes())
+    for cut in (len(head) + 8, len(head) + 3999):
+        with pytest.raises(gguf.TruncatedHeader):
+            gguf.read_header(arrays.read_bytes()[:cut])
+    assert gguf.read_header(arrays.read_bytes())[0]["scores"].shape == (1000,)
     gpu, host, unknown = models._gguf_gpu_bytes(tensors)
     assert gpu == 8 * 34 + 2 * 32 * 4 and host == 2 * 34 and unknown == []
     files = ["IQ3_XXS/M-IQ3_XXS-00001-of-00002.gguf", "IQ3_XXS/M-IQ3_XXS-00002-of-00002.gguf", "M-Q8_0.gguf",

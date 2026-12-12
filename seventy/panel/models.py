@@ -683,6 +683,22 @@ class Download:
         return asdict(self)
 
 
+GGUF_SOURCE = ".seventy-source"
+"""File in a GGUF model folder made by the panel: the repository and the variant of its links."""
+
+
+def gguf_folder(gguf_dir: Path, repo: str, variant: str) -> Path:
+    """The model folder that a GGUF download of repo's variant makes in gguf_dir: NAME-VARIANT, or OWNER-NAME-VARIANT
+    when NAME-VARIANT already holds the same variant of another owner's repository of the same name."""
+    owner, name = repo.split("/")
+    v = variant.replace("/", "-")
+    plain = gguf_dir / f"{name}-{v}"
+    src = plain / GGUF_SOURCE
+    if src.is_file() and src.read_text().split("\n")[0] != repo:
+        return gguf_dir / f"{owner}-{name}-{v}"
+    return plain
+
+
 class Downloads:
     """Hub downloads in background threads, one at a time per repository. A GGUF variant becomes a folder of links
     in gguf_dir: its files, the base model's configuration and tokenizer files, and an MTP file."""
@@ -743,8 +759,9 @@ class Downloads:
                                                                        token=token or None))
             finally:
                 stop.set()
-            folder = self.gguf_dir / f"{d.repo.split('/')[-1]}-{g['variant'].replace('/', '-')}"
+            folder = gguf_folder(self.gguf_dir, d.repo, g["variant"])
             folder.mkdir(parents=True, exist_ok=True)
+            (folder / GGUF_SOURCE).write_text(f"{d.repo}\n{g['variant']}\n")
             for name, target in links.items():
                 link = folder / name
                 link.parent.mkdir(parents=True, exist_ok=True)
