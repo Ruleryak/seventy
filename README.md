@@ -276,11 +276,14 @@ Start with the control panel to download a model, choose your GPUs, and run the 
 
 You need Linux x86_64 (glibc 2.28 or later) and NVIDIA V100 GPUs with a working driver
 ([Requirements](docs/ADVANCED.md#requirements)). You do not need a CUDA toolkit or a compiler. uv installs Python 3.12
-if necessary.
+if necessary. To run seventy in Docker instead, you need Docker and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+and you skip steps 1 and 2.
 
 ### 1. Install uv
 
-Skip this step if you already have a recent version of [uv](https://docs.astral.sh/uv/getting-started/installation/).
+Skip this step if you already have a recent version of [uv](https://docs.astral.sh/uv/getting-started/installation/),
+or if you use Docker.
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -317,6 +320,29 @@ If your browser is on another computer, use this command instead:
 ```
 
 Open the URL printed in the terminal, with the address of the computer that runs seventy.
+
+With Docker, if your browser is on the GPU machine:
+
+```bash
+docker run -d --name seventy --gpus all --ipc host -p 127.0.0.1:8270:8270 -p 127.0.0.1:8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:1.10.0
+```
+
+With Docker, if your browser is on another computer:
+
+```bash
+docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:1.10.0
+```
+
+Open [http://127.0.0.1:8270/](http://127.0.0.1:8270/), or the address of the computer that runs seventy on port 8270.
+The address in the container log (`docker logs seventy`) is the address inside the container.
+
+- The image ([cr.hf.co/ruleryak/seventy](https://huggingface.co/containers/Ruleryak/seventy)) holds seventy,
+  Python and PyTorch. [docker/Dockerfile](docker/Dockerfile) builds it.
+- Models go to your Hugging Face cache (`~/.cache/huggingface`), as without Docker. The panel settings and history
+  stay in the `seventy-state` volume.
+- To upgrade, remove the container (`docker rm -f seventy`) and run the command with the new version.
 
 In the panel:
 
