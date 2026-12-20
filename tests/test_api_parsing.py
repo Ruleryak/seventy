@@ -53,3 +53,17 @@ def test_two_tool_calls_and_multiline_value():
 def test_unterminated_reasoning_is_reasoning():
     r, c, _ = run(OutputParser(reasoning=True, tools=None), ["still thinking </thi"])
     assert r == "still thinking </thi" and c == ""
+
+
+def test_a_reply_that_opens_its_own_reasoning_is_split():
+    """MiniCPM5-2B and -1B write "<think>" themselves when the request does not set enable_thinking (their templates
+    then end the prompt without it): the text up to "</think>" is reasoning, also streamed one character at a time;
+    a "<think>" later in the reply stays content."""
+    text = "<think>\nThe user asks for the capital.\n</think>\n\nParis."
+    for pieces in (chars(text), [text]):
+        r, c, _ = run(OutputParser(reasoning=False, tools=None), pieces)
+        assert r == "The user asks for the capital.\n" and c == "Paris."
+    r, c, _ = run(OutputParser(reasoning=False, tools=None), chars("Use <think> tags."))
+    assert r == "" and c == "Use <think> tags."
+    r, c, _ = run(OutputParser(reasoning=False, tools=None), ["<thi"])
+    assert r == "" and c == "<thi"

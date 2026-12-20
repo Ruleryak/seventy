@@ -1,6 +1,8 @@
 """Splits the model's output text into reasoning, content and tool calls, as it streams.
 
-Reasoning: with thinking on, the prompt ends with "<think>\\n", so everything until "</think>" is reasoning.
+Reasoning: with thinking on, the prompt ends with "<think>\\n", so everything until "</think>" is reasoning. A reply
+that itself starts with "<think>" (the templates of MiniCPM5-2B and -1B leave it to the model when the request does
+not set enable_thinking) is reasoning until "</think>" too.
 Tool calls (the format in the model's chat template):
 
     <tool_call>
@@ -22,6 +24,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 
+THINK_START = "<think>"
 THINK_END = "</think>"
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
@@ -87,6 +90,8 @@ class OutputParser:
         self.in_call = False
         self.strip_newlines = False
         self.calls: list[ToolCall] = []
+        self.at_start = not reasoning
+        self.reasoning_lead = False
 
     def _hold(self, text: str, marker: str) -> int:
         """Length of the end of `text` that could be the start of `marker` (held back until it is known)."""
@@ -107,7 +112,21 @@ class OutputParser:
         self.buffer += text
         d = Delta()
         while self.buffer:
+            if self.at_start:
+                head = self.buffer.lstrip()
+                if head.startswith(THINK_START):
+                    self.buffer = head[len(THINK_START) :]
+                    self.in_reasoning = self.reasoning_lead = True
+                elif THINK_START.startswith(head) and not final:
+                    break
+                self.at_start = False
+                continue
             if self.in_reasoning:
+                if self.reasoning_lead:
+                    self.buffer = self.buffer.lstrip("\n")
+                    if not self.buffer:
+                        break
+                    self.reasoning_lead = False
                 i = self.buffer.find(THINK_END)
                 if i >= 0:
                     d.reasoning += self.buffer[:i]
