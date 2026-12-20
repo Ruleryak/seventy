@@ -509,17 +509,18 @@ def _index_files(index: str, size: int, mtime: int) -> tuple[str, ...]:
 
 
 def _gguf_tensors(path: Path) -> list[tuple[str, int, int]]:
-    """(checkpoint-like name, values, bytes) of the tensors of a folder's GGUF files: routed experts as
-    *.mlp.experts.* (those of an MTP file as mtp.*), the PLE table as *.ngram_embedding.shard_0, the vision
-    projector's tensors as model.visual.* at 2 bytes a value at least (the towers load them in FP16)."""
+    """(checkpoint-like name, values, bytes) of the tensors of a folder's GGUF files (gguf.model_files and the
+    vision projector file; not drafter files): routed experts as *.mlp.experts.* (those of an MTP file as mtp.*), the
+    PLE table as *.ngram_embedding.shard_0, the vision projector's tensors as model.visual.* at 2 bytes a value at
+    least (the towers load them in FP16)."""
     from .gguf import folder_files, header, model_files, vision_file
 
     out = []
-    _, mtp = model_files(path)
+    main, mtp = model_files(path)
     vision = vision_file(path)
     for f in folder_files(path):
         prefix = "mtp." if f in mtp else ""
-        if f.name.startswith("mmproj") and f != vision:
+        if f not in main and f not in mtp and f != vision:
             continue
         for name, dims, _, nbytes in header(f).tensors:
             like = (f"model.visual.{name}" if f == vision else f"{prefix}{name}.mlp.experts." if "_exps" in name

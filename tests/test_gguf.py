@@ -375,6 +375,30 @@ def test_checkpoint_reads_a_separate_mtp_file(tmp_path, where):
     assert not any(n.startswith("model.") and "lm_head" in n for n in ckpt.names("mtp."))
 
 
+def test_a_drafter_file_beside_the_model_is_not_a_model_file(tmp_path):
+    """llama.cpp's repositories keep a DSpark drafter file (architecture dflash, for example
+    dspark-Inkling-2-Mini-Q8_0.gguf) beside the model files. In a model folder it is not a model file, also when its
+    name sorts first, and its bytes do not count on the GPUs; the panel's variant list of a repository leaves it out
+    (AtomicChat's Q8_0 variant is the model file only)."""
+    from seventy import memory
+    from seventy.panel import models
+
+    meta = {"general.architecture": "qwen4exp", "qwen4exp.ssm.group_count": 2, "qwen4exp.ssm.time_step_rank": 2,
+            "qwen4exp.ssm.state_size": 4, "qwen4exp.ssm.inner_size": 8, "qwen4exp.block_count": 1}
+    _write_meta(tmp_path / "m.gguf", meta, [("blk.0.ssm_norm.weight", (4,), "F32", np.ones(4, np.float32).tobytes())])
+    alone = memory.checkpoint_bytes(tmp_path)
+    drafter = {"general.architecture": "dflash", "dflash.block_count": 1, "dflash.block_size": 7}
+    _write_meta(tmp_path / "MiniCPM5-DSpark.gguf", drafter,
+                [("blk.0.attn_q.weight", (64, 64), "F32", np.zeros((64, 64), np.float32).tobytes())])
+    assert [f.name for f in gguf.model_files(tmp_path)[0]] == ["m.gguf"]
+    assert gguf.model_files(tmp_path)[1] == []
+    assert memory.checkpoint_bytes(tmp_path) == alone
+    files = {"Inkling-2-Mini-Uncensored-Q8_0.gguf": 27_800_000_000, "dspark-Inkling-2-Mini-Q8_0.gguf": 500_000_000,
+             "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf": 16_500_000_000}
+    assert models.gguf_variants(files, files) == {"Q8_0": ["Inkling-2-Mini-Uncensored-Q8_0.gguf"],
+                                                  "Q4_K": ["Inkling-2-Mini-Uncensored-AD-Q4_K.gguf"]}
+
+
 def test_checkpoint_reads_the_vision_projector_file(tmp_path):
     """A vision projector file (mmproj-*.gguf, llama.cpp's qwen3vl_merger) in the folder gives the model.visual.*
     tensors: the two frames of the patch embedding stacked on the time axis, the blocks and the merger under the

@@ -383,9 +383,10 @@ keep the Hugging Face tokenizer in tokenizer-compat, and encoding_qwen4.py marks
 Mistral's format have params.json and tekken.json)."""
 
 
-GGUF_NOT_MODELS = (("mtp-", "dflash", "mmproj", "imatrix"), ("lora", "engram", "dflash"))
+GGUF_NOT_MODELS = (("mtp-", "dflash", "mmproj", "imatrix"), ("lora", "engram", "dflash", "dspark"))
 """GGUF files of a repository that are not model variants: (name starts, words anywhere in the path, any case).
-MTP layers, drafters, vision projectors, importance matrices, LoRA adapters and separate n-gram (engram) tables."""
+MTP layers, drafters (DFlash and DSpark, for example dspark-Inkling-2-Mini-Q8_0.gguf beside Q8_0 model files),
+vision projectors, importance matrices, LoRA adapters and separate n-gram (engram) tables."""
 
 
 def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
