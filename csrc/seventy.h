@@ -1081,3 +1081,24 @@ SEVENTY_API int seventy_moe_mma_wide(void *out, const void *x, int row_div, cons
                                      const int32_t *slot_count, const int32_t *num_slots, int max_slots,
                                      const float *pair_weight, int compact, int act, float clamp, int scale_group,
                                      cudaStream_t stream);
+
+/*
+ * Prefill attention for heads of 128 values (csrc/attention_hd_prefill.cu): q FP16 [tokens, hq, 128], the paged
+ * caches [blocks, block_size, hkv, 128] (kv_type 1: INT8 with FP32 scales [blocks, block_size, hkv]; 0: FP16), causal
+ * over each sequence's context_lens[s] cached keys and its own new tokens. tiles: int32 [num_tiles, 2] = (sequence,
+ * first new token) of every 128-token query tile. out FP16 [tokens, hq * 128] = attention, times sigmoid(gate) when
+ * gate is not null (gate[t * gate_ld + h * gate_head_stride + d], FP16, even strides); sink (FP16
+ * sink[t * sink_ld + h], or null) is one more logit per row with a zero value vector, not scaled. rel (FP32
+ * [tokens, hq, 16], or null) and proj_t (FP32 [extent, 16]) add the relative bias rel[t, h] . proj_t[d] to the scaled
+ * score of distance d = p_t - p_j < extent. splits > 1 splits the keys of each query tile and needs a workspace of
+ * seventy_prefill_hd128_workspace bytes.
+ */
+SEVENTY_API int64_t seventy_prefill_hd128_workspace(int tokens, int hq, int splits);
+SEVENTY_API int seventy_prefill_hd128(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                      const float *k_scale, const float *v_scale, int kv_type, const void *gate,
+                                      int gate_ld, int gate_head_stride, const void *sink, int sink_ld,
+                                      const int *tiles, int num_tiles, const int *block_tables, int table_width,
+                                      const int *query_start, const int *context_lens, int tokens, int block_size,
+                                      int hq, int hkv, float scale, const float *rel, const float *proj_t,
+                                      int extent, int splits, void *workspace, int64_t workspace_bytes,
+                                      cudaStream_t stream);
