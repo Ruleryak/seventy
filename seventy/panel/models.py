@@ -789,78 +789,82 @@ RECOMMENDED = (
     {"key": "nano", "tab": "nano", "model": "Mistral 5 Nano", "label": "Official (MXFP4 experts)",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "variant": None, "size": 63.3e9,
-     "needs": "3 GPUs of 32 GB, or 4 for long contexts",
-     "about": "Mistral's own checkpoint (experts MXFP4, the rest BF16), text and images, MTP layer, reasoning effort "
-              "low, high or max"},
+     "needs": "3 or 4 GPUs of 32 GB, or 2 with --expert-offload 0.25 (text)",
+     "about": "Mistral's own checkpoint (experts MXFP4, the rest BF16), text and images (images tested on 3 and 4 "
+              "GPUs), MTP layer, reasoning effort low, high or max"},
     {"key": "nano-mxfp4", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF MXFP4",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "MXFP4", "size": 53.4e9,
-     "gguf_arch": "nemochonk", "needs": "3 GPUs of 32 GB, or 4 for long contexts",
+     "gguf_arch": "nemochonk", "needs": "3 or 4 GPUs of 32 GB",
      "about": "ggml-org's GGUF MXFP4 (experts MXFP4 as released, the rest Q8_0), text and images (with its vision "
               "projector file), with its MTP file"},
     {"key": "nano-ud-q3", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF UD-Q3_K_XL",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "Q3_K_XL", "size": 49.91e9,
-     "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "needs": "3 GPUs of 32 GB, or 4 for long contexts",
+     "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+     "needs": "3 or 4 GPUs of 32 GB, or 2 with --expert-offload 0.3",
      "about": "unsloth's GGUF UD-Q3_K_XL (experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and BF16), text and "
               "images (with its vision projector file), with its MTP file"},
     {"key": "nano-ud-iq2", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF UD-IQ2_XXS",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "IQ2_XXS", "size": 26.76e9,
-     "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "needs": "2 GPUs of 32 GB, or 3 or 4 for long contexts",
+     "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+     "needs": "2, 3 or 4 GPUs of 32 GB",
      "about": "unsloth's smallest GGUF, UD-IQ2_XXS (experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0 and "
               "K-quants), text and images (with its vision projector file), with its MTP file"},
     {"key": "inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "Official (NVFP4)",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "thinkingmachines/Inkling-2-Mini", "variant": None, "size": 20.2e9,
      "needs": "1 GPU of 32 GB, or 2 or 4 (not 3)",
-     "about": "Thinking Machines' NVFP4 checkpoint (ModelOpt), text and images; layers 6 to 17 run 3 times for each "
-              "token; with its DSpark drafter (mtp.safetensors)"},
+     "about": "Thinking Machines' NVFP4 checkpoint (ModelOpt), text and images (images tested on 1, 2 and 4 GPUs); "
+              "layers 6 to 17 run 3 times for each token; with its DSpark drafter (mtp.safetensors)"},
     {"key": "inkling-2-mini-q4", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF UD-Q4_K_XL",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "unsloth/Inkling-2-Mini-GGUF", "variant": "Q4_K_XL", "size": 17.6e9, "gguf_arch": "inkling2_loop",
      "needs": "1 GPU of 32 GB",
      "about": "unsloth's GGUF UD-Q4_K_XL, the most used Inkling build (experts NVFP4, the rest Q8_0), text and "
-              "images (with its vision projector file)"},
+              "images (with its vision projector file; images tested with this projector and ggml-org's NVFP4)"},
     {"key": "inkling-2-mini-nvfp4", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF NVFP4",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "ggml-org/Inkling-2-Mini-GGUF", "variant": "NVFP4", "size": 17.63e9, "gguf_arch": "inkling2_loop",
      "needs": "1 GPU of 32 GB",
-     "about": "ggml-org's GGUF NVFP4 (the experts as released), text and images (with its vision projector file)"},
+     "about": "ggml-org's GGUF NVFP4 (the experts as released), text and images (with its vision projector file; "
+              "images tested with unsloth's projector file)"},
     {"key": "inkling-2-mini-q4km", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF Q4_K_M",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "lmstudio-community/Inkling-2-Mini-GGUF", "variant": "Q4_K_M", "size": 17.48e9,
      "gguf_arch": "inkling2_loop", "needs": "1 GPU of 32 GB",
      "about": "lmstudio-community's GGUF Q4_K_M (standard block types), text and images (with its vision projector "
-              "file)"},
+              "file; images tested with unsloth's projector file and ggml-org's NVFP4)"},
     {"key": "minicpm5-15b", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "Official (BF16)",
      "flavor": "MiniCPM5-15B-A2.5B", "kind": "mixture of experts, 2.5B active",
      "repo": "openbmb/MiniCPM5-15B-A2.5B", "variant": None, "size": 30.0e9,
      "needs": "2 GPUs of 32 GB, or 1 with a short context",
-     "about": "OpenBMB's BF16 checkpoint, text, contexts up to 512K tokens; with its DSpark drafter"},
+     "about": "OpenBMB's BF16 checkpoint, text; with its DSpark drafter"},
     {"key": "minicpm5-15b-q8", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "GGUF Q8_0",
      "flavor": "MiniCPM5-15B-A2.5B", "kind": "mixture of experts, 2.5B active",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "variant": "Q8_0", "size": 15.97e9,
-     "needs": "1 GPU of 24 GB or more",
-     "about": "OpenBMB's own GGUF Q8_0 (8-bit weights, close to BF16), text; with the DSpark drafter"},
+     "needs": "1 GPU of 32 GB (tested)",
+     "about": "OpenBMB's own GGUF Q8_0 (8-bit weights, close to BF16), text; the DSpark drafter is tested with "
+              "Q4_K_M"},
     {"key": "minicpm5-15b-q4", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "GGUF Q4_K_M", "first": True,
      "flavor": "MiniCPM5-15B-A2.5B", "kind": "mixture of experts, 2.5B active",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "variant": "Q4_K_M", "size": 9.1e9,
-     "needs": "1 GPU of 16 GB or more",
+     "needs": "1 GPU of 32 GB (tested)",
      "about": "OpenBMB's own GGUF Q4_K_M (the most used build of the model), text; with the DSpark drafter"},
     {"key": "minicpm5-2b-q8", "tab": "minicpm5", "model": "MiniCPM5-2B", "label": "GGUF Q8_0",
      "flavor": "MiniCPM5-2B", "kind": "dense model", "base": "openbmb/MiniCPM5-2B",
-     "repo": "openbmb/MiniCPM5-2B-GGUF", "variant": "Q8_0", "size": 2.68e9, "needs": "1 GPU of 8 GB or more",
+     "repo": "openbmb/MiniCPM5-2B-GGUF", "variant": "Q8_0", "size": 2.68e9, "needs": "1 GPU of 32 GB (tested)",
      "about": "OpenBMB's own GGUF Q8_0 of the dense 2B model, text; with its DSpark drafter"},
     {"key": "minicpm5-1b-q8", "tab": "minicpm5", "model": "MiniCPM5-1B", "label": "GGUF Q8_0",
      "flavor": "MiniCPM5-1B", "kind": "dense model", "base": "openbmb/MiniCPM5-1B",
-     "repo": "openbmb/MiniCPM5-1B-GGUF", "variant": "Q8_0", "size": 1.15e9, "needs": "1 GPU of 8 GB or more",
+     "repo": "openbmb/MiniCPM5-1B-GGUF", "variant": "Q8_0", "size": 1.15e9, "needs": "1 GPU of 32 GB (tested)",
      "about": "OpenBMB's own GGUF Q8_0 of the dense 1B model, text; no drafter"},
 )
 """The recommended models of the Models page (a GGUF repository with the variant to get), by family tab
 (CATALOG_TABS) and model: the official checkpoint first, then the most used builds that seventy reads (the tested
 models of README.md). label: the build's short name in its model group. first: the build that the Start page offers
-when the machine has no model yet (small, and one GPU of 16 GB holds it). base:
+when the machine has no model yet (a small build). base:
 the base model whose configuration and tokenizer a GGUF repository uses when its model card names none. gguf_arch:
 the GGUF architecture of the files; the page lists the entry only when seventy reads that architecture
 (gguf.ARCHITECTURES)."""

@@ -507,6 +507,15 @@ def test_a_gguf_repository_of_a_mistral_format_model_takes_its_base_configuratio
     assert "params.json" in models.GGUF_BASE_FILES and "tekken.json" in models.GGUF_BASE_FILES
 
 
+def test_the_check_takes_every_nano_gguf_build():
+    """The engine reads the Mistral 5 Nano GGUF builds with experts in any block format and split files, so the
+    check of a repository lists them without a reason against them (2.0.1 refused all but ggml-org's MXFP4)."""
+    assert not hasattr(models, "nano_gguf_refused") and not hasattr(models, "NANO_GGUF_REFUSAL")
+    keys = {r["key"]: r for r in models.RECOMMENDED}
+    assert keys["nano-ud-iq2"]["variant"] == "IQ2_XXS" and keys["nano-ud-q3"]["variant"] == "Q3_K_XL"
+    assert all("refuses" not in r["about"] for r in models.RECOMMENDED if r["tab"] == "nano")
+
+
 def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_of_its_name(monkeypatch):
     """openbmb/MiniCPM5-15B-A2.5B-GGUF names no base model in its card: the check takes the configuration of
     openbmb/MiniCPM5-15B-A2.5B (the same name without -GGUF); a repository without that twin is refused and the
