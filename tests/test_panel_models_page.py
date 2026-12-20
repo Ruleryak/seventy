@@ -63,17 +63,19 @@ def test_every_catalog_entry_has_a_tab_a_model_and_a_label():
     assert {r["model"] for r in models.RECOMMENDED_DRAFTERS} <= {r["model"] for r in models.RECOMMENDED}
 
 
-def test_every_build_of_the_new_families_has_shipped_facts():
-    """Every recommended build of Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 has GPU columns before a download (the
-    facts of catalog_facts.json, made by make_catalog_facts.py; MiniCPM5-2B had none): on four 32 GB GPUs each GGUF
-    build of Inkling 2 Mini and MiniCPM5 fits one GPU (tight: less than the full context)."""
+def test_every_recommended_build_has_shipped_facts():
+    """Every recommended build has GPU columns before a download (the facts of catalog_facts.json, made by
+    make_catalog_facts.py; MiniCPM5-2B, Qwen3.6-35B-A3B and Flash-Next had none and showed "not known before a
+    check"). On four 32 GB GPUs each GGUF build of Inkling 2 Mini and MiniCPM5 fits one GPU (tight: less than the
+    full context), Flash-Next NVFP4 needs 3, and its Coder GGUF fits one GPU."""
     for r in models.RECOMMENDED:
-        if r["tab"] not in ("nano", "inkling", "minicpm5"):
-            continue
         rows = models.catalog_rows(r, 32 << 30, 4)
         assert rows is not None, r["key"]
-        if r["tab"] != "nano" and r["variant"]:
+        if r["tab"] in ("inkling", "minicpm5") and r["variant"]:
             assert rows[0]["state"] in ("yes", "tight"), (r["key"], rows[0])
+    by_key = {r["key"]: models.catalog_rows(r, 32 << 30, 4) for r in models.RECOMMENDED}
+    assert [x["state"] for x in by_key["flash-next"]][:2] == ["no", "no"] and by_key["flash-next"][2]["state"] != "no"
+    assert by_key["flash-next-coder"][0]["state"] in ("yes", "tight", "ram")
 
 
 def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_entry(monkeypatch, tmp_path):
@@ -336,7 +338,7 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
         assert q4["rows"][0]["source"] == "catalog" and q4["rows"][0]["tokens"] > 1_000_000
         nano = by_key["nano"]
         assert nano["rows"][0]["state"] == "no" and nano["rows"][3]["state"] == "yes"
-        assert by_key["35b-a3b"]["rows"] is None
+        assert by_key["35b-a3b"]["rows"][0]["source"] == "catalog"
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         plans = c.post("/api/models/plans", json={"paths": [path, "/elsewhere"]}).json()
         assert plans[path]["draft_model"].endswith("abc") and "DSpark" in plans[path]["draft_model"]
