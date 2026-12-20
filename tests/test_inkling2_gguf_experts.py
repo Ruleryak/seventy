@@ -96,30 +96,56 @@ def test_gguf_experts_match_their_dequantized_weights(gate_up, down):
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5 * want.abs().max().item())
 
 
-def _blocks(rng, kind: str, rows: int, k: int) -> np.ndarray:
-    """Random GGUF blocks of kind [rows, row bytes] whose FP16 super-block scale (the first two bytes) is 0.01."""
+def _blocks(rng, kind: str, rows: int, k: int, d: float = 0.01) -> np.ndarray:
+    """Random GGUF blocks of kind [rows, row bytes] whose FP16 super-block scale (the first two bytes) is d."""
     per, size = gguf.BLOCKS[kind]
     data = rng.integers(0, 256, (rows, k // per, size), dtype=np.uint8)
-    data[:, :, :2] = np.frombuffer(np.float16(0.01).tobytes(), np.uint8)
+    data[:, :, :2] = np.frombuffer(np.float16(d).tobytes(), np.uint8)
     return data.reshape(rows, -1)
 
 
+def test_gguf_experts_of_any_type_take_their_scale_factor():
+    """A .scale factor per expert (as unsloth stores with the IQ1_S, IQ2_XXS and Q2_0 experts of its UD files) scales
+    the experts of every block type, not only NVFP4 (on the CPU here)."""
+    rng = np.random.default_rng(4)
+    router = torch.from_numpy(rng.standard_normal((EXPERTS, HIDDEN)).astype(np.float32)) * 0.1
+    bias = torch.from_numpy(rng.standard_normal(EXPERTS).astype(np.float32)) * 0.01
+    experts = _experts(rng, {"gate_up": "Q8_0", "down": "Q8_0"})
+    for which in ("gate_up", "down"):
+        factor = rng.uniform(0.5, 2.0, EXPERTS).astype(np.float32)
+        experts[f"{which}_scale"] = gguf.Tensor(name=f"{which}.scale", dims=(EXPERTS,), type="F32",
+                                                data=factor.view(np.uint8).reshape(EXPERTS, 4))
+    blocks = Inkling2MoE(_cfg(), _Checkpoint(experts, router, bias), PREFIX, torch.float32, "cpu", False)
+    dense = Inkling2MoE(_cfg(), _Checkpoint(_dense(experts), router, bias), PREFIX, torch.float32, "cpu", False)
+    x = torch.from_numpy(rng.standard_normal((5, HIDDEN)).astype(np.float32))
+    got, want = blocks(x), dense(x)
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5 * want.abs().max().item())
+
+
 @pytest.mark.gpu
+@pytest.mark.parametrize("scaled", [False, True])
 @pytest.mark.parametrize("gate_up,down", [("Q5_0", "Q8_0"), ("IQ2_XXS", "IQ1_S"), ("Q8_0", "IQ2_XS")])
-def test_gguf_experts_of_types_without_an_exact_kernel_stay_in_their_blocks(gate_up, down):
+def test_gguf_experts_of_types_without_an_exact_kernel_stay_in_their_blocks(gate_up, down, scaled):
     """Expert types that the exact GGUF kernels do not take (Q5_0 in lmstudio-community's Q4_K_M, IQ2_XXS, IQ2_XS and
     IQ1_S in unsloth's UD-IQ2_XXS and ISTA-DASLab's IQ3_S) stay in their blocks on the GPU, not FP16 (which did not
     fit one GPU): a decode step (kernels.gguf_moe) and a prefill step (one expert at a time) match the MoE of the
-    dequantized weights."""
+    dequantized weights. scaled: block values about 2000 times the model's with a .scale factor of about 1/2000 per
+    expert, as unsloth's UD files store them (unscaled FP16 products overflow)."""
     rng = np.random.default_rng(5)
     hidden, width = 256, 256
     cfg = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, route_scale=8.0, gate_softcap=4.0,
                           up_softcap=25.0, moe_intermediate_size=width)
     router = torch.from_numpy(rng.standard_normal((EXPERTS, hidden)).astype(np.float32)) * 0.1
     bias = torch.from_numpy(rng.standard_normal(EXPERTS).astype(np.float32)) * 0.01
+    d = 20.0 if scaled else 0.01
     experts = {which: gguf.Tensor(name=which, dims=(k, n, EXPERTS), type=kind,
-                                  data=_blocks(rng, kind, EXPERTS * n, k))
+                                  data=_blocks(rng, kind, EXPERTS * n, k, d))
                for which, kind, (k, n) in (("gate_up", gate_up, (hidden, 2 * width)), ("down", down, (width, hidden)))}
+    if scaled:
+        for which in ("gate_up", "down"):
+            factor = rng.uniform(2.5e-4, 7.5e-4, EXPERTS).astype(np.float32)
+            experts[f"{which}_scale"] = gguf.Tensor(name=f"{which}.scale", dims=(EXPERTS,), type="F32",
+                                                    data=factor.view(np.uint8).reshape(EXPERTS, 4))
     moe = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
     ref = Inkling2MoE(cfg, _Checkpoint(_dense(experts), router, bias), PREFIX, torch.float32, "cpu", False)
     assert set(moe.gguf) == {"gate_up", "down"}

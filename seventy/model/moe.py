@@ -977,6 +977,7 @@ class Inkling2MoE:
         stacks = []
         self.gguf = {}
         self.exact_kernel: dict[str, bool] = {}
+        self.gguf_scale: dict[str, torch.Tensor] = {}
         self.interleaved = False
         fast = self.device.type == "cuda" and dtype == torch.float16 and not keep_dense
         if hasattr(ckpt, "experts"):
@@ -1023,8 +1024,11 @@ class Inkling2MoE:
         block types stay in their blocks (self.gguf: (uint8 [experts, rows, bytes], type, k)): for the exact GGUF
         kernels, K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes; the types that those kernels
         do not take (Q5_0 of lmstudio-community's Q4_K_M, IQ2_XXS, IQ2_XS and IQ1_S of the low-bit files) as stored,
-        for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the CPU). Returns [gate_up, down] (an empty
-        stack for a projection in self.gguf)."""
+        for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the CPU). The .scale factor of each expert
+        applies to every block type, as llama.cpp applies it (unsloth's low-bit UD files store the IQ1_S, IQ2_XXS and
+        Q2_0 experts of layers 0 to 19 with one; their values are about 10^4 times the model's): blocks keep it in
+        gguf_scale (FP32, on the products: _pair_scale), FP16 stacks are multiplied by it. Returns [gate_up, down] (an
+        empty stack for a projection in self.gguf)."""
         import numpy as np
 
         from .. import gguf
@@ -1037,6 +1041,10 @@ class Inkling2MoE:
             t = experts[which]
             k, n, total = t.dims
             rows = t.data.reshape(total, n, -1)[self.e0 : self.e1]
+            factor = None
+            if t.type != "NVFP4" and f"{which}_scale" in experts:
+                scale = np.asarray(experts[f"{which}_scale"].dequantize(), dtype=np.float32).reshape(-1)
+                factor = torch.from_numpy(scale[self.e0 : self.e1].copy())
             if t.type == "NVFP4":
                 parts = [gguf.nvfp4_blocks_to_modelopt(rows[e]) for e in range(local)]
                 factor = torch.from_numpy(np.asarray(experts[f"{which}_scale"].dequantize(), dtype=np.float32))
@@ -1063,10 +1071,14 @@ class Inkling2MoE:
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf[which] = (w, kind, k)
                 self.exact_kernel[which] = kernels.gguf_gemv_fits(kind, k)
+                if factor is not None:
+                    self.gguf_scale[which] = to_device(factor, device)
                 out.append(ExpertStack())
             else:
                 values = np.stack([gguf.dequantize(rows[e], t.type).reshape(n, k) for e in range(local)])
                 w = torch.from_numpy(values)
+                if factor is not None:
+                    w = w * factor[:, None, None]
                 out.append(ExpertStack(weight=to_device(w.half() if cuda else w.to(dtype), device)))
         return out
 
@@ -1122,8 +1134,8 @@ class Inkling2MoE:
         if x.is_cuda and x.dtype == torch.float16 and t <= SMALL_TOKENS:
             return self._small(x)
         ids, weights = self.route(x)
-        tiled = all(self._exact(which) if which in self.gguf else stack.gemm is not None
-                    for which, stack in (("gate_up", self.gate_up), ("down", self.down)))
+        tiled = not self.gguf_scale and all(self._exact(which) if which in self.gguf else stack.gemm is not None
+                                            for which, stack in (("gate_up", self.gate_up), ("down", self.down)))
         if x.is_cuda and x.dtype == torch.float16 and tiled:
             return self._large(x, ids, weights)
         out = torch.zeros(t, x.shape[1], dtype=torch.float32, device=x.device)
@@ -1177,13 +1189,27 @@ class Inkling2MoE:
         if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
             a = torch.empty(pairs, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
             kernels.moe_mma_situ(x, k, self.gate_up, plan, a, per, *self.caps)
+        elif "gate_up" in self.gguf_scale:
+            h = torch.empty(pairs, self._rows("gate_up"), dtype=torch.float32, device=x.device)
+            self._project("gate_up", x, k, plan, per, h, pair_weight=self._pair_scale("gate_up", ids))
+            a = self.activation(h.half())
         else:
             h = torch.empty(pairs, self._rows("gate_up"), dtype=torch.float16, device=x.device)
             self._project("gate_up", x, k, plan, per, h)
             a = self.activation(h)
         y = torch.empty(pairs, x.shape[1], dtype=torch.float32, device=x.device)
-        self._project("down", a, 1, plan, per, y, pair_weight=weights.reshape(-1).float())
+        pair_weight = weights.reshape(-1).float()
+        if "down" in self.gguf_scale:
+            pair_weight = pair_weight * self._pair_scale("down", ids)
+        self._project("down", a, 1, plan, per, y, pair_weight=pair_weight)
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, None, None)
+
+    def _pair_scale(self, which: str, ids: torch.Tensor) -> torch.Tensor:
+        """The .scale factor of the expert of each pair (FP32 [pairs]) of a GGUF projection with factors
+        (gguf_scale); the pairs of experts on other ranks take any factor (their rows are not used)."""
+        scale = self.gguf_scale[which]
+        local = (ids.reshape(-1).long() - self.e0).clamp(0, scale.numel() - 1)
+        return scale.index_select(0, local)
 
     def _large(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """More than SMALL_TOKENS tokens with repacked NVFP4 experts: slots of 64 pairs in plan order."""
@@ -1206,7 +1232,10 @@ class Inkling2MoE:
             from ..ops import kernels
 
             w, kind, k = self.gguf[which]
-            return kernels.gguf_dequant(w[e], kind, k).to(dtype)
+            values = kernels.gguf_dequant(w[e], kind, k)
+            if which in self.gguf_scale:
+                values = values.float() * self.gguf_scale[which][e]
+            return values.to(dtype)
         return (self.gate_up if which == "gate_up" else self.down).dense(e, dtype)
 
     def _loop(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
