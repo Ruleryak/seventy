@@ -183,7 +183,9 @@ class Inkling2Attention:
     """The attention of one layer (shared by its visits): the projections, the clips, the relative position bias, the
     sinks and the output gate. The attention itself runs on the cache of the visit. Tensor parallel: the rank keeps
     the KV heads and computes the query heads of split.head_split (on 3 GPUs the 8 KV heads of Inkling 2 Mini split
-    3, 3 and 2, each with its 3 query heads); o_proj takes the columns of its own query heads."""
+    3, 3 and 2, each with its 3 query heads); o_proj takes the columns of its own query heads. The q side (queries,
+    gates, relative states, sinks) has an even number of rows, as the prep kernel reads its rows in pairs: with an odd
+    count (9 query heads on 3 GPUs) the last sink row repeats once, and splits drops it."""
 
     def __init__(self, cfg: Inkling2Config, ckpt: Checkpoint, i: int, dtype, device, keep_dense: bool,
                  par: Parallel = SINGLE):
@@ -198,10 +200,12 @@ class Inkling2Attention:
         self.hq, self.hkv = h1 - h0, k1 - k0
         self.own = split.local_own if split.partial else None
         d, r = self.d, self.r
+        pad = self.hq * (2 * d + r + 1) % 2
+        sink_rows = ((h0, h1),) + (((h1 - 1, h1),) if pad else ())
         self.q_side = Linear(ckpt, [Source(f"{p}.wq_du", ((h0 * d, h1 * d),)),
                                     Source(f"{p}.gate_attn", ((h0 * d, h1 * d),)),
                                     Source(f"{p}.wr_du", ((h0 * r, h1 * r),)),
-                                    Source(f"{p}.attn_sink_proj", ((h0, h1),))], dtype, device, keep_dense=keep_dense)
+                                    Source(f"{p}.attn_sink_proj", sink_rows)], dtype, device, keep_dense=keep_dense)
         taps = cfg.conv_kernel
         for m in ("k", "v"):
             name = f"{p}.{m}_sconv.weight_proj"
@@ -229,7 +233,7 @@ class Inkling2Attention:
             self.v_conv = ShortConv(static[1], dynamic_heads=self.hkv)
         self.proj_t = self.rel_proj.T.contiguous()
         self.q_rows = self.hq * self.d
-        self.splits = (self.q_rows, self.q_rows, self.hq * self.r, self.hq)
+        self.splits = (self.q_rows, self.q_rows, self.hq * self.r, self.hq) + ((1,) if pad else ())
         self.kv = kv
         self.dtype = dtype
         self.fused = None
@@ -280,7 +284,7 @@ class Inkling2Attention:
     def qkv(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor):
         """The projections of the normed inputs (FP16): (q and rel before the clips, gate, sinks, k, k taps, v, v
         taps)."""
-        q, gate, rel, sinks = self.q_side(xq).split(self.splits, dim=-1)
+        q, gate, rel, sinks = self.q_side(xq).split(self.splits, dim=-1)[:4]
         k = self.k_side(xk)
         v = self.v_side(xv)
         k, kt = (k, None) if self.local else (k[:, : self.kv], k[:, self.kv :])
@@ -587,7 +591,7 @@ class Inkling2TextModel(Qwen35TextModel):
 
         ic, a = self.ic, layer.attn
         qs, k, v = a.project(inputs[0], inputs[1], inputs[2])
-        q_raw, gate, r_raw, sink = qs.split(a.splits, dim=-1)
+        q_raw, gate, r_raw, sink = qs.split(a.splits, dim=-1)[:4]
         k_in, k_taps = (k, None) if a.local else (k[:, : a.kv], k[:, a.kv :])
         v_in, v_taps = (v, None) if a.local else (v[:, : a.kv], v[:, a.kv :])
         group = cache.kv_groups["local" if a.local else "global"]

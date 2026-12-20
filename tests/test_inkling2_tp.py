@@ -2,9 +2,9 @@
 SEVENTY_TEST_INKLING_TP_LAYERS layers of the real checkpoint (default 12: the local layers, the global layer 5, the
 first core block of the loop in 3 passes with messages, the global layer 11). On 3 GPUs the 8 KV heads split 3, 3
 and 2 with whole groups of query heads (split.head_split), and the 128 experts 43, 43 and 42. Two sequences of
-different lengths in one step: a prompt of each, then four decode steps of both. Every logit must agree to 1 % of the
-largest one, and the greedy token must be the same in every row whose two best logits differ by more than twice the
-largest difference."""
+different lengths in one step (more than 64 rows: the prefill projections): a prompt of each, then four decode
+steps of both. Every logit must agree to 1 % of the largest one, and the greedy token must be the same in every row
+whose two best logits differ by more than twice the largest difference."""
 
 import os
 
@@ -23,9 +23,11 @@ pytestmark = [pytest.mark.gpu, pytest.mark.model, pytest.mark.slow,
 LAYERS = int(os.environ.get("SEVENTY_TEST_INKLING_TP_LAYERS", "12"))
 PROMPTS = (
     [371, 157021, 161319, 220, 32329, 160581, 82, 150053, 149876, 161703, 153350, 13, 151337, 150332, 160358,
-     149914, 149881, 149876, 151290, 193381, 36026, 30, 220, 80730],
+     149914, 149881, 149876, 151290, 193381, 36026, 30, 220, 80730] * 4,
     [200005, 1428, 200008, 4827, 382, 290, 9029, 328, 290, 6928, 30, 200007, 200005, 173781, 200008],
 )
+"""Two prompts of 96 and 15 tokens: the first step (107 rows) takes the projections of prefill steps (more than 64
+rows: one product per side), the decode steps the fused one."""
 DECODE = 4
 
 
@@ -58,7 +60,7 @@ def run_rank(rank, size, port, path, queue):
     cfg, model = load_shard(str(path), rank, size, dev, torch.float16, layers=LAYERS, vision=False)
     bs = 16
     cache = ModelCache(cfg.text, 12, bs, 3, torch.float16, dev, par=Parallel(rank, size))
-    tables = [[1, 2, 3], [4, 5, 6]]
+    tables = [list(range(1, 8)), [8, 9]]
     lens = [len(p) - DECODE for p in PROMPTS]
     step = StepInput.build([SequenceChunk(p[:n], 0, t, s + 1, logits="all")
                             for s, (p, n, t) in enumerate(zip(PROMPTS, lens, tables))], bs, dev)
