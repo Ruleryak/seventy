@@ -1019,10 +1019,11 @@ class Inkling2MoE:
     def _load_gguf(self, experts: dict, dtype, device, keep_dense: bool) -> list:
         """The rank's experts of a GGUF file (gguf_inkling2.Inkling2GGUFCheckpoint.experts), one projection at a time:
         NVFP4 blocks become the NVFP4 stack (gguf.nvfp4_blocks_to_modelopt, the .scale factor as alpha: exact); other
-        block types stay in their blocks for the exact GGUF kernels (self.gguf: (uint8 [experts, rows, bytes], type,
-        k), K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes); float tensors and types that the
-        kernels do not take become FP16 (FP32 on the CPU). Returns [gate_up, down] (an empty stack for a projection
-        in self.gguf)."""
+        block types stay in their blocks (self.gguf: (uint8 [experts, rows, bytes], type, k)): for the exact GGUF
+        kernels, K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes; the types that those kernels
+        do not take (Q5_0 of lmstudio-community's Q4_K_M, IQ2_XXS, IQ2_XS and IQ1_S of the low-bit files) as stored,
+        for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the CPU). Returns [gate_up, down] (an empty
+        stack for a projection in self.gguf)."""
         import numpy as np
 
         from .. import gguf
@@ -1048,14 +1049,16 @@ class Inkling2MoE:
                     self.interleaved = True
                 out.append(ExpertStack(packed=to_device(packed, device), scales=to_device(scales, device),
                                        alpha=to_device(alpha, device)))
-            elif cuda and not keep_dense and t.type not in ("F32", "F16", "BF16") and kernels.gguf_gemv_fits(t.type, k):
+            elif cuda and not keep_dense and t.type not in ("F32", "F16", "BF16") and t.type in kernels.GGUF_TYPE_IDS:
                 w = to_device(torch.from_numpy(np.ascontiguousarray(rows)), device)
                 kind = t.type
-                if kind in kernels.GGUF_TILED and n % 32 == 0 and kernels.gguf_gemv_fits(kernels.GGUF_TILED[kind], k):
+                exact = kernels.gguf_gemv_fits(kind, k)
+                if exact and kind in kernels.GGUF_TILED and n % 32 == 0 and kernels.gguf_gemv_fits(
+                        kernels.GGUF_TILED[kind], k):
                     for a in range(0, local, GGUF_TILE_EXPERTS):
                         w[a : a + GGUF_TILE_EXPERTS] = kernels.gguf_tile_k(w[a : a + GGUF_TILE_EXPERTS], kind)
                     kind = kernels.GGUF_TILED[kind]
-                elif kind in kernels.GGUF_PLANAR:
+                elif exact and kind in kernels.GGUF_PLANAR:
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf[which] = (w, kind, k)
                 out.append(ExpertStack())
@@ -1117,7 +1120,7 @@ class Inkling2MoE:
         if x.is_cuda and x.dtype == torch.float16 and t <= SMALL_TOKENS:
             return self._small(x)
         ids, weights = self.route(x)
-        tiled = all(which in self.gguf or stack.gemm is not None
+        tiled = all(self._exact(which) if which in self.gguf else stack.gemm is not None
                     for which, stack in (("gate_up", self.gate_up), ("down", self.down)))
         if x.is_cuda and x.dtype == torch.float16 and tiled:
             return self._large(x, ids, weights)
@@ -1131,15 +1134,25 @@ class Inkling2MoE:
             return self.gguf[which][0].shape[1]
         return (self.gate_up if which == "gate_up" else self.down).n
 
+    def _exact(self, which: str) -> bool:
+        """Whether the exact GGUF kernels (gguf_gemv, gguf_moe_gemm) take the GGUF experts of a projection."""
+        from ..ops import kernels
+
+        _, kind, k = self.gguf[which]
+        return kernels.gguf_gemv_fits(kind, k)
+
     def _project(self, which: str, x: torch.Tensor, row_div: int, plan: tuple, per: int, out: torch.Tensor,
                  pair_weight: torch.Tensor | None = None, compact: int = 0) -> None:
         """One projection of the plan's pairs into out: the exact GGUF kernels (gguf_gemv, or gguf_moe_gemm for the
-        prefill plan of slots of 64), else MoE._experts (seventy_moe_mma for NVFP4, seventy_moe_gemm for FP16)."""
+        prefill plan of slots of 64), kernels.gguf_moe for the GGUF types that they do not take (slots of up to 8
+        pairs; larger steps take _loop), else MoE._experts (seventy_moe_mma for NVFP4, seventy_moe_gemm for FP16)."""
         from ..ops import kernels
 
         if which in self.gguf:
             w, kind, k = self.gguf[which]
-            if per > 8:
+            if not self._exact(which):
+                kernels.gguf_moe(x, row_div, w, kind, k, plan, out, pair_weight=pair_weight, compact=compact)
+            elif per > 8:
                 kernels.gguf_moe_gemm(x, w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight,
                                       compact=compact)
             else:

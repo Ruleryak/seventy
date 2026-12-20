@@ -94,3 +94,37 @@ def test_gguf_experts_match_their_dequantized_weights(gate_up, down):
     x = torch.from_numpy(rng.standard_normal((5, HIDDEN)).astype(np.float32))
     got, want = blocks(x), dense(x)
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5 * want.abs().max().item())
+
+
+def _blocks(rng, kind: str, rows: int, k: int) -> np.ndarray:
+    """Random GGUF blocks of kind [rows, row bytes] whose FP16 super-block scale (the first two bytes) is 0.01."""
+    per, size = gguf.BLOCKS[kind]
+    data = rng.integers(0, 256, (rows, k // per, size), dtype=np.uint8)
+    data[:, :, :2] = np.frombuffer(np.float16(0.01).tobytes(), np.uint8)
+    return data.reshape(rows, -1)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("gate_up,down", [("Q5_0", "Q8_0"), ("IQ2_XXS", "IQ1_S"), ("Q8_0", "IQ2_XS")])
+def test_gguf_experts_of_types_without_an_exact_kernel_stay_in_their_blocks(gate_up, down):
+    """Expert types that the exact GGUF kernels do not take (Q5_0 in lmstudio-community's Q4_K_M, IQ2_XXS, IQ2_XS and
+    IQ1_S in unsloth's UD-IQ2_XXS and ISTA-DASLab's IQ3_S) stay in their blocks on the GPU, not FP16 (which did not
+    fit one GPU): a decode step (kernels.gguf_moe) and a prefill step (one expert at a time) match the MoE of the
+    dequantized weights."""
+    rng = np.random.default_rng(5)
+    hidden, width = 256, 256
+    cfg = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, route_scale=8.0, gate_softcap=4.0,
+                          up_softcap=25.0, moe_intermediate_size=width)
+    router = torch.from_numpy(rng.standard_normal((EXPERTS, hidden)).astype(np.float32)) * 0.1
+    bias = torch.from_numpy(rng.standard_normal(EXPERTS).astype(np.float32)) * 0.01
+    experts = {which: gguf.Tensor(name=which, dims=(k, n, EXPERTS), type=kind,
+                                  data=_blocks(rng, kind, EXPERTS * n, k))
+               for which, kind, (k, n) in (("gate_up", gate_up, (hidden, 2 * width)), ("down", down, (width, hidden)))}
+    moe = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
+    ref = Inkling2MoE(cfg, _Checkpoint(_dense(experts), router, bias), PREFIX, torch.float32, "cpu", False)
+    assert set(moe.gguf) == {"gate_up", "down"}
+    assert all(w.dtype == torch.uint8 for w, _, _ in moe.gguf.values())
+    for t in (3, 80):
+        x = torch.from_numpy(rng.standard_normal((t, hidden)).astype(np.float32))
+        got, want = moe(x.cuda().half()).float().cpu(), ref(x)
+        torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
