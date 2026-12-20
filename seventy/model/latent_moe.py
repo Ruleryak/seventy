@@ -258,7 +258,7 @@ def load_mxfp4_experts(ckpt, prefix: str, proj: str, e0: int, e1: int, device) -
     (ckpt.mxfp4_experts(prefix, proj, e0, e1) -> mxfp4.Mxfp4Weight [experts, n, ...]: a GGUF file through
     mxfp4.from_ggml), or per expert (prefix.experts.E.proj.weight and .weight_scale)."""
     if hasattr(ckpt, "mxfp4_experts"):
-        w = ckpt.mxfp4_experts(prefix, proj, e0, e1)
+        w = ckpt.mxfp4_experts(prefix, proj, e0, e1, device=device)
         packed, scales = w.packed, w.scales
     else:
         names = [f"{prefix}.experts.{e}.{proj}" for e in range(e0, e1)]

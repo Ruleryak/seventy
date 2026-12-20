@@ -241,6 +241,19 @@ def unpack_mxfp4(rows: np.ndarray, values: int) -> tuple[np.ndarray, np.ndarray]
     return np.ascontiguousarray(codes), np.ascontiguousarray(blocks[:, :, 0])
 
 
+def unpack_mxfp4_torch(rows, values: int):
+    """unpack_mxfp4 of a uint8 tensor [n, values / 32 * 17] (for example on the GPU): (codes uint8 [n, values / 2],
+    scales uint8 [n, values / 32]) on its device."""
+    import torch
+
+    n = rows.shape[0]
+    blocks = rows.reshape(n, values // 32, 17)
+    qs = blocks[:, :, 1:]
+    ordered = torch.cat((qs & 0x0F, qs >> 4), dim=2)
+    codes = (ordered[:, :, 0::2] | (ordered[:, :, 1::2] << 4)).reshape(n, values // 2)
+    return codes.contiguous(), blocks[:, :, 0].contiguous()
+
+
 @dataclass
 class StackedMxfp4:
     """The MXFP4 weights of several experts (the fields of seventy.mxfp4.Mxfp4Weight): packed codes uint8
@@ -471,19 +484,25 @@ class NemoChonkGGUF:
         data = np.asarray(t.data).reshape(count, rows, -1)
         return np.ascontiguousarray(data[e0:e1]), t.type, values
 
-    def mxfp4_experts(self, prefix: str, proj: str, e0: int, e1: int) -> StackedMxfp4:
+    def mxfp4_experts(self, prefix: str, proj: str, e0: int, e1: int, device=None) -> StackedMxfp4:
         """Experts e0 .. e1 - 1 of a MoE projection (prefix: the sublayer, proj: "w1" or "w2"), unpacked from their
-        GGUF blocks only (seventy.model.latent_moe.load_mxfp4_experts takes them)."""
+        GGUF blocks only (seventy.model.latent_moe.load_mxfp4_experts takes them). With a CUDA device, the blocks
+        go to it as stored and unpack there (unpack_mxfp4_torch), and the result is on it."""
         import torch
 
         raw, _, count = self.experts_map[f"{prefix}.experts.{proj}"]
         t = self.raw[raw]
         if t.type != "MXFP4":
-            raise ValueError(f"{raw}: routed experts of GGUF type {t.type} are not supported yet (MXFP4 is)")
+            raise ValueError(f"{raw}: routed experts of GGUF type {t.type} are not MXFP4 (see gguf_experts)")
         values, rows = t.dims[0], t.dims[1]
-        codes, scales = unpack_mxfp4(np.asarray(t.data[e0 * rows : e1 * rows]), values)
-        return StackedMxfp4(torch.from_numpy(codes.reshape(e1 - e0, rows, values // 2)),
-                            torch.from_numpy(scales.reshape(e1 - e0, rows, values // 32)))
+        data = np.asarray(t.data[e0 * rows : e1 * rows])
+        if device is not None and torch.device(device).type == "cuda":
+            from .upload import to_device
+
+            codes, scales = unpack_mxfp4_torch(to_device(torch.from_numpy(data), device), values)
+        else:
+            codes, scales = (torch.from_numpy(x) for x in unpack_mxfp4(data, values))
+        return StackedMxfp4(codes.reshape(e1 - e0, rows, values // 2), scales.reshape(e1 - e0, rows, values // 32))
 
     def tensor(self, name: str):
         import torch

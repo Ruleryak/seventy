@@ -48,7 +48,7 @@ class GGUFExpertCheckpoint(DictCheckpoint):
         raw, kind, k = self.blocks[proj]
         return np.ascontiguousarray(raw[e0:e1]), kind, k
 
-    def mxfp4_experts(self, prefix, proj, e0, e1):
+    def mxfp4_experts(self, prefix, proj, e0, e1, device=None):
         from seventy.gguf_nemochonk import StackedMxfp4, unpack_mxfp4
 
         raw, kind, k = self.blocks[proj]

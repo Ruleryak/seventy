@@ -43,6 +43,20 @@ def test_mxfp4_repacking_keeps_the_values():
     assert np.array_equal(got, want)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_mxfp4_unpacking_in_torch_equals_numpy(device):
+    """unpack_mxfp4_torch (the loader's unpacking on the GPU) gives the bytes of unpack_mxfp4."""
+    from seventy.gguf_nemochonk import unpack_mxfp4_torch
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    raw = np.random.default_rng(1).integers(0, 256, size=(12, 4 * 17), dtype=np.uint8)
+    want = unpack_mxfp4(raw, 128)
+    got = unpack_mxfp4_torch(torch.from_numpy(raw).to(device), 128)
+    for a, b in zip(got, want):
+        assert np.array_equal(a.cpu().numpy(), b)
+
+
 def test_pattern_from_the_metadata():
     a = "nemochonk."
     meta = {a + "block_count": 5, a + "nextn_predict_layers": 1,
@@ -300,6 +314,10 @@ def test_mxfp4_experts_stay_on_the_mxfp4_path(tmp_path):
     assert gguf_expert_kinds(g, "layers.0") is None
     stack = g.mxfp4_experts("layers.0", "w1", 0, 4)
     assert tuple(stack.packed.shape) == (4, 512, 128) and tuple(stack.scales.shape) == (4, 512, 8)
+    if torch.cuda.is_available():
+        on_gpu = g.mxfp4_experts("layers.0", "w1", 1, 3, device="cuda")
+        assert on_gpu.packed.is_cuda and torch.equal(on_gpu.packed.cpu(), stack.packed[1:3])
+        assert torch.equal(on_gpu.scales.cpu(), stack.scales[1:3])
 
 
 def test_cpu_layer_with_gguf_experts_matches_reference():
