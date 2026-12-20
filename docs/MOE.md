@@ -480,7 +480,7 @@ on the GPUs.
   so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
   for each token, and each pass can pick other experts, so a step copies more experts than in other models. One GPU,
   one stream: 70 tokens per second without offload, 18 with half of the experts in host memory (`--expert-offload
-  0.5`, MEASURE GB less GPU memory), 10 with 90 %. A prompt of 8,192 tokens takes 2.1, 2.2 and 2.6 s.
+  0.5`, 4.7 GiB less GPU memory), 10 with 90 % (8.6 GiB less). A prompt of 8,192 tokens takes 2.1, 2.2 and 2.6 s.
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next and the Flash-Next Coder have built-in
   profiles.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the
