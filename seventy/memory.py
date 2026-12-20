@@ -60,7 +60,12 @@ HOST_SLOT_SHARE = 0.2
 """Share of the host tier for state slots (one per entry); the rest is KV blocks."""
 ENTRY_SHARE = 0.1
 """With the host tier, the largest share of each GPU's memory for the KV cache and the states that the default
-prefix-cache entries take (down to one entry per stream); the other entries wait in host memory."""
+prefix-cache entries take (down to ENTRY_FLOOR_SHARE); the other entries wait in host memory."""
+ENTRY_FLOOR_SHARE = 0.25
+"""With the host tier, the default keeps one prefix-cache entry per stream on the GPUs when these entries take at
+most this share of each GPU's memory for the KV cache and the states, else as many as fit in this share (at least
+one): on small GPUs (Inkling 2 Mini on two 16 GB V100s), one entry per stream would leave the KV cache almost no
+memory."""
 
 
 def _unescape_mountinfo(field: bytes) -> str:
@@ -272,12 +277,12 @@ def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0
     """State slots the prefix cache keeps on the GPUs besides the running streams: cache_entries, or by default three
     per stream. room: each GPU's bytes for the KV cache and all states; per_slot: the bytes of one state slot;
     kv_floor: the bytes of the smallest KV cache that the engine starts with. With the host tier (host), the default
-    is smaller, down to one per stream, when those states would take more than ENTRY_SHARE of room: the other entries
-    wait in host memory, and one that comes back costs a copy of a few milliseconds, while the KV cache gets the
-    memory for longer contexts. Without the host tier, the default gets smaller in the same way only when three per
-    stream leave less than kv_floor for the KV cache. In both cases, the default is never more than what leaves
-    kv_floor for the KV cache (0 when the states of the streams do not fit). Without room or per_slot: three per
-    stream."""
+    is smaller, down to one per stream (fewer when they take more than ENTRY_FLOOR_SHARE of room, at least one), when
+    those states would take more than ENTRY_SHARE of room: the other entries wait in host memory, and one that comes
+    back costs a copy of a few milliseconds, while the KV cache gets the memory for longer contexts. Without the host
+    tier, the default gets smaller in the same way, down to one per stream, only when three per stream leave less than
+    kv_floor for the KV cache. In both cases, the default is never more than what leaves kv_floor for the KV cache
+    (0 when the states of the streams do not fit). Without room or per_slot: three per stream."""
     if not prefix_cache:
         return 0
     if cache_entries:
@@ -287,7 +292,8 @@ def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0
         return n
     fit = max(0, (room - kv_floor) // per_slot - max_num_seqs - 1)
     if host or n > fit:
-        n = max(max_num_seqs, min(n, int(room * ENTRY_SHARE) // per_slot))
+        least = min(max_num_seqs, max(1, int(room * ENTRY_FLOOR_SHARE) // per_slot)) if host else max_num_seqs
+        n = max(least, min(n, int(room * ENTRY_SHARE) // per_slot))
     return min(n, fit)
 
 
