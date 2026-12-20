@@ -1099,3 +1099,12 @@ SEVENTY_API int seventy_dsa_select_sampled(int *sel, int width, uint32_t *sample
                                            const int *context_lens, int num_seqs, int max_rows_per_seq, int longest,
                                            int row0, int rows, int top, int block_size, cudaStream_t stream);
 
+/*
+ * seventy_dsa_attention_narrow (csrc/dsa_prefill.cu): seventy_dsa_attention with one split per row for hq <= 8 query
+ * heads (width <= 4096), bitwise the same output, with less shared memory and no work for empty heads.
+ */
+SEVENTY_API int seventy_dsa_attention_narrow(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                             const float *k_scale, const float *v_scale, const int *sel, int width,
+                                             const int *block_tables, int table_width, const int *query_start,
+                                             int num_seqs, int row0, int rows, int block_size, int hq, float scale,
+                                             cudaStream_t stream);

@@ -482,7 +482,10 @@ The planner and the engine use one memory model. Per GPU:
   Shorter prefills select in parts of at most 4,096 rows, with work buffers of at most 512 MiB
   (`PREFILL_SCORE_BYTES` in `seventy/ops/dsa.py`). On several GPUs, when the longest row of a prefill step sees
   more than 4,096 keys (`SEVENTY_NANO_SELECT_SPLIT`), each GPU selects the keys for its share of the rows, and one
-  all-gather gives every GPU the selections of all rows. The selection is the same as on one GPU.
+  all-gather gives every GPU the selections of all rows. The selection is the same as on one GPU. Prefill attention
+  with up to 8 query heads per GPU (every multi-GPU run) takes a narrow kernel (`SEVENTY_DSA_NARROW`): two warps per
+  row, K and V loaded straight into the tensor-core fragments, one head tile; the output is bitwise that of the
+  general kernel.
 - Latent MoE (`seventy/model/latent_moe.py`, `csrc/latent_moe.cu`): the router (sigmoid scores, the top 10 of 512 by
   score plus bias, the picked scores renormalized and times 3.16), the latent down projection (3072 to 768, on every
   GPU), the routed experts (MXFP4 with one E8M0 scale per 32 values, squared ReLU, on the tensor cores), the RMS norm

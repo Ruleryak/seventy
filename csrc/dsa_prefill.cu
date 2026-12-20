@@ -1,5 +1,6 @@
 #include "dsa_common.cuh"
 
+#include <cfloat>
 #include <climits>
 
 /*
@@ -385,6 +386,230 @@ __global__ void __launch_bounds__(kPickThreads) dsa_pick_finish_kernel(int *sel,
   for (int i = tid; i < width; i += blockDim.x) row[i] = i < top ? list[i] : -1;
 }
 
+/*
+ * dsa_attention_narrow_kernel: the prefill attention of dsa_attention_kernel for up to 8 query heads per GPU and one
+ * split per row (every multi-GPU Nano prefill), bitwise the same output. One block of 2 warps per row (24 KB of
+ * shared memory: 4 rows per SM, 3 for dsa_attention_kernel), and one head tile (no work for the 8 empty heads). Per
+ * tile of 64 entries:
+ * - S: warp w takes keys 32 w .. 32 w + 31 (lane: key 4 idx + qp, as dsa_attention_kernel). The warp loads the K
+ *   rows of its keys (coalesced, through registers during the previous tile's PV) into its half of the shared K tile,
+ *   so the B fragments and the 64-step product chain are those of dsa_attention_kernel. The online softmax is its code, with the maxima and sums of the two key halves through
+ *   shared memory.
+ * - PV: warp w keeps dims 128 w .. 128 w + 127 of the 8 heads in 4 accumulator tiles; lane l of quad-pair p loads 16
+ *   V bytes of key 4 k4 + (l & 3) per step (dims 16 (2 p + (l >> 4)) .. + 15 of its half), and tile d takes 4 of
+ *   them. Every output element has the same mma chain (the same P and V values in the same order) as in
+ *   dsa_attention_kernel; only the lane that computes it differs.
+ * Loads: K of the next tile after the first PV step, V of this tile with the S steps, the table entry of the next
+ * tile and the sel entry of the one after with V; so each wait (one scoreboard for all loads on sm_70) finds the
+ * loads it needs issued at least one phase earlier. Tiles whose first entry is -1 (rows that see fewer than `width`
+ * keys) are skipped: in dsa_attention_kernel they leave m, l and o unchanged.
+ */
+constexpr int kNarrowHeads = 8;
+
+struct NarrowSmem {
+  __align__(16) half q[kNarrowHeads][kAttnQStride];
+  __align__(16) uint8_t k[kAttnTile][kAttnKStride];
+  __align__(16) half p[kNarrowHeads][kAttnPStride];
+  int64_t slot[2][kAttnTile];
+  float ks[2][kAttnTile];
+  float vs[2][kAttnTile];
+  float red_max[2][kNarrowHeads];
+  float red_sum[2][kNarrowHeads];
+};
+
+__device__ __forceinline__ void load_pred_v4(uint4 &v, const void *p, bool ok) {
+  asm volatile("{\n .reg .pred q;\n setp.ne.b32 q, %4, 0;\n @q ld.global.v4.u32 {%0, %1, %2, %3}, [%5];\n}\n"
+               : "+r"(v.x), "+r"(v.y), "+r"(v.z), "+r"(v.w)
+               : "r"(static_cast<int>(ok)), "l"(p));
+}
+
+__global__ void __launch_bounds__(64, 4) dsa_attention_narrow_kernel(half *out, const half *q, const int8_t *k_cache,
+                                                                  const int8_t *v_cache, const float *k_scale,
+                                                                  const float *v_scale, const int *sel, int width,
+                                                                  const int *block_tables, int table_width,
+                                                                  const int *query_start, int num_seqs, int bs_shift,
+                                                                  int hq, float scale, int row0) {
+  __shared__ NarrowSmem sm;
+  const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, kg = tid >> 5;
+  const int qp = (lane >> 2) & 3, idx = (lane & 3) + ((lane >> 4) << 2);
+  const int b = seq_of_row(query_start, num_seqs, row0 + t);
+  const int *row_sel = sel + static_cast<int64_t>(t) * width;
+  const int *table = block_tables + static_cast<int64_t>(b) * table_width;
+  const int bs_mask = (1 << bs_shift) - 1;
+  const int all_tiles = (width + kAttnTile - 1) / kAttnTile;
+  const int tiles = __syncthreads_count(tid < all_tiles && row_sel[tid * kAttnTile] >= 0);
+  for (int e = tid; e < kNarrowHeads * (kHeadDim / 8); e += blockDim.x) {
+    const int h = e / (kHeadDim / 8), part = e % (kHeadDim / 8);
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (h < hq) v = *reinterpret_cast<const uint4 *>(q + (static_cast<int64_t>(t) * hq + h) * kHeadDim + part * 8);
+    *reinterpret_cast<uint4 *>(&sm.q[h][part * 8]) = v;
+  }
+  const int own_key = kg * 32 + 4 * idx + qp;
+  const int r_lo = (idx & 1) + 4 * (idx >> 2);
+  const int v_dims = kg * 128 + 16 * (2 * qp + (lane >> 4));
+  auto entry = [&](int tile) {
+    const int e = tile * kAttnTile + tid;
+    int pos = -1;
+    load_pred(pos, row_sel + (e < width ? e : 0), tile < tiles && e < width);
+    return pos;
+  };
+  auto table_of = [&](int pos) {
+    int blk = 0;
+    load_pred(blk, table + (pos >= 0 ? pos >> bs_shift : 0), pos >= 0);
+    return blk;
+  };
+  auto slot_of = [&](int pos, int blk) {
+    return pos >= 0 ? (static_cast<int64_t>(blk) << bs_shift) + (pos & bs_mask) : int64_t{-1};
+  };
+  uint4 kr[kHeadDim / 16], vr[kAttnTile / 4];
+  float ks_own = 0.0f, vs_own = 0.0f;
+  auto fetch_k = [&](int buf) {
+#pragma unroll
+    for (int j = 0; j < kHeadDim / 16; ++j) {
+      const int64_t slot = sm.slot[buf][kg * 32 + 2 * j + (lane >> 4)];
+      kr[j] = make_uint4(0u, 0u, 0u, 0u);
+      load_pred_v4(kr[j], k_cache + (slot >= 0 ? slot : 0) * kHeadDim + 16 * (lane & 15), slot >= 0);
+    }
+    const int64_t slot = sm.slot[buf][kg * 32 + lane];
+    ks_own = 0.0f;
+    vs_own = 0.0f;
+    load_pred(ks_own, k_scale + (slot >= 0 ? slot : 0), slot >= 0);
+    load_pred(vs_own, v_scale + (slot >= 0 ? slot : 0), slot >= 0);
+  };
+  auto fetch_v = [&](int buf) {
+#pragma unroll
+    for (int k4 = 0; k4 < kAttnTile / 4; ++k4) {
+      const int64_t slot = sm.slot[buf][4 * k4 + (lane & 3)];
+      vr[k4] = make_uint4(0u, 0u, 0u, 0u);
+      load_pred_v4(vr[k4], v_cache + (slot >= 0 ? slot : 0) * kHeadDim + v_dims, slot >= 0);
+    }
+  };
+  float m_run[2] = {-FLT_MAX, -FLT_MAX}, l_run[2] = {0.0f, 0.0f};
+  float o[4][8];
+#pragma unroll
+  for (int d = 0; d < 4; ++d)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[d][j] = 0.0f;
+  int pos_next = -1, pos_after = -1;
+  if (tiles > 0) {
+    const int pos0 = entry(0);
+    sm.slot[0][tid] = slot_of(pos0, table_of(pos0));
+    pos_next = entry(1);
+  }
+  __syncthreads();
+  if (tiles > 0) fetch_k(0);
+  for (int tile = 0; tile < tiles; ++tile) {
+    const int buf = tile & 1;
+    sm.ks[buf][kg * 32 + lane] = ks_own * scale;
+    sm.vs[buf][kg * 32 + lane] = vs_own * 256.0f;
+#pragma unroll
+    for (int j = 0; j < kHeadDim / 16; ++j) {
+      uint32_t *dst = reinterpret_cast<uint32_t *>(&sm.k[kg * 32 + 2 * j + (lane >> 4)][16 * (lane & 15)]);
+      dst[0] = kr[j].x;
+      dst[1] = kr[j].y;
+      dst[2] = kr[j].z;
+      dst[3] = kr[j].w;
+    }
+    __syncwarp();
+    float s[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s[j] = 0.0f;
+    int blk_next = 0;
+#pragma unroll
+    for (int s4 = 0; s4 < kHeadDim / 4; ++s4) {
+      const uint2 bk = int8x4_to_half4(*reinterpret_cast<const uint32_t *>(&sm.k[own_key][s4 * 4]));
+      const uint2 a = *reinterpret_cast<const uint2 *>(&sm.q[idx][s4 * 4]);
+      mma_m8n8k4(s, a.x, a.y, bk.x, bk.y);
+      if (s4 == 0) {
+        fetch_v(buf);
+        blk_next = table_of(pos_next);
+        pos_after = entry(tile + 2);
+      }
+    }
+    __syncwarp();
+    float mx[2] = {-FLT_MAX, -FLT_MAX};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int col = (j & 1) + 2 * ((idx >> 1) & 1) + 4 * (j >> 2);
+      const int key = kg * 32 + 4 * col + qp;
+      s[j] = sm.slot[buf][key] >= 0 ? s[j] * sm.ks[buf][key] : -FLT_MAX;
+      mx[(j >> 1) & 1] = fmaxf(mx[(j >> 1) & 1], s[j]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+#pragma unroll
+      for (int o2 = 2; o2 <= 8; o2 <<= 1) mx[hh] = fmaxf(mx[hh], __shfl_xor_sync(0xffffffffu, mx[hh], o2));
+    }
+    if ((lane & 14) == 0) {
+      sm.red_max[kg][r_lo] = mx[0];
+      sm.red_max[kg][r_lo + 2] = mx[1];
+    }
+    if (tile + 1 < tiles) sm.slot[buf ^ 1][tid] = slot_of(pos_next, blk_next);
+    pos_next = pos_after;
+    __syncthreads();
+    float m_new[2], corr[2], sum[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const int r = r_lo + 2 * hh;
+      m_new[hh] = fmaxf(m_run[hh], fmaxf(sm.red_max[0][r], sm.red_max[1][r]));
+      corr[hh] = m_run[hh] == -FLT_MAX ? 0.0f : expf(m_run[hh] - m_new[hh]);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int hh = (j >> 1) & 1;
+      const int col = (j & 1) + 2 * ((idx >> 1) & 1) + 4 * (j >> 2);
+      const int key = kg * 32 + 4 * col + qp;
+      const float e = s[j] == -FLT_MAX ? 0.0f : expf(s[j] - m_new[hh]);
+      sum[hh] += e;
+      sm.p[r_lo + 2 * hh][key] = __float2half_rn(e * sm.vs[buf][key]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+#pragma unroll
+      for (int o2 = 2; o2 <= 8; o2 <<= 1) sum[hh] += __shfl_xor_sync(0xffffffffu, sum[hh], o2);
+    }
+    if ((lane & 14) == 0) {
+      sm.red_sum[kg][r_lo] = sum[0];
+      sm.red_sum[kg][r_lo + 2] = sum[1];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const int r = r_lo + 2 * hh;
+      l_run[hh] = l_run[hh] * corr[hh] + sm.red_sum[0][r] + sm.red_sum[1][r];
+      m_run[hh] = m_new[hh];
+    }
+#pragma unroll
+    for (int d = 0; d < 4; ++d)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) o[d][j] *= corr[(j >> 1) & 1];
+#pragma unroll
+    for (int k4 = 0; k4 < kAttnTile / 4; ++k4) {
+      const uint2 pa = *reinterpret_cast<const uint2 *>(&sm.p[idx][k4 * 4]);
+      const uint32_t words[4] = {vr[k4].x, vr[k4].y, vr[k4].z, vr[k4].w};
+#pragma unroll
+      for (int d = 0; d < 4; ++d) {
+        const uint2 bv = int8x4_to_half4(words[d]);
+        mma_rr(o[d], pa.x, pa.y, bv.x, bv.y);
+      }
+      if (k4 == 0 && tile + 1 < tiles) fetch_k(buf ^ 1);
+    }
+  }
+#pragma unroll
+  for (int d = 0; d < 4; ++d)
+#pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+      const int r = (idx & 1) + 2 * ((j >> 1) & 1) + 4 * (idx >> 2);
+      const int n = (j & 1) + 2 * ((idx >> 1) & 1) + 4 * (j >> 2);
+      const int dim = v_dims - 16 * (lane >> 4) + 16 * (n >> 2) + 4 * d + (n & 3);
+      const float l = l_run[(j >> 1) & 1];
+      const float f = l > 0.0f ? 1.0f / (256.0f * l) : 0.0f;
+      if (r < hq)
+        *reinterpret_cast<__half2 *>(out + (static_cast<int64_t>(t) * hq + r) * kHeadDim + dim) =
+            __floats2half2_rn(o[d][j] * f, o[d][j + 1] * f);
+    }
+}
+
 template <bool kPick>
 int launch_scan(cudaStream_t stream, int chunk_tiles_max, uint32_t *sample_keys, int64_t sample_ld, uint2 *cand,
                 int cap, int *counts, const uint32_t *thr, const half *q, const float *w, const uint8_t *idx_k,
@@ -458,3 +683,23 @@ SEVENTY_API int seventy_dsa_select_sampled(int *sel, int width, uint32_t *sample
   return launch_status();
 }
 
+SEVENTY_API int seventy_dsa_attention_narrow(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                             const float *k_scale, const float *v_scale, const int *sel, int width,
+                                             const int *block_tables, int table_width, const int *query_start,
+                                             int num_seqs, int row0, int rows, int block_size, int hq, float scale,
+                                             cudaStream_t stream) {
+  using namespace seventy;
+  if (out == nullptr || q == nullptr || k_cache == nullptr || v_cache == nullptr || k_scale == nullptr ||
+      v_scale == nullptr || sel == nullptr || block_tables == nullptr || query_start == nullptr || num_seqs < 1 ||
+      rows < 0 || hq < 1 || hq > kNarrowHeads || width < 1 || width > 64 * kAttnTile)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  int bs_shift = 0;
+  while ((1 << bs_shift) < block_size) ++bs_shift;
+  if ((1 << bs_shift) != block_size) return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (rows == 0) return SEVENTY_OK;
+  dsa_attention_narrow_kernel<<<rows, 64, 0, stream>>>(
+      static_cast<half *>(out), static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
+      static_cast<const int8_t *>(v_cache), k_scale, v_scale, sel, width, block_tables, table_width, query_start,
+      num_seqs, bs_shift, hq, scale, row0);
+  return launch_status();
+}

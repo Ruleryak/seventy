@@ -16,8 +16,8 @@ For the layer input x [T, 3072], the model computes the projections; this module
 - Attention: 16 query heads, one KV head of 256, softmax scale 1/16 over the selected keys, no sink, no gate.
 
 Kernels (csrc/dsa.cu): index_prep, kv_prep, select (decode, verify and prefill), attention (seventy_qsa_attention
-with seventy_dsa_combine). Prefill kernel (csrc/dsa_prefill.cu): the sampled-threshold select, with the same
-selection as the general one. The indexer key cache is E4M3 bytes uint8 [slots, 128] (any shape with 128 values per
+with seventy_dsa_combine). Prefill kernels (csrc/dsa_prefill.cu): the sampled-threshold select and the narrow
+attention, both with the same results as the general ones. The indexer key cache is E4M3 bytes uint8 [slots, 128] (any shape with 128 values per
 slot) and one FP32 scale per slot; the KV cache is seventy's paged cache [blocks, block_size, 1, 256] (INT8 with FP32
 scales [blocks, block_size, 1], or FP16).
 """
@@ -64,6 +64,9 @@ SAMPLED_CAP = 8192
 with the full-score selector."""
 SAMPLED_BYTES = 1 << 28
 """The largest work buffers of one sampled-threshold select call; longer prefills select in parts of fewer rows."""
+NARROW = os.environ.get("SEVENTY_DSA_NARROW", "1") != "0"
+"""Prefill attention steps with one split per row and up to 8 query heads per GPU run seventy_dsa_attention_narrow
+(the same output as seventy_dsa_attention; A/B variable SEVENTY_DSA_NARROW, 0: seventy_dsa_attention)."""
 SAMPLED_STATS = {"rows": 0, "again": 0}
 """Rows that the sampled-threshold selector took, and rows of those that the full-score selector selected again."""
 
@@ -393,7 +396,8 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     """Output FP16 [rows, hq * 256] of the queries q FP16 [rows, hq, 256] (kv_prep) of the step's rows row0 ..
     over their selected positions sel (select). INT8 cache with up to 16 query heads: seventy_dsa_attention; in steps
     of up to STEP_ROWS rows each row splits into parts of SPLIT_POSITIONS entries (the same sums in decode and in a
-    speculative verify), in larger ones into parts that give about 3 blocks per SM. FP16 cache:
+    speculative verify), in larger ones into parts that give about 3 blocks per SM; with one part per row and up to 8
+    heads, seventy_dsa_attention_narrow (the same output, NARROW). FP16 cache:
     seventy_qsa_attention, then seventy_dsa_combine."""
     rows, hq, d = q.shape
     if q.dtype != torch.float16 or not q.is_contiguous() or d != HEAD_DIM:
@@ -413,6 +417,12 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
             splits = max(1, min(tiles, -(-3 * _sm_count(q.device) // rows)))
             per = -(-tiles // splits)
             splits = -(-tiles // per)
+            if NARROW and splits == 1 and hq <= 8 and width <= 4096:
+                check("dsa_attention_narrow", lib().seventy_dsa_attention_narrow(
+                    out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(),
+                    v_scale.data_ptr(), sel.data_ptr(), width, bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(),
+                    query_start_t.numel() - 1, row0, rows, k_cache.shape[1], hq, scale, _stream(q)))
+                return out
         ws = torch.empty(rows * hq * splits * (d + 2) if splits > 1 else 1, dtype=torch.float32, device=q.device)
         check("dsa_attention", lib().seventy_dsa_attention(
             out.data_ptr(), ws.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(),

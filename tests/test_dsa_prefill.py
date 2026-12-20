@@ -154,3 +154,55 @@ def test_sampled_select_ties_take_lower_positions(w_mode, duplicate, context, mo
         assert torch.equal(fast.cpu(), torch.arange(2048, dtype=torch.int32).expand(64, -1))
     _reference_check(c, fast, 0, [0, 33, 63])
 
+
+def _attention_case(total: int, rows: int, hq: int, seed: int, shared: bool = True):
+    """An INT8 KV cache of `total` positions (shuffled blocks), queries of `rows` rows with hq heads, and selections:
+    the first rows see fewer than 2048 keys (dense, -1 after them), the others 2048 positions that neighbouring rows
+    mostly share (shared) or independent ones."""
+    from seventy.ops import dsa
+
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    blocks = -(-total // BS)
+    table = (torch.randperm(blocks, generator=g, device="cuda").int() + 1)[None]
+    pos = torch.arange(total, device="cuda")
+    slots = (table[0][pos // BS].long() * BS + pos % BS).int()
+    kc = torch.zeros(blocks + 2, BS, 1, 256, dtype=torch.int8, device="cuda")
+    vc = torch.zeros_like(kc)
+    ks = torch.zeros(blocks + 2, BS, 1, dtype=torch.float32, device="cuda")
+    vs = torch.zeros_like(ks)
+    kv = torch.randn(total, 512, generator=g, device="cuda") * 2
+    q_all = torch.zeros(total, 768, dtype=torch.float16, device="cuda")
+    q_all[:, 256:] = kv.half()
+    dsa.kv_prep(q_all[:, :256], q_all[:, 256:512], q_all[:, 512:], slots, kc, vc, ks, vs)
+    q = (torch.randn(rows, hq, 256, generator=g, device="cuda") * 0.5).half()
+    sel = torch.full((rows, dsa.TOP), -1, dtype=torch.int32, device="cuda")
+    base = torch.randperm(total, generator=g, device="cuda")[: 3 * dsa.TOP]
+    for r in range(rows):
+        n = [1, 63, 64, 65, 700, 2047][r] if r < 6 else dsa.TOP
+        if shared:
+            pick = base[torch.randperm(base.numel(), generator=g, device="cuda")[:n]]
+        else:
+            pick = torch.randperm(total, generator=g, device="cuda")[:n]
+        sel[r, :n] = torch.sort(pick).values.int()
+    qs = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    return q, kc, vc, ks, vs, sel, table, qs, kv
+
+
+@pytest.mark.parametrize("hq,rows,shared", [(8, 300, True), (6, 512, True), (5, 260, False), (4, 400, True),
+                                            (1, 250, False)])
+def test_narrow_attention_equals_attention(hq, rows, shared, monkeypatch):
+    """The prefill attention for up to 8 heads per GPU (seventy_dsa_attention_narrow) gives bitwise the output of
+    seventy_dsa_attention, also for rows with fewer than 2048 selected keys; both match the FP32 reference."""
+    from seventy.ops import dsa
+
+    q, kc, vc, ks, vs, sel, table, qs, kv = _attention_case(60000, rows, hq, seed=rows + hq, shared=shared)
+    monkeypatch.setattr(dsa, "NARROW", False)
+    want = dsa.attention(q, kc, vc, ks, vs, sel, table, qs)
+    monkeypatch.setattr(dsa, "NARROW", True)
+    got = dsa.attention(q, kc, vc, ks, vs, sel, table, qs)
+    assert torch.equal(got, want)
+    check = [0, 1, 3, 5, rows // 2, rows - 1]
+    kv16 = kv.half()
+    ref = dsa.sparse_attention_reference(q[check].float(), dsa.kv_int8_reference(kv16[:, :256]),
+                                         dsa.kv_int8_reference(kv16[:, 256:]), sel[check])
+    torch.testing.assert_close(got[check].float(), ref, rtol=2e-2, atol=2e-3)
