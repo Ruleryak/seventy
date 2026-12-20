@@ -822,15 +822,25 @@ def routed_expert_bytes(path: str | Path) -> int:
     return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None)
 
 
-def gguf_gpu_bytes(tensors) -> tuple[int, int]:
+def gguf_tables_on_gpu(arch: str | None) -> bool:
+    """Whether the family of a GGUF architecture keeps the embedding table and the output head in FP16 on the GPUs
+    (families.Family.gguf_tables_on_gpu)."""
+    from . import families
+
+    return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
+
+
+def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts, the
     output head and the block-quantized projections in their blocks (as stored), the PLE table and a block-quantized
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Without an output head
-    (tied embeddings) the head is a second copy of the embedding table."""
+    (tied embeddings) the head is a second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the
+    embedding table and the head are FP16 on the GPUs."""
     from .gguf import BLOCKS
 
     gpu = host = 0
     names = set()
+    tables = ("token_embd.weight", "output.weight")
     for name, dims, kind in tensors:
         names.add(name)
         values = 1
@@ -840,7 +850,9 @@ def gguf_gpu_bytes(tensors) -> tuple[int, int]:
         stored = values // per * size
         blocked_table = (name == "token_embd.weight" and kind not in ("F32", "F16", "BF16") and dims[0] % 8 == 0
                          and dims[0] <= 8192)
-        if name.startswith("per_layer_token_embd") or blocked_table:
+        if fp16_tables and name in tables:
+            gpu += 2 * values
+        elif name.startswith("per_layer_token_embd") or blocked_table:
             host += stored
         elif "_exps" in name or (kind not in ("F32", "F16", "BF16") and len(dims) == 2):
             gpu += stored
@@ -850,7 +862,7 @@ def gguf_gpu_bytes(tensors) -> tuple[int, int]:
         for n, d, kind in tensors:
             if n == "token_embd.weight":
                 per, size = BLOCKS.get(kind, (1, 2))
-                gpu += d[0] * d[1] // per * size
+                gpu += 2 * d[0] * d[1] if fp16_tables else d[0] * d[1] // per * size
     return gpu, host
 
 
@@ -882,7 +894,8 @@ def checkpoint_bytes(path: str | Path) -> int:
         vision = vision_file(path)
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
         tensors += [(f"model.visual.{n}", dims, kind) for n, dims, kind, _ in header(vision).tensors] if vision else []
-        return gguf_gpu_bytes(tensors)[0]
+        arch = header(main[0]).metadata.get("general.architecture") if main else None
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch))[0]
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 

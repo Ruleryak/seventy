@@ -239,6 +239,7 @@ class Inkling2Family(Family):
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
     model_types = ("inkling2_loop", "inkling2_loop_text")
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
+    gguf_tables_on_gpu = True
     own_drafter_whole = True
     """The DSpark drafter of mtp.safetensors runs whole on every GPU (seventy/model/inkling2_dspark.py)."""
     expert_offload = False

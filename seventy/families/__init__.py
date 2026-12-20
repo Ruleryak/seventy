@@ -218,6 +218,10 @@ class Family:
     model_types: tuple[str, ...] = ()
     gguf_architectures: dict[str, str] = {}
     """GGUF general.architecture names of the family, with the Hugging Face architecture of each."""
+    gguf_tables_on_gpu = False
+    """Whether the family's model keeps the embedding table and the output head of a GGUF file in FP16 on the GPUs
+    (Inkling 2), not a block-quantized embedding table in host memory and the head in its blocks
+    (memory.gguf_gpu_bytes)."""
     mtp_tokens = 4
     """Drafts per step of the family's MTP drafter when --mtp-tokens is not given."""
     sampling_defaults: dict = {}

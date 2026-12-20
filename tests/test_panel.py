@@ -856,6 +856,20 @@ def test_gguf_gpu_bytes_counts_the_blocks_that_stay_on_the_gpu():
     assert (tied, tied_host) == (100 * 8 * 34, 100 * 8 * 34)
 
 
+def test_gguf_gpu_bytes_of_inkling_count_the_embedding_and_the_head_in_fp16():
+    """Inkling 2 keeps the embedding table and the output head of a GGUF file in FP16 on the GPU (unsloth's
+    UD-Q4_K_XL: the engine's weights were 1.6 GiB over the estimate of the blocks). Other families keep a
+    block-quantized embedding table in host memory and the head in its blocks."""
+    tensors = [("blk.0.ffn_up_exps.weight", (256, 8, 4), "Q4_K"), ("token_embd.weight", (256, 100), "Q8_0"),
+               ("output.weight", (256, 100), "Q8_0")]
+    gpu, host = memory.gguf_gpu_bytes(tensors, fp16_tables=True)
+    assert (gpu, host) == (32 * 144 + 2 * (2 * 256 * 100), 0)
+    tied, _ = memory.gguf_gpu_bytes(tensors[:2], fp16_tables=True)
+    assert tied == 32 * 144 + 2 * (2 * 256 * 100)
+    assert memory.gguf_tables_on_gpu("inkling2_loop")
+    assert not any(memory.gguf_tables_on_gpu(a) for a in ("minicpm5_moe", "llama", "qwen35moe", "nemochonk", None))
+
+
 def test_expert_profile_check_takes_only_a_profile_of_the_model_or_a_new_file(moe_model_path, model_path, tmp_path):
     """The panel uses an expert profile file only after this check: a profile of the selected model, or a new file in
     a folder that can be written; not a folder, a file that is not a profile (it would stop the engine at start), a

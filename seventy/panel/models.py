@@ -567,13 +567,13 @@ def _remote_header(fs, path: str) -> tuple[dict, list]:
                 step = 4 << 20
 
 
-def _gguf_gpu_bytes(tensors: list) -> tuple[int, int, list[str]]:
-    """(bytes on the GPUs, bytes in host memory, block formats seventy does not read) of GGUF tensors, as
-    memory.gguf_gpu_bytes counts them."""
-    from ..memory import gguf_gpu_bytes
+def _gguf_gpu_bytes(tensors: list, arch: str | None = None) -> tuple[int, int, list[str]]:
+    """(bytes on the GPUs, bytes in host memory, block formats seventy does not read) of GGUF tensors of a GGUF
+    architecture, as memory.gguf_gpu_bytes counts them."""
+    from ..memory import gguf_gpu_bytes, gguf_tables_on_gpu
 
     unknown = sorted(name for name, _, kind in tensors if kind is None)
-    gpu, host = gguf_gpu_bytes([t for t in tensors if t[2] is not None])
+    gpu, host = gguf_gpu_bytes([t for t in tensors if t[2] is not None], gguf_tables_on_gpu(arch))
     return gpu, host, unknown
 
 
@@ -685,7 +685,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             if arch not in ARCHITECTURES:
                 v["reasons"].append(f"GGUF architecture {arch!r}: seventy reads {', '.join(ARCHITECTURES)}")
             v["arch"] = arch
-            v["gpu_bytes"], v["host_bytes"], unknown = _gguf_gpu_bytes(tensors)
+            v["gpu_bytes"], v["host_bytes"], unknown = _gguf_gpu_bytes(tensors, arch)
             if unknown:
                 v["reasons"].append(f"{len(unknown)} tensors in block formats that seventy does not read yet")
             v["mtp"] = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) > 0
