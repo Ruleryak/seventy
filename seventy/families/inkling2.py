@@ -274,8 +274,9 @@ class Inkling2Family(Family):
     own_drafter_whole = True
     """The DSpark drafter of mtp.safetensors runs whole on every GPU (seventy/model/inkling2_dspark.py)."""
     expert_offload = True
-    """--expert-offload keeps a share of the NVFP4 experts of Inkling2MoE (seventy/model/moe.py) in host memory; the
-    MXFP8 experts (gpu_expert_layers) stay on the GPUs."""
+    """--expert-offload keeps a share of the experts of Inkling2MoE (seventy/model/moe.py) in host memory: NVFP4
+    experts and GGUF experts on the exact GGUF kernels. The MXFP8 experts of the checkpoint (FP16 on the GPUs) stay
+    (gpu_expert_layers)."""
     mtp_tokens = 2
     """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, 1 stream,
     temperature 1: 2 drafts 85.4 tokens per second, 7 drafts 66.0, no drafter 71.4 (the later drafts are seldom
