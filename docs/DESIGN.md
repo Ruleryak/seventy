@@ -471,14 +471,21 @@ The planner and the engine use one memory model. Per GPU:
 - Gated DeltaProduct (`csrc/gdp.cu`, `csrc/gdp_chunk.cu`): 24 heads (keys of 128, values of 64), 3 Householder
   updates per token, a convolution of 4 taps. Decode, verify and commit kernels keep the state FP32
   `[slots, heads, 64, 128]`; prefill runs a chunked scan. The input projection is one FP16 product.
-- Sparse attention (`csrc/dsa.cu`): one KV head of 256 for 16 query heads, the KV cache in the engine's format (INT8 by
-  default, or FP16). The indexer (4 heads of 128, keys in FP8 E4M3 with power-of-two scales) scores the cached tokens;
-  each query row attends to its top 2048. Rows with 2048 or fewer visible tokens attend to all of them. Decode and
-  verify select with a score, collect and finish kernel in one workspace per GPU (sized by the widest block table of the
-  graphs); prefill selects in parts of at most 4,096 rows, with work buffers of at most 512 MiB (`PREFILL_SCORE_BYTES`
-  in `seventy/ops/dsa.py`). On several GPUs, when the longest row of a prefill step sees more than 4,096 keys
-  (`SEVENTY_NANO_SELECT_SPLIT`), each GPU selects the keys for its share of the rows, and one all-gather gives every
-  GPU the selections of all rows. The selection is the same as on one GPU.
+- Sparse attention (`csrc/dsa.cu`, `csrc/dsa_prefill.cu`): one KV head of 256 for 16 query heads, the KV cache in
+  the engine's format (INT8 by default, or FP16). The indexer (4 heads of 128, keys in FP8 E4M3 with power-of-two
+  scales) scores the cached tokens; each query row attends to its top 2048. Rows with 2048 or fewer visible tokens
+  attend to all of them. Decode and verify select with a score, collect and finish kernel in one workspace per GPU
+  (sized by the widest block table of the graphs). Prefill rows that see more than 4,096 keys select with a sampled
+  threshold (`SEVENTY_DSA_SAMPLED`): the scores of 1/16 of the positions give each row a threshold a little below its
+  2048th score, one pass over all keys keeps the keys at or above it, and the top 2048 of those are the selection,
+  the same keys as with the scores of all keys (a row with too few or too many candidates selects again that way).
+  Shorter prefills select in parts of at most 4,096 rows, with work buffers of at most 512 MiB
+  (`PREFILL_SCORE_BYTES` in `seventy/ops/dsa.py`). On several GPUs, when the longest row of a prefill step sees
+  more than 4,096 keys (`SEVENTY_NANO_SELECT_SPLIT`), each GPU selects the keys for its share of the rows, and one
+  all-gather gives every GPU the selections of all rows. The selection is the same as on one GPU. Prefill attention
+  with up to 8 query heads per GPU (every multi-GPU run) takes a narrow kernel (`SEVENTY_DSA_NARROW`): two warps per
+  row, K and V loaded straight into the tensor-core fragments, one head tile; the output is bitwise that of the
+  general kernel.
 - Latent MoE (`seventy/model/latent_moe.py`, `csrc/latent_moe.cu`): the router (sigmoid scores, the top 10 of 512 by
   score plus bias, the picked scores renormalized and times 3.16), the latent down projection (3072 to 768, on every
   GPU), the routed experts (MXFP4 with one E8M0 scale per 32 values, squared ReLU, on the tensor cores), the RMS norm
