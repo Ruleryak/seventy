@@ -548,10 +548,12 @@ The planner and the engine use one memory model. Per GPU:
 - MoE (`Inkling2MoE` in `seventy/model/moe.py`): sigmoid router plus bias, top 8 of 128, the picked scores
   renormalized and times 8 (`moe_route_sigmoid_plan`: route and plan in one launch); SiTU-GLU experts on
   `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 stay in FP16 on the GPUs (exact).
-- Tensor parallel (`tp_problems`): the query heads, the KV heads with their taps and convolutions, and the experts
-  split; all-reduce after the output projection and after the MoE. The mixes, gates and hidden-size convolutions run
-  whole on every GPU. The vocabulary is the checkpoint's padded one; the padding rows get -inf logits. 8 KV heads:
-  1, 2 or 4 GPUs.
+- Tensor parallel (`tp_problems`): each GPU keeps whole KV heads with their taps and convolutions and computes all
+  their query heads (`split.head_split`), and keeps a part of the experts (`split.balanced`): on 3 GPUs 3, 3 and 2 of
+  the 8 KV heads (9, 9 and 6 query heads) and 43, 43 and 42 of the 128 experts. The cache layout of each GPU has its
+  own KV heads; the memory plan sizes the fullest GPU. All-reduce after the output projection and after the MoE. The
+  mixes, gates and hidden-size convolutions run whole on every GPU. The vocabulary is the checkpoint's padded one; the
+  padding rows get -inf logits. 1 to 4 GPUs.
 - Drafters read the inputs of the visits 5, 23 and 41 and the final normed state (target_layer_ids 5, 23, 41, 48, as
   Mistral's vLLM fork). The DSpark drafter of `mtp.safetensors` (`seventy/model/inkling2_dspark.py`) runs whole on
   every GPU: each GPU gives the top candidates of its part of the head, and an all-gather makes them equal. The

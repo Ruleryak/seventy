@@ -178,7 +178,8 @@ The 27B model has 4 KV heads, so on 3 GPUs each GPU keeps 2 of them. The results
 - Decoding is faster than on 2 GPUs and slower than on 4 GPUs.
 - At long context, the gain over 2 GPUs is small.
 
-Inkling 2 Mini does not run on 3 GPUs: its 8 KV heads do not split over 3. Use 1, 2 or 4 GPUs.
+Inkling 2 Mini has 8 KV heads. On 3 GPUs, the GPUs keep 3, 3 and 2 of them, each with its 3 query heads. Decoding
+is faster than on 2 GPUs and slower than on 4 GPUs ([speeds](MOE.md#dflash2-or-dspark)).
 
 ### One GPU
 

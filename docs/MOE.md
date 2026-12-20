@@ -36,7 +36,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill` | BF16, 3 or more 32 GB GPUs |
 | Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: routed experts MXFP4; attention, indexer, shared experts and dense FFN layers BF16 with one scale per 32 values for FP8 E4M3 (FP8 on the GPUs); the rest BF16; 63 GB, with its MTP layer and its vision encoder; 3 or 4 GPUs of 32 GB |
 | Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: routed experts MXFP4, the rest Q8_0 (53.4 GB), the MTP layer in a separate file (3.5 GB), the vision projector Q8_0 (1.8 GB); 3 or 4 GPUs of 32 GB |
-| Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | ModelOpt: routed experts NVFP4 (MXFP8 in layers 20 to 23, FP16 on the GPUs), the rest BF16, the DSpark drafter in `mtp.safetensors`; 21.5 GiB on one GPU; 1, 2 or 4 GPUs |
+| Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | ModelOpt: routed experts NVFP4 (MXFP8 in layers 20 to 23, FP16 on the GPUs), the rest BF16, the DSpark drafter in `mtp.safetensors`; 21.5 GiB on one GPU; 1 to 4 GPUs |
 | Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` | DFlash2 drafter (BF16, 1.0 GB) |
 | Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0 and BF16; 17.6 GB; the vision projector BF16 (0.64 GB); 1 GPU |
 | Inkling 2 Mini | `ggml-org/Inkling-2-Mini-GGUF` (NVFP4) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0; 17.6 GB; 1 GPU |
@@ -288,7 +288,7 @@ disk, the GGUF model on 3 GPUs took 610 s to start.
 
 ## Inkling 2 Mini
 
-Inkling 2 Mini runs on 1, 2 or 4 GPUs of 32 GB. The start and request commands are in
+Inkling 2 Mini runs on 1 to 4 GPUs of 32 GB. The start and request commands are in
 [Run Inkling 2 Mini](../README.md#run-inkling-2-mini). Its vision tower takes 0.64 GB; `--no-vision` gives this memory
 to the KV cache. Image sizes and limits: [Images](ADVANCED.md#images).
 
@@ -503,8 +503,7 @@ on the GPUs.
 - Mistral 5 Nano: images, no videos. Of its GGUF builds, seventy reads the MXFP4 experts of
   `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`; it refuses files with other expert formats. Its contexts are tested
   up to 918,000 tokens.
-- Inkling 2 Mini: images, no videos; 1, 2 or 4 GPUs (its 8 KV heads do not split over 3); no `--expert-offload`. The
-  GGUF files are tested on one GPU.
+- Inkling 2 Mini: images, no videos; no `--expert-offload`. The GGUF files are tested on 1 and 2 GPUs.
 - seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
   `mixed-precision` format (NVFP4 experts with FP8 attention).
 - MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
