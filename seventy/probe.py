@@ -92,9 +92,10 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     a second build of 2k layers gives the allocated bytes of k layers, which the tensors of each kind divide. Returns
     base (embeddings, head and the other model parts), vision, mtp (the MTP layer as a drafter, when asked and
     present; for GGUF models also mtp_q2_0, with its experts in Q2_0 as --mtp-experts q2_0 stores them), per layer
-    kind its bytes, its routed experts' bytes and the routed experts per rank, and the count of each kind in the
-    model. For a GGUF model also the kind of each layer and, from the file headers, each layer's other tensors and
-    routed experts in bytes over those of the measured layer of its kind (other_scale, expert_scale)."""
+    kind its bytes, its routed experts' bytes (0 when the layer's experts cannot leave the GPU: an MLP whose
+    offloadable is False) and the routed experts per rank, and the count of each kind in the model. For a GGUF model
+    also the kind of each layer and, from the file headers, each layer's other tensors and routed experts in bytes
+    over those of the measured layer of its kind (other_scale, expert_scale)."""
     from .config import has_mtp, is_gguf_folder, load_config
     from .engine.engine import make_drafter
 
@@ -124,15 +125,19 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     for k, i in first.items():
         mlp = getattr(model.layers[i], "mlp", None)
         stacks = 0
-        if mlp is not None and getattr(mlp, "gguf", None) and getattr(mlp, "e1", None) is not None:
+        movable = mlp is not None and getattr(mlp, "e1", None) is not None and getattr(mlp, "offloadable", True)
+        if movable and getattr(mlp, "gguf", None):
             stacks = _cuda_bytes([w for w, *_ in mlp.gguf.values()], set())
+            stacks += _cuda_bytes([s for w, s in (("gate_up", mlp.gate_up), ("down", mlp.down)) if w not in mlp.gguf],
+                                  set())
             per_rank = mlp.e1 - mlp.e0
-        elif mlp is not None and getattr(mlp, "gate_up", None) is not None and getattr(mlp, "e1", None) is not None:
+        elif movable and getattr(mlp, "gate_up", None) is not None:
             stacks = _cuda_bytes((mlp.gate_up, mlp.down), set())
             per_rank = mlp.e1 - mlp.e0
         experts[k] = stacks
-        alpha[k] = sum(s.gemm.alpha.nbytes for s in (mlp.gate_up, mlp.down) if getattr(s, "gemm", None) is not None) \
-            if stacks and not getattr(mlp, "gguf", None) else 0
+        alpha[k] = sum(s.gemm.alpha.nbytes for w, s in (("gate_up", mlp.gate_up), ("down", mlp.down))
+                       if getattr(s, "gemm", None) is not None and w not in (getattr(mlp, "gguf", None) or {})) \
+            if stacks else 0
     if total_more is not None and sum(walked[layers:]):
         scale = (total_more - total) / sum(walked[layers:])
         per_kind = {k: int(v * scale) for k, v in per_kind.items()}

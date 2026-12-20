@@ -49,6 +49,27 @@ def _mxfp8_expert_layers(index: str, size: int, mtime: int) -> frozenset[int]:
     return frozenset(out)
 
 
+OFFLOAD_GGUF_TYPES = ("NVFP4", "Q8_0")
+"""GGUF expert types that --expert-offload moves for every Inkling 2 shape: NVFP4 (NVFP4 stacks) and Q8_0 (the exact
+GGUF kernel). Other types that the exact kernel takes move too (Inkling2MoE.offloadable); the memory estimate before
+a start counts only these, and the panel's probe measures the rest."""
+
+
+def gguf_gpu_expert_layers(path: str | Path) -> frozenset[int]:
+    """The layers of a GGUF folder with a routed expert tensor (blk.N.ffn_*_exps.weight) in a type other than
+    OFFLOAD_GGUF_TYPES, from the file headers."""
+    from .. import gguf
+
+    out = set()
+    for f in gguf.model_files(path)[0]:
+        for name, _, kind, _ in gguf.header(f).tensors:
+            parts = name.split(".")
+            if (len(parts) == 4 and parts[0] == "blk" and parts[2].endswith("_exps") and parts[3] == "weight"
+                    and kind not in OFFLOAD_GGUF_TYPES):
+                out.add(int(parts[1]))
+    return frozenset(out)
+
+
 LOOP_INDEX = 1000
 """Cache index of layer l in pass p >= 1 of the loop core: p * LOOP_INDEX + l (as config.LoopSpec.visit_index)."""
 
@@ -252,8 +273,9 @@ class Inkling2Family(Family):
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
     own_drafter_whole = True
     """The DSpark drafter of mtp.safetensors runs whole on every GPU (seventy/model/inkling2_dspark.py)."""
-    expert_offload = False
-    """The experts of Inkling2MoE (seventy/model/moe.py) stay on the GPUs."""
+    expert_offload = True
+    """--expert-offload keeps a share of the NVFP4 experts of Inkling2MoE (seventy/model/moe.py) in host memory; the
+    MXFP8 experts (gpu_expert_layers) stay on the GPUs."""
     mtp_tokens = 2
     """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, 1 stream,
     temperature 1: 2 drafts 85.4 tokens per second, 7 drafts 66.0, no drafter 71.4 (the later drafts are seldom
@@ -343,6 +365,16 @@ class Inkling2Family(Family):
             states = tuple(StateSpec(f"conv_{m}", (heads * d, lags), ACTIVATION, "window") for m in "kv") + hidden
             layers.append(LayerCache(ic.cache_index(layer, p), (spec,), states))
         return CacheLayout(tuple(sorted(layers, key=lambda c: c.index)))
+
+    def gpu_expert_layers(self, path) -> frozenset[int]:
+        """The layers whose experts stay on the GPUs with --expert-offload: in a checkpoint the MXFP8 layers
+        (mxfp8_expert_layers, FP16 on the GPUs); in a GGUF folder the layers with an expert projection in a type
+        other than NVFP4 and Q8_0 (gguf_gpu_expert_layers)."""
+        if path is None:
+            return frozenset()
+        from ..config import is_gguf_folder
+
+        return gguf_gpu_expert_layers(path) if is_gguf_folder(path) else mxfp8_expert_layers(path)
 
     def layer_kind(self, cfg, index: int) -> str:
         """local_attention or global_attention, "+loop" for the layers of the loop core (3 visits each), and
