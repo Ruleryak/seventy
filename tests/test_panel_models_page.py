@@ -120,8 +120,9 @@ def test_the_default_drafter_follows_the_family_order_and_the_paired_models():
 
 
 def test_the_plan_of_each_gpu_count(cache, tmp_path):
-    """MiniCPM5 BF16: one GPU holds less than one full request, two hold several; Inkling does not split over 3
-    GPUs; Nano does not fit one GPU; the rows go up to the machine's GPU count."""
+    """MiniCPM5 BF16: one GPU holds less than one full request, two hold several; Inkling splits over 1 to 4 GPUs
+    (on 3 its 8 KV heads split 3, 3 and 2), with more KV tokens on more GPUs; Nano does not fit one GPU; the rows go
+    up to the machine's GPU count."""
     cpm, inkling, nano = skeleton(MINICPM5, cache), skeleton(INKLING, cache), skeleton(NANO, cache)
     inv = fake_inventory()
     rows = planner.count_plans(str(cpm), None, inv)
@@ -130,7 +131,8 @@ def test_the_plan_of_each_gpu_count(cache, tmp_path):
     assert rows[1]["state"] == "yes" and rows[1]["tokens"] > rows[1]["max_len"] and rows[1]["source"] == "estimate"
     assert rows[3]["tokens"] > rows[1]["tokens"]
     split = planner.count_plans(str(inkling), None, inv)
-    assert split[2]["state"] == "split" and "3 GPUs" in split[2]["note"]
+    assert [r["state"] for r in split][1:] == ["yes"] * 3
+    assert split[1]["tokens"] < split[2]["tokens"] < split[3]["tokens"]
     no = planner.count_plans(str(nano), "mtp", fake_inventory(2))
     assert len(no) == 2 and no[0]["state"] == "no" and "no room" in no[0]["note"]
     assert planner.count_plans(str(tmp_path / "none"), None, inv)[0]["state"] == "no"

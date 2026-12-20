@@ -817,15 +817,15 @@ RECOMMENDED = (
     {"key": "inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "Official (NVFP4)",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "thinkingmachines/Inkling-2-Mini", "variant": None, "size": 20.2e9,
-     "needs": "1 GPU of 32 GB, or 2 or 4 (not 3)",
-     "about": "Thinking Machines' NVFP4 checkpoint (ModelOpt), text and images (images tested on 1, 2 and 4 GPUs); "
+     "needs": "1 GPU of 32 GB, or 2 to 4 (faster)",
+     "about": "Thinking Machines' NVFP4 checkpoint (ModelOpt), text and images (images tested on 1 to 4 GPUs); "
               "layers 6 to 17 run 3 times for each token; with its DSpark drafter (mtp.safetensors)"},
     {"key": "inkling-2-mini-q4", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF UD-Q4_K_XL",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "unsloth/Inkling-2-Mini-GGUF", "variant": "Q4_K_XL", "size": 17.6e9, "gguf_arch": "inkling2_loop",
      "needs": "1 GPU of 32 GB",
      "about": "unsloth's GGUF UD-Q4_K_XL, the most used Inkling build (experts NVFP4, the rest Q8_0), text and "
-              "images (with its vision projector file; images tested with this projector and ggml-org's NVFP4)"},
+              "images (with its vision projector file; images tested with this build and with ggml-org's NVFP4)"},
     {"key": "inkling-2-mini-nvfp4", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF NVFP4",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "ggml-org/Inkling-2-Mini-GGUF", "variant": "NVFP4", "size": 17.63e9, "gguf_arch": "inkling2_loop",

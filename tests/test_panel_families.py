@@ -184,7 +184,7 @@ def test_scan_shows_every_family_with_its_details(cache):
     assert i.details["mtp"] is True and i.details["mtp_file"] is True and not i.details["mtp_tokens_fixed"]
     assert i.details["mtp_tokens"] == 2 and i.details["drafter_order"][:2] == ["DFlash2", "MTP"]
     assert c.details["mtp"] is False and (c.details["experts"], c.details["experts_per_token"]) == (160, 16)
-    assert i.details["gpu_counts"] == [1, 2, 4, 8] and 1 in i.details["fits"] and 4 in i.details["fits"]
+    assert i.details["gpu_counts"] == [1, 2, 3, 4, 8] and {1, 3, 4} <= set(i.details["fits"])
     assert n.details["gpu_counts"] == [1, 2, 3, 4] and 1 not in n.details["fits"] and 4 in n.details["fits"]
     assert c.details["fits"][-1] == 4
     assert n.details["sampling"] == {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
@@ -240,7 +240,7 @@ def fake_inventory(n=4, mem=V100):
 
 
 def test_plans_of_the_new_families(cache, tmp_path):
-    """Nano does not fit one GPU; Inkling runs on 1, 2 or 4 GPUs (its 8 KV heads and 128 experts split evenly), its
+    """Nano does not fit one GPU; Inkling runs on 1 to 4 GPUs (on 3 its 8 KV heads split 3, 3 and 2), its
     drafter file adds weights and rings per state slot, and an FP16 KV cache changes the paged global layers only (the
     local rings are FP16 in both); MiniCPM5 has no MTP drafter; a reasoning effort that the model does not take is refused."""
     inv = fake_inventory()
@@ -254,7 +254,8 @@ def test_plans_of_the_new_families(cache, tmp_path):
     assert planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], reasoning_effort="max"), inv)["errors"] == []
     assert planner.plan(Settings(model=str(inkling), gpus=[0, 1]), inv)["errors"] == []
     three = planner.plan(Settings(model=str(inkling), gpus=[0, 1, 2]), inv)
-    assert "8 KV heads do not split evenly over 3 GPUs" in three["errors"]
+    assert three["errors"] == [] and three["kv_tokens"] > planner.plan(Settings(model=str(inkling), gpus=[0, 1]),
+                                                                       inv)["kv_tokens"]
     plain = planner.plan(Settings(model=str(inkling), gpus=[0]), inv)
     mtp = planner.plan(Settings(model=str(inkling), gpus=[0], draft_model="mtp"), inv)
     assert plain["errors"] == [] and mtp["errors"] == []
@@ -291,20 +292,28 @@ def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
         assert not memory.ROUTED_EXPERT.search(name), name
 
 
-def test_inkling_experts_stay_on_the_gpus(cache):
-    """Inkling's mixture of experts has no expert offload: the model check does not offer it, the plan refuses it,
-    and the engine stops before loading."""
+def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache):
+    """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
+    estimate moves the offloaded share of those experts off the GPUs and leaves the MXFP8 experts of layers 20 to 23
+    (FP16 on the GPUs) out of it, the plan takes it, and the engine's check before loading passes."""
     from types import SimpleNamespace
 
     from seventy.engine import engine
+    from seventy.families import of
 
     inkling = skeleton(INKLING, cache)
-    assert models.check(inkling).details["offload"] is False
-    p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.25), fake_inventory())
-    assert any("host memory" in e for e in p["errors"])
-    config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.25, vision=True)
-    with pytest.raises(RuntimeError, match="--expert-offload"):
-        engine._check_weights_fit(config, [0], load_config(inkling))
+    cfg = load_config(inkling)
+    assert models.check(inkling).details["offload"] is True
+    assert of(cfg).gpu_expert_layers(inkling) == frozenset(range(20, 24))
+    every = memory.routed_expert_bytes(inkling)
+    nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
+    assert 11e9 < nvfp4 < 12e9 and 4e9 < every - nvfp4 < 4.5e9
+    total, host = memory.offload_split(inkling, cfg, 1, 0.5)
+    assert memory.checkpoint_bytes(inkling) - total > 0.4 * nvfp4 and 0.5 * nvfp4 < host < 0.6 * nvfp4
+    p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.5), fake_inventory())
+    assert p["errors"] == []
+    config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.5, vision=True)
+    engine._check_weights_fit(config, [0], cfg)
 
 
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):

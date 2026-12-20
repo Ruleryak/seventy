@@ -304,12 +304,12 @@ def test_gguf_projector_equals_the_checkpoint(tmp_path):
 
 @pytest.mark.gpu
 @pytest.mark.model
-@pytest.mark.parametrize("size", [2, 4])
+@pytest.mark.parametrize("size", [2, 3, 4])
 def test_tensor_parallel_tower_equals_one_rank(size):
-    """The tower split over size ranks (heads, MLP and projector columns; the ranks run in threads on one GPU and the
-    all-reduce is a sum of their partial tensors) gives the embeddings of the whole tower. The threads run inside the
-    tower's own SDPA backend setting: the setting is global, and threads that set and restore it in turn could leave
-    the other backends off for the tests after this one."""
+    """The tower split over size ranks (heads, MLP and projector columns; 6, 5 and 5 of the 16 heads on 3 ranks; the
+    ranks run in threads on one GPU and the all-reduce is a sum of their partial tensors) gives the embeddings of the
+    whole tower. The threads run inside the tower's own SDPA backend setting: the setting is global, and threads that
+    set and restore it in turn could leave the other backends off for the tests after this one."""
     import threading
 
     from seventy.checkpoint import Checkpoint

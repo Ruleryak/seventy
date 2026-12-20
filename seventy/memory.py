@@ -749,7 +749,9 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -
     total = checkpoint_bytes(path)
     if offload <= 0 or not cfg.text.is_moe:
         return total, 0
-    routed = routed_expert_bytes(path)
+    from . import families
+
+    routed = routed_expert_bytes(path, families.of(cfg).gpu_expert_layers(path))
     host = int(routed * expert_host_share(cfg, tp, offload))
     return total - int(routed * offload) + 2 * host // max(1, cfg.text.num_layers), host
 
@@ -787,19 +789,27 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     return gpu + 2 * bank, host * probe["tp"]
 
 
+LAYER_NUMBER = re.compile(r"(?:^|\.)(?:layers|blk)\.(\d+)\.")
+"""The layer number in a tensor name (layers.N. in checkpoints, blk.N. in GGUF files)."""
 ROUTED_EXPERT = re.compile(r"\.mlp\.experts\.|(^|\.)experts\.\d+\.")
 """The names of routed expert tensors: *.mlp.experts.* (Hugging Face checkpoints, GGUF folders), and
 layers.N.experts.E.* (Mistral's format; not shared_experts)."""
 
 
-def routed_expert_bytes(path: str | Path) -> int:
+def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset()) -> int:
     """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT, also the MTP layer's), from the headers of
-    its files: the part that --expert-offload can keep in host memory."""
+    its files: the part that --expert-offload can keep in host memory. gpu_layers: layers whose experts stay on the
+    GPUs (families.Family.gpu_expert_layers), left out."""
     from .config import is_gguf_folder
 
+    def kept(name: str) -> bool:
+        layer = LAYER_NUMBER.search(name)
+        return layer is not None and int(layer.group(1)) in gpu_layers
+
     if is_gguf_folder(path):
-        return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp."))
-    return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None)
+        return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp.")
+                             and not kept(name))
+    return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not kept(name))
 
 
 def gguf_gpu_bytes(tensors) -> tuple[int, int]:

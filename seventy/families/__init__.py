@@ -325,6 +325,11 @@ class Family:
     expert_offload: bool = True
     """True when the family's mixture of experts can keep a share of its routed experts in host memory
     (--expert-offload; memory.can_offload checks the expert format)."""
+
+    def gpu_expert_layers(self, path) -> frozenset[int]:
+        """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
+        (memory.routed_expert_bytes leaves them out): none by default."""
+        return frozenset()
     vision_prefixes: tuple[str, ...] = ("model.visual.",)
     """The name starts of the vision tower's tensors in the family's checkpoints (memory.vision_bytes)."""
 

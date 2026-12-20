@@ -181,7 +181,11 @@ def _norm(ckpt: Checkpoint, name: str, device) -> torch.Tensor:
 
 class Inkling2Attention:
     """The attention of one layer (shared by its visits): the projections, the clips, the relative position bias, the
-    sinks and the output gate. The attention itself runs on the cache of the visit."""
+    sinks and the output gate. The attention itself runs on the cache of the visit. Tensor parallel: the rank keeps
+    the KV heads and computes the query heads of split.head_split (on 3 GPUs the 8 KV heads of Inkling 2 Mini split
+    3, 3 and 2, each with its 3 query heads); o_proj takes the columns of its own query heads. The q side (queries,
+    gates, relative states, sinks) has an even number of rows, as the prep kernel reads its rows in pairs: with an odd
+    count (9 query heads on 3 GPUs) the last sink row repeats once, and splits drops it."""
 
     def __init__(self, cfg: Inkling2Config, ckpt: Checkpoint, i: int, dtype, device, keep_dense: bool,
                  par: Parallel = SINGLE):
@@ -191,14 +195,17 @@ class Inkling2Attention:
         hq, hkv, self.d = cfg.heads(i)
         self.r = cfg.d_rel
         self.extent = cfg.window if self.local else cfg.rel_extent
-        h0, h1 = par.span(hq)
-        k0, k1 = par.span(hkv)
+        split = par.heads(hq, hkv)
+        (h0, h1), (k0, k1), (o0, o1) = split.heads, split.kv, split.own
         self.hq, self.hkv = h1 - h0, k1 - k0
+        self.own = split.local_own if split.partial else None
         d, r = self.d, self.r
+        pad = self.hq * (2 * d + r + 1) % 2
+        sink_rows = ((h0, h1),) + (((h1 - 1, h1),) if pad else ())
         self.q_side = Linear(ckpt, [Source(f"{p}.wq_du", ((h0 * d, h1 * d),)),
                                     Source(f"{p}.gate_attn", ((h0 * d, h1 * d),)),
                                     Source(f"{p}.wr_du", ((h0 * r, h1 * r),)),
-                                    Source(f"{p}.attn_sink_proj", ((h0, h1),))], dtype, device, keep_dense=keep_dense)
+                                    Source(f"{p}.attn_sink_proj", sink_rows)], dtype, device, keep_dense=keep_dense)
         taps = cfg.conv_kernel
         for m in ("k", "v"):
             name = f"{p}.{m}_sconv.weight_proj"
@@ -209,7 +216,7 @@ class Inkling2Attention:
         self.k_side = Linear(ckpt, [Source(f"{p}.wk_dv", rows)] + dyn, dtype, device, keep_dense=keep_dense)
         dyn = [] if self.local else [Source(f"{p}.v_sconv.weight_proj", ((k0 * taps, k1 * taps),))]
         self.v_side = Linear(ckpt, [Source(f"{p}.wv_dv", rows)] + dyn, dtype, device, keep_dense=keep_dense)
-        self.o_proj = Linear(ckpt, [Source(f"{p}.wo_ud")], dtype, device, cols=(h0 * d, h1 * d),
+        self.o_proj = Linear(ckpt, [Source(f"{p}.wo_ud")], dtype, device, cols=(o0 * d, o1 * d),
                              keep_dense=keep_dense)
         self.q_scale = _norm(ckpt, f"{p}.q_l2_clip.scale", device)[h0:h1].contiguous()
         self.rel_scale = _norm(ckpt, f"{p}.rel_l2_clip.scale", device)[h0:h1].contiguous()
@@ -226,7 +233,7 @@ class Inkling2Attention:
             self.v_conv = ShortConv(static[1], dynamic_heads=self.hkv)
         self.proj_t = self.rel_proj.T.contiguous()
         self.q_rows = self.hq * self.d
-        self.splits = (self.q_rows, self.q_rows, self.hq * self.r, self.hq)
+        self.splits = (self.q_rows, self.q_rows, self.hq * self.r, self.hq) + ((1,) if pad else ())
         self.kv = kv
         self.dtype = dtype
         self.fused = None
@@ -266,10 +273,18 @@ class Inkling2Attention:
                     y[:, v0 : v0 + self.v_side.out_features])
         return self.q_side(xq), self.k_side(xk), self.v_side(xv)
 
+    def owned(self, o: torch.Tensor) -> torch.Tensor:
+        """The output columns [T, own heads x head size] of this rank's own query heads, which o_proj takes (all
+        computed heads when each rank keeps whole groups of query heads, as split.head_split gives for Inkling 2 Mini
+        on 1 to 4 GPUs)."""
+        if self.own is None:
+            return o
+        return o.view(o.shape[0], -1)[:, self.own[0] * self.d : self.own[1] * self.d].contiguous()
+
     def qkv(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor):
         """The projections of the normed inputs (FP16): (q and rel before the clips, gate, sinks, k, k taps, v, v
         taps)."""
-        q, gate, rel, sinks = self.q_side(xq).split(self.splits, dim=-1)
+        q, gate, rel, sinks = self.q_side(xq).split(self.splits, dim=-1)[:4]
         k = self.k_side(xk)
         v = self.v_side(xv)
         k, kt = (k, None) if self.local else (k[:, : self.kv], k[:, self.kv :])
@@ -434,6 +449,9 @@ class Inkling2TextModel(Qwen35TextModel):
         self.embed_gguf = None
         self.embed_norm = _norm(ckpt, f"{PREFIX}embed_norm.weight", device)
         self.layers = [Inkling2Layer(ic, ckpt, i, dtype, device, keep_dense, par) for i in range(n)]
+        from .moe import link_prefill_stage
+
+        self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers], [i for i, _ in self.visits])
         self.final_query = to_device(ckpt.tensor(f"{PREFIX}attn_res.output_query").float().reshape(1, -1), device)
         self.final_norm = _norm(ckpt, f"{PREFIX}norm.weight", device)
         core = ic.loop_end - ic.loop_start
@@ -573,7 +591,7 @@ class Inkling2TextModel(Qwen35TextModel):
 
         ic, a = self.ic, layer.attn
         qs, k, v = a.project(inputs[0], inputs[1], inputs[2])
-        q_raw, gate, r_raw, sink = qs.split(a.splits, dim=-1)
+        q_raw, gate, r_raw, sink = qs.split(a.splits, dim=-1)[:4]
         k_in, k_taps = (k, None) if a.local else (k[:, : a.kv], k[:, a.kv :])
         v_in, v_taps = (v, None) if a.local else (v[:, : a.kv], v[:, a.kv :])
         group = cache.kv_groups["local" if a.local else "global"]
@@ -661,7 +679,7 @@ class Inkling2TextModel(Qwen35TextModel):
             inputs = list(self._gates(layer, slice(0, 3), x, msg[:3]).unbind(0))
         n += 1 if layer.boundary else 0
         out = self._attend_fast(layer, ci, inputs, step, cache, stash)
-        cur = self._hidden_conv(layer.attn_conv, "conv_attn", ci, self.par.all_reduce(a.o_proj(out)),
+        cur = self._hidden_conv(layer.attn_conv, "conv_attn", ci, self.par.all_reduce(a.o_proj(a.owned(out))),
                                 None if layer.boundary else cur, step, cache, stash)
         if msg is None:
             m16 = ik.mix(blocks[:n], cur, layer.mlp_query, layer.mlp_norm, mixed=False, norm_eps=eps)[1][:, 0]
@@ -755,7 +773,8 @@ class Inkling2TextModel(Qwen35TextModel):
             inputs = [layer.gates[j](inputs[j], msg[:, j]) for j in range(3)]
         normed = [rms(inputs[j], eps, layer.in_norms[j]).to(self.dtype) for j in range(3)]
         out = self._attend(layer, ci, normed, step, cache, tau, stash)
-        y = conv_step(layer.attn_conv, self.par.all_reduce(a.o_proj(out)), step, cache, "conv_attn", ci, None, stash)
+        y = conv_step(layer.attn_conv, self.par.all_reduce(a.o_proj(a.owned(out))), step, cache, "conv_attn", ci, None,
+                      stash)
         if layer.boundary:
             blocks.push(inp)
             cur = y

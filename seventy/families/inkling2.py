@@ -49,6 +49,27 @@ def _mxfp8_expert_layers(index: str, size: int, mtime: int) -> frozenset[int]:
     return frozenset(out)
 
 
+OFFLOAD_GGUF_TYPES = ("NVFP4", "Q8_0")
+"""GGUF expert types that --expert-offload moves for every Inkling 2 shape: NVFP4 (NVFP4 stacks) and Q8_0 (the exact
+GGUF kernel). Other types that the exact kernel takes move too (Inkling2MoE.offloadable); the memory estimate before
+a start counts only these, and the panel's probe measures the rest."""
+
+
+def gguf_gpu_expert_layers(path: str | Path) -> frozenset[int]:
+    """The layers of a GGUF folder with a routed expert tensor (blk.N.ffn_*_exps.weight) in a type other than
+    OFFLOAD_GGUF_TYPES, from the file headers."""
+    from .. import gguf
+
+    out = set()
+    for f in gguf.model_files(path)[0]:
+        for name, _, kind, _ in gguf.header(f).tensors:
+            parts = name.split(".")
+            if (len(parts) == 4 and parts[0] == "blk" and parts[2].endswith("_exps") and parts[3] == "weight"
+                    and kind not in OFFLOAD_GGUF_TYPES):
+                out.add(int(parts[1]))
+    return frozenset(out)
+
+
 LOOP_INDEX = 1000
 """Cache index of layer l in pass p >= 1 of the loop core: p * LOOP_INDEX + l (as config.LoopSpec.visit_index)."""
 
@@ -191,14 +212,25 @@ class Inkling2Config:
 
 
 def tp_problems(ic: Inkling2Config, tp: int) -> list[str]:
-    """Why Inkling2TextModel cannot split over tp GPUs: the query heads, the KV heads and the experts of every layer
-    split evenly (a KV head stays whole on one GPU, with its query heads)."""
+    """Why Inkling2TextModel cannot split over tp GPUs: each GPU keeps whole KV heads with all their query heads
+    (split.head_split; uneven counts split into parts that differ by one head, as 3, 3 and 2 of 8 KV heads on 3 GPUs)
+    and at least one expert (split.balanced)."""
     out = []
-    for what, count in (("query heads", max(ic.num_heads, ic.swa_num_heads)),
-                        ("KV heads", min(ic.num_kv_heads, ic.swa_num_kv_heads)), ("experts", ic.num_experts)):
-        if count % tp:
-            out.append(f"{count} {what} do not split evenly over {tp} GPUs")
+    for what, count in (("KV heads", min(ic.num_kv_heads, ic.swa_num_kv_heads)), ("experts", ic.num_experts)):
+        if count < tp:
+            out.append(f"{count} {what} do not split over {tp} GPUs")
     return out
+
+
+def kv_heads_of_rank(ic: Inkling2Config, layer: int, tp: int, rank: int | None) -> int:
+    """The KV heads of a layer that a rank keeps (split.head_split), or with rank None the most that any rank keeps
+    (the size that plans the memory of every rank)."""
+    from ..split import head_split, max_head_split
+
+    heads, kv, _ = ic.heads(layer)
+    if rank is None:
+        return max_head_split(heads, kv, tp)[0]
+    return head_split(heads, kv, rank, tp).num_kv
 
 
 MAX_IMAGE_SIDE = 4096
@@ -241,8 +273,10 @@ class Inkling2Family(Family):
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
     own_drafter_whole = True
     """The DSpark drafter of mtp.safetensors runs whole on every GPU (seventy/model/inkling2_dspark.py)."""
-    expert_offload = False
-    """The experts of Inkling2MoE (seventy/model/moe.py) stay on the GPUs."""
+    expert_offload = True
+    """--expert-offload keeps a share of the experts of Inkling2MoE (seventy/model/moe.py) in host memory: NVFP4
+    experts and GGUF experts on the exact GGUF kernels. The MXFP8 experts of the checkpoint (FP16 on the GPUs) stay
+    (gpu_expert_layers)."""
     mtp_tokens = 2
     """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, 1 stream,
     temperature 1: 2 drafts 85.4 tokens per second, 7 drafts 66.0, no drafter 71.4 (the later drafts are seldom
@@ -313,7 +347,7 @@ class Inkling2Family(Family):
 
     def cache_layout(self, text, tp=1, rank=None, extra_attention_layers=(), kv_split=1, device_type="cuda"):
         """Per layer visit (module docstring): "local" (FP16 rings on CUDA) or "global" KV caches and the four
-        convolution histories."""
+        convolution histories, for the KV heads of the rank (kv_heads_of_rank; rank None: the fullest rank)."""
         ic = text.family_config
         lags = ic.conv_kernel - 1
         local_dtype = KV_FORMAT
@@ -323,8 +357,8 @@ class Inkling2Family(Family):
                   StateSpec("conv_mlp", (ic.hidden_size, lags), ACTIVATION, "window"))
         layers = []
         for layer, p in ic.visits():
-            _, kv, d = ic.heads(layer)
-            heads = -(-kv // tp)
+            d = ic.heads(layer)[2]
+            heads = kv_heads_of_rank(ic, layer, tp, rank)
             if ic.is_local(layer):
                 spec = KVSpec("local", heads, d, window=ic.window, dtype=local_dtype)
             else:
@@ -332,6 +366,16 @@ class Inkling2Family(Family):
             states = tuple(StateSpec(f"conv_{m}", (heads * d, lags), ACTIVATION, "window") for m in "kv") + hidden
             layers.append(LayerCache(ic.cache_index(layer, p), (spec,), states))
         return CacheLayout(tuple(sorted(layers, key=lambda c: c.index)))
+
+    def gpu_expert_layers(self, path) -> frozenset[int]:
+        """The layers whose experts stay on the GPUs with --expert-offload: in a checkpoint the MXFP8 layers
+        (mxfp8_expert_layers, FP16 on the GPUs); in a GGUF folder the layers with an expert projection in a type
+        other than NVFP4 and Q8_0 (gguf_gpu_expert_layers)."""
+        if path is None:
+            return frozenset()
+        from ..config import is_gguf_folder
+
+        return gguf_gpu_expert_layers(path) if is_gguf_folder(path) else mxfp8_expert_layers(path)
 
     def layer_kind(self, cfg, index: int) -> str:
         """local_attention or global_attention, "+loop" for the layers of the loop core (3 visits each), and
@@ -445,7 +489,7 @@ class Inkling2Family(Family):
                 "thinking": "effort", "preserve": False}
 
     def split_problems(self, cfg, tp: int) -> list[str]:
-        """tp_problems: the heads, KV heads and experts split evenly."""
+        """tp_problems: every GPU keeps whole KV heads and at least one expert."""
         return tp_problems(cfg.text.family_config, tp)
 
     def split_counts(self, cfg) -> list[tuple[str, int]]:

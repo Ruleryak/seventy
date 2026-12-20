@@ -178,7 +178,8 @@ The 27B model has 4 KV heads, so on 3 GPUs each GPU keeps 2 of them. The results
 - Decoding is faster than on 2 GPUs and slower than on 4 GPUs.
 - At long context, the gain over 2 GPUs is small.
 
-Inkling 2 Mini does not run on 3 GPUs: its 8 KV heads do not split over 3. Use 1, 2 or 4 GPUs.
+Inkling 2 Mini has 8 KV heads. On 3 GPUs, the GPUs keep 3, 3 and 2 of them, each with its 3 query heads. Decoding
+is faster than on 2 GPUs and slower than on 4 GPUs ([speeds](MOE.md#dflash2-or-dspark)).
 
 ### One GPU
 
@@ -204,7 +205,7 @@ your settings.
 | `--max-num-seqs` | `8` | The requests that run at the same time (streams). Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
 | `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
-| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts, except Inkling 2 Mini: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
+| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
 | `--expert-profile` | the model's built-in profile | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
 | `--activation-reserve` | measured at start | GPU memory (GiB) kept free for activations and CUDA graphs. The log shows the measured value (`keeping ... GiB free on each GPU`). A smaller `--prefill-budget` or `--max-image-pixels`, or `--no-vision`, makes it smaller. |
@@ -343,6 +344,8 @@ with a `data:` URL (base64) or an `http(s):` URL. The engine fetches `http(s):` 
 - Each image adds time before the first token, compared with a text prompt of the same length. Mistral 5 Nano on
   3 GPUs: about 0.15 s for a 640 x 488 photo and 1.1 s for 1540 x 1540 pixels. Inkling 2 Mini on one GPU: about
   0.1 s for 640 x 640 pixels, 1.4 s for 2560 x 2560 pixels and 6.4 s for 4096 x 4096 pixels.
+- With more than one GPU, the vision tower splits over the GPUs as the text model does. Inkling 2 Mini reads
+  images on 1, 2, 3 and 4 GPUs, also with the DFlash2 drafter and as a GGUF model.
 - A GGUF model needs its vision projector file in the model folder ([GGUF checkpoints](#gguf-checkpoints)).
 - `--no-vision` leaves the vision tower out: the model reads text only, and its memory goes to the KV cache.
 

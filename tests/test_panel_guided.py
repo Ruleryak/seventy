@@ -60,10 +60,14 @@ def test_each_use_and_priority_sets_its_settings(cache):
     assert one["max_model_len"] < d["max_context"]
 
 
-def test_choices_say_why_a_choice_is_not_offered(cache):
-    """Inkling 2 does not split over 3 GPUs; a model that takes only the INT8 KV cache has no exact choice; every
-    offered choice has its settings and its plan. A count that the model does not run on stays chosen, and its plan
-    says why it cannot start."""
+def test_choices_say_why_a_choice_is_not_offered(cache, monkeypatch):
+    """A model that does not split over 3 GPUs (here Inkling 2 with a family rule that refuses 3) has the count
+    blocked; a model that takes only the INT8 KV cache has no exact choice; every offered choice has its settings and
+    its plan. A count that the model does not run on stays chosen, and its plan says why it cannot start."""
+    from seventy.families.inkling2 import Inkling2Family
+
+    monkeypatch.setattr(Inkling2Family, "split_problems",
+                        lambda self, cfg, tp: ["8 KV heads do not split over 3 GPUs"] if tp == 3 else [])
     ink = skeleton(INKLING, cache)
     d = models.check(ink, 32 << 30, 4).details
     out = guided.choices(profile(ink), d, fake_inventory())
