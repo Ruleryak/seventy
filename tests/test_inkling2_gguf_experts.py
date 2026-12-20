@@ -124,13 +124,14 @@ def test_gguf_experts_of_any_type_take_their_scale_factor():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("scaled", [False, True])
-@pytest.mark.parametrize("gate_up,down", [("Q5_0", "Q8_0"), ("IQ2_XXS", "IQ1_S"), ("Q8_0", "IQ2_XS")])
-def test_gguf_experts_of_types_without_an_exact_kernel_stay_in_their_blocks(gate_up, down, scaled):
-    """Expert types that the exact GGUF kernels do not take (Q5_0 in lmstudio-community's Q4_K_M, IQ2_XXS, IQ2_XS and
-    IQ1_S in unsloth's UD-IQ2_XXS and ISTA-DASLab's IQ3_S) stay in their blocks on the GPU, not FP16 (which did not
-    fit one GPU): a decode step (kernels.gguf_moe) and a prefill step (one expert at a time) match the MoE of the
-    dequantized weights. scaled: block values about 2000 times the model's with a .scale factor of about 1/2000 per
-    expert, as unsloth's UD files store them (unscaled FP16 products overflow)."""
+@pytest.mark.parametrize("gate_up,down", [("Q5_0", "Q8_0"), ("IQ2_XXS", "IQ1_S"), ("Q8_0", "IQ2_XS"), ("Q4_0", "Q5_0")])
+def test_gguf_experts_of_any_type_stay_in_their_blocks(gate_up, down, scaled):
+    """GGUF experts stay in their blocks on the GPU, not FP16 (which did not fit one GPU for lmstudio-community's
+    Q4_K_M with Q5_0, unsloth's UD-IQ2_XXS and ISTA-DASLab's IQ3_S): Q5_0, IQ2_XXS, IQ2_XS and IQ1_S on the exact
+    kernels (decode, and prefill in slots of 64 pairs), Q4_0 on kernels.gguf_moe (decode) and one expert at a time
+    (prefill). Both steps match the MoE of the dequantized weights. scaled: block values about 2000 times the
+    model's with a .scale factor of about 1/2000 per expert, as unsloth's UD files store them (unscaled FP16 products
+    overflow)."""
     rng = np.random.default_rng(5)
     hidden, width = 256, 256
     cfg = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, route_scale=8.0, gate_softcap=4.0,

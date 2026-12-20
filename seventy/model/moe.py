@@ -1023,12 +1023,11 @@ class Inkling2MoE:
         NVFP4 blocks become the NVFP4 stack (gguf.nvfp4_blocks_to_modelopt, the .scale factor as alpha: exact); other
         block types stay in their blocks (self.gguf: (uint8 [experts, rows, bytes], type, k)): for the exact GGUF
         kernels, K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes; the types that those kernels
-        do not take (Q5_0 of lmstudio-community's Q4_K_M, IQ2_XXS, IQ2_XS and IQ1_S of the low-bit files) as stored,
-        for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the CPU). The .scale factor of each expert
+        do not take (Q4_0, Q4_1, Q5_1) as stored, for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the CPU). The .scale factor of each expert
         applies to every block type, as llama.cpp applies it (unsloth's low-bit UD files store the IQ1_S, IQ2_XXS and
         Q2_0 experts of layers 0 to 19 with one; their values are about 10^4 times the model's): blocks keep it in
-        gguf_scale (FP32, on the products: _pair_scale), FP16 stacks are multiplied by it. Returns [gate_up, down] (an
-        empty stack for a projection in self.gguf)."""
+        gguf_scale (FP32, on the products of decode and prefill steps: _pair_scale), FP16 stacks are multiplied by it.
+        Returns [gate_up, down] (an empty stack for a projection in self.gguf)."""
         import numpy as np
 
         from .. import gguf
@@ -1134,8 +1133,8 @@ class Inkling2MoE:
         if x.is_cuda and x.dtype == torch.float16 and t <= SMALL_TOKENS:
             return self._small(x)
         ids, weights = self.route(x)
-        tiled = not self.gguf_scale and all(self._exact(which) if which in self.gguf else stack.gemm is not None
-                                            for which, stack in (("gate_up", self.gate_up), ("down", self.down)))
+        tiled = all(self._exact(which) if which in self.gguf else stack.gemm is not None
+                    for which, stack in (("gate_up", self.gate_up), ("down", self.down)))
         if x.is_cuda and x.dtype == torch.float16 and tiled:
             return self._large(x, ids, weights)
         out = torch.zeros(t, x.shape[1], dtype=torch.float32, device=x.device)
@@ -1212,18 +1211,27 @@ class Inkling2MoE:
         return scale.index_select(0, local)
 
     def _large(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-        """More than SMALL_TOKENS tokens with repacked NVFP4 experts: slots of 64 pairs in plan order."""
+        """More than SMALL_TOKENS tokens with repacked NVFP4 experts or GGUF experts of the exact kernels: slots of 64
+        pairs in plan order. A .scale factor (gguf_scale) applies in FP32 to each pair's product, as in _small."""
         from ..ops import kernels
 
         k = self.top_k
         ids = ids.reshape(-1).int()
         plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, 64)
         m = max(1, int(local))
-        h = torch.empty(m, self._rows("gate_up"), dtype=torch.float16, device=x.device)
-        self._project("gate_up", x, k, plan, 64, h, compact=2)
-        a = self.activation(h)
+        if "gate_up" in self.gguf_scale:
+            h = torch.empty(m, self._rows("gate_up"), dtype=torch.float32, device=x.device)
+            self._project("gate_up", x, k, plan, 64, h, pair_weight=self._pair_scale("gate_up", ids), compact=2)
+            a = self.activation(h.half())
+        else:
+            h = torch.empty(m, self._rows("gate_up"), dtype=torch.float16, device=x.device)
+            self._project("gate_up", x, k, plan, 64, h, compact=2)
+            a = self.activation(h)
         y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
-        self._project("down", a, 1, plan, 64, y, pair_weight=weights.reshape(-1).float(), compact=3)
+        pair_weight = weights.reshape(-1).float()
+        if "down" in self.gguf_scale:
+            pair_weight = pair_weight * self._pair_scale("down", ids)
+        self._project("down", a, 1, plan, 64, y, pair_weight=pair_weight, compact=3)
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, None, None, rows=rows)
 
     def _dense(self, which: str, e: int, dtype) -> torch.Tensor:
