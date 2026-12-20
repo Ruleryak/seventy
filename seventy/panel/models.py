@@ -734,6 +734,10 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     ok = not reasons and any(not v["reasons"] for v in variants)
     if not any(not v["reasons"] for v in variants) and variants:
         reasons.append("no variant of this repository can be read")
+    if not variants:
+        drafters = any(w in f.lower() for f in files if f.endswith(".gguf") for w in ("dspark", "dflash"))
+        reasons.append("the repository holds only drafter GGUF files (DSpark or DFlash): seventy reads drafters as "
+                       "safetensors checkpoints" if drafters else "the repository has no GGUF model file")
     return ModelInfo(repo, repo, "gguf", ok, sum(v["size"] for v in variants), reasons, details)
 
 

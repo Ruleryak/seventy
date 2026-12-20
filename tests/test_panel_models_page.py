@@ -111,6 +111,35 @@ def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_en
     assert not any("base model" in r for r in info.reasons)
 
 
+def test_a_gguf_repository_of_drafters_only_says_why_it_has_no_variant(monkeypatch):
+    """openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF holds one DSpark drafter file (no model variant): the check is not ok and
+    says that seventy reads drafters as safetensors checkpoints; it reads no header."""
+    import huggingface_hub
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            names = ["MiniCPM5-15B-A2.5B-DSpark.gguf", "README.md"]
+            return type("I", (), {"siblings": [type("S", (), {"rfilename": n, "size": 10})() for n in names],
+                                  "card_data": None})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            raise FileNotFoundError(path)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "_remote_headers", lambda fs, paths, tell: pytest.fail("a header was read"))
+    info = models.check_remote("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
+    assert not info.ok and info.details["variants"] == []
+    assert any("only drafter GGUF files" in r for r in info.reasons)
+
+
 def test_the_default_drafter_follows_the_family_order_and_the_paired_models():
     """MTP first for a family that lists it first; a DSpark drafter that fits a MiniCPM5 model; a drafter with
     default_with is the default only for the models that it names; no drafter: None."""
