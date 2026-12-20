@@ -155,6 +155,23 @@ def test_a_model_whose_experts_can_stay_in_host_memory_shows_the_share_that_fits
     assert "25%" in rows[0]["note"]
 
 
+def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
+    """A recommended build with routed_size that four 16 GB V100s do not hold without offload (Mistral 5 Nano: it
+    ran on boxP with --expert-offload 0.25, 150,016 KV tokens with the GGUF build) is "ram" with the first share that
+    fits; 32 GB GPUs keep their rows, and a build without routed_size stays "no"."""
+    gpu16, gpu32 = 17179869184, 34359738368
+    nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO)
+    rows = models.catalog_rows(nano, gpu16, 4)
+    assert [r["state"] for r in rows] == ["no", "no", "ram", "ram"]
+    assert rows[3]["offload"] == planner.OFFLOAD_TRIES[0] and rows[3]["tokens"] > 100_000
+    assert "25% of the experts in host memory" in rows[3]["note"] and rows[3]["source"] == "catalog"
+    assert rows[2]["offload"] == planner.OFFLOAD_TRIES[1]
+    big = models.catalog_rows(nano, gpu32, 4)
+    assert [r["offload"] for r in big] == [0.0] * 4 and big[3]["state"] == "yes"
+    bf16 = next(r for r in models.RECOMMENDED if r["repo"] == MINICPM5 and not r.get("variant"))
+    assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
+
+
 def test_remote_rows_say_why_a_count_does_not_fit():
     """remote_counts: a GGUF variant's estimate per GPU count; a missing variant and a failed check say why."""
     info = models.ModelInfo("o/g", "o/g", "gguf", True, 1, [], {

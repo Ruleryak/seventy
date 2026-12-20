@@ -792,21 +792,25 @@
   },
   "minicpm5-15b-q4": {
    "config": "openbmb/MiniCPM5-15B-A2.5B",
-   "gpu_size": 8942391744
+   "gpu_size": 8942391744,
+   "routed_size": 8206417920
   },
   "minicpm5-15b-q8": {
    "config": "openbmb/MiniCPM5-15B-A2.5B",
-   "gpu_size": 15664525760
+   "gpu_size": 15664525760,
+   "routed_size": 14438891520
   },
   "minicpm5-1b-q8": {
    "config": "openbmb/MiniCPM5-1B"
   },
   "nano": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 59951351310
+   "gpu_size": 59951351310,
+   "routed_size": 49627004928
   },
   "nano-mxfp4": {
-   "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+   "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+   "routed_size": 47915728896
   },
   "qwen4-35b-a3b": {
    "config": "Qwen/Qwen4-35B-A3B",
