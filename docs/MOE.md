@@ -247,22 +247,41 @@ steps on 4 GPUs are about 8 % shorter.
 
 ### The GGUF model of Mistral 5 Nano without the panel
 
-Make the model folder (`./nano-gguf`, 59 GB):
+seventy reads the GGUF files of llama.cpp's `nemochonk` architecture: routed experts in MXFP4 (as released), in
+K-quants (Q2_K to Q8_0) or in i-quants (IQ1_S to IQ4_XS), often a different type per layer, as in unsloth's UD files.
+A model split into several files (`-00001-of-0000n.gguf`) is read from all of them.
 
-1. Download the model file (53.4 GB), the MTP file (3.5 GB) and the vision projector file (1.8 GB):
+Make the model folder:
 
-   ```bash
-   ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-     NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-     mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
-   ```
+1. Download the model file, the MTP file and the vision projector file. Do one of these:
 
-   Or, for text only, without the vision projector file:
+   - ggml-org's MXFP4 build (`./nano-gguf`, 58.7 GB: experts MXFP4, the rest Q8_0):
 
-   ```bash
-   ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-     NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --local-dir ./nano-gguf
-   ```
+     ```bash
+     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+       NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+       mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
+     ```
+
+   - unsloth's UD-Q3_K_XL build (`./nano-gguf`, 56.8 GB: experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and
+     BF16):
+
+     ```bash
+     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+       NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+       mmproj-BF16.gguf --local-dir ./nano-gguf
+     ```
+
+   - unsloth's UD-IQ2_XXS build (`./nano-gguf`, 33.7 GB: experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0
+     and K-quants):
+
+     ```bash
+     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+       NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+       mmproj-BF16.gguf --local-dir ./nano-gguf
+     ```
+
+   For text only, leave out the vision projector file (`mmproj-*.gguf`).
 
 2. Download the tokenizer file of the Mistral checkpoint into the same folder:
 
@@ -282,9 +301,25 @@ Make the model folder (`./nano-gguf`, 59 GB):
    ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0,1,2,3 --draft-model mtp
    ```
 
-You can run each download again: `hf download` skips the files that it has. Without the vision projector file, the
-KV cache of each GPU holds about 1.8 million tokens on 3 GPUs and 2.5 million on 4 GPUs (with MTP). From a network
-disk, the GGUF model on 3 GPUs took 610 s to start.
+Speed on 3 GPUs (250 W) with MTP: 1, 4 and 8 streams of 256 tokens (greedy) after the same 305-token prompt,
+tokens per second of all streams together; llama.cpp (sm_70 build, `-fa on -np 8`) on the same file and GPUs:
+
+| Build | Size | KV tokens per GPU | seventy, 1 / 4 / 8 streams | llama.cpp, 1 / 4 / 8 streams |
+|---|---:|---:|---|---|
+| ggml-org MXFP4 | 53.4 GB | 1,683,152 | 288 / 768 / 1,150 | 56 / 138 / 170 |
+| unsloth UD-Q3_K_XL | 49.9 GB | 1,841,840 | 230 / 639 / 977 | 61 / 105 / 173 |
+| unsloth UD-IQ2_XXS | 26.8 GB | 3,163,456 | 242 / 651 / 946 | 60 / 94 / 158 |
+
+The i-quant experts read fewer bytes than MXFP4, but their decoding takes more GPU work, so the requantized builds
+decode about 15 to 20 % slower than ggml-org's MXFP4 build. seventy computes the products of the dequantized values
+exactly (FP16 activations, FP32 sums). Against llama.cpp on the same file (which rounds the activations to 8 bits),
+seventy picks llama.cpp's greedy token at 161 of 163 positions with either unsloth build (the median difference of
+the log-probabilities of llama.cpp's three best tokens: 0.03 to 0.04).
+
+You can run each download again: `hf download` skips the files that it has. Put one model in a folder: the engine
+reads the first model file of the folder. Without the vision projector file, the KV cache of each GPU holds about
+1.8 million tokens on 3 GPUs and 2.5 million on 4 GPUs with ggml-org's build (with MTP). From a network disk, the
+GGUF model on 3 GPUs took 610 s to start.
 
 ## Inkling 2 Mini
 
@@ -500,9 +535,9 @@ on the GPUs.
 - Experts in host memory are copied to the GPU when a step needs them. seventy does not compute them on the CPU.
 - Flash-Next drafts with its MTP layer. seventy has no DFlash2 drafter for Flash-Next, and it does not read GGUF
   drafter files (`dflash-*.gguf`).
-- Mistral 5 Nano: images, no videos. Of its GGUF builds, seventy reads the MXFP4 experts of
-  `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`; it refuses files with other expert formats. Its contexts are tested
-  up to 918,000 tokens.
+- Mistral 5 Nano: images, no videos. seventy reads the GGUF builds of llama.cpp's `nemochonk` architecture, with
+  experts in any GGUF block format. It does not read the `mistral5` GGUF files of two llama.cpp forks
+  (`mrfakename`, `danil-van` and `antirez` repositories). Its contexts are tested up to 918,000 tokens.
 - Inkling 2 Mini: images, no videos; 1, 2 or 4 GPUs (its 8 KV heads do not split over 3); no `--expert-offload`. The
   GGUF files are tested on one GPU.
 - seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
