@@ -344,6 +344,8 @@ with a `data:` URL (base64) or an `http(s):` URL. The engine fetches `http(s):` 
 - Each image adds time before the first token, compared with a text prompt of the same length. Mistral 5 Nano on
   3 GPUs: about 0.15 s for a 640 x 488 photo and 1.1 s for 1540 x 1540 pixels. Inkling 2 Mini on one GPU: about
   0.1 s for 640 x 640 pixels, 1.4 s for 2560 x 2560 pixels and 6.4 s for 4096 x 4096 pixels.
+- With more than one GPU, the vision tower splits over the GPUs as the text model does. Inkling 2 Mini reads
+  images on 1, 2, 3 and 4 GPUs, also with the DFlash2 drafter and as a GGUF model.
 - A GGUF model needs its vision projector file in the model folder ([GGUF checkpoints](#gguf-checkpoints)).
 - `--no-vision` leaves the vision tower out: the model reads text only, and its memory goes to the KV cache.
 

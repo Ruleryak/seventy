@@ -68,7 +68,7 @@ GPUs: the number of 32 GB GPUs, unless the row names another size.
 | Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: MXFP4 experts, the rest BF16; text, images | 3 or 4, or 2 with `--expert-offload 0.25` | the MTP layer |
 | Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: MXFP4 experts, the rest Q8_0; with the vision projector (Q8_0) | 3 or 4 | the MTP file of the repository |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | NVFP4 (ModelOpt); text, images | 1 to 4 | `incoai/Inkling-2-Mini-DFlash2`, or the DSpark drafter of the checkpoint (`mtp.safetensors`) |
-| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL), `ggml-org/Inkling-2-Mini-GGUF` (NVFP4), `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF; images with the vision projector of `unsloth/Inkling-2-Mini-GGUF` (`mmproj-BF16.gguf`) | 1 | `incoai/Inkling-2-Mini-DFlash2` |
+| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL), `ggml-org/Inkling-2-Mini-GGUF` (NVFP4), `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF; images with the vision projector of `unsloth/Inkling-2-Mini-GGUF` (`mmproj-BF16.gguf`) | 1 to 4 | `incoai/Inkling-2-Mini-DFlash2` |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | BF16; text | 2 to 4 | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-GGUF` (Q4_K_M, Q8_0) | GGUF; text | 1 | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
 | MiniCPM5-2B | `openbmb/MiniCPM5-2B-GGUF` (Q8_0) | GGUF, dense; text | 1 | `openbmb/MiniCPM5-2B-DSpark` |

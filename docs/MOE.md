@@ -304,8 +304,7 @@ second than plain decode steps, so the engine takes plain steps there by itself 
 and runs at about the speed of no drafter.
 
 Tokens per second of all streams (engine step times, 4 chat prompts, temperature 1, 384 tokens per request, 250 W).
-The rows of 2 and 4 GPUs come from an earlier 2.0 build, before the FP16 rings of the local layers (2 to 3 % slower
-steps) and the plain steps:
+The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V100-SXM2 32 GB, NVLink, 250 W):
 
 | GPUs | Drafter | 1 stream | 4 streams | 8 streams |
 |---|---|---:|---:|---:|
@@ -313,10 +312,12 @@ steps) and the plain steps:
 | 1 | DFlash2 | 97.7 | 180.6 | 278.0 |
 | 1 | DSpark, 2 drafts | 85.4 | 191.3 | 268.2 |
 | 1 | DSpark, 7 drafts | 66.0 | 142.6 | |
-| 2 | none | 71.0 | 210.4 | 324.5 |
-| 2 | DFlash2 | 115.2 | 200.6 | 357.8 |
-| 4 | none | 79.2 | 248.1 | 403.8 |
-| 4 | DFlash2 | 131.2 | 265.0 | 452.0 |
+| 2 | none | 80.9 | 225.4 | 347.4 |
+| 2 | DFlash2 | 127.9 | 208.8 | 372.8 |
+| 3 | none | 86.9 | 252.4 | 403.9 |
+| 3 | DFlash2 | 142.5 | 258.9 | 412.5 |
+| 4 | none | 93.8 | 283.3 | 454.4 |
+| 4 | DFlash2 | 154.8 | 287.7 | 451.7 |
 
 Accepted tokens per verify step (with the bonus token) on GSM8K questions and a code prompt, one stream: DFlash2
 4.13, DSpark (7 drafts) 2.66.
@@ -507,7 +508,7 @@ on the GPUs.
 - Mistral 5 Nano: images, no videos. Of its GGUF builds, seventy reads the MXFP4 experts of
   `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`; it refuses files with other expert formats. Its contexts are tested
   up to 918,000 tokens.
-- Inkling 2 Mini: images, no videos. The GGUF files are tested on 1 and 2 GPUs.
+- Inkling 2 Mini: images, no videos. The GGUF files are tested with images on 1 to 4 GPUs.
 - seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
   `mixed-precision` format (NVFP4 experts with FP8 attention).
 - MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
