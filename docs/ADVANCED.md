@@ -37,7 +37,7 @@ Create the environment and install the release:
 ```bash
 uv venv --python 3.12 ~/seventy-env &&
 uv pip install --python ~/seventy-env --torch-backend=cu129 \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl"
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
 ```
 
 All examples use the executables in `~/seventy-env`. You do not need to activate the environment.
@@ -49,7 +49,7 @@ Use this instead of uv:
 ```bash
 python3.12 -m venv ~/seventy-env &&
 ~/seventy-env/bin/python -m pip install \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl" \
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl" \
   --extra-index-url https://download.pytorch.org/whl/cu129
 ```
 
@@ -61,7 +61,7 @@ python3.12 -m venv ~/seventy-env &&
 
 This shows the GPUs, the driver and the kernel library. Fix any error that it shows before you start the engine.
 
-The commands above install version **2.0.0** with the library versions that were tested with it. To update, run the
+The commands above install version **2.0.1** with the library versions that were tested with it. To update, run the
 install command again with the wheel URL of the new release.
 
 ## Start with the control panel
@@ -216,7 +216,7 @@ your settings.
 | `--dense-q8` | off | Keeps the dense BF16 and FP16 weights (and a BF16 output head) in 8-bit blocks (Q8_0). This halves their GPU memory, which goes to the KV cache, and decodes one or a few streams faster. The output can change a little. Example: `RadixArk/Qwen4-35B-A3B-NVFP4` on one 32 GB GPU without a drafter has 455,000 KV tokens without it and 606,000 with it. Mistral 5 Nano: see [docs/MOE.md](MOE.md#mistral-5-nano). |
 | `--gguf-int8` | off | GGUF models: multiplies the weights with activations rounded to 8 bits, as llama.cpp does. Faster on some shapes; the output can change a little. |
 | `--host-cache-gib` | a quarter of the free RAM | Host memory (GiB, all GPUs together) for prefix-cache entries that leave the GPUs and for requests that wait for memory. A conversation that comes back is copied back to the GPUs instead of read again. `0` turns it off. The engine locks this memory while it runs. Under a memory limit (cgroup v1 or v2, for example a container's), the free RAM is the part of the limit that is not in use. |
-| `--no-prefix-cache` | the prefix cache is on | Stops the reuse of earlier prompt text (a system prompt, earlier turns of a chat). This frees the extra states of the prefix cache, but repeated prompt text is read again. |
+| `--no-prefix-cache` | the prefix cache is on | Stops the reuse of earlier prompts. The prefix cache reuses a saved prompt only when a new prompt starts with all of it, for example the next turn of the same chat. A new chat with the same system prompt and a different first message does not reuse it: the engine computes the whole prompt again. This option frees the extra states of the prefix cache. |
 | `--prefill-budget` | `8192` | The prompt tokens in one engine step. A smaller value needs less activation memory and reads long prompts more slowly. |
 | `--no-cuda-graphs` | CUDA graphs are on | Runs without CUDA graphs. Decoding is slower. Use it only to find a problem. |
 | `--no-vision` | the vision tower is on | Does not load the vision tower. The engine reads text only and refuses images and videos. The vision weights' memory goes to the KV cache (divided over the GPUs: about 0.9 GiB for the 27B model, 3.3 GB for Mistral 5 Nano and 0.64 GB for Inkling 2 Mini). |
@@ -501,7 +501,8 @@ seventy reads the GGUF files of llama.cpp for these architectures:
 - `qwen35moe`: Qwen3.6-35B-A3B.
 - `qwen4exp`: Qwen3.8 Flash-Next (also with pruned experts, such as
   `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`) and Qwen4-35B-A3B.
-- `nemochonk`: Mistral 5 Nano, with MXFP4 experts.
+- `nemochonk`: Mistral 5 Nano. seventy reads one build: `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4). It
+  refuses the other builds (for example unsloth's UD-IQ2_XXS and UD-Q3_K_XL) for now.
 - `inkling2_loop`: Inkling 2 Mini.
 - `minicpm5_moe`: MiniCPM5-15B-A2.5B.
 - `llama`: dense Llama models with heads of 128 values, such as MiniCPM5-2B and MiniCPM5-1B.
