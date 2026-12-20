@@ -583,7 +583,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     prompt += loop_activation_bytes(cfg, prefill_budget)
     from . import families
 
-    prompt += families.of(cfg).activation_bytes(cfg, prefill_budget)
+    prompt += families.of(cfg).activation_bytes(cfg, prefill_budget, tp)
     image = 0
     if vision and cfg.vision is not None:
         v = cfg.vision
@@ -876,11 +876,60 @@ def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
     return (v1 - v0) * t.hidden_size * 2
 
 
-def kv_shortage(free: int, state: int, streams: int, entries: int) -> str:
+START_MINIMUM = 800 << 20
+"""GPU memory that every start needs besides the weights and the drafter: the CUDA context and libraries (about
+0.3 GiB on a V100) and the smallest margin of the activation reserve (512 MiB). A GPU that cannot hold the weights
+with this much more cannot start the model."""
+
+
+def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
+    """Why the engine cannot start: the weights (with the drafter: drafter) take per_gpu bytes on each of gpus GPUs,
+    and with START_MINIMUM they need more than total, the memory of the smallest GPU. offload: the model has routed
+    experts that can stay in host memory (can_offload). The message names the options that free GPU memory."""
+    gib = 2**30
+    what = "the model and the drafter need" if drafter else "the model needs"
+    options = ["more GPUs (--gpus)"]
+    if offload:
+        options.append("a part of the experts in host memory (--expert-offload)")
+    if drafter:
+        options.append("no drafter")
+    return (f"{what} about {per_gpu / gib:.1f} GiB per GPU on {gpus} GPU(s), and a start needs about "
+            f"{START_MINIMUM / gib:.1f} GiB more (the CUDA context and the activation memory), but the smallest GPU "
+            f"has {total / gib:.1f} GiB; use {_listed(options)}")
+
+
+def activation_shortage(used: int, total: int, prefill_budget: int, drafter: bool, offload: bool,
+                        vision: bool) -> str:
+    """Why the engine cannot start: the profile run of one prompt step of prefill_budget tokens (and of the largest
+    image, with vision) ran out of GPU memory on a GPU of total bytes, of which the weights, the drafter and the CUDA
+    context took used. offload: the model has routed experts that can stay in host memory. The message names the
+    options that free GPU memory or make the prompt step smaller."""
+    gib = 2**30
+    options = [f"a smaller prompt step (--prefill-budget, for example {max(512, prefill_budget // 2)})",
+               "more GPUs (--gpus)"]
+    if offload:
+        options.append("a part of the experts in host memory (--expert-offload)")
+    if vision:
+        options.append("no vision tower (--no-vision)")
+    if drafter:
+        options.append("no drafter")
+    loaded = "the weights and the drafter" if drafter else "the weights"
+    return (f"not enough GPU memory for the activations: {loaded} take {used / gib:.1f} GiB of the "
+            f"{total / gib:.1f} GiB of the GPU, and one prompt step of {prefill_budget:,} tokens"
+            f"{' or the largest image' if vision else ''} needs more than the {max(0, total - used) / gib:.1f} GiB "
+            f"that is left. Use {_listed(options)}")
+
+
+def _listed(options: list[str]) -> str:
+    """Options in a sentence: "a", "a or b", "a, b or c"."""
+    return options[0] if len(options) == 1 else ", ".join(options[:-1]) + " or " + options[-1]
+
+
+def kv_shortage(free: int, state: int, streams: int, entries: int, offload: bool = True) -> str:
     """Why the engine cannot start: free is what one rank has after the weights, the drafter, the other memory in
     use and the activation reserve; state is what the state slots of the streams and the prefix-cache entries take
     from it. The message names the options that free memory (the prefix-cache options only when there are
-    entries)."""
+    entries, expert offload only when offload: the model has routed experts that can stay in host memory)."""
     gib = 2**30
     if free <= 0:
         why = (f"the weights and the activation reserve take {-free / gib:.1f} GiB more than the budget of the "
@@ -888,9 +937,13 @@ def kv_shortage(free: int, state: int, streams: int, entries: int) -> str:
     else:
         why = (f"{free / gib:.1f} GiB is left after the weights and the activation reserve, and the state of "
                f"{streams} streams and {entries} prefix-cache entries takes {state / gib:.1f} GiB of it")
-    cache = ", fewer prefix-cache entries (--cache-entries) or no prefix cache (--no-prefix-cache)" if entries else ""
-    return (f"not enough GPU memory for the KV cache: {why}. Use fewer streams (--max-num-seqs){cache}, more GPUs "
-            f"(--gpus), or for a mixture-of-experts model a part of the experts in host memory (--expert-offload)")
+    options = ["fewer streams (--max-num-seqs)"]
+    if entries:
+        options += ["fewer prefix-cache entries (--cache-entries)", "no prefix cache (--no-prefix-cache)"]
+    options += ["a smaller prompt step (--prefill-budget)", "more GPUs (--gpus)"]
+    if offload:
+        options.append("a part of the experts in host memory (--expert-offload)")
+    return f"not enough GPU memory for the KV cache: {why}. Use {_listed(options)}"
 
 
 @dataclass(frozen=True)

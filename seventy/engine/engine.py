@@ -129,8 +129,9 @@ def make_drafter(spec: str, model_path: str, model, device, dtype, par):
 
 
 def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
-    """Stop before loading when the checkpoint files divided over the GPUs are larger than the smallest GPU: the
-    load would end in a CUDA out-of-memory error. The weights take about the size of the checkpoint files, less the
+    """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger
+    than the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights
+    take about the size of the checkpoint files, less the
     experts kept in host memory (--expert-offload), plus the copy of the output head of a model with tied
     embeddings. With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
     (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage)."""
@@ -151,15 +152,14 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
             raise RuntimeError(f"--expert-offload {offload} keeps about {host / 2**30:.1f} GiB of "
                                f"experts in host memory (and the model's n-gram tables take {table / 2**30:.1f} GiB), "
                                f"but {free / 2**30:.1f} GiB is available; use a smaller share")
-    if config.draft_model and config.draft_model != "mtp":
+    drafter = bool(config.draft_model and config.draft_model != "mtp")
+    if drafter:
         need += memory.checkpoint_bytes(config.draft_model)
     per_gpu = need // len(devices) + memory.tied_head_bytes(cfg, len(devices))
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
-    if per_gpu > total:
-        dflash2 = config.draft_model and config.draft_model != "mtp"
-        what = "the model and the drafter need" if dflash2 else "the model needs"
-        raise RuntimeError(f"{what} about {per_gpu / 2**30:.1f} GiB per GPU on {len(devices)} GPU(s), but the "
-                           f"smallest GPU has {total / 2**30:.1f} GiB; use more GPUs (--gpus)")
+    if per_gpu + memory.START_MINIMUM > total:
+        offloadable = offload < 0.95 and memory.can_offload(cfg, config.model)
+        raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable))
 
 
 class Engine:
@@ -263,7 +263,9 @@ class Engine:
         state = (total_slots + 1) * per_slot
         num_blocks = (budget_min - state) // per_block
         if num_blocks < min(need, 64):
-            raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries))
+            offload = getattr(config, "expert_offload", 0.0) < 0.95 and memory.can_offload(self.model_config,
+                                                                                         config.model)
+            raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries, offload))
         num_blocks = min(num_blocks, need * total_slots)
         _stage("cache", f"{num_blocks * config.block_size} KV tokens on each GPU")
         if entries:
@@ -383,15 +385,22 @@ class Engine:
         sizes = profile_prompts(config.prefill_budget, config.max_model_len, config.max_num_seqs,
                                 PROMPT_LOGPROBS_CHUNK)
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
-        graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
-        vision, embeddings = self._vision_peak() if self.vision else (0, 0)
-        token = min(1000, self.model_config.text.vocab_size - 1)
-        self._peak_reset()
-        for i, n in enumerate(sizes):
-            self.add_request([token] * n, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
-                                                         prompt_logprobs=None if i else 1))
-        while self.has_work():
-            self.step()
+        free, total = torch.cuda.mem_get_info(self.device)
+        try:
+            graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
+            vision, embeddings = self._vision_peak() if self.vision else (0, 0)
+            token = min(1000, self.model_config.text.vocab_size - 1)
+            self._peak_reset()
+            for i, n in enumerate(sizes):
+                self.add_request([token] * n, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
+                                                             prompt_logprobs=None if i else 1))
+            while self.has_work():
+                self.step()
+        except torch.OutOfMemoryError:
+            offload = getattr(config, "expert_offload", 0.0) < 0.95 and memory.can_offload(self.model_config,
+                                                                                         config.model)
+            raise RuntimeError(memory.activation_shortage(total - free, total, config.prefill_budget,
+                                                          self.drafter is not None, offload, self.vision)) from None
         prompt = self._peak()
         self._teardown()
         activations = max(vision, embeddings + prompt)

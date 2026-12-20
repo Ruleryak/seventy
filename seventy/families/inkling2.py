@@ -357,7 +357,7 @@ class Inkling2Family(Family):
         except (OSError, ValueError, KeyError, TypeError):
             return 0
 
-    def activation_bytes(self, cfg, rows: int) -> int:
+    def activation_bytes(self, cfg, rows: int, tp: int = 1) -> int:
         """112 bytes per hidden value of each row: the FP32 block sums, the stream and the short convolutions of a
         prompt step. Fitted to a start of Inkling-2-Mini on one GPU (prompt step of 8192 rows: 2.27 GiB, of which the
         shared terms of memory.activation_estimate are 0.31 GiB)."""

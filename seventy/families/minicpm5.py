@@ -213,5 +213,19 @@ class MiniCPM5Family(Family):
         """Attention heads."""
         return [("attention heads", cfg.text.num_heads)]
 
+    def activation_bytes(self, cfg, rows: int, tp: int = 1) -> int:
+        """The expert buffers of a prompt step of a mixture-of-experts model (0 for the dense models): for each
+        (token, expert) pair, the FP32 output of the down projection (4 bytes per hidden value) and the FP16 gate, up
+        and SwiGLU values (6 bytes per expert intermediate value), with a margin of 8 %. Each GPU computes the pairs
+        of its own experts: the share is 1 on one GPU and at most 1.5 / tp on more, because the profile prompt
+        sends its pairs to few experts. Fitted to starts of MiniCPM5-15B-A2.5B on 16 GB V100s (prompt step of
+        8192 rows: 1.73 GiB on one GPU and 1.23 GiB on two with GGUF Q4_K_M, 0.56 GiB on four with BF16)."""
+        t = cfg.text
+        if not t.is_moe:
+            return 0
+        pair = 4 * t.hidden_size + 6 * t.moe_intermediate_size
+        share = 1.0 if tp <= 1 else min(1.0, 1.5 / tp)
+        return int(rows * t.experts_per_token * pair * 1.08 * share)
+
 
 FAMILY = MiniCPM5Family()
