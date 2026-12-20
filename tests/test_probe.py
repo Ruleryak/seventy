@@ -52,3 +52,21 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
         del model
         gc.collect()
         torch.cuda.empty_cache()
+
+
+def test_the_probe_runs_collectives_of_rank_0_alone():
+    """Without a process group, the probe's collectives give buffers of the real size: all_gather tp copies of the
+    tensor (the Inkling 2 DSpark drafter gathers its vocabulary parts when it loads; the probe of Inkling-2-Mini for
+    2 and 4 GPUs failed with "Default process group has not been initialized" in 2.0.1), all_reduce the tensor."""
+    import torch
+
+    from seventy.parallel import Parallel
+    from seventy.probe import alone
+
+    x = torch.arange(6.0).reshape(3, 2)
+    kept = Parallel.all_gather
+    with alone():
+        pieces = Parallel(0, 4).all_gather(x)
+        assert len(pieces) == 4 and all(torch.equal(p, x) for p in pieces)
+        assert Parallel(0, 2).all_reduce(x) is x
+    assert Parallel.all_gather is kept
