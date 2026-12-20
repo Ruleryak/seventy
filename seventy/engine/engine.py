@@ -268,6 +268,9 @@ class Engine:
             raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries, offload))
         num_blocks = min(num_blocks, need * total_slots)
         _stage("cache", f"{num_blocks * config.block_size} KV tokens on each GPU")
+        small = memory.small_kv_warning(num_blocks * config.block_size, config.max_model_len, slots, per_slot)
+        if small:
+            print(f"seventy: {small}", flush=True)
         if entries:
             _stage("cache", f"{entries} saved prompt states on each GPU")
         elif config.prefix_cache:

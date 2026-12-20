@@ -931,6 +931,24 @@ def _listed(options: list[str]) -> str:
     return options[0] if len(options) == 1 else ", ".join(options[:-1]) + " or " + options[-1]
 
 
+SMALL_KV_TOKENS = 32768
+"""A KV cache of fewer tokens per GPU than this (or than the longest context, when that is shorter) gets a warning at
+start: one long request does not fit it."""
+
+
+def small_kv_warning(tokens: int, max_model_len: int, streams: int, per_slot: int) -> str | None:
+    """The warning of a start whose KV cache holds fewer than SMALL_KV_TOKENS tokens per GPU (or fewer than
+    max_model_len, when that is shorter), else None. per_slot: the bytes of one stream's state on one GPU. On two
+    16 GB V100s, Inkling 2 Mini NVFP4 with 8 streams starts with 5,456 KV tokens; with 2 streams, 56,112."""
+    want = min(SMALL_KV_TOKENS, max_model_len)
+    if tokens >= want:
+        return None
+    fewer = (f"; fewer streams give it more memory (--max-num-seqs, now {streams}: each stream's state takes "
+             f"{per_slot / 2**20:,.0f} MiB of each GPU)" if streams > 1 else "")
+    return (f"the KV cache holds only {tokens:,} tokens on each GPU, less than {want:,}: longer requests wait or are "
+            f"cut{fewer}")
+
+
 def kv_shortage(free: int, state: int, streams: int, entries: int, offload: bool = True) -> str:
     """Why the engine cannot start: free is what one rank has after the weights, the drafter, the other memory in
     use and the activation reserve; state is what the state slots of the streams and the prefix-cache entries take

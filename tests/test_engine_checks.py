@@ -394,3 +394,14 @@ def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_conte
     assert profile_prompts(8192, 2048, 8, 512) == [512, 2047, 2047, 2047, 1539]
     assert profile_prompts(8192, 512, 4, 512) == [511, 511, 511, 511]
     assert profile_prompts(8192, 2, 1, 512) == [1]
+
+
+def test_a_small_kv_cache_gets_a_warning_with_the_stream_state():
+    """Inkling 2 Mini NVFP4 on two 16 GB V100s with 8 streams started with 5,456 KV tokens per GPU and no word about
+    it; the start now says that fewer streams give the KV cache more memory."""
+    text = memory.small_kv_warning(5456, 1_048_576, 8, 85 << 20)
+    assert "only 5,456 tokens on each GPU, less than 32,768" in text
+    assert "--max-num-seqs, now 8" in text and "85 MiB" in text
+    assert memory.small_kv_warning(56_112, 1_048_576, 2, 85 << 20) is None
+    assert memory.small_kv_warning(4096, 4096, 8, 1 << 20) is None
+    assert "--max-num-seqs" not in memory.small_kv_warning(2048, 1_048_576, 1, 1 << 20)
