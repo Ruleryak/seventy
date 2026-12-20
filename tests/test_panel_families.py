@@ -157,7 +157,7 @@ def test_the_catalog_says_that_nano_and_inkling_read_images():
     tabs = {t["tab"]: t["about"] for t in models.CATALOG_TABS}
     assert tabs["nano"].endswith("Text and images.") and tabs["inkling"].endswith("Text and images.")
     builds = [r for r in models.RECOMMENDED if r["tab"] in ("nano", "inkling")]
-    assert len(builds) == 6
+    assert len(builds) == 8
     for r in builds:
         assert "text and images" in r["about"] and "does not read" not in r["about"], r["key"]
         assert ("vision projector file" in r["about"]) == bool(r["variant"]), r["key"]
@@ -619,4 +619,5 @@ def test_gguf_recommendations_wait_for_their_architecture(monkeypatch, tmp_path)
     without = keys()
     assert "inkling-2-mini-q4" not in without and "nano-mxfp4" not in without and "minicpm5-15b-q4" in without
     monkeypatch.setattr(gguf, "ARCHITECTURES", {**gguf.ARCHITECTURES, "inkling2_loop": "x", "nemochonk": "y"})
-    assert keys() - without == {"inkling-2-mini-q4", "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "nano-mxfp4"}
+    assert keys() - without == {"inkling-2-mini-q4", "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "nano-mxfp4",
+                                "nano-ud-q3", "nano-ud-iq2"}

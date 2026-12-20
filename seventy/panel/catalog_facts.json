@@ -808,6 +808,12 @@
   "nano-mxfp4": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview"
   },
+  "nano-ud-iq2": {
+   "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  },
+  "nano-ud-q3": {
+   "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  },
   "qwen4-35b-a3b": {
    "config": "Qwen/Qwen4-35B-A3B",
    "gpu_size": 25268577504

@@ -360,3 +360,70 @@ def test_first_blocks_of_a_requantized_build_follow_the_fp32_reference():
     top2 = want.topk(2, dim=-1).values
     clear = (top2[:, 0] - top2[:, 1]) > 2 * diff
     assert torch.equal(got.argmax(-1)[clear], want.argmax(-1)[clear])
+
+
+UD_REPO = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+
+
+def _ud_files() -> dict[str, Path]:
+    """unsloth's Nano GGUF files on disk by repository path (SEVENTY_TEST_NANO_UD_FILES: their folder), the ones
+    there."""
+    folder = Path(os.environ.get("SEVENTY_TEST_NANO_UD_FILES", "/mnt/lab-store/v200/" + UD_REPO.replace("/", "--")))
+    names = ["NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+             "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "mmproj-BF16.gguf"]
+    return {n: folder / n for n in names if (folder / n).is_file()}
+
+
+@pytest.mark.model
+@pytest.mark.parametrize("variant", ["IQ2_XXS", "Q3_K_XL"])
+def test_the_panel_check_accepts_the_requantized_builds(monkeypatch, variant):
+    """The panel's GGUF check of unsloth's repository (the headers of the real files, no network) lists the variants,
+    accepts the one to download (nemochonk architecture, every block format read, its size on the GPUs), and picks
+    the repository's MTP file and vision projector."""
+    import io
+
+    import huggingface_hub
+    from huggingface_hub import snapshot_download
+
+    from seventy.panel import models
+
+    files = _ud_files()
+    if len(files) < 4:
+        pytest.skip(f"needs unsloth's Nano GGUF files (set SEVENTY_TEST_NANO_UD_FILES); found {sorted(files)}")
+    try:
+        snap = Path(snapshot_download(NANO_REPO, local_files_only=True))
+    except Exception:
+        pytest.skip(f"{NANO_REPO} is not in the Hugging Face cache")
+
+    class Fs:
+        def read_text(self, path):
+            repo, name = path.rsplit("/", 1)
+            if repo == NANO_REPO and name in ("params.json", "tekken.json"):
+                return (snap / name).read_text()
+            raise FileNotFoundError(path)
+
+        def open(self, path, mode="rb", block_size=0):
+            return open(files[path.split("/", 2)[2]], "rb")
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo):
+            names = ["params.json", "tekken.json", "consolidated.safetensors.index.json"] if repo == NANO_REPO else []
+            return type("Info", (), {"siblings": [type("S", (), {"rfilename": n})() for n in names],
+                                     "card_data": None})()
+
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", lambda **kw: Fs())
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    sizes = {n: p.stat().st_size for n, p in files.items()}
+    info = type("I", (), {"card_data": None})()
+    checked = models.check_gguf_remote(UD_REPO, info, sizes, None, None, None, gpu_bytes=32 << 30, gpu_count=4,
+                                       only=variant)
+    d = checked.details
+    by = {v["name"]: v for v in d["variants"]}
+    assert set(by) == {"IQ2_XXS", "Q3_K_XL"} and checked.ok, checked.reasons
+    v = by[variant]
+    assert v["arch"] == "nemochonk" and not v["reasons"] and 0.9 * v["size"] < v["gpu_bytes"] < 1.1 * v["size"]
+    assert d["base_model"] == NANO_REPO and d["mtp_file"]["file"].startswith("mtp-")
+    assert d["mmproj_file"]["file"] == "mmproj-BF16.gguf"

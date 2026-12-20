@@ -805,8 +805,9 @@ def routed_expert_bytes(path: str | Path) -> int:
 def gguf_gpu_bytes(tensors) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts, the
     output head and the block-quantized projections in their blocks (as stored), the PLE table and a block-quantized
-    embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Without an output head
-    (tied embeddings) the head is a second copy of the embedding table."""
+    embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
+    1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
+    second copy of the embedding table."""
     from .gguf import BLOCKS
 
     gpu = host = 0
@@ -816,13 +817,16 @@ def gguf_gpu_bytes(tensors) -> tuple[int, int]:
         values = 1
         for d in dims:
             values *= d
+        rank = len(dims)
+        while rank > 1 and dims[rank - 1] == 1:
+            rank -= 1
         per, size = BLOCKS.get(kind, (1, 2))
         stored = values // per * size
         blocked_table = (name == "token_embd.weight" and kind not in ("F32", "F16", "BF16") and dims[0] % 8 == 0
                          and dims[0] <= 8192)
         if name.startswith("per_layer_token_embd") or blocked_table:
             host += stored
-        elif "_exps" in name or (kind not in ("F32", "F16", "BF16") and len(dims) == 2):
+        elif "_exps" in name or (kind not in ("F32", "F16", "BF16") and rank == 2):
             gpu += stored
         else:
             gpu += 2 * values
