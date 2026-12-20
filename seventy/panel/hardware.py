@@ -114,6 +114,21 @@ def gpus() -> list[Gpu]:
     return out
 
 
+def busy_gpus() -> set[int]:
+    """The ids (PCI bus order, as gpus()) of the GPUs on which some process runs CUDA work (NVML compute
+    processes); empty when NVML cannot tell."""
+    try:
+        nv = _nvml()
+        found = []
+        for i in range(nv.nvmlDeviceGetCount()):
+            h = nv.nvmlDeviceGetHandleByIndex(i)
+            found.append((_text(nv.nvmlDeviceGetPciInfo(h).busId).lower(), h))
+        found.sort(key=lambda x: x[0])
+        return {i for i, (_, h) in enumerate(found) if nv.nvmlDeviceGetComputeRunningProcesses(h)}
+    except Exception:
+        return set()
+
+
 def driver_version() -> str:
     """The version of the NVIDIA driver, for example 580.178.04 (raises an exception when NVML is missing)."""
     return _text(_nvml().nvmlSystemGetDriverVersion())

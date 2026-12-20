@@ -1,3 +1,5 @@
+#include <climits>
+
 #include "common.cuh"
 
 #include <type_traits>
@@ -290,7 +292,8 @@ template <int MT, int W>
 __global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int out_fp32, const half *x,
                                                                const uint4 *wpk, int m, int n, int k,
                                                                const float *row_scale, int ld, float *ws,
-                                                               int *counters) {
+                                                               int *counters, const half *x1, const half *x2,
+                                                               int seg_end0, int seg_end1) {
   constexpr int kRows = MT * 8;
   constexpr int kLoads = kRows * 8 / 32;
   extern __shared__ uint4 dwk_smem[];
@@ -309,7 +312,8 @@ __global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int ou
   const int quad = (lane >> 2) & 3;
   const int idx = (lane & 3) + ((lane >> 4) << 2);
   const uint4 *wp = wpk + (static_cast<int64_t>(tile) * ksteps + s0) * 32 * 8 + lane * 8;
-  const uint4 *xbase = reinterpret_cast<const uint4 *>(x) + s0 * 8 + (lane & 7);
+  const half *xs = tile < seg_end0 ? x : tile < seg_end1 ? x1 : x2;
+  const uint4 *xbase = reinterpret_cast<const uint4 *>(xs) + s0 * 8 + (lane & 7);
   int xrow[kLoads];
 #pragma unroll
   for (int l = 0; l < kLoads; ++l) xrow[l] = min((lane >> 3) + 4 * l, m - 1) * (k / 8);
@@ -416,7 +420,8 @@ __global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int ou
 template <int MT, int W>
 void launch_wk(void *out, int out_fp32, const half *x, const uint4 *wpk, int m, int n, int n_tiles, int k,
                const float *row_scale, int ld, cudaStream_t stream, int splits = 1, float *ws = nullptr,
-               int *counters = nullptr) {
+               int *counters = nullptr, const half *x1 = nullptr, const half *x2 = nullptr, int seg_end0 = INT_MAX,
+               int seg_end1 = INT_MAX) {
   constexpr int kBytes = W * MT * 8 * kRowStride * static_cast<int>(sizeof(uint4));
   static_assert(kBytes >= (W - 1) * MT * 8 * 32 * static_cast<int>(sizeof(float)),
                 "reduction must fit the staging area");
@@ -427,8 +432,9 @@ void launch_wk(void *out, int out_fp32, const half *x, const uint4 *wpk, int m, 
       configured = true;
     }
   }
-  dense_gemm_wk_kernel<MT, W><<<dim3(n_tiles, splits), W * 32, kBytes, stream>>>(out, out_fp32, x, wpk, m, n, k,
-                                                                              row_scale, ld, ws, counters);
+  dense_gemm_wk_kernel<MT, W><<<dim3(n_tiles, splits), W * 32, kBytes, stream>>>(
+      out, out_fp32, x, wpk, m, n, k, row_scale, ld, ws, counters, x1 != nullptr ? x1 : x, x2 != nullptr ? x2 : x,
+      seg_end0, seg_end1);
 }
 
 template <int MT, int W>
@@ -693,6 +699,53 @@ SEVENTY_API int seventy_dense_gemm_wk(void *out, int out_fp32, const void *x, co
       launch_wk<MT, 4>(out, out_fp32, xh, wp, m, n, n_tiles, k, row_scale, ld, stream, splits, ws, counters);
     else
       launch_wk<MT, 2>(out, out_fp32, xh, wp, m, n, n_tiles, k, row_scale, ld, stream, splits, ws, counters);
+  };
+  switch ((m + 7) / 8) {
+    case 1: go(std::integral_constant<int, 1>{}); break;
+    case 2: go(std::integral_constant<int, 2>{}); break;
+    case 3: go(std::integral_constant<int, 3>{}); break;
+    case 4: go(std::integral_constant<int, 4>{}); break;
+    case 5: go(std::integral_constant<int, 5>{}); break;
+    case 6: go(std::integral_constant<int, 6>{}); break;
+    case 7: go(std::integral_constant<int, 7>{}); break;
+    default: go(std::integral_constant<int, 8>{}); break;
+  }
+  return launch_status();
+}
+
+/* seventy_dense_gemm_wk with up to three inputs: the 32-column tiles before seg_end0 read x0, those before seg_end1
+   read x1, the others x2 (a fused projection of several inputs in one launch). */
+SEVENTY_API int seventy_dense_gemm_wk_seg(void *out, int out_fp32, const void *x0, const void *x1, const void *x2,
+                                          int seg_end0, int seg_end1, const void *wpk, int m, int n, int n_padded,
+                                          int k, int splits, int warps, void *workspace, int64_t workspace_bytes,
+                                          int *counters, const float *row_scale, int out_ld, cudaStream_t stream) {
+  using namespace seventy;
+  const int ld = out_ld > 0 ? out_ld : n;
+  if (out == nullptr || x0 == nullptr || x1 == nullptr || x2 == nullptr || wpk == nullptr || m <= 0 || m > 64 ||
+      n <= 0 || n_padded < n || n_padded % 32 || k <= 0 || k % kStepK || splits < 1 || splits * warps > k / kStepK ||
+      ld < n || seg_end0 < 0 || seg_end1 < seg_end0 || (warps != 2 && warps != 4 && warps != 8))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (splits > 1 && (workspace == nullptr || counters == nullptr ||
+                     workspace_bytes < seventy_dense_gemm_wk_workspace(m, n_padded, splits)))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (!aligned(x0, 16) || !aligned(x1, 16) || !aligned(x2, 16) || !aligned(wpk, 16)) return SEVENTY_ERR_MISALIGNED;
+  const int n_tiles = n_padded / 32;
+  const auto *xh = static_cast<const half *>(x0);
+  const auto *xh1 = static_cast<const half *>(x1);
+  const auto *xh2 = static_cast<const half *>(x2);
+  const auto *wp = static_cast<const uint4 *>(wpk);
+  auto *ws = static_cast<float *>(workspace);
+  auto go = [&](auto mt) {
+    constexpr int MT = decltype(mt)::value;
+    if (warps == 8)
+      launch_wk<MT, 8>(out, out_fp32, xh, wp, m, n, n_tiles, k, row_scale, ld, stream, splits, ws, counters, xh1, xh2,
+                       seg_end0, seg_end1);
+    else if (warps == 4)
+      launch_wk<MT, 4>(out, out_fp32, xh, wp, m, n, n_tiles, k, row_scale, ld, stream, splits, ws, counters, xh1, xh2,
+                       seg_end0, seg_end1);
+    else
+      launch_wk<MT, 2>(out, out_fp32, xh, wp, m, n, n_tiles, k, row_scale, ld, stream, splits, ws, counters, xh1, xh2,
+                       seg_end0, seg_end1);
   };
   switch ((m + 7) / 8) {
     case 1: go(std::integral_constant<int, 1>{}); break;

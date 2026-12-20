@@ -96,9 +96,13 @@ class DrafterConfig:
 
 @dataclass
 class Draft:
+    """tokens [B, n]; probs, candidates [B, n, C] (the draft distribution over each draft's candidates); confidence
+    [B, n] (the drafter's chance that each draft is accepted when the one before it is) or None."""
+
     tokens: torch.Tensor
     probs: torch.Tensor
     candidates: torch.Tensor
+    confidence: torch.Tensor | None = None
 
 
 class DraftLayer:
@@ -437,6 +441,15 @@ class Drafter:
             probs.append(p)
             idx = choice
         return Draft(tokens=torch.stack(tokens, 1), probs=torch.stack(probs, 1), candidates=ids)
+
+    def propose(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temps: torch.Tensor,
+                gumbel: torch.Tensor | None) -> Draft:
+        """block - 1 drafts of each sequence on the device (CUDA-graph safe): the block pass from the anchor at
+        position start, the candidates and the selector walk. gumbel: [B, block - 1, top_k] noise (or None)."""
+        b, db = anchors.numel(), self.cfg.block
+        h = self.hidden(anchors, starts, slots).view(b, db, -1)[:, 1:].reshape(b * (db - 1), -1)
+        values, ids = self._candidates(h)
+        return self.walk(anchors, values.view(b, db - 1, -1), ids.view(b, db - 1, -1), h, temps, gumbel)
 
     def draft(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temperatures: list[float],
               generators: list) -> Draft:

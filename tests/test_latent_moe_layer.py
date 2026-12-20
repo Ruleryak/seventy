@@ -1,0 +1,256 @@
+"""The latent MoE layer of Mistral 5 Nano (seventy/model/latent_moe.py) against its FP32 reference: small random
+layers on the GPU (decode and prefill, one rank and expert-parallel ranks, FP8 and FP16 shared experts, experts in
+host memory), and layer 12 of the checkpoint when it is in the Hugging Face cache."""
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from seventy import mxfp4
+from seventy.model import latent_moe as lm
+from seventy.model import moe
+from seventy.ops import kernels_available
+from seventy.parallel import Parallel
+
+pytestmark = pytest.mark.gpu
+if not (torch.cuda.is_available() and kernels_available()):
+    pytestmark = [pytestmark, pytest.mark.skip(reason="needs a CUDA GPU and the kernel library")]
+
+NANO_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+
+
+class DictCheckpoint:
+    """The reading methods of seventy.checkpoint.Checkpoint that the layer uses, over a dict of tensors: modules
+    with a qscale_weight are "mxfp8" (BF16 master weight, power-of-two scale per 32 columns, served as RNE E4M3)."""
+
+    def __init__(self, tensors):
+        self.t = tensors
+
+    def __contains__(self, name):
+        return name in self.t
+
+    def tensor(self, name):
+        return self.t[name]
+
+    def kind(self, module):
+        return "mxfp8" if f"{module}.qscale_weight" in self.t else "dense"
+
+    def _cut(self, x, rows, cols):
+        r0, r1 = rows or (0, x.shape[0])
+        c0, c1 = cols or (0, x.shape[1])
+        return x[r0:r1, c0:c1]
+
+    def mxfp8_blocks(self, module, rows=None, cols=None):
+        w = self._cut(self.t[f"{module}.weight"].float(), rows, cols)
+        c = cols or (0, w.shape[1])
+        s = self._cut(self.t[f"{module}.qscale_weight"].float(), rows, (c[0] // 32, c[1] // 32))
+        q = (w.view(w.shape[0], -1, 32) / s[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+        return q.view(w.shape).view(torch.uint8), (torch.log2(s) + 127).to(torch.uint8)
+
+    def linear_part(self, module, rows=None, cols=None):
+        return self._cut(self.t[f"{module}.weight"], rows, cols)
+
+
+def random_layer(spec: lm.LatentMoESpec, seed: int, prefix: str = "layers.0") -> dict:
+    g = torch.Generator().manual_seed(seed)
+    h, lat, ex, eh, sh = spec.hidden, spec.latent, spec.experts, spec.expert_hidden, spec.shared_hidden
+    t = {
+        f"{prefix}.gate.weight": (torch.randn(ex, h, generator=g) * 0.05).bfloat16(),
+        f"{prefix}.router_biases": torch.randn(ex, generator=g) * 0.05,
+        f"{prefix}.routed_expert_down_proj.weight": (torch.randn(lat, h, generator=g) * 0.05).bfloat16(),
+        f"{prefix}.routed_expert_norm.weight": (torch.rand(lat, generator=g) + 1.5).bfloat16(),
+        f"{prefix}.routed_expert_up_proj.weight": (torch.randn(h, lat, generator=g) * 0.05).bfloat16(),
+    }
+    for name, (n, k) in (("w1", (sh, h)), ("w2", (h, sh))):
+        w = (torch.randn(n, k, generator=g) * 0.03).bfloat16()
+        amax = w.float().view(n, -1, 32).abs().amax(-1)
+        t[f"{prefix}.shared_experts.{name}.weight"] = w
+        t[f"{prefix}.shared_experts.{name}.qscale_weight"] = torch.exp2(torch.ceil(torch.log2(amax / 448)))
+    for e in range(ex):
+        for name, (n, k) in (("w1", (eh, lat)), ("w2", (lat, eh))):
+            q = mxfp4.quantize(torch.randn(n, k, generator=g) * 0.05)
+            t[f"{prefix}.experts.{e}.{name}.weight"] = q.packed
+            t[f"{prefix}.experts.{e}.{name}.weight_scale"] = q.scales
+    return t
+
+
+SPEC = lm.LatentMoESpec(hidden=256, latent=128, experts=16, top_k=4, expert_hidden=256, shared_hidden=256,
+                        routed_scale=3.16, clamp=16.0, eps=1e-5)
+
+
+def _inputs(tokens, seed):
+    g = torch.Generator().manual_seed(seed)
+    return ((torch.randn(tokens, SPEC.hidden, generator=g)).half(), (torch.randn(tokens, SPEC.hidden, generator=g)).half())
+
+
+def _close(got, ref, rel=3e-3):
+    err = (got.float().cpu() - ref).abs().max().item()
+    assert err <= rel * ref.abs().max().item(), (err, ref.abs().max().item())
+
+
+@pytest.mark.parametrize("tokens", [1, 7, 64, 200])
+@pytest.mark.parametrize("fp8", [True, False])
+def test_layer_matches_reference(tokens, fp8):
+    t = random_layer(SPEC, 1)
+    ckpt = DictCheckpoint(t)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", fp8_shared=fp8)
+    r, f = _inputs(tokens, tokens)
+    got = layer(r.cuda(), f.cuda())
+    ref = lm.reference(SPEC, lambda n: t[f"layers.0.{n}"], r, f, shared_fp8=fp8)
+    _close(got, ref)
+
+
+@pytest.mark.parametrize("size", [3, 4])
+@pytest.mark.parametrize("tokens", [5, 100])
+def test_expert_parallel_parts_add_up(size, tokens):
+    t = random_layer(SPEC, 2)
+    ckpt = DictCheckpoint(t)
+    r, f = _inputs(tokens, 3)
+    ranks = [lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(rank=i, size=size), "cuda") for i in range(size)]
+    sums = sum(m.routed_sums(r.cuda()) for m in ranks)
+    out = sum(m.finish(m.normalize(sums), f.cuda()).float() for m in ranks)
+    ref = lm.reference(SPEC, lambda n: t[f"layers.0.{n}"], r, f)
+    _close(out, ref)
+    spans = [(m.e0, m.e1) for m in ranks]
+    assert spans[0][0] == 0 and spans[-1][1] == SPEC.experts and all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+
+
+def test_experts_in_host_memory():
+    t = random_layer(SPEC, 4)
+    ckpt = DictCheckpoint(t)
+    r, f = _inputs(9, 5)
+    ref = lm.reference(SPEC, lambda n: t[f"layers.0.{n}"], r, f)
+    saved = moe.EXPERT_POOL
+    try:
+        moe.EXPERT_POOL = 4
+        layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+        assert layer.cache is not None and layer.gate_up.host is not None
+        for _ in range(2):
+            _close(layer(r.cuda(), f.cuda()), ref)
+        stage = moe.link_prefill_stage([layer])
+        assert stage is not None
+        r2, f2 = _inputs(150, 6)
+        _close(layer(r2.cuda(), f2.cuda()), lm.reference(SPEC, lambda n: t[f"layers.0.{n}"], r2, f2))
+    finally:
+        moe.EXPERT_POOL = saved
+
+
+def test_decode_runs_in_a_cuda_graph():
+    t = random_layer(SPEC, 7)
+    layer = lm.LatentMoE(SPEC, DictCheckpoint(t), "layers.0", Parallel(), "cuda")
+    r, f = _inputs(8, 8)
+    r, f = r.cuda(), f.cuda()
+    eager = layer(r, f)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        layer(r, f)
+    torch.cuda.current_stream().wait_stream(s)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = layer(r, f)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager)
+
+
+def _nano_shard() -> Path | None:
+    root = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
+    snaps = root / f"models--{NANO_REPO.replace('/', '--')}" / "snapshots"
+    for p in sorted(snaps.glob("*/consolidated-00001-of-0000*.safetensors")):
+        return p
+    return None
+
+
+def _checkpoint_layer_12(offload: float = 0.0):
+    """(LatentMoE of layer 12 of the Nano checkpoint on one GPU with the share offload of its experts in host memory,
+    its checkpoint reader, its spec), or a skip when the checkpoint is not in the Hugging Face cache."""
+    from safetensors import safe_open
+
+    shard = _nano_shard()
+    if shard is None:
+        pytest.skip("the Nano checkpoint is not in the Hugging Face cache")
+    handle = safe_open(str(shard), framework="pt")
+
+    class Shard(DictCheckpoint):
+        def __init__(self):
+            super().__init__({})
+
+        def __contains__(self, name):
+            return name in handle.keys()
+
+        def tensor(self, name):
+            if name not in self.t:
+                self.t[name] = handle.get_tensor(name)
+            return self.t[name]
+
+        def kind(self, module):
+            return "mxfp8" if f"{module}.qscale_weight" in handle.keys() else "dense"
+
+        def mxfp8_blocks(self, module, rows=None, cols=None):
+            self.tensor(f"{module}.weight"), self.tensor(f"{module}.qscale_weight")
+            return super().mxfp8_blocks(module, rows, cols)
+
+        def linear_part(self, module, rows=None, cols=None):
+            self.tensor(f"{module}.weight")
+            return super().linear_part(module, rows, cols)
+
+    ckpt = Shard()
+    spec = lm.LatentMoESpec(hidden=3072, latent=768, experts=512, top_k=10, expert_hidden=4096, shared_hidden=4096,
+                            routed_scale=3.16, clamp=16.0, eps=1e-5)
+    return lm.LatentMoE(spec, ckpt, "layers.12", Parallel(), "cuda", offload=offload), ckpt, spec
+
+
+def _checkpoint_inputs(ckpt, tokens: int, g: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normed FP16 inputs (r, f) of layer 12 for tokens rows, on the CPU."""
+    norm_r = ckpt.tensor("layers.12.shortcut_moe_pre_norm.weight").float()
+    norm_f = ckpt.tensor("layers.12.ffn_norm.weight").float()
+    r = (torch.nn.functional.normalize(torch.randn(tokens, 3072, generator=g), dim=-1) * 3072**0.5 * norm_r).half()
+    f = (torch.nn.functional.normalize(torch.randn(tokens, 3072, generator=g), dim=-1) * 3072**0.5 * norm_f).half()
+    return r, f
+
+
+@pytest.mark.model
+def test_checkpoint_layer_12_matches_reference():
+    layer, ckpt, spec = _checkpoint_layer_12()
+    g = torch.Generator().manual_seed(0)
+    for tokens in (1, 4, 70):
+        r, f = _checkpoint_inputs(ckpt, tokens, g)
+        got = layer(r.cuda(), f.cuda())
+        ref = lm.reference(spec, lambda n: ckpt.tensor(f"layers.12.{n}"), r, f)
+        rel = (got.float().cpu() - ref).norm() / ref.norm()
+        assert rel.item() < 2e-3, rel.item()
+
+
+@pytest.mark.model
+def test_checkpoint_layer_12_with_experts_in_host_memory_gives_the_same_output():
+    """The MXFP4 experts of the checkpoint (repacked to NVFP4) with half of them in host memory (--expert-offload
+    0.5): decode rows through the expert slots and prompt rows through the prefill stage give the output of the layer
+    with all experts on the GPU, bit for bit."""
+    whole, ckpt, _ = _checkpoint_layer_12()
+    saved = moe.EXPERT_POOL
+    try:
+        moe.EXPERT_POOL = 16
+        hosted, _, _ = _checkpoint_layer_12(offload=0.5)
+    finally:
+        moe.EXPERT_POOL = saved
+    assert hosted.cache is not None and hosted.gate_up.host is not None
+    assert moe.link_prefill_stage([hosted]) is not None
+    g = torch.Generator().manual_seed(1)
+    for tokens in (1, 4, 1, 300):
+        r, f = _checkpoint_inputs(ckpt, tokens, g)
+        assert torch.equal(hosted(r.cuda(), f.cuda()), whole(r.cuda(), f.cuda())), tokens
+
+
+def test_begin_end_overlaps_the_routed_part():
+    t = random_layer(SPEC, 9)
+    layer = lm.LatentMoE(SPEC, DictCheckpoint(t), "layers.0", Parallel(), "cuda")
+    r, f = _inputs(6, 10)
+    r, f = r.cuda(), f.cuda()
+    direct = layer(r, f)
+    handle = layer.begin(r)
+    busy = torch.randn(512, 512, device="cuda") @ torch.randn(512, 512, device="cuda")
+    z = layer.end(handle)
+    assert torch.equal(layer.finish(z, f), direct) and busy.shape == (512, 512)

@@ -55,9 +55,12 @@ class ModelRunner:
         self.spec_graphs: SpecGraphs | None = None
         self.images: dict[str, torch.Tensor] = {}
 
-    def capture_spec(self, max_blocks_per_seq: int, buckets: tuple[int, ...]) -> None:
-        self._send(("capture_spec", max_blocks_per_seq, list(buckets)))
-        self.spec_graphs = SpecGraphs(self.model, self.drafter, self.cache, self.device, max_blocks_per_seq, buckets)
+    def capture_spec(self, max_blocks_per_seq: int, buckets: tuple[int, ...],
+                     plain_buckets: tuple[int, ...] = ()) -> None:
+        """The speculative graphs (SpecGraphs) of buckets, and PLAIN graphs of plain_buckets, on every rank."""
+        self._send(("capture_spec", max_blocks_per_seq, list(buckets), list(plain_buckets)))
+        self.spec_graphs = SpecGraphs(self.model, self.drafter, self.cache, self.device, max_blocks_per_seq, buckets,
+                                      plain_buckets)
         self.spec_graphs.capture()
         for p in self.peers:
             if not p.poll(900):
@@ -66,8 +69,8 @@ class ModelRunner:
             if reply[0] != "captured":
                 raise RuntimeError(f"a worker failed to capture CUDA graphs: {reply}")
 
-    def spec_step(self, rows: list[dict]) -> dict:
-        packed = self.spec_graphs.pack(rows)
+    def spec_step(self, rows: list[dict], verify: int | None = None) -> dict:
+        packed = self.spec_graphs.pack(rows, verify)
         self._send(("spec", packed))
         return self.spec_graphs.run_packed(*packed)
 

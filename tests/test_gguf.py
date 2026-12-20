@@ -86,6 +86,34 @@ def test_known_blocks():
                           0.5 * np.concatenate((e2m1, e2m1[::-1])))
 
 
+def test_nvfp4_blocks():
+    scales = np.array([0x38, 0x40, 0x30, 0x00], np.uint8)
+    codes = np.arange(16, dtype=np.uint8)
+    sub = codes[:8] | (codes[8:] << 4)
+    block = np.concatenate((scales, np.tile(sub, 4)))[None]
+    e2m1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)
+    want = np.concatenate([s * e2m1 for s in (1.0, 2.0, 0.5, 0.0)])
+    assert np.array_equal(gguf.dequantize(block, "NVFP4")[0], want)
+    packed, sc = gguf.nvfp4_blocks_to_modelopt(block)
+    assert np.array_equal(sc[0], scales)
+    pairs = np.arange(0, 16, 2, dtype=np.uint8) | (np.arange(1, 16, 2, dtype=np.uint8) << 4)
+    assert np.array_equal(packed[0], np.tile(pairs, 4))
+
+
+def test_nvfp4_blocks_in_the_modelopt_layout():
+    from seventy import nvfp4
+
+    rng = np.random.default_rng(7)
+    rows, k = 6, 256
+    data = rng.integers(0, 256, (rows, k // 64 * 36), dtype=np.uint8)
+    b = data.reshape(rows, -1, 36)
+    b[:, :, :4] = rng.integers(0x20, 0x50, b[:, :, :4].shape, dtype=np.uint8)
+    packed, scales = gguf.nvfp4_blocks_to_modelopt(data)
+    w = nvfp4.Nvfp4Weight(torch.from_numpy(packed), torch.from_numpy(scales), 0.25)
+    dense = nvfp4.dequantize(w, torch.float32).numpy()
+    assert np.array_equal(dense, gguf.dequantize(data, "NVFP4") * 4)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
 def test_gpu_dequantization_matches_the_cpu():
@@ -483,9 +511,10 @@ def test_dense_weights_as_q8_0_blocks(tmp_path, monkeypatch, rows):
     assert (got - want).norm() / want.norm() < 0.02
 
 
-def test_remote_check_reads_the_headers_of_all_files_or_of_one_variant(tmp_path, monkeypatch):
-    """check_gguf_remote reads the header of each file of a GGUF repository (later shards of a variant in
-    smaller steps) and tells its progress; with only, it reads the files of that variant alone."""
+def test_remote_check_reads_no_header_before_a_variant_is_chosen(tmp_path, monkeypatch):
+    """check_gguf_remote with no variant chosen lists the variants from the file names and sizes and reads no file
+    (a caching mirror turns each range read into a full download); with only (the variant that the user downloads)
+    it reads the headers of that variant's shards alone (later shards in smaller steps) and tells its progress."""
     import io
 
     import huggingface_hub
@@ -517,13 +546,13 @@ def test_remote_check_reads_the_headers_of_all_files_or_of_one_variant(tmp_path,
     info = type("I", (), {"card_data": None})()
     sizes = {k: len(v) for k, v in files.items()}
     steps = []
-    full = models.check_gguf_remote("o/m", info, sizes, None, None, None, tell=lambda *a: steps.append(a))
-    assert all(v["arch"] == "qwen4exp" and v["gpu_bytes"] > 0 for v in full.details["variants"])
-    assert steps[-1][1:] == (4, 4)
+    listed = models.check_gguf_remote("o/m", info, sizes, None, None, None, tell=lambda *a: steps.append(a))
+    assert reads == [] and {v["name"] for v in listed.details["variants"]} == {"Q8_0", "Q4_K_M"}
+    assert all("gpu_bytes" not in v and not v["reasons"] for v in listed.details["variants"])
+    one = models.check_gguf_remote("o/m", info, sizes, None, None, None, tell=lambda *a: steps.append(a),
+                                   only="Q4_K_M")
+    by = {v["name"]: v for v in one.details["variants"]}
+    assert by["Q4_K_M"]["arch"] == "qwen4exp" and by["Q4_K_M"]["gpu_bytes"] > 0 and "gpu_bytes" not in by["Q8_0"]
+    assert reads and all("Q4_K_M" in p for p, _ in reads) and steps[-1][1:] == (2, 2)
     assert {n for p, n in reads if "-00002-of" in p} == {1 << 20}
     assert {n for p, n in reads if "-00001-of" in p} == {4 << 20}
-    reads.clear()
-    one = models.check_gguf_remote("o/m", info, sizes, None, None, None, only="Q4_K_M")
-    by = {v["name"]: v for v in one.details["variants"]}
-    assert "gpu_bytes" in by["Q4_K_M"] and "gpu_bytes" not in by["Q8_0"] and not by["Q8_0"]["reasons"]
-    assert reads and all("Q4_K_M" in p for p, _ in reads)

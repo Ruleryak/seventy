@@ -13,10 +13,9 @@ from pathlib import Path
 import torch
 
 from ..checkpoint import Checkpoint
-from .. import memory, upload
+from .. import families, memory, upload
 from ..config import load_config
 from ..model import moe
-from ..model.qwen3_5 import Qwen35TextModel
 from ..parallel import Parallel
 from . import distributed
 from .cache import ModelCache
@@ -43,19 +42,12 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     if expert_offload > 0:
         moe.EXPERT_PROFILE = (moe.load_profile(expert_profile, cfg.text) if expert_profile else None) or \
             moe.builtin_profile(cfg.text)
+    family = families.of(cfg)
     with Checkpoint(Path(model_path)) as ckpt:
-        if cfg.text.exp is not None:
-            from ..model.qwen4_exp import Qwen4ExpTextModel
-
-            model = Qwen4ExpTextModel(cfg, ckpt, device, dtype, par=Parallel(rank, size), layers=layers)
-        else:
-            model = Qwen35TextModel(cfg, ckpt, device, dtype, par=Parallel(rank, size), layers=layers)
+        model = family.text_model(cfg)(cfg, ckpt, device, dtype, par=Parallel(rank, size), layers=layers)
         model.vision = None
-        prefix = "model.visual."
-        if vision and cfg.vision is not None and torch.device(device).type == "cuda" and ckpt.names(prefix):
-            from ..model.vision import VisionTower
-
-            model.vision = VisionTower(cfg.vision, ckpt, device, par=Parallel(rank, size), prefix=prefix)
+        if vision and cfg.vision is not None and torch.device(device).type == "cuda":
+            model.vision = family.vision_tower(cfg, ckpt, device, Parallel(rank, size))
     if (size > 1 and torch.device(device).type == "cuda" and os.environ.get("SEVENTY_CUSTOM_ALLREDUCE", "1") != "0"
             and distributed.peer_access(size)):
         import dataclasses
@@ -72,7 +64,7 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     if size > 1 and torch.device(device).type == "cuda":
         from ..split import kv_groups
 
-        groups = kv_groups(cfg.text.num_heads, cfg.text.num_kv_heads, size) if cfg.text.exp is not None else None
+        groups = kv_groups(cfg.text.num_heads, cfg.text.num_kv_heads, size) if family.can_split_kv(cfg) else None
         if (groups is not None and os.environ.get("SEVENTY_KV_SPLIT", "1") != "0"
                 and (model.par.custom is None or len(groups[0]) > 2)):
             import dataclasses
@@ -207,7 +199,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             elif msg[0] == "capture_spec":
                 from .spec_graphs import SpecGraphs
 
-                runner.spec_graphs = SpecGraphs(model, drafter, cache, device, msg[1], tuple(msg[2]))
+                runner.spec_graphs = SpecGraphs(model, drafter, cache, device, msg[1], tuple(msg[2]), tuple(msg[3]))
                 runner.spec_graphs.capture()
                 conn.send(("captured", None))
             elif msg[0] == "capture":

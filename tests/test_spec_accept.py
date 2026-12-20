@@ -166,3 +166,27 @@ def test_spec_accept_kernel_preserves_target_distribution():
     p = p / p.sum()
     want = torch.zeros(v).scatter(0, ti, p)
     assert (counts - want).abs().max() < 0.01, (counts, want)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("sampled", [False, True])
+def test_spec_accept_kernel_takes_steps_without_drafts(sampled):
+    """A plain step of the speculative graphs (no drafts, k = 0): the kernel samples each row's token as the torch
+    path does, and accepts nothing."""
+    from seventy.engine.spec import cut_at_stops, device_accept_top
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(5 + sampled)
+    b, v, c = 64, 500, 16
+    logits = torch.randn(b, 1, v, generator=g) * 2
+    vals, idx = torch.topk(logits, KMAX, dim=-1)
+    temp = (torch.rand(b, generator=g) + 0.2) if sampled else torch.zeros(b)
+    args = (logits.argmax(-1), vals, idx, torch.zeros(b, 0, dtype=torch.long), torch.zeros(b, 0, c),
+            torch.zeros(b, 0, c, dtype=torch.long), temp, torch.randint(1, KMAX + 1, (b,), generator=g),
+            torch.rand(b, generator=g) * 0.5 + 0.5, torch.rand(b, generator=g) * 0.1, torch.zeros(b, 0),
+            torch.rand(b, 1, generator=g), torch.full((b, 8), -1, dtype=torch.long), torch.full((b,), 4))
+    n0, new0 = device_accept_top(*args[:12])
+    n0 = cut_at_stops(n0, new0, args[12], args[13])
+    n1, new1 = kernels.spec_accept(*(a.cuda() for a in args))
+    assert torch.equal(n1.cpu(), n0) and not n0.any()
+    assert torch.equal(new1.cpu(), new0)

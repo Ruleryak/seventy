@@ -17,7 +17,27 @@ tokens to those counts (and takes out the tokens that leave a penalty window). T
 before a step when they do not match the sequence. Rows that must take a closing token of a thinking budget get
 logits that allow only that token.
 
-Inputs: all but the block tables live in one device buffer per bucket (the graph reads views of it). Rank 0 fills the
+Verify rows: each bucket has a graph for each verify-row count in options[b] (the default verify_rows, and with
+adaptive rows also ROW_OPTIONS). Adaptive rows are on for drafters whose drafts come with a confidence (DSpark;
+SEVENTY_SPEC_ADAPTIVE=0 turns them off). Plain steps are on for every drafter (SEVENTY_SPEC_PLAIN=0 turns them off):
+each bucket also has a graph of a step without drafts (PLAIN: one row per sequence, the drafter only takes that row's
+context and drafts nothing) and one of a single verify row with the next drafts (1: the step from plain steps back to
+speculation). Before each step the engine asks choose() for the option that gives the most expected tokens per
+second: a plain step gives one token per sequence; a speculative option gives what the drafts' confidences predict
+(the chance that each draft is accepted when the one before it is), or without confidences the measured mean tokens
+per sequence of its past steps (a moving average, observe()). Costs: the time of each graph (replays with random
+tokens after the capture, then a moving average of the real steps, observe()). Random tokens can be far cheaper than
+real ones: a mixture of experts routes them to few experts, so its 6- and 8-row graphs took a fifth of their real time
+on MiniCPM5. The moving average corrects a cost after one or two real steps, and every RECHECK_EVERY steps of a bucket
+choose() takes the plausible option that was measured longest ago, so costs that change get measured again. With
+plain steps, speculation turns itself off at the batch sizes where it does not pay: on one V100, Inkling 2 Mini with
+DFlash2 verifies 8 rows of a mixture of experts per sequence, and at 4 or more sequences those steps gave fewer tokens
+per second than plain decode steps.
+
+Batches larger than the speculative buckets (64 / block sequences) get only a PLAIN graph (plain_buckets, the decode
+buckets above them): their steps would else verify all their drafts outside the graphs.
+
+Inputs: all but the block tables live in one device buffer per graph (the graph reads views of it). Rank 0 fills the
 matching pinned host buffer through numpy views and sends its bytes to the other ranks; every rank copies them with
 one transfer. The block tables are copied up to the widest row.
 """
@@ -25,13 +45,15 @@ one transfer. The block tables are copied up to the widest row.
 from __future__ import annotations
 
 import os
+import time
 
 import numpy as np
 import torch
 
 from .cache import ModelCache
 from .penalties import CLOSE_MAX, NO_FORCE
-from .spec import KMAX, STOP_SLOTS, cut_at_stops, device_accept_top
+from .spec import (FULL_VOCAB, KMAX, STOP_SLOTS, FullVocab, cut_at_stops, device_accept_top, full_vocab_row,
+                   full_vocab_step)
 from .step import StepInput
 
 
@@ -51,9 +73,64 @@ def verify_rows(batch: int, block: int, budget: int | None = None) -> int:
     return min(block, max(MIN_ROWS, budget // batch))
 
 
+ROW_OPTIONS = (2, 3, 4, 6, 8)
+"""Verify-row counts that get a graph in each bucket when the rows are adaptive (at most the drafter's block)."""
+PLAIN = 0
+"""The option of a step without drafts: one row per sequence; the drafter takes the row's context and drafts nothing."""
+YIELD_WEIGHT = 0.01
+"""Weight of one sequence of a new step in the moving average of the tokens per sequence of a speculative option (a
+step of n sequences weighs 1 - (1 - YIELD_WEIGHT) ** n; the first 1 / YIELD_WEIGHT sequences make a plain mean). The
+average follows the drafter's acceptance over about a hundred sequence steps: a faster one (0.25, 0.05) turned plain
+steps on after short dips of the acceptance, which the next steps did not repeat, and one stream of Inkling 2 Mini
+with DFlash2 lost 5 to 12 % instead of gaining."""
+MIN_YIELD_SAMPLES = 16
+"""Sequences of an option's steps that choose() needs before it compares the option with plain steps."""
+SWITCH_MARGIN = 0.05
+"""choose() switches between plain steps and speculation only when the other mode gives this share more tokens per
+second."""
+RECHECK_EVERY = 32
+"""Every this many steps of a bucket, choose() takes the plausible option measured longest ago (see choose)."""
+PLAUSIBLE = 0.7
+"""An option is plausible when its expected tokens per second are at least this share of the best option's."""
+COST_WEIGHT = 0.5
+"""Weight of a new step time in the moving average of its graph's cost."""
+
+
+def row_options(batch: int, block: int, adaptive: bool, plain: bool = False) -> tuple[int, ...]:
+    """The verify-row counts of a bucket's graphs: verify_rows, with adaptive rows the ROW_OPTIONS up to block, and with
+    plain steps PLAIN and 1."""
+    out = {verify_rows(batch, block)}
+    if adaptive:
+        out |= {v for v in ROW_OPTIONS if v <= block}
+    if plain:
+        out |= {PLAIN, 1}
+    return tuple(sorted(out))
+
+
+def plain_steps() -> bool:
+    """Whether the speculative graphs have plain steps (SEVENTY_SPEC_PLAIN, default on)."""
+    return os.environ.get("SEVENTY_SPEC_PLAIN", "1") != "0"
+
+
+def step_rows(option: int) -> int:
+    """Rows per sequence of an option's graph: PLAIN takes one."""
+    return max(1, option)
+
+
+def expected_tokens(conf: np.ndarray, rows: int) -> float:
+    """Expected new tokens of a step that verifies rows - 1 drafts of each sequence: per sequence, 1 plus the chance
+    that each of the first rows - 1 drafts and all the drafts before it are accepted. conf: [sequences, drafts]."""
+    if rows <= 1:
+        return float(conf.shape[0])
+    survive = np.cumprod(conf[:, : rows - 1], axis=1)
+    return float(conf.shape[0] + survive.sum())
+
+
 class SpecGraphs:
     def __init__(self, model, drafter, cache: ModelCache, device: torch.device, max_blocks_per_seq: int,
-                 buckets: tuple[int, ...]):
+                 buckets: tuple[int, ...], plain_buckets: tuple[int, ...] = ()):
+        """buckets: the batch sizes of the speculative graphs; plain_buckets: larger batch sizes that get only a
+        PLAIN graph when plain steps are on (their steps would else verify their drafts outside the graphs)."""
         self.model, self.drafter, self.cache, self.device = model, drafter, cache, device
         self.penalties = cache.penalties(model.vocab_span)
         self.width = max_blocks_per_seq
@@ -61,10 +138,25 @@ class SpecGraphs:
         self.top = drafter.cfg.top_k
         self.layers = drafter.cfg.target_layers
         self.mtp = hasattr(drafter, "after_verify")
-        self.buckets = tuple(sorted(buckets))
-        self.rows = {b: verify_rows(b, self.block) for b in self.buckets}
-        self.graphs: dict[int, tuple] = {}
-        self.packed: dict[int, tuple] = {}
+        self.adaptive = (bool(getattr(drafter, "conf_w", None) is not None)
+                         and os.environ.get("SEVENTY_SPEC_ADAPTIVE", "1") != "0")
+        self.plain = plain_steps()
+        speculative = tuple(sorted(buckets))
+        larger = tuple(sorted({b for b in plain_buckets if b > max(speculative, default=0)})) if self.plain else ()
+        self.buckets = speculative + larger
+        self.rows = {b: verify_rows(b, self.block) for b in speculative} | {b: PLAIN for b in larger}
+        self.options = ({b: row_options(b, self.block, self.adaptive, self.plain) for b in speculative}
+                        | {b: (PLAIN,) for b in larger})
+        self.costs: dict[tuple[int, int], float] = {}
+        self.yields: dict[int, float] = {}
+        self.samples: dict[int, int] = {}
+        self.pending: dict[int, int] = {}
+        self.mode: dict[int, int] = {}
+        self.steps: dict[int, int] = {}
+        self.seen: dict[tuple[int, int], int] = {}
+        self.graphs: dict[tuple[int, int], tuple] = {}
+        self.packed: dict[tuple[int, int], tuple] = {}
+        self.host_out: dict[tuple, torch.Tensor] = {}
         self.sent: dict[int, tuple] = {}
         self.slot_tables: dict[int, np.ndarray] = {}
         self.slot_len: dict[int, int] = {}
@@ -73,9 +165,14 @@ class SpecGraphs:
         return next((b for b in self.buckets if b >= n), None)
 
 
-    def _fields(self, b: int) -> list[tuple[str, tuple[int, ...], torch.dtype, float]]:
-        """(name, shape, dtype, padding value) of the packed inputs of bucket b."""
-        v, c = self.rows[b], self.top
+    def keys(self) -> list[tuple[int, int]]:
+        """(bucket, verify rows) of every graph."""
+        return [(b, v) for b in self.buckets for v in self.options[b]]
+
+    def _fields(self, key: tuple[int, int]) -> list[tuple[str, tuple[int, ...], torch.dtype, float]]:
+        """(name, shape, dtype, padding value) of the packed inputs of the graph of bucket b with v verify rows."""
+        (b, _), c = key, self.top
+        v = step_rows(key[1])
         k = v - 1
         return [
             ("tokens", (b, v), torch.long, 0), ("starts", (b,), torch.long, 0), ("delta", (b,), torch.long, 0),
@@ -83,16 +180,19 @@ class SpecGraphs:
             ("top_k", (b,), torch.long, 1), ("top_p", (b,), torch.float32, 1.0), ("min_p", (b,), torch.float32, 0.0),
             ("q", (b, k, c), torch.float32, 0.0), ("cand", (b, k, c), torch.long, 0),
             ("u_accept", (b, k), torch.float32, 0.0), ("u_residual", (b, k + 1), torch.float32, 0.0),
-            ("gumbel", (b, self.block - 1, c), torch.float32, 0.0), ("stop", (b, STOP_SLOTS), torch.long, -1),
+            ("u_gumbel", (b, self.block - 1, c), torch.float32, 0.0), ("stop", (b, STOP_SLOTS), torch.long, -1),
             ("limit", (b,), torch.long, v), ("presence", (b,), torch.float32, 0.0),
             ("frequency", (b,), torch.float32, 0.0), ("repetition", (b,), torch.float32, 1.0),
             ("leaving", (b, v), torch.long, -1), ("force_off", (b,), torch.int32, NO_FORCE),
             ("close", (b, CLOSE_MAX), torch.long, -1), ("close_len", (b,), torch.int32, 0),
-            ("think_end", (b,), torch.long, -1),
+            ("think_end", (b,), torch.long, -1), ("wide_temp", (b,), torch.float32, 0.0),
+            ("full_temp", (b * v,), torch.float32, 0.0), ("full_min_p", (b * v,), torch.float32, 0.0),
+            ("probe", (b * v,), torch.long, -1), ("full_top_p", (b * v,), torch.float32, 1.0),
         ]
 
-    def _inputs(self, b: int) -> dict[str, torch.Tensor]:
-        fields = self._fields(b)
+    def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
+        b = key[0]
+        fields = self._fields(key)
         offsets, total = [], 0
         for _, shape, dtype, _ in fields:
             nbytes = int(np.prod(shape)) * torch.tensor([], dtype=dtype).element_size()
@@ -107,12 +207,13 @@ class SpecGraphs:
             views[name] = host_buf[off : off + nbytes].view(dtype).view(shape).numpy()
             defaults[off : off + nbytes].view(views[name].dtype)[:] = pad
         x["tables"] = torch.full((b, self.width), self.cache.scratch_block, dtype=torch.int32, device=self.device)
-        self.packed[b] = (dev_buf, host_buf, views, defaults)
+        self.packed[key] = (dev_buf, host_buf, views, defaults)
         dev_buf.copy_(torch.from_numpy(defaults))
         return x
 
-    def _body(self, b: int, x: dict[str, torch.Tensor]):
-        blk, bs, dev = self.rows[b], self.cache.block_size, self.device
+    def _body(self, key: tuple[int, int], x: dict[str, torch.Tensor]):
+        (b, option), bs, dev = key, self.cache.block_size, self.device
+        blk = step_rows(option)
         offs = torch.arange(blk, device=dev)
         pos = x["starts"][:, None] + offs
         kv = x["tables"].gather(1, (pos // bs).int().long()).long() * bs + pos % bs
@@ -129,38 +230,52 @@ class SpecGraphs:
         self.model.penalty_ctx = self.penalties.context(
             x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],
             (x["force_off"], x["close"], x["close_len"], x["think_end"]))
+        full = None
+        if FULL_VOCAB:
+            full = FullVocab(x["full_temp"], x["full_min_p"], x["probe"], top_p=x["full_top_p"])
+            self.model.full_vocab = full
         try:
             (pred, vals, idx), cap = self.model.forward(step, self.cache, capture=self.layers, stash=stash, top=KMAX)
         finally:
             self.model.penalty_ctx = None
+            self.model.full_vocab = None
+        top_k = x["top_k"]
         if vals.shape[-1] == KMAX and os.environ.get("SEVENTY_SPEC_ACCEPT") != "torch":
             from ..ops import kernels
 
             n, new = kernels.spec_accept(pred.view(b, blk), vals.view(b, blk, -1), idx.view(b, blk, -1),
-                                         x["tokens"][:, 1:], x["q"], x["cand"], x["temp"], x["top_k"], x["top_p"],
+                                         x["tokens"][:, 1:], x["q"], x["cand"], x["temp"], top_k, x["top_p"],
                                          x["min_p"], x["u_accept"], x["u_residual"], x["stop"], x["limit"])
         else:
             n, new = device_accept_top(pred.view(b, blk), vals.view(b, blk, -1), idx.view(b, blk, -1),
-                                       x["tokens"][:, 1:], x["q"], x["cand"], x["temp"], x["top_k"], x["top_p"],
+                                       x["tokens"][:, 1:], x["q"], x["cand"], x["temp"], top_k, x["top_p"],
                                        x["min_p"], x["u_accept"], x["u_residual"])
             n = cut_at_stops(n, new, x["stop"], x["limit"])
+        if full is not None:
+            n, new = full_vocab_step(full, x["tokens"][:, 1:], x["q"], x["cand"], x["u_accept"], x["u_residual"],
+                                     x["stop"], x["limit"], x["wide_temp"], n, new)
         self.model.commit(step, self.cache, stash, (n + 1).int())
         self.penalties.add(x["slots"], new, n + 1, x["leaving"])
+        if option == PLAIN:
+            if self.mtp:
+                self.drafter.after_plain(step, cap[self.layers[0]], new, self.cache)
+            else:
+                feats = torch.cat([cap[i] for i in self.layers], dim=-1)
+                self.drafter.write_context(feats, pos.reshape(-1), x["slots"])
+            return {"n": n, "new": new}
         if self.mtp:
             d = self.drafter.after_verify(step, cap[self.layers[0]], new, n, x["starts"], x["tables"], x["delta"],
                                           x["slots"], self.cache)
             return {"n": n, "new": new, "drafts": d.tokens, "probs": d.probs, "cand": d.candidates}
         feats = torch.cat([cap[i] for i in self.layers], dim=-1)
         self.drafter.write_context(feats, pos.reshape(-1), x["slots"].repeat_interleave(blk))
-        rows = torch.arange(b, device=dev)
-        anchors = new[rows, n]
-        db = self.block
-        h = self.drafter.hidden(anchors, x["starts"] + n + 1, x["slots"]).view(b, db, -1)[:, 1:]
-        h = h.reshape(b * (db - 1), -1)
-        values, ids = self.drafter._candidates(h)
-        d = self.drafter.walk(anchors, values.view(b, db - 1, -1), ids.view(b, db - 1, -1), h, x["temp"],
-                              x["gumbel"])
-        return {"n": n, "new": new, "drafts": d.tokens, "probs": d.probs, "cand": d.candidates}
+        anchors = new[torch.arange(b, device=dev), n]
+        gumbel = -torch.log(-torch.log(x["u_gumbel"].clamp(1e-20, 1.0)))
+        d = self.drafter.propose(anchors, x["starts"] + n + 1, x["slots"], x["temp"], gumbel)
+        out = {"n": n, "new": new, "drafts": d.tokens, "probs": d.probs, "cand": d.candidates}
+        if d.confidence is not None:
+            out["conf"] = d.confidence
+        return out
 
     def capture(self) -> None:
         """The graphs of every bucket, in one memory pool. The warm-up runs before each capture use one side stream,
@@ -168,34 +283,143 @@ class SpecGraphs:
         stream that allocated it, so warm-ups on many streams would keep their blocks reserved."""
         pool = torch.cuda.graph_pool_handle()
         side = torch.cuda.Stream(self.device)
-        for b in sorted(self.buckets, reverse=True):
-            x = self._inputs(b)
+        for key in sorted(self.keys(), reverse=True):
+            x = self._inputs(key)
             side.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(side):
                 for _ in range(2):
-                    self._body(b, x)
+                    self._body(key, x)
             torch.cuda.current_stream(self.device).wait_stream(side)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
-                out = self._body(b, x)
-            self.graphs[b] = (graph, x, out)
+                out = self._body(key, x)
+            self.graphs[key] = (graph, x, out)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
+        if any(len(opts) > 1 for opts in self.options.values()):
+            self._time_graphs()
 
-    def pack(self, rows: list[dict]) -> tuple:
+    def _time_graphs(self, replays: int = 3) -> None:
+        """The first costs: each graph's replay time with random tokens (the same on every rank) on the scratch block
+        and slot, which routes a mixture of experts' rows about as real text does. The inputs go back to their
+        padding values after."""
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        vocab = self.model.cfg.vocab_size
+        for key in sorted(self.keys()):
+            graph, x, _ = self.graphs[key]
+            dev_buf, _, _, defaults = self.packed[key]
+            x["tokens"].copy_(torch.randint(0, vocab, tuple(x["tokens"].shape), generator=gen))
+            graph.replay()
+            torch.cuda.synchronize(self.device)
+            start = time.perf_counter()
+            for _ in range(replays):
+                graph.replay()
+            torch.cuda.synchronize(self.device)
+            self.costs[key] = (time.perf_counter() - start) / replays
+            dev_buf.copy_(torch.from_numpy(defaults))
+        torch.cuda.synchronize(self.device)
+
+    def expected(self, n: int, option: int, conf: np.ndarray | None) -> float | None:
+        """Expected new tokens of a step of n sequences: n for PLAIN; else from the drafts' confidences
+        (expected_tokens), or without them n times the option's measured tokens per sequence (None before its first
+        step)."""
+        if option == PLAIN:
+            return float(n)
+        if conf is not None:
+            return expected_tokens(conf, option)
+        y = self.yields.get(option)
+        return None if y is None else n * y
+
+    def choose(self, n: int, confs: list, drafts: int | None = None) -> int:
+        """The option (verify rows, or PLAIN) of the next step of n sequences. The bucket's default when it has one
+        option, or when no speculative option has an estimate of its tokens (expected). Else the speculative option
+        with the most expected tokens per second (expected over costs; from the drafts' confidences when they have
+        them); with plain steps, PLAIN instead when n tokens per plain step's cost beat the measured tokens per second
+        of every speculative option that ran in the bucket (its moving average of tokens per sequence over all
+        buckets, never the confidences, so both modes use one measure; its cost in this bucket from real steps, not
+        only the random-token replays) by SWITCH_MARGIN, and back to speculation by the same margin. Every RECHECK_EVERY steps of the bucket: the
+        plausible option (PLAUSIBLE) whose cost was measured longest ago. drafts: the fewest drafts that a sequence
+        has; when the chosen option needs more, the step verifies 1 row and drafts (and a recheck runs at the next
+        step)."""
+        b = self.bucket(n)
+        opts = tuple(v for v in self.options[b] if v != 1 or not self.plain)
+        if len(opts) == 1 or any((b, v) not in self.costs for v in opts):
+            return self._runnable(b, self.rows[b], drafts)
+        pending = self.pending.pop(b, None)
+        if pending is not None and (drafts is None or drafts >= pending - 1):
+            return pending
+        conf = None
+        if self.adaptive and all(c is not None for c in confs):
+            conf = np.stack([np.asarray(c, dtype=np.float64) for c in confs])
+        value = {}
+        for v in opts:
+            tokens = self.expected(n, v, conf)
+            if tokens is not None:
+                value[v] = tokens / self.costs[(b, v)]
+        speculative = [v for v in value if v != PLAIN]
+        if not speculative:
+            return self._runnable(b, self.rows[b], drafts)
+        best = max(speculative, key=value.get)
+        measured = [n * self.yields[v] / self.costs[(b, v)] for v in speculative
+                    if self.samples.get(v, 0) >= MIN_YIELD_SAMPLES and (b, v) in self.seen]
+        if PLAIN in value and measured:
+            if self.mode.get(b, best) == PLAIN:
+                plain = max(measured) <= (1 + SWITCH_MARGIN) * value[PLAIN]
+            else:
+                plain = value[PLAIN] > (1 + SWITCH_MARGIN) * max(measured)
+            if plain:
+                best = PLAIN
+        self.mode[b] = best
+        self.steps[b] = self.steps.get(b, 0) + 1
+        if self.steps[b] % RECHECK_EVERY == 0:
+            plausible = [v for v in value if value[v] >= PLAUSIBLE * value[best]]
+            best = min(plausible, key=lambda v: self.seen.get((b, v), -1))
+            choice = self._runnable(b, best, drafts)
+            if choice != best:
+                self.pending[b] = best
+            return choice
+        return self._runnable(b, best, drafts)
+
+    def _runnable(self, b: int, option: int, drafts: int | None) -> int:
+        """option, or 1 (one verify row and the next drafts) when the sequences have too few drafts for it."""
+        if option != PLAIN and drafts is not None and drafts < option - 1 and 1 in self.options[b]:
+            return 1
+        return option
+
+    def observe(self, n: int, rows: int, seconds: float, tokens: int | None = None) -> None:
+        """Add the measured time of a step of n sequences with rows verify rows (or PLAIN) to the moving average of
+        its graph, and for a speculative step its new tokens (all sequences) to the moving average of the option's
+        tokens per sequence."""
+        b = self.bucket(n)
+        key = (b, rows)
+        if key in self.costs:
+            self.costs[key] = (1 - COST_WEIGHT) * self.costs[key] + COST_WEIGHT * seconds
+            self.seen[key] = self.steps.get(b, 0)
+        if tokens is not None and rows > 1:
+            y = tokens / n
+            seen = self.samples.get(rows, 0)
+            w = max(1 - (1 - YIELD_WEIGHT) ** n, n / (seen + n))
+            self.yields[rows] = (1 - w) * self.yields.get(rows, 0.0) + w * y
+            self.samples[rows] = seen + n
+
+    def pack(self, rows: list[dict], verify: int | None = None) -> tuple:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
-        top_k, top_p, min_p, q, cand, u_accept, u_residual, gumbel, stop (up to STOP_SLOTS ids), limit (most new
+        top_k, top_p, min_p, q, cand, u_accept, u_residual, u_gumbel (the uniform draws of the drafter's Gumbel noise,
+        which the graph transforms), stop (up to STOP_SLOTS ids), limit (most new
         tokens), presence, frequency, repetition, leaving (the tokens that leave the penalty window, one per row),
         force_off, close, think_end (forced tokens of the thinking budget)} (host values), table_key (sequence id, blocks epoch) to send only
         appended blocks, and rebuild ((prompt or None, output) to set the slot's penalty counts before the step).
+        verify: the option of the step (one of options[b]: the verify rows of each sequence, or PLAIN; default
+        rows[b]).
         Returns what run_packed takes (and what rank 0 sends to the other ranks): the block tables travel as updates
         of each rank's per-slot tables, whole when a slot's sequence or block list changed, else the appended
         blocks."""
         b = self.bucket(len(rows))
-        _, host_buf, views, defaults = self.packed[b]
+        option = self.rows[b] if verify is None else verify
+        v = step_rows(option)
+        _, host_buf, views, defaults = self.packed[(b, option)]
         flat = host_buf.numpy()
         flat[:] = defaults
-        v = self.rows[b]
         for i, r in enumerate(rows):
             views["tokens"][i] = r["tokens"][:v]
             views["starts"][i] = r["start"]
@@ -205,6 +429,13 @@ class SpecGraphs:
             views["top_k"][i] = r["top_k"]
             views["top_p"][i] = r["top_p"]
             views["min_p"][i] = r["min_p"]
+            if full_vocab_row(r["temp"], r["top_k"], r["top_p"]):
+                views["top_k"][i] = KMAX
+                views["wide_temp"][i] = r["temp"]
+                views["full_temp"][i * v : (i + 1) * v] = r["temp"]
+                views["full_min_p"][i * v : (i + 1) * v] = r["min_p"]
+                views["full_top_p"][i * v : (i + 1) * v] = r["top_p"]
+                views["probe"][i * v : (i + 1) * v - 1] = r["tokens"][1:v]
             stops = r.get("stop", ())
             views["stop"][i, : len(stops)] = stops
             views["limit"][i] = min(r.get("limit", v), v)
@@ -217,13 +448,13 @@ class SpecGraphs:
                 views["close"][i, : len(r["close"])] = r["close"]
                 views["close_len"][i] = len(r["close"])
                 views["think_end"][i] = r["think_end"]
-            for key in ("q", "cand", "u_accept", "u_residual", "gumbel"):
+            for key in ("q", "cand", "u_accept", "u_residual", "u_gumbel"):
                 val = r.get(key)
                 if val is not None:
                     val = val.numpy() if isinstance(val, torch.Tensor) else np.asarray(val)
                     views[key][i] = val[: views[key].shape[1]]
         rebuilds = [(r["slot"], *r["rebuild"]) for r in rows if r.get("rebuild") is not None]
-        return b, len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
+        return (b, option), len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
 
     def _table_updates(self, rows: list[dict]) -> list[tuple]:
         """(slot, first, total, ids) for each row whose block table differs from what the ranks have: the appended
@@ -255,9 +486,11 @@ class SpecGraphs:
             t[first:total] = ids
             self.slot_len[slot] = total
 
-    def run_packed(self, b: int, n: int, data: bytes, updates: list, rebuilds: list = ()) -> dict[str, torch.Tensor]:
-        graph, x, out = self.graphs[b]
-        dev_buf, host_buf, views, _ = self.packed[b]
+    def run_packed(self, key: tuple[int, int], n: int, data: bytes, updates: list,
+                   rebuilds: list = ()) -> dict[str, torch.Tensor]:
+        graph, x, out = self.graphs[key]
+        dev_buf, host_buf, views, _ = self.packed[key]
+        b = key[0]
         host_buf.numpy()[:] = np.frombuffer(data, dtype=np.uint8)
         dev_buf.copy_(host_buf, non_blocking=True)
         self._apply_tables(updates)
@@ -272,15 +505,34 @@ class SpecGraphs:
         graph.replay()
         return {k: v[:n] for k, v in out.items()}
 
-    def run(self, rows: list[dict]) -> dict[str, torch.Tensor]:
-        return self.run_packed(*self.pack(rows))
+    def to_host(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """The outputs of a step in pinned host memory: one asynchronous copy for each and one wait for all (not one
+        wait for each). The host tensors are reused by the next step: copy what must outlive it."""
+        host = {}
+        for name, t in out.items():
+            if not isinstance(t, torch.Tensor):
+                host[name] = t
+                continue
+            key = (name, tuple(t.shape), t.dtype)
+            buf = self.host_out.get(key)
+            if buf is None:
+                buf = torch.empty(t.shape, dtype=t.dtype).pin_memory()
+                self.host_out[key] = buf
+            buf.copy_(t, non_blocking=True)
+            host[name] = buf
+        torch.cuda.current_stream(self.device).synchronize()
+        return host
+
+    def run(self, rows: list[dict], verify: int | None = None) -> dict[str, torch.Tensor]:
+        return self.run_packed(*self.pack(rows, verify))
 
 
 
 def eligible(params, top_k_max: int = KMAX) -> bool:
-    """Whether a request's sampling fits the graph's device acceptance (penalties included)."""
+    """Whether a request's sampling fits the graph's device acceptance (penalties included): greedy, a top_k of 1 ..
+    top_k_max, or top_k 0 with any top_p (the whole vocabulary, spec.full_vocab_row)."""
     if params.logprobs is not None or params.prompt_logprobs is not None or params.logit_bias:
         return False
     if params.temperature == 0:
         return True
-    return 1 <= params.top_k <= top_k_max
+    return 1 <= params.top_k <= top_k_max or full_vocab_row(params.temperature, params.top_k, params.top_p)

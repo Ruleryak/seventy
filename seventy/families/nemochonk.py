@@ -1,0 +1,540 @@
+"""Mistral 5 Nano (NemoChonk, mistralai/NemoChonk-Nano-95B-A7B-Preview): the configuration of its Mistral-format
+checkpoint (params.json, consolidated-*.safetensors, tekken.json; there is no config.json).
+
+The text model is a hybrid of 40 blocks in the order of params.json's hybrid_layer_pattern: a mixer (M: Gated
+DeltaProduct, *: sparse attention with a lightning indexer) and an optional FFN (-: dense squared-ReLU MLP, E: latent
+mixture of experts) per block, on three residual streams. docs/DESIGN.md (Mistral 5 Nano) describes it.
+
+The mapping of params.json follows Mistral's vLLM fork (Apache-2.0), vllm/transformers_utils/configs/mistral.py
+(_remap_mistral_large5_args) and vllm/models/mistral/common/layer_pattern.py.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import ACTIVATION, CacheLayout, Family, KVSpec, LayerCache, StateSpec
+
+NAME = "nemochonk"
+ARCHITECTURE = "NemoChonkForCausalLM"
+"""The architecture name that seventy gives a NemoChonk params.json (the Mistral format has none)."""
+
+MIXER_KINDS = {"M": "linear_attention", "*": "indexed_attention"}
+FFN_KINDS = {"-": "dense", "E": "moe"}
+SHARING_MODES = ("full", "shared", "off")
+
+
+@dataclass(frozen=True)
+class NanoBlock:
+    """One block: its mixer ("M" or "*"), its FFN ("-", "E" or ""), the sublayer index whose tensors hold the mixer
+    (and the MoE of an "E" block), the sublayer index whose tensors hold the FFN (the mixer's for "E", the "-"
+    sublayer's own for "-"; None without an FFN), and for an attention block its indexer mode (dsa.sharing: "full"
+    runs its own indexer, "shared" uses the last indexer's selection, "off" attends to all tokens)."""
+
+    mixer: str
+    ffn: str
+    mixer_sublayer: int
+    ffn_sublayer: int | None
+    sharing: str = "full"
+
+    @property
+    def kind(self) -> str:
+        """The layer type of the mixer: linear_attention or indexed_attention."""
+        return MIXER_KINDS[self.mixer]
+
+
+@dataclass(frozen=True)
+class NanoDSA:
+    """Sparse attention: the lightning indexer (heads x head_dim, LayerNorm eps) picks the top tokens."""
+
+    top: int
+    heads: int
+    head_dim: int
+    norm_eps: float
+    fp8_indexer: bool
+    fp8_kv_cache: bool
+
+
+@dataclass(frozen=True)
+class NanoConfig:
+    """What NemoChonk adds to the shared TextConfig fields (TextConfig.family_config)."""
+
+    pattern: str
+    blocks: tuple[NanoBlock, ...]
+    streams: int
+    max_forget: float
+    clamp: float
+    dense_hidden: int
+    gdp_heads: int
+    gdp_k_dim: int
+    gdp_v_dim: int
+    gdp_conv: int
+    householder: int
+    decay_lower_bound: float | None
+    dsa: NanoDSA
+    num_experts: int
+    experts_per_token: int
+    latent_dim: int
+    expert_hidden: int
+    shared_experts: int
+    routed_scale: float
+    router_bias: bool
+    bias_on_logits: bool
+    mtp_layers: int
+    mtp_depth: int
+    mtp_shortcut: bool
+    mtp_dsa: NanoDSA | None
+    logits_fp32: bool
+    fp8_block: int
+    image_token_id: int | None = None
+
+    @property
+    def conv_dim(self) -> int:
+        """Channels of a GDP convolution: q, the householder keys and the householder values of all heads."""
+        key = self.gdp_heads * self.gdp_k_dim
+        return key + self.householder * (key + self.gdp_heads * self.gdp_v_dim)
+
+    def block_kinds(self) -> tuple[str, ...]:
+        """The layer type of each block (TextConfig.layer_types)."""
+        return tuple(b.kind for b in self.blocks)
+
+
+def parse_blocks(pattern: str, sharing: list[str] | None, problems: list[str]) -> tuple[NanoBlock, ...]:
+    """The blocks of a hybrid_layer_pattern: each mixer with the FFN character right after it. sharing: dsa.sharing
+    per sublayer (one value repeats over all sublayers), or None (every attention block runs its own indexer)."""
+    if sharing is not None:
+        if len(sharing) == 1:
+            sharing = sharing * len(pattern)
+        elif len(sharing) != len(pattern):
+            problems.append(f"dsa.sharing has {len(sharing)} values for {len(pattern)} sublayers")
+            sharing = None
+    blocks: list[NanoBlock] = []
+    for position, symbol in enumerate(pattern):
+        if symbol in MIXER_KINDS:
+            mode = sharing[position] if sharing is not None else "full"
+            if symbol == "*" and mode not in SHARING_MODES:
+                problems.append(f"dsa.sharing value {mode!r} at sublayer {position} is not one of {SHARING_MODES}")
+            blocks.append(NanoBlock(symbol, "", position, None, mode if symbol == "*" else "off"))
+        elif symbol in FFN_KINDS and blocks and not blocks[-1].ffn:
+            last = blocks[-1]
+            holder = last.mixer_sublayer if symbol == "E" else position
+            blocks[-1] = NanoBlock(last.mixer, symbol, last.mixer_sublayer, holder, last.sharing)
+        else:
+            problems.append(f"unexpected {symbol!r} at sublayer {position} of hybrid_layer_pattern: a block is a "
+                            f"mixer (M or *) and at most one FFN (- or E)")
+    if blocks and blocks[0].mixer == "*" and blocks[0].sharing == "shared":
+        problems.append("the first attention block shares an indexer that no earlier block has")
+    return tuple(blocks)
+
+
+def _dsa(raw: dict, problems: list[str], where: str) -> NanoDSA:
+    for key, want in (("rope_head_dim", 0), ("ssmax_scaling", False)):
+        if raw.get(key, want) not in (want, None):
+            problems.append(f"{where}.{key} = {raw.get(key)!r} is not supported (only {want!r})")
+    return NanoDSA(top=int(raw["topk"]), heads=int(raw["n_heads"]), head_dim=int(raw["head_dim"]),
+                   norm_eps=float(raw.get("norm_eps") or 1e-6), fp8_indexer=bool(raw.get("fp8_indexer", True)),
+                   fp8_kv_cache=bool(raw.get("fp8_kv_cache", False)))
+
+
+def is_nemochonk_params(params: dict) -> bool:
+    """Whether a params.json is of a NemoChonk model (a hybrid pattern with Gated DeltaProduct mixers)."""
+    return bool(params.get("hybrid_layer_pattern")) and bool(params.get("gdp"))
+
+
+def read_params(path: str | Path) -> dict | None:
+    """params.json of a checkpoint folder when it describes a NemoChonk model, else None."""
+    file = Path(path) / "params.json"
+    if not file.is_file():
+        return None
+    params = json.loads(file.read_text())
+    return params if is_nemochonk_params(params) else None
+
+
+def parse_params(params: dict, problems: list[str]) -> NanoConfig | None:
+    """The NanoConfig of a params.json. Appends every unsupported setting to problems (and returns None when a
+    required section is missing)."""
+    required = ("dim", "n_layers", "n_heads", "n_kv_heads", "head_dim", "hidden_dim", "norm_eps", "vocab_size",
+                "hybrid_layer_pattern", "gdp", "moe", "residual")
+    missing = [key for key in required if key not in params]
+    if missing:
+        problems.append(f"params.json has no {', '.join(missing)}")
+        return None
+    pattern = params["hybrid_layer_pattern"]
+    if len(pattern) != params["n_layers"]:
+        problems.append(f"hybrid_layer_pattern has {len(pattern)} sublayers, n_layers is {params['n_layers']}")
+    for key, want in (("layer_naming_convention", "megatron"), ("ffn_type", "squared_relu"), ("nope", "nope")):
+        if params.get(key) != want:
+            problems.append(f"{key} = {params.get(key)!r} is not supported (only {want!r})")
+    for key in ("ragged_attention", "softmax_tanh_gating", "llama_4_scaling", "yarn", "kv_sharing", "q_lora_rank",
+                "kv_lora_rank"):
+        if params.get(key) is not None:
+            problems.append(f"{key} = {params[key]!r} is not supported")
+    for key in ("ssmax_scaling", "lerope"):
+        if params.get(key):
+            problems.append(f"{key} is not supported")
+    gdp = params["gdp"]
+    decay = gdp.get("decay") or {"activation": "softplus", "lower_bound": gdp.get("decay_lower_bound")}
+    if gdp.get("n_qk_heads") != gdp.get("n_v_heads"):
+        problems.append(f"GDP with {gdp.get('n_qk_heads')} key heads and {gdp.get('n_v_heads')} value heads is not "
+                        f"supported (only equal counts)")
+    if gdp.get("output_gate") != "mamba2" or decay.get("activation") != "softplus":
+        problems.append(f"GDP output gate {gdp.get('output_gate')!r} with {decay.get('activation')!r} decay is not "
+                        f"supported (only mamba2 and softplus)")
+    moe = params["moe"]
+    if not moe.get("shortcut_moe_pos1", False) or not moe.get("expert_latent_rms_norm", False):
+        problems.append("only the latent MoE with its RMS norm and the shortcut at position 1 is supported")
+    if moe.get("renorm_strategy", "NORMALIZED_SIGMOID") != "NORMALIZED_SIGMOID":
+        problems.append(f"MoE routing {moe.get('renorm_strategy')!r} is not supported (only NORMALIZED_SIGMOID)")
+    if moe.get("num_expert_groups", 1) != 1 or moe.get("route_every_n", 1) != 1:
+        problems.append("grouped expert routing and MoE on every n-th layer are not supported")
+    if moe.get("router_bias_space", "score") not in ("score", "logit"):
+        problems.append(f"router_bias_space {moe.get('router_bias_space')!r} is not supported")
+    if moe.get("num_shared_experts", 1) != 1:
+        problems.append(f"{moe.get('num_shared_experts')} shared experts are not supported (only 1)")
+    wide = (params["residual"] or {}).get("wide_residual")
+    if not wide or (params["residual"] or {}).get("residual_discount") is not None or wide.get("wide_embedding"):
+        problems.append("only the wide residual (several streams, no discount, no wide embedding) is supported")
+        wide = wide or {"num_residuals": 1, "retention": {"max_forget": 0.0}}
+    dsa_raw = params.get("dsa") or {}
+    if not dsa_raw.get("topk"):
+        problems.append("attention without the DSA indexer (dsa.topk) is not supported")
+        return None
+    sharing = dsa_raw.get("sharing")
+    blocks = parse_blocks(pattern, sharing.split(",") if sharing else None, problems)
+    if any(b.mixer == "*" and b.sharing != "full" for b in blocks):
+        problems.append("attention blocks without their own indexer (dsa.sharing shared or off) are not supported yet")
+    if params["n_kv_heads"] != 1:
+        problems.append(f"{params['n_kv_heads']} KV heads are not supported (the sparse attention is MQA: 1)")
+    quant = params.get("quantization") or {}
+    if quant and (quant.get("qformat_weight") != "fp8_e4m3" or quant.get("qscheme_weight") != "BLOCK"
+                  or quant.get("block_size_out") != 1 or not quant.get("use_ue8m0_for_qscales")):
+        problems.append(f"quantization {quant} is not supported (only FP8 E4M3 in blocks of 1 x n with UE8M0 scales)")
+    mtp = params.get("mtp") or {}
+    mtp_dsa = None
+    if mtp:
+        if mtp.get("n_layers") != 1 or not mtp.get("is_moe") or mtp.get("norm_strategy") != "megatron":
+            problems.append("only an MTP of one MoE layer with megatron norms is supported")
+        if mtp.get("dspark") is not None:
+            problems.append("a DSpark MTP block is not supported")
+        mtp_dsa = _dsa(mtp.get("dsa") or dsa_raw, problems, "mtp.dsa")
+    vision = params.get("vision_encoder") or {}
+    return NanoConfig(
+        pattern=pattern,
+        blocks=blocks,
+        streams=int(wide["num_residuals"]),
+        max_forget=float(wide["retention"]["max_forget"]),
+        clamp=float(params.get("squared_relu_tanh_clamp_scale") or 0.0),
+        dense_hidden=int(params["hidden_dim"]),
+        gdp_heads=int(gdp["n_qk_heads"]),
+        gdp_k_dim=int(gdp["qk_head_dim"]),
+        gdp_v_dim=int(gdp["v_head_dim"]),
+        gdp_conv=int(gdp["conv_kernel_size"]),
+        householder=int(gdp["num_householder"]),
+        decay_lower_bound=decay.get("lower_bound"),
+        dsa=_dsa(dsa_raw, problems, "dsa"),
+        num_experts=int(moe["num_experts"]),
+        experts_per_token=int(moe["num_experts_per_tok"]),
+        latent_dim=int(moe["expert_latent_dim"]),
+        expert_hidden=int(moe["expert_hidden_dim"]),
+        shared_experts=int(moe.get("num_shared_experts", 1)),
+        routed_scale=float(moe.get("routed_scale", 1.0)),
+        router_bias=bool(moe.get("use_load_balancing_bias", True)),
+        bias_on_logits=moe.get("router_bias_space", "score") == "logit",
+        mtp_layers=int(mtp.get("n_layers", 0)) if mtp else 0,
+        mtp_depth=int(mtp.get("depth", 0)) if mtp else 0,
+        mtp_shortcut=bool(mtp.get("shortcut_moe", False)) if mtp else False,
+        mtp_dsa=mtp_dsa,
+        logits_fp32=bool(params.get("unemb_logits_in_fp32", False)),
+        fp8_block=int(quant.get("block_size_in", 0)) if quant else 0,
+        image_token_id=vision.get("image_token_id"),
+    )
+
+
+def vision_config(params: dict):
+    """The config.VisionConfig of the vision_encoder of a params.json dictionary (a Pixtral tower with the 2 x 2 patch
+    merger, the projector norm and an adapter without biases), or None when there is none or it is of another kind
+    (the model then takes text only)."""
+    from ..config import VisionConfig
+
+    v = params.get("vision_encoder") or {}
+    supported = (v.get("mm_projector_id") == "patch_merge" and v.get("add_pre_mm_projector_layer_norm")
+                 and not v.get("adapter_bias", True) and int(v.get("num_channels", 3)) == 3
+                 and v.get("image_break_token_id") is not None)
+    if not v or not supported:
+        return None
+    return VisionConfig(
+        depth=int(v["num_hidden_layers"]), hidden_size=int(v["hidden_size"]),
+        intermediate_size=int(v["intermediate_size"]), num_heads=int(v["num_attention_heads"]), in_channels=3,
+        patch_size=int(v["patch_size"]), temporal_patch_size=1, spatial_merge_size=int(v.get("spatial_merge_size", 1)),
+        out_hidden_size=int(params["dim"]), num_position_embeddings=0, hidden_act="silu",
+        rope_theta=float(v.get("rope_theta", 10000.0)), norm_eps=float(params["norm_eps"]),
+        max_image_size=int(v.get("max_image_size") or v["image_size"]),
+        break_token_id=int(v["image_break_token_id"]), end_token_id=v.get("image_end_token_id"))
+
+
+TEKKEN_TAIL = 1 << 16
+"""Bytes at the end of tekken.json where Mistral's exporter writes model_settings_builder (after the vocabulary)."""
+
+
+def tekken_settings(path: str | Path) -> dict:
+    """The model settings of a folder's tekken.json (its model_settings_builder: reasoning_effort, json_schema), from
+    the end of the file; {} without them."""
+    file = Path(path) / "tekken.json"
+    try:
+        st = file.stat()
+    except OSError:
+        return {}
+    return _tekken_settings(str(file), st.st_size, st.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=16)
+def _tekken_settings(file: str, size: int, mtime: int) -> dict:
+    """tekken_settings of one version of a tekken.json (path, size and time of change): the tail of the file, else
+    the whole file."""
+    key = '"model_settings_builder"'
+    with open(file, "rb") as f:
+        f.seek(max(0, size - TEKKEN_TAIL))
+        tail = f.read().decode("utf-8", errors="replace")
+    at = tail.rfind(key)
+    if at >= 0:
+        start = tail.find(":", at + len(key)) + 1
+        while 0 < start < len(tail) and tail[start].isspace():
+            start += 1
+        try:
+            value = json.JSONDecoder().raw_decode(tail, start)[0]
+            return value if isinstance(value, dict) else {}
+        except ValueError:
+            pass
+    try:
+        value = json.loads(Path(file).read_text()).get("model_settings_builder")
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _eos_ids(path: Path | None) -> tuple[int, ...]:
+    """The end-of-sequence token of tekken.json (its special token "</s>"), else 2 (Mistral's tekken default)."""
+    if path is not None and (Path(path) / "tekken.json").is_file():
+        st = (Path(path) / "tekken.json").stat()
+        return _tekken_eos(str(Path(path) / "tekken.json"), st.st_size, st.st_mtime_ns)
+    return (2,)
+
+
+@functools.lru_cache(maxsize=16)
+def _tekken_eos(file: str, size: int, mtime: int) -> tuple[int, ...]:
+    """_eos_ids of one version of a tekken.json (path, size and time of change): the file has 33 MB of vocabulary,
+    and the control panel reads the configuration at each scan."""
+    for entry in json.loads(Path(file).read_text()).get("special_tokens") or []:
+        if entry.get("token_str") == "</s>":
+            return (int(entry["rank"]),)
+    return (2,)
+
+
+class NemoChonkFamily(Family):
+    """The nemochonk family: Mistral 5 Nano (module docstring)."""
+
+    name = NAME
+    title = "Mistral 5 Nano"
+    vision_prefixes = ("vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.")
+    architectures = (ARCHITECTURE,)
+    gguf_architectures = {"nemochonk": ARCHITECTURE}
+    mtp_tokens = 3
+    sampling_defaults = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+    """The sampling of the model card."""
+
+    def folder_config(self, path: Path) -> dict | None:
+        """{"architectures": [ARCHITECTURE], "params": params} for a folder with a NemoChonk params.json, or for a
+        GGUF folder of llama.cpp's nemochonk architecture (the params from its metadata,
+        seventy.gguf_nemochonk.params_from_gguf)."""
+        params = read_params(path)
+        if params is None:
+            from ..config import is_gguf_folder
+
+            if is_gguf_folder(path):
+                from ..gguf_nemochonk import params_from_gguf
+
+                params = params_from_gguf(path)
+        return None if params is None else {"architectures": [ARCHITECTURE], "params": params}
+
+    def gguf_checkpoint(self, path: Path):
+        """The reader of a nemochonk GGUF folder under the consolidated names (seventy.gguf_nemochonk)."""
+        from ..gguf_nemochonk import NemoChonkGGUF
+
+        return NemoChonkGGUF(path)
+
+    def parse(self, raw, path, generation, yarn_factor):
+        """The ModelConfig of a NemoChonk params.json: the blocks are the layers of TextConfig (layer_types
+        linear_attention for GDP blocks, indexed_attention for sparse-attention blocks), NanoConfig the rest."""
+        from ..config import ModelConfig, QuantConfig, TextConfig, UnsupportedModel
+
+        problems: list[str] = []
+        params = raw.get("params") or {}
+        nano = parse_params(params, problems)
+        if yarn_factor:
+            problems.append("YaRN does not apply: the model has no rotary positions (its context is 1M tokens)")
+        if nano is None or problems:
+            raise UnsupportedModel(problems or ["params.json is not a NemoChonk model"])
+        vision = vision_config(params)
+        if vision is not None and path is not None:
+            from ..config import is_gguf_folder
+            from ..gguf_nemochonk import vision_params
+
+            if is_gguf_folder(path) and vision_params(path, []) is None:
+                vision = None
+        text = TextConfig(
+            hidden_size=int(params["dim"]),
+            intermediate_size=nano.dense_hidden,
+            num_layers=len(nano.blocks),
+            layer_types=nano.block_kinds(),
+            vocab_size=int(params["vocab_size"]),
+            rms_norm_eps=float(params["norm_eps"]),
+            num_heads=int(params["n_heads"]),
+            num_kv_heads=int(params["n_kv_heads"]),
+            head_dim=int(params["head_dim"]),
+            max_position_embeddings=int(params.get("max_position_embeddings") or params.get("max_seq_len") or 0),
+            tie_word_embeddings=bool(params.get("tied_embeddings", False)),
+            eos_token_ids=_eos_ids(path),
+            num_experts=nano.num_experts,
+            experts_per_token=nano.experts_per_token,
+            moe_intermediate_size=nano.expert_hidden,
+            shared_expert_intermediate_size=nano.expert_hidden * nano.shared_experts,
+            norm_topk_prob=True,
+            family=NAME,
+            family_config=nano,
+        )
+        return ModelConfig(path=Path(path) if path is not None else None, architecture=ARCHITECTURE, text=text,
+                           vision=vision, quant=QuantConfig(method="mxfp4", block=nano.fp8_block),
+                           image_token_id=nano.image_token_id, video_token_id=None, vision_start_token_id=None,
+                           vision_end_token_id=None)
+
+    def kernel_problems(self, cfg) -> list[str]:
+        """The head sizes that the Nano kernels take: attention 256, GDP keys 128 and values 64, indexer 128."""
+        nano, t, out = cfg.text.family_config, cfg.text, []
+        if t.head_dim != 256:
+            out.append(f"attention head size {t.head_dim} is not supported (the kernels need 256)")
+        if (nano.gdp_k_dim, nano.gdp_v_dim) != (128, 64):
+            out.append(f"GDP heads of {nano.gdp_k_dim} x {nano.gdp_v_dim} are not supported (the kernels need "
+                       f"128 x 64)")
+        if nano.dsa.head_dim != 128:
+            out.append(f"indexer head size {nano.dsa.head_dim} is not supported (the kernels need 128)")
+        return out
+
+    def text_model(self, cfg) -> type:
+        """NemoChonkTextModel."""
+        from ..model.nemochonk import NemoChonkTextModel
+
+        return NemoChonkTextModel
+
+    def cache_layout(self, text, tp=1, rank=None, extra_attention_layers=(), kv_split=1, device_type="cuda"):
+        """Per GDP block the delta-rule state ("gdp", FP32 [heads, value 64, key 128] of this rank's heads) and the
+        convolution inputs ("gdp_conv", [channels, kernel - 1]); per sparse-attention block and the MTP layer the
+        K/V cache of the one KV head ("mqa", replicated on every rank) and the indexer keys: on a GPU E4M3 bytes
+        ("index", uint8 [128]) with one FP32 power-of-two scale per token ("index_scale"), as the reference's FP8
+        indexer (csrc/dsa.cu); on the CPU the keys in the activation dtype ("index")."""
+        from ..split import balanced
+
+        nano = text.family_config
+        if rank is None:
+            heads = max(b - a for a, b in (balanced(nano.gdp_heads, tp, r) for r in range(tp)))
+        else:
+            a, b = balanced(nano.gdp_heads, tp, rank)
+            heads = b - a
+        channels = heads * (nano.gdp_k_dim + nano.householder * (nano.gdp_k_dim + nano.gdp_v_dim))
+        cuda = device_type == "cuda"
+
+        def attention_caches(dsa) -> tuple:
+            index = KVSpec("index", 0, dsa.head_dim, values=False, dtype="uint8" if cuda else ACTIVATION)
+            scale = (KVSpec("index_scale", 0, 1, values=False, dtype="float32"),) if cuda else ()
+            return (KVSpec("mqa", text.num_kv_heads, text.head_dim), index) + scale
+
+        layers = []
+        for i, kind in enumerate(text.layer_types):
+            if kind == "linear_attention":
+                layers.append(LayerCache(i, states=(
+                    StateSpec("gdp_conv", (channels, nano.gdp_conv - 1), ACTIVATION, "window"),
+                    StateSpec("gdp", (heads, nano.gdp_v_dim, nano.gdp_k_dim), "float32", "recurrent"))))
+            else:
+                layers.append(LayerCache(i, kv=attention_caches(nano.dsa)))
+        for i in extra_attention_layers:
+            layers.append(LayerCache(i, kv=attention_caches(nano.mtp_dsa or nano.dsa)))
+        return CacheLayout(tuple(layers))
+
+    def layer_kind(self, cfg, index: int) -> str:
+        """The block's mixer and FFN: gdp, gdp+dense, gdp+moe or dsa+moe."""
+        block = cfg.text.family_config.blocks[index]
+        mixer = "gdp" if block.mixer == "M" else "dsa"
+        return mixer + {"": "", "-": "+dense", "E": "+moe"}[block.ffn]
+
+    def names_have_mtp(self, names) -> bool:
+        """Whether the names hold the MTP layer (mtp_layers.0.*)."""
+        return any(n.startswith("mtp_layers.") for n in names)
+
+    def mtp_drafter(self, model_path, model, device, dtype, par, tokens):
+        """NanoMtpDrafter (seventy/model/nemochonk_mtp.py)."""
+        from ..model.nemochonk_mtp import NanoMtpDrafter
+
+        return NanoMtpDrafter(model_path, model, device, dtype, par=par, tokens=tokens)
+
+    def chat(self, model_path, cfg):
+        """The Mistral chat handling (seventy.api.mistral_chat.chat_setup)."""
+        from ..api.mistral_chat import chat_setup
+
+        return chat_setup(model_path, cfg)
+
+    def vision_tower(self, cfg, ckpt, device, par):
+        """The Pixtral tower (seventy.model.pixtral.PixtralTower) with the [IMG_BREAK] row of the token embeddings (a
+        GGUF folder: the projector file's copy), or None when the checkpoint has no vision tensors."""
+        if not ckpt.names("vision_encoder.transformer."):
+            return None
+        from ..gguf_nemochonk import IMG_BREAK_ROW
+        from ..model.pixtral import PixtralTower
+
+        token = cfg.vision.break_token_id
+        row = ckpt.tensor(IMG_BREAK_ROW) if ckpt.names(IMG_BREAK_ROW) else \
+            ckpt.rows("tok_embeddings.weight", token, token + 1)
+        return PixtralTower(cfg.vision, ckpt, device, par=par, break_row=row.cpu())
+
+    def vision_probes(self, cfg, model_path, max_image_pixels):
+        """The largest image the server takes (a square at max_image_size, or within max_image_pixels): one image,
+        whose peak the engine takes as is."""
+        import numpy as np
+
+        from .. import multimodal
+
+        v = cfg.vision
+        settings = multimodal.PixtralSettings(v.patch_size, v.spatial_merge_size, v.max_image_size, max_image_pixels)
+        cols, rows = settings.largest()
+        u = settings.unit
+        return [np.zeros((rows * u, cols * u, 3), dtype=np.float32)], rows * u * cols * u
+
+    def tokenizer_file(self, path: Path) -> Path:
+        """tekken.json."""
+        return Path(path) / "tekken.json"
+
+    def panel_details(self, cfg) -> dict:
+        """The block counts, the expert format, and the reasoning efforts of tekken.json (the Start page sets the
+        default effort instead of thinking on or off; the chat format has no preserve_thinking option)."""
+        nano = cfg.text.family_config
+        kinds = [self.layer_kind(cfg, i) for i in range(cfg.text.num_layers)]
+        effort = tekken_settings(cfg.path).get("reasoning_effort") or {} if cfg.path is not None else {}
+        efforts = {"values": list(effort["values"]), "default": effort.get("default"),
+                   "default_label": effort.get("default")} if effort.get("values") else None
+        return {"blocks": {k: kinds.count(k) for k in sorted(set(kinds))}, "expert_format": "MXFP4",
+                "mtp_layers": nano.mtp_layers, "efforts": efforts, "thinking": "effort" if efforts else "always",
+                "preserve": False}
+
+    def activation_bytes(self, cfg, rows: int) -> int:
+        """30 bytes per hidden value of each prompt row (the GDP and MoE buffers of a prompt step): fitted to starts
+        on 3 GPUs (prompt step of 8192 rows: 1.10 GiB, of which the shared terms of memory.activation_estimate are
+        0.41 GiB)."""
+        return rows * cfg.text.hidden_size * 30
+
+    def split_counts(self, cfg) -> list[tuple[str, int]]:
+        """The attention query heads and the GDP heads."""
+        return [("attention heads", cfg.text.num_heads), ("GDP heads", cfg.text.family_config.gdp_heads)]
+
+
+FAMILY = NemoChonkFamily()

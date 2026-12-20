@@ -11,7 +11,9 @@ from dataclasses import dataclass
 def balanced(total: int, parts: int, index: int, align: int = 1) -> tuple[int, int]:
     """Part index of total items split into parts: equal parts when total divides into parts that are multiples
     of align, else parts of whole align-sized units whose sizes differ by at most one unit (the first parts take
-    the extra units)."""
+    the extra units). One part is the whole range, whatever align."""
+    if parts == 1:
+        return 0, total
     if total % parts == 0 and (total // parts) % align == 0:
         part = total // parts
         return index * part, (index + 1) * part

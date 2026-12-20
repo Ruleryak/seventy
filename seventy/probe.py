@@ -48,9 +48,11 @@ def _cuda_bytes(obj, seen: set) -> int:
 
 
 def layer_kind(cfg, i: int) -> str:
-    """The kind of layer i for the probe: its mixer type, and "+ple" for a Qwen4-Exp layer with n-gram embeddings."""
-    exp = getattr(cfg.text, "exp", None)
-    return cfg.text.layer_types[i] + ("+ple" if exp is not None and i in exp.ple_layers else "")
+    """The kind of layer i for the probe, from the model's family (families.Family.layer_kind): for the qwen family
+    its mixer type, and "+ple" for a Qwen4-Exp layer with n-gram embeddings."""
+    from . import families
+
+    return families.of(cfg).layer_kind(cfg, i)
 
 
 def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: bool = True, offload: float = 0.0,
@@ -58,11 +60,10 @@ def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: boo
     """(model, bytes it allocated on device): rank 0's shard of model_path for tp GPUs, built as the engine builds it
     (worker.load_shard) without the process group, with the first `layers` layers (None: all) and the share
     `offload` of the routed experts in host memory."""
-    from . import memory
+    from . import families, memory
     from .checkpoint import Checkpoint
     from .config import load_config
     from .model import moe
-    from .model.qwen3_5 import Qwen35TextModel
     from .parallel import Parallel
 
     cfg = load_config(Path(model_path))
@@ -74,17 +75,11 @@ def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: boo
     torch.cuda.synchronize(dev)
     start = torch.cuda.memory_allocated(dev)
     with Checkpoint(Path(model_path)) as ckpt:
-        if cfg.text.exp is not None:
-            from .model.qwen4_exp import Qwen4ExpTextModel
-
-            model = Qwen4ExpTextModel(cfg, ckpt, dev, torch.float16, par=Parallel(0, tp), layers=layers)
-        else:
-            model = Qwen35TextModel(cfg, ckpt, dev, torch.float16, par=Parallel(0, tp), layers=layers)
+        family = families.of(cfg)
+        model = family.text_model(cfg)(cfg, ckpt, dev, torch.float16, par=Parallel(0, tp), layers=layers)
         model.vision = None
-        if vision and cfg.vision is not None and ckpt.names("model.visual."):
-            from .model.vision import VisionTower
-
-            model.vision = VisionTower(cfg.vision, ckpt, dev, par=Parallel(0, tp), prefix="model.visual.")
+        if vision and cfg.vision is not None:
+            model.vision = family.vision_tower(cfg, ckpt, dev, Parallel(0, tp))
     torch.cuda.synchronize(dev)
     torch.cuda.empty_cache()
     return model, torch.cuda.memory_allocated(dev) - start

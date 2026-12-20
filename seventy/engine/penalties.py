@@ -137,7 +137,14 @@ class SlotPenalties:
     def add(self, slots: torch.Tensor, tokens: torch.Tensor, count: torch.Tensor,
             leaving: torch.Tensor | None = None) -> None:
         """Add the first count[b] tokens of tokens[b] to the counts of slots[b], and take the first count[b] tokens
-        of leaving[b] (the tokens that leave a penalty window; -1: none) out of them (CUDA-graph safe)."""
+        of leaving[b] (the tokens that leave a penalty window; -1: none) out of them (CUDA-graph safe; on the GPU in
+        one launch, seventy.ops.penalty_counts, else in PyTorch)."""
+        if (self.counts.is_cuda and tokens.dtype == torch.int64 and tokens.stride(-1) == 1
+                and (leaving is None or (leaving.dtype == torch.int64 and leaving.stride(-1) == 1))):
+            from ..ops.penalty_counts import penalty_counts
+
+            penalty_counts(self.counts, slots, tokens, count, leaving, self.lo, self.width)
+            return
         k = tokens.shape[1]
         valid = torch.arange(k, device=tokens.device)[None, :] < count[:, None]
         cols = torch.where(valid, self.local(tokens), torch.full_like(tokens, self.width))

@@ -14,18 +14,16 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from tokenizers import Tokenizer
 
-from .. import __version__, multimodal
+from .. import __version__, families, multimodal
 from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, load_config, model_sampling
 from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
 from . import qwen4_chat
-from .chat import ChatTemplate, TemplateError
+from .chat import TemplateError
 from .core import EngineClient
 from .detok import IncrementalDecoder
-from .parsing import OutputParser
-from .prefix_tokens import PrefixTokenizer, encode_text
+from .prefix_tokens import encode_text
 
 
 @dataclass
@@ -99,11 +97,13 @@ def closing_tokens(encoder, tokenizer, text: str = THINKING_CLOSE) -> tuple[tupl
 
 def template_kwargs(defaults: dict, body: dict) -> dict:
     """The chat template options of a request: the server defaults, then the request's own chat_template_kwargs key by
-    key, then the OpenAI field reasoning_effort when the request's chat_template_kwargs do not set it."""
+    key, then the OpenAI fields reasoning_effort and response_format when the request's chat_template_kwargs do not
+    set them (a chat encoding may put them in the prompt, as Mistral's model settings do)."""
     own = body.get("chat_template_kwargs") or {}
     kwargs = {**defaults, **own}
-    if body.get("reasoning_effort") and "reasoning_effort" not in own:
-        kwargs["reasoning_effort"] = body["reasoning_effort"]
+    for key in ("reasoning_effort", "response_format"):
+        if body.get(key) and key not in own:
+            kwargs[key] = body[key]
     return kwargs
 
 
@@ -138,16 +138,12 @@ class StopFilter:
 
 def create_app(config: ServerConfig) -> FastAPI:
     model_path = Path(config.engine.model)
-    tokenizer_file = qwen4_chat.tokenizer_path(model_path)
-    qwen4 = qwen4_chat.is_qwen4_folder(model_path)
-    tokenizer = qwen4_chat.decoding_tokenizer(tokenizer_file) if qwen4 else Tokenizer.from_file(str(tokenizer_file))
-    prompt_tokens = PrefixTokenizer(tokenizer)
-    encoder = qwen4_chat.Encoder.from_file(tokenizer_file) if qwen4 else None
-    template = ChatTemplate(model_path) if encoder is None else None
+    model_cfg = load_config(model_path, yarn_factor=config.engine.yarn_factor)
+    chat_setup = families.of(model_cfg).chat(model_path, model_cfg)
+    tokenizer = chat_setup.tokenizer
     defaults = sampling_settings(model_path, config.sampling, config.generation_config)
     client = EngineClient(config.engine)
     max_len = config.engine.max_model_len
-    model_cfg = load_config(model_path, yarn_factor=config.engine.yarn_factor)
     images_cfg = multimodal.ImageSettings.from_model(model_path)
     videos_cfg = multimodal.VideoSettings.from_model(model_path)
     media_tokens = multimodal.MediaTokens(model_cfg.image_token_id, model_cfg.video_token_id,
@@ -176,7 +172,14 @@ def create_app(config: ServerConfig) -> FastAPI:
     def error(status: int, message: str, kind: str = "invalid_request_error") -> JSONResponse:
         return JSONResponse(status_code=status, content={"error": {"message": message, "type": kind, "code": status}})
 
-    close, think_end = closing_tokens(encoder, tokenizer)
+    close, think_end = chat_setup.closing
+    bos = getattr(tokenizer, "bos_id", None)
+
+    def text_prompt(text: str) -> list[int]:
+        """The token ids of a plain-text prompt: with the tokenizer's start token first when it has one (Mistral's
+        <s>, which vLLM adds too)."""
+        ids = encode_text(tokenizer, text)
+        return [bos, *ids] if bos is not None else ids
 
     def sampling(body: dict, prompt_len: int, thinking: bool = False) -> SamplingParams:
         """thinking: the prompt ends in an open thinking block (a chat request with thinking on), so a thinking budget
@@ -229,16 +232,13 @@ def create_app(config: ServerConfig) -> FastAPI:
             raise ValueError(f"the request has {n_vid} videos; the limit is {config.max_videos_per_request}")
         kwargs = template_kwargs(config.default_chat_template_kwargs, body)
         tools = body.get("tools") if body.get("tool_choice") != "none" else None
-        if encoder is not None:
-            options = {k: kwargs[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
-                       if k in kwargs}
-            thinking = qwen4_chat.effort(options.get("enable_thinking"), options.get("reasoning_effort")) != "off"
-            ids = encoder.ids(encoder.encode(messages, tools, add_generation_prompt=True, **options))
-        else:
-            text = template.render(multimodal.template_messages(messages) if urls else messages, tools=tools,
-                                   add_generation_prompt=True, **kwargs)
-            thinking = kwargs.get("enable_thinking", True) is not False
-            ids = prompt_tokens.encode(text)
+        if urls and chat_setup.images is not None:
+            if n_vid:
+                raise ValueError("this model does not take videos")
+            ids, thinking, info = chat_setup.images(messages, tools, kwargs, [u for _, u in urls],
+                                                    config.max_image_pixels)
+            return ids, thinking, tools, info
+        ids, thinking = chat_setup.prompt(messages, tools, kwargs, bool(urls))
         if not urls:
             return ids, thinking, tools, None
         media = [multimodal.Media("image", [multimodal.load_image(u, images_cfg)]) if kind == "image"
@@ -277,7 +277,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             if "messages" in body:
                 ids, _, _, _ = await asyncio.to_thread(chat_prompt, body)
             else:
-                ids = await asyncio.to_thread(encode_text, tokenizer, body.get("prompt", ""))
+                ids = await asyncio.to_thread(text_prompt, body.get("prompt", ""))
         except (ValueError, TemplateError) as e:
             return error(400, str(e))
         return {"tokens": ids, "count": len(ids), "max_model_len": max_len}
@@ -309,7 +309,7 @@ def create_app(config: ServerConfig) -> FastAPI:
 
         async def run():
             dec = IncrementalDecoder(tokenizer)
-            parser = OutputParser(reasoning=thinking, tools=tools)
+            parser = chat_setup.parser(thinking, tools)
             out_tokens = 0
             async for out in client.generate(prompt, params, rid, images=images, arrival=arrival):
                 out_tokens = out.output_tokens
@@ -339,7 +339,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 reason = "tool_calls"
             message = {"role": "assistant", "content": content if (content or not calls) else None}
             if thinking:
-                message["reasoning_content"] = reasoning
+                message["reasoning_content"] = message["reasoning"] = reasoning
             if calls:
                 message["tool_calls"] = [{"id": c.id, "type": "function",
                                           "function": {"name": c.name, "arguments": c.arguments}} for c in calls]
@@ -365,7 +365,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 async for r, c, tc, lp, done, why, pt, ct in run():
                     ptok, ctok = pt or ptok, ct
                     if r:
-                        yield chunk({"reasoning_content": r}, lp=lp)
+                        yield chunk({"reasoning_content": r, "reasoning": r}, lp=lp)
                         lp = None
                     if c:
                         yield chunk({"content": c}, lp=lp)
@@ -409,9 +409,9 @@ def create_app(config: ServerConfig) -> FastAPI:
         elif isinstance(raw, list):
             if len(raw) != 1:
                 return error(400, "only one prompt per request is supported")
-            prompt = await asyncio.to_thread(encode_text, tokenizer, raw[0])
+            prompt = await asyncio.to_thread(text_prompt, raw[0])
         else:
-            prompt = await asyncio.to_thread(encode_text, tokenizer, raw)
+            prompt = await asyncio.to_thread(text_prompt, raw)
         try:
             params = sampling(body, len(prompt))
         except ValueError as e:
@@ -500,6 +500,10 @@ def create_app(config: ServerConfig) -> FastAPI:
         m("spec_verify_steps_total", "counter", s.get("verify_steps", 0), "Speculative verify rows (one per sequence).")
         m("spec_draft_tokens_total", "counter", s.get("drafted_tokens", 0), "Draft tokens proposed for verification.")
         m("spec_accepted_tokens_total", "counter", s.get("accepted_tokens", 0), "Draft tokens accepted.")
+        m("spec_graph_verify_rows_total", "counter", s.get("verify_rows", 0),
+          "Verify rows of the speculative steps in CUDA graphs (steps on the host path do not count).")
+        m("spec_plain_steps_total", "counter", s.get("plain_steps", 0),
+          "Decode rows without drafts (one per sequence), where plain decode gave more tokens per second.")
         at = s.get("accepted_at") or []
         if at:
             lines.extend(["# HELP seventy:spec_accepted_tokens_per_pos_total Verify rows that accepted the draft at "

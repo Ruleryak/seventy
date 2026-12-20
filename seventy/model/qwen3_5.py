@@ -284,6 +284,9 @@ def load_embedding(ckpt, module: str, v0: int, v1: int, dtype: torch.dtype, devi
 
 
 class Qwen35TextModel:
+    NORM_OFFSET = 1.0
+    """The offset of the RMS norm weights (1.0: zero-centered norms, weight 1 + w; 0.0: weight w)."""
+
     def __init__(
         self,
         cfg: ModelConfig,
@@ -302,7 +305,7 @@ class Qwen35TextModel:
         self.vocab_parts = [Parallel(r, par.size).span(t.vocab_size, VOCAB_ALIGN) for r in range(par.size)]
         self.embed, self.embed_gguf = load_embedding(ckpt, f"{p}embed_tokens", v0, v1, dtype, device)
         count = t.num_layers if layers is None else layers
-        self.layers = [Layer(t, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
+        self.layers = [self.make_layer(t, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
         from .moe import link_prefill_stage
 
         self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers])
@@ -312,7 +315,7 @@ class Qwen35TextModel:
                 layer.mixer.inv_freq = inv_freq.to(device)
                 layer.mixer.rope_scale = self.rope_scale
         self._gdn_and_loop(ckpt, device, dtype, t.hidden_size)
-        self.final_norm = _norm_weight(ckpt, f"{p}norm.weight", device, 1.0)
+        self.final_norm = _norm_weight(ckpt, f"{p}norm.weight", device, self.NORM_OFFSET)
         head = "lm_head.weight" if not t.tie_word_embeddings else f"{p}embed_tokens.weight"
         self.lm_head_packed = gguf_head(ckpt, head[: -len(".weight")], v0, v1, dtype, device)
         self.lm_head = None
@@ -333,6 +336,10 @@ class Qwen35TextModel:
             self.lm_head = None
             torch.cuda.empty_cache()
         self.inv_freq = inv_freq.to(device)
+
+    def make_layer(self, cfg: TextConfig, ckpt: Checkpoint, index: int, par: Parallel, dtype, device, keep_dense):
+        """Layer index of the model (a subclass of another architecture gives its own layers)."""
+        return Layer(cfg, ckpt, index, par, dtype, device, keep_dense)
 
     def embed_tokens(self, ids: torch.Tensor) -> torch.Tensor:
         v0, v1 = self.vocab_span
@@ -366,6 +373,10 @@ class Qwen35TextModel:
                                else w.n, dtype=torch.float32, device=x.device)
         if isinstance(w, GemmWeight):
             out = torch.cat([kernels.nvfp4_gemm(x[i : i + 64], w).float() for i in range(0, x.shape[0], 64)])
+        elif hasattr(w, "fmt"):
+            from ..ops.latent_moe import fp8_block_gemm
+
+            out = torch.cat([fp8_block_gemm(x[i : i + 64], w, out_fp32=True) for i in range(0, x.shape[0], 64)])
         elif isinstance(w, Linear):
             out = w.gguf_logits(x)
         else:
@@ -427,8 +438,18 @@ class Qwen35TextModel:
 
     def head_top(self, x: torch.Tensor, k: int, weight=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(argmax, top k logits, their token ids) of final hidden states x, from each rank's vocabulary shard: only
-        the shards' top k values and ids (one all-gather) cross the ranks, not the full logits. weight: as head."""
+        the shards' top k values and ids (one all-gather) cross the ranks, not the full logits. weight: as head.
+        With the target's head and a full_vocab context (seventy.engine.spec.FullVocab, set by a speculative graph),
+        the context also measures this rank's logits for the rows that sample from the whole vocabulary."""
         local = self.penalize(self.local_logits(x)) if weight is None else self.head(x, weight)
+        out = self._top_of_shards(local, k)
+        full = getattr(self, "full_vocab", None)
+        if full is not None and weight is None:
+            full.measure(local, self.vocab_span, out[1][:, 0], self.par, vals=out[1])
+        return out
+
+    def _top_of_shards(self, local: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """head_top of this rank's logits shard local."""
         kk = min(k, local.shape[-1])
         if not local.is_cuda or kk > 64:
             v, i = torch.topk(local, kk, dim=-1)

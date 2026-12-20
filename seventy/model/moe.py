@@ -66,7 +66,10 @@ PROFILE_VERSION = 1
 def profile_key(cfg: TextConfig) -> dict:
     """What an expert profile must match: the model family and the shape of its experts and router (quantizations of
     one model match)."""
-    return {"family": "qwen4_exp" if cfg.exp is not None else "qwen3_5_moe", "layers": cfg.num_layers,
+    family = getattr(cfg, "family", "qwen")
+    if family == "qwen":
+        family = "qwen4_exp" if cfg.exp is not None else "qwen3_5_moe"
+    return {"family": family, "layers": cfg.num_layers,
             "experts": cfg.num_experts, "top_k": cfg.experts_per_token, "hidden": cfg.hidden_size}
 
 
@@ -127,10 +130,11 @@ def save_profile(path, cfg: TextConfig, mlps: list) -> None:
 
 
 class ExpertStack:
-    """The rank's experts of one projection, stacked: NVFP4 (packed, scales, alpha) or dense (weight)."""
+    """The rank's experts of one projection, stacked: NVFP4 (packed, scales, alpha), dense (weight), or MXFP8 (mx:
+    E4M3 values uint8 [E, n, k] and power-of-two exponents uint8 [E, n, k / 32], dequantized one expert at a time)."""
 
-    def __init__(self, packed=None, scales=None, alpha=None, weight=None):
-        self.packed, self.scales, self.alpha, self.weight = packed, scales, alpha, weight
+    def __init__(self, packed=None, scales=None, alpha=None, weight=None, mx=None):
+        self.packed, self.scales, self.alpha, self.weight, self.mx = packed, scales, alpha, weight, mx
 
     gemm = None
     gemm_ptrs = None
@@ -140,12 +144,15 @@ class ExpertStack:
     def nvfp4(self) -> bool:
         return self.packed is not None or self.gemm is not None
 
-    def to_gemm(self, resident: list[int] | None = None, pool: int = 0) -> None:
+    scale_group = 16
+
+    def to_gemm(self, resident: list[int] | None = None, pool: int = 0, scale_group: int = 16) -> None:
         """Repack the NVFP4 experts for seventy_moe_mma (each expert like a GemmWeight: wpk, wsc, alpha with the
         experts first) and drop the plain packed form. resident: the experts that stay in GPU memory (default all);
         the others go to pinned host memory (expert offload), and `pool` more GPU slots after the resident ones take
         copies of host experts (ExpertCache). With host experts, the kernel finds every expert's weights through the
-        pointer tables gemm_ptrs, which point into the GPU bank or into host memory."""
+        pointer tables gemm_ptrs, which point into the GPU bank or into host memory. scale_group 32 (experts whose
+        scales repeat in pairs, as repacked MXFP4) keeps one scale byte per 32 values (seventy_moe_mma_act)."""
         experts, n, half_k = self.packed.shape
         k = half_k * 2
         dev = self.packed.device
@@ -153,7 +160,17 @@ class ExpertStack:
         keep = set(resident)
         hosted = [e for e in range(experts) if e not in keep]
         pool = pool if hosted else 0
-        first = nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(self.packed[0], self.scales[0], 1.0)])
+        if scale_group == 32 and not torch.equal(self.scales[..., 0::2], self.scales[..., 1::2]):
+            raise ValueError("scale_group 32 needs scales that repeat in pairs")
+
+        def packed_for_gemm(e: int):
+            g = nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(self.packed[e], self.scales[e], 1.0)])
+            if scale_group == 32:
+                g.wsc = g.wsc[..., 0::2].contiguous()
+            return g
+
+        self.scale_group = scale_group
+        first = packed_for_gemm(0)
         wpk = torch.empty((len(resident) + pool, *first.wpk.shape), dtype=torch.uint8, device=dev)
         wsc = torch.empty((len(resident) + pool, *first.wsc.shape), dtype=torch.uint8, device=dev)
         self.bank_index = {e: i for i, e in enumerate(resident)}
@@ -162,7 +179,7 @@ class ExpertStack:
             self.host = (pinned.empty((len(hosted), *first.wpk.shape)), pinned.empty((len(hosted), *first.wsc.shape)))
         alpha = torch.zeros(experts, first.alpha.numel(), dtype=torch.float32, device=dev)
         for e in range(experts):
-            g = first if e == 0 else nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(self.packed[e], self.scales[e], 1.0)])
+            g = first if e == 0 else packed_for_gemm(e)
             if e in keep:
                 wpk[self.bank_index[e]], wsc[self.bank_index[e]] = g.wpk, g.wsc
             else:
@@ -193,10 +210,17 @@ class ExpertStack:
         """Output features of each expert."""
         if self.gemm is not None:
             return self.gemm.n
+        if self.mx is not None:
+            return self.mx[0].shape[1]
         return (self.packed if self.packed is not None else self.weight).shape[1]
 
     def dense(self, e: int, dtype) -> torch.Tensor:
         """Expert e's weight [n, k] in dtype."""
+        if self.mx is not None:
+            values, exponents = self.mx
+            n, k = values.shape[1:]
+            v = values[e].view(torch.float8_e4m3fn).float().view(n, k // 32, 32)
+            return (v * torch.exp2(exponents[e].float() - 127.0)[..., None]).view(n, k).to(dtype)
         if not self.nvfp4:
             return self.weight[e].to(dtype)
         if self.gemm is not None:
@@ -205,6 +229,8 @@ class ExpertStack:
             g = self.gemm
             n_padded = g.alpha.numel() // self.gemm_experts
             wpk, wsc = (t.to(g.alpha.device) for t in self._where(e))
+            if self.scale_group == 32:
+                wsc = wsc.repeat_interleave(2, dim=-1)
             one = nvfp4.GemmWeight(wpk, wsc, g.alpha[e * n_padded : (e + 1) * n_padded], g.n, g.k)
             return kernels.nvfp4_gemm_dequantize(one)[: g.n].to(dtype)
         w = nvfp4.Nvfp4Weight(self.packed[e], self.scales[e], 1.0)
@@ -402,16 +428,17 @@ class MoE:
     stage_index = -1
     stage_ptrs = None
     gguf = None
+    SHARED = "shared_expert"
+    """The name of the shared expert's module under the MLP."""
 
     def __init__(self, cfg: TextConfig, ckpt: Checkpoint, p: str, par: Parallel, dtype, device, keep_dense):
         self.cfg, self.par, self.dtype, self.device = cfg, par, dtype, torch.device(device)
         self.prefix = p
         self.top_k = cfg.experts_per_token
         self.e0, self.e1 = balanced(cfg.num_experts, par.size, par.rank)
-        self.router = to_device(ckpt.tensor(f"{p}.gate.weight").float(), device)
-        self.shared_gate = to_device(ckpt.tensor(f"{p}.shared_expert_gate.weight").float(), device)
+        self._load_router(ckpt, p, device)
         s0, s1 = par.span(cfg.shared_expert_intermediate_size, MLP_ALIGN)
-        sp = f"{p}.shared_expert"
+        sp = f"{p}.{self.SHARED}"
         self.shared_gate_up = Linear(ckpt, [Source(f"{sp}.gate_proj", ((s0, s1),)),
                                             Source(f"{sp}.up_proj", ((s0, s1),))], dtype, device, keep_dense=keep_dense)
         self.shared_down = Linear(ckpt, [Source(f"{sp}.down_proj")], dtype, device, cols=(s0, s1),
@@ -469,6 +496,18 @@ class MoE:
         self.gate_scale = 1.0
         if self.device.type == "cuda" and dtype == torch.float16:
             self.use_fp16_gates()
+
+    def _load_router(self, ckpt: Checkpoint, p: str, device) -> None:
+        """The router (FP32 [E, H]) and the shared expert's gate (FP32 [1, H])."""
+        self.router = to_device(ckpt.tensor(f"{p}.gate.weight").float(), device)
+        self.shared_gate = to_device(ckpt.tensor(f"{p}.shared_expert_gate.weight").float(), device)
+
+    def _route_logits(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(expert ids int32 [tokens, k], weights FP32 [tokens, k]) of router logits FP32 [tokens, >= E] on the GPU
+        (kernels.moe_route: the softmax rule of the module docstring)."""
+        from ..ops import kernels
+
+        return kernels.moe_route(logits, self.top_k, self.cfg.norm_topk_prob, experts=self.cfg.num_experts)
 
     def _load_gguf(self, experts: dict, device) -> None:
         """Routed experts in GGUF blocks (gguf.GGUFCheckpoint.experts): this rank's experts e0 .. e1 - 1 of each of
@@ -620,7 +659,7 @@ class MoE:
             return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
         if self.gguf_exact:
             logits, gate = self._logits(x)
-            ids, weights = kernels.moe_route(logits, k, self.cfg.norm_topk_prob, experts=n)
+            ids, weights = self._route_logits(logits)
             shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
             ids = ids.reshape(-1)
             plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, 64)
@@ -805,9 +844,9 @@ class MoE:
         synchronization for their number). FP16 experts (BF16 checkpoints) take _loop: cuBLAS per expert."""
         from ..ops import kernels
 
-        k, n = self.top_k, self.cfg.num_experts
+        k = self.top_k
         logits, gate = self._logits(x)
-        ids, weights = kernels.moe_route(logits, k, self.cfg.norm_topk_prob, experts=n)
+        ids, weights = self._route_logits(logits)
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
         ids = ids.reshape(-1)
         per = self._per(True)
@@ -835,7 +874,7 @@ class MoE:
         if logits.shape[0] <= FUSED_ROUTE_TOKENS:
             return kernels.moe_route_plan(logits, k, self.cfg.norm_topk_prob, n, self.e0, self.e1, per,
                                           cache=self.cache)
-        ids, weights = kernels.moe_route(logits, k, self.cfg.norm_topk_prob, experts=n)
+        ids, weights = self._route_logits(logits)
         ids = ids.reshape(-1)
         return ids, weights, kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
 
@@ -880,6 +919,300 @@ class MoE:
             rows = token[start : start + n]
             h = F.linear(x[rows], self.gate_up.dense(e, x.dtype))
             y = F.linear(ops.silu_mul(h), self.down.dense(e, x.dtype))
+            out.index_add_(0, rows, y.float() * weight[start : start + n, None])
+            start += n
+        return out
+
+
+ROUTE_EPS = 1e-20
+"""Added to the sum of the picked scores before it divides them (transformers' Inkling2LoopTopKRouter)."""
+
+
+def sigmoid_route(logits: torch.Tensor, bias: torch.Tensor, k: int, scale: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """(ids int64 [tokens, k], weights FP32 [tokens, k]) of router logits: the top k of sigmoid(logits) + bias, weighted
+    by their sigmoid scores divided by their sum (plus 1e-20), times scale (transformers' Inkling2LoopTopKRouter)."""
+    scores = torch.sigmoid(logits.float())
+    ids = torch.topk(scores + bias, k, dim=-1, sorted=False).indices
+    weights = scores.gather(1, ids)
+    return ids, weights / (weights.sum(dim=-1, keepdim=True) + ROUTE_EPS) * scale
+
+
+def situ_glu(gate_up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+    """SiTU-GLU of [gate | up] rows in FP32, in the dtype of gate_up: gate_cap tanh(g / gate_cap) sigmoid(g) *
+    up_cap tanh(u / up_cap)."""
+    g, u = gate_up.float().chunk(2, dim=-1)
+    out = torch.tanh(g / gate_cap) * gate_cap * torch.sigmoid(g) * torch.tanh(u / up_cap) * up_cap
+    return out.to(gate_up.dtype)
+
+
+class Inkling2MoE:
+    """The mixture of experts of the Inkling 2 models (seventy/model/inkling2.py; transformers'
+    Inkling2LoopSparseMoeBlock, Apache-2.0): no shared expert; the router scores are sigmoid(x R^T) (FP32), the top k
+    of scores + bias are picked, and their scores, divided by their sum (plus 1e-20) and times route_scale, weight
+    them. Each expert computes gate_cap tanh(g / gate_cap) sigmoid(g) * up_cap tanh(u / up_cap) of its gate g and up
+    u rows, then its down projection; the weighted sum is FP32.
+
+    Checkpoint experts (experts.w13_weight [E, 2 x width, hidden] with the gate and up rows alternating, w2_weight
+    [E, hidden, width]): NVFP4 (packed uint8, _scale FP8 E4M3 per 16 values, _amax [E] and _outer_scale_denominator
+    [1]: each expert's factor is amax / denominator) or MXFP8 (E4M3 with uint8 exponents per 32 values; FP16 on the
+    GPU, exact). On the GPU, the NVFP4 experts are repacked for seventy_moe_mma, with the gate and up rows
+    alternating (interleaved), so that decode and verify steps apply the activation in the epilogue of the gate and up
+    product (seventy_moe_mma_situ)."""
+
+    def __init__(self, cfg, ckpt: Checkpoint, p: str, dtype, device, keep_dense: bool, par: Parallel | None = None):
+        self.cfg, self.dtype, self.device = cfg, dtype, torch.device(device)
+        self.prefix = p
+        self.top_k = cfg.experts_per_token
+        self.experts = cfg.num_experts
+        self.e0, self.e1 = par.span(self.experts) if par is not None else (0, self.experts)
+        local = self.e1 - self.e0
+        self.router = to_device(ckpt.tensor(f"{p}.gate.weight").float(), device)
+        self.bias = to_device(ckpt.tensor(f"{p}.gate.bias").float(), device)
+        self.scale = cfg.route_scale
+        self.caps = (cfg.gate_softcap, cfg.up_softcap)
+        self.width = cfg.moe_intermediate_size
+        ep = f"{p}.experts"
+        two = 2 * self.width
+        order = torch.cat((torch.arange(0, two, 2), torch.arange(1, two, 2)))
+        stacks = []
+        self.gguf = {}
+        self.interleaved = False
+        fast = self.device.type == "cuda" and dtype == torch.float16 and not keep_dense
+        if hasattr(ckpt, "experts"):
+            stacks = self._load_gguf(ckpt.experts(ep), dtype, device, keep_dense)
+        for name, rows in (() if stacks else ((f"{ep}.w13_weight", order), (f"{ep}.w2_weight", None))):
+            values = ckpt.rows(name, self.e0, self.e1)
+            scale = ckpt.rows(f"{name}_scale", self.e0, self.e1).view(torch.uint8)
+            if rows is not None and fast and f"{name}_amax" in ckpt:
+                self.interleaved = True
+            elif rows is not None:
+                values, scale = values.index_select(1, rows), scale.index_select(1, rows)
+            if f"{name}_amax" in ckpt:
+                amax = ckpt.tensor(f"{name}_amax").float()[self.e0 : self.e1]
+                factor = amax / ckpt.tensor(f"{name}_outer_scale_denominator").float()
+                alpha = factor[:, None].expand(-1, values.shape[1]).contiguous()
+                stacks.append(ExpertStack(packed=to_device(values.contiguous(), device),
+                                          scales=to_device(scale.contiguous(), device), alpha=to_device(alpha, device)))
+            else:
+                mx = ExpertStack(mx=(values.view(torch.uint8).contiguous(), scale.contiguous()))
+                if self.device.type == "cuda" and dtype == torch.float16 and not keep_dense:
+                    dense = torch.stack([mx.dense(e, torch.float32) for e in range(values.shape[0])])
+                    if dense.abs().max().item() >= 65504.0:
+                        raise ValueError(f"MXFP8 experts {name} do not fit FP16")
+                    mx = ExpertStack(weight=to_device(dense.half(), device))
+                    del dense
+                stacks.append(mx)
+        self.gate_up, self.down = stacks
+        self.gates = None
+        self.counter = None
+        if self.device.type == "cuda" and dtype == torch.float16:
+            self._fp16_router()
+        if keep_dense and self.gate_up.nvfp4:
+            self.gate_up = ExpertStack(weight=torch.stack([self.gate_up.dense(e, dtype) for e in range(local)]))
+            self.down = ExpertStack(weight=torch.stack([self.down.dense(e, dtype) for e in range(local)]))
+        elif self.device.type == "cuda" and dtype == torch.float16:
+            for stack in (self.gate_up, self.down):
+                if stack.packed is not None:
+                    stack.to_gemm()
+            torch.cuda.empty_cache()
+
+    def _load_gguf(self, experts: dict, dtype, device, keep_dense: bool) -> list:
+        """The rank's experts of a GGUF file (gguf_inkling2.Inkling2GGUFCheckpoint.experts), one projection at a time:
+        NVFP4 blocks become the NVFP4 stack (gguf.nvfp4_blocks_to_modelopt, the .scale factor as alpha: exact); other
+        block types stay in their blocks for the exact GGUF kernels (self.gguf: (uint8 [experts, rows, bytes], type,
+        k), K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes); float tensors and types that the
+        kernels do not take become FP16 (FP32 on the CPU). Returns [gate_up, down] (an empty stack for a projection
+        in self.gguf)."""
+        import numpy as np
+
+        from .. import gguf
+        from ..ops import kernels
+
+        cuda = self.device.type == "cuda" and dtype == torch.float16
+        local = self.e1 - self.e0
+        out = []
+        for which in ("gate_up", "down"):
+            t = experts[which]
+            k, n, total = t.dims
+            rows = t.data.reshape(total, n, -1)[self.e0 : self.e1]
+            if t.type == "NVFP4":
+                parts = [gguf.nvfp4_blocks_to_modelopt(rows[e]) for e in range(local)]
+                factor = torch.from_numpy(np.asarray(experts[f"{which}_scale"].dequantize(), dtype=np.float32))
+                alpha = factor.reshape(-1)[self.e0 : self.e1, None].expand(-1, n).contiguous()
+                packed = torch.from_numpy(np.stack([a for a, _ in parts]))
+                scales = torch.from_numpy(np.stack([b for _, b in parts]))
+                if which == "gate_up" and cuda and not keep_dense:
+                    alternate = torch.stack((torch.arange(n // 2), n // 2 + torch.arange(n // 2)), dim=1).reshape(-1)
+                    packed, scales = packed.index_select(1, alternate), scales.index_select(1, alternate)
+                    alpha = alpha.index_select(1, alternate)
+                    self.interleaved = True
+                out.append(ExpertStack(packed=to_device(packed, device), scales=to_device(scales, device),
+                                       alpha=to_device(alpha, device)))
+            elif cuda and not keep_dense and t.type not in ("F32", "F16", "BF16") and kernels.gguf_gemv_fits(t.type, k):
+                w = to_device(torch.from_numpy(np.ascontiguousarray(rows)), device)
+                kind = t.type
+                if kind in kernels.GGUF_TILED and n % 32 == 0 and kernels.gguf_gemv_fits(kernels.GGUF_TILED[kind], k):
+                    for a in range(0, local, GGUF_TILE_EXPERTS):
+                        w[a : a + GGUF_TILE_EXPERTS] = kernels.gguf_tile_k(w[a : a + GGUF_TILE_EXPERTS], kind)
+                    kind = kernels.GGUF_TILED[kind]
+                elif kind in kernels.GGUF_PLANAR:
+                    w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
+                self.gguf[which] = (w, kind, k)
+                out.append(ExpertStack())
+            else:
+                values = np.stack([gguf.dequantize(rows[e], t.type).reshape(n, k) for e in range(local)])
+                w = torch.from_numpy(values)
+                out.append(ExpertStack(weight=to_device(w.half() if cuda else w.to(dtype), device)))
+        return out
+
+    def _fp16_router(self) -> None:
+        """Keep the router (FP32 [E, H] from BF16) as FP16 times 2^e for seventy's dense GEMM when that is exact (as
+        MoE.use_fp16_gates); the products are then exact and the sums FP32."""
+        from ..ops.kernels import DenseWeight
+
+        top = self.router.abs().max().item()
+        e = math.floor(math.log2(32768.0 / top)) if top > 0 else 0
+        scaled = self.router * 2.0**e
+        if self.router.shape[1] % 64 or not torch.equal(scaled.half().float(), scaled):
+            return
+        self.gates = DenseWeight(scaled.half())
+        self.gate_rows = torch.full((SMALL_TOKENS,), 2.0**-e, device=self.router.device)
+
+    def _logits(self, x: torch.Tensor) -> torch.Tensor:
+        """The router logits, FP32 [tokens, experts] (the dense GEMM of the FP16 router when it is exact)."""
+        if self.gates is not None and x.dtype == torch.float16 and x.shape[0] <= SMALL_TOKENS:
+            from ..ops import kernels
+
+            return kernels.dense_gemm(x.contiguous(), self.gates, row_scale=self.gate_rows[: x.shape[0]])
+        return x.float() @ self.router.T
+
+    def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(expert ids [tokens, k], weights FP32 [tokens, k]) of each token: int32 from the kernel on the GPU
+        (latent_moe.moe_route_sigmoid), else int64 (sigmoid_route)."""
+        logits = self._logits(x)
+        if logits.is_cuda:
+            from ..ops import latent_moe
+
+            return latent_moe.moe_route_sigmoid(logits, self.top_k, self.bias, self.scale, eps=ROUTE_EPS)
+        return sigmoid_route(logits, self.bias, self.top_k, self.scale)
+
+    def activation(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """The expert activation of [gate | up] rows (situ_glu; the kernel for FP16 rows on the GPU); with alternating
+        gate and up rows (interleaved), the columns are put in that order first."""
+        if self.interleaved:
+            rows = gate_up.shape[0]
+            gate_up = gate_up.view(rows, -1, 2).transpose(1, 2).reshape(rows, -1)
+        if gate_up.is_cuda and gate_up.dtype == torch.float16 and gate_up.dim() == 2:
+            from ..ops import inkling_model
+
+            return inkling_model.situ(gate_up, *self.caps)
+        return situ_glu(gate_up, *self.caps)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        """The MoE output [tokens, hidden] of FP16 (GPU) or FP32 (CPU) rows: FP16 from the grouped kernels (the sum of
+        the picks in FP32, rounded once), else FP32."""
+        t = x.shape[0]
+        if not t:
+            return x.new_zeros(0, x.shape[1], dtype=torch.float32)
+        if x.is_cuda and x.dtype == torch.float16 and t <= SMALL_TOKENS:
+            return self._small(x)
+        ids, weights = self.route(x)
+        tiled = all(which in self.gguf or stack.gemm is not None
+                    for which, stack in (("gate_up", self.gate_up), ("down", self.down)))
+        if x.is_cuda and x.dtype == torch.float16 and tiled:
+            return self._large(x, ids, weights)
+        out = torch.zeros(t, x.shape[1], dtype=torch.float32, device=x.device)
+        out = self._loop(x, ids, weights, out)
+        return out.to(x.dtype) if x.is_cuda else out
+
+    def _rows(self, which: str) -> int:
+        """Output rows of each expert of a projection."""
+        if which in self.gguf:
+            return self.gguf[which][0].shape[1]
+        return (self.gate_up if which == "gate_up" else self.down).n
+
+    def _project(self, which: str, x: torch.Tensor, row_div: int, plan: tuple, per: int, out: torch.Tensor,
+                 pair_weight: torch.Tensor | None = None, compact: int = 0) -> None:
+        """One projection of the plan's pairs into out: the exact GGUF kernels (gguf_gemv, or gguf_moe_gemm for the
+        prefill plan of slots of 64), else MoE._experts (seventy_moe_mma for NVFP4, seventy_moe_gemm for FP16)."""
+        from ..ops import kernels
+
+        if which in self.gguf:
+            w, kind, k = self.gguf[which]
+            if per > 8:
+                kernels.gguf_moe_gemm(x, w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight,
+                                      compact=compact)
+            else:
+                kernels.gguf_gemv(x, w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight, compact=compact)
+            return
+        MoE._experts(x, row_div, self.gate_up if which == "gate_up" else self.down, plan, per, out,
+                     pair_weight=pair_weight, compact=compact)
+
+    def _small(self, x: torch.Tensor) -> torch.Tensor:
+        """Up to SMALL_TOKENS tokens on the grouped expert kernels, without host synchronization: the route and the
+        plan in one launch (latent_moe.moe_route_sigmoid_plan), the two expert products and moe_finish."""
+        from ..ops import kernels, latent_moe
+
+        k = self.top_k
+        quantized = self.gguf or self.gate_up.gemm is not None or self.down.gemm is not None
+        per = 8 if quantized else kernels.MOE_ROWS_PER_SLOT
+        if self.counter is None:
+            self.counter = torch.zeros(1, dtype=torch.int32, device=x.device)
+        ids, weights, plan = latent_moe.moe_route_sigmoid_plan(self._logits(x), k, self.bias, self.scale, self.e0,
+                                                               self.e1, per, self.counter, eps=ROUTE_EPS)
+        pairs = ids.numel()
+        if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
+            a = torch.empty(pairs, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
+            kernels.moe_mma_situ(x, k, self.gate_up, plan, a, per, *self.caps)
+        else:
+            h = torch.empty(pairs, self._rows("gate_up"), dtype=torch.float16, device=x.device)
+            self._project("gate_up", x, k, plan, per, h)
+            a = self.activation(h)
+        y = torch.empty(pairs, x.shape[1], dtype=torch.float32, device=x.device)
+        self._project("down", a, 1, plan, per, y, pair_weight=weights.reshape(-1).float())
+        return kernels.moe_finish(y, ids, k, self.e0, self.e1, None, None)
+
+    def _large(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        """More than SMALL_TOKENS tokens with repacked NVFP4 experts: slots of 64 pairs in plan order."""
+        from ..ops import kernels
+
+        k = self.top_k
+        ids = ids.reshape(-1).int()
+        plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, 64)
+        m = max(1, int(local))
+        h = torch.empty(m, self._rows("gate_up"), dtype=torch.float16, device=x.device)
+        self._project("gate_up", x, k, plan, 64, h, compact=2)
+        a = self.activation(h)
+        y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
+        self._project("down", a, 1, plan, 64, y, pair_weight=weights.reshape(-1).float(), compact=3)
+        return kernels.moe_finish(y, ids, k, self.e0, self.e1, None, None, rows=rows)
+
+    def _dense(self, which: str, e: int, dtype) -> torch.Tensor:
+        """Local expert e's weight of a projection [n, k] in dtype."""
+        if which in self.gguf:
+            from ..ops import kernels
+
+            w, kind, k = self.gguf[which]
+            return kernels.gguf_dequant(w[e], kind, k).to(dtype)
+        return (self.gate_up if which == "gate_up" else self.down).dense(e, dtype)
+
+    def _loop(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """One dense product per picked local expert (prefill of FP16 experts, and the CPU)."""
+        t = x.shape[0]
+        flat = ids.reshape(-1).long()
+        token = torch.arange(t, device=x.device).repeat_interleave(self.top_k)
+        mine = (flat >= self.e0) & (flat < self.e1)
+        flat, token, weight = flat[mine] - self.e0, token[mine], weights.reshape(-1)[mine]
+        order = torch.argsort(flat, stable=True)
+        flat, token, weight = flat[order], token[order], weight[order]
+        counts = torch.bincount(flat, minlength=self.e1 - self.e0).tolist()
+        start = 0
+        for e, n in enumerate(counts):
+            if not n:
+                continue
+            rows = token[start : start + n]
+            h = F.linear(x[rows], self._dense("gate_up", e, x.dtype))
+            y = F.linear(self.activation(h), self._dense("down", e, x.dtype))
             out.index_add_(0, rows, y.float() * weight[start : start + n, None])
             start += n
         return out

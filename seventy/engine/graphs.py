@@ -48,6 +48,73 @@ def decode_buckets(slots: int, mode: str | None = None) -> tuple[int, ...]:
     return out + ((slots,) if slots not in out and slots <= 64 else ())
 
 
+class PinnedInputs:
+    """Pinned host mirrors of a graph's static inputs that change rarely (state slots, block tables, penalty
+    settings): a step copies them asynchronously and skips the ones that did not change. Each mirror holds what its device tensor holds (it starts as a copy of it,
+    and every send copies the same region of the mirror to the device). An event after the copies of a step keeps a
+    mirror from changing while an earlier copy from it can still run."""
+
+    def __init__(self, tensors: list[torch.Tensor]):
+        self.tensors = tensors
+        self.host = [t.cpu().pin_memory() for t in tensors]
+        self.arrays = [h.numpy() for h in self.host]
+        self.event = torch.cuda.Event()
+        self.event.record(torch.cuda.current_stream(tensors[0].device))
+
+    def begin(self) -> None:
+        """Wait until the copies of the previous step have run."""
+        self.event.synchronize()
+
+    def send(self, i: int, values: np.ndarray) -> None:
+        """Make tensor i hold values in its leading region of the same shape (skipped when it already does)."""
+        region = tuple(slice(0, n) for n in values.shape)
+        mirror = self.arrays[i][region]
+        if np.array_equal(mirror, values):
+            return
+        mirror[...] = values
+        self.tensors[i][region].copy_(self.host[i][region], non_blocking=True)
+
+    def end(self) -> None:
+        """Mark the end of this step's copies."""
+        self.event.record(torch.cuda.current_stream(self.tensors[0].device))
+
+
+class PackedInputs:
+    """The inputs that change at every step (token ids, positions, context lengths, KV slots) of a bucket of b rows
+    in one device buffer, which the graph's step reads through typed views, filled from one of two pinned host
+    buffers by one asynchronous copy. An event per host buffer keeps it from changing while its last copy can still
+    run."""
+
+    def __init__(self, b: int, device: torch.device):
+        self.b = b
+        self.device_buffer = torch.zeros(40 * b, dtype=torch.uint8, device=device)
+        self.host = [torch.zeros(40 * b, dtype=torch.uint8).pin_memory() for _ in range(2)]
+        self.events = [torch.cuda.Event() for _ in range(2)]
+        self.turn = 0
+
+    def views(self, buffer: torch.Tensor) -> tuple:
+        """(token ids int64 [b], positions int64 [3, b], context lengths int32 [b], KV slots int32 [b]) of a
+        buffer (device tensors or host numpy arrays)."""
+        b = self.b
+        if buffer.is_cuda:
+            return (buffer[: 8 * b].view(torch.int64), buffer[8 * b : 32 * b].view(torch.int64).view(3, b),
+                    buffer[32 * b : 36 * b].view(torch.int32), buffer[36 * b :].view(torch.int32))
+        raw = buffer.numpy()
+        return (raw[: 8 * b].view(np.int64), raw[8 * b : 32 * b].view(np.int64).reshape(3, b),
+                raw[32 * b : 36 * b].view(np.int32), raw[36 * b :].view(np.int32))
+
+    def next_host(self) -> tuple:
+        """The numpy views of the next host buffer, once its last copy has run."""
+        self.turn ^= 1
+        self.events[self.turn].synchronize()
+        return self.views(self.host[self.turn])
+
+    def send(self) -> None:
+        """Copy the host buffer of next_host to the device."""
+        self.device_buffer.copy_(self.host[self.turn], non_blocking=True)
+        self.events[self.turn].record()
+
+
 class DecodeGraphs:
     def __init__(self, model, cache: ModelCache, device: torch.device, max_blocks_per_seq: int,
                  buckets: tuple[int, ...] = BUCKETS):
@@ -58,6 +125,10 @@ class DecodeGraphs:
         self.buckets = tuple(sorted(b for b in buckets if b <= cache.num_slots + 64))
         self.graphs: dict[int, tuple[torch.cuda.CUDAGraph, StepInput, torch.Tensor]] = {}
         self.pen: dict[int, tuple[torch.Tensor, ...]] = {}
+        self.inputs: dict[int, PinnedInputs] = {}
+        self.packed: dict[int, PackedInputs] = {}
+        self.sent_keys: dict[int, tuple] = {}
+        self.table_version = 0
         self.penalties = cache.penalties(model.vocab_span)
         self.sent: dict[int, tuple] = {}
         self.slot_tables: dict[int, np.ndarray] = {}
@@ -66,9 +137,13 @@ class DecodeGraphs:
     def _static_step(self, b: int) -> StepInput:
         dev = self.device
         scratch = self.cache.scratch_block
+        packed = self.packed[b] = PackedInputs(b, dev)
+        token_ids, positions, context_lens, kv_slots = packed.views(packed.device_buffer)
+        context_lens.zero_()
+        kv_slots.fill_(scratch * self.cache.block_size)
         return StepInput(
-            token_ids=torch.zeros(b, dtype=torch.long, device=dev),
-            positions=torch.zeros(3, b, dtype=torch.long, device=dev),
+            token_ids=token_ids,
+            positions=positions,
             block_tables=torch.full((b, self.width), scratch, dtype=torch.int32, device=dev),
             logit_rows=torch.arange(b, dtype=torch.long, device=dev),
             query_start=list(range(b + 1)),
@@ -76,9 +151,9 @@ class DecodeGraphs:
             state_slots=[self.cache.scratch_slot] * b,
             block_size=self.cache.block_size,
             query_start_t=torch.arange(b + 1, dtype=torch.int32, device=dev),
-            context_lens_t=torch.zeros(b, dtype=torch.int32, device=dev),
+            context_lens_t=context_lens,
             state_slots_t=torch.full((b,), self.cache.scratch_slot, dtype=torch.int32, device=dev),
-            kv_slots_t=torch.full((b,), scratch * self.cache.block_size, dtype=torch.int32, device=dev),
+            kv_slots_t=kv_slots,
             max_blocks=0,
         )
 
@@ -142,6 +217,8 @@ class DecodeGraphs:
         return updates
 
     def _apply_tables(self, updates: list) -> None:
+        if updates:
+            self.table_version += 1
         for slot, first, total, ids in updates:
             t = self.slot_tables.get(slot)
             if t is None or len(t) < total:
@@ -152,6 +229,43 @@ class DecodeGraphs:
                 t = self.slot_tables[slot] = grown
             t[first:total] = ids
             self.slot_len[slot] = total
+
+    def _send_config(self, b: int, st: StepInput, payload: list[tuple], width: int, slots_changed: bool | None,
+                     table_changed: bool | None, penalties_changed: bool | None) -> None:
+        """Copy the inputs of bucket b that change rarely (state slots, block tables, penalty settings) through
+        their pinned mirrors; None: send it (the first step of the bucket)."""
+        inputs = self.inputs.get(b)
+        if inputs is None:
+            p0, p1, p2, _, leaving, force = self.pen[b]
+            inputs = self.inputs[b] = PinnedInputs([st.state_slots_t, st.block_tables, p0, p1, p2, leaving, *force])
+        inputs.begin()
+        if slots_changed is not False:
+            slots = np.full(b, self.cache.scratch_slot, dtype=np.int32)
+            slots[: len(payload)] = [p[2] for p in payload]
+            inputs.send(0, slots)
+        if table_changed is not False:
+            table = np.full((b, width), self.cache.scratch_block, dtype=np.int32)
+            for i, p in enumerate(payload):
+                used = self.slot_len[p[2]]
+                table[i, :used] = self.slot_tables[p[2]][:used]
+            inputs.send(1, table)
+        if penalties_changed is not False:
+            pen = np.array([NEUTRAL] * b, dtype=np.float32)
+            leave = np.full((b, 1), -1, dtype=np.int64)
+            off = np.full(b, NO_FORCE, dtype=np.int32)
+            close = np.full((b, CLOSE_MAX), -1, dtype=np.int64)
+            close_len = np.zeros(b, dtype=np.int32)
+            end = np.full(b, -1, dtype=np.int64)
+            for i, p in enumerate(payload):
+                if len(p) > 4:
+                    pen[i] = p[4:7]
+                if len(p) > 7:
+                    leave[i, 0], off[i], end[i] = p[7], p[8], p[10]
+                    close[i, : len(p[9])] = p[9]
+                    close_len[i] = len(p[9])
+            for i, values in enumerate((*pen.T, leave, off, close, close_len, end), start=2):
+                inputs.send(i, values)
+        inputs.end()
 
     def run(self, payload: list[tuple], updates: list, rebuilds: list = ()) -> torch.Tensor:
         """payload: (token id, context_len, state_slot, rope delta, presence, frequency, repetition, leaving token,
@@ -167,42 +281,23 @@ class DecodeGraphs:
         self._apply_tables(updates)
         for slot, prompt, output in rebuilds:
             self.penalties.rebuild(slot, prompt, output)
-        pen = np.array([NEUTRAL] * b, dtype=np.float32)
-        leave = np.full((b, 1), -1, dtype=np.int64)
-        off = np.full(b, NO_FORCE, dtype=np.int32)
-        close = np.full((b, CLOSE_MAX), -1, dtype=np.int64)
-        close_len = np.zeros(b, dtype=np.int32)
-        end = np.full(b, -1, dtype=np.int64)
-        for i, p in enumerate(payload):
-            if len(p) > 4:
-                pen[i] = p[4:7]
-            if len(p) > 7:
-                leave[i, 0], off[i], end[i] = p[7], p[8], p[10]
-                close[i, : len(p[9])] = p[9]
-                close_len[i] = len(p[9])
-        for t, col in zip(self.pen[b][:3], pen.T):
-            t.copy_(torch.from_numpy(np.ascontiguousarray(col)), non_blocking=True)
-        _, _, _, _, leaving, force = self.pen[b]
-        leaving.copy_(torch.from_numpy(leave), non_blocking=True)
-        for t, v in zip(force, (off, close, close_len, end)):
-            t.copy_(torch.from_numpy(v), non_blocking=True)
-        ids = np.zeros(b, dtype=np.int64)
-        pos = np.zeros(b, dtype=np.int64)
-        ctx = np.zeros(b, dtype=np.int32)
-        slots = np.full(b, self.cache.scratch_slot, dtype=np.int32)
-        kv = np.full(b, scratch * bs, dtype=np.int32)
-        width = max(self.slot_len[p[2]] for p in payload)
-        table = np.full((b, width), scratch, dtype=np.int32)
+        packed = self.packed[b]
+        ids, pos, ctx, kv = packed.next_host()
         for i, (tok, c, slot, delta, *_) in enumerate(payload):
             t = self.slot_tables[slot]
-            ids[i], pos[i], ctx[i], slots[i] = tok, c + delta, c, slot
+            ids[i], ctx[i] = tok, c
+            pos[:, i] = c + delta
             kv[i] = t[c // bs] * bs + c % bs
-            table[i, : self.slot_len[slot]] = t[: self.slot_len[slot]]
-        st.token_ids.copy_(torch.from_numpy(ids), non_blocking=True)
-        st.positions.copy_(torch.from_numpy(pos).expand(3, b), non_blocking=True)
-        st.context_lens_t.copy_(torch.from_numpy(ctx), non_blocking=True)
-        st.state_slots_t.copy_(torch.from_numpy(slots), non_blocking=True)
-        st.kv_slots_t.copy_(torch.from_numpy(kv), non_blocking=True)
-        st.block_tables[:, :width].copy_(torch.from_numpy(table), non_blocking=True)
+        if n < b:
+            ids[n:], pos[:, n:], ctx[n:], kv[n:] = 0, 0, 0, scratch * bs
+        packed.send()
+        slot_ids = tuple(p[2] for p in payload)
+        width = max(self.slot_len[s] for s in slot_ids)
+        keys = (slot_ids, (slot_ids, width, self.table_version), tuple(tuple(p[4:]) for p in payload))
+        sent = self.sent_keys.get(b)
+        if sent != keys:
+            self.sent_keys[b] = keys
+            changed = [None if sent is None else old != new for old, new in zip(sent or keys, keys)]
+            self._send_config(b, st, payload, width, *changed)
         graph.replay()
         return logits[:n]

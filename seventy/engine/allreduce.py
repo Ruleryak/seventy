@@ -181,6 +181,48 @@ class CustomAllReduce:
             peer_own0, torch.cuda.current_stream(out.device).cuda_stream))
         return out
 
+    def nano_streams(self, x: torch.Tensor, streams: torch.Tensor, retention: torch.Tensor, write: torch.Tensor,
+                     reads: list[tuple[torch.Tensor, torch.Tensor]], eps: float) -> list[torch.Tensor] | None:
+        """all_reduce(x) of FP16 partial sums [rows, dim] written into Mistral 5 Nano's residual streams (FP32
+        [rows, 3, dim]) and the normed reads of up to two (factors, norm weight) pairs, FP16 [rows, dim] each, in one
+        launch (seventy_ar_nano_streams; the arithmetic of seventy.ops.nano_streams). None when this call does not fit
+        (then all_reduce and nano_streams do it)."""
+        rows = x.shape[0]
+        if (x.dtype != torch.float16 or x.dim() != 2 or x.shape[1] != self.dim or not 0 < rows <= self.max_rows
+                or not x.is_contiguous() or not streams.is_contiguous() or tuple(streams.shape) != (rows, 3, self.dim)
+                or not 1 <= len(reads) <= 2 or os.environ.get("SEVENTY_AR") in ("home", "flags")):
+            return None
+        outs = [torch.empty(rows, self.dim, dtype=torch.float16, device=x.device) for _ in reads]
+        (r1, n1), (r2, n2) = reads[0], reads[1] if len(reads) > 1 else (None, None)
+        check("ar_nano_streams", lib().seventy_ar_nano_streams(
+            self.ctx, x.data_ptr(), rows, self.dim, streams.data_ptr(), 3, retention.data_ptr(), write.data_ptr(),
+            r1.data_ptr(), n1.data_ptr(), outs[0].data_ptr(), r2.data_ptr() if r2 is not None else None,
+            n2.data_ptr() if n2 is not None else None, outs[1].data_ptr() if len(outs) > 1 else None, eps,
+            torch.cuda.current_stream(x.device).cuda_stream))
+        return outs
+
+    def nano_streams_latent(self, x: torch.Tensor, streams: torch.Tensor, retention: torch.Tensor,
+                            write: torch.Tensor, read: tuple[torch.Tensor, torch.Tensor], eps: float,
+                            sums: torch.Tensor, weight: torch.Tensor,
+                            latent_eps: float) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """nano_streams with one read, and the FP32 latent sums of the routed experts [rows, lw] in the same transfer:
+        (the read FP16 [rows, dim], rms_norm(all_reduce(sums)) * weight FP16 [rows, lw]) in one launch
+        (seventy_ar_nano_streams_latent), or None when this call does not fit."""
+        rows, lw = sums.shape
+        if (x.dtype != torch.float16 or x.dim() != 2 or x.shape[1] != self.dim or not 0 < rows <= self.max_rows
+                or x.shape[0] != rows or not x.is_contiguous() or not streams.is_contiguous()
+                or tuple(streams.shape) != (rows, 3, self.dim) or sums.dtype != torch.float32
+                or not sums.is_contiguous() or lw % 8 or lw > self.dim // 2
+                or os.environ.get("SEVENTY_AR") in ("home", "flags")):
+            return None
+        out = torch.empty(rows, self.dim, dtype=torch.float16, device=x.device)
+        z = torch.empty(rows, lw, dtype=torch.float16, device=x.device)
+        check("ar_nano_streams_latent", lib().seventy_ar_nano_streams_latent(
+            self.ctx, x.data_ptr(), rows, self.dim, streams.data_ptr(), 3, retention.data_ptr(), write.data_ptr(),
+            read[0].data_ptr(), read[1].data_ptr(), out.data_ptr(), sums.data_ptr(), lw, weight.data_ptr(),
+            z.data_ptr(), latent_eps, eps, torch.cuda.current_stream(x.device).cuda_stream))
+        return out, z
+
     def reduce(self, x: torch.Tensor) -> torch.Tensor:
         """all_reduce(x): FP16 (FP32 sum rounded once) or FP32."""
         x = x.contiguous()

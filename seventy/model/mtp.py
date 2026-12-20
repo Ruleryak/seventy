@@ -211,6 +211,11 @@ class MtpDrafter:
         return self.after_rows(step, hidden, new.reshape(-1), rows, starts + n + 1, tables, delta, slots, cache,
                                blk - 1)
 
+    def after_plain(self, step: StepInput, hidden: torch.Tensor, new: torch.Tensor, cache) -> None:
+        """The MTP keys and values of a plain step's rows (one per sequence, CUDA graphs), without drafts: new [b, 1]
+        (the token after each row), hidden the target's final-normed rows."""
+        self.run(new.reshape(-1), hidden, step, cache)
+
     def first(self, hidden: torch.Tensor, tokens: torch.Tensor, positions: torch.Tensor, tables: torch.Tensor,
               delta: torch.Tensor, slots: torch.Tensor, cache) -> Draft:
         """The first drafts after a prefill: hidden [b, H] (the target's output at the last prompt row),

@@ -7,13 +7,34 @@ the target's distribution exactly: draft d_i is accepted with probability min(1,
 rejection the next token is drawn from max(0, p_i - q_i), normalized; if all drafts pass, from p_k. Here q_i is the
 drafter's distribution over its candidates at position i (zero elsewhere), and p_i is the target's distribution
 after the request's penalties, temperature and filters.
+
+Rows of a speculative graph whose filters can keep tokens outside the target's top KMAX (top_k 0, with any top_p
+and min_p: plain temperature sampling, min_p sampling, top-p sampling) take the whole vocabulary (FullVocab,
+full_vocab_accept): the target's probabilities come from the sum over every kept token, and the next token is drawn
+by the CDF over the whole vocabulary, so the step keeps the target's distribution exactly however many tokens the
+filter keeps. A top_p below 1 keeps the nucleus: the tokens whose logit is at least that of the last token of the
+nucleus over the whole vocabulary (nucleus_floor), which then acts as a larger min_p.
 """
 
 from __future__ import annotations
 
+import os
+from dataclasses import dataclass
+
 import torch
 
 from .sampling import KMAX, RowState, _apply_penalties, _filter
+
+FULL_VOCAB = os.environ.get("SEVENTY_SPEC_FULL_VOCAB", "1") != "0"
+"""Whether the speculative graphs take rows of top_k 0 (FullVocab); else such rows take the host verify path
+(SEVENTY_SPEC_FULL_VOCAB=0)."""
+NUCLEUS_MARGIN = 2.0 ** -20
+"""The relative amount by which nucleus_floor lowers the weight of the nucleus's last token, so that the min_p test
+keeps that token whatever the rounding of its weight."""
+FULL_CHUNK = 1024
+"""Vocabulary entries per chunk of the whole-vocabulary sums (ops.vocab_chunk_sums)."""
+FULL_KERNELS = os.environ.get("SEVENTY_SPEC_FULL_VOCAB_KERNELS", "1") != "0"
+"""Whether CUDA steps take the kernels of csrc/vocab_sample.cu (else the PyTorch steps of full_vocab_accept)."""
 
 
 def _plain(r: RowState) -> bool:
@@ -171,3 +192,273 @@ def cut_host(n: int, new: list[int], stop: set[int], limit: int) -> int:
         if t in stop or j + 1 >= limit:
             return min(n, j)
     return n
+
+
+def full_vocab_row(temperature: float, top_k: int, top_p: float) -> bool:
+    """Whether a sampled row takes the whole vocabulary in a speculative graph (top_k 0, any top_p)."""
+    return FULL_VOCAB and temperature > 0 and top_k == 0
+
+
+def ordered_keys(x: torch.Tensor) -> torch.Tensor:
+    """int64 keys in [0, 2^32) of FP32 x that order as x does (csrc/nucleus.cu)."""
+    bits = x.float().contiguous().view(torch.int32).long()
+    return torch.where(bits >= 0, bits + 2**31, -1 - bits)
+
+
+def keys_to_float(keys: torch.Tensor) -> torch.Tensor:
+    """The FP32 values of int64 keys of ordered_keys."""
+    bits = torch.where(keys >= 2**31, keys - 2**31, -1 - keys)
+    return bits.to(torch.int32).view(torch.float32)
+
+
+def _radix_hist(local: torch.Tensor, top: torch.Tensor, inv: torch.Tensor, prefix: torch.Tensor, shift: int,
+                active: torch.Tensor) -> torch.Tensor:
+    """FP32 [rows, 256]: the weights exp((x - top) * inv) of the logits x of each row whose key (ordered_keys) has
+    the bits above shift + 8 equal to prefix, summed by bits shift .. shift + 7; zeros where active is False. On CUDA
+    with the kernel library, seventy_vocab_radix_hist; else PyTorch."""
+    from ..ops import kernels_available
+
+    if local.is_cuda and kernels_available() and local.dtype == torch.float32 and local.stride(1) == 1:
+        from ..ops import kernels
+
+        return kernels.vocab_radix_hist(local, top, inv, prefix, shift, active)
+    keys = ordered_keys(local)
+    w = torch.exp((local.float() - top[:, None]) * inv[:, None])
+    w = torch.where(((keys >> (shift + 8)) == prefix[:, None]) & active[:, None], w, torch.zeros_like(w))
+    hist = torch.zeros(local.shape[0], 256, dtype=torch.float32, device=local.device)
+    return hist.scatter_add_(1, (keys >> shift) & 255, w)
+
+
+def nucleus_floor(local: torch.Tensor, top: torch.Tensor, temp: torch.Tensor, top_p: torch.Tensor, par=None,
+                  vals: torch.Tensor | None = None) -> torch.Tensor:
+    """FP32 [rows]: for each row with temp > 0 and top_p < 1, the weight exp((tau - top) / temp) of the last logit
+    tau of its nucleus over the whole vocabulary (lowered by NUCLEUS_MARGIN), else 0. The nucleus is the tokens in
+    order of logit while the weight of the tokens before them is at most top_p times the weight of all tokens, as the
+    host filter (sampling._filter) keeps them; a min_p of at least this floor keeps exactly the nucleus.
+
+    local: this rank's logits [rows, width] (the vocabulary shard), top: each row's largest logit over the whole
+    vocabulary, vals: the top logits of each row over the whole vocabulary (descending; the nucleus is read from them
+    when they hold it). Else four radix passes over the order-preserving keys of the logits find tau: each pass sums
+    the weights of the candidates by the next 8 key bits (all ranks together) and keeps the lowest bin whose higher
+    bins weigh at most top_p times the total. CUDA-graph safe; on tensor parallel ranks, one all-gather of [rows]
+    and one of [rows, 256] per pass. One rank on CUDA: one launch of seventy_nucleus_floor."""
+    from .. import ops
+    from ..ops import kernels_available
+
+    size = par.size if par is not None else 1
+    if (size == 1 and local.is_cuda and kernels_available() and local.dtype == torch.float32
+            and local.stride(1) == 1):
+        from ..ops import kernels
+
+        return kernels.nucleus_floor(local, top, temp, top_p, vals, NUCLEUS_MARGIN)
+    on = (temp > 0) & (top_p < 1.0)
+    zero = torch.zeros_like(temp)
+    inv = 1.0 / torch.where(temp > 0, temp, torch.ones_like(temp))
+    total = ops.vocab_chunk_sums(local, top, torch.where(on, temp, zero), zero, FULL_CHUNK).sum(-1)
+    if size > 1:
+        total = torch.stack(par.all_gather(total)).sum(0)
+    if local.is_cuda and kernels_available() and local.dtype == torch.float32 and local.stride(1) == 1:
+        from ..ops import kernels
+
+        target, tau_held, active = kernels.nucleus_held(total, top, temp, top_p, vals)
+        prefix = torch.zeros(local.shape[0], dtype=torch.int64, device=local.device)
+        above = torch.zeros_like(target)
+        floor = torch.empty_like(target)
+        for shift in (24, 16, 8, 0):
+            hist = kernels.vocab_radix_hist(local, top, inv, prefix, shift, active)
+            if size > 1:
+                hist = torch.stack(par.all_gather(hist))
+            kernels.nucleus_select(prefix, above, floor, hist.view(-1, *hist.shape[-2:]), target, active, tau_held,
+                                   top, temp, top_p, shift, NUCLEUS_MARGIN)
+        return floor
+    target = top_p * total
+    active = on
+    tau_held = top
+    if vals is not None:
+        v = vals.float()
+        w = torch.exp((v - top[:, None]) * inv[:, None])
+        cum = torch.cumsum(w, -1)
+        count = ((cum - w) <= target[:, None]).sum(-1).clamp(min=1)
+        held = cum[:, -1] > target
+        tau_held = v.gather(1, (count - 1)[:, None])[:, 0]
+        active = on & ~held
+    prefix = torch.zeros(local.shape[0], dtype=torch.int64, device=local.device)
+    above = torch.zeros_like(target)
+    bins = torch.arange(256, device=local.device)
+    for shift in (24, 16, 8, 0):
+        hist = _radix_hist(local, top, inv, prefix, shift, active)
+        if size > 1:
+            hist = torch.stack(par.all_gather(hist)).sum(0)
+        higher = torch.cat((hist.flip(-1).cumsum(-1).flip(-1)[:, 1:], hist[:, :1] * 0), dim=1)
+        ok = (above[:, None] + higher <= target[:, None]) & (hist > 0)
+        pick = torch.where(ok, bins, torch.full_like(bins, 255)).min(-1).values
+        above = above + higher.gather(1, pick[:, None])[:, 0]
+        prefix = prefix * 256 + pick
+    tau = torch.where(active, keys_to_float(prefix), tau_held)
+    floor = torch.exp((tau - top) * inv) * (1.0 - NUCLEUS_MARGIN)
+    return torch.where(on, floor, zero)
+
+
+@dataclass
+class FullVocab:
+    """The verify rows of one speculative step that sample from the whole vocabulary. The graph sets it on the target
+    model (model.full_vocab) around the verify forward; the model's head_top calls measure() with each rank's logits.
+
+    temp: FP32 [rows], the temperature of the rows that take the whole vocabulary and 0 for the others; min_p: FP32
+    [rows]; probe: int64 [rows], the draft token that each row's distribution tests (-1 for the last row of a block);
+    top_p: FP32 [rows] or None (all 1): measure() raises the min_p of the rows with a top_p below 1 to their
+    nucleus_floor."""
+
+    temp: torch.Tensor
+    min_p: torch.Tensor
+    probe: torch.Tensor
+    local: torch.Tensor | None = None
+    span: tuple[int, int] = (0, 0)
+    par: object = None
+    top: torch.Tensor | None = None
+    sums: torch.Tensor | None = None
+    stats: torch.Tensor | None = None
+    total: torch.Tensor | None = None
+    probe_e: torch.Tensor | None = None
+    top_p: torch.Tensor | None = None
+
+    @property
+    def on_kernels(self) -> bool:
+        """Whether the steps run the kernels of csrc/vocab_sample.cu (CUDA logits and the kernel library)."""
+        from ..ops import kernels_available
+
+        return (self.local is not None and self.local.is_cuda and kernels_available() and FULL_KERNELS
+                and (self.par is None or self.par.size <= 8))
+
+    def weights(self, logits: torch.Tensor, rows: torch.Tensor | None = None) -> torch.Tensor:
+        """exp((logits - top) / temp) of logits [n, m] (all rows, or the given rows), 0 where it is below min_p."""
+        top, temp, min_p = (self.top, self.temp, self.min_p) if rows is None else \
+            (self.top[rows], self.temp[rows], self.min_p[rows])
+        inv = 1.0 / torch.where(temp > 0, temp, torch.ones_like(temp))
+        e = torch.exp((logits - top[:, None]) * inv[:, None])
+        return torch.where((e >= min_p[:, None]) & (temp[:, None] > 0), e, torch.zeros_like(e))
+
+    def measure(self, local: torch.Tensor, span: tuple[int, int], top: torch.Tensor, par,
+                vals: torch.Tensor | None = None) -> None:
+        """Record this rank's penalized logits shard local [rows, span width] of the vocabulary span and the largest
+        logit of each row over the whole vocabulary (top). With top_p, first raise min_p to the nucleus floor
+        (nucleus_floor; vals: the top logits of each row over the whole vocabulary, which hold the nucleus of most
+        rows). Computes the chunk sums of the kept weights, and with one all-gather the sum over the whole vocabulary
+        (total) and the weight of each row's probe token (probe_e)."""
+        from .. import ops
+
+        self.local, self.span, self.top, self.par = local, span, top.float().contiguous(), par
+        if self.top_p is not None:
+            self.min_p = torch.maximum(self.min_p, nucleus_floor(local, self.top, self.temp, self.top_p, par, vals))
+        self.sums = ops.vocab_chunk_sums(local, self.top, self.temp, self.min_p, FULL_CHUNK)
+        lo, width = span[0], local.shape[1]
+        if self.on_kernels:
+            from ..ops import kernels
+
+            part = kernels.vocab_row_stats(self.sums, local, lo, self.probe, self.top, self.temp, self.min_p)
+        else:
+            col = self.probe - lo
+            own = (col >= 0) & (col < width)
+            probe = self.weights(local.gather(1, col.clamp(0, width - 1)[:, None]))[:, 0]
+            part = torch.stack((self.sums.sum(-1), torch.where(own, probe, torch.zeros_like(probe))), dim=-1)
+        if par is not None and par.size > 1:
+            part = torch.stack(par.all_gather(part)).sum(0)
+        self.stats = part
+        self.total, self.probe_e = part[:, 0], part[:, 1]
+
+
+def _last_positive(w: torch.Tensor) -> torch.Tensor:
+    """The index of the last positive entry of each row of w (0 when none is)."""
+    return ((w > 0).long() * torch.arange(w.shape[-1], device=w.device)).max(-1).values
+
+
+def full_vocab_accept(fv: FullVocab, drafts: torch.Tensor, q: torch.Tensor, cand: torch.Tensor,
+                      u_accept: torch.Tensor, u_residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """device_accept_top for rows that take the whole vocabulary, after FullVocab.measure: (accepted drafts [B],
+    new tokens [B, k + 1]); only the rows with fv.temp > 0 mean anything. CUDA-graph safe; on tensor parallel ranks,
+    two all-gathers of [B] values.
+
+    Draft i is accepted while u_accept * q(draft) <= p(draft), with p(draft) = probe_e / total. At the first rejected
+    position n the next token is drawn from max(p - q, 0) (from p when every draft passes, or when that residual is
+    empty) by its CDF over the whole vocabulary at u_residual[n]: the ranks' sums of the residual pick the rank whose
+    vocabulary span holds the point, the chunk sums pick the chunk, and the weights of that chunk pick the token."""
+    b, k = drafts.shape
+    dev = drafts.device
+    rows = torch.arange(b, device=dev)
+    total = fv.total.view(b, k + 1)
+    pd = fv.probe_e.view(b, k + 1)[:, :k] / total[:, :k].clamp_min(1e-30)
+    qd = (q * (cand == drafts[..., None])).sum(-1)
+    n = ((u_accept * qd <= pd) & (qd > 0)).long().cumprod(-1).sum(-1)
+    r = rows * (k + 1) + n
+    has_q = n < k
+    c = q.shape[-1]
+    qn = torch.cat((q, q.new_zeros(b, 1, c)), dim=1)[rows, n]
+    cn = torch.cat((cand, cand.new_full((b, 1, c), -1)), dim=1)[rows, n]
+    lo, width = fv.span[0], fv.local.shape[1]
+    sums = fv.sums[r]
+    chunks = sums.shape[1]
+    col = cn - lo
+    own = (col >= 0) & (col < width) & has_q[:, None]
+    same = cn[:, :, None] == cn[:, None, :]
+    q_token = (same * qn[:, None, :]).sum(-1)
+    first = ~(same & torch.ones(c, c, dtype=torch.bool, device=dev).tril(-1)).any(-1)
+    e_cand = fv.weights(fv.local[r[:, None], col.clamp(0, width - 1)], r)
+    corr = torch.where(own & first, torch.minimum(e_cand, q_token * fv.total[r][:, None]), torch.zeros_like(e_cand))
+    chunk_of = (col.clamp(0, width - 1) // FULL_CHUNK).clamp(max=chunks - 1)
+    res_sums = sums.scatter_add(1, chunk_of, -corr).clamp_min(0)
+    cum_res, cum_plain = res_sums.cumsum(-1), sums.cumsum(-1)
+    mine = torch.stack((cum_res[:, -1], cum_plain[:, -1]), dim=-1)
+    par = fv.par
+    size = par.size if par is not None else 1
+    every = torch.stack(par.all_gather(mine)) if size > 1 else mine[None]
+    use_res = has_q & (every[..., 0].sum(0) > 0)
+    per_rank = torch.where(use_res[None], every[..., 0], every[..., 1])
+    ends = per_rank.cumsum(0)
+    target = u_residual[rows, n] * ends[-1]
+    owner = (ends <= target[None]).sum(0).clamp(max=size - 1)
+    rank = par.rank if size > 1 else 0
+    t = (target - (ends[rank] - per_rank[rank])).clamp_min(0)
+    weights = torch.where(use_res[:, None], res_sums, sums)
+    cum = torch.where(use_res[:, None], cum_res, cum_plain)
+    ci = torch.minimum((cum <= t[:, None]).sum(-1), _last_positive(weights))
+    t_in = t - (cum.gather(1, ci[:, None]) - weights.gather(1, ci[:, None]))[:, 0]
+    cols = ci[:, None] * FULL_CHUNK + torch.arange(FULL_CHUNK, device=dev)
+    w = fv.weights(fv.local[r[:, None], cols.clamp(max=width - 1)], r)
+    w = torch.where(cols < width, w, torch.zeros_like(w))
+    inside = own & first & use_res[:, None] & (chunk_of == ci[:, None])
+    w = w.scatter_add(1, (col - ci[:, None] * FULL_CHUNK).clamp(0, FULL_CHUNK - 1),
+                      -torch.where(inside, corr, torch.zeros_like(corr))).clamp_min(0)
+    ei = torch.minimum((w.cumsum(-1) <= t_in[:, None]).sum(-1), _last_positive(w))
+    pick = lo + ci * FULL_CHUNK + ei
+    if size > 1:
+        pick = torch.stack(par.all_gather(pick)).gather(0, owner[None])[0]
+    new = torch.cat((drafts, drafts.new_zeros(b, 1)), dim=1)
+    new[rows, n] = pick
+    return n, new
+
+
+def full_vocab_step(fv: FullVocab, drafts: torch.Tensor, q: torch.Tensor, cand: torch.Tensor,
+                    u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor,
+                    wide_temp: torch.Tensor, n: torch.Tensor, new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The accepted counts n [B] and new tokens new [B, k + 1] of a step whose top-k acceptance gave n and new, with
+    the sequences of wide_temp > 0 (FP32 [B]: the temperature of the sequences that sample from the whole
+    vocabulary, else 0) taken over by full_vocab_accept and cut at their stop tokens and token limits. On CUDA the
+    kernels of csrc/vocab_sample.cu run the steps (n and new change in place); else the PyTorch reference."""
+    c = q.shape[-1]
+    if fv.on_kernels and c <= 64 and fv.sums.shape[1] <= 4096:
+        from ..ops import kernels
+
+        lo = fv.span[0]
+        size = fv.par.size if fv.par is not None else 1
+        n_full, totals, corr, corr_col = kernels.full_vocab_accept(fv.stats, fv.sums, fv.local, lo, drafts, q, cand,
+                                                                   u_accept, fv.top, fv.temp, fv.min_p)
+        every = torch.stack(fv.par.all_gather(totals)) if size > 1 else totals[None]
+        pick, owner = kernels.full_vocab_pick(every, fv.par.rank if size > 1 else 0, n_full, corr, corr_col, fv.sums,
+                                              fv.local, lo, u_residual, fv.top, fv.temp, fv.min_p)
+        picks = torch.stack(fv.par.all_gather(pick)) if size > 1 else pick[None]
+        kernels.full_vocab_finish(n, new, picks, owner, n_full, drafts, stop, limit, wide_temp)
+        return n, new
+    wide = wide_temp > 0
+    n_full, new_full = full_vocab_accept(fv, drafts, q, cand, u_accept, u_residual)
+    n_full = cut_at_stops(n_full, new_full, stop, limit)
+    return torch.where(wide, n_full, n), torch.where(wide[:, None], new_full, new)

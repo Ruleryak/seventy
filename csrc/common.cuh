@@ -72,4 +72,23 @@ __device__ __forceinline__ float e2m1_to_float(uint32_t nibble) {
   return (nibble & 0x8u) ? -m : m;
 }
 
+/*
+ * The clamped squared ReLU of Nano's experts and MLPs, relu(clamp * tanh(v / clamp))^2 (clamp <= 0: relu(v)^2), with
+ * a fast tanh: an odd Taylor polynomial below |u| = 0.25 (error below 4e-7 relative) and 1 - 2 / (exp(2 |u|) + 1)
+ * above (MUFU exp and reciprocal, about 1e-6 relative): far below the FP16 rounding of the result.
+ */
+__device__ __forceinline__ float tanh_fast(float u) {
+  const float a = fabsf(u);
+  const float u2 = u * u;
+  const float small = u * (1.0f + u2 * (-0.333333333f + u2 * (0.133333333f + u2 * -0.053968254f)));
+  const float big = 1.0f - __fdividef(2.0f, __expf(2.0f * a) + 1.0f);
+  return a < 0.25f ? small : copysignf(big, u);
+}
+
+__device__ __forceinline__ float relu2_tanh_clamp(float v, float clamp, float inv_clamp) {
+  const float c = clamp > 0.0f ? clamp * tanh_fast(v * inv_clamp) : v;
+  const float r = fmaxf(c, 0.0f);
+  return r * r;
+}
+
 }  // namespace seventy

@@ -1,10 +1,10 @@
 # seventy
 
-seventy is an inference engine for Qwen models on NVIDIA V100 (sm_70) GPUs: the dense Qwen3.8-27B, the
-Qwen4-35B-A3B mixture of experts, and Qwen3.8 Flash-Next. It serves an OpenAI-compatible API and has a control panel in
-the browser.
+seventy is an inference engine for NVIDIA V100 (sm_70) GPUs. It serves several model families: Qwen (the dense
+Qwen3.8-27B, the Qwen4-35B-A3B and Qwen3.6-35B-A3B mixtures of experts, and Qwen3.8 Flash-Next), Mistral 5 Nano,
+Inkling 2 Mini and MiniCPM5. It serves an OpenAI-compatible API and has a control panel in the browser.
 
-**Status:** version 1.10.0, tested on 4 Tesla V100-SXM2-32GB GPUs with NVLink. The release notes list the other
+**Status:** version 2.0.0, tested on 4 Tesla V100-SXM2-32GB GPUs with NVLink. The release notes list the other
 tested systems.
 
 - The design is in [docs/DESIGN.md](docs/DESIGN.md).
@@ -12,54 +12,77 @@ tested systems.
 
 ## Models
 
-seventy serves four Qwen architectures:
+seventy serves these architectures:
 
-- `Qwen3_5ForConditionalGeneration`: Qwen3.8-27B and smaller dense models such as Qwen3.5-2B to 9B (text, images and
-  videos).
-- `Qwen3_5MoeForConditionalGeneration`: Qwen3.6-35B-A3B, a mixture of experts with 3B active parameters.
-- `Qwen4ExpForConditionalGeneration`: Qwen3.8 Flash-Next, a mixture of experts with 512 experts per layer (text,
-  images and videos).
-- `Qwen4MoeForConditionalGeneration`: Qwen4-35B-A3B, the same architecture as Flash-Next with 256 experts per layer
-  and 3B active parameters (text, images and videos).
+- Qwen:
+  - `Qwen3_5ForConditionalGeneration`: Qwen3.8-27B and smaller dense models such as Qwen3.5-2B to 9B (text, images
+    and videos).
+  - `Qwen3_5MoeForConditionalGeneration`: Qwen3.6-35B-A3B, a mixture of experts with 3B active parameters.
+  - `Qwen4ExpForConditionalGeneration`: Qwen3.8 Flash-Next, a mixture of experts with 512 experts per layer (text,
+    images and videos).
+  - `Qwen4MoeForConditionalGeneration`: Qwen4-35B-A3B, the same architecture as Flash-Next with 256 experts per layer
+    and 3B active parameters (text, images and videos).
+- Mistral 5 Nano: `NemoChonkForCausalLM`, a mixture of experts with 512 experts per layer, 95B parameters and 7B
+  active (text and images; see [Run Mistral 5 Nano](#run-mistral-5-nano)).
+- Inkling 2 Mini of Thinking Machines: `Inkling2LoopForConditionalGeneration`, a mixture of experts with 128 experts
+  per layer whose middle layers run 3 times for each token (text and images; see
+  [Run Inkling 2 Mini](#run-inkling-2-mini)).
+- MiniCPM5 of OpenBMB (see [Run MiniCPM5](#run-minicpm5)):
+  - `MiniCPM5MoEForCausalLM`: MiniCPM5-15B-A2.5B, a mixture of experts with 160 experts per layer and 2.5B active
+    parameters (text).
+  - `LlamaForCausalLM` with heads of 128 values: the dense MiniCPM5-2B and MiniCPM5-1B (text).
 
 It reads NVFP4 weights (compressed-tensors and ModelOpt), FP8 weights (ModelOpt, and the block-scaled FP8 of
-Hugging Face checkpoints, kept in FP16 on the GPUs), BF16 and FP16 weights, and llama.cpp GGUF files in 21 block
-formats ([GGUF checkpoints](docs/ADVANCED.md#gguf-checkpoints)). A DFlash2 drafter or the model's MTP layer makes
-decoding faster (speculative decoding). [docs/MOE.md](docs/MOE.md) covers the mixture-of-experts models and expert
-offload to host memory. A loop adapter runs the middle layers of Qwen3.8-27B, Qwen3.6-35B-A3B or Qwen3.8 Flash-Next
-several times for each token ([recurrent depth](docs/ADVANCED.md#recurrent-depth-loop-adapters)).
+Hugging Face checkpoints, kept in FP16 on the GPUs), BF16 and FP16 weights, Mistral's checkpoint format (MXFP4
+experts), and llama.cpp GGUF files in 22 block formats ([GGUF checkpoints](docs/ADVANCED.md#gguf-checkpoints)). A
+DFlash2 drafter, a DSpark drafter or the model's MTP layer makes decoding faster (speculative decoding).
+[docs/MOE.md](docs/MOE.md) covers the mixture-of-experts models and expert offload to host memory. A loop adapter
+runs the middle layers of Qwen3.8-27B, Qwen3.6-35B-A3B or Qwen3.8 Flash-Next several times for each token
+([recurrent depth](docs/ADVANCED.md#recurrent-depth-loop-adapters)).
 
-The **Models** page of the control panel has a recommended model of each kind with a one-click download, and checks
-any Hugging Face repository before you download it.
+The **Models** page of the control panel lists the recommended builds of each model family with the GPU counts of
+your machine that they fit, and the models on the machine (with **Remove**). It checks any Hugging Face repository or
+local folder before you add it, and searches the Hub.
 
 <details>
 <summary>Tested models</summary>
 
-| Model | Use |
-|---|---|
-| `QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4` | dense target model (text, images, videos), 1 to 4 GPUs |
-| `incoai/Qwen3.8-27B-DFlash2` | drafter for the model above |
-| `sliderforthewin/Looped-Qwen3.8-27B` (v3.1) | loop adapter for Qwen3.8-27B (NVFP4, BF16 and GGUF checkpoints), 1 to 4 GPUs |
-| `sliderforthewin/Looped-Qwen3.8-Flash-Next` (ckpt_final) | loop adapter for Qwen3.8 Flash-Next, 4 GPUs |
-| `SV212/Qwen3.6-35B-A3B-Looped` | loop adapter (PEFT) for Qwen3.6-35B-A3B (NVFP4 and GGUF checkpoints), 1 to 4 GPUs |
-| `unsloth/Qwen3.8-27B-GGUF` (UD-Q4_K_M) | GGUF files of the 27B model, with their MTP layer as the drafter |
-| `empero-ai/Qwen3.8-4B-Distill`, `empero-ai/Qwen3.8-9B-Distill`, `empero-ai/Qwen3.8-2B-Distill` | Qwen3.5-4B, 9B and 2B distilled from Qwen3.8: smaller dense models (BF16), tested on 16 GB GPUs (the 9B also with its MTP layer as the drafter) |
-| `empero-ai/Qwen3.8-2B-Distill-GGUF` (Q8_0) | GGUF files of the 2B model above, with their MTP layer as the drafter |
-| `nvidia/Qwen3.6-35B-A3B-NVFP4` | mixture of experts (text, images, videos), 1 to 4 GPUs, with its MTP layer as the drafter |
-| `incoai/Qwen3.6-35B-A3B-DFlash2` | drafter for the model above |
-| `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF files of Qwen3.6-35B-A3B with their MTP layer as the drafter, and its vision projector |
-| `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | Qwen3.6-35B-A3B distilled from Qwen3.8: mixture of experts, 1 to 4 GPUs, with its MTP layer as the drafter |
-| `Qwen/Qwen4-35B-A3B` | mixture of experts (text, images, videos), BF16, 3 or 4 GPUs, with its MTP layer as the drafter |
-| `Qwen/Qwen4-35B-A3B-FP8` | the same model with block-scaled FP8 experts, 3 or 4 GPUs (the GPUs keep the experts in FP16), with its MTP layer as the drafter |
-| `RadixArk/Qwen4-35B-A3B-NVFP4` | the same model with NVFP4 experts (ModelOpt), 1 to 4 GPUs (on 1 GPU, `--dense-q8` gives more KV cache) |
-| `RadixArk/Qwen4-35B-A3B-Dflash2` | DFlash2 drafter for the Qwen4-35B-A3B checkpoints: faster than the MTP layer for code and math, slower for chat, tool calls and other languages |
-| `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF files of Qwen4-35B-A3B, 1 to 4 GPUs, with the MTP file of the repository as the drafter, and its vision projector |
-| `nvidia/Qwen3.8-Flash-Next-FP4-Local` | mixture of experts (text, images, videos), 4 GPUs, or 3 GPUs with `--expert-offload 0.25`, with its MTP layer as the drafter |
-| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (IQ3_XXS) | GGUF files of Flash-Next, 3 or 4 GPUs, with the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` as the drafter |
-| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` (IQ1_M) | GGUF files of Flash-Next with 256 of the 512 experts of each layer, 1 to 4 GPUs (1 GPU: 1 or 2 streams, `--prefill-budget 2048`, `--expert-offload 0.1` and `--max-image-pixels 4194304`, or `--no-vision` and `--expert-offload 0.05`), with the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` as the drafter |
+GPUs: the number of 32 GB GPUs, unless the row names another size.
 
-A GGUF model reads images and videos through its vision projector file (`mmproj-*.gguf`) in the model folder; the
-panel downloads it with the model.
+| Model | Checkpoint | Format | GPUs | Drafter |
+|---|---|---|---|---|
+| Qwen3.8-27B | `QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4` | NVFP4; text, images, videos | 1 to 4 | `incoai/Qwen3.8-27B-DFlash2`, or the MTP layer |
+| Qwen3.8-27B | `unsloth/Qwen3.8-27B-GGUF` (UD-Q4_K_M) | GGUF, with the vision projector | 1 | the MTP layer in the file |
+| Qwen3.5-4B, 9B and 2B, distilled from Qwen3.8 | `empero-ai/Qwen3.8-4B-Distill`, `empero-ai/Qwen3.8-9B-Distill`, `empero-ai/Qwen3.8-2B-Distill` | BF16 | 16 GB GPUs | the 9B: the MTP layer |
+| Qwen3.5-2B, distilled from Qwen3.8 | `empero-ai/Qwen3.8-2B-Distill-GGUF` (Q8_0) | GGUF | 1 | the MTP layer in the file |
+| Qwen3.6-35B-A3B | `nvidia/Qwen3.6-35B-A3B-NVFP4` | NVFP4; text, images, videos | 1 to 4 | `incoai/Qwen3.6-35B-A3B-DFlash2`, or the MTP layer |
+| Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF, with the vision projector | 1 | the MTP layer in the file |
+| Qwen3.6-35B-A3B, distilled from Qwen3.8 | `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | GGUF | 1 to 4 | the MTP layer in the file |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` | BF16; text, images, videos | 3 or 4 | the MTP layer |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | block-scaled FP8 experts (FP16 on the GPUs) | 3 or 4 | the MTP layer |
+| Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | NVFP4 experts (ModelOpt) | 1 to 4 (on 1 GPU, `--dense-q8` gives more KV cache) | `RadixArk/Qwen4-35B-A3B-Dflash2`, or the MTP layer |
+| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF, with the vision projector | 1 to 4 | the MTP file of the repository, or `RadixArk/Qwen4-35B-A3B-Dflash2` |
+| Qwen3.8 Flash-Next | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | NVFP4; text, images, videos | 4, or 3 with `--expert-offload 0.25` | the MTP layer |
+| Qwen3.8 Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (IQ3_XXS) | GGUF | 3 or 4 | the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` |
+| Qwen3.8 Flash-Next Coder | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` (IQ1_M) | GGUF, 256 of the 512 experts of each layer | 1 to 4 (1 GPU: 1 or 2 streams, `--prefill-budget 2048`, `--expert-offload 0.1` and `--max-image-pixels 4194304`, or `--no-vision` and `--expert-offload 0.05`) | the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` |
+| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: MXFP4 experts, the rest BF16; text, images | 3 or 4, or 2 with `--expert-offload 0.25` | the MTP layer |
+| Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: MXFP4 experts, the rest Q8_0; with the vision projector (Q8_0) | 3 or 4 | the MTP file of the repository |
+| Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | NVFP4 (ModelOpt); text, images | 1, 2 or 4 | `incoai/Inkling-2-Mini-DFlash2`, or the DSpark drafter of the checkpoint (`mtp.safetensors`) |
+| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL), `ggml-org/Inkling-2-Mini-GGUF` (NVFP4), `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF; images with the vision projector of `unsloth/Inkling-2-Mini-GGUF` (`mmproj-BF16.gguf`) | 1 | `incoai/Inkling-2-Mini-DFlash2` |
+| MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | BF16; text | 2 to 4 | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
+| MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-GGUF` (Q4_K_M, Q8_0) | GGUF; text | 1 | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
+| MiniCPM5-2B | `openbmb/MiniCPM5-2B-GGUF` (Q8_0) | GGUF, dense; text | 1 | `openbmb/MiniCPM5-2B-DSpark` |
+| MiniCPM5-1B | `openbmb/MiniCPM5-1B-GGUF` (Q8_0) | GGUF, dense; text | 1 | none |
+
+A GGUF model reads images through its vision projector file (`mmproj-*.gguf`) in the model folder (Qwen models also
+read videos). Without this file, the model reads text only. The panel downloads the projector file with the model
+when the repository has one.
+
+| Loop adapter | Model | GPUs |
+|---|---|---|
+| `sliderforthewin/Looped-Qwen3.8-27B` (v3.1) | Qwen3.8-27B (NVFP4, BF16 and GGUF checkpoints) | 1 to 4 |
+| `sliderforthewin/Looped-Qwen3.8-Flash-Next` (ckpt_final) | Qwen3.8 Flash-Next | 4 |
+| `SV212/Qwen3.6-35B-A3B-Looped` (PEFT) | Qwen3.6-35B-A3B (NVFP4 and GGUF checkpoints) | 1 to 4 |
 
 </details>
 
@@ -264,6 +287,12 @@ Dense model `QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4`, with the DFlash2 drafter.
 
 </details>
 
+**Mistral 5 Nano**: the speed charts of this model come after the release of seventy 2.0.0.
+
+**Inkling 2 Mini**: the speed charts of this model come after the release of seventy 2.0.0.
+
+**MiniCPM5-15B-A2.5B**: the speed charts of this model come after the release of seventy 2.0.0.
+
 - A stream is one request. With 4 streams, 4 requests run at the same time.
 - In the decode tests, the prompt is in the prefix cache. Thus the decode tests measure only the generation of tokens.
 - In the prefill test, the prompt is not in the cache.
@@ -297,7 +326,7 @@ Run as your normal user:
 ```bash
 uv venv --python 3.12 ~/seventy-env &&
 uv pip install --python ~/seventy-env --torch-backend=cu129 \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v1.10.0/seventy-1.10.0-py3-none-manylinux_2_28_x86_64.whl" &&
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl" &&
 ~/seventy-env/bin/seventy info
 ```
 
@@ -325,14 +354,14 @@ With Docker, if your browser is on the GPU machine:
 
 ```bash
 docker run -d --name seventy --gpus all --ipc host -p 127.0.0.1:8270:8270 -p 127.0.0.1:8000:8000 \
-  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:1.10.0
+  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.0.0
 ```
 
 With Docker, if your browser is on another computer:
 
 ```bash
 docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 8000:8000 \
-  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:1.10.0
+  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.0.0
 ```
 
 Open [http://127.0.0.1:8270/](http://127.0.0.1:8270/), or the address of the computer that runs seventy on port 8270.
@@ -346,30 +375,50 @@ The address in the container log (`docker logs seventy`) is the address inside t
 
 In the panel:
 
-1. Open **Models**. Under **Recommended models**, select **Download** next to a model. What each model needs:
+1. Open **Models**. The **Recommended** tab lists the builds of each model family. A column for each GPU count of your
+   machine tells if the build fits. Select **Download** next to a build. What each model needs:
    - Qwen3.8-27B: one 32 GB GPU, or two 16 GB GPUs.
    - Qwen3.6-35B-A3B: one 32 GB GPU, or two 16 GB GPUs without the vision tower or with 2 streams.
    - Qwen4-35B-A3B: one 32 GB GPU, and 21 GB of free host memory (NVFP4) or 12 GB (UD-Q4_K_XL GGUF).
    - Qwen3.8 Flash-Next: four 32 GB GPUs (its Coder release: one).
+   - Mistral 5 Nano: three 32 GB GPUs, or four for long contexts.
+   - Inkling 2 Mini: one 32 GB GPU. Two or four GPUs are faster. It does not run on three.
+   - MiniCPM5-15B-A2.5B: two 32 GB GPUs (BF16), or one GPU (GGUF Q4_K_M).
 
-   When the download is done, the list shows **installed, ready to use**. To use a DFlash2 drafter, also select
+   When the download is done, the build shows **On this machine**. To use a DFlash2 or DSpark drafter, also select
    **Download** next to it.
-2. Open **Start**, select the model and the GPUs, review the memory plan, and select **Start engine**.
+2. Open **Start**. In **Guided**, one sentence holds the main choices: the model, the GPUs, what the engine is for,
+   speed or exactness, and thinking. Select an underlined part of the sentence to change it.
+3. Look at **What you get**: the room of each conversation with 1 to 32 streams, and the memory of one GPU. Then
+   select **Start engine**.
 
-The Start page selects a downloaded DFlash2 drafter that fits the model, else the MTP layer of the model (no
-download). The RadixArk drafter for Qwen4 is the default only for `RadixArk/Qwen4-35B-A3B-NVFP4`. You can change it
-or select **None**. See
-[Draft with the MTP layer of the model](docs/ADVANCED.md#draft-with-the-mtp-layer-of-the-model).
+The Start page selects the drafter by the model family:
 
-To download another model, enter its Hugging Face repository under **Download from Hugging Face** and select
-**Check**. The panel tells you if seventy can serve the model and on how many of your GPUs it fits. For a GGUF
-repository, it lists the variants.
+- Qwen: a downloaded DFlash2 drafter that fits the model, else the MTP layer of the model (no download). The
+  RadixArk drafter for Qwen4 is the default only for `RadixArk/Qwen4-35B-A3B-NVFP4`.
+- Mistral 5 Nano: the MTP layer of the model.
+- Inkling 2 Mini: the DFlash2 drafter when it is downloaded, else the DSpark drafter of the model (no download).
+- MiniCPM5: the downloaded DSpark drafter.
 
-**Options** on the Start page has most engine options. The **?** next to each one tells what it changes.
+**Advanced** on the Start page has every engine option, in seven sections. There you can change the drafter or
+select **None** (see [Draft with the MTP layer of the model](docs/ADVANCED.md#draft-with-the-mtp-layer-of-the-model)).
+A value that is different from the Guided choice is an override; its **Remove** goes back to the Guided value.
+**Change it in Guided** opens the Guided choice that sets an option. The **?** next to each option tells what it
+changes.
 
-The **Start** page shows the GPUs and their NVLink links, the model, the drafter and the memory plan:
+To add another model, open **Models** and then **Find and import**:
 
-![The Start page of the control panel: the GPUs and their NVLink links, the model and the drafter, and the memory plan of one GPU](docs/images/panel-start-dark.png)
+- **Check a Hub repository**: enter the Hugging Face repository and select **Check**. The panel tells you if seventy
+  can serve the model and on how many of your GPUs it fits. For a GGUF repository, it lists the variants. Then select
+  **Download**.
+- **Search the Hub**: enter words of the model name and select **Search**. Select **Check** next to a result.
+- **Import a folder**: enter a model folder, or a folder of model folders, that is already on the machine. Select
+  **Check**, then **Add folder**. The panel does not copy the files.
+
+**Installed** lists the models on the machine. **Remove** shows the files that it deletes and asks before it deletes
+them. You cannot remove a model while the engine, the saved start settings or a download uses it.
+
+The panel connects to the Hugging Face Hub only when you select **Check**, **Search** or **Download**.
 
 The **Dashboard** shows the speed, the requests, the KV cache and the GPUs (here 6 streams at 32K tokens of
 context):
@@ -396,10 +445,198 @@ curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
+## Run Mistral 5 Nano
+
+Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63 GB) is a mixture-of-experts model with 95B parameters,
+of which 7B are active for each token. It needs 3 GPUs of 32 GB, or 2 with a quarter of its experts in host
+memory (`--expert-offload 0.25`, slower decoding). 4 GPUs decode faster and have a larger KV cache.
+seventy reads its text model, its MTP layer and its vision encoder (images).
+
+License: the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).
+You can use the model free of charge. You must get a commercial license from Mistral before you use it if you
+operate a Model as a Service business (you give other people access to the model, for example through an API), or
+if the revenue of your company and its affiliates is more than 1 billion US dollars in any 12 months in a row.
+
+In the panel: on **Models**, select **Download** next to **Mistral 5 Nano**. On **Start**, select the model and 3 or
+4 GPUs. The Start page selects the MTP layer of the model as the drafter.
+
+Without the panel:
+
+1. Download the checkpoint (63 GB):
+
+   ```bash
+   ~/seventy-env/bin/hf download mistralai/NemoChonk-Nano-95B-A7B-Preview
+   ```
+
+2. Start the engine on 4 GPUs with the MTP layer as the drafter:
+
+   ```bash
+   ~/seventy-env/bin/seventy engine --model mistralai/NemoChonk-Nano-95B-A7B-Preview --gpus 0,1,2,3 --draft-model mtp
+   ```
+
+   Or on 3 GPUs:
+
+   ```bash
+   ~/seventy-env/bin/seventy engine --model mistralai/NemoChonk-Nano-95B-A7B-Preview --gpus 0,1,2 --draft-model mtp
+   ```
+
+3. Send a request. `reasoning_effort` sets how much the model thinks: `low`, `high` (the default) or `max`. The
+   OpenAI values `none` and `minimal` give `low`, `medium` gives `high`, and `xhigh` gives `max`.
+
+   ```bash
+   curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
+     -H 'Content-Type: application/json' \
+     -d '{
+       "model": "NemoChonk-Nano-95B-A7B-Preview",
+       "messages": [{"role": "user", "content": "Say hello in one sentence."}],
+       "reasoning_effort": "low"
+     }'
+   ```
+
+4. Send an image. Replace `photo.jpg` with the path of your image file:
+
+   ```bash
+   {
+     printf '{"model": "NemoChonk-Nano-95B-A7B-Preview", "reasoning_effort": "low",'
+     printf ' "messages": [{"role": "user", "content": ['
+     printf '{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'
+     base64 -w 0 photo.jpg
+     printf '"}}, {"type": "text", "text": "What is in this image?"}]}]}'
+   } | curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
+     -H 'Content-Type: application/json' --data-binary @-
+   ```
+
+The reply has the thinking in `reasoning_content` (and `reasoning`). Without sampling values in the request, the
+engine samples as the model card tells: temperature 1.0, top_p 1.0, min_p 0.005. Image sizes and limits:
+[Images](docs/ADVANCED.md#images). For the GGUF files, `--dense-q8` and the limits, see
+[docs/MOE.md](docs/MOE.md#mistral-5-nano).
+
+## Run Inkling 2 Mini
+
+`thinkingmachines/Inkling-2-Mini` (NVFP4, 20.2 GB) runs on 1, 2 or 4 GPUs of 32 GB. It does not run on 3. seventy
+reads its text model and its vision tower (images).
+
+In the panel:
+
+1. On **Models**, download **Inkling 2 Mini** and the drafter `incoai/Inkling-2-Mini-DFlash2` (1.0 GB).
+2. On **Start**, choose the model and the GPUs. The drafter is the DFlash2 drafter when it is on the machine, else
+   the model's own DSpark drafter.
+
+Without the panel, use one of these commands. With a model ID, the engine downloads missing files.
+
+One GPU with the DFlash2 drafter:
+
+```bash
+~/seventy-env/bin/seventy engine \
+  --model thinkingmachines/Inkling-2-Mini \
+  --draft-model incoai/Inkling-2-Mini-DFlash2 \
+  --gpus 0
+```
+
+Four GPUs with the DFlash2 drafter:
+
+```bash
+~/seventy-env/bin/seventy engine \
+  --model thinkingmachines/Inkling-2-Mini \
+  --draft-model incoai/Inkling-2-Mini-DFlash2 \
+  --gpus 0,1,2,3
+```
+
+One GPU with the model's own DSpark drafter (`mtp.safetensors`, no extra download; 2 drafts per step by default,
+`--mtp-tokens` 1 to 7):
+
+```bash
+~/seventy-env/bin/seventy engine \
+  --model thinkingmachines/Inkling-2-Mini \
+  --draft-model mtp \
+  --gpus 0
+```
+
+On one GPU, the DFlash2 drafter makes one stream 1.37 times faster than no drafter, and the DSpark drafter 1.2
+times. With 4 or 8 streams, both run at about the speed of no drafter or faster: the engine takes plain decode steps
+when the drafts do not pay ([DFlash2 or DSpark](docs/MOE.md#dflash2-or-dspark)).
+
+Reasoning effort: a request's `reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh`
+or `max`. `"chat_template_kwargs": {"enable_thinking": false}` sets `none`; the model can still think a little. The
+thinking is in the reply's `reasoning_content`.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Inkling-2-Mini",
+    "messages": [{"role": "user", "content": "Say hello in one sentence."}],
+    "reasoning_effort": "low"
+  }'
+```
+
+To send an image, replace `photo.jpg` with the path of your image file:
+
+```bash
+{
+  printf '{"model": "Inkling-2-Mini", "reasoning_effort": "low",'
+  printf ' "messages": [{"role": "user", "content": ['
+  printf '{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'
+  base64 -w 0 photo.jpg
+  printf '"}}, {"type": "text", "text": "What is in this image?"}]}]}'
+} | curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' --data-binary @-
+```
+
+Image sizes and limits: [Images](docs/ADVANCED.md#images). Drafters, GGUF files and limits:
+[docs/MOE.md](docs/MOE.md#inkling-2-mini).
+
+## Run MiniCPM5
+
+`openbmb/MiniCPM5-15B-A2.5B` (BF16, 30 GB) runs on 2 to 4 GPUs of 32 GB. OpenBMB's GGUF files of the model run on one
+GPU. The DSpark drafter `openbmb/MiniCPM5-15B-A2.5B-DSpark` (0.9 GB) serves both.
+
+In the panel:
+
+1. On **Models**, download **MiniCPM5-15B-A2.5B** (the BF16 checkpoint or the GGUF Q4_K_M) and its DSpark drafter.
+2. On **Start**, choose the model and the GPUs. The Start page selects the DSpark drafter.
+
+Without the panel, use one of these commands. With a model ID, the engine downloads missing files.
+
+Two GPUs with the DSpark drafter:
+
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-15B-A2.5B --gpus 0,1 \
+  --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
+```
+
+Four GPUs with the DSpark drafter:
+
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-15B-A2.5B --gpus 0,1,2,3 \
+  --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
+```
+
+Four GPUs without a drafter:
+
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-15B-A2.5B --gpus 0,1,2,3
+```
+
+Thinking is on by default. A request turns it off with `"chat_template_kwargs": {"enable_thinking": false}`. The
+reasoning comes back in `reasoning_content`, and tool calls in `tool_calls`.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "MiniCPM5-15B-A2.5B",
+    "messages": [{"role": "user", "content": "Say hello in one sentence."}],
+    "chat_template_kwargs": {"enable_thinking": false}
+  }'
+```
+
+The GGUF files, the DSpark drafter, and the dense MiniCPM5-2B and MiniCPM5-1B: [docs/MOE.md](docs/MOE.md#minicpm5).
+
 ## Advanced installation, startup and tuning
 
 [docs/ADVANCED.md](docs/ADVANCED.md): requirements, installation with pip, the engine without the panel, 16 GB GPUs,
-three GPUs, engine options, model downloads, network access, and the panel as a service.
+three GPUs, engine options, images, model downloads, network access, and the panel as a service.
 
 ## Use the API
 
@@ -409,6 +646,12 @@ The API base URL on the GPU machine is `http://127.0.0.1:8000/v1`. For a client 
 
 - To turn thinking off for one request, add `"chat_template_kwargs": {"enable_thinking": false}` to the JSON body
   (as in the quickstart).
+- Mistral 5 Nano and Inkling 2 Mini take `reasoning_effort` (see [Run Mistral 5 Nano](#run-mistral-5-nano) and
+  [Run Inkling 2 Mini](#run-inkling-2-mini)). Qwen4-35B-A3B takes `off`, `low`, `high` (the default) or `xhigh`. The
+  OpenAI values `none` and `minimal` give `off` and `low`, and `medium` gives `high`.
+- Qwen models, Mistral 5 Nano and Inkling 2 Mini read images: an `image_url` part with a `data:` (base64) or
+  `http(s):` URL, as in [Run Mistral 5 Nano](#run-mistral-5-nano). Qwen models also read videos (`video_url` parts).
+  Sizes and limits: [Images](docs/ADVANCED.md#images).
 - For streaming, add `"stream": true` and use curl's `--no-buffer` option.
 
 | Endpoint | Purpose |
@@ -429,12 +672,16 @@ that uses it.
 | Project | What seventy uses | License |
 |---|---|---|
 | [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM), a fork of [vLLM](https://github.com/vllm-project/vllm) | The push protocol of its tensor-parallel all-reduce for sm_70: the data in a slot is also its ready flag (`csrc/allreduce.cu`); the split-D structure of its sm_70 D256 prefill attention (`flash_attention_splitd` in `csrc/flash_attention.cu`) | Apache-2.0 |
-| [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) | The split of the chunked gated delta rule into a sequential state recurrence and parallel chunk outputs (`csrc/gdn_chunk.cu`) | MIT |
-| [ggml](https://github.com/ggml-org/llama.cpp) (llama.cpp) | The GGUF file format, its block formats, their dequantization and the i-quant lookup tables (`seventy/gguf.py`, `seventy/gguf_tables.py`, `csrc/gguf.cu`, `csrc/gguf_tables.cuh`); the block definitions and the int8 dot products of its CUDA backend, copied with their license (`csrc/ggml/`), and the method of its `mul_mat_vec_q` kernel and its Q8_1 activations (`csrc/gguf_mmvq.cu`); the 16-entry table lookup of its `get_int_from_table_16` for 4-bit values (`csrc/gguf_gemv.cu`) | MIT |
+| [DeepSpec](https://github.com/deepseek-ai/DeepSpec) | The layout of the DSpark drafter and its Markov head (`seventy/model/dspark.py`) | MIT |
+| [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) | The split of the chunked gated delta rule into a sequential state recurrence and parallel chunk outputs (`csrc/gdn_chunk.cu`, and the chunked Gated DeltaProduct in `csrc/gdp_chunk.cu`) | MIT |
+| [ggml](https://github.com/ggml-org/llama.cpp) (llama.cpp) | The GGUF file format, its block formats, their dequantization and the i-quant lookup tables (`seventy/gguf.py`, `seventy/gguf_tables.py`, `csrc/gguf.cu`, `csrc/gguf_tables.cuh`); the block definitions and the int8 dot products of its CUDA backend, copied with their license (`csrc/ggml/`), and the method of its `mul_mat_vec_q` kernel and its Q8_1 activations (`csrc/gguf_mmvq.cu`); the 16-entry table lookup of its `get_int_from_table_16` for 4-bit values (`csrc/gguf_gemv.cu`); the tensor names and the changes of its GGUF converters for Mistral 5 Nano, Inkling 2 and MiniCPM5 and of their vision projector files, and its MXFP4 nibble order (`seventy/gguf_nemochonk.py`, `seventy/gguf_inkling2.py`, `seventy/gguf_minicpm5.py`, `seventy/mxfp4.py`); parts of its Mistral 5 Nano and Inkling 2 models (`seventy/model/nemochonk.py`, `seventy/model/nemochonk_mtp.py`, `seventy/model/inkling2.py`, `seventy/ops/dsa.py`, `csrc/dsa.cu`); the reply format of MiniCPM5 (`seventy/api/minicpm5_chat.py`) | MIT |
 | [Looped-Qwen3.8](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) ([loopedqwen](https://github.com/jasontitus/loopedqwen), [loopedqwen-next](https://github.com/jasontitus/loopedqwen-next)) | The format of its loop adapters and the forward pass of their passes: the entry, the mixers, the low-rank terms of each pass and LoopCD-Hidden; for Qwen4-Exp models the norms of each hyper-connection stream and the router's low-rank term (`seventy/model/loop.py`) | MIT |
 | [LoopUS](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8) ([looped-Qwen3.8-Qwen4](https://github.com/yhfgyyf/looped-Qwen3.8-Qwen4)) | The format of its loop adapter for Qwen4 and the forward pass of its passes: the selective gates of the entry and the exit, the step embeddings and the low-rank terms in every pass (`seventy/model/loop.py`) | Apache-2.0 |
+| [Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview), Mistral's fork of vLLM | The math of Mistral 5 Nano: the Gated DeltaProduct, the sparse attention and its indexer, the latent MoE, the residual streams and the MTP layer (`seventy/model/nemochonk.py`, `seventy/model/nemochonk_mtp.py`, `seventy/model/latent_moe.py`, `seventy/ops/dsa.py`, `csrc/dsa.cu`); the vision tower of Mistral 5 Nano (`seventy/model/pixtral.py`); the reply parser of Mistral models (`seventy/api/mistral_parsing.py`); the DSpark drafter of Inkling 2 (`seventy/model/inkling2_dspark.py`) | Apache-2.0 |
+| [mistral-common](https://github.com/mistralai/mistral-common) | The request encoding of Mistral models (`seventy/api/mistral_chat.py`), the token rules of its Tekken tokenizer (`seventy/api/tekken.py`) and the image rules of Mistral 5 Nano (`seventy/multimodal.py`) | Apache-2.0 |
 | [Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B) | The chat encoding of Qwen4 models, ported from `encoding_qwen4.py` of the model repository: messages, tools and reasoning as protocol and data segments (`seventy/api/qwen4_chat.py`) | Apache-2.0 |
 | [Strata](https://github.com/Niko1221/Strata) | The Q2_0 quantization of the MTP layer's experts (`seventy/model/moe.py`); the warp sum of 8 values and the staged first product of hyper-connections (`csrc/hyper.cu`); the fused gate, up and SwiGLU of the int8 expert kernel (`csrc/gguf_mmvq.cu`); Strata's license is in `seventy/data/LICENSE.strata` | MIT |
+| [transformers](https://github.com/huggingface/transformers) | The text models of Inkling 2 and MiniCPM5 (`seventy/model/inkling2.py`, `seventy/model/minicpm5.py`, `csrc/inkling_model.cu`); the vision tower of Inkling 2 and its image processor (`seventy/model/inkling_vision.py`, `seventy/multimodal.py`); the BPE conversion of the Tekken tokenizer (`seventy/api/tekken.py`) | Apache-2.0 |
 
 ## License
 

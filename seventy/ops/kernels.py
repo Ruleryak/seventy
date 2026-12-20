@@ -349,6 +349,161 @@ def topk(x: torch.Tensor, k: int, id_offset: int = 0, ids: torch.Tensor | None =
     return values, out_ids
 
 
+def vocab_chunk_sums(x: torch.Tensor, top: torch.Tensor, temp: torch.Tensor, min_p: torch.Tensor,
+                     chunk: int) -> torch.Tensor:
+    """FP32 [rows, ceil(n / chunk)]: for each chunk of each row of FP32 logits x [rows, n], the sum of
+    exp((x - top) / temp) over its elements where that value is at least min_p (top, temp, min_p FP32 [rows]; rows
+    with temp <= 0 give zeros). reference.vocab_chunk_sums is the reference."""
+    rows, n = x.shape
+    if x.dtype != torch.float32 or x.stride(1) != 1:
+        raise ValueError("vocab_chunk_sums takes FP32 rows with unit column stride")
+    sums = torch.empty(rows, -(-n // chunk), dtype=torch.float32, device=x.device)
+    top, temp, min_p = (v.float().contiguous() for v in (top, temp, min_p))
+    code = lib().seventy_vocab_chunk_sums(sums.data_ptr(), x.data_ptr(), x.stride(0), rows, n, chunk,
+                                          top.data_ptr(), temp.data_ptr(), min_p.data_ptr(), _stream(x))
+    check("vocab_chunk_sums", code)
+    return sums
+
+
+def vocab_radix_hist(x: torch.Tensor, top: torch.Tensor, inv: torch.Tensor, prefix: torch.Tensor, shift: int,
+                     active: torch.Tensor) -> torch.Tensor:
+    """FP32 [rows, 256]: one radix pass of the top-p nucleus (seventy_vocab_radix_hist): for each row of FP32 logits
+    x [rows, n], the sums of exp((x - top) * inv) by bits shift .. shift + 7 of the order-preserving key of x, over
+    the logits whose key bits above shift + 8 equal prefix (int64 [rows]); zeros where active (bool [rows]) is
+    False. seventy.engine.spec._radix_hist is the reference."""
+    rows, n = x.shape
+    if x.dtype != torch.float32 or x.stride(1) != 1:
+        raise ValueError("vocab_radix_hist takes FP32 rows with unit column stride")
+    hist = torch.empty(rows, 256, dtype=torch.float32, device=x.device)
+    top, inv = top.float().contiguous(), inv.float().contiguous()
+    prefix, active = prefix.long().contiguous(), active.to(torch.uint8).contiguous()
+    check("vocab_radix_hist", lib().seventy_vocab_radix_hist(
+        hist.data_ptr(), x.data_ptr(), x.stride(0), rows, n, top.data_ptr(), inv.data_ptr(), prefix.data_ptr(), shift,
+        active.data_ptr(), _stream(x)))
+    return hist
+
+
+def nucleus_floor(x: torch.Tensor, top: torch.Tensor, temp: torch.Tensor, top_p: torch.Tensor,
+                  vals: torch.Tensor | None, margin: float) -> torch.Tensor:
+    """FP32 [rows]: seventy.engine.spec.nucleus_floor on one rank in one launch (seventy_nucleus_floor): for FP32
+    logits x [rows, n] and, optionally, each row's top logits vals [rows, k] (descending), the weight
+    exp((tau - top) / temp) * (1 - margin) of the last logit tau of the nucleus; 0 for rows with temp <= 0 or
+    top_p >= 1."""
+    rows, n = x.shape
+    if x.dtype != torch.float32 or x.stride(1) != 1:
+        raise ValueError("nucleus_floor takes FP32 rows with unit column stride")
+    out = torch.empty(rows, dtype=torch.float32, device=x.device)
+    top, temp, top_p = (v.float().contiguous() for v in (top, temp, top_p))
+    if vals is not None:
+        vals = vals.float()
+        if vals.stride(1) != 1:
+            vals = vals.contiguous()
+    check("nucleus_floor", lib().seventy_nucleus_floor(
+        out.data_ptr(), x.data_ptr(), x.stride(0), rows, n, top.data_ptr(), temp.data_ptr(), top_p.data_ptr(),
+        vals.data_ptr() if vals is not None else None, vals.stride(0) if vals is not None else 0,
+        vals.shape[1] if vals is not None else 0, margin, _stream(x)))
+    return out
+
+
+def nucleus_held(total: torch.Tensor, top: torch.Tensor, temp: torch.Tensor, top_p: torch.Tensor,
+                 vals: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(target FP32 [rows], tau FP32 [rows], active bool [rows]) of seventy_nucleus_held: target = top_p * total,
+    tau = the last nucleus logit when the top values vals [rows, k] (descending) hold the nucleus, active = the rows
+    of temp > 0 and top_p < 1 that need the radix passes."""
+    rows = total.shape[0]
+    target = torch.empty(rows, dtype=torch.float32, device=total.device)
+    tau = torch.empty_like(target)
+    active = torch.empty(rows, dtype=torch.uint8, device=total.device)
+    total, top, temp, top_p = (v.float().contiguous() for v in (total, top, temp, top_p))
+    if vals is not None:
+        vals = vals.float()
+        if vals.stride(1) != 1:
+            vals = vals.contiguous()
+    check("nucleus_held", lib().seventy_nucleus_held(
+        target.data_ptr(), tau.data_ptr(), active.data_ptr(), total.data_ptr(), top.data_ptr(), temp.data_ptr(),
+        top_p.data_ptr(), vals.data_ptr() if vals is not None else None, vals.stride(0) if vals is not None else 0,
+        vals.shape[1] if vals is not None else 0, rows, _stream(total)))
+    return target, tau, active.bool()
+
+
+def nucleus_select(prefix: torch.Tensor, above: torch.Tensor, floor: torch.Tensor, hist: torch.Tensor,
+                   target: torch.Tensor, active: torch.Tensor, tau: torch.Tensor, top: torch.Tensor,
+                   temp: torch.Tensor, top_p: torch.Tensor, shift: int, margin: float) -> None:
+    """One radix pass's choice of seventy_nucleus_select from every rank's bins hist FP32 [size, rows, 256]: prefix
+    (int64 [rows]) and above (FP32 [rows]) of the active rows move on in place; the pass of shift 0 writes floor."""
+    size, rows, _ = hist.shape
+    hist = hist.float().contiguous()
+    act = active.to(torch.uint8).contiguous()
+    top, temp, top_p = (v.float().contiguous() for v in (top, temp, top_p))
+    check("nucleus_select", lib().seventy_nucleus_select(
+        prefix.data_ptr(), above.data_ptr(), floor.data_ptr(), hist.data_ptr(), size, rows, target.data_ptr(),
+        act.data_ptr(), tau.data_ptr(), top.data_ptr(), temp.data_ptr(), top_p.data_ptr(), shift, margin,
+        _stream(hist)))
+
+
+def vocab_row_stats(sums: torch.Tensor, x: torch.Tensor, lo: int, probe: torch.Tensor, top: torch.Tensor,
+                    temp: torch.Tensor, min_p: torch.Tensor) -> torch.Tensor:
+    """FP32 [rows, 2]: (sum of each row's chunk sums, the kept weight of its probe token in this rank's vocabulary
+    span from lo, else 0), for logits x [rows, n] (csrc/vocab_sample.cu). spec.FullVocab.measure is the reference."""
+    rows, n = x.shape
+    stats = torch.empty(rows, 2, dtype=torch.float32, device=x.device)
+    code = lib().seventy_vocab_row_stats(stats.data_ptr(), sums.data_ptr(), sums.shape[1], x.data_ptr(), x.stride(0),
+                                         rows, n, lo, probe.data_ptr(), top.data_ptr(), temp.data_ptr(),
+                                         min_p.data_ptr(), _stream(x))
+    check("vocab_row_stats", code)
+    return stats
+
+
+def full_vocab_accept(stats: torch.Tensor, sums: torch.Tensor, x: torch.Tensor, lo: int, drafts: torch.Tensor,
+                      q: torch.Tensor, cand: torch.Tensor, u_accept: torch.Tensor, top: torch.Tensor,
+                      temp: torch.Tensor, min_p: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """(n int64 [B], totals FP32 [B, 2], corr FP32 [B, C], corr_col int64 [B, C]): the first part of
+    spec.full_vocab_accept for B sequences of k drafts (csrc/vocab_sample.cu)."""
+    b, k = drafts.shape
+    c = q.shape[-1]
+    n = torch.empty(b, dtype=torch.long, device=x.device)
+    totals = torch.empty(b, 2, dtype=torch.float32, device=x.device)
+    corr = torch.empty(b, c, dtype=torch.float32, device=x.device)
+    corr_col = torch.empty(b, c, dtype=torch.long, device=x.device)
+    code = lib().seventy_full_vocab_accept(n.data_ptr(), totals.data_ptr(), corr.data_ptr(), corr_col.data_ptr(),
+                                           stats.data_ptr(), sums.data_ptr(), sums.shape[1], x.data_ptr(),
+                                           x.stride(0), x.shape[1], lo, drafts.data_ptr(), drafts.stride(0),
+                                           q.data_ptr(), cand.data_ptr(), u_accept.data_ptr(), top.data_ptr(),
+                                           temp.data_ptr(), min_p.data_ptr(), b, k, c, _stream(x))
+    check("full_vocab_accept", code)
+    return n, totals, corr, corr_col
+
+
+def full_vocab_pick(every: torch.Tensor, rank: int, n: torch.Tensor, corr: torch.Tensor, corr_col: torch.Tensor,
+                    sums: torch.Tensor, x: torch.Tensor, lo: int, u_residual: torch.Tensor, top: torch.Tensor,
+                    temp: torch.Tensor, min_p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """(pick int64 [B], owner int64 [B]): the second part of spec.full_vocab_accept, from every rank's totals
+    every FP32 [size, B, 2] (csrc/vocab_sample.cu)."""
+    size, b, _ = every.shape
+    k = u_residual.shape[1] - 1
+    pick = torch.empty(b, dtype=torch.long, device=x.device)
+    owner = torch.empty(b, dtype=torch.long, device=x.device)
+    code = lib().seventy_full_vocab_pick(pick.data_ptr(), owner.data_ptr(), every.data_ptr(), size, rank, n.data_ptr(),
+                                         corr.data_ptr(), corr_col.data_ptr(), sums.data_ptr(), sums.shape[1],
+                                         x.data_ptr(), x.stride(0), x.shape[1], lo, u_residual.data_ptr(),
+                                         top.data_ptr(), temp.data_ptr(), min_p.data_ptr(), b, k, corr.shape[1],
+                                         _stream(x))
+    check("full_vocab_pick", code)
+    return pick, owner
+
+
+def full_vocab_finish(n_io: torch.Tensor, new_io: torch.Tensor, picks: torch.Tensor, owner: torch.Tensor,
+                      n_full: torch.Tensor, drafts: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor,
+                      wide_temp: torch.Tensor) -> None:
+    """For the sequences with wide_temp > 0: new_io [B, k + 1] = the drafts up to n_full, then the owner's token of
+    picks int64 [size, B]; n_io [B] = n_full cut at stop tokens and at limit (cut_at_stops). In place."""
+    b, k = drafts.shape
+    code = lib().seventy_full_vocab_finish(n_io.data_ptr(), new_io.data_ptr(), picks.data_ptr(), owner.data_ptr(),
+                                           n_full.data_ptr(), drafts.data_ptr(), drafts.stride(0), stop.data_ptr(),
+                                           stop.shape[1], limit.data_ptr(), wide_temp.data_ptr(), b, k, _stream(n_io))
+    check("full_vocab_finish", code)
+
+
 def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Tensor, slots: torch.Tensor,
                     tokens: torch.Tensor | None, rows_per_seq: int, vocab_lo: int, presence: torch.Tensor,
                     frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
@@ -423,6 +578,27 @@ def drafter_walk(anchors: torch.Tensor, values: torch.Tensor, ids: torch.Tensor,
     code = lib().seventy_drafter_walk(tokens.data_ptr(), probs.data_ptr(), *(a.data_ptr() for a in args),
                                       g.data_ptr() if g is not None else None, b, n, k, rank, _stream(ids))
     check("drafter_walk", code)
+    return tokens, probs
+
+
+def dspark_walk(anchors: torch.Tensor, values: torch.Tensor, ids: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor,
+                temps: torch.Tensor, gumbel: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+    """The DSpark Markov walk (DSparkDrafter.walk) on the device: (tokens int64 [b, n], probs FP32 [b, n, k])."""
+    b, n, k = ids.shape
+    _expect(w1, "w1", torch.float16)
+    _expect(w2, "w2", torch.float16)
+    tokens = torch.empty(b, n, dtype=torch.int64, device=ids.device)
+    probs = torch.empty(b, n, k, dtype=torch.float32, device=ids.device)
+    need = lib().seventy_dspark_walk_workspace(b, n)
+    ws = torch.empty(need // 4 + 1, dtype=torch.float32, device=ids.device)
+    args = [anchors.reshape(b).long().contiguous(), values.float().contiguous(), ids.long().contiguous()]
+    t = temps.float().contiguous()
+    g = gumbel.float().contiguous() if gumbel is not None else None
+    g_ptr = g.data_ptr() if g is not None else None
+    code = lib().seventy_dspark_walk(tokens.data_ptr(), probs.data_ptr(), *(a.data_ptr() for a in args),
+                                     w1.data_ptr(), w2.data_ptr(), t.data_ptr(), g_ptr, ws.data_ptr(), need, b, n, k,
+                                     w1.shape[1], _stream(ids))
+    check("dspark_walk", code)
     return tokens, probs
 
 
@@ -664,6 +840,14 @@ class DenseWeight:
         self.wpk, self.n, self.k, self.n_padded = tiles, n, k, n_padded
         self.counters = torch.zeros(n_padded // 32, dtype=torch.int32, device=w.device)
 
+    def tiles(self, start: int, stop: int, n: int) -> "DenseWeight":
+        """The first n rows of the 32-row tiles [start, stop) as a DenseWeight that shares this weight's memory and
+        counters (a part of a fused weight)."""
+        part = object.__new__(DenseWeight)
+        part.wpk, part.n, part.k, part.n_padded = self.wpk[start:stop], n, self.k, (stop - start) * 32
+        part.counters = self.counters[start:stop]
+        return part
+
 
 _LANES = [8 * ((l >> 2) & 3) + (l & 3) + 4 * (l >= 16) for l in range(32)]
 
@@ -673,14 +857,15 @@ _UNPACK_INDEX: dict = {}
 
 def dense_unpack(w: DenseWeight) -> torch.Tensor:
     """The FP16 weight [n, k] of a packed DenseWeight. The lane index stays on the device (safe in graph capture
-    once made)."""
+    once made). The gather moves 8-byte groups of 4 values (2.5x faster than single values)."""
     inv = _UNPACK_INDEX.get(w.wpk.device)
     if inv is None:
         cpu = torch.empty(32, dtype=torch.long)
         cpu[torch.tensor(_LANES)] = torch.arange(32)
         inv = _UNPACK_INDEX[w.wpk.device] = cpu.to(w.wpk.device)
-    rows = w.wpk.permute(0, 2, 1, 3)[:, inv].reshape(w.n_padded, w.k)
-    return rows[: w.n]
+    groups = w.wpk.contiguous().view(torch.int64)
+    rows = groups.permute(0, 2, 1, 3)[:, inv].reshape(w.n_padded, w.k // 4)
+    return rows[: w.n].view(torch.float16)
 
 
 class DenseWeightFP8:
@@ -1220,6 +1405,55 @@ def moe_mma(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor
     return out
 
 
+def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp32: bool = False) -> torch.Tensor:
+    """dense_gemm of up to three inputs in one launch (seventy_dense_gemm_wk_seg): xs = (x0, x1, x2), each FP16
+    [m <= 64, k] (one tensor may repeat); the 32-row tiles of w before seg_ends[0] read x0, those before seg_ends[1]
+    x1, the others x2. FP16 (or FP32) [m, n]. The splits and warps follow dense_gemm."""
+    xs = [x.contiguous() for x in xs]
+    for x in xs:
+        _expect(x, "x", torch.float16)
+    m, k = xs[0].shape
+    if m > 64 or k != w.k or any(tuple(x.shape) != (m, k) for x in xs):
+        raise ValueError("dense_gemm_seg: inputs of the same shape [m <= 64, k of the weight] are needed")
+    tiles, ksteps = w.n_padded // 32, k // 64
+    if tiles < 100 and ksteps >= 4:
+        splits, warps = max(1, min(round(80 / tiles), ksteps // 4)), 4
+    else:
+        splits = 1
+        warps = (8 if m <= 16 else 2) if tiles >= 1000 else 2 if m <= 16 or tiles >= 200 else 4
+    while warps > 2 and splits * warps > ksteps:
+        warps //= 2
+    out = torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16, device=xs[0].device)
+    need = lib().seventy_dense_gemm_wk_workspace(m, w.n_padded, splits) if splits > 1 else 0
+    ws = torch.empty(need // 4 + 1, dtype=torch.float32, device=out.device) if need else None
+    check("dense_gemm_wk_seg", lib().seventy_dense_gemm_wk_seg(
+        out.data_ptr(), 1 if out_fp32 else 0, xs[0].data_ptr(), xs[1].data_ptr(), xs[2].data_ptr(), seg_ends[0],
+        seg_ends[1], w.wpk.data_ptr(), m, w.n, w.n_padded, k, splits, warps, ws.data_ptr() if ws is not None else None,
+        need, w.counters.data_ptr(), None, w.n, _stream(xs[0])))
+    return out
+
+
+def moe_mma_situ(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor, rows: int, gate_cap: float,
+                 up_cap: float, compact: int = 0, ptrs=None, wk_steps: int = 8) -> torch.Tensor:
+    """moe_mma of experts whose gate and up rows alternate, with the SiTU-GLU activation in the epilogue
+    (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows)."""
+    _expect(x, "x", torch.float16)
+    x = x.contiguous()
+    g = stack.gemm
+    e = stack.gemm_experts
+    n_padded = g.alpha.numel() // e
+    order, slot_expert, slot_start, slot_count, num, max_slots = plan
+    ptrs = ptrs if ptrs is not None else stack.gemm_ptrs
+    check("moe_mma_situ", lib().seventy_moe_mma_situ(
+        out.data_ptr(), x.data_ptr(), row_div, g.wpk.data_ptr() if g.wpk.numel() else None,
+        g.wsc.data_ptr() if g.wsc.numel() else None, g.alpha.data_ptr(),
+        ptrs[0].data_ptr() if ptrs is not None else None, ptrs[1].data_ptr() if ptrs is not None else None,
+        stack.gemm_strides[0], stack.gemm_strides[1], g.n, n_padded, g.k, order.data_ptr(), slot_expert.data_ptr(),
+        slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, rows, compact, gate_cap, up_cap,
+        wk_steps, getattr(stack, "scale_group", 16), _stream(x)))
+    return out
+
+
 GGUF_TYPE_IDS = {"Q4_0": 2, "Q4_1": 3, "Q5_0": 6, "Q5_1": 7, "Q8_0": 8, "Q2_K": 10, "Q3_K": 11, "Q4_K": 12,
                  "Q5_K": 13, "Q6_K": 14, "IQ2_XXS": 16, "IQ2_XS": 17, "IQ3_XXS": 18, "IQ1_S": 19, "IQ4_NL": 20,
                  "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29, "MXFP4": 39, "Q2_0": 42, "Q6_KP": 114,
@@ -1620,7 +1854,7 @@ def moe_plan_large(ids: torch.Tensor, e0: int, e1: int, per: int) -> tuple:
     local = (ids >= e0) & (ids < e1)
     le = torch.where(local, ids - e0, torch.full_like(ids, experts))
     order = torch.argsort(le * pairs + torch.arange(pairs, device=dev)).int()
-    counts = torch.bincount(le, minlength=experts + 1)[:experts]
+    counts = torch.zeros(experts + 1, dtype=torch.long, device=dev).scatter_add_(0, le, torch.ones_like(le))[:experts]
     per_e = (counts + per - 1) // per
     slot_end = torch.cumsum(per_e, 0)
     off = torch.cumsum(counts, 0) - counts

@@ -230,10 +230,11 @@ SEVENTY_API int seventy_spec_accept(int64_t *n_out, int64_t *new_out, const int6
                                     const int64_t *stop, int stops, const int64_t *limit, int rows, int k, int top,
                                     int c, cudaStream_t stream) {
   using namespace seventy;
+  const bool no_drafts = drafts == nullptr || q == nullptr || cand == nullptr || u_accept == nullptr;
   if (n_out == nullptr || new_out == nullptr || pred == nullptr || vals == nullptr || idx == nullptr ||
-      drafts == nullptr || q == nullptr || cand == nullptr || temp == nullptr || top_k == nullptr ||
-      top_p == nullptr || min_p == nullptr || u_accept == nullptr || u_residual == nullptr || stop == nullptr ||
-      limit == nullptr || rows < 0 || k < 1 || top != kAccTop || c < 1 || stops < 0 || drafts_ld < k)
+      (k > 0 && no_drafts) || temp == nullptr || top_k == nullptr || top_p == nullptr || min_p == nullptr ||
+      u_residual == nullptr || stop == nullptr || limit == nullptr || rows < 0 || k < 0 || top != kAccTop || c < 1 ||
+      stops < 0 || drafts_ld < k)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (rows == 0) return SEVENTY_OK;
   spec_accept_kernel<<<rows, 32, 0, stream>>>(n_out, new_out, pred, vals, idx, drafts, drafts_ld, q, cand, temp,

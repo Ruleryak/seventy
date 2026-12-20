@@ -78,8 +78,14 @@ def cmd_check_model(args: argparse.Namespace) -> int:
                 kinds[kind] += nbytes
         weights = "GGUF (most bytes in " + ", ".join(k for k, _ in kinds.most_common(3)) + ")"
         vision = "yes (the vision projector file)" if cfg.vision else "no (no vision projector file, mmproj-*.gguf)"
-    print(f"{cfg.architecture}: {t.num_layers} layers ({len(t.linear_layers)} Gated DeltaNet, "
-          f"{len(t.attention_layers)} attention), hidden {t.hidden_size}, weights {weights}, vision {vision}")
+    if t.family == "qwen":
+        kinds_text = f"{len(t.linear_layers)} Gated DeltaNet, {len(t.attention_layers)} attention"
+    else:
+        from collections import Counter
+
+        kinds_text = ", ".join(f"{n} {kind}" for kind, n in Counter(t.layer_types).items())
+    print(f"{cfg.architecture}: {t.num_layers} layers ({kinds_text}), hidden {t.hidden_size}, weights {weights}, "
+          f"vision {vision}")
     return 0
 
 
@@ -127,6 +133,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 1
         os.environ["SEVENTY_GGUF_INT8"] = "1"
+    if args.mtp_tokens is not None and not 1 <= args.mtp_tokens <= 7:
+        print(f"seventy: the MTP drafter drafts 1 to 7 tokens per step, not {args.mtp_tokens} (--mtp-tokens)",
+              file=sys.stderr)
+        return 1
     if args.dense_q8:
         os.environ["SEVENTY_DENSE_Q8"] = "1"
     os.environ["SEVENTY_NGRAM_TABLE"] = args.ngram_table
@@ -240,7 +250,8 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--draft-model", help="drafter for speculative decoding: a DFlash2 folder or model ID, or mtp "
                      "(the model's own MTP layer)")
     eng.add_argument("--mtp-tokens", type=int, default=None,
-                     help="tokens that the MTP drafter drafts per step (default 3 for Qwen4 MoE models, else 4)")
+                     help="tokens that the MTP drafter drafts per step, 1 to 7 (default: 3 for Qwen4 MoE and Mistral 5 "
+                          "Nano models, 2 for Inkling 2 models, else 4)")
     eng.add_argument("--mtp-experts", choices=("model", "q2_0"), default="model",
                      help="GGUF models: q2_0 stores the MTP drafter's experts in 2 bits (about a quarter of the memory "
                           "of 8 bits). The output does not change; fewer drafts may be accepted")
@@ -265,8 +276,8 @@ def main(argv: list[str] | None = None) -> int:
                           "Looped-Qwen3.8-27B and 2 for Looped-Qwen3.8-Flash-Next; 1: the model as it is)")
     eng.add_argument("--max-num-seqs", type=int, default=8)
     eng.add_argument("--expert-offload", type=float, default=0.0,
-                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models with NVFP4 or GGUF "
-                          "experts; not with --gguf-int8) kept in pinned host memory: frees GPU memory for the KV "
+                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models with NVFP4, MXFP4 or "
+                          "GGUF experts; not with --gguf-int8) kept in pinned host memory: frees GPU memory for the KV "
                           "cache or for a model that does not fit. The most used experts stay on the GPU, and a few GPU slots per layer take turns holding "
                           "the others; decoding is slower when the router picks experts that are in host memory")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
@@ -301,7 +312,8 @@ def main(argv: list[str] | None = None) -> int:
                           "its GPU memory goes to the KV cache")
     eng.add_argument("--cache-entries", type=int, default=0,
                      help="prefix-cache entries (state slots) besides the running streams (default: three per stream, "
-                          "down to one when they would take more than a tenth of the memory)")
+                          "down to one when they would take more than a tenth of the memory and the host tier is on, "
+                          "or when they leave no room for the KV cache; fewer when even one per stream leaves none)")
     eng.add_argument("--host-cache-gib", type=float, default=None,
                      help="host memory (GiB, all GPUs together) for prefix-cache entries that leave the GPUs, so "
                           "that they come back instead of being computed again (default: a quarter of the "

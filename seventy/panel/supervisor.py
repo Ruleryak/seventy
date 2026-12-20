@@ -74,6 +74,7 @@ class Settings:
     penalty_window: int | None = None
     thinking_budget: int | None = None
     chat_template_kwargs: dict | None = None
+    reasoning_effort: str | None = None
     loop_adapter: str | None = None
     loop_passes: int = 1
 
@@ -116,6 +117,8 @@ class Settings:
         kwargs["preserve_thinking"] = self.preserve_thinking
         if not self.thinking:
             kwargs["enable_thinking"] = False
+        if self.reasoning_effort:
+            kwargs["reasoning_effort"] = self.reasoning_effort
         if kwargs:
             cmd += ["--default-chat-template-kwargs", json.dumps(kwargs)]
         if self.yarn_factor and self.yarn_factor > 1:

@@ -1,0 +1,462 @@
+"""The control panel's Models page: the catalog by family tab, the plan of each GPU count, the default drafter, the
+Hub search and the check of a folder before it is added.
+
+The checkpoint folders are skeletons of the checkpoints in the Hugging Face cache (test_panel_families.skeleton). A
+test skips when its checkpoint is not in the cache. The Hub is a stand-in: no request leaves the machine."""
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from test_panel_families import DSPARK, INKLING, MINICPM5, NANO, fake_inventory, skeleton
+
+from seventy.panel import hardware, models, planner
+
+
+@pytest.fixture
+def cache(tmp_path, monkeypatch):
+    """An empty Hugging Face cache for the scan."""
+    root = tmp_path / "hub"
+    root.mkdir()
+    monkeypatch.setenv("HF_HUB_CACHE", str(root))
+    return root
+
+
+def hub_config(**text) -> dict:
+    """A config.json of a small qwen3_5 checkpoint as the Hub serves it."""
+    t = {"model_type": "qwen3_5_text", "attn_output_gate": True, "head_dim": 256, "hidden_act": "silu",
+         "hidden_size": 1024, "intermediate_size": 4096, "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+         "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_num_key_heads": 4,
+         "linear_num_value_heads": 8, "linear_value_head_dim": 128, "max_position_embeddings": 262144,
+         "num_attention_heads": 8, "num_hidden_layers": 4, "num_key_value_heads": 4, "rms_norm_eps": 1e-6,
+         "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25,
+                             "mrope_section": [11, 11, 10], "mrope_interleaved": True},
+         "vocab_size": 4096, "dtype": "bfloat16"}
+    t.update(text)
+    return {"architectures": ["Qwen3_5ForCausalLM"], "text_config": t}
+
+
+def test_the_token_estimate_of_each_gpu_count_gives_the_counts_that_fit():
+    """fit_tokens has one estimate per GPU count of the machine; fits lists the counts with at least 1024 tokens."""
+    small = models.classify(hub_config(), "r", "r", 10 << 30, True, gpu_bytes=32 << 30, gpu_count=4)
+    big = models.classify(hub_config(), "r", "r", 52 << 30, True, gpu_bytes=32 << 30, gpu_count=4)
+    assert sorted(small.details["fit_tokens"]) == ["1", "2", "3", "4"]
+    assert big.details["fit_tokens"]["1"] < 1024 <= big.details["fit_tokens"]["2"]
+    assert big.details["fits"] == [2, 3, 4]
+    assert small.details["fit_tokens"]["4"] >= small.details["fit_tokens"]["1"] > 0
+    assert models.classify(hub_config(), "r", "r", 10 << 30, True).details["fit_tokens"] is None
+
+
+def test_every_catalog_entry_has_a_tab_a_model_and_a_label():
+    """Each recommended build, drafter and loop adapter names a tab of CATALOG_TABS, its model and a label; each tab
+    has builds; within a model, the official checkpoint comes before its GGUF builds; keys are unique."""
+    tabs = [t["tab"] for t in models.CATALOG_TABS]
+    every = models.RECOMMENDED + models.RECOMMENDED_DRAFTERS + models.RECOMMENDED_ADAPTERS
+    assert all(r["tab"] in tabs and r["model"] and r["label"] for r in every)
+    assert len({r["key"] for r in every}) == len(every)
+    assert {r["tab"] for r in models.RECOMMENDED} == set(tabs)
+    for model in {r["model"] for r in models.RECOMMENDED}:
+        builds = [r for r in models.RECOMMENDED if r["model"] == model]
+        firsts = [i for i, r in enumerate(builds) if not r["variant"]]
+        assert not firsts or firsts[0] == 0, model
+    assert {r["model"] for r in models.RECOMMENDED_DRAFTERS} <= {r["model"] for r in models.RECOMMENDED}
+
+
+def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_entry(monkeypatch, tmp_path):
+    """openbmb's MiniCPM5-2B GGUF card names no base model: the check reads the configuration of the base model
+    that its catalog entry names."""
+    import huggingface_hub
+
+    entry = next(r for r in models.RECOMMENDED if r.get("base"))
+    asked = []
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            asked.append(repo)
+            names = {entry["repo"]: [f"x-{entry['variant']}.gguf"], entry["base"]: ["config.json"]}[repo]
+            return type("I", (), {"siblings": [type("S", (), {"rfilename": n, "size": 10})() for n in names],
+                                  "card_data": None})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            if path == f"{entry['base']}/config.json":
+                return json.dumps(hub_config())
+            raise FileNotFoundError(path)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "_remote_headers", lambda fs, paths, tell: {p: ValueError("x") for p in paths})
+    info = models.check_remote(entry["repo"], only=entry["variant"])
+    assert info.details["base_model"] == entry["base"]
+    assert not any("base model" in r for r in info.reasons)
+
+
+def test_the_default_drafter_follows_the_family_order_and_the_paired_models():
+    """MTP first for a family that lists it first; a DSpark drafter that fits a MiniCPM5 model; a drafter with
+    default_with is the default only for the models that it names; no drafter: None."""
+    def target(path, name, family_order, mtp=False):
+        return models.ModelInfo(path, name, "target", True, 1, [], {"drafter_order": family_order, "mtp": mtp})
+
+    def drafter(path, method, targets, default_with=None):
+        return models.ModelInfo(path, path, "drafter", True, 1, [],
+                                {"method": method, "targets": targets, "default_with": default_with})
+
+    nano = target("/n", "mistralai/Nano", ["MTP", "DFlash2", "DSpark"], mtp=True)
+    cpm = target("/c", "openbmb/MiniCPM5", ["DSpark", "DFlash2", "MTP"])
+    qwen = target("/q", "other/Qwen4", ["DFlash2", "DSpark", "MTP"], mtp=True)
+    paired = drafter("/d", "DFlash2", ["/q"], default_with=("RadixArk/Qwen4-35B-A3B-NVFP4",))
+    found = [nano, cpm, qwen, drafter("/s", "DSpark", ["/c"]), paired]
+    assert models.default_drafter(nano, found) == "mtp"
+    assert models.default_drafter(cpm, found) == "/s"
+    assert models.default_drafter(qwen, found) == "mtp"
+    assert models.default_drafter(target("/x", "x", ["DSpark"]), found) is None
+
+
+def test_the_plan_of_each_gpu_count(cache, tmp_path):
+    """MiniCPM5 BF16: one GPU holds less than one full request, two hold several; Inkling does not split over 3
+    GPUs; Nano does not fit one GPU; the rows go up to the machine's GPU count."""
+    cpm, inkling, nano = skeleton(MINICPM5, cache), skeleton(INKLING, cache), skeleton(NANO, cache)
+    inv = fake_inventory()
+    rows = planner.count_plans(str(cpm), None, inv)
+    assert [r["gpus"] for r in rows] == [1, 2, 3, 4]
+    assert rows[0]["state"] == "tight" and rows[0]["tokens"] < rows[0]["max_len"]
+    assert rows[1]["state"] == "yes" and rows[1]["tokens"] > rows[1]["max_len"] and rows[1]["source"] == "estimate"
+    assert rows[3]["tokens"] > rows[1]["tokens"]
+    split = planner.count_plans(str(inkling), None, inv)
+    assert split[2]["state"] == "split" and "3 GPUs" in split[2]["note"]
+    no = planner.count_plans(str(nano), "mtp", fake_inventory(2))
+    assert len(no) == 2 and no[0]["state"] == "no" and "no room" in no[0]["note"]
+    assert planner.count_plans(str(tmp_path / "none"), None, inv)[0]["state"] == "no"
+
+
+def test_a_model_whose_experts_can_stay_in_host_memory_shows_the_share_that_fits(monkeypatch, cache):
+    """A count whose GPUs do not hold the model, but hold it with a share of the experts in host memory, is "ram"
+    with that share."""
+    cpm = skeleton(MINICPM5, cache)
+    real = planner.plan
+
+    def plan(s, *a, **k):
+        p = real(s, *a, **k)
+        if not s.expert_offload:
+            p = {**p, "ok": False, "errors": ["the GPUs have no room left for a KV cache with these settings"]}
+        return p
+
+    monkeypatch.setattr(planner, "plan", plan)
+    monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: True)
+    rows = planner.count_plans(str(cpm), None, fake_inventory(1))
+    assert rows[0]["state"] == "ram" and rows[0]["offload"] == planner.OFFLOAD_TRIES[0]
+    assert "25%" in rows[0]["note"]
+
+
+def test_remote_rows_say_why_a_count_does_not_fit():
+    """remote_counts: a GGUF variant's estimate per GPU count; a missing variant and a failed check say why."""
+    info = models.ModelInfo("o/g", "o/g", "gguf", True, 1, [], {
+        "max_context": 100_000, "gpu_counts": [1, 2, 4],
+        "variants": [{"name": "Q8_0", "reasons": [], "fit_tokens": {"1": 50_000, "2": 900_000, "4": 2_000_000}}]})
+    rows = models.remote_counts(info, "Q8_0", 4)
+    assert [r["state"] for r in rows] == ["tight", "yes", "split", "yes"]
+    assert rows[1]["tokens"] == 900_000 and rows[2]["note"] == "the model does not split over 3 GPUs"
+    assert models.remote_counts(info, "Q2_K", 2)[0]["note"] == "the repository has no variant Q2_K"
+    bad = models.ModelInfo("o/m", "o/m", "target", False, 1, ["architecture X is not supported"], {})
+    assert models.remote_counts(bad, None, 1)[0] == {"gpus": 1, "tokens": None, "max_len": None,
+                                                     "source": "estimate", "offload": 0.0, "state": "no",
+                                                     "note": "architecture X is not supported"}
+
+
+def test_search_hints_tell_the_family_and_the_format():
+    """GGUF of an architecture that seventy reads: likely; MLX: not likely; an unknown architecture: not likely;
+    no facts: the check decides."""
+    gguf = models.search_hint(["gguf"], None, "minicpm5_moe")
+    assert gguf == {"format": "gguf", "family": "MiniCPM5", "likely": True}
+    mlx = models.search_hint(["mlx", "safetensors"], "Inkling2LoopForConditionalGeneration", None)
+    assert mlx["format"] == "MLX" and mlx["likely"] is False and mlx["family"] == "Inkling 2"
+    assert models.search_hint(["safetensors"], "BertModel", None)["likely"] is False
+    assert models.search_hint(["safetensors"], "MiniCPM5MoEForCausalLM", None)["likely"] is True
+    assert models.search_hint([], None, None) == {"format": None, "family": None, "likely": None}
+    assert models.search_hint(["gguf"], None, "gpt2")["likely"] is False
+    assert models.search_hint(["safetensors"], "MiniCPM5MoEForCausalLM", None, "mlx")["format"] == "MLX"
+    assert models.search_hint(["safetensors"], "Qwen3DSparkModel", None) == {"format": "safetensors",
+                                                                             "family": "DSpark drafter", "likely": True}
+
+
+class SearchApi:
+    """HfApi.list_models of a stand-in Hub; it keeps the endpoint and the arguments of each call."""
+
+    calls: list = []
+
+    def __init__(self, endpoint=None, token=None):
+        self.endpoint = endpoint
+
+    def list_models(self, **kw):
+        SearchApi.calls.append((self.endpoint, kw))
+
+        def model(repo, pipeline, config=None, gguf=None, tags=()):
+            return type("M", (), {"id": repo, "downloads": 5, "likes": 1, "pipeline_tag": pipeline,
+                                  "last_modified": datetime(2026, 12, 1, tzinfo=timezone.utc), "config": config,
+                                  "gguf": gguf, "safetensors": None, "tags": list(tags)})()
+
+        return [model("o/a-GGUF", "text-generation", gguf={"architecture": "minicpm5_moe"}, tags=["gguf"]),
+                model("o/embed", "feature-extraction"),
+                model("o/b", "text-generation", config={"architectures": ["MiniCPM5MoEForCausalLM"]},
+                      tags=["safetensors"])]
+
+
+def test_hub_search_goes_through_the_download_endpoint(tmp_path, monkeypatch):
+    """The search uses the panel's download endpoint, leaves out models that do not make text, and refuses a
+    query of one character."""
+    import huggingface_hub
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", SearchApi)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    SearchApi.calls.clear()
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+        c.post("/api/prefs", json={"hf_endpoint": "http://mirror.invalid"})
+        r = c.get("/api/hub/search", params={"q": "MiniCPM5"})
+        assert r.status_code == 200 and r.json()["endpoint"] == "http://mirror.invalid"
+        assert [x["repo"] for x in r.json()["results"]] == ["o/a-GGUF", "o/b"]
+        assert r.json()["results"][0]["likely"] is True and r.json()["results"][0]["modified"].startswith("2026-12")
+        assert SearchApi.calls[-1][0] == "http://mirror.invalid"
+        assert SearchApi.calls[-1][1]["search"] == "MiniCPM5" and SearchApi.calls[-1][1]["sort"] == "downloads"
+        assert c.get("/api/hub/search", params={"q": "M"}).status_code == 400
+        assert c.get("/api/hub/search", params={"q": "MiniCPM5", "sort": "size"}).status_code == 400
+
+
+def test_a_folder_is_checked_before_it_is_added(cache, tmp_path, monkeypatch):
+    """The check names the models of a checkpoint folder or of its subfolders, a folder already on the page, an
+    empty folder, a folder of GGUF files without a configuration, a file and a path that does not exist."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    cpm = skeleton(MINICPM5, cache)
+    spark = skeleton(DSPARK, cache)
+    shelf = tmp_path / "shelf"
+    shelf.mkdir()
+    (shelf / "cpm").symlink_to(cpm, target_is_directory=True)
+    (shelf / "spark").symlink_to(spark, target_is_directory=True)
+    (shelf / "notes").mkdir()
+    one = models.check_folder(str(shelf), 32 << 30, 4)
+    assert one["state"] == "ok" and [m["kind"] for m in one["models"]] == ["target", "drafter"]
+    assert one["models"][1]["details"]["targets"] == [str(shelf / "cpm")]
+    assert models.check_folder(str(shelf / "cpm"), 32 << 30, 4)["models"][0]["name"] == "cpm"
+    assert models.check_folder(str(shelf), 0, 0, [str(shelf)])["state"] == "added"
+    assert models.check_folder(str(shelf / "cpm"), 0, 0, [str(shelf)])["state"] == "added"
+    assert models.check_folder(str(cache), 0, 0)["state"] == "added"
+    assert models.check_folder(str(shelf / "notes"))["state"] == "empty"
+    ggufs = tmp_path / "ggufs"
+    (ggufs / "q4").mkdir(parents=True)
+    (ggufs / "q4" / "m-Q4_K_M.gguf").write_bytes(b"GGUF")
+    empty = models.check_folder(str(ggufs))
+    assert empty["state"] == "empty" and "GGUF files" in empty["reasons"][0]
+    assert models.check_folder(str(ggufs / "q4" / "m-Q4_K_M.gguf"))["state"] == "file"
+    assert models.check_folder(str(tmp_path / "gone"))["state"] == "missing"
+    assert "full path" in models.check_folder("relative/path")["reasons"][0]
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+        r = c.post("/api/models/check-folder", json={"path": str(shelf)}).json()
+        assert r["state"] == "ok" and 2 in r["models"][0]["details"]["fits"]
+        c.post("/api/prefs", json={"model_dirs": [str(shelf)]})
+        assert c.post("/api/models/check-folder", json={"path": str(shelf)}).json()["state"] == "added"
+
+
+def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, monkeypatch):
+    """GET /api/catalog: the tabs, the entries with what this machine has, and for a build that is not on the
+    machine its GPU columns from the shipped facts (none for a build without facts); POST /api/models/plans: the
+    rows of each installed model with its default drafter."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    skeleton(MINICPM5, cache)
+    skeleton(DSPARK, cache)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+        cat = c.get("/api/catalog").json()
+        assert [t["tab"] for t in cat["tabs"]] == ["qwen", "nano", "inkling", "minicpm5"]
+        by_key = {e["key"]: e for e in cat["entries"]}
+        mine = by_key["minicpm5-15b"]
+        assert mine["installed"] and mine["tab"] == "minicpm5" and mine["label"] and mine["rows"] is None
+        q4 = by_key["minicpm5-15b-q4"]
+        assert not q4["installed"] and [r["state"] for r in q4["rows"]] == ["yes"] * 4
+        assert q4["rows"][0]["source"] == "catalog" and q4["rows"][0]["tokens"] > 1_000_000
+        nano = by_key["nano"]
+        assert nano["rows"][0]["state"] == "no" and nano["rows"][3]["state"] == "yes"
+        assert by_key["35b-a3b"]["rows"] is None
+        path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
+        plans = c.post("/api/models/plans", json={"paths": [path, "/elsewhere"]}).json()
+        assert plans[path]["draft_model"].endswith("abc") and "DSpark" in plans[path]["draft_model"]
+        assert [r["state"] for r in plans[path]["rows"]][:2] == ["tight", "yes"]
+        assert "error" in plans["/elsewhere"]
+
+
+def test_the_recommended_and_installed_tabs_make_no_network_request(cache, tmp_path, monkeypatch):
+    """Everything that the Models and Start pages ask for on their own (the catalog, the models, the plans, the
+    inventory, the downloads, the settings, the Guided choices) works with every network request refused and no
+    Hugging Face client made; the page scripts ask the Hub only from what a user clicks (Check, Search, Download)."""
+    import re
+    import socket
+
+    import huggingface_hub
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    skeleton(MINICPM5, cache)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+
+    def refuse(*a, **k):
+        raise AssertionError("a network request while the page renders")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    for name in ("HfApi", "HfFileSystem", "hf_hub_download", "snapshot_download"):
+        monkeypatch.setattr(huggingface_hub, name, refuse)
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+        listed = c.get("/api/models").json()
+        path = next(m["path"] for m in listed if m["name"] == MINICPM5)
+        for r in (c.get("/api/catalog"), c.get("/api/inventory"), c.get("/api/downloads"), c.get("/api/prefs"),
+                  c.post("/api/models/plans", json={"paths": [path]}),
+                  c.post("/api/guided", json={"profile": {"model": path}})):
+            assert r.status_code == 200
+        assert any(e["rows"] for e in c.get("/api/catalog").json()["entries"])
+    web = Path(models.__file__).parent / "webui"
+    js = "\n".join(f.read_text() for f in web.glob("*.js"))
+    assert "fit-remote" not in js
+    hub = re.findall(r'api\(`?"?(/api/(?:models/check-remote|hub/search))', js)
+    assert len(hub) == 2
+    for fn in ("runCheck", "runSearch", "startDownload"):
+        callers = re.findall(rf"[^\n]*\b{fn}\(", js)
+        assert all("function" in line or "onclick" in line or "onkeydown" in line or "=>" in line for line in callers)
+
+
+class BrokenSearchApi(SearchApi):
+    """A download source whose search answers with something that is not JSON (a mirror without search)."""
+
+    def list_models(self, **kw):
+        SearchApi.calls.append((self.endpoint, kw))
+        raise json.JSONDecodeError("Expecting value", "<html>", 0)
+
+
+def test_a_source_without_search_gets_a_message_and_the_public_hub_fallback(tmp_path, monkeypatch):
+    """A search answer that is not JSON gives "this download source does not support search" (no exception, one
+    request); public=true searches the public Hub; a short query is still refused."""
+    import huggingface_hub
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", BrokenSearchApi)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    SearchApi.calls.clear()
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+        c.post("/api/prefs", json={"hf_endpoint": "http://mirror.invalid"})
+        r = c.get("/api/hub/search", params={"q": "MiniCPM5"})
+        assert r.status_code == 200 and r.json()["unsupported"] and r.json()["results"] == []
+        assert r.json()["error"] == "this download source does not support search" and not r.json()["public"]
+        assert len(SearchApi.calls) == 1
+        monkeypatch.setattr(huggingface_hub, "HfApi", SearchApi)
+        r = c.get("/api/hub/search", params={"q": "MiniCPM5", "public": "true"})
+        assert r.json()["public"] and SearchApi.calls[-1][0] is None and r.json()["results"]
+
+
+def test_hub_errors_read_as_plain_words():
+    """A status, an answer that is not JSON and a connection error each give a short message."""
+    class Response:
+        status_code, reason_phrase = 503, "Service Unavailable"
+
+    class HubError(Exception):
+        response = Response()
+
+    assert models.hub_error(HubError()) == "the download source answered 503 Service Unavailable"
+    assert "not JSON" in models.hub_error(json.JSONDecodeError("x", "y", 0))
+    assert models.hub_error(ConnectionRefusedError()) == "the download source cannot be reached"
+    assert models.search_unsupported(json.JSONDecodeError("x", "y", 0))
+    Response.status_code = 404
+    assert models.search_unsupported(HubError()) and not models.search_unsupported(RuntimeError())
+
+
+def test_a_gguf_check_reads_no_header_until_one_variant_is_chosen(monkeypatch):
+    """A check of a GGUF repository with no variant chosen lists the variants from the file names and sizes and
+    reads no file header (a caching mirror turns each range read into a full download); with one variant chosen it
+    reads the headers of that variant's shards only."""
+    import huggingface_hub
+
+    names = {"m-Q4_K_M.gguf": 400, "Q8_0/m-Q8_0-00001-of-00002.gguf": 500, "Q8_0/m-Q8_0-00002-of-00002.gguf": 500,
+             "mmproj-F16.gguf": 50}
+    read = []
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            if repo == "o/base":
+                return type("I", (), {"siblings": [type("S", (), {"rfilename": "config.json", "size": 2})()],
+                                      "card_data": None})()
+            siblings = [type("S", (), {"rfilename": n, "size": z})() for n, z in names.items()]
+            card = type("C", (), {"base_model": "o/base"})()
+            return type("I", (), {"siblings": siblings, "card_data": card, "gguf": {"architecture": "minicpm5_moe"},
+                                  "sha": "f" * 40})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            if path == "o/base/config.json":
+                return json.dumps(hub_config())
+            raise FileNotFoundError(path)
+
+    def headers(fs, paths, tell):
+        read.extend(paths)
+        return {p: ValueError("no header in this test") for p in paths}
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "_remote_headers", headers)
+    listed = models.check_remote("o/m-GGUF", gpu_bytes=32 << 30, gpu_count=4)
+    assert read == [] and {v["name"] for v in listed.details["variants"]} == {"Q4_K_M", "Q8_0"}
+    q8 = next(v for v in listed.details["variants"] if v["name"] == "Q8_0")
+    assert q8["size"] == 1000 and q8["fits"] and not q8["reasons"] and listed.details["revision"] == "f" * 40
+    models.check_remote("o/m-GGUF", only="Q8_0")
+    assert sorted(read) == ["o/m-GGUF/Q8_0/m-Q8_0-00001-of-00002.gguf", "o/m-GGUF/Q8_0/m-Q8_0-00002-of-00002.gguf"]
+
+
+def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, monkeypatch):
+    """POST /api/plan with "probe": false starts no probe; with "ladder" it gives the KV cache tokens of each stream
+    count; the same request again gets the kept answer (no new plan). POST /api/probe starts the probe."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    skeleton(MINICPM5, cache)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    monkeypatch.setattr(hardware, "busy_gpus", lambda: set())
+    runs, plans = [], []
+    monkeypatch.setattr(planner.Probes, "run", lambda self, *a: runs.append(a))
+    real = planner.plan
+    monkeypatch.setattr(planner, "plan", lambda *a, **k: plans.append(1) or real(*a, **k))
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+        path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
+        body = {"model": path, "gpus": [0, 1], "probe": False, "ladder": [1, 2, 8]}
+        p = c.post("/api/plan", json=body).json()
+        assert runs == [] and set(p["ladder"]) == {"1", "2", "8"} and all(v > 0 for v in p["ladder"].values())
+        count = len(plans)
+        assert c.post("/api/plan", json=body).json()["kv_tokens"] == p["kv_tokens"] and len(plans) == count
+        assert c.post("/api/probe", json={"model": path, "gpus": [0, 1]}).json()["probe"] == "running" and runs

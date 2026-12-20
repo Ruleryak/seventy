@@ -51,14 +51,16 @@ def store() -> dist.Store:
 
 
 def shutdown() -> None:
-    """Tear the process group down. Call it on every rank, after dropping CUDA graphs that contain collectives."""
+    """Tear the process group down. Call it on every rank, after dropping CUDA graphs that contain collectives. Only
+    an NCCL group waits for the GPU first: a CPU (gloo) group does not touch CUDA, also when an earlier user of the
+    process left CUDA in an error state."""
     global _store
     _store = None
     if dist.is_initialized():
         import gc
 
         gc.collect()
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
+        if dist.get_backend() == "nccl" and torch.cuda.is_available() and torch.cuda.is_initialized():
             torch.cuda.synchronize()
         dist.destroy_process_group()
 

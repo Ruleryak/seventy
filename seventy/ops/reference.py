@@ -146,6 +146,22 @@ def paged_attention(
     return out
 
 
+
+def dense_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, lengths: list[int] | None = None,
+                    scale: float | None = None) -> torch.Tensor:
+    """Attention without a causal mask of q, k, v [heads, n, D] (FP32 math, output in q's dtype). lengths splits the
+    n tokens into consecutive sequences that attend only to themselves (block-diagonal); None is one sequence."""
+    n, d = q.shape[1], q.shape[2]
+    scale = d ** -0.5 if scale is None else scale
+    out = torch.empty_like(q)
+    start = 0
+    for length in lengths or [n]:
+        sl = slice(start, start + length)
+        scores = torch.einsum("hqd,hkd->hqk", q[:, sl].float(), k[:, sl].float()) * scale
+        out[:, sl] = torch.einsum("hqk,hkd->hqd", torch.softmax(scores, dim=-1), v[:, sl].float()).to(q.dtype)
+        start += length
+    return out
+
 def causal_conv1d(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -277,3 +293,15 @@ def gated_delta_rule(
             S = torch.exp(last)[:, :, None] * S + (K * torch.exp(last - G)[:, :, None]).transpose(1, 2) @ U
         state[slot] = S
     return out
+
+
+def vocab_chunk_sums(x: torch.Tensor, top: torch.Tensor, temp: torch.Tensor, min_p: torch.Tensor,
+                     chunk: int) -> torch.Tensor:
+    """For each chunk of each row of FP32 logits x [rows, n]: the sum of e = exp((x - top) / temp) over its elements
+    with e >= min_p. top, temp, min_p [rows]; rows with temp <= 0 give zeros."""
+    rows, n = x.shape
+    safe = torch.where(temp > 0, temp, torch.ones_like(temp))
+    e = torch.exp((x.float() - top[:, None]) / safe[:, None])
+    e = torch.where((e >= min_p[:, None]) & (temp[:, None] > 0), e, torch.zeros_like(e))
+    pad = -n % chunk
+    return torch.nn.functional.pad(e, (0, pad)).view(rows, -1, chunk).sum(-1)

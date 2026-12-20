@@ -1,0 +1,217 @@
+"""The minicpm5 family: MiniCPM5 mixture-of-experts models (openbmb/MiniCPM5-15B-A2.5B, model_type minicpm5_moe).
+
+Every layer is gated grouped-query attention (the query projection gives a query and a gate per head, RoPE on the
+whole head, no query or key norm) and an MLP: dense in the first layers (mlp_layer_types, or first_k_dense_replace),
+else a mixture of experts with a sigmoid router (an expert bias for the choice, the picked scores renormalized and
+scaled by routed_scaling_factor) and an ungated shared expert. The cache is one KV cache per layer.
+
+The configuration follows transformers' MiniCPM5MoeConfig (Apache-2.0, models/minicpm5_moe)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from . import CacheLayout, ChatSetup, Family, KVSpec, LayerCache
+
+ARCHITECTURES = ("MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM")
+MODEL_TYPES = ("minicpm5_moe",)
+HEAD_DIMS = (128,)
+"""The attention head sizes of the CUDA kernels for this family (csrc/attention_hd.cu)."""
+
+
+@dataclass(frozen=True)
+class MiniCPM5Config:
+    """The MiniCPM5 parts of the text config (TextConfig.family_config): the layers with a dense MLP, the router's
+    scale and groups, the shared experts (their width is TextConfig.shared_expert_intermediate_size), and whether
+    the attention has a gate (the dense Llama models of the llama family have none)."""
+
+    dense_layers: tuple[int, ...]
+    routed_scaling_factor: float
+    n_group: int = 1
+    topk_group: int = 1
+    shared_experts: int = 1
+    gated_attention: bool = True
+
+
+def _rope(raw: dict, reasons: list[str]) -> dict:
+    """The rotary fields of TextConfig from a config (default or YaRN rope)."""
+    from ..config import yarn_attention_factor
+
+    rope = raw.get("rope_parameters") or raw.get("rope_scaling") or {}
+    kind = rope.get("rope_type", rope.get("type", "default"))
+    theta = rope.get("rope_theta", raw.get("rope_theta"))
+    if theta is None:
+        reasons.append("the config has no rope_theta")
+        theta = 0.0
+    head_dim = int(raw.get("head_dim") or raw.get("hidden_size", 0) // max(1, raw.get("num_attention_heads", 1)))
+    factor = float(rope.get("partial_rotary_factor", raw.get("partial_rotary_factor", 1.0)))
+    rotary = int(round(head_dim * factor))
+    if rotary <= 0 or rotary % 2 or rotary > head_dim:
+        reasons.append(f"partial_rotary_factor {factor} does not give an even rotary size for head_dim {head_dim}")
+        rotary = head_dim
+    out = dict(rotary_dim=rotary, rope_theta=float(theta), mrope_section=(rotary // 2, 0, 0))
+    if kind == "yarn":
+        yarn_f = float(rope.get("factor") or 0)
+        original = int(rope.get("original_max_position_embeddings") or raw.get("max_position_embeddings") or 0)
+        if yarn_f < 1 or original <= 0:
+            reasons.append("the YaRN rope parameters need a factor of at least 1 and the original length")
+        attention = rope.get("attention_factor")
+        if attention is None:
+            attention = yarn_attention_factor(yarn_f, rope.get("mscale"), rope.get("mscale_all_dim"))
+        out.update(rope_type="yarn", rope_factor=yarn_f, rope_original_max=original,
+                   rope_attention_factor=float(attention), rope_beta_fast=float(rope.get("beta_fast") or 32),
+                   rope_beta_slow=float(rope.get("beta_slow") or 1), rope_truncate=bool(rope.get("truncate", True)))
+    elif kind != "default":
+        reasons.append(f"rope type {kind!r} is not supported (only default and yarn)")
+    return out
+
+
+def parse_minicpm5(raw: dict, path, generation: dict | None, yarn_factor: float | None):
+    """The ModelConfig of a MiniCPM5 MoE config.json."""
+    from ..config import ModelConfig, TextConfig, UnsupportedModel, _parse_quant, _token_ids, with_yarn
+
+    reasons: list[str] = []
+    architectures = raw.get("architectures") or []
+    architecture = architectures[0] if architectures else ""
+    if architecture not in ARCHITECTURES:
+        reasons.append(f"architecture {architecture or '(none)'} is not a MiniCPM5 MoE architecture")
+    if yarn_factor:
+        if yarn_factor < 1:
+            reasons.append(f"the YaRN factor {yarn_factor} is below 1")
+        raw = with_yarn(raw, yarn_factor)
+
+    def need(key: str, kind=int):
+        value = raw.get(key)
+        if value is None:
+            reasons.append(f"the config has no {key}")
+            return kind()
+        return kind(value)
+
+    layers = need("num_hidden_layers")
+    heads, kv_heads = need("num_attention_heads"), need("num_key_value_heads")
+    hidden = need("hidden_size")
+    head_dim = int(raw.get("head_dim") or (hidden // heads if heads else 0))
+    if kv_heads and heads % kv_heads:
+        reasons.append(f"{heads} attention heads are not a multiple of {kv_heads} KV heads")
+    if raw.get("hidden_act", "silu") != "silu":
+        reasons.append(f"hidden_act {raw.get('hidden_act')!r} is not supported (only silu)")
+    if raw.get("use_gated_attention", True) is False:
+        reasons.append("MiniCPM5 MoE without gated attention is not supported")
+    if raw.get("attention_bias", False):
+        reasons.append("attention bias is not supported")
+    if raw.get("scoring_func", "sigmoid") != "sigmoid":
+        reasons.append(f"router scoring {raw.get('scoring_func')!r} is not supported (only sigmoid)")
+    kinds = raw.get("mlp_layer_types")
+    if kinds is None:
+        dense = int(raw.get("first_k_dense_replace", 1))
+        kinds = ["dense" if i < dense else "sparse" for i in range(layers)]
+    if len(kinds) != layers or set(kinds) - {"dense", "sparse"}:
+        reasons.append(f"mlp_layer_types {kinds} do not give dense or sparse for each of {layers} layers")
+    experts = int(raw["num_experts"]) if raw.get("num_experts") else need("n_routed_experts")
+    top_k = need("num_experts_per_tok")
+    if not 0 < top_k <= experts:
+        reasons.append(f"num_experts_per_tok {top_k} is not between 1 and {experts}")
+    n_group, topk_group = int(raw.get("n_group") or 1), int(raw.get("topk_group") or 1)
+    if n_group < 1 or experts % n_group or not 1 <= topk_group <= n_group:
+        reasons.append(f"router groups n_group {n_group}, topk_group {topk_group} do not fit {experts} experts")
+    shared = int(raw.get("n_shared_experts", 1) or 0)
+    if shared < 1:
+        reasons.append("MiniCPM5 MoE without a shared expert is not supported")
+    eos = _token_ids(raw.get("eos_token_id"))
+    if generation:
+        eos = tuple(dict.fromkeys(eos + _token_ids(generation.get("eos_token_id"))))
+    width = need("moe_intermediate_size")
+    sub = MiniCPM5Config(dense_layers=tuple(i for i, k in enumerate(kinds) if k == "dense"),
+                         routed_scaling_factor=float(raw.get("routed_scaling_factor", 1.0)), n_group=n_group,
+                         topk_group=topk_group, shared_experts=shared)
+    text = TextConfig(
+        hidden_size=hidden, intermediate_size=need("intermediate_size"), num_layers=layers,
+        layer_types=("full_attention",) * layers, vocab_size=need("vocab_size"),
+        rms_norm_eps=need("rms_norm_eps", float), num_heads=heads, num_kv_heads=kv_heads, head_dim=head_dim,
+        max_position_embeddings=need("max_position_embeddings"),
+        tie_word_embeddings=bool(raw.get("tie_word_embeddings", False)), eos_token_ids=eos,
+        num_experts=experts, experts_per_token=top_k, moe_intermediate_size=width,
+        shared_expert_intermediate_size=width * shared, norm_topk_prob=bool(raw.get("norm_topk_prob", True)),
+        family="minicpm5", family_config=sub, **_rope(raw, reasons))
+    dtype = raw.get("dtype") or raw.get("torch_dtype")
+    quant = _parse_quant(raw.get("quantization_config"), dtype, reasons)
+    if reasons:
+        raise UnsupportedModel(reasons)
+    return ModelConfig(path=path, architecture=architecture, text=text, vision=None, quant=quant, image_token_id=None,
+                       video_token_id=None, vision_start_token_id=None, vision_end_token_id=None)
+
+
+class MiniCPM5Family(Family):
+    """The minicpm5 family (module docstring)."""
+
+    name = "minicpm5"
+    title = "MiniCPM5"
+    architectures = ARCHITECTURES
+    model_types = MODEL_TYPES
+    gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}
+
+    def parse(self, raw, path, generation, yarn_factor):
+        """parse_minicpm5."""
+        return parse_minicpm5(raw, path, generation, yarn_factor)
+
+    def kernel_problems(self, cfg) -> list[str]:
+        """The attention kernels of this family take heads of HEAD_DIMS."""
+        d = cfg.text.head_dim
+        if d not in HEAD_DIMS:
+            return [f"attention head size {d} is not supported (the kernels take {', '.join(map(str, HEAD_DIMS))})"]
+        return []
+
+    def text_model(self, cfg) -> type:
+        """MiniCPM5TextModel."""
+        from ..model.minicpm5 import MiniCPM5TextModel
+
+        return MiniCPM5TextModel
+
+    def cache_layout(self, text, tp=1, rank=None, extra_attention_layers=(), kv_split=1, device_type="cuda"):
+        """One KV cache ("attn") of this rank's KV heads per layer."""
+        from ..split import head_split, max_head_split
+
+        if rank is None:
+            kv_heads = max_head_split(text.num_heads, text.num_kv_heads, tp)[0]
+        else:
+            kv_heads = head_split(text.num_heads, text.num_kv_heads, rank, tp).num_kv
+        indices = tuple(text.attention_layers) + tuple(extra_attention_layers)
+        return CacheLayout(tuple(LayerCache(i, kv=(KVSpec("attn", kv_heads, text.head_dim, split=kv_split),))
+                                 for i in indices))
+
+    def bind_cache(self, cache) -> None:
+        """k, v, k_scale and v_scale per layer, as the attention layers read them."""
+        attn = cache.kv_groups["attn"]
+        cache.k, cache.v = attn.views("k"), attn.views("v")
+        cache.k_scale = attn.views("k_scale") if attn.k_scale is not None else {}
+        cache.v_scale = attn.views("v_scale") if attn.v_scale is not None else {}
+
+    def gguf_checkpoint(self, path):
+        """gguf_minicpm5.MiniCPM5GGUF."""
+        from ..gguf_minicpm5 import MiniCPM5GGUF
+
+        return MiniCPM5GGUF(path)
+
+    def chat(self, model_path, cfg) -> ChatSetup:
+        """The chat template of the folder (with its bos_token), the Qwen3 reasoning rule (<think> ... </think>) and
+        MiniCPM5's tool calls (seventy.api.minicpm5_chat)."""
+        from ..api.minicpm5_chat import chat_setup
+
+        return chat_setup(model_path)
+
+    def layer_kind(self, cfg, index: int) -> str:
+        """The layer's MLP for the probe: dense (the first layers) or moe; the attention is the same in every
+        layer."""
+        return "dense" if index in cfg.text.family_config.dense_layers else "moe"
+
+    def panel_details(self, cfg) -> dict:
+        """The dense layers; thinking on or off (enable_thinking), no preserve_thinking option in the template."""
+        sub = cfg.text.family_config
+        return {"dense_layers": list(sub.dense_layers), "thinking": "switch", "preserve": False}
+
+    def split_counts(self, cfg) -> list[tuple[str, int]]:
+        """Attention heads."""
+        return [("attention heads", cfg.text.num_heads)]
+
+
+FAMILY = MiniCPM5Family()

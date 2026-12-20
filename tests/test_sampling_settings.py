@@ -101,3 +101,19 @@ def test_engine_command_takes_a_thinking_budget_and_a_window(tmp_path, monkeypat
     assert got["cfg"].sampling == {"thinking_budget": 16384, "penalty_window": 64}
     assert cli.main(args + ["--thinking-budget", "-1"]) == 1
     assert cli.main(args + ["--penalty-window", "-5"]) == 1
+
+
+def test_engine_command_refuses_mtp_tokens_out_of_range(tmp_path, monkeypatch, capsys):
+    """--mtp-tokens takes 1 to 7 (as the panel): 0 or 8 stops the command with a message, before the engine starts
+    (the Inkling DSpark drafter cut 8 to 7 without one)."""
+    import seventy.__main__ as cli
+    from seventy.api import server
+    from test_panel import hub_config
+
+    (tmp_path / "config.json").write_text(json.dumps(hub_config()))
+    monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
+    monkeypatch.setattr(server, "run", lambda cfg, host, port: None)
+    args = ["engine", "--model", str(tmp_path), "--generation-config", "vllm", "--mtp-tokens"]
+    assert cli.main(args + ["8"]) == 1 and "1 to 7 tokens per step, not 8" in capsys.readouterr().err
+    assert cli.main(args + ["0"]) == 1
+    assert cli.main(args + ["7"]) == 0

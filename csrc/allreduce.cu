@@ -971,6 +971,225 @@ __global__ void __launch_bounds__(kPairDim) ar_attn_merge_kernel(ArContext ctx, 
   }
 }
 
+/*
+ * ar_nano_streams_kernel: the all-reduce of a branch output of Mistral 5 Nano (FP16 partial sums [rows, dim]) on the
+ * push protocol, one-shot (kOneShot, as ar_norm_push_one_kernel) or two-shot (as ar_norm_push_all_kernel), with the
+ * same FP32 sum in rank order rounded once to FP16; then, in the same block, the work of seventy_nano_streams
+ * (csrc/nano_streams.cu) on the row: the write of the sum into the 3 FP32 streams [rows, 3, dim] and up to two normed
+ * reads, in the arithmetic of that kernel. A block boundary of the model then takes one launch instead of two.
+ * kV vectors of 8 values per thread and at most kMaxThreads threads: rows of up to 4096 values take kV 1 with 512
+ * threads, so the epilogue's values fit in registers. With kLatent, the row also carries the FP32 latent sums of the
+ * routed experts (lat [rows, lw], lw <= dim / 2, after the FP16 values in the row's slot, FP32 words): they are
+ * summed in rank order without rounding and leave as rms_norm(sum) * lat_w in FP16 (lat_out), the arithmetic of
+ * moe_latent_norm_kernel (csrc/latent_moe.cu).
+ */
+template <bool kOneShot, int kV, int kMaxThreads, bool kLatent>
+__global__ void __launch_bounds__(kMaxThreads) ar_nano_streams_kernel(
+    ArContext ctx, const half *x, int rows, int dim, float *streams, const float *retention, const float *write,
+    const float *read1, const float *norm1, half *out1, const float *read2, const float *norm2, half *out2,
+    float eps, const float *lat, int lw, const float *lat_w, half *lat_out, float lat_eps) {
+  constexpr int kCount = 3;
+  __shared__ float scratch[32];
+  const int b = blockIdx.x;
+  const int nt = blockDim.x;
+  const uint32_t parity = ctx.push_epochs[b] & 1u;
+  const int64_t ps = push_slot_bytes(ctx.slot_bytes);
+  const int64_t p1 = push_p1_offset(ctx.world, ctx.slot_bytes) + parity * ctx.world * ps;
+  const int vec_per_row = dim / 8;
+  const int64_t slot_vecs = ps / static_cast<int64_t>(sizeof(uint4));
+  const int64_t row_off = static_cast<int64_t>(b) * vec_per_row;
+  const int64_t slot_off = static_cast<int64_t>(b) * (dim / 4);
+  const uint4 empty = make_uint4(kEmpty, kEmpty, kEmpty, kEmpty);
+  const int lvecs = kLatent ? lw / 4 : 0;
+  const bool lat_thread = kLatent && static_cast<int>(threadIdx.x) < lvecs;
+  float r[kV][8];
+  float4 ls = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (kOneShot) {
+    const uint4 *src = reinterpret_cast<const uint4 *>(x) + row_off;
+#pragma unroll
+    for (int j = 0; j < kV; ++j) {
+      const int i = threadIdx.x + j * nt;
+      if (i >= vec_per_row) break;
+      const uint4 v = escape(src[i]);
+      for (int p = 0; p < ctx.world; ++p)
+        st_vol(reinterpret_cast<uint4 *>(ctx.buffers[p] + p1) + ctx.rank * slot_vecs + slot_off + i, v);
+    }
+    if (lat_thread) {
+      const uint4 v = escape32(reinterpret_cast<const uint4 *>(lat + static_cast<int64_t>(b) * lw)[threadIdx.x]);
+      for (int p = 0; p < ctx.world; ++p)
+        st_vol(reinterpret_cast<uint4 *>(ctx.buffers[p] + p1) + ctx.rank * slot_vecs + slot_off + vec_per_row +
+                   threadIdx.x,
+               v);
+    }
+    uint4 *local = reinterpret_cast<uint4 *>(ctx.buffers[ctx.rank] + p1) + slot_off;
+#pragma unroll
+    for (int j = 0; j < kV; ++j) {
+      const int i = threadIdx.x + j * nt;
+      if (i >= vec_per_row) break;
+      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      for (int p = 0; p < ctx.world; ++p) {
+        float f[8];
+        unpack8(wait_full(local + p * slot_vecs + i, ctx), f);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[k] += f[k];
+      }
+      for (int p = 0; p < ctx.world; ++p) st_vol(local + p * slot_vecs + i, empty);
+      unpack8(pack8(acc), r[j]);
+    }
+    if (lat_thread) {
+      for (int p = 0; p < ctx.world; ++p) {
+        const uint4 w = wait_full32(local + p * slot_vecs + vec_per_row + threadIdx.x, ctx);
+        ls.x += __uint_as_float(w.x);
+        ls.y += __uint_as_float(w.y);
+        ls.z += __uint_as_float(w.z);
+        ls.w += __uint_as_float(w.w);
+      }
+      for (int p = 0; p < ctx.world; ++p) st_vol(local + p * slot_vecs + vec_per_row + threadIdx.x, empty);
+    }
+  } else {
+    const int64_t p2 = push_p2_offset(ctx.world, ctx.slot_bytes) + parity * 2 * ps;
+    const int per = (rows + ctx.world - 1) / ctx.world;
+    const int home = b / per;
+    {
+      const uint4 *src = reinterpret_cast<const uint4 *>(x) + row_off;
+      uint4 *dst = reinterpret_cast<uint4 *>(ctx.buffers[home] + p1) + ctx.rank * slot_vecs + slot_off;
+#pragma unroll
+      for (int j = 0; j < kV; ++j) {
+        const int i = threadIdx.x + j * nt;
+        if (i < vec_per_row) st_vol(dst + i, escape(src[i]));
+      }
+      if (lat_thread)
+        st_vol(dst + vec_per_row + threadIdx.x,
+               escape32(reinterpret_cast<const uint4 *>(lat + static_cast<int64_t>(b) * lw)[threadIdx.x]));
+    }
+    if (home == ctx.rank) {
+      uint4 *local = reinterpret_cast<uint4 *>(ctx.buffers[ctx.rank] + p1) + slot_off;
+#pragma unroll
+      for (int j = 0; j < kV; ++j) {
+        const int i = threadIdx.x + j * nt;
+        if (i >= vec_per_row) break;
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int p = 0; p < ctx.world; ++p) {
+          float f[8];
+          unpack8(wait_full(local + p * slot_vecs + i, ctx), f);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) acc[k] += f[k];
+        }
+        const uint4 sum16 = pack8(acc);
+        const uint4 s_esc = escape(sum16);
+        for (int p = 0; p < ctx.world; ++p) {
+          if (p == ctx.rank) continue;
+          st_vol(reinterpret_cast<uint4 *>(ctx.buffers[p] + p2) + slot_off + i, s_esc);
+        }
+        for (int p = 0; p < ctx.world; ++p) st_vol(local + p * slot_vecs + i, empty);
+        unpack8(sum16, r[j]);
+      }
+      if (lat_thread) {
+        for (int p = 0; p < ctx.world; ++p) {
+          const uint4 w = wait_full32(local + p * slot_vecs + vec_per_row + threadIdx.x, ctx);
+          ls.x += __uint_as_float(w.x);
+          ls.y += __uint_as_float(w.y);
+          ls.z += __uint_as_float(w.z);
+          ls.w += __uint_as_float(w.w);
+        }
+        const uint4 s_esc = escape32(make_uint4(__float_as_uint(ls.x), __float_as_uint(ls.y), __float_as_uint(ls.z),
+                                                __float_as_uint(ls.w)));
+        for (int p = 0; p < ctx.world; ++p) {
+          if (p == ctx.rank) continue;
+          st_vol(reinterpret_cast<uint4 *>(ctx.buffers[p] + p2) + slot_off + vec_per_row + threadIdx.x, s_esc);
+        }
+        for (int p = 0; p < ctx.world; ++p) st_vol(local + p * slot_vecs + vec_per_row + threadIdx.x, empty);
+      }
+    } else {
+      uint4 *g = reinterpret_cast<uint4 *>(ctx.buffers[ctx.rank] + p2) + slot_off;
+#pragma unroll
+      for (int j = 0; j < kV; ++j) {
+        const int i = threadIdx.x + j * nt;
+        if (i >= vec_per_row) break;
+        unpack8(wait_full(g + i, ctx), r[j]);
+        st_vol(g + i, empty);
+      }
+      if (lat_thread) {
+        const uint4 w = wait_full32(g + vec_per_row + threadIdx.x, ctx);
+        ls = make_float4(__uint_as_float(w.x), __uint_as_float(w.y), __uint_as_float(w.z), __uint_as_float(w.w));
+        st_vol(g + vec_per_row + threadIdx.x, empty);
+      }
+    }
+  }
+  float ret[kCount], wr[kCount], f1[kCount], f2[kCount];
+#pragma unroll
+  for (int s = 0; s < kCount; ++s) {
+    ret[s] = retention[s];
+    wr[s] = write[s];
+    f1[s] = read1[s];
+    f2[s] = read2 != nullptr ? read2[s] : 0.0f;
+  }
+  float *base = streams + static_cast<int64_t>(b) * kCount * dim;
+  float m1[kV][8], m2[kV][8];
+  float ss1 = 0.0f, ss2 = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kV; ++j) {
+    const int i = threadIdx.x + j * nt;
+    if (i >= vec_per_row) break;
+    float xs[kCount][8];
+#pragma unroll
+    for (int s = 0; s < kCount; ++s) {
+      const float4 *q = reinterpret_cast<const float4 *>(base + static_cast<int64_t>(s) * dim) + 2 * i;
+      const float4 a = q[0], c = q[1];
+      xs[s][0] = a.x; xs[s][1] = a.y; xs[s][2] = a.z; xs[s][3] = a.w;
+      xs[s][4] = c.x; xs[s][5] = c.y; xs[s][6] = c.z; xs[s][7] = c.w;
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      m1[j][k] = 0.0f;
+      m2[j][k] = 0.0f;
+#pragma unroll
+      for (int s = 0; s < kCount; ++s) {
+        const float v = fmaf(wr[s], r[j][k], xs[s][k] * ret[s]);
+        xs[s][k] = v;
+        m1[j][k] = fmaf(f1[s], v, m1[j][k]);
+        m2[j][k] = fmaf(f2[s], v, m2[j][k]);
+      }
+      ss1 = fmaf(m1[j][k], m1[j][k], ss1);
+      ss2 = fmaf(m2[j][k], m2[j][k], ss2);
+    }
+#pragma unroll
+    for (int s = 0; s < kCount; ++s) {
+      float4 *q = reinterpret_cast<float4 *>(base + static_cast<int64_t>(s) * dim) + 2 * i;
+      q[0] = make_float4(xs[s][0], xs[s][1], xs[s][2], xs[s][3]);
+      q[1] = make_float4(xs[s][4], xs[s][5], xs[s][6], xs[s][7]);
+    }
+  }
+  const float inv1 = rsqrtf(block_sum(ss1, scratch) / dim + eps);
+  const float inv2 = read2 != nullptr ? rsqrtf(block_sum(ss2, scratch) / dim + eps) : 0.0f;
+  if (kLatent) {
+    const float sq = lat_thread ? ls.x * ls.x + ls.y * ls.y + ls.z * ls.z + ls.w * ls.w : 0.0f;
+    const float inv_rms = 1.0f / sqrtf(block_sum(sq, scratch) / static_cast<float>(lw) + lat_eps);
+    if (lat_thread) {
+      const float4 w = reinterpret_cast<const float4 *>(lat_w)[threadIdx.x];
+      __half2 *dst = reinterpret_cast<__half2 *>(lat_out + static_cast<int64_t>(b) * lw) + 2 * threadIdx.x;
+      dst[0] = __floats2half2_rn(ls.x * inv_rms * w.x, ls.y * inv_rms * w.y);
+      dst[1] = __floats2half2_rn(ls.z * inv_rms * w.z, ls.w * inv_rms * w.w);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < kV; ++j) {
+    const int i = threadIdx.x + j * nt;
+    if (i >= vec_per_row) break;
+    float o[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) o[k] = m1[j][k] * inv1 * norm1[i * 8 + k];
+    reinterpret_cast<uint4 *>(out1)[row_off + i] = pack8(o);
+    if (read2 != nullptr) {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) o[k] = m2[j][k] * inv2 * norm2[i * 8 + k];
+      reinterpret_cast<uint4 *>(out2)[row_off + i] = pack8(o);
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) ctx.push_epochs[b] += 1;
+}
+
 }  // namespace
 }  // namespace seventy
 
@@ -1156,4 +1375,82 @@ SEVENTY_API int seventy_ar_attn_merge(void *ctx_ptr, void *out, const float *wor
                                                                    own0, own, peer, peer_own0);
   }
   return launch_status();
+}
+
+namespace seventy {
+namespace {
+
+template <bool kLatent>
+int launch_ar_nano_streams(ArContext *ctx, const half *x, int rows, int dim, float *streams, const float *retention,
+                           const float *write, const float *read1, const float *norm1, half *out1, const float *read2,
+                           const float *norm2, half *out2, float eps, const float *lat, int lw, const float *lat_w,
+                           half *lat_out, float lat_eps, cudaStream_t stream) {
+  int threads = (dim / 8 + 31) / 32 * 32;
+  if (threads > kThreads) threads = kThreads;
+  if (threads * kVecs < dim / 8) threads = kThreads;
+  if (kLatent && lw / 4 > threads) return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (dim / 8 <= 512) {
+    if (rows <= kOneShotRows)
+      ar_nano_streams_kernel<true, 1, 512, kLatent><<<rows, threads, 0, stream>>>(
+          *ctx, x, rows, dim, streams, retention, write, read1, norm1, out1, read2, norm2, out2, eps, lat, lw, lat_w,
+          lat_out, lat_eps);
+    else
+      ar_nano_streams_kernel<false, 1, 512, kLatent><<<rows, threads, 0, stream>>>(
+          *ctx, x, rows, dim, streams, retention, write, read1, norm1, out1, read2, norm2, out2, eps, lat, lw, lat_w,
+          lat_out, lat_eps);
+  } else if (rows <= kOneShotRows) {
+    ar_nano_streams_kernel<true, kVecs, kThreads, kLatent><<<rows, threads, 0, stream>>>(
+        *ctx, x, rows, dim, streams, retention, write, read1, norm1, out1, read2, norm2, out2, eps, lat, lw, lat_w,
+        lat_out, lat_eps);
+  } else {
+    ar_nano_streams_kernel<false, kVecs, kThreads, kLatent><<<rows, threads, 0, stream>>>(
+        *ctx, x, rows, dim, streams, retention, write, read1, norm1, out1, read2, norm2, out2, eps, lat, lw, lat_w,
+        lat_out, lat_eps);
+  }
+  return launch_status();
+}
+
+}  // namespace
+}  // namespace seventy
+
+SEVENTY_API int seventy_ar_nano_streams(void *ctx_ptr, const void *x, int rows, int dim, float *streams, int count,
+                                        const float *retention, const float *write, const float *read1,
+                                        const float *norm1, void *out1, const float *read2, const float *norm2,
+                                        void *out2, float eps, cudaStream_t stream) {
+  using namespace seventy;
+  auto *ctx = static_cast<ArContext *>(ctx_ptr);
+  if (ctx == nullptr || x == nullptr || streams == nullptr || retention == nullptr || write == nullptr ||
+      read1 == nullptr || norm1 == nullptr || out1 == nullptr || count != 3 || rows <= 0 || rows > kMaxBlocks ||
+      dim <= 0 || dim % 8 || dim / 8 > kThreads * kVecs || ctx->world < 2 ||
+      (read2 != nullptr && (norm2 == nullptr || out2 == nullptr)))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (static_cast<int64_t>(rows) * dim * static_cast<int64_t>(sizeof(float)) > push_slot_bytes(ctx->slot_bytes))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (!aligned(x, 16) || !aligned(streams, 16) || !aligned(out1, 16) || (out2 != nullptr && !aligned(out2, 16)))
+    return SEVENTY_ERR_MISALIGNED;
+  return launch_ar_nano_streams<false>(ctx, static_cast<const half *>(x), rows, dim, streams, retention, write, read1,
+                                       norm1, static_cast<half *>(out1), read2, norm2, static_cast<half *>(out2), eps,
+                                       nullptr, 0, nullptr, nullptr, 0.0f, stream);
+}
+
+SEVENTY_API int seventy_ar_nano_streams_latent(void *ctx_ptr, const void *x, int rows, int dim, float *streams,
+                                               int count, const float *retention, const float *write,
+                                               const float *read1, const float *norm1, void *out1, const float *lat,
+                                               int lw, const float *lat_w, void *lat_out, float lat_eps, float eps,
+                                               cudaStream_t stream) {
+  using namespace seventy;
+  auto *ctx = static_cast<ArContext *>(ctx_ptr);
+  if (ctx == nullptr || x == nullptr || streams == nullptr || retention == nullptr || write == nullptr ||
+      read1 == nullptr || norm1 == nullptr || out1 == nullptr || lat == nullptr || lat_w == nullptr ||
+      lat_out == nullptr || count != 3 || rows <= 0 || rows > kMaxBlocks || dim <= 0 || dim % 8 ||
+      dim / 8 > kThreads * kVecs || ctx->world < 2 || lw <= 0 || lw % 8 || lw > dim / 2)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (static_cast<int64_t>(rows) * dim * static_cast<int64_t>(sizeof(float)) > push_slot_bytes(ctx->slot_bytes))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (!aligned(x, 16) || !aligned(streams, 16) || !aligned(out1, 16) || !aligned(lat, 16) || !aligned(lat_w, 16) ||
+      !aligned(lat_out, 8))
+    return SEVENTY_ERR_MISALIGNED;
+  return launch_ar_nano_streams<true>(ctx, static_cast<const half *>(x), rows, dim, streams, retention, write, read1,
+                                      norm1, static_cast<half *>(out1), nullptr, nullptr, nullptr, eps, lat, lw, lat_w,
+                                      static_cast<half *>(lat_out), lat_eps, stream);
 }

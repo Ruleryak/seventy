@@ -64,6 +64,10 @@ class LoopSpec:
 
 @dataclass(frozen=True)
 class TextConfig:
+    """The text model's configuration: the fields that every part of the engine reads, the fields of the Qwen
+    families (Gated DeltaNet sizes, rotary sections, exp), and of other families their own sub-configuration
+    (family_config). family: the name of the model family (seventy.families)."""
+
     hidden_size: int
     intermediate_size: int
     num_layers: int
@@ -73,17 +77,17 @@ class TextConfig:
     num_heads: int
     num_kv_heads: int
     head_dim: int
-    rotary_dim: int
-    rope_theta: float
-    mrope_section: tuple[int, int, int]
-    gdn_k_heads: int
-    gdn_v_heads: int
-    gdn_k_dim: int
-    gdn_v_dim: int
-    conv_kernel: int
-    max_position_embeddings: int
-    tie_word_embeddings: bool
-    eos_token_ids: tuple[int, ...]
+    rotary_dim: int = 0
+    rope_theta: float = 0.0
+    mrope_section: tuple[int, int, int] = (0, 0, 0)
+    gdn_k_heads: int = 0
+    gdn_v_heads: int = 0
+    gdn_k_dim: int = 0
+    gdn_v_dim: int = 0
+    conv_kernel: int = 0
+    max_position_embeddings: int = 0
+    tie_word_embeddings: bool = False
+    eos_token_ids: tuple[int, ...] = ()
     num_experts: int = 0
     experts_per_token: int = 0
     moe_intermediate_size: int = 0
@@ -98,6 +102,8 @@ class TextConfig:
     rope_beta_slow: float = 1.0
     rope_truncate: bool = True
     loop: LoopSpec | None = None
+    family: str = "qwen"
+    family_config: object | None = None
 
     @property
     def max_context(self) -> int:
@@ -186,6 +192,12 @@ class ExpConfig:
 
 @dataclass(frozen=True)
 class VisionConfig:
+    """The vision tower of a model. The fields after hidden_act are for Pixtral towers (Mistral 5 Nano) and Inkling 2
+    towers: rope_theta of the 2D rotary embedding, the norm epsilon (RMSNorm for Pixtral, LayerNorm for Inkling), the
+    longest image side in pixels (max_image_size), and, for Pixtral, the tokens of an image's span: [IMG]
+    (image_token_id in ModelConfig), break_token_id after each row of image tokens but the last, end_token_id after
+    the last."""
+
     depth: int
     hidden_size: int
     intermediate_size: int
@@ -197,6 +209,11 @@ class VisionConfig:
     out_hidden_size: int
     num_position_embeddings: int
     hidden_act: str
+    rope_theta: float = 10000.0
+    norm_eps: float = 1e-6
+    max_image_size: int = 0
+    break_token_id: int | None = None
+    end_token_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -222,6 +239,11 @@ class ModelConfig:
     video_token_id: int | None
     vision_start_token_id: int | None
     vision_end_token_id: int | None
+
+    @property
+    def family(self) -> str:
+        """The name of the model family (seventy.families)."""
+        return self.text.family
 
 
 def is_gguf_folder(path: str | Path) -> bool:
@@ -368,7 +390,12 @@ def loop_spec(adapter: str | Path, passes: int, layer_types: tuple[str, ...]) ->
 
 def mtp_tokens_default(architecture: str) -> int:
     """Drafts per step of the MTP drafter of a model architecture when --mtp-tokens is not given."""
-    return 3 if architecture in MTP_TOKENS_THREE else MTP_TOKENS
+    if architecture in MTP_TOKENS_THREE:
+        return 3
+    from . import families
+
+    family = families.for_architecture(architecture)
+    return family.mtp_tokens if family is not None else MTP_TOKENS
 
 
 SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
@@ -386,9 +413,18 @@ def generation_sampling(generation: dict | None) -> dict:
 
 
 def model_sampling(path: str | Path) -> dict:
-    """generation_sampling of the generation_config.json in a checkpoint folder ({} without one)."""
+    """generation_sampling of the generation_config.json in a checkpoint folder; without one, the sampling_defaults
+    of the folder's model family ({} when there are none)."""
     f = Path(path) / "generation_config.json"
-    return generation_sampling(json.loads(f.read_text())) if f.is_file() else {}
+    if f.is_file():
+        return generation_sampling(json.loads(f.read_text()))
+    from . import families
+
+    try:
+        family = families.for_raw(families.folder_config(Path(path)) or {})
+    except (OSError, ValueError):
+        family = None
+    return dict(family.sampling_defaults) if family is not None else {}
 
 
 def load_config(path: str | Path, yarn_factor: float | None = None,
@@ -399,13 +435,14 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     (of that model's files) does not apply, the GGUF metadata sets the expert counts (gguf.config_overrides), and the
     vision tower comes from the folder's vision projector file (mmproj-*.gguf; without one, the model has none).
     loop: (loop adapter file or folder, passes) for recurrent depth (loop_spec)."""
+    from . import families
+
     path = Path(path)
-    config_file = path / "config.json"
-    if not config_file.is_file():
+    raw = families.folder_config(path)
+    if raw is None:
         hint = (" (a GGUF folder also needs the base model's config.json and tokenizer.json)"
                 if is_gguf_folder(path) else "")
         raise UnsupportedModel([f"no config.json in {path}{hint}"])
-    raw = json.loads(config_file.read_text())
     if is_gguf_folder(path):
         from .gguf import config_overrides, vision_file
 
@@ -465,12 +502,31 @@ def with_yarn(text_raw: dict, factor: float) -> dict:
 
 def parse_config(raw: dict, path: Path | None = None, generation: dict | None = None,
                  yarn_factor: float | None = None) -> ModelConfig:
+    """The ModelConfig of a raw configuration (a config.json, or what a family reads from its own files), parsed by
+    the family that recognizes it (seventy.families). Raises UnsupportedModel with every problem found."""
+    from . import families
+
+    family = families.for_raw(raw)
+    if family is None:
+        architectures = raw.get("architectures") or []
+        text = raw.get("text_config", raw)
+        raise UnsupportedModel([f"architecture {architectures[0] if architectures else '(none)'} is not supported; "
+                                f"supported: {', '.join(families.all_architectures())}",
+                                f"text model_type {text.get('model_type')!r} is not supported"])
+    return family.parse(raw, path, generation, yarn_factor)
+
+
+def parse_qwen(raw: dict, path: Path | None = None, generation: dict | None = None,
+               yarn_factor: float | None = None) -> ModelConfig:
+    """The ModelConfig of a Qwen config.json (the qwen family)."""
+    from . import families
+
     reasons: list[str] = []
     architectures = raw.get("architectures") or []
     architecture = architectures[0] if architectures else ""
     if architecture not in ARCHITECTURES:
         reasons.append(f"architecture {architecture or '(none)'} is not supported; supported: "
-                       f"{', '.join(ARCHITECTURES)}")
+                       f"{', '.join(families.all_architectures())}")
     text_raw = raw.get("text_config", raw)
     if yarn_factor:
         if yarn_factor < 1:
@@ -753,9 +809,16 @@ def _parse_modelopt(raw: dict, reasons: list[str]) -> QuantConfig:
 
 
 def kernel_problems(cfg: ModelConfig) -> list[str]:
-    """Why the CUDA kernels cannot run the model (empty when they can): the attention kernels are built for heads of
-    ATTENTION_HEAD_DIM, the Gated DeltaNet kernels for heads of GDN_HEAD_DIM. parse_config accepts other sizes, which
-    the PyTorch path (tests on the CPU) runs."""
+    """Why the CUDA kernels cannot run the model (empty when they can), from its family (seventy.families)."""
+    from . import families
+
+    return families.of(cfg).kernel_problems(cfg)
+
+
+def qwen_kernel_problems(cfg: ModelConfig) -> list[str]:
+    """kernel_problems of the qwen family: the attention kernels are built for heads of ATTENTION_HEAD_DIM, the Gated
+    DeltaNet kernels for heads of GDN_HEAD_DIM. parse_config accepts other sizes, which the PyTorch path (tests on the
+    CPU) runs."""
     t, out = cfg.text, []
     if t.head_dim != ATTENTION_HEAD_DIM:
         out.append(f"attention head size {t.head_dim} is not supported (the attention kernels need "
@@ -767,9 +830,11 @@ def kernel_problems(cfg: ModelConfig) -> list[str]:
 
 
 def has_mtp(path: str | Path) -> bool:
-    """Whether a checkpoint folder holds an MTP layer (mtp.fc, or for Qwen4-Exp mtp.fc_hidden, and mtp.layers.0),
-    from the tensor names of its index file, else of the header of its model.safetensors. A GGUF folder: whether a
-    GGUF file in it holds llama.cpp's nextn layer (ARCH.nextn_predict_layers)."""
+    """Whether a checkpoint folder holds an MTP layer of a family (Qwen: mtp.fc, or for Qwen4-Exp mtp.fc_hidden, and
+    mtp.layers.0; NemoChonk: mtp_layers.0). A family that keeps its MTP drafter in files of its own decides first
+    (Family.folder_has_mtp). Else from the tensor names of its index file (model.safetensors.index.json or another
+    *.safetensors.index.json), else of the headers of its safetensors files. A GGUF folder: whether a GGUF file in
+    it holds llama.cpp's nextn layer (ARCH.nextn_predict_layers)."""
     p = Path(path)
     if is_gguf_folder(p):
         from .gguf import folder_files, header
@@ -782,13 +847,25 @@ def has_mtp(path: str | Path) -> bool:
             except (OSError, ValueError):
                 continue
         return False
+    from . import families
+
+    raw = families.folder_config(p) if p.is_dir() else None
+    family = families.for_raw(raw) if raw is not None else None
+    own = family.folder_has_mtp(p) if family is not None else None
+    if own is not None:
+        return own
     try:
         index = p / "model.safetensors.index.json"
+        if not index.is_file():
+            index = next(iter(sorted(p.glob("*.safetensors.index.json"))), index)
         if index.is_file():
             st = index.stat()
             return _index_has_mtp(str(index), st.st_size, st.st_mtime_ns)
-        with open(p / "model.safetensors", "rb") as f:
-            names = json.loads(f.read(int.from_bytes(f.read(8), "little")))
+        single = p / "model.safetensors"
+        names = {}
+        for file in [single] if single.is_file() else sorted(p.glob("*.safetensors")):
+            with open(file, "rb") as f:
+                names.update(json.loads(f.read(int.from_bytes(f.read(8), "little"))))
     except (OSError, ValueError, KeyError, TypeError):
         return False
     return names_have_mtp(names)
@@ -801,8 +878,15 @@ def _index_has_mtp(index: str, size: int, mtime: int) -> bool:
 
 
 def names_have_mtp(names) -> bool:
-    """Whether tensor names (of an index or a safetensors header) hold an MTP layer: mtp.fc (Qwen4-Exp:
-    mtp.fc_hidden) and the MLP or experts of mtp.layers.0."""
+    """Whether tensor names (of an index or a safetensors header) hold an MTP layer of a family (seventy.families)."""
+    from . import families
+
+    return any(f.names_have_mtp(names) for f in families.families())
+
+
+def qwen_names_have_mtp(names) -> bool:
+    """Whether tensor names hold a Qwen MTP layer: mtp.fc (Qwen4-Exp: mtp.fc_hidden) and the MLP or experts of
+    mtp.layers.0."""
     mlp = ("mtp.layers.0.mlp.down_proj.weight", "mtp.layers.0.mlp.experts.down_proj",
            "mtp.layers.0.mlp.experts.0.down_proj.weight", "mtp.layers.0.mlp.experts.0.down_proj.weight_packed")
     fc = "mtp.fc.weight" in names or "mtp.fc_hidden.weight" in names

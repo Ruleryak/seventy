@@ -37,6 +37,7 @@ __all__ = [
     "rotary_cos_sin",
     "sigmoid_gate",
     "silu_mul",
+    "vocab_chunk_sums",
     "write_kv",
 ]
 
@@ -62,3 +63,13 @@ def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
             and gate_up.shape[1] % 4 == 0:
         return kernels.silu_mul(gate_up)
     return reference.silu_mul(gate_up)
+
+
+def vocab_chunk_sums(x: torch.Tensor, top: torch.Tensor, temp: torch.Tensor, min_p: torch.Tensor,
+                     chunk: int) -> torch.Tensor:
+    """Per chunk of each row of FP32 logits x [rows, n]: the sum of exp((x - top) / temp) over the elements where
+    that value is at least min_p (the min_p filter relative to the row's largest logit top); zeros for rows with
+    temp <= 0. [rows, ceil(n / chunk)]."""
+    if x.is_cuda:
+        return kernels.vocab_chunk_sums(x, top, temp, min_p, chunk)
+    return reference.vocab_chunk_sums(x, top, temp, min_p, chunk)

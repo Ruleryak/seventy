@@ -1,0 +1,622 @@
+"""The control panel with the model families of seventy 2.0: Mistral 5 Nano (nemochonk), Inkling 2 (inkling2) and
+MiniCPM5 (minicpm5).
+
+The model check and the scan of their folders, their drafters (DSpark, DFlash2, MTP drafter files) and the targets
+that each drafter fits, the start settings per family (drafter order, reasoning effort, thinking control, sampling),
+the GPU counts, the plan, the probe kinds, and the check of a Mistral-format repository on the Hub.
+
+The folders are skeletons of the checkpoints in the Hugging Face cache: their small files, and safetensors files with
+the real headers made sparse to their real sizes (no weights are read or copied). A test skips when its checkpoint
+is not in the cache."""
+
+import json
+import shutil
+import struct
+from pathlib import Path
+
+import pytest
+
+from seventy import families, memory
+from seventy.config import has_mtp, load_config
+from seventy.panel import hardware, models, planner
+from seventy.panel.supervisor import Settings
+
+NANO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+INKLING = "thinkingmachines/Inkling-2-Mini"
+MINICPM5 = "openbmb/MiniCPM5-15B-A2.5B"
+DSPARK = "openbmb/MiniCPM5-15B-A2.5B-DSpark"
+INKLING_DFLASH2 = "incoai/Inkling-2-Mini-DFlash2"
+SMALL = 1 << 20
+V100 = 34089730048
+"""The memory of a Tesla V100-SXM2-32GB as NVML reports it."""
+HUB = models.hub_cache()
+"""The Hugging Face cache of this machine (the tests' scans use a cache of their own)."""
+
+
+def snapshot(repo: str) -> Path:
+    """The snapshot folder of repo in the Hugging Face cache of this machine, or a skip."""
+    try:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(repo, local_files_only=True, cache_dir=HUB))
+    except Exception:
+        pytest.skip(f"{repo} is not in the Hugging Face cache")
+
+
+def skeleton(repo: str, root: Path) -> Path:
+    """A copy of repo's snapshot in root without weights: index files and files up to SMALL bytes as they are,
+    safetensors files with
+    their header and the rest of their size as a hole, a large tekken.json without its vocabulary, other large files
+    empty."""
+    src = snapshot(repo)
+    dst = root / ("models--" + repo.replace("/", "--")) / "snapshots" / "abc"
+    for f in src.rglob("*"):
+        if not f.is_file():
+            continue
+        out = dst / f.relative_to(src)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        size = f.stat().st_size
+        if f.suffix == ".safetensors":
+            with open(f, "rb") as fh:
+                n = struct.unpack("<Q", fh.read(8))[0]
+                head = struct.pack("<Q", n) + fh.read(n)
+            with open(out, "wb") as fh:
+                fh.write(head)
+                fh.truncate(size)
+        elif size <= SMALL or f.name.endswith(".index.json"):
+            shutil.copyfile(f, out)
+        elif f.name == "tekken.json":
+            out.write_text(json.dumps({**json.loads(f.read_text()), "vocab": []}))
+        else:
+            out.touch()
+    return dst
+
+
+@pytest.fixture
+def cache(tmp_path, monkeypatch):
+    """An empty Hugging Face cache for the scan."""
+    root = tmp_path / "hub"
+    root.mkdir()
+    monkeypatch.setenv("HF_HUB_CACHE", str(root))
+    return root
+
+
+def tekken_file(folder: Path, settings: dict | None, padding: int = 0) -> None:
+    """A tekken.json with a vocabulary of padding bytes and, at its end, the model settings."""
+    raw = {"config": {"version": "v15"}, "vocab": ["x" * padding], "special_tokens": []}
+    if settings is not None:
+        raw["model_settings_builder"] = settings
+    (folder / "tekken.json").write_text(json.dumps(raw))
+
+
+EFFORT = {"reasoning_effort": {"type": "enum", "accepts_none": True, "default": "high",
+                                "values": ["low", "high", "max"]}}
+
+
+def test_tekken_settings_come_from_the_end_of_the_file(tmp_path):
+    """The model settings of a large tekken.json come from its last bytes; settings earlier in the file are found by
+    reading the whole file; a file without them gives none."""
+    from seventy.families.nemochonk import tekken_settings
+
+    tail = tmp_path / "tail"
+    tail.mkdir()
+    tekken_file(tail, EFFORT, padding=3 << 20)
+    assert tekken_settings(tail)["reasoning_effort"]["values"] == ["low", "high", "max"]
+    head = tmp_path / "head"
+    head.mkdir()
+    (head / "tekken.json").write_text(json.dumps({"model_settings_builder": EFFORT, "vocab": ["x" * (1 << 17)]}))
+    assert tekken_settings(head) == EFFORT
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    tekken_file(plain, None)
+    assert tekken_settings(plain) == {} and tekken_settings(tmp_path / "none") == {}
+
+
+def test_a_dspark_drafter_is_a_drafter_with_its_block_and_target_count():
+    """A DSpark checkpoint (Qwen3DSparkModel) is a drafter, not a target that seventy refuses: its drafts per step are
+    its block (DFlash2: the block less the anchor), and it names the layer count of its target."""
+    raw = {"architectures": ["Qwen3DSparkModel"], "block_size": 7, "target_layer_ids": [1, 7, 13, 19, 25],
+           "num_target_layers": 28, "hidden_size": 2048, "num_hidden_layers": 5}
+    d = models.classify(raw, "d", "openbmb/MiniCPM5-15B-A2.5B-DSpark", 1 << 29, False)
+    assert d.ok and d.kind == "drafter"
+    assert (d.details["method"], d.details["drafts"], d.details["target_count"]) == ("DSpark", 7, 28)
+    flash = models.classify({"architectures": ["DFlash2DraftModel"], "dflash_config": {"block_size": 8}}, "d", "d", 5,
+                            False)
+    assert (flash.details["method"], flash.details["drafts"], flash.details["target_count"]) == ("DFlash2", 7, None)
+    broken = models.classify({"architectures": ["Qwen3DSparkModel"]}, "d", "d", 5, False)
+    assert not broken.ok and broken.kind == "drafter" and "block size" in broken.reasons[0]
+
+
+def test_settings_pass_the_reasoning_effort_to_the_chat_template():
+    """The reasoning effort is a default chat template option of the engine; thinking stays on."""
+    cmd = Settings(model="/m", gpus=[0], reasoning_effort="max").command()
+    kwargs = json.loads(cmd[cmd.index("--default-chat-template-kwargs") + 1])
+    assert kwargs == {"preserve_thinking": True, "reasoning_effort": "max"}
+    plain = Settings(model="/m", gpus=[0]).command()
+    assert "reasoning_effort" not in json.loads(plain[plain.index("--default-chat-template-kwargs") + 1])
+
+
+def test_recommended_lists_each_new_family_official_checkpoint_first_and_its_drafters():
+    """Per family the official checkpoint comes first, then its GGUF build; the drafters of the new families are
+    there, and the Inkling DFlash2 drafter is the default of every model it fits (no default_with): it is faster than
+    the model's own drafter file."""
+    repos = [r["repo"] for r in models.RECOMMENDED]
+    for official, later in ((NANO, None), (INKLING, None), (MINICPM5, "openbmb/MiniCPM5-15B-A2.5B-GGUF")):
+        assert official in repos
+        if later:
+            assert repos.index(official) < repos.index(later)
+    drafters = {r["repo"]: r for r in models.RECOMMENDED_DRAFTERS}
+    assert DSPARK in drafters and drafters[INKLING_DFLASH2].get("default_with") is None
+    assert all(r["size"] > 0 and r["needs"] and r["about"] for r in models.RECOMMENDED + models.RECOMMENDED_DRAFTERS)
+
+
+def test_the_catalog_says_that_nano_and_inkling_read_images():
+    """The Models page tells that Mistral 5 Nano and Inkling 2 Mini read text and images: the official checkpoints,
+    and the GGUF builds with the vision projector file that their download takes. The Inkling DFlash2 drafter splits
+    over the GPUs of the model."""
+    tabs = {t["tab"]: t["about"] for t in models.CATALOG_TABS}
+    assert tabs["nano"].endswith("Text and images.") and tabs["inkling"].endswith("Text and images.")
+    builds = [r for r in models.RECOMMENDED if r["tab"] in ("nano", "inkling")]
+    assert len(builds) == 6
+    for r in builds:
+        assert "text and images" in r["about"] and "does not read" not in r["about"], r["key"]
+        assert ("vision projector file" in r["about"]) == bool(r["variant"]), r["key"]
+    drafter = next(r for r in models.RECOMMENDED_DRAFTERS if r["repo"] == INKLING_DFLASH2)
+    assert drafter["needs"] == "its 1.0 GB of weights are split over the GPUs"
+
+
+def test_scan_shows_every_family_with_its_details(cache):
+    """The scan finds Nano's folder (params.json, no config.json) and gives each target its family, experts, MTP
+    drafter, context, the GPU counts its code splits over and those whose memory holds it, its sampling and its
+    thinking control; each drafter lists the targets it fits."""
+    nano = skeleton(NANO, cache)
+    inkling = skeleton(INKLING, cache)
+    cpm = skeleton(MINICPM5, cache)
+    dspark = skeleton(DSPARK, cache)
+    found = {m.name: m for m in models.scan([], gpu_bytes=V100, gpu_count=4)}
+    n, i, c = found[NANO], found[INKLING], found[MINICPM5]
+    assert n.ok and i.ok and c.ok, (n.reasons, i.reasons, c.reasons)
+    assert (n.details["family_name"], i.details["family_name"], c.details["family_name"]) == \
+        ("Mistral 5 Nano", "Inkling 2", "MiniCPM5")
+    assert (n.details["experts"], n.details["experts_per_token"], n.details["max_context"]) == (512, 10, 1 << 20)
+    assert n.details["mtp"] is True and n.details["mtp_file"] is False and n.details["mtp_tokens"] == 3
+    assert (n.details["vision"], n.details["video"]) == (True, False) == (i.details["vision"], i.details["video"])
+    assert i.details["mtp"] is True and i.details["mtp_file"] is True and not i.details["mtp_tokens_fixed"]
+    assert i.details["mtp_tokens"] == 2 and i.details["drafter_order"][:2] == ["DFlash2", "MTP"]
+    assert c.details["mtp"] is False and (c.details["experts"], c.details["experts_per_token"]) == (160, 16)
+    assert i.details["gpu_counts"] == [1, 2, 4, 8] and 1 in i.details["fits"] and 4 in i.details["fits"]
+    assert n.details["gpu_counts"] == [1, 2, 3, 4] and 1 not in n.details["fits"] and 4 in n.details["fits"]
+    assert c.details["fits"][-1] == 4
+    assert n.details["sampling"] == {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+    assert n.details["sampling_source"] == "model card" and c.details["sampling_source"] == "generation_config.json"
+    assert n.details["thinking"] == "effort" and n.details["efforts"]["default"] == "high"
+    assert n.details["efforts"]["values"] == ["low", "high", "max"]
+    assert i.details["thinking"] == "effort" and i.details["efforts"]["default"] == "high"
+    assert c.details["thinking"] == "switch" and not c.details["preserve"] and c.details["efforts"] is None
+    assert n.details["drafter_order"][0] == "MTP" and c.details["drafter_order"][0] == "DSpark"
+    d = found[DSPARK]
+    assert d.kind == "drafter" and d.details["method"] == "DSpark" and d.details["targets"] == [str(cpm)]
+    assert str(nano) not in d.details["targets"] and str(inkling) not in d.details["targets"]
+    assert dspark.is_dir()
+
+
+def test_inkling_dflash2_drafter_fits_inkling_by_its_layer_visits(cache):
+    """Inkling's drafters name its 48 layer visits (num_target_layers) and read up to index 48 (the final-normed
+    state): they fit Inkling 2 Mini of 24 layers and no other model."""
+    inkling = skeleton(INKLING, cache)
+    flash = skeleton(INKLING_DFLASH2, cache)
+    cfg = load_config(inkling)
+    assert families.of(cfg).drafter_layers(cfg) == (48, 48)
+    assert memory.drafter_problems(cfg, flash) == []
+    other = load_config(skeleton(MINICPM5, cache))
+    assert memory.drafter_problems(other, flash)
+    found = {m.name: m for m in models.scan([])}
+    assert found[INKLING_DFLASH2].details["targets"] == [str(inkling)]
+    assert found[INKLING_DFLASH2].details["base"] == INKLING
+
+
+def test_new_families_have_the_probe_kinds_of_their_weights(cache):
+    """The probe measures one layer of each kind: MiniCPM5's dense first layer and its MoE layers apart; Inkling's
+    layers with MXFP8 experts (FP16 on the GPU) apart from those with NVFP4 experts."""
+    cpm = load_config(skeleton(MINICPM5, cache))
+    kinds = [families.of(cpm).layer_kind(cpm, k) for k in range(cpm.text.num_layers)]
+    assert kinds[0] == "dense" and set(kinds[1:]) == {"moe"}
+    ink = load_config(skeleton(INKLING, cache))
+    kinds = [families.of(ink).layer_kind(ink, k) for k in range(ink.text.num_layers)]
+    assert [k for k, kind in enumerate(kinds) if kind.endswith("+mxfp8")] == [20, 21, 22, 23]
+    assert kinds[6] == "local_attention+loop" and kinds[5] == "global_attention"
+
+
+def test_has_mtp_reads_the_mistral_index_and_the_drafter_file(cache):
+    assert has_mtp(skeleton(NANO, cache)) is True
+    assert has_mtp(skeleton(INKLING, cache)) is True
+    assert has_mtp(skeleton(MINICPM5, cache)) is False
+
+
+def fake_inventory(n=4, mem=V100):
+    gpus = [hardware.Gpu(k, "Tesla V100-SXM2-32GB", f"u{k}", f"00000000:{k:02x}:00.0", mem, (7, 0),
+                         {j: 2 for j in range(n) if j != k}) for k in range(n)]
+    return hardware.Inventory("580", gpus, "cpu", 32, 128 << 30, 100 << 30, 1 << 40, "/")
+
+
+def test_plans_of_the_new_families(cache, tmp_path):
+    """Nano does not fit one GPU; Inkling runs on 1, 2 or 4 GPUs (its 8 KV heads and 128 experts split evenly), its
+    drafter file adds weights and rings per state slot, and an FP16 KV cache changes the paged global layers only (the
+    local rings are FP16 in both); MiniCPM5 has no MTP drafter; a reasoning effort that the model does not take is refused."""
+    inv = fake_inventory()
+    nano, inkling, cpm = skeleton(NANO, cache), skeleton(INKLING, cache), skeleton(MINICPM5, cache)
+    one = planner.plan(Settings(model=str(nano), gpus=[0]), inv)
+    assert one["errors"] and "no room left" in one["errors"][-1]
+    four = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
+    assert four["errors"] == [] and four["kv_tokens"] > 1_000_000
+    effort = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], reasoning_effort="medium"), inv)
+    assert effort["errors"] == ["this model takes the reasoning efforts low, high, max"]
+    assert planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], reasoning_effort="max"), inv)["errors"] == []
+    assert planner.plan(Settings(model=str(inkling), gpus=[0, 1]), inv)["errors"] == []
+    three = planner.plan(Settings(model=str(inkling), gpus=[0, 1, 2]), inv)
+    assert "8 KV heads do not split evenly over 3 GPUs" in three["errors"]
+    plain = planner.plan(Settings(model=str(inkling), gpus=[0]), inv)
+    mtp = planner.plan(Settings(model=str(inkling), gpus=[0], draft_model="mtp"), inv)
+    assert plain["errors"] == [] and mtp["errors"] == []
+    fp16 = planner.plan(Settings(model=str(inkling), gpus=[0], kv_cache_dtype="fp16"), inv)
+    assert fp16["errors"] == [] and fp16["kv_tokens"] < plain["kv_tokens"] and fp16["state"] == plain["state"]
+    two = planner.plan(Settings(model=str(inkling), gpus=[0, 1]), inv)
+    two_mtp = planner.plan(Settings(model=str(inkling), gpus=[0, 1], draft_model="mtp"), inv)
+    assert two_mtp["errors"] == [] and two_mtp["weights"] - two["weights"] == memory.own_drafter_bytes(inkling)
+    assert mtp["weights"] - plain["weights"] == memory.own_drafter_bytes(inkling) > 0
+    assert mtp["state"] > plain["state"] and mtp["kv_tokens"] < plain["kv_tokens"]
+    none = planner.plan(Settings(model=str(cpm), gpus=[0], draft_model="mtp"), inv)
+    assert none["errors"] == ["the model has no MTP layer; choose another drafter or none"]
+
+
+def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
+    """The MXFP4 routed experts of Nano's checkpoint (layers.N.experts.E.*, Mistral's names) can stay in host memory:
+    the model check offers it, the estimate moves the offloaded share of the experts off the GPUs, the plan takes
+    it, and the Models page offers 2 GPUs with a share of the experts in host memory."""
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    assert models.check(nano).details["offload"] is True
+    routed = memory.routed_expert_bytes(nano)
+    assert 49e9 < routed < 50.5e9
+    total, host = memory.offload_split(nano, cfg, 3, 0.25)
+    assert total < memory.checkpoint_bytes(nano) - 0.2 * routed and host > 0.25 * routed
+    plan = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2], expert_offload=0.25), fake_inventory())
+    assert plan["errors"] == []
+    rows = {r["gpus"]: r for r in planner.count_plans(str(nano), "mtp", fake_inventory())}
+    assert rows[2]["state"] == "ram" and rows[2]["offload"] > 0
+    for name in ("layers.12.experts.0.w1.weight", "model.layers.3.mlp.experts.7.gate_proj.weight",
+                 "model.layers.3.mlp.experts.gate_up_proj"):
+        assert memory.ROUTED_EXPERT.search(name), name
+    for name in ("layers.12.shared_experts.w1.weight", "layers.12.routed_expert_up_proj.weight"):
+        assert not memory.ROUTED_EXPERT.search(name), name
+
+
+def test_inkling_experts_stay_on_the_gpus(cache):
+    """Inkling's mixture of experts has no expert offload: the model check does not offer it, the plan refuses it,
+    and the engine stops before loading."""
+    from types import SimpleNamespace
+
+    from seventy.engine import engine
+
+    inkling = skeleton(INKLING, cache)
+    assert models.check(inkling).details["offload"] is False
+    p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.25), fake_inventory())
+    assert any("host memory" in e for e in p["errors"])
+    config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.25, vision=True)
+    with pytest.raises(RuntimeError, match="--expert-offload"):
+        engine._check_weights_fit(config, [0], load_config(inkling))
+
+
+def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):
+    """With --dense-q8 the plan takes the weights of a probe that ran with SEVENTY_DENSE_Q8=1 (here a fake with
+    smaller layers), so its memory numbers change; a measured start keeps a profile of its own."""
+    import subprocess
+    import time
+
+    cpm = str(skeleton(MINICPM5, cache))
+    envs = []
+
+    def fake_run(cmd, env, **kw):
+        envs.append(env["SEVENTY_DENSE_Q8"])
+        layer = (1 << 28) if env["SEVENTY_DENSE_Q8"] == "1" else (1 << 29)
+        result = {"version": memory.PROBE_VERSION, "tp": 1, "vision": 0, "base": 1 << 30, "mtp": 0,
+                  "layer": {"x": layer}, "experts": {"x": 0}, "experts_per_rank": 0, "count": {"x": 32}}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(result) + "\n", "")
+
+    monkeypatch.setattr(planner.subprocess, "run", fake_run)
+    probes = planner.Probes(tmp_path)
+    for q8 in (False, True):
+        probes.run(cpm, 1, 0, q8)
+        for _ in range(100):
+            if not probes.running:
+                break
+            time.sleep(0.05)
+    assert envs == ["0", "1"]
+    inv = fake_inventory()
+    plain = planner.plan(Settings(model=cpm, gpus=[0]), inv, planner.Profiles(tmp_path), probes)
+    q8 = planner.plan(Settings(model=cpm, gpus=[0], dense_q8=True), inv, planner.Profiles(tmp_path), probes)
+    assert plain["weights_source"] == q8["weights_source"] == "probe"
+    assert plain["weights"] - q8["weights"] == 32 * (1 << 28) and q8["kv_tokens"] > plain["kv_tokens"]
+    assert planner.profile_key(Settings(model=cpm, gpus=[0], dense_q8=True), 1) != \
+        planner.profile_key(Settings(model=cpm, gpus=[0]), 1)
+
+
+def test_the_inkling_estimate_keeps_its_measured_prompt_step():
+    """Before a first start, Inkling's activation reserve holds the prompt step that the engine measured (2.27 GiB at
+    8192 rows) with the CUDA graphs and the margin."""
+    cfg = load_config(snapshot(INKLING))
+    reserve = memory.activation_estimate(cfg, 1, 8192)
+    assert 2.82 * 2**30 <= reserve <= 3.3 * 2**30
+
+
+def test_nano_vision_tensors_count_in_the_estimate(cache):
+    """Nano's vision tower (3 GiB) is loaded: the GPU estimate keeps it; --no-vision leaves its bytes out."""
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    assert cfg.vision is not None and memory.unloaded_bytes(cfg, nano) == 0
+    assert 2.9 * 2**30 < memory.vision_bytes(nano, families.of(cfg).vision_prefixes) < 3.2 * 2**30
+
+
+class FakeHub:
+    """HfApi and HfFileSystem for check_remote: a repository's files (name -> bytes); nothing written anywhere."""
+
+    def __init__(self, files: dict):
+        self.files = files
+
+    def api(self, **kw):
+        files = self.files
+
+        class Api:
+            def model_info(self, repo, revision=None, files_metadata=False):
+                sib = [type("S", (), {"rfilename": k, "size": len(v)})() for k, v in files.items()]
+                return type("I", (), {"siblings": sib})()
+        return Api()
+
+    def fs(self, **kw):
+        import io
+
+        files = self.files
+
+        class Fs:
+            def read_text(self, path):
+                return files[path.split("/", 2)[2]].decode()
+
+            def open(self, path, mode="rb", block_size=0):
+                return io.BytesIO(files[path.split("/", 2)[2]])
+        return Fs()
+
+
+def test_check_remote_reads_a_mistral_format_repository(monkeypatch, tmp_path):
+    """A repository in Mistral's format (params.json, consolidated index, tekken.json, no config.json) is checked
+    before its download from those files: a target with its MTP layer; nothing is written to the cache."""
+    import huggingface_hub
+
+    params = (snapshot(NANO) / "params.json").read_bytes()
+    index = {"weight_map": {"layers.0.attention.wq.weight": "consolidated-00001-of-00001.safetensors",
+                            "mtp_layers.0.attention.wq.weight": "consolidated-00001-of-00001.safetensors"}}
+    hub = FakeHub({"params.json": params, "tekken.json": b"{}", "README.md": b"",
+                   "consolidated.safetensors.index.json": json.dumps(index).encode(),
+                   "consolidated-00001-of-00001.safetensors": b"x" * 100})
+    monkeypatch.setattr(huggingface_hub, "HfApi", hub.api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", hub.fs)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "cache"))
+    info = models.check_remote(NANO)
+    assert info.ok and info.kind == "target" and info.details["family"] == "nemochonk", info.reasons
+    assert info.details["mtp"] is True and info.size == 100
+    no_tokenizer = FakeHub({k: v for k, v in hub.files.items() if k != "tekken.json"})
+    monkeypatch.setattr(huggingface_hub, "HfApi", no_tokenizer.api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", no_tokenizer.fs)
+    assert models.check_remote(NANO).reasons == ["no tekken.json"]
+    assert not (tmp_path / "cache").exists()
+
+
+def test_the_probe_runs_only_on_a_chosen_gpu_that_no_other_process_uses(tmp_path, monkeypatch):
+    """With every chosen GPU busy the plan says that the probe waits; else the probe runs on a free chosen GPU."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    monkeypatch.setattr(planner, "plan", lambda *a, **k: {"probe": "none", "errors": [], "measured": False})
+    runs = []
+    monkeypatch.setattr(planner.Probes, "run", lambda self, model, tp, gpu, dense_q8=False: runs.append((tp, gpu)))
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+        monkeypatch.setattr(hardware, "busy_gpus", lambda: {0, 1})
+        assert c.post("/api/plan", json={"model": "/m", "gpus": [0, 1]}).json()["probe"] == "waiting" and not runs
+        assert c.post("/api/plan", json={"model": "/m", "gpus": [0, 1, 2]}).json()["probe"] == "running"
+        assert runs == [(3, 2)]
+
+
+def test_the_web_ui_names_only_elements_that_exist():
+    """Every element id that the web UI's scripts read with $() is in index.html or made by one of the scripts, and
+    index.html loads every script and stylesheet of the folder."""
+    import re
+
+    web = Path(models.__file__).parent / "webui"
+    html = (web / "index.html").read_text()
+    js = "\n".join(f.read_text() for f in sorted(web.glob("*.js")))
+    used = set(re.findall(r'\$\("([\w-]+)"\)', js))
+    made = set(re.findall(r'(?:id: |\binput\()"([\w-]+)"', js)) | {"page-" + p for p in re.findall(r'PAGES\.(\w+) =', js)}
+    have = set(re.findall(r'id="([\w-]+)"', html))
+    assert used - have - made == set()
+    assert {f.name for f in web.glob("*.js")} | {f.name for f in web.glob("*.css")} == set(
+        re.findall(r'/static/([\w.-]+)', html))
+
+
+def test_the_family_registry_loads_once_when_requests_come_together(monkeypatch):
+    """The panel scans in several threads at once (/api/models and /api/recommended): the registry imports each family
+    once, so that no architecture is listed twice."""
+    import threading
+
+    monkeypatch.setattr(families, "_FAMILIES", [])
+    barrier = threading.Barrier(8)
+    seen = []
+
+    def lookup():
+        barrier.wait()
+        seen.append(len(families.families()))
+
+    threads = [threading.Thread(target=lookup) for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert seen == [len(families.FAMILY_MODULES)] * 8
+    assert len(families.all_architectures()) == len(set(families.all_architectures()))
+
+
+def test_a_gguf_repository_of_a_mistral_format_model_takes_its_base_configuration(monkeypatch):
+    """A GGUF repository whose card names a base model in Mistral's format (params.json, no config.json) gets its
+    configuration from the base model's params.json (with its vision projector file: images, no videos), and a
+    download takes params.json and tekken.json."""
+    import io
+
+    import huggingface_hub
+
+    params = (snapshot(NANO) / "params.json").read_bytes()
+    repos = {"o/nano-GGUF": {"Nano-MXFP4.gguf": b"x", "mmproj-Nano-Q8_0.gguf": b"x"},
+             NANO: {"params.json": params, "tekken.json": b"{}"}}
+    card = type("C", (), {"base_model": NANO})()
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            sib = [type("S", (), {"rfilename": k, "size": len(v)})() for k, v in repos[repo].items()]
+            return type("I", (), {"siblings": sib, "card_data": card if repo != NANO else None})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            repo, name = path.rsplit("/", 1)
+            return repos[repo.split("@")[0]][name].decode()
+
+        def open(self, path, mode="rb", block_size=0):
+            repo, name = path.rsplit("/", 1)
+            return io.BytesIO(repos[repo.split("@")[0]][name])
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    info = models.check_remote("o/nano-GGUF")
+    assert info.kind == "gguf" and info.details["base_model"] == NANO and info.details["layers"] == 40
+    assert info.details["vision"] is True and info.details["video"] is False
+    assert "params.json" in models.GGUF_BASE_FILES and "tekken.json" in models.GGUF_BASE_FILES
+
+
+def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_of_its_name(monkeypatch):
+    """openbmb/MiniCPM5-15B-A2.5B-GGUF names no base model in its card: the check takes the configuration of
+    openbmb/MiniCPM5-15B-A2.5B (the same name without -GGUF); a repository without that twin is refused and the
+    reason names the twin it tried."""
+    import io
+
+    import huggingface_hub
+
+    config = (snapshot(MINICPM5) / "config.json").read_bytes()
+    repos = {MINICPM5 + "-GGUF": {"MiniCPM5-15B-A2.5B-Q4_K_M.gguf": b"x"}, MINICPM5: {"config.json": config},
+             "o/other-GGUF": {"Other-Q4_K_M.gguf": b"x"}}
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            if repo not in repos:
+                raise huggingface_hub.errors.RepositoryNotFoundError(repo)
+            sib = [type("S", (), {"rfilename": k, "size": len(v)})() for k, v in repos[repo].items()]
+            return type("I", (), {"siblings": sib, "card_data": None})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            repo, name = path.rsplit("/", 1)
+            return repos[repo.split("@")[0]][name].decode()
+
+        def open(self, path, mode="rb", block_size=0):
+            repo, name = path.rsplit("/", 1)
+            return io.BytesIO(repos[repo.split("@")[0]][name])
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    info = models.check_remote(MINICPM5 + "-GGUF")
+    assert info.details["base_model"] == MINICPM5 and info.details["architecture"] == "MiniCPM5MoEForCausalLM"
+    assert not any("base model" in r for r in info.reasons)
+    other = models.check_remote("o/other-GGUF")
+    assert other.details["base_model"] is None and any("o/other has none" in r for r in other.reasons)
+    assert models.gguf_twin("openbmb/MiniCPM5-2B-GGUF") == "openbmb/MiniCPM5-2B"
+    assert models.gguf_twin("o/model") is None
+
+
+INKLING_PROBE_1 = {
+    "version": 2, "tp": 1, "vision": 0, "base": 1871648256, "mtp": 750684672, "mtp_q2_0": 0,
+    "layer": {"local_attention": 630959444, "global_attention": 631318876, "local_attention+loop": 649879892,
+              "global_attention+loop": 650230108, "local_attention+mxfp8": 2093732180,
+              "global_attention+mxfp8": 2094082396},
+    "experts": {"local_attention": 575668224, "global_attention": 575668224, "local_attention+loop": 575668224,
+                "global_attention+loop": 575668224, "local_attention+mxfp8": 2038431744,
+                "global_attention+mxfp8": 2038431744},
+    "alpha": {"local_attention": 2359296, "global_attention": 2359296, "local_attention+loop": 2359296,
+              "global_attention+loop": 2359296, "local_attention+mxfp8": 0, "global_attention+mxfp8": 0},
+    "experts_per_rank": 128, "layers_built": 24,
+    "count": {"local_attention": 7, "global_attention": 1, "local_attention+loop": 10, "global_attention+loop": 2,
+              "local_attention+mxfp8": 3, "global_attention+mxfp8": 1}}
+"""seventy.probe of Inkling-2-Mini on one GPU (12-19)."""
+NANO_PROBE_3 = {
+    "version": 2, "tp": 3, "vision": 0, "base": 1074888571, "mtp": 663748096, "mtp_q2_0": 0,
+    "layer": {"gdp+dense": 67209612, "gdp": 41207786, "dsa+moe": 644077883, "gdp+moe": 671433288},
+    "experts": {"gdp+dense": 0, "gdp": 0, "dsa+moe": 608486400, "gdp+moe": 608486400},
+    "alpha": {"gdp+dense": 0, "gdp": 0, "dsa+moe": 3326976, "gdp+moe": 3326976},
+    "experts_per_rank": 171, "count": {"gdp+dense": 4, "gdp": 8, "dsa+moe": 8, "gdp+moe": 20}, "layers_built": 5}
+"""seventy.probe of Nano for 3 GPUs (12-19)."""
+
+
+@pytest.mark.parametrize("repo, probe, settings, engine_tokens", [
+    (INKLING, INKLING_PROBE_1, {"gpus": [0]}, 237_680),
+    (NANO, NANO_PROBE_3, {"gpus": [0, 1, 2], "draft_model": "mtp", "max_model_len": 131072, "max_num_seqs": 4},
+     1_739_792),
+])
+def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, probe, settings, engine_tokens,
+                                                                         tmp_path):
+    """Before a first start (the probe's weights, the estimates of the reserve and of the other memory) the plan
+    gives at most the KV tokens of a measured engine start with the same settings, and not much less: Inkling 2 Mini
+    on one GPU without a drafter (FP16 local rings), Nano on 3 GPUs with its MTP layer, 4 streams and 131,072 tokens
+    of context (engine logs and GET /info of the model streams' starts, 12-19)."""
+    model = str(snapshot(repo))
+    probes = planner.Probes(tmp_path)
+    probes.path.write_text(json.dumps({planner.Probes.key(model, len(settings["gpus"])): probe}))
+    inv = fake_inventory(mem=32 << 30)
+    p = planner.plan(Settings(model=model, **settings), inv, planner.Profiles(tmp_path), probes)
+    assert p["errors"] == [] and p["weights_source"] == "probe"
+    assert 0.85 * engine_tokens <= p["kv_tokens"] <= engine_tokens
+
+
+def test_inkling_with_its_drafter_and_no_host_tier_fits_one_gpu_with_fewer_cache_entries(tmp_path):
+    """Inkling 2 Mini with its DFlash2 drafter on one GPU without the host tier (the probe's weights): three cache
+    entries per stream leave no room for the KV cache, so the plan keeps fewer, as the engine does, instead of
+    refusing to start."""
+    model, drafter = str(snapshot(INKLING)), str(snapshot(INKLING_DFLASH2))
+    probes = planner.Probes(tmp_path)
+    probes.path.write_text(json.dumps({planner.Probes.key(model, 1): INKLING_PROBE_1}))
+    s = Settings(model=model, gpus=[0], draft_model=drafter, host_cache_gib=0)
+    p = planner.plan(s, fake_inventory(mem=32 << 30), planner.Profiles(tmp_path), probes)
+    assert p["errors"] == [] and p["ok"] and p["weights_source"] == "probe" and p["kv_tokens"] >= 65_536
+    assert 0 < p["cache_entries"] < 24
+
+
+def test_gguf_recommendations_wait_for_their_architecture(monkeypatch, tmp_path):
+    """The Inkling and Nano GGUF entries show on the Models page only when seventy reads their GGUF architecture;
+    the other entries always show."""
+    from seventy import gguf
+
+    keys = lambda: {r["key"] for r in models.recommended([], tmp_path)}
+    monkeypatch.setattr(gguf, "ARCHITECTURES", {k: v for k, v in gguf.ARCHITECTURES.items()
+                                                if k not in ("inkling2_loop", "nemochonk")})
+    without = keys()
+    assert "inkling-2-mini-q4" not in without and "nano-mxfp4" not in without and "minicpm5-15b-q4" in without
+    monkeypatch.setattr(gguf, "ARCHITECTURES", {**gguf.ARCHITECTURES, "inkling2_loop": "x", "nemochonk": "y"})
+    assert keys() - without == {"inkling-2-mini-q4", "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "nano-mxfp4"}

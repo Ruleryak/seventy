@@ -253,6 +253,19 @@ def test_default_cache_entries_shrink_when_memory_is_tight():
     assert memory.prefix_entries(8, False, 0, 5 * gib, slot, True) == 0
 
 
+def test_default_cache_entries_fit_the_kv_cache_without_the_host_tier():
+    """Without the host tier, three entries per stream that leave less than the smallest KV cache shrink as with the
+    host tier, and further to what fits; none when the states of the streams fill the room. Numbers of Inkling 2
+    Mini with its DFlash2 drafter on one GPU (213 MiB per state slot, 264 KiB per KV block)."""
+    gib, slot, floor = 2**30, 213 << 20, 64 * (264 << 10)
+    assert memory.prefix_entries(8, True, 0, int(5.2 * gib), slot, False, floor) == 8
+    assert memory.prefix_entries(8, True, 0, 3 * gib, slot, False, floor) == 5
+    assert memory.prefix_entries(8, True, 0, 2 * gib, slot, False, floor) == 0
+    assert memory.prefix_entries(8, True, 0, 12 * gib, slot, False, floor) == 24
+    assert memory.prefix_entries(8, True, 0, 3 * gib, slot, True, floor) == 5
+    assert memory.prefix_entries(8, True, 30, 3 * gib, slot, False, floor) == 30
+
+
 @pytest.mark.model
 def test_plan_counts_the_state_slots_the_engine_allocates(model_path):
     cfg = load_config(model_path)
@@ -450,9 +463,11 @@ def test_check_remote_reads_only_the_config_and_index(monkeypatch, tmp_path):
     assert not (tmp_path / "cache").exists()
     gguf = FakeHub({"model-Q4_K_M.gguf": b"x"})
     monkeypatch.setattr(huggingface_hub, "HfApi", gguf.api)
-    only = models.check_remote("owner/gguf")
-    assert not only.ok and only.kind == "gguf" and "base model" in only.reasons[0]
-    assert only.details["variants"][0]["reasons"]
+    listed = models.check_remote("owner/gguf")
+    assert not listed.ok and listed.kind == "gguf" and "base model" in listed.reasons[0]
+    assert listed.details["variants"][0]["reasons"] == []
+    picked = models.check_remote("owner/gguf", only="Q4_K_M")
+    assert "header cannot be read" in picked.details["variants"][0]["reasons"][0]
     with pytest.raises(ValueError):
         models.check_remote("not a repo")
 
@@ -480,7 +495,8 @@ def test_downloads_check_the_repository_first(tmp_path, monkeypatch):
 
 def test_gguf_downloads_need_a_variant_and_reuse_the_check(tmp_path, monkeypatch):
     """A GGUF repository downloads only a chosen variant (never the whole repository, also with force). The download
-    uses an earlier check of the repository; without one, it checks only the chosen variant."""
+    uses an earlier check of the repository (which lists the variants without reading their files) and reads the
+    header of the chosen variant only; without an earlier check, it checks only the chosen variant."""
     from fastapi.testclient import TestClient
 
     from seventy.panel import app as panel
@@ -510,7 +526,7 @@ def test_gguf_downloads_need_a_variant_and_reuse_the_check(tmp_path, monkeypatch
         r = c.post("/api/downloads", json={"repo": "o/g", "force": True})
         assert r.status_code == 422 and "GGUF repository" in r.json()["detail"] and not started
         assert c.post("/api/downloads", json={"repo": "o/g", "variant": "Q8_0"}).status_code == 200
-        assert started[-1]["variant"] == "Q8_0" and checks == [None]
+        assert started[-1]["variant"] == "Q8_0" and checks == [None, "Q8_0"]
         assert c.get("/api/models/check-progress?id=x").json() == {}
     checks.clear()
     with TestClient(panel.create_app("127.0.0.1", tmp_path / "b")) as c:
@@ -789,7 +805,8 @@ def test_plan_follows_yarn_the_reserve_and_the_cache_entries(model_path):
 
 def test_recommended_models_are_found_installed(tmp_path):
     """The recommended list marks a model installed when the scan has its Hugging Face cache folder, and a GGUF
-    variant when the scan has the folder that the panel's download makes for it."""
+    variant when the scan has the folder that the panel's download makes for it, or another folder whose source file
+    names the variant."""
     from seventy.panel import models
 
     org, name = models.RECOMMENDED[0]["repo"].split("/")
@@ -802,8 +819,17 @@ def test_recommended_models_are_found_installed(tmp_path):
     assert rec[models.RECOMMENDED[0]["key"]]["installed"] and rec[models.RECOMMENDED[0]["key"]]["ok"]
     assert rec[gguf["key"]]["installed"] and not rec[gguf["key"]]["ok"]
     assert not any(r["installed"] for r in rec.values() if r["drafter"])
-    assert {r["key"] for r in models.RECOMMENDED} == {"27b", "35b-a3b", "qwen4-35b-a3b-nvfp4", "qwen4-35b-a3b",
-                                                      "flash-next", "flash-next-coder"}
+    assert {r["key"] for r in models.RECOMMENDED} == {"27b", "35b-a3b", "35b-a3b-q4", "qwen4-35b-a3b-nvfp4",
+                                                      "qwen4-35b-a3b", "flash-next", "flash-next-coder", "nano",
+                                                      "nano-mxfp4", "inkling-2-mini", "inkling-2-mini-q4",
+                                                      "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "minicpm5-15b",
+                                                      "minicpm5-15b-q8", "minicpm5-15b-q4", "minicpm5-2b-q8",
+                                                      "minicpm5-1b-q8"}
+    source = tmp_path / "elsewhere"
+    source.mkdir()
+    (source / models.GGUF_SOURCE).write_text(f"{gguf['repo']}\n{gguf['variant']}\n")
+    rec = {r["key"]: r for r in models.recommended([models.ModelInfo(str(source), "e", "target", True, 1)], None)}
+    assert rec[gguf["key"]]["installed"] and rec[gguf["key"]]["path"] == str(source)
 
 
 def test_a_folder_with_missing_weight_files_is_not_ready(tmp_path):

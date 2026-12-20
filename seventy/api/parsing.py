@@ -73,6 +73,12 @@ def parse_tool_call(block: str, schemas: dict[str, dict]) -> ToolCall | None:
 
 
 class OutputParser:
+    """The reply parser of the Qwen formats (module docstring). Other formats subclass it: call_start and call_end
+    mark a tool call, call_end_index finds the end of one, parse_call reads one."""
+
+    call_start = CALL_START
+    call_end = CALL_END
+
     def __init__(self, reasoning: bool, tools: list[dict] | None):
         self.in_reasoning = reasoning
         self.tools_enabled = bool(tools)
@@ -88,6 +94,14 @@ class OutputParser:
             if marker.startswith(text[-n:]):
                 return n
         return 0
+
+    def call_end_index(self, text: str) -> int:
+        """The index of the end marker of the tool call that text starts (after call_start), or -1."""
+        return text.find(self.call_end)
+
+    def parse_call(self, block: str) -> ToolCall | None:
+        """The tool call of the text between call_start and call_end, or None when it is not one."""
+        return parse_tool_call(block, self.schemas)
 
     def feed(self, text: str, final: bool = False) -> Delta:
         self.buffer += text
@@ -111,27 +125,27 @@ class OutputParser:
                     break
                 self.strip_newlines = False
             if self.in_call:
-                i = self.buffer.find(CALL_END)
+                i = self.call_end_index(self.buffer)
                 if i < 0 and not final:
                     break
                 block = self.buffer[: i if i >= 0 else len(self.buffer)]
-                call = parse_tool_call(block, self.schemas)
+                call = self.parse_call(block)
                 if call is not None:
                     d.tool_calls.append(call)
                     self.calls.append(call)
                 else:
-                    d.content += CALL_START + block + (CALL_END if i >= 0 else "")
-                self.buffer = self.buffer[i + len(CALL_END) :] if i >= 0 else ""
+                    d.content += self.call_start + block + (self.call_end if i >= 0 else "")
+                self.buffer = self.buffer[i + len(self.call_end) :] if i >= 0 else ""
                 self.in_call = False
                 continue
             if self.tools_enabled:
-                i = self.buffer.find(CALL_START)
+                i = self.buffer.find(self.call_start)
                 if i >= 0:
                     d.content += self.buffer[:i]
-                    self.buffer = self.buffer[i + len(CALL_START) :]
+                    self.buffer = self.buffer[i + len(self.call_start) :]
                     self.in_call = True
                     continue
-                keep = 0 if final else self._hold(self.buffer, CALL_START)
+                keep = 0 if final else self._hold(self.buffer, self.call_start)
             else:
                 keep = 0
             d.content += self.buffer[: len(self.buffer) - keep]

@@ -13,6 +13,7 @@ that signals only the panel process (systemd KillMode=mixed) gets a clean stop o
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import secrets
@@ -26,7 +27,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from .. import __version__
-from . import hardware, models, planner
+from . import guided, hardware, models, planner, removal
 from .supervisor import Settings, Supervisor
 from .telemetry import Telemetry
 
@@ -34,6 +35,14 @@ WEBUI = Path(__file__).parent / "webui"
 BUSY = ("starting", "ready", "stopping")
 CHECK_REUSE = 900.0
 """Seconds for which a Download uses the result of an earlier check of the same repository."""
+SCAN_REUSE = 300.0
+"""Seconds for which the plans, the Guided choices and the catalog use the last scan of the model folders (a
+removal, a change of the added folders and GET /api/models make a new one)."""
+PLAN_REUSE = 15.0
+"""Seconds for which the same plan request (or Guided profile) gets the answer of the last one, while the stored
+probes and profiles stay the same: the Start page asks again at each click."""
+HUB_REQUESTS = 2
+"""Hub checks and searches that run at the same time at most (the others wait)."""
 
 
 def default_home() -> Path:
@@ -176,21 +185,161 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 "auto_restart": sup.auto_restart, "autostart": p["autostart"],
                 "last_good": good.public() if good else None, "last_settings": p["last_settings"],
                 "engine": dict(engine_info) if st.state == "ready" else None, "token_required": need_token,
-                "network": host not in ("127.0.0.1", "localhost", "::1")}
+                "network": host not in ("127.0.0.1", "localhost", "::1"),
+                "hf_endpoint_env": os.environ.get("HF_ENDPOINT") or None}
 
     @app.get("/api/inventory")
     async def inventory():
         return (await asyncio.to_thread(hardware.inventory)).to_dict()
 
+    last_scan: dict = {}
+
+    def scan_models() -> list[models.ModelInfo]:
+        """models.scan of the added folders and the panel's own model folder, with this machine's GPUs (the
+        smallest GPU's memory and the GPU count, for the GPU counts that hold each model)."""
+        gpus = hardware.inventory().gpus
+        dirs = prefs.load()["model_dirs"] + [str(home / "models")]
+        found = models.scan(dirs, min((g.memory_total for g in gpus), default=0), len(gpus))
+        last_scan.update(time=time.monotonic(), dirs=dirs, found=found)
+        return found
+
+    def recent_scan() -> list[models.ModelInfo]:
+        """The last scan when it is less than SCAN_REUSE seconds old and of the same folders, else a new scan."""
+        dirs = prefs.load()["model_dirs"] + [str(home / "models")]
+        if last_scan and last_scan["dirs"] == dirs and time.monotonic() - last_scan["time"] < SCAN_REUSE:
+            return last_scan["found"]
+        return scan_models()
+
     @app.get("/api/models")
     async def model_list():
-        found = await asyncio.to_thread(models.scan, prefs.load()["model_dirs"] + [str(home / "models")])
+        found = await asyncio.to_thread(scan_models)
         return [vars(m) for m in found]
 
     @app.get("/api/recommended")
     async def recommended():
-        found = await asyncio.to_thread(models.scan, prefs.load()["model_dirs"] + [str(home / "models")])
+        found = await asyncio.to_thread(scan_models)
         return models.recommended(found, downloads.gguf_dir)
+
+    @app.get("/api/catalog")
+    async def catalog():
+        found = await asyncio.to_thread(recent_scan)
+        gpus = (await asyncio.to_thread(hardware.inventory)).gpus
+        return {"tabs": list(models.CATALOG_TABS),
+                "entries": await asyncio.to_thread(models.recommended, found, downloads.gguf_dir,
+                                                   min((g.memory_total for g in gpus), default=0), len(gpus))}
+
+    @app.post("/api/models/plans")
+    async def model_plans(body: dict):
+        paths = [str(x) for x in body.get("paths") or []][:64]
+        found = {m.path: m for m in await asyncio.to_thread(recent_scan)}
+        inv = await asyncio.to_thread(hardware.inventory)
+        out = {}
+        for path in paths:
+            m = found.get(path)
+            if m is None or m.kind != "target":
+                out[path] = {"error": "this folder is not a model of the Models page"}
+            elif not m.ok:
+                out[path] = {"rows": [{"gpus": n, "state": "no", "note": m.reasons[0] if m.reasons else "not ready"}
+                                      for n in range(1, min(8, len(inv.gpus)) + 1)]}
+            else:
+                draft = m.details.get("default_drafter")
+                out[path] = {"draft_model": draft, "rows": await asyncio.to_thread(
+                    planner.count_plans, path, draft, inv, profiles, probes)}
+        return out
+
+    @app.post("/api/guided")
+    async def guided_choices(body: dict):
+        profile = body.get("profile") or {}
+        found = {m.path: m for m in await asyncio.to_thread(recent_scan)}
+        m = found.get(str(profile.get("model", "")))
+        if m is None or m.kind != "target" or not m.ok:
+            raise HTTPException(400, "choose a model of this machine that seventy can serve")
+        inv = await asyncio.to_thread(hardware.inventory)
+        profile = guided.normalize({**profile, "model": m.path}, m.details, len(inv.gpus))
+        return await asyncio.to_thread(kept_answer, "guided", profile,
+                                       lambda: guided.choices(profile, m.details, inv, profiles, probes))
+
+    @app.post("/api/probe")
+    async def start_probe(body: dict):
+        """Measure the weights of a model for a GPU count with a probe on a chosen GPU that no other process uses
+        (a user's click; plans of the Start page start none)."""
+        s = settings_from(body)
+        if sup.status.state in BUSY:
+            raise HTTPException(409, "an engine runs; the probe waits until it stops")
+        busy = await asyncio.to_thread(hardware.busy_gpus)
+        free = next((g for g in s.gpus if g not in busy), None)
+        if free is None:
+            return {"probe": "waiting"}
+        probes.run(s.model, len(s.gpus), free, s.dense_q8)
+        return {"probe": "running"}
+
+    def model_users() -> list[tuple[str, str]]:
+        """The models and drafters in use, with the reason that a removal shows."""
+        out = []
+        running = sup.settings if sup.status.state in BUSY else None
+        if running is not None:
+            out += [(running.model, "the engine that runs now uses this model; stop the engine first"),
+                    (running.draft_model, "the engine that runs now uses this drafter; stop the engine first")]
+        why = ("the saved start settings use this {} (the panel starts them again after a crash and when it starts); "
+               "start the engine with another model first")
+        good = sup.last_good()
+        for saved in (prefs.load()["last_settings"], vars(good) if good else None):
+            if saved:
+                out += [(saved.get("model"), why.format("model")), (saved.get("draft_model"), why.format("drafter"))]
+        return out
+
+    def removal_args() -> tuple:
+        running = [d["repo"] for d in downloads.list() if d["state"] in ("queued", "running")]
+        return home / "models", prefs.load()["model_dirs"], model_users(), running
+
+    @app.post("/api/models/remove-plan")
+    async def model_remove_plan(body: dict):
+        return await asyncio.to_thread(removal.plan, str(body.get("path", "")), *removal_args())
+
+    @app.post("/api/models/remove")
+    async def model_remove(body: dict):
+        try:
+            out = await asyncio.to_thread(removal.execute, str(body.get("path", "")), str(body.get("action", "")),
+                                          *removal_args())
+        except PermissionError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if "model_dirs" in out:
+            prefs.update(model_dirs=out["model_dirs"])
+        last_scan.clear()
+        out["disk_free"] = (await asyncio.to_thread(hardware.inventory)).disk_free
+        return out
+
+    @app.get("/api/hub/search")
+    async def hub_search(q: str = "", sort: str = "downloads", limit: int = models.SEARCH_LIMIT, public: bool = False):
+        """Search through the download endpoint, or the public Hub (public, for metadata only). A source that does
+        not answer the search (a mirror) gives error and unsupported, never an exception and never a retry."""
+        endpoint, hf_token = hub_access({})
+        if public:
+            endpoint = None
+        shown = endpoint or "https://huggingface.co"
+        try:
+            async with hub_gate:
+                results = await asyncio.to_thread(models.hub_search, q, endpoint, hf_token, limit, sort)
+        except json.JSONDecodeError as e:
+            return {"endpoint": shown, "results": [], "unsupported": True, "public": endpoint is None,
+                    "error": "this download source does not support search", "detail": models.hub_error(e)}
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            unsupported = models.search_unsupported(e)
+            return {"endpoint": shown, "results": [], "unsupported": unsupported, "public": endpoint is None,
+                    "error": "this download source does not support search" if unsupported else models.hub_error(e),
+                    "detail": models.hub_error(e)}
+        return {"endpoint": shown, "results": results, "public": endpoint is None}
+
+    @app.post("/api/models/check-folder")
+    async def model_check_folder(body: dict):
+        gpus = (await asyncio.to_thread(hardware.inventory)).gpus
+        return await asyncio.to_thread(models.check_folder, str(body.get("path", "")),
+                                       min((g.memory_total for g in gpus), default=0), len(gpus),
+                                       prefs.load()["model_dirs"] + [str(home / "models")])
 
     @app.post("/api/expert_profile")
     async def expert_profile_check(body: dict):
@@ -199,7 +348,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.post("/api/models/check")
     async def model_check(body: dict):
-        return vars(await asyncio.to_thread(models.check, str(body.get("path", ""))))
+        gpus = (await asyncio.to_thread(hardware.inventory)).gpus
+        return vars(await asyncio.to_thread(models.check, str(body.get("path", "")),
+                                            min((g.memory_total for g in gpus), default=0), len(gpus)))
 
     def hub_access(body: dict) -> tuple[str | None, str | None]:
         p = prefs.load()
@@ -208,17 +359,21 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     checking: dict[str, dict] = {}
     checked: dict[tuple, tuple[float, models.ModelInfo]] = {}
+    hub_gate = asyncio.Semaphore(HUB_REQUESTS)
 
     async def remote_check(body: dict, reuse: bool = False, only: str | None = None) -> models.ModelInfo:
         """models.check_remote of body["repo"]. Its progress is in checking[body["check_id"]] while it runs. A full
-        check is kept for CHECK_REUSE seconds; reuse: give the kept check if there is one. only: if no kept check is
-        given, check only this GGUF variant (such a check is not kept)."""
+        check is kept for CHECK_REUSE seconds; reuse: give the kept check if there is one, unless only names a GGUF
+        variant whose header the kept check did not read (a full check reads none). only: if no kept check is given,
+        check only this GGUF variant, with the header of its files (such a check is not kept)."""
         endpoint, hf_token = hub_access(body)
         repo, revision = str(body.get("repo", "")).strip(), body.get("revision") or None
         key = (repo, revision, endpoint, hf_token)
         kept = checked.get(key)
         if reuse and kept and time.monotonic() - kept[0] < CHECK_REUSE:
-            return kept[1]
+            listed = next((v for v in (kept[1].details or {}).get("variants") or () if v["name"] == only), None)
+            if listed is None or "arch" in listed:
+                return kept[1]
         inv = await asyncio.to_thread(hardware.inventory)
         gpu_bytes = min((g.memory_total for g in inv.gpus), default=0)
         cid = str(body.get("check_id") or "")[:64]
@@ -228,12 +383,15 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 checking[cid] = {"step": step, "done": done, "total": total}
 
         try:
-            info = await asyncio.to_thread(models.check_remote, repo, revision, endpoint, hf_token, gpu_bytes,
-                                           len(inv.gpus), tell, only)
+            async with hub_gate:
+                info = await asyncio.to_thread(models.check_remote, repo, revision, endpoint, hf_token, gpu_bytes,
+                                               len(inv.gpus), tell, only)
+        except json.JSONDecodeError as e:
+            raise HTTPException(502, f"the repository cannot be checked: {models.hub_error(e)}")
         except ValueError as e:
             raise HTTPException(400, str(e))
         except Exception as e:
-            raise HTTPException(502, f"the repository cannot be checked: {type(e).__name__}: {e}"[:400])
+            raise HTTPException(502, f"the repository cannot be checked: {models.hub_error(e)}")
         finally:
             checking.pop(cid, None)
         if only is None:
@@ -248,14 +406,59 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     async def model_check_progress(id: str = ""):
         return checking.get(id) or {}
 
+    answers: dict[str, tuple[float, dict]] = {}
+
+    def stores_version() -> tuple:
+        """What a kept plan depends on besides its request: the stored profiles and probes, and the running probes."""
+        files = [home / "profiles.json", home / "probes.json"]
+        return tuple(f.stat().st_mtime_ns if f.exists() else 0 for f in files) + (len(probes.running),)
+
+    def kept_answer(kind: str, body: dict, make):
+        """make() once per request body for PLAN_REUSE seconds (no new answer while nothing it depends on changes)."""
+        key = json.dumps([kind, body, stores_version()], sort_keys=True, default=str)
+        hit = answers.get(key)
+        if hit and time.monotonic() - hit[0] < PLAN_REUSE:
+            return hit[1]
+        got = make()
+        if len(answers) > 512:
+            answers.clear()
+        answers[key] = (time.monotonic(), got)
+        return got
+
+    def ladder_of(s: Settings, inv, steps: list[int]) -> dict:
+        """The KV cache tokens of the settings with each stream count of steps (None: no start), for the Ladder."""
+        out = {}
+        for n in steps[:12]:
+            entries = s.cache_entries // max(1, s.max_num_seqs) * n if s.cache_entries else 0
+            q = planner.plan(dataclasses.replace(s, max_num_seqs=n, cache_entries=entries), inv, profiles, probes)
+            out[str(n)] = q.get("kv_tokens") if q.get("ok") and not q.get("errors") else None
+        return out
+
     @app.post("/api/plan")
     async def make_plan(body: dict):
+        """The plan of the settings in body; with "ladder": [stream counts], also the KV cache tokens of each count.
+        "probe": false starts no probe (a click on the Start page never starts one; POST /api/probe does)."""
         s = settings_from(body)
         inv = await asyncio.to_thread(hardware.inventory)
-        p = await asyncio.to_thread(planner.plan, s, inv, profiles, probes)
+        steps = [int(n) for n in body.get("ladder") or [] if 0 < int(n) <= 256]
+
+        def make():
+            out = planner.plan(s, inv, profiles, probes)
+            if steps and out.get("ok") and not out.get("errors"):
+                out["ladder"] = ladder_of(s, inv, steps)
+            return out
+
+        p = dict(await asyncio.to_thread(kept_answer, "plan", {k: v for k, v in body.items() if k != "probe"}, make))
+        if body.get("probe") is False:
+            return p
         if p.get("probe") == "none" and s.gpus and not p.get("measured") and sup.status.state not in BUSY:
-            probes.run(s.model, len(s.gpus), s.gpus[0])
-            p["probe"] = "running"
+            busy = await asyncio.to_thread(hardware.busy_gpus)
+            free = next((g for g in s.gpus if g not in busy), None)
+            if free is None:
+                p["probe"] = "waiting"
+            else:
+                probes.run(s.model, len(s.gpus), free, s.dense_q8)
+                p["probe"] = "running"
         return p
 
     @app.post("/api/start")

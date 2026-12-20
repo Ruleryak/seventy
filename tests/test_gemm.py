@@ -115,3 +115,44 @@ def test_dense_gemm_k_split_adds_its_partials(m):
         torch.testing.assert_close(got.double().cpu(), want, rtol=1e-5, atol=1e-5 * float(want.abs().max()))
         assert int(dw.counters.abs().sum()) == 0
     assert torch.equal(kernels.dense_gemm(x[-1:].cuda(), dw), got[-1:])
+
+
+@pytest.mark.parametrize("m,parts", [(1, (1056, 1056, 6560)), (8, (1024, 1024, 6560)), (24, (64, 32, 96)),
+                                     (1, (256, 256, 864))])
+def test_dense_gemm_seg_reads_one_input_per_segment(m, parts):
+    """seventy_dense_gemm_wk_seg: a fused weight of three parts (each from a 32-row tile on) and three inputs; each
+    part's columns equal dense_gemm of its input with that part, alone or through DenseWeight.tiles (both the
+    single-pass and the k-split path), and the counters are back to 0."""
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(m + sum(parts))
+    k = 2304
+    ws = [(torch.randn(n, k, generator=g) * 0.02).half() for n in parts]
+    xs = [torch.randn(m, k, generator=g).half().cuda() for _ in parts]
+    fused = kernels.DenseWeight(torch.cat(ws).cuda())
+    ends = (parts[0] // 32, (parts[0] + parts[1]) // 32)
+    got = kernels.dense_gemm_seg(xs, fused, ends)
+    start = 0
+    for i, (w, x, n) in enumerate(zip(ws, xs, parts)):
+        want = x.double().cpu() @ w.double().T
+        torch.testing.assert_close(got[:, start : start + n].double().cpu(), want, rtol=2e-3,
+                                   atol=2e-3 * float(want.abs().max()))
+        alone = kernels.dense_gemm(x, kernels.DenseWeight(w.cuda()), out_fp32=False)
+        view = kernels.dense_gemm(x, fused.tiles(start // 32, (start + n) // 32, n), out_fp32=False)
+        assert torch.equal(view, alone)
+        start += n
+    assert int(fused.counters.abs().sum()) == 0
+    same = kernels.dense_gemm_seg((xs[0], xs[0], xs[0]), fused, ends)
+    torch.testing.assert_close(same, kernels.dense_gemm(xs[0], fused, out_fp32=False), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("n,k", [(100, 128), (6176, 192), (33, 64)])
+def test_dense_unpack_gives_the_weight_back(n, k):
+    """kernels.dense_unpack of a DenseWeight and of its tile parts is the FP16 weight, bit for bit."""
+    w = torch.randn(n, k, generator=torch.Generator().manual_seed(n)).half().cuda()
+    dw = kernels.DenseWeight(w)
+    assert torch.equal(kernels.dense_unpack(dw), w)
+    tiles = dw.n_padded // 32
+    if tiles > 1:
+        part = dw.tiles(1, tiles, min(n - 32, 40))
+        assert torch.equal(kernels.dense_unpack(part), w[32 : 32 + part.n])

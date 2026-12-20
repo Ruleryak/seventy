@@ -147,15 +147,16 @@ def test_route_plan_is_route_then_plan(tokens, experts, k, e0, e1):
         assert torch.equal(a[:n], b[:n])
 
 
+@pytest.mark.parametrize("t, k, dim", [(5, 8, 2048), (1, 16, 2048), (70, 8, 2048), (3, 10, 4096), (2, 8, 512)])
 @pytest.mark.parametrize("shared", [True, False])
-def test_finish_norm_is_finish_then_rms_norm(shared):
+def test_finish_norm_is_finish_then_rms_norm(shared, t, k, dim):
     """seventy_moe_finish_norm gives the output and the residual of moe_finish then rms_norm with the residual, bit
-    for bit."""
+    for bit: on several blocks per token (up to 64 tokens) and on one block per token (70 tokens)."""
     from seventy import ops
     from seventy.ops import kernels
 
-    g = torch.Generator().manual_seed(7 + int(shared))
-    t, k, dim, e0, e1 = 5, 8, 2048, 0, 256
+    g = torch.Generator().manual_seed(7 + int(shared) + t)
+    e0, e1 = 0, 256
     ids = torch.randint(0, 256, (t * k,), generator=g, dtype=torch.int32).cuda()
     y = torch.randn(t * k, dim, generator=g).cuda()
     sh = torch.randn(t, dim, generator=g).half().cuda() if shared else None

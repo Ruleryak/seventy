@@ -1,0 +1,527 @@
+"""The latent mixture-of-experts layer of Mistral 5 Nano (params.json "moe" with expert_latent_dim and
+shortcut_moe_pos1), and its FP32 reference.
+
+For a token with routed input r (the normed shortcut read of the block input) and shared input f (the normed FFN
+read after the mixer):
+
+    logits = gate r (FP32); s = sigmoid(logits); top = the k largest s + router_biases (score space; logit space
+    with bias_on_logits); w_e = s_e / sum_top s * routed_scale
+    l = routed_expert_down_proj r                                      [latent]
+    y = sum_{e in top} w_e W2_e act(W1_e l)                            [latent]
+    out = routed_expert_up_proj rms_norm(y, routed_expert_norm) + shared_w2 act(shared_w1 f)
+    act(v) = relu(clamp tanh(v / clamp))^2
+
+The routed experts are MXFP4 (seventy.mxfp4), repacked without rounding for the tensor-core expert products of
+seventy/model/moe.py (expert offload and expert profiles included). The shared expert keeps the FP8 block-32 weights
+of Mistral's serving (Fp8BlockWeight), or FP16 (fp8_shared=False). The router, the latent projections and the norm
+stay FP16 and FP32.
+
+Expert and tensor parallel: each rank keeps the experts [e0, e1) (split.balanced), and computes the router and l for
+all tokens. The latent norm needs the whole y: routed_sums gives this rank's FP32 part for an all-reduce, normalize
+the norm of the reduced sums. Each rank then adds its columns [c0, c1) of the latent through the up projection, and
+its part of the shared expert (columns of w1, rows of w2, as a dense MLP): the output is this rank's partial sum for
+the all-reduce after the layer. __call__ does all of it, with par.all_reduce for the latent sums.
+
+The math follows Mistral's vLLM implementation (github.com/mistralai, Apache-2.0,
+vllm/models/mistral/mistral_large5/nvidia/moe.py, mlp.py and mxfp4_routed_experts.py).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+from .. import mxfp4
+from ..ops import kernels, latent_moe
+from ..parallel import MLP_ALIGN, Parallel
+from ..split import balanced
+from ..upload import to_device
+from . import moe
+from .layers import side_stream
+
+SMALL_TOKENS = 64
+LATENT_CUSTOM_AR = os.environ.get("SEVENTY_NANO_LATENT_CUSTOM_AR", "1") != "0"
+"""SEVENTY_NANO_LATENT_CUSTOM_AR=0: the latent sums of decode steps go through NCCL (LatentMoE.reduce_sums)."""
+_SUMS_BUFFERS: dict[int, torch.Tensor] = {}
+
+
+def _sums_view(t: int, width: int, device: torch.device) -> torch.Tensor | None:
+    """A view [t, width] of the start of the device's FP32 sums buffer (room for SMALL_TOKENS tokens of the widest
+    latent, in whole rows of up to 8192 values), or None for more tokens. The buffer is made at the first call on a
+    device; decode warm-ups make that call before any CUDA graph capture."""
+    if t > SMALL_TOKENS:
+        return None
+    key = device.index
+    need = -(-SMALL_TOKENS * width // 8192) * 8192
+    buf = _SUMS_BUFFERS.get(key)
+    if buf is None or buf.numel() < need:
+        buf = torch.empty(need, dtype=torch.float32, device=device)
+        _SUMS_BUFFERS[key] = buf
+    return buf[: t * width].view(t, width)
+FUSED_ROUTE = os.environ.get("SEVENTY_NANO_FUSED_ROUTE", "1") != "0"
+"""Steps of up to 64 tokens route and plan in one launch (latent_moe.moe_route_sigmoid_plan, the same result as
+moe_route_sigmoid then kernels.moe_plan; SEVENTY_NANO_FUSED_ROUTE=0: two launches)."""
+SCALE_GROUP = 32 if os.environ.get("SEVENTY_MXFP4_SCALES", "1") != "0" else 16
+"""The repacked MXFP4 experts keep one E4M3 scale byte per 32 values (SEVENTY_MXFP4_SCALES=1: 3.34 MB per expert,
+as stored), or the NVFP4 layout of one per 16 (0: 3.54 MB)."""
+FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
+"""The shared expert in FP8 with block-32 scales, as Mistral's reference serves it (SEVENTY_NANO_FP8=1), or the
+checkpoint's BF16 master weights in FP16 (0: twice the memory and the bytes per step)."""
+
+
+@dataclass(frozen=True)
+class LatentMoESpec:
+    """The sizes and rules of a latent MoE layer."""
+
+    hidden: int
+    latent: int
+    experts: int
+    top_k: int
+    expert_hidden: int
+    shared_hidden: int
+    routed_scale: float
+    clamp: float
+    eps: float
+    bias_on_logits: bool = False
+    router_bias: bool = True
+
+
+def nano_spec(text) -> LatentMoESpec:
+    """The LatentMoESpec of a Nano TextConfig (family_config: NanoConfig of seventy/families/nemochonk.py)."""
+    n = text.family_config
+    return LatentMoESpec(hidden=text.hidden_size, latent=n.latent_dim, experts=n.num_experts,
+                         top_k=n.experts_per_token, expert_hidden=n.expert_hidden,
+                         shared_hidden=n.expert_hidden * n.shared_experts, routed_scale=n.routed_scale,
+                         clamp=n.clamp, eps=text.rms_norm_eps, bias_on_logits=n.bias_on_logits,
+                         router_bias=n.router_bias)
+
+
+def mm_fp16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x [m, k] times w [n, k]^T in FP16: cuBLAS with FP32 sums and one rounding at the end (FP16 reductions of
+    split k are turned off for the call), as an FP32 product rounded to FP16, without the FP32 output."""
+    matmul = torch.backends.cuda.matmul
+    reduced = matmul.allow_fp16_reduced_precision_reduction
+    matmul.allow_fp16_reduced_precision_reduction = False
+    try:
+        return torch.mm(x, w.T)
+    finally:
+        matmul.allow_fp16_reduced_precision_reduction = reduced
+
+
+class DenseFP16:
+    """An FP16 weight [n, k] for the dense GEMM kernel (up to 64 rows: kernels.dense_gemm) and cuBLAS (prefill:
+    unpacked at the call). With q8 (default: the engine option --dense-q8, layers.DENSE_Q8) the weight is kept as
+    int8 with an FP16 scale per block of 32 instead (the Q8_0 blocks of --dense-q8, latent_moe.Fp8BlockWeight.from_q8:
+    lossy, 1.06 bytes per value) for the block GEMM kernel."""
+
+    def __init__(self, w: torch.Tensor, q8: bool | None = None):
+        from .layers import DENSE_Q8
+
+        self.n, self.k = w.shape
+        use_q8 = (DENSE_Q8 if q8 is None else q8) and w.is_cuda and self.k % 64 == 0
+        self.q8 = latent_moe.Fp8BlockWeight.from_q8(w) if use_q8 else None
+        self.packed = kernels.DenseWeight(w) if self.q8 is None else None
+
+    def __call__(self, x: torch.Tensor, out_fp32: bool = False, row_scale: torch.Tensor | None = None) -> torch.Tensor:
+        """x [m, k] FP16 times the weight^T: FP16 or FP32 [m, n], times row_scale [m] when given."""
+        if self.q8 is not None:
+            if 0 < x.shape[0] <= SMALL_TOKENS:
+                return latent_moe.fp8_block_gemm(x.contiguous(), self.q8, out_fp32=out_fp32, row_scale=row_scale)
+            y = latent_moe.fp8_block_linear(x, self.q8, out_fp32=True)
+            if row_scale is not None:
+                y = y * row_scale[:, None]
+            return y if out_fp32 else y.half()
+        if 0 < x.shape[0] <= SMALL_TOKENS:
+            return kernels.dense_gemm(x.contiguous(), self.packed, out_fp32=out_fp32, row_scale=row_scale)
+        if not out_fp32 and row_scale is None and x.is_cuda:
+            return mm_fp16(x, kernels.dense_unpack(self.packed))
+        y = torch.mm(x, kernels.dense_unpack(self.packed).T, out_dtype=torch.float32)
+        if row_scale is not None:
+            y = y * row_scale[:, None]
+        return y if out_fp32 else y.half()
+
+
+class BlockLinear:
+    """A linear layer of an FP8 block-32 weight (latent_moe.Fp8BlockWeight) or an FP16 one (DenseFP16), with an
+    optional clamped squared ReLU on the output."""
+
+    def __init__(self, weight):
+        self.weight = weight
+        self.n = weight.n
+
+    def __call__(self, x: torch.Tensor, act: int = 0, clamp: float = 0.0, out_fp32: bool = False) -> torch.Tensor:
+        """act(x W^T) in FP16 (or FP32)."""
+        if isinstance(self.weight, latent_moe.Fp8BlockWeight):
+            return latent_moe.fp8_block_linear(x, self.weight, out_fp32=out_fp32, act=act, clamp=clamp)
+        y = self.weight(x, out_fp32=act == 1 or out_fp32)
+        if act == 1:
+            y = latent_moe.relu2_clamp_reference(y, clamp)
+        return y if out_fp32 else y.half()
+
+
+def gguf_q8_weight(ckpt, parts: list[tuple[str, tuple[int, int] | None]], cols: tuple[int, int] | None,
+                   device) -> latent_moe.Fp8BlockWeight | None:
+    """The rows (module, row range) of a GGUF checkpoint's Q8_0 weights, one under the other, as an fmt 1
+    Fp8BlockWeight (the same int8 values and FP16 block scales) on device, or None when a part is not Q8_0 or the
+    columns do not make whole 64-column steps."""
+    if not hasattr(ckpt, "gguf_part"):
+        return None
+    values, scales = [], []
+    for module, rows in parts:
+        if ckpt.gguf_type(module) != "Q8_0":
+            return None
+        part = ckpt.gguf_part(module, rows=rows, cols=cols)
+        if part is None or part[2] % 64:
+            return None
+        blocks = part[0].reshape(part[0].shape[0], -1, 34)
+        scales.append(torch.from_numpy(np.ascontiguousarray(blocks[..., :2])).view(torch.float16).squeeze(-1))
+        values.append(torch.from_numpy(np.ascontiguousarray(blocks[..., 2:])).view(torch.int8).reshape(
+            blocks.shape[0], -1))
+    return latent_moe.Fp8BlockWeight.from_q8_blocks(to_device(torch.cat(values), device),
+                                                    to_device(torch.cat(scales), device))
+
+
+def block_linear(ckpt, module: str, device, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None,
+                 fp8: bool = True) -> BlockLinear:
+    """The BlockLinear of a checkpoint module ([rows) x [cols) of its weight): FP8 block-32 when the module has
+    block scales (ckpt.mxfp8_blocks) and fp8, the Q8_0 blocks of a GGUF weight (gguf_q8_weight), else FP16."""
+    if fp8 and hasattr(ckpt, "mxfp8_blocks") and ckpt.kind(module) == "mxfp8":
+        codes, exps = ckpt.mxfp8_blocks(module, rows=rows, cols=cols)
+        try:
+            return BlockLinear(latent_moe.Fp8BlockWeight.from_fp8(to_device(codes, device),
+                                                                    to_device(exps.to(torch.int32) - 127, device)))
+        except ValueError:
+            pass
+    if fp8 and torch.device(device).type == "cuda":
+        q8 = gguf_q8_weight(ckpt, [(module, rows)], cols, device)
+        if q8 is not None:
+            return BlockLinear(q8)
+    w = ckpt.linear_part(module, rows=rows, cols=cols)
+    return BlockLinear(DenseFP16(to_device(_fp16(w), device)))
+
+
+def _fp16(w: torch.Tensor) -> torch.Tensor:
+    peak = w.float().abs().max().item() if w.numel() else 0.0
+    if peak > 65504.0:
+        raise ValueError(f"a weight has values up to {peak:g}, beyond the FP16 range")
+    return w.half()
+
+
+def load_mxfp4_experts(ckpt, prefix: str, proj: str, e0: int, e1: int, device) -> moe.ExpertStack:
+    """Experts e0 .. e1 - 1 of one projection as an NVFP4 ExpertStack (packed codes, E4M3 scales, alpha per row:
+    mxfp4.nvfp4_scales, exact but for flushed groups), on device. The checkpoint gives them stacked
+    (ckpt.mxfp4_experts(prefix, proj, e0, e1) -> mxfp4.Mxfp4Weight [experts, n, ...]: a GGUF file through
+    mxfp4.from_ggml), or per expert (prefix.experts.E.proj.weight and .weight_scale)."""
+    if hasattr(ckpt, "mxfp4_experts"):
+        w = ckpt.mxfp4_experts(prefix, proj, e0, e1)
+        packed, scales = w.packed, w.scales
+    else:
+        names = [f"{prefix}.experts.{e}.{proj}" for e in range(e0, e1)]
+        first = ckpt.tensor(f"{names[0]}.weight")
+        packed = torch.empty(e1 - e0, *first.shape, dtype=torch.uint8)
+        scales = torch.empty(e1 - e0, first.shape[0], first.shape[1] // 16, dtype=torch.uint8)
+        for i, name in enumerate(names):
+            packed[i] = ckpt.tensor(f"{name}.weight").view(torch.uint8)
+            scales[i] = ckpt.tensor(f"{name}.weight_scale").view(torch.uint8)
+    dev_scales = to_device(scales, device)
+    e4m3, alpha = mxfp4.nvfp4_scales(dev_scales)
+    del dev_scales
+    return moe.ExpertStack(packed=to_device(packed, device), scales=e4m3, alpha=alpha)
+
+
+class LatentMoE(moe.MoE):
+    """The latent MoE layer of one rank (module docstring). gate_up and down are the up and down expert stacks (the
+    names of moe.MoE, so that its expert offload, expert cache, prefill stage and expert profiles apply)."""
+
+    def __init__(self, spec: LatentMoESpec, ckpt, p: str, par: Parallel, device, fp8_shared: bool | None = None,
+                 offload: float | None = None):
+        self.spec, self.par, self.device = spec, par, torch.device(device)
+        self.prefix = p
+        self.top_k = spec.top_k
+        self.dtype = torch.float16
+        self.cache = None
+        self.gguf = None
+        self.e0, self.e1 = balanced(spec.experts, par.size, par.rank)
+        self.c0, self.c1 = par.span(spec.latent, MLP_ALIGN)
+        router = ckpt.tensor(f"{p}.gate.weight").float()
+        self._set_router(to_device(router, device))
+        bias = ckpt.tensor(f"{p}.router_biases").float() if spec.router_bias else None
+        self.bias = to_device(bias, device) if bias is not None else None
+        self.route_counter = torch.zeros(1, dtype=torch.int32, device=device)
+        down = ckpt.tensor(f"{p}.routed_expert_down_proj.weight")
+        up = ckpt.tensor(f"{p}.routed_expert_up_proj.weight")[:, self.c0 : self.c1]
+        self.norm = to_device(ckpt.tensor(f"{p}.routed_expert_norm.weight").float(), device)
+        cuda = self.device.type == "cuda"
+        if cuda:
+            self.down_proj = DenseFP16(to_device(_fp16(down), device))
+            self.up_proj = DenseFP16(to_device(_fp16(up.contiguous()), device)) if self.c1 > self.c0 else None
+        else:
+            self.down_proj_w, self.up_proj_w = down.float(), up.float()
+        s0, s1 = par.span(spec.shared_hidden, MLP_ALIGN)
+        self.shared_cols = s1 - s0
+        fp8 = FP8_SHARED if fp8_shared is None else fp8_shared
+        if cuda and s1 == s0:
+            self.shared_w1 = self.shared_w2 = None
+        elif cuda:
+            self.shared_w1 = block_linear(ckpt, f"{p}.shared_experts.w1", device, rows=(s0, s1), fp8=fp8)
+            self.shared_w2 = block_linear(ckpt, f"{p}.shared_experts.w2", device, cols=(s0, s1), fp8=fp8)
+        else:
+            self.shared_w1_w = ckpt.linear_part(f"{p}.shared_experts.w1", rows=(s0, s1)).float()
+            self.shared_w2_w = ckpt.linear_part(f"{p}.shared_experts.w2", cols=(s0, s1)).float()
+        self.gate_up = load_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1, device)
+        self.down = load_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1, device)
+        if cuda:
+            self._to_gemm(moe.EXPERT_OFFLOAD if offload is None else offload)
+            torch.cuda.empty_cache()
+
+    def _set_router(self, router: torch.Tensor) -> None:
+        """Keep the router FP32 [E, H] as FP16 times 2^e when that holds it exactly (one FP16 product with FP32 sums,
+        scaled back by gate_scale = 2^-e), else FP32."""
+        self.router, self.gates, self.gate_scale = router, None, 1.0
+        if router.device.type != "cuda":
+            return
+        top = router.abs().max().item()
+        e = math.floor(math.log2(32768.0 / top)) if top > 0 else 0
+        scaled = router * 2.0**e
+        if torch.equal(scaled.half().float(), scaled):
+            self.router = scaled.half()
+            self.gates = kernels.DenseWeight(self.router)
+            self.gate_scale = 2.0**-e
+            self.gate_rows = torch.full((SMALL_TOKENS,), self.gate_scale, device=router.device)
+
+    def _to_gemm(self, offload: float) -> None:
+        n = self.e1 - self.e0
+        hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
+        if hosted:
+            pool = max(0, min(moe.EXPERT_POOL, n - hosted - 1))
+            prefer = self._preference(self.prefix)
+            resident = prefer[: n - hosted - pool]
+            for stack in (self.gate_up, self.down):
+                stack.to_gemm(resident, pool, scale_group=SCALE_GROUP)
+            if pool or moe.EXPERT_COUNT:
+                self.cache = moe.ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
+                                             count=moe.EXPERT_COUNT)
+        else:
+            for stack in (self.gate_up, self.down):
+                stack.to_gemm(scale_group=SCALE_GROUP)
+            if moe.EXPERT_COUNT and not self.prefix.startswith("mtp"):
+                self.cache = moe.ExpertCache(self.gate_up, self.down, [], count=True)
+
+    def logits(self, r: torch.Tensor) -> torch.Tensor:
+        """Router logits FP32 [T, E] of the routed input r FP16 [T, H]."""
+        if self.gates is not None and 0 < r.shape[0] <= SMALL_TOKENS:
+            return kernels.dense_gemm(r.contiguous(), self.gates, row_scale=self.gate_rows[: r.shape[0]])
+        if self.router.dtype == torch.float16:
+            return torch.mm(r, self.router.T, out_dtype=torch.float32) * self.gate_scale
+        return r.float() @ self.router.float().T
+
+    def route(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(ids int32 [T, k], weights FP32 [T, k]) of the routed input r (moe_route_sigmoid; reference on the CPU)."""
+        s = self.spec
+        lg = self.logits(r)
+        if lg.is_cuda:
+            return latent_moe.moe_route_sigmoid(lg, s.top_k, self.bias, s.routed_scale, eps=0.0,
+                                                bias_on_logits=s.bias_on_logits)
+        ids, w = latent_moe.moe_route_sigmoid_reference(lg, s.top_k, self.bias, s.routed_scale,
+                                                        bias_on_logits=s.bias_on_logits)
+        return ids.int(), w
+
+    def latent(self, r: torch.Tensor) -> torch.Tensor:
+        """The latent input l = routed_expert_down_proj r, FP16 [T, latent]."""
+        return self.down_proj(r)
+
+    def _expert_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """(y FP32 [rows, latent]: each local pair's weighted expert output, ids int32 [T * k], rows int32 [T * k]
+        of y (prefill) or None (y row = pair))."""
+        t, k, s = r.shape[0], self.top_k, self.spec
+        if t <= SMALL_TOKENS and FUSED_ROUTE:
+            ids, weights, plan = latent_moe.moe_route_sigmoid_plan(
+                self.logits(r), k, self.bias, s.routed_scale, self.e0, self.e1, 8, self.route_counter,
+                bias_on_logits=s.bias_on_logits, cache=self.cache)
+        else:
+            ids, weights = self.route(r)
+            ids = ids.reshape(-1)
+            if t <= SMALL_TOKENS:
+                plan = kernels.moe_plan(ids, self.e0, self.e1, 8, cache=self.cache)
+        lat = self.latent(r)
+        if t <= SMALL_TOKENS:
+            a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=r.device)
+            latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
+            y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
+            latent_moe.moe_mma_act(a, 1, self.down, plan, y, 8, 0.0, pair_weight=weights.reshape(-1), act=0)
+            return y, ids, None
+        plan, rows, _ = kernels.moe_plan_large(ids, self.e0, self.e1, 64)
+        if self.cache is not None:
+            self.cache.count_prefill(ids, self.e0)
+        m = ids.numel()
+        bank = self.stage.acquire(self) if self.stage is not None else None
+        ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
+        a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=r.device)
+        latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 64, s.clamp, compact=2, ptrs=ptrs[0])
+        y = torch.empty(m, s.latent, dtype=torch.float32, device=r.device)
+        latent_moe.moe_mma_act(a, 1, self.down, plan, y, 64, 0.0, pair_weight=weights.reshape(-1), compact=3,
+                               ptrs=ptrs[1], act=0)
+        if bank is not None:
+            self.stage.release(self, bank)
+        return y, ids, rows
+
+    def routed_sums(self, r: torch.Tensor) -> torch.Tensor:
+        """This rank's FP32 part [T, latent] of y (the sum over the token's picks of its local experts), for an
+        all-reduce over the ranks (reduce_sums) before normalize. On the GPU, for up to SMALL_TOKENS tokens, the sums
+        are a view of the device's sums buffer, which reduce_sums sends without a copy."""
+        y, ids, rows = self._expert_pairs(r)
+        out = _sums_view(r.shape[0], self.spec.latent, r.device) if r.is_cuda else None
+        return latent_moe.moe_latent_sum(y, ids, self.top_k, self.e0, self.e1, rows=rows, out=out)
+
+    def reduce_sums(self, sums: torch.Tensor, par: Parallel | None = None) -> torch.Tensor:
+        """The all-reduce of the FP32 latent sums [T, latent] over the ranks of par (default: the layer's). With the
+        peer-to-peer all-reduce (par.custom), the sums travel as whole rows of its width: the flat sums cut into rows,
+        the tail of the last row unused (the sums buffer holds them so, see _sums_view; other sums are copied
+        there). Else NCCL."""
+        par = par or self.par
+        t, width = sums.shape
+        custom = par.custom
+        if custom is None or not sums.is_cuda or not LATENT_CUSTOM_AR:
+            torch.distributed.all_reduce(sums)
+            return sums
+        rows = -(-t * width // custom.dim)
+        buf = _SUMS_BUFFERS.get(sums.device.index)
+        if rows > custom.max_rows or buf is None or rows * custom.dim > buf.numel():
+            torch.distributed.all_reduce(sums)
+            return sums
+        if sums.data_ptr() != buf.data_ptr() or not sums.is_contiguous():
+            buf[: t * width].view(t, width).copy_(sums)
+        out = custom.reduce(buf[: rows * custom.dim].view(rows, custom.dim))
+        return out.view(-1)[: t * width].view(t, width)
+
+    def normalize(self, sums: torch.Tensor) -> torch.Tensor:
+        """rms_norm(y) * routed_expert_norm FP16 [T, latent] of the all-reduced sums."""
+        return latent_moe.moe_latent_norm(None, None, self.top_k, 0, 0, self.norm, self.spec.eps, sums=sums)
+
+    def routed_normed(self, r: torch.Tensor) -> torch.Tensor:
+        """rms_norm(y) * routed_expert_norm FP16 [T, latent] on one GPU (sum and norm in one launch); on several
+        GPUs, routed_sums, par.all_reduce and normalize."""
+        if self.par.size > 1:
+            return self.normalize(self.reduce_sums(self.routed_sums(r)))
+        y, ids, rows = self._expert_pairs(r)
+        return latent_moe.moe_latent_norm(y, ids, self.top_k, self.e0, self.e1, self.norm, self.spec.eps, rows=rows)
+
+    def begin(self, r: torch.Tensor) -> torch.Tensor:
+        """Start the routed part on side stream 4 of the device, so that it runs beside the mixer (it reads only the
+        block input r): on one GPU the normed latent z (routed_normed), on several this rank's FP32 sums
+        (routed_sums; the caller all-reduces them, for example with the mixer's all-reduce, then calls normalize).
+        The returned tensor is ready after end(). Works in CUDA graph capture. The CPU runs it at once."""
+        if not r.is_cuda:
+            return self.routed_normed(r) if self.par.size == 1 else self.routed_sums(r)
+        cur = torch.cuda.current_stream(r.device)
+        side = side_stream(r.device, 4)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            out = self.routed_normed(r) if self.par.size == 1 else self.routed_sums(r)
+        self._pending = out
+        return out
+
+    def end(self, out: torch.Tensor) -> torch.Tensor:
+        """Make the current stream wait for the routed part that begin started; returns its tensor."""
+        if out.is_cuda:
+            cur = torch.cuda.current_stream(out.device)
+            cur.wait_stream(side_stream(out.device, 4))
+            if not torch.cuda.is_current_stream_capturing():
+                out.record_stream(cur)
+        self._pending = None
+        return out
+
+    def shared(self, f: torch.Tensor) -> torch.Tensor:
+        """This rank's part of the shared expert, FP16 [T, H]: w2 act(w1 f)."""
+        if self.shared_w1 is None:
+            return f.new_zeros(f.shape[0], self.spec.hidden)
+        h = self.shared_w1(f, act=1, clamp=self.spec.clamp)
+        return self.shared_w2(h)
+
+    def up(self, z: torch.Tensor) -> torch.Tensor:
+        """This rank's part of routed_expert_up_proj z, FP16 [T, H] (the latent columns [c0, c1))."""
+        if self.up_proj is None:
+            return z.new_zeros(z.shape[0], self.spec.hidden)
+        part = z if (self.c0, self.c1) == (0, self.spec.latent) else z[:, self.c0 : self.c1].contiguous()
+        return self.up_proj(part)
+
+    def finish(self, z: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+        """This rank's partial output FP16 [T, H] from the normed latent z and the shared input f: up(z) + shared(f),
+        with the shared expert on a side stream in steps of up to 64 tokens (moe.SIDE_STREAM)."""
+        if not (moe.SIDE_STREAM and f.is_cuda and f.shape[0] <= SMALL_TOKENS):
+            return self.up(z) + self.shared(f)
+        cur = torch.cuda.current_stream(f.device)
+        side = side_stream(f.device, 3)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            shared = self.shared(f)
+        routed = self.up(z)
+        cur.wait_stream(side)
+        if not torch.cuda.is_current_stream_capturing():
+            shared.record_stream(cur)
+        return routed + shared
+
+    def __call__(self, r: torch.Tensor, f: torch.Tensor):
+        """This rank's partial sum FP16 [T, H] of the layer output (complete on one GPU) for the routed input r and
+        the shared input f (FP16 [T, H] each). The CPU runs the FP32 reference."""
+        if not r.shape[0]:
+            return r.new_zeros(0, self.spec.hidden)
+        if not r.is_cuda:
+            return self._reference(r, f).to(r.dtype)
+        return self.finish(self.routed_normed(r), f)
+
+    def _reference(self, r: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+        s = self.spec
+        lat = r.float() @ self.down_proj_w.T
+        ids, w = self.route(r)
+        y = torch.zeros(r.shape[0], s.latent)
+        for t in range(r.shape[0]):
+            for j in range(s.top_k):
+                e = int(ids[t, j])
+                if not self.e0 <= e < self.e1:
+                    continue
+                w1, w2 = self.gate_up.dense(e - self.e0, torch.float32), self.down.dense(e - self.e0, torch.float32)
+                y[t] += w[t, j] * (latent_moe.relu2_clamp_reference(lat[t] @ w1.T, s.clamp) @ w2.T)
+        z = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + s.eps) * self.norm
+        routed = z[:, self.c0 : self.c1] @ self.up_proj_w.T
+        h = latent_moe.relu2_clamp_reference(f.float() @ self.shared_w1_w.T, s.clamp)
+        return routed + h @ self.shared_w2_w.T
+
+
+def reference(spec: LatentMoESpec, tensors, r: torch.Tensor, f: torch.Tensor,
+              shared_fp8: bool = True) -> torch.Tensor:
+    """The FP32 reference of the whole layer (one rank holding everything): tensors(name) gives a checkpoint tensor
+    of the layer by its name after the prefix ("gate.weight", "experts.7.w1.weight", ...). The experts are the
+    exact MXFP4 values; the shared expert the FP8 block-32 values (shared_fp8, Mistral's serving) or the BF16
+    master weights. r, f: [T, H] (any float dtype)."""
+    rf, ff = r.float(), f.float()
+    logits = rf @ tensors("gate.weight").float().T
+    bias = tensors("router_biases").float() if spec.router_bias else None
+    ids, w = latent_moe.moe_route_sigmoid_reference(logits, spec.top_k, bias, spec.routed_scale,
+                                                    bias_on_logits=spec.bias_on_logits)
+    lat = rf @ tensors("routed_expert_down_proj.weight").float().T
+    y = torch.zeros(r.shape[0], spec.latent)
+    for e in sorted(set(ids.reshape(-1).tolist())):
+        w1, w2 = (mxfp4.dequantize(mxfp4.Mxfp4Weight(tensors(f"experts.{e}.{p}.weight"),
+                                                     tensors(f"experts.{e}.{p}.weight_scale"))) for p in ("w1", "w2"))
+        for t, j in (ids == e).nonzero().tolist():
+            h = latent_moe.relu2_clamp_reference(lat[t] @ w1.T, spec.clamp)
+            y[t] += w[t, j] * (h @ w2.T)
+    z = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + spec.eps) * tensors("routed_expert_norm.weight").float()
+    routed = z @ tensors("routed_expert_up_proj.weight").float().T
+
+    def shared_weight(name: str) -> torch.Tensor:
+        w = tensors(f"shared_experts.{name}.weight").float()
+        if not shared_fp8:
+            return w
+        s = tensors(f"shared_experts.{name}.qscale_weight").float()
+        q = (w.view(w.shape[0], -1, 32) / s[..., None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+        return (q * s[..., None]).view_as(w)
+
+    h = latent_moe.relu2_clamp_reference(ff @ shared_weight("w1").T, spec.clamp)
+    return routed + h @ shared_weight("w2").T
+

@@ -5,172 +5,90 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>seventy</title>
 <link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/system.css">
 <link rel="stylesheet" href="/static/app.css">
 </head>
-<body class="viz-root">
-<header class="top">
-  <div class="brand"><span class="logo" aria-hidden="true">70</span><span>seventy</span><span id="instance" class="muted"></span></div>
-  <div id="state" class="chip" role="status" aria-live="polite"><span class="icon" aria-hidden="true"></span><span class="label">…</span></div>
-  <div id="endpoint" class="muted mono"></div>
-  <div class="actions">
-    <button id="btn-restart" class="ghost" hidden>Restart</button>
-    <button id="btn-stop" class="ghost danger" hidden>Stop engine</button>
-    <button id="theme" class="ghost icon-btn" title="Light or dark" aria-label="Switch light or dark">◐</button>
+<body>
+<header class="app-header">
+  <a class="brand" href="#start"><span class="logo" aria-hidden="true">70</span><span>seventy</span><span id="instance" class="brand-instance"></span></a>
+  <nav class="nav" aria-label="Pages">
+    <a href="#start" data-page="start">Start</a>
+    <a href="#dashboard" data-page="dashboard">Dashboard</a>
+    <a href="#models" data-page="models">Models</a>
+    <span class="nav-util"><a href="#log" data-page="log">Log</a><a href="#reports" data-page="reports">Error reports</a><a href="#settings" data-page="settings">Settings</a></span>
+  </nav>
+  <div class="header-end">
+    <span id="state" class="status-chip" role="status" aria-live="polite"><i aria-hidden="true"></i><span class="label">…</span></span>
+    <span id="endpoint" class="muted mono endpoint"></span>
+    <button id="btn-restart" class="btn small" type="button" hidden>Restart</button>
+    <button id="btn-stop" class="btn small danger" type="button" hidden>Stop engine</button>
+    <button id="theme" class="theme-btn" type="button" title="Light or dark" aria-label="Switch light or dark">◐</button>
   </div>
 </header>
-<nav class="tabs" role="tablist">
-  <button role="tab" data-view="dashboard" aria-selected="true">Dashboard</button>
-  <button role="tab" data-view="start">Start</button>
-  <button role="tab" data-view="models">Models</button>
-  <button role="tab" data-view="log">Log</button>
-  <button role="tab" data-view="reports">Error reports</button>
-  <button role="tab" data-view="settings">Settings</button>
-</nav>
 
-<main>
-<section id="view-dashboard" class="view">
-  <div id="banner" class="banner" hidden></div>
-  <div id="starting" class="card" hidden>
-    <h2>Starting the engine</h2>
-    <ol id="stages" class="stages"></ol>
-    <pre id="start-log" class="log small"></pre>
-    <div class="row"><button id="btn-cancel" class="ghost danger">Cancel</button></div>
-  </div>
-  <div class="filters" role="group" aria-label="Dashboard options">
+<main id="main">
+<div id="page-start" class="page" hidden></div>
+
+<div id="page-dashboard" class="page" hidden>
+  <div id="banner" class="msg info banner" hidden></div>
+  <section id="starting" class="section" hidden>
+    <div class="section-head"><h2>Starting the engine</h2></div>
+    <div class="section-body"><ol id="stages" class="stages"></ol><pre id="start-log" class="log start-log"></pre>
+      <div class="row"><button id="btn-cancel" class="btn danger" type="button">Cancel</button></div></div>
+  </section>
+  <div class="toolbar" role="group" aria-label="Dashboard options">
     <span class="muted">Range</span>
-    <div id="ranges" class="seg"></div>
-    <label class="check"><input type="checkbox" id="show-tables"> Show Data Tables</label>
-    <label class="check"><input type="checkbox" id="show-totals"> Show Totals</label>
-    <button id="btn-totals-reset" class="ghost" type="button" hidden>Reset Totals</button>
+    <div id="ranges" class="seg small" role="group" aria-label="Range"></div>
+    <label><button id="show-tables" class="switch" type="button" role="switch" aria-checked="false" aria-label="Show Data Tables"><span class="knob"></span></button>Show Data Tables</label>
+    <label><button id="show-totals" class="switch" type="button" role="switch" aria-checked="false" aria-label="Show Totals"><span class="knob"></span></button>Show Totals</label>
+    <button id="btn-totals-reset" class="btn small" type="button" hidden>Reset Totals</button>
   </div>
   <div id="tiles" class="tiles"></div>
   <div id="totals-box" hidden><div id="totals" class="tiles"></div></div>
   <div id="charts" class="charts"></div>
-</section>
+</div>
 
-<section id="view-start" class="view" hidden>
-  <div class="grid2">
-    <div>
-      <div class="card"><h2>1. This machine</h2><div id="machine"></div></div>
-      <div class="card">
-        <h2>2. Model</h2>
-        <label>Target model <select id="f-model"></select></label>
-        <div id="model-note" class="note"></div>
-        <label>Drafter (speculative decoding) <select id="f-draft"></select></label>
-        <label id="f-mtp-box" hidden><span class="lab">MTP draft tokens per step <button type="button" class="tip" data-tip="mtp" aria-label="About MTP draft tokens" aria-expanded="false">?</button></span><input id="f-mtp" type="number" min="1" max="7" value="4"></label>
-        <label id="f-mtpx-box" hidden><span class="lab">MTP drafter's experts <button type="button" class="tip" data-tip="mtpexperts" aria-label="About the MTP drafter's experts" aria-expanded="false">?</button></span><select id="f-mtpx"><option value="model">As in the model file</option><option value="q2_0">2-bit (Q2_0): about a quarter of the memory</option></select></label>
-        <div id="draft-note" class="note"></div>
-      </div>
-      <div class="card"><h2>3. GPUs</h2><div id="f-gpus" class="gpu-pick"></div></div>
-      <div class="card">
-        <h2>4. Options</h2>
-        <p class="note">Select <span class="tip-hint">?</span> next to an option to see what it changes. The defaults suit most uses.</p>
-        <div class="form2">
-          <label><span class="lab">Longer context with YaRN <span id="yarn-state" class="state-pill">Off</span> <button type="button" class="tip" data-tip="yarn" aria-label="About YaRN" aria-expanded="false">?</button></span><input id="f-yarn" type="number" min="1" max="8" step="0.25" value="1"></label>
-          <label><span class="lab">Maximum context per request <button type="button" class="tip" data-tip="maxlen" aria-label="About the maximum context" aria-expanded="false">?</button></span><input id="f-maxlen" type="number" min="1024" step="1024"></label>
-          <label><span class="lab">Concurrent streams <button type="button" class="tip" data-tip="seqs" aria-label="About concurrent streams" aria-expanded="false">?</button></span><input id="f-seqs" type="number" min="1" max="64" value="8"></label>
-          <label><span class="lab">GPU memory budget <button type="button" class="tip" data-tip="util" aria-label="About the GPU memory budget" aria-expanded="false">?</button></span><input id="f-util" type="number" min="0.5" max="1" step="0.01" value="1.00"></label>
-          <label id="f-offload-box"><span class="lab">Experts in host memory (%) <button type="button" class="tip" data-tip="offload" aria-label="About experts in host memory" aria-expanded="false">?</button></span><input id="f-offload" type="number" min="0" max="95" step="5" value="0"></label>
-          <label id="f-profile-box"><span class="lab">Expert profile file <button type="button" class="tip" data-tip="profile" aria-label="About the expert profile" aria-expanded="false">?</button></span><span class="row"><input id="f-profile" type="text" placeholder="the model's built-in profile" spellcheck="false"><button id="btn-profile" class="ghost" type="button">Check</button></span><span id="profile-note" class="field-note">The model's built-in profile.</span></label>
-          <label><span class="lab">Prompt tokens per step <button type="button" class="tip" data-tip="prefill" aria-label="About prompt tokens per step" aria-expanded="false">?</button></span><input id="f-prefill" type="number" min="512" max="32768" step="512" value="8192"></label>
-          <label><span class="lab">Activation reserve (GiB) <button type="button" class="tip" data-tip="reserve" aria-label="About the activation reserve" aria-expanded="false">?</button></span><input id="f-reserve" type="number" min="0.25" max="16" step="0.25" placeholder="measured at start"></label>
-          <label><span class="lab">KV cache format <button type="button" class="tip" data-tip="kv" aria-label="About the KV cache format" aria-expanded="false">?</button></span><select id="f-kv"><option value="int8">INT8 (per token and head)</option><option value="fp16">FP16</option></select></label>
-          <label id="f-ngram-box"><span class="lab">N-gram table (Qwen4) <button type="button" class="tip" data-tip="ngram" aria-label="About the n-gram table" aria-expanded="false">?</button></span><select id="f-ngram"><option value="auto">Automatic</option><option value="preload">Copy in host memory</option><option value="mapped">Read from the file as used</option><option value="stream">Stream from the file</option></select></label>
-          <label><span class="lab">Thinking by default <button type="button" class="tip" data-tip="think" aria-label="About thinking by default" aria-expanded="false">?</button></span><select id="f-think"><option value="1">On</option><option value="0">Off</option></select></label>
-          <label class="check wide"><input id="f-preserve" type="checkbox" checked> <span class="lab">Keep the thinking of earlier turns in the prompt (prefix cache hits for agents) <button type="button" class="tip" data-tip="preserve" aria-label="About the thinking of earlier turns" aria-expanded="false">?</button></span></label>
-          <label class="wide"><span class="lab">Sampling <button type="button" class="tip" data-tip="sampling" aria-label="About sampling" aria-expanded="false">?</button></span><span class="row"><span id="sampling-note" class="field-note"></span><button id="btn-sampling" class="ghost" type="button">Model's values</button></span></label>
-          <label><span class="lab">Temperature <button type="button" class="tip" data-tip="temperature" aria-label="About the temperature" aria-expanded="false">?</button></span><input id="f-temp" type="number" min="0" max="2" step="0.05"></label>
-          <label><span class="lab">Top-p <button type="button" class="tip" data-tip="topp" aria-label="About top-p" aria-expanded="false">?</button></span><input id="f-topp" type="number" min="0.05" max="1" step="0.01"></label>
-          <label><span class="lab">Top-k <button type="button" class="tip" data-tip="topk" aria-label="About top-k" aria-expanded="false">?</button></span><input id="f-topk" type="number" min="0" max="200" step="1"></label>
-          <label><span class="lab">Min-p <button type="button" class="tip" data-tip="minp" aria-label="About min-p" aria-expanded="false">?</button></span><input id="f-minp" type="number" min="0" max="1" step="0.01"></label>
-          <label><span class="lab">Presence penalty <button type="button" class="tip" data-tip="presence" aria-label="About the presence penalty" aria-expanded="false">?</button></span><input id="f-presence" type="number" min="-2" max="2" step="0.05"></label>
-          <label><span class="lab">Frequency penalty <button type="button" class="tip" data-tip="frequency" aria-label="About the frequency penalty" aria-expanded="false">?</button></span><input id="f-frequency" type="number" min="-2" max="2" step="0.05"></label>
-          <label><span class="lab">Repetition penalty <button type="button" class="tip" data-tip="repetition" aria-label="About the repetition penalty" aria-expanded="false">?</button></span><input id="f-repetition" type="number" min="0.5" max="2" step="0.01"></label>
-          <label><span class="lab">Penalty window (tokens) <button type="button" class="tip" data-tip="penwin" aria-label="About the penalty window" aria-expanded="false">?</button></span><input id="f-penwin" type="number" min="32" max="4096" step="32"></label>
-          <label><span class="lab">Thinking budget (tokens) <button type="button" class="tip" data-tip="thinkbudget" aria-label="About the thinking budget" aria-expanded="false">?</button></span><input id="f-thinkbudget" type="number" min="512" max="65536" step="512"></label>
-          <label class="wide" id="f-loop-box"><span class="lab">Loop passes (recurrent depth) <button type="button" class="tip" data-tip="loop" aria-label="About loop passes" aria-expanded="false">?</button></span><span class="row"><select id="f-loop"><option value="1">Off: the model as it is</option><option value="2">2 passes</option><option value="3">3 passes (the adapter's default)</option><option value="4">4 passes</option></select></span><span id="loop-note" class="field-note"></span></label>
-          <label class="check wide" id="f-q8-box"><input id="f-q8" type="checkbox"> <span class="lab">Dense weights in 8-bit blocks (Q8_0: half their memory, faster decoding, not exact) <button type="button" class="tip" data-tip="q8" aria-label="About dense weights in 8-bit blocks" aria-expanded="false">?</button></span></label>
-          <label class="check wide" id="f-int8-box"><input id="f-int8" type="checkbox"> <span class="lab">GGUF products with 8-bit activations (faster on some shapes, not exact) <button type="button" class="tip" data-tip="int8" aria-label="About 8-bit activations" aria-expanded="false">?</button></span></label>
-          <label class="check wide"><input id="f-vision" type="checkbox" checked> <span class="lab">Vision tower (images and video) <button type="button" class="tip" data-tip="vision" aria-label="About the vision tower" aria-expanded="false">?</button></span></label>
-          <label><span class="lab">Images per request <button type="button" class="tip" data-tip="images" aria-label="About images per request" aria-expanded="false">?</button></span><input id="f-images" type="number" min="0" max="64" value="20"></label>
-          <label><span class="lab">Videos per request <button type="button" class="tip" data-tip="videos" aria-label="About videos per request" aria-expanded="false">?</button></span><input id="f-videos" type="number" min="0" max="16" value="1"></label>
-          <label><span class="lab">Largest image (pixels) <button type="button" class="tip" data-tip="pixels" aria-label="About the largest image" aria-expanded="false">?</button></span><input id="f-pixels" type="number" min="262144" max="16777216" step="262144" placeholder="limit"></label>
-          <label><span class="lab">Served model name <button type="button" class="tip" data-tip="name" aria-label="About the served model name" aria-expanded="false">?</button></span><input id="f-name" type="text" placeholder="the name of the model"></label>
-          <label><span class="lab">Default reply limit (tokens) <button type="button" class="tip" data-tip="maxtok" aria-label="About the default reply limit" aria-expanded="false">?</button></span><input id="f-maxtok" type="number" min="256" max="65536" step="256" placeholder="none"></label>
-          <label><span class="lab">Saved prompts per stream <button type="button" class="tip" data-tip="entries" aria-label="About prefix cache entries" aria-expanded="false">?</button></span><input id="f-entries" type="number" min="1" max="8" step="1"></label>
-          <label><span class="lab">Prefix cache in host memory (GiB) <button type="button" class="tip" data-tip="hostcache" aria-label="About the prefix cache in host memory" aria-expanded="false">?</button></span><input id="f-hostcache" type="number" min="0" max="4096" step="1"></label>
-          <label class="wide"><span class="lab">More chat template options (JSON) <button type="button" class="tip" data-tip="ctk" aria-label="About chat template options" aria-expanded="false">?</button></span><input id="f-ctk" type="text" placeholder='for example {"reasoning_effort": "medium"}' spellcheck="false"></label>
-          <label class="check"><input id="f-graphs" type="checkbox" checked> <span class="lab">CUDA graphs <button type="button" class="tip" data-tip="graphs" aria-label="About CUDA graphs" aria-expanded="false">?</button></span></label>
-          <label class="check"><input id="f-prefix" type="checkbox" checked> <span class="lab">Prefix cache <button type="button" class="tip" data-tip="prefix" aria-label="About the prefix cache" aria-expanded="false">?</button></span></label>
+<div id="page-models" class="page" hidden></div>
+
+<div id="page-log" class="page" hidden>
+  <section class="section">
+    <div class="section-head"><h2>Engine log</h2><label class="head-end small ink2"><button id="log-follow" class="switch on" type="button" role="switch" aria-checked="true" aria-label="Follow"><span class="knob"></span></button>Follow</label></div>
+    <div class="section-body"><pre id="log" class="log page-log"></pre></div>
+  </section>
+</div>
+
+<div id="page-reports" class="page" hidden>
+  <div class="stack">
+    <section class="section"><div class="section-head"><h2>Error reports</h2></div><div class="section-body" id="reports"></div></section>
+    <section class="section" id="report-card" hidden>
+      <div class="section-head"><h2 id="report-title"></h2></div>
+      <div class="section-body stack tight"><div id="report-meta" class="field-note"></div><pre id="report-log" class="log page-log"></pre></div>
+    </section>
+  </div>
+</div>
+
+<div id="page-settings" class="page" hidden>
+  <div class="stack">
+    <section class="section">
+      <div class="section-head"><h2>Settings</h2></div>
+      <div class="section-body stack tight">
+        <div class="fields">
+          <label class="field"><span class="field-label">Instance name</span><input id="s-name" type="text"></label>
+          <label class="field"><span class="field-label">Hugging Face endpoint (empty = huggingface.co or HF_ENDPOINT)</span><input id="s-endpoint" type="text" placeholder="https://huggingface.co"></label>
+          <label class="field check-row"><span class="row"><button id="s-autostart" class="switch" type="button" role="switch" aria-checked="false" aria-label="Start the last good engine when the panel starts"><span class="knob"></span></button>Start the last good engine when the panel starts</span></label>
+          <label class="field check-row"><span class="row"><button id="s-restart" class="switch" type="button" role="switch" aria-checked="false" aria-label="Restart the engine after a crash (3 times in 10 minutes at most)"><span class="knob"></span></button>Restart the engine after a crash (3 times in 10 minutes at most)</span></label>
         </div>
+        <div class="row"><button id="btn-save" class="btn primary" type="button">Save</button><span id="s-saved" class="muted" role="status"></span></div>
       </div>
-      <div class="card">
-        <h2>5. Access</h2>
-        <div class="form2">
-          <label>Listen on <select id="f-host"><option value="127.0.0.1">This machine only (127.0.0.1)</option><option value="0.0.0.0">The network (0.0.0.0)</option></select></label>
-          <label>API port <input id="f-port" type="number" min="1" max="65535" value="8000"></label>
-          <label class="wide">API key <span id="key-state" class="state-pill">None: any program that reaches the port can call the API</span> <span class="row"><input id="f-key" type="password" autocomplete="off" placeholder="no key"><button id="btn-key" class="ghost" type="button">Generate</button><button id="btn-showkey" class="ghost" type="button" aria-label="Show the key">Show</button></span></label>
-        </div>
-      </div>
-    </div>
-    <div>
-      <div class="card sticky">
-        <h2>Plan</h2>
-        <div id="plan"></div>
-        <div class="row"><button id="btn-start" class="primary">Start engine</button></div>
-        <div id="start-error" class="error" role="alert"></div>
-      </div>
-    </div>
+    </section>
+    <section class="section"><div class="section-head"><h2>About</h2></div><div class="section-body"><div id="about" class="field-note"></div></div></section>
+    <section class="section"><div class="section-head"><h2>This machine</h2></div><div class="section-body" id="machine"></div></section>
   </div>
-</section>
-
-<section id="view-models" class="view" hidden>
-  <div class="card">
-    <h2>Recommended models</h2>
-    <p class="note">Tested models of each kind, their drafters and loop adapters. Download gets every file that the model needs. Then choose the model on the Start page.</p>
-    <div id="recommended"></div>
-  </div>
-  <div class="card">
-    <h2>Models on this machine</h2>
-    <div id="models-table"></div>
-    <div class="row"><label class="grow">Add a folder <input id="m-dir" type="text" placeholder="/path/to/models or a checkpoint folder"></label><button id="btn-adddir" class="ghost">Add</button></div>
-  </div>
-  <div class="card">
-    <h2>Download from Hugging Face</h2>
-    <div class="row"><label class="grow">Repository <input id="m-repo" type="text" placeholder="owner/name"></label><button id="btn-check" class="ghost">Check</button><button id="btn-download" class="primary">Download</button></div>
-    <div id="m-check" class="note" hidden></div>
-    <div class="note">Endpoint: <span id="m-endpoint" class="mono"></span> (change it in Settings)</div>
-    <div id="downloads"></div>
-  </div>
-</section>
-
-<section id="view-log" class="view" hidden>
-  <div class="card">
-    <div class="row between"><h2>Engine log</h2><label class="check"><input type="checkbox" id="log-follow" checked> Follow</label></div>
-    <pre id="log" class="log"></pre>
-  </div>
-</section>
-
-<section id="view-reports" class="view" hidden>
-  <div class="card"><h2>Error reports</h2><div id="reports"></div></div>
-  <div class="card" id="report-card" hidden><h2 id="report-title"></h2><div id="report-meta" class="note"></div><pre id="report-log" class="log"></pre></div>
-</section>
-
-<section id="view-settings" class="view" hidden>
-  <div class="card">
-    <h2>Settings</h2>
-    <div class="form2">
-      <label>Instance name <input id="s-name" type="text"></label>
-      <label>Hugging Face endpoint (empty = huggingface.co or HF_ENDPOINT) <input id="s-endpoint" type="text" placeholder="https://huggingface.co"></label>
-      <label class="check"><input id="s-autostart" type="checkbox"> Start the last good engine when the panel starts</label>
-      <label class="check"><input id="s-restart" type="checkbox"> Restart the engine after a crash (3 times in 10 minutes at most)</label>
-    </div>
-    <div class="row"><button id="btn-save" class="primary">Save</button><span id="s-saved" class="muted"></span></div>
-  </div>
-  <div class="card"><h2>About</h2><div id="about" class="note"></div></div>
-</section>
+</div>
 </main>
-<div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+<div id="tooltip" class="chart-tip floating" role="tooltip" hidden></div>
 <script src="/static/app.js"></script>
+<script src="/static/models.js"></script>
+<script src="/static/start.js"></script>
 </body>
 </html>

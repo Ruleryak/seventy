@@ -256,6 +256,7 @@ def test_offload_check_rejects_measured_zero_host_memory(monkeypatch):
     from seventy.engine import engine
 
     monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload: (10 << 30, 4 << 30))
+    monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
     monkeypatch.setattr(memory, "available_host_memory", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
@@ -320,3 +321,17 @@ def test_kv_shortage_names_the_numbers_and_the_options():
     assert "--max-num-seqs" in short and "--no-prefix-cache" in short and "--gpus" in short
     over = memory.kv_shortage(-(1 << 29), 1 << 30, 8, 24)
     assert "take 0.5 GiB more than the budget of the smallest GPU" in over and "--max-num-seqs" in over
+    streams_only = memory.kv_shortage(1 << 30, 2 << 30, 8, 0)
+    assert "--max-num-seqs" in streams_only and "--no-prefix-cache" not in streams_only
+
+
+def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_context():
+    """The profile run's prompts: the prefill budget in one prompt with prompt_logprobs (at most the chunk) and the
+    rest; with a context shorter than the budget, prompts of the longest length, as many as the streams take."""
+    from seventy.engine.engine import profile_prompts
+
+    assert profile_prompts(8192, 262144, 8, 512) == [512, 7680]
+    assert profile_prompts(256, 262144, 8, 512) == [256]
+    assert profile_prompts(8192, 2048, 8, 512) == [512, 2047, 2047, 2047, 1539]
+    assert profile_prompts(8192, 512, 4, 512) == [511, 511, 511, 511]
+    assert profile_prompts(8192, 2, 1, 512) == [1]

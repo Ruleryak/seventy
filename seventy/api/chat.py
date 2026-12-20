@@ -35,10 +35,13 @@ def _tojson(value, indent=None, separators=None, sort_keys=False, ensure_ascii=F
 
 def template_messages(messages: list[dict]) -> list[dict]:
     """Messages as the chat template takes them. OpenAI clients send the arguments of earlier tool calls as JSON
-    text; the template iterates over them as a mapping, so they are parsed (an empty value becomes {}). The
+    text; the template iterates over them as a mapping, so they are parsed (an empty value becomes {}). The reasoning
+    of an earlier reply may come as reasoning (vLLM's name) or reasoning_content (the name the templates read). The
     request's own objects are not changed."""
     out = []
     for m in messages:
+        if isinstance(m, dict) and m.get("reasoning") is not None and m.get("reasoning_content") is None:
+            m = {**m, "reasoning_content": m["reasoning"]}
         calls = m.get("tool_calls") if isinstance(m, dict) else None
         if not isinstance(calls, list) or not calls:
             out.append(m)
@@ -81,6 +84,7 @@ class ChatTemplate:
                                  extensions=["jinja2.ext.loopcontrols", GenerationBlocks])
         env.filters["tojson"] = _tojson
         env.globals["raise_exception"] = _raise
+        self.source = source
         self.template = env.from_string(source)
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,

@@ -2,7 +2,8 @@
 
 For each context length, the sweep makes one prompt per stream of the largest cell from Python source code (the
 standard library of the Python that runs this script). It sends each prompt once with max_tokens 1: this is the
-cold prefill, and the prompt is then in the prefix cache. Then, for each number of streams N and each run, it
+cold prefill (the time to the first token, or to the end of the reply when its one token gives no text, for example a
+thinking tag), and the prompt is then in the prefix cache. Then, for each number of streams N and each run, it
 sends the first N prompts again with max_tokens 1 (so that all N are in the prefix cache), then all N at the same
 time, and times the output tokens of each request (ignore_eos, thinking on, and the model's own sampling settings: the
 request sets none, so the server takes those of the model's generation_config.json, which /info reports). Run r of
@@ -17,13 +18,19 @@ says so.
     python bench/sweep.py --url http://127.0.0.1:8000 --release 1.1.0 --out bench/results/1.1.0.json
 
 A cell needs room in the KV cache for all of its streams: streams x (context + output tokens). The sweep does not
-measure a cell that needs more than the server's KV cache (kv_tokens of /info) and lists it under "omitted".
+measure a cell that needs more than the server's KV cache (kv_tokens of /info) and lists it under "omitted". It also
+lists there a context length whose prompt and output tokens do not fit in the server's context length (max_model_len
+of /info).
+
+--key names the model in the results file and in the chart files. It must be one of the keys of MODELS in
+bench/report.py, which gives each model its name and its place in the README.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import importlib.util
 import json
 import os
 import random
@@ -35,6 +42,14 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+
+def report_models() -> dict:
+    """MODELS of bench/report.py (in the folder of this script): every model key, in the order of the README."""
+    spec = importlib.util.spec_from_file_location("bench_report", Path(__file__).resolve().parent / "report.py")
+    report = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(report)
+    return report.MODELS
 
 
 def post(url: str, path: str, body: dict, key: str | None, timeout: float = 600):
@@ -87,7 +102,7 @@ def request(url: str, key: str | None, model: str, messages: list, max_tokens: i
     if seed is not None:
         body["seed"] = seed
     t0 = time.time()
-    first = last = None
+    first = last = done = None
     usage = {}
     pieces = []
     with post(url, "/v1/chat/completions", body, key, timeout=7200) as resp:
@@ -98,6 +113,8 @@ def request(url: str, key: str | None, model: str, messages: list, max_tokens: i
             chunk = json.loads(line[6:])
             usage = chunk.get("usage") or usage
             if chunk.get("choices"):
+                if chunk["choices"][0].get("finish_reason"):
+                    done = time.time()
                 delta = chunk["choices"][0].get("delta", {})
                 text = (delta.get("content") or "") + (delta.get("reasoning_content") or delta.get("reasoning") or "")
                 if text:
@@ -105,7 +122,7 @@ def request(url: str, key: str | None, model: str, messages: list, max_tokens: i
                     first = first or last
                     pieces.append((last, len(text)))
     n = usage.get("completion_tokens", 0)
-    return {"t0": t0, "first": first, "last": last, "out": n, "prompt": usage.get("prompt_tokens", 0),
+    return {"t0": t0, "first": first, "last": last, "done": done, "out": n, "prompt": usage.get("prompt_tokens", 0),
             "ttft": first - t0 if first else None, "pieces": pieces,
             "rate": (n - 1) / (last - first) if first and last and last > first and n > 1 else None}
 
@@ -186,6 +203,7 @@ def write(results: dict, out: Path) -> None:
 
 
 def main() -> None:
+    models = report_models()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--contexts", default="2000,32000,100000", help="prompt tokens, comma-separated")
@@ -195,8 +213,9 @@ def main() -> None:
     ap.add_argument("--think", choices=["on", "off"], default="on")
     ap.add_argument("--seed", type=int, default=0, help="change it for prompts that are not in the cache yet")
     ap.add_argument("--release", required=True)
-    ap.add_argument("--key", default="27b", help="the model's short name in the chart files, for example 27b, "
-                    "35b-a3b or flash-next")
+    ap.add_argument("--key", default="27b", choices=list(models), metavar="KEY",
+                    help="the model's short name in the results and chart files: " + ", ".join(models)
+                    + " (a new model: add it to MODELS in bench/report.py first)")
     ap.add_argument("--name", help="name in the charts (default: the release)")
     ap.add_argument("--note", default="")
     ap.add_argument("--commit", default=None, help="default: the git commit of this folder")
@@ -217,8 +236,13 @@ def main() -> None:
     decode, prefill, omitted = {}, {}, []
     started = None
     counts = [int(x) for x in args.streams.split(",")]
-    kv = info.get("kv_tokens")
+    kv, max_len = info.get("kv_tokens"), info.get("max_model_len")
     for ctx in (int(x) for x in args.contexts.split(",")):
+        if max_len and ctx + args.output_tokens + 64 > max_len:
+            omitted.append(f"{ctx:,} tokens of context and {args.output_tokens:,} output tokens do not fit in the "
+                           f"server's context length ({max_len:,} tokens), so that context is not measured.")
+            print(omitted[-1], flush=True)
+            continue
         need = {n: n * (ctx + args.output_tokens + 64) for n in counts}
         cells = [n for n in counts if not kv or need[n] <= kv]
         for n in counts:
@@ -234,8 +258,9 @@ def main() -> None:
         started = started or time.time()
         for m in msgs:
             warm = request(url, key, model, m, 1, think)
-            if warm["ttft"]:
-                prefill.setdefault(ctx, []).append(round(warm["prompt"] / warm["ttft"]))
+            ready = warm["first"] or warm["done"]
+            if ready and ready > warm["t0"] and warm["prompt"]:
+                prefill.setdefault(ctx, []).append(round(warm["prompt"] / (ready - warm["t0"])))
         print(f"context {ctx:>7,}: cold prefill {statistics.mean(prefill.get(ctx, [0])):,.0f} tok/s", flush=True)
         for streams in cells:
             for rep in range(args.repeats):

@@ -12,6 +12,7 @@ import itertools
 import os
 import pickle
 import signal
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,7 +20,7 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 
-from .. import memory, upload
+from .. import families, memory, upload
 from ..config import load_config, mtp_tokens_default
 from ..parallel import Parallel
 from . import distributed, penalties
@@ -68,6 +69,20 @@ class RequestOutput:
     output_tokens: int = 0
 
 
+def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int) -> list[int]:
+    """The prompt lengths of the engine's profile run: together the largest prompt step that the scheduler makes
+    (the prefill budget, or fewer tokens when max_num_seqs prompts of the longest length, max_model_len - 1, take
+    less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens."""
+    longest = max(1, max_model_len - 1)
+    total = min(budget, max_num_seqs * longest)
+    sizes = [min(logprobs_chunk, total, longest)]
+    rest = total - sizes[0]
+    while rest > 0:
+        sizes.append(min(rest, longest))
+        rest -= sizes[-1]
+    return sizes
+
+
 def display_name(path: str | Path) -> str:
     """owner/name for a Hugging Face cache snapshot folder, else the folder name."""
     for part in Path(path).parts:
@@ -98,15 +113,16 @@ def _check_gpus(devices: list[int]) -> None:
 
 
 def make_drafter(spec: str, model_path: str, model, device, dtype, par):
-    """The drafter of a draft spec: "mtp:K" (the model's own MTP layer, K tokens) or a DFlash2 checkpoint folder."""
+    """The drafter of a draft spec: "mtp:K" (the model's own MTP layer, K tokens), a DSpark checkpoint folder or a
+    DFlash2 checkpoint folder."""
     if spec.startswith("mtp:"):
-        if getattr(model.cfg, "exp", None) is not None:
-            from ..model.mtp_exp import ExpMtpDrafter
+        from .. import families
 
-            return ExpMtpDrafter(model_path, model, device, dtype, par=par, tokens=int(spec[4:]))
-        from ..model.mtp import MtpDrafter
+        return families.of(model.cfg).mtp_drafter(model_path, model, device, dtype, par, int(spec[4:]))
+    from ..model.dspark import DSparkDrafter, is_dspark
 
-        return MtpDrafter(model_path, model, device, dtype, par=par, tokens=int(spec[4:]))
+    if is_dspark(spec):
+        return DSparkDrafter(spec, model, device, dtype, par=par)
     from ..model.dflash2 import Drafter
 
     return Drafter(spec, model, device, dtype, par=par)
@@ -121,9 +137,13 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
+    if offload > 0 and not memory.can_offload(cfg, config.model):
+        raise RuntimeError("--expert-offload keeps only the NVFP4, MXFP4 or GGUF routed experts of a "
+                           "mixture-of-experts model in host memory, and this model has none that can stay there; "
+                           "leave it out")
     need, host = memory.offload_split(config.model, cfg, len(devices), offload)
     if not getattr(config, "vision", True):
-        need -= memory.vision_bytes(config.model)
+        need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
     if offload > 0:
         table = memory.host_table_bytes(config.model)
         free = memory.available_host_memory()
@@ -162,6 +182,10 @@ class Engine:
         path = Path(config.model)
         loop = (config.loop_adapter, config.loop_passes) if config.loop_adapter and config.loop_passes > 1 else None
         self.model_config = load_config(path, yarn_factor=config.yarn_factor, loop=loop)
+        family = families.of(self.model_config)
+        if config.kv_dtype not in family.kv_dtypes:
+            raise ValueError(f"{family.display_name} models take only the KV cache format "
+                             f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")
         if self.device.type == "cuda":
             devices = [self.device.index] if tp == 1 else list(range(tp))
             _check_gpus(devices)
@@ -229,20 +253,23 @@ class Engine:
         per_block = memory.kv_bytes_per_block(self.model_config, config.block_size, config.kv_dtype, tp,
                                               extra_layers=int(mtp), split=split)
         ring = self.drafter.ring_bytes_per_slot() if self.drafter is not None else 0
-        per_slot = memory.state_bytes_per_slot(self.model_config, tp, extra_layers=int(mtp)) + ring
+        per_slot = memory.state_bytes_per_slot(self.model_config, tp, extra_layers=int(mtp),
+                                               kv_dtype=config.kv_dtype) + ring
         has_host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot, 1)[1] > 0
+        need = -(-config.max_model_len // config.block_size)
         entries = memory.prefix_entries(config.max_num_seqs, config.prefix_cache, config.cache_entries, budget_min,
-                                        per_slot, has_host)
+                                        per_slot, has_host, min(need, 64) * per_block)
         total_slots = slots + entries
         state = (total_slots + 1) * per_slot
         num_blocks = (budget_min - state) // per_block
-        need = -(-config.max_model_len // config.block_size)
         if num_blocks < min(need, 64):
             raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries))
         num_blocks = min(num_blocks, need * total_slots)
         _stage("cache", f"{num_blocks * config.block_size} KV tokens on each GPU")
         if entries:
             _stage("cache", f"{entries} saved prompt states on each GPU")
+        elif config.prefix_cache:
+            _stage("cache", "no GPU memory is left for saved prompt states: the prefix cache is off")
         host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot,
                                 need * total_slots)
         if host[0]:
@@ -285,11 +312,12 @@ class Engine:
         if graphs:
             _stage("graphs", "capturing CUDA graphs")
         if graphs and self.drafter is not None:
-            from .graphs import spec_buckets
+            from .graphs import decode_buckets, spec_buckets
 
             limit = max(1, min(slots, 64 // self.drafter.cfg.block))
             margin = self.drafter.table_margin(config.block_size) if self.runner.mtp else 0
-            self.runner.capture_spec(need + margin, spec_buckets(limit))
+            self.runner.capture_spec(need + margin, spec_buckets(limit),
+                                     tuple(b for b in decode_buckets(slots) if b > limit))
         if graphs and self.drafter is None:
             from .graphs import decode_buckets
 
@@ -352,17 +380,16 @@ class Engine:
 
         config = self.config
         _stage("memory", "measuring the activation memory")
-        budget = config.prefill_budget
-        blocks = -(-(budget + 64) // config.block_size) + 8
-        graphs = self._build(blocks, 2, 0, config.cuda_graphs)
+        sizes = profile_prompts(config.prefill_budget, config.max_model_len, config.max_num_seqs,
+                                PROMPT_LOGPROBS_CHUNK)
+        blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
+        graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
         vision, embeddings = self._vision_peak() if self.vision else (0, 0)
-        first = min(PROMPT_LOGPROBS_CHUNK, budget)
         token = min(1000, self.model_config.text.vocab_size - 1)
         self._peak_reset()
-        self.add_request([token] * first, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
-                                                         prompt_logprobs=1))
-        if budget > first:
-            self.add_request([token] * (budget - first), SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True))
+        for i, n in enumerate(sizes):
+            self.add_request([token] * n, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
+                                                         prompt_logprobs=None if i else 1))
         while self.has_work():
             self.step()
         prompt = self._peak()
@@ -377,23 +404,22 @@ class Engine:
                          "margin": margin}
 
     def _vision_peak(self) -> tuple[int, int]:
-        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), from
-        two measured sizes (48 and 64 merged patches a side, about 2.4 and 4.2 megapixels: below that, the fixed
-        memory of the tower's row chunks bends the line; above, the peak grows with the pixels). A limit below 2.4
-        megapixels keeps the 2.4-megapixel peak."""
-        from .. import multimodal
-
-        settings = multimodal.ImageSettings.from_model(self.config.model)
-        largest = max(self.config.max_image_pixels or settings.max_pixels, settings.factor ** 2)
-        side = settings.factor
+        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), from the
+        family's probe images (Family.vision_probes). One image: its peak. Two (for Qwen, 48 and 64 merged patches a
+        side, about 2.4 and 4.2 megapixels: below that, the fixed memory of the tower's row chunks bends the line;
+        above, the peak grows with the pixels): the line through both, at the largest image. A limit below the
+        smaller image keeps its peak."""
+        images, largest = families.of(self.model_config).vision_probes(self.model_config, self.config.model,
+                                                                         self.config.max_image_pixels)
         points = []
-        for n in (48, 64):
-            pixels = np.zeros((n * side, n * side, 3), dtype=np.uint8)
+        for pixels in images:
             self._peak_reset()
             self.runner.encode("profile", pixels)
             kept = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
-            points.append(((n * side) ** 2, self._peak(), kept))
+            points.append((pixels.shape[-3] * pixels.shape[-2], self._peak(), kept))
             self.runner.release(["profile"])
+        if len(points) == 1:
+            return points[0][1], points[0][2]
         (x1, y1, k1), (x2, y2, k2) = points
         slope = max(0.0, (y2 - y1) / (x2 - x1))
         peak = int(y1 + slope * max(0, largest - x1))
@@ -433,8 +459,10 @@ class Engine:
             if not self.vision:
                 raise ValueError("this model has no vision tower; images are not supported")
             pads = {self.model_config.image_token_id, self.model_config.video_token_id}
+            fill = pads | {getattr(self.model_config.vision, "break_token_id", None)}
             for off, n in images.spans:
-                if off < 0 or off + n > len(prompt) or len(set(prompt[off : off + n])) != 1 or prompt[off] not in pads:
+                if off < 0 or off + n > len(prompt) or prompt[off] not in pads or prompt[off + n - 1] not in pads \
+                        or not set(prompt[off : off + n]) <= fill:
                     raise ValueError("image spans do not match the prompt's image and video tokens")
             if images.positions.shape != (3, len(prompt)):
                 raise ValueError("image positions do not match the prompt")
@@ -514,7 +542,8 @@ class Engine:
         if not owners:
             return
         states = [RowState(r.params, r.prompt, r.output, r.generator, pen) for r, pen in zip(owners, done)]
-        tokens, lps = sample(logits[rows].to(self.device), states, self.eos)
+        picked = logits if rows == list(range(logits.shape[0])) else logits[rows]
+        tokens, lps = sample(picked.to(self.device), states, self.eos)
         for r, t, lp in zip(owners, tokens, lps):
             r.output.append(t)
             if lp is not None:
@@ -602,8 +631,9 @@ class Engine:
     def _keep_drafts(self, requests: list[Request], d) -> None:
         tokens = d.tokens.tolist()
         probs, cands = d.probs.cpu(), d.candidates.cpu()
+        conf = _confidences(d, len(requests))
         for i, r in enumerate(requests):
-            r.draft, r.draft_q, r.draft_cand = tokens[i], probs[i], cands[i]
+            r.draft, r.draft_q, r.draft_cand, r.draft_conf = tokens[i], probs[i], cands[i], conf[i]
         self.stats["drafted_tokens"] += sum(len(t) for t in tokens)
 
     def _prefill_context(self, work: list[Work]) -> None:
@@ -639,8 +669,9 @@ class Engine:
                               [r.generator for r in requests])
         tokens = d.tokens.tolist()
         probs, cands = d.probs.cpu(), d.candidates.cpu()
+        conf = _confidences(d, len(requests))
         for i, r in enumerate(requests):
-            r.draft, r.draft_q, r.draft_cand = tokens[i], probs[i], cands[i]
+            r.draft, r.draft_q, r.draft_cand, r.draft_conf = tokens[i], probs[i], cands[i], conf[i]
         self.stats["drafted_tokens"] += sum(len(t) for t in tokens)
 
     def _count_accepted(self, n: int) -> None:
@@ -657,14 +688,17 @@ class Engine:
         limit = min(p.max_tokens - len(r.output), self.config.max_model_len - r.length)
         return stop, max(1, limit)
 
-    def _spec_rows(self, work: list[Work]) -> list[dict] | None:
+    def _spec_rows(self, work: list[Work]) -> tuple[list[dict], int] | None:
+        """The packed rows of a speculative graph step and its option (SpecGraphs.choose: the verify rows per
+        sequence, or PLAIN for a step without drafts), or None when the work needs the step outside the graphs."""
         from .spec import STOP_SLOTS
-        from .spec_graphs import eligible
+        from .spec_graphs import PLAIN, eligible, step_rows
 
         g = self.runner.spec_graphs
         if g is None or g.bucket(len(work)) is None:
             return None
-        k = g.rows[g.bucket(len(work))] - 1
+        verify = g.choose(len(work), [w.request.draft_conf for w in work], min(len(w.request.draft) for w in work))
+        k = step_rows(verify) - 1
         rows = []
         for w in work:
             r = w.request
@@ -687,28 +721,44 @@ class Engine:
             off, close, end = penalties.force_inputs(r)
             if close:
                 row.update(force_off=off, close=close, think_end=end)
-            if p.temperature > 0:
+            if p.temperature > 0 and verify == PLAIN:
+                row["u_residual"] = torch.rand(1, generator=r.generator)
+            elif p.temperature > 0:
                 gen = r.generator
                 row["u_accept"] = torch.rand(k, generator=gen)
                 row["u_residual"] = torch.rand(k + 1, generator=gen)
-                row["gumbel"] = -torch.log(-torch.log(torch.rand(g.block - 1, g.top, generator=gen).clamp(1e-20, 1.0)))
+                row["u_gumbel"] = torch.rand(g.block - 1, g.top, generator=gen)
             rows.append(row)
-        return rows
+        return rows, verify
 
     def _spec_decode(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
         from .spec import accept, cut_host
+        from .spec_graphs import PLAIN
 
-        rows = self._spec_rows(work)
-        if rows is not None:
-            out = self.runner.spec_step(rows)
+        spec = self._spec_rows(work)
+        if spec is not None:
+            rows, verify = spec
+            started = time.perf_counter()
+            g = self.runner.spec_graphs
+            out = g.to_host(self.runner.spec_step(rows, verify))
             ns, news = out["n"].tolist(), out["new"].tolist()
-            drafts, probs, cands = out["drafts"].tolist(), out["probs"].cpu(), out["cand"].cpu()
-            self.stats["verify_steps"] += len(work)
+            g.observe(len(work), verify, time.perf_counter() - started, sum(ns) + len(ns))
+            plain = verify == PLAIN
+            if plain:
+                drafts, probs, cands, conf = [[]] * len(work), [None] * len(work), [None] * len(work), \
+                    [None] * len(work)
+                self.stats["plain_steps"] = self.stats.get("plain_steps", 0) + len(work)
+            else:
+                drafts, probs, cands = out["drafts"].tolist(), out["probs"].clone(), out["cand"].clone()
+                conf = out["conf"].numpy().copy() if "conf" in out else [None] * len(work)
+            if verify > 1:
+                self.stats["verify_steps"] += len(work)
             for i, w in enumerate(work):
                 r, n = w.request, ns[i]
-                self._count_accepted(n)
+                if verify > 1:
+                    self._count_accepted(n)
                 r.computed = w.start + n + 1
-                r.draft, r.draft_q, r.draft_cand = drafts[i], probs[i], cands[i]
+                r.draft, r.draft_q, r.draft_cand, r.draft_conf = drafts[i], probs[i], cands[i], conf[i]
                 o = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
                 reason = None
                 for j, t in enumerate(news[i][: n + 1]):
@@ -722,9 +772,9 @@ class Engine:
                 if reason:
                     self.scheduler.finish(r, reason)
                 r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
-            g = self.runner.spec_graphs
-            verified = g.rows[g.bucket(len(work))] - 1
-            self.stats["drafted_tokens"] += sum(min(len(d), verified) for d in drafts)
+            if verify > 1:
+                self.stats["drafted_tokens"] += sum(min(len(d), verify - 1) for d in drafts)
+                self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)
             return
         logits = self.runner.verify(work)
         lens, rows, positions, slots, results, row = [], [], [], [], [], 0
@@ -829,6 +879,12 @@ class Engine:
             for out in self.step():
                 done[out.id] += out.new_tokens
         return [done[i] for i in ids]
+
+
+def _confidences(d, n: int) -> list:
+    """Each sequence's draft confidences (host numpy [drafts]) from a Draft, or None for each without them."""
+    conf = getattr(d, "confidence", None)
+    return list(conf.float().cpu().numpy()) if conf is not None else [None] * n
 
 
 def _worker_entry(*args):

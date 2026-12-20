@@ -1,12 +1,17 @@
-"""The model's per-sequence memory: a paged KV cache for the attention layers, and a slot of Gated DeltaNet
-convolution and recurrent state per sequence for the linear-attention layers. Qwen4-Exp models also keep, per KV
-cache token, the token's rotary positions and per block of indexer_compress tokens the pooled QSA indexer key of
-each attention layer, and per slot the last tokens and convolution inputs of each PLE layer and the last IDX_RING
-raw indexer keys of each attention layer (csrc/qsa.cu, qsa_pool). On the CPU the raw indexer keys stay per token
-(idx_k), for the reference path.
+"""The model's per-sequence memory, as the model family's cache layout (seventy.families.CacheLayout) gives it: a
+paged KV cache for each KV cache group of the layers (the attention keys and values, indexer keys), per-token data
+of no layer (rotary positions), and a state slot per sequence for each per-layer state group (Gated DeltaNet
+convolution and recurrent states, rings of keys), for windowed KV caches and for per-sequence data of no layer.
 
-Each kind of memory is one stacked tensor over its layers, so copying a state slot or a KV block (for the prefix
-cache) is one copy for all layers. The per-layer dictionaries are views into the stacks.
+For the qwen family the layout is: a KV cache per attention layer, and a slot of Gated DeltaNet convolution and
+recurrent state per sequence for the linear-attention layers. Qwen4-Exp models also keep, per KV cache token, the
+token's rotary positions and per block of indexer_compress tokens the pooled QSA indexer key of each attention layer,
+and per slot the last tokens and convolution inputs of each PLE layer and the last IDX_RING raw indexer keys of each
+attention layer (csrc/qsa.cu, qsa_pool). On the CPU the raw indexer keys stay per token (idx_k), for the reference
+path. The family's bind_cache sets the attribute names that its model code reads (k, v, conv, state, ...).
+
+Each group is one stacked tensor over its layers, so copying a state slot or a KV block (for the prefix cache) is one
+copy per group for all layers. The per-layer dictionaries are views into the stacks.
 
 Host tier (allocate_host): page-locked host copies of KV blocks and state slots, for prefix-cache entries that leave
 the GPU (scheduler.HostTier). A host block or slot holds the same data as a GPU block or slot, all layers together,
@@ -15,15 +20,67 @@ with the block or slot index first, so that consecutive host blocks are one cont
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 
+from .. import families
 from ..config import TextConfig
+from ..families import ACTIVATION, KV_FORMAT, KVSpec, StateSpec
+from ..families.qwen import IDX_RING
 from ..parallel import SINGLE, Parallel
 from ..split import kv_groups
 
-IDX_RING = 32
 HOST_COPY_BYTES = 64 << 20
 """Most bytes of KV blocks one gather or scatter on the GPU moves for a host copy (the size of its staging tensor)."""
+
+__all__ = ["IDX_RING", "HOST_COPY_BYTES", "KVGroup", "StateGroup", "ModelCache"]
+
+
+@dataclass
+class KVGroup:
+    """The stacked tensors of one KV cache name: k (keys), v (values or None), k_scale and v_scale (the FP32 scales
+    of the INT8 KV format, or None), with the layer (index 0) first, then the block (or for a windowed cache the
+    slot), the row, and the vector. index: the stack position of each cache index (readers of a shared cache map to
+    the owner's position)."""
+
+    spec: KVSpec
+    k: torch.Tensor
+    v: torch.Tensor | None
+    k_scale: torch.Tensor | None
+    v_scale: torch.Tensor | None
+    index: dict[int, int]
+
+    def views(self, which: str = "k") -> dict[int, torch.Tensor]:
+        """{cache index: that layer's view} of one of the tensors (k, v, k_scale, v_scale)."""
+        stacked = getattr(self, which)
+        return {layer: stacked[i] for layer, i in self.index.items()}
+
+    def tensors(self) -> list[torch.Tensor]:
+        """The tensors of the group that exist."""
+        return [t for t in (self.k, self.v, self.k_scale, self.v_scale) if t is not None]
+
+
+@dataclass
+class StateGroup:
+    """The stacked tensor of one per-layer state name: data[stack position, slot, *spec.shape]; index: the stack
+    position of each cache index."""
+
+    spec: StateSpec
+    data: torch.Tensor
+    index: dict[int, int]
+
+    def views(self) -> dict[int, torch.Tensor]:
+        """{cache index: that layer's states of all slots}."""
+        return {layer: self.data[i] for layer, i in self.index.items()}
+
+
+def _dtype(name: str, act: torch.dtype, kv: torch.dtype) -> torch.dtype:
+    if name == KV_FORMAT:
+        return kv
+    if name == ACTIVATION:
+        return act
+    return getattr(torch, name)
 
 
 class ModelCache:
@@ -56,13 +113,13 @@ class ModelCache:
         s % kv_split == kv_part, at row s // kv_split (blocks of block_size // kv_split rows). The pooled indexer
         keys and the positions stay per token on every rank."""
         device = torch.device(device)
+        self.device = device
         self.block_size = block_size
         self.num_blocks = num_blocks
         self.num_slots = num_slots
         self.scratch_block = num_blocks
         self.scratch_slot = num_slots
         self.kv_dtype = kv_dtype or (torch.int8 if device.type == "cuda" else dtype)
-        kv_heads = par.heads(cfg.num_heads, cfg.num_kv_heads).num_kv
         self.kv_split, self.kv_part = kv_split, 0
         if kv_split > 1:
             groups = kv_groups(cfg.num_heads, cfg.num_kv_heads, par.size)
@@ -70,57 +127,51 @@ class ModelCache:
             if len(group) != kv_split or block_size % kv_split:
                 raise ValueError(f"a KV split of {kv_split} does not fit groups {groups} and blocks of {block_size}")
             self.kv_part = group.index(par.rank)
-        gdn = par.heads(cfg.gdn_v_heads, cfg.gdn_k_heads)
-        hk, hv = gdn.num_kv, gdn.num_heads
-        conv_dim = 2 * hk * cfg.gdn_k_dim + hv * cfg.gdn_v_dim
-        attn = tuple(cfg.attention_layers) + tuple(extra_attention_layers) + cfg.loop_attention_visits
-        linear = tuple(cfg.linear_layers) + cfg.loop_linear_visits
-        na, nl = len(attn), len(linear)
-        kv_shape = (na, num_blocks + 1, block_size // kv_split, kv_heads, cfg.head_dim)
-        self.k_all = torch.zeros(kv_shape, dtype=self.kv_dtype, device=device)
-        self.v_all = torch.zeros(kv_shape, dtype=self.kv_dtype, device=device)
-        self.k_scale_all = self.v_scale_all = None
-        if self.kv_dtype == torch.int8:
-            self.k_scale_all = torch.zeros(kv_shape[:-1], dtype=torch.float32, device=device)
-            self.v_scale_all = torch.zeros(kv_shape[:-1], dtype=torch.float32, device=device)
-        self.conv_all = torch.zeros(nl, num_slots + 1, conv_dim, cfg.conv_kernel - 1, dtype=dtype, device=device)
-        self.state_all = torch.zeros(nl, num_slots + 1, hv, cfg.gdn_k_dim, cfg.gdn_v_dim, dtype=torch.float32,
-                                     device=device)
-        self.k = {layer: self.k_all[i] for i, layer in enumerate(attn)}
-        self.v = {layer: self.v_all[i] for i, layer in enumerate(attn)}
-        self.k_scale: dict[int, torch.Tensor] = {}
-        self.v_scale: dict[int, torch.Tensor] = {}
-        if self.k_scale_all is not None:
-            self.k_scale = {layer: self.k_scale_all[i] for i, layer in enumerate(attn)}
-            self.v_scale = {layer: self.v_scale_all[i] for i, layer in enumerate(attn)}
-        self.conv = {layer: self.conv_all[i] for i, layer in enumerate(linear)}
-        self.state = {layer: self.state_all[i] for i, layer in enumerate(linear)}
+        family = families.of(cfg)
+        self.layout = family.cache_layout(cfg, tp=par.size, rank=par.rank,
+                                          extra_attention_layers=tuple(extra_attention_layers), kv_split=kv_split,
+                                          device_type=device.type)
+        self.kv_groups: dict[str, KVGroup] = {}
+        self.state_groups: dict[str, StateGroup] = {}
+        self._block: list[tuple[torch.Tensor, int]] = []
+        self._slot: list[tuple[torch.Tensor, int]] = []
+        int8 = self.kv_dtype == torch.int8
+        for spec, owners, readers in self.layout.kv_groups():
+            per = num_slots if spec.window else num_blocks
+            shape = (len(owners), per + 1, spec.rows(block_size)) + spec.vector_shape()
+            data_dtype = _dtype(spec.dtype, dtype, self.kv_dtype)
+            k = torch.zeros(shape, dtype=data_dtype, device=device)
+            v = torch.zeros(shape, dtype=data_dtype, device=device) if spec.values else None
+            k_scale = v_scale = None
+            if spec.dtype == KV_FORMAT and int8:
+                k_scale = torch.zeros(shape[:-1], dtype=torch.float32, device=device)
+                v_scale = torch.zeros(shape[:-1], dtype=torch.float32, device=device) if spec.values else None
+            index = {layer: i for i, layer in enumerate(owners)}
+            index.update({reader: index[owner] for reader, owner in readers.items()})
+            group = KVGroup(spec, k, v, k_scale, v_scale, index)
+            self.kv_groups[spec.name] = group
+            (self._slot if spec.window else self._block).extend((t, 1) for t in group.tensors())
+        self.token_data: dict[str, torch.Tensor] = {}
+        for spec in self.layout.token:
+            t = torch.zeros((num_blocks + 1, spec.rows(block_size)) + spec.vector_shape(),
+                            dtype=_dtype(spec.dtype, dtype, self.kv_dtype), device=device)
+            self.token_data[spec.name] = t
+            self._block.append((t, 0))
+        for spec, layers in self.layout.state_groups():
+            data = torch.zeros((len(layers), num_slots + 1) + tuple(spec.shape),
+                               dtype=_dtype(spec.dtype, dtype, self.kv_dtype), device=device)
+            self.state_groups[spec.name] = StateGroup(spec, data, {layer: i for i, layer in enumerate(layers)})
+            self._slot.append((data, 1))
+        self.slot_data: dict[str, torch.Tensor] = {}
+        for spec in self.layout.slot:
+            t = torch.zeros((num_slots + 1,) + tuple(spec.shape), dtype=_dtype(spec.dtype, dtype, self.kv_dtype),
+                            device=device)
+            self.slot_data[spec.name] = t
+            self._slot.append((t, 0))
         self.slot_peers: list = []
         self.host_block_data: list[torch.Tensor] = []
         self.host_slot_data: list[torch.Tensor] = []
-        self.idx_all = self.pooled_all = self.positions = self.ple_tokens = self.ple_conv = self.idx_ring_all = None
-        self.idx_k: dict[int, torch.Tensor] = {}
-        self.idx_ring: dict[int, torch.Tensor] = {}
-        self.pooled: dict[int, torch.Tensor] = {}
-        e = cfg.exp
-        if e is not None:
-            kdt = torch.float16 if device.type == "cuda" else dtype
-            if device.type == "cuda":
-                self.idx_ring_all = torch.zeros(na, num_slots + 1, IDX_RING, e.indexer_head_dim, dtype=kdt,
-                                                device=device)
-                self.idx_ring = {layer: self.idx_ring_all[i] for i, layer in enumerate(attn)}
-            else:
-                self.idx_all = torch.zeros(na, num_blocks + 1, block_size, e.indexer_head_dim, dtype=kdt,
-                                           device=device)
-                self.idx_k = {layer: self.idx_all[i] for i, layer in enumerate(attn)}
-            self.pooled_all = torch.zeros(na, num_blocks + 1, block_size // e.indexer_compress,
-                                          e.indexer_head_dim, dtype=kdt, device=device)
-            self.pooled = {layer: self.pooled_all[i] for i, layer in enumerate(attn)}
-            self.positions = torch.zeros(num_blocks + 1, block_size, 3, dtype=torch.int32, device=device)
-            self.ple_tokens = torch.zeros(num_slots + 1, e.ngram_size - 1, dtype=torch.long, device=device)
-            history = (e.ple_conv_kernel - 1) * e.ngram_size
-            self.ple_conv = torch.zeros(len(e.ple_layers), num_slots + 1, history, e.hc_count * cfg.hidden_size,
-                                        dtype=torch.float32, device=device)
+        family.bind_cache(self)
 
     def penalties(self, vocab_span: tuple[int, int]):
         """The sampling-penalty counts of every state slot for the vocabulary shard vocab_span (created at the first
@@ -129,52 +180,28 @@ class ModelCache:
         if getattr(self, "_penalties", None) is None:
             from .penalties import SlotPenalties
 
-            self._penalties = SlotPenalties(self.num_slots + 1, vocab_span, self.k_all.device)
+            self._penalties = SlotPenalties(self.num_slots + 1, vocab_span, self.device)
         return self._penalties
 
     def copy_slot(self, src: int, dst: int) -> None:
-        """Copy the Gated DeltaNet state and convolution history of every layer from one slot to another."""
-        self.state_all[:, dst].copy_(self.state_all[:, src])
-        self.conv_all[:, dst].copy_(self.conv_all[:, src])
-        if self.ple_tokens is not None:
-            self.ple_tokens[dst].copy_(self.ple_tokens[src])
-            self.ple_conv[:, dst].copy_(self.ple_conv[:, src])
-        if self.idx_ring_all is not None:
-            self.idx_ring_all[:, dst].copy_(self.idx_ring_all[:, src])
+        """Copy every state of every layer (and the drafter's) from one slot to another."""
+        for t, d in self._slot:
+            t.select(d, dst).copy_(t.select(d, src))
         for peer in self.slot_peers:
             peer.copy_slot(src, dst)
 
     def copy_block(self, src: int, dst: int) -> None:
-        """Copy one KV block (all attention layers, keys, values and scales)."""
-        self.k_all[:, dst].copy_(self.k_all[:, src])
-        self.v_all[:, dst].copy_(self.v_all[:, src])
-        if self.k_scale_all is not None:
-            self.k_scale_all[:, dst].copy_(self.k_scale_all[:, src])
-            self.v_scale_all[:, dst].copy_(self.v_scale_all[:, src])
-        if self.idx_all is not None:
-            self.idx_all[:, dst].copy_(self.idx_all[:, src])
-        if self.pooled_all is not None:
-            self.pooled_all[:, dst].copy_(self.pooled_all[:, src])
-            self.positions[dst].copy_(self.positions[src])
+        """Copy one KV block (all layers: keys, values, scales and the per-token data)."""
+        for t, d in self._block:
+            t.select(d, dst).copy_(t.select(d, src))
 
     def block_tensors(self) -> list[tuple[torch.Tensor, int]]:
         """(tensor, dimension of the block index) of every tensor with data per KV block."""
-        out = [(self.k_all, 1), (self.v_all, 1)]
-        if self.k_scale_all is not None:
-            out += [(self.k_scale_all, 1), (self.v_scale_all, 1)]
-        if self.idx_all is not None:
-            out.append((self.idx_all, 1))
-        if self.pooled_all is not None:
-            out += [(self.pooled_all, 1), (self.positions, 0)]
-        return out
+        return list(self._block)
 
     def slot_tensors(self) -> list[tuple[torch.Tensor, int]]:
         """(tensor, dimension of the slot index) of every tensor with data per state slot, the drafter's included."""
-        out = [(self.conv_all, 1), (self.state_all, 1)]
-        if self.ple_tokens is not None:
-            out += [(self.ple_tokens, 0), (self.ple_conv, 1)]
-        if self.idx_ring_all is not None:
-            out.append((self.idx_ring_all, 1))
+        out = list(self._slot)
         for peer in self.slot_peers:
             out += peer.slot_tensors()
         return out
@@ -195,7 +222,7 @@ class ModelCache:
         """Host blocks and slots for the host tier of the prefix cache, page-locked on CUDA (seventy.pinned)."""
         from .. import pinned
 
-        cuda = self.k_all.device.type == "cuda"
+        cuda = self.device.type == "cuda"
 
         def host(t: torch.Tensor, d: int, n: int) -> torch.Tensor:
             shape = (n,) + tuple(t.select(d, 0).shape)
@@ -219,7 +246,7 @@ class ModelCache:
 
     def spill_blocks(self, gpu: list[int], host: list[int]) -> None:
         """Copy GPU blocks to host blocks (asynchronous on the current stream)."""
-        dev = self.k_all.device
+        dev = self.device
         for a, b in self._chunks(len(gpu)):
             idx = torch.tensor(gpu[a:b], dtype=torch.long, device=dev)
             for (t, d), h in zip(self.block_tensors(), self.host_block_data):
@@ -229,7 +256,7 @@ class ModelCache:
 
     def fetch_blocks(self, host: list[int], gpu: list[int]) -> None:
         """Copy host blocks to GPU blocks (asynchronous on the current stream)."""
-        dev = self.k_all.device
+        dev = self.device
         for a, b in self._chunks(len(gpu)):
             idx = torch.tensor(gpu[a:b], dtype=torch.long, device=dev)
             for (t, d), h in zip(self.block_tensors(), self.host_block_data):
@@ -267,9 +294,5 @@ class ModelCache:
                 raise ValueError(f"unknown cache copy {kind!r}")
 
     def nbytes(self) -> int:
-        tensors = [self.k_all, self.v_all, self.conv_all, self.state_all]
-        if self.k_scale_all is not None:
-            tensors += [self.k_scale_all, self.v_scale_all]
-        tensors += [t for t in (self.idx_all, self.idx_ring_all, self.pooled_all, self.positions, self.ple_tokens,
-                                self.ple_conv) if t is not None]
-        return sum(t.numel() * t.element_size() for t in tensors)
+        """Bytes of the cache's own tensors (the drafter's not counted)."""
+        return sum(t.numel() * t.element_size() for t, _ in self._block + self._slot)

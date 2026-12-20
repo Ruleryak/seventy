@@ -1,4 +1,5 @@
-"""Read tensors from a safetensors checkpoint: one file, or a sharded set with an index file."""
+"""Read tensors from a safetensors checkpoint: one file, a sharded set with an index file, or the safetensors files
+of a folder without an index (as Mistral's consolidated-*.safetensors)."""
 
 from __future__ import annotations
 
@@ -32,6 +33,19 @@ def csf_decode(fixed: torch.Tensor, exceptions: torch.Tensor, rows: int, cols: i
     return out.to(torch.uint8).view(rows, cols)
 
 
+class _AliasHandle:
+    """A safetensors handle that reads one tensor under another name (Checkpoint.add_alias)."""
+
+    def __init__(self, handle, name: str):
+        self.handle, self.name = handle, name
+
+    def get_slice(self, _alias: str):
+        return self.handle.get_slice(self.name)
+
+    def get_tensor(self, _alias: str):
+        return self.handle.get_tensor(self.name)
+
+
 class Checkpoint:
     """Lazy access to the tensors of a checkpoint folder. Only the requested tensors or slices are read. A folder
     with GGUF files (and no safetensors) opens as a gguf.GGUFCheckpoint, which has the same reading methods."""
@@ -39,9 +53,9 @@ class Checkpoint:
     def __new__(cls, path: str | Path):
         p = Path(path)
         if p.is_dir() and any(p.glob("*.gguf")) and not any(p.glob("*.safetensors")):
-            from .gguf import GGUFCheckpoint
+            from .gguf import open_checkpoint
 
-            return GGUFCheckpoint(p)
+            return open_checkpoint(p)
         return super().__new__(cls)
 
     def __init__(self, path: str | Path):
@@ -55,9 +69,21 @@ class Checkpoint:
         elif single.is_file():
             with safe_open(single, framework="pt") as f:
                 self._files = {name: single for name in f.keys()}
+        elif sorted(self.path.glob("*.safetensors")):
+            for file in sorted(self.path.glob("*.safetensors")):
+                with safe_open(file, framework="pt") as f:
+                    self._files.update({name: file for name in f.keys()})
         else:
-            raise FileNotFoundError(f"no model.safetensors or model.safetensors.index.json in {self.path}")
+            raise FileNotFoundError(f"no model.safetensors, model.safetensors.index.json or other safetensors files "
+                                    f"in {self.path}")
         self._handles: dict[Path, object] = {}
+        self._aliases: dict[str, str] = {}
+
+    def add_alias(self, alias: str, name: str) -> None:
+        """Make tensor `name` readable as `alias` too (for example a weight stored without the ".weight" suffix that
+        Linear expects)."""
+        self._files[alias] = self._files[name]
+        self._aliases[alias] = name
 
     def __contains__(self, name: str) -> bool:
         return name in self._files
@@ -81,7 +107,8 @@ class Checkpoint:
         if handle is None:
             handle = safe_open(file, framework="pt")
             self._handles[file] = handle
-        return handle
+        real = self._aliases.get(name)
+        return handle if real is None else _AliasHandle(handle, real)
 
     def shape(self, name: str) -> tuple[int, ...]:
         return tuple(self._handle(name).get_slice(name).get_shape())
@@ -101,8 +128,9 @@ class Checkpoint:
         """The weight format of a linear module: "nvfp4" (compressed-tensors: weight_packed, weight_scale and
         weight_global_scale), "modelopt-nvfp4" (weight as packed uint8, weight_scale, weight_scale_2; the block
         scales may be CSF-coded), "fp8" (FP8 E4M3 weight with one FP32 scale per tensor or per row), "mxfp8" (FP8
-        E4M3 weight with one power-of-two scale per 32 columns), "fp8-block" (FP8 E4M3 weight with one FP32 scale
-        per square block, weight_scale_inv: Hugging Face fine-grained FP8) or "dense"."""
+        E4M3 weight with one power-of-two scale per 32 columns; also a 16-bit weight with a power-of-two
+        qscale_weight per 32 columns, as Mistral's checkpoints store it, see mxfp8_blocks), "fp8-block" (FP8 E4M3
+        weight with one FP32 scale per square block, weight_scale_inv: Hugging Face fine-grained FP8) or "dense"."""
         if f"{module}.weight_packed" in self._files:
             return "nvfp4"
         if f"{module}.weight_scale_inv" in self._files:
@@ -114,6 +142,8 @@ class Checkpoint:
             scale = self._slice(f"{module}.weight_scale").get_dtype()
             if weight == "F8_E4M3":
                 return "mxfp8" if scale == "U8" else "fp8"
+        if f"{module}.qscale_weight" in self._files:
+            return "mxfp8"
         return "dense"
 
     def is_nvfp4(self, module: str) -> bool:
@@ -173,23 +203,53 @@ class Checkpoint:
         """An "mxfp8" module as FP8 E4M3 with one scale per row: (E4M3 bytes uint8, FP32 row scale = the row's
         largest block scale). Each block's values move by its exponent below the largest, which rounds the smallest
         values of the lower blocks to E4M3 subnormals."""
-        weight = self.dense_part(f"{module}.weight", rows=rows, cols=cols).view(torch.float8_e4m3fn).float()
-        scale = self.tensor(f"{module}.weight_scale").view(torch.uint8)
-        r0, r1 = rows if rows is not None else (0, scale.shape[0])
-        c0, c1 = cols if cols is not None else (0, 32 * scale.shape[1])
-        if c0 % 32 or c1 % 32:
-            raise ValueError(f"column slice [{c0}, {c1}) of {module} is not aligned to MXFP8 blocks of 32")
-        e = scale[r0:r1, c0 // 32 : c1 // 32].float() - 127.0
+        values, exponents = self.mxfp8_blocks(module, rows=rows, cols=cols)
+        weight = values.view(torch.float8_e4m3fn).float()
+        e = exponents.float() - 127.0
         top = e.amax(dim=1, keepdim=True)
         n, k = weight.shape
         shifted = (weight.view(n, -1, 32) * torch.exp2(e - top)[..., None]).view(n, k)
         return shifted.to(torch.float8_e4m3fn).view(torch.uint8), torch.exp2(top.reshape(-1))
+
+    def mxfp8_blocks(self, module: str, rows: tuple[int, int] | None = None,
+                     cols: tuple[int, int] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """(E4M3 bytes uint8 [rows, cols], E8M0 exponent bytes uint8 [rows, cols / 32]) of an "mxfp8" module. An
+        FP8 weight with weight_scale is read as stored. A 16-bit weight with a power-of-two qscale_weight (Mistral's
+        checkpoints: the master weight and the scale that serving quantizes it with) becomes
+        fp8_e4m3(clamp(w / s, -448, 448)), round to nearest even, as Mistral's reference serves it."""
+        name = f"{module}.weight_scale" if f"{module}.weight_scale" in self._files else f"{module}.qscale_weight"
+        shape = self.shape(name)
+        r0, r1 = rows if rows is not None else (0, shape[0])
+        c0, c1 = cols if cols is not None else (0, 32 * shape[1])
+        if c0 % 32 or c1 % 32:
+            raise ValueError(f"column slice [{c0}, {c1}) of {module} is not aligned to MXFP8 blocks of 32")
+        if name.endswith(".weight_scale"):
+            codes = self.dense_part(f"{module}.weight", rows=(r0, r1), cols=(c0, c1)).view(torch.uint8)
+            return codes, self._slice(name)[r0:r1, c0 // 32 : c1 // 32].view(torch.uint8)
+        scale = self._slice(name)[r0:r1, c0 // 32 : c1 // 32].float()
+        exponents = torch.log2(scale)
+        if not torch.equal(exponents, exponents.round()):
+            raise ValueError(f"{name} holds scales that are not powers of two")
+        weight = self.dense_part(f"{module}.weight", rows=(r0, r1), cols=(c0, c1)).float()
+        scaled = (weight.view(r1 - r0, -1, 32) / scale[..., None]).clamp(-448.0, 448.0)
+        codes = scaled.to(torch.float8_e4m3fn).view(r1 - r0, c1 - c0).view(torch.uint8)
+        return codes, (exponents + 127.0).to(torch.uint8)
+
+    def _mxfp8_values(self, module: str, rows: tuple[int, int] | None,
+                      cols: tuple[int, int] | None) -> torch.Tensor:
+        """The FP32 values of an "mxfp8" module: E4M3 values times their block scales (exact)."""
+        codes, exponents = self.mxfp8_blocks(module, rows=rows, cols=cols)
+        values = codes.view(torch.float8_e4m3fn).float()
+        scale = torch.exp2(exponents.float() - 127.0)
+        return (values.view(values.shape[0], -1, 32) * scale[..., None]).view(values.shape)
 
     def linear_part(self, module: str, rows: tuple[int, int] | None = None,
                     cols: tuple[int, int] | None = None) -> torch.Tensor:
         """Rows and columns [start, stop) of a linear module's weight that is not NVFP4: dense as stored, or FP8,
         block-scaled FP8 and MXFP8 dequantized to FP32 (exact: E4M3 values times their scales)."""
         kind = self.kind(module)
+        if kind == "mxfp8":
+            return self._mxfp8_values(module, rows, cols)
         weight = self.dense_part(f"{module}.weight", rows=rows, cols=cols)
         if kind == "dense":
             return weight
@@ -203,19 +263,11 @@ class Checkpoint:
             rs = torch.arange(r0, r1) // block
             cs = torch.arange(c0, c1) // block
             return values * scale[rs][:, cs]
-        scale = self.tensor(f"{module}.weight_scale")
-        if kind == "fp8":
-            scale = scale.float()
-            if scale.numel() == 1:
-                return values * scale.reshape(())
-            r0, r1 = rows if rows is not None else (0, scale.shape[0])
-            return values * scale.reshape(-1)[r0:r1, None]
+        scale = self.tensor(f"{module}.weight_scale").float()
+        if scale.numel() == 1:
+            return values * scale.reshape(())
         r0, r1 = rows if rows is not None else (0, scale.shape[0])
-        c0, c1 = cols if cols is not None else (0, 32 * scale.shape[1])
-        if c0 % 32 or c1 % 32:
-            raise ValueError(f"column slice [{c0}, {c1}) of {module} is not aligned to MXFP8 blocks of 32")
-        exponent = scale.view(torch.uint8)[r0:r1, c0 // 32 : c1 // 32].float() - 127.0
-        return (values.view(values.shape[0], -1, 32) * torch.exp2(exponent)[..., None]).view(values.shape)
+        return values * scale.reshape(-1)[r0:r1, None]
 
     def dense_part(
         self, name: str, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None

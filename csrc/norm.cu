@@ -74,6 +74,55 @@ __global__ void loop_mix_norm_kernel(half2 *out, half2 *stream_out, const half2 
   }
 }
 
+/*
+ * rms_norm_reg_kernel: rms_norm_kernel for rows of at most kPer * blockDim.x value pairs, with the same sums and
+ * roundings. The weights load first, then x and the residual of all the thread's pairs, before any store; s stays in
+ * registers. A row then takes one round of loads instead of three. In-place use is safe as in rms_norm_kernel.
+ */
+template <int kPer>
+__global__ void __launch_bounds__(256) rms_norm_reg_kernel(half2 *out, half2 *residual_out, const half2 *x,
+                                                           const half2 *residual, const float2 *weight, int pairs,
+                                                           float inv_dim, float eps) {
+  __shared__ float scratch[32];
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * pairs;
+  float2 w[kPer];
+  half2 v[kPer], r[kPer];
+#pragma unroll
+  for (int u = 0; u < kPer; ++u) {
+    const int i = threadIdx.x + u * blockDim.x;
+    w[u] = i < pairs ? weight[i] : make_float2(0.0f, 0.0f);
+  }
+#pragma unroll
+  for (int u = 0; u < kPer; ++u) {
+    const int i = threadIdx.x + u * blockDim.x;
+    v[u] = i < pairs ? x[base + i] : __floats2half2_rn(0.0f, 0.0f);
+    r[u] = i < pairs && residual != nullptr ? residual[base + i] : __floats2half2_rn(0.0f, 0.0f);
+  }
+  float sumsq = 0.0f;
+#pragma unroll
+  for (int u = 0; u < kPer; ++u) {
+    const int i = threadIdx.x + u * blockDim.x;
+    if (i >= pairs) continue;
+    if (residual != nullptr) {
+      const float2 a = __half22float2(v[u]);
+      const float2 b = __half22float2(r[u]);
+      v[u] = __floats2half2_rn(a.x + b.x, a.y + b.y);
+      residual_out[base + i] = v[u];
+    }
+    const float2 f = __half22float2(v[u]);
+    sumsq += f.x * f.x + f.y * f.y;
+  }
+  const float total = block_sum(sumsq, scratch);
+  const float inv_rms = 1.0f / sqrtf(total * inv_dim + eps);
+#pragma unroll
+  for (int u = 0; u < kPer; ++u) {
+    const int i = threadIdx.x + u * blockDim.x;
+    if (i >= pairs) continue;
+    const float2 f = __half22float2(v[u]);
+    out[base + i] = __floats2half2_rn(f.x * inv_rms * w[u].x, f.y * inv_rms * w[u].y);
+  }
+}
+
 }  // namespace
 }  // namespace seventy
 
@@ -90,7 +139,14 @@ SEVENTY_API int seventy_rms_norm(void *out, void *residual_out, const void *x, c
   const int pairs = dim / 2;
   int threads = ((pairs + 31) / 32) * 32;
   if (threads > 256) threads = 256;
-  rms_norm_kernel<<<static_cast<unsigned>(rows), threads, 0, stream>>>(
+  const int per = (pairs + threads - 1) / threads;
+  const auto kernel = per <= 1   ? rms_norm_reg_kernel<1>
+                      : per <= 2 ? rms_norm_reg_kernel<2>
+                      : per <= 4 ? rms_norm_reg_kernel<4>
+                      : per <= 8 ? rms_norm_reg_kernel<8>
+                      : per <= 16 ? rms_norm_reg_kernel<16>
+                                  : rms_norm_kernel;
+  kernel<<<static_cast<unsigned>(rows), threads, 0, stream>>>(
       static_cast<half2 *>(out), static_cast<half2 *>(residual_out), static_cast<const half2 *>(x),
       static_cast<const half2 *>(residual), reinterpret_cast<const float2 *>(weight), pairs,
       1.0f / static_cast<float>(dim), eps);

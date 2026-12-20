@@ -25,7 +25,8 @@
  * (j & 1) + 2 ((i >> 1) & 1) + 4 (j >> 2), j = 0 .. 7; the scales of those rows come from the lanes that decoded them
  * (shuffles). The block shape (warps on the steps, groups of rows) follows the format and k only, never the number of
  * activation rows up to 8, so each row's sums come out the same in any step (staging the activations in shared
- * memory keeps the shape).
+ * memory keeps the shape). With a plan, the planar types load each warp's next step while it adds the current one
+ * (kPre; the same sums): short rows (the MoE down projection, k = 512) and the SwiGLU gate and up products.
  *
  * The block formats are ggml's (ggml-common.h and ggml-quants.c of llama.cpp, MIT License, Copyright (c) 2023-2026
  * The ggml authors).
@@ -2252,6 +2253,10 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
       gguf_gemv_kernel<F, NT, 1, false, F::kValues < 256, 1, false, 4><<<grid, 128, 0, stream>>>(                     \
           out, out_ld, xh, row_div, k, n, cols, wp, wb, w_stride, order, slot_expert, slot_start, slot_count,        \
           num_slots, pair_weight, compact);                                                                          \
+    else if (short_rows && planned && F::kPlanar)                                                                   \
+      gguf_gemv_kernel<F, NT, 1, false, false, 1, true, 4><<<grid, 128, 0, stream>>>(                                 \
+          out, out_ld, xh, row_div, k, n, cols, wp, wb, w_stride, order, slot_expert, slot_start, slot_count,        \
+          num_slots, pair_weight, compact);                                                                          \
     else if (short_rows)                                                                                            \
       gguf_gemv_kernel<F, NT, 1, false, false, 1, false, 4><<<grid, 128, 0, stream>>>(                                \
           out, out_ld, xh, row_div, k, n, cols, wp, wb, w_stride, order, slot_expert, slot_start, slot_count,        \
@@ -2350,6 +2355,10 @@ SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, i
           num_slots, nullptr, compact, up, ub);
     else if (tail)
       gguf_gemv_kernel<F, 1, 2, false, F::kValues < 256, 2, false, 2, true><<<grid, 128, 0, stream>>>(
+          out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
+          num_slots, nullptr, compact, up, ub);
+    else if (planned && F::kPlanar)
+      gguf_gemv_kernel<F, 1, 2, false, false, 2, true, 2, true><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
           num_slots, nullptr, compact, up, ub);
     else

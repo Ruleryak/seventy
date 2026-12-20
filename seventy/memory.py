@@ -28,37 +28,30 @@ split evenly."""
 
 def kv_split(cfg: ModelConfig, tp: int, block_size: int) -> int:
     """How many ranks share each KV head and keep one share of its tokens each (1: every rank keeps all tokens of
-    its KV heads). Qwen4-Exp models on more GPUs than KV heads split when the ranks form equal groups per KV head
-    (split.kv_groups) and the group size divides the indexer's block of tokens and the cache block, unless
-    SEVENTY_KV_SPLIT=0. Rank i of a group keeps the tokens at cache slots s with s % group == i."""
+    its KV heads), from the model's family (families.Family.kv_split; Qwen4-Exp models on more GPUs than KV heads)."""
+    from . import families
+
+    return families.of(cfg).kv_split(cfg, tp, block_size)
+
+
+def cache_layout(cfg: ModelConfig, tp: int = 1, extra_layers: int = 0, split: int = 1):
+    """The cache layout (families.CacheLayout) of the fullest of tp ranks, with extra_layers attention layers past
+    the model's layers (the MTP drafter's)."""
+    from . import families
+
     t = cfg.text
-    if t.exp is None or tp < 2 or os.environ.get("SEVENTY_KV_SPLIT", "1") == "0":
-        return 1
-    groups = kv_groups(t.num_heads, t.num_kv_heads, tp)
-    if groups is None:
-        return 1
-    g = len(groups[0])
-    return g if t.exp.indexer_compress % g == 0 and block_size % g == 0 else 1
+    extra = tuple(t.num_layers + i for i in range(extra_layers))
+    return families.of(cfg).cache_layout(t, tp=tp, rank=None, extra_attention_layers=extra, kv_split=split)
 
 
 def kv_bytes_per_block(cfg: ModelConfig, block_size: int, kv_dtype: str, tp: int = 1, extra_layers: int = 0,
                        split: int = 1) -> int:
-    """Bytes of one KV block on one rank: K and V of the local KV heads of every full-attention layer, and of
-    extra_layers more (the MTP drafter's attention layer), as INT8 values plus one FP32 scale per token and head,
-    or FP16, for one share of the block's tokens when split ranks share the KV heads (kv_split). Qwen4-Exp models
-    add the token's rotary positions and the FP16 pooled indexer key of every attention layer per block of
-    indexer_compress tokens (on every rank)."""
-    t = cfg.text
-    per_vec = t.head_dim + 4 if kv_dtype == "int8" else 2 * t.head_dim
-    kv_heads = max_head_split(t.num_heads, t.num_kv_heads, tp)[0]
-    layers = len(t.attention_layers) + len(t.loop_attention_visits) + extra_layers
-    kv = layers * 2 * (block_size // split) * kv_heads * per_vec
-    if t.exp is not None:
-        e = t.exp
-        per_layer = e.indexer_head_dim * 2
-        kv += block_size * 3 * 4 + (len(t.attention_layers) + len(t.loop_attention_visits) + extra_layers) * (
-            per_layer * (block_size // e.indexer_compress))
-    return kv
+    """Bytes of one KV block on one rank, from the family's cache layout (families.CacheLayout.bytes_per_block): for
+    the qwen family K and V of the local KV heads of every full-attention layer, and of extra_layers more (the MTP
+    drafter's attention layer), as INT8 values plus one FP32 scale per token and head, or FP16, for one share of the
+    block's tokens when split ranks share the KV heads (kv_split). Qwen4-Exp models add the token's rotary positions
+    and the FP16 pooled indexer key of every attention layer per block of indexer_compress tokens (on every rank)."""
+    return cache_layout(cfg, tp, extra_layers, split).bytes_per_block(block_size, kv_dtype)
 
 
 HOST_CACHE_SHARE = 0.25
@@ -275,40 +268,35 @@ def host_tier(host_cache_gib: float | None, prefix_cache: bool, tp: int, per_blo
 
 
 def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0, room: int = 0, per_slot: int = 0,
-                   host: bool = False) -> int:
+                   host: bool = False, kv_floor: int = 0) -> int:
     """State slots the prefix cache keeps on the GPUs besides the running streams: cache_entries, or by default three
-    per stream. With the host tier (host), the default is smaller, down to one per stream, when those states would
-    take more than ENTRY_SHARE of room (each GPU's bytes for the KV cache and all states; per_slot bytes each): the
-    other entries wait in host memory, and one that comes back costs a copy of a few milliseconds, while the KV cache
-    gets the memory for longer contexts. Without room or per_slot: three per stream."""
+    per stream. room: each GPU's bytes for the KV cache and all states; per_slot: the bytes of one state slot;
+    kv_floor: the bytes of the smallest KV cache that the engine starts with. With the host tier (host), the default
+    is smaller, down to one per stream, when those states would take more than ENTRY_SHARE of room: the other entries
+    wait in host memory, and one that comes back costs a copy of a few milliseconds, while the KV cache gets the
+    memory for longer contexts. Without the host tier, the default gets smaller in the same way only when three per
+    stream leave less than kv_floor for the KV cache. In both cases, the default is never more than what leaves
+    kv_floor for the KV cache (0 when the states of the streams do not fit). Without room or per_slot: three per
+    stream."""
     if not prefix_cache:
         return 0
     if cache_entries:
         return cache_entries
     n = 3 * max_num_seqs
-    if host and room > 0 and per_slot > 0:
+    if room <= 0 or per_slot <= 0:
+        return n
+    fit = max(0, (room - kv_floor) // per_slot - max_num_seqs - 1)
+    if host or n > fit:
         n = max(max_num_seqs, min(n, int(room * ENTRY_SHARE) // per_slot))
-    return n
+    return min(n, fit)
 
 
-def state_bytes_per_slot(cfg: ModelConfig, tp: int = 1, extra_layers: int = 0) -> int:
-    """Bytes of one Gated DeltaNet state slot on one rank: the FP32 recurrent state and the FP16 convolution
-    state of every linear-attention layer (Qwen4-Exp: also the PLE tokens and convolution inputs and the ring of raw
-    indexer keys) (of the fullest rank when the heads do not split evenly)."""
-    t = cfg.text
-    hk, hv = max_head_split(t.gdn_v_heads, t.gdn_k_heads, tp)
-    conv = 2 * hk * t.gdn_k_dim + hv * t.gdn_v_dim
-    state = (len(t.linear_layers) + len(t.loop_linear_visits)) * (hv * t.gdn_k_dim * t.gdn_v_dim * 4
-                                                                   + conv * (t.conv_kernel - 1) * 2)
-    if t.exp is not None:
-        from .engine.cache import IDX_RING
-
-        e = t.exp
-        state += (e.ngram_size - 1) * 8
-        state += len(e.ple_layers) * (e.ple_conv_kernel - 1) * e.ngram_size * e.hc_count * t.hidden_size * 4
-        state += (len(t.attention_layers) + len(t.loop_attention_visits) + extra_layers) * IDX_RING * (
-            e.indexer_head_dim * 2)
-    return state + penalty_bytes_per_slot(cfg, tp)
+def state_bytes_per_slot(cfg: ModelConfig, tp: int = 1, extra_layers: int = 0, kv_dtype: str = "int8") -> int:
+    """Bytes of one state slot on one rank (of the fullest rank when the heads do not split evenly), from the
+    family's cache layout (families.CacheLayout.bytes_per_slot), with the sampling-penalty counts. For the qwen
+    family: the FP32 recurrent state and the FP16 convolution state of every linear-attention layer (Qwen4-Exp: also
+    the PLE tokens and convolution inputs and the ring of raw indexer keys)."""
+    return cache_layout(cfg, tp, extra_layers).bytes_per_slot(kv_dtype) + penalty_bytes_per_slot(cfg, tp)
 
 
 def penalty_bytes_per_slot(cfg: ModelConfig, tp: int = 1) -> int:
@@ -318,6 +306,33 @@ def penalty_bytes_per_slot(cfg: ModelConfig, tp: int = 1) -> int:
 
     shard = max(b - a for a, b in (Parallel(r, tp).span(cfg.text.vocab_size, VOCAB_ALIGN) for r in range(tp)))
     return (shard + 1) * 5
+
+
+DSPARK_WINDOW = 4096
+"""Default context window of a DSpark drafter's rings (seventy/model/dspark.py)."""
+
+
+def dspark_window() -> int:
+    """The context window of a DSpark drafter's rings: SEVENTY_DSPARK_WINDOW, else DSPARK_WINDOW."""
+    return int(os.environ.get("SEVENTY_DSPARK_WINDOW", DSPARK_WINDOW))
+
+
+DRAFTERS = {"DFlash2DraftModel": "DFlash2", "Qwen3DSparkModel": "DSpark"}
+"""The architectures of drafter checkpoints (config.json) that seventy loads, with the name of their method."""
+
+
+def drafter_method(raw: dict) -> str | None:
+    """The method of a drafter checkpoint's config.json (DRAFTERS), or None when it is not a drafter."""
+    return next((DRAFTERS[a] for a in raw.get("architectures") or [] if a in DRAFTERS), None)
+
+
+def _drafter_block(raw: dict) -> tuple[int, int, list[int]]:
+    """(window, query rows of a block, target layer ids) of a drafter's config.json: DFlash2 (dflash_config) or
+    DSpark (top-level block_size and target_layer_ids)."""
+    d = raw.get("dflash_config")
+    if d is not None:
+        return int(raw.get("sliding_window") or 2048), int(d["block_size"]), list(d.get("target_layer_ids") or [])
+    return dspark_window(), int(raw["block_size"]), list(raw.get("target_layer_ids") or [])
 
 
 @dataclass(frozen=True)
@@ -332,8 +347,7 @@ class DrafterShape:
     @staticmethod
     def from_checkpoint(path: str | Path) -> "DrafterShape":
         raw = json.loads((Path(path) / "config.json").read_text())
-        window = int(raw.get("sliding_window") or 2048)
-        block = int(raw["dflash_config"]["block_size"])
+        window, block, _ = _drafter_block(raw)
         return DrafterShape(
             layers=int(raw["num_hidden_layers"]),
             kv_heads=int(raw["num_key_value_heads"]),
@@ -377,9 +391,10 @@ def drafter_for_exp(base: str | None) -> bool | None:
 
 
 def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
-    """Why a DFlash2 drafter (its config.json) does not fit a target model: drafters read the hidden states of
-    certain target layers (dflash_config.target_layer_ids), with the target's hidden size (of a Qwen4-Exp model, one
-    value per position of its hidden size for each layer: Qwen4ExpTextModel.tap)."""
+    """Why a DFlash2 or DSpark drafter (its config.json) does not fit a target model: drafters read the hidden states
+    of certain target layers (target_layer_ids), with the target's hidden size (of a Qwen4-Exp model, one value per
+    position of its hidden size for each layer: Qwen4ExpTextModel.tap), and a DSpark drafter names the target's
+    layer count (num_target_layers)."""
     try:
         raw = json.loads((Path(path) / "config.json").read_text())
     except (OSError, ValueError):
@@ -392,9 +407,18 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
     hidden = raw.get("hidden_size")
     if hidden is not None and int(hidden) != t.hidden_size:
         out.append(f"the drafter is for a model of hidden size {hidden}; this model's is {t.hidden_size}")
-    layers = (raw.get("dflash_config") or {}).get("target_layer_ids") or []
-    if layers and max(layers) >= t.num_layers:
-        out.append(f"the drafter reads layer {max(layers)}; this model has {t.num_layers} layers")
+    try:
+        layers = _drafter_block(raw)[2]
+    except (KeyError, TypeError, ValueError):
+        return out + ["the drafter's config.json has no block size"]
+    from . import families
+
+    own, top = families.of(cfg).drafter_layers(cfg)
+    count = raw.get("num_target_layers") if raw.get("dflash_config") is None else None
+    if count is not None and int(count) != own:
+        out.append(f"the drafter is for a model of {count} layers; this model has {own}")
+    if layers and max(layers) > top:
+        out.append(f"the drafter reads layer {max(layers)}; this model has {top + 1} layers")
     return out
 
 
@@ -402,11 +426,18 @@ def split_problems(cfg: ModelConfig, tp: int, drafter: DrafterShape | None = Non
     """Why the model (and its drafter) cannot be split over tp GPUs (empty when it can). On up to UNEVEN_MAX_GPUS
     GPUs, counts that do not split evenly split into parts of whole units (split.balanced): each GPU needs at least
     one query head, and the MLP and the vocabulary need sizes that are multiples of their units."""
+    from . import families
+
     t = cfg.text
+    family = families.of(cfg)
+    if family.max_gpus is not None and tp > family.max_gpus:
+        return [f"{family.display_name} models run on at most {family.max_gpus} GPU"
+                f"{'s' if family.max_gpus > 1 else ''} in this version of seventy"]
+    own = family.split_problems(cfg, tp)
     if tp > UNEVEN_MAX_GPUS:
-        return _even_split_problems(cfg, tp, drafter)
-    problems = []
-    heads = [("attention heads", t.num_heads), ("Gated DeltaNet value heads", t.gdn_v_heads)]
+        return own + _even_split_problems(cfg, tp, drafter)
+    problems = list(own)
+    heads = list(family.split_counts(cfg))
     if cfg.vision is not None:
         heads.append(("vision heads", cfg.vision.num_heads))
     if drafter is not None and drafter.heads:
@@ -449,6 +480,15 @@ def drafter_bytes_per_slot(shape: DrafterShape, tp: int = 1) -> int:
     return 2 * shape.layers * shape.ring * kv * shape.head_dim * 2
 
 
+INDEX_FILES = ("model.safetensors.index.json", "consolidated.safetensors.index.json")
+"""The safetensors index files of a checkpoint folder (Hugging Face and Mistral formats), first found first."""
+
+
+def _index_file(path: Path) -> Path | None:
+    """The safetensors index file of a checkpoint folder (INDEX_FILES), or None."""
+    return next((path / n for n in INDEX_FILES if (path / n).is_file()), None)
+
+
 def _shard_files(path: Path) -> list[Path]:
     index = path / "model.safetensors.index.json"
     if index.is_file():
@@ -471,23 +511,23 @@ def _index_files(index: str, size: int, mtime: int) -> tuple[str, ...]:
 def _gguf_tensors(path: Path) -> list[tuple[str, int, int]]:
     """(checkpoint-like name, values, bytes) of the tensors of a folder's GGUF files: routed experts as
     *.mlp.experts.* (those of an MTP file as mtp.*), the PLE table as *.ngram_embedding.shard_0, the vision
-    projector's tensors as model.visual.*."""
+    projector's tensors as model.visual.* at 2 bytes a value at least (the towers load them in FP16)."""
     from .gguf import folder_files, header, model_files, vision_file
 
     out = []
     _, mtp = model_files(path)
     vision = vision_file(path)
     for f in folder_files(path):
-        prefix = "mtp." if f in mtp else "model.visual." if f == vision else ""
+        prefix = "mtp." if f in mtp else ""
         if f.name.startswith("mmproj") and f != vision:
             continue
         for name, dims, _, nbytes in header(f).tensors:
-            like = (f"{prefix}{name}.mlp.experts." if "_exps" in name
+            like = (f"model.visual.{name}" if f == vision else f"{prefix}{name}.mlp.experts." if "_exps" in name
                     else "per_layer.ngram_embedding.shard_0" if name.startswith("per_layer_token_embd") else name)
             values = 1
             for d in dims:
                 values *= d
-            out.append((like, values, nbytes))
+            out.append((like, values, max(nbytes, 2 * values) if f == vision else nbytes))
     return out
 
 
@@ -526,8 +566,10 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
     LOGIT_ROWS at a time), the hidden states of the
     step (12 bytes a value; Qwen4-Exp models also their hc_count residual streams in FP32, 3 copies) and, with
-    DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes); the vision tower holds
-    about 0.062 GiB per megapixel at a width of 1152 (16.8 MP: 1.0 GiB on one GPU), and its q, k, v and attention
+    DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
+    buffers (Family.activation_bytes); the vision tower holds
+    about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
+    for smaller patches; a Pixtral tower's largest image is max_image_size squared), and its q, k, v and attention
     output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take up to a quarter GiB;
     and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
@@ -539,20 +581,53 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     if dflash2:
         prompt += prefill_budget * t.hidden_size * 5 * 2
     prompt += loop_activation_bytes(cfg, prefill_budget)
+    from . import families
+
+    prompt += families.of(cfg).activation_bytes(cfg, prefill_budget)
     image = 0
     if vision and cfg.vision is not None:
+        v = cfg.vision
         pixels = max_image_pixels or 16777216
-        per_mp = 0.062 * 2**30 * cfg.vision.hidden_size / 1152
+        if v.max_image_size:
+            pixels = min(pixels, v.max_image_size ** 2)
+        per_mp = 0.062 * 2**30 * v.hidden_size / 1152 * (16 / v.patch_size) ** 2
         image = int(per_mp * pixels / 1e6 * (0.45 + 0.55 / tp))
-        image = max(image, prompt + pixels // 1024 * 2 * t.hidden_size)
+        image = max(image, prompt + pixels // (v.patch_size * v.spatial_merge_size) ** 2 * 2 * t.hidden_size)
     activations = max(prompt, image)
     return activations + (256 << 20 if graphs else 0) + max(512 << 20, activations // 10)
 
 
-def vision_bytes(path: str | Path) -> int:
-    """Bytes of the vision tower's tensors (model.visual.*) in a checkpoint's files: the GPU memory that --no-vision
+def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",)) -> int:
+    """Bytes of the vision tower's tensors (names that start with one of prefixes: the family's vision_prefixes; in a
+    GGUF folder the vision projector file's, _gguf_tensors) in a checkpoint's files: the GPU memory that --no-vision
     leaves for the KV cache (split over the GPUs like the tower)."""
-    return _tensor_bytes(path, lambda name: name.startswith("model.visual."))
+    from .config import is_gguf_folder
+
+    if is_gguf_folder(path):
+        prefixes = ("model.visual.",)
+    return _tensor_bytes(path, lambda name: name.startswith(prefixes))
+
+
+def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
+    """Bytes of checkpoint_bytes that the engine does not load: the vision tower's tensors (the family's
+    vision_prefixes) of a model without a vision tower in seventy (cfg.vision is None), as Inkling 2's today."""
+    from . import families
+    from .config import is_gguf_folder
+
+    if cfg.vision is not None or is_gguf_folder(path):
+        return 0
+    return vision_bytes(path, families.of(cfg).vision_prefixes)
+
+
+def own_drafter_bytes(path: str | Path) -> int:
+    """Bytes of the safetensors files of a checkpoint folder that its index does not name: a drafter in files of its
+    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors)."""
+    p = Path(path)
+    index = _index_file(p)
+    if index is None:
+        return 0
+    named = set(index_files(index))
+    return sum(f.stat().st_size for f in p.glob("*.safetensors") if f.name not in named)
 
 
 def loop_activation_bytes(cfg: ModelConfig, rows: int) -> int:
@@ -655,13 +730,15 @@ def expert_host_share(cfg: ModelConfig, tp: int, offload: float) -> float:
 
 
 def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
-    """Whether --expert-offload works for a checkpoint: the NVFP4 or GGUF routed experts of a mixture-of-experts
-    model (GGUF: with the exact products, not --gguf-int8)."""
+    """Whether --expert-offload works for a checkpoint: the NVFP4, MXFP4 (Mistral 5 Nano: repacked to NVFP4 on load)
+    or GGUF routed experts of a mixture-of-experts model of a family whose experts can stay in host memory
+    (families.Family.expert_offload; GGUF: with the exact products, not --gguf-int8)."""
+    from . import families
     from .config import is_gguf_folder
 
-    if not cfg.text.is_moe:
+    if not cfg.text.is_moe or not families.of(cfg).expert_offload:
         return False
-    return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt")
+    return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
 
 
 def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -> tuple[int, int]:
@@ -710,14 +787,19 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     return gpu + 2 * bank, host * probe["tp"]
 
 
+ROUTED_EXPERT = re.compile(r"\.mlp\.experts\.|(^|\.)experts\.\d+\.")
+"""The names of routed expert tensors: *.mlp.experts.* (Hugging Face checkpoints, GGUF folders), and
+layers.N.experts.E.* (Mistral's format; not shared_experts)."""
+
+
 def routed_expert_bytes(path: str | Path) -> int:
-    """Bytes of the routed experts of a MoE checkpoint (*.mlp.experts.*, also the MTP layer's), from the headers of
+    """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT, also the MTP layer's), from the headers of
     its files: the part that --expert-offload can keep in host memory."""
     from .config import is_gguf_folder
 
     if is_gguf_folder(path):
-        return _tensor_bytes(path, lambda name: ".mlp.experts." in name and not name.startswith("mtp."))
-    return _tensor_bytes(path, lambda name: ".mlp.experts." in name)
+        return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp."))
+    return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None)
 
 
 def gguf_gpu_bytes(tensors) -> tuple[int, int]:
@@ -797,7 +879,8 @@ def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
 def kv_shortage(free: int, state: int, streams: int, entries: int) -> str:
     """Why the engine cannot start: free is what one rank has after the weights, the drafter, the other memory in
     use and the activation reserve; state is what the state slots of the streams and the prefix-cache entries take
-    from it. The message names the options that free memory."""
+    from it. The message names the options that free memory (the prefix-cache options only when there are
+    entries)."""
     gib = 2**30
     if free <= 0:
         why = (f"the weights and the activation reserve take {-free / gib:.1f} GiB more than the budget of the "
@@ -805,9 +888,9 @@ def kv_shortage(free: int, state: int, streams: int, entries: int) -> str:
     else:
         why = (f"{free / gib:.1f} GiB is left after the weights and the activation reserve, and the state of "
                f"{streams} streams and {entries} prefix-cache entries takes {state / gib:.1f} GiB of it")
-    return (f"not enough GPU memory for the KV cache: {why}. Use fewer streams (--max-num-seqs), no prefix cache "
-            f"(--no-prefix-cache), more GPUs (--gpus), or for a mixture-of-experts model a part of the experts in "
-            f"host memory (--expert-offload)")
+    cache = ", fewer prefix-cache entries (--cache-entries) or no prefix cache (--no-prefix-cache)" if entries else ""
+    return (f"not enough GPU memory for the KV cache: {why}. Use fewer streams (--max-num-seqs){cache}, more GPUs "
+            f"(--gpus), or for a mixture-of-experts model a part of the experts in host memory (--expert-offload)")
 
 
 @dataclass(frozen=True)
@@ -828,15 +911,18 @@ class Plan:
 
 def plan(cfg: ModelConfig, gpu_bytes: int, used: int, tp: int, slots: int, block_size: int = 16,
          kv_dtype: str = "int8", utilization: float = 1.0, reserve: int | None = None,
-         drafter: DrafterShape | None = None, max_model_len: int | None = None, extra_layers: int = 0) -> Plan:
+         drafter: DrafterShape | None = None, max_model_len: int | None = None, extra_layers: int = 0,
+         extra_slot_bytes: int = 0) -> Plan:
     """The KV blocks left on the tightest rank, as the engine computes them. gpu_bytes: the memory CUDA reports;
     used: what is in use after loading (weights, drafter, other); slots: state slots including prefix-cache
     entries (the scratch slot is added here); reserve: the activation reserve that the engine measures (None:
     activation_estimate with the default settings); extra_layers: attention layers in the KV cache besides the
-    model's (1 for the MTP drafter)."""
+    model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of an MTP drafter in a
+    file of its own, families.Family.mtp_ring_bytes)."""
     if reserve is None:
         reserve = activation_estimate(cfg, tp, dflash2=drafter is not None)
-    per_slot = state_bytes_per_slot(cfg, tp) + (drafter_bytes_per_slot(drafter, tp) if drafter else 0)
+    per_slot = state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype) + (drafter_bytes_per_slot(drafter, tp) if drafter else 0)
+    per_slot += extra_slot_bytes
     state = (slots + 1) * per_slot
     per_block = kv_bytes_per_block(cfg, block_size, kv_dtype, tp, extra_layers, kv_split(cfg, tp, block_size))
     free = int(gpu_bytes * utilization) - used - reserve - state

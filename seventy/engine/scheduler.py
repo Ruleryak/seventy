@@ -66,6 +66,7 @@ class Request:
     draft: list[int] = field(default_factory=list)
     draft_q: torch.Tensor | None = None
     draft_cand: torch.Tensor | None = None
+    draft_conf: object = None
     cacheable: bool = True
     images: object | None = None
     cache_key: list[int] | None = None

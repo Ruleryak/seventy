@@ -59,18 +59,156 @@ def test_a_graph_of_fewer_rows_takes_the_first_drafts():
     g.block, g.top, g.width, g.device = 8, 4, 3, torch.device("cuda")
     g.cache = types.SimpleNamespace(scratch_slot=99, scratch_block=7)
     g.buckets, g.rows, g.packed, g.sent = (2,), {2: 5}, {}, {}
-    fields = {name: shape for name, shape, _, _ in g._fields(2)}
+    fields = {name: shape for name, shape, _, _ in g._fields((2, 5))}
     assert fields["tokens"] == (2, 5) and fields["q"] == (2, 4, 4) and fields["u_residual"] == (2, 5)
-    assert fields["gumbel"] == (2, 7, 4)
-    g._inputs(2)
+    assert fields["u_gumbel"] == (2, 7, 4)
+    g._inputs((2, 5))
     row = {"tokens": list(range(10, 18)), "start": 40, "slot": 3, "table": [1, 2, 3], "temp": 0.5, "top_k": 4,
            "top_p": 1.0, "min_p": 0.0, "q": torch.arange(28.0).view(7, 4), "cand": torch.arange(28).view(7, 4),
-           "u_accept": torch.arange(7.0), "u_residual": torch.arange(8.0), "gumbel": torch.ones(7, 4), "limit": 100}
+           "u_accept": torch.arange(7.0), "u_residual": torch.arange(8.0), "u_gumbel": torch.ones(7, 4), "limit": 100}
     g.pack([row])
-    views = g.packed[2][2]
+    views = g.packed[(2, 5)][2]
     assert views["tokens"][0].tolist() == [10, 11, 12, 13, 14]
     assert views["q"][0].tolist() == torch.arange(16.0).view(4, 4).tolist()
     assert views["u_accept"][0].tolist() == [0.0, 1.0, 2.0, 3.0]
     assert views["u_residual"][0].tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
-    assert views["gumbel"][0].shape == (7, 4) and views["limit"][0] == 5
+    assert views["u_gumbel"][0].shape == (7, 4) and views["limit"][0] == 5
     assert views["tokens"][1].tolist() == [0] * 5 and views["slots"][1] == 99
+
+
+def test_adaptive_rows_choose_the_most_tokens_per_second():
+    """Graphs of several verify-row counts per bucket; choose() weighs the expected tokens of the drafts'
+    confidences against each graph's cost, and keeps the default rows when a draft has no confidence."""
+    import numpy as np
+
+    from seventy.engine.spec_graphs import expected_tokens, row_options
+
+    assert row_options(1, 8, False) == (8,)
+    assert row_options(1, 8, True) == (2, 3, 4, 6, 8)
+    assert row_options(8, 8, True) == (2, 3, 4, 6, 8)
+    assert row_options(1, 5, True) == (2, 3, 4, 5)
+    conf = np.array([[0.9, 0.5, 0.5], [0.2, 0.9, 0.9]])
+    assert expected_tokens(conf, 1) == 2.0
+    assert abs(expected_tokens(conf, 2) - 3.1) < 1e-9
+    assert abs(expected_tokens(conf, 3) - (3.1 + 0.45 + 0.18)) < 1e-9
+    g = SpecGraphs.__new__(SpecGraphs)
+    g.buckets, g.rows, g.options = (1, 2), {1: 8, 2: 8}, {1: (2, 4, 8), 2: (2, 4, 8)}
+    g.costs = {(1, 2): 1.0, (1, 4): 1.5, (1, 8): 3.0, (2, 2): 1.0, (2, 4): 2.0, (2, 8): 4.0}
+    g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, True, False
+    g.samples, g.mode = {}, {}
+    sure, unsure = [0.95] * 7, [0.3] + [0.9] * 6
+    assert g.choose(1, [np.array(sure)]) == 4
+    assert g.choose(1, [np.array(unsure)]) == 2
+    assert g.choose(2, [np.array(sure), None]) == 8
+    g.observe(1, 4, 2.4)
+    assert abs(g.costs[(1, 4)] - 1.95) < 1e-9
+    assert g.choose(1, [np.array(sure)]) == 8
+    g.observe(1, 8, 13.0)
+    assert g.costs[(1, 8)] == 8.0 and g.choose(1, [np.array(sure)]) == 2
+
+
+def test_adaptive_rows_recheck_the_stalest_plausible_option():
+    """Every RECHECK_EVERY steps of a bucket choose() takes the plausible option measured longest ago, never one
+    far below the best."""
+    import numpy as np
+
+    from seventy.engine import spec_graphs
+
+    g = SpecGraphs.__new__(SpecGraphs)
+    g.buckets, g.rows, g.options = (1,), {1: 8}, {1: (2, 4, 8)}
+    g.costs = {(1, 2): 1.0, (1, 4): 1.5, (1, 8): 30.0}
+    g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, True, False
+    g.samples, g.mode = {}, {}
+    conf = [np.array([0.95] * 7)]
+    picks = []
+    for _ in range(3 * spec_graphs.RECHECK_EVERY):
+        v = g.choose(1, conf)
+        g.observe(1, v, g.costs[(1, v)])
+        picks.append(v)
+    assert 8 not in picks
+    assert picks.count(2) == 3 and picks.count(4) == len(picks) - 3
+
+
+def test_plain_steps_turn_speculation_off_where_it_does_not_pay():
+    """With plain steps (every drafter), each bucket has a graph without drafts (PLAIN) and one of a single verify row
+    that drafts (1). choose() speculates until a speculative option has measured tokens of MIN_YIELD_SAMPLES
+    sequences, then takes plain steps where they give SWITCH_MARGIN more tokens per second than the measured
+    speculative steps (the 1-GPU Inkling 2 Mini numbers with DFlash2 at 4 streams), and stays with speculation where
+    it pays (1 stream). From plain steps back to speculation, the sequences have no drafts: the step verifies 1 row
+    and drafts first. A recheck from plain steps runs the speculative option at the step after that."""
+    from seventy.engine import spec_graphs
+    from seventy.engine.spec_graphs import PLAIN, row_options, step_rows
+
+    assert row_options(4, 8, False, True) == (PLAIN, 1, 8)
+    assert row_options(1, 8, True, True) == (PLAIN, 1, 2, 3, 4, 6, 8)
+    assert step_rows(PLAIN) == 1 and step_rows(8) == 8
+    g = SpecGraphs.__new__(SpecGraphs)
+    g.block, g.top = 8, 4
+    g.cache = types.SimpleNamespace(scratch_slot=99, scratch_block=7)
+    fields = {name: shape for name, shape, _, _ in g._fields((4, PLAIN))}
+    assert fields["tokens"] == (4, 1) and fields["q"] == (4, 0, 4) and fields["u_residual"] == (4, 1)
+    g.buckets, g.rows = (1, 4), {1: 8, 4: 8}
+    g.options = {b: row_options(b, 8, False, True) for b in g.buckets}
+    g.costs = {(1, PLAIN): 0.0153, (1, 1): 0.018, (1, 8): 0.025, (4, PLAIN): 0.0215, (4, 1): 0.026, (4, 8): 0.030}
+    g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, False, True
+    g.samples, g.mode = {}, {}
+    assert g.choose(4, [None] * 4, 7) == 8
+    g.observe(4, 8, 0.0492, 4 * 1.0)
+    assert g.yields[8] == 1.0 and g.choose(4, [None] * 4, 7) == 8
+    for _ in range(3):
+        g.observe(4, 8, 0.0492, 4 * 7 / 3)
+    assert abs(g.yields[8] - 2.0) < 1e-9 and g.samples[8] == 16
+    assert g.choose(4, [None] * 4, 7) == PLAIN
+    g.observe(4, PLAIN, 0.0215, 4)
+    assert g.choose(4, [None] * 4, 0) == PLAIN
+    assert g.choose(1, [None], 0) == 1
+    assert g.choose(1, [None], 7) == 8
+    g.steps[4] = spec_graphs.RECHECK_EVERY - 1
+    assert g.choose(4, [None] * 4, 0) == 1 and g.pending == {4: 8}
+    assert g.choose(4, [None] * 4, 7) == 8 and g.pending == {}
+    g.observe(4, 8, 0.0492, 4 * 2.0)
+    assert g.choose(4, [None] * 4, 7) == PLAIN
+    g.yields[8] = 2.3
+    assert g.choose(4, [None] * 4, 7) == PLAIN
+    g.yields[8] = 2.7
+    assert g.choose(4, [None] * 4, 0) == 1
+
+
+def test_plain_steps_with_adaptive_rows_compare_the_best_measured_option():
+    """With confidences, choose() picks the speculative option from them; plain steps take over only when they beat
+    every speculative option's measured tokens per second (options that ran in the bucket), so a weak option that the
+    confidences chose does not turn speculation off while another option pays (no back and forth between the two
+    measures)."""
+    import numpy as np
+
+    from seventy.engine.spec_graphs import PLAIN, row_options
+
+    g = SpecGraphs.__new__(SpecGraphs)
+    g.buckets, g.rows = (1,), {1: 8}
+    g.options = {1: row_options(1, 8, True, True)}
+    g.costs = {(1, v): c for v, c in ((PLAIN, 6.0), (1, 7.5), (2, 8.6), (3, 9.5), (4, 10.5), (6, 48.0), (8, 57.0))}
+    g.steps, g.seen, g.pending, g.adaptive, g.plain, g.mode = {}, {(1, 2): 0, (1, 4): 0}, {}, True, True, {}
+    g.yields, g.samples = {2: 1.2, 4: 2.9}, {2: 100, 4: 100}
+    unsure = [np.array([0.1] + [0.5] * 6)]
+    assert g.choose(1, unsure, 7) == 2
+    g.yields[4] = 1.5
+    assert g.choose(1, unsure, 7) == PLAIN
+
+
+def test_batches_above_the_speculative_buckets_get_plain_graphs(monkeypatch):
+    """Batches larger than the speculative buckets (64 / block sequences) replay a PLAIN graph of the next decode
+    bucket instead of verifying their drafts outside the graphs; without plain steps they have no graph."""
+    from seventy.engine.spec_graphs import PLAIN
+
+    model = types.SimpleNamespace(vocab_span=(0, 100))
+    drafter = types.SimpleNamespace(cfg=types.SimpleNamespace(block=8, top_k=4, target_layers=(1, 2)))
+    cache = types.SimpleNamespace(penalties=lambda span: None)
+    monkeypatch.delenv("SEVENTY_SPEC_PLAIN", raising=False)
+    g = SpecGraphs(model, drafter, cache, torch.device("cpu"), 4, spec_buckets(8), (4, 8, 16, 32, 40))
+    assert g.buckets == (1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 40)
+    assert g.options[16] == g.options[40] == (PLAIN,) and g.rows[32] == PLAIN and PLAIN in g.options[8]
+    assert g.bucket(12) == 16 and g.choose(12, [None] * 12, 7) == PLAIN and g.bucket(41) is None
+    assert (40, PLAIN) in g.keys() and (40, 1) not in g.keys()
+    monkeypatch.setenv("SEVENTY_SPEC_PLAIN", "0")
+    g = SpecGraphs(model, drafter, cache, torch.device("cpu"), 4, spec_buckets(8), (16, 32))
+    assert g.buckets == spec_buckets(8) and g.bucket(12) is None

@@ -1,5 +1,5 @@
 """Images and videos in prompts: loading, resizing, prompt expansion and multimodal rotary positions, by the
-rules of the Qwen3.8 models.
+rules of the Qwen3.8 models; and the image rules of Pixtral towers (Mistral 5 Nano: PixtralSettings).
 
 Resize (the checkpoint's preprocessor_config.json): both sides become multiples of patch_size x merge_size (32),
 the area stays within [shortest_edge, longest_edge] pixels and the aspect ratio stays as close as possible. The
@@ -16,6 +16,20 @@ Prompt: the chat template writes one image pad token per image, and vision start
 video. Each image pad becomes tokens(grid) pad tokens, one per 2 x 2 block of patches; a video's three tokens
 become, per group, the timestamp tokens, vision start, the group's pad tokens and vision end. The vision tower's
 embeddings replace the pad tokens.
+
+Pixtral (mistral_common's rules): the image is scaled into max_image_size (1540) pixels a side and gets one token per
+28 x 28 pixels, rounded up; the float32 image is resized to the token grid with OpenCV's area interpolation (no
+rounding to uint8). The chat encoding writes the grid: rows of [IMG] tokens, each row ended by [IMG_BREAK], the
+last by [IMG_END]. One span per image covers the grid from the first [IMG] to the last (the [IMG_BREAK] rows too);
+the tower gives the [IMG_BREAK] embedding for those rows. Positions stay plain (Nano has no rotary positions).
+
+Inkling 2 (the reference processor's rules: InklingSettings): no resize. One token per 40 x 40 pixel tile, rounded up;
+the tower pads the image itself. Transparency goes over a grey checkerboard. Images above the server's limits
+(longest side, tokens) are scaled down with the antialiased bicubic resize. The chat template writes one image token
+per image; it becomes one token per tile (expand_plain). Positions stay plain (Inkling has no rotary positions).
+The tiles, the checkerboard and the image tokens are ported from Hugging Face transformers (Apache-2.0):
+models/inkling2/image_processing_inkling2.py (Inkling2ImageProcessor) and models/inkling2/processing_inkling2.py
+(Inkling2Processor).
 
 Positions (three axes, temporal / height / width): text tokens count up on all axes. The tokens of an image get
 (P, P + row, P + col) over its merged grid, where P is the next text position; the text after the image continues
@@ -163,7 +177,8 @@ def video_smart_resize(frames: int, height: int, width: int, temporal: int, fact
     return h, w
 
 
-def _fetch(url: str, limit: int = MAX_IMAGE_BYTES) -> bytes:
+def fetch(url: str, limit: int = MAX_IMAGE_BYTES) -> bytes:
+    """The bytes of a data: (base64) or http(s): URL, at most limit bytes."""
     if url.startswith("data:"):
         head, _, data = url.partition(",")
         if ";base64" not in head:
@@ -186,8 +201,25 @@ def _fetch(url: str, limit: int = MAX_IMAGE_BYTES) -> bytes:
     return raw
 
 
-def decode_image(raw: bytes) -> np.ndarray:
-    """Encoded image bytes to uint8 RGB [H, W, 3]: EXIF orientation applied, transparency over white."""
+CHECKERBOARD = (204, 153, 8)
+"""The background of transparent images for Inkling 2: grey squares of 8 x 8 pixels, 204 and 153 (the reference
+processor's)."""
+
+
+def checkerboard(rgba: np.ndarray) -> np.ndarray:
+    """uint8 RGBA [H, W, 4] to RGB [H, W, 3] over CHECKERBOARD, with the reference processor's integer rounding."""
+    light, dark, square = CHECKERBOARD
+    h, w = rgba.shape[:2]
+    cells = np.arange(h)[:, None] // square + np.arange(w)[None, :] // square
+    background = np.where(cells % 2 == 0, light, dark).astype(np.int32)[..., None]
+    x = rgba.astype(np.int32)
+    alpha = x[..., 3:4]
+    return ((x[..., :3] * alpha + background * (255 - alpha) + 127) // 255).astype(np.uint8)
+
+
+def decode_image(raw: bytes, background: str = "white") -> np.ndarray:
+    """Encoded image bytes to uint8 RGB [H, W, 3]: EXIF orientation applied, transparency over white, or over
+    CHECKERBOARD with background "checkerboard" (Inkling 2)."""
     from PIL import Image, ImageOps
 
     try:
@@ -196,6 +228,10 @@ def decode_image(raw: bytes) -> np.ndarray:
     except Exception as e:
         raise ImageError(f"cannot decode the image: {e}") from e
     im = ImageOps.exif_transpose(im)
+    if background == "checkerboard":
+        if im.has_transparency_data:
+            return checkerboard(np.array(im.convert("RGBA"), dtype=np.uint8))
+        return np.array(im.convert("RGB"), dtype=np.uint8)
     if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
         im = im.convert("RGBA")
         base = Image.new("RGBA", im.size, (255, 255, 255, 255))
@@ -227,7 +263,168 @@ def prepare_image(pixels: np.ndarray, settings: ImageSettings) -> ImageInput:
 
 
 def load_image(url: str, settings: ImageSettings) -> ImageInput:
-    return prepare_image(decode_image(_fetch(url)), settings)
+    return prepare_image(decode_image(fetch(url)), settings)
+
+
+@dataclass(frozen=True)
+class PixtralSettings:
+    """The image rules of a Pixtral tower (Mistral 5 Nano): patch_size x merge_size pixels per image token and the
+    longest side (max_image_size). max_pixels: an optional limit of the image area (the server's --max-image-pixels)."""
+
+    patch_size: int = 14
+    merge_size: int = 2
+    max_image_size: int = 1540
+    max_pixels: int | None = None
+
+    @property
+    def unit(self) -> int:
+        """Pixels per image token along each side."""
+        return self.patch_size * self.merge_size
+
+    def grid(self, width: int, height: int) -> tuple[int, int]:
+        """(columns, rows) of image tokens of an image of width x height pixels: the image scaled into max_image_size
+        (and max_pixels), one token per unit x unit pixels, rounded up (mistral_common's rule)."""
+        if min(width, height) <= 0:
+            raise ImageError("the image is empty")
+        ratio = max(height / self.max_image_size, width / self.max_image_size)
+        if self.max_pixels:
+            ratio = max(ratio, math.sqrt(width * height / self.max_pixels))
+        if ratio > 1:
+            width, height = max(round(width / ratio), 1), max(round(height / ratio), 1)
+        return (width - 1) // self.unit + 1, (height - 1) // self.unit + 1
+
+    def largest(self) -> tuple[int, int]:
+        """(columns, rows) of the largest token grid: a square image at the limits."""
+        side = self.max_image_size
+        if self.max_pixels:
+            side = min(side, max(self.unit, math.isqrt(self.max_pixels)))
+        cols, rows = self.grid(side, side)
+        return cols, rows
+
+
+def prepare_pixtral_image(pixels: np.ndarray, settings: PixtralSettings) -> ImageInput:
+    """uint8 RGB [H, W, 3] to a Pixtral tower's input: the float32 image (0 to 255) resized to the token grid with
+    OpenCV's area interpolation, as mistral_common does; the grid in patches."""
+    import cv2
+
+    cols, rows = settings.grid(pixels.shape[1], pixels.shape[0])
+    u = settings.unit
+    out = cv2.resize(pixels.astype(np.float32), (cols * u, rows * u), interpolation=cv2.INTER_AREA)
+    out = np.ascontiguousarray(out.reshape(rows * u, cols * u, 3))
+    digest = hashlib.sha256(np.asarray(out.shape, dtype=np.int64).tobytes() + out.tobytes()).hexdigest()
+    m = settings.merge_size
+    return ImageInput(out, (1, rows * m, cols * m), digest)
+
+
+def pixtral_spans(ids: list[int], images: list[ImageInput], image_token: int, break_token: int,
+                  merge: int) -> PromptImages:
+    """The images of a prompt with Pixtral token grids (each a run of [IMG] rows separated by [IMG_BREAK]): one span
+    per image from its first [IMG] to its last, plain positions (index on all axes, delta 0)."""
+    spans: list[tuple[int, int]] = []
+    it = iter(images)
+    i, n = 0, len(ids)
+    while i < n:
+        if ids[i] != image_token:
+            i += 1
+            continue
+        img = next(it, None)
+        if img is None:
+            raise ImageError("the prompt has more image grids than images")
+        _, h, w = img.grid
+        rows, cols = h // merge, w // merge
+        count = rows * (cols + 1) - 1
+        want = ([image_token] * cols + [break_token]) * rows
+        if ids[i : i + count] != want[:count]:
+            raise ImageError("an image's token grid does not match its size")
+        spans.append((i, count))
+        i += count
+    if next(it, None) is not None:
+        raise ImageError("the prompt has fewer image grids than images")
+    positions = np.broadcast_to(np.arange(n, dtype=np.int64), (3, n)).copy()
+    return PromptImages(list(images), spans, positions, 0)
+
+
+@dataclass(frozen=True)
+class InklingSettings:
+    """The image rules of Inkling 2: one token per tile x tile pixels, rounded up; no resize below the limits.
+    max_image_size: the longest side in pixels (the model card's 4096). max_pixels: an optional limit of the padded
+    image area (the server's --max-image-pixels), which caps the tokens at max_pixels // tile^2."""
+
+    tile: int = 40
+    max_image_size: int = 4096
+    max_pixels: int | None = None
+
+    def max_tokens(self) -> int:
+        """The most tokens of one image."""
+        side = -(-self.max_image_size // self.tile)
+        limit = side * side
+        if self.max_pixels:
+            limit = min(limit, max(1, self.max_pixels // (self.tile * self.tile)))
+        return limit
+
+    def tokens(self, width: int, height: int) -> int:
+        """Tokens of an image of width x height pixels, without a resize."""
+        return -(-width // self.tile) * -(-height // self.tile)
+
+    def size(self, width: int, height: int) -> tuple[int, int]:
+        """(width, height) of the image the tower takes: the image itself, or the image scaled down (aspect ratio
+        kept) until its longest side is at most max_image_size and its tokens at most max_tokens()."""
+        if min(width, height) <= 0:
+            raise ImageError("the image is empty")
+        limit = self.max_tokens()
+        scale = min(1.0, self.max_image_size / max(width, height),
+                    math.sqrt(limit * self.tile * self.tile / (width * height)))
+        while True:
+            w, h = max(1, math.floor(width * scale)), max(1, math.floor(height * scale))
+            if self.tokens(w, h) <= limit and max(w, h) <= self.max_image_size:
+                return w, h
+            scale *= min(0.99, math.sqrt(limit / self.tokens(w, h)))
+
+    def grid(self, width: int, height: int) -> tuple[int, int]:
+        """(columns, rows) of image tokens of an image of width x height pixels (after size())."""
+        w, h = self.size(width, height)
+        return -(-w // self.tile), -(-h // self.tile)
+
+    def largest(self) -> tuple[int, int]:
+        """(width, height) in pixels of a nearly square image of whole tiles with max_tokens() tokens or a few more
+        (a probe of the tower's memory)."""
+        limit = self.max_tokens()
+        cols = math.isqrt(limit)
+        return cols * self.tile, -(-limit // cols) * self.tile
+
+
+def prepare_inkling_image(pixels: np.ndarray, settings: InklingSettings, merge: int = 2) -> ImageInput:
+    """uint8 RGB [H, W, 3] to an Inkling 2 tower's input: the image itself (not padded; the tower pads), scaled down
+    with the antialiased bicubic resize only above the limits; the grid in patches (merge x merge per token)."""
+    height, width = pixels.shape[:2]
+    w, h = settings.size(width, height)
+    out = _resize_to(pixels, h, w)
+    digest = hashlib.sha256(np.asarray(out.shape, dtype=np.int64).tobytes() + out.tobytes()).hexdigest()
+    cols, rows = -(-w // settings.tile), -(-h // settings.tile)
+    return ImageInput(out, (1, rows * merge, cols * merge), digest)
+
+
+def expand_plain(ids: list[int], images: list[ImageInput], image_token: int, merge: int) -> tuple[list[int],
+                                                                                                    PromptImages]:
+    """Expand each image token of a prompt (one per image, in order) to the image's tokens; plain positions (index on
+    all axes, delta 0), for models without rotary positions (Inkling 2)."""
+    out: list[int] = []
+    spans: list[tuple[int, int]] = []
+    it = iter(images)
+    for t in ids:
+        if t != image_token:
+            out.append(t)
+            continue
+        img = next(it, None)
+        if img is None:
+            raise ImageError("the prompt has more image tokens than images")
+        spans.append((len(out), img.tokens(merge)))
+        out += [image_token] * img.tokens(merge)
+    if next(it, None) is not None:
+        raise ImageError("the prompt has fewer image tokens than images")
+    n = len(out)
+    positions = np.broadcast_to(np.arange(n, dtype=np.int64), (3, n)).copy()
+    return out, PromptImages(list(images), spans, positions, 0)
 
 
 def sample_indices(total: int, fps: float, settings: VideoSettings) -> list[int]:
@@ -307,7 +504,7 @@ def prepare_video(frames: np.ndarray, indices: list[int], fps: float, settings: 
 
 
 def load_video(url: str, settings: VideoSettings) -> Media:
-    frames, indices, fps = decode_video(_fetch(url, MAX_VIDEO_BYTES), settings)
+    frames, indices, fps = decode_video(fetch(url, MAX_VIDEO_BYTES), settings)
     return prepare_video(frames, indices, fps, settings)
 
 

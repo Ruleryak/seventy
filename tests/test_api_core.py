@@ -18,10 +18,12 @@ from seventy.api import core
 from seventy.engine.engine import EngineConfig
 
 
-def _dummy_engine(req_addr: str) -> None:
+def _dummy_engine(req_addr: str, connected) -> None:
+    """An engine process that connects to req_addr, sets connected, and expects the shutdown message."""
     ctx = zmq.Context()
     pull = ctx.socket(zmq.PULL)
     pull.connect(req_addr)
+    connected.set()
     try:
         msg = pickle.loads(pull.recv())
         assert msg == ("shutdown",)
@@ -89,11 +91,14 @@ def test_engine_client_shutdown_cleans_up_sockets_dir_and_tasks(tmp_path_factory
         client._bound_ipc_paths.append(str(out_file))
         assert req_file.exists() and out_file.exists()
 
-        proc = mp.get_context("spawn").Process(target=_dummy_engine, args=(client.req_addr,))
+        spawn = mp.get_context("spawn")
+        connected = spawn.Event()
+        proc = spawn.Process(target=_dummy_engine, args=(client.req_addr, connected))
         proc.start()
         client.process = proc
         client.reader = asyncio.create_task(asyncio.sleep(60))
         client.watch = asyncio.create_task(asyncio.sleep(60))
+        assert await asyncio.get_running_loop().run_in_executor(None, connected.wait, 600)
 
         await client.shutdown()
         assert proc.exitcode == 0

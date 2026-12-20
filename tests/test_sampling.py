@@ -47,3 +47,17 @@ def test_rows_of_both_paths_keep_their_places_and_seeds_repeat():
     penalised_logits[top] = penalised_logits[top] / 1.5 if penalised_logits[top] > 0 else penalised_logits[top] * 1.5
     assert first[2] == int(penalised_logits.argmax())
     assert run() == first
+
+
+def test_draw_keeps_the_distribution_and_skips_masked_tokens():
+    from seventy.engine.sampling import draw
+
+    torch.manual_seed(5)
+    v, trials = 50, 30000
+    logits = torch.randn(v) * 2
+    logits[::7] = float("-inf")
+    gen = torch.Generator().manual_seed(11)
+    tokens = torch.tensor([draw(logits, gen) for _ in range(trials)])
+    counts = torch.bincount(tokens, minlength=v).float() / trials
+    assert counts[::7].sum() == 0
+    assert (counts - torch.softmax(logits, dim=-1)).abs().max() < 0.01

@@ -1,0 +1,453 @@
+"""Model families: what each architecture that seventy serves declares, so that the engine, the memory model, the API
+process and the control panel do not assume one architecture (no PyTorch import: the control panel uses it too).
+
+A family is one module in this package with one Family subclass. FAMILY_MODULES lists the modules; the registry
+imports them at the first lookup. A family declares:
+
+- how it recognizes a checkpoint: the architectures and model types of a Hugging Face config.json (recognizes), or
+  a raw configuration that it reads from a folder without config.json (folder_config);
+- how it parses the raw configuration into the engine's ModelConfig (parse): the shared TextConfig fields, with
+  TextConfig.family set to the family's name and its own sub-configuration in TextConfig.family_config;
+- its text model class (text_model) and its MTP drafter (mtp_drafter);
+- its cache layout (cache_layout): per layer, the KV caches and the per-sequence states that the engine cache
+  (seventy.engine.cache.ModelCache) allocates and that the memory model (seventy.memory) counts;
+- its chat encoding, reasoning parser and tool-call parser for the API process (chat);
+- its panel check and display information (kernel_problems, panel_details, tokenizer_file);
+- its GGUF architecture names (gguf_architectures);
+- its vision tower (vision_tower) and the images that measure the tower's memory (vision_probes).
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+FAMILY_MODULES = ("qwen", "nemochonk", "minicpm5", "inkling2", "llama")
+"""The modules of this package that hold a family, in lookup order."""
+
+KV_FORMAT = "kv"
+"""Data type name of a cache in the engine's KV format: INT8 with one FP32 scale per token and head, or FP16."""
+ACTIVATION = "act"
+"""Data type name of a cache in the activation data type (FP16 on the GPU)."""
+WINDOW_SLACK = 64
+"""Rows that a windowed KV cache keeps beyond its window: the most rows of a speculative verify step (64)."""
+
+DTYPE_BYTES = {"act": 2, "float16": 2, "bfloat16": 2, "float32": 4, "int32": 4, "int64": 8, "int8": 1, "uint8": 1}
+
+COMMITS = ("recurrent", "window", "positional")
+"""How the state of a sequence follows the accepted tokens of a speculative verify step:
+
+- recurrent: the state after a token depends on all earlier tokens. The verify step keeps the state after each row,
+  and the model's commit (model.commit) keeps the one at the accepted length.
+- window: the state holds the last inputs of a short convolution. The model's commit rebuilds it at the accepted
+  length from the rows of the step.
+- positional: one entry per position (a ring of keys). Entries of rejected rows are written again later; the
+  commit does nothing."""
+
+
+@dataclass(frozen=True)
+class KVSpec:
+    """One cache of per-token vectors of a layer.
+
+    name: the group of the cache. The caches of one name over all layers are one stacked tensor; every cache of a
+    name must have the same shape. heads: the heads per token on this rank (0: no head axis, one vector per token).
+    head_dim: values per head. values: the cache holds values next to the keys (False: keys only, as an indexer key
+    cache). dtype: KV_FORMAT (the engine's KV format), ACTIVATION, or a name of DTYPE_BYTES. window: 0 to keep every
+    token, else the cache keeps only the last window tokens: it is then a ring of window + WINDOW_SLACK rows per state
+    slot instead of rows in the KV blocks. pool: one entry per pool tokens (a pooled key per block of tokens).
+    split: the ranks that share the KV heads keep one share of the tokens each (memory.kv_split). owner: the cache
+    index of the layer whose cache this layer reads (layers that share one cache); None for a cache of its own."""
+
+    name: str
+    heads: int
+    head_dim: int
+    values: bool = True
+    dtype: str = KV_FORMAT
+    window: int = 0
+    pool: int = 1
+    split: int = 1
+    owner: int | None = None
+
+    def vector_shape(self) -> tuple[int, ...]:
+        """The shape of one token's entry: (heads, head_dim), or (head_dim,) without a head axis."""
+        return (self.heads, self.head_dim) if self.heads else (self.head_dim,)
+
+    def rows(self, block_size: int) -> int:
+        """Rows of the cache in one KV block (window 0) or in one state slot (a windowed ring)."""
+        if self.window:
+            return self.window + WINDOW_SLACK
+        if block_size % (self.split * self.pool):
+            raise ValueError(f"cache {self.name}: blocks of {block_size} tokens do not split into {self.split} shares "
+                             f"of {self.pool}-token entries")
+        return block_size // self.split // self.pool
+
+    def row_bytes(self, kv_dtype: str) -> int:
+        """Bytes of one row (keys and values, with their scales). kv_dtype: the engine's KV format, int8 or fp16."""
+        count = (self.heads or 1) * self.head_dim
+        if self.dtype == KV_FORMAT:
+            per = count + 4 * (self.heads or 1) if kv_dtype == "int8" else 2 * count
+        else:
+            per = count * DTYPE_BYTES[self.dtype]
+        return per * (2 if self.values else 1)
+
+
+@dataclass(frozen=True)
+class StateSpec:
+    """One per-sequence state (of a layer, or of the whole model in CacheLayout.slot). name: the group, as for
+    KVSpec. shape: the state of one sequence on this rank. dtype: ACTIVATION or a name of DTYPE_BYTES. commit: how
+    the state follows a speculative verify step (COMMITS)."""
+
+    name: str
+    shape: tuple[int, ...]
+    dtype: str
+    commit: str = "recurrent"
+
+    def nbytes(self) -> int:
+        """Bytes of the state of one sequence."""
+        n = DTYPE_BYTES[self.dtype]
+        for d in self.shape:
+            n *= d
+        return n
+
+
+@dataclass(frozen=True)
+class LayerCache:
+    """The caches of one cache index: a model layer, a layer past the model's layers (an MTP layer at num_layers),
+    or a layer in an extra pass of a looped model (config.LoopSpec.visit_index)."""
+
+    index: int
+    kv: tuple[KVSpec, ...] = ()
+    states: tuple[StateSpec, ...] = ()
+
+
+@dataclass(frozen=True)
+class CacheLayout:
+    """What the engine cache allocates for a model on one rank. layers: the caches of each cache index. token:
+    per-token data of no layer (one entry per token in each KV block, as the rotary positions of a token). slot:
+    per-sequence data of no layer."""
+
+    layers: tuple[LayerCache, ...]
+    token: tuple[KVSpec, ...] = ()
+    slot: tuple[StateSpec, ...] = ()
+
+    def layer(self, index: int) -> LayerCache | None:
+        """The caches of a cache index, or None when it has none."""
+        return next((c for c in self.layers if c.index == index), None)
+
+    def kv_groups(self) -> list[tuple[KVSpec, tuple[int, ...], dict[int, int]]]:
+        """(spec, the cache indices that own a cache, {reader: owner} of the layers that read another layer's cache)
+        of each KV cache name, in the order of first use."""
+        found: dict[str, list] = {}
+        for c in self.layers:
+            for s in c.kv:
+                g = found.setdefault(s.name, [None, [], {}])
+                if s.owner is not None:
+                    g[2][c.index] = s.owner
+                    continue
+                if g[0] is None:
+                    g[0] = s
+                elif g[0] != s:
+                    raise ValueError(f"the {s.name} caches of the layers differ: {g[0]} and {s}")
+                g[1].append(c.index)
+        for name, g in found.items():
+            if g[0] is None:
+                raise ValueError(f"no layer owns the {name} cache that layers {sorted(g[2])} read")
+            missing = sorted(set(g[2].values()) - set(g[1]))
+            if missing:
+                raise ValueError(f"layers {missing} own no {name} cache, but other layers read it")
+        return [(g[0], tuple(g[1]), dict(g[2])) for g in found.values()]
+
+    def state_groups(self) -> list[tuple[StateSpec, tuple[int, ...]]]:
+        """(spec, cache indices) of each per-layer state name, in the order of first use."""
+        found: dict[str, list] = {}
+        for c in self.layers:
+            for s in c.states:
+                g = found.setdefault(s.name, [s, []])
+                if g[0] != s:
+                    raise ValueError(f"the {s.name} states of the layers differ: {g[0]} and {s}")
+                g[1].append(c.index)
+        return [(g[0], tuple(g[1])) for g in found.values()]
+
+    def bytes_per_block(self, block_size: int, kv_dtype: str) -> int:
+        """Bytes of one KV block of block_size tokens: every unwindowed KV cache of a layer and the per-token data."""
+        out = sum(len(idx) * s.rows(block_size) * s.row_bytes(kv_dtype) for s, idx, _ in self.kv_groups()
+                  if not s.window)
+        return out + sum(s.rows(block_size) * s.row_bytes(kv_dtype) for s in self.token)
+
+    def bytes_per_slot(self, kv_dtype: str = "int8") -> int:
+        """Bytes of one state slot: every per-layer state, the per-sequence data and the windowed KV caches."""
+        out = sum(len(idx) * s.nbytes() for s, idx in self.state_groups()) + sum(s.nbytes() for s in self.slot)
+        return out + sum(len(idx) * s.rows(0) * s.row_bytes(kv_dtype) for s, idx, _ in self.kv_groups() if s.window)
+
+    @property
+    def needs_commit(self) -> bool:
+        """Whether a speculative verify step needs the model's commit for some state."""
+        states = [s for s, _ in self.state_groups()] + list(self.slot)
+        return any(s.commit != "positional" for s in states)
+
+
+@dataclass
+class ChatSetup:
+    """The API process's chat handling of a model.
+
+    tokenizer: the tokenizers.Tokenizer that decodes replies and encodes plain text. prompt(messages, tools,
+    template_options, has_media): (token ids of the chat prompt, whether thinking is on); with has_media, the prompt
+    keeps the image and video placeholders that seventy.multimodal.expand fills in. parser(reasoning, tools): a new
+    reply parser (seventy.api.parsing.OutputParser's feed(text, final) -> Delta). closing: (the tokens that a
+    thinking budget forces, the token that ends the thinking) or ((), -1) without a thinking budget."""
+
+    tokenizer: object
+    prompt: object
+    parser: object
+    closing: tuple[tuple[int, ...], int]
+    images: object = None
+    """images(messages, tools, template_options, urls, max_pixels): (token ids, whether thinking is on,
+    seventy.multimodal.PromptImages) of a chat request with images, for a model whose image tokens depend on the
+    image size (the images are fetched, decoded and resized); None: prompt, then seventy.multimodal.expand."""
+
+
+class Family:
+    """The base class of a model family (module docstring). Subclasses set the class attributes and override the
+    methods that raise NotImplementedError."""
+
+    name = ""
+    architectures: tuple[str, ...] = ()
+    model_types: tuple[str, ...] = ()
+    gguf_architectures: dict[str, str] = {}
+    """GGUF general.architecture names of the family, with the Hugging Face architecture of each."""
+    mtp_tokens = 4
+    """Drafts per step of the family's MTP drafter when --mtp-tokens is not given."""
+    sampling_defaults: dict = {}
+    """The sampling settings of the family's model card, for a checkpoint folder without generation_config.json
+    (keys of config.SAMPLING_KEYS)."""
+
+    def recognizes(self, raw: dict) -> bool:
+        """Whether a Hugging Face config.json is of this family: its architecture or its text model_type."""
+        architectures = raw.get("architectures") or []
+        text = raw.get("text_config") or raw
+        return bool(architectures and architectures[0] in self.architectures) or \
+            text.get("model_type") in self.model_types or raw.get("model_type") in self.model_types
+
+    def folder_config(self, path: Path) -> dict | None:
+        """The raw configuration of a checkpoint folder that has no config.json (for example from a params.json),
+        or None when the folder is not of this family. parse() takes it."""
+        return None
+
+    def parse(self, raw: dict, path: Path | None, generation: dict | None, yarn_factor: float | None):
+        """The config.ModelConfig of a raw configuration; raises config.UnsupportedModel with every problem."""
+        raise NotImplementedError
+
+    def kernel_problems(self, cfg) -> list[str]:
+        """Why the CUDA kernels cannot run the model (empty when they can)."""
+        return []
+
+    def text_model(self, cfg) -> type:
+        """The text model class. It takes (cfg, ckpt, device, dtype, par=, layers=) as Qwen35TextModel does, and has
+        its methods (forward, logits, head_top, commit, ...)."""
+        raise NotImplementedError
+
+    def cache_layout(self, text, tp: int = 1, rank: int | None = None, extra_attention_layers: tuple[int, ...] = (),
+                     kv_split: int = 1, device_type: str = "cuda") -> CacheLayout:
+        """The CacheLayout of the text config on rank `rank` of tp ranks; rank None: the fullest rank (what the memory
+        model counts). extra_attention_layers: cache indices past the model's layers with an attention cache of their
+        own (the MTP layer). kv_split: memory.kv_split. device_type: "cuda" or "cpu" (the reference path may keep
+        other data)."""
+        raise NotImplementedError
+
+    def bind_cache(self, cache) -> None:
+        """Set the attributes that the family's model code reads on a new engine cache (ModelCache)."""
+
+    def kv_split(self, cfg, tp: int, block_size: int) -> int:
+        """How many ranks share each KV head and keep one share of its tokens each (memory.kv_split)."""
+        return 1
+
+    def can_split_kv(self, cfg) -> bool:
+        """Whether the ranks that share a KV head may split its tokens (the workers then make an NCCL group per KV
+        head)."""
+        return False
+
+    def layer_kind(self, cfg, index: int) -> str:
+        """The kind of a layer for the probe (seventy.probe): layers of one kind take the same memory."""
+        return cfg.text.layer_types[index]
+
+    def names_have_mtp(self, names) -> bool:
+        """Whether tensor names (of an index or a safetensors header) hold the family's MTP layer."""
+        return False
+
+    def folder_has_mtp(self, path: Path) -> bool | None:
+        """Whether a checkpoint folder holds the family's MTP drafter in files of its own (None: decide by the
+        tensor names of the model files, names_have_mtp)."""
+        return None
+
+    def mtp_drafter(self, model_path: str, model, device, dtype, par, tokens: int):
+        """The drafter of the model's own MTP layer (tokens drafts per step)."""
+        raise ValueError(f"{self.name} models have no MTP drafter in seventy")
+
+    def gguf_checkpoint(self, path: Path):
+        """The reader of a GGUF folder of one of the family's gguf_architectures (the methods of
+        gguf.GGUFCheckpoint)."""
+        from ..gguf import GGUFCheckpoint
+
+        return GGUFCheckpoint(path)
+
+    def tokenizer_file(self, path: Path) -> Path:
+        """The tokenizer file of a checkpoint folder (it may not exist)."""
+        return Path(path) / "tokenizer.json"
+
+    def chat(self, model_path: Path, cfg) -> ChatSetup:
+        """The chat handling of the API process (ChatSetup)."""
+        raise NotImplementedError
+
+    def panel_details(self, cfg) -> dict:
+        """Display values of the control panel's model check, beyond the shared ones."""
+        return {}
+
+    def split_problems(self, cfg, tp: int) -> list[str]:
+        """Why the family's model code cannot split the model over tp GPUs, beyond the shared checks of
+        memory.split_problems (empty when it can)."""
+        return []
+
+    def split_counts(self, cfg) -> list[tuple[str, int]]:
+        """(what, count) of the heads that tensor parallel splits, for memory.split_problems."""
+        return [("attention heads", cfg.text.num_heads)]
+
+    title = ""
+    """The family's name in the control panel and in messages (empty: name)."""
+    max_gpus: int | None = None
+    """The most GPUs that the family's model code runs on (None: every count that the split checks allow)."""
+    kv_dtypes: tuple[str, ...] = ("int8", "fp16")
+    """The KV cache formats (--kv-cache-dtype) that the family's attention kernels read."""
+    own_drafter_whole: bool = False
+    """True when every GPU holds the whole drafter of the model's own drafter file (it does not split over GPUs)."""
+    expert_offload: bool = True
+    """True when the family's mixture of experts can keep a share of its routed experts in host memory
+    (--expert-offload; memory.can_offload checks the expert format)."""
+    vision_prefixes: tuple[str, ...] = ("model.visual.",)
+    """The name starts of the vision tower's tensors in the family's checkpoints (memory.vision_bytes)."""
+
+    def vision_tower(self, cfg, ckpt, device, par):
+        """The vision tower of the model on one rank (encode(pixels): the FP16 embeddings of an image's token span),
+        or None when the checkpoint has no vision tensors: seventy.model.vision.VisionTower by default."""
+        if not ckpt.names("model.visual."):
+            return None
+        from ..model.vision import VisionTower
+
+        return VisionTower(cfg.vision, ckpt, device, par=par, prefix="model.visual.")
+
+    def vision_probes(self, cfg, model_path, max_image_pixels: int | None) -> tuple[list, int]:
+        """(the resized images that measure the vision tower's peak memory, the pixels of the largest image the
+        server takes). With one image, the engine takes its peak; with two, it extrapolates the peak linearly in the
+        pixels (Engine._vision_peak). Default: Qwen images of 48 and 64 merged patches a side, and the largest area
+        of the checkpoint's preprocessor_config.json or max_image_pixels."""
+        import numpy as np
+
+        from .. import multimodal
+
+        settings = multimodal.ImageSettings.from_model(model_path)
+        largest = max(max_image_pixels or settings.max_pixels, settings.factor ** 2)
+        side = settings.factor
+        return [np.zeros((n * side, n * side, 3), dtype=np.uint8) for n in (48, 64)], largest
+
+    def drafter_layers(self, cfg) -> tuple[int, int]:
+        """(the layer count that a DFlash2 or DSpark drafter for the model names in num_target_layers, the highest
+        index that its target_layer_ids may name): the model's layers by default."""
+        return cfg.text.num_layers, cfg.text.num_layers - 1
+
+    def mtp_ring_bytes(self, path: str | Path, tp: int = 1) -> int:
+        """Bytes per state slot on one GPU of the context that the family's MTP drafter keeps beside the model's cache
+        (a drafter in a file of its own, as the engine's drafter.ring_bytes_per_slot); 0 when the MTP layer's cache
+        is an attention layer of the model's cache layout."""
+        return 0
+
+    def activation_bytes(self, cfg, rows: int) -> int:
+        """The memory of a prompt step of rows tokens on one GPU beyond the shared terms of
+        memory.activation_estimate (the family's own buffers, fitted to measured starts); 0 by default."""
+        return 0
+
+    @property
+    def display_name(self) -> str:
+        """title, else name."""
+        return self.title or self.name
+
+
+_FAMILIES: list[Family] = []
+
+
+_FAMILIES_LOCK = threading.Lock()
+
+
+def families() -> list[Family]:
+    """Every registered family, in the order of FAMILY_MODULES. The first call imports the modules (once, also when
+    several threads call it at the same time, as the control panel's requests do)."""
+    if not _FAMILIES:
+        with _FAMILIES_LOCK:
+            if not _FAMILIES:
+                found = [importlib.import_module(f"{__name__}.{module}").FAMILY for module in FAMILY_MODULES]
+                _FAMILIES.extend(found)
+    return _FAMILIES
+
+
+def named(name: str) -> Family:
+    """The family of a name (TextConfig.family)."""
+    for f in families():
+        if f.name == name:
+            return f
+    raise KeyError(f"no model family {name!r}")
+
+
+def of(cfg) -> Family:
+    """The family of a ModelConfig or a TextConfig."""
+    text = getattr(cfg, "text", cfg)
+    return named(getattr(text, "family", "qwen"))
+
+
+def for_raw(raw: dict) -> Family | None:
+    """The family that recognizes a raw configuration: by its text model type first (more specific than an
+    architecture name that several families may use), then by architecture, then by the families' own rules
+    (Family.recognizes); None if none."""
+    text = raw.get("text_config") or raw
+    kind = text.get("model_type") or raw.get("model_type")
+    if kind:
+        for f in families():
+            if kind in f.model_types:
+                return f
+    architectures = raw.get("architectures") or []
+    if architectures:
+        for f in families():
+            if architectures[0] in f.architectures:
+                return f
+    return next((f for f in families() if f.recognizes(raw)), None)
+
+
+def for_architecture(architecture: str) -> Family | None:
+    """The family of a Hugging Face architecture name, or None."""
+    return next((f for f in families() if architecture in f.architectures), None)
+
+
+def all_architectures() -> tuple[str, ...]:
+    """Every Hugging Face architecture of every family."""
+    return tuple(a for f in families() for a in f.architectures)
+
+
+def gguf_architectures() -> dict[str, str]:
+    """Every GGUF architecture name of every family, with its Hugging Face architecture."""
+    out: dict[str, str] = {}
+    for f in families():
+        out.update(f.gguf_architectures)
+    return out
+
+
+def folder_config(path: str | Path) -> dict | None:
+    """The raw configuration of a checkpoint folder: its config.json, else the first family's folder_config; None
+    when there is neither."""
+    p = Path(path)
+    if (p / "config.json").is_file():
+        return json.loads((p / "config.json").read_text())
+    for f in families():
+        raw = f.folder_config(p)
+        if raw is not None:
+            return raw
+    return None

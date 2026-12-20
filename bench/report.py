@@ -22,11 +22,16 @@ of the per-stream rates). setup.power_limit is the power limit of the GPUs (benc
 from nvidia-smi). A release is compared only with earlier releases of the same method on the same GPUs (setup.gpus)
 at the same power limit: the change, the lighter lines and the best value so far of each figure.
 
-key names the model of a run (27b when it is missing); omitted, when there, lists the cells that were not measured
-and why (for the README). --markdown prints the tables of the newest release of each
-model for the README. --images writes the README charts of the newest release of each model (sorted by date), light
-and dark, with no lines of earlier releases. --html writes one self-contained page with every release; each release
-is drawn over the one before it of the same model.
+key names the model of a run (27b when it is missing); MODELS lists every key with the model's name, in the order of
+the README speed section. omitted, when there, lists the cells that were not measured and why (for the README). A
+results file can have any set of context lengths: the context axis ends at 256K, or at the power of two above the
+longest context. A chart that has no measured value is not written.
+
+--markdown prints the README speed block of the newest release of each model, in the order of MODELS: the model, its
+checkpoint, drafter, GPU count and sampling as the results file records them, the cells that were not measured, the
+chart links (docs/images) and the tables. --images writes the README charts of the newest release of each model,
+light and dark, with no lines of earlier releases. --html writes one self-contained page with every release; each
+release is drawn over the one before it of the same model.
 """
 
 from __future__ import annotations
@@ -36,7 +41,10 @@ import html
 import json
 import math
 import statistics
+import sys
+import textwrap
 from pathlib import Path
+from typing import NamedTuple
 
 CONTEXT_MAX = 262144
 FONT = "Inter, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
@@ -56,6 +64,31 @@ CHARTS = {
     "stream": ("Decode speed per stream", "Output tokens per second that each request receives"),
     "prefill": ("Prefill speed", "Prompt tokens per second for one prompt that is not in the cache"),
 }
+README_IMAGES = "docs/images"
+
+
+class Model(NamedTuple):
+    """A model of the README speed section: its name, what kind of model it is, and its checkpoint (the results file
+    records the checkpoint too; this one applies when the results file has a local folder name)."""
+
+    name: str
+    kind: str
+    checkpoint: str
+
+
+MODELS = {
+    "qwen4-35b-a3b": Model("Qwen4-35B-A3B", "Mixture of experts", "RadixArk/Qwen4-35B-A3B-NVFP4"),
+    "flash-next": Model("Qwen3.8 Flash-Next", "Mixture of experts", "nvidia/Qwen3.8-Flash-Next-FP4-Local"),
+    "flash-next-offload": Model("Qwen3.8 Flash-Next with 25 % of the experts in host memory", "Mixture of experts",
+                                "nvidia/Qwen3.8-Flash-Next-FP4-Local"),
+    "27b": Model("Qwen3.8-27B", "Dense model", "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"),
+    "mistral-5-nano": Model("Mistral 5 Nano", "Mixture of experts", "mistralai/NemoChonk-Nano-95B-A7B-Preview"),
+    "inkling-2-mini": Model("Inkling 2 Mini", "Mixture of experts", "thinkingmachines/Inkling-2-Mini"),
+    "minicpm5-15b-a2.5b": Model("MiniCPM5-15B-A2.5B", "Mixture of experts", "openbmb/MiniCPM5-15B-A2.5B"),
+    "35b-a3b": Model("Qwen3.6-35B-A3B", "Mixture of experts", "nvidia/Qwen3.6-35B-A3B-NVFP4"),
+}
+"""Every model key of the results files, in the order of the README speed section. bench/sweep.py accepts only these
+keys: add a model here before its first sweep."""
 
 
 def load(folder: Path) -> list[dict]:
@@ -85,6 +118,57 @@ def key(run: dict) -> str:
     return run.get("key", "27b")
 
 
+def model(run: dict) -> Model:
+    """The README model of a run; a key that MODELS does not list names itself."""
+    return MODELS.get(key(run)) or Model(key(run), "Model", "")
+
+
+def gpu_count(setup: dict) -> int | None:
+    """The number of GPUs that ran the model: the tensor parallel size, else the count in setup.gpus."""
+    if setup.get("tensor_parallel"):
+        return int(setup["tensor_parallel"])
+    head = str(setup.get("gpus", "")).split(" x ")[0].strip()
+    return int(head) if head.isdigit() else None
+
+
+def gpus_label(setup: dict) -> str:
+    """The GPU count in words, for example "4 GPUs", or "" when the results file does not record it."""
+    n = gpu_count(setup)
+    return "" if n is None else ("1 GPU" if n == 1 else f"{n} GPUs")
+
+
+def drafter_kind(drafter: str) -> str:
+    """The kind of a drafter from the name that the results file records: MTP, DFlash2, DSpark, or "" for another."""
+    low = drafter.lower()
+    if low.rsplit("/", 1)[-1] == "mtp":
+        return "MTP"
+    return next((k for k in ("DFlash2", "DSpark") if k.lower() in low), "")
+
+
+def drafter_label(setup: dict) -> str:
+    """The drafter in a few words for a chart: "MTP drafter", "DSpark drafter", "no drafter" or the drafter's name."""
+    drafter = str(setup.get("drafter") or "none")
+    if drafter == "none":
+        return "no drafter"
+    if drafter == "yes":
+        return "a drafter"
+    kind = drafter_kind(drafter)
+    return f"{kind} drafter" if kind else f"drafter {drafter.rsplit('/', 1)[-1]}"
+
+
+def run_label(run: dict) -> str:
+    """The words after the release in a chart: the note (else the model and its drafter), the GPU count and the
+    power limit, each only once."""
+    s = run.get("setup", {})
+    parts = [run.get("note") or f"{model(run).name}, {drafter_label(s)}"]
+    if "GPU" not in parts[0]:
+        parts.append(gpus_label(s))
+    power = s.get("power_limit", "")
+    if power not in parts[0]:
+        parts.append(power)
+    return ", ".join(p for p in parts if p)
+
+
 def earlier(runs: list[dict], i: int) -> list[dict]:
     """The releases before runs[i] that were measured with the same method on the same GPUs at the same power
     limit, for the same model, oldest first."""
@@ -104,23 +188,58 @@ def best_points(runs: list[dict], kind: str) -> dict:
 
 
 def k_label(tokens: int) -> str:
-    """Tick label in units of 1024 tokens (context windows are powers of two: 256K = 262,144)."""
-    return "0" if tokens == 0 else f"{tokens // 1024}K"
+    """Tick label in units of 1024 tokens (context windows are powers of two: 256K = 262,144, 1M = 1,048,576)."""
+    if tokens == 0:
+        return "0"
+    return f"{tokens // 1048576}M" if tokens % 1048576 == 0 else f"{tokens // 1024}K"
+
+
+def short_tokens(tokens: int) -> str:
+    """A measured context length in a few characters for the README: 2K for 2,000, 1M for 1,000,000."""
+    return f"{round(tokens / 1e6, 1):g}M" if tokens >= 1_000_000 else f"{round(tokens / 1000):g}K"
+
+
+def mean(values: list) -> float | None:
+    """The mean of the runs of a cell, or None when the cell has no value (for example no total)."""
+    return statistics.mean(values) if values else None
+
+
+def figure(value: float | None, digits: int = 0) -> str:
+    """A table figure with thousands separators, or an empty cell."""
+    return "" if value is None else f"{value:,.{digits}f}"
 
 
 def series(run: dict, kind: str) -> dict:
-    """{streams: [(context, mean, low, high, runs)]}; prefill has one series under the key 0."""
+    """{streams: [(context, mean, low, high, runs)]}; prefill has one series under the key 0. Cells without values
+    are left out."""
     out: dict[int, list] = {}
     if kind == "prefill":
         for c in run.get("prefill", []):
             v = c["tokens_per_s"]
-            out.setdefault(0, []).append((c["context"], statistics.mean(v), min(v), max(v), len(v)))
+            if v:
+                out.setdefault(0, []).append((c["context"], statistics.mean(v), min(v), max(v), len(v)))
     else:
         key = "total" if kind == "total" else "per_stream"
         for c in run.get("decode", []):
-            v = c[key]
-            out.setdefault(c["streams"], []).append((c["context"], statistics.mean(v), min(v), max(v), len(v)))
+            v = c.get(key)
+            if v:
+                out.setdefault(c["streams"], []).append((c["context"], statistics.mean(v), min(v), max(v), len(v)))
     return {s: sorted(p) for s, p in sorted(out.items())}
+
+
+def axis_end(*point_sets: dict) -> int:
+    """The end of the context axis: 256K, or the first power of two at or above the longest context of the
+    series."""
+    longest = max((p[0] for pts in point_sets for ps in pts.values() for p in ps), default=0)
+    end = CONTEXT_MAX
+    while end < longest:
+        end *= 2
+    return end
+
+
+def has_chart(run: dict, kind: str) -> bool:
+    """Whether a run has at least one measured value for a chart."""
+    return bool(series(run, kind))
 
 
 def axis_top(vmax: float) -> tuple[float, float]:
@@ -152,28 +271,30 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
     cur, old = series(run, kind), series(prev, kind) if prev else {}
     values = [p[3] for pts in list(cur.values()) + list(old.values()) for p in pts]
     step, top_v = axis_top(max(values) if values else 1.0)
+    end = axis_end(cur, old)
     measured = max((p[0] for pts in cur.values() for p in pts), default=0)
     labels = max((7.6 * len(stream_name(k)) + 22 for k in cur), default=0) if len(cur) > 1 else 0
-    left, right, bottom = (46 if narrow else 58), 16 + (labels if measured > CONTEXT_MAX * 0.8 else 0), 48
+    left, right, bottom = (46 if narrow else 58), 16 + (labels if measured > end * 0.8 else 0), 48
     names = [stream_name(k) for k in cur] if len(cur) > 1 else []
     lighter = f"Lighter lines: {prev['name']}" if prev and not narrow else ""
     row_end = left + sum(24 + 7.4 * len(n) + 18 for n in names)
     wrap = bool(lighter) and bool(names) and row_end + 24 + 7.4 * len(lighter) > width - right
-    label = ", ".join(x for x in (run.get("note"), run.get("setup", {}).get("power_limit")) if x)
+    label = run_label(run)
     name = f"seventy {run['name']}" + (f" ({label})" if label else "")
+    aria = f"{model(run).name}: {CHARTS[kind][0]}"
     stacked = titled and (left - 34) + 10.6 * len(CHARTS[kind][0]) + 24 + 7.0 * len(name) > width - right
     top = (104 if titled else 44) + (20 if wrap else 0) + (22 if stacked else 0)
     pw, ph = width - left - right, height - top - bottom
     leg_y = top - 22
 
     def px(c):
-        return left + c / CONTEXT_MAX * pw
+        return left + c / end * pw
 
     def py(v):
         return top + ph - v / top_v * ph
 
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" '
-           f'height="{height}" font-family="{FONT}" role="img" aria-label="{html.escape(CHARTS[kind][0])}">']
+           f'height="{height}" font-family="{FONT}" role="img" aria-label="{html.escape(aria)}">']
     out.append(f'<rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="10" fill="{pal["surface"]}" '
                f'stroke="{pal["edge"]}"/>')
     if titled:
@@ -183,7 +304,7 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
             out.append(text(left - 34 if not narrow else 16, 78, name, pal, 13, "muted"))
         else:
             out.append(text(width - right - 4, 34, name, pal, 13, "muted", "end"))
-    if measured < CONTEXT_MAX * 0.95:
+    if measured < end * 0.95:
         zx = px(measured) + 18
         out.append(f'<rect x="{zx:.1f}" y="{top}" width="{left + pw - zx:.1f}" height="{ph}" fill="{pal["zone"]}"/>')
         out.append(text(left + pw - 10, top + 20, "Not measured yet", pal, 13, "muted", "end"))
@@ -194,9 +315,9 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
                    f'stroke="{pal["axis"] if v == 0 else pal["grid"]}" stroke-width="1"/>')
         out.append(text(left - 8, y + 4.5, f"{v:,.0f}", pal, 13, "muted", "end"))
         v += step
-    tick = 65536 if pw < 440 else 32768
-    for c in range(0, CONTEXT_MAX + 1, tick):
-        anchor = "end" if c == CONTEXT_MAX else ("start" if c == 0 else "middle")
+    tick = end // (4 if pw < 440 else 8)
+    for c in range(0, end + 1, tick):
+        anchor = "end" if c == end else ("start" if c == 0 else "middle")
         out.append(text(px(c), top + ph + 20, k_label(c), pal, 13, "muted", anchor))
     out.append(text(left + pw / 2, top + ph + 40, "Context length (tokens)", pal, 13, "muted", "middle"))
 
@@ -274,20 +395,24 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
 
 
 def newest(runs: list[dict]) -> dict[str, dict]:
-    """The newest run of each model (key), in the order of the models' first runs."""
+    """The newest run of each model (key), in the order of MODELS; keys that MODELS does not list come last, in the
+    order of their first runs."""
     out: dict[str, dict] = {}
     for r in runs:
         out[key(r)] = r
-    return out
+    order = list(MODELS)
+    return dict(sorted(out.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order)))
 
 
 def write_images(runs: list[dict], folder: Path) -> list[Path]:
     """README charts of the newest release of each model, light and dark, without earlier releases:
-    speed-<model>-<chart>-<theme>.svg."""
+    speed-<model>-<chart>-<theme>.svg. A chart without measured values is not written."""
     folder.mkdir(parents=True, exist_ok=True)
     paths = []
     for k, run in newest(runs).items():
         for kind in CHARTS:
+            if not has_chart(run, kind):
+                continue
             for theme in ("light", "dark"):
                 p = folder / f"speed-{k}-{kind}-{theme}.svg"
                 p.write_text(chart(kind, run, None, theme, 880, 380 if kind != "prefill" else 340, True) + "\n")
@@ -296,30 +421,101 @@ def write_images(runs: list[dict], folder: Path) -> list[Path]:
 
 
 def markdown(run: dict) -> str:
-    """The decode and prefill tables of one release as Markdown."""
-    lines = ["| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |", "|---:|---:|---:|---:|"]
-    for c in run.get("decode", []):
-        lines.append(f"| {c['context']:,} | {c['streams']} | {statistics.mean(c['per_stream']):,.0f} | "
-                     f"{statistics.mean(c['total']):,.0f} |")
-    lines += ["", "| Prompt (tokens) | Prefill tokens/s | Time to the first token |", "|---:|---:|---:|"]
-    for c in run.get("prefill", []):
-        v = statistics.mean(c["tokens_per_s"])
-        lines.append(f"| {c['context']:,} | {v:,.0f} | {c['context'] / v:.1f} s |")
-    return "\n".join(lines)
+    """The decode and prefill tables of one release as Markdown (a table without cells is left out)."""
+    lines = []
+    if run.get("decode"):
+        lines += ["| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |", "|---:|---:|---:|---:|"]
+        for c in run["decode"]:
+            lines.append(f"| {c['context']:,} | {c['streams']} | {figure(mean(c.get('per_stream')))} | "
+                         f"{figure(mean(c.get('total')))} |")
+    rows = [(c["context"], mean(c["tokens_per_s"])) for c in run.get("prefill", []) if c["tokens_per_s"]]
+    if rows:
+        lines += ["", "| Prompt (tokens) | Prefill tokens/s | Time to the first token |", "|---:|---:|---:|"]
+        lines += [f"| {ctx:,} | {v:,.0f} | {ctx / v:.1f} s |" for ctx, v in rows]
+    return "\n".join(lines).strip("\n")
+
+
+def streams_words(counts: list[int]) -> str:
+    """Stream counts in words: "1 stream", "1, 4 and 8 streams"."""
+    if len(counts) == 1:
+        return stream_name(counts[0])
+    return f"{', '.join(str(n) for n in counts[:-1])} and {counts[-1]} streams"
+
+
+def span_words(contexts: list[int], unit: str) -> str:
+    """A range of context lengths in words: "from 2K to 256K tokens<unit>", or "at 32K tokens<unit>"."""
+    lo, hi = short_tokens(min(contexts)), short_tokens(max(contexts))
+    return f"at {lo} tokens{unit}" if lo == hi else f"from {lo} to {hi} tokens{unit}"
+
+
+def alt_text(run: dict, kind: str) -> str:
+    """The alt text of a README chart, from the cells that the results file has."""
+    pts = series(run, kind)
+    contexts = [p[0] for ps in pts.values() for p in ps]
+    if kind == "prefill":
+        return f"{model(run).name}: Prefill speed in tokens per second for prompts {span_words(contexts, '')}"
+    return (f"{model(run).name}: {CHARTS[kind][0]} in tokens per second for {streams_words(sorted(pts))} "
+            f"{span_words(contexts, ' of context')}")
+
+
+def about(run: dict) -> str:
+    """One paragraph on what a results file measured: model, checkpoint, drafter, GPUs and sampling."""
+    m, s = model(run), run.get("setup", {})
+    checkpoint = s.get("model", "") if "/" in str(s.get("model", "")) else m.checkpoint
+    drafter = str(s.get("drafter") or "none")
+    kind = drafter_kind(drafter)
+    if drafter == "none":
+        with_drafter = "without a drafter"
+    elif kind == "MTP":
+        with_drafter = "with its MTP layer as the drafter"
+    else:
+        named = f" `{drafter}`" if "/" in drafter else ""
+        with_drafter = f"with the {kind + ' ' if kind else ''}drafter{named}"
+    text = f"{m.kind} `{checkpoint}`, {with_drafter}" if checkpoint else f"{m.name}, {with_drafter}"
+    n = gpu_count(s)
+    if n:
+        text += f", on {gpus_label(s)}" + (f" (tensor parallel {n})" if n > 1 else "")
+    text += "."
+    sampling = s.get("sampling")
+    if isinstance(sampling, dict) and sampling:
+        text += " Sampling: " + ", ".join(f"{k} {v}" for k, v in sampling.items()) + "."
+    return text
+
+
+def readme_block(run: dict) -> str:
+    """The README speed block of one model: a collapsed section with the setup, the cells that were not measured,
+    the chart links and the tables."""
+    k, m = key(run), model(run)
+    out = ["<details>", f"<summary><b>{m.name}</b><br>Select to show the charts and tables.</summary>", ""]
+    for paragraph in [about(run)] + run.get("omitted", []):
+        out += [textwrap.fill(paragraph, 120, break_long_words=False, break_on_hyphens=False), ""]
+    for kind in CHARTS:
+        if has_chart(run, kind):
+            image = f"{README_IMAGES}/speed-{k}-{kind}"
+            out += ["<picture>",
+                    f'  <source media="(prefers-color-scheme: dark)" srcset="{image}-dark.svg">',
+                    f'  <img alt="{html.escape(alt_text(run, kind))}" src="{image}-light.svg">',
+                    "</picture>", ""]
+    tables = markdown(run)
+    if tables:
+        out += [tables, ""]
+    out.append("</details>")
+    return "\n".join(out)
 
 
 def cell(run: dict | None, ctx: int, streams: int, key: str) -> float | None:
-    """Mean of one decode cell, or None when the release has no such cell."""
+    """Mean of one decode cell, or None when the release has no such cell or the cell has no value."""
     for c in (run or {}).get("decode", []):
         if c["context"] == ctx and c["streams"] == streams:
-            return statistics.mean(c[key])
+            return mean(c.get(key))
     return None
 
 
 def prefill_at(run: dict | None, ctx: int) -> float | None:
+    """Mean prefill speed of one prompt length, or None when the release did not measure it."""
     for c in (run or {}).get("prefill", []):
         if c["context"] == ctx:
-            return statistics.mean(c["tokens_per_s"])
+            return mean(c["tokens_per_s"])
     return None
 
 
@@ -332,9 +528,15 @@ def change(now: float | None, before: float | None) -> str:
     return f'<span class="{cls}">{arrow} {abs(d):.0f}%</span>'
 
 
+def tag(run: dict) -> str:
+    """What tells runs of one release apart: the note, else the model's name (results files without a key: none)."""
+    return run.get("note") or (model(run).name if "key" in run else "")
+
+
 def slug(run: dict) -> str:
-    key = run["release"] + ("-" + run["note"] if run.get("note") else "")
-    return "run-" + "".join(ch if ch.isalnum() else "-" for ch in key.lower())
+    """The page anchor of a run: the release and the note, else the release and the key."""
+    name = run["release"] + ("-" + (run.get("note") or run.get("key", "")) if tag(run) else "")
+    return "run-" + "".join(ch if ch.isalnum() else "-" for ch in name.lower())
 
 
 def best_label(value: float | None, best: tuple | None, name: str) -> str:
@@ -353,7 +555,7 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
     b_total, b_stream, b_prefill = (best_points(pool, k) for k in ("total", "stream", "prefill"))
     dec = run.get("decode", [])
     ctxs = sorted({c["context"] for c in dec})
-    totals = [(statistics.mean(c["total"]), c) for c in dec]
+    totals = [(mean(c.get("total")), c) for c in dec if c.get("total")]
     best, best_cell = max(totals, key=lambda t: t[0]) if totals else (0, None)
     lo_ctx, hi_ctx = (ctxs[0], ctxs[-1]) if ctxs else (0, 0)
     one_short, one_long = cell(run, lo_ctx, 1, "per_stream"), cell(run, hi_ctx, 1, "per_stream")
@@ -387,16 +589,16 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
     ]
     rows = []
     for c in dec:
-        t, p = statistics.mean(c["total"]), statistics.mean(c["per_stream"])
+        t, p = mean(c.get("total")), mean(c.get("per_stream"))
         key = (c["streams"], c["context"])
-        rows.append(f'<tr><td>{c["context"]:,}</td><td>{c["streams"]}</td><td>{p:,.0f}</td>'
+        rows.append(f'<tr><td>{c["context"]:,}</td><td>{c["streams"]}</td><td>{figure(p)}</td>'
                     + (f'<td>{best_label(p, b_stream.get(key), run["name"])}</td>' if history else "")
-                    + f'<td>{t:,.0f}</td>'
+                    + f'<td>{figure(t)}</td>'
                     + (f'<td>{change(t, cell(prev, c["context"], c["streams"], "total"))}</td>' if prev else "")
                     + (f'<td>{best_label(t, b_total.get(key), run["name"])}</td>' if history else "")
                     + f'<td>{statistics.mean(c.get("ttft_cached") or [0]):.2f} s</td></tr>')
     prow = []
-    for c in run.get("prefill", []):
+    for c in (c for c in run.get("prefill", []) if c["tokens_per_s"]):
         v = statistics.mean(c["tokens_per_s"])
         top = next(iter(x for (_, cc), x in b_prefill.items() if cc == c["context"]), None)
         prow.append(f'<tr><td>{c["context"]:,}</td><td>{v:,.0f}</td>'
@@ -413,7 +615,7 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
 
     title = (f"{html.escape(run['name'])} makes {one_short:,.0f} tokens/s for one stream and up to {best:,.0f} "
              f"in total" if one_short else html.escape(run["name"]))
-    note = f" ({html.escape(run['note'])})" if run.get("note") else ""
+    note = f" ({html.escape(tag(run))})" if tag(run) else ""
     chg = "<th>Change</th>" if prev else ""
     pchg = "<th>Change</th>" if prev else ""
     bst = "<th>Best so far</th>" if history else ""
@@ -560,11 +762,11 @@ def write_html(runs: list[dict], path: Path) -> None:
     for i in range(len(runs) - 1, -1, -1):
         run, history = runs[i], earlier(runs, i)
         blocks.append(run_block(run, history[-1] if history else None, history, i == len(runs) - 1))
-        tag = "" if method(run) == 3 else '<small class="m1">old method</small>'
-        if names.count(run["name"]) > 1 and run.get("note"):
-            tag += f'<small class="m1">{html.escape(run["note"])}</small>'
+        label = "" if method(run) == 3 else '<small class="m1">old method</small>'
+        if names.count(run["name"]) > 1 and tag(run):
+            label += f'<small class="m1">{html.escape(tag(run))}</small>'
         pick.append(f'<button type="button" data-run="{slug(run)}" aria-pressed="false">'
-                    f'{html.escape(run["name"])}{tag}</button>')
+                    f'{html.escape(run["name"])}{label}</button>')
     path.write_text(PAGE.replace("__PICK__", "".join(pick)).replace("__RUNS__", "\n".join(blocks)))
 
 
@@ -573,20 +775,20 @@ def main() -> None:
     ap.add_argument("--results", type=Path, default=Path(__file__).resolve().parent / "results")
     ap.add_argument("--images", type=Path, help="folder for the README charts")
     ap.add_argument("--html", type=Path, help="file for the speed sheet")
-    ap.add_argument("--markdown", action="store_true", help="print the tables of the newest release")
+    ap.add_argument("--markdown", action="store_true",
+                    help="print the README speed block of the newest release of each model")
     args = ap.parse_args()
     runs = load(args.results)
     if not runs:
         raise SystemExit(f"no results files in {args.results}")
     if args.images:
         for p in write_images(runs, args.images):
-            print(p)
+            print(p, file=sys.stderr)
     if args.markdown:
-        for k, run in newest(runs).items():
-            print(f"### {k}\n\n{markdown(run)}")
+        print("\n\n".join(readme_block(run) for run in newest(runs).values()))
     if args.html:
         write_html(runs, args.html)
-        print(args.html)
+        print(args.html, file=sys.stderr)
 
 
 if __name__ == "__main__":
