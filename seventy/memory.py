@@ -398,6 +398,9 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
     try:
         raw = json.loads((Path(path) / "config.json").read_text())
     except (OSError, ValueError):
+        if any(Path(path).glob("*.gguf")):
+            return ["the drafter is a GGUF file: seventy reads DFlash2 and DSpark drafters as safetensors checkpoints "
+                    "(config.json and model.safetensors)"]
         return ["the drafter's config.json cannot be read"]
     t, out = cfg.text, []
     base = drafter_base(path)

@@ -379,7 +379,8 @@ def test_a_drafter_file_beside_the_model_is_not_a_model_file(tmp_path):
     """llama.cpp's repositories keep a DSpark drafter file (architecture dflash, for example
     dspark-Inkling-2-Mini-Q8_0.gguf) beside the model files. In a model folder it is not a model file, also when its
     name sorts first, and its bytes do not count on the GPUs; the panel's variant list of a repository leaves it out
-    (AtomicChat's Q8_0 variant is the model file only)."""
+    (AtomicChat's Q8_0 variant is the model file only); --draft-model with a folder of such a file is refused with
+    the reason."""
     from seventy import memory
     from seventy.panel import models
 
@@ -397,6 +398,11 @@ def test_a_drafter_file_beside_the_model_is_not_a_model_file(tmp_path):
              "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf": 16_500_000_000}
     assert models.gguf_variants(files, files) == {"Q8_0": ["Inkling-2-Mini-Uncensored-Q8_0.gguf"],
                                                   "Q4_K": ["Inkling-2-Mini-Uncensored-AD-Q4_K.gguf"]}
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (tmp_path / "MiniCPM5-DSpark.gguf").rename(draft / "MiniCPM5-DSpark.gguf")
+    reasons = memory.drafter_problems(None, draft)
+    assert len(reasons) == 1 and "safetensors" in reasons[0]
 
 
 def test_checkpoint_reads_the_vision_projector_file(tmp_path):
