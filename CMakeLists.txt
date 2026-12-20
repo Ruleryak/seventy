@@ -30,3 +30,9 @@ target_compile_options(seventy_kernels PRIVATE
 target_link_options(seventy_kernels PRIVATE -Wl,--no-undefined)
 
 install(TARGETS seventy_kernels LIBRARY DESTINATION seventy/_lib)
+
+add_library(seventy_cpu SHARED ${CMAKE_CURRENT_SOURCE_DIR}/csrc/cpu/cpu_experts.cpp)
+target_compile_options(seventy_cpu PRIVATE -O3 -mavx2 -mfma -mf16c)
+target_link_libraries(seventy_cpu PRIVATE dl pthread)
+set_target_properties(seventy_cpu PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+install(TARGETS seventy_cpu LIBRARY DESTINATION seventy/_lib)
