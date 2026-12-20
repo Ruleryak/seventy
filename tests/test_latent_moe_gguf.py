@@ -1,7 +1,8 @@
 """The latent MoE layer of Mistral 5 Nano with routed experts in GGUF blocks (seventy/model/latent_moe.py, the
 requantized GGUF builds such as unsloth's UD files) against the FP32 reference of the dequantized blocks: every type
 of the exact GGUF kernel and one of the FP32 GGUF kernel, decode and prefill, a different type per projection,
-expert-parallel ranks, experts in host memory and CUDA graphs."""
+expert-parallel ranks, experts in host memory and CUDA graphs. MXFP4 blocks in both projections take the MXFP4
+path of the release's experts."""
 
 import numpy as np
 import pytest
@@ -47,6 +48,15 @@ class GGUFExpertCheckpoint(DictCheckpoint):
         raw, kind, k = self.blocks[proj]
         return np.ascontiguousarray(raw[e0:e1]), kind, k
 
+    def mxfp4_experts(self, prefix, proj, e0, e1):
+        from seventy.gguf_nemochonk import StackedMxfp4, unpack_mxfp4
+
+        raw, kind, k = self.blocks[proj]
+        codes, scales = unpack_mxfp4(raw[e0:e1].reshape(-1, raw.shape[2]), k)
+        n = raw.shape[1]
+        return StackedMxfp4(torch.from_numpy(codes.reshape(e1 - e0, n, k // 2)),
+                            torch.from_numpy(scales.reshape(e1 - e0, n, k // 32)))
+
     def dense(self, e: int, proj: str) -> torch.Tensor:
         """FP32 weight of expert e (the CPU dequantization of its blocks)."""
         raw, kind, k = self.blocks[proj]
@@ -77,7 +87,8 @@ def _close(got, ref, rel=4e-3):
 def test_layer_with_gguf_experts_matches_reference(kind, tokens):
     t, ckpt = _layer({"w1": kind, "w2": kind}, 11)
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
-    assert layer.gguf is not None and layer.gguf_exact == (kind != "Q4_0")
+    assert (layer.gguf is None) == (kind == "MXFP4")
+    assert layer.gguf is None or layer.gguf_exact == (kind != "Q4_0")
     r, f = _inputs(tokens, tokens)
     _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
 
@@ -87,9 +98,7 @@ def test_layer_with_gguf_experts_matches_reference(kind, tokens):
 def test_a_type_per_projection(kinds, tokens):
     t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 12)
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
-    if kinds == ("MXFP4", "MXFP4"):
-        assert layer.gguf is None
-        return
+    assert (layer.gguf is None) == (kinds == ("MXFP4", "MXFP4"))
     r, f = _inputs(tokens, 2)
     _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
 
