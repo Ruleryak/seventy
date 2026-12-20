@@ -321,6 +321,20 @@ DRAFTERS = {"DFlash2DraftModel": "DFlash2", "Qwen3DSparkModel": "DSpark"}
 """The architectures of drafter checkpoints (config.json) that seventy loads, with the name of their method."""
 
 
+def drafter_config(path: str | Path) -> dict:
+    """The config.json of a drafter folder, or the one of its GGUF drafter file (gguf_drafter.folder_config).
+    Raises OSError without either, ValueError for a GGUF layout that seventy does not read."""
+    p = Path(path)
+    if (p / "config.json").is_file():
+        return json.loads((p / "config.json").read_text())
+    from .gguf_drafter import folder_config
+
+    raw = folder_config(p)
+    if raw is None:
+        raise FileNotFoundError(f"no config.json or GGUF drafter file in {p}")
+    return raw
+
+
 def drafter_method(raw: dict) -> str | None:
     """The method of a drafter checkpoint's config.json (DRAFTERS), or None when it is not a drafter."""
     return next((DRAFTERS[a] for a in raw.get("architectures") or [] if a in DRAFTERS), None)
@@ -346,7 +360,7 @@ class DrafterShape:
 
     @staticmethod
     def from_checkpoint(path: str | Path) -> "DrafterShape":
-        raw = json.loads((Path(path) / "config.json").read_text())
+        raw = drafter_config(path)
         window, block, _ = _drafter_block(raw)
         return DrafterShape(
             layers=int(raw["num_hidden_layers"]),
@@ -396,11 +410,10 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
     position of its hidden size for each layer: Qwen4ExpTextModel.tap), and a DSpark drafter names the target's
     layer count (num_target_layers)."""
     try:
-        raw = json.loads((Path(path) / "config.json").read_text())
-    except (OSError, ValueError):
+        raw = drafter_config(path)
+    except (OSError, ValueError, KeyError) as e:
         if any(Path(path).glob("*.gguf")):
-            return ["the drafter is a GGUF file: seventy reads DFlash2 and DSpark drafters as safetensors checkpoints "
-                    "(config.json and model.safetensors)"]
+            return [f"the drafter's GGUF file cannot be read: {e}"]
         return ["the drafter's config.json cannot be read"]
     t, out = cfg.text, []
     base = drafter_base(path)
@@ -888,12 +901,15 @@ def checkpoint_bytes(path: str | Path) -> int:
     """Total size of a checkpoint's safetensors files (the files of its index, which may be in a subfolder), less
     the tensors that stay in host memory (host_table_bytes), plus the growth of block-scaled FP8 weights and stacked
     MXFP8 experts to FP16 (fp8_growth). A GGUF folder: what gguf_gpu_bytes counts on the GPUs for its model files
-    (not a separate MTP file)."""
+    (not a separate MTP file); a folder of a GGUF drafter only, its weights at two bytes a value."""
     files = _shard_files(Path(path))
     if not files and any(Path(path).glob("*.gguf")):
         from .gguf import header, model_files, vision_file
+        from .gguf_drafter import gpu_bytes as drafter_gpu_bytes
 
         main, _ = model_files(path)
+        if not main:
+            return drafter_gpu_bytes(path)
         vision = vision_file(path)
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
         tensors += [(f"model.visual.{n}", dims, kind) for n, dims, kind, _ in header(vision).tensors] if vision else []

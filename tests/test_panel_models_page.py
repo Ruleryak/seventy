@@ -113,9 +113,10 @@ def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_en
     assert not any("base model" in r for r in info.reasons)
 
 
-def test_a_gguf_repository_of_drafters_only_says_why_it_has_no_variant(monkeypatch):
-    """openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF holds one DSpark drafter file (no model variant): the check is not ok and
-    says that seventy reads drafters as safetensors checkpoints; it reads no header."""
+def test_a_gguf_repository_of_a_dspark_drafter_is_checked_as_a_drafter(monkeypatch):
+    """openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF holds one DSpark drafter file and no model variant: the check reads the
+    header of that file only and gives a DSpark drafter (gguf_drafter.config_from); a drafter that seventy does not
+    read (Inkling's, with a Markov context) is not ok, with the reason."""
     import huggingface_hub
 
     class Api:
@@ -134,12 +135,29 @@ def test_a_gguf_repository_of_drafters_only_says_why_it_has_no_variant(monkeypat
         def read_text(self, path):
             raise FileNotFoundError(path)
 
+    a = "dflash."
+    meta = {"general.architecture": "dflash", a + "block_count": 5, a + "embedding_length": 2048,
+            a + "feed_forward_length": 8192, a + "attention.head_count": 32, a + "attention.head_count_kv": 2,
+            a + "attention.key_length": 128, a + "rope.freq_base": 5000000.0,
+            a + "attention.layer_norm_rms_epsilon": 1e-06, a + "block_size": 7, a + "target_layers": [2, 8, 14, 20, 26],
+            a + "has_confidence_head": True, "tokenizer.ggml.mask_token_id": 5}
+    tensors = [("markov_w1.weight", (256, 130560), "BF16"), ("conf_proj.weight", (2304, 1), "BF16")]
+    read = []
+
+    def headers(fs, paths, tell):
+        read.extend(paths)
+        return {p: (meta, tensors) for p in paths}
+
     monkeypatch.setattr(huggingface_hub, "HfApi", Api)
     monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
-    monkeypatch.setattr(models, "_remote_headers", lambda fs, paths, tell: pytest.fail("a header was read"))
+    monkeypatch.setattr(models, "_remote_headers", headers)
     info = models.check_remote("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
-    assert not info.ok and info.details["variants"] == []
-    assert any("only drafter GGUF files" in r for r in info.reasons)
+    assert read == ["openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/MiniCPM5-15B-A2.5B-DSpark.gguf"]
+    assert info.ok and info.kind == "drafter" and info.details["method"] == "DSpark"
+    assert info.details["drafts"] == 7 and info.details["target_layers"] == [1, 7, 13, 19, 25]
+    meta[a + "has_markov_context"] = True
+    other = models.check_remote("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
+    assert not other.ok and any("mtp" in r for r in other.reasons)
 
 
 def test_the_default_drafter_follows_the_family_order_and_the_paired_models():

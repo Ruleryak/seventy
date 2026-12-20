@@ -605,6 +605,11 @@ def open_checkpoint(path: str | Path):
     else GGUFCheckpoint (which names the architectures it reads when it cannot read the file)."""
     main, _ = model_files(path)
     arch = header(main[0]).metadata.get("general.architecture") if main else None
+    if not main and Path(path).is_dir():
+        from .gguf_drafter import DrafterGGUF, drafter_file
+
+        if drafter_file(path) is not None:
+            return DrafterGGUF(path)
     for family in families.families():
         if arch in family.gguf_architectures:
             return family.gguf_checkpoint(path)

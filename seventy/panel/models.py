@@ -624,6 +624,26 @@ def gguf_twin(repo: str) -> str | None:
     return None
 
 
+def _check_gguf_drafter_remote(repo: str, fs, path: str, size: int, tell) -> ModelInfo:
+    """A GGUF repository with a drafter file and no model variant (openbmb's MiniCPM5 DSpark GGUF repositories): the
+    check of its drafter from the header of that file (gguf_drafter.config_from), as for a safetensors drafter."""
+    from ..gguf_drafter import config_from
+
+    headers = _remote_headers(fs, [path], tell)
+    h = headers[path]
+    if isinstance(h, Exception):
+        return ModelInfo(repo, repo, "drafter", False, size, [f"the header of the drafter file cannot be read: "
+                                                              f"{type(h).__name__}"])
+    meta, tensors = h
+    try:
+        raw = config_from(meta, tensors)
+    except (KeyError, ValueError) as e:
+        return ModelInfo(repo, repo, "drafter", False, size, [str(e)])
+    out = classify(raw, repo, repo, size, True, None)
+    out.details["format"] = "gguf"
+    return out
+
+
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
                       gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants with their files and
@@ -668,6 +688,10 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             except Exception:
                 continue
     by_variant = gguf_variants(files, files)
+    if not by_variant:
+        drafters = sorted(f for f in files if f.endswith(".gguf") and any(w in f.lower() for w in ("dspark", "dflash")))
+        if drafters:
+            return _check_gguf_drafter_remote(repo, fs, f"{repo}{at}/{drafters[0]}", files[drafters[0]], tell)
     read = [f for name, shards in by_variant.items() if only is not None and name == only for f in shards]
     headers = _remote_headers(fs, [f"{repo}{at}/{f}" for f in read], tell) if read else {}
     listed_arch = (getattr(info, "gguf", None) or {}).get("architecture") if only is None else None
@@ -742,9 +766,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     if not any(not v["reasons"] for v in variants) and variants:
         reasons.append("no variant of this repository can be read")
     if not variants:
-        drafters = any(w in f.lower() for f in files if f.endswith(".gguf") for w in ("dspark", "dflash"))
-        reasons.append("the repository holds only drafter GGUF files (DSpark or DFlash): seventy reads drafters as "
-                       "safetensors checkpoints" if drafters else "the repository has no GGUF model file")
+        reasons.append("the repository has no GGUF model file")
     return ModelInfo(repo, repo, "gguf", ok, sum(v["size"] for v in variants), reasons, details)
 
 

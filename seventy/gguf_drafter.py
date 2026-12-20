@@ -1,0 +1,180 @@
+"""llama.cpp's GGUF files of DSpark drafters (architecture dflash with a vanilla Markov head, for example
+openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF and openbmb/MiniCPM5-2B-DSpark-GGUF), read as the safetensors checkpoint of
+the same drafter (Qwen3DSparkModel, seventy/model/dspark.py).
+
+The converter of llama.cpp (convert_hf_to_gguf.py, conversion/qwen.py DSparkModel, MIT) renames the tensors and
+writes the configuration as GGUF metadata. Two of its changes are undone here: the target layers are stored as the
+index of the layer output (target_layer_ids + 1), and the mask token id is stored with the tokenizer
+(tokenizer.ggml.mask_token_id). The Markov rank and the vocabulary come from the shape of markov_w1. A BF16 file
+gives the same values as the safetensors checkpoint; other block types are dequantized to FP32.
+
+The DSpark drafter of Inkling 2 (unsloth's dspark-Inkling-2-Mini-*.gguf: a Markov head with a recurrent state,
+context mixes and folded tensors) is a different layout; config_from() refuses it with the reason."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from .gguf import DRAFTER_ARCHITECTURES, GGUFFile, header
+
+TOP = {"fc.weight": "fc.weight", "hidden_norm.weight": "enc.output_norm.weight", "norm.weight": "output_norm.weight",
+       "markov_head.markov_w1.weight": "markov_w1.weight", "markov_head.markov_w2.weight": "markov_w2.weight",
+       "confidence_head.proj.weight": "conf_proj.weight", "confidence_head.proj.bias": "conf_proj.bias"}
+"""Checkpoint names of the drafter's own tensors and their GGUF names."""
+LAYER = {"self_attn.q_proj.weight": "attn_q.weight", "self_attn.k_proj.weight": "attn_k.weight",
+         "self_attn.v_proj.weight": "attn_v.weight", "self_attn.o_proj.weight": "attn_output.weight",
+         "self_attn.q_norm.weight": "attn_q_norm.weight", "self_attn.k_norm.weight": "attn_k_norm.weight",
+         "input_layernorm.weight": "attn_norm.weight", "post_attention_layernorm.weight": "ffn_norm.weight",
+         "mlp.gate_proj.weight": "ffn_gate.weight", "mlp.up_proj.weight": "ffn_up.weight",
+         "mlp.down_proj.weight": "ffn_down.weight"}
+"""Checkpoint names of a drafter layer's tensors (after layers.N.) and their GGUF names (after blk.N.)."""
+_LAYER_NAME = re.compile(r"layers\.(\d+)\.(.+)")
+
+
+def drafter_file(path: str | Path) -> Path | None:
+    """The drafter GGUF file (DRAFTER_ARCHITECTURES) of a folder, the first in name order, or the path itself when it
+    is one; None without one."""
+    p = Path(path)
+    files = sorted(p.glob("*.gguf")) if p.is_dir() else [p] if p.suffix == ".gguf" else []
+    for f in files:
+        try:
+            if header(f).metadata.get("general.architecture") in DRAFTER_ARCHITECTURES:
+                return f
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def gguf_name(name: str) -> str:
+    """The GGUF name of a checkpoint tensor name of the drafter (KeyError for a name it does not have)."""
+    if name in TOP:
+        return TOP[name]
+    m = _LAYER_NAME.fullmatch(name)
+    if m is None or m.group(2) not in LAYER:
+        raise KeyError(name)
+    return f"blk.{m.group(1)}.{LAYER[m.group(2)]}"
+
+
+def config_from(meta: dict, tensors) -> dict:
+    """The config.json of the drafter of a GGUF header: metadata and [(name, dims, ...)] of its tensors. Raises
+    ValueError for a layout that seventy does not read (with the reason)."""
+    a = f"{meta.get('general.architecture')}."
+    dims = {t[0]: tuple(t[1]) for t in tensors}
+    if "joint_proj.weight" in dims or meta.get(a + "has_markov_context"):
+        raise ValueError("this GGUF drafter has a Markov head with a recurrent state (the DSpark drafter of Inkling "
+                         "2, for example unsloth's dspark-Inkling-2-Mini-*.gguf); seventy reads it from the "
+                         "checkpoint's mtp.safetensors (--draft-model mtp)")
+    if "markov_w1.weight" not in dims:
+        raise ValueError("this GGUF drafter has no Markov head: seventy reads DSpark drafters from GGUF files, and "
+                         "DFlash2 drafters as safetensors checkpoints")
+    rank, vocab = dims["markov_w1.weight"]
+    layers = int(meta[a + "block_count"])
+    hidden = int(meta[a + "embedding_length"])
+    heads = int(meta[a + "attention.head_count"])
+    return {
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": hidden,
+        "num_attention_heads": heads,
+        "num_key_value_heads": int(meta[a + "attention.head_count_kv"]),
+        "head_dim": int(meta.get(a + "attention.key_length") or hidden // heads),
+        "intermediate_size": int(meta[a + "feed_forward_length"]),
+        "num_hidden_layers": layers,
+        "rms_norm_eps": _short(meta[a + "attention.layer_norm_rms_epsilon"]),
+        "rope_parameters": {"rope_theta": float(meta[a + "rope.freq_base"]), "rope_type": "default"},
+        "max_position_embeddings": int(meta.get(a + "context_length") or 0),
+        "layer_types": ["full_attention"] * layers,
+        "block_size": int(meta[a + "block_size"]),
+        "target_layer_ids": [int(x) - 1 for x in meta[a + "target_layers"]],
+        "mask_token_id": int(meta["tokenizer.ggml.mask_token_id"]),
+        "markov_head_type": "vanilla",
+        "markov_rank": int(rank),
+        "vocab_size": int(vocab),
+        "draft_vocab_size": int(vocab),
+        "enable_confidence_head": bool(meta.get(a + "has_confidence_head")) and "conf_proj.weight" in dims,
+        "sample_from_anchor": bool(meta.get(a + "sample_from_anchor", True)),
+    }
+
+
+def _short(value) -> float:
+    """The shortest decimal of an FP32 metadata value (1e-06, not 9.999999974752427e-07), as the config.json that
+    the converter read wrote it."""
+    import numpy as np
+
+    return float(np.format_float_scientific(np.float32(value), unique=True))
+
+
+def folder_config(path: str | Path) -> dict | None:
+    """The config.json of a folder whose drafter is a GGUF file (config_from), or None without one."""
+    f = drafter_file(path)
+    if f is None:
+        return None
+    h = header(f)
+    return config_from(h.metadata, h.tensors)
+
+
+def gpu_bytes(path: str | Path) -> int:
+    """Bytes of the drafter's weights at two bytes a value (the drafter keeps them in FP16 or less, as the
+    safetensors checkpoint at BF16)."""
+    f = drafter_file(path)
+    if f is None:
+        return 0
+    total = 0
+    for _, dims, _, _ in header(f).tensors:
+        values = 1
+        for d in dims:
+            values *= d
+        total += 2 * values
+    return total
+
+
+class DrafterGGUF:
+    """The tensors of a drafter GGUF file under the safetensors checkpoint's names (TOP, LAYER): the reading methods
+    of checkpoint.Checkpoint that the DSpark drafter uses, values dequantized to FP32 (exact for BF16, F16, F32)."""
+
+    def __init__(self, path: str | Path):
+        f = drafter_file(path)
+        if f is None:
+            raise FileNotFoundError(f"no GGUF drafter file in {path}")
+        self.path = Path(path)
+        folder_config(path)
+        self.file = GGUFFile(f)
+
+    def __contains__(self, name: str) -> bool:
+        try:
+            return gguf_name(name) in self.file.tensors
+        except KeyError:
+            return False
+
+    def names(self, prefix: str = "") -> list[str]:
+        """The checkpoint names of the file's tensors that start with prefix."""
+        out = list(TOP)
+        layers = {int(n.split(".")[1]) for n in self.file.tensors if n.startswith("blk.")}
+        out += [f"layers.{i}.{k}" for i in sorted(layers) for k in LAYER]
+        return [n for n in out if n.startswith(prefix) and n in self]
+
+    def shape(self, name: str) -> tuple[int, ...]:
+        """The PyTorch shape of a tensor."""
+        return tuple(self.file.tensors[gguf_name(name)].shape)
+
+    def tensor(self, name: str):
+        """A tensor in FP32."""
+        import torch
+
+        return torch.from_numpy(self.file.tensors[gguf_name(name)].dequantize().copy())
+
+    def dense_part(self, name: str, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None):
+        """Rows and columns [start, stop) of a tensor of two dimensions, in FP32."""
+        t = self.tensor(name)
+        r0, r1 = rows if rows is not None else (0, t.shape[0])
+        c0, c1 = cols if cols is not None else (0, t.shape[1])
+        return t[r0:r1, c0:c1].contiguous()
+
+    def close(self) -> None:
+        """Nothing to release (the file is memory-mapped)."""
+
+    def __enter__(self) -> "DrafterGGUF":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
