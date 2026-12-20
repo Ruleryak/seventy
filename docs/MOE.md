@@ -297,7 +297,8 @@ to the KV cache. Image sizes and limits: [Images](ADVANCED.md#images).
 `incoai/Inkling-2-Mini-DFlash2` drafts 7 tokens per step (a block of 8). The model's own DSpark drafter
 (`--draft-model mtp`) drafts 2 tokens per step by default (`--mtp-tokens` 1 to 7); with more, its later drafts are
 seldom accepted and each verify row reads more experts. When the DFlash2 drafter is downloaded, the panel selects
-it; else it selects the DSpark drafter.
+it; else it selects the DSpark drafter. A GGUF model folder has the DSpark drafter when it holds unsloth's GGUF file
+of it (`dspark-Inkling-2-Mini-Q8_0.gguf` or `dspark/dspark-Inkling-2-Mini-BF16.gguf` of `unsloth/Inkling-2-Mini-GGUF`).
 
 On one GPU, the DFlash2 drafter makes one stream faster. At 4 or more streams, its verify steps give fewer tokens per
 second than plain decode steps, so the engine takes plain steps there by itself ([plain steps](ADVANCED.md#plain-steps))
@@ -373,8 +374,7 @@ them as pay off at the current speed of the GPUs: 2, 3, 4, 6 or 8 rows per seque
 ([adaptive verify rows](ADVANCED.md#adaptive-verify-rows)). The drafter also serves the GGUF files of the model.
 `openbmb/MiniCPM5-2B-DSpark` is the drafter of MiniCPM5-2B. seventy also reads OpenBMB's GGUF files of the two
 drafters (`openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF`, `openbmb/MiniCPM5-2B-DSpark-GGUF`): give the folder of the GGUF
-file to `--draft-model`. They hold the same BF16 values. The GGUF DSpark drafter of Inkling 2 Mini
-(`dspark-Inkling-2-Mini-*.gguf`) is not read.
+file to `--draft-model`. They hold the same BF16 values.
 
 ### The GGUF model of MiniCPM5 without the panel
 

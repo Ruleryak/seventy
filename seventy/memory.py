@@ -644,11 +644,15 @@ def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
 
 def own_drafter_bytes(path: str | Path) -> int:
     """Bytes of the safetensors files of a checkpoint folder that its index does not name: a drafter in files of its
-    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors)."""
+    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors). A GGUF folder: the drafter of an Inkling 2
+    DSpark GGUF file beside the model at two bytes a value (gguf_drafter.markov_context_file)."""
     p = Path(path)
     index = _index_file(p)
     if index is None:
-        return 0
+        from .gguf_drafter import markov_context_file
+
+        f = markov_context_file(p)
+        return _gguf_values(f) * 2 if f is not None else 0
     named = set(index_files(index))
     return sum(f.stat().st_size for f in p.glob("*.safetensors") if f.name not in named)
 
@@ -895,6 +899,19 @@ def fp8_growth(path: str | Path) -> int:
         except (OSError, ValueError, KeyError):
             continue
     return fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
+
+
+def _gguf_values(path: Path) -> int:
+    """Values of all tensors of a GGUF file."""
+    from .gguf import header
+
+    total = 0
+    for _, dims, _, _ in header(path).tensors:
+        values = 1
+        for d in dims:
+            values *= d
+        total += values
+    return total
 
 
 def checkpoint_bytes(path: str | Path) -> int:

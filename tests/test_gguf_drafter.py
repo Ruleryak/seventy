@@ -180,3 +180,58 @@ def test_openbmb_dspark_gguf_equals_its_safetensors_drafter():
         assert sorted(g.names()) == sorted(s.names())
         for name in s.names():
             assert torch.equal(g.tensor(name), s.tensor(name).float()), name
+
+
+def test_the_inkling_dspark_gguf_reads_as_mtp_safetensors(tmp_path):
+    """unsloth's dspark-Inkling-2-Mini-*.gguf as llama.cpp's converter writes it (conversion/inkling2.py: the layer
+    names, ctx_mix and markov_ctx_mix as the softmax rows of fuse_weight, the mask embedding copied to each mask
+    row, markov_w1 cut to the unpadded vocabulary, the head times hidden_out folded into markov_w2): InklingDraftGGUF
+    gives the tensors of mtp.safetensors, alpha = softmax(fuse_weight) and the fold. Beside an Inkling 2 model it is
+    the model's own drafter (--draft-model mtp), and the memory model counts it."""
+    from seventy.families import named
+    from seventy.gguf_drafter import INKLING_LAYER, INKLING_TOP, InklingDraftGGUF, markov_context_file
+
+    g = torch.Generator().manual_seed(3)
+    hidden, rank, vocab, unpadded, layers, feats = 32, 8, 48, 40, 2, 3
+    r = lambda *s: (torch.randn(*s, generator=g) * 0.1).to(torch.bfloat16)
+    mtp = {"norm.weight": r(hidden), "mask_embed": r(hidden), "fuse_weight": r(layers + 1, feats),
+           "markov_head.dflare_norm.weight": r(hidden), "markov_head.markov_w1.weight": r(vocab, rank),
+           "markov_head.rnn_proj.weight": r(3 * rank, 2 * rank + 2 * hidden),
+           "markov_head.rnn_proj.bias": r(3 * rank), "markov_head.hidden_out.weight": r(hidden, rank),
+           "markov_head.hidden_out.bias": r(hidden)}
+    for i in range(layers):
+        for k in INKLING_LAYER:
+            mtp[f"layers.{i}.{k}"] = r(hidden) if "norm" in k else r(hidden, hidden)
+    head = r(vocab, hidden).double()
+    out = {INKLING_TOP[n]: mtp[n] for n in INKLING_TOP}
+    out["markov_w1.weight"] = mtp["markov_head.markov_w1.weight"][:unpadded]
+    out["mask_embd.weight"] = mtp["mask_embed"].float().unsqueeze(0).expand(4, -1).contiguous()
+    alpha = torch.softmax(mtp["fuse_weight"].float(), dim=-1)
+    for i in range(layers):
+        out[f"blk.{i}.ctx_mix.weight"] = alpha[i].contiguous()
+        for k, v in INKLING_LAYER.items():
+            out[f"blk.{i}.{v}"] = mtp[f"layers.{i}.{k}"]
+    out["markov_ctx_mix.weight"] = alpha[-1].contiguous()
+    fold_w = (head[:unpadded] @ mtp["markov_head.hidden_out.weight"].double()).float()
+    fold_b = (head[:unpadded] @ mtp["markov_head.hidden_out.bias"].double()).float()
+    out["markov_w2.weight"], out["markov_w2.bias"] = fold_w, fold_b
+    meta = _meta(**{"dflash.has_markov_context": True, "dflash.block_count": layers})
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Inkling2LoopForConditionalGeneration"],
+                                                      "mtp_config": {"num_hidden_layers": layers}}))
+    _write_gguf(tmp_path / "dspark-Inkling-2-Mini-BF16.gguf", meta, out)
+    assert markov_context_file(tmp_path).name == "dspark-Inkling-2-Mini-BF16.gguf"
+    src = InklingDraftGGUF(tmp_path)
+    for name, want in mtp.items():
+        if name in ("fuse_weight", "markov_head.hidden_out.weight", "markov_head.hidden_out.bias"):
+            continue
+        want = want[:unpadded] if name == "markov_head.markov_w1.weight" else want
+        assert torch.equal(src.tensor(name), want.float()), name
+    assert torch.equal(src.alpha(), alpha)
+    w, b = src.fold()
+    assert torch.equal(w, fold_w) and torch.equal(b, fold_b)
+    assert named("inkling2").folder_has_mtp(tmp_path)
+    from seventy.config import has_mtp
+
+    assert has_mtp(tmp_path)
+    values = sum(t.numel() for t in out.values())
+    assert memory.own_drafter_bytes(tmp_path) == 2 * values

@@ -9,7 +9,9 @@ index of the layer output (target_layer_ids + 1), and the mask token id is store
 gives the same values as the safetensors checkpoint; other block types are dequantized to FP32.
 
 The DSpark drafter of Inkling 2 (unsloth's dspark-Inkling-2-Mini-*.gguf: a Markov head with a recurrent state,
-context mixes and folded tensors) is a different layout; config_from() refuses it with the reason."""
+context mixes and folded tensors) is not a drafter folder of its own: config_from() refuses it with the reason, and
+InklingDraftGGUF reads it beside an Inkling 2 GGUF model as the model's own drafter (--draft-model mtp), as
+mtp.safetensors (llama.cpp's conversion/inkling2.py Inkling2DSparkModel, MIT)."""
 
 from __future__ import annotations
 
@@ -63,8 +65,8 @@ def config_from(meta: dict, tensors) -> dict:
     dims = {t[0]: tuple(t[1]) for t in tensors}
     if "joint_proj.weight" in dims or meta.get(a + "has_markov_context"):
         raise ValueError("this GGUF drafter has a Markov head with a recurrent state (the DSpark drafter of Inkling "
-                         "2, for example unsloth's dspark-Inkling-2-Mini-*.gguf); seventy reads it from the "
-                         "checkpoint's mtp.safetensors (--draft-model mtp)")
+                         "2, for example unsloth's dspark-Inkling-2-Mini-*.gguf): put it in the folder of the Inkling "
+                         "2 GGUF model and use --draft-model mtp")
     if "markov_w1.weight" not in dims:
         raise ValueError("this GGUF drafter has no Markov head: seventy reads DSpark drafters from GGUF files, and "
                          "DFlash2 drafters as safetensors checkpoints")
@@ -178,3 +180,71 @@ class DrafterGGUF:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+INKLING_TOP = {"norm.weight": "output_norm.weight", "markov_head.dflare_norm.weight": "markov_ctx_norm.weight",
+               "markov_head.markov_w1.weight": "markov_w1.weight", "markov_head.rnn_proj.weight": "joint_proj.weight",
+               "markov_head.rnn_proj.bias": "joint_proj.bias"}
+"""mtp.safetensors names of the Inkling 2 DSpark drafter's own tensors and their GGUF names (llama.cpp's
+conversion/inkling2.py Inkling2DSparkModel)."""
+INKLING_LAYER = {**LAYER, "self_attn.k_proj_ctx.weight": "attn_k_ctx.weight",
+                 "self_attn.v_proj_ctx.weight": "attn_v_ctx.weight",
+                 "self_attn.k_norm_ctx.weight": "attn_k_ctx_norm.weight", "dflare_norm.weight": "ctx_norm.weight"}
+"""mtp.safetensors names of an Inkling 2 drafter layer's tensors (after layers.N.) and their GGUF names."""
+
+
+def markov_context_file(path: str | Path) -> Path | None:
+    """The GGUF file of an Inkling 2 DSpark drafter in a folder (architecture dflash with has_markov_context, for
+    example unsloth's dspark-Inkling-2-Mini-Q8_0.gguf beside the model file), the first in name order, or None."""
+    p = Path(path)
+    for f in sorted(p.glob("*.gguf")) if p.is_dir() else []:
+        try:
+            m = header(f).metadata
+        except (OSError, ValueError):
+            continue
+        if m.get("general.architecture") in DRAFTER_ARCHITECTURES and m.get("dflash.has_markov_context"):
+            return f
+    return None
+
+
+class InklingDraftGGUF:
+    """The Inkling 2 DSpark drafter of a GGUF file (markov_context_file) under the names of mtp.safetensors
+    (tensor(), FP32), for seventy/model/inkling2_dspark.py. The converter wrote three tensors in another form, given
+    here as the drafter uses them: mask_embed is the first of the mask_embd rows (copies of the one embedding),
+    alpha() the softmax rows of fuse_weight (ctx_mix of each layer, then markov_ctx_mix, FP32 as the converter
+    computed them), and fold() the target head times hidden_out and its bias over the unpadded vocabulary
+    (markov_w2: FP64 products, stored as FP32 or BF16)."""
+
+    def __init__(self, path: str | Path):
+        f = markov_context_file(path)
+        if f is None:
+            raise FileNotFoundError(f"no Inkling 2 DSpark GGUF file in {path}")
+        self.file = GGUFFile(f)
+        self.layers = int(self.file.metadata["dflash.block_count"])
+
+    def _value(self, name: str):
+        import torch
+
+        return torch.from_numpy(self.file.tensors[name].dequantize().copy())
+
+    def tensor(self, name: str):
+        """A tensor of mtp.safetensors (FP32); markov_w1 has the rows of the unpadded vocabulary only."""
+        if name == "mask_embed":
+            return self._value("mask_embd.weight")[0].contiguous()
+        if name in INKLING_TOP:
+            return self._value(INKLING_TOP[name])
+        m = _LAYER_NAME.fullmatch(name)
+        if m is None or m.group(2) not in INKLING_LAYER:
+            raise KeyError(name)
+        return self._value(f"blk.{m.group(1)}.{INKLING_LAYER[m.group(2)]}")
+
+    def alpha(self):
+        """softmax(fuse_weight, -1) [layers + 1, target features] in FP32."""
+        import torch
+
+        rows = [self._value(f"blk.{i}.ctx_mix.weight") for i in range(self.layers)]
+        return torch.stack(rows + [self._value("markov_ctx_mix.weight")])
+
+    def fold(self):
+        """(head x hidden_out [unpadded vocabulary, rank], head x hidden_bias [unpadded vocabulary]) in FP32."""
+        return self._value("markov_w2.weight"), self._value("markov_w2.bias").reshape(-1)

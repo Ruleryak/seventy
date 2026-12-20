@@ -843,7 +843,8 @@ def has_mtp(path: str | Path) -> bool:
     mtp.layers.0; NemoChonk: mtp_layers.0). A family that keeps its MTP drafter in files of its own decides first
     (Family.folder_has_mtp). Else from the tensor names of its index file (model.safetensors.index.json or another
     *.safetensors.index.json), else of the headers of its safetensors files. A GGUF folder: whether a GGUF file in
-    it holds llama.cpp's nextn layer (ARCH.nextn_predict_layers)."""
+    it holds llama.cpp's nextn layer (ARCH.nextn_predict_layers), else Family.folder_has_mtp (an Inkling 2 DSpark
+    GGUF file beside the model)."""
     p = Path(path)
     if is_gguf_folder(p):
         from .gguf import folder_files, header
@@ -855,7 +856,11 @@ def has_mtp(path: str | Path) -> bool:
                     return True
             except (OSError, ValueError):
                 continue
-        return False
+        from . import families
+
+        raw = families.folder_config(p) if (p / "config.json").is_file() else None
+        family = families.for_raw(raw) if raw is not None else None
+        return bool(family is not None and family.folder_has_mtp(p))
     from . import families
 
     raw = families.folder_config(p) if p.is_dir() else None
