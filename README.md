@@ -4,7 +4,7 @@ seventy is an inference engine for NVIDIA V100 (sm_70) GPUs. It serves several m
 Qwen3.8-27B, the Qwen4-35B-A3B and Qwen3.6-35B-A3B mixtures of experts, and Qwen3.8 Flash-Next), Mistral 5 Nano,
 Inkling 2 Mini and MiniCPM5. It serves an OpenAI-compatible API and has a control panel in the browser.
 
-**Status:** version 2.0.0, tested on 4 Tesla V100-SXM2-32GB GPUs with NVLink. The release notes list the other
+**Status:** version 2.0.1, tested on 4 Tesla V100-SXM2-32GB GPUs with NVLink. The release notes list the other
 tested systems.
 
 - The design is in [docs/DESIGN.md](docs/DESIGN.md).
@@ -30,7 +30,8 @@ seventy serves these architectures:
 - MiniCPM5 of OpenBMB (see [Run MiniCPM5](#run-minicpm5)):
   - `MiniCPM5MoEForCausalLM`: MiniCPM5-15B-A2.5B, a mixture of experts with 160 experts per layer and 2.5B active
     parameters (text).
-  - `LlamaForCausalLM` with heads of 128 values: the dense MiniCPM5-2B and MiniCPM5-1B (text).
+  - `LlamaForCausalLM` with heads of 128 values: the dense MiniCPM5-2B and MiniCPM5-1B (text; tested with their
+    GGUF Q8_0 files).
 
 It reads NVFP4 weights (compressed-tensors and ModelOpt), FP8 weights (ModelOpt, and the block-scaled FP8 of
 Hugging Face checkpoints, kept in FP16 on the GPUs), BF16 and FP16 weights, Mistral's checkpoint format (MXFP4
@@ -65,12 +66,12 @@ GPUs: the number of 32 GB GPUs, unless the row names another size.
 | Qwen3.8 Flash-Next | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | NVFP4; text, images, videos | 4, or 3 with `--expert-offload 0.25` | the MTP layer |
 | Qwen3.8 Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (IQ3_XXS) | GGUF | 3 or 4 | the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` |
 | Qwen3.8 Flash-Next Coder | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` (IQ1_M) | GGUF, 256 of the 512 experts of each layer | 1 to 4 (1 GPU: 1 or 2 streams, `--prefill-budget 2048`, `--expert-offload 0.1` and `--max-image-pixels 4194304`, or `--no-vision` and `--expert-offload 0.05`) | the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` |
-| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: MXFP4 experts, the rest BF16; text, images | 3 or 4, or 2 with `--expert-offload 0.25` | the MTP layer |
-| Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: MXFP4 experts, the rest Q8_0; with the vision projector (Q8_0) | 3 or 4 | the MTP file of the repository |
+| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: MXFP4 experts, the rest BF16; text, images | text: 3 or 4, or 2 with `--expert-offload 0.25`; images: 3 or 4 | the MTP layer |
+| Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: MXFP4 experts, the rest Q8_0; with the vision projector (Q8_0). The only GGUF build of Mistral 5 Nano that seventy reads: it refuses the other builds (for example unsloth's UD-IQ2_XXS and UD-Q3_K_XL) for now | 3 or 4 | the MTP file of the repository |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | NVFP4 (ModelOpt); text, images | 1, 2 or 4 | `incoai/Inkling-2-Mini-DFlash2`, or the DSpark drafter of the checkpoint (`mtp.safetensors`) |
-| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL), `ggml-org/Inkling-2-Mini-GGUF` (NVFP4), `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF; images with the vision projector of `unsloth/Inkling-2-Mini-GGUF` (`mmproj-BF16.gguf`) | 1 | `incoai/Inkling-2-Mini-DFlash2` |
-| MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | BF16; text | 2 to 4 | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
-| MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-GGUF` (Q4_K_M, Q8_0) | GGUF; text | 1 | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
+| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL), `ggml-org/Inkling-2-Mini-GGUF` (NVFP4), `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF; text with each build; images tested with `ggml-org/Inkling-2-Mini-GGUF` (NVFP4) and the vision projector of `unsloth/Inkling-2-Mini-GGUF` (`mmproj-BF16.gguf`) | 1 (`ggml-org/Inkling-2-Mini-GGUF` with the projector: 1 or 2) | `incoai/Inkling-2-Mini-DFlash2` (tested with UD-Q4_K_XL) |
+| MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | BF16; text | 2 to 4 (also 1, with a KV cache of 32,000 tokens) | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
+| MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-GGUF` (Q4_K_M, Q8_0) | GGUF; text | 1 | `openbmb/MiniCPM5-15B-A2.5B-DSpark` (tested with Q4_K_M) |
 | MiniCPM5-2B | `openbmb/MiniCPM5-2B-GGUF` (Q8_0) | GGUF, dense; text | 1 | `openbmb/MiniCPM5-2B-DSpark` |
 | MiniCPM5-1B | `openbmb/MiniCPM5-1B-GGUF` (Q8_0) | GGUF, dense; text | 1 | none |
 
@@ -326,7 +327,7 @@ Run as your normal user:
 ```bash
 uv venv --python 3.12 ~/seventy-env &&
 uv pip install --python ~/seventy-env --torch-backend=cu129 \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl" &&
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl" &&
 ~/seventy-env/bin/seventy info
 ```
 
@@ -354,14 +355,14 @@ With Docker, if your browser is on the GPU machine:
 
 ```bash
 docker run -d --name seventy --gpus all --ipc host -p 127.0.0.1:8270:8270 -p 127.0.0.1:8000:8000 \
-  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.0.0
+  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.0.1
 ```
 
 With Docker, if your browser is on another computer:
 
 ```bash
 docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 8000:8000 \
-  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.0.0
+  -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.0.1
 ```
 
 Open [http://127.0.0.1:8270/](http://127.0.0.1:8270/), or the address of the computer that runs seventy on port 8270.
@@ -381,7 +382,7 @@ In the panel:
    - Qwen3.6-35B-A3B: one 32 GB GPU, or two 16 GB GPUs without the vision tower or with 2 streams.
    - Qwen4-35B-A3B: one 32 GB GPU, and 21 GB of free host memory (NVFP4) or 12 GB (UD-Q4_K_XL GGUF).
    - Qwen3.8 Flash-Next: four 32 GB GPUs (its Coder release: one).
-   - Mistral 5 Nano: three 32 GB GPUs, or four for long contexts.
+   - Mistral 5 Nano: three or four 32 GB GPUs.
    - Inkling 2 Mini: one 32 GB GPU. Two or four GPUs are faster. It does not run on three.
    - MiniCPM5-15B-A2.5B: two 32 GB GPUs (BF16), or one GPU (GGUF Q4_K_M).
 
@@ -449,8 +450,8 @@ curl --fail-with-body -sS http://127.0.0.1:8000/v1/chat/completions \
 
 Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63 GB) is a mixture-of-experts model with 95B parameters,
 of which 7B are active for each token. It needs 3 GPUs of 32 GB, or 2 with a quarter of its experts in host
-memory (`--expert-offload 0.25`, slower decoding). 4 GPUs decode faster and have a larger KV cache.
-seventy reads its text model, its MTP layer and its vision encoder (images).
+memory (`--expert-offload 0.25`, slower decoding; tested with text). 4 GPUs decode faster and have a larger KV cache.
+seventy reads its text model, its MTP layer and its vision encoder (images; tested on 3 and 4 GPUs).
 
 License: the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).
 You can use the model free of charge. You must get a commercial license from Mistral before you use it if you
@@ -514,7 +515,7 @@ engine samples as the model card tells: temperature 1.0, top_p 1.0, min_p 0.005.
 ## Run Inkling 2 Mini
 
 `thinkingmachines/Inkling-2-Mini` (NVFP4, 20.2 GB) runs on 1, 2 or 4 GPUs of 32 GB. It does not run on 3. seventy
-reads its text model and its vision tower (images).
+reads its text model and its vision tower (images; tested on 1, 2 and 4 GPUs).
 
 In the panel:
 
@@ -589,7 +590,8 @@ Image sizes and limits: [Images](docs/ADVANCED.md#images). Drafters, GGUF files 
 ## Run MiniCPM5
 
 `openbmb/MiniCPM5-15B-A2.5B` (BF16, 30 GB) runs on 2 to 4 GPUs of 32 GB. OpenBMB's GGUF files of the model run on one
-GPU. The DSpark drafter `openbmb/MiniCPM5-15B-A2.5B-DSpark` (0.9 GB) serves both.
+GPU. The DSpark drafter `openbmb/MiniCPM5-15B-A2.5B-DSpark` (0.9 GB) serves both (tested with BF16 and the GGUF
+Q4_K_M).
 
 In the panel:
 

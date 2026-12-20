@@ -104,7 +104,7 @@ These steps test a release wheel on a machine. The wheel and the tests must come
    ```
    uv venv --python 3.12 ~/seventy-test-env &&
    uv pip install --python ~/seventy-test-env --torch-backend=cu129 \
-     "seventy[test,reference] @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl"
+     "seventy[test,reference] @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
    ```
 
    From a wheel file:
@@ -112,13 +112,13 @@ These steps test a release wheel on a machine. The wheel and the tests must come
    ```
    uv venv --python 3.12 ~/seventy-test-env &&
    uv pip install --python ~/seventy-test-env --torch-backend=cu129 \
-     "seventy[test,reference] @ file:///path/to/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl"
+     "seventy[test,reference] @ file:///path/to/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
    ```
 
 2. Get the tests of the same release:
 
    ```
-   git clone --depth 1 --branch v2.0.0 https://github.com/Ruleryak/seventy.git seventy-src
+   git clone --depth 1 --branch v2.0.1 https://github.com/Ruleryak/seventy.git seventy-src
    ```
 
 3. Install `objdump` for the tests of the kernel library. It is in the binutils package. On Ubuntu or Debian:
@@ -308,8 +308,8 @@ four runs of each cell, with the four tasks and the fixed sampling seeds of the 
 model's own sampling settings; about an hour on 4 GPUs):
 
 ```
-.venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.0 --key 27b \
-  --out bench/results/2.0.0-27b.json
+.venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.1 --key 27b \
+  --out bench/results/2.0.1-27b.json
 ```
 
 To measure longer contexts too, give the context lengths. The sweep does not measure a cell whose streams do not fit
@@ -318,7 +318,7 @@ under `omitted`. The charts extend the context axis past 256K when a context is 
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --contexts 2000,32000,100000,128000,192000,256000 \
-  --release 2.0.0 --key 27b --out bench/results/2.0.0-27b.json
+  --release 2.0.1 --key 27b --out bench/results/2.0.1-27b.json
 ```
 
 To make the README charts again (light and dark) from the newest results file of each model:
