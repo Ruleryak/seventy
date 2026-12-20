@@ -194,9 +194,12 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
     if gguf:
         raw = {k: v for k, v in raw.items() if k != "quantization_config"}
     cfg = None
+    load_reasons: list[str] = []
     if family is not None and drafter_method(raw) is None:
         try:
             cfg = load_config(p)
+        except UnsupportedModel as e:
+            load_reasons = list(e.reasons)
         except (OSError, ValueError, KeyError):
             cfg = None
     size = checkpoint_bytes(p)
@@ -214,6 +217,10 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["experts"] = cfg.text.num_experts if cfg.text.is_moe else 0
         info.details["offload"] = can_offload(cfg, p)
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
+    extra = [r for r in load_reasons if r not in info.reasons]
+    if extra:
+        info.ok = False
+        info.reasons = list(info.reasons) + extra
     missing = missing_files(p)
     if missing:
         info.ok = False

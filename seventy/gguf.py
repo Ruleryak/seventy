@@ -256,6 +256,15 @@ def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
     return first + [f for f in main if f not in first], mtp
 
 
+def model_architecture(path: str | Path) -> str | None:
+    """The general.architecture of the first model file of a GGUF folder (model_files), or None without one."""
+    try:
+        main, _ = model_files(path)
+        return header(main[0]).metadata.get("general.architecture") if main else None
+    except (OSError, ValueError):
+        return None
+
+
 def config_overrides(path: str | Path) -> dict:
     """The text config values that a GGUF model's metadata sets over the config.json of its Hugging Face model: the
     count of routed experts and of experts per token (an expert-pruned model, such as ISTA-DASLab's Coder release of

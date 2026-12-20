@@ -433,7 +433,9 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     context with YaRN by this factor over the checkpoint's original length (see parse_config). In a GGUF folder
     (GGUF files and no safetensors) the config.json comes from the Hugging Face model, so its quantization_config
     (of that model's files) does not apply, the GGUF metadata sets the expert counts (gguf.config_overrides), and the
-    vision tower comes from the folder's vision projector file (mmproj-*.gguf; without one, the model has none).
+    vision tower comes from the folder's vision projector file (mmproj-*.gguf; without one, the model has none). A
+    GGUF architecture that the config.json's family does not read (the early "inkling2" files) raises
+    UnsupportedModel.
     loop: (loop adapter file or folder, passes) for recurrent depth (loop_spec)."""
     from . import families
 
@@ -444,8 +446,13 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
                 if is_gguf_folder(path) else "")
         raise UnsupportedModel([f"no config.json in {path}{hint}"])
     if is_gguf_folder(path):
-        from .gguf import config_overrides, vision_file
+        from .gguf import config_overrides, model_architecture, vision_file
 
+        family = families.for_raw(raw)
+        arch = model_architecture(path)
+        if family is not None and arch is not None and arch not in family.gguf_architectures:
+            raise UnsupportedModel([f"the GGUF file's architecture {arch!r} is not one that seventy reads for "
+                                    f"{family.display_name} models ({', '.join(family.gguf_architectures) or 'none'})"])
         raw.pop("quantization_config", None)
         if vision_file(path) is None:
             raw["language_model_only"] = True

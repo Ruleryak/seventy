@@ -2,6 +2,7 @@
 the CPU dequantization of known blocks, the GPU dequantization of every format against the CPU one, and the
 grouped expert product of the decode path against dense products."""
 
+import json
 import struct
 
 import numpy as np
@@ -403,6 +404,21 @@ def test_a_drafter_file_beside_the_model_is_not_a_model_file(tmp_path):
     (tmp_path / "MiniCPM5-DSpark.gguf").rename(draft / "MiniCPM5-DSpark.gguf")
     reasons = memory.drafter_problems(None, draft)
     assert len(reasons) == 1 and "safetensors" in reasons[0]
+
+
+def test_a_gguf_file_of_an_architecture_that_the_family_does_not_read_is_refused_before_loading(tmp_path):
+    """AtomicChat's Inkling-2-Mini Q4_K_M and Q5_K_M are of the early "inkling2" GGUF architecture: with Inkling 2
+    Mini's config.json, load_config (the engine's check before loading, the plan, the panel's folder check) refuses
+    the folder and names the architecture that seventy reads, instead of a failure while the weights load."""
+    from seventy.config import UnsupportedModel, load_config
+
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Inkling2LoopForConditionalGeneration"],
+                                                      "model_type": "inkling2_loop"}))
+    write_gguf(tmp_path / "Inkling-2-Mini-Q4_K_M.gguf", {"general.architecture": "inkling2"},
+               [("blk.0.attn_norm.weight", (4,), "F32", np.ones(4, np.float32).tobytes())])
+    assert gguf.model_architecture(tmp_path) == "inkling2"
+    with pytest.raises(UnsupportedModel, match="'inkling2' is not one that seventy reads.*inkling2_loop"):
+        load_config(tmp_path)
 
 
 def test_checkpoint_reads_the_vision_projector_file(tmp_path):
