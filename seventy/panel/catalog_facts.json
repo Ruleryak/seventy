@@ -650,6 +650,36 @@
    "use_cache": true,
    "vocab_size": 130560
   },
+  "openbmb/MiniCPM5-2B": {
+   "_name_or_path": "openbmb/MiniCPM5-2B",
+   "architectures": [
+    "LlamaForCausalLM"
+   ],
+   "bos_token_id": 0,
+   "eos_token_id": [
+    1,
+    130073
+   ],
+   "head_dim": 128,
+   "hidden_act": "silu",
+   "hidden_size": 2048,
+   "initializer_range": 0.02,
+   "intermediate_size": 6144,
+   "max_position_embeddings": 131072,
+   "model_type": "llama",
+   "num_attention_heads": 16,
+   "num_hidden_layers": 42,
+   "num_key_value_heads": 2,
+   "pad_token_id": 1,
+   "rms_norm_eps": 1e-06,
+   "rope_scaling": null,
+   "rope_theta": 5000000,
+   "tie_word_embeddings": false,
+   "torch_dtype": "bfloat16",
+   "transformers_version": "5.6.2",
+   "use_cache": true,
+   "vocab_size": 130560
+  },
   "thinkingmachines/Inkling-2-Mini": {
    "architectures": [
     "Inkling2LoopForConditionalGeneration"
@@ -775,16 +805,19 @@
   },
   "inkling-2-mini": {
    "config": "thinkingmachines/Inkling-2-Mini",
-   "gpu_size": 18889506912
+   "gpu_size": 23475480672
   },
   "inkling-2-mini-nvfp4": {
-   "config": "thinkingmachines/Inkling-2-Mini"
+   "config": "thinkingmachines/Inkling-2-Mini",
+   "gpu_size": 19047157760
   },
   "inkling-2-mini-q4": {
-   "config": "thinkingmachines/Inkling-2-Mini"
+   "config": "thinkingmachines/Inkling-2-Mini",
+   "gpu_size": 19048954880
   },
   "inkling-2-mini-q4km": {
-   "config": "thinkingmachines/Inkling-2-Mini"
+   "config": "thinkingmachines/Inkling-2-Mini",
+   "gpu_size": 19241041920
   },
   "minicpm5-15b": {
    "config": "openbmb/MiniCPM5-15B-A2.5B",
@@ -799,11 +832,16 @@
    "gpu_size": 15664525760
   },
   "minicpm5-1b-q8": {
-   "config": "openbmb/MiniCPM5-1B"
+   "config": "openbmb/MiniCPM5-1B",
+   "gpu_size": 935169024
+  },
+  "minicpm5-2b-q8": {
+   "config": "openbmb/MiniCPM5-2B",
+   "gpu_size": 2390118400
   },
   "nano": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 59951351310
+   "gpu_size": 63290582542
   },
   "nano-mxfp4": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview"

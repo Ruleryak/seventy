@@ -63,6 +63,19 @@ def test_every_catalog_entry_has_a_tab_a_model_and_a_label():
     assert {r["model"] for r in models.RECOMMENDED_DRAFTERS} <= {r["model"] for r in models.RECOMMENDED}
 
 
+def test_every_build_of_the_new_families_has_shipped_facts():
+    """Every recommended build of Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 has GPU columns before a download (the
+    facts of catalog_facts.json, made by make_catalog_facts.py; MiniCPM5-2B had none): on four 32 GB GPUs each GGUF
+    build of Inkling 2 Mini and MiniCPM5 fits one GPU (tight: less than the full context)."""
+    for r in models.RECOMMENDED:
+        if r["tab"] not in ("nano", "inkling", "minicpm5"):
+            continue
+        rows = models.catalog_rows(r, 32 << 30, 4)
+        assert rows is not None, r["key"]
+        if r["tab"] != "nano" and r["variant"]:
+            assert rows[0]["state"] in ("yes", "tight"), (r["key"], rows[0])
+
+
 def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_entry(monkeypatch, tmp_path):
     """openbmb's MiniCPM5-2B GGUF card names no base model: the check reads the configuration of the base model
     that its catalog entry names."""
