@@ -1,0 +1,147 @@
+"""The latent MoE layer of Mistral 5 Nano with routed experts in GGUF blocks (seventy/model/latent_moe.py, the
+requantized GGUF builds such as unsloth's UD files) against the FP32 reference of the dequantized blocks: every type
+of the exact GGUF kernel and one of the FP32 GGUF kernel, decode and prefill, a different type per projection,
+expert-parallel ranks, experts in host memory and CUDA graphs."""
+
+import numpy as np
+import pytest
+import torch
+
+from seventy import gguf
+from seventy.model import latent_moe as lm
+from seventy.model import moe
+from seventy.ops import kernels_available
+from seventy.parallel import Parallel
+
+from test_gguf import random_blocks
+from test_latent_moe_layer import DictCheckpoint, random_layer
+
+pytestmark = pytest.mark.gpu
+if not (torch.cuda.is_available() and kernels_available()):
+    pytestmark = [pytestmark, pytest.mark.skip(reason="needs a CUDA GPU and the kernel library")]
+
+SPEC = lm.LatentMoESpec(hidden=256, latent=256, experts=16, top_k=4, expert_hidden=512, shared_hidden=256,
+                        routed_scale=3.16, clamp=16.0, eps=1e-5)
+EXACT = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS",
+         "IQ3_S", "IQ4_XS", "IQ4_NL", "MXFP4"]
+
+
+class GGUFExpertCheckpoint(DictCheckpoint):
+    """DictCheckpoint with the routed experts of one layer in random GGUF blocks (the expert reading methods of
+    seventy.gguf_nemochonk.NemoChonkGGUF)."""
+
+    def __init__(self, tensors, kinds: dict[str, str], seed: int):
+        super().__init__(tensors)
+        self.blocks = {}
+        for i, (proj, (n, k)) in enumerate((("w1", (SPEC.expert_hidden, SPEC.latent)),
+                                            ("w2", (SPEC.latent, SPEC.expert_hidden)))):
+            kind = kinds[proj]
+            values, _ = gguf.BLOCKS[kind]
+            raw = random_blocks(kind, SPEC.experts * n * (k // values), seed + i).reshape(SPEC.experts, n, -1)
+            self.blocks[proj] = (raw, kind, k)
+
+    def expert_kind(self, prefix, proj):
+        return self.blocks[proj][1]
+
+    def gguf_experts(self, prefix, proj, e0, e1):
+        raw, kind, k = self.blocks[proj]
+        return np.ascontiguousarray(raw[e0:e1]), kind, k
+
+    def dense(self, e: int, proj: str) -> torch.Tensor:
+        """FP32 weight of expert e (the CPU dequantization of its blocks)."""
+        raw, kind, k = self.blocks[proj]
+        return torch.from_numpy(gguf.dequantize(raw[e], kind).reshape(raw.shape[1], k))
+
+
+def _layer(kinds: dict[str, str], seed: int) -> tuple[dict, GGUFExpertCheckpoint]:
+    t = {n: v for n, v in random_layer(SPEC, seed).items() if ".experts." not in n}
+    return t, GGUFExpertCheckpoint(t, kinds, seed)
+
+
+def _inputs(tokens: int, seed: int):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(tokens, SPEC.hidden, generator=g).half(), torch.randn(tokens, SPEC.hidden, generator=g).half()
+
+
+def _reference(t: dict, ckpt: GGUFExpertCheckpoint, r, f) -> torch.Tensor:
+    return lm.reference(SPEC, lambda n: t[f"layers.0.{n}"], r, f, expert_weight=ckpt.dense)
+
+
+def _close(got, ref, rel=4e-3):
+    err = (got.float().cpu() - ref).abs().max().item()
+    assert err <= rel * ref.abs().max().item(), (err, ref.abs().max().item())
+
+
+@pytest.mark.parametrize("kind", EXACT + ["Q4_0"])
+@pytest.mark.parametrize("tokens", [1, 7, 100])
+def test_layer_with_gguf_experts_matches_reference(kind, tokens):
+    t, ckpt = _layer({"w1": kind, "w2": kind}, 11)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
+    assert layer.gguf is not None and layer.gguf_exact == (kind != "Q4_0")
+    r, f = _inputs(tokens, tokens)
+    _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
+
+
+@pytest.mark.parametrize("kinds", [("MXFP4", "IQ3_S"), ("IQ2_XXS", "IQ1_S"), ("Q4_K", "Q6_K"), ("MXFP4", "MXFP4")])
+@pytest.mark.parametrize("tokens", [3, 90])
+def test_a_type_per_projection(kinds, tokens):
+    t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 12)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
+    if kinds == ("MXFP4", "MXFP4"):
+        assert layer.gguf is None
+        return
+    r, f = _inputs(tokens, 2)
+    _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
+
+
+@pytest.mark.parametrize("size", [3, 4])
+@pytest.mark.parametrize("tokens", [5, 100])
+def test_expert_parallel_parts_add_up(size, tokens):
+    t, ckpt = _layer({"w1": "IQ2_XXS", "w2": "Q4_K"}, 13)
+    r, f = _inputs(tokens, 3)
+    ranks = [lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(rank=i, size=size), "cuda") for i in range(size)]
+    sums = sum(m.routed_sums(r.cuda()) for m in ranks)
+    out = sum(m.finish(m.normalize(sums), f.cuda()).float() for m in ranks)
+    _close(out, _reference(t, ckpt, r, f))
+
+
+@pytest.mark.parametrize("kind", ["IQ1_S", "Q4_K", "Q6_K"])
+def test_gguf_experts_in_host_memory(kind):
+    t, ckpt = _layer({"w1": kind, "w2": kind}, 14)
+    saved = moe.EXPERT_POOL
+    try:
+        moe.EXPERT_POOL = 4
+        layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+        assert layer.cache is not None and layer.gate_up.host is not None
+        r, f = _inputs(9, 5)
+        for _ in range(2):
+            _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
+        assert moe.link_prefill_stage([layer]) is not None
+        r2, f2 = _inputs(150, 6)
+        _close(layer(r2.cuda(), f2.cuda()), _reference(t, ckpt, r2, f2))
+    finally:
+        moe.EXPERT_POOL = saved
+
+
+def test_host_memory_needs_the_exact_kernel():
+    _, ckpt = _layer({"w1": "Q4_0", "w2": "Q4_0"}, 15)
+    with pytest.raises(ValueError, match="host memory"):
+        lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+
+
+def test_gguf_decode_runs_in_a_cuda_graph():
+    _, ckpt = _layer({"w1": "IQ2_XS", "w2": "IQ1_M"}, 16)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
+    r, f = (x.cuda() for x in _inputs(8, 8))
+    eager = layer(r, f)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        layer(r, f)
+    torch.cuda.current_stream().wait_stream(s)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = layer(r, f)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager)

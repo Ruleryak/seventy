@@ -11,9 +11,13 @@ changes these, and this module undoes them:
 - A_log is stored as -exp(A_log); the stream reads as sigmoid(read_logit), the writes as 2 sigmoid(write_logit), the
   retentions as the 3 x 3 matrix diag(1 - max_forget sigmoid(-retention_logit)): this module returns the logits whose
   values the model computes again (the stored values, up to FP32 rounding).
-- The routed experts of each block are one MXFP4 tensor in ggml's block_mxfp4 (an E8M0 scale byte, then byte j holds
-  value j in its low nibble and value j + 16 in its high one); the checkpoint keeps each expert's codes two per byte
-  (value 2i low, 2i + 1 high) and its scale bytes apart. The repacking is lossless.
+- The routed experts of each block are one tensor per projection. In the MXFP4 files (ggml-org's, the release's
+  bits) it is ggml's block_mxfp4 (an E8M0 scale byte, then byte j holds value j in its low nibble and value j + 16 in
+  its high one); the checkpoint keeps each expert's codes two per byte (value 2i low, 2i + 1 high) and its scale bytes
+  apart. The repacking is lossless. Requantized files (unsloth's UD files, K-quants, i-quants) hold other GGUF types,
+  often a different type per block and projection: gguf_experts gives their blocks as stored, for the GGUF expert
+  kernels of seventy.model.latent_moe.
+- A split model (-00001-of-0000n.gguf) is read from all its files (gguf.open_model).
 
 Block-quantized projections (Q8_0 and the other GGUF types) stay in their blocks for the GGUF kernels (gguf_part,
 rows in the checkpoint's order). The FP8 scales of the checkpoint (qscale_weight) are not in GGUF files.
@@ -27,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .gguf import BLOCKS, GGUFFile, Tensor, model_files
+from .gguf import BLOCKS, GGUFFile, Tensor, model_files, open_model
 
 ARCH = "nemochonk"
 MAX_FORGET = 0.1
@@ -255,12 +259,10 @@ class NemoChonkGGUF:
         main, mtp = model_files(path)
         if not main:
             raise ValueError(f"no GGUF model file in {path} (only MTP layers)")
-        if len(main) > 1:
-            raise ValueError(f"{path}: split GGUF models are not supported for {ARCH} yet")
-        g = GGUFFile(main[0])
-        self._setup(g.metadata, main[0])
-        self._add(g.tensors, "", len(self.blocks))
-        if not any(n.startswith(f"blk.{len(self.blocks)}.") for n in g.tensors):
+        metadata, tensors = open_model(main[0])
+        self._setup(metadata, main[0])
+        self._add(tensors, "", len(self.blocks))
+        if not any(n.startswith(f"blk.{len(self.blocks)}.") for n in tensors):
             for f in mtp[:1]:
                 self._add(GGUFFile(f).tensors, "mtp:", len(self.blocks), mtp_only=True)
         from .gguf import vision_file
@@ -455,6 +457,20 @@ class NemoChonkGGUF:
         self._experts[stem] = out
         return out
 
+    def expert_kind(self, prefix: str, proj: str) -> str:
+        """The GGUF type of the routed experts of a MoE projection (prefix: the sublayer, proj: "w1" or "w2")."""
+        return self.raw[self.experts_map[f"{prefix}.experts.{proj}"][0]].type
+
+    def gguf_experts(self, prefix: str, proj: str, e0: int, e1: int) -> tuple[np.ndarray, str, int]:
+        """Experts e0 .. e1 - 1 of a MoE projection in their GGUF blocks as stored: (uint8 [experts, rows, bytes per
+        row], the GGUF type, values per row). Row r of expert e is output r of W_e (w1: [expert hidden, latent], w2:
+        [latent, expert hidden]), as in the checkpoint."""
+        raw, _, count = self.experts_map[f"{prefix}.experts.{proj}"]
+        t = self.raw[raw]
+        values, rows = t.dims[0], t.dims[1]
+        data = np.asarray(t.data).reshape(count, rows, -1)
+        return np.ascontiguousarray(data[e0:e1]), t.type, values
+
     def mxfp4_experts(self, prefix: str, proj: str, e0: int, e1: int) -> StackedMxfp4:
         """Experts e0 .. e1 - 1 of a MoE projection (prefix: the sublayer, proj: "w1" or "w2"), unpacked from their
         GGUF blocks only (seventy.model.latent_moe.load_mxfp4_experts takes them)."""
@@ -480,6 +496,14 @@ class NemoChonkGGUF:
         return torch.from_numpy(np.array(self._value(name)))
 
     def shape(self, name: str) -> tuple[int, ...]:
+        """The checkpoint shape of a tensor; from the GGUF dimensions alone when the layout keeps them (no
+        dequantization)."""
+        entry = self.names_map.get(name)
+        if entry is not None and not entry[1].startswith("conv_"):
+            shape = self.raw[entry[0]].shape
+            while len(shape) > 1 and shape[0] == 1:
+                shape = shape[1:]
+            return tuple(shape)
         return tuple(self._value(name).shape)
 
     def rows(self, name: str, start: int, stop: int):

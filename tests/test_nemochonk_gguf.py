@@ -204,7 +204,7 @@ def test_the_panel_recommends_the_gguf_build(tmp_path):
 
     assert gguf.ARCHITECTURES["nemochonk"] == "NemoChonkForCausalLM"
     keys = [r["key"] for r in models.recommended([], tmp_path)]
-    assert "nano" in keys and "nano-mxfp4" in keys
+    assert {"nano", "nano-mxfp4", "nano-ud-q3", "nano-ud-iq2"} <= set(keys)
 
 
 def test_q8_0_blocks_keep_their_values():
@@ -239,3 +239,124 @@ def test_q8_0_blocks_keep_their_values():
     scale = blocks.abs().amax(-1, keepdim=True) / 127.0
     b = Fp8BlockWeight.from_q8_blocks((blocks / scale).round().to(torch.int8).view(33, 128), scale.squeeze(-1).half())
     assert torch.equal(a.wpk, b.wpk) and torch.equal(a.wex, b.wex) and torch.equal(a.col_scale, b.col_scale)
+
+
+def _tiny_nano(folder: Path, kinds: dict[str, str], split: bool, seed: int = 0) -> dict:
+    """A one-block nemochonk GGUF model (pattern "ME": a GDP mixer and a latent MoE) with random routed experts of
+    the GGUF types kinds ("w1", "w2"), in two files (-00001-of-00002, -00002-of-00002) when split. Returns the expert
+    blocks by projection (uint8 [experts, rows, bytes per row])."""
+    from seventy import gguf
+    from test_gguf import random_blocks, write_gguf
+
+    a = "nemochonk."
+    experts, latent, hidden = 4, 256, 512
+    meta = {"general.architecture": "nemochonk", a + "block_count": 1, a + "attention.head_count_kv": 0,
+            a + "feed_forward_length": 0, a + "expert_feed_forward_length": hidden, a + "ssm.group_count": 2,
+            a + "ssm.state_size": 8, a + "ssm.inner_size": 16, a + "ssm.time_step_rank": 2}
+    tensors, blocks = [], {}
+    for i, (proj, name, (n, k)) in enumerate((("w1", "ffn_up_exps", (hidden, latent)),
+                                              ("w2", "ffn_down_exps", (latent, hidden)))):
+        kind = kinds[proj]
+        values, _ = gguf.BLOCKS[kind]
+        raw = random_blocks(kind, experts * n * (k // values), seed + i).reshape(experts, n, -1)
+        blocks[proj] = raw
+        tensors.append((f"blk.0.{name}.weight", (k, n, experts), kind, raw.tobytes()))
+    tensors.append(("blk.0.ssm_norm.weight", (16,), "F32", np.ones(16, np.float32).tobytes()))
+    folder.mkdir(parents=True, exist_ok=True)
+    if split:
+        write_gguf(folder / "nano-00001-of-00002.gguf", {**meta, "split.count": 2}, tensors[:1])
+        write_gguf(folder / "nano-00002-of-00002.gguf", {"split.count": 2}, tensors[1:])
+    else:
+        write_gguf(folder / "nano.gguf", meta, tensors)
+    return blocks
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("kinds", [("IQ2_XXS", "IQ1_S"), ("MXFP4", "IQ3_S"), ("Q4_K", "Q6_K")])
+def test_requantized_experts_keep_their_blocks(tmp_path, split, kinds):
+    """The routed experts of a requantized build (a GGUF type per projection), also from a split model, come out of
+    gguf_experts as stored, per expert range, and they load as GGUF experts (gguf_expert_kinds)."""
+    from seventy import gguf
+    from seventy.model.latent_moe import gguf_expert_kinds
+
+    want = dict(zip(("w1", "w2"), kinds))
+    blocks = _tiny_nano(tmp_path / "m", want, split)
+    g = NemoChonkGGUF(tmp_path / "m")
+    for proj, kind in want.items():
+        assert g.expert_kind("layers.0", proj) == kind
+        rows, got_kind, k = g.gguf_experts("layers.0", proj, 1, 3)
+        assert got_kind == kind and k == (256 if proj == "w1" else 512)
+        assert np.array_equal(rows, blocks[proj][1:3])
+        dense = gguf.dequantize(rows[1], kind).reshape(rows.shape[1], k)
+        assert np.array_equal(dense, gguf.dequantize(blocks[proj][2], kind).reshape(-1, k))
+    assert gguf_expert_kinds(g, "layers.0") == want
+
+
+def test_mxfp4_experts_stay_on_the_mxfp4_path(tmp_path):
+    from seventy.model.latent_moe import gguf_expert_kinds
+
+    _tiny_nano(tmp_path / "m", {"w1": "MXFP4", "w2": "MXFP4"}, split=True)
+    g = NemoChonkGGUF(tmp_path / "m")
+    assert gguf_expert_kinds(g, "layers.0") is None
+    stack = g.mxfp4_experts("layers.0", "w1", 0, 4)
+    assert tuple(stack.packed.shape) == (4, 512, 128) and tuple(stack.scales.shape) == (4, 512, 8)
+
+
+def test_cpu_layer_with_gguf_experts_matches_reference():
+    """On the CPU the GGUF experts stay in their blocks and the layer runs its FP32 reference with the dequantized
+    weights (LatentMoE._dense_expert)."""
+    from seventy.model import latent_moe as lm
+    from seventy.parallel import Parallel
+    from test_latent_moe_gguf import SPEC, _inputs, _layer
+
+    t, ckpt = _layer({"w1": "IQ2_XS", "w2": "Q3_K"}, 21)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cpu")
+    assert layer.gguf is not None and not layer.gguf_exact
+    r, f = _inputs(5, 1)
+    got = layer(r.float(), f.float())
+    want = lm.reference(SPEC, lambda n: t[f"layers.0.{n}"], r, f, shared_fp8=False, expert_weight=ckpt.dense)
+    assert torch.allclose(got, want, rtol=1e-4, atol=1e-4 * want.abs().max().item())
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.model
+def test_first_blocks_of_a_requantized_build_follow_the_fp32_reference():
+    """The first blocks of a requantized GGUF build (SEVENTY_TEST_NANO_UD_DIR: a folder with the model file of, for
+    example, unsloth's UD-IQ2_XXS, params.json and tekken.json) on one GPU in FP16 (experts on the exact GGUF kernel,
+    the projections and the output head in their GGUF blocks) against the FP32 reference of the same dequantized
+    values (tests/nemochonk_reference.py over the GGUF folder): logits within 2 % of their largest value, the same
+    token where the reference's two best logits are clearly apart."""
+    import nemochonk_reference as ref
+
+    from seventy.config import load_config
+    from seventy.engine.cache import ModelCache
+    from seventy.engine.step import SequenceChunk, StepInput
+    from seventy.model.nemochonk import NemoChonkTextModel
+
+    folder = Path(os.environ.get("SEVENTY_TEST_NANO_UD_DIR", "/nonexistent"))
+    if not folder.is_dir():
+        pytest.skip("set SEVENTY_TEST_NANO_UD_DIR to a folder of a requantized Nano GGUF build")
+    blocks = int(os.environ.get("SEVENTY_TEST_NANO_BLOCKS", "6"))
+    prompt = [1, 1784, 6233, 1394, 1032, 1050, 1395, 1032, 1052, 1046, 1531, 5765, 13573, 1307, 1278, 1838, 1307]
+    dev = torch.device("cuda")
+    cfg = load_config(folder)
+    with NemoChonkGGUF(folder) as ckpt:
+        kinds = {ckpt.expert_kind(f"layers.{b.mixer_sublayer}", p) for b in ckpt.blocks[:blocks] if b.ffn == "E"
+                 for p in ("w1", "w2")}
+        model = NemoChonkTextModel(cfg, ckpt, dev, torch.float16, layers=blocks)
+    cache = ModelCache(cfg.text, num_blocks=4, block_size=16, num_slots=2, dtype=torch.float16, device=dev)
+    step = StepInput.build([SequenceChunk(prompt, 0, [1, 2], 1, logits="all")], 16, dev)
+    got = model.forward(step, cache)[0].float().cpu()
+    del model, cache
+    torch.cuda.empty_cache()
+    oracle = ref.NemoChonkReference(folder, ref.Options(fp8_weights=False, threads=max(1, os.cpu_count() // 2)),
+                                    blocks=blocks)
+    want, _ = oracle.forward(prompt, ref.SequenceCache())
+    diff, scale = (got - want).abs().max().item(), want.abs().max().item()
+    print(f"\n{folder.name}, {blocks} blocks, expert types {sorted(kinds)}: max |logit diff| {diff:.4f} of {scale:.1f};"
+          f" argmax agree {(got.argmax(-1) == want.argmax(-1)).float().mean().item():.3f}")
+    assert diff < 0.02 * max(scale, 1.0)
+    top2 = want.topk(2, dim=-1).values
+    clear = (top2[:, 0] - top2[:, 1]) > 2 * diff
+    assert torch.equal(got.argmax(-1)[clear], want.argmax(-1)[clear])
