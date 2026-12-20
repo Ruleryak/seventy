@@ -213,3 +213,14 @@ def test_mtp_input_norm_per_architecture(qwen4_path, flash_next_path):
     """The MTP layer of Qwen4 MoE models takes one norm over all its input streams; Flash-Next one per stream."""
     assert load_config(qwen4_path).text.exp.mtp_full_norm
     assert not load_config(flash_next_path).text.exp.mtp_full_norm
+
+
+def test_an_awq_checkpoint_is_refused_with_the_formats_that_seventy_reads():
+    """An AWQ checkpoint (openbmb/MiniCPM5-15B-A2.5B-GPTQ: quant_method awq, version gemm) is refused, and the reason
+    names the formats that seventy reads, GGUF files among them."""
+    from seventy.config import _parse_quant
+
+    reasons: list[str] = []
+    quant = _parse_quant({"quant_method": "awq", "format": "gemm", "bits": 4, "group_size": 128}, "float16", reasons)
+    assert quant.method == "unsupported"
+    assert reasons[0].startswith("quantization awq (gemm) is not supported") and "GGUF" in reasons[0]

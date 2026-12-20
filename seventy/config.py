@@ -761,7 +761,9 @@ def _parse_quant(raw: dict | None, dtype: str | None, reasons: list[str]) -> Qua
         return QuantConfig(method="fp8", block=int(block[0]) if block else 0,
                            ignore=tuple(raw.get("modules_to_not_convert") or ()))
     if method != "compressed-tensors" or fmt != "nvfp4-pack-quantized":
-        reasons.append(f"quantization {method}/{fmt} is not supported (only compressed-tensors nvfp4-pack-quantized)")
+        reasons.append(f"quantization {method}{f' ({fmt})' if fmt else ''} is not supported: seventy reads BF16 and "
+                       f"FP16 weights, ModelOpt NVFP4, FP8 and MXFP8, compressed-tensors NVFP4 (nvfp4-pack-quantized), "
+                       f"block-scaled FP8 and GGUF files")
         return QuantConfig(method="unsupported")
     group_size = 0
     for name, group in (raw.get("config_groups") or {}).items():
