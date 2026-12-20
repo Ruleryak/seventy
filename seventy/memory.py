@@ -548,15 +548,21 @@ def _tensor_bytes(path: str | Path, keep) -> int:
 
 
 @functools.lru_cache(maxsize=4096)
-def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...]:
-    """(tensor name, bytes) of one safetensors file, from its header; cached by path, size and time of change."""
+def _shard_meta(path: str, size: int, mtime: int) -> tuple[tuple[str, str, int, int], ...]:
+    """(tensor name, dtype, dimensions, bytes) of one safetensors file, from its header; cached by path, size and time
+    of change."""
     import struct
 
     with open(path, "rb") as fh:
         n = struct.unpack("<Q", fh.read(8))[0]
         header = json.loads(fh.read(n))
-    return tuple((name, m["data_offsets"][1] - m["data_offsets"][0]) for name, m in header.items()
-                 if name != "__metadata__")
+    return tuple((name, m["dtype"], len(m["shape"]), m["data_offsets"][1] - m["data_offsets"][0])
+                 for name, m in header.items() if name != "__metadata__")
+
+
+def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...]:
+    """(tensor name, bytes) of one safetensors file (_shard_meta)."""
+    return tuple((name, nbytes) for name, _, _, nbytes in _shard_meta(path, size, mtime))
 
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
@@ -711,6 +717,19 @@ def fp8_growth_of(sizes: dict[str, int]) -> int:
     return sum(sizes.get(name[: -len(suffix)], 0) - b for name, b in sizes.items() if name.endswith(suffix))
 
 
+def mxfp8_stack_growth_of(meta: dict[str, tuple[str, int, int]]) -> int:
+    """Bytes that the GPUs hold beyond the files for stacked MXFP8 experts, from (dtype, dimensions, bytes) of each
+    tensor (name: tuple): an F8_E4M3 tensor of three dimensions with a U8 <name>_scale and no <name>_amax (the MXFP8
+    expert layers of Inkling 2 Mini). The engine keeps these experts in FP16, at two bytes a value, and not their
+    scales (moe.Inkling2MoE)."""
+    out = 0
+    for name, (dtype, dims, nbytes) in meta.items():
+        scale = meta.get(f"{name}_scale")
+        if dtype == "F8_E4M3" and dims == 3 and scale and scale[0] == "U8" and f"{name}_amax" not in meta:
+            out += nbytes - scale[2]
+    return out
+
+
 def expert_pool() -> int:
     """GPU slots per MoE layer and GPU for offloaded experts (the expert cache, seventy/model/moe.py), out of the GPU
     share of --expert-offload: SEVENTY_EXPERT_POOL, default 8."""
@@ -836,22 +855,24 @@ def gguf_gpu_bytes(tensors) -> tuple[int, int]:
 
 def fp8_growth(path: str | Path) -> int:
     """Bytes that the GPUs hold beyond the files for the block-scaled FP8 weights of a checkpoint (the weights with a
-    weight_scale_inv tensor): the engine keeps these weights in FP16, at two bytes a value, and not their scales."""
-    sizes: dict[str, int] = {}
+    weight_scale_inv tensor) and its stacked MXFP8 experts (mxfp8_stack_growth_of): the engine keeps these weights in
+    FP16, at two bytes a value, and not their scales."""
+    meta: dict[str, tuple[str, int, int]] = {}
     for f in _shard_files(Path(path)):
         try:
             st = f.stat()
-            sizes.update(_shard_sizes(str(f), st.st_size, st.st_mtime_ns))
-        except (OSError, ValueError):
+            meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes
+                         in _shard_meta(str(f), st.st_size, st.st_mtime_ns)})
+        except (OSError, ValueError, KeyError):
             continue
-    return fp8_growth_of(sizes)
+    return fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
 
 
 def checkpoint_bytes(path: str | Path) -> int:
     """Total size of a checkpoint's safetensors files (the files of its index, which may be in a subfolder), less
-    the tensors that stay in host memory (host_table_bytes), plus the growth of block-scaled FP8 weights to FP16
-    (fp8_growth). A GGUF folder: what gguf_gpu_bytes counts on the GPUs for its model files (not a separate MTP
-    file)."""
+    the tensors that stay in host memory (host_table_bytes), plus the growth of block-scaled FP8 weights and stacked
+    MXFP8 experts to FP16 (fp8_growth). A GGUF folder: what gguf_gpu_bytes counts on the GPUs for its model files
+    (not a separate MTP file)."""
     files = _shard_files(Path(path))
     if not files and any(Path(path).glob("*.gguf")):
         from .gguf import header, model_files, vision_file

@@ -595,6 +595,18 @@ def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, p
     assert 0.85 * engine_tokens <= p["kv_tokens"] <= engine_tokens
 
 
+def test_the_inkling_estimate_without_a_probe_counts_its_mxfp8_experts_in_fp16(tmp_path):
+    """Before a probe, the plan's weights of Inkling 2 Mini on one GPU come from the checkpoint's files with the MXFP8
+    experts of layers 20 to 23 at two bytes a value, as the engine keeps them: within 0.5 GiB of the weights that the
+    probe measured (INKLING_PROBE_1, without the vision tower). The file sizes alone are 3.9 GiB short."""
+    model = str(snapshot(INKLING))
+    p = planner.plan(Settings(model=model, gpus=[0], vision=False), fake_inventory(mem=32 << 30),
+                     planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    measured, _ = memory.probe_weights(INKLING_PROBE_1, 0.0, False, False, None)
+    assert p["errors"] == [] and p["weights_source"] == "estimate"
+    assert abs(p["weights"] - measured) < 0.5 * 2**30
+
+
 def test_inkling_with_its_drafter_and_no_host_tier_fits_one_gpu_with_fewer_cache_entries(tmp_path):
     """Inkling 2 Mini with its DFlash2 drafter on one GPU without the host tier (the probe's weights): three cache
     entries per stream leave no room for the KV cache, so the plan keeps fewer, as the engine does, instead of
