@@ -27,6 +27,7 @@ THREADS = os.environ.get("SEVENTY_CPU_EXPERT_THREADS", "")
 """SEVENTY_CPU_EXPERT_THREADS=N: workers per NUMA node (default: one per physical core of the node)."""
 TYPE_IDS = {name: tid for tid, name in TYPE_NAMES.items()}
 MXFP4_BLOCK = 17
+MAX_TOKENS = 64
 
 _lib: ctypes.CDLL | None = None
 _cudart: ctypes.CDLL | None = None
@@ -110,7 +111,8 @@ def mxfp4_to_ggml(packed: torch.Tensor, scales: torch.Tensor) -> np.ndarray:
 class CpuExpertLayer:
     """One MoE layer's experts in host memory (the C++ store), and its decode step."""
 
-    def __init__(self, up_type: str, down_type: str, experts: int, latent: int, hidden: int, clamp: float):
+    def __init__(self, up_type: str, down_type: str, experts: int, latent: int, hidden: int, clamp: float,
+                 device: torch.device | None = None, top_k: int = 16):
         start()
         self.lib = _library()
         self.latent, self.hidden, self.experts = latent, hidden, experts
@@ -120,6 +122,12 @@ class CpuExpertLayer:
             raise RuntimeError(f"cannot place {experts} experts of {up_type}/{down_type} in host memory")
         self.held: list[int] = []
         self._jobs: dict = {}
+        self._buffers = None
+        if device is not None and torch.device(device).type == "cuda":
+            rows, picks = MAX_TOKENS, MAX_TOKENS * top_k
+            self._buffers = (pinned.empty((rows * latent,), torch.float16), pinned.empty((picks,), torch.int32),
+                             pinned.empty((picks,), torch.float32), pinned.empty((rows * latent,), torch.float32),
+                             torch.empty(rows * latent, dtype=torch.float32, device=device))
 
     def load(self, e: int, up_rows: np.ndarray, down_rows: np.ndarray) -> None:
         """Copy expert e from its GGUF rows: up uint8 [hidden, bytes], down uint8 [latent, bytes]."""
@@ -142,8 +150,8 @@ class CpuExpertLayer:
 
     def step(self, latent: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """y FP32 [tokens, latent] on the GPU of latent's device, in stream order: copies to pinned buffers, the CPU
-        experts as a CUDA host function, the copy back. Works in CUDA graph capture (the buffers stay fixed per
-        token count)."""
+        experts as a CUDA host function, the copy back. Works in CUDA graph capture: the buffers (made with the
+        layer, up to MAX_TOKENS tokens) are shared by all token counts, and the steps of one layer never overlap."""
         t, k = ids.shape
         job = self._jobs.get((t, k))
         if job is None:
@@ -161,11 +169,11 @@ class CpuExpertLayer:
         return y_d
 
     def _new_job(self, t: int, k: int, device: torch.device):
-        lat_h = pinned.empty((t, self.latent), torch.float16)
-        ids_h = pinned.empty((t, k), torch.int32)
-        w_h = pinned.empty((t, k), torch.float32)
-        y_h = pinned.empty((t, self.latent), torch.float32)
-        y_d = torch.empty(t, self.latent, dtype=torch.float32, device=device)
+        if self._buffers is None or t > MAX_TOKENS or t * k > self._buffers[1].numel():
+            raise ValueError(f"CPU experts: {t} tokens of {k} picks do not fit the step buffers")
+        lat, ids, wts, yh, yd = self._buffers
+        lat_h, ids_h, w_h = lat[: t * self.latent].view(t, self.latent), ids[: t * k].view(t, k), wts[: t * k].view(t, k)
+        y_h, y_d = yh[: t * self.latent].view(t, self.latent), yd[: t * self.latent].view(t, self.latent)
         args = _HostJob(self.id, t, k, lat_h.data_ptr(), ids_h.data_ptr(), w_h.data_ptr(), y_h.data_ptr())
         job = (lat_h, ids_h, w_h, y_h, y_d, args)
         self._jobs[(t, k)] = job

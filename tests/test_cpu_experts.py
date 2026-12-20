@@ -110,3 +110,32 @@ def test_real_nano_experts_match_the_reference():
                 want[i] += float(weights[i, j]) * (down_f[e] @ h)
     err = (got - want).norm() / want.norm()
     assert err < 3e-2, f"{up_t.type}/{down_t.type}: relative error {err:.3e}"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_step_in_a_cuda_graph_matches_run():
+    rng = np.random.default_rng(5)
+    experts, k = 6, 4
+    dev = torch.device("cuda")
+    layer = cpu_experts.CpuExpertLayer("Q8_0", "Q8_0", experts, LATENT, HIDDEN, 0.0, device=dev, top_k=k)
+    for e in range(experts):
+        layer.load(e, q8_0_rows(rng, HIDDEN, LATENT), q8_0_rows(rng, LATENT, HIDDEN))
+    gen = torch.Generator().manual_seed(6)
+    lat = (torch.randn(2, LATENT, generator=gen) * 0.5).half()
+    ids = torch.stack([torch.randperm(experts, generator=gen)[:k] for _ in range(2)]).int()
+    weights = torch.rand(2, k, generator=gen)
+    want = layer.run(lat, ids, weights)
+    lat_d, ids_d, w_d = lat.to(dev), ids.to(dev), weights.to(dev)
+    eager = layer.step(lat_d, ids_d, w_d).clone()
+    torch.cuda.synchronize()
+    assert torch.equal(eager.cpu(), want)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = layer.step(lat_d, ids_d, w_d)
+    lat_d.copy_(lat_d.flip(0))
+    ids_d.copy_(ids_d.flip(0))
+    w_d.copy_(w_d.flip(0))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.allclose(out.cpu(), want.flip(0), rtol=1e-5, atol=1e-6)
