@@ -54,6 +54,7 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
         torch.cuda.empty_cache()
 
 
+@pytest.mark.gpu
 @pytest.mark.model
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_probe_of_inkling_moves_only_the_nvfp4_experts():
