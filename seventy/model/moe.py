@@ -976,6 +976,7 @@ class Inkling2MoE:
         order = torch.cat((torch.arange(0, two, 2), torch.arange(1, two, 2)))
         stacks = []
         self.gguf = {}
+        self.exact_kernel: dict[str, bool] = {}
         self.interleaved = False
         fast = self.device.type == "cuda" and dtype == torch.float16 and not keep_dense
         if hasattr(ckpt, "experts"):
@@ -1061,6 +1062,7 @@ class Inkling2MoE:
                 elif exact and kind in kernels.GGUF_PLANAR:
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf[which] = (w, kind, k)
+                self.exact_kernel[which] = kernels.gguf_gemv_fits(kind, k)
                 out.append(ExpertStack())
             else:
                 values = np.stack([gguf.dequantize(rows[e], t.type).reshape(n, k) for e in range(local)])
@@ -1135,11 +1137,9 @@ class Inkling2MoE:
         return (self.gate_up if which == "gate_up" else self.down).n
 
     def _exact(self, which: str) -> bool:
-        """Whether the exact GGUF kernels (gguf_gemv, gguf_moe_gemm) take the GGUF experts of a projection."""
-        from ..ops import kernels
-
-        _, kind, k = self.gguf[which]
-        return kernels.gguf_gemv_fits(kind, k)
+        """Whether the exact GGUF kernels (gguf_gemv, gguf_moe_gemm) take the GGUF experts of a projection (found at
+        load, exact_kernel)."""
+        return self.exact_kernel[which]
 
     def _project(self, which: str, x: torch.Tensor, row_div: int, plan: tuple, per: int, out: torch.Tensor,
                  pair_weight: torch.Tensor | None = None, compact: int = 0) -> None:
