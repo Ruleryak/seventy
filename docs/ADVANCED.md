@@ -511,7 +511,8 @@ IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4 (the `MXFP4_MOE` variants), NVFP4 (
 F16 and BF16.
 
 - The weights stay in their GGUF blocks, so they take about the size of the files on the GPUs. A block-quantized
-  embedding table stays in host memory. `--expert-offload` works as with NVFP4 experts.
+  embedding table stays in host memory. Inkling 2 Mini keeps its embedding table and its output head in FP16 on the
+  GPU (about 1.2 GB more than the file). `--expert-offload` works as with NVFP4 experts.
 - `--draft-model mtp` uses the MTP layer in the model file if it has one (for example unsloth's 27B files and
   empero-ai's 35B-A3B files), else an MTP file (`mtp-*.gguf`) in the same folder or in its `MTP` subfolder.
 - Images (and the videos of Qwen models) need llama.cpp's vision projector file (`mmproj-*.gguf`) in the model
