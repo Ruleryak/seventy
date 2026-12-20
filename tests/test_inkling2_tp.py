@@ -64,13 +64,13 @@ def run_rank(rank, size, port, path, queue):
     lens = [len(p) - DECODE for p in PROMPTS]
     step = StepInput.build([SequenceChunk(p[:n], 0, t, s + 1, logits="all")
                             for s, (p, n, t) in enumerate(zip(PROMPTS, lens, tables))], bs, dev)
-    rows = [model.forward(step, cache)[0].float().cpu()]
+    rows = [model.forward(step, cache)[0]]
     for i in range(DECODE):
         step = StepInput.build([SequenceChunk([p[n + i]], n + i, t, s + 1)
                                 for s, (p, n, t) in enumerate(zip(PROMPTS, lens, tables))], bs, dev)
-        rows.append(model.forward(step, cache)[0].float().cpu())
+        rows.append(model.forward(step, cache)[0])
     if rank == 0:
-        queue.put(torch.cat(rows).numpy())
+        queue.put(torch.cat([r.float().cpu() for r in rows]).numpy())
     if size > 1:
         distributed.shutdown()
 
