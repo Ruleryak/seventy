@@ -279,6 +279,7 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_MTP_HEAD` | `fp16` | MTP drafters: the drafts read the FP16 output head (not its NVFP4 copy) |
 | `SEVENTY_MXFP4_SCALES` | `0` | Mistral 5 Nano: the MXFP4 experts keep one scale per 16 values (3.54 MB instead of 3.34 MB per expert) |
 | `SEVENTY_DSA_SCORE_BLOCKS` | a number | Mistral 5 Nano: score blocks per SM of the sparse-attention select step (default `0`: as many as fit) |
+| `SEVENTY_DSA_SAMPLED` | `0` | Mistral 5 Nano: prefill selects the sparse-attention keys from the scores of all keys (not with the sampled threshold of `csrc/dsa_prefill.cu`; the same keys) |
 | `SEVENTY_INKLING_LOCAL_KV` | `kv` | Inkling 2: the rings of the local layers in the engine's KV format (not FP16) |
 | `SEVENTY_INKLING_DRAFT_WINDOW` | a number of tokens | Inkling 2: the positions that the global layer of the DSpark drafter reads (default 4096) |
 | `SEVENTY_MINICPM5_PACK_DENSE` | `0` | MiniCPM5: the dense FP16 weights of BF16 checkpoints on cuBLAS (not on the dense GEMM kernel) |

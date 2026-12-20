@@ -16,7 +16,8 @@ For the layer input x [T, 3072], the model computes the projections; this module
 - Attention: 16 query heads, one KV head of 256, softmax scale 1/16 over the selected keys, no sink, no gate.
 
 Kernels (csrc/dsa.cu): index_prep, kv_prep, select (decode, verify and prefill), attention (seventy_qsa_attention
-with seventy_dsa_combine). The indexer key cache is E4M3 bytes uint8 [slots, 128] (any shape with 128 values per
+with seventy_dsa_combine). Prefill kernel (csrc/dsa_prefill.cu): the sampled-threshold select, with the same
+selection as the general one. The indexer key cache is E4M3 bytes uint8 [slots, 128] (any shape with 128 values per
 slot) and one FP32 scale per slot; the KV cache is seventy's paged cache [blocks, block_size, 1, 256] (INT8 with FP32
 scales [blocks, block_size, 1], or FP16).
 """
@@ -53,6 +54,18 @@ MAX_GROUPS = 512
 """The most (sequence, group of 8 rows) pairs of one seventy_dsa_select call (kMaxGroups in csrc/dsa.cu): a prefill
 call of several sequences takes at most 8 * MAX_GROUPS / sequences rows per part."""
 """Candidates per row in prefill (with more, the row's last kernel reads all its scores again)."""
+SAMPLED = os.environ.get("SEVENTY_DSA_SAMPLED", "1") != "0"
+"""Prefill selections (select without a workspace) whose longest row sees more than SAMPLED_MIN keys take the
+sampled-threshold selector (seventy_dsa_select_sampled): the same positions without the scores of all keys
+(A/B variable SEVENTY_DSA_SAMPLED; 0: the full-score selector)."""
+SAMPLED_MIN = int(os.environ.get("SEVENTY_DSA_SAMPLED_MIN", "4096"))
+SAMPLED_CAP = 8192
+"""Candidates per row of the sampled-threshold selector; a row with more (or fewer than top) is selected again
+with the full-score selector."""
+SAMPLED_BYTES = 1 << 28
+"""The largest work buffers of one sampled-threshold select call; longer prefills select in parts of fewer rows."""
+SAMPLED_STATS = {"rows": 0, "again": 0}
+"""Rows that the sampled-threshold selector took, and rows of those that the full-score selector selected again."""
 
 
 def _stream(t: torch.Tensor) -> int:
@@ -298,6 +311,10 @@ def select(q8: torch.Tensor, w: torch.Tensor, idx_k: torch.Tensor, idx_s: torch.
         idx = torch.arange(top, dtype=torch.int32, device=q8.device)
         sel.copy_(torch.where(idx[None, :] < visible[:, None], idx[None, :], -1))
         return sel
+    if SAMPLED and longest > SAMPLED_MIN:
+        _select_sampled(sel, q8, w, idx_k, idx_s, block_tables, query_start_t, context_lens_t, block_size,
+                        max_rows_per_seq, longest, row0, top)
+        return sel
     cap = min(PREFILL_CAP, -(-longest // 32) * 32)
     row_bytes = 4 * longest + 8 * cap + 4 * 2048 + longest // 4 + 64
     per = max(8, min(rows, 4096, PREFILL_SCORE_BYTES // row_bytes // 8 * 8,
@@ -327,6 +344,47 @@ def _select(sel, q8, w, idx_k, idx_s, block_tables, query_start_t, context_lens_
         w.data_ptr(), idx_k.data_ptr(), idx_s.data_ptr(), bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(),
         context_lens_t.data_ptr(), num_seqs, max_rows_per_seq, row0, rows, top, block_size, SCORE_BLOCKS_PER_SM,
         collect_blocks, _stream(q8)))
+
+
+def _select_sampled(sel, q8, w, idx_k, idx_s, block_tables, query_start_t, context_lens_t, block_size,
+                    max_rows_per_seq, longest, row0, top) -> None:
+    """select for prefill rows with seventy_dsa_select_sampled, in parts of rows that fit SAMPLED_BYTES; the rows
+    that it flags (too few or too many candidates) go again through the full-score selector, one at a time."""
+    rows = q8.shape[0]
+    if q8.dtype != torch.float16 or not q8.is_contiguous() or w.dtype != torch.float32 or not w.is_contiguous():
+        raise ValueError("q8 must be contiguous FP16 and w contiguous FP32")
+    dev = q8.device
+    cap = max(top, SAMPLED_CAP)
+    sample_ld = -(-(longest // 16 + 2) // 4) * 4
+    per = max(1, min(rows, SAMPLED_BYTES // (4 * sample_ld + 8 * cap + 12)))
+    parts = list(range(0, rows, per))
+    keys = torch.empty(per, sample_ld, dtype=torch.int32, device=dev)
+    thr = torch.empty(per, dtype=torch.int32, device=dev)
+    counts = torch.empty(per, dtype=torch.int32, device=dev)
+    cand = torch.empty(per, cap, 2, dtype=torch.int32, device=dev)
+    failed = torch.empty(len(parts), per + 1, dtype=torch.int32, device=dev)
+    bt = block_tables.contiguous()
+    num_seqs = context_lens_t.numel()
+    for i, r0 in enumerate(parts):
+        r1 = min(rows, r0 + per)
+        check("dsa_select_sampled", lib().seventy_dsa_select_sampled(
+            sel[r0:r1].data_ptr(), sel.shape[1], keys.data_ptr(), sample_ld, thr.data_ptr(), counts.data_ptr(),
+            cand.data_ptr(), cap, failed[i].data_ptr(), q8[r0:r1].data_ptr(), w[r0:r1].data_ptr(), idx_k.data_ptr(),
+            idx_s.data_ptr(), bt.data_ptr(), bt.shape[1], query_start_t.data_ptr(), context_lens_t.data_ptr(),
+            num_seqs, min(max_rows_per_seq, r1 - r0), longest, row0 + r0, r1 - r0, top, block_size, _stream(q8)))
+    sizes = torch.tensor([min(rows, r0 + per) - r0 for r0 in parts], device=dev)
+    again = int(failed.gather(1, sizes[:, None]).sum())
+    SAMPLED_STATS["rows"] += rows
+    if again == 0:
+        return
+    SAMPLED_STATS["again"] += again
+    ws = SelectWorkspace(1, longest, dev, cap=min(PREFILL_CAP, -(-longest // 32) * 32))
+    for i, r0 in enumerate(parts):
+        flagged = failed[i, : int(sizes[i])].nonzero().flatten().tolist()
+        for r in flagged:
+            t = r0 + r
+            _select(sel[t : t + 1], q8[t : t + 1], w[t : t + 1], idx_k, idx_s, block_tables, query_start_t,
+                    context_lens_t, block_size, 1, ws, row0 + t, top)
 
 
 def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_scale: torch.Tensor | None,
