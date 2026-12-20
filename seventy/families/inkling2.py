@@ -191,14 +191,25 @@ class Inkling2Config:
 
 
 def tp_problems(ic: Inkling2Config, tp: int) -> list[str]:
-    """Why Inkling2TextModel cannot split over tp GPUs: the query heads, the KV heads and the experts of every layer
-    split evenly (a KV head stays whole on one GPU, with its query heads)."""
+    """Why Inkling2TextModel cannot split over tp GPUs: each GPU keeps whole KV heads with all their query heads
+    (split.head_split; uneven counts split into parts that differ by one head, as 3, 3 and 2 of 8 KV heads on 3 GPUs)
+    and at least one expert (split.balanced)."""
     out = []
-    for what, count in (("query heads", max(ic.num_heads, ic.swa_num_heads)),
-                        ("KV heads", min(ic.num_kv_heads, ic.swa_num_kv_heads)), ("experts", ic.num_experts)):
-        if count % tp:
-            out.append(f"{count} {what} do not split evenly over {tp} GPUs")
+    for what, count in (("KV heads", min(ic.num_kv_heads, ic.swa_num_kv_heads)), ("experts", ic.num_experts)):
+        if count < tp:
+            out.append(f"{count} {what} do not split over {tp} GPUs")
     return out
+
+
+def kv_heads_of_rank(ic: Inkling2Config, layer: int, tp: int, rank: int | None) -> int:
+    """The KV heads of a layer that a rank keeps (split.head_split), or with rank None the most that any rank keeps
+    (the size that plans the memory of every rank)."""
+    from ..split import head_split, max_head_split
+
+    heads, kv, _ = ic.heads(layer)
+    if rank is None:
+        return max_head_split(heads, kv, tp)[0]
+    return head_split(heads, kv, rank, tp).num_kv
 
 
 MAX_IMAGE_SIDE = 4096
@@ -313,7 +324,7 @@ class Inkling2Family(Family):
 
     def cache_layout(self, text, tp=1, rank=None, extra_attention_layers=(), kv_split=1, device_type="cuda"):
         """Per layer visit (module docstring): "local" (FP16 rings on CUDA) or "global" KV caches and the four
-        convolution histories."""
+        convolution histories, for the KV heads of the rank (kv_heads_of_rank; rank None: the fullest rank)."""
         ic = text.family_config
         lags = ic.conv_kernel - 1
         local_dtype = KV_FORMAT
@@ -323,8 +334,8 @@ class Inkling2Family(Family):
                   StateSpec("conv_mlp", (ic.hidden_size, lags), ACTIVATION, "window"))
         layers = []
         for layer, p in ic.visits():
-            _, kv, d = ic.heads(layer)
-            heads = -(-kv // tp)
+            d = ic.heads(layer)[2]
+            heads = kv_heads_of_rank(ic, layer, tp, rank)
             if ic.is_local(layer):
                 spec = KVSpec("local", heads, d, window=ic.window, dtype=local_dtype)
             else:
@@ -445,7 +456,7 @@ class Inkling2Family(Family):
                 "thinking": "effort", "preserve": False}
 
     def split_problems(self, cfg, tp: int) -> list[str]:
-        """tp_problems: the heads, KV heads and experts split evenly."""
+        """tp_problems: every GPU keeps whole KV heads and at least one expert."""
         return tp_problems(cfg.text.family_config, tp)
 
     def split_counts(self, cfg) -> list[tuple[str, int]]:

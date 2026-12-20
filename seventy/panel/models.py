@@ -801,7 +801,7 @@ RECOMMENDED = (
     {"key": "inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "Official (NVFP4)",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "thinkingmachines/Inkling-2-Mini", "variant": None, "size": 20.2e9,
-     "needs": "1 GPU of 32 GB, or 2 or 4 (not 3)",
+     "needs": "1 GPU of 32 GB, or 2 to 4 (faster)",
      "about": "Thinking Machines' NVFP4 checkpoint (ModelOpt), text and images; layers 6 to 17 run 3 times for each "
               "token; with its DSpark drafter (mtp.safetensors)"},
     {"key": "inkling-2-mini-q4", "tab": "inkling", "model": "Inkling 2 Mini", "label": "GGUF UD-Q4_K_XL",

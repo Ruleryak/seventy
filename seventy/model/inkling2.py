@@ -181,7 +181,9 @@ def _norm(ckpt: Checkpoint, name: str, device) -> torch.Tensor:
 
 class Inkling2Attention:
     """The attention of one layer (shared by its visits): the projections, the clips, the relative position bias, the
-    sinks and the output gate. The attention itself runs on the cache of the visit."""
+    sinks and the output gate. The attention itself runs on the cache of the visit. Tensor parallel: the rank keeps
+    the KV heads and computes the query heads of split.head_split (on 3 GPUs the 8 KV heads of Inkling 2 Mini split
+    3, 3 and 2, each with its 3 query heads); o_proj takes the columns of its own query heads."""
 
     def __init__(self, cfg: Inkling2Config, ckpt: Checkpoint, i: int, dtype, device, keep_dense: bool,
                  par: Parallel = SINGLE):
@@ -191,9 +193,10 @@ class Inkling2Attention:
         hq, hkv, self.d = cfg.heads(i)
         self.r = cfg.d_rel
         self.extent = cfg.window if self.local else cfg.rel_extent
-        h0, h1 = par.span(hq)
-        k0, k1 = par.span(hkv)
+        split = par.heads(hq, hkv)
+        (h0, h1), (k0, k1), (o0, o1) = split.heads, split.kv, split.own
         self.hq, self.hkv = h1 - h0, k1 - k0
+        self.own = split.local_own if split.partial else None
         d, r = self.d, self.r
         self.q_side = Linear(ckpt, [Source(f"{p}.wq_du", ((h0 * d, h1 * d),)),
                                     Source(f"{p}.gate_attn", ((h0 * d, h1 * d),)),
@@ -209,7 +212,7 @@ class Inkling2Attention:
         self.k_side = Linear(ckpt, [Source(f"{p}.wk_dv", rows)] + dyn, dtype, device, keep_dense=keep_dense)
         dyn = [] if self.local else [Source(f"{p}.v_sconv.weight_proj", ((k0 * taps, k1 * taps),))]
         self.v_side = Linear(ckpt, [Source(f"{p}.wv_dv", rows)] + dyn, dtype, device, keep_dense=keep_dense)
-        self.o_proj = Linear(ckpt, [Source(f"{p}.wo_ud")], dtype, device, cols=(h0 * d, h1 * d),
+        self.o_proj = Linear(ckpt, [Source(f"{p}.wo_ud")], dtype, device, cols=(o0 * d, o1 * d),
                              keep_dense=keep_dense)
         self.q_scale = _norm(ckpt, f"{p}.q_l2_clip.scale", device)[h0:h1].contiguous()
         self.rel_scale = _norm(ckpt, f"{p}.rel_l2_clip.scale", device)[h0:h1].contiguous()
@@ -265,6 +268,14 @@ class Inkling2Attention:
             return (y[:, q0 : q0 + self.q_side.out_features], y[:, k0 : k0 + self.k_side.out_features],
                     y[:, v0 : v0 + self.v_side.out_features])
         return self.q_side(xq), self.k_side(xk), self.v_side(xv)
+
+    def owned(self, o: torch.Tensor) -> torch.Tensor:
+        """The output columns [T, own heads x head size] of this rank's own query heads, which o_proj takes (all
+        computed heads when each rank keeps whole groups of query heads, as split.head_split gives for Inkling 2 Mini
+        on 1 to 4 GPUs)."""
+        if self.own is None:
+            return o
+        return o.view(o.shape[0], -1)[:, self.own[0] * self.d : self.own[1] * self.d].contiguous()
 
     def qkv(self, xq: torch.Tensor, xk: torch.Tensor, xv: torch.Tensor):
         """The projections of the normed inputs (FP16): (q and rel before the clips, gate, sinks, k, k taps, v, v
@@ -661,7 +672,7 @@ class Inkling2TextModel(Qwen35TextModel):
             inputs = list(self._gates(layer, slice(0, 3), x, msg[:3]).unbind(0))
         n += 1 if layer.boundary else 0
         out = self._attend_fast(layer, ci, inputs, step, cache, stash)
-        cur = self._hidden_conv(layer.attn_conv, "conv_attn", ci, self.par.all_reduce(a.o_proj(out)),
+        cur = self._hidden_conv(layer.attn_conv, "conv_attn", ci, self.par.all_reduce(a.o_proj(a.owned(out))),
                                 None if layer.boundary else cur, step, cache, stash)
         if msg is None:
             m16 = ik.mix(blocks[:n], cur, layer.mlp_query, layer.mlp_norm, mixed=False, norm_eps=eps)[1][:, 0]
@@ -755,7 +766,8 @@ class Inkling2TextModel(Qwen35TextModel):
             inputs = [layer.gates[j](inputs[j], msg[:, j]) for j in range(3)]
         normed = [rms(inputs[j], eps, layer.in_norms[j]).to(self.dtype) for j in range(3)]
         out = self._attend(layer, ci, normed, step, cache, tau, stash)
-        y = conv_step(layer.attn_conv, self.par.all_reduce(a.o_proj(out)), step, cache, "conv_attn", ci, None, stash)
+        y = conv_step(layer.attn_conv, self.par.all_reduce(a.o_proj(a.owned(out))), step, cache, "conv_attn", ci, None,
+                      stash)
         if layer.boundary:
             blocks.push(inp)
             cur = y
