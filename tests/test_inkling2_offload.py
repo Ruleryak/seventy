@@ -3,8 +3,8 @@ pinned host memory, the banks of the prefill stage (a step of 90 tokens, in the 
 GPU slots of the expert cache (a step of 40 tokens) give the same bits as the experts on the GPU, and decode steps
 the same log probabilities up to their run-to-run differences, which are there without offload too (in 4 runs at
 8 layers, the decode rows of runs without offload differed from each other by up to 0.013 in raw logits, and those
-of runs with offload by up to 0.011; a near tie of an expert pick can tip and give more). The checkpoint's first SEVENTY_TEST_INKLING_OFFLOAD_LAYERS layers (default 8: the
-loop core's first two layers run 3 times), one GPU."""
+of runs with offload by up to 0.011; a near tie of an expert pick can tip and give more). The checkpoint's first
+SEVENTY_TEST_INKLING_OFFLOAD_LAYERS layers (default 8: the loop core's first two layers run 3 times), one GPU."""
 
 import os
 
