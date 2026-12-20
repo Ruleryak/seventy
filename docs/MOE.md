@@ -315,7 +315,8 @@ tokens per second of all streams together; llama.cpp (sm_70 build, `-fa on -np 8
 | unsloth UD-IQ2_XXS | 26.8 GB | 3,163,456 | 242 / 651 / 946 | 60 / 94 / 158 |
 
 On 2 GPUs, UD-IQ2_XXS holds 2,299,312 KV tokens per GPU (with MTP and images) and decodes 211 / 590 / 781 tokens
-per second.
+per second; on 4 GPUs, 3,646,640 KV tokens per GPU and 271 / 762 / 1,113 tokens per second. UD-Q3_K_XL runs on 2 GPUs with 30 % of its experts in host memory (`--expert-offload 0.3`): 1,464,448 KV
+tokens per GPU, 58 / 159 / 240 tokens per second.
 
 The i-quant experts read fewer bytes than MXFP4, but their decoding takes more GPU work, so the requantized builds
 decode about 15 to 20 % slower than ggml-org's MXFP4 build. seventy computes the products of the dequantized values
