@@ -292,20 +292,28 @@ def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
         assert not memory.ROUTED_EXPERT.search(name), name
 
 
-def test_inkling_experts_stay_on_the_gpus(cache):
-    """Inkling's mixture of experts has no expert offload: the model check does not offer it, the plan refuses it,
-    and the engine stops before loading."""
+def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache):
+    """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
+    estimate moves the offloaded share of those experts off the GPUs and leaves the MXFP8 experts of layers 20 to 23
+    (FP16 on the GPUs) out of it, the plan takes it, and the engine's check before loading passes."""
     from types import SimpleNamespace
 
     from seventy.engine import engine
+    from seventy.families import of
 
     inkling = skeleton(INKLING, cache)
-    assert models.check(inkling).details["offload"] is False
-    p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.25), fake_inventory())
-    assert any("host memory" in e for e in p["errors"])
-    config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.25, vision=True)
-    with pytest.raises(RuntimeError, match="--expert-offload"):
-        engine._check_weights_fit(config, [0], load_config(inkling))
+    cfg = load_config(inkling)
+    assert models.check(inkling).details["offload"] is True
+    assert of(cfg).gpu_expert_layers(inkling) == frozenset(range(20, 24))
+    every = memory.routed_expert_bytes(inkling)
+    nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
+    assert 11e9 < nvfp4 < 12e9 and 4e9 < every - nvfp4 < 4.5e9
+    total, host = memory.offload_split(inkling, cfg, 1, 0.5)
+    assert memory.checkpoint_bytes(inkling) - total > 0.4 * nvfp4 and 0.5 * nvfp4 < host < 0.6 * nvfp4
+    p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.5), fake_inventory())
+    assert p["errors"] == []
+    config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.5, vision=True)
+    engine._check_weights_fit(config, [0], cfg)
 
 
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):

@@ -445,6 +445,9 @@ class Inkling2TextModel(Qwen35TextModel):
         self.embed_gguf = None
         self.embed_norm = _norm(ckpt, f"{PREFIX}embed_norm.weight", device)
         self.layers = [Inkling2Layer(ic, ckpt, i, dtype, device, keep_dense, par) for i in range(n)]
+        from .moe import link_prefill_stage
+
+        self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers], [i for i, _ in self.visits])
         self.final_query = to_device(ckpt.tensor(f"{PREFIX}attn_res.output_query").float().reshape(1, -1), device)
         self.final_norm = _norm(ckpt, f"{PREFIX}norm.weight", device)
         core = ic.loop_end - ic.loop_start

@@ -474,8 +474,12 @@ You can run each download again: `hf download` skips the files that it has.
 GPU memory for the KV cache, or runs a model on GPUs that cannot hold all of its experts. The MTP layer's experts stay
 on the GPUs.
 
-- It works for NVFP4, MXFP4 and GGUF experts, except those of Inkling 2 Mini. With other models, the engine stops
-  before it loads the model.
+- It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
+- Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs), and
+  so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
+  for each token, and each pass can pick other experts, so a step copies more experts than in other models. One GPU,
+  one stream: 70 tokens per second without offload, 18 with half of the experts in host memory (`--expert-offload
+  0.5`, MEASURE GB less GPU memory), 10 with 90 %. A prompt of 8,192 tokens takes 2.1, 2.2 and 2.6 s.
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next and the Flash-Next Coder have built-in
   profiles.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the
@@ -503,7 +507,7 @@ on the GPUs.
 - Mistral 5 Nano: images, no videos. Of its GGUF builds, seventy reads the MXFP4 experts of
   `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`; it refuses files with other expert formats. Its contexts are tested
   up to 918,000 tokens.
-- Inkling 2 Mini: images, no videos; no `--expert-offload`. The GGUF files are tested on 1 and 2 GPUs.
+- Inkling 2 Mini: images, no videos. The GGUF files are tested on 1 and 2 GPUs.
 - seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
   `mixed-precision` format (NVFP4 experts with FP8 attention).
 - MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
