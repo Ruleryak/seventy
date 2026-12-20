@@ -548,7 +548,8 @@ class Scheduler:
             budget = self._plan_prefill(plan, r, budget)
         while self.waiting and budget > 0 and len(self.running) < self.max_running:
             r = self.waiting[0]
-            entry = self.cache.lookup(r.key_tokens) if r.computed == 0 and self.cache.max_entries else None
+            entry = (self.cache.lookup(r.key_tokens) if r.computed == 0 and self.cache.max_entries
+                     and r.params.prompt_logprobs is None else None)
             self.cache.pinned = entry
             if entry is not None and entry.on_host:
                 self.cache.host.busy.add(id(entry))
