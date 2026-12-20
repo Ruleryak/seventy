@@ -230,6 +230,14 @@ SIGNATURES = {
     "seventy_nucleus_held": (_I32, [_P, _P, _P, _P, _P, _P, _P, _P, _I64, _I32, _I32, _P]),
     "seventy_nucleus_select": (_I32, [_P, _P, _P, _P, _I32, _I32, _P, _P, _P, _P, _P, _P, _I32, _F32, _P]),
     "seventy_dense_attention": (_I32, [_P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _F32, _P]),
+    "seventy_embed_rows": (_I32, [_P, _P, _P, _I64, _I64, _I32, _I32, _P]),
+    "seventy_step_rows": (_I32, [_P, _P, _P, _I32, _I32, _I64, _P, _I32, _I32, _P, _P, _P, _P, _P, _P, _P]),
+    "seventy_dense_gemm_x": (_I32, [_P, _I32, _P, _I32, _P, _I32, _I32, _I32, _I32, _I32, _I32, _P, _I64, _P, _I32,
+                                    _P]),
+    "seventy_dense_gemm_wk_group": (_I32, [_I32, _P, _I32, _I32, _P]),
+    "seventy_fp8_block_gemm_add": (_I32, [_P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _I32, _I32, _P,
+                                          _I64, _P, _P, _I32, _F32, _I32, _P]),
+    "seventy_fp8_block_gemm_group": (_I32, [_I32, _P, _P, _P, _I32, _I32, _I32, _P]),
 }
 
 

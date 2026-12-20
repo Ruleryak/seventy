@@ -68,6 +68,13 @@ moe_route_sigmoid then kernels.moe_plan; SEVENTY_NANO_FUSED_ROUTE=0: two launche
 SCALE_GROUP = 32 if os.environ.get("SEVENTY_MXFP4_SCALES", "1") != "0" else 16
 """The repacked MXFP4 experts keep one E4M3 scale byte per 32 values (SEVENTY_MXFP4_SCALES=1: 3.34 MB per expert,
 as stored), or the NVFP4 layout of one per 16 (0: 3.54 MB)."""
+GROUP_GEMM = os.environ.get("SEVENTY_NANO_GROUP_GEMM", "1") != "0"
+"""Small steps compute independent products in one launch, with the same bits as separate launches: the router logits
+and the latent input (up to 64 tokens, kernels.dense_gemm_group), the sparse attention's QKV and indexer query (up to
+32 tokens, nemochonk.DSAMixer.projections); SEVENTY_NANO_GROUP_GEMM=0: separate launches."""
+FUSED_ADD = os.environ.get("SEVENTY_NANO_FUSED_ADD", "1") != "0"
+"""Steps of up to 64 tokens add the routed output to the shared expert's FP8 down projection in its own launch
+(latent_moe.fp8_block_gemm addend, the same bits as the FP16 sum); SEVENTY_NANO_FUSED_ADD=0: a separate add."""
 FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
 """The shared expert in FP8 with block-32 scales, as Mistral's reference serves it (SEVENTY_NANO_FP8=1), or the
 checkpoint's BF16 master weights in FP16 (0: twice the memory and the bytes per step)."""
@@ -126,17 +133,23 @@ class DenseFP16:
         self.q8 = latent_moe.Fp8BlockWeight.from_q8(w) if use_q8 else None
         self.packed = kernels.DenseWeight(w) if self.q8 is None else None
 
-    def __call__(self, x: torch.Tensor, out_fp32: bool = False, row_scale: torch.Tensor | None = None) -> torch.Tensor:
-        """x [m, k] FP16 times the weight^T: FP16 or FP32 [m, n], times row_scale [m] when given."""
+    def __call__(self, x: torch.Tensor, out_fp32: bool = False, row_scale: torch.Tensor | None = None,
+                 out: torch.Tensor | None = None) -> torch.Tensor:
+        """x [m, k] FP16 times the weight^T: FP16 or FP32 [m, n], times row_scale [m] when given. out: a contiguous
+        [m, n] tensor of the output dtype to write into, for up to 64 rows (the result is returned)."""
+        if out is not None and not (0 < x.shape[0] <= SMALL_TOKENS and out.is_contiguous()):
+            out.copy_(self(x, out_fp32=out_fp32, row_scale=row_scale))
+            return out
         if self.q8 is not None:
             if 0 < x.shape[0] <= SMALL_TOKENS:
-                return latent_moe.fp8_block_gemm(x.contiguous(), self.q8, out_fp32=out_fp32, row_scale=row_scale)
+                return latent_moe.fp8_block_gemm(x.contiguous(), self.q8, out_fp32=out_fp32, row_scale=row_scale,
+                                                 out=out)
             y = latent_moe.fp8_block_linear(x, self.q8, out_fp32=True)
             if row_scale is not None:
                 y = y * row_scale[:, None]
             return y if out_fp32 else y.half()
         if 0 < x.shape[0] <= SMALL_TOKENS:
-            return kernels.dense_gemm(x.contiguous(), self.packed, out_fp32=out_fp32, row_scale=row_scale)
+            return kernels.dense_gemm(x, self.packed, out_fp32=out_fp32, row_scale=row_scale, out=out)
         if not out_fp32 and row_scale is None and x.is_cuda:
             return mm_fp16(x, kernels.dense_unpack(self.packed))
         y = torch.mm(x, kernels.dense_unpack(self.packed).T, out_dtype=torch.float32)
@@ -153,14 +166,21 @@ class BlockLinear:
         self.weight = weight
         self.n = weight.n
 
-    def __call__(self, x: torch.Tensor, act: int = 0, clamp: float = 0.0, out_fp32: bool = False) -> torch.Tensor:
-        """act(x W^T) in FP16 (or FP32)."""
+    def __call__(self, x: torch.Tensor, act: int = 0, clamp: float = 0.0, out_fp32: bool = False,
+                 addend: torch.Tensor | None = None) -> torch.Tensor:
+        """act(x W^T) in FP16 (or FP32); with addend (FP16 [m, n]) the FP16 result plus addend, as the FP16 sum of two
+        tensors (in the GEMM's launch for FP8 block weights and up to 64 rows)."""
         if isinstance(self.weight, latent_moe.Fp8BlockWeight):
-            return latent_moe.fp8_block_linear(x, self.weight, out_fp32=out_fp32, act=act, clamp=clamp)
+            if addend is not None and not out_fp32 and 0 < x.shape[0] <= SMALL_TOKENS:
+                return latent_moe.fp8_block_gemm(x.contiguous(), self.weight, act=act, clamp=clamp,
+                                                 addend=addend.contiguous())
+            y = latent_moe.fp8_block_linear(x, self.weight, out_fp32=out_fp32, act=act, clamp=clamp)
+            return y if addend is None else y + addend
         y = self.weight(x, out_fp32=act == 1 or out_fp32)
         if act == 1:
             y = latent_moe.relu2_clamp_reference(y, clamp)
-        return y if out_fp32 else y.half()
+        y = y if out_fp32 else y.half()
+        return y if addend is None else y + addend
 
 
 def gguf_q8_weight(ckpt, parts: list[tuple[str, tuple[int, int] | None]], cols: tuple[int, int] | None,
@@ -334,20 +354,36 @@ class LatentMoE(moe.MoE):
         """The latent input l = routed_expert_down_proj r, FP16 [T, latent]."""
         return self.down_proj(r)
 
+    def logits_and_latent(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(logits(r), latent(r)): one launch for both (kernels.dense_gemm_group, the same bits) when both weights take
+        the warp-split FP16 kernel for the rows of r (GROUP_GEMM), else two."""
+        t = r.shape[0]
+        packed = getattr(self.down_proj, "packed", None) if r.is_cuda else None
+        if (GROUP_GEMM and packed is not None and self.gates is not None and 0 < t <= SMALL_TOKENS
+                and r.is_contiguous() and kernels.dense_wk_splits(t, self.gates) is not None
+                and kernels.dense_wk_splits(t, packed) is not None):
+            logits, lat = kernels.dense_gemm_group([(r, self.gates, True, self.gate_rows[:t]),
+                                                    (r, packed, False, None)])
+            return logits, lat
+        return self.logits(r), self.latent(r)
+
     def _expert_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """(y FP32 [rows, latent]: each local pair's weighted expert output, ids int32 [T * k], rows int32 [T * k]
         of y (prefill) or None (y row = pair))."""
         t, k, s = r.shape[0], self.top_k, self.spec
+        lat = None
         if t <= SMALL_TOKENS and FUSED_ROUTE:
+            logits, lat = self.logits_and_latent(r)
             ids, weights, plan = latent_moe.moe_route_sigmoid_plan(
-                self.logits(r), k, self.bias, s.routed_scale, self.e0, self.e1, 8, self.route_counter,
+                logits, k, self.bias, s.routed_scale, self.e0, self.e1, 8, self.route_counter,
                 bias_on_logits=s.bias_on_logits, cache=self.cache)
         else:
             ids, weights = self.route(r)
             ids = ids.reshape(-1)
             if t <= SMALL_TOKENS:
                 plan = kernels.moe_plan(ids, self.e0, self.e1, 8, cache=self.cache)
-        lat = self.latent(r)
+        if lat is None:
+            lat = self.latent(r)
         if t <= SMALL_TOKENS:
             a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=r.device)
             latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
@@ -446,23 +482,27 @@ class LatentMoE(moe.MoE):
         """This rank's part of routed_expert_up_proj z, FP16 [T, H] (the latent columns [c0, c1))."""
         if self.up_proj is None:
             return z.new_zeros(z.shape[0], self.spec.hidden)
-        part = z if (self.c0, self.c1) == (0, self.spec.latent) else z[:, self.c0 : self.c1].contiguous()
+        part = z if (self.c0, self.c1) == (0, self.spec.latent) else z[:, self.c0 : self.c1]
         return self.up_proj(part)
 
     def finish(self, z: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
         """This rank's partial output FP16 [T, H] from the normed latent z and the shared input f: up(z) + shared(f),
-        with the shared expert on a side stream in steps of up to 64 tokens (moe.SIDE_STREAM)."""
+        with the shared expert on a side stream in steps of up to 64 tokens (moe.SIDE_STREAM). With FUSED_ADD only its
+        first projection runs there; its second one adds up(z) in its own launch."""
         if not (moe.SIDE_STREAM and f.is_cuda and f.shape[0] <= SMALL_TOKENS):
             return self.up(z) + self.shared(f)
         cur = torch.cuda.current_stream(f.device)
         side = side_stream(f.device, 3)
         side.wait_stream(cur)
+        fused = FUSED_ADD and self.shared_w1 is not None and self.up_proj is not None
         with torch.cuda.stream(side):
-            shared = self.shared(f)
+            shared = self.shared_w1(f, act=1, clamp=self.spec.clamp) if fused else self.shared(f)
         routed = self.up(z)
         cur.wait_stream(side)
         if not torch.cuda.is_current_stream_capturing():
             shared.record_stream(cur)
+        if fused:
+            return self.shared_w2(shared, addend=routed)
         return routed + shared
 
     def __call__(self, r: torch.Tensor, f: torch.Tensor):

@@ -648,6 +648,63 @@ SEVENTY_API int seventy_dense_gemm_wk_seg(void *out, int out_fp32, const void *x
                                           int *counters, const float *row_scale, int out_ld, cudaStream_t stream);
 
 /*
+ * Rows of an FP16 embedding table [rows, dim] for int64 token ids (csrc/embed_rows.cu): out[t] = table[ids[t] - v0]
+ * for v0 <= ids[t] < v1, else that clamped row times 0 (signed zeros: the vocabulary-parallel gather before its
+ * all-reduce). dim a multiple of 8, 16-byte aligned rows.
+ */
+/*
+ * The device inputs of a step with `rows` consecutive rows per sequence from starts (csrc/step_rows.cu): kv slots
+ * (int32 [b * rows], the scratch block past a table's width), positions (int64 [3, b * rows], plus delta), context
+ * lengths and state slots (int32 [b]), logit rows (int64 [b * rows]) and query starts (int32 [b + 1]). tables: int32
+ * [b, width].
+ */
+SEVENTY_API int seventy_step_rows(const int64_t *starts, const int64_t *delta, const int32_t *tables, int width,
+                                  int block_size, int64_t scratch_block, const int64_t *slots, int b, int rows,
+                                  int32_t *kv, int64_t *positions, int32_t *context_lens, int32_t *slots_out,
+                                  int64_t *logit_rows, int32_t *query_start, cudaStream_t stream);
+
+SEVENTY_API int seventy_embed_rows(void *out, const int64_t *ids, const void *table, int64_t v0, int64_t v1, int tokens,
+                                   int dim, cudaStream_t stream);
+
+/*
+ * seventy_dense_gemm with rows of x that are x_ld values apart (x_ld >= k, a multiple of 8; rows 16-byte aligned):
+ * for example a column slice of a wider activation, without a copy. The same bits as seventy_dense_gemm on the
+ * contiguous rows.
+ */
+SEVENTY_API int seventy_dense_gemm_x(void *out, int out_fp32, const void *x, int x_ld, const void *wpk, int m, int n,
+                                     int n_padded, int k, int splits, int warps, void *workspace,
+                                     int64_t workspace_bytes, const float *row_scale, int out_ld,
+                                     cudaStream_t stream);
+
+/*
+ * Up to four warp-split FP16 products of the same m rows in one launch (csrc/dense_gemm.cu): parts holds 12 int64 per
+ * product (out, x, wpk, row_scale, workspace, counters, out_fp32, n, n_padded, k, splits, ld), the arguments of
+ * seventy_dense_gemm_wk. Each product gives the same bits as its own seventy_dense_gemm_wk call with the same warps
+ * and splits.
+ */
+SEVENTY_API int seventy_dense_gemm_wk_group(int count, const int64_t *parts, int m, int warps, cudaStream_t stream);
+
+/*
+ * seventy_fp8_block_gemm with staged 0 and an FP16 output that adds addend (FP16 [m, n]): out =
+ * fp16(fp16(product) + addend), the same bits as the product in FP16 followed by the FP16 sum of the two tensors
+ * (csrc/fp8_block.cu).
+ */
+SEVENTY_API int seventy_fp8_block_gemm_add(void *out, const void *addend, const void *x, const void *wpk,
+                                           const void *wex, const float *col_scale, int m, int n, int n_padded, int k,
+                                           int splits, int warps, int staged, void *workspace,
+                                           int64_t workspace_bytes, int *counters, const float *row_scale, int act,
+                                           float clamp, int fmt, cudaStream_t stream);
+
+/*
+ * Up to four FP8 block products (seventy_fp8_block_gemm with staged 0) of the same m rows (1 to 32), block format
+ * fmt and warps in one launch (csrc/fp8_block.cu): parts holds 13 int64 per product (out, x, wpk, wex, col_scale,
+ * row_scale, workspace, counters, out_fp32, n, n_padded, k, splits), acts and clamps one value per product. Each
+ * product gives the same bits as its own call.
+ */
+SEVENTY_API int seventy_fp8_block_gemm_group(int count, const int64_t *parts, const int *acts, const float *clamps,
+                                             int m, int warps, int fmt, cudaStream_t stream);
+
+/*
  * The same GEMM with FP8 E4M3 weights (csrc/dense_gemm.cu, dense_gemm_fp8_kernel): wpk packed one byte per value
  * as [n_padded / 32, k / 64, 32 lanes, 64 bytes] (seventy.ops.kernels.DenseWeightFP8); col_scale FP32 [n_padded],
  * the per-column scale times 2^8. Same splits, warps, workspace and row_scale as seventy_dense_gemm.

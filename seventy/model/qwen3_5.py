@@ -32,6 +32,9 @@ from ..upload import to_device
 RECURRENT_MAX_TOKENS = 32
 FINAL = -1
 GDN_COMMIT_LAYERS = os.environ.get("SEVENTY_GDN_COMMIT", "layers") != "loop"
+EMBED_KERNEL = os.environ.get("SEVENTY_EMBED_KERNEL", "1") != "0"
+"""FP16 embedding tables on the GPU gather the rows of int64 token ids in one launch (kernels.embed_rows: the same
+bits as the indexing and mask steps); SEVENTY_EMBED_KERNEL=0: PyTorch indexing."""
 from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from .loop import loop_cd
 
@@ -352,6 +355,12 @@ class Qwen35TextModel:
             if self.par.size == 1:
                 return out
             return self.par.all_reduce(out * ((ids >= v0) & (ids < v1))[:, None].to(self.dtype))
+        if (EMBED_KERNEL and ids.is_cuda and ids.dtype == torch.int64 and ids.dim() == 1 and self.embed.is_cuda
+                and self.embed.dtype == torch.float16 and self.embed.is_contiguous() and self.embed.shape[1] % 8 == 0):
+            from ..ops import kernels
+
+            rows = kernels.embed_rows(ids, self.embed, v0, v1)
+            return rows if self.par.size == 1 else self.par.all_reduce(rows)
         if self.par.size == 1:
             return self.embed[ids]
         inside = (ids >= v0) & (ids < v1)
@@ -372,16 +381,16 @@ class Qwen35TextModel:
             return torch.empty(0, w.n if isinstance(w, GemmWeight) else w.out_features if isinstance(w, Linear)
                                else w.n, dtype=torch.float32, device=x.device)
         if isinstance(w, GemmWeight):
-            out = torch.cat([kernels.nvfp4_gemm(x[i : i + 64], w).float() for i in range(0, x.shape[0], 64)])
+            parts = [kernels.nvfp4_gemm(x[i : i + 64], w).float() for i in range(0, x.shape[0], 64)]
         elif hasattr(w, "fmt"):
             from ..ops.latent_moe import fp8_block_gemm
 
-            out = torch.cat([fp8_block_gemm(x[i : i + 64], w, out_fp32=True) for i in range(0, x.shape[0], 64)])
+            parts = [fp8_block_gemm(x[i : i + 64], w, out_fp32=True) for i in range(0, x.shape[0], 64)]
         elif isinstance(w, Linear):
-            out = w.gguf_logits(x)
+            return w.gguf_logits(x)
         else:
-            out = torch.cat([dense_gemm(x[i : i + 64], w) for i in range(0, x.shape[0], 64)])
-        return out
+            parts = [dense_gemm(x[i : i + 64], w) for i in range(0, x.shape[0], 64)]
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def local_logits(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's FP32 logits [rows, vocab shard] of final hidden states (FP16 products, FP32 accumulation)."""
