@@ -16,9 +16,9 @@ from conftest import from_ranks
 from seventy.ops import kernels_available
 
 pytestmark = [pytest.mark.gpu, pytest.mark.model, pytest.mark.slow,
-              pytest.mark.skipif(not (torch.cuda.is_available() and torch.cuda.device_count() >= 4
+              pytest.mark.skipif(not (torch.cuda.is_available() and torch.cuda.device_count() >= 2
                                       and kernels_available()),
-                                 reason="needs 4 CUDA GPUs and the kernel library")]
+                                 reason="needs 2 or more CUDA GPUs and the kernel library")]
 
 LAYERS = int(os.environ.get("SEVENTY_TEST_INKLING_TP_LAYERS", "12"))
 PROMPTS = (
@@ -100,6 +100,8 @@ def one_gpu():
 
 @pytest.mark.parametrize("size", [2, 3, 4])
 def test_tensor_parallel_matches_one_gpu(one_gpu, size):
+    if torch.cuda.device_count() < size:
+        pytest.skip(f"needs {size} GPUs")
     path, one = one_gpu
     many = logits(size, path)
     finite = torch.isfinite(one)
