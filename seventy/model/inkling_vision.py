@@ -24,7 +24,10 @@ last row instead of the first: attention does not depend on the row order.
 Numerics: FP16 weights and GEMM inputs. The layer scales are folded into the out_proj and c_proj weights and biases.
 The residual stream is FP32 (it stays below about 50; the MLP hidden values below about 50 too): the GEMMs that add
 to it give FP32 output. Attention runs on seventy.ops.dense_attention (FP16 operands, FP32 accumulation) when the
-kernel library has it, else on PyTorch's memory-efficient SDPA kernel.
+kernel library has it, else on PyTorch's memory-efficient SDPA kernel. With the kernel library, the residual adds, the
+biases and the LayerNorm after them take one launch, and so do the rotary embedding of q and k and the move of q, k, v
+to head-major rows (seventy.ops.vit_fused); each chunk's MLP of a block runs on with the next block's LayerNorm and
+q, k, v.
 
 Memory: the FP32 residual stream, q, k, v and the attention output cover the whole image; the row-wise work runs on
 CHUNK rows at a time (seventy.model.vision.CHUNK).
@@ -46,7 +49,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from ..checkpoint import Checkpoint
 from ..config import VisionConfig
-from ..ops import dense_attention
+from ..ops import dense_attention, vit_fused
 from ..parallel import SINGLE, Parallel
 from .vision import CHUNK, _f16, _f32, block_major
 
@@ -199,6 +202,52 @@ class InklingVisionTower:
             xa += blk.fc2_b
         return x
 
+    def _qkv_fused(self, blk: InklingVisionBlock, h: torch.Tensor, a: int, cos: torch.Tensor, sin: torch.Tensor,
+                   qkv: tuple) -> None:
+        """The q, k, v rows a .. a + len(h) of blk from its normalized FP16 input h (vit_fused.rope_qkv)."""
+        rows = h.shape[0]
+        fused = F.linear(h, blk.qkv_w, blk.qkv_b).view(rows, 3, blk.heads, blk.head_dim)
+        vit_fused.rope_qkv(fused, cos[a : a + rows], sin[a : a + rows], *qkv, a)
+
+    def _blocks_fused(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """All encoder blocks on x (FP32 [n, dim], updated in place) with the fused element-wise kernels
+        (seventy.ops.vit_fused): each chunk's MLP of one block runs on with the next block's LayerNorm, q, k and v,
+        so the residual adds, the biases and the LayerNorm after them take one pass over the rows."""
+        n, eps = x.shape[0], self.eps
+
+        def heads_of(blk: InklingVisionBlock) -> tuple:
+            return tuple(torch.empty(1, blk.heads, n, blk.head_dim, dtype=torch.float16, device=x.device)
+                         for _ in range(3))
+
+        first = self.blocks[0]
+        qkv = heads_of(first)
+        for a in range(0, n, CHUNK):
+            b = min(n, a + CHUNK)
+            self._qkv_fused(first, vit_fused.residual_ln(x[a:b], None, None, first.norm1, eps), a, cos, sin, qkv)
+        for i, blk in enumerate(self.blocks):
+            nxt = self.blocks[i + 1] if i + 1 < len(self.blocks) else None
+            q, k, v = qkv
+            if dense_attention.fits(q):
+                o = dense_attention.attention(q, k, v)
+            else:
+                with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+                    o = F.scaled_dot_product_attention(q, k, v)
+            del q, k, v
+            qkv = heads_of(nxt) if nxt is not None else None
+            for a in range(0, n, CHUNK):
+                b = min(n, a + CHUNK)
+                xa = x[a:b]
+                oa = o[0, :, a:b].transpose(0, 1).reshape(b - a, blk.heads * blk.head_dim)
+                y = self._reduce(torch.mm(oa, blk.out_w.T, out_dtype=torch.float32))
+                h = vit_fused.residual_ln(xa, y, blk.out_b, blk.norm2, eps)
+                h = F.gelu(F.linear(h, blk.fc1_w, blk.fc1_b))
+                y = self._reduce(torch.mm(h, blk.fc2_w.T, out_dtype=torch.float32))
+                h = vit_fused.residual_ln(xa, y, blk.fc2_b, nxt.norm1 if nxt is not None else None, eps)
+                if nxt is not None:
+                    self._qkv_fused(nxt, h, a, cos, sin, qkv)
+            del o
+        return x
+
     def _patches(self, image: torch.Tensor, top: int, rows: int, width: int) -> torch.Tensor:
         """FP16 patches [rows * width / patch^2, patch * patch * 3] of the padded image rows top .. top + rows (image:
         uint8 [H, W, 3] on the GPU; width: the padded width), block-major, each patch's (row, column, channel)
@@ -243,8 +292,11 @@ class InklingVisionTower:
             b = min(n + 1, a + CHUNK)
             x[a:b] = F.layer_norm(x[a:b], (d,), self.ln_pre[0], self.ln_pre[1], self.eps)
         cos, sin = self._rotary(h, w)
-        for blk in self.blocks:
-            x = self._block(blk, x, cos, sin)
+        if vit_fused.enabled(x):
+            x = self._blocks_fused(x, cos, sin)
+        else:
+            for blk in self.blocks:
+                x = self._block(blk, x, cos, sin)
         del cos, sin
         tokens = rows * cols
         out = torch.empty(tokens, c.out_hidden_size, dtype=torch.float16, device=self.device)

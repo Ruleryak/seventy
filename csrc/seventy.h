@@ -1202,3 +1202,18 @@ SEVENTY_API int seventy_prefill_hd128(void *out, const void *q, const void *k_ca
                                       int hq, int hkv, float scale, const float *rel, const float *proj_t,
                                       int extent, int splits, void *workspace, int64_t workspace_bytes,
                                       cudaStream_t stream);
+
+/*
+ * Element-wise parts of a pre-norm ViT block (csrc/vit_fused.cu). seventy_vit_residual_ln: on FP32 rows x (row stride
+ * x_ld) adds y (FP32, row stride y_ld; or null), then bias (FP32 [dim], or null), stores x when it added anything, and
+ * when out is not null writes FP16 out = LayerNorm(x) * weight + beta (FP32 math, biased variance; dim at most 2048).
+ * seventy_vit_rope_qkv: the FP16 rows qkv [rows, 3 * heads * dim] (row stride qkv_ld) to q, k, v FP16
+ * [heads, n, dim] at rows start .. start + rows, with the rotary embedding of the pair halves on q and k (cos, sin
+ * FP32 [rows, dim], row stride cs_ld), rounded as PyTorch's separate FP32 operations.
+ */
+SEVENTY_API int seventy_vit_residual_ln(void *x, int64_t x_ld, const void *y, int64_t y_ld, const float *bias,
+                                        const float *weight, const float *beta, void *out, int64_t out_ld, int rows,
+                                        int dim, float eps, cudaStream_t stream);
+SEVENTY_API int seventy_vit_rope_qkv(void *q, void *k, void *v, const void *qkv, int64_t qkv_ld, const float *cos,
+                                     const float *sin, int64_t cs_ld, int rows, int heads, int dim, int64_t n,
+                                     int64_t start, cudaStream_t stream);
