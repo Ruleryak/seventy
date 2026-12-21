@@ -7,6 +7,8 @@ engine's loader builds one layer of each kind on one GPU, probes.json), scaled t
 in host memory by memory.probe_weights; until the probe has run, from the checkpoint sizes divided over the GPUs.
 The CUDA context and communication buffers are fixed guesses until a start measures them. The rest is
 seventy.memory, the model the engine itself uses.
+A DFlash2 or DSpark drafter takes what memory.drafter_gpu_bytes models (FP8 weights, an FP8 copy of the target's
+head, its first context rings), not its file size.
 The MTP drafter (draft_model "mtp") is part of the model's checkpoint (or a file of its own beside it, as Inkling's
 mtp.safetensors) and adds one attention layer to the KV cache when the family's cache layout gives it one.
 GPUs with different memory sizes can run one engine: every GPU gets the KV cache of the smallest GPU, and the plan
@@ -277,7 +279,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             else:
                 weights -= memory.mtp_layer_bytes(cfg, s.model) // tp
         if s.draft_model and not mtp:
-            weights += memory.checkpoint_bytes(s.draft_model) // tp
+            weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
+                                                memory.head_in_fp16(cfg, s.model, s.dense_q8))
         weights += memory.loop_adapter_bytes(cfg)
         overhead = overhead_guess(cfg, tp, bool(s.draft_model), max_len)
         graphs = None

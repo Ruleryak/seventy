@@ -723,6 +723,32 @@ def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):
     assert not planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, None)["errors"]
 
 
+ENGINE_DRAFTER_TP2 = 695_704_064
+"""The drafter bytes on GPU 0 of an engine start of Inkling-2-Mini with incoai's DFlash2 drafter on two GPUs."""
+
+
+def test_a_plan_counts_a_drafter_as_the_engine_loads_it(cache):
+    """The plan counts a DFlash2 or DSpark drafter at memory.drafter_gpu_bytes on each GPU, not at its file size divided
+    over the GPUs: incoai's Inkling DFlash2 (a 0.99 GB file) takes 1.17 GB on one GPU and 0.70 GB on each of two
+    (engine starts: 1,170,937,856 and, on GPU 0 of two, ENGINE_DRAFTER_TP2), with the FP8 copy of Inkling's FP16 head.
+    --dense-q8 keeps the head in Q8_0 blocks, so the drafter has no copy of it, and its FP8 weights take less than the
+    file."""
+    inkling, drafter = skeleton(INKLING, cache), skeleton(INKLING_DFLASH2, cache)
+    cfg = load_config(inkling)
+    raw = memory.drafter_config(drafter)
+    assert memory.head_in_fp16(cfg, inkling) and not memory.head_in_fp16(cfg, inkling, dense_q8=True)
+    inv = fake_inventory()
+    for gpus, measured in (([0], 1_170_937_856), ([0, 1], ENGINE_DRAFTER_TP2)):
+        with_drafter = planner.plan(Settings(model=str(inkling), gpus=gpus, draft_model=str(drafter)), inv)
+        plain = planner.plan(Settings(model=str(inkling), gpus=gpus), inv)
+        added = with_drafter["weights"] - plain["weights"]
+        assert added == memory.drafter_gpu_bytes(raw, cfg, len(gpus)) and abs(added - measured) < 1e-4 * measured
+    q8 = memory.drafter_gpu_bytes(raw, cfg, 1, fp16_head=False)
+    assert memory.drafter_gpu_bytes(raw, cfg, 1) - q8 == memory.fp8_packed_bytes(cfg.text.vocab_size,
+                                                                              cfg.text.hidden_size)
+    assert q8 < memory.checkpoint_bytes(drafter) < 1_170_937_856
+
+
 def test_a_plan_without_the_mtp_drafter_leaves_out_the_mtp_layer(cache):
     """The engine loads the MTP layer of a safetensors checkpoint only with --draft-model mtp: a plan with another
     drafter or none leaves its bytes out (memory.mtp_layer_bytes, the family's mtp_prefixes; RadixArk's Qwen4 NVFP4

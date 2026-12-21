@@ -300,6 +300,36 @@ def test_catalog_rows_count_the_default_drafter():
     assert all(row["tokens"] < plain[row["gpus"]] for row in rows)
 
 
+DRAFTER_STARTS = {
+    ("inkling-2-mini", 1): 1_170_937_856, ("inkling-2-mini", 2): 695_704_064, ("qwen4-35b-a3b-nvfp4", 1): 1_058_972_160,
+    ("minicpm5-15b-q4", 1): 543_435_776, ("minicpm5-2b-q8", 1): 438_455_296,
+}
+"""The drafter bytes on GPU 0 of engine starts with the default drafter (Engine.memory "drafter"), by (catalog key of
+the target build, GPUs): loose202's, quant-audit's and est202's starts of 2026-12-21 (incoai's Inkling DFlash2 with
+the official build on one and two GPUs, RadixArk's Qwen4 DFlash2 with its NVFP4 build: both with the FP8 copy of the
+target's FP16 head; openbmb's DSpark drafters with GGUF builds, whose heads stay in their GGUF blocks)."""
+
+
+def test_the_drafter_takes_the_bytes_that_engine_starts_measured():
+    """The catalog counts a DFlash2 or DSpark drafter at memory.drafter_gpu_bytes of its config for each GPU count
+    (models.catalog_drafter per_gpu): within 0.01 % of the drafter bytes of engine starts (DRAFTER_STARTS), where the
+    files count 0.99 GB for 1.17 GB (Inkling DFlash2), 0.79 GB for 1.06 GB (Qwen4 DFlash2) and 0.86 and 0.65 GB for
+    0.54 and 0.44 GB (DSpark). On more GPUs each GPU keeps the whole codebooks or Markov head and its share of the
+    rest, so the bytes per GPU fall more slowly than one over the GPU count. A build whose head is FP16 adds the FP8
+    copy of it (MiniCPM5's BF16 build: 130,560 x 2,048 bytes and the row scales more than its GGUF build)."""
+    facts = models.catalog_facts()
+    entry = lambda key: next(r for r in models.RECOMMENDED if r["key"] == key)
+    config = lambda key: models.parse_config(facts["configs"][facts["entries"][key]["config"]])
+    for (key, n), measured in DRAFTER_STARTS.items():
+        chosen = models.catalog_drafter(entry(key), config(key))
+        assert abs(chosen["per_gpu"][n] - measured) < 1e-4 * measured, (key, chosen["per_gpu"][n], measured)
+        assert chosen["bytes"] == chosen["per_gpu"][1]
+        assert measured / 4 < chosen["per_gpu"][4] < chosen["per_gpu"][2] < chosen["per_gpu"][1]
+    official = models.catalog_drafter(entry("minicpm5-15b"), config("minicpm5-15b"))
+    gguf = models.catalog_drafter(entry("minicpm5-15b-q4"), config("minicpm5-15b-q4"))
+    assert official["per_gpu"][1] - gguf["per_gpu"][1] == 130_560 * 2048 + 130_560 * 4
+
+
 ENGINE_STARTS = {
     ("nano", 4, 0.0): 2_361_824, ("nano", 3, 0.0): 1_452_992, ("nano-mxfp4", 3, 0.0): 1_683_152,
     ("nano-mxfp4", 2, 0.25): 1_062_032, ("nano-ud-iq2", 1, 0.25): 552_288, ("nano-ud-iq2", 2, 0.0): 2_299_312,

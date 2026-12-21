@@ -529,6 +529,85 @@ def drafter_bytes_per_slot(shape: DrafterShape, tp: int = 1) -> int:
     return 2 * shape.layers * shape.ring * kv * shape.head_dim * 2
 
 
+def fp8_packed_bytes(rows: int, cols: int) -> int:
+    """GPU bytes of an FP8 weight of rows x cols as ops.kernels.DenseWeightFP8 packs it: one byte per value and one
+    FP32 scale per row, with the rows padded to a multiple of 32."""
+    padded = -(-rows // 32) * 32
+    return padded * cols + padded * 4
+
+
+def drafter_gpu_bytes(raw: dict, target: ModelConfig, tp: int = 1, fp16_head: bool = True) -> int:
+    """GPU bytes on the fullest of tp ranks of a DFlash2 or DSpark drafter (its config.json raw: drafter_config) once
+    the engine has loaded it for the target model (the start's drafter bytes): the layers' projections, the input
+    projection (fc), a second copy of the key and value projections (kv_all), the convolutions' kernel projections
+    and the selector's hidden projection (DFlash2) in FP8 (fp8_packed_bytes), the selector codebooks (DFlash2) or the
+    Markov head (DSpark) in FP16, the norms in FP32, the context rings of the one state slot and the scratch slot
+    that the drafter has before the KV cache is made (FP16), and, when the target keeps its LM head in FP16
+    (fp16_head: head_in_fp16), an FP8 copy of the rank's head rows for the candidates. The layers split by heads
+    (split.head_split), the MLP by its inner size and fc by its input columns, as the drafter's loader splits them.
+    The checkpoint's file size counts none of this: the Inkling 2 Mini DFlash2 drafter takes 1.17 GB for a 0.99 GB
+    file, RadixArk's Qwen4 DFlash2 1.06 GB for 0.79 GB, and openbmb's MiniCPM5 DSpark drafters with a GGUF target
+    0.54 and 0.44 GB for 0.86 and 0.65 GB (engine starts on one GPU)."""
+    from .split import head_split
+
+    shape = DrafterShape.from_config(raw)
+    hidden, inter, d, layers = int(raw["hidden_size"]), int(raw["intermediate_size"]), shape.head_dim, shape.layers
+    targets = len(_drafter_block(raw)[2])
+    dflash = drafter_method(raw) == "DFlash2"
+    fullest = 0
+    for rank in range(tp):
+        split = head_split(shape.heads, shape.kv_heads, rank, tp).narrow()
+        heads, kv, own = split.num_heads, split.num_kv, split.num_own
+        i0, i1 = balanced(inter, tp, rank, MLP_ALIGN)
+        qkv = (fp8_packed_bytes((heads + 2 * kv) * d, hidden) if d == 128
+               else fp8_packed_bytes(heads * d, hidden) + fp8_packed_bytes(2 * kv * d, hidden))
+        layer = (qkv + fp8_packed_bytes(hidden, own * d) + fp8_packed_bytes(2 * (i1 - i0), hidden)
+                 + fp8_packed_bytes(hidden, i1 - i0) + 4 * (2 * hidden + 2 * d))
+        total = layers * layer + fp8_packed_bytes(layers * 2 * kv * d, hidden) + 4 * 2 * hidden
+        cols = hidden * targets
+        f0, f1 = balanced(cols, tp, rank, 64) if cols % 64 == 0 else (0, cols)
+        if tp == 1 or (f1 - f0) % 64:
+            f0, f1 = 0, cols
+        total += fp8_packed_bytes(hidden, f1 - f0)
+        if dflash:
+            d2 = raw["dflash_config"]
+            taps, group, rank_sel = int(d2["conv_kernel_size"]), int(d2["conv_group_size"]), int(d2["selector_rank"])
+            total += layers * 2 * (fp8_packed_bytes(2 * taps * hidden // group, hidden) + 4 * 2 * taps * hidden)
+            total += fp8_packed_bytes(rank_sel, hidden) + 2 * 2 * int(raw["vocab_size"]) * rank_sel
+        else:
+            total += 2 * 2 * int(raw["vocab_size"]) * int(raw.get("markov_rank") or 0)
+        if fp16_head:
+            v0, v1 = balanced(target.text.vocab_size, tp, rank, VOCAB_ALIGN)
+            total += fp8_packed_bytes(v1 - v0, target.text.hidden_size)
+        total += 2 * 2 * layers * shape.ring * kv * d * 2
+        fullest = max(fullest, total)
+    return fullest
+
+
+def head_in_fp16(cfg: ModelConfig, path: str | Path, dense_q8: bool = False) -> bool:
+    """Whether the engine keeps the LM head of the model in a folder in FP16 on the GPUs (ops.kernels.DenseWeight),
+    of which a DFlash2 or DSpark drafter keeps an FP8 copy (drafter_gpu_bytes). Not with --dense-q8 (a Q8_0 head),
+    not for a safetensors head in NVFP4, and not for a block-quantized head of a GGUF folder whose family keeps its
+    head in its blocks (gguf_tables_on_gpu: Inkling 2 keeps it in FP16)."""
+    from .config import is_gguf_folder
+
+    if dense_q8:
+        return False
+    if is_gguf_folder(path):
+        from .gguf import header, model_files
+
+        main = model_files(path)[0]
+        if not main:
+            return True
+        h = header(main[0])
+        if gguf_tables_on_gpu(h.metadata.get("general.architecture")):
+            return True
+        kinds = {name: kind for f in main for name, _, kind, _ in header(f).tensors
+                 if name in ("output.weight", "token_embd.weight")}
+        return kinds.get("output.weight", kinds.get("token_embd.weight")) in ("F32", "F16", "BF16")
+    return not _tensor_bytes(path, lambda name: name.endswith(("lm_head.weight_packed", "lm_head.weight_scale_2")))
+
+
 INDEX_FILES = ("model.safetensors.index.json", "consolidated.safetensors.index.json")
 """The safetensors index files of a checkpoint folder (Hugging Face and Mistral formats), first found first."""
 
