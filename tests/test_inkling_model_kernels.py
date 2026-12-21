@@ -111,6 +111,23 @@ def test_fused_message_gates(gates, tokens):
     torch.testing.assert_close(got.float().cpu(), expected, atol=3e-3, rtol=3e-3)
 
 
+@pytest.mark.parametrize("gates,tokens", [(3, 1), (1, 2), (3, 16), (4, 16)])
+def test_fused_message_gates_are_repeatable(gates, tokens):
+    """gates_fused gives the same bits in every run: the last block of a row sums the squares in a fixed order (an
+    atomic sum over the blocks gave other bits in about 1 of 20 runs at 16 tokens)."""
+    from seventy.ops import inkling_model
+
+    gen = torch.Generator(device="cuda").manual_seed(gates * 1000 + tokens)
+    x = torch.randn(gates, tokens, DIM, device="cuda", generator=gen) * 2
+    m = torch.randn(gates, tokens, DIM, device="cuda", generator=gen)
+    down = (torch.randn(gates, 64, 2 * DIM, device="cuda", generator=gen) * 0.02).bfloat16()
+    fg = (torch.randn(gates, 2, DIM, 64, device="cuda", generator=gen) * 0.1).bfloat16()
+    weight = torch.rand(gates, DIM, device="cuda", generator=gen) + 0.5
+    first = inkling_model.gates_fused(x, m, down, fg, weight, 1e-6)
+    for _ in range(100):
+        assert torch.equal(inkling_model.gates_fused(x, m, down, fg, weight, 1e-6), first)
+
+
 @pytest.mark.parametrize("tokens", [1, 2])
 def test_moe_mma_situ_is_moe_mma_then_situ(tokens):
     """seventy_moe_mma_situ on experts whose gate and up rows alternate: the SiTU-GLU of each pair from the FP32

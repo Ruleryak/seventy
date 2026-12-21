@@ -203,8 +203,8 @@ __device__ __forceinline__ float bf16_bits(uint16_t b) { return __uint_as_float(
  * Message gates, step 1 of 3 (decode and verify steps, at most kGateTokens tokens): u[g, t, r] = sum_c D_g[r, c] z[c]
  * with z = [x / rms(x); m / rms(m)] of token t (no weights). One block per (gate, row r of D: BF16 bits [gates, rank,
  * 2 dim]); one pass gives the dot products of the row with the raw x and m of each token and their sums of squares,
- * which scale the dot products afterwards. The first block also zeroes ssq (FP32 [2, gates, tokens]: the sums of
- * squares and the block counters of step 2).
+ * which scale the dot products afterwards. The first block also zeroes ssq (FP32 [2, gates, tokens]; the int view of
+ * ssq[1] holds the block counters of step 2, ssq[0] is not used).
  */
 __global__ void gate_down_kernel(float *u, float *ssq, const uint16_t *down, const float *x, int64_t x_ld,
                                  int64_t x_gate_ld, const float *m, int64_t m_ld, int64_t m_gate_ld, int tokens,
@@ -317,9 +317,11 @@ __global__ void __launch_bounds__(256) gate_down_rows_kernel(float *u, float *ss
 /*
  * Message gates, steps 2 and 3: one thread per channel c of gate g and token t (grid (gates, tokens, dim / 256)):
  * f = F_g[c] . u, gn = G_g[c] . u (fg: BF16 bits [gates, 2, dim, rank]: the forget rows, then the gain rows; rank a
- * multiple of 8), y = (1 - tanh(f)) x + tanh(gn) m into y (FP32 [gates, tokens, dim]); the block's sum of y^2 adds to
- * ssq[g, t]. The last block of (g, t) to finish (counters: the int view of ssq[1], zero before) writes the whole row:
- * out (FP16, gate stride out_gate_ld, row stride out_ld) = y * rsqrt(ssq / dim + eps) * weight_g.
+ * multiple of 8), y = (1 - tanh(f)) x + tanh(gn) m into y (FP32 [gates, tokens, dim]). The last block of (g, t) to
+ * finish (counters: the int view of ssq[1], zero before) sums the squares of the whole y row in a fixed order (each
+ * thread its channels in order, then block_sum), so the result does not depend on the order in which the blocks
+ * finish, and writes the row: out (FP16, gate stride out_gate_ld, row stride out_ld) = y * rsqrt(sum / dim + eps) *
+ * weight_g.
  */
 __global__ void __launch_bounds__(256) gate_up_kernel(half *out, int64_t out_ld, int64_t out_gate_ld, float *y,
                                                       float *ssq, const float *u, const uint16_t *fg, const float *x,
@@ -353,18 +355,20 @@ __global__ void __launch_bounds__(256) gate_up_kernel(half *out, int64_t out_ld,
     v = (1.0f - tanhf(f)) * x[g * x_gate_ld + t * x_ld + c] + tanhf(gn) * m[g * m_gate_ld + t * m_ld + c];
     y[row * dim + c] = v;
   }
-  const float sq = block_sum(v * v, scratch);
   int *counters = reinterpret_cast<int *>(ssq + gridDim.x * tokens);
-  if (threadIdx.x == 0) {
-    atomicAdd(ssq + row, sq);
-    __threadfence();
-    last = atomicAdd(counters + row, 1) == static_cast<int>(gridDim.z) - 1;
-  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) last = atomicAdd(counters + row, 1) == static_cast<int>(gridDim.z) - 1;
   __syncthreads();
   if (!last) return;
   __threadfence();
-  const float inv = rsqrtf(__ldcg(ssq + row) / dim + eps);
   const float *yr = y + row * dim;
+  float sq = 0.0f;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+    const float yi = __ldcg(yr + i);
+    sq += yi * yi;
+  }
+  const float inv = rsqrtf(block_sum(sq, scratch) / dim + eps);
   const float *w = weight + g * weight_ld;
   half *o = out + g * out_gate_ld + t * out_ld;
   for (int i = threadIdx.x; i < dim; i += blockDim.x) o[i] = __float2half_rn(__ldcg(yr + i) * inv * w[i]);

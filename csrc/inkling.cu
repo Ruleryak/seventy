@@ -242,8 +242,10 @@ __device__ __forceinline__ bool last_split(const AttnParams &prm, int b, int kh,
  * back for S = Q K^T, the K bytes becoming exact FP16 integers in the B fragments. Q is the A operand (row i of each
  * block of 8 rows): in registers for one row block, else read from shared memory. P (times the V scale and 256) goes
  * to shared memory for the A fragments of O += P V (mma row.row; B: 4 V bytes of key 4 s + (l & 3)). The warps of a
- * KV head merge through shared memory; one split writes the gated output, several write partial outputs that the last
- * block of the (sequence, group) to finish merges (counters), or inkling_combine_kernel without counters.
+ * KV head merge through shared memory: each warp stores its rescaled output to its own tile, and the output pass adds
+ * the tiles of a head in warp order (no atomics: the same bits in every run); one split writes the gated output,
+ * several write partial outputs that the last block of the (sequence, group) to finish merges (counters), or
+ * inkling_combine_kernel without counters.
  */
 constexpr int kMKeys = 32;
 constexpr int kMKStride = 144;
@@ -284,7 +286,7 @@ struct MmaSmem {
   alignas(16) half q[kRB == 1 ? 8 : kH * kR * kMQStride];
   union {
     MmaWarp<kRB, kF16> w[MmaCfg<kRB>::kWarps];
-    float o[kH * kR * kD];
+    float o[MmaCfg<kRB>::kWarps * kR * kD];
   } u;
   float ml[MmaCfg<kRB>::kWarps][kR][2];
   float row_m[kH * kR];
@@ -705,7 +707,6 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
     }
   }
   __syncthreads();
-  for (int e = tid; e < hpb * kR * kD; e += kT) s.u.o[e] = 0.f;
   if (tid < hpb * kR) {
     const int head = tid / kR, r = tid % kR;
     float mm = -INFINITY;
@@ -720,7 +721,7 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
   }
   __syncthreads();
   {
-    float *osum = s.u.o + local * kR * kD;
+    float *tile = s.u.o + warp * kR * kD;
 #pragma unroll
     for (int rb = 0; rb < kRB; ++rb) {
 #pragma unroll
@@ -735,13 +736,18 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
           for (int jc = 0; jc < 4; ++jc) {
             const int j = (jc & 1) + 2 * hr + 4 * (jc >> 1);
             const int col = 32 * n + 8 * quad + (jc & 1) + cbase + 4 * (jc >> 1);
-            atomicAdd(&osum[row * kD + col], o[rb][n][j] * wgt);
+            tile[row * kD + col] = o[rb][n][j] * wgt;
           }
         }
       }
     }
   }
   __syncthreads();
+  const auto osum = [&](int head, int r, int d) {
+    float acc = 0.f;
+    for (int sb = 0; sb < nsub; ++sb) acc += s.u.o[((sb * hpb + head) * kR + r) * kD + d];
+    return acc;
+  };
   constexpr float kInv256 = 1.f / 256.f;
   const bool direct = prm.partial_o == nullptr || (prm.counters != nullptr && used == 1);
   if (direct) {
@@ -756,7 +762,7 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
         denom = (mm == -INFINITY ? 0.f : ll * __expf(mm - top)) + __expf(sk - top);
       }
       const float f = denom > 0.f && mm != -INFINITY ? __expf(mm - top) / denom * kInv256 : 0.f;
-      float a = __half2float(__float2half_rn(s.u.o[(head * kR + r) * kD + d] * f));
+      float a = __half2float(__float2half_rn(osum(head, r, d) * f));
       if (prm.gate != nullptr) {
         const float g = __half2float(prm.gate[static_cast<int64_t>(t) * prm.gate_ld + h * kD + d]);
         a = a / (1.0f + __expf(-g));
@@ -767,7 +773,7 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
   }
   for (int e = tid; e < all_rows * kD; e += kT) {
     const int head = e / (rows * kD), r = (e / kD) % rows, d = e % kD;
-    prm.partial_o[pidx(kh0 + head, r) * kD + d] = s.u.o[(head * kR + r) * kD + d] * kInv256;
+    prm.partial_o[pidx(kh0 + head, r) * kD + d] = osum(head, r, d) * kInv256;
   }
   if (tid < all_rows) {
     const int head = tid / rows, r = tid % rows;
@@ -1132,7 +1138,6 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
     s.ml[warp][r0 + 2][1] = l[1];
   }
   __syncthreads();
-  for (int e = tid; e < hpb * kR * kD; e += 256) s.u.o[e] = 0.f;
   if (tid < hpb * kR) {
     const int head = tid / kR, r = tid % kR, w8 = r / 8;
     float mm = -INFINITY;
@@ -1147,7 +1152,7 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
   }
   __syncthreads();
   if (compute) {
-    float *osum = s.u.o + local * kR * kD;
+    float *tile = s.u.o + grp * kR * kD;
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
       const int row = 8 * rb + r0 + 2 * hr;
@@ -1159,12 +1164,17 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
         for (int jc = 0; jc < 4; ++jc) {
           const int j = (jc & 1) + 2 * hr + 4 * (jc >> 1);
           const int col = 32 * n + 8 * quad + (jc & 1) + cbase + 4 * (jc >> 1);
-          atomicAdd(&osum[row * kD + col], o[n][j] * wgt);
+          tile[row * kD + col] = o[n][j] * wgt;
         }
       }
     }
   }
   __syncthreads();
+  const auto osum = [&](int head, int r, int d) {
+    float acc = 0.f;
+    for (int sb = 0; sb < nsub; ++sb) acc += s.u.o[((sb * hpb + head) * kR + r) * kD + d];
+    return acc;
+  };
   constexpr float kInv256 = 1.f / 256.f;
   const bool direct = prm.partial_o == nullptr || (prm.counters != nullptr && used == 1);
   if (direct) {
@@ -1179,7 +1189,7 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
         denom = (mm == -INFINITY ? 0.f : ll * __expf(mm - top)) + __expf(sk - top);
       }
       const float f = denom > 0.f && mm != -INFINITY ? __expf(mm - top) / denom * kInv256 : 0.f;
-      float a = __half2float(__float2half_rn(s.u.o[(head * kR + r) * kD + d] * f));
+      float a = __half2float(__float2half_rn(osum(head, r, d) * f));
       if (prm.gate != nullptr) {
         const float g = __half2float(prm.gate[static_cast<int64_t>(t) * prm.gate_ld + h * kD + d]);
         a = a / (1.0f + __expf(-g));
@@ -1190,7 +1200,7 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
   }
   for (int e = tid; e < all_rows * kD; e += 256) {
     const int head = e / (rows * kD), r = (e / kD) % rows, d = e % kD;
-    prm.partial_o[pidx(kh0 + head, r) * kD + d] = s.u.o[(head * kR + r) * kD + d] * kInv256;
+    prm.partial_o[pidx(kh0 + head, r) * kD + d] = osum(head, r, d) * kInv256;
   }
   if (tid < all_rows) {
     const int head = tid / rows, r = tid % rows;
