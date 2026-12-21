@@ -1,0 +1,381 @@
+/*
+ * GGUF block decoders for the CPU expert kernels (csrc/cpu/cpu_experts.cpp), AVX-512.
+ *
+ * Each decoder turns one run of 32 values of a block into 32 signed integers q (int8) and the FP32 scale s and min m
+ * of each half of 16 values, so that the value is s q - m. These are the integers and scales of the exact GPU kernel
+ * (csrc/gguf_gemv.cu: its GQ, GIQ and GMXFP4 traits), so that s q - m is the dequantized FP32 weight of ggml's
+ * dequantize_row functions. The block formats and the grid tables are ggml's (ggml/src/ggml-common.h and
+ * ggml/src/ggml-quants.c of llama.cpp, MIT License, Copyright (c) 2023-2026 The ggml authors), through
+ * csrc/gguf_tables.cuh.
+ */
+#pragma once
+
+#include <immintrin.h>
+
+#include <cstdint>
+#include <cstring>
+
+#define __device__
+#define __align__(n) alignas(n)
+#include "../gguf_tables.cuh"
+#undef __align__
+#undef __device__
+
+namespace seventy_cpu {
+
+using seventy::gguf::kIq1sGrid;
+using seventy::gguf::kIq2sGrid;
+using seventy::gguf::kIq2xsGrid;
+using seventy::gguf::kIq2xxsGrid;
+using seventy::gguf::kIq3sGrid;
+using seventy::gguf::kIq3xxsGrid;
+using seventy::gguf::kKsignsIq2xs;
+using seventy::gguf::kValuesIq4nl;
+using seventy::gguf::kValuesMxfp4;
+
+struct Run {
+    __m256i q;
+    float s[2];
+    float m[2];
+};
+
+inline float f16(const uint8_t *p) {
+    uint16_t h;
+    memcpy(&h, p, 2);
+    return _cvtsh_ss(h);
+}
+
+inline uint16_t u16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return v;
+}
+
+inline uint32_t u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+inline void set_scales(Run &out, float s0, float s1) {
+    out.s[0] = s0;
+    out.s[1] = s1;
+    out.m[0] = out.m[1] = 0.0f;
+}
+
+inline __m256i negate_where(__m256i q, uint32_t mask) {
+    return _mm256_mask_sub_epi8(q, static_cast<__mmask32>(mask), _mm256_setzero_si256(), q);
+}
+
+inline uint32_t ksigns(uint32_t v) { return kKsignsIq2xs[v & 127]; }
+
+/* The 32 sign bits of four 7-bit sign indices packed in bits 0 .. 27 of v (ggml's ksigns: bit 7 of each byte makes
+   the byte's parity even). */
+inline uint32_t ksigns4(uint32_t v) {
+    const uint32_t b = _pdep_u32(v, 0x7f7f7f7fu);
+    uint32_t p = b ^ (b >> 4);
+    p ^= p >> 2;
+    p ^= p >> 1;
+    return b | (p & 0x01010101u) << 7;
+}
+
+inline __m256i grid64(const uint64_t *grid, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3) {
+    return _mm256_set_epi64x(static_cast<long long>(grid[i3]), static_cast<long long>(grid[i2]),
+                             static_cast<long long>(grid[i1]), static_cast<long long>(grid[i0]));
+}
+
+inline __m256i grid32x8(const uint32_t *grid, const uint32_t (&i)[8]) {
+    return _mm256_setr_epi32(static_cast<int>(grid[i[0]]), static_cast<int>(grid[i[1]]), static_cast<int>(grid[i[2]]),
+                             static_cast<int>(grid[i[3]]), static_cast<int>(grid[i[4]]), static_cast<int>(grid[i[5]]),
+                             static_cast<int>(grid[i[6]]), static_cast<int>(grid[i[7]]));
+}
+
+inline __m256i nibbles_table(const uint8_t *qs16, const int8_t *table) {
+    const __m128i tab = _mm_loadu_si128(reinterpret_cast<const __m128i *>(table));
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qs16));
+    const __m128i lo = _mm_and_si128(raw, _mm_set1_epi8(0x0f));
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0f));
+    return _mm256_set_m128i(_mm_shuffle_epi8(tab, hi), _mm_shuffle_epi8(tab, lo));
+}
+
+/* Q8_0: 32 values in 34 bytes (d, 32 int8). */
+struct Q8_0 {
+    static constexpr int kValues = 32, kBytes = 34;
+    static inline void decode(const uint8_t *b, int, Run &out) {
+        out.q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 2));
+        const float d = f16(b);
+        set_scales(out, d, d);
+    }
+};
+
+/* MXFP4: 32 values in 17 bytes (E8M0 e, 16 bytes of E2M1 codes: value j low nibble, j + 16 high). q is ggml's
+   doubled E2M1 value and s = 2^(e - 128), with the GPU kernel's bit pattern for e < 2 (GMXFP4). */
+struct MXFP4 {
+    static constexpr int kValues = 32, kBytes = 17;
+    static inline void decode(const uint8_t *b, int, Run &out) {
+        out.q = nibbles_table(b + 1, kValuesMxfp4);
+        const uint32_t e = b[0];
+        uint32_t bits = e < 2 ? 0x00200000u << e : (e - 1) << 23;
+        float s;
+        memcpy(&s, &bits, 4);
+        set_scales(out, s, s);
+    }
+};
+
+/* IQ4_NL: 32 values in 18 bytes (d, 16 bytes of 4-bit table indices). */
+struct IQ4_NL {
+    static constexpr int kValues = 32, kBytes = 18;
+    static inline void decode(const uint8_t *b, int, Run &out) {
+        out.q = nibbles_table(b + 2, kValuesIq4nl);
+        const float d = f16(b);
+        set_scales(out, d, d);
+    }
+};
+
+/* IQ4_XS: 256 values in 136 bytes (d, 2 bytes of high scale bits, 4 bytes of low scale bits, 128 bytes of indices,
+   16 per sub-block of 32 as IQ4_NL). s = d (ls - 32). */
+struct IQ4_XS {
+    static constexpr int kValues = 256, kBytes = 136;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        out.q = nibbles_table(b + 8 + 16 * r, kValuesIq4nl);
+        const uint32_t ls = ((b[4 + r / 2] >> (4 * (r & 1))) & 15) | (((u16(b + 2) >> (2 * r)) & 3) << 4);
+        const float s = f16(b) * static_cast<float>(static_cast<int>(ls) - 32);
+        set_scales(out, s, s);
+    }
+};
+
+/* IQ2_XXS: 256 values in 66 bytes (d; per sub-block of 32: 4 grid index bytes and a word of 4 sign indices of 7 bits
+   and a 4-bit scale). s = d / 8 (2 ls + 1). */
+struct IQ2_XXS {
+    static constexpr int kValues = 256, kBytes = 66;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const uint8_t *p = b + 2 + 8 * r;
+        const uint32_t aux = u32(p + 4);
+        out.q = negate_where(grid64(kIq2xxsGrid, p[0], p[1], p[2], p[3]), ksigns4(aux));
+        const float s = f16(b) * 0.125f * static_cast<float>(2 * (aux >> 28) + 1);
+        set_scales(out, s, s);
+    }
+};
+
+/* IQ2_XS: 256 values in 74 bytes (d; 32 16-bit entries of a 9-bit grid index and a 7-bit sign index; 8 bytes of 4-bit
+   scales, one per 16 values). s = d / 8 (2 sc + 1). */
+struct IQ2_XS {
+    static constexpr int kValues = 256, kBytes = 74;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        uint64_t w;
+        memcpy(&w, b + 2 + 8 * r, 8);
+        const uint32_t signs = static_cast<uint32_t>(_pext_u64(w, 0xfe00fe00fe00fe00ull));
+        const __m256i g = grid64(kIq2xsGrid, w & 511, (w >> 16) & 511, (w >> 32) & 511, (w >> 48) & 511);
+        out.q = negate_where(g, ksigns4(signs));
+        const uint32_t sc = b[66 + r];
+        const float d = f16(b) * 0.125f;
+        set_scales(out, d * static_cast<float>(2 * (sc & 15) + 1), d * static_cast<float>(2 * (sc >> 4) + 1));
+    }
+};
+
+/* IQ2_S: 256 values in 82 bytes (d; 32 grid index bytes; 32 sign bytes; 8 bytes of 2 high index bits per group of
+   8; 8 bytes of 4-bit scales, one per 16 values). s = d / 8 (2 sc + 1). */
+struct IQ2_S {
+    static constexpr int kValues = 256, kBytes = 82;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const uint8_t *idx = b + 2 + 4 * r;
+        const uint32_t qh = b[66 + r];
+        const __m256i g = grid64(kIq2sGrid, idx[0] | (qh & 3) << 8, idx[1] | ((qh >> 2) & 3) << 8,
+                                 idx[2] | ((qh >> 4) & 3) << 8, idx[3] | ((qh >> 6) & 3) << 8);
+        out.q = negate_where(g, u32(b + 34 + 4 * r));
+        const uint32_t sc = b[74 + r];
+        const float d = f16(b) * 0.125f;
+        set_scales(out, d * static_cast<float>(2 * (sc & 15) + 1), d * static_cast<float>(2 * (sc >> 4) + 1));
+    }
+};
+
+/* IQ3_XXS: 256 values in 98 bytes (d; 64 grid index bytes, 4 values each; per sub-block a word of 4 sign indices of
+   7 bits and a 4-bit scale). s = d / 4 (2 ls + 1). */
+struct IQ3_XXS {
+    static constexpr int kValues = 256, kBytes = 98;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const uint32_t aux = u32(b + 66 + 4 * r);
+        const uint8_t *p = b + 2 + 8 * r;
+        const uint32_t idx[8] = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]};
+        out.q = negate_where(grid32x8(kIq3xxsGrid, idx), ksigns4(aux));
+        const float s = f16(b) * 0.25f * static_cast<float>(2 * (aux >> 28) + 1);
+        set_scales(out, s, s);
+    }
+};
+
+/* IQ3_S: 256 values in 110 bytes (d; 64 grid index bytes; 8 bytes of ninth index bits; 32 sign bytes; 4 bytes of
+   4-bit scales, one per sub-block). s = d (2 sc + 1). */
+struct IQ3_S {
+    static constexpr int kValues = 256, kBytes = 110;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const uint8_t *p = b + 2 + 8 * r;
+        const uint32_t qh = b[66 + r];
+        uint32_t idx[8];
+        for (int i = 0; i < 8; ++i) idx[i] = p[i] | ((qh >> i) & 1) << 8;
+        out.q = negate_where(grid32x8(kIq3sGrid, idx), u32(b + 74 + 4 * r));
+        const float s = f16(b) * static_cast<float>(2 * ((b[106 + r / 2] >> (4 * (r & 1))) & 15) + 1);
+        set_scales(out, s, s);
+    }
+};
+
+inline __m256i iq1_groups(__m128i gw) {
+    const __m128i lo = _mm_and_si128(gw, _mm_set1_epi8(0x0f));
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(gw, 4), _mm_set1_epi8(0x0f));
+    const __m256i n = _mm256_set_m128i(_mm_unpackhi_epi32(lo, hi), _mm_unpacklo_epi32(lo, hi));
+    return _mm256_slli_epi16(n, 3);
+}
+
+/* IQ1_S: 256 values in 50 bytes (d; 32 grid index bytes; per sub-block a 16-bit word: 3 high index bits per group,
+   a 3-bit scale, the delta sign). q = 8 grid + delta (delta -1 or 1, grid -1, 0, 1), s = d / 8 (2 sc + 1). */
+struct IQ1_S {
+    static constexpr int kValues = 256, kBytes = 50;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const uint32_t qh = u16(b + 34 + 2 * r);
+        const uint8_t *p = b + 2 + 4 * r;
+        const __m128i gw = _mm_setr_epi32(static_cast<int>(kIq1sGrid[p[0] | (qh & 7) << 8]),
+                                          static_cast<int>(kIq1sGrid[p[1] | ((qh >> 3) & 7) << 8]),
+                                          static_cast<int>(kIq1sGrid[p[2] | ((qh >> 6) & 7) << 8]),
+                                          static_cast<int>(kIq1sGrid[p[3] | ((qh >> 9) & 7) << 8]));
+        const int add = (qh & 0x8000) ? -9 : -7;
+        out.q = _mm256_add_epi8(iq1_groups(gw), _mm256_set1_epi8(static_cast<char>(add)));
+        const float s = f16(b) * 0.125f * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
+        set_scales(out, s, s);
+    }
+};
+
+/* IQ1_M: 256 values in 56 bytes (32 grid index bytes; 16 bytes of 3 high index bits and a delta sign per group of 8;
+   8 bytes of 3-bit scales, one per 16 values, whose top 4 bits of each 16-bit word make d). s = d / 8 (2 sc + 1). */
+struct IQ1_M {
+    static constexpr int kValues = 256, kBytes = 56;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const uint8_t *p = b + 4 * r;
+        const uint8_t *h = b + 32 + 2 * r;
+        int gw[4];
+        int8_t add[4];
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t qh = h[g >> 1];
+            const uint32_t idx = p[g] | (((g & 1) ? qh << 4 : qh << 8) & 0x700);
+            gw[g] = static_cast<int>(kIq1sGrid[idx]);
+            add[g] = (qh & ((g & 1) ? 0x80 : 0x08)) ? -9 : -7;
+        }
+        uint64_t lanes[4];
+        for (int g = 0; g < 4; ++g) lanes[g] = 0x0101010101010101ULL * static_cast<uint8_t>(add[g]);
+        const __m256i adds = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(lanes));
+        out.q = _mm256_add_epi8(iq1_groups(_mm_setr_epi32(gw[0], gw[1], gw[2], gw[3])), adds);
+        const uint16_t sc0 = u16(b + 48), sc1 = u16(b + 50), sc2 = u16(b + 52), sc3 = u16(b + 54);
+        const uint16_t packed = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) |
+                                                      (sc3 & 0xf000));
+        const float d = _cvtsh_ss(packed) * 0.125f;
+        const uint32_t word = u16(b + 48 + 2 * (r / 2)) >> (6 * (r & 1));
+        set_scales(out, d * static_cast<float>(2 * (word & 7) + 1), d * static_cast<float>(2 * ((word >> 3) & 7) + 1));
+    }
+};
+
+inline __m256i two_bits(const uint8_t *q32, int shift) {
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q32));
+    return _mm256_and_si256(_mm256_srli_epi16(raw, shift), _mm256_set1_epi8(3));
+}
+
+/* Q2_K: 256 values in 84 bytes (16 bytes of 4-bit scale and 4-bit min per 16 values; 64 bytes of 2-bit q; d, dmin).
+   Run 4 n + j: bits 2 j of qs[32 n .. 32 n + 31], scale bytes 8 n + 2 j and 8 n + 2 j + 1. */
+struct Q2_K {
+    static constexpr int kValues = 256, kBytes = 84;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const int n = r >> 2, j = r & 3;
+        out.q = two_bits(b + 16 + 32 * n, 2 * j);
+        const float d = f16(b + 80), dmin = f16(b + 82);
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t sc = b[8 * n + 2 * j + h];
+            out.s[h] = d * static_cast<float>(sc & 15);
+            out.m[h] = dmin * static_cast<float>(sc >> 4);
+        }
+    }
+};
+
+/* Q3_K: 256 values in 110 bytes (32 bytes of high bits, 64 bytes of 2-bit q, 12 bytes of 6-bit scales, d). Run
+   4 n + j: q = (bits 2 j of qs[32 n + l]) - 4 (high bit 4 n + j of hmask[l] clear), scales 8 n + 2 j (+ 1) less 32. */
+struct Q3_K {
+    static constexpr int kValues = 256, kBytes = 110;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const int n = r >> 2, j = r & 3;
+        const __m256i lo = two_bits(b + 32 + 32 * n, 2 * j);
+        const __m256i hm = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b));
+        const __mmask32 high = _mm256_test_epi8_mask(hm, _mm256_set1_epi8(static_cast<char>(1 << r)));
+        out.q = _mm256_mask_sub_epi8(_mm256_sub_epi8(lo, _mm256_set1_epi8(4)), high, lo, _mm256_setzero_si256());
+        uint32_t aux[4];
+        memcpy(aux, b + 96, 12);
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+        aux[3] = ((aux[1] >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+        aux[0] = (aux[0] & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4);
+        aux[1] = (aux[1] & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
+        const int8_t *scales = reinterpret_cast<const int8_t *>(aux);
+        const float d = f16(b + 108);
+        set_scales(out, d * static_cast<float>(scales[8 * n + 2 * j] - 32),
+                   d * static_cast<float>(scales[8 * n + 2 * j + 1] - 32));
+    }
+};
+
+inline void scale_min_k4(int j, const uint8_t *q, uint32_t &sc, uint32_t &m) {
+    if (j < 4) {
+        sc = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+inline __m256i nibble_half(const uint8_t *q32, int high) {
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q32));
+    return _mm256_and_si256(high ? _mm256_srli_epi16(raw, 4) : raw, _mm256_set1_epi8(0x0f));
+}
+
+/* Q4_K: 256 values in 144 bytes (d, dmin, 12 bytes of 6-bit scales and mins, 128 bytes of 4-bit q). Run r: the low
+   (r even) or high halves of qs[32 (r / 2) ..]; one scale and min per run. */
+struct Q4_K {
+    static constexpr int kValues = 256, kBytes = 144;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        out.q = nibble_half(b + 16 + 32 * (r >> 1), r & 1);
+        uint32_t sc, m;
+        scale_min_k4(r, b + 4, sc, m);
+        const float s = f16(b) * static_cast<float>(sc), mn = f16(b + 2) * static_cast<float>(m);
+        out.s[0] = out.s[1] = s;
+        out.m[0] = out.m[1] = mn;
+    }
+};
+
+/* Q5_K: 256 values in 176 bytes (d, dmin, 12 bytes of scales and mins, 32 bytes of fifth bits, 128 bytes of 4-bit
+   q). Run r: Q4_K's nibbles plus 16 where bit r of qh[l] is set. */
+struct Q5_K {
+    static constexpr int kValues = 256, kBytes = 176;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const __m256i lo = nibble_half(b + 48 + 32 * (r >> 1), r & 1);
+        const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 16));
+        const __mmask32 high = _mm256_test_epi8_mask(qh, _mm256_set1_epi8(static_cast<char>(1 << r)));
+        out.q = _mm256_mask_add_epi8(lo, high, lo, _mm256_set1_epi8(16));
+        uint32_t sc, m;
+        scale_min_k4(r, b + 4, sc, m);
+        const float s = f16(b) * static_cast<float>(sc), mn = f16(b + 2) * static_cast<float>(m);
+        out.s[0] = out.s[1] = s;
+        out.m[0] = out.m[1] = mn;
+    }
+};
+
+/* Q6_K: 256 values in 210 bytes (128 bytes of low 4 bits, 64 bytes of high 2 bits, 16 int8 scales, d). Run 4 n + c:
+   low nibbles (c < 2) or high nibbles of ql[64 n + 32 (c & 1) ..], bits 2 c of qh[32 n + l], q - 32, scales
+   8 n + 2 c (+ 1). */
+struct Q6_K {
+    static constexpr int kValues = 256, kBytes = 210;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const int n = r >> 2, c = r & 3;
+        const __m256i lo = nibble_half(b + 64 * n + 32 * (c & 1), c >> 1);
+        const __m256i hi = two_bits(b + 128 + 32 * n, 2 * c);
+        out.q = _mm256_sub_epi8(_mm256_or_si256(lo, _mm256_slli_epi16(hi, 4)), _mm256_set1_epi8(32));
+        const int8_t *sc = reinterpret_cast<const int8_t *>(b + 192);
+        const float d = f16(b + 208);
+        set_scales(out, d * static_cast<float>(sc[8 * n + 2 * c]), d * static_cast<float>(sc[8 * n + 2 * c + 1]));
+    }
+};
+
+}  // namespace seventy_cpu

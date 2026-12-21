@@ -1,8 +1,9 @@
-"""Routed experts in host memory, computed on the CPU (libseventy_cpu.so, csrc/cpu/cpu_experts.cpp).
+"""Routed experts in host memory, computed on the CPU (libseventy_cpu.so: csrc/cpu/cpu_experts.cpp, AVX-512).
 
 The experts stay in their GGUF blocks (MXFP4 checkpoints are laid out as ggml block_mxfp4 rows, without rounding).
-The dot products are ggml's CPU kernels (llama.cpp, MIT License, ggml/src/ggml-cpu), loaded from the libggml-cpu
-that SEVENTY_CPU_EXPERTS names. Each NUMA node holds and computes one half of every expert (see the C++ source).
+The kernels decode each run of 32 weights to the dequantized FP32 weights of the exact GPU kernels and multiply them
+with the FP16 activations in FP32, so that a CPU expert gives the GPU's result up to the order of the FP32 sums. Each
+NUMA node holds and computes one half of every expert (see the C++ source).
 
 A decode step of a latent MoE layer posts the latent rows, the picks and their weights to pinned host buffers, runs
 the experts in a CUDA host function (cudaLaunchHostFunc, captured in the CUDA graphs) and copies the FP32 sums back.
@@ -20,22 +21,44 @@ import torch
 from .. import pinned
 from ..gguf import TYPE_NAMES
 
-GGML_CPU = os.environ.get("SEVENTY_CPU_EXPERTS", "")
-"""SEVENTY_CPU_EXPERTS=/path/libggml-cpu.so: compute the routed experts in host memory (--expert-offload) on the CPU
-in decode steps."""
+COMPUTE = os.environ.get("SEVENTY_EXPERT_COMPUTE", "gpu")
+"""Where the routed experts in host memory (--expert-offload) run in decode steps: "gpu" (read over PCIe) or "cpu"
+(--expert-compute; SEVENTY_EXPERT_COMPUTE)."""
 THREADS = os.environ.get("SEVENTY_CPU_EXPERT_THREADS", "")
 """SEVENTY_CPU_EXPERT_THREADS=N: workers per NUMA node (default: one per physical core of the node)."""
+SMT = os.environ.get("SEVENTY_CPU_EXPERT_SMT", "0") == "1"
+"""SEVENTY_CPU_EXPERT_SMT=1: a worker on every hardware thread (both threads of each core)."""
 TYPE_IDS = {name: tid for tid, name in TYPE_NAMES.items()}
-MXFP4_BLOCK = 17
 MAX_TOKENS = 64
+CPU_FLAGS = ("avx512f", "avx512bw", "avx512vl", "avx512dq", "avx2", "bmi2", "fma", "f16c")
+"""The x86 features of the CPU kernels."""
+MODE_GGUF, MODE_NVFP4 = 0, 1
+"""Hidden-value rounding of the GPU kernels to follow: the GGUF kernels round the up product to FP16 before the
+activation, the NVFP4 kernels apply it to the FP32 product."""
 
 _lib: ctypes.CDLL | None = None
 _cudart: ctypes.CDLL | None = None
 
 
 def enabled() -> bool:
-    """Whether the CPU computes the routed experts in host memory."""
-    return bool(GGML_CPU)
+    """Whether the CPU computes the routed experts in host memory (COMPUTE "cpu")."""
+    return COMPUTE == "cpu"
+
+
+def cpu_supported() -> bool:
+    """Whether this CPU has the features of the kernels (CPU_FLAGS)."""
+    try:
+        text = Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return False
+    line = next((ln for ln in text.splitlines() if ln.startswith("flags")), "")
+    flags = set(line.split(":", 1)[-1].split())
+    return all(f in flags for f in CPU_FLAGS)
+
+
+def has_type(kind: str) -> bool:
+    """Whether the CPU kernels have GGUF type kind."""
+    return kind in TYPE_IDS and bool(_library().seventy_cpu_experts_has_type(TYPE_IDS[kind]))
 
 
 def _library() -> ctypes.CDLL:
@@ -50,11 +73,21 @@ def _library() -> ctypes.CDLL:
 
             kernels = lib()._name
         path = str(Path(kernels).parent / "libseventy_cpu.so")
+    if not cpu_supported():
+        raise RuntimeError("the CPU expert kernels need a CPU with " + ", ".join(CPU_FLAGS))
     handle = ctypes.CDLL(path)
-    handle.seventy_cpu_experts_init.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+    handle.seventy_cpu_experts_init.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int,
                                                 ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-    handle.seventy_cpu_experts_add_layer.argtypes = [ctypes.c_int] * 5 + [ctypes.c_float]
-    handle.seventy_cpu_experts_load.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    handle.seventy_cpu_experts_add_layer.argtypes = [ctypes.c_int] * 6 + [ctypes.c_float, ctypes.c_int]
+    handle.seventy_cpu_experts_region.argtypes = [ctypes.c_int] * 2 + [ctypes.POINTER(ctypes.c_void_p),
+                                                                       ctypes.POINTER(ctypes.c_size_t)]
+    handle.seventy_cpu_experts_region.restype = None
+    handle.seventy_cpu_experts_seal.argtypes = [ctypes.c_int]
+    handle.seventy_cpu_experts_seal.restype = None
+    handle.seventy_cpu_dot.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_int,
+                                       ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    handle.seventy_cpu_experts_load.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                                                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
     handle.seventy_cpu_experts_run.argtypes = [ctypes.c_int] * 3 + [ctypes.c_void_p] * 4
     _lib = handle
     return handle
@@ -67,6 +100,8 @@ def _cpus(node: int) -> list[int]:
     for part in text.split(","):
         a, _, b = part.partition("-")
         cpus.extend(range(int(a), int(b or a) + 1))
+    if SMT:
+        return cpus
     first = []
     for c in cpus:
         sib = Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read_text().strip()
@@ -92,18 +127,37 @@ def start() -> None:
     if THREADS:
         nodes = [n[: int(THREADS)] for n in nodes]
     arrays = [(ctypes.c_int * len(n))(*n) for n in nodes]
-    if lib.seventy_cpu_experts_init(GGML_CPU.encode(), arrays[0], len(nodes[0]), arrays[1], len(nodes[1])) != 0:
-        raise RuntimeError(f"SEVENTY_CPU_EXPERTS={GGML_CPU}: cannot load ggml's CPU kernels")
+    lib.seventy_cpu_experts_init(arrays[0], len(nodes[0]), arrays[1], len(nodes[1]))
     _started = True
 
 
-def mxfp4_to_ggml(packed: torch.Tensor, scales: torch.Tensor) -> np.ndarray:
+def dot(kind: str, rows: np.ndarray, x: torch.Tensor) -> torch.Tensor:
+    """The products FP32 [rows, tokens] of GGUF rows uint8 [rows, bytes] of type kind with x FP32 [tokens, k], on one
+    thread (the kernel of the experts; for tests)."""
+    rows = np.ascontiguousarray(rows)
+    x = x.contiguous().float()
+    out = torch.empty(rows.shape[0], x.shape[0], dtype=torch.float32)
+    err = _library().seventy_cpu_dot(TYPE_IDS[kind], rows.ctypes.data, rows.shape[0], rows.shape[1], x.shape[1],
+                                     x.data_ptr(), x.shape[0], out.data_ptr())
+    if err:
+        raise ValueError(f"no CPU kernel for {kind} rows of {x.shape[1]} values")
+    return out
+
+
+def mxfp4_to_ggml(packed: torch.Tensor, scales: torch.Tensor, flush: bool = False) -> np.ndarray:
     """ggml block_mxfp4 rows uint8 [..., n, k / 32 * 17] of MXFP4 codes (packed uint8 [..., n, k / 2], value 2i in
-    the low nibble of byte i) and E8M0 scale bytes [..., n, k / 32]: the inverse of seventy.mxfp4.from_ggml."""
+    the low nibble of byte i) and E8M0 scale bytes [..., n, k / 32]: the inverse of seventy.mxfp4.from_ggml. flush:
+    the codes of the groups that the NVFP4 form flushes (mxfp4.nvfp4_scales: more than 17 exponents below the row's
+    largest) become 0, so that the rows hold the GPU's weights."""
     p = packed.cpu()
     elems = torch.stack((p & 0x0F, p >> 4), dim=-1).flatten(-2)
     groups = elems.unflatten(-1, (-1, 32))
     qs = groups[..., :16] | (groups[..., 16:] << 4)
+    if flush:
+        from .. import mxfp4
+
+        e4m3, _ = mxfp4.nvfp4_scales(scales.cpu())
+        qs = qs.masked_fill((e4m3[..., ::2] == 0).unsqueeze(-1), 0)
     blocks = torch.cat((scales.cpu().unsqueeze(-1), qs), dim=-1)
     return blocks.flatten(-2).numpy()
 
@@ -112,12 +166,15 @@ class CpuExpertLayer:
     """One MoE layer's experts in host memory (the C++ store), and its decode step."""
 
     def __init__(self, up_type: str, down_type: str, experts: int, latent: int, hidden: int, clamp: float,
-                 device: torch.device | None = None, top_k: int = 16):
+                 mode: int = MODE_GGUF, device: torch.device | None = None, top_k: int = 16,
+                 slots: int | None = None):
         start()
         self.lib = _library()
         self.latent, self.hidden, self.experts = latent, hidden, experts
-        self.id = self.lib.seventy_cpu_experts_add_layer(TYPE_IDS[up_type], TYPE_IDS[down_type], experts, latent,
-                                                         hidden, float(clamp))
+        self.slots = experts if slots is None else slots
+        self.id = self.lib.seventy_cpu_experts_add_layer(TYPE_IDS[up_type], TYPE_IDS[down_type], experts, self.slots,
+                                                         latent, hidden, float(clamp), mode)
+        self._pinned: list[int] = []
         if self.id < 0:
             raise RuntimeError(f"cannot place {experts} experts of {up_type}/{down_type} in host memory")
         self.held: list[int] = []
@@ -129,12 +186,49 @@ class CpuExpertLayer:
                              pinned.empty((picks,), torch.float32), pinned.empty((rows * latent,), torch.float32),
                              torch.empty(rows * latent, dtype=torch.float32, device=device))
 
-    def load(self, e: int, up_rows: np.ndarray, down_rows: np.ndarray) -> None:
-        """Copy expert e from its GGUF rows: up uint8 [hidden, bytes], down uint8 [latent, bytes]."""
-        up_rows = np.ascontiguousarray(up_rows)
-        down_rows = np.ascontiguousarray(down_rows)
-        self.lib.seventy_cpu_experts_load(self.id, e, up_rows.ctypes.data, down_rows.ctypes.data)
-        self.held.append(e)
+    def load(self, experts: list[int], up_rows: np.ndarray, down_rows: np.ndarray) -> int:
+        """Copy experts (ids) from their GGUF rows into the next free slots, in order: up uint8 [count, hidden,
+        bytes] and down uint8 [count, latent, bytes] (an expert's rows contiguous; one expert also as [rows, bytes]).
+        Returns the first slot."""
+        up_rows, down_rows = np.asarray(up_rows), np.asarray(down_rows)
+        if up_rows.ndim == 2:
+            up_rows, down_rows = up_rows[None], down_rows[None]
+        for a in (up_rows, down_rows):
+            if not a[0].flags.c_contiguous:
+                raise ValueError("the rows of each expert must be contiguous")
+        ids = (ctypes.c_int * len(experts))(*experts)
+        first = self.lib.seventy_cpu_experts_load(self.id, len(experts), ids, up_rows.ctypes.data,
+                                                  up_rows.strides[0], down_rows.ctypes.data, down_rows.strides[0])
+        if first < 0:
+            raise ValueError(f"experts {list(experts)[:4]}...: no free slots, or already held")
+        self.held.extend(experts)
+        return first
+
+    def region(self, proj: int) -> tuple[int, int]:
+        """(address, bytes) of the host memory of proj: 0 up [slots, hidden, row bytes], 1 down [slots, latent, row
+        bytes]."""
+        ptr, size = ctypes.c_void_p(), ctypes.c_size_t()
+        self.lib.seventy_cpu_experts_region(self.id, proj, ctypes.byref(ptr), ctypes.byref(size))
+        return ptr.value or 0, size.value
+
+    def expert_pointers(self, proj: int) -> dict[int, int]:
+        """{expert: address of its rows of proj} of the held experts (for the GPU kernels' pointer tables)."""
+        ptr, size = self.region(proj)
+        per = size // self.slots
+        return {e: ptr + slot * per for slot, e in enumerate(self.held)}
+
+    def pin(self) -> None:
+        """After the last load: page-lock the experts' host memory (cudaHostRegister), so that the GPU kernels can
+        read it."""
+        self.lib.seventy_cpu_experts_seal(self.id)
+        rt = _runtime()
+        for proj in (0, 1):
+            ptr, size = self.region(proj)
+            if size and ptr not in self._pinned:
+                err = rt.cudaHostRegister(ctypes.c_void_p(ptr), ctypes.c_size_t(size), 0)
+                if err:
+                    raise RuntimeError(f"cudaHostRegister of {size / 2**30:.2f} GiB failed ({err})")
+                self._pinned.append(ptr)
 
     def run(self, latent: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """y FP32 [tokens, latent] of the held experts among the picks (CPU tensors: latent FP16 [tokens, latent],
@@ -195,24 +289,6 @@ def _runtime() -> ctypes.CDLL:
                  if "libcudart.so" in line]
         _cudart = ctypes.CDLL(names[0] if names else "libcudart.so.12")
         _cudart.cudaLaunchHostFunc.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        _cudart.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
     return _cudart
 
-
-def reference(up: torch.Tensor, down: torch.Tensor, latent: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
-              clamp: float, held: set[int]) -> torch.Tensor:
-    """FP32 reference of CpuExpertLayer.run on dequantized weights: up FP32 [experts, hidden, latent], down FP32
-    [experts, latent, hidden]."""
-    t, k = ids.shape
-    y = torch.zeros(t, latent.shape[1])
-    x = latent.float()
-    for i in range(t):
-        for j in range(k):
-            e = int(ids[i, j])
-            if e not in held:
-                continue
-            h = up[e] @ x[i]
-            if clamp > 0:
-                h = clamp * torch.tanh(h / clamp)
-            h = torch.relu(h) ** 2
-            y[i] += float(weights[i, j]) * (down[e] @ h)
-    return y
