@@ -166,6 +166,10 @@ The reference tests read the first layers of a checkpoint. These variables set h
 (default 4), `SEVENTY_TEST_MOE_LAYERS` (4), `SEVENTY_TEST_FLASH_NEXT_LAYERS` (4), `SEVENTY_TEST_NANO_BLOCKS` (4),
 `SEVENTY_TEST_INKLING_LAYERS` (`6,12`) and `SEVENTY_TEST_MINICPM5_LAYERS` (3).
 
+A test that runs longer than 1800 seconds fails with a `TimeoutError` and writes the stacks of all threads
+(`SEVENTY_TEST_TIMEOUT` sets the seconds, `0` turns the limit off). A test that stalls inside C code does not end this
+way: after 900 seconds of one test, pytest writes the stacks (`faulthandler_timeout` in `pyproject.toml`).
+
 ## Run from the source tree
 
 - The control panel, for this machine only (open http://127.0.0.1:8270/):
@@ -228,6 +232,10 @@ The wheel is `dist/seventy-<version>-py3-none-manylinux_2_28_x86_64.whl`. It con
 
 Some parts have an earlier implementation that you can select for an A/B comparison. Set the variable for the
 engine or for the tests. Without the variable, the default path runs.
+
+To compare the drafter counters of two builds (`seventy:spec_*` in `/metrics`), set `SEVENTY_SPEC_PLAIN=0` (and
+`SEVENTY_SPEC_ADAPTIVE=0` for a drafter with confidences) for both runs. Plain steps and adaptive rows choose from
+measured step times, so without these settings the counters of two identical runs can differ by a few drafts.
 
 | Variable | Value | Effect |
 |---|---|---|

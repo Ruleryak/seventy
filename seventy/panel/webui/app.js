@@ -726,18 +726,23 @@ function renderMachine(inv) {
     el("tbody", {}, ...inv.gpus.map((g) => el("tr", {}, el("th", {}, "GPU " + g.id), ...ids.map((j) => el("td", { class: "num" }, j === g.id ? "–" : String(g.links[j] || 0))))))) : "";
   $("machine").replaceChildren(facts, links, ids.length > 1 ? el("div", { class: "field-note" }, "Links between each pair of GPUs.") : "");
 }
-/* The download source: two pills; the address field shows for a custom mirror only. A click selects at once; Save
-   keeps the choice. */
+/* The download source: two pills and the address field, always shown; the field is disabled unless "Custom mirror" is
+   selected, so that no click moves the page. A click selects at once; Save keeps the choice. */
 const SOURCE_PILLS = [["huggingface", "Hugging Face"], ["custom", "Custom mirror"]];
 let downloadSource = "huggingface";
 Object.assign(TIPS, {
   source: ["Download source",
     "Where the panel checks, searches and downloads models. Hugging Face: huggingface.co.",
-    "Custom mirror: a server that answers as the Hub does, for example a caching mirror on your network. A mirror can lack search; the Models page then offers a search of huggingface.co for the names only. When the HF_ENDPOINT variable is set, its address shows here until you save another one."],
+    "Custom mirror: a server that answers as the Hub does, for example a caching mirror on your network. A mirror can lack search; the Models page then offers a search of huggingface.co for the names only. When the HF_ENDPOINT variable is set, its address shows here until you save another one.",
+    "The address field is for a custom mirror only: select Custom mirror to change it. The panel keeps the address when you select Hugging Face."],
+  autostarts: ["Automatic starts",
+    "Both switches start the last good engine: the last settings that became ready. Each switch works without the other.",
+    "When the panel starts: the panel starts that engine when the panel itself starts.",
+    "After a crash: the panel starts that engine 5 seconds after a crash, also after a crash of an engine that you started yourself. When the engine that crashed never became ready, the last good engine starts in its place."],
 });
 function renderSource() {
   $("s-source").replaceChildren(pillsEl(SOURCE_PILLS, downloadSource, (v) => { downloadSource = v; renderSource(); if (v === "custom") $("s-endpoint").focus(); }, "Download source", { "aria-labelledby": "s-source-label" }));
-  $("s-endpoint-field").hidden = downloadSource !== "custom";
+  $("s-endpoint").disabled = downloadSource !== "custom";
 }
 async function loadSettings() {
   const [p, inv] = await Promise.all([api("/api/prefs"), api("/api/inventory").catch(() => null)]);

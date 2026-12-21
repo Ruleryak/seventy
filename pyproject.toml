@@ -57,6 +57,7 @@ explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+faulthandler_timeout = 900
 markers = [
     "gpu: needs a CUDA GPU and the kernel library; uses little GPU memory",
     "model: needs the model checkpoint on disk",
