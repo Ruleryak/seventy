@@ -252,6 +252,7 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_DRAFTER_WALK` | `torch` | Drafter selector walk in PyTorch |
 | `SEVENTY_SPEC_ACCEPT` | `torch` | Speculative acceptance in PyTorch |
 | `SEVENTY_STEP_ROWS` | `0` | The device inputs of speculative verify steps and MTP draft passes (KV slots, positions, row indices) in PyTorch steps (not one launch of `csrc/step_rows.cu`) |
+| `SEVENTY_TOP_MERGE` | `0` | On several GPUs, the shards' top candidates of the output head merge in PyTorch steps and a second top-k (not one launch of `csrc/top_merge.cu`) |
 | `SEVENTY_EMBED_KERNEL` | `0` | Embedding rows of token ids by PyTorch indexing and mask steps (not one launch of `csrc/embed_rows.cu`) |
 | `SEVENTY_SPEC_BUCKETS` | `pow2` | Graphs of speculative steps only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 5 to 7 sequences replays the graph of 8) |
 | `SEVENTY_DECODE_BUCKETS` | `pow2` | Graphs of decode steps without a drafter only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 3 replays the graph of 4) |

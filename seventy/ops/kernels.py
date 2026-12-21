@@ -1100,6 +1100,22 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
     return out
 
 
+def top_merge(parts: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(argmax int64 [rows], values FP32 [rows, k], ids int64 [rows, k]) of the shards' top-k candidates after their
+    all-gather, in one launch (seventy_top_merge): parts FP32 [size, rows, 2 k], each rank's k values and then its k
+    ids (int32 bits). The same order and values as topk over the concatenated candidates (size * k <= 256)."""
+    _expect(parts, "parts", torch.float32)
+    size, rows, width = parts.shape
+    if width != 2 * k or size * k > 256:
+        raise ValueError("top_merge: parts must be [size, rows, 2 k] with size * k <= 256")
+    argmax = torch.empty(rows, dtype=torch.int64, device=parts.device)
+    values = torch.empty(rows, k, dtype=torch.float32, device=parts.device)
+    ids = torch.empty(rows, k, dtype=torch.int64, device=parts.device)
+    check("top_merge", lib().seventy_top_merge(argmax.data_ptr(), values.data_ptr(), ids.data_ptr(), parts.data_ptr(),
+                                               size, rows, k, _stream(parts)))
+    return argmax, values, ids
+
+
 def embed_rows(ids: torch.Tensor, table: torch.Tensor, v0: int = 0, v1: int | None = None) -> torch.Tensor:
     """FP16 rows [T, dim] of an embedding table [rows, dim] (FP16, contiguous) for int64 token ids [T] in one launch
     (seventy_embed_rows): table[id - v0] for ids in [v0, v1) (v1 default v0 + rows), else that clamped row times 0,

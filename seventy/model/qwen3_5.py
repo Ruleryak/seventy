@@ -32,6 +32,9 @@ from ..upload import to_device
 RECURRENT_MAX_TOKENS = 32
 FINAL = -1
 GDN_COMMIT_LAYERS = os.environ.get("SEVENTY_GDN_COMMIT", "layers") != "loop"
+TOP_MERGE = os.environ.get("SEVENTY_TOP_MERGE", "1") != "0"
+"""On several GPUs, head_top merges the shards' top candidates after their all-gather in one launch (kernels.top_merge,
+the same order and values as the concatenation and topk); SEVENTY_TOP_MERGE=0: PyTorch steps and topk."""
 EMBED_KERNEL = os.environ.get("SEVENTY_EMBED_KERNEL", "1") != "0"
 """FP16 embedding tables on the GPU gather the rows of int64 token ids in one launch (kernels.embed_rows: the same
 bits as the indexing and mask steps); SEVENTY_EMBED_KERNEL=0: PyTorch indexing."""
@@ -469,7 +472,12 @@ class Qwen35TextModel:
             v, i = kernels.topk(local, kk, id_offset=self.vocab_span[0])
             if self.par.size == 1:
                 return i[:, 0].long(), v, i.long()
-        parts = self.par.all_gather(torch.cat((v, i.view(torch.float32)), dim=-1))
+        mine = torch.cat((v, i.view(torch.float32)), dim=-1)
+        if TOP_MERGE and local.is_cuda and kk <= 64 and self.par.size * kk <= 256:
+            gathered = torch.empty(self.par.size * mine.shape[0], 2 * kk, dtype=torch.float32, device=local.device)
+            torch.distributed.all_gather_into_tensor(gathered, mine)
+            return kernels.top_merge(gathered.view(self.par.size, mine.shape[0], 2 * kk), kk)
+        parts = self.par.all_gather(mine)
         if not local.is_cuda or kk > 64:
             return merge_top([p[:, :kk] for p in parts], [p[:, kk:].view(torch.int32) for p in parts], kk)
         vals = torch.cat([p[:, :kk] for p in parts], dim=-1)

@@ -663,6 +663,14 @@ SEVENTY_API int seventy_step_rows(const int64_t *starts, const int64_t *delta, c
                                   int32_t *kv, int64_t *positions, int32_t *context_lens, int32_t *slots_out,
                                   int64_t *logit_rows, int32_t *query_start, cudaStream_t stream);
 
+/*
+ * The top k of the vocabulary shards' candidates after their all-gather (csrc/top_merge.cu): parts FP32 [size, rows,
+ * 2 k] (each rank's k values, then its k ids as int32 bits); values FP32 [rows, k], ids and argmax int64, in the
+ * order of seventy_topk (value descending, then id ascending; negative ids skipped). size * k <= 256.
+ */
+SEVENTY_API int seventy_top_merge(int64_t *argmax, float *values, int64_t *ids, const float *parts, int size, int rows,
+                                  int k, cudaStream_t stream);
+
 SEVENTY_API int seventy_embed_rows(void *out, const int64_t *ids, const void *table, int64_t v0, int64_t v1, int tokens,
                                    int dim, cudaStream_t stream);
 
