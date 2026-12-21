@@ -336,6 +336,9 @@ def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monke
 
     sizes = {"m": int(14.9 * 2**30), "d": int(0.8 * 2**30)}
     monkeypatch.setattr(memory, "checkpoint_bytes", lambda path: sizes[path])
+    monkeypatch.setattr(memory, "drafter_config", lambda path: {"path": path})
+    monkeypatch.setattr(memory, "head_in_fp16", lambda cfg, path, dense_q8=False: False)
+    monkeypatch.setattr(memory, "drafter_gpu_bytes", lambda raw, cfg, tp=1, fp16_head=True: sizes[raw["path"]] // tp)
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda i: SimpleNamespace(total_memory=int(15.77 * 2**30)))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)

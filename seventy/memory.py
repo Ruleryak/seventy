@@ -529,6 +529,85 @@ def drafter_bytes_per_slot(shape: DrafterShape, tp: int = 1) -> int:
     return 2 * shape.layers * shape.ring * kv * shape.head_dim * 2
 
 
+def fp8_packed_bytes(rows: int, cols: int) -> int:
+    """GPU bytes of an FP8 weight of rows x cols as ops.kernels.DenseWeightFP8 packs it: one byte per value and one
+    FP32 scale per row, with the rows padded to a multiple of 32."""
+    padded = -(-rows // 32) * 32
+    return padded * cols + padded * 4
+
+
+def drafter_gpu_bytes(raw: dict, target: ModelConfig, tp: int = 1, fp16_head: bool = True) -> int:
+    """GPU bytes on the fullest of tp ranks of a DFlash2 or DSpark drafter (its config.json raw: drafter_config) once
+    the engine has loaded it for the target model (the start's drafter bytes): the layers' projections, the input
+    projection (fc), a second copy of the key and value projections (kv_all), the convolutions' kernel projections
+    and the selector's hidden projection (DFlash2) in FP8 (fp8_packed_bytes), the selector codebooks (DFlash2) or the
+    Markov head (DSpark) in FP16, the norms in FP32, the context rings of the one state slot and the scratch slot
+    that the drafter has before the KV cache is made (FP16), and, when the target keeps its LM head in FP16
+    (fp16_head: head_in_fp16), an FP8 copy of the rank's head rows for the candidates. The layers split by heads
+    (split.head_split), the MLP by its inner size and fc by its input columns, as the drafter's loader splits them.
+    The checkpoint's file size counts none of this: the Inkling 2 Mini DFlash2 drafter takes 1.17 GB for a 0.99 GB
+    file, RadixArk's Qwen4 DFlash2 1.06 GB for 0.79 GB, and openbmb's MiniCPM5 DSpark drafters with a GGUF target
+    0.54 and 0.44 GB for 0.86 and 0.65 GB (engine starts on one GPU)."""
+    from .split import head_split
+
+    shape = DrafterShape.from_config(raw)
+    hidden, inter, d, layers = int(raw["hidden_size"]), int(raw["intermediate_size"]), shape.head_dim, shape.layers
+    targets = len(_drafter_block(raw)[2])
+    dflash = drafter_method(raw) == "DFlash2"
+    fullest = 0
+    for rank in range(tp):
+        split = head_split(shape.heads, shape.kv_heads, rank, tp).narrow()
+        heads, kv, own = split.num_heads, split.num_kv, split.num_own
+        i0, i1 = balanced(inter, tp, rank, MLP_ALIGN)
+        qkv = (fp8_packed_bytes((heads + 2 * kv) * d, hidden) if d == 128
+               else fp8_packed_bytes(heads * d, hidden) + fp8_packed_bytes(2 * kv * d, hidden))
+        layer = (qkv + fp8_packed_bytes(hidden, own * d) + fp8_packed_bytes(2 * (i1 - i0), hidden)
+                 + fp8_packed_bytes(hidden, i1 - i0) + 4 * (2 * hidden + 2 * d))
+        total = layers * layer + fp8_packed_bytes(layers * 2 * kv * d, hidden) + 4 * 2 * hidden
+        cols = hidden * targets
+        f0, f1 = balanced(cols, tp, rank, 64) if cols % 64 == 0 else (0, cols)
+        if tp == 1 or (f1 - f0) % 64:
+            f0, f1 = 0, cols
+        total += fp8_packed_bytes(hidden, f1 - f0)
+        if dflash:
+            d2 = raw["dflash_config"]
+            taps, group, rank_sel = int(d2["conv_kernel_size"]), int(d2["conv_group_size"]), int(d2["selector_rank"])
+            total += layers * 2 * (fp8_packed_bytes(2 * taps * hidden // group, hidden) + 4 * 2 * taps * hidden)
+            total += fp8_packed_bytes(rank_sel, hidden) + 2 * 2 * int(raw["vocab_size"]) * rank_sel
+        else:
+            total += 2 * 2 * int(raw["vocab_size"]) * int(raw.get("markov_rank") or 0)
+        if fp16_head:
+            v0, v1 = balanced(target.text.vocab_size, tp, rank, VOCAB_ALIGN)
+            total += fp8_packed_bytes(v1 - v0, target.text.hidden_size)
+        total += 2 * 2 * layers * shape.ring * kv * d * 2
+        fullest = max(fullest, total)
+    return fullest
+
+
+def head_in_fp16(cfg: ModelConfig, path: str | Path, dense_q8: bool = False) -> bool:
+    """Whether the engine keeps the LM head of the model in a folder in FP16 on the GPUs (ops.kernels.DenseWeight),
+    of which a DFlash2 or DSpark drafter keeps an FP8 copy (drafter_gpu_bytes). Not with --dense-q8 (a Q8_0 head),
+    not for a safetensors head in NVFP4, and not for a block-quantized head of a GGUF folder whose family keeps its
+    head in its blocks (gguf_tables_on_gpu: Inkling 2 keeps it in FP16)."""
+    from .config import is_gguf_folder
+
+    if dense_q8:
+        return False
+    if is_gguf_folder(path):
+        from .gguf import header, model_files
+
+        main = model_files(path)[0]
+        if not main:
+            return True
+        h = header(main[0])
+        if gguf_tables_on_gpu(h.metadata.get("general.architecture")):
+            return True
+        kinds = {name: kind for f in main for name, _, kind, _ in header(f).tensors
+                 if name in ("output.weight", "token_embd.weight")}
+        return kinds.get("output.weight", kinds.get("token_embd.weight")) in ("F32", "F16", "BF16")
+    return not _tensor_bytes(path, lambda name: name.endswith(("lm_head.weight_packed", "lm_head.weight_scale_2")))
+
+
 INDEX_FILES = ("model.safetensors.index.json", "consolidated.safetensors.index.json")
 """The safetensors index files of a checkpoint folder (Hugging Face and Mistral formats), first found first."""
 
@@ -629,7 +708,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     LOGIT_ROWS at a time), the hidden states of the
     step (12 bytes a value; Qwen4-Exp models also their hc_count residual streams in FP32, 3 copies) and, with
     DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
-    buffers (Family.activation_bytes; gguf: a GGUF checkpoint); the vision tower holds
+    buffers (Family.activation_bytes; gguf: a GGUF checkpoint), or the family's model of its largest layer when that
+    is more (Family.layer_peak_bytes); the vision tower holds
     about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
     for smaller patches; a Pixtral tower's largest image is max_image_size squared), and its q, k, v and attention
     output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take up to a quarter GiB;
@@ -646,6 +726,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     from . import families
 
     prompt += families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
+    prompt = max(prompt, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp))
     image = 0
     if vision and cfg.vision is not None:
         v = cfg.vision
@@ -657,6 +738,22 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         image = max(image, prompt + pixels // (v.patch_size * v.spatial_merge_size) ** 2 * 2 * t.hidden_size)
     activations = max(prompt, image)
     return activations + (256 << 20 if graphs else 0) + max(512 << 20, activations // 10)
+
+
+def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
+    """The buffers of moe.MoE's tiled GGUF expert kernel in a prompt step of rows tokens on the fullest of tp GPUs
+    (the Qwen and MiniCPM5 families; 0 for a model without routed experts): for each (token, expert) pair, the FP32
+    output of the down projection (4 bytes per hidden value) and the FP16 gate and up values and their SwiGLU product
+    (6 bytes per expert intermediate value). Each GPU computes the pairs of its own experts, and the engine's profile
+    prompt (one token repeated) sends them to few experts: the share of the pairs on the fullest GPU is 0.25 + 0.8 /
+    tp (at most 1). Qwen4-35B-A3B UD-Q4_K_XL on one GPU: 0.69 GiB at 8192 rows, as the engine's allocations show
+    (moe.MoE._gguf_call 512 + 128 MiB, silu_mul 64 MiB)."""
+    t = cfg.text
+    if not t.is_moe:
+        return 0
+    pair = 4 * t.hidden_size + 6 * t.moe_intermediate_size
+    share = min(1.0, 0.25 + 0.8 / max(1, tp))
+    return int(rows * t.experts_per_token * pair * share)
 
 
 def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",)) -> int:
@@ -672,12 +769,13 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
 
 def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:
     """Bytes of the MTP layer's tensors in a safetensors checkpoint (the family's mtp_prefixes): the engine loads them
-    only with the MTP drafter (--draft-model mtp). 0 for a GGUF folder."""
+    only with the MTP drafter (--draft-model mtp). A GGUF folder: the family's count of an MTP layer inside its model
+    files (Family.gguf_mtp_layer_bytes), which checkpoint_bytes holds."""
     from . import families
     from .config import is_gguf_folder
 
     if is_gguf_folder(path):
-        return 0
+        return families.of(cfg).gguf_mtp_layer_bytes(path)
     return _tensor_bytes(path, lambda name: name.startswith(families.of(cfg).mtp_prefixes))
 
 
@@ -981,19 +1079,27 @@ def gguf_tables_on_gpu(arch: str | None) -> bool:
     return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
 
 
+def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
+    """The name parts of GGUF tensors that the family of a GGUF architecture keeps in FP16 on the GPUs whatever their
+    type (families.Family.gguf_fp16_names)."""
+    from . import families
+
+    return next((f.gguf_fp16_names for f in families.families() if arch in f.gguf_architectures), ())
+
+
 MXFP4_GPU_GROWTH = 1.027
 """GPU bytes of GGUF MXFP4 routed experts per stored byte (the engine's MXFP4 expert layout, latent_moe): the 1-GPU
 probes of Mistral 5 Nano's ggml-org MXFP4 build measured 53.7 GB for the model without its vision tower, where the
 file's blocks are 52.4 GB, of which 47.9 GB experts."""
 
 
-def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
+def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = ()) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts, the
     output head and the block-quantized projections in their blocks (as stored), the PLE table and a block-quantized
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
     1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
-    the GPUs."""
+    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs."""
     from .gguf import BLOCKS
 
     gpu = host = 0
@@ -1011,7 +1117,7 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
         stored = values // per * size
         blocked_table = (name == "token_embd.weight" and kind not in ("F32", "F16", "BF16") and dims[0] % 8 == 0
                          and dims[0] <= 8192)
-        if fp16_tables and name in tables:
+        if (fp16_tables and name in tables) or any(part in name for part in fp16_names):
             gpu += 2 * values
         elif name.startswith("per_layer_token_embd") or blocked_table:
             host += stored
@@ -1076,7 +1182,7 @@ def checkpoint_bytes(path: str | Path) -> int:
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
         arch = header(main[0]).metadata.get("general.architecture") if main else None
         tower = sum(2 * math.prod(dims) for _, dims, _, _ in header(vision).tensors) if vision else 0
-        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch))[0] + tower
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch))[0] + tower
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 

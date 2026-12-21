@@ -29,7 +29,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | routed experts in block-scaled FP8, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; the GPUs keep the experts in FP16, so it needs the GPU memory of the BF16 checkpoint |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | ModelOpt: routed experts NVFP4, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; 26.4 GB on the GPUs: one 32 GB GPU (455,000 KV tokens without a drafter, 606,000 with `--dense-q8`), or 2 or more |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-Dflash2` | DFlash2 drafter (BF16, 0.8 GB) for the Qwen4-35B-A3B checkpoints |
-| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF with the MTP layer in a separate file; 39.2 GB with the MTP and vision projector files, of which the n-gram table (11.5 GB) is in host memory; one 32 GB GPU, or 2 or more |
+| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF with the MTP layer in the model file (seventy reads it there, not from the separate MTP file); 39.2 GB with the MTP and vision projector files, of which the n-gram table (11.5 GB) is in host memory; one 32 GB GPU, or 2 or more |
 | Qwen3.6-35B-A3B | `nvidia/Qwen3.6-35B-A3B-NVFP4` | ModelOpt: routed and shared experts and the output head NVFP4, attention and Gated DeltaNet FP8, the MTP layer BF16; 23.5 GB |
 | Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF with the MTP layer in the file |
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | GGUF with the MTP layer in the file; 21.7 GB |
@@ -636,6 +636,22 @@ on the GPUs.
   15.9 and 17.6 at 0.9 (7.8 GiB less). The DFlash2 drafter's verify steps pick more experts, so with offload it was not
   faster than no drafter (8 slots, 0.5: 38.7, 50.6 and 58.7 tokens per second). A prompt of 8,192 tokens takes 2.1,
   2.1 and 2.25 s at 0, 0.5 and 0.9.
+- Each MoE layer keeps 16 GPU slots per GPU in which the experts in host memory take turns (`SEVENTY_EXPERT_POOL`
+  sets the count). The slots come out of the experts that stay on the GPUs. Tokens per second with 8 and 16 slots, no
+  drafter (engine step times, 4 chat prompts, temperature 1, 256 tokens per request; the same replies with 8 and 16
+  slots):
+
+  | Model | GPUs | `--expert-offload` | slots | 1 stream | 4 streams | 8 streams |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Mistral 5 Nano (official) | 3 | 0.25 | 8 | 70.2 | 93.8 | 111.0 |
+  | Mistral 5 Nano (official) | 3 | 0.25 | 16 | 81.5 | 125.5 | 151.6 |
+  | Mistral 5 Nano (official) | 3 | 0.5 | 8 | 46.8 | 57.7 | 66.6 |
+  | Mistral 5 Nano (official) | 3 | 0.5 | 16 | 55.4 | 67.4 | 76.5 |
+  | Qwen4-35B-A3B (RadixArk NVFP4) | 1 | 0.5 | 8 | 37.5 | 43.8 | 52.3 |
+  | Qwen4-35B-A3B (RadixArk NVFP4) | 1 | 0.5 | 16 | 44.3 | 53.1 | 59.8 |
+  | Qwen4-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 8 | 38.6 | 37.3 | 44.0 |
+  | Qwen4-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 43.2 | 40.9 | 46.1 |
+
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
   have built-in profiles.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the

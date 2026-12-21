@@ -26,10 +26,10 @@ from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
                       mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_offload, checkpoint_bytes,
-                      drafter_base, drafter_for_exp, drafter_method, drafter_problems, drafter_quant_problem,
-                      expert_host_share, index_files, kv_bytes_per_block, kv_split, loop_pool_share, plan,
-                      prefix_entries, split_problems, state_bytes_per_slot, tied_head_bytes, unloaded_bytes,
-                      vision_bytes)
+                      drafter_base, drafter_for_exp, drafter_gpu_bytes, drafter_method, drafter_problems,
+                      drafter_quant_problem, expert_host_share, index_files, kv_bytes_per_block, kv_split,
+                      loop_pool_share, plan, prefix_entries, split_problems, state_bytes_per_slot, tied_head_bytes,
+                      unloaded_bytes, vision_bytes)
 
 
 def hub_cache() -> Path:
@@ -54,7 +54,7 @@ GPU_COUNTS = (1, 2, 3, 4, 8)
 
 
 def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, offload: float = 0.0,
-               gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, int] | None = None,
+               gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, dict[int, int]] | None = None,
                mtp_layer: bool = False) -> dict[int, int]:
     """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as NVML reports)
     that the code splits over, with the weights (size bytes, plus the head copy of tied embeddings) and the default
@@ -64,14 +64,14 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     memory.loop_pool_share). gguf: a GGUF build (memory.activation_estimate). The default drafter counts as the plan
     counts it: mtp, the GPU bytes of the model's MTP drafter on all GPUs together (they split over them) and its
     attention layer in the KV cache; mtp_layer, an MTP layer whose bytes
-    size already holds (its attention layer in the KV cache); drafter, (shape, GPU bytes on all GPUs together) of a
-    DFlash2 or DSpark drafter: its weights split over the GPUs, its context ring in each state slot and the captured
-    features of the prompt step. The overhead is the plan's guess (planner.overhead_guess). 0: the weights leave no
-    room for a KV cache."""
+    size already holds (its attention layer in the KV cache); drafter, (shape, GPU bytes on one GPU for each GPU count:
+    memory.drafter_gpu_bytes) of a DFlash2 or DSpark drafter: its weights, its context ring in each state slot and the
+    captured features of the prompt step. The overhead is the plan's guess (planner.overhead_guess). 0: the weights
+    leave no room for a KV cache."""
     from .planner import CUDA_HIDDEN, overhead_guess
     from ..memory import activation_estimate, drafter_bytes_per_slot
 
-    shape, drafter_bytes = drafter if drafter is not None else (None, 0)
+    shape, drafter_bytes = drafter if drafter is not None else (None, {})
     out = {}
     for n in GPU_COUNTS:
         if n > gpu_count or split_problems(cfg, n, shape):
@@ -83,7 +83,7 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
             on_gpus = size - int(routed * offload) + banks + int(routed * loop_pool_share(cfg, n, offload))
         drafted = bool(mtp or mtp_layer or shape is not None)
         used = (on_gpus // n + tied_head_bytes(cfg, n) + overhead_guess(cfg, n, drafted, cfg.text.max_context)
-                + mtp // n + drafter_bytes // n)
+                + mtp // n + drafter_bytes.get(n, 0))
         reserve = activation_estimate(cfg, n, gguf=gguf, dflash2=shape is not None)
         extra = 1 if mtp or mtp_layer else 0
         floor = 64 * kv_bytes_per_block(cfg, 16, "int8", n, extra, kv_split(cfg, n, 16))
@@ -626,10 +626,11 @@ def _remote_header(fs, path: str) -> tuple[dict, list]:
 def _gguf_gpu_bytes(tensors: list, arch: str | None = None) -> tuple[int, int, list[str]]:
     """(bytes on the GPUs, bytes in host memory, block formats seventy does not read) of GGUF tensors of a GGUF
     architecture, as memory.gguf_gpu_bytes counts them."""
-    from ..memory import gguf_gpu_bytes, gguf_tables_on_gpu
+    from ..memory import gguf_fp16_names, gguf_gpu_bytes, gguf_tables_on_gpu
 
     unknown = sorted(name for name, _, kind in tensors if kind is None)
-    gpu, host = gguf_gpu_bytes([t for t in tensors if t[2] is not None], gguf_tables_on_gpu(arch))
+    gpu, host = gguf_gpu_bytes([t for t in tensors if t[2] is not None], gguf_tables_on_gpu(arch),
+                               gguf_fp16_names(arch))
     return gpu, host, unknown
 
 
@@ -1091,7 +1092,10 @@ def catalog_drafter(entry: dict, cfg) -> dict:
     mtp, an MTP layer in the build's weights) or that a recommended drafter of that method gives (with default_with:
     only for the builds that it names), else the first recommended drafter of the model. {} without one, else
     {"method", "name"} and for MTP "mtp" (bytes) and "mtp_layer", for a DFlash2 or DSpark drafter "shape"
-    (memory.DrafterShape) and "bytes" (its catalog fact gpu_size)."""
+    (memory.DrafterShape), "per_gpu" (its GPU bytes on one GPU for each count of GPU_COUNTS: memory.drafter_gpu_bytes
+    from its config, with the FP8 copy of the build's head when the build keeps it in FP16: every safetensors build,
+    and the GGUF builds of a family that keeps its head in FP16) and "bytes" (per_gpu on one GPU; the catalog fact
+    gpu_size of the drafter is what engine starts measured on one GPU)."""
     facts = catalog_facts()
     own = facts["entries"].get(entry["key"]) or {}
     drafters = []
@@ -1100,10 +1104,13 @@ def catalog_drafter(entry: dict, cfg) -> dict:
         raw = facts["configs"].get(known.get("config"))
         if d["model"] != entry["model"] or raw is None:
             continue
-        drafters.append((d, drafter_method(raw) or "DFlash2", raw, int(known.get("gpu_size") or d["size"])))
+        drafters.append((d, drafter_method(raw) or "DFlash2", raw))
+    head = not entry.get("variant") or families.of(cfg).gguf_tables_on_gpu
 
-    def chosen(d: dict, method: str, raw: dict, size: int) -> dict:
-        return {"method": method, "name": d["repo"], "shape": DrafterShape.from_config(raw), "bytes": size}
+    def chosen(d: dict, method: str, raw: dict) -> dict:
+        per_gpu = {n: drafter_gpu_bytes(raw, cfg, n, head) for n in GPU_COUNTS}
+        return {"method": method, "name": d["repo"], "shape": DrafterShape.from_config(raw), "per_gpu": per_gpu,
+                "bytes": per_gpu[1]}
 
     for method in DRAFTER_ORDER.get(cfg.text.family, DEFAULT_DRAFTER_ORDER):
         if method == "MTP":
@@ -1111,9 +1118,9 @@ def catalog_drafter(entry: dict, cfg) -> dict:
                 return {"method": "MTP", "name": "MTP", "mtp": int(own.get("mtp_size") or 0),
                         "mtp_layer": bool(own.get("mtp"))}
             continue
-        for d, kind, raw, size in drafters:
+        for d, kind, raw in drafters:
             if kind == method and (not d.get("default_with") or entry["repo"] in d["default_with"]):
-                return chosen(d, kind, raw, size)
+                return chosen(d, kind, raw)
     return chosen(*drafters[0]) if drafters else {}
 
 
@@ -1141,7 +1148,7 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     gguf = bool(entry.get("variant"))
     chosen = catalog_drafter(entry, cfg)
     mtp, mtp_layer = int(chosen.get("mtp") or 0), bool(chosen.get("mtp_layer"))
-    drafter = (chosen["shape"], chosen["bytes"]) if "shape" in chosen else None
+    drafter = (chosen["shape"], chosen["per_gpu"]) if "shape" in chosen else None
     tokens = fit_tokens(cfg, size, gpu_bytes, gpu_count, gguf=gguf, mtp=mtp, drafter=drafter, mtp_layer=mtp_layer)
     info = ModelInfo(entry["repo"], entry["repo"], "target", True, size, [], {
         "fit_tokens": {str(n): t for n, t in tokens.items()}, "max_context": cfg.text.max_context,

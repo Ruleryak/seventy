@@ -222,6 +222,9 @@ class Family:
     """Whether the family's model keeps the embedding table and the output head of a GGUF file in FP16 on the GPUs
     (Inkling 2), not a block-quantized embedding table in host memory and the head in its blocks
     (memory.gguf_gpu_bytes)."""
+    gguf_fp16_names: tuple[str, ...] = ()
+    """Name parts of GGUF tensors that the family's model keeps in FP16 on the GPUs whatever their type
+    (memory.gguf_gpu_bytes)."""
     mtp_tokens = 4
     """Drafts per step of the family's MTP drafter when --mtp-tokens is not given."""
     sampling_defaults: dict = {}
@@ -391,6 +394,12 @@ class Family:
         0 by default."""
         return 0
 
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1) -> int:
+        """The memory of the largest layer of a prompt step of rows tokens on one GPU of tp, all of its tensors
+        together, where the family models it: memory.activation_estimate keeps the larger of it and the shared
+        terms with Family.activation_bytes. 0 by default."""
+        return 0
+
     def gguf_mtp_bytes(self, path) -> int:
         """GPU bytes on all GPUs together of the MTP drafter in a separate MTP file of a GGUF folder (llama.cpp's
         nextn file, gguf.model_files), which checkpoint_bytes leaves out: the tensors of the file's last block as
@@ -410,7 +419,13 @@ class Family:
         block = f"blk.{int(h.metadata[f'{arch}.block_count']) - 1}."
         own = ("nextn.embed_tokens.weight", "nextn.shared_head_head.weight")
         return gguf_gpu_bytes([(name, dims, kind) for name, dims, kind, _ in h.tensors
-                               if name.startswith(block) and not name.endswith(own)])[0]
+                               if name.startswith(block) and not name.endswith(own)], False, self.gguf_fp16_names)[0]
+
+    def gguf_mtp_layer_bytes(self, path) -> int:
+        """GPU bytes on all GPUs together of an MTP layer inside the model files of a GGUF folder, which
+        memory.checkpoint_bytes counts and the engine loads only with the MTP drafter (memory.mtp_layer_bytes); 0 by
+        default."""
+        return 0
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
         """GPU bytes on each of tp GPUs of the buffers that the model keeps after the engine's profile steps for a
