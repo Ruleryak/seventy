@@ -274,9 +274,12 @@ def test_plans_of_the_new_families(cache, tmp_path):
 def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
     """The MXFP4 routed experts of Nano's checkpoint (layers.N.experts.E.*, Mistral's names) can stay in host memory:
     the model check offers it, the estimate moves the offloaded share of the experts off the GPUs, the plan takes
-    it, and the Models page offers 2 GPUs with a share of the experts in host memory."""
+    it, and the Models page offers 2 GPUs with a share of the experts in host memory. Each layer keeps 16 expert cache
+    slots (Family.expert_pool): on 3 GPUs decode was 16 to 37 % faster than with 8 at a quarter and a half of the
+    experts in host memory, with the same tokens (est202 runs pool-nano3-*)."""
     nano = skeleton(NANO, cache)
     cfg = load_config(nano)
+    assert memory.expert_pool(cfg) == families.of(cfg).expert_pool == 16
     assert models.check(nano).details["offload"] is True
     routed = memory.routed_expert_bytes(nano)
     assert 49e9 < routed < 50.5e9

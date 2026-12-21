@@ -351,6 +351,11 @@ class NemoChonkFamily(Family):
     """The sampling of the model card."""
     prefill_banks = False
     """The latent MoE reads its offloaded experts from host memory in prefill too (no PrefillStage banks)."""
+    expert_pool = 16
+    """16 expert cache slots per layer and GPU (8 by default): top 10 of 512 experts. The official checkpoint on 3 GPUs,
+    decode at 1 / 4 / 8 streams with --expert-offload 0.25: 70.2 / 93.8 / 111.0 tok/s with 8 slots, 81.5 / 125.5 /
+    151.6 with 16; with 0.5: 46.8 / 57.7 / 66.6 and 55.4 / 67.4 / 76.5 (the same tokens and log probabilities). The
+    slots come out of the experts that stay on the GPU: the same GPU memory."""
     mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
     """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
 
