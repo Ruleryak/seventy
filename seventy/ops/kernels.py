@@ -1117,6 +1117,19 @@ def top_merge(parts: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, 
     return argmax, values, ids
 
 
+def argmax_rows(x: torch.Tensor, id_offset: int = 0) -> torch.Tensor:
+    """FP32 [rows, 2] of FP16 rows x [rows, n] (n % 8 == 0, unit column stride) in one launch (seventy_argmax_rows):
+    each row's largest value in FP32 and its id id_offset + column as int32 bits. The same value and id as topk with
+    k = 1 on x.float() (value descending, then id ascending)."""
+    rows, n = x.shape
+    if not x.is_cuda or x.dtype != torch.float16 or x.stride(1) != 1 or n % 8 or x.stride(0) % 8:
+        raise ValueError("argmax_rows takes CUDA FP16 rows of a multiple of 8 values with unit column stride")
+    out = torch.empty(rows, 2, dtype=torch.float32, device=x.device)
+    check("argmax_rows", lib().seventy_argmax_rows(out.data_ptr(), x.data_ptr(), x.stride(0), rows, n, id_offset,
+                                                   _stream(x)))
+    return out
+
+
 def embed_rows(ids: torch.Tensor, table: torch.Tensor, v0: int = 0, v1: int | None = None) -> torch.Tensor:
     """FP16 rows [T, dim] of an embedding table [rows, dim] (FP16, contiguous) for int64 token ids [T] in one launch
     (seventy_embed_rows): table[id - v0] for ids in [v0, v1) (v1 default v0 + rows), else that clamped row times 0,

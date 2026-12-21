@@ -232,6 +232,7 @@ SIGNATURES = {
     "seventy_dense_attention": (_I32, [_P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _F32, _P]),
     "seventy_embed_rows": (_I32, [_P, _P, _P, _I64, _I64, _I32, _I32, _P]),
     "seventy_top_merge": (_I32, [_P, _P, _P, _P, _I32, _I32, _I32, _P]),
+    "seventy_argmax_rows": (_I32, [_P, _P, _I64, _I32, _I32, _I32, _P]),
     "seventy_step_rows": (_I32, [_P, _P, _P, _I32, _I32, _I64, _P, _I32, _I32, _P, _P, _P, _P, _P, _P, _P]),
     "seventy_dense_gemm_x": (_I32, [_P, _I32, _P, _I32, _P, _I32, _I32, _I32, _I32, _I32, _I32, _P, _I64, _P, _I32,
                                     _P]),

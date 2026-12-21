@@ -664,6 +664,14 @@ SEVENTY_API int seventy_step_rows(const int64_t *starts, const int64_t *delta, c
                                   int64_t *logit_rows, int32_t *query_start, cudaStream_t stream);
 
 /*
+ * The argmax of each row of FP16 x [rows, n] (row stride ld, 16-byte aligned rows, n % 8 == 0) in one launch
+ * (csrc/argmax_rows.cu): out FP32 [rows, 2] = (the value in FP32, its id id_offset + column as int32 bits), in the
+ * order of seventy_topk (value descending, then id ascending).
+ */
+SEVENTY_API int seventy_argmax_rows(float *out, const void *x, int64_t ld, int rows, int n, int id_offset,
+                                    cudaStream_t stream);
+
+/*
  * The top k of the vocabulary shards' candidates after their all-gather (csrc/top_merge.cu): parts FP32 [size, rows,
  * 2 k] (each rank's k values, then its k ids as int32 bits); values FP32 [rows, k], ids and argmax int64, in the
  * order of seventy_topk (value descending, then id ascending; negative ids skipped). size * k <= 256.
