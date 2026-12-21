@@ -799,8 +799,9 @@ def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
 def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -> tuple[int, int]:
     """(bytes on the GPUs of all ranks together, bytes of experts in host memory) with --expert-offload offload: the
     GPUs keep the checkpoint less the offloaded share of the routed experts, plus two prefill banks of one layer's
-    host experts (moe.PrefillStage); host memory keeps the offloaded experts and copies of those that take turns in
-    the GPU slots (expert_host_share). Tables that always stay in host memory (host_table_bytes) are not counted."""
+    host experts (moe.PrefillStage) and the extra slots of layers that run more than once per token
+    (loop_pool_bytes); host memory keeps the offloaded experts and copies of those that take turns in the GPU slots
+    (expert_host_share). Tables that always stay in host memory (host_table_bytes) are not counted."""
     total = checkpoint_bytes(path)
     if offload <= 0 or not cfg.text.is_moe:
         return total, 0
@@ -808,7 +809,58 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -
 
     routed = routed_expert_bytes(path, families.of(cfg).gpu_expert_layers(path))
     host = int(routed * expert_host_share(cfg, tp, offload))
-    return total - int(routed * offload) + 2 * host // max(1, cfg.text.num_layers), host
+    gpu = total - int(routed * offload) + 2 * host // max(1, cfg.text.num_layers) + loop_pool_bytes(path, cfg, tp,
+                                                                                                     offload)
+    return gpu, host
+
+
+def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int) -> int:
+    """GPU slots beyond expert_pool of a MoE layer that runs `visits` times per token, on one GPU with
+    experts_per_gpu experts (moe.Inkling2MoE: expert_pool slots for each run, at most one for each expert in host
+    memory)."""
+    hosted = round(experts_per_gpu * offload)
+    if hosted == 0 or visits < 2:
+        return 0
+    pool = max(0, min(expert_pool(), experts_per_gpu - hosted - 1))
+    return min(pool * visits, hosted + pool) - pool
+
+
+def loop_pool_share(cfg: ModelConfig, tp: int, offload: float) -> float:
+    """The extra expert slots of loop_pool_bytes as a share of all routed experts, when every MoE layer's experts
+    have the same size: for estimates without the checkpoint's files (the catalog)."""
+    from . import families
+
+    visits = families.of(cfg).expert_visits(cfg) if offload > 0 and cfg.text.is_moe else {}
+    if not visits:
+        return 0.0
+    per_gpu = max(1, cfg.text.num_experts // tp)
+    slots = sum(extra_pool_slots(per_gpu, offload, v) for v in visits.values())
+    return slots * tp / (cfg.text.num_experts * max(1, cfg.text.num_layers))
+
+
+def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -> int:
+    """Bytes on the GPUs of all ranks together of the extra expert slots (extra_pool_slots) of the MoE layers that run
+    more than once per token (Family.expert_visits), from the size of their routed experts in the checkpoint."""
+    from . import families
+
+    visits = families.of(cfg).expert_visits(cfg) if offload > 0 and cfg.text.is_moe else {}
+    if not visits:
+        return 0
+    per_gpu = max(1, cfg.text.num_experts // tp)
+    total = 0
+    for runs in sorted(set(visits.values())):
+        layers = {i for i, v in visits.items() if v == runs}
+        slots = extra_pool_slots(per_gpu, offload, runs)
+        if not slots:
+            continue
+
+        def in_layers(name: str, layers=layers) -> bool:
+            layer = LAYER_NUMBER.search(name)
+            return (ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp.") and layer is not None
+                    and int(layer.group(1)) in layers)
+
+        total += _tensor_bytes(path, in_layers) * slots * tp // cfg.text.num_experts
+    return total
 
 
 PROBE_VERSION = 2
@@ -816,7 +868,7 @@ PROBE_VERSION = 2
 
 
 def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: bool = False,
-                  mtp_experts: str = "model") -> tuple[int, int]:
+                  mtp_experts: str = "model", visits: dict[int, int] | None = None) -> tuple[int, int]:
     """(bytes of the weights on the GPU of rank 0, bytes of experts in host memory on all ranks) from a measurement
     of seventy.probe, with --expert-offload offload: each MoE layer keeps on the GPU the experts that are not
     offloaded (resident ones and expert_pool slots, moe.MoE), the FP32 row factors of all its experts (alpha), and
@@ -825,7 +877,8 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     mtp: count the vision tower and the MTP layer (the probe measures both when the model has them); mtp_experts
     q2_0: the MTP layer with its experts in Q2_0 (--mtp-experts q2_0, GGUF models; the probe's mtp_q2_0). With the
     probe's per-layer scales (GGUF models), each layer's other tensors and experts scale from the measured layer of
-    its kind."""
+    its kind. visits: the layers that run more than once per token and their runs (Family.expert_visits), with
+    their extra expert slots on the GPU (extra_pool_slots)."""
     n = probe.get("experts_per_rank") or 0
     hosted = round(n * offload) if n else 0
     pool = max(0, min(expert_pool(), n - hosted - 1)) if hosted else 0
@@ -838,7 +891,8 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
         e = probe["expert_scale"][i] if "expert_scale" in probe else 1.0
         o = probe["other_scale"][i] if "other_scale" in probe else 1.0
         per = (stack - alpha) * e / n if n else 0.0
-        gpu += int((probe["layer"][kind] - stack) * o + stack * e - per * hosted)
+        extra = extra_pool_slots(n, offload, (visits or {}).get(i, 1)) if n else 0
+        gpu += int((probe["layer"][kind] - stack) * o + stack * e - per * (hosted - extra))
         host += int(per * (hosted + pool))
         bank = max(bank, int(per * (hosted + pool)))
     return gpu + 2 * bank, host * probe["tp"]

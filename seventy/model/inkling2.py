@@ -324,7 +324,8 @@ class Inkling2Layer:
         self.attn = Inkling2Attention(cfg, ckpt, i, dtype, device, keep_dense, par)
         self.attn_conv = ShortConv(_conv_weight(ckpt, f"{p}.attn_sconv.weight", device))
         self.mlp_conv = ShortConv(_conv_weight(ckpt, f"{p}.mlp_sconv.weight", device))
-        self.mlp = Inkling2MoE(cfg, ckpt, f"{p}.mlp", dtype, device, keep_dense, par)
+        visits = cfg.loop_passes if cfg.loop_start <= i < cfg.loop_end else 1
+        self.mlp = Inkling2MoE(cfg, ckpt, f"{p}.mlp", dtype, device, keep_dense, par, visits=visits)
         self.gates = None
         if cfg.loop_passes > 1 and cfg.loop_start <= i < cfg.loop_end:
             self.gates = tuple(MessageGate(ckpt, f"{p}.controllers.{m}", cfg.rms_norm_eps, device)

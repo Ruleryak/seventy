@@ -27,8 +27,8 @@ from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_fo
                       mtp_tokens_default, names_have_mtp, parse_config)
 from ..memory import (HOST_TABLE, INDEX_FILES, _drafter_block, can_offload, checkpoint_bytes, drafter_base,
                       drafter_for_exp, drafter_method, drafter_problems, expert_host_share, index_files,
-                      kv_bytes_per_block, kv_split, plan, prefix_entries, split_problems, state_bytes_per_slot,
-                      tied_head_bytes, unloaded_bytes, vision_bytes)
+                      kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
+                      state_bytes_per_slot, tied_head_bytes, unloaded_bytes, vision_bytes)
 
 
 def hub_cache() -> Path:
@@ -58,7 +58,8 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     that the code splits over, with the weights (size bytes, plus the head copy of tied embeddings) and the default
     settings: the memory model and the guesses of the panel's plan before a first start. With offload, that share of
     the routed experts (routed bytes of size) stays in host memory, and each GPU keeps two prefill banks of one
-    layer's host experts (memory.offload_split). gguf: a GGUF build (memory.activation_estimate). mtp: the GPU bytes
+    layer's host experts and the extra slots of layers that run more than once per token (memory.offload_split,
+    memory.loop_pool_share). gguf: a GGUF build (memory.activation_estimate). mtp: the GPU bytes
     of the model's MTP drafter on all GPUs together (it splits over them), when the default drafter is MTP: these
     bytes, its attention layer in the KV cache and the family's mtp_token_bytes count too. 0: the weights leave no
     room for a KV cache."""
@@ -72,7 +73,8 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
         on_gpus = size
         if offload > 0 and routed:
             host = int(routed * expert_host_share(cfg, n, offload))
-            on_gpus = size - int(routed * offload) + 2 * host // max(1, cfg.text.num_layers)
+            on_gpus = size - int(routed * offload) + 2 * host // max(1, cfg.text.num_layers) + \
+                int(routed * loop_pool_share(cfg, n, offload))
         used = on_gpus // n + tied_head_bytes(cfg, n) + OVERHEAD_GUESS.get(n, OVERHEAD_GUESS_TP) + mtp // n
         reserve = activation_estimate(cfg, n, gguf=gguf)
         extra = 1 if mtp else 0

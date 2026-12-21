@@ -378,6 +378,13 @@ class Inkling2Family(Family):
 
         return gguf_gpu_expert_layers(path) if is_gguf_folder(path) else mxfp8_expert_layers(path)
 
+    def expert_visits(self, cfg) -> dict[int, int]:
+        """The layers of the loop core, each with loop_passes runs per token."""
+        ic = cfg.text.family_config
+        if ic.loop_passes < 2:
+            return {}
+        return {i: ic.loop_passes for i in range(ic.loop_start, min(ic.loop_end, ic.num_layers))}
+
     def layer_kind(self, cfg, index: int) -> str:
         """local_attention or global_attention, "+loop" for the layers of the loop core (3 visits each), and
         "+mxfp8" for the layers whose experts the checkpoint stores in MXFP8 (layers 20 to 23 of Inkling-2-Mini: the
