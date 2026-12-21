@@ -40,9 +40,14 @@ alone (repeatable counters).
 Batches larger than the speculative buckets (64 / block sequences) get only a PLAIN graph (plain_buckets, the decode
 buckets above them): their steps would else verify all their drafts outside the graphs.
 
+A step of one row per sequence (PLAIN, and 1: no drafts to verify) keeps that row, so the model runs it as a decode
+step: the recurrent and convolution states take the row directly (no stash, no commit), on the kernels of the decode
+graphs.
+
 Inputs: all but the block tables live in one device buffer per graph (the graph reads views of it). Rank 0 fills the
 matching pinned host buffer through numpy views and sends its bytes to the other ranks; every rank copies them with
-one transfer. The block tables are copied up to the widest row.
+one transfer. The block tables are copied up to the widest row when they changed since the graph's last step (new
+blocks, other sequences).
 """
 
 from __future__ import annotations
@@ -164,6 +169,8 @@ class SpecGraphs:
         self.sent: dict[int, tuple] = {}
         self.slot_tables: dict[int, np.ndarray] = {}
         self.slot_len: dict[int, int] = {}
+        self.table_version = 0
+        self.tables_sent: dict[tuple[int, int], tuple] = {}
 
     def bucket(self, n: int) -> int | None:
         return next((b for b in self.buckets if b >= n), None)
@@ -243,7 +250,7 @@ class SpecGraphs:
                 context_lens_t=x["starts"].int(), state_slots_t=x["slots"].int(), kv_slots_t=kv.view(-1).int(),
                 max_blocks=0,
             )
-        stash: dict = {}
+        stash: dict | None = None if blk == 1 else {}
         self.model.penalty_ctx = self.penalties.context(
             x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],
             (x["force_off"], x["close"], x["close_len"], x["think_end"]))
@@ -271,7 +278,8 @@ class SpecGraphs:
         if full is not None:
             n, new = full_vocab_step(full, x["tokens"][:, 1:], x["q"], x["cand"], x["u_accept"], x["u_residual"],
                                      x["stop"], x["limit"], x["wide_temp"], n, new)
-        self.model.commit(step, self.cache, stash, (n + 1).int())
+        if stash is not None:
+            self.model.commit(step, self.cache, stash, (n + 1).int())
         self.penalties.add(x["slots"], new, n + 1, x["leaving"])
         if option == PLAIN:
             if self.mtp:
@@ -492,6 +500,8 @@ class SpecGraphs:
     def _apply_tables(self, updates: list) -> None:
         """Bring this rank's per-slot block tables up to date: (slot, first, total, ids) sets entries
         [first, total) of the slot's table to ids."""
+        if updates:
+            self.table_version += 1
         for slot, first, total, ids in updates:
             t = self.slot_tables.get(slot)
             if t is None or len(t) < total:
@@ -513,12 +523,15 @@ class SpecGraphs:
         self._apply_tables(updates)
         for slot, prompt, output in rebuilds:
             self.penalties.rebuild(slot, prompt, output)
-        slots = [int(s) for s in views["slots"][:n]]
+        slots = tuple(int(s) for s in views["slots"][:n])
         width = max(self.slot_len[s] for s in slots)
-        table = np.full((b, width), self.cache.scratch_block, dtype=np.int32)
-        for i, s in enumerate(slots):
-            table[i, : self.slot_len[s]] = self.slot_tables[s][: self.slot_len[s]]
-        x["tables"][:, :width].copy_(torch.from_numpy(table), non_blocking=True)
+        sent = (slots, width, self.table_version)
+        if self.tables_sent.get(key) != sent:
+            table = np.full((b, width), self.cache.scratch_block, dtype=np.int32)
+            for i, s in enumerate(slots):
+                table[i, : self.slot_len[s]] = self.slot_tables[s][: self.slot_len[s]]
+            x["tables"][:, :width].copy_(torch.from_numpy(table), non_blocking=True)
+            self.tables_sent[key] = sent
         graph.replay()
         return {k: v[:n] for k, v in out.items()}
 

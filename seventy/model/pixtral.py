@@ -20,7 +20,9 @@ Numerics: FP16 weights and GEMM inputs. The residual stream is FP32: it reaches 
 The GEMMs that add to it give FP32 output. The SwiGLU product reaches about 5.6e4 in the last block, close to the
 FP16 limit: it is formed in FP32, each row with values above 2^14 is divided by a power of two before the FP16 down
 projection, and the FP32 output is multiplied back. Attention runs on seventy.ops.dense_attention (FP16 operands,
-FP32 accumulation) when the kernel library has it, else on PyTorch's memory-efficient SDPA kernel.
+FP32 accumulation) when the kernel library has it, else on PyTorch's memory-efficient SDPA kernel. With the kernel
+library, the rotary embedding of q and k and the move of q, k, v to head-major rows take one launch
+(seventy.ops.vit_fused.rope_qkv, the same bits).
 
 Memory: the FP32 residual stream, q, k, v and the attention output cover the whole image; the row-wise work runs on
 CHUNK rows at a time (seventy.model.vision.CHUNK).
@@ -42,7 +44,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from ..checkpoint import Checkpoint
 from ..config import VisionConfig
-from ..ops import dense_attention
+from ..ops import dense_attention, vit_fused
 from ..parallel import SINGLE, Parallel
 from .vision import CHUNK, _f16, _f32, block_major
 
@@ -157,9 +159,13 @@ class PixtralTower:
         """One encoder block on x (FP32 [n, dim], updated in place)."""
         n, hd = x.shape[0], blk.head_dim
         q, k, v = (torch.empty(1, blk.heads, n, hd, dtype=torch.float16, device=x.device) for _ in range(3))
+        fused = vit_fused.enabled(x)
         for a in range(0, n, CHUNK):
             b = min(n, a + CHUNK)
             qkv = F.linear(rms_norm(x[a:b], blk.attention_norm, self.eps), blk.qkv_w).view(b - a, 3, blk.heads, hd)
+            if fused:
+                vit_fused.rope_qkv(qkv, cos[a:b], sin[a:b], q, k, v, a)
+                continue
             q[0, :, a:b] = self._rotate(qkv[:, 0], cos[a:b], sin[a:b]).transpose(0, 1)
             k[0, :, a:b] = self._rotate(qkv[:, 1], cos[a:b], sin[a:b]).transpose(0, 1)
             v[0, :, a:b] = qkv[:, 2].transpose(0, 1)

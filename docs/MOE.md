@@ -620,20 +620,22 @@ on the GPUs.
 - It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
 - Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs), and
   so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
-  for each token, and each pass can pick other experts. These layers get 8 GPU slots for each pass (24), so the
+  for each token, and each pass can pick other experts. These layers get 16 GPU slots for each pass (48), so the
   experts of all three passes stay on the GPU for the next token. The extra slots take at most half of the GPU memory
-  that the share frees in a layer: 0.8 GiB on one GPU from `--expert-offload 0.25` on. The replies are the same as
-  without offload. Tokens per second on one GPU (engine step times, 4 chat prompts, temperature 1, 256 tokens per
-  request):
+  that the share frees in a layer: on one GPU 1.6 GiB at `--expert-offload 0.5`, 1.2 GiB at 0.9. The replies are the
+  same as without offload. Tokens per second on one GPU (engine step times, 4 chat prompts, temperature 1, 256 tokens
+  per request; GPU memory from the memory model):
 
   | `--expert-offload` | GPU memory | 1 stream | 4 streams | 8 streams |
   |---|---|---:|---:|---:|
-  | 0 | | 72.3 | 185.3 | 278.3 |
-  | 0.5 | 3.9 GiB less | 43.4 | 51.3 | 56.3 |
-  | 0.9 | 7.8 GiB less | 18.3 | 15.9 | 17.6 |
+  | 0 | | 72.1 | 184.9 | 261.4 |
+  | 0.5 | 3.2 GiB less | 48.3 | 63.8 | 79.0 |
+  | 0.9 | 7.5 GiB less | 20.7 | 18.1 | 20.4 |
 
-  With the DFlash2 drafter at 0.5: 38.7, 50.6 and 58.7 tokens per second. Its verify steps pick more experts, so with
-  offload it is not faster than no drafter. A prompt of 8,192 tokens takes 2.1, 2.1 and 2.25 s at 0, 0.5 and 0.9.
+  With 8 slots per pass (`SEVENTY_EXPERT_POOL=8`): 43.4, 51.3 and 56.3 tokens per second at 0.5 (3.9 GiB less), 18.3,
+  15.9 and 17.6 at 0.9 (7.8 GiB less). The DFlash2 drafter's verify steps pick more experts, so with offload it was not
+  faster than no drafter (8 slots, 0.5: 38.7, 50.6 and 58.7 tokens per second). A prompt of 8,192 tokens takes 2.1,
+  2.1 and 2.25 s at 0, 0.5 and 0.9.
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
   have built-in profiles.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the

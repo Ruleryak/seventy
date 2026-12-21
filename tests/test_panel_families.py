@@ -315,7 +315,10 @@ def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
     nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
     assert 11e9 < nvfp4 < 12e9 and 4e9 < every - nvfp4 < 4.5e9
     total, host = memory.offload_split(inkling, cfg, 1, 0.5)
-    assert memory.checkpoint_bytes(inkling) - total > 0.35 * nvfp4 and 0.5 * nvfp4 < host < 0.6 * nvfp4
+    pool = memory.expert_pool(cfg)
+    assert pool == of(cfg).expert_pool == 16
+    assert memory.checkpoint_bytes(inkling) - total > 0.25 * nvfp4
+    assert abs(host - nvfp4 * (64 + pool) / 128) < 1e6
     p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.5), fake_inventory())
     assert p["errors"] == []
     config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.5, vision=True)
@@ -323,28 +326,34 @@ def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
 
 
 def test_inkling_loop_layers_get_expert_slots_for_each_pass(cache):
-    """With --expert-offload, each layer of Inkling's loop core (layers 6 to 17, 3 passes per token) gets 8 GPU slots
-    for each pass (the extra ones at most half of the layer's offloaded experts): the file estimate and the probe
-    estimate count the 16 extra slots of each of those 12 layers on the GPU, and the host share stays the same."""
+    """With --expert-offload, each layer of Inkling's loop core (layers 6 to 17, 3 passes per token) gets the
+    family's 16 GPU slots for each pass (the extra ones at most half of the layer's offloaded experts): the file
+    estimate and the probe estimate count the 32 extra slots of each of those 12 layers on the GPU, and the host share
+    stays the same. With 8 slots (other families' default), 16 extra slots."""
     from seventy.families import of
 
     inkling = skeleton(INKLING, cache)
     cfg = load_config(inkling)
-    assert of(cfg).expert_visits(cfg) == {i: 3 for i in range(6, 18)}
-    assert memory.extra_pool_slots(128, 0.5, 3) == 16 and memory.extra_pool_slots(128, 0.5, 1) == 0
-    assert memory.extra_pool_slots(128, 0.05, 3) == 3 and memory.extra_pool_slots(128, 0.0, 3) == 0
-    assert memory.extra_pool_slots(32, 0.5, 3) == 8 and memory.extra_pool_slots(64, 0.25, 3) == 8
+    pool = memory.expert_pool(cfg)
+    assert of(cfg).expert_visits(cfg) == {i: 3 for i in range(6, 18)} and pool == 16
+    assert memory.extra_pool_slots(128, 0.5, 3, 8) == 16 and memory.extra_pool_slots(128, 0.5, 1, 8) == 0
+    assert memory.extra_pool_slots(128, 0.05, 3, 8) == 3 and memory.extra_pool_slots(128, 0.0, 3, 8) == 0
+    assert memory.extra_pool_slots(32, 0.5, 3, 8) == 8 and memory.extra_pool_slots(64, 0.25, 3, 8) == 8
+    assert memory.extra_pool_slots(128, 0.5, 3, pool) == 32 and memory.extra_pool_slots(128, 0.9, 3, pool) == 24
     nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
     extra = memory.loop_pool_bytes(inkling, cfg, 1, 0.5)
-    assert abs(extra - nvfp4 * 12 * 16 / (20 * 128)) < 1e6
-    assert abs(memory.loop_pool_bytes(inkling, cfg, 2, 0.5) - 2 * extra) < 8
-    assert abs(memory.loop_pool_bytes(inkling, cfg, 4, 0.5) - 2 * extra) < 8
+    assert abs(extra - nvfp4 * 12 * 32 / (20 * 128)) < 1e6
+    for tp in (2, 4):
+        slots = memory.extra_pool_slots(128 // tp, 0.5, 3, pool)
+        assert slots == 128 // tp // 4
+        assert abs(memory.loop_pool_bytes(inkling, cfg, tp, 0.5) - nvfp4 * 12 * slots * tp / (20 * 128)) < 1e6
     assert memory.loop_pool_bytes(inkling, cfg, 1, 0.0) == 0
-    plain, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None)
-    looped, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, visits=of(cfg).expert_visits(cfg))
+    plain, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, pool=pool)
+    looped, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, visits=of(cfg).expert_visits(cfg),
+                                     pool=pool)
     per = (575668224 - 2359296) / 128
-    assert abs(looped - plain - 12 * 16 * per) < 64
-    assert 0 < memory.loop_pool_share(cfg, 1, 0.5) < 0.1
+    assert abs(looped - plain - 12 * 32 * per) < 64
+    assert abs(memory.loop_pool_share(cfg, 1, 0.5) - 12 * 32 / (128 * cfg.text.num_layers)) < 1e-9
 
 
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):

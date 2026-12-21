@@ -36,7 +36,7 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
-    moe.EXPERT_POOL = memory.expert_pool()
+    moe.EXPERT_POOL = memory.expert_pool(cfg)
     moe.EXPERT_COUNT = bool(expert_profile)
     moe.EXPERT_PROFILE = None
     if expert_offload > 0:
@@ -190,8 +190,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 graphs.run(*msg[1:])
             elif msg[0] == "copy":
                 cache.apply(msg[1])
-            elif msg[0] == "encode":
-                runner.encode_local(msg[1], msg[2])
+            elif msg[0] == "encode_bcast":
+                runner.encode_broadcast(*msg[1:])
             elif msg[0] == "release":
                 runner.release_local(msg[1])
             elif msg[0] == "spec":

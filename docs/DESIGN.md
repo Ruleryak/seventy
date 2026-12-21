@@ -303,7 +303,9 @@ every peer's slot and sets a flag; the bytes are those of NCCL. `SEVENTY_AR_GATH
 - Qwen: the chat template's one image pad token per image becomes one pad per 2 x 2 patch block. Rotary positions
   follow the multimodal rules (`seventy/multimodal.py`); every token after the last image has position index + delta.
 - The engine encodes an image on every rank just before the first prefill chunk that reaches its tokens, and
-  drops the embeddings when prefill has passed them. The vision tower is split over the tensor-parallel ranks.
+  drops the embeddings when prefill has passed them. The vision tower is split over the tensor-parallel ranks. Rank 0
+  sends the workers only the shape and type of the pixels, then broadcasts the pixels from its GPU over the process
+  group (`ModelRunner.encode`).
 - The prefix cache matches image tokens by a digest of the resized pixels.
 - The vision towers of Mistral 5 Nano and Inkling 2 attend with `seventy.ops.dense_attention`
   (`csrc/dense_attention.cu`): no causal mask, block-diagonal over the images of a call, heads of 64 or 128 values,
@@ -465,8 +467,9 @@ The planner and the engine use one memory model. Per GPU:
   count comes from the GGUF file. From an MTP file, the loader uses only the layer; the drafter uses the main file's
   embedding and output head. The PLE table stays in its blocks in pinned host memory (`seventy_gguf_gather`).
 - YaRN (`seventy/rope.py`): rope parameters from the config, or `--yarn-factor`.
-- Experts in host memory: 8 GPU slots per layer and GPU (`SEVENTY_EXPERT_POOL`; for each run per token in layers
-  that run more than once, `Family.expert_visits`) take turns holding the experts in host memory. The plan kernel of
+- Experts in host memory: 8 GPU slots per layer and GPU (16 for Inkling 2 and MiniCPM5: `Family.expert_pool`;
+  `SEVENTY_EXPERT_POOL` sets it; for each run per token in layers that run more than once, `Family.expert_visits`)
+  take turns holding the experts in host memory. The plan kernel of
   each decode step gives such an expert the least recently used slot that the step does not use, and copies it in
   the same kernel (one block of 1,024 threads: 9.5 GB/s, 0.47 ms for an expert of Inkling 2 Mini; a copy over all
   SMs reaches 10.0 GB/s). The expert products read every expert through pointer tables; all
@@ -606,7 +609,7 @@ The planner and the engine use one memory model. Per GPU:
   `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 stay in FP16 on the GPUs (exact).
   `--expert-offload` moves a share of the experts of the layers whose projections are NVFP4 stacks or GGUF blocks
   on the exact kernels (`Inkling2MoE.offloadable`) to host memory, as `moe.MoE` does: the expert cache in decode
-  and verify steps, the prefill stage in prefill steps. Each layer of the core gets 8 slots for each of its 3 passes
+  and verify steps, the prefill stage in prefill steps. Each layer of the core gets 16 slots for each of its 3 passes
   (`Family.expert_visits`; the extra slots take at most half of the GPU memory that the layer's offload frees), so
   that the picks of all passes of a token stay in the slots for the next token. The resident experts come from the
   built-in profile (`seventy/profiles/inkling-2-mini.json`). The stage copies the layers in the visit order of the

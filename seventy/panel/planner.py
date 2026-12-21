@@ -264,7 +264,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         if probe:
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
                                                          families.of(cfg).prefill_banks,
-                                                         visits=families.of(cfg).expert_visits(cfg))
+                                                         visits=families.of(cfg).expert_visits(cfg),
+                                                         pool=memory.expert_pool(cfg))
         else:
             gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload)
             weights = gpu_total // tp + memory.tied_head_bytes(cfg, tp) - memory.unloaded_bytes(cfg, s.model) // tp

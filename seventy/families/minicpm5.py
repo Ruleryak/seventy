@@ -151,6 +151,10 @@ class MiniCPM5Family(Family):
     gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}
     prefill_banks = False
     """The model links no PrefillStage: no GPU banks for its offloaded experts."""
+    expert_pool = 16
+    """16 expert cache slots per layer (8 elsewhere): top 16 of 160 experts. Q4_K_M GGUF on 1 GPU with
+    --expert-offload 0.5, decode at 1 / 8 streams went from 25-28 / 43-46 tok/s to 33 / 50-60. The slots come out of
+    the experts that stay on the GPU: the same GPU memory."""
 
     def parse(self, raw, path, generation, yarn_factor):
         """parse_minicpm5."""

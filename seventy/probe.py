@@ -95,7 +95,7 @@ def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: boo
     from .parallel import Parallel
 
     cfg = load_config(Path(model_path))
-    moe.EXPERT_OFFLOAD, moe.EXPERT_POOL, moe.EXPERT_COUNT = offload, memory.expert_pool(), False
+    moe.EXPERT_OFFLOAD, moe.EXPERT_POOL, moe.EXPERT_COUNT = offload, memory.expert_pool(cfg), False
     moe.EXPERT_PROFILE = moe.builtin_profile(cfg.text) if offload > 0 else None
     dev = torch.device(device)
     torch.cuda.set_device(dev)
