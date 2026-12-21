@@ -113,6 +113,22 @@ def _gpu_problems(tp: int) -> list[str]:
     return gpu_set_problems(inv, ids)
 
 
+def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg) -> str | None:
+    """Why --expert-compute cpu cannot run with these options and this model (the end of a sentence), or None."""
+    from . import families
+    from .ops import cpu_experts
+
+    if not args.expert_offload:
+        return "computes the experts that --expert-offload keeps in host memory: give --expert-offload (0 to 1)"
+    if tp > 1:
+        return "runs on one GPU: give one GPU (--gpus N)"
+    if not families.of(cfg).cpu_experts:
+        return f"is not available for {families.of(cfg).title} (Mistral 5 Nano has it)"
+    if not cpu_experts.cpu_supported():
+        return "needs a CPU with " + ", ".join(cpu_experts.CPU_FLAGS)
+    return None
+
+
 def cmd_engine(args: argparse.Namespace) -> int:
     """Start the engine and its API server. The PyTorch allocator uses expandable segments (less fragmentation, so the
     measured activation reserve holds), and NCCL does not register the buffers of collectives in CUDA graphs
@@ -175,6 +191,11 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if reasons:
         print("seventy cannot serve this model:\n" + "\n".join(f"  - {r}" for r in reasons))
         return 1
+    if args.expert_compute == "cpu":
+        problem = _cpu_experts_problem(args, tp, cfg)
+        if problem:
+            print(f"seventy: --expert-compute cpu {problem}", file=sys.stderr)
+            return 1
     if draft_model == "mtp":
         if not has_mtp(model):
             print("seventy: --draft-model mtp needs a checkpoint with an MTP layer (mtp.* tensors)", file=sys.stderr)
@@ -211,7 +232,8 @@ def cmd_engine(args: argparse.Namespace) -> int:
         kv_dtype=args.kv_cache_dtype, tensor_parallel=tp, cuda_graphs=not args.no_cuda_graphs,
         draft_model=draft_model, mtp_tokens=args.mtp_tokens, prefix_cache=not args.no_prefix_cache,
         cache_entries=args.cache_entries, host_cache_gib=args.host_cache_gib, yarn_factor=args.yarn_factor,
-        expert_offload=args.expert_offload, expert_profile=args.expert_profile, vision=not args.no_vision,
+        expert_offload=args.expert_offload, expert_profile=args.expert_profile, expert_compute=args.expert_compute,
+        vision=not args.no_vision,
         max_image_pixels=args.max_image_pixels,
         loop_adapter=loop_adapter, loop_passes=passes,
     )
@@ -280,6 +302,10 @@ def main(argv: list[str] | None = None) -> int:
                           "GGUF experts; not with --gguf-int8) kept in pinned host memory: frees GPU memory for the KV "
                           "cache or for a model that does not fit. The most used experts stay on the GPU, and a few GPU slots per layer take turns holding "
                           "the others; decoding is slower when the router picks experts that are in host memory")
+    eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
+                     help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
+                          "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, with the "
+                          "GPU's numerics; one GPU, a CPU with AVX-512; Mistral 5 Nano)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "

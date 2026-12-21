@@ -57,16 +57,25 @@ void dot_n(const uint8_t *row, int k, const float *const *x, float *out) {
     for (int b = 0; b < blocks; ++b) {
         const uint8_t *blk = row + static_cast<size_t>(b) * T::kBytes;
         for (int r = 0; r < T::kValues / 32; ++r) {
-            Run run;
-            T::decode(blk, r, run);
-            const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(run.q)));
-            const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(run.q, 1)));
-            const __m512 w0 = _mm512_fmsub_ps(q0, _mm512_set1_ps(run.s[0]), _mm512_set1_ps(run.m[0]));
-            const __m512 w1 = _mm512_fmsub_ps(q1, _mm512_set1_ps(run.s[1]), _mm512_set1_ps(run.m[1]));
             const int off = b * T::kValues + 32 * r;
-            for (int t = 0; t < N; ++t) {
-                acc[t] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x[t] + off), acc[t]);
-                acc[t] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x[t] + off + 16), acc[t]);
+            if constexpr (T::kOneScale) {
+                Run run;
+                T::decode(blk, r, run);
+                const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(run.q)));
+                const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(run.q, 1)));
+                const __m512 s = _mm512_set1_ps(run.s[0]);
+                for (int t = 0; t < N; ++t) {
+                    const __m512 sum = _mm512_fmadd_ps(q1, _mm512_loadu_ps(x[t] + off + 16),
+                                                       _mm512_mul_ps(q0, _mm512_loadu_ps(x[t] + off)));
+                    acc[t] = _mm512_fmadd_ps(s, sum, acc[t]);
+                }
+            } else {
+                __m512 w0, w1;
+                Weights<T>::get(blk, r, w0, w1);
+                for (int t = 0; t < N; ++t) {
+                    acc[t] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x[t] + off), acc[t]);
+                    acc[t] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x[t] + off + 16), acc[t]);
+                }
             }
         }
     }

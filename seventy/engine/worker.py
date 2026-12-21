@@ -16,6 +16,7 @@ from ..checkpoint import Checkpoint
 from .. import families, memory, upload
 from ..config import load_config
 from ..model import moe
+from ..ops import cpu_experts
 from ..parallel import Parallel
 from . import distributed
 from .cache import ModelCache
@@ -25,17 +26,21 @@ from .runner import ModelRunner
 
 def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None, yarn_factor: float | None = None,
                expert_offload: float = 0.0, expert_profile: str | None = None, vision: bool = True,
-               loop: tuple[str, int] | None = None):
+               loop: tuple[str, int] | None = None, expert_compute: str | None = None):
     """This rank's shard of the model, with the peer-to-peer all-reduce when the start check passes on every rank.
     expert_offload: the share of each rank's routed NVFP4 experts kept in pinned host memory (moe.EXPERT_OFFLOAD),
     the most used first in GPU memory by expert_profile (a file of moe.save_profile; the ranks count the experts'
     use for it) or by the built-in profile of the model, else by index. vision=False: no vision tower (text only;
     its memory goes to the KV cache). loop: (loop adapter, passes) for recurrent depth (config.loop_spec).
+    expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
+    (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE).
     With tensor parallel, it ends with a first NCCL all-reduce: NCCL then makes its communicator (and its buffers
     in GPU memory) before the caller measures the memory that is left for the KV cache. Ranks that may split a KV
     head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
+    if expert_compute is not None:
+        cpu_experts.COMPUTE = expert_compute
     moe.EXPERT_POOL = memory.expert_pool(cfg)
     moe.EXPERT_COUNT = bool(expert_profile)
     moe.EXPERT_PROFILE = None

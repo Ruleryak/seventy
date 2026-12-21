@@ -149,7 +149,7 @@ def test_real_nano_experts_match_fp64():
 def test_step_in_a_cuda_graph_matches_run():
     experts, k = 6, 4
     dev = torch.device("cuda")
-    layer = cpu_experts.CpuExpertLayer("Q8_0", "Q8_0", experts, LATENT, HIDDEN, 0.0, device=dev, top_k=k)
+    layer = cpu_experts.CpuExpertLayer("Q8_0", "Q8_0", experts, LATENT, HIDDEN, 16.0, device=dev, top_k=k)
     for e in range(experts):
         layer.load([e], random_rows("Q8_0", HIDDEN, LATENT, 10 + e), random_rows("Q8_0", LATENT, HIDDEN, 20 + e))
     gen = torch.Generator().manual_seed(6)
@@ -171,3 +171,35 @@ def test_step_in_a_cuda_graph_matches_run():
     torch.cuda.synchronize()
     flipped = want.flip(0)
     assert (out.cpu() - flipped).norm() / flipped.norm() < 1e-6
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("up_kind,down_kind", [("IQ2_XXS", "IQ1_S"), ("IQ2_XS", "IQ2_S"), ("MXFP4", "IQ3_S")])
+def test_cpu_layer_matches_the_gpu_gguf_kernels(up_kind, down_kind):
+    """The CPU experts against the GPU's exact GGUF expert kernels (the decode path of LatentMoE._gguf_pairs) on the
+    same blocks and inputs: equal up to the order of the FP32 sums (and the rare FP16 rounding of a hidden value
+    that this order moves across a rounding boundary)."""
+    from seventy.ops import kernels, latent_moe
+
+    experts, tokens, k, dev = 12, 4, 10, torch.device("cuda")
+    up = np.stack([random_rows(up_kind, HIDDEN, LATENT, 40 + e) for e in range(experts)])
+    down = np.stack([random_rows(down_kind, LATENT, HIDDEN, 80 + e) for e in range(experts)])
+    layer = cpu_experts.CpuExpertLayer(up_kind, down_kind, experts, LATENT, HIDDEN, 16.0)
+    layer.load(list(range(experts)), up, down)
+    gen = torch.Generator().manual_seed(9)
+    lat = (torch.randn(tokens, LATENT, generator=gen) * 4.0).half()
+    ids = torch.stack([torch.randperm(experts, generator=gen)[:k] for _ in range(tokens)]).int()
+    weights = torch.rand(tokens, k, generator=gen)
+    got = layer.run(lat, ids, weights).double()
+    w1, w2 = torch.from_numpy(up).to(dev), torch.from_numpy(down).to(dev)
+    flat = ids.reshape(-1).to(dev)
+    plan = kernels.moe_plan(flat, 0, experts, 8)
+    a = torch.empty(tokens * k, HIDDEN, dtype=torch.float16, device=dev)
+    kernels.gguf_gemv(lat.to(dev), w1, up_kind, LATENT, a, plan, row_div=k)
+    latent_moe.relu2_clamp(a, 16.0, out=a)
+    y = torch.empty(tokens * k, LATENT, dtype=torch.float32, device=dev)
+    kernels.gguf_gemv(a, w2, down_kind, HIDDEN, y, plan, pair_weight=weights.reshape(-1).to(dev))
+    want = latent_moe.moe_latent_sum(y, flat, k, 0, experts).double().cpu()
+    err = float((got - want).norm() / want.norm())
+    assert err < 1e-5, f"{up_kind}/{down_kind}: relative difference {err:.3e}"

@@ -23,6 +23,7 @@ import torch.multiprocessing as mp
 
 from .. import families, memory, upload
 from ..config import load_config, mtp_tokens_default
+from ..ops import cpu_experts
 from ..parallel import Parallel
 from . import distributed, penalties
 from .cache import ModelCache
@@ -54,6 +55,7 @@ class EngineConfig:
     loop_passes: int = 1
     expert_offload: float = 0.0
     expert_profile: str | None = None
+    expert_compute: str | None = None
     vision: bool = True
     max_image_pixels: int | None = None
 
@@ -230,7 +232,8 @@ class Engine:
                 self.workers.append(p)
                 peers.append(parent)
             distributed.init(0, tp, port, "nccl", self._store)
-        if self.device.type == "cuda":
+        compute = getattr(config, "expert_compute", None)
+        if self.device.type == "cuda" and (compute or cpu_experts.COMPUTE) != "cpu":
             distributed.bind_numa(self.device, tp)
         from .worker import load_shard
 
@@ -240,7 +243,7 @@ class Engine:
         with _plain_load_shortage("the model", config, tp, self.model_config, self.device):
             _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
                                        expert_offload=config.expert_offload, expert_profile=config.expert_profile,
-                                       vision=config.vision, loop=loop)
+                                       vision=config.vision, loop=loop, expert_compute=compute)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
         self.drafter = None

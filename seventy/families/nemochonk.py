@@ -351,6 +351,8 @@ class NemoChonkFamily(Family):
     """The sampling of the model card."""
     prefill_banks = False
     """The latent MoE reads its offloaded experts from host memory in prefill too (no PrefillStage banks)."""
+    cpu_experts = True
+    """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
     """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
 

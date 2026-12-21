@@ -100,6 +100,7 @@ inline __m256i nibbles_table(const uint8_t *qs16, const int8_t *table) {
 
 /* Q8_0: 32 values in 34 bytes (d, 32 int8). */
 struct Q8_0 {
+    static constexpr bool kOneScale = true;
     static constexpr int kValues = 32, kBytes = 34;
     static inline void decode(const uint8_t *b, int, Run &out) {
         out.q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 2));
@@ -111,6 +112,7 @@ struct Q8_0 {
 /* MXFP4: 32 values in 17 bytes (E8M0 e, 16 bytes of E2M1 codes: value j low nibble, j + 16 high). q is ggml's
    doubled E2M1 value and s = 2^(e - 128), with the GPU kernel's bit pattern for e < 2 (GMXFP4). */
 struct MXFP4 {
+    static constexpr bool kOneScale = true;
     static constexpr int kValues = 32, kBytes = 17;
     static inline void decode(const uint8_t *b, int, Run &out) {
         out.q = nibbles_table(b + 1, kValuesMxfp4);
@@ -124,6 +126,7 @@ struct MXFP4 {
 
 /* IQ4_NL: 32 values in 18 bytes (d, 16 bytes of 4-bit table indices). */
 struct IQ4_NL {
+    static constexpr bool kOneScale = true;
     static constexpr int kValues = 32, kBytes = 18;
     static inline void decode(const uint8_t *b, int, Run &out) {
         out.q = nibbles_table(b + 2, kValuesIq4nl);
@@ -135,6 +138,7 @@ struct IQ4_NL {
 /* IQ4_XS: 256 values in 136 bytes (d, 2 bytes of high scale bits, 4 bytes of low scale bits, 128 bytes of indices,
    16 per sub-block of 32 as IQ4_NL). s = d (ls - 32). */
 struct IQ4_XS {
+    static constexpr bool kOneScale = true;
     static constexpr int kValues = 256, kBytes = 136;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         out.q = nibbles_table(b + 8 + 16 * r, kValuesIq4nl);
@@ -147,6 +151,7 @@ struct IQ4_XS {
 /* IQ2_XXS: 256 values in 66 bytes (d; per sub-block of 32: 4 grid index bytes and a word of 4 sign indices of 7 bits
    and a 4-bit scale). s = d / 8 (2 ls + 1). */
 struct IQ2_XXS {
+    static constexpr bool kOneScale = true;
     static constexpr int kValues = 256, kBytes = 66;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const uint8_t *p = b + 2 + 8 * r;
@@ -160,6 +165,7 @@ struct IQ2_XXS {
 /* IQ2_XS: 256 values in 74 bytes (d; 32 16-bit entries of a 9-bit grid index and a 7-bit sign index; 8 bytes of 4-bit
    scales, one per 16 values). s = d / 8 (2 sc + 1). */
 struct IQ2_XS {
+    static constexpr bool kOneScale = false;
     static constexpr int kValues = 256, kBytes = 74;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         uint64_t w;
@@ -176,6 +182,7 @@ struct IQ2_XS {
 /* IQ2_S: 256 values in 82 bytes (d; 32 grid index bytes; 32 sign bytes; 8 bytes of 2 high index bits per group of
    8; 8 bytes of 4-bit scales, one per 16 values). s = d / 8 (2 sc + 1). */
 struct IQ2_S {
+    static constexpr bool kOneScale = false;
     static constexpr int kValues = 256, kBytes = 82;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const uint8_t *idx = b + 2 + 4 * r;
@@ -192,6 +199,7 @@ struct IQ2_S {
 /* IQ3_XXS: 256 values in 98 bytes (d; 64 grid index bytes, 4 values each; per sub-block a word of 4 sign indices of
    7 bits and a 4-bit scale). s = d / 4 (2 ls + 1). */
 struct IQ3_XXS {
+    static constexpr bool kOneScale = true;
     static constexpr int kValues = 256, kBytes = 98;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const uint32_t aux = u32(b + 66 + 4 * r);
@@ -206,6 +214,7 @@ struct IQ3_XXS {
 /* IQ3_S: 256 values in 110 bytes (d; 64 grid index bytes; 8 bytes of ninth index bits; 32 sign bytes; 4 bytes of
    4-bit scales, one per sub-block). s = d (2 sc + 1). */
 struct IQ3_S {
+    static constexpr bool kOneScale = true;
     static constexpr int kValues = 256, kBytes = 110;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const uint8_t *p = b + 2 + 8 * r;
@@ -228,6 +237,7 @@ inline __m256i iq1_groups(__m128i gw) {
 /* IQ1_S: 256 values in 50 bytes (d; 32 grid index bytes; per sub-block a 16-bit word: 3 high index bits per group,
    a 3-bit scale, the delta sign). q = 8 grid + delta (delta -1 or 1, grid -1, 0, 1), s = d / 8 (2 sc + 1). */
 struct IQ1_S {
+    static constexpr bool kOneScale = true;
     static constexpr int kValues = 256, kBytes = 50;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const uint32_t qh = u16(b + 34 + 2 * r);
@@ -246,6 +256,7 @@ struct IQ1_S {
 /* IQ1_M: 256 values in 56 bytes (32 grid index bytes; 16 bytes of 3 high index bits and a delta sign per group of 8;
    8 bytes of 3-bit scales, one per 16 values, whose top 4 bits of each 16-bit word make d). s = d / 8 (2 sc + 1). */
 struct IQ1_M {
+    static constexpr bool kOneScale = false;
     static constexpr int kValues = 256, kBytes = 56;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const uint8_t *p = b + 4 * r;
@@ -279,6 +290,7 @@ inline __m256i two_bits(const uint8_t *q32, int shift) {
 /* Q2_K: 256 values in 84 bytes (16 bytes of 4-bit scale and 4-bit min per 16 values; 64 bytes of 2-bit q; d, dmin).
    Run 4 n + j: bits 2 j of qs[32 n .. 32 n + 31], scale bytes 8 n + 2 j and 8 n + 2 j + 1. */
 struct Q2_K {
+    static constexpr bool kOneScale = false;
     static constexpr int kValues = 256, kBytes = 84;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const int n = r >> 2, j = r & 3;
@@ -295,6 +307,7 @@ struct Q2_K {
 /* Q3_K: 256 values in 110 bytes (32 bytes of high bits, 64 bytes of 2-bit q, 12 bytes of 6-bit scales, d). Run
    4 n + j: q = (bits 2 j of qs[32 n + l]) - 4 (high bit 4 n + j of hmask[l] clear), scales 8 n + 2 j (+ 1) less 32. */
 struct Q3_K {
+    static constexpr bool kOneScale = false;
     static constexpr int kValues = 256, kBytes = 110;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const int n = r >> 2, j = r & 3;
@@ -334,6 +347,7 @@ inline __m256i nibble_half(const uint8_t *q32, int high) {
 /* Q4_K: 256 values in 144 bytes (d, dmin, 12 bytes of 6-bit scales and mins, 128 bytes of 4-bit q). Run r: the low
    (r even) or high halves of qs[32 (r / 2) ..]; one scale and min per run. */
 struct Q4_K {
+    static constexpr bool kOneScale = false;
     static constexpr int kValues = 256, kBytes = 144;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         out.q = nibble_half(b + 16 + 32 * (r >> 1), r & 1);
@@ -348,6 +362,7 @@ struct Q4_K {
 /* Q5_K: 256 values in 176 bytes (d, dmin, 12 bytes of scales and mins, 32 bytes of fifth bits, 128 bytes of 4-bit
    q). Run r: Q4_K's nibbles plus 16 where bit r of qh[l] is set. */
 struct Q5_K {
+    static constexpr bool kOneScale = false;
     static constexpr int kValues = 256, kBytes = 176;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const __m256i lo = nibble_half(b + 48 + 32 * (r >> 1), r & 1);
@@ -366,6 +381,7 @@ struct Q5_K {
    low nibbles (c < 2) or high nibbles of ql[64 n + 32 (c & 1) ..], bits 2 c of qh[32 n + l], q - 32, scales
    8 n + 2 c (+ 1). */
 struct Q6_K {
+    static constexpr bool kOneScale = false;
     static constexpr int kValues = 256, kBytes = 210;
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const int n = r >> 2, c = r & 3;
@@ -375,6 +391,19 @@ struct Q6_K {
         const int8_t *sc = reinterpret_cast<const int8_t *>(b + 192);
         const float d = f16(b + 208);
         set_scales(out, d * static_cast<float>(sc[8 * n + 2 * c]), d * static_cast<float>(sc[8 * n + 2 * c + 1]));
+    }
+};
+
+/* The FP32 weights s q - m of run r of a block: values 0 .. 15 in w0, 16 .. 31 in w1. */
+template <class T>
+struct Weights {
+    static inline void get(const uint8_t *b, int r, __m512 &w0, __m512 &w1) {
+        Run run;
+        T::decode(b, r, run);
+        const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(run.q)));
+        const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(run.q, 1)));
+        w0 = _mm512_fmsub_ps(q0, _mm512_set1_ps(run.s[0]), _mm512_set1_ps(run.m[0]));
+        w1 = _mm512_fmsub_ps(q1, _mm512_set1_ps(run.s[1]), _mm512_set1_ps(run.m[1]));
     }
 };
 

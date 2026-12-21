@@ -332,6 +332,8 @@ class Family:
     prefill_banks: bool = True
     """True when the family's model keeps two GPU banks of one layer's offloaded experts for prefill steps
     (moe.link_prefill_stage), which the memory model counts with --expert-offload."""
+    cpu_experts: bool = False
+    """True when decode steps can compute the experts in host memory on the CPU (--expert-compute cpu)."""
     expert_pool: int = 8
     """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
     --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""

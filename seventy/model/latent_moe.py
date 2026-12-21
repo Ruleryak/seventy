@@ -81,6 +81,10 @@ FUSED_ADD = os.environ.get("SEVENTY_NANO_FUSED_ADD", "1") != "0"
 FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
 """The shared expert in FP8 with block-32 scales, as Mistral's reference serves it (SEVENTY_NANO_FP8=1), or the
 checkpoint's BF16 master weights in FP16 (0: twice the memory and the bytes per step)."""
+MXFP4_GGUF = os.environ.get("SEVENTY_NANO_MXFP4_GGUF", "0") == "1"
+"""A GGUF file's MXFP4 experts stay GGUF blocks on the exact GGUF kernel (SEVENTY_NANO_MXFP4_GGUF=1; always with the
+CPU experts, which then keep one copy in host memory) instead of NVFP4 stacks: the GPU path with the CPU path's
+numerics."""
 
 
 @dataclass(frozen=True)
@@ -241,11 +245,13 @@ def _fp16(w: torch.Tensor) -> torch.Tensor:
 
 def gguf_expert_kinds(ckpt, prefix: str) -> dict[str, str] | None:
     """{"w1": type, "w2": type} of a GGUF checkpoint's routed experts of a MoE sublayer when one of them is not
-    MXFP4 (they then load as GGUF blocks), else None (MXFP4 experts load as NVFP4 stacks)."""
+    MXFP4, or when they stay GGUF blocks for the CPU experts (cpu_experts.enabled) or MXFP4_GGUF (they then load as
+    GGUF blocks), else None (MXFP4 experts load as NVFP4 stacks)."""
     if not hasattr(ckpt, "expert_kind"):
         return None
     kinds = {proj: ckpt.expert_kind(prefix, proj) for proj in ("w1", "w2")}
-    return kinds if any(kind != "MXFP4" for kind in kinds.values()) else None
+    as_gguf = MXFP4_GGUF or cpu_experts.enabled()
+    return kinds if as_gguf or any(kind != "MXFP4" for kind in kinds.values()) else None
 
 
 def gguf_shared_linear(ckpt, module: str, device, rows: tuple[int, int] | None, cols: tuple[int, int] | None):
