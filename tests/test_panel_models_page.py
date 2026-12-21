@@ -306,13 +306,14 @@ ENGINE_STARTS = {
     ("nano-ud-iq2", 4, 0.0): 3_646_640, ("nano-ud-q3", 3, 0.0): 1_841_840,
     ("inkling-2-mini", 1, 0.0): 103_344, ("inkling-2-mini-q4", 1, 0.0): 319_488,
     ("minicpm5-15b-q4", 1, 0.0): 1_368_880, ("minicpm5-2b-q8", 1, 0.0): 1_270_864,
-    ("qwen4-35b-a3b-nvfp4", 1, 0.0): 306_432,
+    ("qwen4-35b-a3b-nvfp4", 1, 0.0): 306_432, ("qwen4-35b-a3b", 1, 0.0): 309_568,
 }
 """KV tokens per GPU of engine starts on this machine (4 x V100-SXM2 32 GB, NVLink) with the default settings and
 the default drafter (Mistral 5 Nano: MTP; Inkling 2 Mini: incoai's DFlash2; MiniCPM5: openbmb's DSpark), by
 (catalog key, GPUs, share of experts in host memory): loose202's starts of 2026-12-21 (Nano official 3 and 4 GPUs,
 the GGUF MXFP4 build on 2 GPUs and UD-IQ2_XXS on 1 GPU with a quarter of the experts in host memory, Inkling's
-official and UD-Q4_K_XL builds, MiniCPM5's Q4_K_M and RadixArk's Qwen4 NVFP4 with its DFlash2 drafter on 1 GPU),
+official and UD-Q4_K_XL builds, MiniCPM5's Q4_K_M, RadixArk's Qwen4 NVFP4 with its DFlash2 drafter and unsloth's
+Qwen4 UD-Q4_K_XL with its MTP file on 1 GPU),
 nano-gguf2's (the GGUF builds on 2 to 4 GPUs) and quant-audit's (MiniCPM5-2B)."""
 
 
