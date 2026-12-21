@@ -1920,6 +1920,12 @@ def gguf_gemv_fits(kind: str, k: int) -> bool:
     return kind in GGUF_TYPE_IDS and bool(lib().seventy_gguf_gemv_type(GGUF_TYPE_IDS[kind], k))
 
 
+GGUF_SPLIT_ROWS = {"Q2_K": 16, "Q3_K": 16} if os.environ.get("SEVENTY_GGUF_SPLIT_ROWS", "1") != "0" else {}
+"""Dense products of these types with more activation rows than the value run in launches of that many rows: the
+kernel variants for 17 to 32 rows of these types spill registers (Q2_K at 32 rows: 196 us in one launch, 127 us in
+two). Each row keeps its bits. SEVENTY_GGUF_SPLIT_ROWS=0: one launch."""
+
+
 def gguf_gemv(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out: torch.Tensor, plan: tuple | None = None,
               row_div: int = 1, pair_weight: torch.Tensor | None = None, compact: int = 0,
               ptrs: torch.Tensor | None = None, rows: int = 8) -> torch.Tensor:
@@ -1931,6 +1937,11 @@ def gguf_gemv(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out: tor
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     n = weight.shape[-2] if plan is not None else weight.shape[0]
+    if plan is None and kind in GGUF_SPLIT_ROWS and x.shape[0] > GGUF_SPLIT_ROWS[kind]:
+        part = GGUF_SPLIT_ROWS[kind]
+        for r0 in range(0, x.shape[0], part):
+            gguf_gemv(x[r0 : r0 + part], weight, kind, k, out[r0 : r0 + part])
+        return out
     if plan is None:
         code = lib().seventy_gguf_gemv(out.data_ptr(), out.stride(0), x.data_ptr(), 1, k, n, x.shape[0],
                                        GGUF_TYPE_IDS[kind], None, weight.data_ptr(), 0, None, None, None, None, None,
