@@ -7,8 +7,9 @@
  * of every expert: up rows [hidden / 2 * n, hidden / 2 * (n + 1)) and down rows [latent / 2 * n, latent / 2 * (n + 1))
  * on node n (first touch by a thread of the node with the MPOL_BIND policy of that node, so that the kernel frees
  * page cache there instead of placing the page on the other node; after loading, the regions get the MPOL_BIND policy
- * of both nodes, which keeps automatic NUMA balancing away from them and moves no page). Node n computes its half of the hidden values h = act(W1 l); after both
- * nodes are done, it computes its half of the output rows y = W2 h. The decoders are in csrc/cpu/cpu_quants.h.
+ * of both nodes, which keeps automatic NUMA balancing away from them and moves no page). Node n computes its half of
+ * the hidden values h = act(W1 l); after both nodes are done, it computes its half of the output rows y = W2 h. The
+ * decoders are in csrc/cpu/cpu_quants.h.
  *
  * Numerics follow the exact GPU kernels: the FP16 activations become FP32 without rounding, each run of 32 weights is
  * decoded to the dequantized FP32 weights s q - m, and the products add up in FP32 (only the order of the sums
@@ -231,7 +232,8 @@ void down_item(const Job &job, const Layer &L, int node, int item, const float *
         for (int r = r0; r < r1; r++) {
             const uint8_t *row = reinterpret_cast<const uint8_t *>(base + static_cast<size_t>(r) * L.down_row);
             L.down_type->dot(row, L.hidden, xs, g.count, out);
-            for (int t = 0; t < g.count; t++) y[static_cast<size_t>(g.tokens[t]) * L.latent + r] += g.weights[t] * out[t];
+            for (int t = 0; t < g.count; t++)
+                y[static_cast<size_t>(g.tokens[t]) * L.latent + r] += g.weights[t] * out[t];
         }
     }
 }
@@ -480,7 +482,8 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_run(int layer, in
         g_stats.calls++;
         g_stats.picks += done;
         if (g_stats.calls % 2800 == 0) {
-            fprintf(stderr, "seventy cpu experts: %ld calls, %.1f picks per call, %.0f us in the CPU and %.0f us between "
+            fprintf(stderr,
+                    "seventy cpu experts: %ld calls, %.1f picks per call, %.0f us in the CPU and %.0f us between "
                     "calls per call\n", g_stats.calls, double(g_stats.picks) / g_stats.calls,
                     1e6 * g_stats.busy / g_stats.calls, 1e6 * g_stats.gaps / g_stats.calls);
             g_stats = Stats();

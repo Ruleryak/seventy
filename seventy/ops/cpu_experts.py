@@ -293,7 +293,8 @@ class CpuExpertLayer:
         if self._buffers is None or t > MAX_TOKENS or t * k > self._buffers[1].numel():
             raise ValueError(f"CPU experts: {t} tokens of {k} picks do not fit the step buffers")
         lat, ids, wts, yh, yd = self._buffers
-        lat_h, ids_h, w_h = lat[: t * self.latent].view(t, self.latent), ids[: t * k].view(t, k), wts[: t * k].view(t, k)
+        lat_h = lat[: t * self.latent].view(t, self.latent)
+        ids_h, w_h = ids[: t * k].view(t, k), wts[: t * k].view(t, k)
         y_h, y_d = yh[: t * self.latent].view(t, self.latent), yd[: t * self.latent].view(t, self.latent)
         args = _HostJob(self.id, t, k, lat_h.data_ptr(), ids_h.data_ptr(), w_h.data_ptr(), y_h.data_ptr())
         job = (lat_h, ids_h, w_h, y_h, y_d, args)
