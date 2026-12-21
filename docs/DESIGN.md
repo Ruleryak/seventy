@@ -450,8 +450,8 @@ The planner and the engine use one memory model. Per GPU:
   count comes from the GGUF file. From an MTP file, the loader uses only the layer; the drafter uses the main file's
   embedding and output head. The PLE table stays in its blocks in pinned host memory (`seventy_gguf_gather`).
 - YaRN (`seventy/rope.py`): rope parameters from the config, or `--yarn-factor`.
-- Experts in host memory: 8 GPU slots per layer and GPU (`SEVENTY_EXPERT_POOL`) take turns holding the experts in
-  host memory. The plan kernel of each decode step gives such an expert the least recently used slot that the step
+- Experts in host memory: 8 GPU slots per layer and GPU (`SEVENTY_EXPERT_POOL`; for each run per token in layers
+  that run more than once, `Family.expert_visits`) take turns holding the experts in host memory. The plan kernel of each decode step gives such an expert the least recently used slot that the step
   does not use, and copies it in the same kernel. The expert products read every expert through pointer tables; all
   of it runs in the CUDA graphs. In prefill, each layer's experts in host memory are copied into one of two GPU banks
   on a copy stream while the layer before computes (`PrefillStage`). Each rank runs on the CPUs of its GPU's NUMA
@@ -554,7 +554,8 @@ The planner and the engine use one memory model. Per GPU:
   local layers 1.
 - Loop passes 1 and 2: the block states of the pass before are the messages. A gate per input gives
   y = (1 - tanh(F u)) x + tanh(G u) m with u = D [rms(x); rms(m)] (rank 64): `gate_down_rows_kernel` (one warp per
-  row of D) and `gate_up_kernel` (the last block of a row writes the normed row).
+  row of D) and `gate_up_kernel` (the last block of a row sums the squares of the row in a fixed order and writes the
+  normed row).
 - Attention (`csrc/inkling.cu`, `seventy/ops/inkling.py`): 20 local layers (window of 1,024 positions: a ring per
   sequence) and 4 global layers (5, 11, 17, 23: the paged cache). No RoPE: a relative position bias (a 16-value relative
   query per head times a [16, 1024] table), attention sinks, L2 clips of q, k and the relative query, an RMS norm of v,
@@ -565,7 +566,9 @@ The planner and the engine use one memory model. Per GPU:
   FP16 rings add about 90 MB per sequence on one GPU (178 MB instead of 92 MB, a quarter of it per GPU on 4 GPUs) and
   1.8 to 3.4 % to the decode step at 2K tokens of context. A prep kernel applies the clips and convolutions and stores k
   and v; the attention kernels read 8 lanes per 128-byte key row on `mma.m8n8k4` and merge their splits in the kernel
-  (counters). Steps of more than 64 rows per KV head (prefill) run in groups of 21 tokens. On the global layers, prefill
+  (counters). The warps of a KV head each keep their output in a tile of shared memory, and the output pass adds the
+  tiles in warp order. All sums of the Inkling kernels run in a fixed order, so two runs of the same steps give the
+  same bits (`tests/test_inkling2_repeat.py`). Steps of more than 64 rows per KV head (prefill) run in groups of 21 tokens. On the global layers, prefill
   steps of more than 21 new tokens per sequence run on the head-128 prefill kernel (`seventy_prefill_hd128`, with the
   relative bias and the sinks; see [MiniCPM5 and dense Llama models](#minicpm5-and-dense-llama-models)), 14 to 16 %
   faster at 128K to 243K tokens on 4 GPUs. The q, k and v projections of
@@ -575,7 +578,10 @@ The planner and the engine use one memory model. Per GPU:
   `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 stay in FP16 on the GPUs (exact).
   `--expert-offload` moves a share of the experts of the layers whose projections are NVFP4 stacks or GGUF blocks
   on the exact kernels (`Inkling2MoE.offloadable`) to host memory, as `moe.MoE` does: the expert cache in decode
-  and verify steps, the prefill stage in prefill steps. The stage copies the layers in the visit order of the loop
+  and verify steps, the prefill stage in prefill steps. Each layer of the core gets 8 slots for each of its 3 passes
+  (`Family.expert_visits`; at most one for each expert in host memory), so that the picks of all passes of a token
+  stay in the slots for the next token. The resident experts come from the built-in profile
+  (`seventy/profiles/inkling-2-mini.json`). The stage copies the layers in the visit order of the loop
   (`PrefillStage` order), so that the turns from layer 17 back to layer 6 find their experts in a bank.
 - Tensor parallel (`tp_problems`): each GPU keeps whole KV heads with their taps and convolutions and computes all
   their query heads (`split.head_split`), and keeps a part of the experts (`split.balanced`): on 3 GPUs 3, 3 and 2 of
