@@ -2471,6 +2471,15 @@ __global__ void __launch_bounds__(kUntileQ6) gguf_untile_q6_kernel(uint8_t *out,
     *reinterpret_cast<uint16_t *>(o + i) = *reinterpret_cast<const uint16_t *>(src + i);
 }
 
+/* Launches with a plan: at most about kPlannedBlocks blocks over the slots. The blocks of a column loop over the
+   live slots (gguf_gemv_body), so the plan's unused slots (max_slots counts one per local expert) cost no empty
+   blocks. The result does not depend on the grid. */
+constexpr int kPlannedBlocks = 4096;
+int planned_rows(int max_slots, int columns) {
+  const int rows = kPlannedBlocks / (columns > 0 ? columns : 1);
+  return rows < 1 ? 1 : rows < max_slots ? rows : max_slots;
+}
+
 /* The tiled types of gguf_kt_kernel: Q4_KT 212, Q5_KT 213, Q6_KT 214. */
 bool kt_type(int type) { return type >= 212 && type <= 214; }
 
@@ -2626,7 +2635,8 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
     const bool mid_rows = !short_rows && !tail && F::kMid;
     const bool stage = !short_rows && !mid_rows && !planned && cols >= 2 && cols <= 4 && stage_bytes <= 24 * 1024;
     const int groups = short_rows ? 4 : mid_rows ? 2 : 1;
-    const dim3 grid(((n + 7) / 8 + groups - 1) / groups, planned ? max_slots : 1);
+    const int columns = ((n + 7) / 8 + groups - 1) / groups;
+    const dim3 grid(columns, planned ? planned_rows(max_slots, columns) : 1);
 #define SEVENTY_LAUNCH(NT, ST)                                                                                 \
   do {                                                                                                              \
     if (short_rows && F::kValues < 256 && k % 256 && NT == 1)                                                       \
@@ -2728,7 +2738,8 @@ SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, i
     const bool tail = F::kValues < 256 && k % 256;
     const bool short_rows = (k + 255) / 256 <= 4;
     const int groups = short_rows ? 4 : 2;
-    const dim3 grid(((n + 7) / 8 + groups - 1) / groups, planned ? max_slots : 1);
+    const int columns = ((n + 7) / 8 + groups - 1) / groups;
+    const dim3 grid(columns, planned ? planned_rows(max_slots, columns) : 1);
     if (short_rows && tail)
       gguf_gemv_kernel<F, 1, 2, false, F::kValues < 256, 1, false, 4, true><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,

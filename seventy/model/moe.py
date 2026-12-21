@@ -577,12 +577,12 @@ class MoE:
             if hosted and torch.device(device).type == "cuda":
                 self._offload_gguf(hosted)
 
-    def _offload_gguf(self, hosted: int) -> None:
+    def _offload_gguf(self, hosted: int, pairs: tuple = (("gate", "up"), ("down", "pad"))) -> None:
         """Expert offload of GGUF experts (exact kernel): the most used experts (_preference) stay in a GPU bank per
         projection with EXPERT_POOL slots after them; the others go to pinned host memory, and each projection gets a
-        pointer table (gguf_ptrs) to every expert's weights. Two stand-in stacks, (gate, up) and (down, a 16-byte
-        placeholder), present the banks as ExpertStack does, so that ExpertCache (decode) and PrefillStage (prefill)
-        handle them as NVFP4 experts."""
+        pointer table (gguf_ptrs) to every expert's weights. Two stand-in stacks (pairs of projections of self.gguf;
+        "pad" is a 16-byte placeholder), by default (gate, up) and (down, pad), present the banks as ExpertStack does,
+        so that ExpertCache (decode) and PrefillStage (prefill) handle them as NVFP4 experts."""
         from types import SimpleNamespace
 
         local = self.e1 - self.e0
@@ -596,7 +596,8 @@ class MoE:
         banks, hosts, ptrs = {}, {}, {}
         first = next(iter(self.gguf.values()))[0]
         placeholder = torch.zeros(local, 1, 16, dtype=torch.uint8, device=first.device)
-        for name in ("gate", "up", "down", "pad"):
+        names = [name for pair in pairs for name in pair if name != "pad"] + ["pad"]
+        for name in names:
             w = self.gguf[name][0] if name != "pad" else placeholder
             bank = torch.empty((len(resident) + pool, *w.shape[1:]), dtype=torch.uint8, device=w.device)
             if resident:
@@ -616,8 +617,8 @@ class MoE:
                                    host=(hosts[a], hosts[b]), host_index=host_index, bank_index=bank_index,
                                    gemm_experts=local, pool=pool, on_gpu=len(resident), nvfp4=False)
 
-        self.gate_up, self.down = stack("gate", "up"), stack("down", "pad")
-        self.gguf_ptrs = {name: ptrs[name] for name in ("gate", "up", "down")}
+        self.gate_up, self.down = stack(*pairs[0]), stack(*pairs[1])
+        self.gguf_ptrs = {name: ptrs[name] for name in names if name != "pad"}
         if pool or EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep],
                                      count=EXPERT_COUNT)

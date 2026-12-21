@@ -504,8 +504,7 @@ seventy reads the GGUF files of llama.cpp for these architectures:
 - `qwen35moe`: Qwen3.6-35B-A3B.
 - `qwen4exp`: Qwen3.8 Flash-Next (also with pruned experts, such as
   `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`) and Qwen4-35B-A3B.
-- `nemochonk`: Mistral 5 Nano. seventy reads one build: `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4). It
-  refuses the other builds (for example unsloth's UD-IQ2_XXS and UD-Q3_K_XL) for now.
+- `nemochonk`: Mistral 5 Nano, with experts in any of the block formats below (as in unsloth's UD files).
 - `inkling2_loop`: Inkling 2 Mini.
 - `minicpm5_moe`: MiniCPM5-15B-A2.5B.
 - `llama`: dense Llama models with heads of 128 values, such as MiniCPM5-2B and MiniCPM5-1B.
@@ -520,9 +519,9 @@ F16 and BF16.
 - `--draft-model mtp` uses the MTP layer in the model file if it has one (for example unsloth's 27B files and
   empero-ai's 35B-A3B files), else an MTP file (`mtp-*.gguf`) in the same folder or in its `MTP` subfolder.
 - Images (and the videos of Qwen models) need llama.cpp's vision projector file (`mmproj-*.gguf`) in the model
-  folder. For Mistral 5 Nano, use the Pixtral projector of ggml-org
-  (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`). For Inkling 2 Mini, use the projector of unsloth
-  (`mmproj-BF16.gguf`). Without a projector file, the model reads text only.
+  folder. For Mistral 5 Nano, use a Pixtral projector, for example ggml-org's
+  (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`) or unsloth's (`mmproj-BF16.gguf`). For Inkling 2 Mini, use the
+  projector of unsloth (`mmproj-BF16.gguf`). Without a projector file, the model reads text only.
 - A GGUF model folder holds all shards of one variant, plus the `config.json` and the tokenizer files of the Hugging
   Face model. For Qwen4 models, it also holds `encoding_qwen4.py` and the `tokenizer-compat` folder. For Mistral 5
   Nano, it holds `tekken.json` of the Mistral checkpoint instead.
