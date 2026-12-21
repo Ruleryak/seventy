@@ -292,13 +292,17 @@ def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
         assert not memory.ROUTED_EXPERT.search(name), name
 
 
-def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache):
+def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
     """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
     estimate moves the offloaded share of those experts off the GPUs and leaves the MXFP8 experts of layers 20 to 23
-    (FP16 on the GPUs) out of it, the plan takes it, and the engine's check before loading passes."""
+    (FP16 on the GPUs) out of it, the plan takes it, and the engine's check before loading passes (on a 32 GB GPU)."""
     from types import SimpleNamespace
 
+    import torch
+
     from seventy.engine import engine
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=34072559616))
     from seventy.families import of
 
     inkling = skeleton(INKLING, cache)
