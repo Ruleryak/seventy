@@ -62,3 +62,14 @@ def test_cpu_decode_runs_in_a_cuda_graph(monkeypatch):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
+
+
+def test_cpu_decode_counts_every_pick(monkeypatch):
+    from seventy.model import moe
+
+    monkeypatch.setattr(moe, "EXPERT_COUNT", True)
+    _, _, _, cpu = _pair(("IQ2_XXS", "IQ1_S"), 0.5, monkeypatch)
+    r, f = (x.cuda() for x in _inputs(5, 4))
+    cpu(r, f)
+    torch.cuda.synchronize()
+    assert int(cpu.cache.uses.sum()) == 5 * SPEC.top_k
