@@ -681,4 +681,10 @@ The planner and the engine use one memory model. Per GPU:
   CPU, and against the output of a known-good server.
 - Exactness proofs use one stream, where the engine is deterministic. With more streams, compare against a rerun
   of the same settings.
+- Prefix cache: an entry keeps the state after a number of prompt tokens: one token before the end of a prompt (the
+  prompt snapshot), at the end of a request, or where a prompt leaves a cached one (a branch entry). A request that
+  starts from an entry has the state of a cold request whose prefill steps end at that token, bit for bit
+  (`tests/test_prefix_branch_gpu.py`). Other step sizes (for example
+  `--no-prefix-cache`, or another `--prefill-budget`) change the order of sums, and in a MoE model the experts of a
+  token near a tie. Greedy outputs then go apart at the first near tie.
 - Speed claims come from step timings in the real server, never from microbenchmarks alone.
