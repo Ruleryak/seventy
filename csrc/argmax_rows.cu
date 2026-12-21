@@ -6,7 +6,8 @@
  * head_top gathers over the vocabulary shards. The order is that of seventy_topk on the same values in FP32
  * (order-preserving keys, so -0 is below +0; between equal values the smaller id), so the value and id are those of
  * topk with k = 1 after the FP32 conversion. One block of 512 threads per row; each thread loads its 16-byte chunks
- * eight at a time and keeps its best (key, inverted id) pair; the block takes the largest pair.
+ * eight at a time (whole batches without a bounds test and with a maximum per chunk, so that the loads are in flight
+ * together; then the tail one by one) and keeps its best (key, inverted id) pair; the block takes the largest pair.
  */
 
 namespace seventy {
@@ -34,26 +35,25 @@ __device__ __forceinline__ unsigned long long argmax_chunk(unsigned long long be
   return best;
 }
 
-__global__ void __launch_bounds__(kArgmaxThreads) argmax_rows_kernel(float *out, const half *x, int64_t ld, int n,
+__global__ void __launch_bounds__(kArgmaxThreads, 1) argmax_rows_kernel(float *out, const half *x, int64_t ld, int n,
                                                                      int id_offset) {
   __shared__ unsigned long long warp_best[kArgmaxThreads / 32];
   const int row = blockIdx.x;
   const uint4 *src = reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(row) * ld);
   const int chunks = n / 8;
   unsigned long long best = 0;
-  for (int base = threadIdx.x; base < chunks; base += kArgmaxThreads * kArgmaxBatch) {
+  int base = threadIdx.x;
+  for (; base + (kArgmaxBatch - 1) * kArgmaxThreads < chunks; base += kArgmaxThreads * kArgmaxBatch) {
     uint4 v[kArgmaxBatch];
 #pragma unroll
-    for (int b = 0; b < kArgmaxBatch; ++b) {
-      const int c = base + b * kArgmaxThreads;
-      v[b] = c < chunks ? __ldg(src + c) : make_uint4(0, 0, 0, 0);
-    }
+    for (int b = 0; b < kArgmaxBatch; ++b) v[b] = __ldg(src + base + b * kArgmaxThreads);
+    unsigned long long part[kArgmaxBatch];
 #pragma unroll
-    for (int b = 0; b < kArgmaxBatch; ++b) {
-      const int c = base + b * kArgmaxThreads;
-      if (c < chunks) best = argmax_chunk(best, v[b], id_offset + c * 8);
-    }
+    for (int b = 0; b < kArgmaxBatch; ++b) part[b] = argmax_chunk(0, v[b], id_offset + (base + b * kArgmaxThreads) * 8);
+#pragma unroll
+    for (int b = 0; b < kArgmaxBatch; ++b) best = part[b] > best ? part[b] : best;
   }
+  for (; base < chunks; base += kArgmaxThreads) best = argmax_chunk(best, __ldg(src + base), id_offset + base * 8);
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
     const unsigned long long o = __shfl_xor_sync(0xffffffffu, best, offset);
