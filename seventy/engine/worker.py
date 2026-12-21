@@ -190,8 +190,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 graphs.run(*msg[1:])
             elif msg[0] == "copy":
                 cache.apply(msg[1])
-            elif msg[0] == "encode":
-                runner.encode_local(msg[1], msg[2])
+            elif msg[0] == "encode_bcast":
+                runner.encode_broadcast(*msg[1:])
             elif msg[0] == "release":
                 runner.release_local(msg[1])
             elif msg[0] == "spec":

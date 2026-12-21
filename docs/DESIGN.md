@@ -298,7 +298,9 @@ of top_k 0 to the host verify path.
 - Qwen: the chat template's one image pad token per image becomes one pad per 2 x 2 patch block. Rotary positions
   follow the multimodal rules (`seventy/multimodal.py`); every token after the last image has position index + delta.
 - The engine encodes an image on every rank just before the first prefill chunk that reaches its tokens, and
-  drops the embeddings when prefill has passed them. The vision tower is split over the tensor-parallel ranks.
+  drops the embeddings when prefill has passed them. The vision tower is split over the tensor-parallel ranks. Rank 0
+  sends the workers only the shape and type of the pixels, then broadcasts the pixels from its GPU over the process
+  group (`ModelRunner.encode`).
 - The prefix cache matches image tokens by a digest of the resized pixels.
 - The vision towers of Mistral 5 Nano and Inkling 2 attend with `seventy.ops.dense_attention`
   (`csrc/dense_attention.cu`): no causal mask, block-diagonal over the images of a call, heads of 64 or 128 values,
