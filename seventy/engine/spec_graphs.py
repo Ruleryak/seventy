@@ -50,6 +50,7 @@ import time
 import numpy as np
 import torch
 
+from ..model.mtp import STEP_ROWS_KERNEL
 from .cache import ModelCache
 from .penalties import CLOSE_MAX, NO_FORCE
 from .spec import (FULL_VOCAB, KMAX, STOP_SLOTS, FullVocab, cut_at_stops, device_accept_top, full_vocab_row,
@@ -214,18 +215,30 @@ class SpecGraphs:
     def _body(self, key: tuple[int, int], x: dict[str, torch.Tensor]):
         (b, option), bs, dev = key, self.cache.block_size, self.device
         blk = step_rows(option)
-        offs = torch.arange(blk, device=dev)
-        pos = x["starts"][:, None] + offs
-        kv = x["tables"].gather(1, (pos // bs).int().long()).long() * bs + pos % bs
-        step = StepInput(
-            token_ids=x["tokens"].view(-1),
-            positions=(pos + x["delta"][:, None]).reshape(1, -1).expand(3, -1).contiguous(),
-            block_tables=x["tables"], logit_rows=torch.arange(b * blk, device=dev),
-            query_start=[i * blk for i in range(b + 1)], context_lens=[0] * b, state_slots=[0] * b, block_size=bs,
-            query_start_t=torch.arange(b + 1, dtype=torch.int32, device=dev) * blk,
-            context_lens_t=x["starts"].int(), state_slots_t=x["slots"].int(), kv_slots_t=kv.view(-1).int(),
-            max_blocks=0,
-        )
+        if STEP_ROWS_KERNEL:
+            from ..ops import kernels
+
+            kv, pos3, context, slots32, logit_rows, query_start = kernels.step_rows(
+                x["starts"], x["delta"], x["tables"], bs, blk, x["slots"], self.cache.scratch_block)
+            step = StepInput(
+                token_ids=x["tokens"].view(-1), positions=pos3, block_tables=x["tables"], logit_rows=logit_rows,
+                query_start=[i * blk for i in range(b + 1)], context_lens=[0] * b, state_slots=[0] * b,
+                block_size=bs, query_start_t=query_start, context_lens_t=context, state_slots_t=slots32,
+                kv_slots_t=kv, max_blocks=0,
+            )
+        else:
+            offs = torch.arange(blk, device=dev)
+            pos = x["starts"][:, None] + offs
+            kv = x["tables"].gather(1, (pos // bs).int().long()).long() * bs + pos % bs
+            step = StepInput(
+                token_ids=x["tokens"].view(-1),
+                positions=(pos + x["delta"][:, None]).reshape(1, -1).expand(3, -1).contiguous(),
+                block_tables=x["tables"], logit_rows=torch.arange(b * blk, device=dev),
+                query_start=[i * blk for i in range(b + 1)], context_lens=[0] * b, state_slots=[0] * b,
+                block_size=bs, query_start_t=torch.arange(b + 1, dtype=torch.int32, device=dev) * blk,
+                context_lens_t=x["starts"].int(), state_slots_t=x["slots"].int(), kv_slots_t=kv.view(-1).int(),
+                max_blocks=0,
+            )
         stash: dict = {}
         self.model.penalty_ctx = self.penalties.context(
             x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],

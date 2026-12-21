@@ -341,7 +341,7 @@ def test_inkling_loop_layers_get_expert_slots_for_each_pass(cache):
     assert abs(memory.loop_pool_bytes(inkling, cfg, 4, 0.5) - 2 * extra) < 8
     assert memory.loop_pool_bytes(inkling, cfg, 1, 0.0) == 0
     plain, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None)
-    looped, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, of(cfg).expert_visits(cfg))
+    looped, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, visits=of(cfg).expert_visits(cfg))
     per = (575668224 - 2359296) / 128
     assert abs(looped - plain - 12 * 16 * per) < 64
     assert 0 < memory.loop_pool_share(cfg, 1, 0.5) < 0.1
@@ -714,18 +714,46 @@ def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):
     assert not planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, None)["errors"]
 
 
-def test_the_mtp_drafter_of_nano_counts_per_kv_token(cache):
-    """With draft_model "mtp", Mistral 5 Nano's plan counts the drafter's GPU bytes per KV token outside the cache
-    layout (MTP_TOKEN_BYTES) and its reserve estimate is the measured 2.2 to 2.3 GiB (prompt step 1.35 GiB, CUDA graphs
-    0.37 to 0.41 GiB, margin 0.5 GiB) on 2, 3 and 4 GPUs; families without the term keep their plans."""
-    from seventy.families.nemochonk import MTP_TOKEN_BYTES
+def test_a_plan_without_the_mtp_drafter_leaves_out_the_mtp_layer(cache):
+    """The engine loads the MTP layer of a safetensors checkpoint only with --draft-model mtp: a plan with another
+    drafter or none leaves its bytes out (memory.mtp_layer_bytes, the family's mtp_prefixes; RadixArk's Qwen4 NVFP4
+    with its DFlash2 drafter: the engine's weights 24.88 GB, the checkpoint 26.40 GB of which the MTP layer is
+    1.72 GB)."""
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    layer = memory.mtp_layer_bytes(cfg, nano)
+    assert layer > 0 and families.of(cfg).mtp_prefixes[0] == "mtp_layers."
+    inv = fake_inventory()
+    with_mtp = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
+    plain = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3]), inv)
+    assert with_mtp["weights"] - plain["weights"] == layer // 4
+
+
+def test_the_overhead_guess_counts_the_drafter_and_nanos_selection_workspace(cache):
+    """Before a start measures it, the plan's overhead is OVERHEAD_GUESS_DRAFTER on one GPU with a drafter, else
+    OVERHEAD_GUESS (OVERHEAD_GUESS_TP on more GPUs), plus the family's buffers: Mistral 5 Nano's sparse-attention
+    selection workspace, sized like ops.dsa.SelectWorkspace (0.32 GB at a context of 1,048,576 tokens, less with a
+    shorter --max-model-len). The MTP drafter adds no bytes per KV token, and Nano's reserve estimate is the measured
+    2.2 to 2.3 GiB (prompt step 1.35 GiB, CUDA graphs 0.37 to 0.41 GiB, margin 0.5 GiB) on 2, 3 and 4 GPUs. Families
+    without buffers add nothing."""
+    from seventy.model.nemochonk import SELECT_ROWS
+    from seventy.ops.dsa import SelectWorkspace
 
     nano, cpm = skeleton(NANO, cache), skeleton(MINICPM5, cache)
+    cfg = load_config(nano)
+    family = families.of(cfg)
     for tp in (2, 3, 4):
-        assert 2.2 * 2**30 < memory.activation_estimate(load_config(nano), tp) < 2.3 * 2**30
+        assert 2.2 * 2**30 < memory.activation_estimate(cfg, tp) < 2.3 * 2**30
+    for tokens in (1000, 100_000):
+        assert family.workspace_bytes(cfg, tokens) == SelectWorkspace(SELECT_ROWS, tokens + SELECT_ROWS, "cpu").nbytes()
+    assert family.workspace_bytes(cfg, 1_048_576) == 319_309_824
     inv = fake_inventory()
     p = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
-    cfg = load_config(nano)
+    short = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp", max_model_len=131072), inv)
     per_token = memory.kv_bytes_per_block(cfg, 16, "int8", 4, 1, memory.kv_split(cfg, 4, 16))
-    assert p["kv"] == p["kv_tokens"] // 16 * (per_token + 16 * MTP_TOKEN_BYTES)
-    assert families.of(load_config(cpm)).mtp_token_bytes(load_config(cpm), 2) == 0
+    assert p["kv"] == p["kv_tokens"] // 16 * per_token
+    assert p["overhead"] == planner.OVERHEAD_GUESS_TP + family.workspace_bytes(cfg, cfg.text.max_context)
+    assert short["overhead"] == planner.OVERHEAD_GUESS_TP + family.workspace_bytes(cfg, 131072) < p["overhead"]
+    assert planner.overhead_guess(cfg, 1, True, 4096) == planner.OVERHEAD_GUESS_DRAFTER[1] + family.workspace_bytes(
+        cfg, 4096)
+    assert planner.overhead_guess(load_config(cpm), 1, False, 4096) == planner.OVERHEAD_GUESS[1]

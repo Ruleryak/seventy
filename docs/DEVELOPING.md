@@ -256,6 +256,10 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_DRAFTER_FC_SPLIT` | `0` | The drafter's fc weight whole on every GPU (not split over the input columns) |
 | `SEVENTY_DRAFTER_WALK` | `torch` | Drafter selector walk in PyTorch |
 | `SEVENTY_SPEC_ACCEPT` | `torch` | Speculative acceptance in PyTorch |
+| `SEVENTY_STEP_ROWS` | `0` | The device inputs of speculative verify steps and MTP draft passes (KV slots, positions, row indices) in PyTorch steps (not one launch of `csrc/step_rows.cu`) |
+| `SEVENTY_TOP_MERGE` | `0` | On several GPUs, the shards' top candidates of the output head merge in PyTorch steps and a second top-k (not one launch of `csrc/top_merge.cu`) |
+| `SEVENTY_HEAD_ARGMAX` | `0` | The draft argmax of an NVFP4 draft head by an FP32 copy of its logits and top-k (not one launch of `csrc/argmax_rows.cu` on the FP16 logits) |
+| `SEVENTY_EMBED_KERNEL` | `0` | Embedding rows of token ids by PyTorch indexing and mask steps (not one launch of `csrc/embed_rows.cu`) |
 | `SEVENTY_SPEC_BUCKETS` | `pow2` | Graphs of speculative steps only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 5 to 7 sequences replays the graph of 8) |
 | `SEVENTY_DECODE_BUCKETS` | `pow2` | Graphs of decode steps without a drafter only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 3 replays the graph of 4) |
 | `SEVENTY_MOE_ROWS` | `4` or `8` | Pairs per slot of the grouped MoE GEMM (default 2) |
@@ -277,10 +281,13 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_NANO_MOE_OVERLAP` | `0` | Mistral 5 Nano: the routed experts after the mixer (not on a side stream beside it) |
 | `SEVENTY_NANO_MOE_OVERLAP_PREFILL` | `0` | Mistral 5 Nano: in prefill steps, the routed experts after the mixer (not on a side stream beside it) |
 | `SEVENTY_NANO_FUSED_ROUTE` | `0` | Mistral 5 Nano: the routing and the expert plan in two launches |
+| `SEVENTY_NANO_GROUP_GEMM` | `0` | Mistral 5 Nano: the router logits and the latent down projection, and the sparse attention's QKV and indexer query, in separate launches |
+| `SEVENTY_NANO_FUSED_ADD` | `0` | Mistral 5 Nano: the shared expert's down projection and the sum with the routed output in two launches |
 | `SEVENTY_NANO_LATENT_CUSTOM_AR` | `0` | Mistral 5 Nano: the latent sums of the experts through NCCL (not the peer-to-peer all-reduce) |
 | `SEVENTY_NANO_AR_STREAMS` | `0` | Mistral 5 Nano: the all-reduce of a branch output and the residual streams in two launches |
 | `SEVENTY_NANO_AR_LATENT` | `0` | Mistral 5 Nano: the experts' latent sums in an all-reduce and a norm of their own (not in the mixer's all-reduce) |
 | `SEVENTY_NANO_MTP_FUSED` | `0` | Mistral 5 Nano: the MTP layer's norms and residual sums in FP32 PyTorch steps (not the RMS norm kernel with FP16 sums) |
+| `SEVENTY_NANO_MTP_OVERLAP` | `0` | Mistral 5 Nano: the MTP layer's routed experts after its attention (not on a side stream beside it) |
 | `SEVENTY_MTP_HEAD` | `fp16` | MTP drafters: the drafts read the FP16 output head (not its NVFP4 copy) |
 | `SEVENTY_MXFP4_SCALES` | `0` | Mistral 5 Nano: the MXFP4 experts keep one scale per 16 values (3.54 MB instead of 3.34 MB per expert) |
 | `SEVENTY_DSA_SCORE_BLOCKS` | a number | Mistral 5 Nano: score blocks per SM of the sparse-attention select step (default `0`: as many as fit) |

@@ -203,8 +203,10 @@ engine is stopped.
     (`POST /api/models/plans`: `planner.count_plans` with the default settings and the model's default drafter,
     `models.default_drafter`; states yes, tight, ram, split, no). A build that is not on the machine shows an estimate
     from facts that ship with the panel (`seventy/panel/catalog_facts.json`: the configuration of each base model and
-    the bytes on the GPUs, the bytes of the routed experts, of the MTP drafter of a model whose default drafter is
-    MTP, and of the n-gram tables; `models.catalog_rows`) and this machine's GPUs. A build without facts offers Check.
+    the bytes on the GPUs, the bytes of the routed experts, of the MTP drafter and of the n-gram tables, and the
+    configuration and bytes of each recommended drafter; `models.catalog_rows`) and this machine's GPUs. The estimate
+    counts the drafter that Start picks once the build and its recommended drafters are on the machine
+    (`models.catalog_drafter`; the row names it). A build without facts offers Check.
   - Find and import: the Hub check, the check of a folder before Add (`POST /api/models/check-folder`:
     `models.check_folder`, states ok, problems, added, empty, missing, file, denied), and the Hub search
     (`GET /api/hub/search`: `models.hub_search`, through the download endpoint, with a hint of the family and format
@@ -384,6 +386,14 @@ The planner and the engine use one memory model. Per GPU:
   state.
 - The engine measures the real peak of each piece at startup and stores it, so the panel can show what fits
   before it starts the engine.
+- Overhead: the memory in use at the KV budget besides the weights and the drafter. It is the CUDA context, NCCL and
+  the libraries (outside the PyTorch allocator), the allocator's free blocks, and the buffers that a model keeps after
+  the profile steps. The kernels and the CUDA graphs of the profile steps add memory outside the allocator that stays:
+  a drafter's speculative graphs add more (Mistral 5 Nano on 4 GPUs: 1.00 GB outside the allocator with MTP, 0.81 GB
+  without; on 2 GPUs it grows from 0.57 to 0.82 GB in the first graph capture). Mistral 5 Nano keeps its
+  sparse-attention selection workspace (0.32 GB at a context of 1,048,576 tokens). Before a first start, the plan
+  guesses the overhead (`planner.overhead_guess`: 0.67 GB on one GPU, 1.07 GB with a drafter, 1.34 GB on more GPUs)
+  and adds the family's buffers (`Family.workspace_bytes`). Nothing of it grows with the KV cache.
 - Activations: the profile run at start (`engine.profile_prompts`) fills the largest prompt step that the scheduler
   can make: the prefill budget, or `--max-num-seqs` prompts of `--max-model-len` - 1 tokens when those take less.
   Each profile prompt fits the context. The vision tower runs on the family's probe images. The peak is the
@@ -510,6 +520,15 @@ The planner and the engine use one memory model. Per GPU:
   and up projections, the indexer key and weight projection) give FP16 directly (`latent_moe.mm_fp16`: cuBLAS with
   FP32 sums, the FP16 reductions of split k turned off for the call). The bits are the same as those of an FP32
   product rounded to FP16.
+- Small steps (up to 64 rows) launch fewer kernels: independent products share one launch (the router logits and the
+  latent down projection, the sparse attention's QKV and indexer query; `SEVENTY_NANO_GROUP_GEMM`), the shared
+  expert's down projection adds the routed output in its own launch (`SEVENTY_NANO_FUSED_ADD`), the latent up
+  projection reads its columns of the normed latent in place, and the Gated DeltaProduct input projection of a verify
+  step writes into the stash of the commit pass. Each gives the same bits as the separate launches and copies.
+- The MTP layer starts its routed experts on a side stream beside its attention, as the blocks do
+  (`SEVENTY_NANO_MTP_OVERLAP`), and the draft argmax of the NVFP4 draft head is one launch on its FP16 logits
+  (`csrc/argmax_rows.cu`, all models; `SEVENTY_HEAD_ARGMAX`). The route and plan kernel has only the threads and
+  shared memory that a call needs: a block of 1024 threads needed a whole SM and waited for the other streams.
 - GGUF files (`seventy/gguf_nemochonk.py`): projections stay in their GGUF blocks (Q8_0 on the FP8 block kernel,
   the other types on the exact GGUF kernel of `csrc/gguf_gemv.cu`), and so does the output head (the MTP drafts
   use an NVFP4 copy of it). Routed experts of other types than MXFP4 (unsloth's UD files mix MXFP4, K-quants and

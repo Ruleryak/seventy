@@ -149,6 +149,8 @@ class MiniCPM5Family(Family):
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES
     gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}
+    prefill_banks = False
+    """The model links no PrefillStage: no GPU banks for its offloaded experts."""
 
     def parse(self, raw, path, generation, yarn_factor):
         """parse_minicpm5."""

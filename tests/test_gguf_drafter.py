@@ -277,6 +277,40 @@ def test_the_inkling_dspark_gguf_in_unsloths_layout_reads_as_mtp_safetensors(tmp
     assert named("inkling2").folder_has_mtp(tmp_path)
 
 
+def test_a_gguf_folder_with_mtp_safetensors_is_a_gguf_model_with_that_drafter(tmp_path):
+    """A GGUF model folder with Inkling 2's DSpark drafter in mtp.safetensors beside the GGUF file (the file of the
+    Hugging Face checkpoint): the folder is a GGUF model (config.is_gguf_folder; the memory model counts the GGUF file
+    and not mtp.safetensors as the model), and mtp.safetensors is its own drafter (has_mtp, own_drafter_bytes), also
+    when a DSpark GGUF file is beside it (the drafter reads mtp.safetensors first). A folder with other safetensors
+    files stays a safetensors checkpoint."""
+    from seventy.config import has_mtp, is_gguf_folder
+
+    g = torch.Generator().manual_seed(9)
+    r = lambda *s: (torch.randn(*s, generator=g) * 0.1).to(torch.bfloat16)
+    config = {"architectures": ["Inkling2LoopForConditionalGeneration"], "mtp_config": {"num_hidden_layers": 2}}
+    folders = {}
+    for name in ("plain", "with_mtp"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "config.json").write_text(json.dumps(config))
+        _write_gguf(folder / "Inkling-2-Mini-Q8_0.gguf", {"general.architecture": "inkling2_loop"},
+                    {"token_embd.weight": r(64, 32), "output_norm.weight": r(32).float()})
+        folders[name] = folder
+    folder = folders["with_mtp"]
+    save_file({"norm.weight": r(32), "mask_embed": r(32)}, str(folder / "mtp.safetensors"))
+    size = (folder / "mtp.safetensors").stat().st_size
+    assert is_gguf_folder(folder) and is_gguf_folder(folders["plain"])
+    assert memory.checkpoint_bytes(folder) == memory.checkpoint_bytes(folders["plain"]) > 0
+    assert has_mtp(folder) and not has_mtp(folders["plain"])
+    assert memory.own_drafter_bytes(folder) == size
+    assert memory.own_drafter_bytes(folders["plain"]) == 0
+    _write_gguf(folder / "dspark-Inkling-2-Mini-BF16.gguf", _meta(**{"dflash.has_markov_context": True}),
+                {"token_embd.weight": r(8, 32)})
+    assert memory.own_drafter_bytes(folder) == size
+    save_file({"model.norm.weight": r(32)}, str(folder / "model.safetensors"))
+    assert not is_gguf_folder(folder)
+
+
 def _inkling_dspark_files():
     """(the Inkling 2 Mini snapshot with mtp.safetensors, the folder of SEVENTY_TEST_INKLING_DSPARK_GGUF with
     unsloth's dspark-Inkling-2-Mini-BF16.gguf), or a skip."""

@@ -311,6 +311,37 @@ Make the model folder:
        --local-dir ./nano-gguf
      ```
 
+   - grokked-it's IQ3_M build (`./nano-gguf`, 48.5 GB: experts IQ3_S and Q4_K, the rest Q8_0, the MTP layer in the
+     model file), with its own vision projector file:
+
+     ```bash
+     ~/seventy-env/bin/hf download grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF \
+       Mistral-5-Nano-95B-A7B-IQ3_M.gguf mmproj-Mistral-5-Nano-95B-A7B-F16.gguf --local-dir ./nano-gguf
+     ```
+
+   - foobarbif's B70 build MXFP4_MOE (`./nano-gguf`, 57.0 GB: two files, experts MXFP4 as released, the rest Q8_0,
+     the MTP layer in the model file). Its repository has no vision projector file: ggml-org's works with it:
+
+     ```bash
+     ~/seventy-env/bin/hf download foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF \
+       NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf \
+       NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf --local-dir ./nano-gguf
+     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+       mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
+     ```
+
+   - detectivevoke's Concise v2 IQ1_M build (`./nano-gguf`, 30.4 GB: a fine-tune that thinks less; experts IQ1_M,
+     the rest Q8_0, the MTP layer in the model file). Its repository has no vision projector file: unsloth's works
+     with it. Then move the model file to the top of the folder:
+
+     ```bash
+     ~/seventy-env/bin/hf download detectivevoke/Mistral-5-Nano-Concise-GGUF \
+       IQ1_M/Mistral-5-Nano-Concise-v2-IQ1_M-00001-of-00001.gguf --local-dir ./nano-gguf
+     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
+       --local-dir ./nano-gguf
+     mv ./nano-gguf/IQ1_M/*.gguf ./nano-gguf/
+     ```
+
    For text only, leave out the vision projector file (`mmproj-*.gguf`).
 
 2. Download the tokenizer file of the Mistral checkpoint into the same folder:
@@ -341,6 +372,9 @@ tokens per second of all streams together; llama.cpp (sm_70 build, `-fa on -np 8
 | unsloth UD-IQ2_XXS | 26.8 GB | 3,163,456 | 242 / 651 / 946 | 60 / 94 / 158 |
 | AtomicChat Q3_K_M | 47.6 GB | 1,969,776 | 241 / 643 / 911 | 64 / 105 / 158 |
 | antirez Q8_0-IQ2_XXS-Q2_K | 36.3 GB | 2,986,896 | 234 / 650 / 894 | 55 / 101 / 183 |
+| foobarbif B70 MXFP4_MOE | 55.2 GB | 1,689,232 | 295 / 787 / 1,189 | 57 / 107 / 174 |
+| grokked-it IQ3_M | 45.1 GB | 2,256,400 | 194 / 501 / 735 | 54 / 94 / 153 |
+| detectivevoke Concise v2 IQ1_M | 27.0 GB | 3,326,064 | 300 / 811 / 1,192 | 52 / 96 / 155 |
 
 On 2 GPUs, UD-IQ2_XXS holds 2,299,312 KV tokens per GPU (with MTP and images) and decodes 211 / 590 / 781 tokens
 per second; on 4 GPUs, 3,646,640 KV tokens per GPU and 271 / 762 / 1,113 tokens per second. UD-Q3_K_XL runs on 2
@@ -356,6 +390,15 @@ AtomicChat's build has no MTP layer: the panel adds the MTP file of ggml-org's b
 accepted, 2.25 tokens per step). llama.cpp does not read antirez's DwarfStar file; its llama.cpp column is a copy of
 the same blocks in the `nemochonk` layout. Against it, seventy picks llama.cpp's greedy token at 159 of 163 positions
 (median difference 0.05); its MTP layer accepts 42 % of the drafts (2.27 tokens per step).
+
+foobarbif's B70 build, grokked-it's IQ3_M build and detectivevoke's Concise v2 (a fine-tune that thinks less) keep the
+MTP layer in the model file. Against llama.cpp on the same file, seventy picks llama.cpp's greedy token at all 163
+positions with the B70 build (median difference 0.03), at 161 of 163 with IQ3_M (0.04) and at 191 of 192 with
+Concise IQ1_M (0.06). Their MTP layers accept 41 % (B70), 32 % (IQ3_M: the MTP layer's experts are IQ3_S too) and 47 %
+(Concise) of the drafts. The IQ3_S experts decode slower than the other block formats. With all three, chat, a tool
+call and an image (B70 with ggml-org's projector file, Concise with unsloth's, IQ3_M with its own) work; with Concise
+IQ1_M, which its author marks as "emergency only", the tool call came without its arguments and a code request spent
+all its tokens on thinking. The checksums of the downloaded files are those of their repositories.
 
 You can run each download again: `hf download` skips the files that it has. Put one model in a folder: the engine
 reads the first model file of the folder. Without the vision projector file, the KV cache of each GPU holds about
@@ -381,11 +424,13 @@ the mainline layout of llama.cpp (`dspark-Inkling-2-Mini-Q8_0.gguf`, and
 `dspark/dspark-Inkling-2-Mini-BF16-mainline.gguf_file` renamed to `.gguf`), whose Markov head is folded with the
 head of the original model, and unsloth's own layout
 (`dspark/dspark-Inkling-2-Mini-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0_Old.gguf`). The BF16 file of unsloth's layout
-holds the values of `mtp.safetensors` bit for bit, so it drafts the same tokens. With every step verifying drafts
-(`SEVENTY_SPEC_ADAPTIVE=0 SEVENTY_SPEC_PLAIN=0`), the engine on the NVFP4 checkpoint gives the same replies and the
-same drafts, accepted drafts and verify steps on each of 6 greedy chat requests (2 drafts per step) with
-`mtp.safetensors` (in two runs) and with unsloth's BF16 file: 55.9 % of the drafts accepted. The mainline Q8_0 file
-gives the same replies with 56.0 %.
+holds the values of `mtp.safetensors` bit for bit, so it drafts the same tokens. You can also put `mtp.safetensors`
+of the Hugging Face model in the GGUF folder: the folder stays a GGUF model, and the drafter reads `mtp.safetensors`
+before a GGUF drafter file. With every step verifying drafts (`SEVENTY_SPEC_ADAPTIVE=0 SEVENTY_SPEC_PLAIN=0`), the
+engine on the NVFP4 checkpoint gives the same replies and the same drafts, accepted drafts and verify steps on each
+of 6 greedy chat requests (2 drafts per step) with `mtp.safetensors` (in two runs) and with unsloth's BF16 file:
+55.9 % of the drafts accepted. The mainline Q8_0 file gives the same replies with 56.0 %. On unsloth's UD-Q4_K_XL,
+57.6 % to 57.8 % of the drafts are accepted with each of the three files and 57.8 % with `mtp.safetensors` beside it.
 
 On one GPU, the DFlash2 drafter makes one stream faster. At 4 or more streams, its verify steps give fewer tokens per
 second than plain decode steps, so the engine takes plain steps there by itself ([plain steps](ADVANCED.md#plain-steps))
@@ -614,9 +659,17 @@ on the GPUs.
 - Flash-Next drafts with its MTP layer. seventy has no DFlash2 drafter for Flash-Next, and it does not read GGUF
   drafter files (`dflash-*.gguf`).
 - Mistral 5 Nano: images, no videos (tested on 3 and 4 GPUs). seventy reads the GGUF builds of llama.cpp's
-  `nemochonk` architecture, with experts in any GGUF block format that it reads (engine runs: ggml-org's MXFP4 and
-  unsloth's UD-Q3_K_XL and UD-IQ2_XXS, AtomicChat's Q3_K_M), and the `mistral5` files of DwarfStar (engine run:
-  antirez's Q8_0-IQ2_XXS-Q2_K). Its contexts are tested up to 917,000 tokens.
+  `nemochonk` architecture, with experts in any GGUF block format that it reads (engine runs: ggml-org's MXFP4,
+  unsloth's UD-Q3_K_XL and UD-IQ2_XXS, AtomicChat's Q3_K_M, foobarbif's B70 MXFP4_MOE, grokked-it's IQ3_M and
+  detectivevoke's Concise v2 IQ1_M), and the `mistral5` files of DwarfStar (engine run: antirez's
+  Q8_0-IQ2_XXS-Q2_K). Its contexts are tested up to 917,000 tokens.
+- Mistral 5 Nano: seventy does not read Basalt files (`*.basalt`, for example `jesdga/Mistral-5-Nano-Basalt`). A
+  Basalt file is the container of the Basalt engine, which runs only on NVIDIA Blackwell GPUs (sm_120): a
+  `BASALTMF` header (version 2), the tokenizer files, the routed experts, the other tensors and a JSON index in one
+  file. Its routed experts are the release's MXFP4 bits; its projections and output head are MXFP8 (E4M3 values with
+  power-of-two scales per block of 32, a type that GGUF does not have), and 65 of them are rounded from BF16 with
+  Basalt's own scales. No engine for V100 reads the container. Use the official checkpoint (the same expert bits) or
+  ggml-org's MXFP4 GGUF build.
 - Inkling 2 Mini: images, no videos (tested on 1 to 4 GPUs). The GGUF files are tested with images on 1 to 4 GPUs
   (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 2, 3 and 4, both with unsloth's vision projector file;
   ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M and every other UD file of unsloth

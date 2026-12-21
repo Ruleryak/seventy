@@ -47,8 +47,7 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
     torch.cuda.empty_cache()
     for offload in (0.0, 0.5):
         model, used = probe.build_rank0(str(moe_model_path), 4, None, True, offload)
-        cfg = load_config(path)
-        est, _ = memory.probe_weights(measured, offload, visits=of(cfg).expert_visits(cfg))
+        est, _ = memory.probe_weights(measured, offload)
         assert abs(est - used) < 0.01 * used, (offload, est, used)
         del model
         gc.collect()
