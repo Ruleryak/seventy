@@ -552,3 +552,50 @@ def test_an_inkling_gguf_repository_adds_its_dspark_drafter_file_to_the_download
         assert want is None or got["kind"] == "DSpark drafter"
     assert {v["name"] for v in models.check_gguf_remote("o/m", info, files, None, None, None).details["variants"]} \
         == {"Q4_K_XL", "IQ1_S"}
+
+
+def test_gguf_variants_of_files_with_the_same_last_part_stay_apart():
+    """antirez/mistral-5-nano-gguf names its files by the types of the experts (...-Q8_0-IQ2_XXS-Q2_K.gguf,
+    ...-Q8_0-MXFP4-Q2_K.gguf, ...-Q8_0-Q2_K.gguf): each is a variant of its own, named after the part that all of them
+    share; shards of one model stay one variant."""
+    p = "NemoChonk-Nano-95B-A7B-Preview-Q8_0-"
+    files = {p + "IQ2_XXS-Q2_K.gguf": 36, p + "MXFP4-Q2_K.gguf": 49, p + "Q2_K.gguf": 40, p + "MXFP4.gguf": 59,
+             "Q4_K_M/M-Q4_K_M-00001-of-00002.gguf": 30, "Q4_K_M/M-Q4_K_M-00002-of-00002.gguf": 20}
+    assert models.gguf_variants(files, files) == {
+        "IQ2_XXS-Q2_K": [p + "IQ2_XXS-Q2_K.gguf"], "MXFP4-Q2_K": [p + "MXFP4-Q2_K.gguf"], "Q2_K": [p + "Q2_K.gguf"],
+        "MXFP4": [p + "MXFP4.gguf"], "Q4_K_M": ["Q4_K_M/M-Q4_K_M-00001-of-00002.gguf",
+                                              "Q4_K_M/M-Q4_K_M-00002-of-00002.gguf"]}
+
+
+def test_a_nano_gguf_build_without_an_mtp_layer_takes_ggml_orgs_mtp_file(monkeypatch):
+    """AtomicChat's Nano GGUF builds have no MTP layer: the check of a variant names the MTP file of ggml-org's GGUF
+    repository of the base model, which the download adds."""
+    import huggingface_hub
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            names = {"ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF": ["mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]}
+            return type("I", (), {"siblings": [type("S", (), {"rfilename": n})() for n in names.get(repo, [])],
+                                  "card_data": None})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            raise FileNotFoundError(path)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "remote_base_config", lambda fs, b, e, t: {"architectures": ["x"]})
+    monkeypatch.setattr(models, "_remote_headers",
+                        lambda fs, paths, tell: {p: ({"general.architecture": "nemochonk"}, []) for p in paths})
+    files = {"M-Q3_K_M/M-Q3_K_M.gguf": 47_000_000_000}
+    card = type("C", (), {"base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview"})()
+    info = type("I", (), {"card_data": card})()
+    got = models.check_gguf_remote("AtomicChat/m", info, files, None, None, None, only="M-Q3_K_M").details
+    assert got["mtp_file"] == {"repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+                               "file": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"}

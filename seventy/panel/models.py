@@ -400,11 +400,14 @@ def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
     """The model files of a GGUF repository by variant, without the files of GGUF_NOT_MODELS. A variant is the
     quantization in the file name (the last part of the name without its shard suffix); a file in a folder whose
     name holds that quantization (unsloth's layout: UD-Q4_K_XL/...) takes the folder's path, another file in a folder
-    the folder's path and the quantization. With sizes (file -> bytes), variants of less than 5 % of the largest one
-    (single small parts of a model) are left out."""
+    the folder's path and the quantization. Files of different names (without their shard suffixes) are different
+    variants: when they end in the same quantization (antirez's ...-Q8_0-IQ2_XXS-Q2_K.gguf and ...-Q8_0-Q2_K.gguf), a
+    variant is the name after the part that all of them share. With sizes (file -> bytes), variants of less than 5 %
+    of the largest one (single small parts of a model) are left out."""
     import re
 
     out: dict[str, list[str]] = {}
+    stems: dict[str, dict[str, str]] = {}
     for name in sorted(files):
         p = Path(name)
         starts, words = GGUF_NOT_MODELS
@@ -419,7 +422,17 @@ def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
             key = folder
         else:
             key = f"{folder}/{quant}"
-        out.setdefault(key, []).append(name)
+        stems.setdefault(key, {})[name] = stem
+    for key, by_file in stems.items():
+        if len(set(by_file.values())) == 1:
+            out[key] = list(by_file)
+            continue
+        prefix = os.path.commonprefix(sorted(set(by_file.values())))
+        shared = prefix[: prefix.rfind("-") + 1]
+        for name, stem in by_file.items():
+            folder = str(Path(name).parent)
+            tail = stem[len(shared):]
+            out.setdefault(tail if folder == "." else f"{folder}/{tail}", []).append(name)
     if sizes:
         total = {k: sum(sizes.get(f, 0) for f in v) for k, v in out.items()}
         largest = max(total.values(), default=0)
@@ -624,6 +637,9 @@ def gguf_twin(repo: str) -> str | None:
     return None
 
 
+MTP_FROM_GGML_ORG = ("qwen4exp", "nemochonk")
+"""GGUF architectures whose builds without an MTP layer take the MTP file of ggml-org's GGUF repository of the base
+model (AtomicChat's Nano builds, for example, have none)."""
 INKLING_GGUF = ("inkling2_loop",)
 """GGUF architectures whose DSpark drafter file sits beside the model (gguf_drafter.InklingDraftGGUF)."""
 
@@ -740,7 +756,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     own = sorted(f for f in files if Path(f).name.startswith("mtp-") and f.endswith(".gguf"))
     if own:
         mtp = {"repo": repo, "file": next((f for f in own if "Q8_0" in f), own[0])}
-    elif base and any(v.get("arch") == "qwen4exp" for v in variants):
+    elif base and any(v.get("arch") in MTP_FROM_GGML_ORG for v in variants):
         guess = "ggml-org/" + base.split("/")[-1] + "-GGUF"
         try:
             api = HfApi(endpoint=endpoint or None, token=token or None)
