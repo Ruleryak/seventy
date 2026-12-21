@@ -299,10 +299,10 @@ def test_spec_graph_table_updates_track_appends_and_replacements():
     from seventy.engine.spec_graphs import SpecGraphs
 
     g = SpecGraphs.__new__(SpecGraphs)
-    g.sent, g.slot_tables, g.slot_len = {}, {}, {}
+    g.sent, g.slot_tables, g.slot_len, g.table_version = {}, {}, {}, 0
     g.cache = types.SimpleNamespace(scratch_block=0)
     peer = SpecGraphs.__new__(SpecGraphs)
-    peer.sent, peer.slot_tables, peer.slot_len = {}, {}, {}
+    peer.sent, peer.slot_tables, peer.slot_len, peer.table_version = {}, {}, {}, 0
     peer.cache = g.cache
 
     seqs = {3: ("a", 1, list(range(10, 80))), 5: ("b", 1, list(range(200, 205)))}
@@ -315,7 +315,10 @@ def test_spec_graph_table_updates_track_appends_and_replacements():
             if step % 3 == 0:
                 blocks.append(1000 + step)
         rows = [{"slot": s, "table": b, "table_key": (rid, ep)} for s, (rid, ep, b) in seqs.items()]
-        peer._apply_tables(g._table_updates(rows))
+        before = peer.table_version
+        updates = g._table_updates(rows)
+        peer._apply_tables(updates)
+        assert peer.table_version == before + (1 if updates else 0)
         for s, (_, _, b) in seqs.items():
             assert peer.slot_tables[s][: peer.slot_len[s]].tolist() == b
 
