@@ -451,13 +451,15 @@ The planner and the engine use one memory model. Per GPU:
   embedding and output head. The PLE table stays in its blocks in pinned host memory (`seventy_gguf_gather`).
 - YaRN (`seventy/rope.py`): rope parameters from the config, or `--yarn-factor`.
 - Experts in host memory: 8 GPU slots per layer and GPU (`SEVENTY_EXPERT_POOL`; for each run per token in layers
-  that run more than once, `Family.expert_visits`) take turns holding the experts in host memory. The plan kernel of each decode step gives such an expert the least recently used slot that the step
-  does not use, and copies it in the same kernel. The expert products read every expert through pointer tables; all
+  that run more than once, `Family.expert_visits`) take turns holding the experts in host memory. The plan kernel of
+  each decode step gives such an expert the least recently used slot that the step does not use, and copies it in
+  the same kernel (one block of 1,024 threads: 9.5 GB/s, 0.47 ms for an expert of Inkling 2 Mini; a copy over all
+  SMs reaches 10.0 GB/s). The expert products read every expert through pointer tables; all
   of it runs in the CUDA graphs. In prefill, each layer's experts in host memory are copied into one of two GPU banks
   on a copy stream while the layer before computes (`PrefillStage`). Each rank runs on the CPUs of its GPU's NUMA
   node. The experts are page-locked with `cudaHostRegister` on ordinary memory (`seventy/pinned.py`), because
-  PyTorch's pinned allocator rounds each allocation up to a power of two. The built-in profiles are in
-  `seventy/profiles/`.
+  PyTorch's pinned allocator rounds each allocation up to a power of two. The built-in profiles (Flash-Next, the
+  Flash-Next Coder, Inkling 2 Mini) are in `seventy/profiles/`.
 - Tests: `test_moe_reference.py` and `test_flash_next_reference.py` (first layers against transformers, FP32 on the
   CPU), `test_flash_next_verify.py` (verify and commit equal one-by-one decoding), `test_moe_kernels.py` (MoE kernels
   and expert slots), `test_qsa_kernels.py`, `test_rope.py`, `test_checkpoint_formats.py`, `test_fp8_linear.py` (kernels,
