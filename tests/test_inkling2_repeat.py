@@ -5,6 +5,7 @@ the steps do not depend on the measured speed). Needs the checkpoint (SEVENTY_TE
 Face cache) and, for the drafter cases, the drafter (SEVENTY_TEST_INKLING_DFLASH2, else the cache)."""
 
 import os
+from queue import Empty
 
 import pytest
 import torch
@@ -47,11 +48,28 @@ def _greedy(eng, prompts):
     return [tokens[i] for i in ids], [logprobs[i] for i in ids]
 
 
-@pytest.mark.parametrize("drafter", [False, True], ids=["plain", "dflash2"])
-@pytest.mark.parametrize("gpus", [1, 4])
-def test_two_runs_give_the_same_tokens_and_log_probabilities(gpus, drafter, monkeypatch):
+def _engine_runs(gpus: int, path: str, draft: str | None, queue) -> None:
+    """Run the greedy requests twice in one engine (in a process of its own: an engine on several GPUs sets up its
+    all-reduce buffers once per process) and put both results in queue."""
     from seventy.api.inkling2_chat import prompt_encoder
     from seventy.engine.engine import Engine, EngineConfig
+
+    os.environ["SEVENTY_SPEC_PLAIN"] = "0"
+    _, prompt, _ = prompt_encoder(path)
+    prompts = [prompt([{"role": "user", "content": t}], None, {}, False)[0] for t in TEXTS]
+    eng = Engine(EngineConfig(model=str(path), max_num_seqs=4, max_model_len=4096, tensor_parallel=gpus,
+                              prefix_cache=False, host_cache_gib=0.0, gpu_memory_utilization=0.9,
+                              draft_model=draft, vision=False))
+    try:
+        queue.put((_greedy(eng, prompts), _greedy(eng, prompts)))
+    finally:
+        eng.close()
+
+
+@pytest.mark.parametrize("drafter", [False, True], ids=["plain", "dflash2"])
+@pytest.mark.parametrize("gpus", [1, 4])
+def test_two_runs_give_the_same_tokens_and_log_probabilities(gpus, drafter):
+    import torch.multiprocessing as mp
 
     if torch.cuda.device_count() < gpus:
         pytest.skip(f"needs {gpus} GPUs")
@@ -59,17 +77,19 @@ def test_two_runs_give_the_same_tokens_and_log_probabilities(gpus, drafter, monk
     draft = _snapshot("SEVENTY_TEST_INKLING_DFLASH2", "incoai/Inkling-2-Mini-DFlash2") if drafter else None
     if path is None or (drafter and draft is None):
         pytest.skip("needs the Inkling 2 Mini checkpoint (and its DFlash2 drafter)")
-    monkeypatch.setenv("SEVENTY_SPEC_PLAIN", "0")
-    _, prompt, _ = prompt_encoder(path)
-    prompts = [prompt([{"role": "user", "content": t}], None, {}, False)[0] for t in TEXTS]
-    eng = Engine(EngineConfig(model=str(path), max_num_seqs=4, max_model_len=4096, tensor_parallel=gpus,
-                              prefix_cache=False, host_cache_gib=0.0, gpu_memory_utilization=0.9,
-                              draft_model=str(draft) if draft else None, vision=False))
-    try:
-        first = _greedy(eng, prompts)
-        again = _greedy(eng, prompts)
-    finally:
-        eng.close()
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_engine_runs, args=(gpus, str(path), str(draft) if draft else None, queue))
+    proc.start()
+    result = None
+    while result is None and (proc.is_alive() or not queue.empty()):
+        try:
+            result = queue.get(timeout=5)
+        except Empty:
+            pass
+    proc.join(timeout=300)
+    assert result is not None, "the engine process ended without results"
+    first, again = result
     assert [len(t) for t in first[0]] == [TOKENS] * len(TEXTS)
     assert again[0] == first[0]
     assert again[1] == first[1]

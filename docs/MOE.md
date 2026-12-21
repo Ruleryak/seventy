@@ -588,7 +588,7 @@ on the GPUs.
   | 0.9 | 7.8 GiB less | 18.3 | 15.9 | 17.6 |
 
   With the DFlash2 drafter at 0.5: 38.7, 50.6 and 58.7 tokens per second. Its verify steps pick more experts, so with
-  offload it pays only at 8 streams. A prompt of 8,192 tokens takes 2.1, 2.2 and 2.6 s.
+  offload it is not faster than no drafter. A prompt of 8,192 tokens takes 2.1, 2.1 and 2.25 s at 0, 0.5 and 0.9.
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
   have built-in profiles.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the
