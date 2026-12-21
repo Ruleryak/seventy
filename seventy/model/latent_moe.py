@@ -465,10 +465,7 @@ class LatentMoE(moe.MoE):
 
         self.gate_up, self.down = stack("w1", "pad"), stack("w2", "pad")
         self.gguf_ptrs = {"w1": ptrs["w1"], "w2": ptrs["w2"]}
-        mask = torch.zeros(local, dtype=torch.bool)
-        mask[off] = True
-        self.cpu_mask = mask.to(self.device)
-        self.cpu_fallback = resident[0] if resident else None
+        self._set_cpu_mask(off, [e for e in prefer if e not in keep])
         if moe.EXPERT_COUNT:
             self.cache = moe.ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=True)
 
@@ -525,29 +522,39 @@ class LatentMoE(moe.MoE):
             up = cpu_experts.mxfp4_to_ggml(raw_up[0][e], raw_up[1][e], flush=True)
             down = cpu_experts.mxfp4_to_ggml(raw_down[0][e], raw_down[1][e], flush=True)
             self.cpu.load([e], up, down)
-        mask = torch.zeros(n, dtype=torch.bool)
-        mask[hosted] = True
+        prefer = [e for e in self._preference(self.prefix) if e in set(hosted)]
+        self._set_cpu_mask(hosted, prefer)
+
+    def _set_cpu_mask(self, hosted: list[int], prefer: list[int]) -> None:
+        """cpu_mask (bool [local experts] on the GPU): the host experts that the CPU computes in decode steps, all
+        but cpu_experts.gpu_read of them (prefer: the host experts in order of preference); gpu_any: whether the GPU
+        computes any expert in decode steps."""
+        local = self.e1 - self.e0
+        read = set(cpu_experts.gpu_read(prefer))
+        mask = torch.zeros(local, dtype=torch.bool)
+        mask[[e for e in hosted if e not in read]] = True
         self.cpu_mask = mask.to(self.device)
-        self.cpu_fallback = next((e for e in range(n) if e not in set(hosted)), None)
+        self.gpu_any = len(hosted) - int(mask.sum()) + (local - len(hosted)) > 0
 
     def _cpu_sums(self, r: torch.Tensor) -> torch.Tensor:
-        """The FP32 latent sums [T, latent] of a decode step with experts on the CPU: the host picks run on the CPU
-        (cpu_experts, on side stream 5, beside the GPU experts); the GPU experts see each host pick as the resident
-        expert cpu_fallback with weight 0."""
+        """The FP32 latent sums [T, latent] of a decode step with experts on the CPU: the picks of cpu_mask run on the
+        CPU (cpu_experts, on side stream 5), the others on the GPU at the same time (the plan and the sum skip the
+        CPU picks, whose id becomes -1 there)."""
         t, k, s = r.shape[0], self.top_k, self.spec
         ids, weights = self.route(r)
         lat = self.latent(r)
+        host = self.cpu_mask[ids.long()]
+        cpu_ids = torch.where(host, ids, -1).int()
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 5)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            y_cpu = self.cpu.step(lat, ids, weights)
-        if self.cpu_fallback is None:
+            y_cpu = self.cpu.step(lat, cpu_ids, weights)
+        if not self.gpu_any:
             cur.wait_stream(side)
             return y_cpu
-        host = self.cpu_mask[ids.long()]
-        gids = torch.where(host, self.cpu_fallback, ids).int().reshape(-1)
-        gw = torch.where(host, 0.0, weights).reshape(-1)
+        gids = torch.where(host, -1, ids).int().reshape(-1)
+        gw = weights.reshape(-1)
         plan = kernels.moe_plan(gids, self.e0, self.e1, 8, cache=self.cache)
         y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
         if self.gguf is not None:

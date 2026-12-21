@@ -26,6 +26,9 @@ COMPUTE = os.environ.get("SEVENTY_EXPERT_COMPUTE", "gpu")
 (--expert-compute; SEVENTY_EXPERT_COMPUTE)."""
 THREADS = os.environ.get("SEVENTY_CPU_EXPERT_THREADS", "")
 """SEVENTY_CPU_EXPERT_THREADS=N: workers per NUMA node (default: one per physical core of the node)."""
+GPU_SHARE = float(os.environ.get("SEVENTY_CPU_EXPERT_GPU_SHARE", "0"))
+"""Share of the experts in host memory that the GPU reads over PCIe in decode steps while the CPU computes the others
+(SEVENTY_CPU_EXPERT_GPU_SHARE, 0 to 1): both read host memory at once."""
 SMT = os.environ.get("SEVENTY_CPU_EXPERT_SMT", "0") == "1"
 """SEVENTY_CPU_EXPERT_SMT=1: a worker on every hardware thread (both threads of each core)."""
 TYPE_IDS = {name: tid for tid, name in TYPE_NAMES.items()}
@@ -160,6 +163,16 @@ def mxfp4_to_ggml(packed: torch.Tensor, scales: torch.Tensor, flush: bool = Fals
         qs = qs.masked_fill((e4m3[..., ::2] == 0).unsqueeze(-1), 0)
     blocks = torch.cat((scales.cpu().unsqueeze(-1), qs), dim=-1)
     return blocks.flatten(-2).numpy()
+
+
+def gpu_read(hosted: list[int], share: float | None = None) -> list[int]:
+    """The experts among hosted (in order of preference) that the GPU reads over PCIe in decode steps (GPU_SHARE):
+    evenly spread over the list."""
+    share = GPU_SHARE if share is None else share
+    count = int(round(len(hosted) * min(max(share, 0.0), 1.0)))
+    if not count:
+        return []
+    return [hosted[int(i * len(hosted) / count)] for i in range(count)]
 
 
 class CpuExpertLayer:

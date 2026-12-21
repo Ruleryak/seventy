@@ -203,46 +203,63 @@ void wait_count(std::atomic<int> &counter, int target) {
     while (counter.load(std::memory_order_acquire) < target) _mm_pause();
 }
 
+void up_item(const Job &job, const Layer &L, int node, int item, const float **xs, float *out) {
+    const int up_chunks = L.half / kUpChunk;
+    const int gi = item / up_chunks;
+    const Group &g = job.group[gi];
+    const int r0 = L.half * node + (item % up_chunks) * kUpChunk;
+    const char *base = L.up + static_cast<size_t>(g.slot) * L.up_expert;
+    float *h = const_cast<float *>(job.h.data()) + static_cast<size_t>(g.offset) * L.hidden;
+    for (int t = 0; t < g.count; t++) xs[t] = job.x.data() + static_cast<size_t>(g.tokens[t]) * L.latent;
+    for (int r = r0; r < r0 + kUpChunk; r++) {
+        const uint8_t *row = reinterpret_cast<const uint8_t *>(base + static_cast<size_t>(r) * L.up_row);
+        L.up_type->dot(row, L.latent, xs, g.count, out);
+        for (int t = 0; t < g.count; t++) h[static_cast<size_t>(t) * L.hidden + r] = hidden_value(out[t], L);
+    }
+}
+
+void down_item(const Job &job, const Layer &L, int node, int item, const float **xs, float *out) {
+    const int rows = L.latent / kNodes;
+    const int r0 = rows * node + item * kDownChunk;
+    const int r1 = r0 + kDownChunk < rows * (node + 1) ? r0 + kDownChunk : rows * (node + 1);
+    float *y = g_y;
+    for (int gi = 0; gi < job.groups; gi++) {
+        const Group &g = job.group[gi];
+        const char *base = L.down + static_cast<size_t>(g.slot) * L.down_expert;
+        const float *h = job.h.data() + static_cast<size_t>(g.offset) * L.hidden;
+        for (int t = 0; t < g.count; t++) xs[t] = h + static_cast<size_t>(t) * L.hidden;
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *row = reinterpret_cast<const uint8_t *>(base + static_cast<size_t>(r) * L.down_row);
+            L.down_type->dot(row, L.hidden, xs, g.count, out);
+            for (int t = 0; t < g.count; t++) y[static_cast<size_t>(g.tokens[t]) * L.latent + r] += g.weights[t] * out[t];
+        }
+    }
+}
+
+/* A worker's part of a layer call: the up items of its node, then those left on the other node (taken from its
+   counter: a node whose workers lag, for example preempted by other processes, does not hold up the call), then,
+   after both nodes' up items, the down items in the same order. Each item is taken once (atomic counters). */
 void run_node_part(int node) {
     Job &job = g_job;
     Layer &L = *job.layer;
-    NodeState &st = g_node[node];
-    const int up_chunks = L.half / kUpChunk;
-    const int up_items = job.groups * up_chunks;
+    const int up_items = job.groups * (L.half / kUpChunk);
+    const int down_items = (L.latent / kNodes + kDownChunk - 1) / kDownChunk;
     const float *xs[kMaxTokens];
     float out[kMaxTokens];
-    for (int item = st.up_next.fetch_add(1); item < up_items; item = st.up_next.fetch_add(1)) {
-        const int gi = item / up_chunks;
-        const Group &g = job.group[gi];
-        const int r0 = L.half * node + (item % up_chunks) * kUpChunk;
-        const char *base = L.up + static_cast<size_t>(g.slot) * L.up_expert;
-        float *h = job.h.data() + static_cast<size_t>(g.offset) * L.hidden;
-        for (int t = 0; t < g.count; t++) xs[t] = job.x.data() + static_cast<size_t>(g.tokens[t]) * L.latent;
-        for (int r = r0; r < r0 + kUpChunk; r++) {
-            const uint8_t *row = reinterpret_cast<const uint8_t *>(base + static_cast<size_t>(r) * L.up_row);
-            L.up_type->dot(row, L.latent, xs, g.count, out);
-            for (int t = 0; t < g.count; t++) h[static_cast<size_t>(t) * L.hidden + r] = hidden_value(out[t], L);
+    for (int k = 0; k < kNodes; k++) {
+        const int n = (node + k) % kNodes;
+        NodeState &st = g_node[n];
+        for (int item = st.up_next.fetch_add(1); item < up_items; item = st.up_next.fetch_add(1)) {
+            up_item(job, L, n, item, xs, out);
+            st.up_done.fetch_add(1, std::memory_order_release);
         }
-        st.up_done.fetch_add(1, std::memory_order_release);
     }
     for (int n = 0; n < kNodes; n++) wait_count(g_node[n].up_done, up_items);
-    const int rows = L.latent / kNodes;
-    const int down_items = (rows + kDownChunk - 1) / kDownChunk;
-    float *y = g_y;
-    for (int item = st.down_next.fetch_add(1); item < down_items; item = st.down_next.fetch_add(1)) {
-        const int r0 = rows * node + item * kDownChunk;
-        const int r1 = r0 + kDownChunk < rows * (node + 1) ? r0 + kDownChunk : rows * (node + 1);
-        for (int gi = 0; gi < job.groups; gi++) {
-            const Group &g = job.group[gi];
-            const char *base = L.down + static_cast<size_t>(g.slot) * L.down_expert;
-            const float *h = job.h.data() + static_cast<size_t>(g.offset) * L.hidden;
-            for (int t = 0; t < g.count; t++) xs[t] = h + static_cast<size_t>(t) * L.hidden;
-            for (int r = r0; r < r1; r++) {
-                const uint8_t *row = reinterpret_cast<const uint8_t *>(base + static_cast<size_t>(r) * L.down_row);
-                L.down_type->dot(row, L.hidden, xs, g.count, out);
-                for (int t = 0; t < g.count; t++) y[static_cast<size_t>(g.tokens[t]) * L.latent + r] += g.weights[t] * out[t];
-            }
-        }
+    for (int k = 0; k < kNodes; k++) {
+        const int n = (node + k) % kNodes;
+        NodeState &st = g_node[n];
+        for (int item = st.down_next.fetch_add(1); item < down_items; item = st.down_next.fetch_add(1))
+            down_item(job, L, n, item, xs, out);
     }
 }
 
