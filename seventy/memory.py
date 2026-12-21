@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -270,6 +271,14 @@ def host_tier(host_cache_gib: float | None, prefix_cache: bool, tp: int, per_blo
         return 0, 0
     blocks = min(max_blocks, (per_rank - slots * per_slot) // max(1, per_block))
     return (blocks, slots) if blocks > 0 else (0, 0)
+
+
+def host_tier_minimum(per_slot: int, per_block: int, tp: int) -> int:
+    """The smallest host tier of the prefix cache that host_tier keeps (two state slots and one KV block on each
+    rank), in bytes for all tp ranks together: per_slot and per_block are one rank's bytes of a state slot and of a
+    KV block."""
+    per_rank = math.ceil(2 * per_slot / HOST_SLOT_SHARE) + 1
+    return tp * (per_rank + max(per_block, math.ceil(per_block / (1 - HOST_SLOT_SHARE))))
 
 
 def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0, room: int = 0, per_slot: int = 0,

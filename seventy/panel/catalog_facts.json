@@ -1417,11 +1417,13 @@
   },
   "qwen4-35b-a3b": {
    "config": "Qwen/Qwen4-35B-A3B",
-   "gpu_size": 25268577504
+   "gpu_size": 25268577504,
+   "host_table": 11520258048
   },
   "qwen4-35b-a3b-nvfp4": {
    "config": "RadixArk/Qwen4-35B-A3B-NVFP4",
-   "gpu_size": 26397457028
+   "gpu_size": 26397457028,
+   "host_table": 20480458752
   }
  }
 }

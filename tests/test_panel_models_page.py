@@ -198,6 +198,41 @@ def test_the_plan_of_each_gpu_count(cache, tmp_path):
     no = planner.count_plans(str(nano), "mtp", fake_inventory(2))
     assert len(no) == 2 and no[0]["state"] == "no" and "no room" in no[0]["note"]
     assert planner.count_plans(str(tmp_path / "none"), None, inv)[0]["state"] == "no"
+    assert "host" not in no[0] and all(r["host"] == sum(r["host_parts"].values()) > 0 for r in split[1:])
+    assert all(r["host_parts"]["experts"] == 0 and r["host_parts"]["tables"] == 0 for r in split[1:])
+
+
+def test_the_host_memory_column():
+    """planner.host_fit: the least and the most host memory of the counts that run a build, and the state of the
+    least against the free host memory: at most half of it fits, more is tight, more than the free memory less
+    HOST_SPARE is no; no count that runs the build gives None."""
+    gib = 2**30
+    rows = [{"gpus": 1, "state": "no"}, {"gpus": 2, "state": "ram", "host": 30 * gib, "host_parts": {"experts": 29 * gib}},
+            {"gpus": 4, "state": "yes", "host": 2 * gib, "host_parts": {"prefix_cache": 2 * gib}}]
+    h = planner.host_fit(rows, 100 * gib)
+    assert (h["least"], h["most"], h["state"]) == (2 * gib, 30 * gib, "yes") and [r["gpus"] for r in h["rows"]] == [2, 4]
+    assert planner.host_fit(rows[1:2], 50 * gib)["state"] == "tight"
+    assert planner.host_fit(rows[1:2], 32 * gib)["state"] == "no"
+    assert planner.host_fit(rows[:1], 100 * gib) is None and planner.host_fit(rows[2:], 0)["state"] is None
+
+
+def test_catalog_rows_count_host_memory():
+    """The catalog rows of Qwen4 builds count their n-gram tables in host memory (catalog fact host_table), every
+    row that runs a build counts the smallest prefix cache in host memory, and a share of experts in host memory that
+    the free host memory does not hold leaves the count "no" with that reason."""
+    gpu16, gpu32, gib = 17179869184, 34359738368, 2**30
+    radix = next(r for r in models.RECOMMENDED if r["key"] == "qwen4-35b-a3b-nvfp4")
+    rows = models.catalog_rows(radix, gpu32, 4, 100 * gib)
+    assert all(r["host_parts"]["tables"] == 20480458752 and r["host_parts"]["prefix_cache"] > 0
+               for r in rows if r["state"] != "no")
+    entry = next(e for e in models.recommended([], None, gpu32, 4, 100 * gib) if e.get("key") == "qwen4-35b-a3b-nvfp4")
+    assert entry["host"]["state"] == "yes" and entry["host"]["least"] > 19 * gib
+    assert models.recommended([], None, gpu32, 4, 30 * gib)[0] is not None
+    nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO)
+    roomy = models.catalog_rows(nano, gpu16, 4, 100 * gib)
+    assert roomy[3]["state"] == "ram" and roomy[3]["host_parts"]["experts"] > 10 * gib
+    short = models.catalog_rows(nano, gpu16, 4, 12 * gib)
+    assert short[3]["state"] == "no" and "more than is free" in short[3]["note"]
 
 
 def test_a_model_whose_experts_can_stay_in_host_memory_shows_the_share_that_fits(monkeypatch, cache):
@@ -434,7 +469,8 @@ class BrokenSearchApi(SearchApi):
 
 def test_a_source_without_search_gets_a_message_and_the_public_hub_fallback(tmp_path, monkeypatch):
     """A search answer that is not JSON gives "this download source does not support search" (no exception, one
-    request); public=true searches the public Hub; a short query is still refused."""
+    request); public=true searches huggingface.co (by its address, so HF_ENDPOINT does not send it to the mirror); a
+    short query is still refused."""
     import huggingface_hub
     from fastapi.testclient import TestClient
 
@@ -452,7 +488,7 @@ def test_a_source_without_search_gets_a_message_and_the_public_hub_fallback(tmp_
         assert len(SearchApi.calls) == 1
         monkeypatch.setattr(huggingface_hub, "HfApi", SearchApi)
         r = c.get("/api/hub/search", params={"q": "MiniCPM5", "public": "true"})
-        assert r.json()["public"] and SearchApi.calls[-1][0] is None and r.json()["results"]
+        assert r.json()["public"] and SearchApi.calls[-1][0] == panel.HUB_URL and r.json()["results"]
 
 
 def test_hub_errors_read_as_plain_words():

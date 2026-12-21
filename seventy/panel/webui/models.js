@@ -35,6 +35,27 @@ function fitPips(rows) {
     ...rows.map((r) => el("span", { class: `pip ${r.state === "split" ? "na" : r.state}`, title: r.note || "" }, String(r.gpus))));
 }
 
+/* The host-memory cell of a build: what the GPU counts that run it need in host memory (n-gram tables, experts in
+   host memory, the smallest prefix cache in host memory), the least of them against the free host memory
+   (planner.host_fit). "loading": the plan is not there yet; null: no GPU count runs the build. */
+const HOST_WORDS = { yes: "Fits in the free host memory", tight: "Fits, with little host memory left for the rest", no: "Needs more host memory than is free" };
+function hostParts(parts) {
+  const out = [];
+  if (parts.tables) out.push(`n-gram tables ${fmt.gib(parts.tables)}`);
+  if (parts.experts) out.push(`experts ${fmt.gib(parts.experts)}`);
+  if (parts.prefix_cache) out.push(`prefix cache at least ${fmt.gib(parts.prefix_cache)}`);
+  return out.join(", ") || "nothing";
+}
+function hostText(h) { return h.most - h.least > 2 ** 30 ? `${fmt.gib(h.least)} to ${fmt.gib(h.most)}` : fmt.gib(h.most); }
+function hostCell(h) {
+  if (h === "loading") return el("span", { class: "cell na" }, "…");
+  if (!h) return el("span", { class: "cell na", title: "No GPU count of this machine runs the build." }, "–");
+  const text = hostText(h);
+  const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""}: ${fmt.gib(r.host)} (${hostParts(r.host_parts)})`);
+  const head = h.state ? `${HOST_WORDS[h.state]}: ${fmt.gib(h.ram_available)} free` : "";
+  return el("span", { class: `cell ${h.state || "na"}`, title: [head, ...counts].filter(Boolean).join(". ") }, text);
+}
+
 /* The rows of a build that is not on this machine, from the details of a Hub check (models.remote_counts). */
 function estimateRows(tokens, splits, longest, reasons) {
   const out = [];
@@ -51,29 +72,41 @@ function estimateRows(tokens, splits, longest, reasons) {
   return out;
 }
 
-function colClasses() { return ["col-name", "col-size", ...Array(gpuCount()).fill("col-gpu"), "col-act"]; }
+/* The Recommended and Installed tabs show a host-memory column after the GPU columns; renderModels sets it. */
+let hostColumn = false;
+function colCount() { return gpuCount() + 3 + (hostColumn ? 1 : 0); }
+function colClasses() { return ["col-name", "col-size", ...Array(gpuCount()).fill("col-gpu"), ...(hostColumn ? ["col-host"] : []), "col-act"]; }
+Object.assign(TIPS, {
+  hostcol: ["Host memory",
+    "What the build needs in the computer's RAM besides the GPUs: its n-gram tables (Qwen4 builds), the experts that stay in host memory when the GPUs do not hold them all, and the smallest prefix cache in host memory. A range means that it depends on the GPU count; the cell's tooltip lists each count.",
+    "The color compares the least of these with the free RAM, as the GPU columns do: green, at most half of it; amber (tight), more than half, so the n-gram tables are read from their files and the prefix cache in host memory gets less room; grey, more than the free RAM less 4 GiB."],
+});
 function modelsTable(rows, label) {
   const n = gpuCount();
   return el("div", { class: "dtable-wrap" }, el("table", { class: "dtable", "aria-label": label },
     el("colgroup", {}, ...colClasses().map((c) => el("col", { class: c }))),
     el("thead", {}, el("tr", {}, el("th", {}, "Model and build"), el("th", { class: "c-size" }, "Size"),
-      ...Array.from({ length: n }, (_, i) => el("th", { class: "c-gpu" }, `${i + 1} GPU${i ? "s" : ""}`)), el("th", { class: "c-act" }, ""))),
+      ...Array.from({ length: n }, (_, i) => el("th", { class: "c-gpu" }, `${i + 1} GPU${i ? "s" : ""}`)),
+      hostColumn ? el("th", { class: "c-host" }, "Host memory ", tipButton("hostcol", "Host memory")) : "", el("th", { class: "c-act" }, ""))),
     el("tbody", {}, ...rows)));
 }
 function groupRow(name, sub, extra) {
-  return el("tr", { class: "group" }, el("td", { colspan: String(gpuCount() + 3) }, el("span", { class: "gname" }, name), sub ? el("span", { class: "gsub" }, sub) : "", extra || ""));
+  return el("tr", { class: "group" }, el("td", { colspan: String(colCount()) }, el("span", { class: "gname" }, name), sub ? el("span", { class: "gsub" }, sub) : "", extra || ""));
 }
 /* One row of the table. o: name, tags, repo, about, size, rows (one per GPU count), span (text over the GPU
-   columns instead), action, sub (an add-on of the model above), bad, extra (more lines under the name). */
+   columns instead), host (the host-memory cell: hostCell's argument; undefined leaves it empty), action, sub (an
+   add-on of the model above), bad, extra (more lines under the name). */
 function itemRow(o) {
   const n = gpuCount();
   return el("tr", { class: [o.sub ? "sub" : "", o.bad ? "bad" : "", o.picked ? "picked" : ""].filter(Boolean).join(" ") },
     el("td", {}, el("div", { class: "iname" }, o.name, ...(o.tags || [])), o.repo ? el("div", { class: "irepo" }, o.repo) : "",
       o.about ? el("div", { class: "iabout" }, o.about) : "", ...(o.extra || []),
-      o.rows ? el("div", { class: "phone-fit" }, el("span", { class: "xsmall" }, o.size || ""), fitPips(o.rows)) : ""),
+      o.rows ? el("div", { class: "phone-fit" }, el("span", { class: "xsmall" }, o.size || ""), fitPips(o.rows),
+        hostColumn && o.host && typeof o.host === "object" ? el("span", { class: "xsmall" }, `host memory ${hostText(o.host)}`) : "") : ""),
     el("td", { class: "c-size" }, o.size || ""),
     ...(o.span !== undefined || !o.rows ? [el("td", { class: "c-gpu", colspan: String(n) }, el("span", { class: "cell na span" }, o.span || ""))]
       : o.rows.map((r) => el("td", { class: "c-gpu" }, fitCell(r)))),
+    hostColumn ? el("td", { class: "c-host" }, o.host === undefined ? "" : hostCell(o.host)) : "",
     el("td", { class: "c-act" }, o.action || ""));
 }
 function fitLegend() {
@@ -81,7 +114,7 @@ function fitLegend() {
     el("span", { class: "cell tight" }, "fits"), "with little room or host memory", el("span", { class: "cell no" }, "no"), "does not fit");
 }
 function emptyBlock(title, text, actions) {
-  return el("tr", { class: "empty-row" }, el("td", { colspan: String(gpuCount() + 3) }, el("div", { class: "empty" }, el("h2", {}, title), el("p", {}, text), actions ? el("div", { class: "row" }, ...actions) : "")));
+  return el("tr", { class: "empty-row" }, el("td", { colspan: String(colCount()) }, el("div", { class: "empty" }, el("h2", {}, title), el("p", {}, text), actions ? el("div", { class: "row" }, ...actions) : "")));
 }
 
 /* ---------- facts of a model in one line ---------- */
@@ -217,8 +250,9 @@ function recommendedRow(e, list) {
   const action = e.installed ? (e.ok ? el("button", { class: "btn small", type: "button", onclick: () => startWith(e.path) }, "Start with this")
     : el("span", { class: "small muted" }, (m && m.reasons[0]) || ""))
     : rows ? download : el("span", { class: "row" }, check, download);
+  const host = m && m.ok ? (plan && plan.rows ? plan.host || null : "loading") : m ? null : e.rows ? e.host || null : undefined;
   return itemRow({ name: e.label, tags, repo: e.repo + (e.variant ? ` (${e.variant})` : ""), about: sentence(e.about) + disk + err,
-    size: fmt.gb(e.installed && m ? m.size : e.size), rows, span: rows ? undefined : "not known before a check", action });
+    size: fmt.gb(e.installed && m ? m.size : e.size), rows, span: rows ? undefined : "not known before a check", host, action });
 }
 
 /* ---------- Installed ---------- */
@@ -345,7 +379,7 @@ function readyRow(m, list, short, repo, saved) {
   const drafter = plan && plan.draft_model ? (plan.draft_model === "mtp" ? (d.mtp_name || "MTP layer") : `${((list.find((x) => x.path === plan.draft_model) || {}).details || {}).method || "DFlash2"} drafter`) : null;
   return itemRow({ name: short, tags: [el("span", { class: "badge ok" }, "Ready"), saved], repo: repo || m.path,
     about: `${aboutTarget(d)} ${whereText(m.path)}${drafter ? ` The plan uses the ${drafter}.` : ""}`, size: fmt.gb(m.size), rows,
-    action: el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)) });
+    host: plan && plan.rows ? plan.host || null : "loading", action: el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)) });
 }
 
 /* ---------- Find and import ---------- */
@@ -523,6 +557,7 @@ function renderModels() {
       el("button", { type: "button", role: "tab", "aria-selected": String(MODELS.tab === k), onclick: () => go(k === "recommended" ? `models/recommended/${MODELS.family}` : `models/${k}`) },
         l, c !== undefined ? el("span", { class: "count" }, String(c)) : "")));
   const out = [pageHead("Models", sub), tabs];
+  hostColumn = MODELS.tab !== "find";
   if (MODELS.tab === "recommended") {
     const fam = MODELS.catalog.tabs.find((t) => t.tab === MODELS.family) || MODELS.catalog.tabs[0];
     out.push(el("div", { class: "toolbar" }, pillsEl(MODELS.catalog.tabs.map((t) => [t.tab, t.name]), fam.tab, (v) => go(`models/recommended/${v}`), "Model family"),

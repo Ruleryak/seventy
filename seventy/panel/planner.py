@@ -297,8 +297,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     mode = memory.ngram_mode(s.ngram_table, table, inv.ram_available or None) if table else None
     if mode not in (None, "preload"):
         table = 0
+    tier_min = memory.host_tier_minimum(per_slot, per_block, tp) if s.prefix_cache and s.host_cache_gib != 0 else 0
     out.update({"host_table": table, "host_experts": host_experts, "host_cache": host_cache,
-                "ram_available": inv.ram_available, "ngram_mode": mode})
+                "host_tier_min": tier_min, "ram_available": inv.ram_available, "ngram_mode": mode})
     if inv.ram_available and table + host_experts > inv.ram_available - (4 << 30):
         errors.append(f"host memory: the n-gram tables and the experts in host memory need "
                       f"{(table + host_experts) / 2**30:.1f} GiB, but {inv.ram_available / 2**30:.1f} GiB is free; "
@@ -404,8 +405,41 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
         if row["state"] in ("yes", "tight") and host_table and p.get("ngram_mode") == "preload":
             row["note"] = ((row.get("note") or "") + ("; " if row.get("note") else "") +
                            f"its n-gram tables take {host_table / 2**30:.0f} GiB of host memory")
+        if row["state"] != "no":
+            row["host_parts"] = {"tables": host_table, "experts": int(p.get("host_experts") or 0),
+                                 "prefix_cache": int(p.get("host_tier_min") or 0)}
+            row["host"] = sum(row["host_parts"].values())
         out.append(row)
     return out
+
+
+HOST_SPARE = 4 << 30
+"""Host memory that a plan leaves free for the system and the engine's processes (the plan's host-memory check)."""
+HOST_EASY_SHARE = 0.5
+"""The share of the free host memory up to which the host-memory column of the Models page says fits (more: tight;
+more than the free memory less HOST_SPARE: no). Up to this share the n-gram tables load into memory
+(memory.NGRAM_PRELOAD_SHARE), and the prefix cache in host memory keeps room."""
+
+
+def host_fit(rows: list[dict], ram_available: int) -> dict | None:
+    """The host-memory column of the Models page for the rows of one build (count_plans or models.catalog_rows):
+    least and most, the host memory that the GPU counts which run the build need (row host: n-gram tables, experts
+    in host memory, the smallest host tier of the prefix cache), state ("yes", "tight" or "no") of the least against
+    ram_available, and the rows (gpus, host, host_parts). None when no count runs the build."""
+    runs = [{"gpus": r["gpus"], "host": r["host"], "host_parts": r.get("host_parts") or {}} for r in rows
+            if r.get("state") in ("yes", "tight", "ram") and r.get("host") is not None]
+    if not runs:
+        return None
+    least, most = min(r["host"] for r in runs), max(r["host"] for r in runs)
+    if not ram_available:
+        state = None
+    elif least > ram_available - HOST_SPARE:
+        state = "no"
+    elif least > ram_available * HOST_EASY_SHARE:
+        state = "tight"
+    else:
+        state = "yes"
+    return {"least": least, "most": most, "state": state, "ram_available": ram_available, "rows": runs}
 
 
 def _fits(p: dict) -> bool:

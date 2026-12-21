@@ -267,10 +267,12 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.get("/api/catalog")
     async def catalog():
         found = await asyncio.to_thread(recent_scan)
-        gpus = (await asyncio.to_thread(hardware.inventory)).gpus
+        inv = await asyncio.to_thread(hardware.inventory)
+        gpus = inv.gpus
         return {"tabs": list(models.CATALOG_TABS),
                 "entries": await asyncio.to_thread(models.recommended, found, downloads.gguf_dir,
-                                                   min((g.memory_total for g in gpus), default=0), len(gpus))}
+                                                   min((g.memory_total for g in gpus), default=0), len(gpus),
+                                                   inv.ram_available)}
 
     @app.post("/api/models/plans")
     async def model_plans(body: dict):
@@ -287,8 +289,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                                       for n in range(1, min(8, len(inv.gpus)) + 1)]}
             else:
                 draft = m.details.get("default_drafter")
-                out[path] = {"draft_model": draft, "rows": await asyncio.to_thread(
-                    planner.count_plans, path, draft, inv, profiles, probes)}
+                rows = await asyncio.to_thread(planner.count_plans, path, draft, inv, profiles, probes)
+                out[path] = {"draft_model": draft, "rows": rows, "host": planner.host_fit(rows, inv.ram_available)}
         return out
 
     @app.post("/api/guided")
