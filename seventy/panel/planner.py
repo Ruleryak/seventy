@@ -23,7 +23,7 @@ import threading
 from pathlib import Path
 
 from .. import families, memory
-from ..config import UnsupportedModel, has_mtp, kernel_problems, load_config
+from ..config import UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config
 from .hardware import Inventory, gpu_set_problems, nvlink_full
 from .supervisor import Settings
 
@@ -163,7 +163,8 @@ def reserve_for(s: Settings, cfg, tp: int, drafter, measured: dict | None) -> in
     if measured and measured.get("reserve") and measured.get("reserve_for") == reserve_settings(s):
         return int(measured["reserve"])
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
-                                      dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs)
+                                      dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs,
+                                      gguf=is_gguf_folder(s.model))
 
 
 def captures(s: Settings, cfg, drafter) -> bool:
@@ -320,7 +321,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                         "or more GPUs to keep it")
     if s.activation_reserve is not None:
         need = memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
-                                          dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs)
+                                          dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs,
+                                          gguf=is_gguf_folder(s.model))
         if reserve < need:
             warnings.append(f"the activation reserve set by hand ({reserve / 2**30:.2f} GiB) is less than the "
                             f"{need / 2**30:.2f} GiB that these settings need by estimate; a full prompt step or "

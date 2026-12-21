@@ -15,6 +15,7 @@ memory.probe_weights scales the measurement to all layers and to a share of expe
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import sys
@@ -23,6 +24,33 @@ from pathlib import Path
 import torch
 
 from .memory import PROBE_VERSION
+from .parallel import Parallel
+
+
+@contextlib.contextmanager
+def alone():
+    """Collectives of rank 0 built without the process group (the probe runs one process for tp ranks): all_gather
+    gives tp copies of this rank's tensor in one buffer of the real size, all_reduce gives the tensor itself. The
+    probe measures memory only, so the values do not matter. A drafter that gathers its vocabulary parts when it
+    loads (Inkling 2's DSpark drafter in mtp.safetensors) then loads in the probe as on rank 0 of the engine."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        yield
+        return
+
+    def gather(self, x):
+        x = x.contiguous()
+        out = x.repeat(self.size, *([1] * (x.dim() - 1))) if self.size > 1 else x.clone()
+        return out.view(self.size, *x.shape).unbind(0)
+
+    def reduce(self, x):
+        return x
+
+    kept = Parallel.all_gather, Parallel.all_reduce
+    Parallel.all_gather, Parallel.all_reduce = gather, reduce
+    try:
+        yield
+    finally:
+        Parallel.all_gather, Parallel.all_reduce = kept
 
 
 def _cuda_bytes(obj, seen: set) -> int:
@@ -85,6 +113,7 @@ def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: boo
     return model, torch.cuda.memory_allocated(dev) - start
 
 
+@alone()
 def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, device: str = "cuda:0") -> dict:
     """Rank 0's GPU bytes of model_path split over tp GPUs, measured by building the first k layers, up to one of each
     kind (layer_kind), with the engine's loader, without experts in host memory. A layer's bytes are what the

@@ -243,7 +243,8 @@ def test_prefix_cache_entries_are_counted_as_in_the_engine():
 
 def test_default_cache_entries_shrink_when_memory_is_tight():
     """With the host tier, the default entries take at most a tenth of the room for the KV cache and the states, and
-    never fewer than one per stream; a number set by hand and a setup without the host tier keep theirs."""
+    never fewer than one per stream while those take at most a quarter of the room; a number set by hand and a setup
+    without the host tier keep theirs."""
     gib, slot = 2**30, 72 << 20
     assert memory.prefix_entries(8, True, 0, 5 * gib, slot, True) == 8
     assert memory.prefix_entries(8, True, 0, 12 * gib, slot, True) == 17
@@ -262,8 +263,19 @@ def test_default_cache_entries_fit_the_kv_cache_without_the_host_tier():
     assert memory.prefix_entries(8, True, 0, 3 * gib, slot, False, floor) == 5
     assert memory.prefix_entries(8, True, 0, 2 * gib, slot, False, floor) == 0
     assert memory.prefix_entries(8, True, 0, 12 * gib, slot, False, floor) == 24
-    assert memory.prefix_entries(8, True, 0, 3 * gib, slot, True, floor) == 5
+    assert memory.prefix_entries(8, True, 0, 3 * gib, slot, True, floor) == 3
     assert memory.prefix_entries(8, True, 30, 3 * gib, slot, False, floor) == 30
+
+
+def test_default_cache_entries_leave_the_kv_cache_room_on_small_gpus():
+    """Inkling 2 Mini UD-Q4_K_XL with DFlash2 on two 16 GB V100s (1.6 GiB of room, 95 MB per state slot, 8 streams,
+    host tier on): one entry per stream left 5,648 KV tokens in 2.0.1; the default now keeps the entries that fit a
+    quarter of the room. A room of 4 GiB keeps one per stream, a large room three."""
+    room, slot = int(1.615 * 2**30), 95 * 10**6
+    assert memory.prefix_entries(8, True, 0, room, slot, True, 64 * 4096) == 4
+    assert memory.prefix_entries(8, True, 0, room // 4, slot, True, 64 * 4096) == 0
+    assert memory.prefix_entries(8, True, 0, 4 << 30, slot, True, 64 * 4096) == 8
+    assert memory.prefix_entries(8, True, 0, 20 * room, slot, True, 64 * 4096) == 24
 
 
 @pytest.mark.model
