@@ -316,6 +316,31 @@ def test_prefill_stage_feeds_each_layer_its_experts():
     assert stage.held[0] in (0, 2) and stage.held[1] == 1
 
 
+def test_prefill_stage_follows_the_visit_order():
+    """Layers that a forward pass visits more than once (Inkling 2's loop core): with order, the stage copies the
+    next visit's layer after each layer, so the visits of layers 1 and 2 that take turns find their experts in their
+    banks without a copy (in layer order, each turn from 2 back to 1 would copy both again); the next pass copies
+    layer 0 (its bank held layer 2) and then layer 2 once. The outputs match the per-expert loop."""
+    from seventy.model.moe import PrefillStage
+
+    g = torch.Generator().manual_seed(12)
+    layers = [_offloaded_moe(g, list(range(0, 16, 3)), pool) for pool in (0, 2, 4)]
+    order = [0, 1, 2, 1, 2, 1, 2]
+    stage = PrefillStage(layers, order)
+    copies = []
+    copy = stage._copy
+    stage._copy = lambda i, b: (copies.append(i), copy(i, b))
+    for _ in range(2):
+        for i in order:
+            m = layers[i]
+            x = torch.randn(130, 256, generator=g).half().cuda()
+            got = m(x)
+            ids, weights = m.route(x)
+            want = m._loop(x, ids, weights, m._shared(x)).to(torch.float16)
+            torch.testing.assert_close(got.float(), want.float(), rtol=3e-3, atol=3e-3)
+    assert copies == [0, 1, 2, 0, 2]
+
+
 def test_cache_counts_every_local_pair():
     """With counting on, the expert cache adds each local (token, expert) pair of decode steps (in the plan kernel)
     and of prefill steps (count_prefill) to uses."""

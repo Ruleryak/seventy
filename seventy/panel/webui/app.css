@@ -92,8 +92,9 @@ input.port { width: 120px; }
 /* Dashboard, Log, Error reports and Settings: the content and layout of the earlier panel in the new style */
 .endpoint { font-size: var(--fs-xs); white-space: nowrap; }
 .section-head .head-end { margin-left: auto; display: inline-flex; gap: var(--sp-2); align-items: center; }
-.field.check-row { align-content: center; font-weight: 400; }
-.field.check-row .row { flex-wrap: nowrap; }
+.check-rows { display: grid; gap: 10px; font-weight: 400; }
+.check-rows .row { flex-wrap: nowrap; }
+#s-endpoint:disabled { background: var(--surface-2); border-color: var(--line); color: var(--muted); cursor: not-allowed; }
 .dtable.list td, .dtable.list th { padding: 7px 14px 7px 0; }
 @media (max-width: 760px) { .endpoint { display: none; } }
 

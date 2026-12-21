@@ -648,6 +648,79 @@ SEVENTY_API int seventy_dense_gemm_wk_seg(void *out, int out_fp32, const void *x
                                           int *counters, const float *row_scale, int out_ld, cudaStream_t stream);
 
 /*
+ * Rows of an FP16 embedding table [rows, dim] for int64 token ids (csrc/embed_rows.cu): out[t] = table[ids[t] - v0]
+ * for v0 <= ids[t] < v1, else that clamped row times 0 (signed zeros: the vocabulary-parallel gather before its
+ * all-reduce). dim a multiple of 8, 16-byte aligned rows.
+ */
+/*
+ * The device inputs of a step with `rows` consecutive rows per sequence from starts (csrc/step_rows.cu): kv slots
+ * (int32 [b * rows], the scratch block past a table's width), positions (int64 [3, b * rows], plus delta), context
+ * lengths and state slots (int32 [b]), logit rows (int64 [b * rows]) and query starts (int32 [b + 1]). tables: int32
+ * [b, width].
+ */
+SEVENTY_API int seventy_step_rows(const int64_t *starts, const int64_t *delta, const int32_t *tables, int width,
+                                  int block_size, int64_t scratch_block, const int64_t *slots, int b, int rows,
+                                  int32_t *kv, int64_t *positions, int32_t *context_lens, int32_t *slots_out,
+                                  int64_t *logit_rows, int32_t *query_start, cudaStream_t stream);
+
+/*
+ * The argmax of each row of FP16 x [rows, n] (row stride ld, 16-byte aligned rows, n % 8 == 0) in one launch
+ * (csrc/argmax_rows.cu): out FP32 [rows, 2] = (the value in FP32, its id id_offset + column as int32 bits), in the
+ * order of seventy_topk (value descending, then id ascending).
+ */
+SEVENTY_API int seventy_argmax_rows(float *out, const void *x, int64_t ld, int rows, int n, int id_offset,
+                                    cudaStream_t stream);
+
+/*
+ * The top k of the vocabulary shards' candidates after their all-gather (csrc/top_merge.cu): parts FP32 [size, rows,
+ * 2 k] (each rank's k values, then its k ids as int32 bits); values FP32 [rows, k], ids and argmax int64, in the
+ * order of seventy_topk (value descending, then id ascending; negative ids skipped). size * k <= 256.
+ */
+SEVENTY_API int seventy_top_merge(int64_t *argmax, float *values, int64_t *ids, const float *parts, int size, int rows,
+                                  int k, cudaStream_t stream);
+
+SEVENTY_API int seventy_embed_rows(void *out, const int64_t *ids, const void *table, int64_t v0, int64_t v1, int tokens,
+                                   int dim, cudaStream_t stream);
+
+/*
+ * seventy_dense_gemm with rows of x that are x_ld values apart (x_ld >= k, a multiple of 8; rows 16-byte aligned):
+ * for example a column slice of a wider activation, without a copy. The same bits as seventy_dense_gemm on the
+ * contiguous rows.
+ */
+SEVENTY_API int seventy_dense_gemm_x(void *out, int out_fp32, const void *x, int x_ld, const void *wpk, int m, int n,
+                                     int n_padded, int k, int splits, int warps, void *workspace,
+                                     int64_t workspace_bytes, const float *row_scale, int out_ld,
+                                     cudaStream_t stream);
+
+/*
+ * Up to four warp-split FP16 products of the same m rows in one launch (csrc/dense_gemm.cu): parts holds 12 int64 per
+ * product (out, x, wpk, row_scale, workspace, counters, out_fp32, n, n_padded, k, splits, ld), the arguments of
+ * seventy_dense_gemm_wk. Each product gives the same bits as its own seventy_dense_gemm_wk call with the same warps
+ * and splits.
+ */
+SEVENTY_API int seventy_dense_gemm_wk_group(int count, const int64_t *parts, int m, int warps, cudaStream_t stream);
+
+/*
+ * seventy_fp8_block_gemm with staged 0 and an FP16 output that adds addend (FP16 [m, n]): out =
+ * fp16(fp16(product) + addend), the same bits as the product in FP16 followed by the FP16 sum of the two tensors
+ * (csrc/fp8_block.cu).
+ */
+SEVENTY_API int seventy_fp8_block_gemm_add(void *out, const void *addend, const void *x, const void *wpk,
+                                           const void *wex, const float *col_scale, int m, int n, int n_padded, int k,
+                                           int splits, int warps, int staged, void *workspace,
+                                           int64_t workspace_bytes, int *counters, const float *row_scale, int act,
+                                           float clamp, int fmt, cudaStream_t stream);
+
+/*
+ * Up to four FP8 block products (seventy_fp8_block_gemm with staged 0) of the same m rows (1 to 32), block format
+ * fmt and warps in one launch (csrc/fp8_block.cu): parts holds 13 int64 per product (out, x, wpk, wex, col_scale,
+ * row_scale, workspace, counters, out_fp32, n, n_padded, k, splits), acts and clamps one value per product. Each
+ * product gives the same bits as its own call.
+ */
+SEVENTY_API int seventy_fp8_block_gemm_group(int count, const int64_t *parts, const int *acts, const float *clamps,
+                                             int m, int warps, int fmt, cudaStream_t stream);
+
+/*
  * The same GEMM with FP8 E4M3 weights (csrc/dense_gemm.cu, dense_gemm_fp8_kernel): wpk packed one byte per value
  * as [n_padded / 32, k / 64, 32 lanes, 64 bytes] (seventy.ops.kernels.DenseWeightFP8); col_scale FP32 [n_padded],
  * the per-column scale times 2^8. Same splits, warps, workspace and row_scale as seventy_dense_gemm.
@@ -1081,3 +1154,66 @@ SEVENTY_API int seventy_moe_mma_wide(void *out, const void *x, int row_div, cons
                                      const int32_t *slot_count, const int32_t *num_slots, int max_slots,
                                      const float *pair_weight, int compact, int act, float clamp, int scale_group,
                                      cudaStream_t stream);
+
+/*
+ * seventy_dsa_select_sampled (csrc/dsa_prefill.cu): the selection of seventy_dsa_select for long prefill steps,
+ * without the scores of all keys: the scores of a 1/16 sample of the positions give each row a threshold, one pass
+ * over all keys keeps the keys at or above it (at most cap per row, uint32 pairs (order key, position)), and the top
+ * of those become the row. A row with fewer than top or more than cap candidates gets failed[row] = 1 (failed[rows]
+ * counts them; the kernel zeroes failed first) and keeps its sel row: select it again with seventy_dsa_select.
+ * sample_keys uint32 [rows, sample_ld] (sample_ld >= longest / 16 + 2), thr uint32 [rows], counts int32 [rows],
+ * cand [rows, cap] pairs, failed int32 [rows + 1]; none needs an initial value. longest: the most keys that a row of
+ * the call sees. The other arguments are those of seventy_dsa_select (max_rows_per_seq: any count of groups).
+ */
+SEVENTY_API int seventy_dsa_select_sampled(int *sel, int width, uint32_t *sample_keys, int64_t sample_ld,
+                                           uint32_t *thr, int *counts, void *cand, int cap, int *failed,
+                                           const void *q, const float *w, const void *idx_k, const float *idx_s,
+                                           const int *block_tables, int table_width, const int *query_start,
+                                           const int *context_lens, int num_seqs, int max_rows_per_seq, int longest,
+                                           int row0, int rows, int top, int block_size, cudaStream_t stream);
+
+/*
+ * seventy_dsa_attention_narrow (csrc/dsa_prefill.cu): seventy_dsa_attention with one split per row for hq <= 8 query
+ * heads (width <= 4096), bitwise the same output, with less shared memory and no work for empty heads.
+ */
+SEVENTY_API int seventy_dsa_attention_narrow(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                             const float *k_scale, const float *v_scale, const int *sel, int width,
+                                             const int *block_tables, int table_width, const int *query_start,
+                                             int num_seqs, int row0, int rows, int block_size, int hq, float scale,
+                                             cudaStream_t stream);
+
+/*
+ * Prefill attention for heads of 128 values (csrc/attention_hd_prefill.cu): q FP16 [tokens, hq, 128], the paged
+ * caches [blocks, block_size, hkv, 128] (kv_type 1: INT8 with FP32 scales [blocks, block_size, hkv]; 0: FP16), causal
+ * over each sequence's context_lens[s] cached keys and its own new tokens. tiles: int32 [num_tiles, 2] = (sequence,
+ * first new token) of every 128-token query tile. out FP16 [tokens, hq * 128] = attention, times sigmoid(gate) when
+ * gate is not null (gate[t * gate_ld + h * gate_head_stride + d], FP16, even strides); sink (FP16
+ * sink[t * sink_ld + h], or null) is one more logit per row with a zero value vector, not scaled. rel (FP32
+ * [tokens, hq, 16], or null) and proj_t (FP32 [extent, 16]) add the relative bias rel[t, h] . proj_t[d] to the scaled
+ * score of distance d = p_t - p_j < extent. splits > 1 splits the keys of each query tile and needs a workspace of
+ * seventy_prefill_hd128_workspace bytes.
+ */
+SEVENTY_API int64_t seventy_prefill_hd128_workspace(int tokens, int hq, int splits);
+SEVENTY_API int seventy_prefill_hd128(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                      const float *k_scale, const float *v_scale, int kv_type, const void *gate,
+                                      int gate_ld, int gate_head_stride, const void *sink, int sink_ld,
+                                      const int *tiles, int num_tiles, const int *block_tables, int table_width,
+                                      const int *query_start, const int *context_lens, int tokens, int block_size,
+                                      int hq, int hkv, float scale, const float *rel, const float *proj_t,
+                                      int extent, int splits, void *workspace, int64_t workspace_bytes,
+                                      cudaStream_t stream);
+
+/*
+ * Element-wise parts of a pre-norm ViT block (csrc/vit_fused.cu). seventy_vit_residual_ln: on FP32 rows x (row stride
+ * x_ld) adds y (FP32, row stride y_ld; or null), then bias (FP32 [dim], or null), stores x when it added anything, and
+ * when out is not null writes FP16 out = LayerNorm(x) * weight + beta (FP32 math, biased variance; dim at most 2048).
+ * seventy_vit_rope_qkv: the FP16 rows qkv [rows, 3 * heads * dim] (row stride qkv_ld) to q, k, v FP16
+ * [heads, n, dim] at rows start .. start + rows, with the rotary embedding of the pair halves on q and k (cos, sin
+ * FP32 [rows, dim], row stride cs_ld), rounded as PyTorch's separate FP32 operations.
+ */
+SEVENTY_API int seventy_vit_residual_ln(void *x, int64_t x_ld, const void *y, int64_t y_ld, const float *bias,
+                                        const float *weight, const float *beta, void *out, int64_t out_ld, int rows,
+                                        int dim, float eps, cudaStream_t stream);
+SEVENTY_API int seventy_vit_rope_qkv(void *q, void *k, void *v, const void *qkv, int64_t qkv_ld, const float *cos,
+                                     const float *sin, int64_t cs_ld, int rows, int heads, int dim, int64_t n,
+                                     int64_t start, cudaStream_t stream);

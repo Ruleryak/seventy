@@ -11,7 +11,6 @@ reads it after each step (failure)."""
 from __future__ import annotations
 
 import ctypes
-import itertools
 import mmap
 import os
 import tempfile
@@ -25,7 +24,6 @@ CHECK_TIMEOUT_NS = 5 * 10**9
 RUN_TIMEOUT_NS = 30 * 10**9
 SITES = {1: "FP16 push data", 2: "FP32 push data", 3: "one-shot flags", 4: "two-shot flags", 5: "two-shot gather",
          6: "FP32 flags", 7: "split attention parts"}
-_instances = itertools.count()
 
 
 class SharedPage:
@@ -66,7 +64,7 @@ class CustomAllReduce:
         self.rank, self.world, self.max_rows, self.dim = rank, world, max_rows, dim
         self.device = torch.device(device)
         store = distributed.store()
-        key = f"seventy/ar/{next(_instances)}"
+        key = distributed.store_key("seventy/ar")
         slot = -(-max_rows * dim * 4 // 32) * 32
         ptr = ctypes.c_void_p()
         handle = (ctypes.c_char * 64)()

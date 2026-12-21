@@ -726,19 +726,48 @@ function renderMachine(inv) {
     el("tbody", {}, ...inv.gpus.map((g) => el("tr", {}, el("th", {}, "GPU " + g.id), ...ids.map((j) => el("td", { class: "num" }, j === g.id ? "–" : String(g.links[j] || 0))))))) : "";
   $("machine").replaceChildren(facts, links, ids.length > 1 ? el("div", { class: "field-note" }, "Links between each pair of GPUs.") : "");
 }
+/* The download source: two pills and the address field, always shown; the field is disabled unless "Custom mirror" is
+   selected, so that no click moves the page. A click selects at once; Save keeps the choice. */
+const SOURCE_PILLS = [["huggingface", "Hugging Face"], ["custom", "Custom mirror"]];
+let downloadSource = "huggingface";
+Object.assign(TIPS, {
+  source: ["Download source",
+    "Where the panel checks, searches and downloads models. Hugging Face: huggingface.co.",
+    "Custom mirror: a server that answers as the Hub does, for example a caching mirror on your network. A mirror can lack search; the Models page then offers a search of huggingface.co for the names only. When the HF_ENDPOINT variable is set, its address shows here until you save another one.",
+    "The address field is for a custom mirror only: select Custom mirror to change it. The panel keeps the address when you select Hugging Face."],
+  autostarts: ["Automatic starts",
+    "Both switches start the last good engine: the last settings that became ready. Each switch works without the other.",
+    "When the panel starts: the panel starts that engine when the panel itself starts.",
+    "After a crash: the panel starts that engine 5 seconds after a crash, also after a crash of an engine that you started yourself. When the engine that crashed never became ready, the last good engine starts in its place."],
+});
+function renderSource() {
+  $("s-source").replaceChildren(pillsEl(SOURCE_PILLS, downloadSource, (v) => { downloadSource = v; renderSource(); if (v === "custom") $("s-endpoint").focus(); }, "Download source", { "aria-labelledby": "s-source-label" }));
+  $("s-endpoint").disabled = downloadSource !== "custom";
+}
 async function loadSettings() {
   const [p, inv] = await Promise.all([api("/api/prefs"), api("/api/inventory").catch(() => null)]);
   $("s-name").value = p.instance_name || "";
   $("s-endpoint").value = p.hf_endpoint || "";
+  downloadSource = p.download_source === "custom" ? "custom" : "huggingface";
+  renderSource();
   $("s-autostart").checked = !!p.autostart;
   $("s-restart").checked = !!p.auto_restart;
   $("about").textContent = `seventy ${state ? state.version : ""} · control panel${!state ? "" : !state.network ? " · this machine only" : state.token_required ? " · open to the network (UI token required)" : " · open to the network"}`;
   renderMachine(inv);
 }
 $("btn-save").addEventListener("click", async () => {
-  await api("/api/prefs", { body: { instance_name: $("s-name").value, hf_endpoint: $("s-endpoint").value.trim(), autostart: $("s-autostart").checked, auto_restart: $("s-restart").checked } });
-  $("s-saved").textContent = "Saved.";
-  setTimeout(() => ($("s-saved").textContent = ""), 2000);
+  const saved = $("s-saved");
+  saved.classList.remove("bad-ink");
+  try {
+    await api("/api/prefs", { body: { instance_name: $("s-name").value, download_source: downloadSource, hf_endpoint: $("s-endpoint").value.trim(), autostart: $("s-autostart").checked, auto_restart: $("s-restart").checked } });
+  } catch (e) {
+    saved.classList.add("bad-ink");
+    saved.textContent = `Not saved: ${e.message}.`;
+    if (downloadSource === "custom") $("s-endpoint").focus();
+    return;
+  }
+  saved.textContent = "Saved.";
+  setTimeout(() => (saved.textContent = ""), 2000);
   refreshState();
 });
 PAGES.settings = { show() { loadSettings(); } };

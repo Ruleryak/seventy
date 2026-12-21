@@ -65,3 +65,16 @@ def test_a_cpu_group_ends_without_touching_cuda(monkeypatch):
         monkeypatch.undo()
         distributed.shutdown()
     assert not dist.is_initialized()
+
+
+def test_store_keys_count_per_process_group():
+    """store_key counts from 0 in each process group, so rank 0 of a second group in the same process (an engine
+    after another one in a test run) takes the same keys as the new worker processes."""
+    keys = []
+    for _ in range(2):
+        distributed.init(0, 1, 0, "gloo", distributed.master_store(1))
+        try:
+            keys.append([distributed.store_key("seventy/ar") for _ in range(2)])
+        finally:
+            distributed.shutdown()
+    assert keys == [["seventy/ar/0", "seventy/ar/1"]] * 2

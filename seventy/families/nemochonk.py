@@ -212,6 +212,11 @@ def parse_params(params: dict, problems: list[str]) -> NanoConfig | None:
     if quant and (quant.get("qformat_weight") != "fp8_e4m3" or quant.get("qscheme_weight") != "BLOCK"
                   or quant.get("block_size_out") != 1 or not quant.get("use_ue8m0_for_qscales")):
         problems.append(f"quantization {quant} is not supported (only FP8 E4M3 in blocks of 1 x n with UE8M0 scales)")
+    extra = params.get("quantization_config")
+    if extra:
+        from ..config import unsupported_quant_reason
+
+        problems.append(unsupported_quant_reason(extra.get("quant_method"), extra.get("format")))
     mtp = params.get("mtp") or {}
     mtp_dsa = None
     if mtp:
@@ -340,10 +345,14 @@ class NemoChonkFamily(Family):
     title = "Mistral 5 Nano"
     vision_prefixes = ("vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.")
     architectures = (ARCHITECTURE,)
-    gguf_architectures = {"nemochonk": ARCHITECTURE}
+    gguf_architectures = {"nemochonk": ARCHITECTURE, "mistral5": ARCHITECTURE}
     mtp_tokens = 3
     sampling_defaults = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
     """The sampling of the model card."""
+    prefill_banks = False
+    """The latent MoE reads its offloaded experts from host memory in prefill too (no PrefillStage banks)."""
+    mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
+    """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
 
     def folder_config(self, path: Path) -> dict | None:
         """{"architectures": [ARCHITECTURE], "params": params} for a folder with a NemoChonk params.json, or for a
@@ -526,15 +535,53 @@ class NemoChonkFamily(Family):
                 "mtp_layers": nano.mtp_layers, "efforts": efforts, "thinking": "effort" if efforts else "always",
                 "preserve": False}
 
-    def activation_bytes(self, cfg, rows: int) -> int:
-        """30 bytes per hidden value of each prompt row (the GDP and MoE buffers of a prompt step): fitted to starts
-        on 3 GPUs (prompt step of 8192 rows: 1.10 GiB, of which the shared terms of memory.activation_estimate are
-        0.41 GiB)."""
-        return rows * cfg.text.hidden_size * 30
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+        """48 bytes per hidden value of each prompt row (the GDP, sparse-attention and MoE buffers of a prompt step,
+        and the CUDA graphs beyond the shared quarter GiB): fitted to starts of the official checkpoint on 2, 3 and 4
+        GPUs with and without MTP (prompt step of 8192 rows: 1.35 GiB, of which the shared terms of
+        memory.activation_estimate are 0.41 GiB; CUDA graphs 0.37 to 0.41 GiB)."""
+        return rows * cfg.text.hidden_size * 48
+
+    def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
+        """The sparse-attention selection workspace of decode and verify steps (model.nemochonk.select_workspace, one
+        per GPU, kept after the profile steps): ops.dsa.SelectWorkspace of SELECT_ROWS rows for the longest block table
+        of the CUDA graphs (max_len tokens and SELECT_ROWS more): FP32 scores and two bit maps per row and key, the
+        histograms and SELECT_CAP candidate pairs per row. 0.32 GB at a context of 1,048,576 tokens."""
+        ld = -(-max(-(-max_len // 16) * 16 + SELECT_ROWS, SELECT_TOP) // 32) * 32
+        return SELECT_ROWS * (ld * 4 + 2048 * 4 + 4 * 4 + SELECT_CAP * 2 * 4 + 2 * (ld // 32) * 4)
+
+    def gguf_mtp_bytes(self, path) -> int:
+        """The bytes of the nextn block of the folder's MTP file (memory.gguf_gpu_bytes, with its other tensors at
+        two bytes a value) times MTP_GGUF_GROWTH; 0 without an MTP file."""
+        from ..config import is_gguf_folder
+        from ..gguf import header, model_files
+
+        if not is_gguf_folder(path):
+            return 0
+        total = 0
+        for f in model_files(path)[1]:
+            for name, dims, kind, nbytes in header(f).tensors:
+                values = 1
+                for d in dims:
+                    values *= d
+                if name.startswith("blk."):
+                    total += nbytes if "_exps" in name else 2 * values
+        return int(total * MTP_GGUF_GROWTH)
 
     def split_counts(self, cfg) -> list[tuple[str, int]]:
         """The attention query heads and the GDP heads."""
         return [("attention heads", cfg.text.num_heads), ("GDP heads", cfg.text.family_config.gdp_heads)]
 
+
+MTP_GGUF_GROWTH = 1.215
+"""The MTP drafter of ggml-org's MXFP4 GGUF build takes 2.27 GB on one GPU (probe), its nextn block 1.87 GB in the
+count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter
+also takes 2.27 GB)."""
+SELECT_ROWS = 64
+"""model.nemochonk.SELECT_ROWS (the family module does not import PyTorch)."""
+SELECT_TOP = 2048
+"""ops.dsa.TOP: the keys that each row selects."""
+SELECT_CAP = 65536
+"""ops.dsa.SELECT_CAP: the candidate pairs per row of the selection workspace."""
 
 FAMILY = NemoChonkFamily()

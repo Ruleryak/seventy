@@ -86,6 +86,9 @@
   | `SEVENTY_TEST_IMAGE` | none: the image tests of Mistral 5 Nano and Inkling 2 use a synthetic image; set an image file |
   | `SEVENTY_TEST_MINICPM5_MODEL` | `openbmb/MiniCPM5-15B-A2.5B` |
   | `SEVENTY_TEST_DSPARK` | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
+  | `SEVENTY_TEST_DSPARK_GGUF` | none: set a folder with `MiniCPM5-15B-A2.5B-DSpark.gguf` of `openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF` |
+  | `SEVENTY_TEST_INKLING_DSPARK_GGUF` | none: set a folder with `dspark/dspark-Inkling-2-Mini-BF16.gguf` of `unsloth/Inkling-2-Mini-GGUF` |
+  | `SEVENTY_TEST_NANO_M5_DIR` | none: set a folder with a GGUF file of `antirez/mistral-5-nano-gguf` |
 
 - The tests of the Qwen4 chat encoding read the tokenizer of a Qwen4 checkpoint (`Qwen/Qwen4-35B-A3B` or
   `Qwen/Qwen4-35B-A3B-FP8` in the Hugging Face cache, or the folder in `SEVENTY_TEST_QWEN4_MODEL`):
@@ -104,7 +107,7 @@ These steps test a release wheel on a machine. The wheel and the tests must come
    ```
    uv venv --python 3.12 ~/seventy-test-env &&
    uv pip install --python ~/seventy-test-env --torch-backend=cu129 \
-     "seventy[test,reference] @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl"
+     "seventy[test,reference] @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
    ```
 
    From a wheel file:
@@ -112,13 +115,13 @@ These steps test a release wheel on a machine. The wheel and the tests must come
    ```
    uv venv --python 3.12 ~/seventy-test-env &&
    uv pip install --python ~/seventy-test-env --torch-backend=cu129 \
-     "seventy[test,reference] @ file:///path/to/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl"
+     "seventy[test,reference] @ file:///path/to/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
    ```
 
 2. Get the tests of the same release:
 
    ```
-   git clone --depth 1 --branch v2.0.0 https://github.com/Ruleryak/seventy.git seventy-src
+   git clone --depth 1 --branch v2.0.1 https://github.com/Ruleryak/seventy.git seventy-src
    ```
 
 3. Install `objdump` for the tests of the kernel library. It is in the binutils package. On Ubuntu or Debian:
@@ -162,6 +165,10 @@ Some tests need much free host memory, and skip with less: `tests/test_flash_nex
 The reference tests read the first layers of a checkpoint. These variables set how many: `SEVENTY_TEST_LAYERS`
 (default 4), `SEVENTY_TEST_MOE_LAYERS` (4), `SEVENTY_TEST_FLASH_NEXT_LAYERS` (4), `SEVENTY_TEST_NANO_BLOCKS` (4),
 `SEVENTY_TEST_INKLING_LAYERS` (`6,12`) and `SEVENTY_TEST_MINICPM5_LAYERS` (3).
+
+A test that runs longer than 1800 seconds fails with a `TimeoutError` and writes the stacks of all threads
+(`SEVENTY_TEST_TIMEOUT` sets the seconds, `0` turns the limit off). A test that stalls inside C code does not end this
+way: after 900 seconds of one test, pytest writes the stacks (`faulthandler_timeout` in `pyproject.toml`).
 
 ## Run from the source tree
 
@@ -226,6 +233,10 @@ The wheel is `dist/seventy-<version>-py3-none-manylinux_2_28_x86_64.whl`. It con
 Some parts have an earlier implementation that you can select for an A/B comparison. Set the variable for the
 engine or for the tests. Without the variable, the default path runs.
 
+To compare the drafter counters of two builds (`seventy:spec_*` in `/metrics`), set `SEVENTY_SPEC_PLAIN=0` (and
+`SEVENTY_SPEC_ADAPTIVE=0` for a drafter with confidences) for both runs. Plain steps and adaptive rows choose from
+measured step times, so without these settings the counters of two identical runs can differ by a few drafts.
+
 | Variable | Value | Effect |
 |---|---|---|
 | `SEVENTY_PREFILL_ATTN` | `grouped` | Prefill attention on the verify kernel |
@@ -234,7 +245,10 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_VERIFY_SPLITD_CONTEXT` | a number of tokens | Verify attention on the split-D kernel from this many cached keys, whatever the rows per KV head |
 | `SEVENTY_VERIFY_ATTN` | `wmma` | Verify attention on the WMMA kernel |
 | `SEVENTY_HD_DECODE` | `block` | Attention for heads of 128 (MiniCPM5, dense Llama models) on INT8 caches: decode and verify steps on `decode_i8_hd_kernel` (not on the warp kernel up to 16 rows per KV head, or on the verify kernel above 32 rows) |
+| `SEVENTY_HD_PREFILL` | `wmma` | Prefill attention for heads of 128 (MiniCPM5, dense Llama models) on the earlier WMMA kernel (64-token tiles, one block per tile and head) |
+| `SEVENTY_INKLING_PREFILL` | `group` | Inkling 2 global layers in prefill steps attend in groups of 21 tokens (not on the head-128 prefill kernel) |
 | `SEVENTY_VISION_ATTN` | `sdpa` | The vision towers of Mistral 5 Nano and Inkling 2 attend with PyTorch's SDPA (not the kernel of `csrc/dense_attention.cu`) |
+| `SEVENTY_VISION_FUSED` | `0` | The Inkling 2 vision tower runs its residual adds, LayerNorms and rotary embeddings as separate PyTorch operations (not on the kernels of `csrc/vit_fused.cu`) |
 | `SEVENTY_AR` | `home` | All-reduce and norm where the home rank of a row also takes the norm |
 | `SEVENTY_AR` | `flags` | All-reduce on the flag protocol |
 | `SEVENTY_CUSTOM_ALLREDUCE` | `0` | NCCL for all all-reduces (the engine does this itself when the GPUs have no peer-to-peer access, or when its start check finds that peer writes do not arrive) |
@@ -251,6 +265,10 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_DRAFTER_FC_SPLIT` | `0` | The drafter's fc weight whole on every GPU (not split over the input columns) |
 | `SEVENTY_DRAFTER_WALK` | `torch` | Drafter selector walk in PyTorch |
 | `SEVENTY_SPEC_ACCEPT` | `torch` | Speculative acceptance in PyTorch |
+| `SEVENTY_STEP_ROWS` | `0` | The device inputs of speculative verify steps and MTP draft passes (KV slots, positions, row indices) in PyTorch steps (not one launch of `csrc/step_rows.cu`) |
+| `SEVENTY_TOP_MERGE` | `0` | On several GPUs, the shards' top candidates of the output head merge in PyTorch steps and a second top-k (not one launch of `csrc/top_merge.cu`) |
+| `SEVENTY_HEAD_ARGMAX` | `0` | The draft argmax of an NVFP4 draft head by an FP32 copy of its logits and top-k (not one launch of `csrc/argmax_rows.cu` on the FP16 logits) |
+| `SEVENTY_EMBED_KERNEL` | `0` | Embedding rows of token ids by PyTorch indexing and mask steps (not one launch of `csrc/embed_rows.cu`) |
 | `SEVENTY_SPEC_BUCKETS` | `pow2` | Graphs of speculative steps only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 5 to 7 sequences replays the graph of 8) |
 | `SEVENTY_DECODE_BUCKETS` | `pow2` | Graphs of decode steps without a drafter only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 3 replays the graph of 4) |
 | `SEVENTY_MOE_ROWS` | `4` or `8` | Pairs per slot of the grouped MoE GEMM (default 2) |
@@ -272,13 +290,18 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_NANO_MOE_OVERLAP` | `0` | Mistral 5 Nano: the routed experts after the mixer (not on a side stream beside it) |
 | `SEVENTY_NANO_MOE_OVERLAP_PREFILL` | `0` | Mistral 5 Nano: in prefill steps, the routed experts after the mixer (not on a side stream beside it) |
 | `SEVENTY_NANO_FUSED_ROUTE` | `0` | Mistral 5 Nano: the routing and the expert plan in two launches |
+| `SEVENTY_NANO_GROUP_GEMM` | `0` | Mistral 5 Nano: the router logits and the latent down projection, and the sparse attention's QKV and indexer query, in separate launches |
+| `SEVENTY_NANO_FUSED_ADD` | `0` | Mistral 5 Nano: the shared expert's down projection and the sum with the routed output in two launches |
 | `SEVENTY_NANO_LATENT_CUSTOM_AR` | `0` | Mistral 5 Nano: the latent sums of the experts through NCCL (not the peer-to-peer all-reduce) |
 | `SEVENTY_NANO_AR_STREAMS` | `0` | Mistral 5 Nano: the all-reduce of a branch output and the residual streams in two launches |
 | `SEVENTY_NANO_AR_LATENT` | `0` | Mistral 5 Nano: the experts' latent sums in an all-reduce and a norm of their own (not in the mixer's all-reduce) |
 | `SEVENTY_NANO_MTP_FUSED` | `0` | Mistral 5 Nano: the MTP layer's norms and residual sums in FP32 PyTorch steps (not the RMS norm kernel with FP16 sums) |
+| `SEVENTY_NANO_MTP_OVERLAP` | `0` | Mistral 5 Nano: the MTP layer's routed experts after its attention (not on a side stream beside it) |
 | `SEVENTY_MTP_HEAD` | `fp16` | MTP drafters: the drafts read the FP16 output head (not its NVFP4 copy) |
 | `SEVENTY_MXFP4_SCALES` | `0` | Mistral 5 Nano: the MXFP4 experts keep one scale per 16 values (3.54 MB instead of 3.34 MB per expert) |
 | `SEVENTY_DSA_SCORE_BLOCKS` | a number | Mistral 5 Nano: score blocks per SM of the sparse-attention select step (default `0`: as many as fit) |
+| `SEVENTY_DSA_SAMPLED` | `0` | Mistral 5 Nano: prefill selects the sparse-attention keys from the scores of all keys (not with the sampled threshold of `csrc/dsa_prefill.cu`; the same keys) |
+| `SEVENTY_DSA_NARROW` | `0` | Mistral 5 Nano: prefill sparse attention with up to 8 heads per GPU on the general kernel (not the narrow kernel of `csrc/dsa_prefill.cu`; the same output) |
 | `SEVENTY_INKLING_LOCAL_KV` | `kv` | Inkling 2: the rings of the local layers in the engine's KV format (not FP16) |
 | `SEVENTY_INKLING_DRAFT_WINDOW` | a number of tokens | Inkling 2: the positions that the global layer of the DSpark drafter reads (default 4096) |
 | `SEVENTY_MINICPM5_PACK_DENSE` | `0` | MiniCPM5: the dense FP16 weights of BF16 checkpoints on cuBLAS (not on the dense GEMM kernel) |
@@ -308,8 +331,8 @@ four runs of each cell, with the four tasks and the fixed sampling seeds of the 
 model's own sampling settings; about an hour on 4 GPUs):
 
 ```
-.venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.0 --key 27b \
-  --out bench/results/2.0.0-27b.json
+.venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.1 --key 27b \
+  --out bench/results/2.0.1-27b.json
 ```
 
 To measure longer contexts too, give the context lengths. The sweep does not measure a cell whose streams do not fit
@@ -318,7 +341,7 @@ under `omitted`. The charts extend the context axis past 256K when a context is 
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --contexts 2000,32000,100000,128000,192000,256000 \
-  --release 2.0.0 --key 27b --out bench/results/2.0.0-27b.json
+  --release 2.0.1 --key 27b --out bench/results/2.0.1-27b.json
 ```
 
 To make the README charts again (light and dark) from the newest results file of each model:

@@ -1,4 +1,10 @@
+import faulthandler
+import gc
 import os
+import signal
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -14,6 +20,65 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "gpu" in item.keywords and not gpu_ok:
             item.add_marker(pytest.mark.skip(reason="needs a CUDA GPU and the kernel library"))
+
+
+TEST_TIMEOUT = float(os.environ.get("SEVENTY_TEST_TIMEOUT", "1800"))
+"""Seconds that one test may take before _hang_guard fails it (0: no limit)."""
+
+
+@contextmanager
+def stall_limit(seconds: float):
+    """Raises TimeoutError in the main thread when the block runs longer than seconds, and first writes the stacks of
+    all threads to stderr. The SIGALRM handler runs when the main thread executes Python again: a wait that a signal
+    interrupts (a lock, a queue, a sleep) ends; a wait inside C code that no signal ends stays. A limit that is
+    already running (an outer block) continues after the block with its remaining time."""
+    if seconds <= 0 or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(signum, frame):
+        faulthandler.dump_traceback(all_threads=True)
+        raise TimeoutError(f"the test ran longer than {seconds:g} s (SEVENTY_TEST_TIMEOUT)")
+
+    started = time.monotonic()
+    before = signal.signal(signal.SIGALRM, expired)
+    outer = signal.setitimer(signal.ITIMER_REAL, seconds)[0]
+    try:
+        yield
+    finally:
+        left = outer - (time.monotonic() - started) if outer else 0.0
+        signal.setitimer(signal.ITIMER_REAL, max(left, 0.001) if outer else 0.0)
+        signal.signal(signal.SIGALRM, before)
+
+
+@pytest.fixture(autouse=True)
+def _hang_guard():
+    """Every test runs under stall_limit(TEST_TIMEOUT), so that a stalled test fails with the stacks of all threads
+    instead of stopping the whole run. For a stall that no signal ends, pytest's faulthandler_timeout
+    (pyproject.toml) writes the stacks."""
+    with stall_limit(TEST_TIMEOUT):
+        yield
+
+
+def release_gpu_memory() -> None:
+    """Give the GPU memory that the test process no longer uses back to the driver: collect unreachable objects, wait
+    for the GPU, empty PyTorch's cache of every device. Engines and rank processes that tests start then find the GPU
+    memory that the earlier tests of the session used."""
+    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _release_gpu_memory_per_module():
+    """Before and after each test module (after its own fixtures end): release_gpu_memory. A module's models and
+    caches stay in PyTorch's cache after its tests; without this, a later module's engine (its own process) found
+    9.3 GiB of GPU 0 held by the test process."""
+    release_gpu_memory()
+    yield
+    release_gpu_memory()
 
 
 def from_ranks(queue, procs, timeout: float):

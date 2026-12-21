@@ -231,19 +231,39 @@ def folder_files(path: str | Path) -> list[Path]:
     return sorted(p.glob("*.gguf")) + sorted(p.glob("MTP/*.gguf"))
 
 
+DRAFTER_ARCHITECTURES = ("dflash",)
+"""GGUF architectures of llama.cpp's drafter files (the DFlash and DSpark drafters, for example unsloth's
+dspark-Inkling-2-Mini-Q8_0.gguf and openbmb's MiniCPM5-15B-A2.5B-DSpark.gguf). They are not model files; seventy
+reads the DSpark ones as drafters (seventy/gguf_drafter.py): a folder of its own, or the Inkling 2 drafter beside the
+model file, as llama.cpp's repositories keep it."""
+
+
 def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
     """(the model's GGUF files, the MTP files) in a GGUF folder (or a single GGUF file), the first file of a split
     model first (folder_files). An MTP file is a single file with llama.cpp's nextn layer and few tensors. Vision
-    projector files (vision_file) are neither."""
+    projector files (vision_file) and drafter files (DRAFTER_ARCHITECTURES) are neither."""
     files = ([f for f in folder_files(path) if not f.name.startswith("mmproj")]
              if Path(path).is_dir() else [Path(path)])
     heads = {f: header(f) for f in files}
+    if Path(path).is_dir():
+        heads = {f: g for f, g in heads.items()
+                 if g.metadata.get("general.architecture") not in DRAFTER_ARCHITECTURES}
+        files = list(heads)
     mtp = [f for f, g in heads.items() if int(g.metadata.get(f"{g.metadata.get('general.architecture')}"
                                                               ".nextn_predict_layers", 0) or 0) > 0
            and int(g.metadata.get("split.count", 1)) == 1 and len(g.tensors) < 100]
     main = [f for f in files if f not in mtp]
     first = [f for f in main if "-00001-of-" in f.name] or main[:1]
     return first + [f for f in main if f not in first], mtp
+
+
+def model_architecture(path: str | Path) -> str | None:
+    """The general.architecture of the first model file of a GGUF folder (model_files), or None without one."""
+    try:
+        main, _ = model_files(path)
+        return header(main[0]).metadata.get("general.architecture") if main else None
+    except (OSError, ValueError):
+        return None
 
 
 def config_overrides(path: str | Path) -> dict:
@@ -586,6 +606,11 @@ def open_checkpoint(path: str | Path):
     else GGUFCheckpoint (which names the architectures it reads when it cannot read the file)."""
     main, _ = model_files(path)
     arch = header(main[0]).metadata.get("general.architecture") if main else None
+    if not main and Path(path).is_dir():
+        from .gguf_drafter import DrafterGGUF, drafter_file
+
+        if drafter_file(path) is not None:
+            return DrafterGGUF(path)
     for family in families.families():
         if arch in family.gguf_architectures:
             return family.gguf_checkpoint(path)

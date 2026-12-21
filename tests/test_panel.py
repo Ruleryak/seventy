@@ -243,7 +243,8 @@ def test_prefix_cache_entries_are_counted_as_in_the_engine():
 
 def test_default_cache_entries_shrink_when_memory_is_tight():
     """With the host tier, the default entries take at most a tenth of the room for the KV cache and the states, and
-    never fewer than one per stream; a number set by hand and a setup without the host tier keep theirs."""
+    never fewer than one per stream while those take at most a quarter of the room; a number set by hand and a setup
+    without the host tier keep theirs."""
     gib, slot = 2**30, 72 << 20
     assert memory.prefix_entries(8, True, 0, 5 * gib, slot, True) == 8
     assert memory.prefix_entries(8, True, 0, 12 * gib, slot, True) == 17
@@ -262,8 +263,19 @@ def test_default_cache_entries_fit_the_kv_cache_without_the_host_tier():
     assert memory.prefix_entries(8, True, 0, 3 * gib, slot, False, floor) == 5
     assert memory.prefix_entries(8, True, 0, 2 * gib, slot, False, floor) == 0
     assert memory.prefix_entries(8, True, 0, 12 * gib, slot, False, floor) == 24
-    assert memory.prefix_entries(8, True, 0, 3 * gib, slot, True, floor) == 5
+    assert memory.prefix_entries(8, True, 0, 3 * gib, slot, True, floor) == 3
     assert memory.prefix_entries(8, True, 30, 3 * gib, slot, False, floor) == 30
+
+
+def test_default_cache_entries_leave_the_kv_cache_room_on_small_gpus():
+    """Inkling 2 Mini UD-Q4_K_XL with DFlash2 on two 16 GB V100s (1.6 GiB of room, 95 MB per state slot, 8 streams,
+    host tier on): one entry per stream left 5,648 KV tokens in 2.0.1; the default now keeps the entries that fit a
+    quarter of the room. A room of 4 GiB keeps one per stream, a large room three."""
+    room, slot = int(1.615 * 2**30), 95 * 10**6
+    assert memory.prefix_entries(8, True, 0, room, slot, True, 64 * 4096) == 4
+    assert memory.prefix_entries(8, True, 0, room // 4, slot, True, 64 * 4096) == 0
+    assert memory.prefix_entries(8, True, 0, 4 << 30, slot, True, 64 * 4096) == 8
+    assert memory.prefix_entries(8, True, 0, 20 * room, slot, True, 64 * 4096) == 24
 
 
 @pytest.mark.model
@@ -470,6 +482,24 @@ def test_check_remote_reads_only_the_config_and_index(monkeypatch, tmp_path):
     assert "header cannot be read" in picked.details["variants"][0]["reasons"][0]
     with pytest.raises(ValueError):
         models.check_remote("not a repo")
+
+
+def test_check_remote_refuses_packed_integer_weights_under_another_config(monkeypatch, tmp_path):
+    """A repository whose config.json names a format that seventy reads, while its index holds GPTQ or AWQ tensors
+    (Pentium95/Inkling-2-Mini-W4A16-g128-gptq: ModelOpt NVFP4 in config.json, w13_qweight experts), is refused
+    before its download."""
+    import huggingface_hub
+
+    from seventy.panel import models
+
+    index = {"weight_map": {"model.language_model.layers.0.mlp.experts.w13_qweight": "a"}}
+    hub = FakeHub({"config.json": json.dumps(hub_config()).encode(), "tokenizer.json": b"{}",
+                   "model.safetensors.index.json": json.dumps(index).encode(), "model-00001.safetensors": b"x" * 100})
+    monkeypatch.setattr(huggingface_hub, "HfApi", hub.api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", hub.fs)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "cache"))
+    info = models.check_remote("owner/model")
+    assert not info.ok and "packed integers" in info.reasons[-1] and "w13_qweight" in info.reasons[-1]
 
 
 def test_downloads_check_the_repository_first(tmp_path, monkeypatch):
@@ -821,7 +851,8 @@ def test_recommended_models_are_found_installed(tmp_path):
     assert not any(r["installed"] for r in rec.values() if r["drafter"])
     assert {r["key"] for r in models.RECOMMENDED} == {"27b", "35b-a3b", "35b-a3b-q4", "qwen4-35b-a3b-nvfp4",
                                                       "qwen4-35b-a3b", "flash-next", "flash-next-coder", "nano",
-                                                      "nano-mxfp4", "inkling-2-mini", "inkling-2-mini-q4",
+                                                      "nano-mxfp4", "nano-ud-q3", "nano-ud-iq2", "inkling-2-mini",
+                                                      "inkling-2-mini-q4",
                                                       "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "minicpm5-15b",
                                                       "minicpm5-15b-q8", "minicpm5-15b-q4", "minicpm5-2b-q8",
                                                       "minicpm5-1b-q8"}
@@ -854,6 +885,20 @@ def test_gguf_gpu_bytes_counts_the_blocks_that_stay_on_the_gpu():
     assert gpu == 32 * 144 + 64 * 8 * 34 + 64 * 8 * 34 + 2 * 256 + 100 * 210
     tied, tied_host = q([("token_embd.weight", (256, 100), "Q8_0")])
     assert (tied, tied_host) == (100 * 8 * 34, 100 * 8 * 34)
+
+
+def test_gguf_gpu_bytes_of_inkling_count_the_embedding_and_the_head_in_fp16():
+    """Inkling 2 keeps the embedding table and the output head of a GGUF file in FP16 on the GPU (unsloth's
+    UD-Q4_K_XL: the engine's weights were 1.6 GiB over the estimate of the blocks). Other families keep a
+    block-quantized embedding table in host memory and the head in its blocks."""
+    tensors = [("blk.0.ffn_up_exps.weight", (256, 8, 4), "Q4_K"), ("token_embd.weight", (256, 100), "Q8_0"),
+               ("output.weight", (256, 100), "Q8_0")]
+    gpu, host = memory.gguf_gpu_bytes(tensors, fp16_tables=True)
+    assert (gpu, host) == (32 * 144 + 2 * (2 * 256 * 100), 0)
+    tied, _ = memory.gguf_gpu_bytes(tensors[:2], fp16_tables=True)
+    assert tied == 32 * 144 + 2 * (2 * 256 * 100)
+    assert memory.gguf_tables_on_gpu("inkling2_loop")
+    assert not any(memory.gguf_tables_on_gpu(a) for a in ("minicpm5_moe", "llama", "qwen35moe", "nemochonk", None))
 
 
 def test_expert_profile_check_takes_only_a_profile_of_the_model_or_a_new_file(moe_model_path, model_path, tmp_path):
@@ -925,3 +970,92 @@ def test_gguf_folders_of_two_owners_with_one_repository_name_stay_apart(tmp_path
     assert models.gguf_folder(tmp_path, "AtomicChat/M-GGUF", "Q4_K_M") == first
     assert models.gguf_folder(tmp_path, "OpenUncensored/M-GGUF", "Q4_K_M") == tmp_path / "OpenUncensored-M-GGUF-Q4_K_M"
     assert models.gguf_folder(tmp_path, "o/M-GGUF", "sub/Q4") == tmp_path / "M-GGUF-sub-Q4"
+
+
+def test_download_source_pills_and_saved_settings(tmp_path, monkeypatch):
+    """The Settings page's download source: settings of 1.10 and 2.0 (hf_endpoint only) load as a custom mirror when
+    they name an address, else as Hugging Face; HF_ENDPOINT shows as the custom address; Hugging Face uses
+    huggingface.co even when HF_ENDPOINT is set; a custom mirror needs an http or https address."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "prefs.json").write_text(json.dumps({"hf_endpoint": "http://mirror.invalid:8088", "instance_name": "lab"}))
+    with TestClient(panel.create_app("127.0.0.1", old)) as c:
+        p = c.get("/api/prefs").json()
+        assert (p["download_source"], p["hf_endpoint"], p["instance_name"]) == ("custom", "http://mirror.invalid:8088",
+                                                                                 "lab")
+        st = c.get("/api/state").json()
+        assert st["download_endpoint"] == "http://mirror.invalid:8088"
+        p = c.post("/api/prefs", json={"download_source": "huggingface", "hf_endpoint": "http://mirror.invalid:8088"})
+        assert p.json()["download_source"] == "huggingface"
+        assert c.get("/api/state").json()["download_endpoint"] == panel.HUB_URL
+        assert c.get("/api/prefs").json()["hf_endpoint"] == "http://mirror.invalid:8088"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "prefs.json").write_text(json.dumps({"hf_endpoint": "", "autostart": False}))
+    with TestClient(panel.create_app("127.0.0.1", empty)) as c:
+        p = c.get("/api/prefs").json()
+        assert (p["download_source"], p["hf_endpoint"], p["autostart"]) == ("huggingface", "", False)
+        assert c.post("/api/prefs", json={"download_source": "custom", "hf_endpoint": " "}).status_code == 400
+        assert c.post("/api/prefs", json={"download_source": "custom", "hf_endpoint": "mirror:80"}).status_code == 400
+        assert c.post("/api/prefs", json={"download_source": "elsewhere"}).status_code == 400
+        assert c.get("/api/prefs").json()["download_source"] == "huggingface"
+        monkeypatch.setenv("HF_ENDPOINT", "http://env-mirror.invalid")
+        p = c.get("/api/prefs").json()
+        assert (p["download_source"], p["hf_endpoint"]) == ("custom", "http://env-mirror.invalid")
+        c.post("/api/prefs", json={"download_source": "huggingface", "hf_endpoint": p["hf_endpoint"]})
+        assert c.get("/api/state").json()["download_endpoint"] == panel.HUB_URL
+        c.post("/api/prefs", json={"download_source": "custom", "hf_endpoint": "https://other.invalid/ "})
+        assert c.get("/api/state").json()["download_endpoint"] == "https://other.invalid/"
+
+
+def test_automatic_starts_are_independent_settings(tmp_path, monkeypatch):
+    """The two automatic start switches of the Settings page are independent: the crash restart does not need the
+    start of the last good engine at panel start, so the page enables both switches always."""
+    from dataclasses import asdict
+
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "prefs.json").write_text(json.dumps({"autostart": False, "auto_restart": True}))
+    (home / "last_good.json").write_text(json.dumps(asdict(Settings(model="/m", gpus=[0], port=free_port()))))
+    with TestClient(panel.create_app("127.0.0.1", home)) as c:
+        st = c.get("/api/state").json()
+        assert (st["status"]["state"], st["autostart"], st["auto_restart"]) == ("cold", False, True)
+        assert st["last_good"] is not None
+        for autostart, auto_restart in ((False, True), (True, False), (False, False), (True, True)):
+            c.post("/api/prefs", json={"autostart": autostart, "auto_restart": auto_restart})
+            st = c.get("/api/state").json()
+            assert (st["autostart"], st["auto_restart"]) == (autostart, auto_restart)
+
+
+def test_settings_page_shows_the_mirror_address_always_and_groups_the_automatic_starts():
+    """The Settings page keeps its layout when a choice changes: the mirror address field is always shown and is
+    disabled unless "Custom mirror" is selected; the two automatic start switches are in one group with a heading and
+    a tooltip, and neither switch disables the other."""
+    import re
+
+    web = Path(planner.__file__).parent / "webui"
+    html = (web / "index.html").read_text()
+    js = (web / "app.js").read_text()
+    field = re.search(r'<label class="field" id="s-endpoint-field"[^>]*>.*?</label>', html).group(0)
+    assert " hidden" not in field and re.search(r'<input id="s-endpoint"[^>]* disabled>', field)
+    assert '$("s-endpoint").disabled = downloadSource !== "custom";' in js
+    assert '"s-endpoint-field").hidden' not in js
+    group = re.search(r'<div class="field" role="group" aria-labelledby="s-auto-label">.*?</div></div>', html, re.S)
+    assert group and 'id="s-autostart"' in group.group(0) and 'id="s-restart"' in group.group(0)
+    assert 'data-tip="autostarts"' in group.group(0) and "autostarts: [" in js
+    assert not re.search(r'\$\("s-(autostart|restart)"\)\.disabled', js)

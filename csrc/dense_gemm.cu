@@ -34,7 +34,8 @@ constexpr int kRowStride = 9;
 template <int MT, int W>
 __global__ void __launch_bounds__(W * 32) dense_gemm_kernel(void *out, int out_fp32, float *ws, const half *x,
                                                              const uint4 *wpk, int m, int n, int n_tiles, int k,
-                                                             int steps_per_split, const float *row_scale, int ld) {
+                                                             int steps_per_split, const float *row_scale, int ld,
+                                                             int xld) {
   __shared__ uint4 smem[2][MT * 8 * kRowStride];
   constexpr int kRows = MT * 8;
   constexpr int kLoads = (kRows * 8 + W * 32 - 1) / (W * 32);
@@ -62,7 +63,7 @@ __global__ void __launch_bounds__(W * 32) dense_gemm_kernel(void *out, int out_f
       const int row = e >> 3;
       r[l] = make_uint4(0, 0, 0, 0);
       if (row < m && e < kRows * 8)
-        r[l] = __ldg(reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(row) * k + kbase + (e & 7) * 8));
+        r[l] = __ldg(reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(row) * xld + kbase + (e & 7) * 8));
     }
   };
   auto store_a = [&](uint4 *stage, const uint4 (&r)[kLoads]) {
@@ -288,35 +289,43 @@ __global__ void dense_reduce_kernel(void *out, int out_fp32, const float *ws, in
   else static_cast<half *>(out)[at] = __float2half_rn(s);
 }
 
+template <int MT>
+__device__ __forceinline__ void dense_wk_step(float (&acc)[MT][8], const uint4 *mine, const uint4 (&cur)[8], int idx) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+      const uint4 a = mine[(t * 8 + idx) * kRowStride + i];
+      mma_m8n8k4(acc[t], a.x, a.y, cur[i].x, cur[i].y);
+      mma_m8n8k4(acc[t], a.z, a.w, cur[i].z, cur[i].w);
+    }
+  }
+}
+
 template <int MT, int W>
-__global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int out_fp32, const half *x,
-                                                               const uint4 *wpk, int m, int n, int k,
-                                                               const float *row_scale, int ld, float *ws,
-                                                               int *counters, const half *x1, const half *x2,
-                                                               int seg_end0, int seg_end1) {
+__device__ __forceinline__ void dense_wk_tile(void *out, int out_fp32, const half *xs, const uint4 *wpk, int m, int n,
+                                              int k, const float *row_scale, int ld, float *ws, int *counters,
+                                              int tile, int split, int splits, int n_tiles, int xld,
+                                              uint4 *dwk_smem) {
   constexpr int kRows = MT * 8;
   constexpr int kLoads = kRows * 8 / 32;
-  extern __shared__ uint4 dwk_smem[];
   auto stage = reinterpret_cast<uint4 (*)[kRows * kRowStride]>(dwk_smem);
   float *red = reinterpret_cast<float *>(dwk_smem);
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  const int tile = blockIdx.x;
   const int ksteps = k / kStepK;
-  const int splits = gridDim.y;
-  const int q0 = blockIdx.y * ksteps / splits;
-  const int q1 = (blockIdx.y + 1) * ksteps / splits;
+  const int q0 = split * ksteps / splits;
+  const int q1 = (split + 1) * ksteps / splits;
   const int s0 = q0 + warp * (q1 - q0) / W;
   const int s1 = q0 + (warp + 1) * (q1 - q0) / W;
   const int steps = s1 - s0;
   const int quad = (lane >> 2) & 3;
   const int idx = (lane & 3) + ((lane >> 4) << 2);
   const uint4 *wp = wpk + (static_cast<int64_t>(tile) * ksteps + s0) * 32 * 8 + lane * 8;
-  const half *xs = tile < seg_end0 ? x : tile < seg_end1 ? x1 : x2;
   const uint4 *xbase = reinterpret_cast<const uint4 *>(xs) + s0 * 8 + (lane & 7);
   int xrow[kLoads];
 #pragma unroll
-  for (int l = 0; l < kLoads; ++l) xrow[l] = min((lane >> 3) + 4 * l, m - 1) * (k / 8);
+  for (int l = 0; l < kLoads; ++l) xrow[l] = min((lane >> 3) + 4 * l, m - 1) * (xld / 8);
   const int dst0 = (lane >> 3) * kRowStride + (lane & 7);
 
   float acc[MT][8];
@@ -346,15 +355,7 @@ __global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int ou
 #pragma unroll
       for (int i = 0; i < 8; ++i) wb[i] = __ldg(wp + static_cast<int64_t>(s + 1) * 32 * 8 + i);
     }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-#pragma unroll
-      for (int t = 0; t < MT; ++t) {
-        const uint4 a = mine[(t * 8 + idx) * kRowStride + i];
-        mma_m8n8k4(acc[t], a.x, a.y, cur[i].x, cur[i].y);
-        mma_m8n8k4(acc[t], a.z, a.w, cur[i].z, cur[i].w);
-      }
-    }
+    dense_wk_step<MT>(acc, mine, cur, idx);
     __syncwarp();
     if (more) {
 #pragma unroll
@@ -379,7 +380,7 @@ __global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int ou
 #pragma unroll
       for (int w = 0; w < W - 1; ++w) acc[t][j] += red[(w * kRows * 8 + t * 64 + j * 8) * 4 + lane];
   if (splits > 1) {
-    float *part = ws + (static_cast<int64_t>(blockIdx.y) * gridDim.x + tile) * (kRows * 32);
+    float *part = ws + (static_cast<int64_t>(split) * n_tiles + tile) * (kRows * 32);
 #pragma unroll
     for (int t = 0; t < MT; ++t)
 #pragma unroll
@@ -395,7 +396,7 @@ __global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int ou
 #pragma unroll
       for (int j = 0; j < 8; ++j) acc[t][j] = 0.0f;
     for (int q = 0; q < splits; ++q) {
-      const float *src = ws + (static_cast<int64_t>(q) * gridDim.x + tile) * (kRows * 32);
+      const float *src = ws + (static_cast<int64_t>(q) * n_tiles + tile) * (kRows * 32);
 #pragma unroll
       for (int t = 0; t < MT; ++t)
 #pragma unroll
@@ -417,11 +418,67 @@ __global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int ou
     }
 }
 
+/*
+ * The warp-split kernel: one block per 32-column tile (blockIdx.x) and k split (blockIdx.y); the tiles before
+ * seg_end0 read x, those before seg_end1 x1, the others x2.
+ */
+template <int MT, int W>
+__global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int out_fp32, const half *x,
+                                                               const uint4 *wpk, int m, int n, int k,
+                                                               const float *row_scale, int ld, float *ws,
+                                                               int *counters, const half *x1, const half *x2,
+                                                               int seg_end0, int seg_end1, int xld) {
+  extern __shared__ uint4 dwk_smem[];
+  const int tile = blockIdx.x;
+  const half *xs = tile < seg_end0 ? x : tile < seg_end1 ? x1 : x2;
+  dense_wk_tile<MT, W>(out, out_fp32, xs, wpk, m, n, k, row_scale, ld, ws, counters, tile, blockIdx.y, gridDim.y,
+                          gridDim.x, xld, dwk_smem);
+}
+
+constexpr int kGroupMax = 4;
+
+/* One product of a group launch: out = x w^T as seventy_dense_gemm_wk computes it with these splits. */
+struct DenseGroupPart {
+  void *out;
+  const half *x;
+  const uint4 *wpk;
+  const float *row_scale;
+  float *ws;
+  int *counters;
+  int out_fp32, n, k, ld, n_tiles, splits, first_block;
+};
+
+struct DenseGroup {
+  DenseGroupPart part[kGroupMax];
+  int count;
+};
+
+/*
+ * Several warp-split products in one launch: the blocks [first_block, first_block + n_tiles * splits) of a part run
+ * its tiles (tile fastest, as blockIdx.x and blockIdx.y of its own launch), so each part's sums are those of its own
+ * launch.
+ */
+template <int MT, int W>
+__global__ void __launch_bounds__(W * 32) dense_gemm_group_kernel(const DenseGroup group, int m) {
+  extern __shared__ uint4 dwk_smem[];
+  const int block = blockIdx.x;
+  int p = 0;
+#pragma unroll
+  for (int i = 1; i < kGroupMax; ++i)
+    if (i < group.count && block >= group.part[i].first_block) p = i;
+  const DenseGroupPart &part = group.part[p];
+  const int local = block - part.first_block;
+  const int tile = local % part.n_tiles;
+  dense_wk_tile<MT, W>(part.out, part.out_fp32, part.x, part.wpk, m, part.n, part.k, part.row_scale, part.ld,
+                          part.ws, part.counters, tile, local / part.n_tiles, part.splits, part.n_tiles, part.k,
+                          dwk_smem);
+}
+
 template <int MT, int W>
 void launch_wk(void *out, int out_fp32, const half *x, const uint4 *wpk, int m, int n, int n_tiles, int k,
                const float *row_scale, int ld, cudaStream_t stream, int splits = 1, float *ws = nullptr,
                int *counters = nullptr, const half *x1 = nullptr, const half *x2 = nullptr, int seg_end0 = INT_MAX,
-               int seg_end1 = INT_MAX) {
+               int seg_end1 = INT_MAX, int xld = 0) {
   constexpr int kBytes = W * MT * 8 * kRowStride * static_cast<int>(sizeof(uint4));
   static_assert(kBytes >= (W - 1) * MT * 8 * 32 * static_cast<int>(sizeof(float)),
                 "reduction must fit the staging area");
@@ -434,7 +491,7 @@ void launch_wk(void *out, int out_fp32, const half *x, const uint4 *wpk, int m, 
   }
   dense_gemm_wk_kernel<MT, W><<<dim3(n_tiles, splits), W * 32, kBytes, stream>>>(
       out, out_fp32, x, wpk, m, n, k, row_scale, ld, ws, counters, x1 != nullptr ? x1 : x, x2 != nullptr ? x2 : x,
-      seg_end0, seg_end1);
+      seg_end0, seg_end1, xld > 0 ? xld : k);
 }
 
 template <int MT, int W>
@@ -586,6 +643,19 @@ void launch_fp8_wk(void *out, int out_fp32, const half *x, const uint4 *wpk, con
                                                                                      row_scale, ws, counters);
 }
 
+template <int MT, int W>
+void launch_group(const DenseGroup &group, int blocks, int m, cudaStream_t stream) {
+  constexpr int kBytes = W * MT * 8 * kRowStride * static_cast<int>(sizeof(uint4));
+  if constexpr (kBytes > 48 * 1024) {
+    static bool configured = false;
+    if (!configured) {
+      cudaFuncSetAttribute(dense_gemm_group_kernel<MT, W>, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
+      configured = true;
+    }
+  }
+  dense_gemm_group_kernel<MT, W><<<blocks, W * 32, kBytes, stream>>>(group, m);
+}
+
 template <int MT>
 void launch_fp8_wk_warps(int warps, void *out, int out_fp32, const half *x, const uint4 *wpk, const float *cs, int m,
                          int n, int n_tiles, int k, int splits, const float *row_scale, float *ws, int *counters,
@@ -598,24 +668,39 @@ void launch_fp8_wk_warps(int warps, void *out, int out_fp32, const half *x, cons
     launch_fp8_wk<MT, 2>(out, out_fp32, x, wpk, cs, m, n, n_tiles, k, splits, row_scale, ws, counters, stream);
 }
 
+/* Without a k split, the warps of dense_gemm_kernel own whole tiles, so the warps per block only group the tiles:
+   fewer than this many blocks of the asked warps take blocks of 2 warps, which use more SMs (the same sums). */
+constexpr int kSpreadBlocks = 40;
+
 template <int MT>
 int launch(int warps, void *out, int out_fp32, float *ws, const half *x, const uint4 *wpk, int m, int n, int n_tiles,
-           int k, int splits, const float *row_scale, int ld, cudaStream_t stream) {
+           int k, int splits, const float *row_scale, int ld, cudaStream_t stream, int xld) {
   if (splits == 1 && k / kStepK >= warps) {
-    if (warps >= 8) launch_wk<MT, 8>(out, out_fp32, x, wpk, m, n, n_tiles, k, row_scale, ld, stream);
-    else if (warps >= 4) launch_wk<MT, 4>(out, out_fp32, x, wpk, m, n, n_tiles, k, row_scale, ld, stream);
-    else launch_wk<MT, 2>(out, out_fp32, x, wpk, m, n, n_tiles, k, row_scale, ld, stream);
+    if (warps >= 8)
+      launch_wk<MT, 8>(out, out_fp32, x, wpk, m, n, n_tiles, k, row_scale, ld, stream, 1, nullptr, nullptr, nullptr,
+                       nullptr, INT_MAX, INT_MAX, xld);
+    else if (warps >= 4)
+      launch_wk<MT, 4>(out, out_fp32, x, wpk, m, n, n_tiles, k, row_scale, ld, stream, 1, nullptr, nullptr, nullptr,
+                       nullptr, INT_MAX, INT_MAX, xld);
+    else
+      launch_wk<MT, 2>(out, out_fp32, x, wpk, m, n, n_tiles, k, row_scale, ld, stream, 1, nullptr, nullptr, nullptr,
+                       nullptr, INT_MAX, INT_MAX, xld);
     return 1;
   }
   const int ksteps = k / kStepK;
   const int per = (ksteps + splits - 1) / splits;
   const int used = (ksteps + per - 1) / per;
+  if (used == 1 && (n_tiles + warps - 1) / warps < kSpreadBlocks && warps > 2) {
+    dense_gemm_kernel<MT, 2><<<dim3((n_tiles + 1) / 2, 1), 64, 0, stream>>>(out, out_fp32, ws, x, wpk, m, n, n_tiles,
+                                                                            k, per, row_scale, ld, xld);
+    return 1;
+  }
   if (warps >= 8) {
     dense_gemm_kernel<MT, 8><<<dim3((n_tiles + 7) / 8, used), 256, 0, stream>>>(out, out_fp32, ws, x, wpk, m, n,
-                                                                                  n_tiles, k, per, row_scale, ld);
+                                                                                  n_tiles, k, per, row_scale, ld, xld);
   } else {
     dense_gemm_kernel<MT, 4><<<dim3((n_tiles + 3) / 4, used), 128, 0, stream>>>(out, out_fp32, ws, x, wpk, m, n,
-                                                                                  n_tiles, k, per, row_scale, ld);
+                                                                                  n_tiles, k, per, row_scale, ld, xld);
   }
   return used;
 }
@@ -630,10 +715,20 @@ SEVENTY_API int64_t seventy_dense_gemm_workspace(int m, int n_padded, int splits
 SEVENTY_API int seventy_dense_gemm(void *out, int out_fp32, const void *x, const void *wpk, int m, int n, int n_padded,
                                    int k, int splits, int warps, void *workspace, int64_t workspace_bytes,
                                    const float *row_scale, int out_ld, cudaStream_t stream) {
+  return seventy_dense_gemm_x(out, out_fp32, x, k, wpk, m, n, n_padded, k, splits, warps, workspace, workspace_bytes,
+                              row_scale, out_ld, stream);
+}
+
+/* seventy_dense_gemm with rows of x x_ld values apart (x_ld >= k, a multiple of 8): for example a column slice of a
+   wider activation, without a copy. */
+SEVENTY_API int seventy_dense_gemm_x(void *out, int out_fp32, const void *x, int x_ld, const void *wpk, int m, int n,
+                                     int n_padded, int k, int splits, int warps, void *workspace,
+                                     int64_t workspace_bytes, const float *row_scale, int out_ld,
+                                     cudaStream_t stream) {
   using namespace seventy;
   const int ld = out_ld > 0 ? out_ld : n;
   if (out == nullptr || x == nullptr || wpk == nullptr || m <= 0 || m > 64 || n <= 0 || n_padded < n ||
-      n_padded % 32 || k <= 0 || k % kStepK || splits < 1 || ld < n)
+      n_padded % 32 || k <= 0 || k % kStepK || splits < 1 || ld < n || x_ld < k || x_ld % 8)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   const int ksteps = k / kStepK;
   const int per = (ksteps + splits - 1) / splits;
@@ -647,14 +742,30 @@ SEVENTY_API int seventy_dense_gemm(void *out, int out_fp32, const void *x, const
   const auto *wp = static_cast<const uint4 *>(wpk);
   int got = 0;
   switch ((m + 7) / 8) {
-    case 1: got = launch<1>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream); break;
-    case 2: got = launch<2>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream); break;
-    case 3: got = launch<3>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream); break;
-    case 4: got = launch<4>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream); break;
-    case 5: got = launch<5>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream); break;
-    case 6: got = launch<6>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream); break;
-    case 7: got = launch<7>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream); break;
-    default: got = launch<8>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream); break;
+    case 1:
+      got = launch<1>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream, x_ld);
+      break;
+    case 2:
+      got = launch<2>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream, x_ld);
+      break;
+    case 3:
+      got = launch<3>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream, x_ld);
+      break;
+    case 4:
+      got = launch<4>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream, x_ld);
+      break;
+    case 5:
+      got = launch<5>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream, x_ld);
+      break;
+    case 6:
+      got = launch<6>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream, x_ld);
+      break;
+    case 7:
+      got = launch<7>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream, x_ld);
+      break;
+    default:
+      got = launch<8>(warps, out, out_fp32, ws, xh, wp, m, n, n_tiles, k, used, row_scale, ld, stream, x_ld);
+      break;
   }
   if (got > 1) {
     const int64_t total = static_cast<int64_t>(m) * n;
@@ -746,6 +857,61 @@ SEVENTY_API int seventy_dense_gemm_wk_seg(void *out, int out_fp32, const void *x
     else
       launch_wk<MT, 2>(out, out_fp32, xh, wp, m, n, n_tiles, k, row_scale, ld, stream, splits, ws, counters, xh1, xh2,
                        seg_end0, seg_end1);
+  };
+  switch ((m + 7) / 8) {
+    case 1: go(std::integral_constant<int, 1>{}); break;
+    case 2: go(std::integral_constant<int, 2>{}); break;
+    case 3: go(std::integral_constant<int, 3>{}); break;
+    case 4: go(std::integral_constant<int, 4>{}); break;
+    case 5: go(std::integral_constant<int, 5>{}); break;
+    case 6: go(std::integral_constant<int, 6>{}); break;
+    case 7: go(std::integral_constant<int, 7>{}); break;
+    default: go(std::integral_constant<int, 8>{}); break;
+  }
+  return launch_status();
+}
+
+/* Up to four warp-split products of the same rows m in one launch (dense_gemm_group_kernel); parts holds 12 int64
+   per product: out, x, wpk, row_scale, workspace, counters, out_fp32, n, n_padded, k, splits, ld (the arguments of
+   seventy_dense_gemm_wk; workspace of seventy_dense_gemm_wk_workspace bytes when splits > 1). */
+SEVENTY_API int seventy_dense_gemm_wk_group(int count, const int64_t *parts, int m, int warps, cudaStream_t stream) {
+  using namespace seventy;
+  if (count < 1 || count > kGroupMax || parts == nullptr || m <= 0 || m > 64 ||
+      (warps != 2 && warps != 4 && warps != 8))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  DenseGroup group{};
+  group.count = count;
+  int blocks = 0;
+  for (int i = 0; i < count; ++i) {
+    const int64_t *v = parts + 12 * i;
+    DenseGroupPart &part = group.part[i];
+    part.out = reinterpret_cast<void *>(v[0]);
+    part.x = reinterpret_cast<const half *>(v[1]);
+    part.wpk = reinterpret_cast<const uint4 *>(v[2]);
+    part.row_scale = reinterpret_cast<const float *>(v[3]);
+    part.ws = reinterpret_cast<float *>(v[4]);
+    part.counters = reinterpret_cast<int *>(v[5]);
+    part.out_fp32 = static_cast<int>(v[6]);
+    part.n = static_cast<int>(v[7]);
+    const int n_padded = static_cast<int>(v[8]);
+    part.k = static_cast<int>(v[9]);
+    part.splits = static_cast<int>(v[10]);
+    part.ld = v[11] > 0 ? static_cast<int>(v[11]) : part.n;
+    part.n_tiles = n_padded / 32;
+    part.first_block = blocks;
+    if (part.out == nullptr || part.x == nullptr || part.wpk == nullptr || part.n <= 0 || n_padded < part.n ||
+        n_padded % 32 || part.k <= 0 || part.k % kStepK || part.splits < 1 ||
+        part.splits * warps > part.k / kStepK || part.ld < part.n)
+      return SEVENTY_ERR_INVALID_ARGUMENT;
+    if (part.splits > 1 && (part.ws == nullptr || part.counters == nullptr)) return SEVENTY_ERR_INVALID_ARGUMENT;
+    if (!aligned(part.x, 16) || !aligned(part.wpk, 16)) return SEVENTY_ERR_MISALIGNED;
+    blocks += part.n_tiles * part.splits;
+  }
+  auto go = [&](auto mt) {
+    constexpr int MT = decltype(mt)::value;
+    if (warps == 8) launch_group<MT, 8>(group, blocks, m, stream);
+    else if (warps == 4) launch_group<MT, 4>(group, blocks, m, stream);
+    else launch_group<MT, 2>(group, blocks, m, stream);
   };
   switch ((m + 7) / 8) {
     case 1: go(std::integral_constant<int, 1>{}); break;

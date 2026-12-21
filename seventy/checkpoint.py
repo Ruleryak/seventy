@@ -47,12 +47,14 @@ class _AliasHandle:
 
 
 class Checkpoint:
-    """Lazy access to the tensors of a checkpoint folder. Only the requested tensors or slices are read. A folder
-    with GGUF files (and no safetensors) opens as a gguf.GGUFCheckpoint, which has the same reading methods."""
+    """Lazy access to the tensors of a checkpoint folder. Only the requested tensors or slices are read. A GGUF folder
+    (config.is_gguf_folder) opens as a gguf.GGUFCheckpoint, which has the same reading methods."""
 
     def __new__(cls, path: str | Path):
+        from .config import is_gguf_folder
+
         p = Path(path)
-        if p.is_dir() and any(p.glob("*.gguf")) and not any(p.glob("*.safetensors")):
+        if is_gguf_folder(p):
             from .gguf import open_checkpoint
 
             return open_checkpoint(p)

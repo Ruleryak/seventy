@@ -149,6 +149,12 @@ class MiniCPM5Family(Family):
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES
     gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}
+    prefill_banks = False
+    """The model links no PrefillStage: no GPU banks for its offloaded experts."""
+    expert_pool = 16
+    """16 expert cache slots per layer (8 elsewhere): top 16 of 160 experts. Q4_K_M GGUF on 1 GPU with
+    --expert-offload 0.5, decode at 1 / 8 streams went from 25-28 / 43-46 tok/s to 33 / 50-60. The slots come out of
+    the experts that stay on the GPU: the same GPU memory."""
 
     def parse(self, raw, path, generation, yarn_factor):
         """parse_minicpm5."""
@@ -212,6 +218,22 @@ class MiniCPM5Family(Family):
     def split_counts(self, cfg) -> list[tuple[str, int]]:
         """Attention heads."""
         return [("attention heads", cfg.text.num_heads)]
+
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+        """The expert buffers of a prompt step of a mixture-of-experts model with GGUF experts (0 for the dense
+        models and for BF16 experts, whose prompt step of 8192 rows measured 0.56 GiB on 1 to 4 GPUs, as the shared
+        terms give): for each (token, expert) pair of the tiled GGUF kernel, the FP32 output of the down projection
+        (4 bytes per hidden value) and the FP16 gate, up and SwiGLU values (6 bytes per expert intermediate value).
+        Each GPU computes the pairs of its own experts, and the profile prompt sends its pairs to few experts: the
+        share of the pairs on the fullest GPU is 0.25 + 0.8 / tp (at most 1). Fitted to starts of
+        MiniCPM5-15B-A2.5B GGUF with DSpark on 16 GB V100s (prompt step of 8192 rows: 1.73 GiB on one GPU, 1.23 GiB
+        with Q4_K_M and 1.27 GiB with Q8_0 on two, 1.02 GiB on three, 0.96 GiB on four)."""
+        t = cfg.text
+        if not t.is_moe or not gguf:
+            return 0
+        pair = 4 * t.hidden_size + 6 * t.moe_intermediate_size
+        share = min(1.0, 0.25 + 0.8 / max(1, tp))
+        return int(rows * t.experts_per_token * pair * 0.96 * share)
 
 
 FAMILY = MiniCPM5Family()

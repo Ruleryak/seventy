@@ -157,7 +157,7 @@ def test_the_catalog_says_that_nano_and_inkling_read_images():
     tabs = {t["tab"]: t["about"] for t in models.CATALOG_TABS}
     assert tabs["nano"].endswith("Text and images.") and tabs["inkling"].endswith("Text and images.")
     builds = [r for r in models.RECOMMENDED if r["tab"] in ("nano", "inkling")]
-    assert len(builds) == 6
+    assert len(builds) == 8
     for r in builds:
         assert "text and images" in r["about"] and "does not read" not in r["about"], r["key"]
         assert ("vision projector file" in r["about"]) == bool(r["variant"]), r["key"]
@@ -184,7 +184,7 @@ def test_scan_shows_every_family_with_its_details(cache):
     assert i.details["mtp"] is True and i.details["mtp_file"] is True and not i.details["mtp_tokens_fixed"]
     assert i.details["mtp_tokens"] == 2 and i.details["drafter_order"][:2] == ["DFlash2", "MTP"]
     assert c.details["mtp"] is False and (c.details["experts"], c.details["experts_per_token"]) == (160, 16)
-    assert i.details["gpu_counts"] == [1, 2, 4, 8] and 1 in i.details["fits"] and 4 in i.details["fits"]
+    assert i.details["gpu_counts"] == [1, 2, 3, 4, 8] and {1, 3, 4} <= set(i.details["fits"])
     assert n.details["gpu_counts"] == [1, 2, 3, 4] and 1 not in n.details["fits"] and 4 in n.details["fits"]
     assert c.details["fits"][-1] == 4
     assert n.details["sampling"] == {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
@@ -240,13 +240,14 @@ def fake_inventory(n=4, mem=V100):
 
 
 def test_plans_of_the_new_families(cache, tmp_path):
-    """Nano does not fit one GPU; Inkling runs on 1, 2 or 4 GPUs (its 8 KV heads and 128 experts split evenly), its
+    """Nano does not fit one GPU (a plain "does not fit" error); Inkling runs on 1 to 4 GPUs (on 3 its 8 KV heads
+    split 3, 3 and 2), its
     drafter file adds weights and rings per state slot, and an FP16 KV cache changes the paged global layers only (the
     local rings are FP16 in both); MiniCPM5 has no MTP drafter; a reasoning effort that the model does not take is refused."""
     inv = fake_inventory()
     nano, inkling, cpm = skeleton(NANO, cache), skeleton(INKLING, cache), skeleton(MINICPM5, cache)
     one = planner.plan(Settings(model=str(nano), gpus=[0]), inv)
-    assert one["errors"] and "no room left" in one["errors"][-1]
+    assert one["errors"] and one["errors"][-1].startswith("the model does not fit on 1 GPU: its weights take")
     four = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
     assert four["errors"] == [] and four["kv_tokens"] > 1_000_000
     effort = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], reasoning_effort="medium"), inv)
@@ -254,7 +255,8 @@ def test_plans_of_the_new_families(cache, tmp_path):
     assert planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], reasoning_effort="max"), inv)["errors"] == []
     assert planner.plan(Settings(model=str(inkling), gpus=[0, 1]), inv)["errors"] == []
     three = planner.plan(Settings(model=str(inkling), gpus=[0, 1, 2]), inv)
-    assert "8 KV heads do not split evenly over 3 GPUs" in three["errors"]
+    assert three["errors"] == [] and three["kv_tokens"] > planner.plan(Settings(model=str(inkling), gpus=[0, 1]),
+                                                                       inv)["kv_tokens"]
     plain = planner.plan(Settings(model=str(inkling), gpus=[0]), inv)
     mtp = planner.plan(Settings(model=str(inkling), gpus=[0], draft_model="mtp"), inv)
     assert plain["errors"] == [] and mtp["errors"] == []
@@ -291,20 +293,67 @@ def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
         assert not memory.ROUTED_EXPERT.search(name), name
 
 
-def test_inkling_experts_stay_on_the_gpus(cache):
-    """Inkling's mixture of experts has no expert offload: the model check does not offer it, the plan refuses it,
-    and the engine stops before loading."""
+def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
+    """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
+    estimate moves the offloaded share of those experts off the GPUs (less the extra slots of the loop core) and
+    leaves the MXFP8 experts of layers 20 to 23 (FP16 on the GPUs) out of it, the plan takes it, and the engine's check
+    before loading passes (on a 32 GB GPU)."""
     from types import SimpleNamespace
+
+    import torch
 
     from seventy.engine import engine
 
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=34072559616))
+    from seventy.families import of
+
     inkling = skeleton(INKLING, cache)
-    assert models.check(inkling).details["offload"] is False
-    p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.25), fake_inventory())
-    assert any("host memory" in e for e in p["errors"])
-    config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.25, vision=True)
-    with pytest.raises(RuntimeError, match="--expert-offload"):
-        engine._check_weights_fit(config, [0], load_config(inkling))
+    cfg = load_config(inkling)
+    assert models.check(inkling).details["offload"] is True
+    assert of(cfg).gpu_expert_layers(inkling) == frozenset(range(20, 24))
+    every = memory.routed_expert_bytes(inkling)
+    nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
+    assert 11e9 < nvfp4 < 12e9 and 4e9 < every - nvfp4 < 4.5e9
+    total, host = memory.offload_split(inkling, cfg, 1, 0.5)
+    pool = memory.expert_pool(cfg)
+    assert pool == of(cfg).expert_pool == 16
+    assert memory.checkpoint_bytes(inkling) - total > 0.25 * nvfp4
+    assert abs(host - nvfp4 * (64 + pool) / 128) < 1e6
+    p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.5), fake_inventory())
+    assert p["errors"] == []
+    config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.5, vision=True)
+    engine._check_weights_fit(config, [0], cfg)
+
+
+def test_inkling_loop_layers_get_expert_slots_for_each_pass(cache):
+    """With --expert-offload, each layer of Inkling's loop core (layers 6 to 17, 3 passes per token) gets the
+    family's 16 GPU slots for each pass (the extra ones at most half of the layer's offloaded experts): the file
+    estimate and the probe estimate count the 32 extra slots of each of those 12 layers on the GPU, and the host share
+    stays the same. With 8 slots (other families' default), 16 extra slots."""
+    from seventy.families import of
+
+    inkling = skeleton(INKLING, cache)
+    cfg = load_config(inkling)
+    pool = memory.expert_pool(cfg)
+    assert of(cfg).expert_visits(cfg) == {i: 3 for i in range(6, 18)} and pool == 16
+    assert memory.extra_pool_slots(128, 0.5, 3, 8) == 16 and memory.extra_pool_slots(128, 0.5, 1, 8) == 0
+    assert memory.extra_pool_slots(128, 0.05, 3, 8) == 3 and memory.extra_pool_slots(128, 0.0, 3, 8) == 0
+    assert memory.extra_pool_slots(32, 0.5, 3, 8) == 8 and memory.extra_pool_slots(64, 0.25, 3, 8) == 8
+    assert memory.extra_pool_slots(128, 0.5, 3, pool) == 32 and memory.extra_pool_slots(128, 0.9, 3, pool) == 24
+    nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
+    extra = memory.loop_pool_bytes(inkling, cfg, 1, 0.5)
+    assert abs(extra - nvfp4 * 12 * 32 / (20 * 128)) < 1e6
+    for tp in (2, 4):
+        slots = memory.extra_pool_slots(128 // tp, 0.5, 3, pool)
+        assert slots == 128 // tp // 4
+        assert abs(memory.loop_pool_bytes(inkling, cfg, tp, 0.5) - nvfp4 * 12 * slots * tp / (20 * 128)) < 1e6
+    assert memory.loop_pool_bytes(inkling, cfg, 1, 0.0) == 0
+    plain, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, pool=pool)
+    looped, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, visits=of(cfg).expert_visits(cfg),
+                                     pool=pool)
+    per = (575668224 - 2359296) / 128
+    assert abs(looped - plain - 12 * 32 * per) < 64
+    assert abs(memory.loop_pool_share(cfg, 1, 0.5) - 12 * 32 / (128 * cfg.text.num_layers)) < 1e-9
 
 
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):
@@ -347,6 +396,19 @@ def test_the_inkling_estimate_keeps_its_measured_prompt_step():
     cfg = load_config(snapshot(INKLING))
     reserve = memory.activation_estimate(cfg, 1, 8192)
     assert 2.82 * 2**30 <= reserve <= 3.3 * 2**30
+
+
+@pytest.mark.parametrize("tp, gguf, measured", [
+    (1, True, 2.42), (2, True, 1.92), (3, True, 1.62), (4, True, 1.57),
+    (1, False, 1.24), (2, False, 1.13), (3, False, 1.18), (4, False, 1.20)])
+def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
+    """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter holds what the engine
+    measured: GGUF Q4_K_M and Q8_0 on 16 GB V100s (the tiled GGUF expert kernel keeps a buffer per token and expert),
+    BF16 on 16 GB and 32 GB V100s (engine logs of boxP and of the 12-19 starts), within 0.1 GiB below and 0.3 GiB
+    above."""
+    cfg = load_config(snapshot(MINICPM5))
+    reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf) / 2**30
+    assert measured - 0.1 <= reserve <= measured + 0.3
 
 
 def test_nano_vision_tensors_count_in_the_estimate(cache):
@@ -507,6 +569,15 @@ def test_a_gguf_repository_of_a_mistral_format_model_takes_its_base_configuratio
     assert "params.json" in models.GGUF_BASE_FILES and "tekken.json" in models.GGUF_BASE_FILES
 
 
+def test_the_check_takes_every_nano_gguf_build():
+    """The engine reads the Mistral 5 Nano GGUF builds with experts in any block format and split files, so the
+    check of a repository lists them without a reason against them (2.0.1 refused all but ggml-org's MXFP4)."""
+    assert not hasattr(models, "nano_gguf_refused") and not hasattr(models, "NANO_GGUF_REFUSAL")
+    keys = {r["key"]: r for r in models.RECOMMENDED}
+    assert keys["nano-ud-iq2"]["variant"] == "IQ2_XXS" and keys["nano-ud-q3"]["variant"] == "Q3_K_XL"
+    assert all("refuses" not in r["about"] for r in models.RECOMMENDED if r["tab"] == "nano")
+
+
 def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_of_its_name(monkeypatch):
     """openbmb/MiniCPM5-15B-A2.5B-GGUF names no base model in its card: the check takes the configuration of
     openbmb/MiniCPM5-15B-A2.5B (the same name without -GGUF); a repository without that twin is refused and the
@@ -595,6 +666,18 @@ def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, p
     assert 0.85 * engine_tokens <= p["kv_tokens"] <= engine_tokens
 
 
+def test_the_inkling_estimate_without_a_probe_counts_its_mxfp8_experts_in_fp16(tmp_path):
+    """Before a probe, the plan's weights of Inkling 2 Mini on one GPU come from the checkpoint's files with the MXFP8
+    experts of layers 20 to 23 at two bytes a value, as the engine keeps them: within 0.5 GiB of the weights that the
+    probe measured (INKLING_PROBE_1, without the vision tower). The file sizes alone are 3.9 GiB short."""
+    model = str(snapshot(INKLING))
+    p = planner.plan(Settings(model=model, gpus=[0], vision=False), fake_inventory(mem=32 << 30),
+                     planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    measured, _ = memory.probe_weights(INKLING_PROBE_1, 0.0, False, False, None)
+    assert p["errors"] == [] and p["weights_source"] == "estimate"
+    assert abs(p["weights"] - measured) < 0.5 * 2**30
+
+
 def test_inkling_with_its_drafter_and_no_host_tier_fits_one_gpu_with_fewer_cache_entries(tmp_path):
     """Inkling 2 Mini with its DFlash2 drafter on one GPU without the host tier (the probe's weights): three cache
     entries per stream leave no room for the KV cache, so the plan keeps fewer, as the engine does, instead of
@@ -619,4 +702,67 @@ def test_gguf_recommendations_wait_for_their_architecture(monkeypatch, tmp_path)
     without = keys()
     assert "inkling-2-mini-q4" not in without and "nano-mxfp4" not in without and "minicpm5-15b-q4" in without
     monkeypatch.setattr(gguf, "ARCHITECTURES", {**gguf.ARCHITECTURES, "inkling2_loop": "x", "nemochonk": "y"})
-    assert keys() - without == {"inkling-2-mini-q4", "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "nano-mxfp4"}
+    assert keys() - without == {"inkling-2-mini-q4", "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "nano-mxfp4",
+                                "nano-ud-q3", "nano-ud-iq2"}
+
+
+def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):
+    """A memory check (probe) that runs out of GPU memory fails with "does not fit on N GPUs" instead of the CUDA
+    error, and the plan for that count without experts in host memory then refuses with that reason (the probe of
+    rank 0 needs less than the whole share, so the share does not fit either); the Models page then offers that count
+    with a share of the experts in host memory only."""
+    oom = "Traceback (most recent call last):\n...\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB"
+    assert planner.probe_failure(oom, 1) == "does not fit on 1 GPU: one GPU's share is more than its memory"
+    assert planner.probe_failure("ValueError: no config.json\n", 2) == "ValueError: no config.json"
+    inkling = skeleton(INKLING, cache)
+    probes = planner.Probes(tmp_path)
+    probes.failed[probes.key(str(inkling), 1)] = planner.probe_failure(oom, 1)
+    p = planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, probes)
+    assert p["errors"][-1].startswith("the memory check found that the model does not fit on 1 GPU; use more GPUs")
+    assert planner.count_plans(str(inkling), None, fake_inventory(1), None, probes)[0]["state"] == "ram"
+    assert not planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, None)["errors"]
+
+
+def test_a_plan_without_the_mtp_drafter_leaves_out_the_mtp_layer(cache):
+    """The engine loads the MTP layer of a safetensors checkpoint only with --draft-model mtp: a plan with another
+    drafter or none leaves its bytes out (memory.mtp_layer_bytes, the family's mtp_prefixes; RadixArk's Qwen4 NVFP4
+    with its DFlash2 drafter: the engine's weights 24.88 GB, the checkpoint 26.40 GB of which the MTP layer is
+    1.72 GB)."""
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    layer = memory.mtp_layer_bytes(cfg, nano)
+    assert layer > 0 and families.of(cfg).mtp_prefixes[0] == "mtp_layers."
+    inv = fake_inventory()
+    with_mtp = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
+    plain = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3]), inv)
+    assert with_mtp["weights"] - plain["weights"] == layer // 4
+
+
+def test_the_overhead_guess_counts_the_drafter_and_nanos_selection_workspace(cache):
+    """Before a start measures it, the plan's overhead is OVERHEAD_GUESS_DRAFTER on one GPU with a drafter, else
+    OVERHEAD_GUESS (OVERHEAD_GUESS_TP on more GPUs), plus the family's buffers: Mistral 5 Nano's sparse-attention
+    selection workspace, sized like ops.dsa.SelectWorkspace (0.32 GB at a context of 1,048,576 tokens, less with a
+    shorter --max-model-len). The MTP drafter adds no bytes per KV token, and Nano's reserve estimate is the measured
+    2.2 to 2.3 GiB (prompt step 1.35 GiB, CUDA graphs 0.37 to 0.41 GiB, margin 0.5 GiB) on 2, 3 and 4 GPUs. Families
+    without buffers add nothing."""
+    from seventy.model.nemochonk import SELECT_ROWS
+    from seventy.ops.dsa import SelectWorkspace
+
+    nano, cpm = skeleton(NANO, cache), skeleton(MINICPM5, cache)
+    cfg = load_config(nano)
+    family = families.of(cfg)
+    for tp in (2, 3, 4):
+        assert 2.2 * 2**30 < memory.activation_estimate(cfg, tp) < 2.3 * 2**30
+    for tokens in (1000, 100_000):
+        assert family.workspace_bytes(cfg, tokens) == SelectWorkspace(SELECT_ROWS, tokens + SELECT_ROWS, "cpu").nbytes()
+    assert family.workspace_bytes(cfg, 1_048_576) == 319_309_824
+    inv = fake_inventory()
+    p = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
+    short = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp", max_model_len=131072), inv)
+    per_token = memory.kv_bytes_per_block(cfg, 16, "int8", 4, 1, memory.kv_split(cfg, 4, 16))
+    assert p["kv"] == p["kv_tokens"] // 16 * per_token
+    assert p["overhead"] == planner.OVERHEAD_GUESS_TP + family.workspace_bytes(cfg, cfg.text.max_context)
+    assert short["overhead"] == planner.OVERHEAD_GUESS_TP + family.workspace_bytes(cfg, 131072) < p["overhead"]
+    assert planner.overhead_guess(cfg, 1, True, 4096) == planner.OVERHEAD_GUESS_DRAFTER[1] + family.workspace_bytes(
+        cfg, 4096)
+    assert planner.overhead_guess(load_config(cpm), 1, False, 4096) == planner.OVERHEAD_GUESS[1]

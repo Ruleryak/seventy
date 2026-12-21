@@ -21,6 +21,14 @@ from .spec_graphs import SpecGraphs
 from .step import SequenceChunk, StepInput
 
 
+def broadcast_pixels(pixels: torch.Tensor, device) -> torch.Tensor:
+    """pixels of rank 0 on every rank's device (torch.distributed broadcast from rank 0; the other ranks pass an
+    empty tensor of the same shape and type on their device)."""
+    pixels = pixels.to(device, non_blocking=True)
+    torch.distributed.broadcast(pixels, 0)
+    return pixels
+
+
 def _positions(rope, ctx: int, n: int):
     if isinstance(rope, int):
         return None if rope == 0 else [list(range(ctx + rope, ctx + n + rope))] * 3
@@ -90,12 +98,23 @@ class ModelRunner:
         return out
 
     def encode(self, key: str, pixels) -> None:
-        """Run the vision tower on a resized uint8 image [H, W, 3] on every rank; keep the embeddings as key."""
-        self._send(("encode", key, pixels))
-        self.encode_local(key, pixels)
+        """Run the vision tower on a resized image (a numpy array: uint8 [H, W, 3], a video frame pair, or a Pixtral
+        tower's float32 input) on every rank; keep the embeddings as key. With tensor-parallel workers, the message
+        carries only the shape and type: rank 0 copies the pixels to its GPU and broadcasts them over the process
+        group (a pipe would carry the whole array to each worker, about 0.1 s for a large Pixtral image)."""
+        if not self.peers:
+            self.encode_local(key, pixels)
+            return
+        self._send(("encode_bcast", key, tuple(pixels.shape), str(pixels.dtype)))
+        self.images[key] = self.model.vision.encode(broadcast_pixels(torch.from_numpy(pixels), self.device))
 
     def encode_local(self, key: str, pixels) -> None:
         self.images[key] = self.model.vision.encode(torch.from_numpy(pixels))
+
+    def encode_broadcast(self, key: str, shape: tuple, dtype: str) -> None:
+        """A worker's side of encode(): receive the pixels from rank 0, then run the vision tower."""
+        empty = torch.empty(shape, dtype=getattr(torch, dtype), device=self.device)
+        self.images[key] = self.model.vision.encode(broadcast_pixels(empty, self.device))
 
     def release(self, keys: list[str]) -> None:
         if keys:

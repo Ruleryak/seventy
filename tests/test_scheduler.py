@@ -93,6 +93,25 @@ def test_prefix_cache_reuses_finished_sequence():
     assert b.blocks[: n // 16] == shared and all(s.blocks.refs[x] == 2 for x in shared)
 
 
+def test_prompt_logprobs_skip_the_prefix_cache():
+    """A request with prompt_logprobs computes its whole prompt (every row's logits) even when the prefix cache holds
+    its start; the same prompt without them reuses the cache."""
+    s = Scheduler(num_blocks=64, block_size=16, num_slots=4, max_model_len=4096, max_running=2, cache_entries=2)
+    a = Request("a", list(range(40)), SamplingParams(max_tokens=3))
+    s.add(a)
+    finish_all(s)
+    turn2 = a.tokens + [900, 901]
+    b = Request("b", turn2, SamplingParams(max_tokens=1, prompt_logprobs=5))
+    s.add(b)
+    plan = s.schedule()
+    assert b.computed == 0 and [(w.count, w.logits) for w in plan.prefill] == [(len(turn2), "all")]
+    finish_all(s)
+    c = Request("c", turn2, SamplingParams(max_tokens=1))
+    s.add(c)
+    s.schedule()
+    assert c.computed > 0
+
+
 def test_prefix_cache_evicts_before_preempting_and_frees_everything():
     s = Scheduler(num_blocks=8, block_size=16, num_slots=3, max_model_len=4096, max_running=2, cache_entries=1)
     a = Request("a", list(range(60)), SamplingParams(max_tokens=2))
@@ -280,10 +299,10 @@ def test_spec_graph_table_updates_track_appends_and_replacements():
     from seventy.engine.spec_graphs import SpecGraphs
 
     g = SpecGraphs.__new__(SpecGraphs)
-    g.sent, g.slot_tables, g.slot_len = {}, {}, {}
+    g.sent, g.slot_tables, g.slot_len, g.table_version = {}, {}, {}, 0
     g.cache = types.SimpleNamespace(scratch_block=0)
     peer = SpecGraphs.__new__(SpecGraphs)
-    peer.sent, peer.slot_tables, peer.slot_len = {}, {}, {}
+    peer.sent, peer.slot_tables, peer.slot_len, peer.table_version = {}, {}, {}, 0
     peer.cache = g.cache
 
     seqs = {3: ("a", 1, list(range(10, 80))), 5: ("b", 1, list(range(200, 205)))}
@@ -296,7 +315,10 @@ def test_spec_graph_table_updates_track_appends_and_replacements():
             if step % 3 == 0:
                 blocks.append(1000 + step)
         rows = [{"slot": s, "table": b, "table_key": (rid, ep)} for s, (rid, ep, b) in seqs.items()]
-        peer._apply_tables(g._table_updates(rows))
+        before = peer.table_version
+        updates = g._table_updates(rows)
+        peer._apply_tables(updates)
+        assert peer.table_version == before + (1 if updates else 0)
         for s, (_, _, b) in seqs.items():
             assert peer.slot_tables[s][: peer.slot_len[s]].tolist() == b
 

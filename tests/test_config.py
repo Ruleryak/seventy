@@ -213,3 +213,85 @@ def test_mtp_input_norm_per_architecture(qwen4_path, flash_next_path):
     """The MTP layer of Qwen4 MoE models takes one norm over all its input streams; Flash-Next one per stream."""
     assert load_config(qwen4_path).text.exp.mtp_full_norm
     assert not load_config(flash_next_path).text.exp.mtp_full_norm
+
+
+def test_an_awq_checkpoint_is_refused_with_the_formats_that_seventy_reads():
+    """An AWQ checkpoint (openbmb/MiniCPM5-15B-A2.5B-GPTQ: quant_method awq, version gemm) is refused, and the reason
+    names the formats that seventy reads, GGUF files among them."""
+    from seventy.config import _parse_quant
+
+    reasons: list[str] = []
+    quant = _parse_quant({"quant_method": "awq", "format": "gemm", "bits": 4, "group_size": 128}, "float16", reasons)
+    assert quant.method == "unsupported"
+    assert reasons[0].startswith("quantization awq (gemm) is not supported") and "GGUF" in reasons[0]
+
+
+def test_packed_integer_weights_are_refused_whatever_the_config_says(tmp_path):
+    """GPTQ, AWQ and AutoRound weights (qweight, qzeros, g_idx, also with a prefix as in Inkling's w13_qweight) and
+    compressed-tensors INT weights (weight_shape, weight_zero_point) are refused from the index names. Some builds
+    keep a config.json that names another format (Pentium95/Inkling-2-Mini-W4A16-g128-gptq says ModelOpt NVFP4).
+    NVFP4, FP8 and BF16 names pass."""
+    import json
+
+    from seventy.config import folder_packed_integer_reason, packed_integer_reason
+
+    for name in ("model.layers.0.self_attn.q_proj.qweight", "model.layers.0.mlp.down_proj.qzeros",
+                 "model.layers.0.mlp.down_proj.g_idx", "model.llm.layers.0.mlp.experts.w13_qweight",
+                 "layers.0.attention.wk.weight_shape", "model.layers.0.mlp.gate_proj.weight_zero_point"):
+        reason = packed_integer_reason(["model.embed_tokens.weight", name])
+        assert reason is not None and name in reason and "GGUF" in reason
+    expert = "model.layers.0.mlp.experts.0.down_proj"
+    plain = [f"{expert}.weight_packed", f"{expert}.weight_scale", f"{expert}.weight_global_scale",
+             "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.q_proj.weight_scale_2",
+             "model.layers.0.self_attn.q_proj.input_scale"]
+    assert packed_integer_reason(plain) is None
+    (tmp_path / "config.json").write_text(json.dumps(small_config()))
+    load_config(tmp_path)
+    index = {"weight_map": {"model.language_model.layers.0.mlp.down_proj.qweight": "model-00001.safetensors"}}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    assert "qweight" in folder_packed_integer_reason(tmp_path)
+    with pytest.raises(UnsupportedModel) as e:
+        load_config(tmp_path)
+    assert "packed integers" in e.value.reasons[0]
+
+
+@pytest.mark.model
+def test_a_nano_params_json_with_a_quantization_config_is_refused():
+    """A Mistral 5 Nano build in Mistral's format whose params.json adds a quantization_config (AutoRound INT4 of
+    urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound) is refused with the formats that seventy reads."""
+    import json
+    from pathlib import Path
+
+    from huggingface_hub import snapshot_download
+
+    from seventy.families.nemochonk import parse_params
+
+    try:
+        snap = Path(snapshot_download("mistralai/NemoChonk-Nano-95B-A7B-Preview", local_files_only=True))
+    except Exception:
+        pytest.skip("the Nano checkpoint is not in the Hugging Face cache")
+    params = json.loads((snap / "params.json").read_text())
+    problems: list[str] = []
+    parse_params(params, problems)
+    assert not problems
+    params["quantization_config"] = {"quant_method": "auto-round", "bits": 4, "group_size": 64}
+    parse_params(params, problems)
+    assert problems and problems[0].startswith("quantization auto-round is not supported") and "GGUF" in problems[0]
+
+
+def test_a_quantized_drafter_is_refused(tmp_path):
+    """A drafter with a quantization_config (urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound) is refused in the
+    panel's check and for --draft-model: seventy reads drafters with BF16 or FP16 weights."""
+    import json
+
+    from seventy.memory import drafter_problems, drafter_quant_problem
+    from seventy.panel import models
+
+    raw = {"architectures": ["DFlash2DraftModel"], "dflash_config": {"block_size": 8}}
+    assert drafter_quant_problem(raw) is None and models.classify(raw, "d", "d", 5, False).ok
+    raw["quantization_config"] = {"quant_method": "auto-round", "bits": 4}
+    info = models.classify(raw, "d", "d", 5, False)
+    assert info.kind == "drafter" and not info.ok and "quantized (auto-round)" in info.reasons[0]
+    assert drafter_quant_problem(raw) == info.reasons[0]
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    assert info.reasons[0] in drafter_problems(parse_config(small_config()), tmp_path)

@@ -297,3 +297,53 @@ def test_split_attention_merge_between_peers(world):
     for p in procs:
         p.join(timeout=60)
     assert all(not e for e in results.values()), results
+
+
+def _second_rank(port, queue):
+    from seventy.engine import distributed
+    from seventy.engine.allreduce import CustomAllReduce
+
+    torch.cuda.set_device(1)
+    distributed.init(1, 2, port, "nccl")
+    ar = CustomAllReduce(1, 2, torch.device("cuda", 1), dim=1024)
+    queue.put((1, ar.usable))
+    distributed.shutdown()
+
+
+def _two_groups_in_one_process(queue):
+    """Rank 0 of two process groups in a row in one process, each group with a new rank 1 process (as the GPU tests
+    run one tensor-parallel engine after another in the pytest process)."""
+    from seventy.engine import distributed
+    from seventy.engine.allreduce import CustomAllReduce
+
+    ctx = mp.get_context("spawn")
+    torch.cuda.set_device(0)
+    for _ in range(2):
+        store = distributed.master_store(2)
+        peer = ctx.Process(target=_second_rank, args=(store.port, queue))
+        peer.start()
+        distributed.init(0, 2, store.port, "nccl", store)
+        ar = CustomAllReduce(0, 2, torch.device("cuda", 0), dim=1024)
+        queue.put((0, ar.usable))
+        distributed.shutdown()
+        peer.join(timeout=120)
+
+
+@pytest.mark.skipif(not _peer_gpus(), reason="needs 2 GPUs with peer-to-peer access (NVLink or PCIe P2P)")
+def test_a_second_process_group_in_one_process_finds_the_keys_of_its_workers():
+    """The store keys of the all-reduce count per process group (distributed.store_key), not per process. With a
+    count per process, rank 0 of the second group waited for keys that its new worker never wrote (the full GPU
+    suite stopped in tests/test_prefix_branch_gpu.py: Nano on 3 GPUs after MiniCPM5 on 2)."""
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    driver = ctx.Process(target=_two_groups_in_one_process, args=(queue,))
+    driver.start()
+    try:
+        results = sorted(from_ranks(queue, [driver], 180) for _ in range(4))
+        driver.join(timeout=120)
+    finally:
+        if driver.is_alive():
+            driver.kill()
+            driver.join(timeout=60)
+    assert results == [(0, True), (0, True), (1, True), (1, True)]
+    assert driver.exitcode == 0
