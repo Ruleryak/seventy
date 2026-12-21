@@ -321,6 +321,20 @@ DRAFTERS = {"DFlash2DraftModel": "DFlash2", "Qwen3DSparkModel": "DSpark"}
 """The architectures of drafter checkpoints (config.json) that seventy loads, with the name of their method."""
 
 
+def drafter_config(path: str | Path) -> dict:
+    """The config.json of a drafter folder, or the one of its GGUF drafter file (gguf_drafter.folder_config).
+    Raises OSError without either, ValueError for a GGUF layout that seventy does not read."""
+    p = Path(path)
+    if (p / "config.json").is_file():
+        return json.loads((p / "config.json").read_text())
+    from .gguf_drafter import folder_config
+
+    raw = folder_config(p)
+    if raw is None:
+        raise FileNotFoundError(f"no config.json or GGUF drafter file in {p}")
+    return raw
+
+
 def drafter_method(raw: dict) -> str | None:
     """The method of a drafter checkpoint's config.json (DRAFTERS), or None when it is not a drafter."""
     return next((DRAFTERS[a] for a in raw.get("architectures") or [] if a in DRAFTERS), None)
@@ -346,7 +360,7 @@ class DrafterShape:
 
     @staticmethod
     def from_checkpoint(path: str | Path) -> "DrafterShape":
-        raw = json.loads((Path(path) / "config.json").read_text())
+        raw = drafter_config(path)
         window, block, _ = _drafter_block(raw)
         return DrafterShape(
             layers=int(raw["num_hidden_layers"]),
@@ -396,8 +410,10 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
     position of its hidden size for each layer: Qwen4ExpTextModel.tap), and a DSpark drafter names the target's
     layer count (num_target_layers)."""
     try:
-        raw = json.loads((Path(path) / "config.json").read_text())
-    except (OSError, ValueError):
+        raw = drafter_config(path)
+    except (OSError, ValueError, KeyError) as e:
+        if any(Path(path).glob("*.gguf")):
+            return [f"the drafter's GGUF file cannot be read: {e}"]
         return ["the drafter's config.json cannot be read"]
     t, out = cfg.text, []
     base = drafter_base(path)
@@ -509,17 +525,18 @@ def _index_files(index: str, size: int, mtime: int) -> tuple[str, ...]:
 
 
 def _gguf_tensors(path: Path) -> list[tuple[str, int, int]]:
-    """(checkpoint-like name, values, bytes) of the tensors of a folder's GGUF files: routed experts as
-    *.mlp.experts.* (those of an MTP file as mtp.*), the PLE table as *.ngram_embedding.shard_0, the vision
-    projector's tensors as model.visual.* at 2 bytes a value at least (the towers load them in FP16)."""
+    """(checkpoint-like name, values, bytes) of the tensors of a folder's GGUF files (gguf.model_files and the
+    vision projector file; not drafter files): routed experts as *.mlp.experts.* (those of an MTP file as mtp.*), the
+    PLE table as *.ngram_embedding.shard_0, the vision projector's tensors as model.visual.* at 2 bytes a value at
+    least (the towers load them in FP16)."""
     from .gguf import folder_files, header, model_files, vision_file
 
     out = []
-    _, mtp = model_files(path)
+    main, mtp = model_files(path)
     vision = vision_file(path)
     for f in folder_files(path):
         prefix = "mtp." if f in mtp else ""
-        if f.name.startswith("mmproj") and f != vision:
+        if f not in main and f not in mtp and f != vision:
             continue
         for name, dims, _, nbytes in header(f).tensors:
             like = (f"model.visual.{name}" if f == vision else f"{prefix}{name}.mlp.experts." if "_exps" in name
@@ -548,15 +565,21 @@ def _tensor_bytes(path: str | Path, keep) -> int:
 
 
 @functools.lru_cache(maxsize=4096)
-def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...]:
-    """(tensor name, bytes) of one safetensors file, from its header; cached by path, size and time of change."""
+def _shard_meta(path: str, size: int, mtime: int) -> tuple[tuple[str, str, int, int], ...]:
+    """(tensor name, dtype, dimensions, bytes) of one safetensors file, from its header; cached by path, size and time
+    of change."""
     import struct
 
     with open(path, "rb") as fh:
         n = struct.unpack("<Q", fh.read(8))[0]
         header = json.loads(fh.read(n))
-    return tuple((name, m["data_offsets"][1] - m["data_offsets"][0]) for name, m in header.items()
-                 if name != "__metadata__")
+    return tuple((name, m["dtype"], len(m["shape"]), m["data_offsets"][1] - m["data_offsets"][0])
+                 for name, m in header.items() if name != "__metadata__")
+
+
+def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...]:
+    """(tensor name, bytes) of one safetensors file (_shard_meta)."""
+    return tuple((name, nbytes) for name, _, _, nbytes in _shard_meta(path, size, mtime))
 
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
@@ -621,11 +644,15 @@ def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
 
 def own_drafter_bytes(path: str | Path) -> int:
     """Bytes of the safetensors files of a checkpoint folder that its index does not name: a drafter in files of its
-    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors)."""
+    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors). A GGUF folder: the drafter of an Inkling 2
+    DSpark GGUF file beside the model at two bytes a value (gguf_drafter.markov_context_file)."""
     p = Path(path)
     index = _index_file(p)
     if index is None:
-        return 0
+        from .gguf_drafter import markov_context_file
+
+        f = markov_context_file(p)
+        return _gguf_values(f) * 2 if f is not None else 0
     named = set(index_files(index))
     return sum(f.stat().st_size for f in p.glob("*.safetensors") if f.name not in named)
 
@@ -709,6 +736,19 @@ def fp8_growth_of(sizes: dict[str, int]) -> int:
     """fp8_growth from the bytes of each tensor (name: bytes)."""
     suffix = "_scale_inv"
     return sum(sizes.get(name[: -len(suffix)], 0) - b for name, b in sizes.items() if name.endswith(suffix))
+
+
+def mxfp8_stack_growth_of(meta: dict[str, tuple[str, int, int]]) -> int:
+    """Bytes that the GPUs hold beyond the files for stacked MXFP8 experts, from (dtype, dimensions, bytes) of each
+    tensor (name: tuple): an F8_E4M3 tensor of three dimensions with a U8 <name>_scale and no <name>_amax (the MXFP8
+    expert layers of Inkling 2 Mini). The engine keeps these experts in FP16, at two bytes a value, and not their
+    scales (moe.Inkling2MoE)."""
+    out = 0
+    for name, (dtype, dims, nbytes) in meta.items():
+        scale = meta.get(f"{name}_scale")
+        if dtype == "F8_E4M3" and dims == 3 and scale and scale[0] == "U8" and f"{name}_amax" not in meta:
+            out += nbytes - scale[2]
+    return out
 
 
 def expert_pool() -> int:
@@ -812,15 +852,25 @@ def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset
     return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not kept(name))
 
 
-def gguf_gpu_bytes(tensors) -> tuple[int, int]:
+def gguf_tables_on_gpu(arch: str | None) -> bool:
+    """Whether the family of a GGUF architecture keeps the embedding table and the output head in FP16 on the GPUs
+    (families.Family.gguf_tables_on_gpu)."""
+    from . import families
+
+    return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
+
+
+def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts, the
     output head and the block-quantized projections in their blocks (as stored), the PLE table and a block-quantized
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Without an output head
-    (tied embeddings) the head is a second copy of the embedding table."""
+    (tied embeddings) the head is a second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the
+    embedding table and the head are FP16 on the GPUs."""
     from .gguf import BLOCKS
 
     gpu = host = 0
     names = set()
+    tables = ("token_embd.weight", "output.weight")
     for name, dims, kind in tensors:
         names.add(name)
         values = 1
@@ -830,7 +880,9 @@ def gguf_gpu_bytes(tensors) -> tuple[int, int]:
         stored = values // per * size
         blocked_table = (name == "token_embd.weight" and kind not in ("F32", "F16", "BF16") and dims[0] % 8 == 0
                          and dims[0] <= 8192)
-        if name.startswith("per_layer_token_embd") or blocked_table:
+        if fp16_tables and name in tables:
+            gpu += 2 * values
+        elif name.startswith("per_layer_token_embd") or blocked_table:
             host += stored
         elif "_exps" in name or (kind not in ("F32", "F16", "BF16") and len(dims) == 2):
             gpu += stored
@@ -840,37 +892,56 @@ def gguf_gpu_bytes(tensors) -> tuple[int, int]:
         for n, d, kind in tensors:
             if n == "token_embd.weight":
                 per, size = BLOCKS.get(kind, (1, 2))
-                gpu += d[0] * d[1] // per * size
+                gpu += 2 * d[0] * d[1] if fp16_tables else d[0] * d[1] // per * size
     return gpu, host
 
 
 def fp8_growth(path: str | Path) -> int:
     """Bytes that the GPUs hold beyond the files for the block-scaled FP8 weights of a checkpoint (the weights with a
-    weight_scale_inv tensor): the engine keeps these weights in FP16, at two bytes a value, and not their scales."""
-    sizes: dict[str, int] = {}
+    weight_scale_inv tensor) and its stacked MXFP8 experts (mxfp8_stack_growth_of): the engine keeps these weights in
+    FP16, at two bytes a value, and not their scales."""
+    meta: dict[str, tuple[str, int, int]] = {}
     for f in _shard_files(Path(path)):
         try:
             st = f.stat()
-            sizes.update(_shard_sizes(str(f), st.st_size, st.st_mtime_ns))
-        except (OSError, ValueError):
+            meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes
+                         in _shard_meta(str(f), st.st_size, st.st_mtime_ns)})
+        except (OSError, ValueError, KeyError):
             continue
-    return fp8_growth_of(sizes)
+    return fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
+
+
+def _gguf_values(path: Path) -> int:
+    """Values of all tensors of a GGUF file."""
+    from .gguf import header
+
+    total = 0
+    for _, dims, _, _ in header(path).tensors:
+        values = 1
+        for d in dims:
+            values *= d
+        total += values
+    return total
 
 
 def checkpoint_bytes(path: str | Path) -> int:
     """Total size of a checkpoint's safetensors files (the files of its index, which may be in a subfolder), less
-    the tensors that stay in host memory (host_table_bytes), plus the growth of block-scaled FP8 weights to FP16
-    (fp8_growth). A GGUF folder: what gguf_gpu_bytes counts on the GPUs for its model files (not a separate MTP
-    file)."""
+    the tensors that stay in host memory (host_table_bytes), plus the growth of block-scaled FP8 weights and stacked
+    MXFP8 experts to FP16 (fp8_growth). A GGUF folder: what gguf_gpu_bytes counts on the GPUs for its model files
+    (not a separate MTP file); a folder of a GGUF drafter only, its weights at two bytes a value."""
     files = _shard_files(Path(path))
     if not files and any(Path(path).glob("*.gguf")):
         from .gguf import header, model_files, vision_file
+        from .gguf_drafter import gpu_bytes as drafter_gpu_bytes
 
         main, _ = model_files(path)
+        if not main:
+            return drafter_gpu_bytes(path)
         vision = vision_file(path)
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
         tensors += [(f"model.visual.{n}", dims, kind) for n, dims, kind, _ in header(vision).tensors] if vision else []
-        return gguf_gpu_bytes(tensors)[0]
+        arch = header(main[0]).metadata.get("general.architecture") if main else None
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch))[0]
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 

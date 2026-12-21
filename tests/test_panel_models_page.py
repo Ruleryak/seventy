@@ -63,6 +63,21 @@ def test_every_catalog_entry_has_a_tab_a_model_and_a_label():
     assert {r["model"] for r in models.RECOMMENDED_DRAFTERS} <= {r["model"] for r in models.RECOMMENDED}
 
 
+def test_every_recommended_build_has_shipped_facts():
+    """Every recommended build has GPU columns before a download (the facts of catalog_facts.json, made by
+    make_catalog_facts.py; MiniCPM5-2B, Qwen3.6-35B-A3B and Flash-Next had none and showed "not known before a
+    check"). On four 32 GB GPUs each GGUF build of Inkling 2 Mini and MiniCPM5 fits one GPU (tight: less than the
+    full context), Flash-Next NVFP4 needs 3, and its Coder GGUF fits one GPU."""
+    for r in models.RECOMMENDED:
+        rows = models.catalog_rows(r, 32 << 30, 4)
+        assert rows is not None, r["key"]
+        if r["tab"] in ("inkling", "minicpm5") and r["variant"]:
+            assert rows[0]["state"] in ("yes", "tight"), (r["key"], rows[0])
+    by_key = {r["key"]: models.catalog_rows(r, 32 << 30, 4) for r in models.RECOMMENDED}
+    assert [x["state"] for x in by_key["flash-next"]][:2] == ["no", "no"] and by_key["flash-next"][2]["state"] != "no"
+    assert by_key["flash-next-coder"][0]["state"] in ("yes", "tight", "ram")
+
+
 def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_entry(monkeypatch, tmp_path):
     """openbmb's MiniCPM5-2B GGUF card names no base model: the check reads the configuration of the base model
     that its catalog entry names."""
@@ -96,6 +111,53 @@ def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_en
     info = models.check_remote(entry["repo"], only=entry["variant"])
     assert info.details["base_model"] == entry["base"]
     assert not any("base model" in r for r in info.reasons)
+
+
+def test_a_gguf_repository_of_a_dspark_drafter_is_checked_as_a_drafter(monkeypatch):
+    """openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF holds one DSpark drafter file and no model variant: the check reads the
+    header of that file only and gives a DSpark drafter (gguf_drafter.config_from); a drafter that seventy does not
+    read (Inkling's, with a Markov context) is not ok, with the reason."""
+    import huggingface_hub
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            names = ["MiniCPM5-15B-A2.5B-DSpark.gguf", "README.md"]
+            return type("I", (), {"siblings": [type("S", (), {"rfilename": n, "size": 10})() for n in names],
+                                  "card_data": None})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            raise FileNotFoundError(path)
+
+    a = "dflash."
+    meta = {"general.architecture": "dflash", a + "block_count": 5, a + "embedding_length": 2048,
+            a + "feed_forward_length": 8192, a + "attention.head_count": 32, a + "attention.head_count_kv": 2,
+            a + "attention.key_length": 128, a + "rope.freq_base": 5000000.0,
+            a + "attention.layer_norm_rms_epsilon": 1e-06, a + "block_size": 7, a + "target_layers": [2, 8, 14, 20, 26],
+            a + "has_confidence_head": True, "tokenizer.ggml.mask_token_id": 5}
+    tensors = [("markov_w1.weight", (256, 130560), "BF16"), ("conf_proj.weight", (2304, 1), "BF16")]
+    read = []
+
+    def headers(fs, paths, tell):
+        read.extend(paths)
+        return {p: (meta, tensors) for p in paths}
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "_remote_headers", headers)
+    info = models.check_remote("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
+    assert read == ["openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/MiniCPM5-15B-A2.5B-DSpark.gguf"]
+    assert info.ok and info.kind == "drafter" and info.details["method"] == "DSpark"
+    assert info.details["drafts"] == 7 and info.details["target_layers"] == [1, 7, 13, 19, 25]
+    meta[a + "has_markov_context"] = True
+    other = models.check_remote("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
+    assert not other.ok and any("mtp" in r for r in other.reasons)
 
 
 def test_the_default_drafter_follows_the_family_order_and_the_paired_models():
@@ -296,7 +358,7 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
         assert q4["rows"][0]["source"] == "catalog" and q4["rows"][0]["tokens"] > 1_000_000
         nano = by_key["nano"]
         assert nano["rows"][0]["state"] == "no" and nano["rows"][3]["state"] == "yes"
-        assert by_key["35b-a3b"]["rows"] is None
+        assert by_key["35b-a3b"]["rows"][0]["source"] == "catalog"
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         plans = c.post("/api/models/plans", json={"paths": [path, "/elsewhere"]}).json()
         assert plans[path]["draft_model"].endswith("abc") and "DSpark" in plans[path]["draft_model"]

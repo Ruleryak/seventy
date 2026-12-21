@@ -380,8 +380,10 @@ and the GGUF Q4_K_M about 1.37 million.
 The DSpark drafter drafts 7 tokens per step and gives each draft a confidence. The engine verifies only as many of
 them as pay off at the current speed of the GPUs: 2, 3, 4, 6 or 8 rows per sequence
 ([adaptive verify rows](ADVANCED.md#adaptive-verify-rows)). The drafter also serves the GGUF files of the model
-(tested with Q4_K_M).
-`openbmb/MiniCPM5-2B-DSpark` is the drafter of MiniCPM5-2B.
+(tested with Q4_K_M and Q8_0).
+`openbmb/MiniCPM5-2B-DSpark` is the drafter of MiniCPM5-2B. seventy also reads OpenBMB's GGUF files of the two
+drafters (`openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF`, `openbmb/MiniCPM5-2B-DSpark-GGUF`): give the folder of the GGUF
+file to `--draft-model`. They hold the same BF16 values.
 
 ### The GGUF model of MiniCPM5 without the panel
 

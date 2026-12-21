@@ -271,6 +271,7 @@ class Inkling2Family(Family):
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
     model_types = ("inkling2_loop", "inkling2_loop_text")
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
+    gguf_tables_on_gpu = True
     own_drafter_whole = True
     """The DSpark drafter of mtp.safetensors runs whole on every GPU (seventy/model/inkling2_dspark.py)."""
     expert_offload = True
@@ -420,15 +421,19 @@ class Inkling2Family(Family):
         return Inkling2GGUFCheckpoint(path)
 
     def folder_has_mtp(self, path: Path) -> bool | None:
-        """The DSpark drafter in mtp.safetensors, with mtp_config in config.json."""
+        """The DSpark drafter in mtp.safetensors, or in a GGUF file of it beside a GGUF model
+        (gguf_drafter.markov_context_file), with mtp_config in config.json."""
         import json
+
+        from ..gguf_drafter import markov_context_file
 
         p = Path(path)
         try:
             raw = json.loads((p / "config.json").read_text())
         except (OSError, ValueError):
             return False
-        return (p / "mtp.safetensors").is_file() and bool(raw.get("mtp_config"))
+        own = (p / "mtp.safetensors").is_file() or markov_context_file(p) is not None
+        return own and bool(raw.get("mtp_config"))
 
     def mtp_drafter(self, model_path, model, device, dtype, par, tokens):
         """The DSpark drafter of mtp.safetensors (seventy/model/inkling2_dspark.py); it drafts block - 1 tokens."""

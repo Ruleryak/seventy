@@ -194,9 +194,12 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
     if gguf:
         raw = {k: v for k, v in raw.items() if k != "quantization_config"}
     cfg = None
+    load_reasons: list[str] = []
     if family is not None and drafter_method(raw) is None:
         try:
             cfg = load_config(p)
+        except UnsupportedModel as e:
+            load_reasons = list(e.reasons)
         except (OSError, ValueError, KeyError):
             cfg = None
     size = checkpoint_bytes(p)
@@ -214,6 +217,10 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["experts"] = cfg.text.num_experts if cfg.text.is_moe else 0
         info.details["offload"] = can_offload(cfg, p)
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
+    extra = [r for r in load_reasons if r not in info.reasons]
+    if extra:
+        info.ok = False
+        info.reasons = list(info.reasons) + extra
     missing = missing_files(p)
     if missing:
         info.ok = False
@@ -383,9 +390,10 @@ keep the Hugging Face tokenizer in tokenizer-compat, and encoding_qwen4.py marks
 Mistral's format have params.json and tekken.json)."""
 
 
-GGUF_NOT_MODELS = (("mtp-", "dflash", "mmproj", "imatrix"), ("lora", "engram", "dflash"))
+GGUF_NOT_MODELS = (("mtp-", "dflash", "mmproj", "imatrix"), ("lora", "engram", "dflash", "dspark"))
 """GGUF files of a repository that are not model variants: (name starts, words anywhere in the path, any case).
-MTP layers, drafters, vision projectors, importance matrices, LoRA adapters and separate n-gram (engram) tables."""
+MTP layers, drafters (DFlash and DSpark, for example dspark-Inkling-2-Mini-Q8_0.gguf beside Q8_0 model files),
+vision projectors, importance matrices, LoRA adapters and separate n-gram (engram) tables."""
 
 
 def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
@@ -566,13 +574,13 @@ def _remote_header(fs, path: str) -> tuple[dict, list]:
                 step = 4 << 20
 
 
-def _gguf_gpu_bytes(tensors: list) -> tuple[int, int, list[str]]:
-    """(bytes on the GPUs, bytes in host memory, block formats seventy does not read) of GGUF tensors, as
-    memory.gguf_gpu_bytes counts them."""
-    from ..memory import gguf_gpu_bytes
+def _gguf_gpu_bytes(tensors: list, arch: str | None = None) -> tuple[int, int, list[str]]:
+    """(bytes on the GPUs, bytes in host memory, block formats seventy does not read) of GGUF tensors of a GGUF
+    architecture, as memory.gguf_gpu_bytes counts them."""
+    from ..memory import gguf_gpu_bytes, gguf_tables_on_gpu
 
     unknown = sorted(name for name, _, kind in tensors if kind is None)
-    gpu, host = gguf_gpu_bytes([t for t in tensors if t[2] is not None])
+    gpu, host = gguf_gpu_bytes([t for t in tensors if t[2] is not None], gguf_tables_on_gpu(arch))
     return gpu, host, unknown
 
 
@@ -627,6 +635,26 @@ def gguf_twin(repo: str) -> str | None:
     return None
 
 
+def _check_gguf_drafter_remote(repo: str, fs, path: str, size: int, tell) -> ModelInfo:
+    """A GGUF repository with a drafter file and no model variant (openbmb's MiniCPM5 DSpark GGUF repositories): the
+    check of its drafter from the header of that file (gguf_drafter.config_from), as for a safetensors drafter."""
+    from ..gguf_drafter import config_from
+
+    headers = _remote_headers(fs, [path], tell)
+    h = headers[path]
+    if isinstance(h, Exception):
+        return ModelInfo(repo, repo, "drafter", False, size, [f"the header of the drafter file cannot be read: "
+                                                              f"{type(h).__name__}"])
+    meta, tensors = h
+    try:
+        raw = config_from(meta, tensors)
+    except (KeyError, ValueError) as e:
+        return ModelInfo(repo, repo, "drafter", False, size, [str(e)])
+    out = classify(raw, repo, repo, size, True, None)
+    out.details["format"] = "gguf"
+    return out
+
+
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
                       gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants with their files and
@@ -671,6 +699,10 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             except Exception:
                 continue
     by_variant = gguf_variants(files, files)
+    if not by_variant:
+        drafters = sorted(f for f in files if f.endswith(".gguf") and any(w in f.lower() for w in ("dspark", "dflash")))
+        if drafters:
+            return _check_gguf_drafter_remote(repo, fs, f"{repo}{at}/{drafters[0]}", files[drafters[0]], tell)
     read = [f for name, shards in by_variant.items() if only is not None and name == only for f in shards]
     headers = _remote_headers(fs, [f"{repo}{at}/{f}" for f in read], tell) if read else {}
     listed_arch = (getattr(info, "gguf", None) or {}).get("architecture") if only is None else None
@@ -697,7 +729,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             if arch not in ARCHITECTURES:
                 v["reasons"].append(f"GGUF architecture {arch!r}: seventy reads {', '.join(ARCHITECTURES)}")
             v["arch"] = arch
-            v["gpu_bytes"], v["host_bytes"], unknown = _gguf_gpu_bytes(tensors)
+            v["gpu_bytes"], v["host_bytes"], unknown = _gguf_gpu_bytes(tensors, arch)
             if unknown:
                 v["reasons"].append(f"{len(unknown)} tensors in block formats that seventy does not read yet")
             v["mtp"] = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) > 0
@@ -748,6 +780,8 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     ok = not reasons and any(not v["reasons"] for v in variants)
     if not any(not v["reasons"] for v in variants) and variants:
         reasons.append("no variant of this repository can be read")
+    if not variants:
+        reasons.append("the repository has no GGUF model file")
     return ModelInfo(repo, repo, "gguf", ok, sum(v["size"] for v in variants), reasons, details)
 
 
