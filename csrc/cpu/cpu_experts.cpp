@@ -1,5 +1,6 @@
 /*
- * Routed experts in host memory, computed on the CPU (decode steps of latent MoE layers), AVX-512.
+ * Routed experts in host memory, computed on the CPU (decode steps of latent MoE layers). Built twice from this
+ * source: libseventy_cpu.so (AVX-512) and libseventy_cpu_avx2.so (AVX2, FMA, F16C, BMI2).
  *
  * The experts are in their GGUF rows, one expert after the other ([slots][rows][row bytes] per projection), so that
  * the GPU kernels can read them too (page-locked, through pointer tables). Each NUMA node holds one half of the rows
@@ -51,8 +52,8 @@ typedef void (*DotFn)(const uint8_t *row, int k, const float *const *x, int toke
 
 template <class T, int N>
 void dot_n(const uint8_t *row, int k, const float *const *x, float *out) {
-    __m512 acc[N];
-    for (int t = 0; t < N; ++t) acc[t] = _mm512_setzero_ps();
+    V16 acc[N];
+    for (int t = 0; t < N; ++t) acc[t] = v16_zero();
     const int blocks = k / T::kValues;
     for (int b = 0; b < blocks; ++b) {
         const uint8_t *blk = row + static_cast<size_t>(b) * T::kBytes;
@@ -61,25 +62,24 @@ void dot_n(const uint8_t *row, int k, const float *const *x, float *out) {
             if constexpr (T::kOneScale) {
                 Run run;
                 T::decode(blk, r, run);
-                const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(run.q)));
-                const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(run.q, 1)));
-                const __m512 s = _mm512_set1_ps(run.s[0]);
+                const V16 q0 = v16_from_i8(_mm256_castsi256_si128(run.q));
+                const V16 q1 = v16_from_i8(_mm256_extracti128_si256(run.q, 1));
+                const V16 s = v16_set1(run.s[0]);
                 for (int t = 0; t < N; ++t) {
-                    const __m512 sum = _mm512_fmadd_ps(q1, _mm512_loadu_ps(x[t] + off + 16),
-                                                       _mm512_mul_ps(q0, _mm512_loadu_ps(x[t] + off)));
-                    acc[t] = _mm512_fmadd_ps(s, sum, acc[t]);
+                    const V16 sum = v16_fmadd(q1, v16_load(x[t] + off + 16), v16_mul(q0, v16_load(x[t] + off)));
+                    acc[t] = v16_fmadd(s, sum, acc[t]);
                 }
             } else {
-                __m512 w0, w1;
+                V16 w0, w1;
                 Weights<T>::get(blk, r, w0, w1);
                 for (int t = 0; t < N; ++t) {
-                    acc[t] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x[t] + off), acc[t]);
-                    acc[t] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x[t] + off + 16), acc[t]);
+                    acc[t] = v16_fmadd(w0, v16_load(x[t] + off), acc[t]);
+                    acc[t] = v16_fmadd(w1, v16_load(x[t] + off + 16), acc[t]);
                 }
             }
         }
     }
-    for (int t = 0; t < N; ++t) out[t] = _mm512_reduce_add_ps(acc[t]);
+    for (int t = 0; t < N; ++t) out[t] = v16_sum(acc[t]);
 }
 
 template <class T>

@@ -36,3 +36,8 @@ target_compile_options(seventy_cpu PRIVATE -O3 -mavx512f -mavx512bw -mavx512vl -
 target_link_libraries(seventy_cpu PRIVATE pthread)
 set_target_properties(seventy_cpu PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 install(TARGETS seventy_cpu LIBRARY DESTINATION seventy/_lib)
+add_library(seventy_cpu_avx2 SHARED ${CMAKE_CURRENT_SOURCE_DIR}/csrc/cpu/cpu_experts.cpp)
+target_compile_options(seventy_cpu_avx2 PRIVATE -O3 -mavx2 -mbmi2 -mfma -mf16c)
+target_link_libraries(seventy_cpu_avx2 PRIVATE pthread)
+set_target_properties(seventy_cpu_avx2 PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+install(TARGETS seventy_cpu_avx2 LIBRARY DESTINATION seventy/_lib)

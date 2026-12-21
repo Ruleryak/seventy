@@ -1,5 +1,7 @@
 /*
- * GGUF block decoders for the CPU expert kernels (csrc/cpu/cpu_experts.cpp), AVX-512.
+ * GGUF block decoders for the CPU expert kernels (csrc/cpu/cpu_experts.cpp): AVX-512 (F, BW, VL, DQ) when the
+ * compiler targets it, else AVX2 (with FMA, F16C and BMI2). V16 holds 16 FP32 lanes: one 512-bit register, or two
+ * 256-bit ones in the same lane order.
  *
  * Each decoder turns one run of 32 values of a block into 32 signed integers q (int8) and the FP32 scale s and min m
  * of each half of 16 values, so that the value is s q - m. These are the integers and scales of the exact GPU kernel
@@ -63,9 +65,63 @@ inline void set_scales(Run &out, float s0, float s1) {
     out.m[0] = out.m[1] = 0.0f;
 }
 
-inline __m256i negate_where(__m256i q, uint32_t mask) {
-    return _mm256_mask_sub_epi8(q, static_cast<__mmask32>(mask), _mm256_setzero_si256(), q);
+/* Bytes 0xFF where bit j of mask is set (byte j), else 0. */
+inline __m256i byte_mask(uint32_t mask) {
+    const __m256i spread = _mm256_shuffle_epi8(
+        _mm256_set1_epi32(static_cast<int>(mask)),
+        _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
+    const __m256i bits = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ull));
+    return _mm256_cmpeq_epi8(_mm256_and_si256(spread, bits), bits);
 }
+
+inline __m256i negate_where(__m256i q, uint32_t mask) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    return _mm256_mask_sub_epi8(q, static_cast<__mmask32>(mask), _mm256_setzero_si256(), q);
+#else
+    const __m256i m = byte_mask(mask);
+    return _mm256_sub_epi8(_mm256_xor_si256(q, m), m);
+#endif
+}
+
+/* Bytes 0xFF where v has bit `bit` set, else 0. */
+inline __m256i bit_set(__m256i v, int bit) {
+    const __m256i b = _mm256_set1_epi8(static_cast<char>(1 << bit));
+    return _mm256_cmpeq_epi8(_mm256_and_si256(v, b), b);
+}
+
+#if defined(__AVX512F__)
+struct V16 {
+    __m512 v;
+};
+inline V16 v16_zero() { return {_mm512_setzero_ps()}; }
+inline V16 v16_set1(float a) { return {_mm512_set1_ps(a)}; }
+inline V16 v16_load(const float *p) { return {_mm512_loadu_ps(p)}; }
+inline V16 v16_from_i8(__m128i q) { return {_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q))}; }
+inline V16 v16_mul(V16 a, V16 b) { return {_mm512_mul_ps(a.v, b.v)}; }
+inline V16 v16_fmadd(V16 a, V16 b, V16 c) { return {_mm512_fmadd_ps(a.v, b.v, c.v)}; }
+inline V16 v16_fmsub(V16 a, V16 b, V16 c) { return {_mm512_fmsub_ps(a.v, b.v, c.v)}; }
+inline float v16_sum(V16 a) { return _mm512_reduce_add_ps(a.v); }
+#else
+struct V16 {
+    __m256 lo, hi;
+};
+inline V16 v16_zero() { return {_mm256_setzero_ps(), _mm256_setzero_ps()}; }
+inline V16 v16_set1(float a) { return {_mm256_set1_ps(a), _mm256_set1_ps(a)}; }
+inline V16 v16_load(const float *p) { return {_mm256_loadu_ps(p), _mm256_loadu_ps(p + 8)}; }
+inline V16 v16_from_i8(__m128i q) {
+    return {_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8)))};
+}
+inline V16 v16_mul(V16 a, V16 b) { return {_mm256_mul_ps(a.lo, b.lo), _mm256_mul_ps(a.hi, b.hi)}; }
+inline V16 v16_fmadd(V16 a, V16 b, V16 c) { return {_mm256_fmadd_ps(a.lo, b.lo, c.lo), _mm256_fmadd_ps(a.hi, b.hi, c.hi)}; }
+inline V16 v16_fmsub(V16 a, V16 b, V16 c) { return {_mm256_fmsub_ps(a.lo, b.lo, c.lo), _mm256_fmsub_ps(a.hi, b.hi, c.hi)}; }
+inline float v16_sum(V16 a) {
+    const __m256 s = _mm256_add_ps(a.lo, a.hi);
+    __m128 x = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+    x = _mm_add_ps(x, _mm_movehl_ps(x, x));
+    x = _mm_add_ss(x, _mm_movehdup_ps(x));
+    return _mm_cvtss_f32(x);
+}
+#endif
 
 inline uint32_t ksigns(uint32_t v) { return kKsignsIq2xs[v & 127]; }
 
@@ -313,8 +369,7 @@ struct Q3_K {
         const int n = r >> 2, j = r & 3;
         const __m256i lo = two_bits(b + 32 + 32 * n, 2 * j);
         const __m256i hm = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b));
-        const __mmask32 high = _mm256_test_epi8_mask(hm, _mm256_set1_epi8(static_cast<char>(1 << r)));
-        out.q = _mm256_mask_sub_epi8(_mm256_sub_epi8(lo, _mm256_set1_epi8(4)), high, lo, _mm256_setzero_si256());
+        out.q = _mm256_sub_epi8(lo, _mm256_andnot_si256(bit_set(hm, r), _mm256_set1_epi8(4)));
         uint32_t aux[4];
         memcpy(aux, b + 96, 12);
         const uint32_t tmp = aux[2];
@@ -367,8 +422,7 @@ struct Q5_K {
     static inline void decode(const uint8_t *b, int r, Run &out) {
         const __m256i lo = nibble_half(b + 48 + 32 * (r >> 1), r & 1);
         const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 16));
-        const __mmask32 high = _mm256_test_epi8_mask(qh, _mm256_set1_epi8(static_cast<char>(1 << r)));
-        out.q = _mm256_mask_add_epi8(lo, high, lo, _mm256_set1_epi8(16));
+        out.q = _mm256_add_epi8(lo, _mm256_and_si256(bit_set(qh, r), _mm256_set1_epi8(16)));
         uint32_t sc, m;
         scale_min_k4(r, b + 4, sc, m);
         const float s = f16(b) * static_cast<float>(sc), mn = f16(b + 2) * static_cast<float>(m);
@@ -397,13 +451,13 @@ struct Q6_K {
 /* The FP32 weights s q - m of run r of a block: values 0 .. 15 in w0, 16 .. 31 in w1. */
 template <class T>
 struct Weights {
-    static inline void get(const uint8_t *b, int r, __m512 &w0, __m512 &w1) {
+    static inline void get(const uint8_t *b, int r, V16 &w0, V16 &w1) {
         Run run;
         T::decode(b, r, run);
-        const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(run.q)));
-        const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(run.q, 1)));
-        w0 = _mm512_fmsub_ps(q0, _mm512_set1_ps(run.s[0]), _mm512_set1_ps(run.m[0]));
-        w1 = _mm512_fmsub_ps(q1, _mm512_set1_ps(run.s[1]), _mm512_set1_ps(run.m[1]));
+        const V16 q0 = v16_from_i8(_mm256_castsi256_si128(run.q));
+        const V16 q1 = v16_from_i8(_mm256_extracti128_si256(run.q, 1));
+        w0 = v16_fmsub(q0, v16_set1(run.s[0]), v16_set1(run.m[0]));
+        w1 = v16_fmsub(q1, v16_set1(run.s[1]), v16_set1(run.m[1]));
     }
 };
 

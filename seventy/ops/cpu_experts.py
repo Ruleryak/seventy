@@ -1,4 +1,5 @@
-"""Routed experts in host memory, computed on the CPU (libseventy_cpu.so: csrc/cpu/cpu_experts.cpp, AVX-512).
+"""Routed experts in host memory, computed on the CPU (csrc/cpu/cpu_experts.cpp: libseventy_cpu.so with AVX-512, or
+libseventy_cpu_avx2.so with AVX2, picked from the CPU's features).
 
 The experts stay in their GGUF blocks (MXFP4 checkpoints are laid out as ggml block_mxfp4 rows, without rounding).
 The kernels decode each run of 32 weights to the dequantized FP32 weights of the exact GPU kernels and multiply them
@@ -33,8 +34,10 @@ SMT = os.environ.get("SEVENTY_CPU_EXPERT_SMT", "0") == "1"
 """SEVENTY_CPU_EXPERT_SMT=1: a worker on every hardware thread (both threads of each core)."""
 TYPE_IDS = {name: tid for tid, name in TYPE_NAMES.items()}
 MAX_TOKENS = 64
-CPU_FLAGS = ("avx512f", "avx512bw", "avx512vl", "avx512dq", "avx2", "bmi2", "fma", "f16c")
-"""The x86 features of the CPU kernels."""
+CPU_FLAGS = ("avx2", "bmi2", "fma", "f16c")
+"""The x86 features that the CPU kernels need (libseventy_cpu_avx2.so)."""
+AVX512_FLAGS = ("avx512f", "avx512bw", "avx512vl", "avx512dq")
+"""The x86 features of the faster libseventy_cpu.so."""
 MODE_GGUF, MODE_NVFP4 = 0, 1
 """Hidden-value rounding of the GPU kernels to follow: the GGUF kernels round the up product to FP16 before the
 activation, the NVFP4 kernels apply it to the FP32 product."""
@@ -48,15 +51,26 @@ def enabled() -> bool:
     return COMPUTE == "cpu"
 
 
-def cpu_supported() -> bool:
-    """Whether this CPU has the features of the kernels (CPU_FLAGS)."""
+def _cpu_flags() -> set[str]:
+    """The x86 feature flags of this CPU (/proc/cpuinfo; empty when unknown)."""
     try:
         text = Path("/proc/cpuinfo").read_text()
     except OSError:
-        return False
+        return set()
     line = next((ln for ln in text.splitlines() if ln.startswith("flags")), "")
-    flags = set(line.split(":", 1)[-1].split())
+    return set(line.split(":", 1)[-1].split())
+
+
+def cpu_supported() -> bool:
+    """Whether this CPU has the features of the kernels (CPU_FLAGS)."""
+    flags = _cpu_flags()
     return all(f in flags for f in CPU_FLAGS)
+
+
+def library_name() -> str:
+    """The kernel library for this CPU: libseventy_cpu.so with AVX512_FLAGS, else libseventy_cpu_avx2.so."""
+    flags = _cpu_flags()
+    return "libseventy_cpu.so" if all(f in flags for f in AVX512_FLAGS) else "libseventy_cpu_avx2.so"
 
 
 def has_type(kind: str) -> bool:
@@ -75,7 +89,7 @@ def _library() -> ctypes.CDLL:
             from ._lib import lib
 
             kernels = lib()._name
-        path = str(Path(kernels).parent / "libseventy_cpu.so")
+        path = str(Path(kernels).parent / library_name())
     if not cpu_supported():
         raise RuntimeError("the CPU expert kernels need a CPU with " + ", ".join(CPU_FLAGS))
     handle = ctypes.CDLL(path)

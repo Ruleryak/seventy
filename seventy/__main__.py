@@ -305,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, with the "
-                          "GPU's numerics; one GPU, a CPU with AVX-512; Mistral 5 Nano)")
+                          "GPU's numerics; one GPU, a CPU with AVX2 or AVX-512; Mistral 5 Nano)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "
