@@ -6,6 +6,7 @@ seventy.ops.reference (apply_rotary, write_kv, paged_attention, sigmoid_gate); t
 
 from __future__ import annotations
 
+import math
 import os
 
 import torch
@@ -92,8 +93,13 @@ def prefill(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: 
             block_tables: torch.Tensor, query_start: list[int], query_start_t: torch.Tensor,
             context_lens_t: torch.Tensor, scale: float, k_scale: torch.Tensor | None = None,
             v_scale: torch.Tensor | None = None, gated: bool = True) -> torch.Tensor:
-    """Causal attention FP16 [T, hq * D] (times sigmoid(gate) when gated) of any step (64-token query tiles, one block
-    per tile and head)."""
+    """Causal attention FP16 [T, hq * D] (times sigmoid(gate) when gated) of any step: prefill_mma for heads of 128
+    values (SEVENTY_HD_PREFILL=wmma selects the earlier kernel: 64-token query tiles on WMMA, one block per tile and
+    head)."""
+    if q.shape[2] == PREFILL_MMA_HEAD_DIM and os.environ.get("SEVENTY_HD_PREFILL") != "wmma":
+        gate = (qkv, qkv.shape[1], 2 * q.shape[2], q.shape[2]) if gated else None
+        return prefill_mma(q, k_cache, v_cache, block_tables, query_start, query_start_t, context_lens_t, scale,
+                           k_scale, v_scale, gate)
     t, hq, d = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
     tiles = kernels.prefill_tiles(query_start, q.device)
@@ -104,6 +110,81 @@ def prefill(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: 
         qkv.shape[1], tiles.data_ptr(), tiles.shape[0], block_tables.data_ptr(), block_tables.shape[1],
         query_start_t.data_ptr(), context_lens_t.data_ptr(), block_size, hq, hkv, d, scale, int(gated),
         kernels._stream(q)))
+    return out
+
+
+PREFILL_MMA_HEAD_DIM = 128
+"""The head size of prefill_mma (csrc/attention_hd_prefill.cu)."""
+PREFILL_MMA_TOKENS = 128
+"""New tokens per query tile of prefill_mma (one block of 8 warps per tile, head and key split)."""
+PREFILL_MMA_MAX_SPLITS = 16
+"""Most key splits per query tile of prefill_mma."""
+
+
+def prefill_mma_splits(blocks: int, device) -> int:
+    """Key splits of prefill_mma for a step of `blocks` (query tile, head) blocks (one block per SM at a time). Fewer
+    blocks than two per SM: enough splits for two per SM (at most PREFILL_MMA_MAX_SPLITS). Else the splits of 1 to 4
+    whose last wave of blocks is fullest (a split costs one percent): the blocks of a long context take about the
+    same time, so a last wave of a few blocks leaves most SMs idle. The kernel uses fewer splits for short contexts
+    (at least 4 key tiles of 64 per split)."""
+    sms = kernels._sm_count(device)
+    if blocks < 2 * sms:
+        return max(1, min(PREFILL_MMA_MAX_SPLITS, -(-2 * sms // max(1, blocks))))
+
+    def worth(splits: int) -> float:
+        waves = blocks * splits / sms
+        return waves / math.ceil(waves) - 0.01 * (splits - 1)
+
+    return max(range(1, 5), key=worth)
+
+
+def prefill_mma(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, block_tables: torch.Tensor,
+                query_start: list[int], query_start_t: torch.Tensor, context_lens_t: torch.Tensor, scale: float,
+                k_scale: torch.Tensor | None = None, v_scale: torch.Tensor | None = None,
+                gate: tuple[torch.Tensor, int, int, int] | None = None, sink: torch.Tensor | None = None,
+                rel: torch.Tensor | None = None, proj_t: torch.Tensor | None = None,
+                splits: int | None = None) -> torch.Tensor:
+    """Causal attention FP16 [T, hq * 128] of the new tokens of a step (q FP16 [T, hq, 128]) over the paged caches
+    (csrc/attention_hd_prefill.cu): 128-token query tiles on mma.m8n8k4, one block of 8 warps per tile, head and key
+    split. gate: (tensor, row stride, head stride, first column) in elements, FP16; the output is the attention
+    times sigmoid(gate[t, first column + h * head stride + d]). sink: FP16 [T, hq] (any row stride, unit column
+    stride), one more unscaled logit per row with a zero value vector. rel FP32 [T, hq, 16] and proj_t FP32
+    [extent, 16]: the relative bias rel[t, h] . proj_t[d] of the distances d = p_t - p_j < extent (Inkling's global
+    layers). splits: default prefill_mma_splits."""
+    t, hq, d = q.shape
+    if d != PREFILL_MMA_HEAD_DIM:
+        raise ValueError(f"prefill_mma takes heads of {PREFILL_MMA_HEAD_DIM} values, not {d}")
+    hkv, block_size = k_cache.shape[2], k_cache.shape[1]
+    tiles = kernels.prefill_tiles(query_start, q.device, PREFILL_MMA_TOKENS)
+    if splits is None:
+        splits = prefill_mma_splits(tiles.shape[0] * hq, q.device)
+    out = torch.empty(t, hq * d, dtype=torch.float16, device=q.device)
+    ks, vs, kind = kernels._kv_args(k_cache, v_cache, k_scale, v_scale)
+    gate_ptr, gate_ld, gate_hs = None, 0, 0
+    if gate is not None:
+        g, gate_ld, gate_hs, first = gate
+        if not g.is_cuda or g.dtype != torch.float16:
+            raise ValueError("gate must be a CUDA float16 tensor")
+        gate_ptr = g.data_ptr() + 2 * first
+    sink_ptr, sink_ld = None, 0
+    if sink is not None:
+        if not sink.is_cuda or sink.dtype != torch.float16 or sink.stride(1) != 1:
+            raise ValueError("sink must be a CUDA float16 tensor with unit column stride")
+        sink_ptr, sink_ld = sink.data_ptr(), sink.stride(0)
+    rel_ptr, proj_ptr, extent = None, None, 0
+    if rel is not None:
+        kernels._expect(rel, "rel", torch.float32)
+        kernels._expect(proj_t, "proj_t", torch.float32)
+        if rel.shape != (t, hq, 16) or proj_t.shape[1] != 16:
+            raise ValueError("rel must be [T, hq, 16] and proj_t [extent, 16]")
+        rel_ptr, proj_ptr, extent = rel.data_ptr(), proj_t.data_ptr(), proj_t.shape[0]
+    need = lib().seventy_prefill_hd128_workspace(t, hq, splits)
+    ws = torch.empty(max(1, need // 4), dtype=torch.float32, device=q.device)
+    check("prefill_hd128", lib().seventy_prefill_hd128(
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), ks, vs, kind, gate_ptr, gate_ld,
+        gate_hs, sink_ptr, sink_ld, tiles.data_ptr(), tiles.shape[0], block_tables.data_ptr(), block_tables.shape[1],
+        query_start_t.data_ptr(), context_lens_t.data_ptr(), t, block_size, hq, hkv, scale, rel_ptr, proj_ptr, extent,
+        splits, ws.data_ptr(), ws.numel() * 4, kernels._stream(q)))
     return out
 
 

@@ -15,6 +15,7 @@ memory.probe_weights scales the measurement to all layers and to a share of expe
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import sys
@@ -23,6 +24,33 @@ from pathlib import Path
 import torch
 
 from .memory import PROBE_VERSION
+from .parallel import Parallel
+
+
+@contextlib.contextmanager
+def alone():
+    """Collectives of rank 0 built without the process group (the probe runs one process for tp ranks): all_gather
+    gives tp copies of this rank's tensor in one buffer of the real size, all_reduce gives the tensor itself. The
+    probe measures memory only, so the values do not matter. A drafter that gathers its vocabulary parts when it
+    loads (Inkling 2's DSpark drafter in mtp.safetensors) then loads in the probe as on rank 0 of the engine."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        yield
+        return
+
+    def gather(self, x):
+        x = x.contiguous()
+        out = x.repeat(self.size, *([1] * (x.dim() - 1))) if self.size > 1 else x.clone()
+        return out.view(self.size, *x.shape).unbind(0)
+
+    def reduce(self, x):
+        return x
+
+    kept = Parallel.all_gather, Parallel.all_reduce
+    Parallel.all_gather, Parallel.all_reduce = gather, reduce
+    try:
+        yield
+    finally:
+        Parallel.all_gather, Parallel.all_reduce = kept
 
 
 def _cuda_bytes(obj, seen: set) -> int:
@@ -85,6 +113,7 @@ def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: boo
     return model, torch.cuda.memory_allocated(dev) - start
 
 
+@alone()
 def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, device: str = "cuda:0") -> dict:
     """Rank 0's GPU bytes of model_path split over tp GPUs, measured by building the first k layers, up to one of each
     kind (layer_kind), with the engine's loader, without experts in host memory. A layer's bytes are what the
@@ -92,9 +121,10 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     a second build of 2k layers gives the allocated bytes of k layers, which the tensors of each kind divide. Returns
     base (embeddings, head and the other model parts), vision, mtp (the MTP layer as a drafter, when asked and
     present; for GGUF models also mtp_q2_0, with its experts in Q2_0 as --mtp-experts q2_0 stores them), per layer
-    kind its bytes, its routed experts' bytes and the routed experts per rank, and the count of each kind in the
-    model. For a GGUF model also the kind of each layer and, from the file headers, each layer's other tensors and
-    routed experts in bytes over those of the measured layer of its kind (other_scale, expert_scale)."""
+    kind its bytes, its routed experts' bytes (0 when the layer's experts cannot leave the GPU: an MLP whose
+    offloadable is False) and the routed experts per rank, and the count of each kind in the model. For a GGUF model
+    also the kind of each layer and, from the file headers, each layer's other tensors and routed experts in bytes
+    over those of the measured layer of its kind (other_scale, expert_scale)."""
     from .config import has_mtp, is_gguf_folder, load_config
     from .engine.engine import make_drafter
 
@@ -124,15 +154,19 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     for k, i in first.items():
         mlp = getattr(model.layers[i], "mlp", None)
         stacks = 0
-        if mlp is not None and getattr(mlp, "gguf", None) and getattr(mlp, "e1", None) is not None:
+        movable = mlp is not None and getattr(mlp, "e1", None) is not None and getattr(mlp, "offloadable", True)
+        if movable and getattr(mlp, "gguf", None):
             stacks = _cuda_bytes([w for w, *_ in mlp.gguf.values()], set())
+            stacks += _cuda_bytes([s for w, s in (("gate_up", mlp.gate_up), ("down", mlp.down)) if w not in mlp.gguf],
+                                  set())
             per_rank = mlp.e1 - mlp.e0
-        elif mlp is not None and getattr(mlp, "gate_up", None) is not None and getattr(mlp, "e1", None) is not None:
+        elif movable and getattr(mlp, "gate_up", None) is not None:
             stacks = _cuda_bytes((mlp.gate_up, mlp.down), set())
             per_rank = mlp.e1 - mlp.e0
         experts[k] = stacks
-        alpha[k] = sum(s.gemm.alpha.nbytes for s in (mlp.gate_up, mlp.down) if getattr(s, "gemm", None) is not None) \
-            if stacks and not getattr(mlp, "gguf", None) else 0
+        alpha[k] = sum(s.gemm.alpha.nbytes for w, s in (("gate_up", mlp.gate_up), ("down", mlp.down))
+                       if getattr(s, "gemm", None) is not None and w not in (getattr(mlp, "gguf", None) or {})) \
+            if stacks else 0
     if total_more is not None and sum(walked[layers:]):
         scale = (total_more - total) / sum(walked[layers:])
         per_kind = {k: int(v * scale) for k, v in per_kind.items()}

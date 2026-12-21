@@ -132,7 +132,7 @@ Object.assign(TIPS, {
     "The engine records the GPU work of a decoding step once and then replays it, which removes most of the CPU work for each token. Decoding is much faster with it.",
     "Turn it off only to look for a problem: the engine then starts a little sooner, but decodes much more slowly."],
   prefix: ["Prefix cache",
-    "Keeps the start of recent prompts, for example a system prompt, the earlier turns of a chat or an agent's list of tools. The next request that starts the same way skips reading that part again, so its reply starts much sooner.",
+    "Keeps recent prompts with their replies. A new request that starts with all of a saved prompt (for example the next turn of the same chat) skips reading that part again, so its reply starts much sooner. A new chat with the same system prompt but a different first message does not reuse it: the engine reads the whole prompt again.",
     "It keeps up to 3 more states for each stream in GPU memory. Turn it off for a bigger KV cache if every prompt is different."],
   model: ["Model", "The model to serve. The list has the models of this machine (Models page); a model that seventy cannot serve says why and cannot be chosen."],
   draft: ["Drafter", "A drafter guesses several tokens ahead; the model checks all the guesses in one step and keeps the ones that it agrees with, so a step can make several tokens. It never changes the answers.",
@@ -699,7 +699,8 @@ function planSource(p) {
   return p.measured ? "Measured on an earlier start." : p.weights_source === "probe" ? "Weights measured by a probe of the model on one GPU."
     : p.probe === "running" ? "Measuring the weights on one GPU (a few seconds to a minute)…"
       : p.probe === "waiting" ? "Weights estimated from the file sizes; the measurement waits for a chosen GPU that no other program uses."
-        : p.probe && p.probe.startsWith("failed") ? `Weights estimated from the file sizes (the probe ${p.probe}).` : "Weights estimated from the file sizes.";
+        : p.probe && p.probe.startsWith("failed: does not fit") ? `The memory check found that the model ${p.probe.slice(8).split(":")[0]}.`
+          : p.probe && p.probe.startsWith("failed") ? `Weights estimated from the file sizes (the probe ${p.probe}).` : "Weights estimated from the file sizes.";
 }
 function sideFacts(s, p) {
   const c = capacity(s, p), out = [];

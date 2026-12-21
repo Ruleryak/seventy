@@ -103,3 +103,68 @@ def test_replies_keep_the_tool_call_tags(minicpm5_path):
     assert setup.tokenizer.decode(ids, skip_special_tokens=True) == text
     d = setup.parser(False, TOOLS).feed(setup.tokenizer.decode(ids, skip_special_tokens=True), final=True)
     assert d.tool_calls and json.loads(d.tool_calls[0].arguments) == {"city": "Paris"}
+
+
+def test_the_reasoning_that_the_model_opens_itself_is_in_the_reply(minicpm5_path, tmp_path, monkeypatch):
+    """The templates of MiniCPM5-2B and -1B end the prompt without <think> when the request does not set
+    enable_thinking; the model then writes <think> itself. The whole reply and the stream give that text as
+    reasoning_content and the rest as content (the whole reply had no reasoning field before). /tokenize gives the
+    tokens of a plain-text prompt (MiniCPM5 has no start token, so only an empty text gives a count of 0) and of
+    messages."""
+    import shutil
+    import types
+
+    from fastapi.testclient import TestClient
+
+    from seventy.api import minicpm5_chat, server
+    from seventy.engine.engine import EngineConfig, RequestOutput
+
+    for name in ("tokenizer.json", "tokenizer_config.json", "config.json"):
+        shutil.copy(minicpm5_path / name, tmp_path / name)
+    (tmp_path / "chat_template.jinja").write_text(
+        "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}")
+    family = types.SimpleNamespace(chat=lambda path, cfg: minicpm5_chat.chat_setup(path), sampling_defaults={})
+    cfg = types.SimpleNamespace(image_token_id=None, video_token_id=None, vision_start_token_id=None,
+                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=200000))
+    monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
+    monkeypatch.setattr(server.families, "of", lambda c: family)
+    monkeypatch.setattr(server, "model_sampling", lambda path: {})
+    tok = minicpm5_chat.decoding_tokenizer(tmp_path / "tokenizer.json")
+    reply = tok.encode("<think>\nThe user asks for the capital.\n</think>\n\nParis.", add_special_tokens=False).ids
+
+    class StandIn:
+        def __init__(self, config):
+            self.info, self.stats, self.dead = {"vision": False}, {}, None
+
+        async def start(self):
+            pass
+
+        async def shutdown(self):
+            pass
+
+        async def abort(self, rid):
+            pass
+
+        async def generate(self, prompt, params, rid, images=None, arrival=None):
+            for i in range(0, len(reply), 2):
+                last = i + 2 >= len(reply)
+                yield RequestOutput(rid, reply[i : i + 2], last, "stop" if last else None,
+                                    prompt_tokens=len(prompt), output_tokens=min(i + 2, len(reply)))
+
+    monkeypatch.setattr(server, "EngineClient", StandIn)
+    config = server.ServerConfig(engine=EngineConfig(model=str(tmp_path), max_model_len=4096), served_model_name="m")
+    body = {"model": "m", "messages": [{"role": "user", "content": "Capital of France?"}]}
+    with TestClient(server.create_app(config)) as client:
+        msg = client.post("/v1/chat/completions", json=body).json()["choices"][0]["message"]
+        assert msg["reasoning_content"] == "The user asks for the capital.\n" and msg["content"] == "Paris."
+        r = client.post("/v1/chat/completions", json={**body, "stream": True})
+        deltas = [json.loads(line[6:])["choices"][0]["delta"] for line in r.text.splitlines()
+                  if line.startswith("data: {")]
+        assert "".join(d.get("reasoning_content", "") for d in deltas) == "The user asks for the capital.\n"
+        assert "".join(d.get("content") or "" for d in deltas) == "Paris."
+        text = "The quick brown fox jumps over the lazy dog. " * 120
+        got = client.post("/tokenize", json={"model": "m", "prompt": text}).json()
+        assert got["count"] == len(tok.encode(text, add_special_tokens=False).ids) > 1000
+        assert client.post("/tokenize", json={"model": "m", "prompt": ""}).json()["count"] == 0
+        assert client.post("/tokenize", json={"model": "m", "messages": body["messages"]}).json()["count"] > 5

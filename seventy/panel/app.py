@@ -43,6 +43,10 @@ PLAN_REUSE = 15.0
 probes and profiles stay the same: the Start page asks again at each click."""
 HUB_REQUESTS = 2
 """Hub checks and searches that run at the same time at most (the others wait)."""
+HUB_URL = "https://huggingface.co"
+"""The public Hugging Face Hub: the address of the download source "huggingface"."""
+DOWNLOAD_SOURCES = ("huggingface", "custom")
+"""The download sources of the Settings page: the public Hub, or a custom mirror at the address hf_endpoint."""
 
 
 def default_home() -> Path:
@@ -53,8 +57,8 @@ def default_home() -> Path:
 
 
 class Prefs:
-    DEFAULTS = {"hf_endpoint": "", "model_dirs": [], "instance_name": "", "autostart": True, "auto_restart": True,
-                "last_settings": None}
+    DEFAULTS = {"hf_endpoint": "", "download_source": None, "model_dirs": [], "instance_name": "", "autostart": True,
+                "auto_restart": True, "last_settings": None}
 
     def __init__(self, home: Path):
         self.path = home / "prefs.json"
@@ -73,6 +77,45 @@ class Prefs:
             data.update({k: v for k, v in changes.items() if k in self.DEFAULTS})
             self.path.write_text(json.dumps(data, indent=1))
             return data
+
+
+def download_source(p: dict) -> tuple[str, str]:
+    """(source, address) of the panel settings p: the download source (one of DOWNLOAD_SOURCES) and the address of
+    the custom mirror (the saved hf_endpoint, else the HF_ENDPOINT variable, else ""). Settings of 1.10 and 2.0 have
+    no download_source: a saved hf_endpoint or a set HF_ENDPOINT then gives "custom", as these versions used it."""
+    address = p.get("hf_endpoint") or os.environ.get("HF_ENDPOINT") or ""
+    source = p.get("download_source")
+    if source not in DOWNLOAD_SOURCES:
+        source = "custom" if address else "huggingface"
+    return source, address
+
+
+def download_endpoint(p: dict) -> str:
+    """The address that Hub checks, searches and downloads use with the panel settings p: the custom mirror's
+    address, or HUB_URL (also when HF_ENDPOINT is set and the settings choose Hugging Face)."""
+    source, address = download_source(p)
+    return address if source == "custom" and address else HUB_URL
+
+
+def prefs_view(p: dict) -> dict:
+    """The panel settings p as the Settings page shows them: download_source and hf_endpoint from download_source."""
+    source, address = download_source(p)
+    return {**p, "download_source": source, "hf_endpoint": address}
+
+
+def checked_source(body: dict, p: dict) -> None:
+    """Raises HTTPException 400 when body (a change of the settings p) chooses a download source that is not one of
+    DOWNLOAD_SOURCES, or a custom mirror without an http or https address."""
+    if "download_source" not in body and "hf_endpoint" not in body:
+        return
+    source = body.get("download_source", p.get("download_source"))
+    if source is not None and source not in DOWNLOAD_SOURCES:
+        raise HTTPException(400, f"the download source must be one of {', '.join(DOWNLOAD_SOURCES)}")
+    address = str(body.get("hf_endpoint", p.get("hf_endpoint")) or "").strip()
+    if source == "custom" and not address:
+        raise HTTPException(400, "enter the address of the custom mirror")
+    if address and not address.startswith(("http://", "https://")) or " " in address:
+        raise HTTPException(400, "the address of the mirror starts with http:// or https://")
 
 
 def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool = False) -> FastAPI:
@@ -186,7 +229,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 "last_good": good.public() if good else None, "last_settings": p["last_settings"],
                 "engine": dict(engine_info) if st.state == "ready" else None, "token_required": need_token,
                 "network": host not in ("127.0.0.1", "localhost", "::1"),
-                "hf_endpoint_env": os.environ.get("HF_ENDPOINT") or None}
+                "hf_endpoint_env": os.environ.get("HF_ENDPOINT") or None,
+                "download_source": download_source(p)[0], "download_endpoint": download_endpoint(p)}
 
     @app.get("/api/inventory")
     async def inventory():
@@ -223,10 +267,12 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.get("/api/catalog")
     async def catalog():
         found = await asyncio.to_thread(recent_scan)
-        gpus = (await asyncio.to_thread(hardware.inventory)).gpus
+        inv = await asyncio.to_thread(hardware.inventory)
+        gpus = inv.gpus
         return {"tabs": list(models.CATALOG_TABS),
                 "entries": await asyncio.to_thread(models.recommended, found, downloads.gguf_dir,
-                                                   min((g.memory_total for g in gpus), default=0), len(gpus))}
+                                                   min((g.memory_total for g in gpus), default=0), len(gpus),
+                                                   inv.ram_available)}
 
     @app.post("/api/models/plans")
     async def model_plans(body: dict):
@@ -243,8 +289,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                                       for n in range(1, min(8, len(inv.gpus)) + 1)]}
             else:
                 draft = m.details.get("default_drafter")
-                out[path] = {"draft_model": draft, "rows": await asyncio.to_thread(
-                    planner.count_plans, path, draft, inv, profiles, probes)}
+                rows = await asyncio.to_thread(planner.count_plans, path, draft, inv, profiles, probes)
+                out[path] = {"draft_model": draft, "rows": rows, "host": planner.host_fit(rows, inv.ram_available)}
         return out
 
     @app.post("/api/guided")
@@ -317,22 +363,21 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         not answer the search (a mirror) gives error and unsupported, never an exception and never a retry."""
         endpoint, hf_token = hub_access({})
         if public:
-            endpoint = None
-        shown = endpoint or "https://huggingface.co"
+            endpoint = HUB_URL
         try:
             async with hub_gate:
                 results = await asyncio.to_thread(models.hub_search, q, endpoint, hf_token, limit, sort)
         except json.JSONDecodeError as e:
-            return {"endpoint": shown, "results": [], "unsupported": True, "public": endpoint is None,
+            return {"endpoint": endpoint, "results": [], "unsupported": True, "public": endpoint == HUB_URL,
                     "error": "this download source does not support search", "detail": models.hub_error(e)}
         except ValueError as e:
             raise HTTPException(400, str(e))
         except Exception as e:
             unsupported = models.search_unsupported(e)
-            return {"endpoint": shown, "results": [], "unsupported": unsupported, "public": endpoint is None,
+            return {"endpoint": endpoint, "results": [], "unsupported": unsupported, "public": endpoint == HUB_URL,
                     "error": "this download source does not support search" if unsupported else models.hub_error(e),
                     "detail": models.hub_error(e)}
-        return {"endpoint": shown, "results": results, "public": endpoint is None}
+        return {"endpoint": endpoint, "results": results, "public": endpoint == HUB_URL}
 
     @app.post("/api/models/check-folder")
     async def model_check_folder(body: dict):
@@ -353,8 +398,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                                             min((g.memory_total for g in gpus), default=0), len(gpus)))
 
     def hub_access(body: dict) -> tuple[str | None, str | None]:
-        p = prefs.load()
-        return (body.get("endpoint") or p["hf_endpoint"] or os.environ.get("HF_ENDPOINT") or None,
+        return (body.get("endpoint") or download_endpoint(prefs.load()),
                 body.get("token") or os.environ.get("HF_TOKEN"))
 
     checking: dict[str, dict] = {}
@@ -497,13 +541,16 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.post("/api/prefs")
     async def set_prefs(body: dict):
+        checked_source(body, prefs.load())
+        if "hf_endpoint" in body:
+            body = {**body, "hf_endpoint": str(body["hf_endpoint"] or "").strip()}
         data = prefs.update(**body)
         sup.auto_restart = bool(data["auto_restart"])
-        return data
+        return prefs_view(data)
 
     @app.get("/api/prefs")
     async def get_prefs():
-        return prefs.load()
+        return prefs_view(prefs.load())
 
     @app.post("/api/api_key")
     async def new_api_key():

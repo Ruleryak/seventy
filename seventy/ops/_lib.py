@@ -239,6 +239,13 @@ SIGNATURES = {
     "seventy_fp8_block_gemm_add": (_I32, [_P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _I32, _I32, _P,
                                           _I64, _P, _P, _I32, _F32, _I32, _P]),
     "seventy_fp8_block_gemm_group": (_I32, [_I32, _P, _P, _P, _I32, _I32, _I32, _P]),
+    "seventy_dsa_select_sampled": (_I32, [_P, _I32, _P, _I64, _P, _P, _P, _I32, _P, _P, _P, _P, _P, _P, _I32, _P,
+                                          _P, _I32, _I32, _I32, _I32, _I32, _I32, _I32, _P]),
+    "seventy_dsa_attention_narrow": (_I32, [_P, _P, _P, _P, _P, _P, _P, _I32, _P, _I32, _P, _I32, _I32, _I32, _I32,
+                                            _I32, _F32, _P]),
+    "seventy_prefill_hd128_workspace": (_I64, [_I32, _I32, _I32]),
+    "seventy_prefill_hd128": (_I32, [_P, _P, _P, _P, _P, _P, _I32, _P, _I32, _I32, _P, _I32, _P, _I32, _P, _I32,
+                                     _P, _P, _I32, _I32, _I32, _I32, _F32, _P, _P, _I32, _I32, _P, _I64, _P]),
 }
 
 

@@ -1,6 +1,9 @@
 """The DSpark drafter of Inkling 2 models: mtp.safetensors beside the model (mtp_config in config.json), for example
-in thinkingmachines/Inkling-2-Mini. Ported from Mistral's vLLM fork (Apache-2.0, vllm/models/inkling2/nvidia/dspark.py,
-vllm/models/inkling2/speculator.py and nvidia/ops/dspark.py); the method is DeepSeek's DSpark (arXiv 2607.05147).
+in thinkingmachines/Inkling-2-Mini, or llama.cpp's GGUF file of it beside a GGUF model (unsloth's
+dspark-Inkling-2-Mini-*.gguf, seventy/gguf_drafter.py InklingDraftGGUF: the same weights; the folded Markov head
+comes from the file, computed with the original model's head). Ported from Mistral's vLLM fork (Apache-2.0,
+vllm/models/inkling2/nvidia/dspark.py, vllm/models/inkling2/speculator.py and nvidia/ops/dspark.py); the method is
+DeepSeek's DSpark (arXiv 2607.05147).
 
 Target features: for every token that the target processes, the partial block sums at the inputs of the layer visits
 5, 23 and 41 and the final-normed hidden state (target_layer_ids 5, 23, 41, 48; Inkling2TextModel.forward captures
@@ -152,37 +155,60 @@ class Inkling2Drafter:
         self.cfg = cfg = Inkling2DraftConfig.load(path, drafts)
         self.target, self.par, self.device, self.dtype = target, par, torch.device(device), dtype
         file = Path(path) / MTP_FILE
-        from safetensors import safe_open
+        if file.is_file():
+            from safetensors import safe_open
 
-        class _File:
-            def __init__(self, handle):
-                self.handle = handle
+            class _File:
+                def __init__(self, handle):
+                    self.handle = handle
 
-            def tensor(self, name):
-                return self.handle.get_tensor(name)
+                def tensor(self, name):
+                    return self.handle.get_tensor(name)
 
-        with safe_open(file, framework="pt") as handle:
-            src = _File(handle)
-            self.layers = [DraftLayer(cfg, src, i, dtype, device) for i in range(cfg.layers)]
-            self.norm = src.tensor("norm.weight").float().to(device)
-            self.mask_embed = src.tensor("mask_embed").float().to(device)
-            self.alpha = torch.softmax(src.tensor("fuse_weight").float(), dim=-1).to(device)
-            self.markov_norm = src.tensor("markov_head.dflare_norm.weight").float().to(device)
-            self.w1 = to_device(_to_dtype(src.tensor("markov_head.markov_w1.weight"), dtype), device)
-            rnn = src.tensor("markov_head.rnn_proj.weight").float()
-            r = cfg.markov_rank
-            self.rnn_step = rnn[:, : 2 * r].to(device)
-            self.rnn_ctx = to_device(_to_dtype(rnn[:, 2 * r :], dtype), device)
-            self.rnn_bias = src.tensor("markov_head.rnn_proj.bias").float().to(device)
-            hidden_out = src.tensor("markov_head.hidden_out.weight").double()
-            hidden_bias = src.tensor("markov_head.hidden_out.bias").double()
-        self.fold_w, self.fold_b = self._fold(hidden_out, hidden_bias)
+            with safe_open(file, framework="pt") as handle:
+                src = _File(handle)
+                self._load(src, torch.softmax(src.tensor("fuse_weight").float(), dim=-1))
+                hidden_out = src.tensor("markov_head.hidden_out.weight").double()
+                hidden_bias = src.tensor("markov_head.hidden_out.bias").double()
+            self.fold_w, self.fold_b = self._fold(hidden_out, hidden_bias)
+        else:
+            from ..gguf_drafter import InklingDraftGGUF
+
+            src = InklingDraftGGUF(path)
+            self._load(src, src.alpha())
+            self.fold_w, self.fold_b = self._gguf_fold(*src.fold())
         half = cfg.head_dim // 2
         self.inv_freq = (1.0 / (cfg.rope_theta ** (torch.arange(0, half, dtype=torch.float64) * 2 / cfg.head_dim))
                          ).float().to(device)
         self.k_ring = self.v_ring = self.f_rnn = None
         if num_slots:
             self.allocate(num_slots)
+
+    def _load(self, src, alpha: torch.Tensor) -> None:
+        """The drafter's weights from src (tensor() under the names of mtp.safetensors); alpha:
+        softmax(fuse_weight)."""
+        cfg, dtype, device = self.cfg, self.dtype, self.device
+        self.layers = [DraftLayer(cfg, src, i, dtype, device) for i in range(cfg.layers)]
+        self.norm = src.tensor("norm.weight").float().to(device)
+        self.mask_embed = src.tensor("mask_embed").float().to(device)
+        self.alpha = alpha.to(device)
+        self.markov_norm = src.tensor("markov_head.dflare_norm.weight").float().to(device)
+        self.w1 = to_device(_to_dtype(src.tensor("markov_head.markov_w1.weight"), dtype), device)
+        rnn = src.tensor("markov_head.rnn_proj.weight").float()
+        r = cfg.markov_rank
+        self.rnn_step = rnn[:, : 2 * r].to(device)
+        self.rnn_ctx = to_device(_to_dtype(rnn[:, 2 * r :], dtype), device)
+        self.rnn_bias = src.tensor("markov_head.rnn_proj.bias").float().to(device)
+
+    def _gguf_fold(self, w: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """fold_w and fold_b from the folded tensors of a GGUF drafter (gguf_drafter.InklingDraftGGUF.fold: the
+        unpadded vocabulary), with zero rows for the padded tokens of the target head (never candidates)."""
+        rows = sum(stop - start for start, stop in self.target.vocab_parts)
+        fold_w = torch.zeros(rows, w.shape[1], dtype=self.dtype, device=self.device)
+        fold_b = torch.zeros(rows, dtype=torch.float32, device=self.device)
+        fold_w[: w.shape[0]] = w.to(self.device, self.dtype)
+        fold_b[: b.shape[0]] = b.to(self.device)
+        return fold_w, fold_b
 
     def _fold(self, hidden_out: torch.Tensor, hidden_bias: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The target's output head times hidden_out ([vocabulary, r], in the model dtype) and times its bias (FP32

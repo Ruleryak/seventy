@@ -23,7 +23,7 @@ import threading
 from pathlib import Path
 
 from .. import families, memory
-from ..config import UnsupportedModel, has_mtp, kernel_problems, load_config
+from ..config import UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config
 from .hardware import Inventory, gpu_set_problems, nvlink_full
 from .supervisor import Settings
 
@@ -136,8 +136,7 @@ class Probes:
                                capture_output=True, text=True, timeout=900)
             lines = [ln for ln in r.stdout.splitlines() if ln.startswith("{")]
             if r.returncode or not lines:
-                tail = (r.stderr.strip().splitlines() or ["no output"])[-1]
-                raise RuntimeError(tail[:300])
+                raise RuntimeError(probe_failure(r.stderr, tp))
             result = json.loads(lines[-1])
             with self.lock:
                 data = self.load()
@@ -147,6 +146,14 @@ class Probes:
             self.failed[k] = str(e)
         finally:
             self.running.discard(k)
+
+
+def probe_failure(stderr: str, tp: int) -> str:
+    """The reason of a failed probe in plain words, from its error output: "does not fit on N GPUs" when the GPU ran
+    out of memory (the share of one GPU of tp does not fit in one GPU), else the last line of the output."""
+    if "OutOfMemoryError" in stderr or "CUDA out of memory" in stderr:
+        return f"does not fit on {tp} GPU{'s' if tp > 1 else ''}: one GPU's share is more than its memory"
+    return (stderr.strip().splitlines() or ["no output"])[-1][:300]
 
 
 def reserve_settings(s: Settings) -> list:
@@ -163,7 +170,8 @@ def reserve_for(s: Settings, cfg, tp: int, drafter, measured: dict | None) -> in
     if measured and measured.get("reserve") and measured.get("reserve_for") == reserve_settings(s):
         return int(measured["reserve"])
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
-                                      dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs)
+                                      dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs,
+                                      gguf=is_gguf_folder(s.model))
 
 
 def captures(s: Settings, cfg, drafter) -> bool:
@@ -250,6 +258,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                 weights -= memory.vision_bytes(s.model, families.of(cfg).vision_prefixes) // tp
             if mtp:
                 weights += memory.own_drafter_bytes(s.model) // (1 if families.of(cfg).own_drafter_whole else tp)
+                weights += families.of(cfg).gguf_mtp_bytes(s.model) // tp
         if s.draft_model and not mtp:
             weights += memory.checkpoint_bytes(s.draft_model) // tp
         weights += memory.loop_adapter_bytes(cfg)
@@ -263,8 +272,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     entries = memory.prefix_entries(s.max_num_seqs, s.prefix_cache, s.cache_entries, room, per_slot,
                                     s.host_cache_gib != 0, -(-min(max_len, 1024) // 16) * per_block)
     slots = s.max_num_seqs + entries
+    token_bytes = families.of(cfg).mtp_token_bytes(cfg, tp) if mtp else 0
     p = memory.plan(cfg, gpu_bytes, weights + overhead, tp, slots, 16, s.kv_cache_dtype, s.gpu_memory_utilization,
-                    reserve, drafter, max_len, int(mtp), rings)
+                    reserve, drafter, max_len, int(mtp), rings, token_bytes)
     out.update({
         "ok": p.blocks * 16 >= min(max_len, 1024),
         "measured": bool(measured),
@@ -296,8 +306,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     mode = memory.ngram_mode(s.ngram_table, table, inv.ram_available or None) if table else None
     if mode not in (None, "preload"):
         table = 0
+    tier_min = memory.host_tier_minimum(per_slot, per_block, tp) if s.prefix_cache and s.host_cache_gib != 0 else 0
     out.update({"host_table": table, "host_experts": host_experts, "host_cache": host_cache,
-                "ram_available": inv.ram_available, "ngram_mode": mode})
+                "host_tier_min": tier_min, "ram_available": inv.ram_available, "ngram_mode": mode})
     if inv.ram_available and table + host_experts > inv.ram_available - (4 << 30):
         errors.append(f"host memory: the n-gram tables and the experts in host memory need "
                       f"{(table + host_experts) / 2**30:.1f} GiB, but {inv.ram_available / 2**30:.1f} GiB is free; "
@@ -305,7 +316,17 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     elif inv.ram_available and table + host_experts + host_cache > inv.ram_available - (4 << 30):
         errors.append(f"host memory: the prefix cache in host memory ({host_cache / 2**30:.1f} GiB) and the rest "
                       f"need more than the {inv.ram_available / 2**30:.1f} GiB that is free; give it less")
-    if not out["ok"]:
+    budget = int(gpu_bytes * s.gpu_memory_utilization)
+    if not out["ok"] and weights + overhead + reserve >= budget:
+        more = " or keep a larger share of the experts in host memory" if memory.can_offload(cfg, s.model) else ""
+        errors.append(f"the model does not fit on {tp} GPU{'s' if tp > 1 else ''}: its weights take "
+                      f"{weights / 2**30:.1f} GiB of each GPU's {budget / 2**30:.1f} GiB, and a start needs "
+                      f"{(overhead + reserve) / 2**30:.1f} GiB more; use more GPUs{more}")
+    elif out["probe"].startswith("failed: does not fit") and not offload:
+        more = " or keep a share of the experts in host memory" if memory.can_offload(cfg, s.model) else ""
+        errors.append(f"the memory check found that the model {out['probe'][len('failed: '):].split(':')[0]}; use "
+                      f"more GPUs{more}")
+    elif not out["ok"]:
         more = ", more experts in host memory" if memory.can_offload(cfg, s.model) else ""
         errors.append(f"the GPUs have no room left for a KV cache with these settings; use fewer streams, fewer "
                       f"prompt tokens per step, no prefix cache{more}, or more GPUs")
@@ -320,7 +341,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                         "or more GPUs to keep it")
     if s.activation_reserve is not None:
         need = memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
-                                          dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs)
+                                          dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs,
+                                          gguf=is_gguf_folder(s.model))
         if reserve < need:
             warnings.append(f"the activation reserve set by hand ({reserve / 2**30:.2f} GiB) is less than the "
                             f"{need / 2**30:.2f} GiB that these settings need by estimate; a full prompt step or "
@@ -339,7 +361,11 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
 
 OFFLOAD_TRIES = (0.25, 0.5)
 """The shares of experts in host memory that count_plans tries for a GPU count whose memory does not hold a model
-whose experts can stay in host memory."""
+whose experts can stay in host memory, or holds it with a tiny KV cache (TINY_KV_TOKENS)."""
+TINY_KV_TOKENS = 65536
+"""A KV cache of fewer tokens than this (less than one long agent conversation) counts as tiny: count_plans and the
+catalog rows then show the first share of OFFLOAD_TRIES that gives at least this many tokens, when there is one (the
+engine refuses some of these starts, for example Mistral 5 Nano GGUF with MTP on four 16 GB GPUs)."""
 
 
 def count_gpus(inv: Inventory, n: int) -> list[int]:
@@ -378,22 +404,24 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
         p = plan(s, inv, profiles, probes)
         row = {"gpus": n, "tokens": p.get("kv_tokens"), "max_len": p.get("max_model_len"),
                "source": p.get("weights_source"), "offload": 0.0}
-        if not _fits(p) and memory.can_offload(cfg, model) and not s.expert_offload:
+        plain = p.get("kv_tokens") if _fits(p) else None
+        if (plain is None or plain < TINY_KV_TOKENS) and memory.can_offload(cfg, model) and not s.expert_offload:
             for share in OFFLOAD_TRIES:
                 s.expert_offload = share
                 tried = plan(s, inv, profiles, probes)
-                if _fits(tried):
+                if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS):
                     p = tried
                     row.update(tokens=tried.get("kv_tokens"), offload=share, source=tried.get("weights_source"))
                     break
         if not _fits(p):
             errors = p.get("errors") or []
-            room = any("no room left" in e for e in errors)
+            room = any("no room left" in e or "does not fit on" in e for e in errors)
             row.update(state="no", tokens=None, note="the weights leave no room for conversations" if room or not errors
                        else errors[0])
         elif row["offload"]:
             row.update(state="ram", note=f"with {row['offload']:.0%} of the experts in host memory "
-                                         f"({p.get('host_experts', 0) / 2**30:.0f} GiB)")
+                                         f"({p.get('host_experts', 0) / 2**30:.0f} GiB)" +
+                       (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
         elif p["kv_tokens"] < p["max_model_len"]:
             row.update(state="tight", note=f"less than one request at the full context ({p['max_model_len']:,} "
                                            f"tokens)")
@@ -402,8 +430,41 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
         if row["state"] in ("yes", "tight") and host_table and p.get("ngram_mode") == "preload":
             row["note"] = ((row.get("note") or "") + ("; " if row.get("note") else "") +
                            f"its n-gram tables take {host_table / 2**30:.0f} GiB of host memory")
+        if row["state"] != "no":
+            row["host_parts"] = {"tables": host_table, "experts": int(p.get("host_experts") or 0),
+                                 "prefix_cache": int(p.get("host_tier_min") or 0)}
+            row["host"] = sum(row["host_parts"].values())
         out.append(row)
     return out
+
+
+HOST_SPARE = 4 << 30
+"""Host memory that a plan leaves free for the system and the engine's processes (the plan's host-memory check)."""
+HOST_EASY_SHARE = 0.5
+"""The share of the free host memory up to which the host-memory column of the Models page says fits (more: tight;
+more than the free memory less HOST_SPARE: no). Up to this share the n-gram tables load into memory
+(memory.NGRAM_PRELOAD_SHARE), and the prefix cache in host memory keeps room."""
+
+
+def host_fit(rows: list[dict], ram_available: int) -> dict | None:
+    """The host-memory column of the Models page for the rows of one build (count_plans or models.catalog_rows):
+    least and most, the host memory that the GPU counts which run the build need (row host: n-gram tables, experts
+    in host memory, the smallest host tier of the prefix cache), state ("yes", "tight" or "no") of the least against
+    ram_available, and the rows (gpus, host, host_parts). None when no count runs the build."""
+    runs = [{"gpus": r["gpus"], "host": r["host"], "host_parts": r.get("host_parts") or {}} for r in rows
+            if r.get("state") in ("yes", "tight", "ram") and r.get("host") is not None]
+    if not runs:
+        return None
+    least, most = min(r["host"] for r in runs), max(r["host"] for r in runs)
+    if not ram_available:
+        state = None
+    elif least > ram_available - HOST_SPARE:
+        state = "no"
+    elif least > ram_available * HOST_EASY_SHARE:
+        state = "tight"
+    else:
+        state = "yes"
+    return {"least": least, "most": most, "state": state, "ram_available": ram_available, "rows": runs}
 
 
 def _fits(p: dict) -> bool:

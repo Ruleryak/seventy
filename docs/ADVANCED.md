@@ -37,7 +37,7 @@ Create the environment and install the release:
 ```bash
 uv venv --python 3.12 ~/seventy-env &&
 uv pip install --python ~/seventy-env --torch-backend=cu129 \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl"
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
 ```
 
 All examples use the executables in `~/seventy-env`. You do not need to activate the environment.
@@ -49,7 +49,7 @@ Use this instead of uv:
 ```bash
 python3.12 -m venv ~/seventy-env &&
 ~/seventy-env/bin/python -m pip install \
-  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl" \
+  "seventy @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl" \
   --extra-index-url https://download.pytorch.org/whl/cu129
 ```
 
@@ -61,7 +61,7 @@ python3.12 -m venv ~/seventy-env &&
 
 This shows the GPUs, the driver and the kernel library. Fix any error that it shows before you start the engine.
 
-The commands above install version **2.0.0** with the library versions that were tested with it. To update, run the
+The commands above install version **2.0.1** with the library versions that were tested with it. To update, run the
 install command again with the wheel URL of the new release.
 
 ## Start with the control panel
@@ -170,6 +170,53 @@ KV cache:
 The GGUF files of `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M, see [docs/MOE.md](MOE.md)) run on two 16 GB GPUs
 with their MTP layer as the drafter.
 
+MiniCPM5, Inkling 2 Mini and Mistral 5 Nano are tested on four Tesla V100-PCIE-16GB GPUs (no NVLink). These starts
+run (KV tokens on each GPU; DSpark: the drafter of the model; the GGUF model folders as in [docs/MOE.md](MOE.md)):
+
+| Model | Build | GPUs | Options | KV tokens |
+|---|---|---|---|---:|
+| MiniCPM5-1B | GGUF Q8_0 | 1 | none | 1,147,472 |
+| MiniCPM5-2B | GGUF Q8_0 | 1 | DSpark | 497,840 |
+| MiniCPM5-15B-A2.5B | GGUF Q4_K_M | 1 | DSpark | 219,616 |
+| MiniCPM5-15B-A2.5B | GGUF Q4_K_M | 2 | DSpark | 1,149,456 |
+| MiniCPM5-15B-A2.5B | GGUF Q8_0 | 2 | DSpark | 678,224 |
+| MiniCPM5-15B-A2.5B | GGUF Q8_0 | 1 | DSpark, `--expert-offload 0.5` (about 20 tokens per second) | 205,056 |
+| MiniCPM5-15B-A2.5B | BF16 | 3 or 4 | DSpark | 484,032 or 847,392 |
+| Inkling 2 Mini | NVFP4 | 2 | `--max-num-seqs 2` | 56,112 |
+| Inkling 2 Mini | NVFP4 | 2 | DFlash2, `--max-num-seqs 2 --prefill-budget 4096` | 63,616 |
+| Inkling 2 Mini | NVFP4 | 4 | DFlash2 | 1,057,328 |
+| Inkling 2 Mini | unsloth UD-Q4_K_XL, `mmproj-BF16.gguf` | 2 | DFlash2, `--max-num-seqs 2` | 181,376 |
+| Inkling 2 Mini | ggml-org NVFP4 GGUF, its own `mmproj-Inkling-2-Mini-BF16.gguf` | 2 | none | 177,712 |
+| Mistral 5 Nano | ggml-org MXFP4 GGUF | 4 | `--draft-model mtp --expert-offload 0.25` | 150,016 |
+| Mistral 5 Nano | Mistral's checkpoint | 4 | `--draft-model mtp --expert-offload 0.5` | 500,816 |
+
+For example, Inkling 2 Mini on two 16 GB GPUs:
+
+```bash
+~/seventy-env/bin/seventy engine \
+  --model thinkingmachines/Inkling-2-Mini \
+  --gpus 0,1 \
+  --max-num-seqs 2
+```
+
+Mistral 5 Nano on four 16 GB GPUs:
+
+```bash
+~/seventy-env/bin/seventy engine \
+  --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --gpus 0,1,2,3 \
+  --draft-model mtp \
+  --expert-offload 0.5
+```
+
+- With 8 streams (the default), Inkling 2 Mini on two 16 GB GPUs keeps only about 5,500 KV tokens (NVFP4). The engine
+  prints a warning that names `--max-num-seqs`.
+- A start that does not fit stops before it serves, with a message that names the options to change. For example:
+  MiniCPM5 Q8_0 with DSpark on one GPU, BF16 with DSpark on two GPUs.
+- Without NVLink, each all-reduce crosses PCIe, so more GPUs can decode slower. MiniCPM5 Q4_K_M with DSpark and 4
+  streams gives 934 tokens per second on 2 GPUs, 492 on 3 and 435 on 4. Use the fewest GPUs that hold the model and
+  the KV cache that you need.
+
 ### Three GPUs
 
 The 27B model has 4 KV heads, so on 3 GPUs each GPU keeps 2 of them. The results:
@@ -178,7 +225,8 @@ The 27B model has 4 KV heads, so on 3 GPUs each GPU keeps 2 of them. The results
 - Decoding is faster than on 2 GPUs and slower than on 4 GPUs.
 - At long context, the gain over 2 GPUs is small.
 
-Inkling 2 Mini does not run on 3 GPUs: its 8 KV heads do not split over 3. Use 1, 2 or 4 GPUs.
+Inkling 2 Mini has 8 KV heads. On 3 GPUs, the GPUs keep 3, 3 and 2 of them, each with its 3 query heads. Decoding
+is faster than on 2 GPUs and slower than on 4 GPUs ([speeds](MOE.md#dflash2-or-dspark)).
 
 ### One GPU
 
@@ -204,7 +252,7 @@ your settings.
 | `--max-num-seqs` | `8` | The requests that run at the same time (streams). Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
 | `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
-| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts, except Inkling 2 Mini: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
+| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
 | `--expert-profile` | the model's built-in profile | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
 | `--activation-reserve` | measured at start | GPU memory (GiB) kept free for activations and CUDA graphs. The log shows the measured value (`keeping ... GiB free on each GPU`). A smaller `--prefill-budget` or `--max-image-pixels`, or `--no-vision`, makes it smaller. |
@@ -216,7 +264,7 @@ your settings.
 | `--dense-q8` | off | Keeps the dense BF16 and FP16 weights (and a BF16 output head) in 8-bit blocks (Q8_0). This halves their GPU memory, which goes to the KV cache, and decodes one or a few streams faster. The output can change a little. Example: `RadixArk/Qwen4-35B-A3B-NVFP4` on one 32 GB GPU without a drafter has 455,000 KV tokens without it and 606,000 with it. Mistral 5 Nano: see [docs/MOE.md](MOE.md#mistral-5-nano). |
 | `--gguf-int8` | off | GGUF models: multiplies the weights with activations rounded to 8 bits, as llama.cpp does. Faster on some shapes; the output can change a little. |
 | `--host-cache-gib` | a quarter of the free RAM | Host memory (GiB, all GPUs together) for prefix-cache entries that leave the GPUs and for requests that wait for memory. A conversation that comes back is copied back to the GPUs instead of read again. `0` turns it off. The engine locks this memory while it runs. Under a memory limit (cgroup v1 or v2, for example a container's), the free RAM is the part of the limit that is not in use. |
-| `--no-prefix-cache` | the prefix cache is on | Stops the reuse of earlier prompt text (a system prompt, earlier turns of a chat). This frees the extra states of the prefix cache, but repeated prompt text is read again. |
+| `--no-prefix-cache` | the prefix cache is on | Stops the reuse of earlier prompts. The prefix cache reuses a saved prompt only when a new prompt starts with all of it, for example the next turn of the same chat. A new chat with the same system prompt and a different first message does not reuse it: the engine computes the whole prompt again. This option frees the extra states of the prefix cache. |
 | `--prefill-budget` | `8192` | The prompt tokens in one engine step. A smaller value needs less activation memory and reads long prompts more slowly. |
 | `--no-cuda-graphs` | CUDA graphs are on | Runs without CUDA graphs. Decoding is slower. Use it only to find a problem. |
 | `--no-vision` | the vision tower is on | Does not load the vision tower. The engine reads text only and refuses images and videos. The vision weights' memory goes to the KV cache (divided over the GPUs: about 0.9 GiB for the 27B model, 3.3 GB for Mistral 5 Nano and 0.64 GB for Inkling 2 Mini). |
@@ -343,6 +391,8 @@ with a `data:` URL (base64) or an `http(s):` URL. The engine fetches `http(s):` 
 - Each image adds time before the first token, compared with a text prompt of the same length. Mistral 5 Nano on
   3 GPUs: about 0.15 s for a 640 x 488 photo and 1.1 s for 1540 x 1540 pixels. Inkling 2 Mini on one GPU: about
   0.1 s for 640 x 640 pixels, 1.4 s for 2560 x 2560 pixels and 6.4 s for 4096 x 4096 pixels.
+- With more than one GPU, the vision tower splits over the GPUs as the text model does. Inkling 2 Mini reads
+  images on 1, 2, 3 and 4 GPUs, also with the DFlash2 drafter and as a GGUF model.
 - A GGUF model needs its vision projector file in the model folder ([GGUF checkpoints](#gguf-checkpoints)).
 - `--no-vision` leaves the vision tower out: the model reads text only, and its memory goes to the KV cache.
 
@@ -501,7 +551,7 @@ seventy reads the GGUF files of llama.cpp for these architectures:
 - `qwen35moe`: Qwen3.6-35B-A3B.
 - `qwen4exp`: Qwen3.8 Flash-Next (also with pruned experts, such as
   `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`) and Qwen4-35B-A3B.
-- `nemochonk`: Mistral 5 Nano, with MXFP4 experts.
+- `nemochonk`: Mistral 5 Nano, with experts in any of the block formats below (as in unsloth's UD files).
 - `inkling2_loop`: Inkling 2 Mini.
 - `minicpm5_moe`: MiniCPM5-15B-A2.5B.
 - `llama`: dense Llama models with heads of 128 values, such as MiniCPM5-2B and MiniCPM5-1B.
@@ -511,13 +561,15 @@ IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4 (the `MXFP4_MOE` variants), NVFP4 (
 F16 and BF16.
 
 - The weights stay in their GGUF blocks, so they take about the size of the files on the GPUs. A block-quantized
-  embedding table stays in host memory. `--expert-offload` works as with NVFP4 experts.
+  embedding table stays in host memory. Inkling 2 Mini keeps its embedding table and its output head in FP16 on the
+  GPU (about 1.2 GB more than the file). `--expert-offload` works as with NVFP4 experts.
 - `--draft-model mtp` uses the MTP layer in the model file if it has one (for example unsloth's 27B files and
   empero-ai's 35B-A3B files), else an MTP file (`mtp-*.gguf`) in the same folder or in its `MTP` subfolder.
 - Images (and the videos of Qwen models) need llama.cpp's vision projector file (`mmproj-*.gguf`) in the model
-  folder. For Mistral 5 Nano, use the Pixtral projector of ggml-org
-  (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`). For Inkling 2 Mini, use the projector of unsloth
-  (`mmproj-BF16.gguf`). Without a projector file, the model reads text only.
+  folder. For Mistral 5 Nano, use a Pixtral projector, for example ggml-org's
+  (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`) or unsloth's (`mmproj-BF16.gguf`). For Inkling 2 Mini, use the
+  projector of unsloth (`mmproj-BF16.gguf`), or ggml-org's (`mmproj-Inkling-2-Mini-BF16.gguf`, tested with its
+  NVFP4 build). Without a projector file, the model reads text only.
 - A GGUF model folder holds all shards of one variant, plus the `config.json` and the tokenizer files of the Hugging
   Face model. For Qwen4 models, it also holds `encoding_qwen4.py` and the `tokenizer-compat` folder. For Mistral 5
   Nano, it holds `tekken.json` of the Mistral checkpoint instead.
@@ -571,6 +623,10 @@ export HF_ENDPOINT
 
 This applies to programs started from that shell. For the systemd service, add an `Environment=` line to the
 `[Service]` section.
+
+In the panel, choose the mirror in Settings: Download source, Custom mirror, then enter its address and click Save.
+When `HF_ENDPOINT` is set, the panel shows its address there. Hugging Face uses huggingface.co, also when
+`HF_ENDPOINT` is set.
 
 ## Allow API access from another computer
 

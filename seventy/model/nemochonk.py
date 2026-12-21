@@ -43,7 +43,7 @@ from ..parallel import MLP_ALIGN, SINGLE, VOCAB_ALIGN, Parallel
 from ..split import balanced
 from ..upload import to_device
 from .layers import Linear, Source, _to_dtype
-from .qwen3_5 import FINAL, Qwen35TextModel, load_embedding
+from .qwen3_5 import FINAL, Qwen35TextModel, gguf_head, load_embedding
 
 AR_STREAMS = os.environ.get("SEVENTY_NANO_AR_STREAMS", "1") != "0"
 """On several GPUs, the all-reduce of a branch output and the residual streams' write and reads run in one launch
@@ -70,6 +70,9 @@ serving for the block GEMM (SEVENTY_NANO_FP8=1), or become FP16 dense weights (0
 E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
 
+GGUF_HEAD = os.environ.get("SEVENTY_NANO_GGUF_HEAD", "1") != "0"
+"""A GGUF output head stays in its blocks on the exact GGUF kernel (qwen3_5.gguf_head: fewer bytes per step than
+the FP16 head, and no rounding of the dequantized values to FP16); SEVENTY_NANO_GGUF_HEAD=0: an FP16 head."""
 SELECT_SPLIT = int(os.environ.get("SEVENTY_NANO_SELECT_SPLIT", "4096"))
 """Prefill steps on several GPUs whose longest row sees more than this many keys split the DSA selection by rows:
 each rank selects for its share of the rows and an all-gather gives every rank all rows (DSAMixer.select; the same
@@ -656,9 +659,10 @@ class NemoChonkTextModel(Qwen35TextModel):
         self.layers = [NanoLayer(t, nano, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
         self.readout = Connection(ckpt, "wide_residual_readout.", nano.max_forget, device, write=False)
         self.final_norm = ckpt.tensor("norm.weight").float().to(device)
-        self.lm_head_packed = None
-        self.lm_head = to_device(_to_dtype(ckpt.linear_part("output", rows=(v0, v1)), dtype), device)
-        if self.device.type == "cuda" and dtype == torch.float16:
+        self.lm_head_packed = gguf_head(ckpt, "output", v0, v1, dtype, device) if GGUF_HEAD else None
+        self.lm_head = None if self.lm_head_packed is not None else to_device(
+            _to_dtype(ckpt.linear_part("output", rows=(v0, v1)), dtype), device)
+        if self.lm_head is not None and self.device.type == "cuda" and dtype == torch.float16:
             from ..ops.kernels import DenseWeight
             from ..ops.latent_moe import Fp8BlockWeight
             from .layers import DENSE_Q8
