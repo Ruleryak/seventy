@@ -610,7 +610,18 @@ on the GPUs.
   (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 2, 3 and 4, both with unsloth's vision projector file;
   ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M and every other UD file of unsloth
   (IQ1_S to Q8_K_XL) are tested on 1 GPU.
-- seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
-  `mixed-precision` format (NVFP4 experts with FP8 attention).
+- seventy does not read integer weights: GPTQ, AWQ, AutoRound, and compressed-tensors in the INT formats
+  (`pack-quantized`) or the `mixed-precision` format. The Models check and the engine refuse these checkpoints with
+  the reason, also when their config.json names another format. They also refuse drafters with quantized weights.
+  Use the GGUF build of the same model and size. Few people use integer builds of the new models (Hub downloads in
+  the 30 days to 2026-12-21):
+
+  | Model | GPTQ, AWQ, AutoRound and INT builds | GGUF builds | GGUF build of the same size (runs) |
+  |---|---:|---:|---|
+  | Mistral 5 Nano | 193 (6 repositories) | 4,983,399 | unsloth UD-Q3_K_XL, 49.9 GB (the W3A16 build: 47.2 GB) |
+  | Inkling 2 Mini | 7,982 (18) | 26,237,042 | unsloth UD-Q4_K_M, 16.6 GB, or ggml-org NVFP4, 17.6 GB (W4A16: 16.6 GB) |
+  | MiniCPM5-15B-A2.5B | 9,842 (6), of which openbmb's AWQ (`-GPTQ`) 9,052 | 867,474, of which openbmb's 358,249 | openbmb Q4_K_M, 9.1 GB (openbmb's AWQ: 8.6 GB) |
+  | MiniCPM5-2B | 939 (7) | 1,116,676 | openbmb Q4_K_M, 1.6 GB, or Q8_0, 2.7 GB (AWQ: 2.1 GB) |
+  | MiniCPM5-1B | 63 (4) | 316,448 | openbmb Q8_0, 1.2 GB (AWQ: 1.2 GB) |
 - MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
   which rounds a few of the smallest values. `SEVENTY_MXFP8_ROWS=0` keeps them in FP16 (exact, twice the memory).
