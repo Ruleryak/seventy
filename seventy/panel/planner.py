@@ -263,7 +263,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         probe = probes.get(s.model, tp, s.dense_q8) if probes else None
         if probe:
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
-                                                         families.of(cfg).prefill_banks)
+                                                         families.of(cfg).prefill_banks,
+                                                         visits=families.of(cfg).expert_visits(cfg))
         else:
             gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload)
             weights = gpu_total // tp + memory.tied_head_bytes(cfg, tp) - memory.unloaded_bytes(cfg, s.model) // tp

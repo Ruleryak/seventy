@@ -24,11 +24,12 @@ from pathlib import Path
 from .. import families
 from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
-                      mtp_tokens_default, names_have_mtp, parse_config)
+                      mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_offload, checkpoint_bytes,
-                      drafter_base, drafter_for_exp, drafter_method, drafter_problems, expert_host_share, index_files,
-                      kv_bytes_per_block, kv_split, plan, prefix_entries, split_problems, state_bytes_per_slot,
-                      tied_head_bytes, unloaded_bytes, vision_bytes)
+                      drafter_base, drafter_for_exp, drafter_method, drafter_problems, drafter_quant_problem,
+                      expert_host_share, index_files, kv_bytes_per_block, kv_split, loop_pool_share, plan,
+                      prefix_entries, split_problems, state_bytes_per_slot, tied_head_bytes, unloaded_bytes,
+                      vision_bytes)
 
 
 def hub_cache() -> Path:
@@ -59,9 +60,10 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     that the code splits over, with the weights (size bytes, plus the head copy of tied embeddings) and the default
     settings: the memory model and the guesses of the panel's plan before a first start. With offload, that share of
     the routed experts (routed bytes of size) stays in host memory, and each GPU keeps two prefill banks of one
-    layer's host experts (memory.offload_split). gguf: a GGUF build (memory.activation_estimate). The default drafter
-    counts as the plan counts it: mtp, the GPU bytes of the model's MTP drafter on all GPUs together (they split over
-    them) and its attention layer in the KV cache; mtp_layer, an MTP layer whose bytes
+    layer's host experts and the extra slots of layers that run more than once per token (memory.offload_split,
+    memory.loop_pool_share). gguf: a GGUF build (memory.activation_estimate). The default drafter counts as the plan
+    counts it: mtp, the GPU bytes of the model's MTP drafter on all GPUs together (they split over them) and its
+    attention layer in the KV cache; mtp_layer, an MTP layer whose bytes
     size already holds (its attention layer in the KV cache); drafter, (shape, GPU bytes on all GPUs together) of a
     DFlash2 or DSpark drafter: its weights split over the GPUs, its context ring in each state slot and the captured
     features of the prompt step. The overhead is the plan's guess (planner.overhead_guess). 0: the weights leave no
@@ -78,7 +80,7 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
         if offload > 0 and routed:
             host = int(routed * expert_host_share(cfg, n, offload))
             banks = 2 * host // max(1, cfg.text.num_layers) if families.of(cfg).prefill_banks else 0
-            on_gpus = size - int(routed * offload) + banks
+            on_gpus = size - int(routed * offload) + banks + int(routed * loop_pool_share(cfg, n, offload))
         drafted = bool(mtp or mtp_layer or shape is not None)
         used = (on_gpus // n + tied_head_bytes(cfg, n) + overhead_guess(cfg, n, drafted, cfg.text.max_context)
                 + mtp // n + drafter_bytes // n)
@@ -155,7 +157,8 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         except (KeyError, TypeError, ValueError):
             return ModelInfo(where, name, "drafter", False, size, [f"the {method} drafter's config.json has no "
                                                                    f"block size"], {"method": method})
-        return ModelInfo(where, name, "drafter", size > 0, size, [] if size else ["no safetensors files"], details)
+        reasons = [r for r in (drafter_quant_problem(raw), None if size else "no safetensors files") if r]
+        return ModelInfo(where, name, "drafter", not reasons, size, reasons, details)
     try:
         cfg = parse_config(raw, path=path, generation=generation)
     except UnsupportedModel as e:
@@ -366,6 +369,10 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     bases = getattr(card, "base_model", None) if card is not None else None
     base = bases if isinstance(bases, str) else (list(bases)[0] if bases else None)
     out = classify(raw, repo, repo, size, tokenizer, mtp, gpu_bytes=gpu_bytes, gpu_count=gpu_count, base=base)
+    packed = packed_integer_reason(names) if index is not None else None
+    if packed is not None and not any(r.startswith("quantization") for r in out.reasons):
+        out.ok = False
+        out.reasons = list(out.reasons) + [packed]
     out.details["revision"] = getattr(info, "sha", None)
     return out
 

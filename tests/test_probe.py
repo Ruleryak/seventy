@@ -60,8 +60,12 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
 def test_probe_of_inkling_moves_only_the_nvfp4_experts():
     """Inkling 2 Mini on 2 GPUs (rank 0): the probe counts the experts of the NVFP4 layers as experts that can leave
     the GPU and the FP16 experts of the MXFP8 layers 20 to 23 as layer weights, so its scaled estimate gives what the
-    whole shard takes to 1 %, without offload and with half of the NVFP4 experts in host memory."""
+    whole shard takes to 1 %, without offload and with half of the NVFP4 experts in host memory (with the extra
+    expert slots of the loop core, Family.expert_visits)."""
     from test_inkling2_offload import checkpoint_path
+
+    from seventy.config import load_config
+    from seventy.families import of
 
     path = checkpoint_path()
     if path is None:
@@ -73,7 +77,8 @@ def test_probe_of_inkling_moves_only_the_nvfp4_experts():
         "local_attention+mxfp8": 0, "global_attention+mxfp8": 0}
     for offload in (0.0, 0.5):
         model, used = probe.build_rank0(str(path), 2, None, True, offload)
-        est, _ = memory.probe_weights(measured, offload)
+        cfg = load_config(path)
+        est, _ = memory.probe_weights(measured, offload, visits=of(cfg).expert_visits(cfg))
         assert abs(est - used) < 0.01 * used, (offload, est, used)
         del model
         gc.collect()

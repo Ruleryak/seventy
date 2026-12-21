@@ -229,6 +229,7 @@ class SpecGraphs:
                 block_size=bs, query_start_t=query_start, context_lens_t=context, state_slots_t=slots32,
                 kv_slots_t=kv, max_blocks=0,
             )
+            pos = None if self.mtp else x["starts"][:, None] + torch.arange(blk, device=dev)
         else:
             offs = torch.arange(blk, device=dev)
             pos = x["starts"][:, None] + offs

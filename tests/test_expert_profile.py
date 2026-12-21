@@ -1,6 +1,6 @@
 """Expert profiles (seventy/model/moe.py): the counts of the ranks of a run and of later runs add up in one file,
-the ranking puts the most used experts first, a file for another model is not used, and the built-in profile of
-Qwen3.8-Flash-Next matches its shape."""
+the ranking puts the most used experts first, a file for another model is not used, and the built-in profiles of
+Qwen3.8-Flash-Next and Inkling 2 Mini match their shapes."""
 
 from types import SimpleNamespace
 
@@ -40,3 +40,12 @@ def test_builtin_flash_next_profile():
     assert ranking is not None and len(ranking) == 48
     assert all(sorted(r) == list(range(512)) for r in ranking.values())
     assert moe.builtin_profile(_cfg()) is None
+
+
+def test_builtin_inkling_profile():
+    """Inkling 2 Mini's built-in profile ranks the 128 experts of each layer whose experts can stay in host memory
+    (layers 0 to 19; the MXFP8 layers 20 to 23 stay on the GPUs), under the names of Inkling2MoE."""
+    cfg = SimpleNamespace(family="inkling2", num_layers=24, num_experts=128, experts_per_token=8, hidden_size=2304)
+    ranking = moe.builtin_profile(cfg)
+    assert ranking is not None and set(ranking) == {f"model.llm.layers.{i}.mlp" for i in range(20)}
+    assert all(sorted(r) == list(range(128)) for r in ranking.values())

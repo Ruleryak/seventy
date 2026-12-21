@@ -337,6 +337,11 @@ class Family:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
         (memory.routed_expert_bytes leaves them out): none by default."""
         return frozenset()
+
+    def expert_visits(self, cfg) -> dict[int, int]:
+        """The MoE layers that run more than once for each token, with their runs per token: with --expert-offload
+        each of them gets expert_pool GPU slots for each run (memory.loop_pool_bytes). None by default."""
+        return {}
     vision_prefixes: tuple[str, ...] = ("model.visual.",)
     """The name starts of the vision tower's tensors in the family's checkpoints (memory.vision_bytes)."""
     mtp_prefixes: tuple[str, ...] = ("mtp.",)

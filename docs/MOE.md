@@ -426,11 +426,11 @@ head of the original model, and unsloth's own layout
 (`dspark/dspark-Inkling-2-Mini-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0_Old.gguf`). The BF16 file of unsloth's layout
 holds the values of `mtp.safetensors` bit for bit, so it drafts the same tokens. You can also put `mtp.safetensors`
 of the Hugging Face model in the GGUF folder: the folder stays a GGUF model, and the drafter reads `mtp.safetensors`
-before a GGUF drafter file. Inkling 2 Mini's replies are not
-bit-repeatable from run to run, so engine runs give the same acceptance within that spread (6 greedy chat requests, 2
-drafts per step): on the NVFP4 checkpoint, 57.0 % and 56.6 % of the drafts accepted in two runs with
-`mtp.safetensors`, 57.7 % with unsloth's BF16 file, 55.9 % with the mainline Q8_0 file; on unsloth's UD-Q4_K_XL,
-57.6 % to 57.8 % with each of the three files and 57.8 % with `mtp.safetensors` beside it.
+before a GGUF drafter file. With every step verifying drafts (`SEVENTY_SPEC_ADAPTIVE=0 SEVENTY_SPEC_PLAIN=0`), the
+engine on the NVFP4 checkpoint gives the same replies and the same drafts, accepted drafts and verify steps on each
+of 6 greedy chat requests (2 drafts per step) with `mtp.safetensors` (in two runs) and with unsloth's BF16 file:
+55.9 % of the drafts accepted. The mainline Q8_0 file gives the same replies with 56.0 %. On unsloth's UD-Q4_K_XL,
+57.6 % to 57.8 % of the drafts are accepted with each of the three files and 57.8 % with `mtp.safetensors` beside it.
 
 On one GPU, the DFlash2 drafter makes one stream faster. At 4 or more streams, its verify steps give fewer tokens per
 second than plain decode steps, so the engine takes plain steps there by itself ([plain steps](ADVANCED.md#plain-steps))
@@ -620,11 +620,22 @@ on the GPUs.
 - It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
 - Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs), and
   so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
-  for each token, and each pass can pick other experts, so a step copies more experts than in other models. One GPU,
-  one stream: 70 tokens per second without offload, 18 with half of the experts in host memory (`--expert-offload
-  0.5`, 4.7 GiB less GPU memory), 10 with 90 % (8.6 GiB less). A prompt of 8,192 tokens takes 2.1, 2.2 and 2.6 s.
-- The most used experts stay on the GPUs, by an expert profile. Flash-Next and the Flash-Next Coder have built-in
-  profiles.
+  for each token, and each pass can pick other experts. These layers get 8 GPU slots for each pass (24), so the
+  experts of all three passes stay on the GPU for the next token. The extra slots take at most half of the GPU memory
+  that the share frees in a layer: 0.8 GiB on one GPU from `--expert-offload 0.25` on. The replies are the same as
+  without offload. Tokens per second on one GPU (engine step times, 4 chat prompts, temperature 1, 256 tokens per
+  request):
+
+  | `--expert-offload` | GPU memory | 1 stream | 4 streams | 8 streams |
+  |---|---|---:|---:|---:|
+  | 0 | | 72.3 | 185.3 | 278.3 |
+  | 0.5 | 3.9 GiB less | 43.4 | 51.3 | 56.3 |
+  | 0.9 | 7.8 GiB less | 18.3 | 15.9 | 17.6 |
+
+  With the DFlash2 drafter at 0.5: 38.7, 50.6 and 58.7 tokens per second. Its verify steps pick more experts, so with
+  offload it is not faster than no drafter. A prompt of 8,192 tokens takes 2.1, 2.1 and 2.25 s at 0, 0.5 and 0.9.
+- The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
+  have built-in profiles.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the
   most misses. Decoding gets slower as the share grows. Flash-Next on four 16 GB GPUs needs about 60 % of its experts
   in host memory.
@@ -663,7 +674,18 @@ on the GPUs.
   (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 2, 3 and 4, both with unsloth's vision projector file;
   ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M and every other UD file of unsloth
   (IQ1_S to Q8_K_XL) are tested on 1 GPU.
-- seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
-  `mixed-precision` format (NVFP4 experts with FP8 attention).
+- seventy does not read integer weights: GPTQ, AWQ, AutoRound, and compressed-tensors in the INT formats
+  (`pack-quantized`) or the `mixed-precision` format. The Models check and the engine refuse these checkpoints with
+  the reason, also when their config.json names another format. They also refuse drafters with quantized weights.
+  Use the GGUF build of the same model and size. Few people use integer builds of the new models (Hub downloads in
+  the 30 days to 2026-12-21):
+
+  | Model | GPTQ, AWQ, AutoRound and INT builds | GGUF builds | GGUF build of the same size (runs) |
+  |---|---:|---:|---|
+  | Mistral 5 Nano | 193 (6 repositories) | 4,983,399 | unsloth UD-Q3_K_XL, 49.9 GB (the W3A16 build: 47.2 GB) |
+  | Inkling 2 Mini | 7,982 (18) | 26,237,042 | unsloth UD-Q4_K_M, 16.6 GB, or ggml-org NVFP4, 17.6 GB (W4A16: 16.6 GB) |
+  | MiniCPM5-15B-A2.5B | 9,842 (6), of which openbmb's AWQ (`-GPTQ`) 9,052 | 867,474, of which openbmb's 358,249 | openbmb Q4_K_M, 9.1 GB (openbmb's AWQ: 8.6 GB) |
+  | MiniCPM5-2B | 939 (7) | 1,116,676 | openbmb Q4_K_M, 1.6 GB, or Q8_0, 2.7 GB (AWQ: 2.1 GB) |
+  | MiniCPM5-1B | 63 (4) | 316,448 | openbmb Q8_0, 1.2 GB (AWQ: 1.2 GB) |
 - MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
   which rounds a few of the smallest values. `SEVENTY_MXFP8_ROWS=0` keeps them in FP16 (exact, twice the memory).

@@ -297,7 +297,9 @@ class Inkling2Family(Family):
             raise UnsupportedModel([f"Inkling 2 configuration: {e}"]) from None
         quant = raw.get("quantization_config") or {}
         if quant and quant.get("quant_method") != "modelopt":
-            reasons.append(f"quantization {quant.get('quant_method')!r} is not supported (only modelopt)")
+            fmt = quant.get("format")
+            reasons.append(f"quantization {quant.get('quant_method')}{f' ({fmt})' if fmt else ''} is not supported: "
+                           f"seventy reads Inkling 2 models as ModelOpt checkpoints and GGUF files")
         if reasons:
             raise UnsupportedModel(reasons)
         architectures = raw.get("architectures") or ["Inkling2LoopForConditionalGeneration"]
@@ -377,6 +379,13 @@ class Inkling2Family(Family):
         from ..config import is_gguf_folder
 
         return gguf_gpu_expert_layers(path) if is_gguf_folder(path) else mxfp8_expert_layers(path)
+
+    def expert_visits(self, cfg) -> dict[int, int]:
+        """The layers of the loop core, each with loop_passes runs per token."""
+        ic = cfg.text.family_config
+        if ic.loop_passes < 2:
+            return {}
+        return {i: ic.loop_passes for i in range(ic.loop_start, min(ic.loop_end, ic.num_layers))}
 
     def layer_kind(self, cfg, index: int) -> str:
         """local_attention or global_attention, "+loop" for the layers of the loop core (3 visits each), and

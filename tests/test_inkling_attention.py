@@ -319,6 +319,32 @@ def test_attention_matches_reference(mode, lengths, ctx, window, splits, kv_dtyp
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("mode, lengths, ctx, window", [
+    ("paged", [1], [3000], 0),
+    ("paged", [1, 1], [700, 2000], 0),
+    ("ring", [1, 1], [5000, 1500], 300),
+    ("paged", [8, 8], [500, 1500], 0),
+    ("ring", [5, 5, 5, 5], [400, 900, 3000, 77], 300),
+])
+@pytest.mark.parametrize("kv_dtype", [torch.int8, torch.float16])
+def test_attention_is_repeatable(mode, lengths, ctx, window, kv_dtype):
+    """Decode and verify steps give the same bits in every run: the warps of a KV head add their outputs in warp
+    order, and the last split merges the splits in split order."""
+    from seventy.ops import inkling as K
+
+    c = _attention_case(mode, lengths, ctx, window, 300, seed=3, kv_dtype=kv_dtype)
+    hq, starts = c["hq"], c["starts"]
+    big = torch.cat([c["gate"], c["sink"]], dim=1).cuda()
+    args = (c["q"].cuda(), *_dev(c["k"], c["v"], c["ks"], c["vs"]), torch.tensor(starts, dtype=torch.int32).cuda(),
+            torch.tensor(ctx, dtype=torch.int32).cuda(), max(lengths), 1 / math.sqrt(D), c["rel"].cuda(),
+            c["proj_t"].cuda(), big[:, hq * D :], big[:, : hq * D], window)
+    kw = dict(block_tables=_dev(c.get("tables"))[0], ring_slots=c["ring_slots"].cuda() if "ring_slots" in c else None)
+    first = K.attention(*args, **kw)
+    for _ in range(30):
+        assert torch.equal(K.attention(*args, **kw), first)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("out_dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("lengths, ctx", [([1, 1], [0, 9]), ([8, 2], [3, 0]), ([90, 3], [0, 1])])
 def test_short_conv_matches_reference(out_dtype, lengths, ctx):

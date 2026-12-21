@@ -295,8 +295,9 @@ def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
 
 def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
     """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
-    estimate moves the offloaded share of those experts off the GPUs and leaves the MXFP8 experts of layers 20 to 23
-    (FP16 on the GPUs) out of it, the plan takes it, and the engine's check before loading passes (on a 32 GB GPU)."""
+    estimate moves the offloaded share of those experts off the GPUs (less the extra slots of the loop core) and
+    leaves the MXFP8 experts of layers 20 to 23 (FP16 on the GPUs) out of it, the plan takes it, and the engine's check
+    before loading passes (on a 32 GB GPU)."""
     from types import SimpleNamespace
 
     import torch
@@ -314,11 +315,36 @@ def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
     nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
     assert 11e9 < nvfp4 < 12e9 and 4e9 < every - nvfp4 < 4.5e9
     total, host = memory.offload_split(inkling, cfg, 1, 0.5)
-    assert memory.checkpoint_bytes(inkling) - total > 0.4 * nvfp4 and 0.5 * nvfp4 < host < 0.6 * nvfp4
+    assert memory.checkpoint_bytes(inkling) - total > 0.35 * nvfp4 and 0.5 * nvfp4 < host < 0.6 * nvfp4
     p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.5), fake_inventory())
     assert p["errors"] == []
     config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.5, vision=True)
     engine._check_weights_fit(config, [0], cfg)
+
+
+def test_inkling_loop_layers_get_expert_slots_for_each_pass(cache):
+    """With --expert-offload, each layer of Inkling's loop core (layers 6 to 17, 3 passes per token) gets 8 GPU slots
+    for each pass (the extra ones at most half of the layer's offloaded experts): the file estimate and the probe
+    estimate count the 16 extra slots of each of those 12 layers on the GPU, and the host share stays the same."""
+    from seventy.families import of
+
+    inkling = skeleton(INKLING, cache)
+    cfg = load_config(inkling)
+    assert of(cfg).expert_visits(cfg) == {i: 3 for i in range(6, 18)}
+    assert memory.extra_pool_slots(128, 0.5, 3) == 16 and memory.extra_pool_slots(128, 0.5, 1) == 0
+    assert memory.extra_pool_slots(128, 0.05, 3) == 3 and memory.extra_pool_slots(128, 0.0, 3) == 0
+    assert memory.extra_pool_slots(32, 0.5, 3) == 8 and memory.extra_pool_slots(64, 0.25, 3) == 8
+    nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
+    extra = memory.loop_pool_bytes(inkling, cfg, 1, 0.5)
+    assert abs(extra - nvfp4 * 12 * 16 / (20 * 128)) < 1e6
+    assert abs(memory.loop_pool_bytes(inkling, cfg, 2, 0.5) - 2 * extra) < 8
+    assert abs(memory.loop_pool_bytes(inkling, cfg, 4, 0.5) - 2 * extra) < 8
+    assert memory.loop_pool_bytes(inkling, cfg, 1, 0.0) == 0
+    plain, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None)
+    looped, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, visits=of(cfg).expert_visits(cfg))
+    per = (575668224 - 2359296) / 128
+    assert abs(looped - plain - 12 * 16 * per) < 64
+    assert 0 < memory.loop_pool_share(cfg, 1, 0.5) < 0.1
 
 
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):

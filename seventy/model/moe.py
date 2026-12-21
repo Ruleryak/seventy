@@ -984,17 +984,23 @@ class Inkling2MoE:
 
     Expert offload (EXPERT_OFFLOAD, --expert-offload): in a layer whose projections are NVFP4 stacks or GGUF blocks on
     the exact GGUF kernels (offloadable), the share of the rank's experts goes to pinned host memory as for MoE: the
-    most used stay in the GPU bank (EXPERT_PROFILE, else by index), EXPERT_POOL GPU slots take turns for the others in
-    decode and verify steps (ExpertCache), and prefill steps read them from the banks of the model's PrefillStage.
-    The FP16 experts (the MXFP8 layers of the checkpoint, GGUF float experts) stay on the GPU."""
+    most used stay in the GPU bank (EXPERT_PROFILE, else the built-in profile of the model, else by index), GPU slots
+    take turns for the others in decode and verify steps (ExpertCache), and prefill steps read them from the banks of
+    the model's PrefillStage. A layer gets EXPERT_POOL slots for each of its runs per token (visits: 3 in the loop
+    core of Inkling 2 Mini): the slots then hold the picks of all passes of a token, and the next token finds most of
+    them there. The extra slots add GPU memory (memory.loop_pool_bytes), at most half of what the layer's offload
+    frees; the resident experts stay those of one run. The FP16 experts (the MXFP8 layers of the checkpoint, GGUF
+    float experts) stay on the GPU."""
 
     stage = None
     stage_index = -1
     stage_ptrs = None
 
-    def __init__(self, cfg, ckpt: Checkpoint, p: str, dtype, device, keep_dense: bool, par: Parallel | None = None):
+    def __init__(self, cfg, ckpt: Checkpoint, p: str, dtype, device, keep_dense: bool, par: Parallel | None = None,
+                 visits: int = 1):
         self.cfg, self.dtype, self.device = cfg, dtype, torch.device(device)
         self.prefix = p
+        self.visits = visits
         self.top_k = cfg.experts_per_token
         self.experts = cfg.num_experts
         self.e0, self.e1 = par.span(self.experts) if par is not None else (0, self.experts)
@@ -1061,7 +1067,8 @@ class Inkling2MoE:
     def _to_gemm(self, local: int) -> None:
         """Repack the NVFP4 stacks for seventy_moe_mma. In an offloadable layer, the share EXPERT_OFFLOAD of the
         rank's experts goes to host memory (ExpertStack.to_gemm for NVFP4, _host_gguf for GGUF blocks), with
-        EXPERT_POOL GPU slots in an ExpertCache, as MoE."""
+        EXPERT_POOL GPU slots for each visit in an ExpertCache (the slots beyond EXPERT_POOL: at most half of the
+        offloaded experts, memory.extra_pool_slots). The resident experts are those of MoE with EXPERT_POOL slots."""
         hosted = int(round(local * EXPERT_OFFLOAD)) if self.offloadable else 0
         if not hosted:
             for stack in (self.gate_up, self.down):
@@ -1073,6 +1080,7 @@ class Inkling2MoE:
         pool = max(0, min(EXPERT_POOL, local - hosted - 1))
         prefer = MoE._preference(self, self.prefix)
         resident = sorted(prefer[: local - hosted - pool])
+        pool += min(pool * (self.visits - 1), hosted // 2)
         stacks = []
         for which, stack in (("gate_up", self.gate_up), ("down", self.down)):
             if which in self.gguf:
