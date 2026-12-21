@@ -166,6 +166,10 @@ The reference tests read the first layers of a checkpoint. These variables set h
 (default 4), `SEVENTY_TEST_MOE_LAYERS` (4), `SEVENTY_TEST_FLASH_NEXT_LAYERS` (4), `SEVENTY_TEST_NANO_BLOCKS` (4),
 `SEVENTY_TEST_INKLING_LAYERS` (`6,12`) and `SEVENTY_TEST_MINICPM5_LAYERS` (3).
 
+A test that runs longer than 1800 seconds fails with a `TimeoutError` and writes the stacks of all threads
+(`SEVENTY_TEST_TIMEOUT` sets the seconds, `0` turns the limit off). A test that stalls inside C code does not end this
+way: after 900 seconds of one test, pytest writes the stacks (`faulthandler_timeout` in `pyproject.toml`).
+
 ## Run from the source tree
 
 - The control panel, for this machine only (open http://127.0.0.1:8270/):
