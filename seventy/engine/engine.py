@@ -143,12 +143,12 @@ def _plain_load_shortage(part: str, config: EngineConfig, tp: int, cfg, device: 
 
 
 def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
-    """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger
-    than the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights
-    take about the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the output head of a model with tied
-    embeddings. With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
-    (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). An
-    MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
+    """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger than
+    the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take about
+    the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the
+    output head of a model with tied embeddings. With offload, host memory holds the offloaded experts and the ones that
+    take turns in the GPU slots (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill
+    (moe.PrefillStage). An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
