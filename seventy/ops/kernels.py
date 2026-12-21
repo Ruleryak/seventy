@@ -605,14 +605,15 @@ def dspark_walk(anchors: torch.Tensor, values: torch.Tensor, ids: torch.Tensor, 
 _last_tiles: tuple = (None, None)
 
 
-def prefill_tiles(query_start: list[int], device) -> torch.Tensor:
-    """(sequence, first new token) of every 64-token query tile, int32 [tiles, 2]. The last result is kept, so the
-    layers of one step copy it to the device once."""
+def prefill_tiles(query_start: list[int], device, size: int = 64) -> torch.Tensor:
+    """(sequence, first new token) of every query tile of `size` tokens, int32 [tiles, 2]. The last result is kept, so
+    the layers of one step copy it to the device once."""
     global _last_tiles
-    key = (tuple(query_start), str(device))
+    key = (tuple(query_start), str(device), size)
     if _last_tiles[0] == key:
         return _last_tiles[1]
-    tiles = [(b, q0) for b in range(len(query_start) - 1) for q0 in range(0, query_start[b + 1] - query_start[b], 64)]
+    tiles = [(b, q0) for b in range(len(query_start) - 1)
+             for q0 in range(0, query_start[b + 1] - query_start[b], size)]
     out = torch.tensor(tiles, dtype=torch.int32, device=device).view(-1, 2)
     _last_tiles = (key, out)
     return out
