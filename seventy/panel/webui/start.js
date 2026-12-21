@@ -699,7 +699,8 @@ function planSource(p) {
   return p.measured ? "Measured on an earlier start." : p.weights_source === "probe" ? "Weights measured by a probe of the model on one GPU."
     : p.probe === "running" ? "Measuring the weights on one GPU (a few seconds to a minute)…"
       : p.probe === "waiting" ? "Weights estimated from the file sizes; the measurement waits for a chosen GPU that no other program uses."
-        : p.probe && p.probe.startsWith("failed") ? `Weights estimated from the file sizes (the probe ${p.probe}).` : "Weights estimated from the file sizes.";
+        : p.probe && p.probe.startsWith("failed: does not fit") ? `The memory check found that the model ${p.probe.slice(8).split(":")[0]}.`
+          : p.probe && p.probe.startsWith("failed") ? `Weights estimated from the file sizes (the probe ${p.probe}).` : "Weights estimated from the file sizes.";
 }
 function sideFacts(s, p) {
   const c = capacity(s, p), out = [];

@@ -1408,12 +1408,15 @@
   },
   "nano": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 63290582542,
-   "routed_size": 49627004928
+   "gpu_size": 61675741184,
+   "routed_size": 49627004928,
+   "mtp_size": 2371338240
   },
   "nano-mxfp4": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "routed_size": 47915728896
+   "gpu_size": 57498296320,
+   "routed_size": 47915728896,
+   "mtp_size": 2374189056
   },
   "qwen4-35b-a3b": {
    "config": "Qwen/Qwen4-35B-A3B",

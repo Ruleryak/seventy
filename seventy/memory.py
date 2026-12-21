@@ -979,17 +979,20 @@ with this much more cannot start the model."""
 
 
 def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
-    """Why the engine cannot start: the weights (with the drafter: drafter) take per_gpu bytes on each of gpus GPUs,
-    and with START_MINIMUM they need more than total, the memory of the smallest GPU. offload: the model has routed
-    experts that can stay in host memory (can_offload). The message names the options that free GPU memory."""
+    """Why the engine cannot start, beginning with "does not fit on N GPUs": the weights (with the drafter: drafter)
+    take per_gpu bytes on each of gpus GPUs, and with START_MINIMUM they need more than total, the memory of the
+    smallest GPU. offload: the model has routed experts that can stay in host memory (can_offload). The message names
+    the options that free GPU memory."""
     gib = 2**30
-    what = "the model and the drafter need" if drafter else "the model needs"
+    what = "the model and the drafter do" if drafter else "the model does"
+    need = "they need" if drafter else "it needs"
     options = ["more GPUs (--gpus)"]
     if offload:
         options.append("a part of the experts in host memory (--expert-offload)")
     if drafter:
         options.append("no drafter")
-    return (f"{what} about {per_gpu / gib:.1f} GiB per GPU on {gpus} GPU(s), and a start needs about "
+    return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: {need} about {per_gpu / gib:.1f} GiB per GPU, "
+            f"and a start needs about "
             f"{START_MINIMUM / gib:.1f} GiB more (the CUDA context and the activation memory), but the smallest GPU "
             f"has {total / gib:.1f} GiB; use {_listed(options)}")
 
@@ -1079,19 +1082,21 @@ class Plan:
 def plan(cfg: ModelConfig, gpu_bytes: int, used: int, tp: int, slots: int, block_size: int = 16,
          kv_dtype: str = "int8", utilization: float = 1.0, reserve: int | None = None,
          drafter: DrafterShape | None = None, max_model_len: int | None = None, extra_layers: int = 0,
-         extra_slot_bytes: int = 0) -> Plan:
+         extra_slot_bytes: int = 0, extra_token_bytes: int = 0) -> Plan:
     """The KV blocks left on the tightest rank, as the engine computes them. gpu_bytes: the memory CUDA reports;
     used: what is in use after loading (weights, drafter, other); slots: state slots including prefix-cache
     entries (the scratch slot is added here); reserve: the activation reserve that the engine measures (None:
     activation_estimate with the default settings); extra_layers: attention layers in the KV cache besides the
     model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of an MTP drafter in a
-    file of its own, families.Family.mtp_ring_bytes)."""
+    file of its own, families.Family.mtp_ring_bytes); extra_token_bytes: more GPU bytes per KV token outside the cache
+    (the MTP drafter of a family with mtp_token_bytes). The Plan's KV bytes per block include them."""
     if reserve is None:
         reserve = activation_estimate(cfg, tp, dflash2=drafter is not None)
     per_slot = state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype) + (drafter_bytes_per_slot(drafter, tp) if drafter else 0)
     per_slot += extra_slot_bytes
     state = (slots + 1) * per_slot
     per_block = kv_bytes_per_block(cfg, block_size, kv_dtype, tp, extra_layers, kv_split(cfg, tp, block_size))
+    per_block += extra_token_bytes * block_size
     free = int(gpu_bytes * utilization) - used - reserve - state
     blocks = max(0, free // per_block)
     if max_model_len:

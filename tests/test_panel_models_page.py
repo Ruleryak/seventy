@@ -207,10 +207,12 @@ def test_the_host_memory_column():
     least against the free host memory: at most half of it fits, more is tight, more than the free memory less
     HOST_SPARE is no; no count that runs the build gives None."""
     gib = 2**30
-    rows = [{"gpus": 1, "state": "no"}, {"gpus": 2, "state": "ram", "host": 30 * gib, "host_parts": {"experts": 29 * gib}},
+    rows = [{"gpus": 1, "state": "no"},
+            {"gpus": 2, "state": "ram", "host": 30 * gib, "host_parts": {"experts": 29 * gib}},
             {"gpus": 4, "state": "yes", "host": 2 * gib, "host_parts": {"prefix_cache": 2 * gib}}]
     h = planner.host_fit(rows, 100 * gib)
-    assert (h["least"], h["most"], h["state"]) == (2 * gib, 30 * gib, "yes") and [r["gpus"] for r in h["rows"]] == [2, 4]
+    assert (h["least"], h["most"], h["state"]) == (2 * gib, 30 * gib, "yes")
+    assert [r["gpus"] for r in h["rows"]] == [2, 4]
     assert planner.host_fit(rows[1:2], 50 * gib)["state"] == "tight"
     assert planner.host_fit(rows[1:2], 32 * gib)["state"] == "no"
     assert planner.host_fit(rows[:1], 100 * gib) is None and planner.host_fit(rows[2:], 0)["state"] is None
@@ -254,19 +256,49 @@ def test_a_model_whose_experts_can_stay_in_host_memory_shows_the_share_that_fits
     assert "25%" in rows[0]["note"]
 
 
+def test_a_tiny_kv_cache_shows_a_share_of_experts_in_host_memory(monkeypatch, cache):
+    """A count that holds the model with a tiny KV cache (Mistral 5 Nano GGUF with MTP on two 32 GB GPUs: the engine
+    started with 14,784 tokens) is "ram" with the first share that gives at least planner.TINY_KV_TOKENS, and its note
+    gives the tokens without offload; a share that gives no more keeps the plain row."""
+    cpm = skeleton(MINICPM5, cache)
+    real = planner.plan
+
+    def plan(s, *a, **k):
+        p = real(s, *a, **k)
+        return {**p, "kv_tokens": 14_784 if not s.expert_offload else (40_000 if s.expert_offload < 0.5 else 900_000)}
+
+    monkeypatch.setattr(planner, "plan", plan)
+    monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: True)
+    row = planner.count_plans(str(cpm), None, fake_inventory(1))[0]
+    assert row["state"] == "ram" and row["offload"] == planner.OFFLOAD_TRIES[1] and row["tokens"] == 900_000
+    assert "without them the KV cache holds 14,784 tokens" in row["note"]
+    monkeypatch.setattr(planner, "plan", lambda s, *a, **k: {**real(s, *a, **k), "kv_tokens": 14_784})
+    assert planner.count_plans(str(cpm), None, fake_inventory(1))[0]["offload"] == 0.0
+    gguf = next(r for r in models.RECOMMENDED if r.get("key") == "nano-mxfp4")
+    rows = models.catalog_rows(gguf, 34359738368, 4)
+    assert rows[1]["state"] == "ram" and rows[1]["offload"] == planner.OFFLOAD_TRIES[0]
+    assert "without them the KV cache holds" in rows[1]["note"]
+
+
 def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
-    """A recommended build with routed_size that four 16 GB V100s do not hold without offload (Mistral 5 Nano: it
-    ran on boxP with --expert-offload 0.25, 150,016 KV tokens with the GGUF build) is "ram" with the first share that
-    fits; 32 GB GPUs keep their rows, and a build without routed_size stays "no"."""
+    """A recommended build with routed_size that four 16 GB V100s do not hold without offload is "ram" with the first
+    share that fits, counting the MTP drafter (the default drafter of Mistral 5 Nano). Engine starts with MTP: boxP
+    (4 x 16 GB) official 0.25 left 7,504 KV tokens, 0.5 gave 500,816; GGUF MXFP4 refused without offload, 0.25 gave
+    150,016. This machine (4 x 32 GB), official: 3 GPUs 1,452,992, 4 GPUs 2,289,984. A build without routed_size
+    stays "no"."""
     gpu16, gpu32 = 17179869184, 34359738368
-    nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO)
+    nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
-    assert [r["state"] for r in rows] == ["no", "no", "ram", "ram"]
-    assert rows[3]["offload"] == planner.OFFLOAD_TRIES[0] and rows[3]["tokens"] > 100_000
-    assert "25% of the experts in host memory" in rows[3]["note"] and rows[3]["source"] == "catalog"
-    assert rows[2]["offload"] == planner.OFFLOAD_TRIES[1]
+    assert [r["state"] for r in rows] == ["no", "no", "no", "ram"]
+    assert rows[3]["offload"] == planner.OFFLOAD_TRIES[1] and 400_000 < rows[3]["tokens"] < 520_000
+    assert "50% of the experts in host memory" in rows[3]["note"] and rows[3]["source"] == "catalog"
+    gguf = next(r for r in models.RECOMMENDED if r["repo"] == NANO + "-GGUF" or r.get("key") == "nano-mxfp4")
+    small = models.catalog_rows(gguf, gpu16, 4)
+    assert [r["state"] for r in small] == ["no", "no", "ram", "ram"]
+    assert small[3]["offload"] == planner.OFFLOAD_TRIES[0] and 110_000 < small[3]["tokens"] < 160_000
     big = models.catalog_rows(nano, gpu32, 4)
-    assert [r["offload"] for r in big] == [0.0] * 4 and big[3]["state"] == "yes"
+    assert [r["state"] for r in big] == ["no", "ram", "yes", "yes"]
+    assert 1_380_000 < big[2]["tokens"] < 1_530_000 and 2_170_000 < big[3]["tokens"] < 2_410_000
     bf16 = next(r for r in models.RECOMMENDED if r["repo"] == MINICPM5 and not r.get("variant"))
     assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
 

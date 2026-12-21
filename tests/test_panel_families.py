@@ -240,13 +240,14 @@ def fake_inventory(n=4, mem=V100):
 
 
 def test_plans_of_the_new_families(cache, tmp_path):
-    """Nano does not fit one GPU; Inkling runs on 1 to 4 GPUs (on 3 its 8 KV heads split 3, 3 and 2), its
+    """Nano does not fit one GPU (a plain "does not fit" error); Inkling runs on 1 to 4 GPUs (on 3 its 8 KV heads
+    split 3, 3 and 2), its
     drafter file adds weights and rings per state slot, and an FP16 KV cache changes the paged global layers only (the
     local rings are FP16 in both); MiniCPM5 has no MTP drafter; a reasoning effort that the model does not take is refused."""
     inv = fake_inventory()
     nano, inkling, cpm = skeleton(NANO, cache), skeleton(INKLING, cache), skeleton(MINICPM5, cache)
     one = planner.plan(Settings(model=str(nano), gpus=[0]), inv)
-    assert one["errors"] and "no room left" in one["errors"][-1]
+    assert one["errors"] and one["errors"][-1].startswith("the model does not fit on 1 GPU: its weights take")
     four = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
     assert four["errors"] == [] and four["kv_tokens"] > 1_000_000
     effort = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], reasoning_effort="medium"), inv)
@@ -665,3 +666,37 @@ def test_gguf_recommendations_wait_for_their_architecture(monkeypatch, tmp_path)
     assert "inkling-2-mini-q4" not in without and "nano-mxfp4" not in without and "minicpm5-15b-q4" in without
     monkeypatch.setattr(gguf, "ARCHITECTURES", {**gguf.ARCHITECTURES, "inkling2_loop": "x", "nemochonk": "y"})
     assert keys() - without == {"inkling-2-mini-q4", "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "nano-mxfp4"}
+
+
+def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):
+    """A memory check (probe) that runs out of GPU memory fails with "does not fit on N GPUs" instead of the CUDA
+    error, and the plan for that count without experts in host memory then refuses with that reason (the probe of
+    rank 0 needs less than the whole share, so the share does not fit either); the Models page then offers that count
+    with a share of the experts in host memory only."""
+    oom = "Traceback (most recent call last):\n...\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB"
+    assert planner.probe_failure(oom, 1) == "does not fit on 1 GPU: one GPU's share is more than its memory"
+    assert planner.probe_failure("ValueError: no config.json\n", 2) == "ValueError: no config.json"
+    inkling = skeleton(INKLING, cache)
+    probes = planner.Probes(tmp_path)
+    probes.failed[probes.key(str(inkling), 1)] = planner.probe_failure(oom, 1)
+    p = planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, probes)
+    assert p["errors"][-1].startswith("the memory check found that the model does not fit on 1 GPU; use more GPUs")
+    assert planner.count_plans(str(inkling), None, fake_inventory(1), None, probes)[0]["state"] == "ram"
+    assert not planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, None)["errors"]
+
+
+def test_the_mtp_drafter_of_nano_counts_per_kv_token(cache):
+    """With draft_model "mtp", Mistral 5 Nano's plan counts the drafter's GPU bytes per KV token outside the cache
+    layout (MTP_TOKEN_BYTES) and its reserve estimate is the measured 2.2 to 2.3 GiB (prompt step 1.35 GiB, CUDA graphs
+    0.37 to 0.41 GiB, margin 0.5 GiB) on 2, 3 and 4 GPUs; families without the term keep their plans."""
+    from seventy.families.nemochonk import MTP_TOKEN_BYTES
+
+    nano, cpm = skeleton(NANO, cache), skeleton(MINICPM5, cache)
+    for tp in (2, 3, 4):
+        assert 2.2 * 2**30 < memory.activation_estimate(load_config(nano), tp) < 2.3 * 2**30
+    inv = fake_inventory()
+    p = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
+    cfg = load_config(nano)
+    per_token = memory.kv_bytes_per_block(cfg, 16, "int8", 4, 1, memory.kv_split(cfg, 4, 16))
+    assert p["kv"] == p["kv_tokens"] // 16 * (per_token + 16 * MTP_TOKEN_BYTES)
+    assert families.of(load_config(cpm)).mtp_token_bytes(load_config(cpm), 2) == 0
