@@ -5,6 +5,7 @@ the steps do not depend on the measured speed). Needs the checkpoint (SEVENTY_TE
 Face cache) and, for the drafter cases, the drafter (SEVENTY_TEST_INKLING_DFLASH2, else the cache)."""
 
 import os
+import signal
 from queue import Empty
 
 import pytest
@@ -50,7 +51,9 @@ def _greedy(eng, prompts):
 
 def _engine_runs(gpus: int, path: str, draft: str | None, queue) -> None:
     """Run the greedy requests twice in one engine (in a process of its own: an engine on several GPUs sets up its
-    all-reduce buffers once per process) and put both results in queue."""
+    all-reduce buffers once per process) and put both results in queue. The process leads a process group of its own,
+    so that the test can stop the engine's workers when it fails."""
+    os.setsid()
     from seventy.api.inkling2_chat import prompt_encoder
     from seventy.engine.engine import Engine, EngineConfig
 
@@ -64,6 +67,18 @@ def _engine_runs(gpus: int, path: str, draft: str | None, queue) -> None:
         queue.put((_greedy(eng, prompts), _greedy(eng, prompts)))
     finally:
         eng.close()
+
+
+def _stop_group(pgid: int) -> None:
+    """Kill what is left of a process group and wait until all of it has exited."""
+    import time
+
+    for _ in range(600):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
 
 
 @pytest.mark.parametrize("drafter", [False, True], ids=["plain", "dflash2"])
@@ -88,6 +103,7 @@ def test_two_runs_give_the_same_tokens_and_log_probabilities(gpus, drafter):
         except Empty:
             pass
     proc.join(timeout=300)
+    _stop_group(proc.pid)
     assert result is not None, "the engine process ended without results"
     first, again = result
     assert [len(t) for t in first[0]] == [TOKENS] * len(TEXTS)
