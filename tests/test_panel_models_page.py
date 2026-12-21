@@ -280,13 +280,48 @@ def test_a_tiny_kv_cache_shows_a_share_of_experts_in_host_memory(monkeypatch, ca
     assert "without them the KV cache holds" in rows[1]["note"]
 
 
+def test_catalog_rows_count_the_default_drafter():
+    """The catalog rows count the drafter that the Start page picks once the build and the recommended drafters of its
+    model are on the machine (models.catalog_drafter): DFlash2 for Inkling 2 Mini and for the Qwen builds without a
+    default_with that leaves them out, RadixArk's DFlash2 only with its NVFP4 build (unsloth's Qwen4 GGUF build takes
+    its MTP file), the MTP layer of Flash-Next and Mistral 5 Nano, DSpark for MiniCPM5, none for MiniCPM5-1B. The
+    drafter's bytes and context rings leave fewer KV tokens than the estimate without it."""
+    names = {r["key"]: models.catalog_rows(r, 34359738368, 4)[3]["drafter"] for r in models.RECOMMENDED}
+    assert names["inkling-2-mini"] == names["inkling-2-mini-q4km"] == "incoai/Inkling-2-Mini-DFlash2"
+    assert names["qwen4-35b-a3b-nvfp4"] == "RadixArk/Qwen4-35B-A3B-Dflash2" and names["qwen4-35b-a3b"] == "MTP"
+    assert names["27b"] == "incoai/Qwen3.8-27B-DFlash2" and names["35b-a3b-q4"] == "incoai/Qwen3.6-35B-A3B-DFlash2"
+    assert names["flash-next"] == names["flash-next-coder"] == names["nano"] == "MTP"
+    assert names["minicpm5-15b-q8"] == "openbmb/MiniCPM5-15B-A2.5B-DSpark" and names["minicpm5-1b-q8"] is None
+    entry = next(r for r in models.RECOMMENDED if r["key"] == "inkling-2-mini-q4")
+    facts = models.catalog_facts()
+    cfg = models.parse_config(facts["configs"][facts["entries"][entry["key"]]["config"]])
+    plain = models.fit_tokens(cfg, facts["entries"][entry["key"]]["gpu_size"], 34359738368, 4, gguf=True)
+    rows = models.catalog_rows(entry, 34359738368, 4)
+    assert all(row["tokens"] < plain[row["gpus"]] for row in rows)
+
+
+ENGINE_STARTS = {
+    ("nano", 4, 0.0): 2_361_824, ("nano", 3, 0.0): 1_452_992, ("nano-mxfp4", 3, 0.0): 1_683_152,
+    ("nano-mxfp4", 2, 0.25): 1_062_032, ("nano-ud-iq2", 1, 0.25): 552_288, ("nano-ud-iq2", 2, 0.0): 2_299_312,
+    ("nano-ud-iq2", 4, 0.0): 3_646_640, ("nano-ud-q3", 3, 0.0): 1_841_840,
+    ("inkling-2-mini", 1, 0.0): 103_344, ("inkling-2-mini-q4", 1, 0.0): 319_488,
+    ("minicpm5-15b-q4", 1, 0.0): 1_368_880, ("minicpm5-2b-q8", 1, 0.0): 1_270_864,
+}
+"""KV tokens per GPU of engine starts on this machine (4 x V100-SXM2 32 GB, NVLink) with the default settings and
+the default drafter (Mistral 5 Nano: MTP; Inkling 2 Mini: incoai's DFlash2; MiniCPM5: openbmb's DSpark), by
+(catalog key, GPUs, share of experts in host memory): loose202's starts of 2026-12-21 (Nano official 3 and 4 GPUs,
+the GGUF MXFP4 build on 2 GPUs and UD-IQ2_XXS on 1 GPU with a quarter of the experts in host memory, Inkling's
+official and UD-Q4_K_XL builds and MiniCPM5's Q4_K_M on 1 GPU), nano-gguf2's (the GGUF builds on 2 to 4 GPUs) and
+quant-audit's (MiniCPM5-2B)."""
+
+
 def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     """A recommended build with routed_size that four 16 GB V100s do not hold without offload is "ram" with the first
     share that fits, counting the MTP drafter (the default drafter of Mistral 5 Nano). Engine starts with MTP: boxP
     (4 x 16 GB) official 0.25 left 7,504 KV tokens, 0.5 gave 500,816; GGUF MXFP4 refused without offload, 0.25 gave
-    150,016. This machine (4 x 32 GB), official: 3 GPUs 1,452,992, 4 GPUs 2,289,984; unsloth UD-IQ2_XXS 2 GPUs
-    2,299,312, 4 GPUs 3,646,640; UD-Q3_K_XL 3 GPUs 1,841,840 (nano-gguf2's starts). A build without routed_size stays
-    "no"."""
+    150,016. On this machine (4 x 32 GB, NVLink) the catalog is within 10 % below to 5 % above the engine starts
+    (ENGINE_STARTS); a tight row (one GPU nearly full: Inkling 2 Mini's official build with DFlash2) within 25 % below,
+    about 0.5 GB of a 32 GB GPU. A build without routed_size stays "no"."""
     gpu16, gpu32 = 17179869184, 34359738368
     nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
@@ -299,11 +334,12 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     assert small[3]["offload"] == planner.OFFLOAD_TRIES[0] and 110_000 < small[3]["tokens"] < 160_000
     big = models.catalog_rows(nano, gpu32, 4)
     assert [r["state"] for r in big] == ["no", "ram", "yes", "yes"]
-    assert 1_380_000 < big[2]["tokens"] < 1_530_000 and 2_170_000 < big[3]["tokens"] < 2_410_000
-    engine = {("nano-ud-iq2", 2): 2_299_312, ("nano-ud-iq2", 4): 3_646_640, ("nano-ud-q3", 3): 1_841_840}
-    for (key, n), tokens in engine.items():
+    for (key, n, offload), tokens in ENGINE_STARTS.items():
         row = models.catalog_rows(next(r for r in models.RECOMMENDED if r.get("key") == key), gpu32, 4)[n - 1]
-        assert row["state"] == "yes" and 0.92 * tokens < row["tokens"] < 1.03 * tokens, (key, n, row)
+        states = ("ram",) if offload else ("yes", "tight")
+        assert row["state"] in states and row.get("offload", 0.0) == offload, (key, n, row)
+        low = 0.75 if row["state"] == "tight" else 0.9
+        assert low * tokens < row["tokens"] < 1.05 * tokens, (key, n, row)
     bf16 = next(r for r in models.RECOMMENDED if r["repo"] == MINICPM5 and not r.get("variant"))
     assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
 

@@ -688,18 +688,31 @@ def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):
     assert not planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, None)["errors"]
 
 
-def test_the_mtp_drafter_of_nano_counts_per_kv_token(cache):
-    """With draft_model "mtp", Mistral 5 Nano's plan counts the drafter's GPU bytes per KV token outside the cache
-    layout (MTP_TOKEN_BYTES) and its reserve estimate is the measured 2.2 to 2.3 GiB (prompt step 1.35 GiB, CUDA graphs
-    0.37 to 0.41 GiB, margin 0.5 GiB) on 2, 3 and 4 GPUs; families without the term keep their plans."""
-    from seventy.families.nemochonk import MTP_TOKEN_BYTES
+def test_the_overhead_guess_counts_the_drafter_and_nanos_selection_workspace(cache):
+    """Before a start measures it, the plan's overhead is OVERHEAD_GUESS_DRAFTER on one GPU with a drafter, else
+    OVERHEAD_GUESS (OVERHEAD_GUESS_TP on more GPUs), plus the family's buffers: Mistral 5 Nano's sparse-attention
+    selection workspace, sized like ops.dsa.SelectWorkspace (0.32 GB at a context of 1,048,576 tokens, less with a
+    shorter --max-model-len). The MTP drafter adds no bytes per KV token, and Nano's reserve estimate is the measured
+    2.2 to 2.3 GiB (prompt step 1.35 GiB, CUDA graphs 0.37 to 0.41 GiB, margin 0.5 GiB) on 2, 3 and 4 GPUs. Families
+    without buffers add nothing."""
+    from seventy.model.nemochonk import SELECT_ROWS
+    from seventy.ops.dsa import SelectWorkspace
 
     nano, cpm = skeleton(NANO, cache), skeleton(MINICPM5, cache)
+    cfg = load_config(nano)
+    family = families.of(cfg)
     for tp in (2, 3, 4):
-        assert 2.2 * 2**30 < memory.activation_estimate(load_config(nano), tp) < 2.3 * 2**30
+        assert 2.2 * 2**30 < memory.activation_estimate(cfg, tp) < 2.3 * 2**30
+    for tokens in (1000, 100_000):
+        assert family.workspace_bytes(cfg, tokens) == SelectWorkspace(SELECT_ROWS, tokens + SELECT_ROWS, "cpu").nbytes()
+    assert family.workspace_bytes(cfg, 1_048_576) == 319_309_824
     inv = fake_inventory()
     p = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
-    cfg = load_config(nano)
+    short = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp", max_model_len=131072), inv)
     per_token = memory.kv_bytes_per_block(cfg, 16, "int8", 4, 1, memory.kv_split(cfg, 4, 16))
-    assert p["kv"] == p["kv_tokens"] // 16 * (per_token + 16 * MTP_TOKEN_BYTES)
-    assert families.of(load_config(cpm)).mtp_token_bytes(load_config(cpm), 2) == 0
+    assert p["kv"] == p["kv_tokens"] // 16 * per_token
+    assert p["overhead"] == planner.OVERHEAD_GUESS_TP + family.workspace_bytes(cfg, cfg.text.max_context)
+    assert short["overhead"] == planner.OVERHEAD_GUESS_TP + family.workspace_bytes(cfg, 131072) < p["overhead"]
+    assert planner.overhead_guess(cfg, 1, True, 4096) == planner.OVERHEAD_GUESS_DRAFTER[1] + family.workspace_bytes(
+        cfg, 4096)
+    assert planner.overhead_guess(load_config(cpm), 1, False, 4096) == planner.OVERHEAD_GUESS[1]
