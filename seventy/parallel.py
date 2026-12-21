@@ -36,12 +36,20 @@ class Parallel:
         return x
 
     def all_gather(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """x of every rank, in rank order (views of one buffer [size * rows, ...]): one all_gather_into_tensor, which
-        writes into that buffer. The list form of all_gather adds a temporary buffer and copies out of it."""
+        """x of every rank, in rank order (views of one buffer [size * rows, ...]): one gather_into, which writes into
+        that buffer. The list form of all_gather adds a temporary buffer and copies out of it."""
         x = x.contiguous()
         out = torch.empty(self.size * x.shape[0], *x.shape[1:], dtype=x.dtype, device=x.device)
-        torch.distributed.all_gather_into_tensor(out, x)
+        self.gather_into(out, x)
         return out.view(self.size, *x.shape).unbind(0)
+
+    def gather_into(self, out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """all_gather_into_tensor(out, x): small tensors take the peer-to-peer all-gather of the custom all-reduce
+        (one launch, CustomAllReduce.gather), others NCCL. Returns out."""
+        if self.custom is not None and self.custom.gathers(x):
+            return self.custom.gather(x, out)
+        torch.distributed.all_gather_into_tensor(out, x.contiguous())
+        return out
 
     def reduce_norm(self, x: torch.Tensor, weight: torch.Tensor, eps: float, residual: torch.Tensor | None,
                     full_residual: bool = False):

@@ -247,6 +247,8 @@ SIGNATURES = {
     "seventy_prefill_hd128_workspace": (_I64, [_I32, _I32, _I32]),
     "seventy_prefill_hd128": (_I32, [_P, _P, _P, _P, _P, _P, _I32, _P, _I32, _I32, _P, _I32, _P, _I32, _P, _I32,
                                      _P, _P, _I32, _I32, _I32, _I32, _F32, _P, _P, _I32, _I32, _P, _I64, _P]),
+    "seventy_ar_gather": (_I32, [_P, _P, _P, _I64, _I64, _P]),
+    "seventy_ar_gather_max_bytes": (_I64, []),
     "seventy_vit_residual_ln": (_I32, [_P, _I64, _P, _I64, _P, _P, _P, _P, _I64, _I32, _I32, _F32, _P]),
     "seventy_vit_rope_qkv": (_I32, [_P, _P, _P, _P, _I64, _P, _P, _I64, _I32, _I32, _I32, _I64, _I64, _P]),
 }

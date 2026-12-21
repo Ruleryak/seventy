@@ -1,8 +1,9 @@
-"""The exact GGUF products (csrc/gguf_gemv.cu) against FP64 products of the CPU-dequantized weights: gguf_gemv on
-dense rows and on expert plans, the fused gate, up and SwiGLU (gguf_gemv_swiglu), and the prefill expert GEMM
-(gguf_moe_gemm) in each of its input and output orders; the Q4_K, Q5_K and Q6_K tiles (gguf_tile_k) on their
-kernel and, bit for bit as the GGUF rows, on the others; the planar repacks (gguf_planar, gguf_unplanar) and the Q8_0
-and K-quant tiles (gguf_tile, gguf_untile, gguf_select, gguf_untile_k) round-trip."""
+"""The exact GGUF products (csrc/gguf_gemv.cu) against FP64 products of the CPU-dequantized weights: gguf_gemv on dense
+rows (also split into 16-row launches, bit for bit) and on expert plans, the fused gate, up and SwiGLU
+(gguf_gemv_swiglu), and the prefill expert GEMM (gguf_moe_gemm) in each of its input and output orders; the Q4_K,
+Q5_K and Q6_K tiles (gguf_tile_k) on their kernel and, bit for bit as the GGUF rows, on the others; the planar
+repacks (gguf_planar, gguf_unplanar) and the Q8_0 and K-quant tiles (gguf_tile, gguf_untile, gguf_select,
+gguf_untile_k) round-trip."""
 
 import numpy as np
 import pytest
@@ -61,6 +62,26 @@ def test_dense_rows_match_fp64(cols):
         out = torch.zeros(cols, n, dtype=torch.float32, device="cuda")
         kernels.gguf_gemv(x.cuda(), w[0], wk, k, out)
         close(out, x.double() @ dense[0].T)
+
+
+@pytest.mark.parametrize("kind", ["Q2_K", "Q3_K"])
+@pytest.mark.parametrize("cols", [17, 24, 32])
+def test_split_rows_keep_the_bits(kind, cols, monkeypatch):
+    """GGUF_SPLIT_ROWS (Q2_K and Q3_K products of more than 16 rows in launches of 16 rows) against one launch, FP16
+    and FP32 outputs, in columns of a wider output: the same bits."""
+    from seventy.ops import kernels
+
+    n, k = 96, 768
+    w, wk, _ = weights(kind, False, 1, n, k, cols)
+    x = (torch.randn(cols, k, generator=torch.Generator().manual_seed(cols)) * 0.3).half().cuda()
+    for dtype in (torch.float16, torch.float32):
+        outs = []
+        for split in ({}, {kind: 16}):
+            monkeypatch.setattr(kernels, "GGUF_SPLIT_ROWS", split)
+            wide = torch.zeros(cols, n + 32, dtype=dtype, device="cuda")
+            kernels.gguf_gemv(x, w[0], wk, k, wide[:, 16 : 16 + n])
+            outs.append(wide)
+        assert torch.equal(outs[0], outs[1])
 
 
 @pytest.mark.parametrize("tokens", [1, 5])
