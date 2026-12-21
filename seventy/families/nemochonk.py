@@ -212,6 +212,11 @@ def parse_params(params: dict, problems: list[str]) -> NanoConfig | None:
     if quant and (quant.get("qformat_weight") != "fp8_e4m3" or quant.get("qscheme_weight") != "BLOCK"
                   or quant.get("block_size_out") != 1 or not quant.get("use_ue8m0_for_qscales")):
         problems.append(f"quantization {quant} is not supported (only FP8 E4M3 in blocks of 1 x n with UE8M0 scales)")
+    extra = params.get("quantization_config")
+    if extra:
+        from ..config import unsupported_quant_reason
+
+        problems.append(unsupported_quant_reason(extra.get("quant_method"), extra.get("format")))
     mtp = params.get("mtp") or {}
     mtp_dsa = None
     if mtp:

@@ -28,6 +28,10 @@ MODELOPT_ALGOS = ("NVFP4", "W4A16_NVFP4", "FP8", "MXFP8")
 """ModelOpt formats seventy reads: NVFP4 weights (the activation part of NVFP4 W4A4 is not used; activations stay
 FP16), FP8 E4M3 weights with one scale per tensor, and MXFP8 (E4M3 weights with a power-of-two scale per 32
 columns; loaded as FP16)."""
+PACKED_INTEGER_TENSORS = ("qweight", "qzeros", "g_idx", "weight_shape", "weight_zero_point")
+"""Last parts of tensor names that only integer weight formats use: GPTQ, AWQ and AutoRound (qweight, qzeros, g_idx,
+also with a prefix, as w13_qweight) and the INT formats of compressed-tensors (pack-quantized: weight_shape,
+weight_zero_point). seventy reads none of them (packed_integer_reason)."""
 LAYER_TYPES = ("linear_attention", "full_attention", "indexed_attention")
 ATTENTION_HEAD_DIM = 256
 GDN_HEAD_DIM = 128
@@ -435,7 +439,8 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     (of that model's files) does not apply, the GGUF metadata sets the expert counts (gguf.config_overrides), and the
     vision tower comes from the folder's vision projector file (mmproj-*.gguf; without one, the model has none). A
     GGUF architecture that the config.json's family does not read (the early "inkling2" files) raises
-    UnsupportedModel.
+    UnsupportedModel, and so do packed integer weights in the safetensors index (folder_packed_integer_reason),
+    whatever the configuration says.
     loop: (loop adapter file or folder, passes) for recurrent depth (loop_spec)."""
     from . import families
 
@@ -461,6 +466,9 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     if (path / "generation_config.json").is_file():
         generation = json.loads((path / "generation_config.json").read_text())
     cfg = parse_config(raw, path=path, generation=generation, yarn_factor=yarn_factor)
+    packed = None if is_gguf_folder(path) else folder_packed_integer_reason(path)
+    if packed is not None:
+        raise UnsupportedModel([packed])
     if loop is not None:
         spec = loop_spec(loop[0], int(loop[1]), cfg.text.layer_types)
         if spec is not None:
@@ -768,9 +776,7 @@ def _parse_quant(raw: dict | None, dtype: str | None, reasons: list[str]) -> Qua
         return QuantConfig(method="fp8", block=int(block[0]) if block else 0,
                            ignore=tuple(raw.get("modules_to_not_convert") or ()))
     if method != "compressed-tensors" or fmt != "nvfp4-pack-quantized":
-        reasons.append(f"quantization {method}{f' ({fmt})' if fmt else ''} is not supported: seventy reads BF16 and "
-                       f"FP16 weights, ModelOpt NVFP4, FP8 and MXFP8, compressed-tensors NVFP4 (nvfp4-pack-quantized), "
-                       f"block-scaled FP8 and GGUF files")
+        reasons.append(unsupported_quant_reason(method, fmt))
         return QuantConfig(method="unsupported")
     group_size = 0
     for name, group in (raw.get("config_groups") or {}).items():
@@ -798,6 +804,48 @@ def _parse_quant(raw: dict | None, dtype: str | None, reasons: list[str]) -> Qua
             except re.error:
                 reasons.append(f"quantization ignore pattern {pattern!r} is not a valid regular expression")
     return QuantConfig(method="nvfp4", group_size=group_size, ignore=ignore)
+
+
+def unsupported_quant_reason(method, fmt=None) -> str:
+    """The reason to refuse a quantization method (and its format) that seventy does not read, with the formats that
+    it reads."""
+    return (f"quantization {method}{f' ({fmt})' if fmt else ''} is not supported: seventy reads BF16 and FP16 "
+            f"weights, ModelOpt NVFP4, FP8 and MXFP8, compressed-tensors NVFP4 (nvfp4-pack-quantized), block-scaled "
+            f"FP8 and GGUF files")
+
+
+def packed_integer_reason(names) -> str | None:
+    """The reason to refuse a checkpoint whose tensor names (of its safetensors index) hold packed integer weights
+    (PACKED_INTEGER_TENSORS), whatever its configuration says; None when they hold none."""
+    for name in names:
+        last = name.rsplit(".", 1)[-1]
+        if last in PACKED_INTEGER_TENSORS or last.endswith(("_qweight", "_qzeros")):
+            return (f"the weights are packed integers (GPTQ, AWQ, AutoRound or compressed-tensors INT; for example "
+                    f"{name}): seventy does not read them; a GGUF file of the same model and size runs")
+    return None
+
+
+def folder_packed_integer_reason(path: str | Path) -> str | None:
+    """packed_integer_reason of the safetensors index of a checkpoint folder (memory.INDEX_FILES); None for a folder
+    without an index or with an index that cannot be read."""
+    from .memory import INDEX_FILES
+
+    index = next((Path(path) / n for n in INDEX_FILES if (Path(path) / n).is_file()), None)
+    if index is None:
+        return None
+    st = index.stat()
+    return _index_packed_integer_reason(str(index), st.st_size, st.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=256)
+def _index_packed_integer_reason(index: str, size: int, mtime: int) -> str | None:
+    """packed_integer_reason of a safetensors index; read once per version of the file (path, size and time of
+    change)."""
+    try:
+        names = json.loads(Path(index).read_text())["weight_map"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return packed_integer_reason(names)
 
 
 def _parse_modelopt(raw: dict, reasons: list[str]) -> QuantConfig:

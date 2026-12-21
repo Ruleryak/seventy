@@ -297,7 +297,9 @@ class Inkling2Family(Family):
             raise UnsupportedModel([f"Inkling 2 configuration: {e}"]) from None
         quant = raw.get("quantization_config") or {}
         if quant and quant.get("quant_method") != "modelopt":
-            reasons.append(f"quantization {quant.get('quant_method')!r} is not supported (only modelopt)")
+            fmt = quant.get("format")
+            reasons.append(f"quantization {quant.get('quant_method')}{f' ({fmt})' if fmt else ''} is not supported: "
+                           f"seventy reads Inkling 2 models as ModelOpt checkpoints and GGUF files")
         if reasons:
             raise UnsupportedModel(reasons)
         architectures = raw.get("architectures") or ["Inkling2LoopForConditionalGeneration"]

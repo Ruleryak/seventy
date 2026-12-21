@@ -336,6 +336,16 @@ DRAFTERS = {"DFlash2DraftModel": "DFlash2", "Qwen3DSparkModel": "DSpark"}
 """The architectures of drafter checkpoints (config.json) that seventy loads, with the name of their method."""
 
 
+def drafter_quant_problem(raw: dict) -> str | None:
+    """Why seventy cannot read a drafter because of its quantization (the quantization_config of its config.json):
+    seventy reads drafters with BF16 or FP16 weights. None for those."""
+    quant = raw.get("quantization_config")
+    if not quant:
+        return None
+    return (f"the drafter's weights are quantized ({quant.get('quant_method')}): seventy reads drafters with BF16 or "
+            f"FP16 weights")
+
+
 def drafter_config(path: str | Path) -> dict:
     """The config.json of a drafter folder, or the one of its GGUF drafter file (gguf_drafter.folder_config).
     Raises OSError without either, ValueError for a GGUF layout that seventy does not read."""
@@ -431,6 +441,9 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
             return [f"the drafter's GGUF file cannot be read: {e}"]
         return ["the drafter's config.json cannot be read"]
     t, out = cfg.text, []
+    quant = drafter_quant_problem(raw)
+    if quant is not None:
+        out.append(quant)
     base = drafter_base(path)
     family = drafter_for_exp(base)
     if family is not None and family != (t.exp is not None):
