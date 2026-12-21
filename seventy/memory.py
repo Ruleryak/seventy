@@ -875,6 +875,12 @@ def gguf_tables_on_gpu(arch: str | None) -> bool:
     return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
 
 
+MXFP4_GPU_GROWTH = 1.027
+"""GPU bytes of GGUF MXFP4 routed experts per stored byte (the engine's MXFP4 expert layout, latent_moe): the 1-GPU
+probes of Mistral 5 Nano's ggml-org MXFP4 build measured 53.7 GB for the model without its vision tower, where the
+file's blocks are 52.4 GB, of which 47.9 GB experts."""
+
+
 def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts, the
     output head and the block-quantized projections in their blocks (as stored), the PLE table and a block-quantized
@@ -903,6 +909,8 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
             gpu += 2 * values
         elif name.startswith("per_layer_token_embd") or blocked_table:
             host += stored
+        elif "_exps" in name and kind == "MXFP4":
+            gpu += int(stored * MXFP4_GPU_GROWTH)
         elif "_exps" in name or (kind not in ("F32", "F16", "BF16") and rank == 2):
             gpu += stored
         else:
@@ -947,7 +955,9 @@ def checkpoint_bytes(path: str | Path) -> int:
     """Total size of a checkpoint's safetensors files (the files of its index, which may be in a subfolder), less
     the tensors that stay in host memory (host_table_bytes), plus the growth of block-scaled FP8 weights and stacked
     MXFP8 experts to FP16 (fp8_growth). A GGUF folder: what gguf_gpu_bytes counts on the GPUs for its model files
-    (not a separate MTP file); a folder of a GGUF drafter only, its weights at two bytes a value."""
+    (not a separate MTP file) and its vision projector file at two bytes a value (the towers run in FP16: Nano's Q8_0
+    projector of 1.8 GB takes 3.3 GB on the GPUs, as the probe measured); a folder of a GGUF drafter only, its weights
+    at two bytes a value."""
     files = _shard_files(Path(path))
     if not files and any(Path(path).glob("*.gguf")):
         from .gguf import header, model_files, vision_file
@@ -958,9 +968,9 @@ def checkpoint_bytes(path: str | Path) -> int:
             return drafter_gpu_bytes(path)
         vision = vision_file(path)
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
-        tensors += [(f"model.visual.{n}", dims, kind) for n, dims, kind, _ in header(vision).tensors] if vision else []
         arch = header(main[0]).metadata.get("general.architecture") if main else None
-        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch))[0]
+        tower = sum(2 * math.prod(dims) for _, dims, _, _ in header(vision).tensors) if vision else 0
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch))[0] + tower
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 
@@ -999,6 +1009,22 @@ def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload
             f"and a start needs about "
             f"{START_MINIMUM / gib:.1f} GiB more (the CUDA context and the activation memory), but the smallest GPU "
             f"has {total / gib:.1f} GiB; use {_listed(options)}")
+
+
+def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
+    """Why the engine cannot start, beginning with "does not fit on N GPUs": loading part ("the model" or "the
+    drafter") ran out of GPU memory with used bytes in use of total, the memory of the GPU. drafter: a drafter is part
+    of the start; offload: the model has routed experts that can stay in host memory (can_offload). The message names
+    the options that free GPU memory."""
+    gib = 2**30
+    what = "the model and the drafter do" if drafter else "the model does"
+    options = ["more GPUs (--gpus)"]
+    if offload:
+        options.append("a part of the experts in host memory (--expert-offload)")
+    if drafter:
+        options.append("no drafter")
+    return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: loading {part} ran out of GPU memory with "
+            f"{used / gib:.1f} GiB of the GPU's {total / gib:.1f} GiB in use; use {_listed(options)}")
 
 
 def activation_shortage(used: int, total: int, prefill_budget: int, drafter: bool, offload: bool,

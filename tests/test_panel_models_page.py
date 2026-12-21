@@ -284,8 +284,9 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     """A recommended build with routed_size that four 16 GB V100s do not hold without offload is "ram" with the first
     share that fits, counting the MTP drafter (the default drafter of Mistral 5 Nano). Engine starts with MTP: boxP
     (4 x 16 GB) official 0.25 left 7,504 KV tokens, 0.5 gave 500,816; GGUF MXFP4 refused without offload, 0.25 gave
-    150,016. This machine (4 x 32 GB), official: 3 GPUs 1,452,992, 4 GPUs 2,289,984. A build without routed_size
-    stays "no"."""
+    150,016. This machine (4 x 32 GB), official: 3 GPUs 1,452,992, 4 GPUs 2,289,984; unsloth UD-IQ2_XXS 2 GPUs
+    2,299,312, 4 GPUs 3,646,640; UD-Q3_K_XL 3 GPUs 1,841,840 (nano-gguf2's starts). A build without routed_size stays
+    "no"."""
     gpu16, gpu32 = 17179869184, 34359738368
     nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
@@ -299,6 +300,10 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     big = models.catalog_rows(nano, gpu32, 4)
     assert [r["state"] for r in big] == ["no", "ram", "yes", "yes"]
     assert 1_380_000 < big[2]["tokens"] < 1_530_000 and 2_170_000 < big[3]["tokens"] < 2_410_000
+    engine = {("nano-ud-iq2", 2): 2_299_312, ("nano-ud-iq2", 4): 3_646_640, ("nano-ud-q3", 3): 1_841_840}
+    for (key, n), tokens in engine.items():
+        row = models.catalog_rows(next(r for r in models.RECOMMENDED if r.get("key") == key), gpu32, 4)[n - 1]
+        assert row["state"] == "yes" and 0.92 * tokens < row["tokens"] < 1.03 * tokens, (key, n, row)
     bf16 = next(r for r in models.RECOMMENDED if r["repo"] == MINICPM5 and not r.get("variant"))
     assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
 

@@ -13,6 +13,7 @@ import os
 import pickle
 import signal
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -128,13 +129,26 @@ def make_drafter(spec: str, model_path: str, model, device, dtype, par):
     return Drafter(spec, model, device, dtype, par=par)
 
 
+@contextmanager
+def _plain_load_shortage(part: str, config: EngineConfig, tp: int, cfg, device: torch.device):
+    """Turns a CUDA out-of-memory error while loading part ("the model" or "the drafter") on device into a
+    RuntimeError that says that the start does not fit (memory.load_shortage), with the options that apply."""
+    try:
+        yield
+    except torch.OutOfMemoryError:
+        used = torch.cuda.memory_allocated(device)
+        total = torch.cuda.get_device_properties(device).total_memory
+        offload = config.expert_offload < 0.95 and memory.can_offload(cfg, config.model)
+        raise RuntimeError(memory.load_shortage(part, used, total, tp, bool(config.draft_model), offload)) from None
+
+
 def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger
     than the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights
-    take about the size of the checkpoint files, less the
-    experts kept in host memory (--expert-offload), plus the copy of the output head of a model with tied
+    take about the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the output head of a model with tied
     embeddings. With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
-    (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage)."""
+    (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). An
+    MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -155,6 +169,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     drafter = bool(config.draft_model and config.draft_model != "mtp")
     if drafter:
         need += memory.checkpoint_bytes(config.draft_model)
+    mtp_file = families.of(cfg).gguf_mtp_bytes(config.model) if config.draft_model == "mtp" else 0
+    need += mtp_file
+    drafter = drafter or mtp_file > 0
     per_gpu = need // len(devices) + memory.tied_head_bytes(cfg, len(devices))
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
     if per_gpu + memory.START_MINIMUM > total:
@@ -220,17 +237,19 @@ class Engine:
         with_loop = (f" with the loop adapter {display_name(config.loop_adapter)}, {config.loop_passes} passes"
                      if loop else "")
         _stage("weights", f"loading {display_name(path)} on {tp} GPU(s){with_loop}")
-        _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
-                                   expert_offload=config.expert_offload, expert_profile=config.expert_profile,
-                                   vision=config.vision, loop=loop)
+        with _plain_load_shortage("the model", config, tp, self.model_config, self.device):
+            _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
+                                       expert_offload=config.expert_offload, expert_profile=config.expert_profile,
+                                       vision=config.vision, loop=loop)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
         self.drafter = None
         if config.draft_model:
             _stage("drafter", "loading the MTP layer" if config.draft_model == "mtp"
                    else f"loading {display_name(config.draft_model)}")
-            self.drafter = make_drafter(self._draft_spec(config), str(path), self.model, self.device, torch.float16,
-                                        self.model.par)
+            with _plain_load_shortage("the drafter", config, tp, self.model_config, self.device):
+                self.drafter = make_drafter(self._draft_spec(config), str(path), self.model, self.device,
+                                            torch.float16, self.model.par)
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
         upload.release()
