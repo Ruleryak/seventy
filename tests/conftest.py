@@ -1,4 +1,5 @@
 import faulthandler
+import gc
 import os
 import signal
 import threading
@@ -57,6 +58,27 @@ def _hang_guard():
     (pyproject.toml) writes the stacks."""
     with stall_limit(TEST_TIMEOUT):
         yield
+
+
+def release_gpu_memory() -> None:
+    """Give the GPU memory that the test process no longer uses back to the driver: collect unreachable objects, wait
+    for the GPU, empty PyTorch's cache of every device. Engines and rank processes that tests start then find the GPU
+    memory that the earlier tests of the session used."""
+    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return
+    gc.collect()
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _release_gpu_memory_per_module():
+    """Before and after each test module (after its own fixtures end): release_gpu_memory. A module's models and
+    caches stay in PyTorch's cache after its tests; without this, a later module's engine (its own process) found
+    9.3 GiB of GPU 0 held by the test process."""
+    release_gpu_memory()
+    yield
+    release_gpu_memory()
 
 
 def from_ranks(queue, procs, timeout: float):
