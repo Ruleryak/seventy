@@ -329,6 +329,9 @@ class Family:
     expert_offload: bool = True
     """True when the family's mixture of experts can keep a share of its routed experts in host memory
     (--expert-offload; memory.can_offload checks the expert format)."""
+    prefill_banks: bool = True
+    """True when the family's model keeps two GPU banks of one layer's offloaded experts for prefill steps
+    (moe.link_prefill_stage), which the memory model counts with --expert-offload."""
 
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
@@ -336,6 +339,9 @@ class Family:
         return frozenset()
     vision_prefixes: tuple[str, ...] = ("model.visual.",)
     """The name starts of the vision tower's tensors in the family's checkpoints (memory.vision_bytes)."""
+    mtp_prefixes: tuple[str, ...] = ("mtp.",)
+    """The name starts of the MTP layer's tensors in the family's safetensors checkpoints, which only the MTP drafter
+    loads (memory.mtp_layer_bytes)."""
 
     def vision_tower(self, cfg, ckpt, device, par):
         """The vision tower of the model on one rank (encode(pixels): the FP16 embeddings of an image's token span),
@@ -379,12 +385,29 @@ class Family:
 
     def gguf_mtp_bytes(self, path) -> int:
         """GPU bytes on all GPUs together of the MTP drafter in a separate MTP file of a GGUF folder (llama.cpp's
-        nextn file), which checkpoint_bytes leaves out, fitted to measured starts; 0 by default."""
-        return 0
+        nextn file, gguf.model_files), which checkpoint_bytes leaves out: the tensors of the file's last block as
+        memory.gguf_gpu_bytes keeps them, without the block's own embedding table and output head (the drafter takes
+        the model's, gguf.GGUFCheckpoint._add_mtp); 0 without such a file."""
+        from ..config import is_gguf_folder
+        from ..gguf import header, model_files
+        from ..memory import gguf_gpu_bytes
 
-    def mtp_token_bytes(self, cfg, tp: int = 1) -> int:
-        """GPU bytes per KV token on one GPU of tp that the model's MTP drafter takes besides its layer in the cache
-        layout, fitted to measured starts (the plan counts them with the KV cache); 0 by default."""
+        if not is_gguf_folder(path):
+            return 0
+        files = model_files(path)[1]
+        if not files:
+            return 0
+        h = header(files[0])
+        arch = h.metadata.get("general.architecture")
+        block = f"blk.{int(h.metadata[f'{arch}.block_count']) - 1}."
+        own = ("nextn.embed_tokens.weight", "nextn.shared_head_head.weight")
+        return gguf_gpu_bytes([(name, dims, kind) for name, dims, kind, _ in h.tensors
+                               if name.startswith(block) and not name.endswith(own)])[0]
+
+    def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
+        """GPU bytes on each of tp GPUs of the buffers that the model keeps after the engine's profile steps for a
+        context of max_len tokens, outside the memory that the engine counts (weights, drafter, KV cache, states and
+        reserve): the plan adds them to its overhead guess until a start measures the overhead; 0 by default."""
         return 0
 
     @property

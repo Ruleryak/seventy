@@ -250,10 +250,17 @@ class ModelConfig:
         return self.text.family
 
 
+GGUF_DRAFTER_SAFETENSORS = ("mtp.safetensors",)
+"""Safetensors files that a GGUF folder can hold beside its GGUF files: the model's own drafter in a file of its own
+(Inkling 2's DSpark drafter). The engine reads the model from the GGUF files and the drafter from this file."""
+
+
 def is_gguf_folder(path: str | Path) -> bool:
-    """Whether a folder holds GGUF files and no safetensors (a GGUF checkpoint, seventy.gguf)."""
+    """Whether a folder holds GGUF files and no safetensors files other than a drafter file (GGUF_DRAFTER_SAFETENSORS):
+    a GGUF checkpoint (seventy.gguf), with or without its drafter in safetensors beside it."""
     p = Path(path)
-    return p.is_dir() and any(p.glob("*.gguf")) and not any(p.glob("*.safetensors"))
+    return (p.is_dir() and any(p.glob("*.gguf"))
+            and all(f.name in GGUF_DRAFTER_SAFETENSORS for f in p.glob("*.safetensors")))
 
 
 LOOP_ADAPTER_FILES = ("v3.1/ckpt_200.safetensors", "ckpt_final.safetensors", "ckpt_best_alesha_v3.safetensors",

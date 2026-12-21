@@ -385,7 +385,12 @@ class DrafterShape:
 
     @staticmethod
     def from_checkpoint(path: str | Path) -> "DrafterShape":
-        raw = drafter_config(path)
+        """The shape of the drafter in a folder (drafter_config)."""
+        return DrafterShape.from_config(drafter_config(path))
+
+    @staticmethod
+    def from_config(raw: dict) -> "DrafterShape":
+        """The shape of a drafter from its config.json (DFlash2 or DSpark)."""
         window, block, _ = _drafter_block(raw)
         return DrafterShape(
             layers=int(raw["num_hidden_layers"]),
@@ -534,9 +539,15 @@ def _index_file(path: Path) -> Path | None:
 
 
 def _shard_files(path: Path) -> list[Path]:
+    """The safetensors files of a checkpoint folder's model: those of its index, else all; none in a GGUF folder (its
+    drafter file beside the GGUF files, config.GGUF_DRAFTER_SAFETENSORS, is not the model)."""
+    from .config import is_gguf_folder
+
     index = path / "model.safetensors.index.json"
     if index.is_file():
         return [path / f for f in index_files(index)]
+    if is_gguf_folder(path):
+        return []
     return sorted(path.glob("*.safetensors"))
 
 
@@ -659,6 +670,17 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
     return _tensor_bytes(path, lambda name: name.startswith(prefixes))
 
 
+def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:
+    """Bytes of the MTP layer's tensors in a safetensors checkpoint (the family's mtp_prefixes): the engine loads them
+    only with the MTP drafter (--draft-model mtp). 0 for a GGUF folder."""
+    from . import families
+    from .config import is_gguf_folder
+
+    if is_gguf_folder(path):
+        return 0
+    return _tensor_bytes(path, lambda name: name.startswith(families.of(cfg).mtp_prefixes))
+
+
 def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
     """Bytes of checkpoint_bytes that the engine does not load: the vision tower's tensors (the family's
     vision_prefixes) of a model without a vision tower in seventy (cfg.vision is None), as Inkling 2's today."""
@@ -672,13 +694,19 @@ def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
 
 def own_drafter_bytes(path: str | Path) -> int:
     """Bytes of the safetensors files of a checkpoint folder that its index does not name: a drafter in files of its
-    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors). A GGUF folder: the drafter of an Inkling 2
-    DSpark GGUF file beside the model at two bytes a value (gguf_drafter.markov_context_file)."""
+    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors). A GGUF folder: its drafter file in safetensors
+    (config.GGUF_DRAFTER_SAFETENSORS, which the drafter reads first), else the drafter of an Inkling 2 DSpark GGUF file
+    beside the model at two bytes a value (gguf_drafter.markov_context_file)."""
+    from .config import GGUF_DRAFTER_SAFETENSORS
+
     p = Path(path)
     index = _index_file(p)
     if index is None:
         from .gguf_drafter import markov_context_file
 
+        own = [p / name for name in GGUF_DRAFTER_SAFETENSORS if (p / name).is_file()]
+        if own:
+            return sum(f.stat().st_size for f in own)
         f = markov_context_file(p)
         return _gguf_values(f) * 2 if f is not None else 0
     named = set(index_files(index))
@@ -819,9 +847,11 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -
         return total, 0
     from . import families
 
-    routed = routed_expert_bytes(path, families.of(cfg).gpu_expert_layers(path))
+    family = families.of(cfg)
+    routed = routed_expert_bytes(path, family.gpu_expert_layers(path))
     host = int(routed * expert_host_share(cfg, tp, offload))
-    return total - int(routed * offload) + 2 * host // max(1, cfg.text.num_layers), host
+    banks = 2 * host // max(1, cfg.text.num_layers) if family.prefill_banks else 0
+    return total - int(routed * offload) + banks, host
 
 
 PROBE_VERSION = 2
@@ -829,7 +859,7 @@ PROBE_VERSION = 2
 
 
 def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: bool = False,
-                  mtp_experts: str = "model") -> tuple[int, int]:
+                  mtp_experts: str = "model", banks: bool = True) -> tuple[int, int]:
     """(bytes of the weights on the GPU of rank 0, bytes of experts in host memory on all ranks) from a measurement
     of seventy.probe, with --expert-offload offload: each MoE layer keeps on the GPU the experts that are not
     offloaded (resident ones and expert_pool slots, moe.MoE), the FP32 row factors of all its experts (alpha), and
@@ -838,7 +868,7 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     mtp: count the vision tower and the MTP layer (the probe measures both when the model has them); mtp_experts
     q2_0: the MTP layer with its experts in Q2_0 (--mtp-experts q2_0, GGUF models; the probe's mtp_q2_0). With the
     probe's per-layer scales (GGUF models), each layer's other tensors and experts scale from the measured layer of
-    its kind."""
+    its kind. banks: the family keeps the prefill banks (families.Family.prefill_banks)."""
     n = probe.get("experts_per_rank") or 0
     hosted = round(n * offload) if n else 0
     pool = max(0, min(expert_pool(), n - hosted - 1)) if hosted else 0
@@ -854,7 +884,7 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
         gpu += int((probe["layer"][kind] - stack) * o + stack * e - per * hosted)
         host += int(per * (hosted + pool))
         bank = max(bank, int(per * (hosted + pool)))
-    return gpu + 2 * bank, host * probe["tp"]
+    return gpu + (2 * bank if banks else 0), host * probe["tp"]
 
 
 LAYER_NUMBER = re.compile(r"(?:^|\.)(?:layers|blk)\.(\d+)\.")
@@ -1125,21 +1155,19 @@ class Plan:
 def plan(cfg: ModelConfig, gpu_bytes: int, used: int, tp: int, slots: int, block_size: int = 16,
          kv_dtype: str = "int8", utilization: float = 1.0, reserve: int | None = None,
          drafter: DrafterShape | None = None, max_model_len: int | None = None, extra_layers: int = 0,
-         extra_slot_bytes: int = 0, extra_token_bytes: int = 0) -> Plan:
+         extra_slot_bytes: int = 0) -> Plan:
     """The KV blocks left on the tightest rank, as the engine computes them. gpu_bytes: the memory CUDA reports;
     used: what is in use after loading (weights, drafter, other); slots: state slots including prefix-cache
     entries (the scratch slot is added here); reserve: the activation reserve that the engine measures (None:
     activation_estimate with the default settings); extra_layers: attention layers in the KV cache besides the
     model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of an MTP drafter in a
-    file of its own, families.Family.mtp_ring_bytes); extra_token_bytes: more GPU bytes per KV token outside the cache
-    (the MTP drafter of a family with mtp_token_bytes). The Plan's KV bytes per block include them."""
+    file of its own, families.Family.mtp_ring_bytes)."""
     if reserve is None:
         reserve = activation_estimate(cfg, tp, dflash2=drafter is not None)
     per_slot = state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype) + (drafter_bytes_per_slot(drafter, tp) if drafter else 0)
     per_slot += extra_slot_bytes
     state = (slots + 1) * per_slot
     per_block = kv_bytes_per_block(cfg, block_size, kv_dtype, tp, extra_layers, kv_split(cfg, tp, block_size))
-    per_block += extra_token_bytes * block_size
     free = int(gpu_bytes * utilization) - used - reserve - state
     blocks = max(0, free // per_block)
     if max_model_len:

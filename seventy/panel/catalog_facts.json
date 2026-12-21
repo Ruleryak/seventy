@@ -559,6 +559,93 @@
    "vision_end_token_id": 248054,
    "vision_start_token_id": 248053
   },
+  "RadixArk/Qwen4-35B-A3B-Dflash2": {
+   "architectures": [
+    "DFlash2DraftModel"
+   ],
+   "attention_bias": false,
+   "attention_dropout": 0.0,
+   "attention_sink_bias": false,
+   "block_size": 8,
+   "bos_token_id": null,
+   "dflash_config": {
+    "attention_mode": "gqa",
+    "attention_sink_bias": false,
+    "attention_value_scale": null,
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "final_logit_softcapping": null,
+    "mask_token": "<|MASK|>",
+    "mask_token_id": 248077,
+    "num_target_layers": null,
+    "output_multiplier": 1.0,
+    "projector_type": null,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "target_layer_ids": [
+     19,
+     23,
+     27,
+     31,
+     35
+    ]
+   },
+   "draft_vocab_size": 248320,
+   "dtype": "bfloat16",
+   "eos_token_id": null,
+   "has_embed_tokens": false,
+   "head_dim": 128,
+   "hidden_act": "silu",
+   "hidden_size": 2048,
+   "initializer_range": 0.02,
+   "intermediate_size": 6144,
+   "is_causal": true,
+   "is_neox_style": true,
+   "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+   ],
+   "max_position_embeddings": 1048576,
+   "max_window_layers": 5,
+   "model_type": "qwen3",
+   "num_attention_heads": 16,
+   "num_hidden_layers": 5,
+   "num_key_value_heads": 2,
+   "num_target_layers": null,
+   "pad_token_id": null,
+   "partial_rotary_factor": 1.0,
+   "rms_norm_eps": 1e-06,
+   "rope_is_neox_style": true,
+   "rope_parameters": {
+    "partial_rotary_factor": 1.0,
+    "rope_theta": 10000000,
+    "rope_type": "default",
+    "use_fope": false
+   },
+   "rope_scaling": {
+    "partial_rotary_factor": 1.0,
+    "rope_theta": 10000000,
+    "rope_type": "default",
+    "use_fope": false
+   },
+   "rope_theta": 10000000,
+   "sliding_window": 2048,
+   "specforge_artifact": {
+    "converter_version": 1,
+    "format": "sglang",
+    "sglang_commit": "c19e9c7d19a873498c4fee1d789596c1a2b6e6f0",
+    "version": 1
+   },
+   "tie_word_embeddings": false,
+   "torch_dtype": "bfloat16",
+   "use_gemma_norm": false,
+   "use_sliding_window": true,
+   "vocab_size": 248320
+  },
   "RadixArk/Qwen4-35B-A3B-NVFP4": {
    "architectures": [
     "Qwen4MoeForConditionalGeneration"
@@ -704,6 +791,182 @@
    },
    "vision_end_token_id": 248054,
    "vision_start_token_id": 248053
+  },
+  "incoai/Inkling-2-Mini-DFlash2": {
+   "architectures": [
+    "DFlash2DraftModel"
+   ],
+   "attention_bias": false,
+   "attention_dropout": 0.0,
+   "bos_token_id": null,
+   "dflash_config": {
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "final_logit_softcapping": 30.0,
+    "mask_token_id": 200056,
+    "selector_rank": 256,
+    "selector_softcap_mode": "after_correction",
+    "selector_top_k": 16,
+    "target_layer_ids": [
+     5,
+     23,
+     41,
+     48
+    ]
+   },
+   "dtype": "bfloat16",
+   "eos_token_id": null,
+   "head_dim": 128,
+   "hidden_act": "silu",
+   "hidden_size": 2304,
+   "initializer_range": 0.02,
+   "intermediate_size": 6912,
+   "is_causal": false,
+   "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+   ],
+   "max_position_embeddings": 1048576,
+   "max_window_layers": 5,
+   "model_type": "qwen3",
+   "num_attention_heads": 32,
+   "num_hidden_layers": 5,
+   "num_key_value_heads": 8,
+   "num_target_layers": 48,
+   "pad_token_id": null,
+   "rms_norm_eps": 1e-06,
+   "rope_parameters": {
+    "rope_theta": 10000.0,
+    "rope_type": "default"
+   },
+   "sliding_window": 2048,
+   "tie_word_embeddings": false,
+   "transformers_version": "5.12.1",
+   "use_cache": false,
+   "use_sliding_window": true,
+   "vocab_size": 201024
+  },
+  "incoai/Qwen3.6-35B-A3B-DFlash2": {
+   "architectures": [
+    "DFlash2DraftModel"
+   ],
+   "attention_bias": false,
+   "attention_dropout": 0.0,
+   "bos_token_id": null,
+   "dflash_config": {
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "mask_token_id": 248077,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "target_layer_ids": [
+     1,
+     6,
+     11,
+     16,
+     22,
+     27,
+     32,
+     37
+    ]
+   },
+   "dtype": "bfloat16",
+   "eos_token_id": 248044,
+   "head_dim": 128,
+   "hidden_act": "silu",
+   "hidden_size": 2048,
+   "initializer_range": 0.02,
+   "intermediate_size": 6144,
+   "is_causal": false,
+   "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+   ],
+   "max_position_embeddings": 262144,
+   "max_window_layers": 6,
+   "model_type": "qwen3",
+   "num_attention_heads": 32,
+   "num_hidden_layers": 6,
+   "num_key_value_heads": 8,
+   "num_target_layers": 40,
+   "pad_token_id": 248044,
+   "rms_norm_eps": 1e-06,
+   "rope_parameters": {
+    "rope_theta": 10000000,
+    "rope_type": "default"
+   },
+   "sliding_window": 2048,
+   "tie_word_embeddings": false,
+   "transformers_version": "5.7.0",
+   "use_cache": true,
+   "use_sliding_window": true,
+   "vocab_size": 248320
+  },
+  "incoai/Qwen3.8-27B-DFlash2": {
+   "architectures": [
+    "DFlash2DraftModel"
+   ],
+   "attention_bias": false,
+   "attention_dropout": 0.0,
+   "bos_token_id": null,
+   "dflash_config": {
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "mask_token_id": 248070,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "target_layer_ids": [
+     5,
+     19,
+     33,
+     47,
+     61
+    ]
+   },
+   "dtype": "bfloat16",
+   "eos_token_id": 248044,
+   "head_dim": 128,
+   "hidden_act": "silu",
+   "hidden_size": 5120,
+   "initializer_range": 0.02,
+   "intermediate_size": 17408,
+   "is_causal": false,
+   "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+   ],
+   "max_position_embeddings": 262144,
+   "max_window_layers": 5,
+   "model_type": "qwen3",
+   "num_attention_heads": 32,
+   "num_hidden_layers": 5,
+   "num_key_value_heads": 8,
+   "num_target_layers": 64,
+   "pad_token_id": 248044,
+   "rms_norm_eps": 1e-06,
+   "rope_parameters": {
+    "rope_theta": 10000000,
+    "rope_type": "default"
+   },
+   "sliding_window": 2048,
+   "tie_word_embeddings": false,
+   "transformers_version": "5.15.0",
+   "use_cache": true,
+   "use_sliding_window": true,
+   "vocab_size": 248320
   },
   "mistralai/NemoChonk-Nano-95B-A7B-Preview": {
    "architectures": [
@@ -1169,6 +1432,67 @@
    "use_gated_attention": true,
    "vocab_size": 130560
   },
+  "openbmb/MiniCPM5-15B-A2.5B-DSpark": {
+   "architectures": [
+    "Qwen3DSparkModel"
+   ],
+   "attention_bias": false,
+   "attention_dropout": 0.0,
+   "attention_mode": "gqa",
+   "auto_map": {
+    "AutoModel": "dspark.DSparkDraftModel"
+   },
+   "block_size": 7,
+   "bos_token_id": 0,
+   "confidence_head_alpha": 1.0,
+   "confidence_head_with_markov": true,
+   "draft_vocab_size": 130560,
+   "dtype": "bfloat16",
+   "enable_confidence_head": true,
+   "eos_token_id": 130073,
+   "head_dim": 128,
+   "hidden_act": "silu",
+   "hidden_size": 2048,
+   "initializer_range": 0.02,
+   "intermediate_size": 8192,
+   "layer_types": [
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention"
+   ],
+   "markov_head_type": "vanilla",
+   "markov_rank": 256,
+   "mask_token_id": 5,
+   "max_position_embeddings": 524288,
+   "max_window_layers": 5,
+   "model_type": "qwen3",
+   "num_attention_heads": 32,
+   "num_hidden_layers": 5,
+   "num_key_value_heads": 2,
+   "num_target_layers": 28,
+   "pad_token_id": null,
+   "projector_type": "dspark",
+   "rms_norm_eps": 1e-06,
+   "rope_parameters": {
+    "rope_theta": 5000000,
+    "rope_type": "default"
+   },
+   "sliding_window": null,
+   "target_layer_ids": [
+    1,
+    7,
+    13,
+    19,
+    25
+   ],
+   "tie_word_embeddings": false,
+   "transformers_version": "5.12.1",
+   "use_cache": true,
+   "use_sliding_window": false,
+   "vocab_size": 130560
+  },
   "openbmb/MiniCPM5-1B": {
    "_name_or_path": "openbmb/MiniCPM5-1B",
    "architectures": [
@@ -1227,6 +1551,72 @@
    "torch_dtype": "bfloat16",
    "transformers_version": "5.6.2",
    "use_cache": true,
+   "vocab_size": 130560
+  },
+  "openbmb/MiniCPM5-2B-DSpark": {
+   "architectures": [
+    "Qwen3DSparkModel"
+   ],
+   "attention_bias": false,
+   "attention_dropout": 0.0,
+   "attention_mode": "gqa",
+   "auto_map": {
+    "AutoModel": "dspark.DSparkDraftModel"
+   },
+   "block_size": 7,
+   "bos_token_id": 0,
+   "confidence_head_alpha": 1.0,
+   "confidence_head_with_markov": true,
+   "draft_vocab_size": 130560,
+   "dtype": "bfloat16",
+   "enable_confidence_head": true,
+   "eos_token_id": [
+    1,
+    130073
+   ],
+   "head_dim": 128,
+   "hidden_act": "silu",
+   "hidden_size": 2048,
+   "initializer_range": 0.02,
+   "intermediate_size": 6144,
+   "layer_types": [
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention",
+    "full_attention"
+   ],
+   "markov_head_type": "vanilla",
+   "markov_rank": 256,
+   "mask_token_id": 75982,
+   "max_position_embeddings": 131072,
+   "max_window_layers": 5,
+   "mlp_bias": false,
+   "model_type": "qwen3",
+   "num_attention_heads": 16,
+   "num_hidden_layers": 5,
+   "num_key_value_heads": 2,
+   "num_target_layers": 42,
+   "pad_token_id": 1,
+   "pretraining_tp": 1,
+   "projector_type": "dspark",
+   "rms_norm_eps": 1e-06,
+   "rope_parameters": {
+    "rope_theta": 5000000,
+    "rope_type": "default"
+   },
+   "sliding_window": null,
+   "target_layer_ids": [
+    1,
+    10,
+    20,
+    30,
+    39
+   ],
+   "tie_word_embeddings": false,
+   "transformers_version": "5.12.1",
+   "use_cache": true,
+   "use_sliding_window": false,
    "vocab_size": 130560
   },
   "thinkingmachines/Inkling-2-Mini": {
@@ -1350,7 +1740,8 @@
  },
  "entries": {
   "27b": {
-   "config": "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"
+   "config": "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
+   "mtp_size": 849398784
   },
   "35b-a3b": {
    "config": "nvidia/Qwen3.6-35B-A3B-NVFP4",
@@ -1360,29 +1751,56 @@
    "config": "Qwen/Qwen3.6-35B-A3B",
    "gpu_size": 22250014976
   },
+  "dflash2-27b": {
+   "config": "incoai/Qwen3.8-27B-DFlash2",
+   "gpu_size": 3848817896
+  },
+  "dflash2-35b-a3b": {
+   "config": "incoai/Qwen3.6-35B-A3B-DFlash2",
+   "gpu_size": 1052513456
+  },
+  "dflash2-inkling-2-mini": {
+   "config": "incoai/Inkling-2-Mini-DFlash2",
+   "gpu_size": 1170937856
+  },
+  "dflash2-qwen4-35b-a3b": {
+   "config": "RadixArk/Qwen4-35B-A3B-Dflash2",
+   "gpu_size": 1058972160
+  },
+  "dspark-minicpm5-15b": {
+   "config": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
+   "gpu_size": 543435776
+  },
+  "dspark-minicpm5-2b": {
+   "config": "openbmb/MiniCPM5-2B-DSpark",
+   "gpu_size": 438455296
+  },
   "flash-next": {
    "config": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
-   "gpu_size": 79691871252
+   "gpu_size": 79691871252,
+   "mtp": true
   },
   "flash-next-coder": {
    "config": "Qwen/Qwen3.8-Flash-Next",
-   "gpu_size": 29254675200
+   "gpu_size": 29254675200,
+   "mtp_size": 2772906496,
+   "routed_size": 25146163200
   },
   "inkling-2-mini": {
    "config": "thinkingmachines/Inkling-2-Mini",
-   "gpu_size": 23475480672
+   "gpu_size": 23785383936
   },
   "inkling-2-mini-nvfp4": {
    "config": "thinkingmachines/Inkling-2-Mini",
-   "gpu_size": 19047157760
+   "gpu_size": 19366200832
   },
   "inkling-2-mini-q4": {
    "config": "thinkingmachines/Inkling-2-Mini",
-   "gpu_size": 19048954880
+   "gpu_size": 19368896000
   },
   "inkling-2-mini-q4km": {
    "config": "thinkingmachines/Inkling-2-Mini",
-   "gpu_size": 19241041920
+   "gpu_size": 19531793920
   },
   "minicpm5-15b": {
    "config": "openbmb/MiniCPM5-15B-A2.5B",
@@ -1409,36 +1827,38 @@
   "nano": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
    "gpu_size": 61675741184,
-   "routed_size": 49627004928,
-   "mtp_size": 2371338240
+   "mtp_size": 2371338240,
+   "routed_size": 49627004928
   },
   "nano-mxfp4": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 57498296320,
-   "routed_size": 47915728896,
-   "mtp_size": 2374189056
+   "gpu_size": 57036362974,
+   "mtp_size": 2271508992,
+   "routed_size": 47915728896
   },
   "nano-ud-iq2": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 30008197331,
-   "routed_size": 23303553024,
-   "mtp_size": 2371338240
+   "gpu_size": 29805628922,
+   "mtp_size": 2272997888,
+   "routed_size": 23303553024
   },
   "nano-ud-q3": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 53113017231,
-   "routed_size": 45487226880,
-   "mtp_size": 2371338240
+   "gpu_size": 52754481218,
+   "mtp_size": 2271949312,
+   "routed_size": 45487226880
   },
   "qwen4-35b-a3b": {
    "config": "Qwen/Qwen4-35B-A3B",
    "gpu_size": 25268577504,
-   "host_table": 11520258048
+   "host_table": 11520258048,
+   "mtp_size": 914044416
   },
   "qwen4-35b-a3b-nvfp4": {
    "config": "RadixArk/Qwen4-35B-A3B-NVFP4",
-   "gpu_size": 26397457028,
-   "host_table": 20480458752
+   "gpu_size": 24877007360,
+   "host_table": 20480458752,
+   "mtp_size": 1717249536
   }
  }
 }

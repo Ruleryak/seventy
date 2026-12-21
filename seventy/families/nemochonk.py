@@ -349,6 +349,10 @@ class NemoChonkFamily(Family):
     mtp_tokens = 3
     sampling_defaults = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
     """The sampling of the model card."""
+    prefill_banks = False
+    """The latent MoE reads its offloaded experts from host memory in prefill too (no PrefillStage banks)."""
+    mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
+    """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
 
     def folder_config(self, path: Path) -> dict | None:
         """{"architectures": [ARCHITECTURE], "params": params} for a folder with a NemoChonk params.json, or for a
@@ -538,9 +542,13 @@ class NemoChonkFamily(Family):
         memory.activation_estimate are 0.41 GiB; CUDA graphs 0.37 to 0.41 GiB)."""
         return rows * cfg.text.hidden_size * 48
 
-    def mtp_token_bytes(self, cfg, tp: int = 1) -> int:
-        """MTP_TOKEN_BYTES on every GPU."""
-        return MTP_TOKEN_BYTES
+    def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
+        """The sparse-attention selection workspace of decode and verify steps (model.nemochonk.select_workspace, one
+        per GPU, kept after the profile steps): ops.dsa.SelectWorkspace of SELECT_ROWS rows for the longest block table
+        of the CUDA graphs (max_len tokens and SELECT_ROWS more): FP32 scores and two bit maps per row and key, the
+        histograms and SELECT_CAP candidate pairs per row. 0.32 GB at a context of 1,048,576 tokens."""
+        ld = -(-max(-(-max_len // 16) * 16 + SELECT_ROWS, SELECT_TOP) // 32) * 32
+        return SELECT_ROWS * (ld * 4 + 2048 * 4 + 4 * 4 + SELECT_CAP * 2 * 4 + 2 * (ld // 32) * 4)
 
     def gguf_mtp_bytes(self, path) -> int:
         """The bytes of the nextn block of the folder's MTP file (memory.gguf_gpu_bytes, with its other tensors at
@@ -569,10 +577,11 @@ MTP_GGUF_GROWTH = 1.215
 """The MTP drafter of ggml-org's MXFP4 GGUF build takes 2.27 GB on one GPU (probe), its nextn block 1.87 GB in the
 count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter
 also takes 2.27 GB)."""
-MTP_TOKEN_BYTES = 288
-"""GPU bytes per KV token that the MTP drafter takes outside the memory that the engine counts (NemoChonkFamily),
-fitted to starts of the official checkpoint on 4 GPUs: with MTP on 4 x 32 GB, 1.46 to 1.89 GB per GPU outside the
-counted memory at 2.29 to 2.36 million KV tokens (two starts); without MTP 1.23 GB at 2.82 million; with MTP on
-4 x 16 GB 1.24 GB at 7,504 tokens. The upper value keeps the plan at or below the engine's KV cache."""
+SELECT_ROWS = 64
+"""model.nemochonk.SELECT_ROWS (the family module does not import PyTorch)."""
+SELECT_TOP = 2048
+"""ops.dsa.TOP: the keys that each row selects."""
+SELECT_CAP = 65536
+"""ops.dsa.SELECT_CAP: the candidate pairs per row of the selection workspace."""
 
 FAMILY = NemoChonkFamily()
