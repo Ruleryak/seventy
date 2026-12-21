@@ -2,9 +2,7 @@
 the same tokens and the same log probabilities (top 5 of each token), on 1 GPU and on 4 GPUs, without a drafter and
 with the DFlash2 drafter (incoai/Inkling-2-Mini-DFlash2; every step verifies drafts, SEVENTY_SPEC_PLAIN=0, so that
 the steps do not depend on the measured speed). Needs the checkpoint (SEVENTY_TEST_INKLING_MODEL, else the Hugging
-Face cache) and, for the drafter cases, the drafter (SEVENTY_TEST_INKLING_DFLASH2, else the cache). The engine runs in
-a process of its own; a 1-GPU engine takes the visible GPU with the most free memory, so that it does not share a GPU
-with what the test process (other tests of the session) still holds."""
+Face cache) and, for the drafter cases, the drafter (SEVENTY_TEST_INKLING_DFLASH2, else the cache)."""
 
 import os
 import signal
@@ -71,40 +69,6 @@ def _engine_runs(gpus: int, path: str, draft: str | None, queue) -> None:
         eng.close()
 
 
-NEED_GIB = 31.0
-"""Free GPU memory that a 1-GPU engine of these tests needs (the weights take 28.7 GiB of the 31.7 GiB of a 32 GB V100;
-alone, the tests pass with the CUDA context of another process on the GPU)."""
-
-
-def _free_gib() -> dict[str, float]:
-    """Free memory of every GPU (nvidia-smi index: GiB), or an empty dict when nvidia-smi does not answer."""
-    import subprocess
-
-    try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=60, check=True).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    rows = [line.split(",") for line in out.strip().splitlines() if "," in line]
-    return {i.strip(): float(m) / 1024 for i, m in rows}
-
-
-def _engine_gpus(gpus: int) -> str | None:
-    """CUDA_VISIBLE_DEVICES for the engine process: for 1 GPU the visible GPU with the most free memory (the last one
-    on a tie: the test process itself works on the first), else the visible GPUs. The test process first gives back
-    its cached GPU memory. None: no visible GPU has NEED_GIB free (1 GPU)."""
-    torch.cuda.empty_cache()
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    ids = [g.strip() for g in visible.split(",")] if visible else [str(i) for i in range(torch.cuda.device_count())]
-    if gpus > 1:
-        return ",".join(ids)
-    free = _free_gib()
-    if not free:
-        return ids[-1]
-    best = max(reversed(ids), key=lambda g: free.get(g, 0.0))
-    return best if free.get(best, 0.0) >= NEED_GIB else None
-
-
 def _stop_group(pgid: int) -> None:
     """Kill what is left of a process group and wait until all of it has exited."""
     import time
@@ -128,21 +92,10 @@ def test_two_runs_give_the_same_tokens_and_log_probabilities(gpus, drafter):
     draft = _snapshot("SEVENTY_TEST_INKLING_DFLASH2", "incoai/Inkling-2-Mini-DFlash2") if drafter else None
     if path is None or (drafter and draft is None):
         pytest.skip("needs the Inkling 2 Mini checkpoint (and its DFlash2 drafter)")
-    devices = _engine_gpus(gpus)
-    if devices is None:
-        pytest.skip(f"no visible GPU has {NEED_GIB:.0f} GiB free for a 1-GPU Inkling 2 Mini engine")
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     proc = ctx.Process(target=_engine_runs, args=(gpus, str(path), str(draft) if draft else None, queue))
-    before = os.environ.get("CUDA_VISIBLE_DEVICES")
-    os.environ["CUDA_VISIBLE_DEVICES"] = devices
-    try:
-        proc.start()
-    finally:
-        if before is None:
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        else:
-            os.environ["CUDA_VISIBLE_DEVICES"] = before
+    proc.start()
     result = None
     while result is None and (proc.is_alive() or not queue.empty()):
         try:
