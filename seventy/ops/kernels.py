@@ -971,23 +971,76 @@ def fp8_wk_config(m: int, tiles: int, ksteps: int) -> tuple[int, int] | None:
     return (8 if tiles <= 100 else 4 if tiles <= 200 else 2), 1
 
 
+def dense_wk_splits(m: int, w: "DenseWeight | DenseWeightFP8") -> int | None:
+    """The k splits of dense_gemm's warp-split path (seventy_dense_gemm_wk with 4 warps, DENSE_WK_SPLIT) for m rows
+    and the weight w, or None when dense_gemm takes another kernel."""
+    tiles = w.n_padded // 32
+    if not (DENSE_WK_SPLIT and not isinstance(w, DenseWeightFP8) and 0 < m <= 64 and tiles < 100 and w.k // 64 >= 4
+            and getattr(w, "counters", None) is not None):
+        return None
+    return max(1, min(round(80 / tiles), (w.k // 64) // 4))
+
+
+def dense_gemm_group(parts: list[tuple]) -> list[torch.Tensor]:
+    """Up to four dense_gemm products in one launch (seventy_dense_gemm_wk_group). parts: (x FP16 [m, k], DenseWeight,
+    out_fp32, row_scale FP32 [m] or None) with the same m, each on dense_gemm's warp-split path (dense_wk_splits).
+    Returns the outputs, each with the same bits as dense_gemm(x, w, out_fp32, row_scale)."""
+    if not 0 < len(parts) <= 4:
+        raise ValueError("dense_gemm_group: 1 to 4 products")
+    m = parts[0][0].shape[0]
+    plans = []
+    for x, w, out_fp32, row_scale in parts:
+        _expect(x, "x", torch.float16)
+        splits = dense_wk_splits(m, w)
+        if x.shape != (m, w.k) or not x.is_contiguous() or splits is None or w.counters.device != x.device:
+            raise ValueError("dense_gemm_group: each product needs a contiguous x [m, k] on the warp-split path")
+        if row_scale is not None:
+            _expect(row_scale, "row_scale", torch.float32)
+        need = lib().seventy_dense_gemm_wk_workspace(m, w.n_padded, splits)
+        plans.append((splits, -(-need // 16) * 4))
+    device = parts[0][0].device
+    total = sum(words for _, words in plans)
+    ws = torch.empty(total + 1, dtype=torch.float32, device=device) if total else None
+    values, outs, offset = [], [], 0
+    for (x, w, out_fp32, row_scale), (splits, words) in zip(parts, plans):
+        out = torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16, device=device)
+        outs.append(out)
+        part_ws = ws[offset:].data_ptr() if words else 0
+        offset += words
+        values += [out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(),
+                   row_scale.data_ptr() if row_scale is not None else 0, part_ws, w.counters.data_ptr(),
+                   1 if out_fp32 else 0, w.n, w.n_padded, w.k, splits, w.n]
+    table = (ctypes.c_int64 * len(values))(*values)
+    check("dense_gemm_wk_group", lib().seventy_dense_gemm_wk_group(len(parts), ctypes.addressof(table), m, 4,
+                                                                   _stream(parts[0][0])))
+    return outs
+
+
 def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: bool = True,
                row_scale: torch.Tensor | None = None, fp8_config: tuple[int, int] | None = None,
                out: torch.Tensor | None = None) -> torch.Tensor:
     """x [m <= 64, k] (FP16) @ w^T, FP32 accumulation, times row_scale[m] (FP32) when given. FP8 weights
     (DenseWeightFP8) use seventy_dense_gemm_fp8_wk with (warps, splits) from fp8_wk_config or fp8_config. out: FP16
-    weights only, a [m, n] tensor (rows may be strided, as the columns of a wider output) in the dtype of out_fp32."""
-    _expect(x, "x", torch.float16)
+    weights only, a [m, n] tensor (rows may be strided, as the columns of a wider output) in the dtype of out_fp32.
+    x may have strided rows (a column slice of a wider tensor): the single-pass FP16 kernel reads them in place
+    (seventy_dense_gemm_x), other paths read a contiguous copy."""
+    if not x.is_cuda or x.dtype != torch.float16 or x.dim() != 2:
+        raise ValueError("dense_gemm: x must be a 2-D FP16 CUDA tensor")
     m, k = x.shape
+    x_ld = x.stride(0) if m > 1 else k
+    strided = not x.is_contiguous() and x.stride(1) == 1 and x_ld >= k and x_ld % 8 == 0 and x.data_ptr() % 16 == 0
+    if not x.is_contiguous() and not strided:
+        x = x.contiguous()
     if k != w.k:
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
     if row_scale is not None:
         _expect(row_scale, "row_scale", torch.float32)
     tiles = w.n_padded // 32
     counters = getattr(w, "counters", None)
-    if (DENSE_WK_SPLIT and not isinstance(w, DenseWeightFP8) and m <= 64 and tiles < 100 and k // 64 >= 4
-            and counters is not None and counters.device == x.device):
-        splits = max(1, min(round(80 / tiles), (k // 64) // 4))
+    splits = dense_wk_splits(m, w)
+    if strided and (splits is not None or isinstance(w, DenseWeightFP8)):
+        x, strided = x.contiguous(), False
+    if splits is not None and counters.device == x.device:
         if out is not None and (out.stride(1) != 1 or tuple(out.shape) != (m, w.n)
                                 or out.dtype != (torch.float32 if out_fp32 else torch.float16)):
             raise ValueError("dense_gemm: out must be [m, n] with unit column stride, in the output dtype")
@@ -1037,10 +1090,87 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
                                             rs, _stream(x))
         check("dense_gemm_fp8", code)
         return out
+    if strided:
+        code = lib().seventy_dense_gemm_x(out.data_ptr(), 1 if out_fp32 else 0, x.data_ptr(), x_ld, w.wpk.data_ptr(), m,
+                                          w.n, w.n_padded, k, splits, warps, wsp, need, rs, out.stride(0), _stream(x))
+        check("dense_gemm_x", code)
+        return out
     code = lib().seventy_dense_gemm(out.data_ptr(), 1 if out_fp32 else 0, x.data_ptr(), w.wpk.data_ptr(), m, w.n,
                                     w.n_padded, k, splits, warps, wsp, need, rs, out.stride(0), _stream(x))
     check("dense_gemm", code)
     return out
+
+
+def top_merge(parts: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(argmax int64 [rows], values FP32 [rows, k], ids int64 [rows, k]) of the shards' top-k candidates after their
+    all-gather, in one launch (seventy_top_merge): parts FP32 [size, rows, 2 k], each rank's k values and then its k
+    ids (int32 bits). The same order and values as topk over the concatenated candidates (size * k <= 256)."""
+    _expect(parts, "parts", torch.float32)
+    size, rows, width = parts.shape
+    if width != 2 * k or size * k > 256:
+        raise ValueError("top_merge: parts must be [size, rows, 2 k] with size * k <= 256")
+    argmax = torch.empty(rows, dtype=torch.int64, device=parts.device)
+    values = torch.empty(rows, k, dtype=torch.float32, device=parts.device)
+    ids = torch.empty(rows, k, dtype=torch.int64, device=parts.device)
+    check("top_merge", lib().seventy_top_merge(argmax.data_ptr(), values.data_ptr(), ids.data_ptr(), parts.data_ptr(),
+                                               size, rows, k, _stream(parts)))
+    return argmax, values, ids
+
+
+def argmax_rows(x: torch.Tensor, id_offset: int = 0) -> torch.Tensor:
+    """FP32 [rows, 2] of FP16 rows x [rows, n] (n % 8 == 0, unit column stride) in one launch (seventy_argmax_rows):
+    each row's largest value in FP32 and its id id_offset + column as int32 bits. The same value and id as topk with
+    k = 1 on x.float() (value descending, then id ascending)."""
+    rows, n = x.shape
+    if not x.is_cuda or x.dtype != torch.float16 or x.stride(1) != 1 or n % 8 or x.stride(0) % 8:
+        raise ValueError("argmax_rows takes CUDA FP16 rows of a multiple of 8 values with unit column stride")
+    out = torch.empty(rows, 2, dtype=torch.float32, device=x.device)
+    check("argmax_rows", lib().seventy_argmax_rows(out.data_ptr(), x.data_ptr(), x.stride(0), rows, n, id_offset,
+                                                   _stream(x)))
+    return out
+
+
+def embed_rows(ids: torch.Tensor, table: torch.Tensor, v0: int = 0, v1: int | None = None) -> torch.Tensor:
+    """FP16 rows [T, dim] of an embedding table [rows, dim] (FP16, contiguous) for int64 token ids [T] in one launch
+    (seventy_embed_rows): table[id - v0] for ids in [v0, v1) (v1 default v0 + rows), else that clamped row times 0,
+    as the vocabulary-parallel gather of Qwen35TextModel.embed_tokens before its all-reduce."""
+    _expect(table, "table", torch.float16)
+    if ids.dtype != torch.int64 or ids.dim() != 1 or table.dim() != 2:
+        raise ValueError("embed_rows: int64 ids [T] and a table [rows, dim]")
+    v1 = v0 + table.shape[0] if v1 is None else v1
+    ids = ids.contiguous()
+    out = torch.empty(ids.shape[0], table.shape[1], dtype=torch.float16, device=table.device)
+    if not ids.shape[0]:
+        return out
+    check("embed_rows", lib().seventy_embed_rows(out.data_ptr(), ids.data_ptr(), table.data_ptr(), v0, v1,
+                                                 ids.shape[0], table.shape[1], _stream(table)))
+    return out
+
+
+def step_rows(starts: torch.Tensor, delta: torch.Tensor, tables: torch.Tensor, block_size: int, rows: int,
+              slots: torch.Tensor, scratch_block: int) -> tuple[torch.Tensor, ...]:
+    """The device inputs of a step of `rows` consecutive rows per sequence from int64 starts [b] in one launch
+    (seventy_step_rows): (kv slots int32 [b * rows], positions int64 [3, b * rows] (plus int64 delta [b]),
+    context lengths int32 [b] (= starts), state slots int32 [b] (int64 slots [b]), logit rows int64 [b * rows],
+    query starts int32 [b + 1]). tables: int32 [b, width]; a row past a table's width writes to scratch_block."""
+    for t, name in ((starts, "starts"), (delta, "delta"), (slots, "slots")):
+        if t.dtype != torch.int64 or t.dim() != 1 or not t.is_contiguous():
+            raise ValueError(f"step_rows: {name} must be a contiguous int64 [b]")
+    if tables.dtype != torch.int32 or tables.dim() != 2 or not tables.is_contiguous():
+        raise ValueError("step_rows: tables must be a contiguous int32 [b, width]")
+    b, dev = starts.shape[0], starts.device
+    n = b * rows
+    kv = torch.empty(n, dtype=torch.int32, device=dev)
+    positions = torch.empty(3, n, dtype=torch.int64, device=dev)
+    context = torch.empty(b, dtype=torch.int32, device=dev)
+    slots_out = torch.empty(b, dtype=torch.int32, device=dev)
+    logit_rows = torch.empty(n, dtype=torch.int64, device=dev)
+    query_start = torch.empty(b + 1, dtype=torch.int32, device=dev)
+    check("step_rows", lib().seventy_step_rows(
+        starts.data_ptr(), delta.data_ptr(), tables.data_ptr(), tables.shape[1], block_size, scratch_block,
+        slots.data_ptr(), b, rows, kv.data_ptr(), positions.data_ptr(), context.data_ptr(), slots_out.data_ptr(),
+        logit_rows.data_ptr(), query_start.data_ptr(), _stream(starts)))
+    return kv, positions, context, slots_out, logit_rows, query_start
 
 
 def drafter_norm(x: torch.Tensor, weight: torch.Tensor, eps: float,

@@ -186,6 +186,8 @@ class Projection:
         """act(x W^T) in the activation dtype; out: a tensor to write the result into (the result is returned)."""
         if self.block is not None:
             y = self.block(x.contiguous(), act=int(act), clamp=self.clamp)
+        elif self.dense is not None and out is not None and not act:
+            return self.dense(x.contiguous(), out=out)
         elif self.dense is not None:
             y = self.dense(x.contiguous())
             if act:
@@ -393,10 +395,26 @@ class DSAMixer:
         self.scale = d ** -0.5
         self.weight_scale = (self.index_dim * self.index_heads) ** -0.5
 
+    def projections(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(qkv(x), index_q(layer_norm(x))): both FP8 block products in one launch (latent_moe.fp8_block_gemm_group,
+        the same bits) for up to 32 rows on the GPU (latent_moe.GROUP_GEMM), else two."""
+        normed = layer_norm(x, *self.q_norm, self.index_eps)
+        a, b = self.qkv.block, self.index_q.block
+        if x.is_cuda and a is not None and b is not None:
+            from ..ops.latent_moe import Fp8BlockWeight, fp8_block_gemm_group, fp8_block_group_warps
+            from .latent_moe import GROUP_GEMM
+
+            weights = [a.weight, b.weight]
+            if (GROUP_GEMM and all(isinstance(w, Fp8BlockWeight) for w in weights)
+                    and fp8_block_group_warps(x.shape[0], weights) is not None):
+                qkv, index_q = fp8_block_gemm_group([(x.contiguous(), a.weight, False, 0, 0.0),
+                                                     (normed.contiguous(), b.weight, False, 0, 0.0)])
+                return qkv, index_q
+        return self.qkv(x), self.index_q(normed)
+
     def __call__(self, x: torch.Tensor, step: StepInput, cache: ModelCache, layer: int) -> torch.Tensor:
         t, d = x.shape[0], self.head_dim
-        qkv = self.qkv(x)
-        index_q = self.index_q(layer_norm(x, *self.q_norm, self.index_eps))
+        qkv, index_q = self.projections(x)
         kw = self.index_kw(x)
         group = cache.kv_groups["mqa"]
         k_cache, v_cache = group.views("k")[layer], group.views("v")[layer]

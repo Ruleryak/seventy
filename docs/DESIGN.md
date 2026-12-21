@@ -508,6 +508,15 @@ The planner and the engine use one memory model. Per GPU:
   and up projections, the indexer key and weight projection) give FP16 directly (`latent_moe.mm_fp16`: cuBLAS with
   FP32 sums, the FP16 reductions of split k turned off for the call). The bits are the same as those of an FP32
   product rounded to FP16.
+- Small steps (up to 64 rows) launch fewer kernels: independent products share one launch (the router logits and the
+  latent down projection, the sparse attention's QKV and indexer query; `SEVENTY_NANO_GROUP_GEMM`), the shared
+  expert's down projection adds the routed output in its own launch (`SEVENTY_NANO_FUSED_ADD`), the latent up
+  projection reads its columns of the normed latent in place, and the Gated DeltaProduct input projection of a verify
+  step writes into the stash of the commit pass. Each gives the same bits as the separate launches and copies.
+- The MTP layer starts its routed experts on a side stream beside its attention, as the blocks do
+  (`SEVENTY_NANO_MTP_OVERLAP`), and the draft argmax of the NVFP4 draft head is one launch on its FP16 logits
+  (`csrc/argmax_rows.cu`, all models; `SEVENTY_HEAD_ARGMAX`). The route and plan kernel has only the threads and
+  shared memory that a call needs: a block of 1024 threads needed a whole SM and waited for the other streams.
 - GGUF files (`seventy/gguf_nemochonk.py`): projections stay in their GGUF blocks (Q8_0 on the FP8 block kernel,
   the other types on the exact GGUF kernel of `csrc/gguf_gemv.cu`), and so does the output head (the MTP drafts
   use an NVFP4 copy of it). Routed experts of other types than MXFP4 (unsloth's UD files mix MXFP4, K-quants and

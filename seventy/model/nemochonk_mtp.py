@@ -31,6 +31,10 @@ from .nemochonk import DSAMixer, Projection, latent_moe_layer
 FUSED_NORMS = os.environ.get("SEVENTY_NANO_MTP_FUSED", "1") != "0"
 """On the GPU the MTP layer takes the RMS norm kernel with FP16 residual sums (NanoMtpDrafter._run_fused);
 SEVENTY_NANO_MTP_FUSED=0: the FP32 PyTorch steps of run."""
+MOE_OVERLAP = os.environ.get("SEVENTY_NANO_MTP_OVERLAP", "1") != "0"
+"""On the GPU the routed experts of the MTP layer (they read only the layer input x) run on a side stream beside the
+sparse attention (LatentMoE.begin and end, as the target's blocks do): the same launches and values in another order;
+SEVENTY_NANO_MTP_OVERLAP=0: after the attention."""
 
 
 def draft_head(target, dtype, device: torch.device):
@@ -152,7 +156,8 @@ class NanoMtpDrafter(MtpDrafter):
     def _run_fused(self, tokens: torch.Tensor, hidden: torch.Tensor, step: StepInput, cache) -> torch.Tensor:
         """run on the GPU with the RMS norm kernel (seventy.ops.rms_norm, the residual add fused into the norm): six
         launches for the norms instead of about thirty PyTorch steps. The two residual sums of the layer are FP16
-        here (FP32 in run), so the drafts can change a little; the target verifies every draft."""
+        here (FP32 in run), so the drafts can change a little; the target verifies every draft. The routed experts
+        run beside the attention (MOE_OVERLAP)."""
         from .. import ops
 
         eps, n = self.eps, self.norms
@@ -160,8 +165,18 @@ class NanoMtpDrafter(MtpDrafter):
         h, _ = ops.rms_norm(hidden.contiguous(), n["h"], eps)
         x = self.fc(torch.cat((e, h), dim=-1))
         a, _ = ops.rms_norm(x, n["attention"], eps)
+        r = ops.rms_norm(x, n["shortcut"], eps)[0] if self.shortcut else None
+        early = None
+        if MOE_OVERLAP and r is not None and r.shape[0] and hasattr(self.mlp, "begin"):
+            early = self.mlp.begin(r)
         attention = self.par.all_reduce(self.attn(a, step, cache, self.cfg.layer))
         f, after = ops.rms_norm(attention, n["ffn"], eps, residual=x)
-        r = ops.rms_norm(x, n["shortcut"], eps)[0] if self.shortcut else f
-        out, _ = ops.rms_norm(self.par.all_reduce(self._moe_part(r, f)), n["out"], eps, residual=after)
+        if early is not None:
+            routed = self.mlp.end(early)
+            if self.par.size > 1:
+                routed = self.mlp.normalize(self.mlp.reduce_sums(routed, self.par))
+            part = self.mlp.finish(routed, f)
+        else:
+            part = self._moe_part(r if r is not None else f, f)
+        out, _ = ops.rms_norm(self.par.all_reduce(part), n["out"], eps, residual=after)
         return out

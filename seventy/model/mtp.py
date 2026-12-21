@@ -39,6 +39,11 @@ from .layers import Linear, Source
 from .qwen3_5 import FINAL, MLP, AttentionLayer, _norm_weight
 
 
+STEP_ROWS_KERNEL = os.environ.get("SEVENTY_STEP_ROWS", "1") != "0"
+"""CUDA steps of the drafters and the speculative graphs make their device inputs (kv slots, positions, row
+indices) in one launch (kernels.step_rows, the same values); SEVENTY_STEP_ROWS=0: PyTorch steps."""
+
+
 @dataclass(frozen=True)
 class MtpConfig:
     block: int
@@ -165,6 +170,18 @@ class MtpDrafter:
         sequence's blocks (a draft past the verify block) writes to the scratch block: the next catch-up pass
         writes it again in the sequence's own block before anything reads it."""
         b, dev, bs = positions.shape[0], positions.device, cache.block_size
+        if (STEP_ROWS_KERNEL and positions.is_cuda and positions.dtype == delta.dtype == slots.dtype == torch.int64
+                and tables.dtype == torch.int32 and positions.dim() == delta.dim() == slots.dim() == 1):
+            from ..ops import kernels
+
+            kv, pos3, context, slots32, logit_rows, query_start = kernels.step_rows(
+                positions.contiguous(), delta.contiguous(), tables.contiguous(), bs, 1, slots.contiguous(),
+                cache.scratch_block)
+            return StepInput(
+                token_ids=positions, positions=pos3, block_tables=tables, logit_rows=logit_rows,
+                query_start=list(range(b + 1)), context_lens=[0] * b, state_slots=[0] * b, block_size=bs,
+                query_start_t=query_start, context_lens_t=context, state_slots_t=slots32, kv_slots_t=kv, max_blocks=0,
+            )
         col = (positions // bs).long()
         width = tables.shape[1]
         blk = tables.gather(1, col.clamp(max=width - 1)[:, None]).long()[:, 0]

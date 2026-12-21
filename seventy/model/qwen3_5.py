@@ -32,6 +32,15 @@ from ..upload import to_device
 RECURRENT_MAX_TOKENS = 32
 FINAL = -1
 GDN_COMMIT_LAYERS = os.environ.get("SEVENTY_GDN_COMMIT", "layers") != "loop"
+TOP_MERGE = os.environ.get("SEVENTY_TOP_MERGE", "1") != "0"
+"""On several GPUs, head_top merges the shards' top candidates after their all-gather in one launch (kernels.top_merge,
+the same order and values as the concatenation and topk); SEVENTY_TOP_MERGE=0: PyTorch steps and topk."""
+HEAD_ARGMAX = os.environ.get("SEVENTY_HEAD_ARGMAX", "1") != "0"
+"""A draft head's NVFP4 logits (up to 64 rows) give head_top with k = 1 its argmax in one launch on their FP16 values
+(kernels.argmax_rows; the same value and id as the FP32 copy and topk); SEVENTY_HEAD_ARGMAX=0: the copy and topk."""
+EMBED_KERNEL = os.environ.get("SEVENTY_EMBED_KERNEL", "1") != "0"
+"""FP16 embedding tables on the GPU gather the rows of int64 token ids in one launch (kernels.embed_rows: the same
+bits as the indexing and mask steps); SEVENTY_EMBED_KERNEL=0: PyTorch indexing."""
 from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from .loop import loop_cd
 
@@ -352,6 +361,12 @@ class Qwen35TextModel:
             if self.par.size == 1:
                 return out
             return self.par.all_reduce(out * ((ids >= v0) & (ids < v1))[:, None].to(self.dtype))
+        if (EMBED_KERNEL and ids.is_cuda and ids.dtype == torch.int64 and ids.dim() == 1 and self.embed.is_cuda
+                and self.embed.dtype == torch.float16 and self.embed.is_contiguous() and self.embed.shape[1] % 8 == 0):
+            from ..ops import kernels
+
+            rows = kernels.embed_rows(ids, self.embed, v0, v1)
+            return rows if self.par.size == 1 else self.par.all_reduce(rows)
         if self.par.size == 1:
             return self.embed[ids]
         inside = (ids >= v0) & (ids < v1)
@@ -372,16 +387,16 @@ class Qwen35TextModel:
             return torch.empty(0, w.n if isinstance(w, GemmWeight) else w.out_features if isinstance(w, Linear)
                                else w.n, dtype=torch.float32, device=x.device)
         if isinstance(w, GemmWeight):
-            out = torch.cat([kernels.nvfp4_gemm(x[i : i + 64], w).float() for i in range(0, x.shape[0], 64)])
+            parts = [kernels.nvfp4_gemm(x[i : i + 64], w).float() for i in range(0, x.shape[0], 64)]
         elif hasattr(w, "fmt"):
             from ..ops.latent_moe import fp8_block_gemm
 
-            out = torch.cat([fp8_block_gemm(x[i : i + 64], w, out_fp32=True) for i in range(0, x.shape[0], 64)])
+            parts = [fp8_block_gemm(x[i : i + 64], w, out_fp32=True) for i in range(0, x.shape[0], 64)]
         elif isinstance(w, Linear):
-            out = w.gguf_logits(x)
+            return w.gguf_logits(x)
         else:
-            out = torch.cat([dense_gemm(x[i : i + 64], w) for i in range(0, x.shape[0], 64)])
-        return out
+            parts = [dense_gemm(x[i : i + 64], w) for i in range(0, x.shape[0], 64)]
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     def local_logits(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's FP32 logits [rows, vocab shard] of final hidden states (FP16 products, FP32 accumulation)."""
@@ -441,6 +456,10 @@ class Qwen35TextModel:
         the shards' top k values and ids (one all-gather) cross the ranks, not the full logits. weight: as head.
         With the target's head and a full_vocab context (seventy.engine.spec.FullVocab, set by a speculative graph),
         the context also measures this rank's logits for the rows that sample from the whole vocabulary."""
+        if weight is not None and k == 1:
+            mine = self._draft_argmax(x, weight)
+            if mine is not None:
+                return self._merge_shards(mine, 1, True)
         local = self.penalize(self.local_logits(x)) if weight is None else self.head(x, weight)
         out = self._top_of_shards(local, k)
         full = getattr(self, "full_vocab", None)
@@ -460,8 +479,34 @@ class Qwen35TextModel:
             v, i = kernels.topk(local, kk, id_offset=self.vocab_span[0])
             if self.par.size == 1:
                 return i[:, 0].long(), v, i.long()
-        parts = self.par.all_gather(torch.cat((v, i.view(torch.float32)), dim=-1))
-        if not local.is_cuda or kk > 64:
+        return self._merge_shards(torch.cat((v, i.view(torch.float32)), dim=-1), kk, local.is_cuda and kk <= 64)
+
+    def _draft_argmax(self, x: torch.Tensor, weight) -> torch.Tensor | None:
+        """This rank's (value, id bits) FP32 [rows, 2] of the argmax of a draft head's FP16 logits (an NVFP4
+        GemmWeight, up to 64 rows on the GPU) in one launch (kernels.argmax_rows: the value and id of topk with k = 1
+        on the FP32 logits of head), or None for other heads and shapes (HEAD_ARGMAX)."""
+        from ..nvfp4 import GemmWeight
+
+        if not (HEAD_ARGMAX and x.is_cuda and isinstance(weight, GemmWeight) and 0 < x.shape[0] <= 64):
+            return None
+        logits = kernels.nvfp4_gemm(x.contiguous(), weight)
+        if logits.shape[1] % 8 or logits.data_ptr() % 16:
+            return None
+        return kernels.argmax_rows(logits, self.vocab_span[0])
+
+    def _merge_shards(self, mine: torch.Tensor, kk: int, device_merge: bool) -> tuple[torch.Tensor, torch.Tensor,
+                                                                                    torch.Tensor]:
+        """head_top from this rank's top kk candidates mine FP32 [rows, 2 kk] (kk values, then kk ids as int32 bits):
+        on one GPU as they are, else gathered over the ranks and merged (on the GPU with device_merge)."""
+        if self.par.size == 1:
+            i = mine[:, kk:].view(torch.int32)
+            return i[:, 0].long(), mine[:, :kk], i.long()
+        if TOP_MERGE and device_merge and self.par.size * kk <= 256:
+            gathered = torch.empty(self.par.size * mine.shape[0], 2 * kk, dtype=torch.float32, device=mine.device)
+            torch.distributed.all_gather_into_tensor(gathered, mine)
+            return kernels.top_merge(gathered.view(self.par.size, mine.shape[0], 2 * kk), kk)
+        parts = self.par.all_gather(mine)
+        if not device_merge:
             return merge_top([p[:, :kk] for p in parts], [p[:, kk:].view(torch.int32) for p in parts], kk)
         vals = torch.cat([p[:, :kk] for p in parts], dim=-1)
         ids = torch.cat([p[:, kk:].view(torch.int32) for p in parts], dim=-1)

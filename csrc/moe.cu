@@ -381,6 +381,11 @@ __global__ void __launch_bounds__(1024) moe_plan_kernel(int32_t *ids, int pairs,
  * merge their lists pairwise (a bitonic merge of two lists in one warp) until one list remains: the k picks in
  * order. The weights add the k sigmoids in pick order as warp_sum does. The last block to finish (a counter, set
  * back to zero) plans all pairs (plan_pairs).
+ *
+ * The block has only as many threads as the experts need (1024 with an expert cache) and its scratch arrays are sized
+ * to the call in dynamic shared memory: a block of 1024 threads at 64 registers needs a whole SM, so it waited until
+ * the kernels of the other streams left one (about 12 us per MoE block in decode). The results do not depend on the
+ * block size.
  */
 __device__ __forceinline__ uint32_t ordered_key(float v) {
   const uint32_t u = __float_as_uint(v);
@@ -399,24 +404,24 @@ __device__ __forceinline__ uint64_t bitonic_step(uint64_t v, int lane, int strid
   return (lower == descending) ? (v > o ? v : o) : (v < o ? v : o);
 }
 
-constexpr int kRouteMaxLists = 32;
 constexpr int kRouteListK = 16;
 
 __global__ void __launch_bounds__(1024) moe_route_sigmoid_plan_kernel(
     const float *logits, int64_t ld, int all_experts, int k, const float *bias, int bias_on_logits, int renorm,
     float eps, float scale, int32_t *ids, float *weights, int *counter, int pairs, int e0, int e1, int per,
     int max_slots, int32_t *order, int32_t *slot_expert, int32_t *slot_start, int32_t *slot_count,
-    int32_t *num_slots, const ExpertCacheDev *cache) {
-  __shared__ int counts[kMoeMaxExperts];
-  __shared__ int scan_a[kMoeMaxExperts];
-  __shared__ int scan_b[kMoeMaxExperts];
-  __shared__ int pair_ids[kMoeMaxPairs];
-  __shared__ uint64_t lists[2][kRouteMaxLists][kRouteListK];
+    int32_t *num_slots, const ExpertCacheDev *cache, int scratch) {
+  extern __shared__ uint64_t route_smem[];
   __shared__ int last;
+  const int nlists = (all_experts + 31) / 32;
+  uint64_t *list_base = route_smem;
+  int *counts = reinterpret_cast<int *>(route_smem + 2 * nlists * kRouteListK);
+  int *scan_a = counts + scratch;
+  int *scan_b = scan_a + scratch;
+  int *pair_ids = scan_b + scratch;
   float *sig_of = reinterpret_cast<float *>(scan_a);
   const int t = blockIdx.x;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int nlists = (all_experts + 31) / 32;
   if (warp < nlists) {
     const bool valid = tid < all_experts;
     const float x = valid ? logits[static_cast<int64_t>(t) * ld + tid] : 0.0f;
@@ -431,7 +436,7 @@ __global__ void __launch_bounds__(1024) moe_route_sigmoid_plan_kernel(
 #pragma unroll
       for (int stride = size >> 1; stride > 0; stride >>= 1)
         v = bitonic_step(v, lane, stride, (lane & size) == 0 || size == 32);
-    if (lane < k) lists[0][warp][lane] = v;
+    if (lane < k) list_base[warp * kRouteListK + lane] = v;
   }
   __syncthreads();
   int buf = 0;
@@ -439,20 +444,22 @@ __global__ void __launch_bounds__(1024) moe_route_sigmoid_plan_kernel(
     if (warp < (n + 1) / 2) {
       const int a = 2 * warp, b = 2 * warp + 1;
       uint64_t v = 0ull;
+      const uint64_t *from = list_base + buf * nlists * kRouteListK;
       if (lane < 16) {
-        if (lane < k) v = lists[buf][a][lane];
+        if (lane < k) v = from[a * kRouteListK + lane];
       } else if (b < n && 31 - lane < k) {
-        v = lists[buf][b][31 - lane];
+        v = from[b * kRouteListK + 31 - lane];
       }
 #pragma unroll
       for (int stride = 16; stride > 0; stride >>= 1) v = bitonic_step(v, lane, stride, true);
-      if (lane < k) lists[buf ^ 1][warp][lane] = v;
+      if (lane < k) list_base[((buf ^ 1) * nlists + warp) * kRouteListK + lane] = v;
     }
     buf ^= 1;
     __syncthreads();
   }
   if (warp == 0) {
-    const int id = lane < k ? static_cast<int>(~static_cast<uint32_t>(lists[buf][0][lane])) : 0;
+    const int id = lane < k ? static_cast<int>(~static_cast<uint32_t>(list_base[buf * nlists * kRouteListK + lane]))
+                            : 0;
     const float s = lane < k ? sig_of[id] : 0.0f;
     const float total = warp_sum(s);
     if (lane < k) {
@@ -788,9 +795,15 @@ SEVENTY_API int seventy_moe_route_sigmoid_plan(const float *logits, int64_t ld, 
       pairs > kMoeMaxPairs || e1 < e0 || e1 - e0 > kMoeMaxExperts || per < 1 || per > kMoeMaxRows ||
       max_slots < 1 || pool < 0 || pool > kMoeMaxPool || (cache == nullptr && pool != 0))
     return SEVENTY_ERR_INVALID_ARGUMENT;
-  moe_route_sigmoid_plan_kernel<<<tokens, 1024, 0, stream>>>(
+  const int widest = experts > e1 - e0 ? experts : e1 - e0;
+  const int scratch = ((widest > pool ? widest : pool) + 31) / 32 * 32;
+  const int threads = pool > 0 ? 1024 : scratch;
+  const size_t bytes = 2 * ((experts + 31) / 32) * kRouteListK * sizeof(uint64_t) +
+                       (3 * static_cast<size_t>(scratch) + pairs) * sizeof(int);
+  moe_route_sigmoid_plan_kernel<<<tokens, threads, bytes, stream>>>(
       logits, ld, experts, k, bias, bias_on_logits, renorm, eps, scale, ids, weights, counter, pairs, e0, e1, per,
-      max_slots, order, slot_expert, slot_start, slot_count, num_slots, static_cast<const ExpertCacheDev *>(cache));
+      max_slots, order, slot_expert, slot_start, slot_count, num_slots, static_cast<const ExpertCacheDev *>(cache),
+      scratch);
   return launch_status();
 }
 
