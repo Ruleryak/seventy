@@ -484,6 +484,24 @@ def test_check_remote_reads_only_the_config_and_index(monkeypatch, tmp_path):
         models.check_remote("not a repo")
 
 
+def test_check_remote_refuses_packed_integer_weights_under_another_config(monkeypatch, tmp_path):
+    """A repository whose config.json names a format that seventy reads, while its index holds GPTQ or AWQ tensors
+    (Pentium95/Inkling-2-Mini-W4A16-g128-gptq: ModelOpt NVFP4 in config.json, w13_qweight experts), is refused
+    before its download."""
+    import huggingface_hub
+
+    from seventy.panel import models
+
+    index = {"weight_map": {"model.language_model.layers.0.mlp.experts.w13_qweight": "a"}}
+    hub = FakeHub({"config.json": json.dumps(hub_config()).encode(), "tokenizer.json": b"{}",
+                   "model.safetensors.index.json": json.dumps(index).encode(), "model-00001.safetensors": b"x" * 100})
+    monkeypatch.setattr(huggingface_hub, "HfApi", hub.api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", hub.fs)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "cache"))
+    info = models.check_remote("owner/model")
+    assert not info.ok and "packed integers" in info.reasons[-1] and "w13_qweight" in info.reasons[-1]
+
+
 def test_downloads_check_the_repository_first(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 

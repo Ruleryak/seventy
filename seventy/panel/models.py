@@ -24,11 +24,12 @@ from pathlib import Path
 from .. import families
 from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
-                      mtp_tokens_default, names_have_mtp, parse_config)
+                      mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_offload, checkpoint_bytes,
-                      drafter_base, drafter_for_exp, drafter_method, drafter_problems, expert_host_share, index_files,
-                      kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
-                      state_bytes_per_slot, tied_head_bytes, unloaded_bytes, vision_bytes)
+                      drafter_base, drafter_for_exp, drafter_method, drafter_problems, drafter_quant_problem,
+                      expert_host_share, index_files, kv_bytes_per_block, kv_split, loop_pool_share, plan,
+                      prefix_entries, split_problems, state_bytes_per_slot, tied_head_bytes, unloaded_bytes,
+                      vision_bytes)
 
 
 def hub_cache() -> Path:
@@ -156,7 +157,8 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         except (KeyError, TypeError, ValueError):
             return ModelInfo(where, name, "drafter", False, size, [f"the {method} drafter's config.json has no "
                                                                    f"block size"], {"method": method})
-        return ModelInfo(where, name, "drafter", size > 0, size, [] if size else ["no safetensors files"], details)
+        reasons = [r for r in (drafter_quant_problem(raw), None if size else "no safetensors files") if r]
+        return ModelInfo(where, name, "drafter", not reasons, size, reasons, details)
     try:
         cfg = parse_config(raw, path=path, generation=generation)
     except UnsupportedModel as e:
@@ -367,6 +369,10 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     bases = getattr(card, "base_model", None) if card is not None else None
     base = bases if isinstance(bases, str) else (list(bases)[0] if bases else None)
     out = classify(raw, repo, repo, size, tokenizer, mtp, gpu_bytes=gpu_bytes, gpu_count=gpu_count, base=base)
+    packed = packed_integer_reason(names) if index is not None else None
+    if packed is not None and not any(r.startswith("quantization") for r in out.reasons):
+        out.ok = False
+        out.reasons = list(out.reasons) + [packed]
     out.details["revision"] = getattr(info, "sha", None)
     return out
 
