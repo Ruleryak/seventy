@@ -636,17 +636,21 @@ on the GPUs.
   15.9 and 17.6 at 0.9 (7.8 GiB less). The DFlash2 drafter's verify steps pick more experts, so with offload it was not
   faster than no drafter (8 slots, 0.5: 38.7, 50.6 and 58.7 tokens per second). A prompt of 8,192 tokens takes 2.1,
   2.1 and 2.25 s at 0, 0.5 and 0.9.
-- Each MoE layer keeps GPU slots in which the experts in host memory take turns: 16 per layer and GPU for Inkling 2
-  Mini, MiniCPM5 and Mistral 5 Nano, 8 for the other models (`SEVENTY_EXPERT_POOL` sets the count). The slots come out
-  of the experts that stay on the GPUs. Mistral 5 Nano, official checkpoint on 3 GPUs, no drafter, tokens per second
-  (engine step times, 4 chat prompts, temperature 1, 256 tokens per request; the same replies with 8 and 16 slots):
+- Each MoE layer keeps 16 GPU slots per GPU in which the experts in host memory take turns (`SEVENTY_EXPERT_POOL`
+  sets the count). The slots come out of the experts that stay on the GPUs. Tokens per second with 8 and 16 slots, no
+  drafter (engine step times, 4 chat prompts, temperature 1, 256 tokens per request; the same replies with 8 and 16
+  slots):
 
-  | `--expert-offload` | slots | 1 stream | 4 streams | 8 streams |
-  |---|---:|---:|---:|---:|
-  | 0.25 | 8 | 70.2 | 93.8 | 111.0 |
-  | 0.25 | 16 | 81.5 | 125.5 | 151.6 |
-  | 0.5 | 8 | 46.8 | 57.7 | 66.6 |
-  | 0.5 | 16 | 55.4 | 67.4 | 76.5 |
+  | Model | GPUs | `--expert-offload` | slots | 1 stream | 4 streams | 8 streams |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Mistral 5 Nano (official) | 3 | 0.25 | 8 | 70.2 | 93.8 | 111.0 |
+  | Mistral 5 Nano (official) | 3 | 0.25 | 16 | 81.5 | 125.5 | 151.6 |
+  | Mistral 5 Nano (official) | 3 | 0.5 | 8 | 46.8 | 57.7 | 66.6 |
+  | Mistral 5 Nano (official) | 3 | 0.5 | 16 | 55.4 | 67.4 | 76.5 |
+  | Qwen4-35B-A3B (RadixArk NVFP4) | 1 | 0.5 | 8 | 37.5 | 43.8 | 52.3 |
+  | Qwen4-35B-A3B (RadixArk NVFP4) | 1 | 0.5 | 16 | 44.3 | 53.1 | 59.8 |
+  | Qwen4-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 8 | 38.6 | 37.3 | 44.0 |
+  | Qwen4-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 43.2 | 40.9 | 46.1 |
 
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
   have built-in profiles.

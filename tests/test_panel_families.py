@@ -423,9 +423,12 @@ def test_the_qwen4_estimate_holds_its_measured_reserve_on_one_gpu(key, dflash2, 
     peaks in the first Gated DeltaNet layer (Family.layer_peak_bytes: within 1 % of the measured prompt step), and
     unsloth's UD-Q4_K_XL build with its MTP file in the MTP layer's GGUF experts (memory.moe_gguf_pair_bytes: 512 +
     128 + 64 MiB, as the allocations show). The reserve is within 0.05 GiB below and 0.2 GiB above (the estimate's
-    CUDA graphs take a quarter GiB, the starts 0.12 and 0.22)."""
+    CUDA graphs take a quarter GiB, the starts 0.12 and 0.22). With experts in host memory, 16 expert cache slots
+    per layer (Family.expert_pool): both builds decoded 5 to 21 % faster than with 8 at 0.5 on one GPU, with the same
+    tokens (est202 runs pool-qwen4*)."""
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
+    assert memory.expert_pool(cfg) == 16
     if dflash2:
         assert abs(families.of(cfg).layer_peak_bytes(cfg, 8192, 1) - prompt) < 0.01 * prompt
         assert families.of(cfg).layer_peak_bytes(cfg, 8192, 2) == 0

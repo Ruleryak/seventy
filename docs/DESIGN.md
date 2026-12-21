@@ -467,7 +467,7 @@ The planner and the engine use one memory model. Per GPU:
   count comes from the GGUF file. From an MTP file, the loader uses only the layer; the drafter uses the main file's
   embedding and output head. The PLE table stays in its blocks in pinned host memory (`seventy_gguf_gather`).
 - YaRN (`seventy/rope.py`): rope parameters from the config, or `--yarn-factor`.
-- Experts in host memory: 8 GPU slots per layer and GPU (16 for Inkling 2, MiniCPM5 and Mistral 5 Nano:
+- Experts in host memory: 8 GPU slots per layer and GPU (16 for Qwen, Inkling 2, MiniCPM5 and Mistral 5 Nano:
   `Family.expert_pool`; `SEVENTY_EXPERT_POOL` sets it; for each run per token in layers that run more than once,
   `Family.expert_visits`) take turns holding the experts in host memory. The plan kernel of
   each decode step gives such an expert the least recently used slot that the step does not use, and copies it in
