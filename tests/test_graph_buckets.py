@@ -212,3 +212,38 @@ def test_batches_above_the_speculative_buckets_get_plain_graphs(monkeypatch):
     monkeypatch.setenv("SEVENTY_SPEC_PLAIN", "0")
     g = SpecGraphs(model, drafter, cache, torch.device("cpu"), 4, spec_buckets(8), (16, 32))
     assert g.buckets == spec_buckets(8) and g.bucket(12) is None
+
+
+def _choices(monkeypatch, plain: str, adaptive: str, seed: int) -> list[int]:
+    """The options that choose() gives over 300 steps of 1 and 4 sequences of a drafter with confidences, when the
+    step times are random numbers from seed."""
+    import numpy as np
+
+    monkeypatch.setenv("SEVENTY_SPEC_PLAIN", plain)
+    monkeypatch.setenv("SEVENTY_SPEC_ADAPTIVE", adaptive)
+    model = types.SimpleNamespace(vocab_span=(0, 100))
+    drafter = types.SimpleNamespace(cfg=types.SimpleNamespace(block=8, top_k=4, target_layers=(1, 2)), conf_w=1.0)
+    cache = types.SimpleNamespace(penalties=lambda span: None)
+    g = SpecGraphs(model, drafter, cache, torch.device("cpu"), 4, (1, 4))
+    times = np.random.default_rng(seed)
+    g.costs = {key: float(times.uniform(0.01, 0.03)) for key in g.keys()}
+    conf = np.linspace(0.9, 0.3, 7)
+    picks = []
+    for step in range(300):
+        n = 1 if step % 3 else 4
+        v = g.choose(n, [conf] * n, 7)
+        g.observe(n, v, float(times.uniform(0.01, 0.03)), n * 2 if v > 1 else None)
+        picks.append(v)
+    return picks
+
+
+def test_repeatable_step_options_without_plain_steps_and_adaptive_rows(monkeypatch):
+    """Plain steps and adaptive rows choose from measured step times, so two runs of the same requests can take
+    different steps (the same tokens, other drafter counters). With SEVENTY_SPEC_PLAIN=0 and SEVENTY_SPEC_ADAPTIVE=0,
+    the options do not depend on the step times."""
+    from seventy.engine.spec_graphs import PLAIN
+
+    timed = [_choices(monkeypatch, "1", "1", seed) for seed in range(4)]
+    assert any(t != timed[0] for t in timed[1:]) and any(PLAIN in t for t in timed)
+    fixed = [_choices(monkeypatch, "0", "0", seed) for seed in range(4)]
+    assert all(f == fixed[0] for f in fixed) and PLAIN not in fixed[0]

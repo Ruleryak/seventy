@@ -1015,3 +1015,47 @@ def test_download_source_pills_and_saved_settings(tmp_path, monkeypatch):
         assert c.get("/api/state").json()["download_endpoint"] == panel.HUB_URL
         c.post("/api/prefs", json={"download_source": "custom", "hf_endpoint": "https://other.invalid/ "})
         assert c.get("/api/state").json()["download_endpoint"] == "https://other.invalid/"
+
+
+def test_automatic_starts_are_independent_settings(tmp_path, monkeypatch):
+    """The two automatic start switches of the Settings page are independent: the crash restart does not need the
+    start of the last good engine at panel start, so the page enables both switches always."""
+    from dataclasses import asdict
+
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "prefs.json").write_text(json.dumps({"autostart": False, "auto_restart": True}))
+    (home / "last_good.json").write_text(json.dumps(asdict(Settings(model="/m", gpus=[0], port=free_port()))))
+    with TestClient(panel.create_app("127.0.0.1", home)) as c:
+        st = c.get("/api/state").json()
+        assert (st["status"]["state"], st["autostart"], st["auto_restart"]) == ("cold", False, True)
+        assert st["last_good"] is not None
+        for autostart, auto_restart in ((False, True), (True, False), (False, False), (True, True)):
+            c.post("/api/prefs", json={"autostart": autostart, "auto_restart": auto_restart})
+            st = c.get("/api/state").json()
+            assert (st["autostart"], st["auto_restart"]) == (autostart, auto_restart)
+
+
+def test_settings_page_shows_the_mirror_address_always_and_groups_the_automatic_starts():
+    """The Settings page keeps its layout when a choice changes: the mirror address field is always shown and is
+    disabled unless "Custom mirror" is selected; the two automatic start switches are in one group with a heading and
+    a tooltip, and neither switch disables the other."""
+    import re
+
+    web = Path(planner.__file__).parent / "webui"
+    html = (web / "index.html").read_text()
+    js = (web / "app.js").read_text()
+    field = re.search(r'<label class="field" id="s-endpoint-field"[^>]*>.*?</label>', html).group(0)
+    assert " hidden" not in field and re.search(r'<input id="s-endpoint"[^>]* disabled>', field)
+    assert '$("s-endpoint").disabled = downloadSource !== "custom";' in js
+    assert '"s-endpoint-field").hidden' not in js
+    group = re.search(r'<div class="field" role="group" aria-labelledby="s-auto-label">.*?</div></div>', html, re.S)
+    assert group and 'id="s-autostart"' in group.group(0) and 'id="s-restart"' in group.group(0)
+    assert 'data-tip="autostarts"' in group.group(0) and "autostarts: [" in js
+    assert not re.search(r'\$\("s-(autostart|restart)"\)\.disabled', js)

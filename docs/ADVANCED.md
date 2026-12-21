@@ -369,6 +369,12 @@ stop tokens.
 |---|---|---|
 | `SEVENTY_SPEC_PLAIN=0` | plain steps on | Every step verifies drafts. |
 
+Plain steps and adaptive verify rows choose from the measured times of the steps. Thus two runs of the same requests
+can take different steps: the tokens are the same, but the drafter counters of `/metrics` (drafts, accepted drafts,
+plain steps) can change by a few. For repeatable counters, for example to compare two builds, set
+`SEVENTY_SPEC_PLAIN=0`, and with a drafter with confidences also `SEVENTY_SPEC_ADAPTIVE=0`. The steps then depend
+only on the requests.
+
 ## Images
 
 Qwen models, Mistral 5 Nano and Inkling 2 Mini read images in chat requests. A user message holds an `image_url` part

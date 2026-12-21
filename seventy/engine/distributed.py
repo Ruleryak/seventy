@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import itertools
 import os
 import socket
 
@@ -31,16 +32,27 @@ def master_store(size: int) -> dist.TCPStore:
 
 
 _store: dist.Store | None = None
+_keys = itertools.count()
 
 
 def init(rank: int, size: int, port: int, backend: str, store: dist.TCPStore | None = None) -> None:
     """Join the process group: with the store of rank 0 (master_store), else with a TCP store at port. NCCL makes
-    its communicator at the first collective, so environment settings for NCCL still take effect until then."""
-    global _store
+    its communicator at the first collective, so environment settings for NCCL still take effect until then. The
+    count of store_key starts again at 0."""
+    global _store, _keys
     if store is None:
         store = dist.TCPStore("127.0.0.1", port, size, is_master=rank == 0, timeout=TIMEOUT, wait_for_workers=False)
     dist.init_process_group(backend=backend, store=store, rank=rank, world_size=size, timeout=TIMEOUT)
     _store = store
+    _keys = itertools.count()
+
+
+def store_key(prefix: str) -> str:
+    """A new key of the process group's store: prefix and the count of keys taken since init(). The ranks take their
+    keys in the same order, so each rank gets the same key. The count belongs to the process group, not to the
+    process: rank 0 of an engine that runs after another engine in the same process (a test run) gets the keys of
+    the new worker processes."""
+    return f"{prefix}/{next(_keys)}"
 
 
 def store() -> dist.Store:

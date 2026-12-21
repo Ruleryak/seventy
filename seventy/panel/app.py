@@ -143,10 +143,11 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     tele = Telemetry(home, engine_url, engine_pid=lambda: sup.status.pid if sup.status.state != "cold" else None,
                      engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None)
 
+    watch_stop = threading.Event()
+
     def watch_ready() -> None:
         seen = None
-        while True:
-            time.sleep(2.0)
+        while not watch_stop.wait(2.0):
             st = sup.status
             if st.state == "ready" and st.run != seen and sup.settings:
                 try:
@@ -177,7 +178,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @asynccontextmanager
     async def lifespan(app):
         tele.start()
-        threading.Thread(target=watch_ready, daemon=True, name="ready-watch").start()
+        watch_stop.clear()
+        watcher = threading.Thread(target=watch_ready, daemon=True, name="ready-watch")
+        watcher.start()
         p = prefs.load()
         good = sup.last_good()
         if p["autostart"] and good is not None:
@@ -186,8 +189,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             except Exception:
                 pass
         yield
+        watch_stop.set()
         tele.stop()
         await asyncio.to_thread(sup.stop)
+        await asyncio.to_thread(watcher.join, 10.0)
 
     app = FastAPI(lifespan=lifespan, title="seventy panel", docs_url=None, redoc_url=None)
 
