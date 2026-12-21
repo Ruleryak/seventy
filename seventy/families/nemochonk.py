@@ -565,8 +565,9 @@ MTP_GGUF_GROWTH = 1.215
 count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter
 also takes 2.27 GB)."""
 MTP_TOKEN_BYTES = 288
-"""GPU bytes per KV token that the MTP drafter takes outside the memory that the engine counts (NemoChonkFamily):
-starts of the official checkpoint on 4 x 32 GB with MTP left 1.885 GB per GPU outside the counted memory at 2,289,984
-KV tokens, without MTP 1.226 GB at 2,823,904; with MTP on 4 x 16 GB 1.244 GB at 7,504 tokens."""
+"""GPU bytes per KV token that the MTP drafter takes outside the memory that the engine counts (NemoChonkFamily),
+fitted to starts of the official checkpoint on 4 GPUs: with MTP on 4 x 32 GB, 1.46 to 1.89 GB per GPU outside the
+counted memory at 2.29 to 2.36 million KV tokens (two starts); without MTP 1.23 GB at 2.82 million; with MTP on
+4 x 16 GB 1.24 GB at 7,504 tokens. The upper value keeps the plan at or below the engine's KV cache."""
 
 FAMILY = NemoChonkFamily()
