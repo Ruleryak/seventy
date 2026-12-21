@@ -668,7 +668,8 @@ class Engine:
         self.stats["drafted_tokens"] += sum(len(t) for t in tokens)
 
     def _prefill_context(self, work: list[Work]) -> None:
-        """Drafter context for the prefill rows within the drafter's window of the sequence end. With the MTP
+        """Drafter context for the prefill rows within the drafter's window of the sequence end, and of the
+        request's branch point (scheduler.Request.branch), whose snapshot keeps the drafter's ring. With the MTP
         drafter: its keys and values of every prefill row (the token after each row; the last prompt row waits for
         the first draft)."""
         if self.runner.mtp:
@@ -684,8 +685,9 @@ class Engine:
         rows, positions, slots, row = [], [], [], 0
         for w in work:
             first = max(w.start, w.request.length - window)
+            branch = w.request.branch
             for i in range(w.count):
-                if w.start + i >= first:
+                if w.start + i >= first or (branch is not None and branch - window <= w.start + i < branch):
                     rows.append(row + i)
                     positions.append(w.start + i)
                     slots.append(w.request.slot)

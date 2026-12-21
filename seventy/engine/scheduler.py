@@ -16,6 +16,15 @@ Prompt snapshots: for prompts of SNAPSHOT_MIN tokens or more, prefill stops one 
 the state at that point becomes an entry too, so the same prompt sent again computes only its last token (and a
 request that diverges inside its output still reuses its prompt).
 
+Branch snapshots: entries keep the state after their whole token list only, so a prompt that shares a long start
+with an entry but goes on differently inside its prompt (the same document or system prompt with another question)
+matches none of it and computes everything. When a new request's prompt shares at least SNAPSHOT_MIN tokens more with
+an entry than its longest match, its prefill also stops one token before the end of that common start, and the state
+there becomes a branch entry. The next prompt that starts the same way computes only its own rest. The point is one
+token before the end of the common start because the MTP drafter's keys of a prefill row take the next prompt token.
+A branch entry is never spare (neither a newer entry that extends it nor a request that goes on differently before its
+end makes it spare): it serves every way that goes on from it, and it leaves the cache by least recent use.
+
 Host tier (optional, HostTier): an entry that eviction takes from the GPU, unless it is spare, moves to host blocks
 and a host slot (page-locked RAM, ModelCache.allocate_host) instead of being dropped; a sequence that is preempted
 becomes an entry first, so it moves there too. A request whose longest match is a host entry gets GPU blocks and its
@@ -71,6 +80,7 @@ class Request:
     images: object | None = None
     cache_key: list[int] | None = None
     snapshot_done: bool = False
+    branch: int | None = None
     pen_slot: int | None = None
     pen_len: int = -1
     blocks_epoch: int = 0
@@ -190,6 +200,24 @@ SNAPSHOT_MIN = 512
 PROMPT_LOGPROBS_CHUNK = 512
 """Most prompt tokens per step of all requests with prompt_logprobs together: every row of their chunks gets FP32
 logits over the whole vocabulary (about 1 MB per row for the Qwen3.8 vocabulary)."""
+COMMON_PREFIX_STEP = 256
+"""Tokens of the first slice comparison of common_prefix."""
+
+
+def common_prefix(a: list[int], b: list[int], limit: int) -> int:
+    """The number of leading tokens that a and b share, at most limit. The slice comparisons grow from
+    COMMON_PREFIX_STEP tokens while they match, then get half as long at each step around the first difference."""
+    n = min(len(a), len(b), limit)
+    i, step, grow = 0, COMMON_PREFIX_STEP, True
+    while step and i < n:
+        j = min(n, i + step)
+        if a[i:j] == b[i:j]:
+            i = j
+            step = step * 2 if grow else step // 2
+        else:
+            grow = False
+            step //= 2
+    return i
 
 
 @dataclass
@@ -206,6 +234,7 @@ class CacheEntry:
     diverged: bool = False
     host_blocks: list[int] = field(default_factory=list)
     host_slot: int | None = None
+    branch: bool = False
 
     @property
     def on_host(self) -> bool:
@@ -260,7 +289,8 @@ class HostTier:
             return False
         self.spills.append(("spill", list(e.blocks), got))
         self.spills.append(("spill_slot", e.slot, slot))
-        self.entries.append(CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot))
+        self.entries.append(CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot,
+                                       e.branch))
         self.stored += 1
         return True
 
@@ -307,7 +337,7 @@ class PrefixCache:
             best.used = next(self.clock)
             n = len(best.tokens)
             for e in self._all():
-                if len(e.tokens) > n and not e.diverged and e.tokens[:n] == best.tokens:
+                if len(e.tokens) > n and not e.diverged and not e.branch and e.tokens[:n] == best.tokens:
                     e.diverged = True
         return best
 
@@ -316,7 +346,22 @@ class PrefixCache:
         n = len(tokens)
         return next((e for e in self.entries if len(e.tokens) == n and e.tokens == tokens), None)
 
-    def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False) -> None:
+    def branch_point(self, tokens: list[int], matched: int, end: int) -> int | None:
+        """Where a request with these key tokens keeps a branch snapshot: one token before the end of the longest
+        start that it shares with an entry (on the GPU or in the host tier), when that start is at least
+        SNAPSHOT_MIN + 1 tokens longer than matched (the tokens that it reuses) and ends before end (the point of its
+        prompt snapshot). None otherwise. An entry is compared in full only when its token at the last position of
+        a longer start than the best so far is the same."""
+        need = matched + SNAPSHOT_MIN + 1
+        best = 0
+        for e in self._all():
+            m = max(need, best + 1)
+            if m <= end and len(e.tokens) >= m and e.tokens[m - 1] == tokens[m - 1]:
+                best = max(best, common_prefix(tokens, e.tokens, end))
+        return best - 1 if need <= best < end else None
+
+    def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
+            branch: bool = False) -> None:
         if not self.max_entries:
             self.blocks.give(blocks)
             self.slots.give(slot)
@@ -326,11 +371,13 @@ class PrefixCache:
             if len(e.tokens) == n and e.tokens == tokens:
                 e.used = next(self.clock)
                 e.snapshot = e.snapshot and snapshot
+                e.branch = e.branch or branch
                 self.blocks.give(blocks)
                 self.slots.give(slot)
                 return
         for e in self._all():
-            if (not e.snapshot or snapshot) and len(e.tokens) < n and tokens[: len(e.tokens)] == e.tokens:
+            if (not e.branch and (not e.snapshot or snapshot) and len(e.tokens) < n
+                    and tokens[: len(e.tokens)] == e.tokens):
                 e.superseded = True
         if self.host is not None:
             for e in self.host.entries:
@@ -338,7 +385,7 @@ class PrefixCache:
                     e.superseded = True
         while len(self.entries) >= self.max_entries:
             self.evict()
-        self.entries.append(CacheEntry(tokens, blocks, slot, next(self.clock), snapshot))
+        self.entries.append(CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch))
 
     def evict(self) -> bool:
         """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
@@ -548,8 +595,9 @@ class Scheduler:
             budget = self._plan_prefill(plan, r, budget)
         while self.waiting and budget > 0 and len(self.running) < self.max_running:
             r = self.waiting[0]
-            entry = (self.cache.lookup(r.key_tokens) if r.computed == 0 and self.cache.max_entries
-                     and r.params.prompt_logprobs is None else None)
+            key = (r.key_tokens if r.computed == 0 and self.cache.max_entries and r.params.prompt_logprobs is None
+                   else None)
+            entry = self.cache.lookup(key) if key is not None else None
             self.cache.pinned = entry
             if entry is not None and entry.on_host:
                 self.cache.host.busy.add(id(entry))
@@ -568,23 +616,36 @@ class Scheduler:
             self.waiting.popleft()
             r.status = Status.RUNNING
             self.running.append(r)
+            r.branch = None
+            if key is not None and r.cacheable and len(r.prompt) >= SNAPSHOT_MIN:
+                r.branch = self.cache.branch_point(key, r.computed, len(r.prompt) - 1)
             budget = self._plan_prefill(plan, r, budget)
         if self.cache.host is not None:
             plan.copies = self.cache.host.take_spills() + plan.copies
         return plan
 
     def _snapshot_point(self, r: Request) -> int | None:
-        """Where this request's prompt snapshot goes (one token before the end of the prompt), if it gets one."""
-        if not self.cache.max_entries or r.snapshot_done or not r.cacheable or len(r.prompt) < SNAPSHOT_MIN:
+        """Where this request's next snapshot goes, if it gets one: its branch point (Request.branch) until it is
+        there, then one token before the end of the prompt."""
+        if not self.cache.max_entries or not r.cacheable:
+            return None
+        if r.branch is not None and r.computed <= r.branch:
+            return r.branch
+        if r.snapshot_done or len(r.prompt) < SNAPSHOT_MIN:
             return None
         return len(r.prompt) - 1
 
     def _take_snapshot(self, plan: Plan, r: Request) -> None:
-        r.snapshot_done = True
+        branch = r.branch is not None and r.computed == r.branch
+        if branch:
+            r.branch = None
+        else:
+            r.snapshot_done = True
         key = r.key_tokens[: r.computed]
         same = self.cache.find(key)
         if same is not None:
             same.used = next(self.cache.clock)
+            same.branch = same.branch or branch
             return
         slot = self.slots.take()
         while slot is None and self.cache.entries and self.cache.evict():
@@ -595,12 +656,13 @@ class Scheduler:
         keep = -(-n // self.block_size)
         self.blocks.share(r.blocks[:keep])
         plan.copies.append(("slot", r.slot, slot))
-        self.cache.add(key, list(r.blocks[:keep]), slot, snapshot=True)
+        self.cache.add(key, list(r.blocks[:keep]), slot, snapshot=True, branch=branch)
 
     def _plan_prefill(self, plan: Plan, r: Request, budget: int) -> int:
         point = self._snapshot_point(r)
         if point is not None and r.computed == point:
             self._take_snapshot(plan, r)
+            point = self._snapshot_point(r)
         remaining = r.length - r.computed
         if point is not None and r.computed < point:
             remaining = point - r.computed
