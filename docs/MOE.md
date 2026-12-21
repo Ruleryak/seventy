@@ -367,10 +367,13 @@ You can run each download again: `hf download` skips the files that it has.
 ## MiniCPM5
 
 MiniCPM5-15B-A2.5B has a dense first layer and 27 mixture-of-experts layers, attention with 32 query heads and 2 KV
-heads. Its configuration gives a context of up to 524,288 tokens; seventy is tested with contexts of up to
-128,000 tokens (GGUF Q4_K_M, one GPU). The panel recommends the BF16 checkpoint and OpenBMB's GGUF Q4_K_M,
-each with the DSpark drafter `openbmb/MiniCPM5-15B-A2.5B-DSpark`. The start and request commands of the BF16
-checkpoint are in [Run MiniCPM5](../README.md#run-minicpm5).
+heads. Its configuration gives a context of up to 524,288 tokens. seventy is tested with contexts of up to
+128,000 tokens (GGUF Q4_K_M, one GPU) and up to 499,500 tokens (BF16, 4 GPUs). In a needle test (one fact in a long
+prompt, greedy, thinking off), the model finds the fact in a prompt of 245,700 tokens at 10 %, 50 % and 90 % depth.
+In a prompt of 499,500 tokens, it finds the fact at 90 % depth but not at 10 % depth (about 450,000 tokens back). The
+earlier prefill kernel gives the same reply, so this is a limit of the model. The panel recommends the BF16
+checkpoint and OpenBMB's GGUF Q4_K_M, each with the DSpark drafter `openbmb/MiniCPM5-15B-A2.5B-DSpark`. The start
+and request commands of the BF16 checkpoint are in [Run MiniCPM5](../README.md#run-minicpm5).
 
 On one 32 GB GPU with the DSpark drafter and 8 streams, the BF16 checkpoint leaves a KV cache of about 32,000 tokens,
 and the GGUF Q4_K_M about 1.37 million.
