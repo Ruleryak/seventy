@@ -74,7 +74,8 @@
       <div class="section-body stack tight">
         <div class="fields">
           <label class="field"><span class="field-label">Instance name</span><input id="s-name" type="text"></label>
-          <label class="field"><span class="field-label">Hugging Face endpoint (empty = huggingface.co or HF_ENDPOINT)</span><input id="s-endpoint" type="text" placeholder="https://huggingface.co"></label>
+          <div class="field"><span class="field-label" id="s-source-label">Download source <button type="button" class="tip" data-tip="source" aria-label="About Download source" aria-expanded="false">?</button></span><div id="s-source"></div></div>
+          <label class="field" id="s-endpoint-field" hidden><span class="field-label">Address of the mirror</span><input id="s-endpoint" type="text" spellcheck="false" autocomplete="off" placeholder="http://mirror.local:8080"></label>
           <label class="field check-row"><span class="row"><button id="s-autostart" class="switch" type="button" role="switch" aria-checked="false" aria-label="Start the last good engine when the panel starts"><span class="knob"></span></button>Start the last good engine when the panel starts</span></label>
           <label class="field check-row"><span class="row"><button id="s-restart" class="switch" type="button" role="switch" aria-checked="false" aria-label="Restart the engine after a crash (3 times in 10 minutes at most)"><span class="knob"></span></button>Restart the engine after a crash (3 times in 10 minutes at most)</span></label>
         </div>

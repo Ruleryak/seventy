@@ -473,7 +473,7 @@ function findPage() {
   const input = (id, value, label, placeholder, onEnter) => el("input", { id, type: "text", class: "grow", value, "aria-label": label, placeholder, spellcheck: "false", autocomplete: "off",
     onkeydown: (e) => { if (e.key === "Enter") onEnter(e.currentTarget.value); } });
   const dirs = (MODELS.prefs && MODELS.prefs.model_dirs) || [];
-  const endpoint = (MODELS.prefs && MODELS.prefs.hf_endpoint) || (state && state.hf_endpoint_env) || "https://huggingface.co";
+  const endpoint = (state && state.download_endpoint) || "https://huggingface.co";
   const boxes = el("div", { class: "cols-3 find-boxes" },
     sectionEl("f-check", "Check a Hub repository", el("div", { class: "stack tight" },
       el("div", { class: "row" }, input("find-repo", f.checkRepo, "Repository", "owner/name", runCheck), el("button", { class: "btn primary", type: "button", onclick: () => runCheck($("find-repo").value) }, "Check")),

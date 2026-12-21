@@ -951,3 +951,48 @@ def test_gguf_folders_of_two_owners_with_one_repository_name_stay_apart(tmp_path
     assert models.gguf_folder(tmp_path, "AtomicChat/M-GGUF", "Q4_K_M") == first
     assert models.gguf_folder(tmp_path, "OpenUncensored/M-GGUF", "Q4_K_M") == tmp_path / "OpenUncensored-M-GGUF-Q4_K_M"
     assert models.gguf_folder(tmp_path, "o/M-GGUF", "sub/Q4") == tmp_path / "M-GGUF-sub-Q4"
+
+
+def test_download_source_pills_and_saved_settings(tmp_path, monkeypatch):
+    """The Settings page's download source: settings of 1.10 and 2.0 (hf_endpoint only) load as a custom mirror when
+    they name an address, else as Hugging Face; HF_ENDPOINT shows as the custom address; Hugging Face uses
+    huggingface.co even when HF_ENDPOINT is set; a custom mirror needs an http or https address."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "prefs.json").write_text(json.dumps({"hf_endpoint": "http://mirror.invalid:8088", "instance_name": "lab"}))
+    with TestClient(panel.create_app("127.0.0.1", old)) as c:
+        p = c.get("/api/prefs").json()
+        assert (p["download_source"], p["hf_endpoint"], p["instance_name"]) == ("custom", "http://mirror.invalid:8088",
+                                                                                 "lab")
+        st = c.get("/api/state").json()
+        assert st["download_endpoint"] == "http://mirror.invalid:8088"
+        p = c.post("/api/prefs", json={"download_source": "huggingface", "hf_endpoint": "http://mirror.invalid:8088"})
+        assert p.json()["download_source"] == "huggingface"
+        assert c.get("/api/state").json()["download_endpoint"] == panel.HUB_URL
+        assert c.get("/api/prefs").json()["hf_endpoint"] == "http://mirror.invalid:8088"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "prefs.json").write_text(json.dumps({"hf_endpoint": "", "autostart": False}))
+    with TestClient(panel.create_app("127.0.0.1", empty)) as c:
+        p = c.get("/api/prefs").json()
+        assert (p["download_source"], p["hf_endpoint"], p["autostart"]) == ("huggingface", "", False)
+        assert c.post("/api/prefs", json={"download_source": "custom", "hf_endpoint": " "}).status_code == 400
+        assert c.post("/api/prefs", json={"download_source": "custom", "hf_endpoint": "mirror:80"}).status_code == 400
+        assert c.post("/api/prefs", json={"download_source": "elsewhere"}).status_code == 400
+        assert c.get("/api/prefs").json()["download_source"] == "huggingface"
+        monkeypatch.setenv("HF_ENDPOINT", "http://env-mirror.invalid")
+        p = c.get("/api/prefs").json()
+        assert (p["download_source"], p["hf_endpoint"]) == ("custom", "http://env-mirror.invalid")
+        c.post("/api/prefs", json={"download_source": "huggingface", "hf_endpoint": p["hf_endpoint"]})
+        assert c.get("/api/state").json()["download_endpoint"] == panel.HUB_URL
+        c.post("/api/prefs", json={"download_source": "custom", "hf_endpoint": "https://other.invalid/ "})
+        assert c.get("/api/state").json()["download_endpoint"] == "https://other.invalid/"
