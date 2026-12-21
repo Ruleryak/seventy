@@ -310,7 +310,7 @@ def test_weights_check_counts_the_head_copy_of_tied_embeddings(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=16 << 30))
     config = SimpleNamespace(model="m", draft_model=None)
     engine._check_weights_fit(config, [0], tiny_config(False))
-    with pytest.raises(RuntimeError, match=r"the model needs about 17.0 GiB per GPU on 1 GPU\(s\)"):
+    with pytest.raises(RuntimeError, match=r"the model does not fit on 1 GPU: it needs about 17.0 GiB per GPU"):
         engine._check_weights_fit(config, [0], tiny_config(True))
 
 
@@ -341,13 +341,13 @@ def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monke
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     plain = SimpleNamespace(model="m", draft_model=None)
     engine._check_weights_fit(plain, [0], tiny_config(False))
-    with pytest.raises(RuntimeError, match=r"the model and the drafter need about 15\.7 GiB per GPU on 1 GPU\(s\), "
-                                           r"and a start needs about 0\.8 GiB more") as e:
+    with pytest.raises(RuntimeError, match=r"the model and the drafter do not fit on 1 GPU: they need about 15\.7 GiB "
+                                           r"per GPU, and a start needs about 0\.8 GiB more") as e:
         engine._check_weights_fit(SimpleNamespace(model="m", draft_model="d"), [0], tiny_config(False))
     assert "--gpus" in str(e.value) and "--expert-offload" in str(e.value) and "no drafter" in str(e.value)
     sizes["m"] = int(15.2 * 2**30)
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: False)
-    with pytest.raises(RuntimeError, match=r"the model needs about 15\.2 GiB") as e:
+    with pytest.raises(RuntimeError, match=r"the model does not fit on 1 GPU: it needs about 15\.2 GiB") as e:
         engine._check_weights_fit(plain, [0], tiny_config(False))
     assert "--expert-offload" not in str(e.value) and "drafter" not in str(e.value)
     engine._check_weights_fit(plain, [0, 1], tiny_config(False))
@@ -405,3 +405,22 @@ def test_a_small_kv_cache_gets_a_warning_with_the_stream_state():
     assert memory.small_kv_warning(56_112, 1_048_576, 2, 85 << 20) is None
     assert memory.small_kv_warning(4096, 4096, 8, 1 << 20) is None
     assert "--max-num-seqs" not in memory.small_kv_warning(2048, 1_048_576, 1, 1 << 20)
+
+
+def test_out_of_memory_while_loading_says_does_not_fit(monkeypatch):
+    """A CUDA out-of-memory error while the model or the drafter loads ends as a plain "does not fit on N GPUs" error
+    with the options (unsloth's Nano UD-IQ2_XXS with MTP on one 32 GB GPU passed the weights check and ran out of
+    memory while the MTP layer loaded)."""
+    from seventy.engine import engine
+
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: int(30.09 * 2**30))
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(total_memory=int(31.73 * 2**30)))
+    monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
+    config = SimpleNamespace(model="m", draft_model="mtp", expert_offload=0.0)
+    with pytest.raises(RuntimeError) as e:
+        with engine._plain_load_shortage("the drafter", config, 1, None, torch.device("cpu")):
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 1.50 GiB")
+    assert str(e.value) == ("the model and the drafter do not fit on 1 GPU: loading the drafter ran out of GPU memory "
+                            "with 30.1 GiB of the GPU's 31.7 GiB in use; use more GPUs (--gpus), a part of the experts "
+                            "in host memory (--expert-offload) or no drafter")

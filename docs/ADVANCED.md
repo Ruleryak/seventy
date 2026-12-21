@@ -624,6 +624,10 @@ export HF_ENDPOINT
 This applies to programs started from that shell. For the systemd service, add an `Environment=` line to the
 `[Service]` section.
 
+In the panel, choose the mirror in Settings: Download source, Custom mirror, then enter its address and click Save.
+When `HF_ENDPOINT` is set, the panel shows its address there. Hugging Face uses huggingface.co, also when
+`HF_ENDPOINT` is set.
+
 ## Allow API access from another computer
 
 Set an API key and bind the engine to all network interfaces. This example uses GPUs 2 and 3:

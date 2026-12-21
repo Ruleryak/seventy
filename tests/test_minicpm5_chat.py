@@ -108,7 +108,9 @@ def test_replies_keep_the_tool_call_tags(minicpm5_path):
 def test_the_reasoning_that_the_model_opens_itself_is_in_the_reply(minicpm5_path, tmp_path, monkeypatch):
     """The templates of MiniCPM5-2B and -1B end the prompt without <think> when the request does not set
     enable_thinking; the model then writes <think> itself. The whole reply and the stream give that text as
-    reasoning_content and the rest as content (the whole reply had no reasoning field before)."""
+    reasoning_content and the rest as content (the whole reply had no reasoning field before). /tokenize gives the
+    tokens of a plain-text prompt (MiniCPM5 has no start token, so only an empty text gives a count of 0) and of
+    messages."""
     import shutil
     import types
 
@@ -161,3 +163,8 @@ def test_the_reasoning_that_the_model_opens_itself_is_in_the_reply(minicpm5_path
                   if line.startswith("data: {")]
         assert "".join(d.get("reasoning_content", "") for d in deltas) == "The user asks for the capital.\n"
         assert "".join(d.get("content") or "" for d in deltas) == "Paris."
+        text = "The quick brown fox jumps over the lazy dog. " * 120
+        got = client.post("/tokenize", json={"model": "m", "prompt": text}).json()
+        assert got["count"] == len(tok.encode(text, add_special_tokens=False).ids) > 1000
+        assert client.post("/tokenize", json={"model": "m", "prompt": ""}).json()["count"] == 0
+        assert client.post("/tokenize", json={"model": "m", "messages": body["messages"]}).json()["count"] > 5

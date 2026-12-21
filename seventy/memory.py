@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -270,6 +271,14 @@ def host_tier(host_cache_gib: float | None, prefix_cache: bool, tp: int, per_blo
         return 0, 0
     blocks = min(max_blocks, (per_rank - slots * per_slot) // max(1, per_block))
     return (blocks, slots) if blocks > 0 else (0, 0)
+
+
+def host_tier_minimum(per_slot: int, per_block: int, tp: int) -> int:
+    """The smallest host tier of the prefix cache that host_tier keeps (two state slots and one KV block on each
+    rank), in bytes for all tp ranks together: per_slot and per_block are one rank's bytes of a state slot and of a
+    KV block."""
+    per_rank = math.ceil(2 * per_slot / HOST_SLOT_SHARE) + 1
+    return tp * (per_rank + max(per_block, math.ceil(per_block / (1 - HOST_SLOT_SHARE))))
 
 
 def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0, room: int = 0, per_slot: int = 0,
@@ -866,6 +875,12 @@ def gguf_tables_on_gpu(arch: str | None) -> bool:
     return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
 
 
+MXFP4_GPU_GROWTH = 1.027
+"""GPU bytes of GGUF MXFP4 routed experts per stored byte (the engine's MXFP4 expert layout, latent_moe): the 1-GPU
+probes of Mistral 5 Nano's ggml-org MXFP4 build measured 53.7 GB for the model without its vision tower, where the
+file's blocks are 52.4 GB, of which 47.9 GB experts."""
+
+
 def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts, the
     output head and the block-quantized projections in their blocks (as stored), the PLE table and a block-quantized
@@ -894,6 +909,8 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
             gpu += 2 * values
         elif name.startswith("per_layer_token_embd") or blocked_table:
             host += stored
+        elif "_exps" in name and kind == "MXFP4":
+            gpu += int(stored * MXFP4_GPU_GROWTH)
         elif "_exps" in name or (kind not in ("F32", "F16", "BF16") and rank == 2):
             gpu += stored
         else:
@@ -938,7 +955,9 @@ def checkpoint_bytes(path: str | Path) -> int:
     """Total size of a checkpoint's safetensors files (the files of its index, which may be in a subfolder), less
     the tensors that stay in host memory (host_table_bytes), plus the growth of block-scaled FP8 weights and stacked
     MXFP8 experts to FP16 (fp8_growth). A GGUF folder: what gguf_gpu_bytes counts on the GPUs for its model files
-    (not a separate MTP file); a folder of a GGUF drafter only, its weights at two bytes a value."""
+    (not a separate MTP file) and its vision projector file at two bytes a value (the towers run in FP16: Nano's Q8_0
+    projector of 1.8 GB takes 3.3 GB on the GPUs, as the probe measured); a folder of a GGUF drafter only, its weights
+    at two bytes a value."""
     files = _shard_files(Path(path))
     if not files and any(Path(path).glob("*.gguf")):
         from .gguf import header, model_files, vision_file
@@ -949,9 +968,9 @@ def checkpoint_bytes(path: str | Path) -> int:
             return drafter_gpu_bytes(path)
         vision = vision_file(path)
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
-        tensors += [(f"model.visual.{n}", dims, kind) for n, dims, kind, _ in header(vision).tensors] if vision else []
         arch = header(main[0]).metadata.get("general.architecture") if main else None
-        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch))[0]
+        tower = sum(2 * math.prod(dims) for _, dims, _, _ in header(vision).tensors) if vision else 0
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch))[0] + tower
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 
@@ -974,19 +993,38 @@ with this much more cannot start the model."""
 
 
 def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
-    """Why the engine cannot start: the weights (with the drafter: drafter) take per_gpu bytes on each of gpus GPUs,
-    and with START_MINIMUM they need more than total, the memory of the smallest GPU. offload: the model has routed
-    experts that can stay in host memory (can_offload). The message names the options that free GPU memory."""
+    """Why the engine cannot start, beginning with "does not fit on N GPUs": the weights (with the drafter: drafter)
+    take per_gpu bytes on each of gpus GPUs, and with START_MINIMUM they need more than total, the memory of the
+    smallest GPU. offload: the model has routed experts that can stay in host memory (can_offload). The message names
+    the options that free GPU memory."""
     gib = 2**30
-    what = "the model and the drafter need" if drafter else "the model needs"
+    what = "the model and the drafter do" if drafter else "the model does"
+    need = "they need" if drafter else "it needs"
     options = ["more GPUs (--gpus)"]
     if offload:
         options.append("a part of the experts in host memory (--expert-offload)")
     if drafter:
         options.append("no drafter")
-    return (f"{what} about {per_gpu / gib:.1f} GiB per GPU on {gpus} GPU(s), and a start needs about "
+    return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: {need} about {per_gpu / gib:.1f} GiB per GPU, "
+            f"and a start needs about "
             f"{START_MINIMUM / gib:.1f} GiB more (the CUDA context and the activation memory), but the smallest GPU "
             f"has {total / gib:.1f} GiB; use {_listed(options)}")
+
+
+def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
+    """Why the engine cannot start, beginning with "does not fit on N GPUs": loading part ("the model" or "the
+    drafter") ran out of GPU memory with used bytes in use of total, the memory of the GPU. drafter: a drafter is part
+    of the start; offload: the model has routed experts that can stay in host memory (can_offload). The message names
+    the options that free GPU memory."""
+    gib = 2**30
+    what = "the model and the drafter do" if drafter else "the model does"
+    options = ["more GPUs (--gpus)"]
+    if offload:
+        options.append("a part of the experts in host memory (--expert-offload)")
+    if drafter:
+        options.append("no drafter")
+    return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: loading {part} ran out of GPU memory with "
+            f"{used / gib:.1f} GiB of the GPU's {total / gib:.1f} GiB in use; use {_listed(options)}")
 
 
 def activation_shortage(used: int, total: int, prefill_budget: int, drafter: bool, offload: bool,
@@ -1074,19 +1112,21 @@ class Plan:
 def plan(cfg: ModelConfig, gpu_bytes: int, used: int, tp: int, slots: int, block_size: int = 16,
          kv_dtype: str = "int8", utilization: float = 1.0, reserve: int | None = None,
          drafter: DrafterShape | None = None, max_model_len: int | None = None, extra_layers: int = 0,
-         extra_slot_bytes: int = 0) -> Plan:
+         extra_slot_bytes: int = 0, extra_token_bytes: int = 0) -> Plan:
     """The KV blocks left on the tightest rank, as the engine computes them. gpu_bytes: the memory CUDA reports;
     used: what is in use after loading (weights, drafter, other); slots: state slots including prefix-cache
     entries (the scratch slot is added here); reserve: the activation reserve that the engine measures (None:
     activation_estimate with the default settings); extra_layers: attention layers in the KV cache besides the
     model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of an MTP drafter in a
-    file of its own, families.Family.mtp_ring_bytes)."""
+    file of its own, families.Family.mtp_ring_bytes); extra_token_bytes: more GPU bytes per KV token outside the cache
+    (the MTP drafter of a family with mtp_token_bytes). The Plan's KV bytes per block include them."""
     if reserve is None:
         reserve = activation_estimate(cfg, tp, dflash2=drafter is not None)
     per_slot = state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype) + (drafter_bytes_per_slot(drafter, tp) if drafter else 0)
     per_slot += extra_slot_bytes
     state = (slots + 1) * per_slot
     per_block = kv_bytes_per_block(cfg, block_size, kv_dtype, tp, extra_layers, kv_split(cfg, tp, block_size))
+    per_block += extra_token_bytes * block_size
     free = int(gpu_bytes * utilization) - used - reserve - state
     blocks = max(0, free // per_block)
     if max_model_len:

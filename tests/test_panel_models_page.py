@@ -198,6 +198,43 @@ def test_the_plan_of_each_gpu_count(cache, tmp_path):
     no = planner.count_plans(str(nano), "mtp", fake_inventory(2))
     assert len(no) == 2 and no[0]["state"] == "no" and "no room" in no[0]["note"]
     assert planner.count_plans(str(tmp_path / "none"), None, inv)[0]["state"] == "no"
+    assert "host" not in no[0] and all(r["host"] == sum(r["host_parts"].values()) > 0 for r in split[1:])
+    assert all(r["host_parts"]["experts"] == 0 and r["host_parts"]["tables"] == 0 for r in split[1:])
+
+
+def test_the_host_memory_column():
+    """planner.host_fit: the least and the most host memory of the counts that run a build, and the state of the
+    least against the free host memory: at most half of it fits, more is tight, more than the free memory less
+    HOST_SPARE is no; no count that runs the build gives None."""
+    gib = 2**30
+    rows = [{"gpus": 1, "state": "no"},
+            {"gpus": 2, "state": "ram", "host": 30 * gib, "host_parts": {"experts": 29 * gib}},
+            {"gpus": 4, "state": "yes", "host": 2 * gib, "host_parts": {"prefix_cache": 2 * gib}}]
+    h = planner.host_fit(rows, 100 * gib)
+    assert (h["least"], h["most"], h["state"]) == (2 * gib, 30 * gib, "yes")
+    assert [r["gpus"] for r in h["rows"]] == [2, 4]
+    assert planner.host_fit(rows[1:2], 50 * gib)["state"] == "tight"
+    assert planner.host_fit(rows[1:2], 32 * gib)["state"] == "no"
+    assert planner.host_fit(rows[:1], 100 * gib) is None and planner.host_fit(rows[2:], 0)["state"] is None
+
+
+def test_catalog_rows_count_host_memory():
+    """The catalog rows of Qwen4 builds count their n-gram tables in host memory (catalog fact host_table), every
+    row that runs a build counts the smallest prefix cache in host memory, and a share of experts in host memory that
+    the free host memory does not hold leaves the count "no" with that reason."""
+    gpu16, gpu32, gib = 17179869184, 34359738368, 2**30
+    radix = next(r for r in models.RECOMMENDED if r["key"] == "qwen4-35b-a3b-nvfp4")
+    rows = models.catalog_rows(radix, gpu32, 4, 100 * gib)
+    assert all(r["host_parts"]["tables"] == 20480458752 and r["host_parts"]["prefix_cache"] > 0
+               for r in rows if r["state"] != "no")
+    entry = next(e for e in models.recommended([], None, gpu32, 4, 100 * gib) if e.get("key") == "qwen4-35b-a3b-nvfp4")
+    assert entry["host"]["state"] == "yes" and entry["host"]["least"] > 19 * gib
+    assert models.recommended([], None, gpu32, 4, 30 * gib)[0] is not None
+    nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO)
+    roomy = models.catalog_rows(nano, gpu16, 4, 100 * gib)
+    assert roomy[3]["state"] == "ram" and roomy[3]["host_parts"]["experts"] > 10 * gib
+    short = models.catalog_rows(nano, gpu16, 4, 12 * gib)
+    assert short[3]["state"] == "no" and "more than is free" in short[3]["note"]
 
 
 def test_a_model_whose_experts_can_stay_in_host_memory_shows_the_share_that_fits(monkeypatch, cache):
@@ -219,20 +256,54 @@ def test_a_model_whose_experts_can_stay_in_host_memory_shows_the_share_that_fits
     assert "25%" in rows[0]["note"]
 
 
+def test_a_tiny_kv_cache_shows_a_share_of_experts_in_host_memory(monkeypatch, cache):
+    """A count that holds the model with a tiny KV cache (Mistral 5 Nano GGUF with MTP on two 32 GB GPUs: the engine
+    started with 14,784 tokens) is "ram" with the first share that gives at least planner.TINY_KV_TOKENS, and its note
+    gives the tokens without offload; a share that gives no more keeps the plain row."""
+    cpm = skeleton(MINICPM5, cache)
+    real = planner.plan
+
+    def plan(s, *a, **k):
+        p = real(s, *a, **k)
+        return {**p, "kv_tokens": 14_784 if not s.expert_offload else (40_000 if s.expert_offload < 0.5 else 900_000)}
+
+    monkeypatch.setattr(planner, "plan", plan)
+    monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: True)
+    row = planner.count_plans(str(cpm), None, fake_inventory(1))[0]
+    assert row["state"] == "ram" and row["offload"] == planner.OFFLOAD_TRIES[1] and row["tokens"] == 900_000
+    assert "without them the KV cache holds 14,784 tokens" in row["note"]
+    monkeypatch.setattr(planner, "plan", lambda s, *a, **k: {**real(s, *a, **k), "kv_tokens": 14_784})
+    assert planner.count_plans(str(cpm), None, fake_inventory(1))[0]["offload"] == 0.0
+    gguf = next(r for r in models.RECOMMENDED if r.get("key") == "nano-mxfp4")
+    rows = models.catalog_rows(gguf, 34359738368, 4)
+    assert rows[1]["state"] == "ram" and rows[1]["offload"] == planner.OFFLOAD_TRIES[0]
+    assert "without them the KV cache holds" in rows[1]["note"]
+
+
 def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
-    """A recommended build with routed_size that four 16 GB V100s do not hold without offload (Mistral 5 Nano: it
-    ran on boxP with --expert-offload 0.25, 150,016 KV tokens with the GGUF build) is "ram" with the first share that
-    fits; on 32 GB GPUs, 2 GPUs take the first share (with its vision tower, as the README says) and 3 or 4 none, and
-    a build without routed_size stays "no"."""
+    """A recommended build with routed_size that four 16 GB V100s do not hold without offload is "ram" with the first
+    share that fits, counting the MTP drafter (the default drafter of Mistral 5 Nano). Engine starts with MTP: boxP
+    (4 x 16 GB) official 0.25 left 7,504 KV tokens, 0.5 gave 500,816; GGUF MXFP4 refused without offload, 0.25 gave
+    150,016. This machine (4 x 32 GB), official: 3 GPUs 1,452,992, 4 GPUs 2,289,984; unsloth UD-IQ2_XXS 2 GPUs
+    2,299,312, 4 GPUs 3,646,640; UD-Q3_K_XL 3 GPUs 1,841,840 (nano-gguf2's starts). A build without routed_size stays
+    "no"."""
     gpu16, gpu32 = 17179869184, 34359738368
-    nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO)
+    nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
-    assert [r["state"] for r in rows] == ["no", "no", "ram", "ram"]
-    assert rows[3]["offload"] == planner.OFFLOAD_TRIES[0] and rows[3]["tokens"] > 50_000
-    assert "25% of the experts in host memory" in rows[3]["note"] and rows[3]["source"] == "catalog"
-    assert rows[2]["offload"] == planner.OFFLOAD_TRIES[1]
+    assert [r["state"] for r in rows] == ["no", "no", "no", "ram"]
+    assert rows[3]["offload"] == planner.OFFLOAD_TRIES[1] and 400_000 < rows[3]["tokens"] < 520_000
+    assert "50% of the experts in host memory" in rows[3]["note"] and rows[3]["source"] == "catalog"
+    gguf = next(r for r in models.RECOMMENDED if r["repo"] == NANO + "-GGUF" or r.get("key") == "nano-mxfp4")
+    small = models.catalog_rows(gguf, gpu16, 4)
+    assert [r["state"] for r in small] == ["no", "no", "ram", "ram"]
+    assert small[3]["offload"] == planner.OFFLOAD_TRIES[0] and 110_000 < small[3]["tokens"] < 160_000
     big = models.catalog_rows(nano, gpu32, 4)
-    assert [r["offload"] for r in big] == [0.0, planner.OFFLOAD_TRIES[0], 0.0, 0.0] and big[3]["state"] == "yes"
+    assert [r["state"] for r in big] == ["no", "ram", "yes", "yes"]
+    assert 1_380_000 < big[2]["tokens"] < 1_530_000 and 2_170_000 < big[3]["tokens"] < 2_410_000
+    engine = {("nano-ud-iq2", 2): 2_299_312, ("nano-ud-iq2", 4): 3_646_640, ("nano-ud-q3", 3): 1_841_840}
+    for (key, n), tokens in engine.items():
+        row = models.catalog_rows(next(r for r in models.RECOMMENDED if r.get("key") == key), gpu32, 4)[n - 1]
+        assert row["state"] == "yes" and 0.92 * tokens < row["tokens"] < 1.03 * tokens, (key, n, row)
     bf16 = next(r for r in models.RECOMMENDED if r["repo"] == MINICPM5 and not r.get("variant"))
     assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
 
@@ -435,7 +506,8 @@ class BrokenSearchApi(SearchApi):
 
 def test_a_source_without_search_gets_a_message_and_the_public_hub_fallback(tmp_path, monkeypatch):
     """A search answer that is not JSON gives "this download source does not support search" (no exception, one
-    request); public=true searches the public Hub; a short query is still refused."""
+    request); public=true searches huggingface.co (by its address, so HF_ENDPOINT does not send it to the mirror); a
+    short query is still refused."""
     import huggingface_hub
     from fastapi.testclient import TestClient
 
@@ -453,7 +525,7 @@ def test_a_source_without_search_gets_a_message_and_the_public_hub_fallback(tmp_
         assert len(SearchApi.calls) == 1
         monkeypatch.setattr(huggingface_hub, "HfApi", SearchApi)
         r = c.get("/api/hub/search", params={"q": "MiniCPM5", "public": "true"})
-        assert r.json()["public"] and SearchApi.calls[-1][0] is None and r.json()["results"]
+        assert r.json()["public"] and SearchApi.calls[-1][0] == panel.HUB_URL and r.json()["results"]
 
 
 def test_hub_errors_read_as_plain_words():

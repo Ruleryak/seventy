@@ -214,11 +214,12 @@ input[type=text], input[type=number], select { border: 1px solid var(--line-2); 
 .dtable th { text-align: left; font-weight: 600; color: var(--muted); padding: 9px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; font-size: var(--fs-xs); }
 .dtable td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 .dtable tr:last-child td { border-bottom: 0; }
-.dtable .c-gpu { text-align: center; }
+.dtable .c-gpu, .dtable .c-host { text-align: center; }
 .dtable .c-size { text-align: right; white-space: nowrap; }
 .dtable .c-act { text-align: right; }
 .dtable col.col-size { width: 92px; }
 .dtable col.col-gpu { width: 112px; }
+.dtable col.col-host { width: 128px; }
 .dtable col.col-act { width: 230px; }
 .dtable .c-act .row { justify-content: flex-end; flex-wrap: nowrap; }
 .dtable tr.group td { background: var(--surface-2); padding-top: 9px; padding-bottom: 9px; }
@@ -373,7 +374,7 @@ pre.log { background: var(--surface-2); border-radius: var(--r-1); padding: 12px
   .fields, .stats { grid-template-columns: minmax(0, 1fr); }
   .dtable { table-layout: auto; }
   .dtable col { width: auto !important; }
-  .dtable .c-gpu, .dtable .c-size { display: none; }
+  .dtable .c-gpu, .dtable .c-size, .dtable .c-host { display: none; }
   .dtable td, .dtable th { padding: 8px; }
   .dtable .c-act .btn { white-space: normal; text-align: center; }
   .dtable .c-act { width: 96px; }

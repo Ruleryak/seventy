@@ -377,6 +377,16 @@ class Family:
         0 by default."""
         return 0
 
+    def gguf_mtp_bytes(self, path) -> int:
+        """GPU bytes on all GPUs together of the MTP drafter in a separate MTP file of a GGUF folder (llama.cpp's
+        nextn file), which checkpoint_bytes leaves out, fitted to measured starts; 0 by default."""
+        return 0
+
+    def mtp_token_bytes(self, cfg, tp: int = 1) -> int:
+        """GPU bytes per KV token on one GPU of tp that the model's MTP drafter takes besides its layer in the cache
+        layout, fitted to measured starts (the plan counts them with the KV cache); 0 by default."""
+        return 0
+
     @property
     def display_name(self) -> str:
         """title, else name."""

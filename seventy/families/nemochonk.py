@@ -527,14 +527,47 @@ class NemoChonkFamily(Family):
                 "preserve": False}
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
-        """30 bytes per hidden value of each prompt row (the GDP and MoE buffers of a prompt step): fitted to starts
-        on 3 GPUs (prompt step of 8192 rows: 1.10 GiB, of which the shared terms of memory.activation_estimate are
-        0.41 GiB)."""
-        return rows * cfg.text.hidden_size * 30
+        """48 bytes per hidden value of each prompt row (the GDP, sparse-attention and MoE buffers of a prompt step,
+        and the CUDA graphs beyond the shared quarter GiB): fitted to starts of the official checkpoint on 2, 3 and 4
+        GPUs with and without MTP (prompt step of 8192 rows: 1.35 GiB, of which the shared terms of
+        memory.activation_estimate are 0.41 GiB; CUDA graphs 0.37 to 0.41 GiB)."""
+        return rows * cfg.text.hidden_size * 48
+
+    def mtp_token_bytes(self, cfg, tp: int = 1) -> int:
+        """MTP_TOKEN_BYTES on every GPU."""
+        return MTP_TOKEN_BYTES
+
+    def gguf_mtp_bytes(self, path) -> int:
+        """The bytes of the nextn block of the folder's MTP file (memory.gguf_gpu_bytes, with its other tensors at
+        two bytes a value) times MTP_GGUF_GROWTH; 0 without an MTP file."""
+        from ..config import is_gguf_folder
+        from ..gguf import header, model_files
+
+        if not is_gguf_folder(path):
+            return 0
+        total = 0
+        for f in model_files(path)[1]:
+            for name, dims, kind, nbytes in header(f).tensors:
+                values = 1
+                for d in dims:
+                    values *= d
+                if name.startswith("blk."):
+                    total += nbytes if "_exps" in name else 2 * values
+        return int(total * MTP_GGUF_GROWTH)
 
     def split_counts(self, cfg) -> list[tuple[str, int]]:
         """The attention query heads and the GDP heads."""
         return [("attention heads", cfg.text.num_heads), ("GDP heads", cfg.text.family_config.gdp_heads)]
 
+
+MTP_GGUF_GROWTH = 1.215
+"""The MTP drafter of ggml-org's MXFP4 GGUF build takes 2.27 GB on one GPU (probe), its nextn block 1.87 GB in the
+count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter
+also takes 2.27 GB)."""
+MTP_TOKEN_BYTES = 288
+"""GPU bytes per KV token that the MTP drafter takes outside the memory that the engine counts (NemoChonkFamily),
+fitted to starts of the official checkpoint on 4 GPUs: with MTP on 4 x 32 GB, 1.46 to 1.89 GB per GPU outside the
+counted memory at 2.29 to 2.36 million KV tokens (two starts); without MTP 1.23 GB at 2.82 million; with MTP on
+4 x 16 GB 1.24 GB at 7,504 tokens. The upper value keeps the plan at or below the engine's KV cache."""
 
 FAMILY = NemoChonkFamily()

@@ -194,12 +194,17 @@ engine is stopped.
   A folder whose files cannot be read (for example a damaged safetensors header) is a model that seventy cannot
   serve, with the reason; the rest of the scan continues.
 - Models page: three tabs with one table (model and build, size, one column per GPU count of the machine, action).
+  Recommended and Installed add a host-memory column (`planner.host_fit`): what the GPU counts that run a build need
+  in host memory (its n-gram tables, its experts in host memory, the smallest prefix cache in host memory,
+  `memory.host_tier_minimum`), the least against the free host memory: fits up to half of it, tight above, no above
+  the free memory less 4 GiB.
   - Recommended: `models.RECOMMENDED`, `RECOMMENDED_DRAFTERS` and `RECOMMENDED_ADAPTERS`, grouped by family tab
     (`models.CATALOG_TABS`) and model (`GET /api/catalog`). An installed build shows the plan of each GPU count
     (`POST /api/models/plans`: `planner.count_plans` with the default settings and the model's default drafter,
     `models.default_drafter`; states yes, tight, ram, split, no). A build that is not on the machine shows an estimate
     from facts that ship with the panel (`seventy/panel/catalog_facts.json`: the configuration of each base model and
-    the bytes on the GPUs; `models.catalog_rows`) and this machine's GPUs. A build without facts offers Check.
+    the bytes on the GPUs, the bytes of the routed experts, of the MTP drafter of a model whose default drafter is
+    MTP, and of the n-gram tables; `models.catalog_rows`) and this machine's GPUs. A build without facts offers Check.
   - Find and import: the Hub check, the check of a folder before Add (`POST /api/models/check-folder`:
     `models.check_folder`, states ok, problems, added, empty, missing, file, denied), and the Hub search
     (`GET /api/hub/search`: `models.hub_search`, through the download endpoint, with a hint of the family and format
@@ -222,7 +227,9 @@ engine is stopped.
 - Access: with `--require-token`, every `/api/` request needs the UI token (`ui_token` in the home); the panel
   prints the URL with the token. The engine's API key goes to the engine in its environment, never
   on the command line.
-- Downloads use the endpoint in the panel settings, or `HF_ENDPOINT`, or the public Hub.
+- Download source (Settings): Hugging Face (huggingface.co, also when `HF_ENDPOINT` is set) or a custom mirror at
+  an http or https address (`prefs.json`: `download_source`, `hf_endpoint`). Settings of 1.10 and 2.0 have no
+  `download_source`: a saved address or `HF_ENDPOINT` means the custom mirror. Checks, searches and downloads use it.
 - Check of a repository: the panel reads `config.json` (or `params.json`), the file list and, for the MTP layer, the
   safetensors index, and no weight file (a caching mirror turns a range read of a large file into a full download).
   It applies the checks of a local folder (`seventy.config`, the kernel head sizes, the split over 1, 2, 3, 4 and 8
