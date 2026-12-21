@@ -657,6 +657,17 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
     return _tensor_bytes(path, lambda name: name.startswith(prefixes))
 
 
+def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:
+    """Bytes of the MTP layer's tensors in a safetensors checkpoint (the family's mtp_prefixes): the engine loads them
+    only with the MTP drafter (--draft-model mtp). 0 for a GGUF folder."""
+    from . import families
+    from .config import is_gguf_folder
+
+    if is_gguf_folder(path):
+        return 0
+    return _tensor_bytes(path, lambda name: name.startswith(families.of(cfg).mtp_prefixes))
+
+
 def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
     """Bytes of checkpoint_bytes that the engine does not load: the vision tower's tensors (the family's
     vision_prefixes) of a model without a vision tower in seventy (cfg.vision is None), as Inkling 2's today."""

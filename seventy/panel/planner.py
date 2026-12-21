@@ -272,6 +272,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             if mtp:
                 weights += memory.own_drafter_bytes(s.model) // (1 if families.of(cfg).own_drafter_whole else tp)
                 weights += families.of(cfg).gguf_mtp_bytes(s.model) // tp
+            else:
+                weights -= memory.mtp_layer_bytes(cfg, s.model) // tp
         if s.draft_model and not mtp:
             weights += memory.checkpoint_bytes(s.draft_model) // tp
         weights += memory.loop_adapter_bytes(cfg)

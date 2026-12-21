@@ -339,6 +339,9 @@ class Family:
         return frozenset()
     vision_prefixes: tuple[str, ...] = ("model.visual.",)
     """The name starts of the vision tower's tensors in the family's checkpoints (memory.vision_bytes)."""
+    mtp_prefixes: tuple[str, ...] = ("mtp.",)
+    """The name starts of the MTP layer's tensors in the family's safetensors checkpoints, which only the MTP drafter
+    loads (memory.mtp_layer_bytes)."""
 
     def vision_tower(self, cfg, ckpt, device, par):
         """The vision tower of the model on one rank (encode(pixels): the FP16 embeddings of an image's token span),

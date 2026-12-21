@@ -1741,7 +1741,7 @@
  "entries": {
   "27b": {
    "config": "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
-   "mtp": true
+   "mtp_size": 849398784
   },
   "35b-a3b": {
    "config": "nvidia/Qwen3.6-35B-A3B-NVFP4",
@@ -1765,7 +1765,7 @@
   },
   "dflash2-qwen4-35b-a3b": {
    "config": "RadixArk/Qwen4-35B-A3B-Dflash2",
-   "gpu_size": 790326352
+   "gpu_size": 1058972160
   },
   "dspark-minicpm5-15b": {
    "config": "openbmb/MiniCPM5-15B-A2.5B-DSpark",
@@ -1856,9 +1856,9 @@
   },
   "qwen4-35b-a3b-nvfp4": {
    "config": "RadixArk/Qwen4-35B-A3B-NVFP4",
-   "gpu_size": 26397457028,
+   "gpu_size": 24877007360,
    "host_table": 20480458752,
-   "mtp": true
+   "mtp_size": 1717249536
   }
  }
 }

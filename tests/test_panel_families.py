@@ -688,6 +688,21 @@ def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):
     assert not planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, None)["errors"]
 
 
+def test_a_plan_without_the_mtp_drafter_leaves_out_the_mtp_layer(cache):
+    """The engine loads the MTP layer of a safetensors checkpoint only with --draft-model mtp: a plan with another
+    drafter or none leaves its bytes out (memory.mtp_layer_bytes, the family's mtp_prefixes; RadixArk's Qwen4 NVFP4
+    with its DFlash2 drafter: the engine's weights 24.88 GB, the checkpoint 26.40 GB of which the MTP layer is
+    1.72 GB)."""
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    layer = memory.mtp_layer_bytes(cfg, nano)
+    assert layer > 0 and families.of(cfg).mtp_prefixes[0] == "mtp_layers."
+    inv = fake_inventory()
+    with_mtp = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
+    plain = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3]), inv)
+    assert with_mtp["weights"] - plain["weights"] == layer // 4
+
+
 def test_the_overhead_guess_counts_the_drafter_and_nanos_selection_workspace(cache):
     """Before a start measures it, the plan's overhead is OVERHEAD_GUESS_DRAFTER on one GPU with a drafter, else
     OVERHEAD_GUESS (OVERHEAD_GUESS_TP on more GPUs), plus the family's buffers: Mistral 5 Nano's sparse-attention

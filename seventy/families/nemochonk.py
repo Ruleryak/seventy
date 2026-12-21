@@ -346,6 +346,8 @@ class NemoChonkFamily(Family):
     """The sampling of the model card."""
     prefill_banks = False
     """The latent MoE reads its offloaded experts from host memory in prefill too (no PrefillStage banks)."""
+    mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
+    """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
 
     def folder_config(self, path: Path) -> dict | None:
         """{"architectures": [ARCHITECTURE], "params": params} for a folder with a NemoChonk params.json, or for a
