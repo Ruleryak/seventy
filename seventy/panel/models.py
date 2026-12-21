@@ -26,7 +26,7 @@ from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
                       mtp_tokens_default, names_have_mtp, parse_config)
 from ..memory import (HOST_TABLE, INDEX_FILES, _drafter_block, can_offload, checkpoint_bytes, drafter_base,
-                      drafter_for_exp, drafter_method, drafter_problems, index_files,
+                      drafter_for_exp, drafter_method, drafter_problems, expert_host_share, index_files,
                       kv_bytes_per_block, kv_split, plan, prefix_entries, split_problems, state_bytes_per_slot,
                       tied_head_bytes, unloaded_bytes, vision_bytes)
 
@@ -52,11 +52,14 @@ class ModelInfo:
 GPU_COUNTS = (1, 2, 3, 4, 8)
 
 
-def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int) -> dict[int, int]:
+def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, offload: float = 0.0,
+               gguf: bool = False) -> dict[int, int]:
     """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as NVML reports)
     that the code splits over, with the weights (size bytes, no drafter, plus the head copy of tied embeddings) and
-    the default settings: the memory model and the guesses of the panel's plan before a first start. 0: the weights
-    leave no room for a KV cache."""
+    the default settings: the memory model and the guesses of the panel's plan before a first start. With offload,
+    that share of the routed experts (routed bytes of size) stays in host memory, and each GPU keeps two prefill banks
+    of one layer's host experts (memory.offload_split). gguf: a GGUF build (memory.activation_estimate). 0: the
+    weights leave no room for a KV cache."""
     from .planner import CUDA_HIDDEN, OVERHEAD_GUESS, OVERHEAD_GUESS_TP
     from ..memory import activation_estimate
 
@@ -64,8 +67,12 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int) -> dict[int, int]
     for n in GPU_COUNTS:
         if n > gpu_count or split_problems(cfg, n):
             continue
-        used = size // n + tied_head_bytes(cfg, n) + OVERHEAD_GUESS.get(n, OVERHEAD_GUESS_TP)
-        reserve = activation_estimate(cfg, n)
+        on_gpus = size
+        if offload > 0 and routed:
+            host = int(routed * expert_host_share(cfg, n, offload))
+            on_gpus = size - int(routed * offload) + 2 * host // max(1, cfg.text.num_layers)
+        used = on_gpus // n + tied_head_bytes(cfg, n) + OVERHEAD_GUESS.get(n, OVERHEAD_GUESS_TP)
+        reserve = activation_estimate(cfg, n, gguf=gguf)
         floor = 64 * kv_bytes_per_block(cfg, 16, "int8", n, 0, kv_split(cfg, n, 16))
         slots = 8 + prefix_entries(8, True, 0, gpu_bytes - CUDA_HIDDEN - used - reserve,
                                    state_bytes_per_slot(cfg, n), True, floor)
@@ -74,10 +81,10 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int) -> dict[int, int]
     return out
 
 
-def fits(cfg, size: int, gpu_bytes: int, gpu_count: int) -> list[int]:
+def fits(cfg, size: int, gpu_bytes: int, gpu_count: int, gguf: bool = False) -> list[int]:
     """The GPU counts of this machine whose memory holds the weights and a KV cache of at least 1024 tokens with the
     default settings (fit_tokens)."""
-    return [n for n, tokens in fit_tokens(cfg, size, gpu_bytes, gpu_count).items() if tokens >= 1024]
+    return [n for n, tokens in fit_tokens(cfg, size, gpu_bytes, gpu_count, gguf=gguf).items() if tokens >= 1024]
 
 
 DRAFTER_ORDER = {"nemochonk": ("MTP", "DFlash2", "DSpark"), "inkling2": ("DFlash2", "MTP", "DSpark"),
@@ -140,7 +147,8 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         reasons.append(f"no {family.tokenizer_file(Path('.')).name}")
     t = cfg.text
     on_gpus = size if gpu_size is None else gpu_size
-    tokens = fit_tokens(cfg, on_gpus, gpu_bytes, gpu_count) if gpu_bytes and on_gpus else None
+    gguf = path is not None and is_gguf_folder(path)
+    tokens = fit_tokens(cfg, on_gpus, gpu_bytes, gpu_count, gguf=gguf) if gpu_bytes and on_gpus else None
     sampling = generation_sampling(generation) if generation is not None else dict(family.sampling_defaults)
     source = "generation_config.json" if generation is not None else "model card" if family.sampling_defaults else None
     return ModelInfo(where, name, "target", not reasons, size, reasons, {
@@ -791,7 +799,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             details.update(vision=bool(projector) and cfg.vision is not None, video=reads_video(cfg))
             for v in variants:
                 if not v["reasons"] and gpu_bytes and gpu_count:
-                    tokens = fit_tokens(cfg, v.get("gpu_bytes", v["size"]), gpu_bytes, gpu_count)
+                    tokens = fit_tokens(cfg, v.get("gpu_bytes", v["size"]), gpu_bytes, gpu_count, gguf=True)
                     v["fits"] = [n for n, t in tokens.items() if t >= 1024]
                     v["fit_tokens"] = {str(n): t for n, t in tokens.items()}
         except UnsupportedModel:
@@ -1031,8 +1039,9 @@ def installed_adapter(repo: str) -> str | None:
 CATALOG_FACTS = Path(__file__).with_name("catalog_facts.json")
 """Facts that ship with the recommended builds, made from local copies of the checkpoints: the configuration of
 each base model (configs) and, per entry (entries), its base and the bytes that its weights take on the GPUs
-(gpu_size; without it, the size of its files). The Models page computes the GPU columns of a build that is not on
-the machine from them and this machine's GPUs, with no request to the Hub."""
+(gpu_size; without it, the size of its files) and, for a build whose routed experts can stay in host memory, the
+bytes of these experts (routed_size). The Models page computes the GPU columns of a build that is not on the machine
+from them and this machine's GPUs, with no request to the Hub."""
 
 
 @functools.lru_cache(maxsize=1)
@@ -1047,7 +1056,9 @@ def catalog_facts() -> dict:
 def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int) -> list[dict] | None:
     """The rows of planner.count_plans for a recommended build that is not on this machine, from CATALOG_FACTS and
     this machine's GPUs (the smallest GPU's memory and the GPU count), with no network request: the estimate of
-    fit_tokens. None when the entry has no facts (the page then offers Check)."""
+    fit_tokens. A count that does not hold a build with routed_size gets the state "ram" with the first share of
+    planner.OFFLOAD_TRIES that fits, as count_plans gives it. None when the entry has no facts (the page then offers
+    Check)."""
     facts = catalog_facts()["entries"].get(entry["key"])
     raw = catalog_facts()["configs"].get(facts["config"]) if facts else None
     if raw is None or not gpu_bytes or not gpu_count:
@@ -1057,11 +1068,26 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int) -> list[dict] | No
     except (UnsupportedModel, ValueError, KeyError, TypeError):
         return None
     size = int(facts.get("gpu_size") or entry["size"])
-    tokens = fit_tokens(cfg, size, gpu_bytes, gpu_count)
+    gguf = bool(entry.get("variant"))
+    tokens = fit_tokens(cfg, size, gpu_bytes, gpu_count, gguf=gguf)
     info = ModelInfo(entry["repo"], entry["repo"], "target", True, size, [], {
         "fit_tokens": {str(n): t for n, t in tokens.items()}, "max_context": cfg.text.max_context,
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)]})
     rows = remote_counts(info, None, gpu_count)
+    routed = int(facts.get("routed_size") or 0)
+    if routed:
+        from .planner import OFFLOAD_TRIES
+
+        for row in rows:
+            if row["state"] != "no":
+                continue
+            for share in OFFLOAD_TRIES:
+                got = fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf).get(row["gpus"], 0)
+                if got >= 1024:
+                    host = int(routed * expert_host_share(cfg, row["gpus"], share))
+                    row.update(state="ram", tokens=got, offload=share,
+                               note=f"with {share:.0%} of the experts in host memory ({host / 2**30:.0f} GiB)")
+                    break
     for row in rows:
         row["source"] = "catalog"
     return rows

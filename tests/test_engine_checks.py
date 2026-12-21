@@ -323,6 +323,65 @@ def test_kv_shortage_names_the_numbers_and_the_options():
     assert "take 0.5 GiB more than the budget of the smallest GPU" in over and "--max-num-seqs" in over
     streams_only = memory.kv_shortage(1 << 30, 2 << 30, 8, 0)
     assert "--max-num-seqs" in streams_only and "--no-prefix-cache" not in streams_only
+    assert "--expert-offload" in short
+    dense = memory.kv_shortage(1 << 30, 2 << 30, 8, 0, offload=False)
+    assert "--prefill-budget" in dense and "--expert-offload" not in dense
+
+
+def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monkeypatch):
+    """Weights that fit the GPU's memory but leave less than memory.START_MINIMUM (a 16 GB V100 with MiniCPM5 GGUF
+    Q8_0 and its DSpark drafter: 15.7 GiB of 15.8 GiB) stop the start with the options that apply, instead of a CUDA
+    out-of-memory error while the drafter loads."""
+    from seventy.engine import engine
+
+    sizes = {"m": int(14.9 * 2**30), "d": int(0.8 * 2**30)}
+    monkeypatch.setattr(memory, "checkpoint_bytes", lambda path: sizes[path])
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda i: SimpleNamespace(total_memory=int(15.77 * 2**30)))
+    monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
+    plain = SimpleNamespace(model="m", draft_model=None)
+    engine._check_weights_fit(plain, [0], tiny_config(False))
+    with pytest.raises(RuntimeError, match=r"the model and the drafter need about 15\.7 GiB per GPU on 1 GPU\(s\), "
+                                           r"and a start needs about 0\.8 GiB more") as e:
+        engine._check_weights_fit(SimpleNamespace(model="m", draft_model="d"), [0], tiny_config(False))
+    assert "--gpus" in str(e.value) and "--expert-offload" in str(e.value) and "no drafter" in str(e.value)
+    sizes["m"] = int(15.2 * 2**30)
+    monkeypatch.setattr(memory, "can_offload", lambda cfg, path: False)
+    with pytest.raises(RuntimeError, match=r"the model needs about 15\.2 GiB") as e:
+        engine._check_weights_fit(plain, [0], tiny_config(False))
+    assert "--expert-offload" not in str(e.value) and "drafter" not in str(e.value)
+    engine._check_weights_fit(plain, [0, 1], tiny_config(False))
+
+
+def test_activation_shortage_names_the_numbers_and_the_options():
+    text = memory.activation_shortage(int(14.2 * 2**30), int(15.8 * 2**30), 8192, True, False, True)
+    assert "the weights and the drafter take 14.2 GiB of the 15.8 GiB of the GPU" in text
+    assert "one prompt step of 8,192 tokens or the largest image needs more than the 1.6 GiB that is left" in text
+    assert "--prefill-budget, for example 4096" in text and "--gpus" in text and "--no-vision" in text
+    assert "no drafter" in text and "--expert-offload" not in text
+    text = memory.activation_shortage(1 << 30, 2 << 30, 512, False, True, False)
+    assert "the weights take" in text and "--expert-offload" in text and "example 512" in text
+    assert "--no-vision" not in text and "drafter" not in text
+
+
+def test_out_of_memory_in_the_profile_run_stops_with_the_options(monkeypatch):
+    """A CUDA out-of-memory error in the profile run of the activation memory (MiniCPM5 BF16 or Inkling 2 Mini with
+    DFlash2 on two 16 GB V100s) ends the start with the activation_shortage message."""
+    from seventy.engine.engine import Engine
+
+    def build(*args):
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 108.00 MiB")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1 << 30, 16 << 30))
+    monkeypatch.setattr(memory, "can_offload", lambda cfg, path: False)
+    config = SimpleNamespace(prefill_budget=8192, max_model_len=65536, max_num_seqs=8, block_size=16,
+                             cuda_graphs=True, expert_offload=0.0, model="m")
+    fake = SimpleNamespace(config=config, device=torch.device("cpu"), _build=build, drafter=object(), vision=True,
+                           model_config=tiny_config(False))
+    with pytest.raises(RuntimeError, match=r"not enough GPU memory for the activations: the weights and the drafter "
+                                           r"take 15\.0 GiB of the 16\.0 GiB") as e:
+        Engine._measure_reserve(fake)
+    assert "--prefill-budget, for example 4096" in str(e.value) and "OutOfMemoryError" not in str(e.value)
 
 
 def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_context():
@@ -335,3 +394,14 @@ def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_conte
     assert profile_prompts(8192, 2048, 8, 512) == [512, 2047, 2047, 2047, 1539]
     assert profile_prompts(8192, 512, 4, 512) == [511, 511, 511, 511]
     assert profile_prompts(8192, 2, 1, 512) == [1]
+
+
+def test_a_small_kv_cache_gets_a_warning_with_the_stream_state():
+    """Inkling 2 Mini NVFP4 on two 16 GB V100s with 8 streams started with 5,456 KV tokens per GPU and no word about
+    it; the start now says that fewer streams give the KV cache more memory."""
+    text = memory.small_kv_warning(5456, 1_048_576, 8, 85 << 20)
+    assert "only 5,456 tokens on each GPU, less than 32,768" in text
+    assert "--max-num-seqs, now 8" in text and "85 MiB" in text
+    assert memory.small_kv_warning(56_112, 1_048_576, 2, 85 << 20) is None
+    assert memory.small_kv_warning(4096, 4096, 8, 1 << 20) is None
+    assert "--max-num-seqs" not in memory.small_kv_warning(2048, 1_048_576, 1, 1 << 20)

@@ -526,7 +526,7 @@ class NemoChonkFamily(Family):
                 "mtp_layers": nano.mtp_layers, "efforts": efforts, "thinking": "effort" if efforts else "always",
                 "preserve": False}
 
-    def activation_bytes(self, cfg, rows: int) -> int:
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
         """30 bytes per hidden value of each prompt row (the GDP and MoE buffers of a prompt step): fitted to starts
         on 3 GPUs (prompt step of 8192 rows: 1.10 GiB, of which the shared terms of memory.activation_estimate are
         0.41 GiB)."""

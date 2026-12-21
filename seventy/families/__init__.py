@@ -371,9 +371,10 @@ class Family:
         is an attention layer of the model's cache layout."""
         return 0
 
-    def activation_bytes(self, cfg, rows: int) -> int:
-        """The memory of a prompt step of rows tokens on one GPU beyond the shared terms of
-        memory.activation_estimate (the family's own buffers, fitted to measured starts); 0 by default."""
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+        """The memory of a prompt step of rows tokens on one GPU of tp beyond the shared terms of
+        memory.activation_estimate (the family's own buffers, fitted to measured starts; gguf: a GGUF checkpoint);
+        0 by default."""
         return 0
 
     @property

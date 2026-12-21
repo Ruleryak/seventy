@@ -60,7 +60,12 @@ HOST_SLOT_SHARE = 0.2
 """Share of the host tier for state slots (one per entry); the rest is KV blocks."""
 ENTRY_SHARE = 0.1
 """With the host tier, the largest share of each GPU's memory for the KV cache and the states that the default
-prefix-cache entries take (down to one entry per stream); the other entries wait in host memory."""
+prefix-cache entries take (down to ENTRY_FLOOR_SHARE); the other entries wait in host memory."""
+ENTRY_FLOOR_SHARE = 0.25
+"""With the host tier, the default keeps one prefix-cache entry per stream on the GPUs when these entries take at
+most this share of each GPU's memory for the KV cache and the states, else as many as fit in this share (at least
+one): on small GPUs (Inkling 2 Mini on two 16 GB V100s), one entry per stream would leave the KV cache almost no
+memory."""
 
 
 def _unescape_mountinfo(field: bytes) -> str:
@@ -272,12 +277,12 @@ def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0
     """State slots the prefix cache keeps on the GPUs besides the running streams: cache_entries, or by default three
     per stream. room: each GPU's bytes for the KV cache and all states; per_slot: the bytes of one state slot;
     kv_floor: the bytes of the smallest KV cache that the engine starts with. With the host tier (host), the default
-    is smaller, down to one per stream, when those states would take more than ENTRY_SHARE of room: the other entries
-    wait in host memory, and one that comes back costs a copy of a few milliseconds, while the KV cache gets the
-    memory for longer contexts. Without the host tier, the default gets smaller in the same way only when three per
-    stream leave less than kv_floor for the KV cache. In both cases, the default is never more than what leaves
-    kv_floor for the KV cache (0 when the states of the streams do not fit). Without room or per_slot: three per
-    stream."""
+    is smaller, down to one per stream (fewer when they take more than ENTRY_FLOOR_SHARE of room, at least one), when
+    those states would take more than ENTRY_SHARE of room: the other entries wait in host memory, and one that comes
+    back costs a copy of a few milliseconds, while the KV cache gets the memory for longer contexts. Without the host
+    tier, the default gets smaller in the same way, down to one per stream, only when three per stream leave less than
+    kv_floor for the KV cache. In both cases, the default is never more than what leaves kv_floor for the KV cache
+    (0 when the states of the streams do not fit). Without room or per_slot: three per stream."""
     if not prefix_cache:
         return 0
     if cache_entries:
@@ -287,7 +292,8 @@ def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0
         return n
     fit = max(0, (room - kv_floor) // per_slot - max_num_seqs - 1)
     if host or n > fit:
-        n = max(max_num_seqs, min(n, int(room * ENTRY_SHARE) // per_slot))
+        least = min(max_num_seqs, max(1, int(room * ENTRY_FLOOR_SHARE) // per_slot)) if host else max_num_seqs
+        n = max(least, min(n, int(room * ENTRY_SHARE) // per_slot))
     return min(n, fit)
 
 
@@ -583,14 +589,14 @@ def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...
 
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
-                        vision: bool = True, dflash2: bool = False, graphs: bool = True) -> int:
+                        vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False) -> int:
     """An estimate, before a first start, of the memory the engine keeps free on each GPU (the engine measures it
     when it starts: Engine._measure_reserve). Fitted to measured starts with a margin: the prompt step holds the
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
     LOGIT_ROWS at a time), the hidden states of the
     step (12 bytes a value; Qwen4-Exp models also their hc_count residual streams in FP32, 3 copies) and, with
     DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
-    buffers (Family.activation_bytes); the vision tower holds
+    buffers (Family.activation_bytes; gguf: a GGUF checkpoint); the vision tower holds
     about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
     for smaller patches; a Pixtral tower's largest image is max_image_size squared), and its q, k, v and attention
     output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take up to a quarter GiB;
@@ -606,7 +612,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     prompt += loop_activation_bytes(cfg, prefill_budget)
     from . import families
 
-    prompt += families.of(cfg).activation_bytes(cfg, prefill_budget)
+    prompt += families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
     image = 0
     if vision and cfg.vision is not None:
         v = cfg.vision
@@ -961,11 +967,78 @@ def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
     return (v1 - v0) * t.hidden_size * 2
 
 
-def kv_shortage(free: int, state: int, streams: int, entries: int) -> str:
+START_MINIMUM = 800 << 20
+"""GPU memory that every start needs besides the weights and the drafter: the CUDA context and libraries (about
+0.3 GiB on a V100) and the smallest margin of the activation reserve (512 MiB). A GPU that cannot hold the weights
+with this much more cannot start the model."""
+
+
+def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
+    """Why the engine cannot start: the weights (with the drafter: drafter) take per_gpu bytes on each of gpus GPUs,
+    and with START_MINIMUM they need more than total, the memory of the smallest GPU. offload: the model has routed
+    experts that can stay in host memory (can_offload). The message names the options that free GPU memory."""
+    gib = 2**30
+    what = "the model and the drafter need" if drafter else "the model needs"
+    options = ["more GPUs (--gpus)"]
+    if offload:
+        options.append("a part of the experts in host memory (--expert-offload)")
+    if drafter:
+        options.append("no drafter")
+    return (f"{what} about {per_gpu / gib:.1f} GiB per GPU on {gpus} GPU(s), and a start needs about "
+            f"{START_MINIMUM / gib:.1f} GiB more (the CUDA context and the activation memory), but the smallest GPU "
+            f"has {total / gib:.1f} GiB; use {_listed(options)}")
+
+
+def activation_shortage(used: int, total: int, prefill_budget: int, drafter: bool, offload: bool,
+                        vision: bool) -> str:
+    """Why the engine cannot start: the profile run of one prompt step of prefill_budget tokens (and of the largest
+    image, with vision) ran out of GPU memory on a GPU of total bytes, of which the weights, the drafter and the CUDA
+    context took used. offload: the model has routed experts that can stay in host memory. The message names the
+    options that free GPU memory or make the prompt step smaller."""
+    gib = 2**30
+    options = [f"a smaller prompt step (--prefill-budget, for example {max(512, prefill_budget // 2)})",
+               "more GPUs (--gpus)"]
+    if offload:
+        options.append("a part of the experts in host memory (--expert-offload)")
+    if vision:
+        options.append("no vision tower (--no-vision)")
+    if drafter:
+        options.append("no drafter")
+    loaded = "the weights and the drafter" if drafter else "the weights"
+    return (f"not enough GPU memory for the activations: {loaded} take {used / gib:.1f} GiB of the "
+            f"{total / gib:.1f} GiB of the GPU, and one prompt step of {prefill_budget:,} tokens"
+            f"{' or the largest image' if vision else ''} needs more than the {max(0, total - used) / gib:.1f} GiB "
+            f"that is left. Use {_listed(options)}")
+
+
+def _listed(options: list[str]) -> str:
+    """Options in a sentence: "a", "a or b", "a, b or c"."""
+    return options[0] if len(options) == 1 else ", ".join(options[:-1]) + " or " + options[-1]
+
+
+SMALL_KV_TOKENS = 32768
+"""A KV cache of fewer tokens per GPU than this (or than the longest context, when that is shorter) gets a warning at
+start: one long request does not fit it."""
+
+
+def small_kv_warning(tokens: int, max_model_len: int, streams: int, per_slot: int) -> str | None:
+    """The warning of a start whose KV cache holds fewer than SMALL_KV_TOKENS tokens per GPU (or fewer than
+    max_model_len, when that is shorter), else None. per_slot: the bytes of one stream's state on one GPU. On two
+    16 GB V100s, Inkling 2 Mini NVFP4 with 8 streams starts with 5,456 KV tokens; with 2 streams, 56,112."""
+    want = min(SMALL_KV_TOKENS, max_model_len)
+    if tokens >= want:
+        return None
+    fewer = (f"; fewer streams give it more memory (--max-num-seqs, now {streams}: each stream's state takes "
+             f"{per_slot / 2**20:,.0f} MiB of each GPU)" if streams > 1 else "")
+    return (f"the KV cache holds only {tokens:,} tokens on each GPU, less than {want:,}: longer requests wait or are "
+            f"cut{fewer}")
+
+
+def kv_shortage(free: int, state: int, streams: int, entries: int, offload: bool = True) -> str:
     """Why the engine cannot start: free is what one rank has after the weights, the drafter, the other memory in
     use and the activation reserve; state is what the state slots of the streams and the prefix-cache entries take
     from it. The message names the options that free memory (the prefix-cache options only when there are
-    entries)."""
+    entries, expert offload only when offload: the model has routed experts that can stay in host memory)."""
     gib = 2**30
     if free <= 0:
         why = (f"the weights and the activation reserve take {-free / gib:.1f} GiB more than the budget of the "
@@ -973,9 +1046,13 @@ def kv_shortage(free: int, state: int, streams: int, entries: int) -> str:
     else:
         why = (f"{free / gib:.1f} GiB is left after the weights and the activation reserve, and the state of "
                f"{streams} streams and {entries} prefix-cache entries takes {state / gib:.1f} GiB of it")
-    cache = ", fewer prefix-cache entries (--cache-entries) or no prefix cache (--no-prefix-cache)" if entries else ""
-    return (f"not enough GPU memory for the KV cache: {why}. Use fewer streams (--max-num-seqs){cache}, more GPUs "
-            f"(--gpus), or for a mixture-of-experts model a part of the experts in host memory (--expert-offload)")
+    options = ["fewer streams (--max-num-seqs)"]
+    if entries:
+        options += ["fewer prefix-cache entries (--cache-entries)", "no prefix cache (--no-prefix-cache)"]
+    options += ["a smaller prompt step (--prefill-budget)", "more GPUs (--gpus)"]
+    if offload:
+        options.append("a part of the experts in host memory (--expert-offload)")
+    return f"not enough GPU memory for the KV cache: {why}. Use {_listed(options)}"
 
 
 @dataclass(frozen=True)
