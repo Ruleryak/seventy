@@ -324,19 +324,21 @@ def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
 
 def test_inkling_loop_layers_get_expert_slots_for_each_pass(cache):
     """With --expert-offload, each layer of Inkling's loop core (layers 6 to 17, 3 passes per token) gets 8 GPU slots
-    for each pass (at most one for each expert in host memory): the file estimate and the probe estimate count the 16
-    extra slots of each of those 12 layers on the GPU, and the host share stays the same."""
+    for each pass (the extra ones at most half of the layer's offloaded experts): the file estimate and the probe
+    estimate count the 16 extra slots of each of those 12 layers on the GPU, and the host share stays the same."""
     from seventy.families import of
 
     inkling = skeleton(INKLING, cache)
     cfg = load_config(inkling)
     assert of(cfg).expert_visits(cfg) == {i: 3 for i in range(6, 18)}
     assert memory.extra_pool_slots(128, 0.5, 3) == 16 and memory.extra_pool_slots(128, 0.5, 1) == 0
-    assert memory.extra_pool_slots(128, 0.05, 3) == 6 and memory.extra_pool_slots(128, 0.0, 3) == 0
+    assert memory.extra_pool_slots(128, 0.05, 3) == 3 and memory.extra_pool_slots(128, 0.0, 3) == 0
+    assert memory.extra_pool_slots(32, 0.5, 3) == 8 and memory.extra_pool_slots(64, 0.25, 3) == 8
     nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
     extra = memory.loop_pool_bytes(inkling, cfg, 1, 0.5)
     assert abs(extra - nvfp4 * 12 * 16 / (20 * 128)) < 1e6
     assert abs(memory.loop_pool_bytes(inkling, cfg, 2, 0.5) - 2 * extra) < 8
+    assert abs(memory.loop_pool_bytes(inkling, cfg, 4, 0.5) - 2 * extra) < 8
     assert memory.loop_pool_bytes(inkling, cfg, 1, 0.0) == 0
     plain, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None)
     looped, _ = memory.probe_weights(INKLING_PROBE_1, 0.5, False, False, None, of(cfg).expert_visits(cfg))

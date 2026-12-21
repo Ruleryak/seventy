@@ -987,10 +987,10 @@ class Inkling2MoE:
     most used stay in the GPU bank (EXPERT_PROFILE, else the built-in profile of the model, else by index), GPU slots
     take turns for the others in decode and verify steps (ExpertCache), and prefill steps read them from the banks of
     the model's PrefillStage. A layer gets EXPERT_POOL slots for each of its runs per token (visits: 3 in the loop
-    core of Inkling 2 Mini), at most one for each expert in host memory: the slots then hold the picks of all passes
-    of a token, and the next token finds most of them there. The extra slots of the loop core add GPU memory
-    (memory.loop_pool_bytes); the resident experts stay those of one run. The FP16 experts (the MXFP8 layers of the
-    checkpoint, GGUF float experts) stay on the GPU."""
+    core of Inkling 2 Mini): the slots then hold the picks of all passes of a token, and the next token finds most of
+    them there. The extra slots add GPU memory (memory.loop_pool_bytes), at most half of what the layer's offload
+    frees; the resident experts stay those of one run. The FP16 experts (the MXFP8 layers of the checkpoint, GGUF
+    float experts) stay on the GPU."""
 
     stage = None
     stage_index = -1
@@ -1067,8 +1067,8 @@ class Inkling2MoE:
     def _to_gemm(self, local: int) -> None:
         """Repack the NVFP4 stacks for seventy_moe_mma. In an offloadable layer, the share EXPERT_OFFLOAD of the
         rank's experts goes to host memory (ExpertStack.to_gemm for NVFP4, _host_gguf for GGUF blocks), with
-        EXPERT_POOL GPU slots for each visit in an ExpertCache (at most the number of experts in host memory). The
-        resident experts are those of MoE with EXPERT_POOL slots."""
+        EXPERT_POOL GPU slots for each visit in an ExpertCache (the slots beyond EXPERT_POOL: at most half of the
+        offloaded experts, memory.extra_pool_slots). The resident experts are those of MoE with EXPERT_POOL slots."""
         hosted = int(round(local * EXPERT_OFFLOAD)) if self.offloadable else 0
         if not hosted:
             for stack in (self.gate_up, self.down):
@@ -1080,7 +1080,7 @@ class Inkling2MoE:
         pool = max(0, min(EXPERT_POOL, local - hosted - 1))
         prefer = MoE._preference(self, self.prefix)
         resident = sorted(prefer[: local - hosted - pool])
-        pool = min(pool * self.visits, local - len(resident))
+        pool += min(pool * (self.visits - 1), hosted // 2)
         stacks = []
         for which, stack in (("gate_up", self.gate_up), ("down", self.down)):
             if which in self.gguf:

@@ -816,13 +816,13 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -
 
 def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int) -> int:
     """GPU slots beyond expert_pool of a MoE layer that runs `visits` times per token, on one GPU with
-    experts_per_gpu experts (moe.Inkling2MoE: expert_pool slots for each run, at most one for each expert in host
-    memory)."""
+    experts_per_gpu experts (moe.Inkling2MoE: expert_pool slots for each run, at most half of the offloaded experts,
+    so that the layer keeps at least half of the GPU memory that its offload frees)."""
     hosted = round(experts_per_gpu * offload)
     if hosted == 0 or visits < 2:
         return 0
     pool = max(0, min(expert_pool(), experts_per_gpu - hosted - 1))
-    return min(pool * visits, hosted + pool) - pool
+    return min(pool * (visits - 1), hosted // 2)
 
 
 def loop_pool_share(cfg: ModelConfig, tp: int, offload: float) -> float:

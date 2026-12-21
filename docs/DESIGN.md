@@ -567,22 +567,22 @@ The planner and the engine use one memory model. Per GPU:
   1.8 to 3.4 % to the decode step at 2K tokens of context. A prep kernel applies the clips and convolutions and stores k
   and v; the attention kernels read 8 lanes per 128-byte key row on `mma.m8n8k4` and merge their splits in the kernel
   (counters). The warps of a KV head each keep their output in a tile of shared memory, and the output pass adds the
-  tiles in warp order. All sums of the Inkling kernels run in a fixed order, so two runs of the same steps give the
-  same bits (`tests/test_inkling2_repeat.py`). Steps of more than 64 rows per KV head (prefill) run in groups of 21 tokens. On the global layers, prefill
-  steps of more than 21 new tokens per sequence run on the head-128 prefill kernel (`seventy_prefill_hd128`, with the
-  relative bias and the sinks; see [MiniCPM5 and dense Llama models](#minicpm5-and-dense-llama-models)), 14 to 16 %
-  faster at 128K to 243K tokens on 4 GPUs. The q, k and v projections of
-  a visit are one GEMM launch (`seventy_dense_gemm_wk_seg`) over one packed weight.
+  tiles in warp order. The Inkling kernels add their partial sums in a fixed order (no atomic sums), so two runs of
+  the same steps give the same bits (`tests/test_inkling2_repeat.py`). Steps of more than 64 rows per KV head
+  (prefill) run in groups of 21 tokens. On the global layers, prefill steps of more than 21 new tokens per sequence
+  run on the head-128 prefill kernel (`seventy_prefill_hd128`, with the relative bias and the sinks; see [MiniCPM5
+  and dense Llama models](#minicpm5-and-dense-llama-models)), 14 to 16 % faster at 128K to 243K tokens on 4 GPUs.
+  The q, k and v projections of a visit are one GEMM launch (`seventy_dense_gemm_wk_seg`) over one packed weight.
 - MoE (`Inkling2MoE` in `seventy/model/moe.py`): sigmoid router plus bias, top 8 of 128, the picked scores
   renormalized and times 8 (`moe_route_sigmoid_plan`: route and plan in one launch); SiTU-GLU experts on
   `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 stay in FP16 on the GPUs (exact).
   `--expert-offload` moves a share of the experts of the layers whose projections are NVFP4 stacks or GGUF blocks
   on the exact kernels (`Inkling2MoE.offloadable`) to host memory, as `moe.MoE` does: the expert cache in decode
   and verify steps, the prefill stage in prefill steps. Each layer of the core gets 8 slots for each of its 3 passes
-  (`Family.expert_visits`; at most one for each expert in host memory), so that the picks of all passes of a token
-  stay in the slots for the next token. The resident experts come from the built-in profile
-  (`seventy/profiles/inkling-2-mini.json`). The stage copies the layers in the visit order of the loop
-  (`PrefillStage` order), so that the turns from layer 17 back to layer 6 find their experts in a bank.
+  (`Family.expert_visits`; the extra slots take at most half of the GPU memory that the layer's offload frees), so
+  that the picks of all passes of a token stay in the slots for the next token. The resident experts come from the
+  built-in profile (`seventy/profiles/inkling-2-mini.json`). The stage copies the layers in the visit order of the
+  loop (`PrefillStage` order), so that the turns from layer 17 back to layer 6 find their experts in a bank.
 - Tensor parallel (`tp_problems`): each GPU keeps whole KV heads with their taps and convolutions and computes all
   their query heads (`split.head_split`), and keeps a part of the experts (`split.balanced`): on 3 GPUs 3, 3 and 2 of
   the 8 KV heads (9, 9 and 6 query heads) and 43, 43 and 42 of the 128 experts. The cache layout of each GPU has its
