@@ -483,13 +483,13 @@ class Inkling2Family(Family):
         return [np.zeros((s, s, 3), dtype=np.uint8) for s in sides], largest
 
     def panel_details(self, cfg) -> dict:
-        """The loop core, the attention window, the drafter in mtp.safetensors and the reasoning efforts of the chat
+        """The loop core, the attention window, the DSpark drafter and the reasoning efforts of the chat
         template (without one it takes 0.9, the level of high)."""
         from ..api.inkling2_chat import EFFORTS
 
         ic = cfg.text.family_config
         return {"loop": f"layers {ic.loop_start}-{ic.loop_end - 1} x {ic.loop_passes}", "window": ic.window,
-                "mtp_name": "DSpark drafter (mtp.safetensors)", "mtp_tokens_fixed": False,
+                "mtp_name": "DSpark drafter (mtp.safetensors or its GGUF file)", "mtp_tokens_fixed": False,
                 "efforts": {"values": list(EFFORTS), "default": "high", "default_label": "high"},
                 "thinking": "effort", "preserve": False}
 

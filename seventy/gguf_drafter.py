@@ -8,10 +8,13 @@ index of the layer output (target_layer_ids + 1), and the mask token id is store
 (tokenizer.ggml.mask_token_id). The Markov rank and the vocabulary come from the shape of markov_w1. A BF16 file
 gives the same values as the safetensors checkpoint; other block types are dequantized to FP32.
 
-The DSpark drafter of Inkling 2 (unsloth's dspark-Inkling-2-Mini-*.gguf: a Markov head with a recurrent state,
-context mixes and folded tensors) is not a drafter folder of its own: config_from() refuses it with the reason, and
-InklingDraftGGUF reads it beside an Inkling 2 GGUF model as the model's own drafter (--draft-model mtp), as
-mtp.safetensors (llama.cpp's conversion/inkling2.py Inkling2DSparkModel, MIT)."""
+The DSpark drafter of Inkling 2 (unsloth's dspark-Inkling-2-Mini-*.gguf: a Markov head with a recurrent state) is
+not a drafter folder of its own: config_from() refuses it with the reason, and InklingDraftGGUF reads it beside an
+Inkling 2 GGUF model as the model's own drafter (--draft-model mtp), as mtp.safetensors. Two layouts exist: the
+mainline layout (llama.cpp's conversion/inkling2.py Inkling2DSparkModel, MIT: context mixes and a folded Markov
+head; unsloth's dspark-Inkling-2-Mini-Q8_0.gguf) and unsloth's own layout (every tensor of mtp.safetensors, the F32
+ones as exact upcasts: dspark/dspark-Inkling-2-Mini-BF16.gguf, dspark-Inkling-2-Mini-Q8_0_Old.gguf). The BF16 file
+of unsloth's layout gives the values of mtp.safetensors bit for bit."""
 
 from __future__ import annotations
 
@@ -191,29 +194,45 @@ INKLING_LAYER = {**LAYER, "self_attn.k_proj_ctx.weight": "attn_k_ctx.weight",
                  "self_attn.v_proj_ctx.weight": "attn_v_ctx.weight",
                  "self_attn.k_norm_ctx.weight": "attn_k_ctx_norm.weight", "dflare_norm.weight": "ctx_norm.weight"}
 """mtp.safetensors names of an Inkling 2 drafter layer's tensors (after layers.N.) and their GGUF names."""
+UNSLOTH_TOP = {"norm.weight": "output_norm.weight", "markov_head.dflare_norm.weight": "dspark_norm.weight",
+               "markov_head.markov_w1.weight": "markov_w1.weight", "markov_head.rnn_proj.weight": "joint_proj.weight",
+               "markov_head.rnn_proj.bias": "joint_proj.bias", "markov_head.hidden_out.weight":
+                   "dspark_hidden_out.weight", "markov_head.hidden_out.bias": "dspark_hidden_out.bias",
+               "mask_embed": "mask_embd.weight", "fuse_weight": "dspark_fuse.weight"}
+"""mtp.safetensors names of the Inkling 2 DSpark drafter's own tensors and their GGUF names in unsloth's layout."""
+UNSLOTH_LAYER = {**INKLING_LAYER, "dflare_norm.weight": "dflare_norm.weight"}
+"""mtp.safetensors names of a drafter layer's tensors and their GGUF names in unsloth's layout."""
+UNSLOTH_MARK = "dspark_fuse.weight"
+"""A tensor that only unsloth's layout has (fuse_weight as it is)."""
 
 
 def markov_context_file(path: str | Path) -> Path | None:
-    """The GGUF file of an Inkling 2 DSpark drafter in a folder (architecture dflash with has_markov_context, for
-    example unsloth's dspark-Inkling-2-Mini-Q8_0.gguf beside the model file), the first in name order, or None."""
+    """The GGUF file of an Inkling 2 DSpark drafter in a folder (architecture dflash with has_markov_context, or
+    unsloth's layout with UNSLOTH_MARK; for example unsloth's dspark-Inkling-2-Mini-Q8_0.gguf beside the model file),
+    the first in name order, or None."""
     p = Path(path)
     for f in sorted(p.glob("*.gguf")) if p.is_dir() else []:
         try:
-            m = header(f).metadata
+            h = header(f)
         except (OSError, ValueError):
             continue
-        if m.get("general.architecture") in DRAFTER_ARCHITECTURES and m.get("dflash.has_markov_context"):
+        m = h.metadata
+        if m.get("general.architecture") not in DRAFTER_ARCHITECTURES:
+            continue
+        if m.get("dflash.has_markov_context") or any(t[0] == UNSLOTH_MARK for t in h.tensors):
             return f
     return None
 
 
 class InklingDraftGGUF:
     """The Inkling 2 DSpark drafter of a GGUF file (markov_context_file) under the names of mtp.safetensors
-    (tensor(), FP32), for seventy/model/inkling2_dspark.py. The converter wrote three tensors in another form, given
-    here as the drafter uses them: mask_embed is the first of the mask_embd rows (copies of the one embedding),
-    alpha() the softmax rows of fuse_weight (ctx_mix of each layer, then markov_ctx_mix, FP32 as the converter
-    computed them), and fold() the target head times hidden_out and its bias over the unpadded vocabulary
-    (markov_w2: FP64 products, stored as FP32 or BF16)."""
+    (tensor(), FP32), for seventy/model/inkling2_dspark.py. In the mainline layout (folded is True) the converter
+    wrote three tensors in another form, given here as the drafter uses them: mask_embed is the first of the
+    mask_embd rows (copies of the one embedding), alpha() the softmax rows of fuse_weight (ctx_mix of each layer, then
+    markov_ctx_mix, FP32 as the converter computed them), and fold() the target head times hidden_out and its bias
+    over the unpadded vocabulary (markov_w2: FP64 products, stored as FP32 or BF16). Unsloth's layout (folded is
+    False) keeps fuse_weight, hidden_out and the padded markov_w1 as they are: the drafter folds them with the
+    target's head, as from mtp.safetensors."""
 
     def __init__(self, path: str | Path):
         f = markov_context_file(path)
@@ -221,6 +240,7 @@ class InklingDraftGGUF:
             raise FileNotFoundError(f"no Inkling 2 DSpark GGUF file in {path}")
         self.file = GGUFFile(f)
         self.layers = int(self.file.metadata["dflash.block_count"])
+        self.folded = UNSLOTH_MARK not in self.file.tensors
 
     def _value(self, name: str):
         import torch
@@ -228,23 +248,30 @@ class InklingDraftGGUF:
         return torch.from_numpy(self.file.tensors[name].dequantize().copy())
 
     def tensor(self, name: str):
-        """A tensor of mtp.safetensors (FP32); markov_w1 has the rows of the unpadded vocabulary only."""
-        if name == "mask_embed":
+        """A tensor of mtp.safetensors (FP32); in the mainline layout markov_w1 has the rows of the unpadded
+        vocabulary only."""
+        top, layer = (INKLING_TOP, INKLING_LAYER) if self.folded else (UNSLOTH_TOP, UNSLOTH_LAYER)
+        if name == "mask_embed" and self.folded:
             return self._value("mask_embd.weight")[0].contiguous()
-        if name in INKLING_TOP:
-            return self._value(INKLING_TOP[name])
+        if name in top:
+            return self._value(top[name])
         m = _LAYER_NAME.fullmatch(name)
-        if m is None or m.group(2) not in INKLING_LAYER:
+        if m is None or m.group(2) not in layer:
             raise KeyError(name)
-        return self._value(f"blk.{m.group(1)}.{INKLING_LAYER[m.group(2)]}")
+        return self._value(f"blk.{m.group(1)}.{layer[m.group(2)]}")
 
     def alpha(self):
         """softmax(fuse_weight, -1) [layers + 1, target features] in FP32."""
         import torch
 
+        if not self.folded:
+            return torch.softmax(self.tensor("fuse_weight").float(), dim=-1)
         rows = [self._value(f"blk.{i}.ctx_mix.weight") for i in range(self.layers)]
         return torch.stack(rows + [self._value("markov_ctx_mix.weight")])
 
     def fold(self):
-        """(head x hidden_out [unpadded vocabulary, rank], head x hidden_bias [unpadded vocabulary]) in FP32."""
+        """(head x hidden_out [unpadded vocabulary, rank], head x hidden_bias [unpadded vocabulary]) in FP32, from a
+        file in the mainline layout (folded)."""
+        if not self.folded:
+            raise ValueError(f"{self.file.path}: unsloth's layout keeps hidden_out; fold it with the target's head")
         return self._value("markov_w2.weight"), self._value("markov_w2.bias").reshape(-1)

@@ -1,7 +1,8 @@
 """The DSpark drafter of Inkling 2 models: mtp.safetensors beside the model (mtp_config in config.json), for example
 in thinkingmachines/Inkling-2-Mini, or llama.cpp's GGUF file of it beside a GGUF model (unsloth's
-dspark-Inkling-2-Mini-*.gguf, seventy/gguf_drafter.py InklingDraftGGUF: the same weights; the folded Markov head
-comes from the file, computed with the original model's head). Ported from Mistral's vLLM fork (Apache-2.0,
+dspark-Inkling-2-Mini-*.gguf, seventy/gguf_drafter.py InklingDraftGGUF: the same weights; in the mainline layout the
+folded Markov head comes from the file, computed with the original model's head, and in unsloth's layout the drafter
+folds hidden_out with the target's head, as from mtp.safetensors). Ported from Mistral's vLLM fork (Apache-2.0,
 vllm/models/inkling2/nvidia/dspark.py, vllm/models/inkling2/speculator.py and nvidia/ops/dspark.py); the method is
 DeepSeek's DSpark (arXiv 2607.05147).
 
@@ -176,7 +177,11 @@ class Inkling2Drafter:
 
             src = InklingDraftGGUF(path)
             self._load(src, src.alpha())
-            self.fold_w, self.fold_b = self._gguf_fold(*src.fold())
+            if src.folded:
+                self.fold_w, self.fold_b = self._gguf_fold(*src.fold())
+            else:
+                self.fold_w, self.fold_b = self._fold(src.tensor("markov_head.hidden_out.weight").double(),
+                                                      src.tensor("markov_head.hidden_out.bias").double())
         half = cfg.head_dim // 2
         self.inv_freq = (1.0 / (cfg.rope_theta ** (torch.arange(0, half, dtype=torch.float64) * 2 / cfg.head_dim))
                          ).float().to(device)

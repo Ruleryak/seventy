@@ -233,8 +233,9 @@ def folder_files(path: str | Path) -> list[Path]:
 
 DRAFTER_ARCHITECTURES = ("dflash",)
 """GGUF architectures of llama.cpp's drafter files (the DFlash and DSpark drafters, for example unsloth's
-dspark-Inkling-2-Mini-Q8_0.gguf and openbmb's MiniCPM5-15B-A2.5B-DSpark.gguf). seventy does not read them; a model
-folder can hold one beside the model file, as llama.cpp's repositories do."""
+dspark-Inkling-2-Mini-Q8_0.gguf and openbmb's MiniCPM5-15B-A2.5B-DSpark.gguf). They are not model files; seventy
+reads the DSpark ones as drafters (seventy/gguf_drafter.py): a folder of its own, or the Inkling 2 drafter beside the
+model file, as llama.cpp's repositories keep it."""
 
 
 def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:

@@ -524,3 +524,31 @@ def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, mon
         count = len(plans)
         assert c.post("/api/plan", json=body).json()["kv_tokens"] == p["kv_tokens"] and len(plans) == count
         assert c.post("/api/probe", json={"model": path, "gpus": [0, 1]}).json()["probe"] == "running" and runs
+
+
+def test_an_inkling_gguf_repository_adds_its_dspark_drafter_file_to_the_download(monkeypatch):
+    """unsloth/Inkling-2-Mini-GGUF keeps the DSpark drafter beside the model files (the current Q8_0 file at the top,
+    an older layout as _Old, a BF16 file in dspark/, the mainline copies as .gguf_file): the Hub check, from the
+    listing alone, names the top Q8_0 file as the drafter file that the download adds (seventy reads it beside the
+    model with --draft-model mtp); a repository of another architecture gets none."""
+    import huggingface_hub
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            raise FileNotFoundError(path)
+
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    files = {"Inkling-2-Mini-UD-Q4_K_XL.gguf": 17_600_000_000, "Inkling-2-Mini-UD-IQ1_S.gguf": 7_700_000_000,
+             "dspark-Inkling-2-Mini-Q8_0_Old.gguf": 402_000_000, "dspark-Inkling-2-Mini-Q8_0.gguf": 504_000_000,
+             "dspark/dspark-Inkling-2-Mini-BF16.gguf": 648_000_000, "mmproj-BF16.gguf": 642_000_000,
+             "Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file": 504_000_000}
+    for arch, want in (("inkling2_loop", "dspark-Inkling-2-Mini-Q8_0.gguf"), ("qwen4exp", None)):
+        info = type("I", (), {"card_data": None, "gguf": {"architecture": arch}})()
+        got = models.check_gguf_remote("o/m", info, files, None, None, None).details["mtp_file"]
+        assert (got and got["file"]) == want
+        assert want is None or got["kind"] == "DSpark drafter"
+    assert {v["name"] for v in models.check_gguf_remote("o/m", info, files, None, None, None).details["variants"]} \
+        == {"Q4_K_XL", "IQ1_S"}

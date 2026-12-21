@@ -404,7 +404,7 @@ function checkRows(c) {
     const ok = variants.filter((v) => !v.reasons.length), bad = variants.filter((v) => v.reasons.length);
     const what = [d.architecture ? `GGUF files of ${d.architecture}` : "GGUF files",
       d.base_model ? `configuration and tokenizer from ${d.base_model}` : "", d.vision ? `reads ${d.video === false ? "images" : "images and video"} (${d.mmproj_file.file})` : "text only",
-      d.mtp_file ? `Download adds the MTP file ${d.mtp_file.file} to variants without an MTP layer` : "",
+      d.mtp_file ? `Download adds the ${d.mtp_file.kind || "MTP"} file ${d.mtp_file.file} to variants without an MTP layer` : "",
       `${variants.length} variant${variants.length === 1 ? "" : "s"}`].filter(Boolean).join("; ");
     rows.push(itemRow({ sub: true, name: "What it is", about: sentence(what) + (c.reasons.length ? ` ${sentence(c.reasons.join("; "))}` : ""), span: c.ok ? "fits per variant below" : "" }));
     for (const v of ok) {

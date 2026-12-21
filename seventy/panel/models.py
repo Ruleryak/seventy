@@ -635,6 +635,19 @@ def gguf_twin(repo: str) -> str | None:
     return None
 
 
+INKLING_GGUF = ("inkling2_loop",)
+"""GGUF architectures whose DSpark drafter file sits beside the model (gguf_drafter.InklingDraftGGUF)."""
+
+
+def inkling_drafter_file(files) -> str | None:
+    """The DSpark drafter file of an Inkling 2 GGUF repository that a download adds to the model folder (seventy
+    reads it as the model's own drafter): a dspark-*.gguf file at the top of the repository, Q8_0 first, a name
+    without "_Old" first (unsloth's current file); None without one."""
+    found = [f for f in files if "/" not in f and f.endswith(".gguf") and Path(f).name.lower().startswith("dspark")]
+    found.sort(key=lambda f: ("_old" in f.lower(), "q8_0" not in f.lower(), f))
+    return found[0] if found else None
+
+
 def _check_gguf_drafter_remote(repo: str, fs, path: str, size: int, tell) -> ModelInfo:
     """A GGUF repository with a drafter file and no model variant (openbmb's MiniCPM5 DSpark GGUF repositories): the
     check of its drafter from the header of that file (gguf_drafter.config_from), as for a safetensors drafter."""
@@ -752,6 +765,11 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                 mtp = {"repo": guess, "file": next((n for n in found if "Q8_0" in n), found[0])}
         except Exception:
             pass
+    hub_arch = (getattr(info, "gguf", None) or {}).get("architecture")
+    if mtp is None and any(a in INKLING_GGUF for a in [hub_arch] + [v.get("arch") for v in variants]):
+        drafter = inkling_drafter_file(files)
+        if drafter:
+            mtp = {"repo": repo, "file": drafter, "kind": "DSpark drafter"}
     twin = gguf_twin(repo)
     reasons = [] if base else [f"the model card names no base model with a config.json (for the configuration and "
                                f"the tokenizer){f', and {twin} has none' if twin else ''}"]

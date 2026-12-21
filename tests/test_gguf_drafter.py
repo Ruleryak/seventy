@@ -235,3 +235,107 @@ def test_the_inkling_dspark_gguf_reads_as_mtp_safetensors(tmp_path):
     assert has_mtp(tmp_path)
     values = sum(t.numel() for t in out.values())
     assert memory.own_drafter_bytes(tmp_path) == 2 * values
+
+
+def test_the_inkling_dspark_gguf_in_unsloths_layout_reads_as_mtp_safetensors(tmp_path):
+    """unsloth's own layout of the Inkling 2 DSpark drafter (dspark/dspark-Inkling-2-Mini-BF16.gguf: fuse_weight,
+    hidden_out and the padded markov_w1 as they are, F32 for the vectors, no has_markov_context key): it is found
+    beside the model, every tensor of mtp.safetensors reads back equal, alpha is softmax(fuse_weight), and the
+    drafter folds hidden_out with the target's head itself (folded is False)."""
+    from seventy.families import named
+    from seventy.gguf_drafter import UNSLOTH_LAYER, UNSLOTH_TOP, InklingDraftGGUF, markov_context_file
+
+    g = torch.Generator().manual_seed(5)
+    hidden, rank, vocab, layers, feats = 32, 8, 48, 2, 3
+    r = lambda *s: (torch.randn(*s, generator=g) * 0.1).to(torch.bfloat16)
+    mtp = {"norm.weight": r(hidden), "mask_embed": r(hidden), "fuse_weight": r(layers + 1, feats),
+           "markov_head.dflare_norm.weight": r(hidden), "markov_head.markov_w1.weight": r(vocab, rank),
+           "markov_head.rnn_proj.weight": r(3 * rank, 2 * rank + 2 * hidden),
+           "markov_head.rnn_proj.bias": r(3 * rank), "markov_head.hidden_out.weight": r(hidden, rank),
+           "markov_head.hidden_out.bias": r(hidden)}
+    for i in range(layers):
+        for k in UNSLOTH_LAYER:
+            mtp[f"layers.{i}.{k}"] = r(hidden) if "norm" in k else r(hidden, hidden)
+    out = {UNSLOTH_TOP[n]: (t.float() if t.dim() == 1 or n == "fuse_weight" else t) for n, t in mtp.items()
+           if n in UNSLOTH_TOP}
+    for i in range(layers):
+        for k, v in UNSLOTH_LAYER.items():
+            t = mtp[f"layers.{i}.{k}"]
+            out[f"blk.{i}.{v}"] = t.float() if t.dim() == 1 else t
+    meta = _meta(**{"dflash.block_count": layers})
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Inkling2LoopForConditionalGeneration"],
+                                                      "mtp_config": {"num_hidden_layers": layers}}))
+    _write_gguf(tmp_path / "dspark-Inkling-2-Mini-BF16.gguf", meta, out)
+    assert markov_context_file(tmp_path).name == "dspark-Inkling-2-Mini-BF16.gguf"
+    src = InklingDraftGGUF(tmp_path)
+    assert not src.folded
+    for name, want in mtp.items():
+        assert torch.equal(src.tensor(name), want.float()), name
+    assert torch.equal(src.alpha(), torch.softmax(mtp["fuse_weight"].float(), dim=-1))
+    with pytest.raises(ValueError, match="hidden_out"):
+        src.fold()
+    assert named("inkling2").folder_has_mtp(tmp_path)
+
+
+def _inkling_dspark_files():
+    """(the Inkling 2 Mini snapshot with mtp.safetensors, the folder of SEVENTY_TEST_INKLING_DSPARK_GGUF with
+    unsloth's dspark-Inkling-2-Mini-BF16.gguf), or a skip."""
+    folder = os.environ.get("SEVENTY_TEST_INKLING_DSPARK_GGUF")
+    if not folder or not (Path(folder) / "dspark-Inkling-2-Mini-BF16.gguf").is_file():
+        pytest.skip("set SEVENTY_TEST_INKLING_DSPARK_GGUF to a folder with dspark-Inkling-2-Mini-BF16.gguf")
+    try:
+        from huggingface_hub import snapshot_download
+
+        base = Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True,
+                                      allow_patterns=["config.json", "mtp.safetensors"]))
+    except Exception:
+        pytest.skip("thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache")
+    if not (base / "mtp.safetensors").is_file():
+        pytest.skip("mtp.safetensors of thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache")
+    return base, Path(folder)
+
+
+def test_unsloths_bf16_inkling_dspark_gguf_equals_mtp_safetensors():
+    """unsloth's dspark/dspark-Inkling-2-Mini-BF16.gguf against mtp.safetensors of thinkingmachines/Inkling-2-Mini:
+    every tensor equal (the 54 of the file) and the same alpha."""
+    from safetensors import safe_open
+
+    from seventy.gguf_drafter import InklingDraftGGUF
+
+    base, folder = _inkling_dspark_files()
+    src = InklingDraftGGUF(folder)
+    assert not src.folded
+    with safe_open(base / "mtp.safetensors", "pt") as f:
+        names = list(f.keys())
+        for name in names:
+            assert torch.equal(src.tensor(name), f.get_tensor(name).float()), name
+        assert torch.equal(src.alpha(), torch.softmax(f.get_tensor("fuse_weight").float(), dim=-1))
+    assert len(names) == len(src.file.tensors) == 54
+
+
+@pytest.mark.gpu
+def test_the_inkling_drafter_from_unsloths_bf16_gguf_has_the_weights_of_mtp_safetensors(tmp_path):
+    """The Inkling 2 DSpark drafter built from mtp.safetensors and from unsloth's BF16 GGUF file beside the same
+    target head: every weight on the GPU equal, the folded Markov head included, so the drafts are the same."""
+    from types import SimpleNamespace
+
+    from seventy.model.inkling2_dspark import Inkling2Drafter
+
+    base, folder = _inkling_dspark_files()
+    (tmp_path / "config.json").write_text((base / "config.json").read_text())
+    (tmp_path / "dspark-Inkling-2-Mini-BF16.gguf").symlink_to(folder / "dspark-Inkling-2-Mini-BF16.gguf")
+    rows = 201024
+    g = torch.Generator(device="cuda").manual_seed(11)
+    head = (torch.randn(rows, 2304, generator=g, device="cuda") * 0.02).half()
+    target = SimpleNamespace(lm_head=head, lm_head_packed=None, vocab_parts=[(0, rows)])
+    a = Inkling2Drafter(base, target, "cuda", num_slots=0)
+    b = Inkling2Drafter(tmp_path, target, "cuda", num_slots=0)
+    for name in ("norm", "mask_embed", "alpha", "markov_norm", "w1", "rnn_step", "rnn_ctx", "rnn_bias", "fold_w",
+                 "fold_b"):
+        x, y = getattr(a, name), getattr(b, name)
+        x, y = (x.weight, y.weight) if hasattr(x, "weight") else (x, y)
+        assert torch.equal(x, y), name
+    for la, lb in zip(a.layers, b.layers):
+        for key, value in vars(la).items():
+            if isinstance(value, torch.Tensor):
+                assert torch.equal(value, getattr(lb, key)), key
