@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -216,6 +217,20 @@ void worker_main(int node, int cpu) {
 
 float half_to_float(uint16_t h) { return _cvtsh_ss(h); }
 
+double now_seconds() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + 1e-9 * ts.tv_nsec;
+}
+
+struct Stats {
+    bool on = getenv("SEVENTY_CPU_EXPERTS_STATS") != nullptr;
+    long calls = 0, picks = 0;
+    double busy = 0.0, gaps = 0.0, last_end = 0.0;
+};
+
+Stats g_stats;
+
 }  // namespace
 
 extern "C" {
@@ -298,12 +313,36 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_load(int layer, i
     return 0;
 }
 
+static int seventy_cpu_experts_compute(int layer, int tokens, int k, const uint16_t *latent, const int32_t *ids,
+                                        const float *weights, float *y);
+
 /* The routed experts in host memory for `tokens` tokens: latent FP16 [tokens, latent], ids int32 and weights FP32
    [tokens, k]. Picks of experts that the layer does not hold are skipped. Writes y FP32 [tokens, latent] (the
    weighted sum of the host experts' outputs). Returns the number of host picks. */
 __attribute__((visibility("default"))) int seventy_cpu_experts_run(int layer, int tokens, int k,
                                                                     const uint16_t *latent, const int32_t *ids,
                                                                     const float *weights, float *y) {
+    double started = g_stats.on ? now_seconds() : 0.0;
+    int done = seventy_cpu_experts_compute(layer, tokens, k, latent, ids, weights, y);
+    if (g_stats.on) {
+        double ended = now_seconds();
+        if (g_stats.last_end > 0.0 && started - g_stats.last_end < 0.5) g_stats.gaps += started - g_stats.last_end;
+        g_stats.last_end = ended;
+        g_stats.busy += ended - started;
+        g_stats.calls++;
+        g_stats.picks += done;
+        if (g_stats.calls % 2800 == 0) {
+            fprintf(stderr, "seventy cpu experts: %ld calls, %.1f picks per call, %.0f us in the CPU and %.0f us between "
+                    "calls per call\n", g_stats.calls, double(g_stats.picks) / g_stats.calls,
+                    1e6 * g_stats.busy / g_stats.calls, 1e6 * g_stats.gaps / g_stats.calls);
+            g_stats = Stats();
+        }
+    }
+    return done;
+}
+
+static int seventy_cpu_experts_compute(int layer, int tokens, int k, const uint16_t *latent, const int32_t *ids,
+                                        const float *weights, float *y) {
     Layer &L = *g_layers[layer];
     Job &job = g_job;
     job.layer = &L;
