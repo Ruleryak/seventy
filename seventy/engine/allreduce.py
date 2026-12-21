@@ -11,6 +11,7 @@ reads it after each step (failure)."""
 from __future__ import annotations
 
 import ctypes
+import functools
 import itertools
 import mmap
 import os
@@ -24,7 +25,7 @@ from . import distributed
 CHECK_TIMEOUT_NS = 5 * 10**9
 RUN_TIMEOUT_NS = 30 * 10**9
 SITES = {1: "FP16 push data", 2: "FP32 push data", 3: "one-shot flags", 4: "two-shot flags", 5: "two-shot gather",
-         6: "FP32 flags", 7: "split attention parts"}
+         6: "FP32 flags", 7: "split attention parts", 8: "all-gather flags"}
 _instances = itertools.count()
 
 
@@ -136,6 +137,17 @@ class CustomAllReduce:
                 ref_flags = total * torch.rsqrt(total.pow(2).mean(-1, keepdim=True) + 1e-6) * w
                 if (out_flags.float().cpu() - ref_flags).abs().max().item() > 1e-2:
                     return f"wrong one-shot all-reduce ({rows} rows)"
+            for words in (1, 3, 1025, self.gather_max // 4):
+                mine = torch.arange(words, dtype=torch.int32) * 7919 + self.rank * 1_000_003 - 2**30
+                got = self.gather(mine.to(dev)).cpu()
+                want = torch.cat([torch.arange(words, dtype=torch.int32) * 7919 + r * 1_000_003 - 2**30
+                                  for r in range(world)])
+                torch.cuda.synchronize(dev)
+                word = self.page.word()
+                if word:
+                    return describe(word)
+                if not torch.equal(got, want):
+                    return f"wrong all-gather ({words * 4} bytes)"
         except Exception as e:
             return f"{type(e).__name__}: {e}"
         word = self.page.word()
@@ -145,6 +157,33 @@ class CustomAllReduce:
         """Why a wait gave up since the check (on any rank), or None."""
         word = self.page.word()
         return describe(word) if word else None
+
+    @functools.cached_property
+    def gather_max(self) -> int:
+        """The largest tensor in bytes that gather takes."""
+        return int(lib().seventy_ar_gather_max_bytes())
+
+    def gathers(self, x: torch.Tensor, last_dim: bool = False) -> bool:
+        """Whether gather takes x: a CUDA tensor of whole 32-bit words (whole words per row with last_dim), at most
+        gather_max bytes."""
+        n = x.numel() * x.element_size()
+        row = x.shape[-1] * x.element_size() if last_dim and x.dim() else n
+        return (x.is_cuda and 0 < n <= self.gather_max and n % 4 == 0 and row % 4 == 0
+                and os.environ.get("SEVENTY_AR_GATHER") != "0")
+
+    def gather(self, x: torch.Tensor, out: torch.Tensor | None = None, last_dim: bool = False) -> torch.Tensor:
+        """The all-gather of x (any dtype, any bits) from every rank in one launch over peer memory
+        (seventy_ar_gather): [world * rows, ...] in rank order, or with last_dim [..., world * columns] (each rank's
+        columns next to each other in every row), into out when given (contiguous, world times the size of x)."""
+        x = x.contiguous()
+        if out is None:
+            shape = (*x.shape[:-1], self.world * x.shape[-1]) if last_dim else (self.world * x.shape[0], *x.shape[1:])
+            out = torch.empty(shape, dtype=x.dtype, device=x.device)
+        nbytes = x.numel() * x.element_size()
+        row = x.shape[-1] * x.element_size() if last_dim else nbytes
+        check("ar_gather", lib().seventy_ar_gather(self.ctx, out.data_ptr(), x.data_ptr(), nbytes, row,
+                                                   torch.cuda.current_stream(x.device).cuda_stream))
+        return out
 
     def fits(self, x: torch.Tensor) -> bool:
         return (x.is_cuda and x.dtype in (torch.float16, torch.float32) and x.dim() == 2 and x.shape[-1] == self.dim

@@ -258,6 +258,7 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_SPEC_ACCEPT` | `torch` | Speculative acceptance in PyTorch |
 | `SEVENTY_STEP_ROWS` | `0` | The device inputs of speculative verify steps and MTP draft passes (KV slots, positions, row indices) in PyTorch steps (not one launch of `csrc/step_rows.cu`) |
 | `SEVENTY_TOP_MERGE` | `0` | On several GPUs, the shards' top candidates of the output head merge in PyTorch steps and a second top-k (not one launch of `csrc/top_merge.cu`) |
+| `SEVENTY_AR_GATHER` | `0` | Small all-gathers on several GPUs (sampling statistics, top candidates) on NCCL (not the peer-to-peer all-gather of `csrc/allreduce.cu`) |
 | `SEVENTY_HEAD_ARGMAX` | `0` | The draft argmax of an NVFP4 draft head by an FP32 copy of its logits and top-k (not one launch of `csrc/argmax_rows.cu` on the FP16 logits) |
 | `SEVENTY_EMBED_KERNEL` | `0` | Embedding rows of token ids by PyTorch indexing and mask steps (not one launch of `csrc/embed_rows.cu`) |
 | `SEVENTY_SPEC_BUCKETS` | `pow2` | Graphs of speculative steps only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 5 to 7 sequences replays the graph of 8) |

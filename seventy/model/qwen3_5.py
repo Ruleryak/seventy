@@ -503,7 +503,7 @@ class Qwen35TextModel:
             return i[:, 0].long(), mine[:, :kk], i.long()
         if TOP_MERGE and device_merge and self.par.size * kk <= 256:
             gathered = torch.empty(self.par.size * mine.shape[0], 2 * kk, dtype=torch.float32, device=mine.device)
-            torch.distributed.all_gather_into_tensor(gathered, mine)
+            self.par.gather_into(gathered, mine)
             return kernels.top_merge(gathered.view(self.par.size, mine.shape[0], 2 * kk), kk)
         parts = self.par.all_gather(mine)
         if not device_merge:

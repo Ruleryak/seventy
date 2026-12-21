@@ -1202,3 +1202,14 @@ SEVENTY_API int seventy_prefill_hd128(void *out, const void *q, const void *k_ca
                                       int hq, int hkv, float scale, const float *rel, const float *proj_t,
                                       int extent, int splits, void *workspace, int64_t workspace_bytes,
                                       cudaStream_t stream);
+
+/*
+ * seventy_ar_gather (csrc/allreduce.cu): the all-gather of bytes (a multiple of 4, at most
+ * seventy_ar_gather_max_bytes()) of x from every rank into out [world * bytes], any bits, over the peer memory of an
+ * all-reduce context. x is rows of row_bytes (a multiple of 4 that divides bytes); row r of rank p goes to
+ * [(r * world + p) * row_bytes, + row_bytes) of out (row_bytes = bytes: rank order; less: a gather along the last
+ * dimension). Every rank must make the same calls in the same order.
+ */
+SEVENTY_API int seventy_ar_gather(void *ctx, void *out, const void *x, int64_t bytes, int64_t row_bytes,
+                                  cudaStream_t stream);
+SEVENTY_API int64_t seventy_ar_gather_max_bytes(void);

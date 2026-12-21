@@ -290,6 +290,11 @@ passes over order-preserving keys of the logits (`csrc/nucleus.cu`; one kernel l
 over the ranks on more). The min_p path then samples the nucleus exactly. `SEVENTY_SPEC_FULL_VOCAB=0` sends every row
 of top_k 0 to the host verify path.
 
+On several GPUs with the peer-to-peer all-reduce, the small all-gathers of these steps (the vocabulary shards'
+statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one launch over the peer buffers
+(`seventy_ar_gather` in `csrc/allreduce.cu`, `Parallel.gather_into`) instead of NCCL: each GPU writes its bytes into
+every peer's slot and sets a flag; the bytes are those of NCCL. `SEVENTY_AR_GATHER=0` keeps NCCL.
+
 ## Images and videos
 
 - The API process fetches (`data:` or `http(s):` URLs only, at most 64 MiB), decodes and resizes each image. Qwen: the
