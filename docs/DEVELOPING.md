@@ -229,6 +229,10 @@ The wheel is `dist/seventy-<version>-py3-none-manylinux_2_28_x86_64.whl`. It con
 Some parts have an earlier implementation that you can select for an A/B comparison. Set the variable for the
 engine or for the tests. Without the variable, the default path runs.
 
+To compare the drafter counters of two builds (`seventy:spec_*` in `/metrics`), set `SEVENTY_SPEC_PLAIN=0` (and
+`SEVENTY_SPEC_ADAPTIVE=0` for a drafter with confidences) for both runs. Plain steps and adaptive rows choose from
+measured step times, so without these settings the counters of two identical runs can differ by a few drafts.
+
 | Variable | Value | Effect |
 |---|---|---|
 | `SEVENTY_PREFILL_ATTN` | `grouped` | Prefill attention on the verify kernel |

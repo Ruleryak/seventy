@@ -33,6 +33,9 @@ choose() takes the plausible option that was measured longest ago, so costs that
 plain steps, speculation turns itself off at the batch sizes where it does not pay: on one V100, Inkling 2 Mini with
 DFlash2 verifies 8 rows of a mixture of experts per sequence, and at 4 or more sequences those steps gave fewer tokens
 per second than plain decode steps.
+The choices follow measured times, so two runs of the same requests can take different steps (the same tokens, a
+few other drafter counts). With SEVENTY_SPEC_PLAIN=0 and SEVENTY_SPEC_ADAPTIVE=0 the steps depend on the requests
+alone (repeatable counters).
 
 Batches larger than the speculative buckets (64 / block sequences) get only a PLAIN graph (plain_buckets, the decode
 buckets above them): their steps would else verify all their drafts outside the graphs.
