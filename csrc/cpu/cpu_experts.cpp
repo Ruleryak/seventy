@@ -263,22 +263,27 @@ void run_node_part(int node) {
     }
 }
 
+/* A worker: spins while layer calls come (about 40 ms after the last one), then sleeps between checks, 50 us at
+   first and twice as long each time up to 2 ms, so that an idle engine keeps the cores free. */
 void worker_main(int node, int cpu) {
     pin_to(cpu);
     int seen = 0;
     int idle_spins = 0;
+    long sleep_ns = 50000;
     while (!g_stop.load(std::memory_order_relaxed)) {
         int gen = g_generation.load(std::memory_order_acquire);
         if (gen == seen) {
             if (++idle_spins > (1 << 20)) {
-                struct timespec ts = {0, 50000};
+                struct timespec ts = {0, sleep_ns};
                 nanosleep(&ts, nullptr);
+                sleep_ns = sleep_ns < 2000000 ? 2 * sleep_ns : 2000000;
             } else {
                 _mm_pause();
             }
             continue;
         }
         idle_spins = 0;
+        sleep_ns = 50000;
         seen = gen;
         run_node_part(node);
         g_finished.fetch_add(1, std::memory_order_acq_rel);
