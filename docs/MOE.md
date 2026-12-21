@@ -381,11 +381,13 @@ the mainline layout of llama.cpp (`dspark-Inkling-2-Mini-Q8_0.gguf`, and
 `dspark/dspark-Inkling-2-Mini-BF16-mainline.gguf_file` renamed to `.gguf`), whose Markov head is folded with the
 head of the original model, and unsloth's own layout
 (`dspark/dspark-Inkling-2-Mini-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0_Old.gguf`). The BF16 file of unsloth's layout
-holds the values of `mtp.safetensors` bit for bit, so it drafts the same tokens. Inkling 2 Mini's replies are not
+holds the values of `mtp.safetensors` bit for bit, so it drafts the same tokens. You can also put `mtp.safetensors`
+of the Hugging Face model in the GGUF folder: the folder stays a GGUF model, and the drafter reads `mtp.safetensors`
+before a GGUF drafter file. Inkling 2 Mini's replies are not
 bit-repeatable from run to run, so engine runs give the same acceptance within that spread (6 greedy chat requests, 2
 drafts per step): on the NVFP4 checkpoint, 57.0 % and 56.6 % of the drafts accepted in two runs with
 `mtp.safetensors`, 57.7 % with unsloth's BF16 file, 55.9 % with the mainline Q8_0 file; on unsloth's UD-Q4_K_XL,
-57.6 % to 57.8 % with each of the three files.
+57.6 % to 57.8 % with each of the three files and 57.8 % with `mtp.safetensors` beside it.
 
 On one GPU, the DFlash2 drafter makes one stream faster. At 4 or more streams, its verify steps give fewer tokens per
 second than plain decode steps, so the engine takes plain steps there by itself ([plain steps](ADVANCED.md#plain-steps))
