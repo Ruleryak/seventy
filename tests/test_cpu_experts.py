@@ -203,3 +203,27 @@ def test_cpu_layer_matches_the_gpu_gguf_kernels(up_kind, down_kind):
     want = latent_moe.moe_latent_sum(y, flat, k, 0, experts).double().cpu()
     err = float((got - want).norm() / want.norm())
     assert err < 1e-5, f"{up_kind}/{down_kind}: relative difference {err:.3e}"
+
+
+def test_engine_option_checks(tmp_path, monkeypatch):
+    """--expert-compute cpu: the refusals of seventy/__main__.py (offload, GPUs, family, checkpoint format)."""
+    import argparse
+    from types import SimpleNamespace
+
+    from seventy import __main__ as cli
+    from seventy import families
+
+    nano = SimpleNamespace(cpu_experts=True, title="Mistral 5 Nano")
+    monkeypatch.setattr(families, "of", lambda cfg: cfg)
+    (tmp_path / "gguf").mkdir()
+    (tmp_path / "gguf" / "m.gguf").write_bytes(b"")
+    (tmp_path / "st").mkdir()
+    (tmp_path / "st" / "consolidated-00001.safetensors").write_bytes(b"")
+    args = argparse.Namespace(expert_offload=0.5)
+    assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "gguf") is None
+    assert "GGUF build" in cli._cpu_experts_problem(args, 1, nano, tmp_path / "st")
+    assert "one GPU" in cli._cpu_experts_problem(args, 2, nano, tmp_path / "gguf")
+    assert "--expert-offload" in cli._cpu_experts_problem(argparse.Namespace(expert_offload=0.0), 1, nano,
+                                                          tmp_path / "gguf")
+    other = SimpleNamespace(cpu_experts=False, title="Inkling 2")
+    assert "not available for Inkling 2" in cli._cpu_experts_problem(args, 1, other, tmp_path / "gguf")

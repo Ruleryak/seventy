@@ -113,8 +113,9 @@ def _gpu_problems(tp: int) -> list[str]:
     return gpu_set_problems(inv, ids)
 
 
-def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg) -> str | None:
-    """Why --expert-compute cpu cannot run with these options and this model (the end of a sentence), or None."""
+def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str | None:
+    """Why --expert-compute cpu cannot run with these options and this model (resolved path model; the end of a
+    sentence), or None."""
     from . import families
     from .ops import cpu_experts
 
@@ -124,6 +125,14 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg) -> str | None:
         return "runs on one GPU: give one GPU (--gpus N)"
     if not families.of(cfg).cpu_experts:
         return f"is not available for {families.of(cfg).title} (Mistral 5 Nano has it)"
+    from pathlib import Path
+
+    from .gguf import folder_files
+
+    path = Path(model)
+    if not any(f.suffix == ".gguf" for f in (folder_files(path) if path.is_dir() else [path])):
+        return ("needs a GGUF build of the model (with Mistral's checkpoint the experts would be twice in host "
+                "memory; ggml-org's MXFP4 GGUF holds the same weights)")
     if not cpu_experts.cpu_supported():
         return "needs a CPU with " + ", ".join(cpu_experts.CPU_FLAGS)
     return None
@@ -192,7 +201,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print("seventy cannot serve this model:\n" + "\n".join(f"  - {r}" for r in reasons))
         return 1
     if args.expert_compute == "cpu":
-        problem = _cpu_experts_problem(args, tp, cfg)
+        problem = _cpu_experts_problem(args, tp, cfg, model)
         if problem:
             print(f"seventy: --expert-compute cpu {problem}", file=sys.stderr)
             return 1
@@ -305,7 +314,8 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "
-                          "with the GPU's numerics; one GPU, a CPU with AVX2 or AVX-512; Mistral 5 Nano)")
+                          "with the GPU's numerics; one GPU, a GGUF build of Mistral 5 Nano, a CPU with AVX2 or "
+                          "AVX-512)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "
