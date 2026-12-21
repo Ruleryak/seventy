@@ -340,7 +340,7 @@ class NemoChonkFamily(Family):
     title = "Mistral 5 Nano"
     vision_prefixes = ("vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.")
     architectures = (ARCHITECTURE,)
-    gguf_architectures = {"nemochonk": ARCHITECTURE}
+    gguf_architectures = {"nemochonk": ARCHITECTURE, "mistral5": ARCHITECTURE}
     mtp_tokens = 3
     sampling_defaults = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
     """The sampling of the model card."""

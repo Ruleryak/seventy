@@ -19,6 +19,11 @@ changes these, and this module undoes them:
   kernels of seventy.model.latent_moe.
 - A split model (-00001-of-0000n.gguf) is read from all its files (gguf.open_model).
 
+The GGUF files of DwarfStar (github.com/antirez/ds4: architecture mistral5, antirez/mistral-5-nano-gguf) keep the
+checkpoint's layout: one block per "M", "*" or "-" of hybrid_layer_pattern (44), the tensors of an "E" FFN in the
+block of its mixer, the checkpoint's row orders and logits as they are, the MTP layer as mtp.* tensors in the model
+file (M5_NAMES, M5_TOP, M5_MTP). This module only renames them.
+
 Block-quantized projections (Q8_0 and the other GGUF types) stay in their blocks for the GGUF kernels (gguf_part,
 rows in the checkpoint's order). The FP8 scales of the checkpoint (qscale_weight) are not in GGUF files.
 """
@@ -110,6 +115,84 @@ EXPERT_NAME = re.compile(r"^(?P<stem>.*\.experts)\.(?P<expert>\d+)\.(?P<proj>w[1
 """A routed expert's tensor in the checkpoint: {stem}.{expert}.{proj}.{part}."""
 
 
+M5_ARCH = "mistral5"
+"""DwarfStar's GGUF architecture of Mistral 5 Nano."""
+M5_NAMES = {
+    "attn_norm.weight": "attention_norm.weight", "attn_read.weight": "attention_connection.reader.read_logit",
+    "attn_write.weight": "attention_connection.writer.write_logit",
+    "attn_retain.weight": "attention_connection.writer.discount.retention_logit",
+    "gdp_q.weight": "attention.wq.weight", "gdp_k.weight": "attention.wk.weight", "gdp_v.weight": "attention.wv.weight",
+    "gdp_decay.weight": "attention.w_decay.weight", "gdp_beta.weight": "attention.w_beta.weight",
+    "gdp_gate.weight": "attention.wo_gate.weight", "gdp_out.weight": "attention.wo.weight",
+    "gdp_q_conv.weight": "attention.q_conv1d.weight", "gdp_k_conv.weight": "attention.k_conv1d.weight",
+    "gdp_v_conv.weight": "attention.v_conv1d.weight", "gdp_a_log.weight": "attention.decay.A_log",
+    "gdp_dt_bias.weight": "attention.decay.dt_bias", "gdp_o_norm.weight": "attention.o_norm.weight",
+    "attn_q.weight": "attention.wq.weight", "attn_k.weight": "attention.wk.weight",
+    "attn_v.weight": "attention.wv.weight", "attn_output.weight": "attention.wo.weight",
+    "idx_q_norm.weight": "attention.indexer.q_input_norm.weight",
+    "idx_q_norm.bias": "attention.indexer.q_input_norm.bias", "idx_wq_b.weight": "attention.indexer.wq_b.weight",
+    "idx_wk.weight": "attention.indexer.wk.weight", "idx_k_norm.weight": "attention.indexer.k_norm.weight",
+    "idx_k_norm.bias": "attention.indexer.k_norm.bias", "idx_weights.weight": "attention.indexer.weights_proj.weight",
+    "ffn_read.weight": "ffn_connection.reader.read_logit", "ffn_write.weight": "ffn_connection.writer.write_logit",
+    "ffn_retain.weight": "ffn_connection.writer.discount.retention_logit", "ffn_norm.weight": "ffn_norm.weight",
+    "ffn_up.weight": "ffn.ffn.w1.weight", "ffn_down.weight": "ffn.ffn.w2.weight",
+    "moe_sc_read.weight": "shortcut_moe_reader.read_logit", "moe_sc_norm.weight": "shortcut_moe_pre_norm.weight",
+    "ffn_gate_inp.weight": "gate.weight", "ffn_exp_probs_b": "router_biases",
+    "moe_down_proj.weight": "routed_expert_down_proj.weight", "moe_up_norm.weight": "routed_expert_norm.weight",
+    "moe_up_proj.weight": "routed_expert_up_proj.weight", "ffn_up_shexp.weight": "shared_experts.w1.weight",
+    "ffn_down_shexp.weight": "shared_experts.w2.weight",
+}
+"""A mistral5 block's tensors (after blk.N. or mtp.) by their checkpoint names (after layers.S. or mtp_layers.0.)."""
+M5_TOP = {"token_embd.weight": "tok_embeddings.weight", "output.weight": "output.weight",
+          "output_norm.weight": "norm.weight", "output_wide_read.weight": "wide_residual_readout.read_logit"}
+"""The other tensors of a mistral5 model by their checkpoint names."""
+M5_MTP = {"mtp.enorm.weight": "mtp_norm_e.weight", "mtp.hnorm.weight": "mtp_norm_h.weight",
+          "mtp.eh_proj.weight": "mtp_linear.weight", "mtp.shared_head_norm.weight": "mtp_norm.weight"}
+"""The MTP layer's own tensors of a mistral5 model by their checkpoint names."""
+
+
+def m5_params(meta: dict) -> dict:
+    """A params.json from the metadata of a mistral5 GGUF file (as params_from_gguf for nemochonk). A decay lower bound
+    of 0 is no bound (the decay factor is never below 0): params.json has none."""
+    a = M5_ARCH + "."
+    pattern = str(meta[a + "hybrid_layer_pattern"]).strip()
+    dsa = {"topk": int(meta[a + "dsa.top_k"]), "n_heads": int(meta[a + "dsa.head_count"]),
+           "head_dim": int(meta[a + "dsa.head_dim"]), "rope_head_dim": 0, "match_nope": True, "ssmax_scaling": False,
+           "norm_eps": 1e-06, "sharing": None, "fp8_indexer": True, "fp8_kv_cache": True}
+    lower = meta.get(a + "gdp.decay_lower_bound")
+    has_mtp = int(meta.get(a + "nextn_predict_layers", 0) or 0) > 0
+    return {
+        "dim": int(meta[a + "embedding_length"]), "n_layers": len(pattern),
+        "head_dim": int(meta[a + "attention.key_length"]),
+        "hidden_dim": int(meta[a + "feed_forward_length"]), "n_heads": int(meta[a + "attention.head_count"]),
+        "n_kv_heads": int(meta[a + "attention.head_count_kv"]), "rope_theta": 10000.0,
+        "norm_eps": decimal(meta[a + "attention.layer_norm_rms_epsilon"]),
+        "vocab_size": len(meta.get("tokenizer.ggml.tokens") or []) or 262144, "tied_embeddings": False,
+        "max_position_embeddings": int(meta[a + "context_length"]), "nope": "nope", "dsa": dsa,
+        "hybrid_layer_pattern": pattern, "layer_naming_convention": "megatron", "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": decimal(meta.get(a + "squared_relu_tanh_clamp_scale", CLAMP)),
+        "unemb_logits_in_fp32": True,
+        "gdp": {"n_qk_heads": int(meta[a + "gdp.qk_head_count"]), "n_v_heads": int(meta[a + "gdp.v_head_count"]),
+                "qk_head_dim": int(meta[a + "gdp.qk_head_dim"]), "v_head_dim": int(meta[a + "gdp.v_head_dim"]),
+                "conv_kernel_size": int(meta[a + "gdp.conv_kernel"]), "output_gate": "mamba2",
+                "decay": {"activation": "softplus", "lower_bound": float(lower) if lower else None},
+                "num_householder": int(meta.get(a + "gdp.num_householder", HOUSEHOLDER))},
+        "moe": {"num_experts": int(meta[a + "expert_count"]), "num_experts_per_tok": int(meta[a + "expert_used_count"]),
+                "num_expert_groups": 1, "num_expert_groups_per_tok": 1, "route_every_n": 1,
+                "first_k_dense_replace": 0, "routed_scale": decimal(meta.get(a + "expert_weight_scale", 1.0)),
+                "expert_hidden_dim": int(meta[a + "expert_feed_forward_length"]),
+                "num_shared_experts": int(meta.get(a + "expert_shared_count", 1)),
+                "expert_latent_dim": int(meta[a + "expert_latent_dim"]), "expert_latent_rms_norm": True,
+                "shortcut_moe_pos1": True, "renorm_strategy": "NORMALIZED_SIGMOID", "use_load_balancing_bias": True,
+                "router_bias_space": meta.get(a + "router_bias_space", "score")},
+        "residual": {"residual_discount": None, "wide_residual": {
+            "num_residuals": int(meta[a + "wide_residual.count"]), "wide_embedding": False,
+            "retention": {"max_forget": decimal(meta.get(a + "wide_residual.max_forget", MAX_FORGET))}}},
+        "mtp": {"n_layers": 1, "depth": MTP_DEPTH, "norm_strategy": "megatron", "is_moe": True, "shortcut_moe": True,
+                "nope": "nope", "dspark": None, "dsa": {**dsa, "fp8_kv_cache": False}} if has_mtp else None,
+    }
+
+
 def pattern_of(metadata: dict) -> str:
     """The hybrid_layer_pattern of a nemochonk GGUF model (without its MTP block): per block, "*" for an attention
     mixer (KV heads) or "M", then "-" for a dense FFN, "E" for a MoE or nothing."""
@@ -143,6 +226,12 @@ def params_from_gguf(path: str | Path) -> dict | None:
         meta = header(main[0]).metadata if main else None
     except (OSError, ValueError):
         return None
+    if meta and meta.get("general.architecture") == M5_ARCH:
+        params = m5_params(meta)
+        vision = vision_params(path, meta.get("tokenizer.ggml.tokens") or [])
+        if vision is not None:
+            params["vision_encoder"] = vision
+        return params
     if not meta or meta.get("general.architecture") != ARCH:
         return None
     a = ARCH + "."
@@ -273,9 +362,14 @@ class NemoChonkGGUF:
         if not main:
             raise ValueError(f"no GGUF model file in {path} (only MTP layers)")
         metadata, tensors = open_model(main[0])
-        self._setup(metadata, main[0])
-        self._add(tensors, "", len(self.blocks))
-        if not any(n.startswith(f"blk.{len(self.blocks)}.") for n in tensors):
+        self.plain = metadata.get("general.architecture") == M5_ARCH
+        if self.plain:
+            self._setup_m5(metadata, main[0])
+            self._add_m5(tensors)
+        else:
+            self._setup(metadata, main[0])
+            self._add(tensors, "", len(self.blocks))
+        if not self.plain and not any(n.startswith(f"blk.{len(self.blocks)}.") for n in tensors):
             for f in mtp[:1]:
                 self._add(GGUFFile(f).tensors, "mtp:", len(self.blocks), mtp_only=True)
         from .gguf import vision_file
@@ -322,6 +416,49 @@ class NemoChonkGGUF:
         self.experts_map: dict[str, tuple[str, str, int]] = {}
         self._cache: dict[str, np.ndarray] = {}
         self._experts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _setup_m5(self, metadata: dict, where: Path) -> None:
+        """The model's dimensions and blocks from a mistral5 GGUF file's metadata."""
+        from .families.nemochonk import parse_blocks
+
+        self.metadata = metadata
+        a = M5_ARCH + "."
+        self.heads = int(metadata[a + "gdp.qk_head_count"])
+        self.updates = int(metadata.get(a + "gdp.num_householder", HOUSEHOLDER))
+        self.k_dim = int(metadata[a + "gdp.qk_head_dim"])
+        self.v_dim = int(metadata[a + "gdp.v_head_dim"])
+        problems: list[str] = []
+        self.pattern = str(metadata[a + "hybrid_layer_pattern"]).strip()
+        self.blocks = parse_blocks(self.pattern, None, problems)
+        if problems:
+            raise ValueError(f"{where}: {'; '.join(problems)}")
+        self.raw: dict[str, Tensor] = {}
+        self.names_map: dict[str, tuple[str, str]] = {}
+        self.experts_map: dict[str, tuple[str, str, int]] = {}
+        self._cache: dict[str, np.ndarray] = {}
+        self._experts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    def _add_m5(self, tensors: dict[str, Tensor]) -> None:
+        """Map a mistral5 file's tensors: block N is the sublayer of the N-th "M", "*" or "-" of the pattern."""
+        sublayers = [i for i, ch in enumerate(self.pattern) if ch in "M*-"]
+        for name, t in tensors.items():
+            self.raw[name] = t
+            if name in M5_TOP or name in M5_MTP:
+                self.names_map[{**M5_TOP, **M5_MTP}[name]] = (name, name)
+                continue
+            if name.startswith("blk."):
+                _, block, suffix = name.split(".", 2)
+                prefix = f"layers.{sublayers[int(block)]}"
+            elif name.startswith("mtp."):
+                prefix, suffix = "mtp_layers.0", name[4:]
+            else:
+                raise ValueError(f"GGUF tensor that seventy does not map: {name}")
+            if suffix in EXPERTS:
+                self.experts_map[f"{prefix}.experts.{EXPERTS[suffix]}"] = (name, EXPERTS[suffix], t.dims[2])
+            elif suffix in M5_NAMES:
+                self.names_map[f"{prefix}.{M5_NAMES[suffix]}"] = (name, suffix)
+            else:
+                raise ValueError(f"GGUF tensor that seventy does not map: {name}")
 
     def _add(self, tensors: dict[str, Tensor], mark: str, mtp_block: int, mtp_only: bool = False) -> None:
         """Map a file's tensors (mark: a prefix that keeps the raw names of two files apart)."""
@@ -396,6 +533,8 @@ class NemoChonkGGUF:
         """The GGUF rows of the checkpoint's rows of a weight, None when the order is the same: the Householder keys,
         values and betas of a GDP block are stored update-major."""
         suffix = self.names_map[name][1]
+        if self.plain:
+            return None
         if suffix in ("attn_k.weight", "attn_v.weight", "ssm_beta.weight") and self._is_gdp(name):
             return self._update_major_order(rows)
         return None
@@ -433,6 +572,8 @@ class NemoChonkGGUF:
     def _restore(self, name: str) -> np.ndarray:
         raw, suffix = self.names_map[name]
         x = self._dequantize(self.raw[raw])
+        if self.plain:
+            return np.ascontiguousarray(x, dtype=np.float32)
         if suffix.startswith("conv_"):
             key, value = self.heads * self.k_dim, self.heads * self.v_dim
             spans = {"conv_q": (0, key), "conv_k": (key, key + self.updates * key),

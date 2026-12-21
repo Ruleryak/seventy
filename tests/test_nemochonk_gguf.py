@@ -445,3 +445,89 @@ def test_the_panel_check_accepts_the_requantized_builds(monkeypatch, variant):
     assert v["arch"] == "nemochonk" and not v["reasons"] and 0.9 * v["size"] < v["gpu_bytes"] < 1.1 * v["size"]
     assert d["base_model"] == NANO_REPO and d["mtp_file"]["file"].startswith("mtp-")
     assert d["mmproj_file"]["file"] == "mmproj-BF16.gguf"
+
+
+def test_a_dwarfstar_mistral5_file_reads_under_the_checkpoints_names(tmp_path):
+    """A small GGUF file in DwarfStar's mistral5 layout (antirez/mistral-5-nano-gguf), pattern "M-*E": block 0 is the
+    GDP mixer of sublayer 0, block 1 the dense FFN of sublayer 1, block 2 the attention of sublayer 2 with the MoE
+    of its "E", and mtp.* the MTP layer. Every tensor comes back under the checkpoint's name as stored: the logits,
+    A_log and the GDP rows without the nemochonk conversions, the experts in their GGUF blocks."""
+    from seventy import gguf
+    from test_gguf import random_blocks, write_gguf
+
+    a = "mistral5."
+    meta = {"general.architecture": "mistral5", a + "hybrid_layer_pattern": "M-*E", a + "gdp.qk_head_count": 2,
+            a + "gdp.num_householder": 3, a + "gdp.qk_head_dim": 8, a + "gdp.v_head_dim": 8}
+    rng = np.random.default_rng(4)
+    f32 = lambda *s: rng.standard_normal(s).astype(np.float32)
+    small = {"blk.0.attn_read.weight": f32(3), "blk.0.attn_retain.weight": f32(3), "blk.0.gdp_a_log.weight": f32(2),
+             "blk.1.ffn_write.weight": f32(3), "blk.2.moe_sc_read.weight": f32(3), "output_wide_read.weight": f32(3),
+             "mtp.enorm.weight": f32(32), "mtp.ffn_norm.weight": f32(32)}
+    tensors = [(n, tuple(reversed(v.shape)), "F32", v.tobytes()) for n, v in small.items()]
+    q8 = {"blk.0.gdp_k.weight": 48, "blk.1.ffn_up.weight": 64, "blk.2.attn_q.weight": 32, "mtp.attn_q.weight": 32}
+    blocks = {n: random_blocks("Q8_0", rows, i) for i, (n, rows) in enumerate(q8.items())}
+    tensors += [(n, (32, q8[n]), "Q8_0", b.tobytes()) for n, b in blocks.items()]
+    experts = random_blocks("IQ2_XXS", 4 * 64 * 1, 9).reshape(4, 64, -1)
+    tensors.append(("blk.2.ffn_up_exps.weight", (256, 64, 4), "IQ2_XXS", experts.tobytes()))
+    write_gguf(tmp_path / "Nano-Q8_0-IQ2_XXS.gguf", meta, tensors)
+    g = NemoChonkGGUF(tmp_path)
+    names = {"blk.0.attn_read.weight": "layers.0.attention_connection.reader.read_logit",
+             "blk.0.attn_retain.weight": "layers.0.attention_connection.writer.discount.retention_logit",
+             "blk.0.gdp_a_log.weight": "layers.0.attention.decay.A_log",
+             "blk.1.ffn_write.weight": "layers.1.ffn_connection.writer.write_logit",
+             "blk.2.moe_sc_read.weight": "layers.2.shortcut_moe_reader.read_logit",
+             "output_wide_read.weight": "wide_residual_readout.read_logit", "mtp.enorm.weight": "mtp_norm_e.weight",
+             "mtp.ffn_norm.weight": "mtp_layers.0.ffn_norm.weight"}
+    for raw, name in names.items():
+        assert np.array_equal(g.tensor(name).numpy(), small[raw]), name
+    q8_names = {"blk.0.gdp_k.weight": "layers.0.attention.wk", "blk.1.ffn_up.weight": "layers.1.ffn.ffn.w1",
+                "blk.2.attn_q.weight": "layers.2.attention.wq", "mtp.attn_q.weight": "mtp_layers.0.attention.wq"}
+    for raw, module in q8_names.items():
+        data, kind, cols = g.gguf_part(module)
+        assert kind == "Q8_0" and cols == 32 and np.array_equal(data, blocks[raw])
+        want = gguf.dequantize(blocks[raw], "Q8_0").reshape(-1, 32)
+        assert np.array_equal(g.tensor(module + ".weight").numpy(), want)
+    assert g.expert_kind("layers.2", "w1") == "IQ2_XXS"
+    assert np.array_equal(g.gguf_experts("layers.2", "w1", 1, 3)[0], experts[1:3])
+
+
+def test_antirez_mistral5_file_against_the_checkpoint():
+    """antirez's DwarfStar file (SEVENTY_TEST_NANO_M5_DIR: a folder with NemoChonk-Nano-95B-A7B-Preview-*.gguf of
+    antirez/mistral-5-nano-gguf) against the checkpoint in the Hugging Face cache: every name exists there with its
+    shape, the F32 tensors are equal, the Q8_0 projections of the first blocks are within the Q8_0 error, and the
+    params from the metadata equal params.json."""
+    import json
+
+    from seventy.checkpoint import Checkpoint
+    from seventy.gguf import header, model_files
+    from seventy.gguf_nemochonk import m5_params
+
+    folder = Path(os.environ.get("SEVENTY_TEST_NANO_M5_DIR", "/nonexistent"))
+    if not folder.is_dir():
+        pytest.skip("set SEVENTY_TEST_NANO_M5_DIR to a folder with antirez's mistral5 GGUF file")
+    try:
+        from huggingface_hub import snapshot_download
+
+        ck_dir = Path(snapshot_download(NANO_REPO, local_files_only=True))
+    except Exception:
+        pytest.skip("the Nano checkpoint is not in the Hugging Face cache")
+    g, ck = NemoChonkGGUF(folder), Checkpoint(ck_dir)
+    have = set(ck.names())
+    for name, (raw, _) in g.names_map.items():
+        if name.startswith("vision"):
+            continue
+        assert name in have, name
+        t = g.raw[raw]
+        if t.type == "F32":
+            assert np.array_equal(g.tensor(name).numpy(), ck.tensor(name).float().numpy()), name
+        elif name.startswith(("layers.0.", "layers.5.")):
+            a, b = g.tensor(name).numpy(), ck.tensor(name).float().numpy()
+            assert a.shape == b.shape and np.abs(a - b).max() < 0.01 * np.abs(b).max(), name
+    assert len(g.experts_map) == 2 * (g.pattern.count("E") + 1)
+    got = m5_params(header(model_files(folder)[0][0]).metadata)
+    want = json.loads((ck_dir / "params.json").read_text())
+    for key in ("dim", "n_layers", "head_dim", "hidden_dim", "n_heads", "n_kv_heads", "norm_eps", "vocab_size",
+                "max_position_embeddings", "hybrid_layer_pattern", "squared_relu_tanh_clamp_scale"):
+        assert got[key] == want[key], key
+    for section in ("gdp", "moe"):
+        assert {k: want[section][k] for k in got[section]} == got[section], section
