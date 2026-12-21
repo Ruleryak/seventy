@@ -243,6 +243,18 @@ def _fp16(w: torch.Tensor) -> torch.Tensor:
     return w.half()
 
 
+_NOTED_KINDS: set[tuple[str, ...]] = set()
+
+
+def _note_gpu_layout(kinds: tuple[str, ...]) -> None:
+    """Say once per pair of types that --expert-compute cpu leaves experts of these GGUF types to the GPU path (the
+    exact GPU kernel reads them as tiles or planes, so the CPU cannot share their host copy)."""
+    if kinds not in _NOTED_KINDS:
+        _NOTED_KINDS.add(kinds)
+        print(f"seventy: --expert-compute cpu: the {'/'.join(kinds)} experts stay on the GPU path (the GPU reads "
+              "them from host memory over PCIe)", flush=True)
+
+
 def gguf_expert_kinds(ckpt, prefix: str) -> dict[str, str] | None:
     """{"w1": type, "w2": type} of a GGUF checkpoint's routed experts of a MoE sublayer when one of them is not
     MXFP4, or when they stay GGUF blocks for the CPU experts (cpu_experts.enabled) or MXFP4_GGUF (they then load as
@@ -406,6 +418,8 @@ class LatentMoE(moe.MoE):
             if self.cpu_mode and self._cpu_layout(raws):
                 self._offload_gguf_cpu(hosted, raws)
             else:
+                if self.cpu_mode:
+                    _note_gpu_layout(tuple(kind for _, kind, _ in raws.values()))
                 self.cpu_mode = False
                 self._offload_gguf(hosted, (("w1", "pad"), ("w2", "pad")))
         torch.cuda.empty_cache()

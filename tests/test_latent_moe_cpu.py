@@ -30,7 +30,7 @@ def _pair(kinds, offload, monkeypatch, share=0.0, seed=21):
     return t, ckpt, gpu, cpu
 
 
-@pytest.mark.parametrize("kinds", [("IQ2_XXS", "IQ1_S"), ("MXFP4", "IQ3_S"), ("MXFP4", "MXFP4"), ("Q4_K", "Q6_K")])
+@pytest.mark.parametrize("kinds", [("IQ2_XXS", "IQ1_S"), ("MXFP4", "IQ3_S"), ("MXFP4", "MXFP4"), ("IQ3_XXS", "Q3_K")])
 @pytest.mark.parametrize("offload,share", [(1.0, 0.0), (0.5, 0.0), (1.0, 0.25), (0.5, 0.5)])
 def test_cpu_decode_matches_the_gpu_path(kinds, offload, share, monkeypatch):
     t, ckpt, gpu, cpu = _pair(kinds, offload, monkeypatch, share)
@@ -73,3 +73,13 @@ def test_cpu_decode_counts_every_pick(monkeypatch):
     cpu(r, f)
     torch.cuda.synchronize()
     assert int(cpu.cache.uses.sum()) == 5 * SPEC.top_k
+
+
+def test_tiled_types_stay_on_the_gpu_path(monkeypatch, capsys):
+    t, ckpt = _layer({"w1": "Q4_K", "w2": "Q6_K"}, 22)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    monkeypatch.setattr(lm, "_NOTED_KINDS", set())
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    assert layer.cpu is None and "Q4_K/Q6_K experts stay on the GPU path" in capsys.readouterr().out
+    r, f = (x.cuda() for x in _inputs(3, 7))
+    _close(layer(r, f), _reference(t, ckpt, r.cpu(), f.cpu()))
