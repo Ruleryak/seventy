@@ -332,6 +332,9 @@ class Family:
     prefill_banks: bool = True
     """True when the family's model keeps two GPU banks of one layer's offloaded experts for prefill steps
     (moe.link_prefill_stage), which the memory model counts with --expert-offload."""
+    expert_pool: int = 8
+    """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
+    --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""
 
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload

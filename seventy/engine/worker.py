@@ -36,7 +36,7 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
-    moe.EXPERT_POOL = memory.expert_pool()
+    moe.EXPERT_POOL = memory.expert_pool(cfg)
     moe.EXPERT_COUNT = bool(expert_profile)
     moe.EXPERT_PROFILE = None
     if expert_offload > 0:
