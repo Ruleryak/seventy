@@ -86,6 +86,9 @@
   | `SEVENTY_TEST_IMAGE` | none: the image tests of Mistral 5 Nano and Inkling 2 use a synthetic image; set an image file |
   | `SEVENTY_TEST_MINICPM5_MODEL` | `openbmb/MiniCPM5-15B-A2.5B` |
   | `SEVENTY_TEST_DSPARK` | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
+  | `SEVENTY_TEST_DSPARK_GGUF` | none: set a folder with `MiniCPM5-15B-A2.5B-DSpark.gguf` of `openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF` |
+  | `SEVENTY_TEST_INKLING_DSPARK_GGUF` | none: set a folder with `dspark/dspark-Inkling-2-Mini-BF16.gguf` of `unsloth/Inkling-2-Mini-GGUF` |
+  | `SEVENTY_TEST_NANO_M5_DIR` | none: set a folder with a GGUF file of `antirez/mistral-5-nano-gguf` |
 
 - The tests of the Qwen4 chat encoding read the tokenizer of a Qwen4 checkpoint (`Qwen/Qwen4-35B-A3B` or
   `Qwen/Qwen4-35B-A3B-FP8` in the Hugging Face cache, or the folder in `SEVENTY_TEST_QWEN4_MODEL`):

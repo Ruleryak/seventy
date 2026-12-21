@@ -37,6 +37,8 @@ environment of the [quickstart](../README.md#quickstart).
 | Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: routed experts MXFP4; attention, indexer, shared experts and dense FFN layers BF16 with one scale per 32 values for FP8 E4M3 (FP8 on the GPUs); the rest BF16; 63 GB, with its MTP layer and its vision encoder; 3 or 4 GPUs of 32 GB |
 | Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: routed experts MXFP4, the rest Q8_0 (53.4 GB), the MTP layer in a separate file (3.5 GB), the vision projector Q8_0 (1.8 GB); 3 or 4 GPUs of 32 GB |
 | Mistral 5 Nano | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (UD-Q3_K_XL, UD-IQ2_XXS) | GGUF: routed experts MXFP4, K-quants or i-quants by layer, the rest Q8_0, K-quants and BF16 (UD-Q3_K_XL 49.9 GB, UD-IQ2_XXS 26.8 GB), the MTP layer in a separate file (Q8_0, 3.5 GB), the vision projector BF16 (3.4 GB); UD-Q3_K_XL: tested on 3 GPUs of 32 GB, and on 2 with `--expert-offload 0.3`; UD-IQ2_XXS: tested on 2, 3 and 4 |
+| Mistral 5 Nano | `AtomicChat/NemoChonk-Nano-95B-A7B-GGUF` (Q3_K_M) | GGUF: experts Q3_K and Q4_K, the rest K-quants (47.6 GB), no MTP layer (the panel adds ggml-org's MTP file), the vision projector BF16 (3.4 GB); tested on 3 GPUs of 32 GB |
+| Mistral 5 Nano | `antirez/mistral-5-nano-gguf` (Q8_0-IQ2_XXS-Q2_K) | DwarfStar's GGUF (`mistral5`): experts IQ2_XXS and Q2_K, the rest Q8_0, the MTP layer in the file (36.3 GB); no vision projector in the repository (unsloth's `mmproj-BF16.gguf` works with it); tested on 3 GPUs of 32 GB |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | ModelOpt: routed experts NVFP4 (MXFP8 in layers 20 to 23, FP16 on the GPUs), the rest BF16, the DSpark drafter in `mtp.safetensors`; 21.5 GiB on one GPU; 1 to 4 GPUs |
 | Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` | DFlash2 drafter (BF16, 1.0 GB) |
 | Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0 and BF16; 17.6 GB; the vision projector BF16 (0.64 GB); tested on 1 to 4 GPUs |
@@ -253,7 +255,8 @@ per second with it, 219 without it).
 
 seventy reads the GGUF files of llama.cpp's `nemochonk` architecture: routed experts in MXFP4 (as released), in
 K-quants (Q2_K to Q8_0) or in i-quants (IQ1_S to IQ4_XS), often a different type per layer, as in unsloth's UD files.
-A model split into several files (`-00001-of-0000n.gguf`) is read from all of them.
+A model split into several files (`-00001-of-0000n.gguf`) is read from all of them. It also reads the `mistral5`
+files of DwarfStar (`antirez/mistral-5-nano-gguf`), which keep the layout of the Mistral checkpoint.
 
 Make the model folder:
 
@@ -285,6 +288,28 @@ Make the model folder:
        mmproj-BF16.gguf --local-dir ./nano-gguf
      ```
 
+   - AtomicChat's Q3_K_M build (`./nano-gguf`, 54.5 GB: experts Q3_K and Q4_K, the rest K-quants). It has no MTP
+     layer: take the MTP file of ggml-org's build. Then move the model file to the top of the folder:
+
+     ```bash
+     ~/seventy-env/bin/hf download AtomicChat/NemoChonk-Nano-95B-A7B-GGUF \
+       NemoChonk-Nano-95B-A7B-Preview-Q3_K_M/NemoChonk-Nano-95B-A7B-Preview-Q3_K_M.gguf \
+       mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --local-dir ./nano-gguf
+     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+       mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --local-dir ./nano-gguf
+     mv ./nano-gguf/NemoChonk-Nano-95B-A7B-Preview-Q3_K_M/*.gguf ./nano-gguf/
+     ```
+
+   - antirez's DwarfStar build Q8_0-IQ2_XXS-Q2_K (`./nano-gguf`, 39.6 GB: experts IQ2_XXS and Q2_K, the rest Q8_0,
+     the MTP layer in the model file). Its repository has no vision projector file: unsloth's works with it:
+
+     ```bash
+     ~/seventy-env/bin/hf download antirez/mistral-5-nano-gguf \
+       NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf --local-dir ./nano-gguf
+     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
+       --local-dir ./nano-gguf
+     ```
+
    For text only, leave out the vision projector file (`mmproj-*.gguf`).
 
 2. Download the tokenizer file of the Mistral checkpoint into the same folder:
@@ -313,6 +338,8 @@ tokens per second of all streams together; llama.cpp (sm_70 build, `-fa on -np 8
 | ggml-org MXFP4 | 53.4 GB | 1,683,152 | 288 / 768 / 1,150 | 56 / 138 / 170 |
 | unsloth UD-Q3_K_XL | 49.9 GB | 1,841,840 | 230 / 639 / 977 | 61 / 105 / 173 |
 | unsloth UD-IQ2_XXS | 26.8 GB | 3,163,456 | 242 / 651 / 946 | 60 / 94 / 158 |
+| AtomicChat Q3_K_M | 47.6 GB | 1,969,776 | 241 / 643 / 911 | 64 / 105 / 158 |
+| antirez Q8_0-IQ2_XXS-Q2_K | 36.3 GB | 2,986,896 | 234 / 650 / 894 | 55 / 101 / 183 |
 
 On 2 GPUs, UD-IQ2_XXS holds 2,299,312 KV tokens per GPU (with MTP and images) and decodes 211 / 590 / 781 tokens
 per second; on 4 GPUs, 3,646,640 KV tokens per GPU and 271 / 762 / 1,113 tokens per second. UD-Q3_K_XL runs on 2
@@ -322,8 +349,12 @@ tokens per second.
 The i-quant experts read fewer bytes than MXFP4, but their decoding takes more GPU work, so the requantized builds
 decode about 15 to 20 % slower than ggml-org's MXFP4 build. seventy computes the products of the dequantized values
 exactly (FP16 activations, FP32 sums). Against llama.cpp on the same file (which rounds the activations to 8 bits),
-seventy picks llama.cpp's greedy token at 161 of 163 positions with either unsloth build (the median difference of
-the log-probabilities of llama.cpp's three best tokens: 0.03 to 0.04).
+seventy picks llama.cpp's greedy token at 161 of 163 positions with either unsloth build, and at 159 of 163 with
+AtomicChat's Q3_K_M (the median difference of the log-probabilities of llama.cpp's three best tokens: 0.03 to 0.04).
+AtomicChat's build has no MTP layer: the panel adds the MTP file of ggml-org's build (tested: 41 % of the drafts
+accepted, 2.25 tokens per step). llama.cpp does not read antirez's DwarfStar file; its llama.cpp column is a copy of
+the same blocks in the `nemochonk` layout. Against it, seventy picks llama.cpp's greedy token at 159 of 163 positions
+(median difference 0.05); its MTP layer accepts 42 % of the drafts (2.27 tokens per step).
 
 You can run each download again: `hf download` skips the files that it has. Put one model in a folder: the engine
 reads the first model file of the folder. Without the vision projector file, the KV cache of each GPU holds about
@@ -342,6 +373,14 @@ to the KV cache. Images are tested on 1, 2 and 4 GPUs, with and without the DFla
 (`--draft-model mtp`) drafts 2 tokens per step by default (`--mtp-tokens` 1 to 7); with more, its later drafts are
 seldom accepted and each verify row reads more experts. When the DFlash2 drafter is downloaded, the panel selects
 it; else it selects the DSpark drafter.
+
+In a GGUF folder, the DSpark drafter is a GGUF file beside the model file (`--draft-model mtp`). The panel's download
+of an unsloth build adds `dspark-Inkling-2-Mini-Q8_0.gguf`. seventy reads the two layouts of unsloth's drafter files:
+the mainline layout of llama.cpp (`dspark-Inkling-2-Mini-Q8_0.gguf`, and
+`dspark/dspark-Inkling-2-Mini-BF16-mainline.gguf_file` renamed to `.gguf`), whose Markov head is folded with the
+head of the original model, and unsloth's own layout
+(`dspark/dspark-Inkling-2-Mini-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0_Old.gguf`). The BF16 file of unsloth's layout
+holds the values of `mtp.safetensors` bit for bit, so it drafts the same tokens.
 
 On one GPU, the DFlash2 drafter makes one stream faster. At 4 or more streams, its verify steps give fewer tokens per
 second than plain decode steps, so the engine takes plain steps there by itself ([plain steps](ADVANCED.md#plain-steps))
@@ -558,8 +597,8 @@ on the GPUs.
   drafter files (`dflash-*.gguf`).
 - Mistral 5 Nano: images, no videos (tested on 3 and 4 GPUs). seventy reads the GGUF builds of llama.cpp's
   `nemochonk` architecture, with experts in any GGUF block format that it reads (engine runs: ggml-org's MXFP4 and
-  unsloth's UD-Q3_K_XL and UD-IQ2_XXS). It does not read the `mistral5` GGUF files of two llama.cpp forks (the
-  `mrfakename`, `danil-van` and `antirez` repositories). Its contexts are tested up to 917,000 tokens.
+  unsloth's UD-Q3_K_XL and UD-IQ2_XXS, AtomicChat's Q3_K_M), and the `mistral5` files of DwarfStar (engine run:
+  antirez's Q8_0-IQ2_XXS-Q2_K). Its contexts are tested up to 917,000 tokens.
 - Inkling 2 Mini: images, no videos (tested on 1 to 4 GPUs). The GGUF files are tested with images on 1 to 4 GPUs
   (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 2, 3 and 4, both with unsloth's vision projector file;
   ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M is tested on 1 GPU.
