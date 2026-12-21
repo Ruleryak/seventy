@@ -42,6 +42,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | ModelOpt: routed experts NVFP4 (MXFP8 in layers 20 to 23, FP16 on the GPUs), the rest BF16, the DSpark drafter in `mtp.safetensors`; 21.5 GiB on one GPU; 1 to 4 GPUs |
 | Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` | DFlash2 drafter (BF16, 1.0 GB) |
 | Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0 and BF16; 17.6 GB; the vision projector BF16 (0.64 GB); tested on 1 to 4 GPUs |
+| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_M, UD-Q8_K_XL) | GGUF: experts in i-quants, K-quants, NVFP4 or Q8_0 with unsloth's per-expert factors; 7.8 to 22.9 GB; each tested on 1 GPU with images and the DFlash2 drafter (UD-Q8_K_XL: a KV cache of 63,680 tokens on one 32 GB GPU) |
 | Inkling 2 Mini | `ggml-org/Inkling-2-Mini-GGUF` (NVFP4) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0; 17.6 GB; tested on 1 and 2 GPUs (with unsloth's vision projector file, and on 2 with its own) |
 | Inkling 2 Mini | `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF: Q4_K, Q5_0, Q6_K and Q8_0; tested on 1 GPU |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | BF16, 30 GB; 2 to 4 GPUs of 32 GB |
@@ -380,7 +381,11 @@ the mainline layout of llama.cpp (`dspark-Inkling-2-Mini-Q8_0.gguf`, and
 `dspark/dspark-Inkling-2-Mini-BF16-mainline.gguf_file` renamed to `.gguf`), whose Markov head is folded with the
 head of the original model, and unsloth's own layout
 (`dspark/dspark-Inkling-2-Mini-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0_Old.gguf`). The BF16 file of unsloth's layout
-holds the values of `mtp.safetensors` bit for bit, so it drafts the same tokens.
+holds the values of `mtp.safetensors` bit for bit, so it drafts the same tokens. Inkling 2 Mini's replies are not
+bit-repeatable from run to run, so engine runs give the same acceptance within that spread (6 greedy chat requests, 2
+drafts per step): on the NVFP4 checkpoint, 57.0 % and 56.6 % of the drafts accepted in two runs with
+`mtp.safetensors`, 57.7 % with unsloth's BF16 file, 55.9 % with the mainline Q8_0 file; on unsloth's UD-Q4_K_XL,
+57.6 % to 57.8 % with each of the three files.
 
 On one GPU, the DFlash2 drafter makes one stream faster. At 4 or more streams, its verify steps give fewer tokens per
 second than plain decode steps, so the engine takes plain steps there by itself ([plain steps](ADVANCED.md#plain-steps))
@@ -462,7 +467,9 @@ them as pay off at the current speed of the GPUs: 2, 3, 4, 6 or 8 rows per seque
 (tested with Q4_K_M and Q8_0).
 `openbmb/MiniCPM5-2B-DSpark` is the drafter of MiniCPM5-2B. seventy also reads OpenBMB's GGUF files of the two
 drafters (`openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF`, `openbmb/MiniCPM5-2B-DSpark-GGUF`): give the folder of the GGUF
-file to `--draft-model`. They hold the same BF16 values.
+file to `--draft-model`. They hold the same BF16 values. With all 8 rows verified and no plain steps
+(`SEVENTY_SPEC_ADAPTIVE=0 SEVENTY_SPEC_PLAIN=0`), the GGUF and the safetensors drafter give the same replies and the
+same drafts, accepted drafts and steps on each of 6 greedy chat requests (GGUF Q8_0 targets, 15B and 2B).
 
 ### The GGUF model of MiniCPM5 without the panel
 
@@ -601,7 +608,8 @@ on the GPUs.
   antirez's Q8_0-IQ2_XXS-Q2_K). Its contexts are tested up to 917,000 tokens.
 - Inkling 2 Mini: images, no videos (tested on 1 to 4 GPUs). The GGUF files are tested with images on 1 to 4 GPUs
   (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 2, 3 and 4, both with unsloth's vision projector file;
-  ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M is tested on 1 GPU.
+  ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M and every other UD file of unsloth
+  (IQ1_S to Q8_K_XL) are tested on 1 GPU.
 - seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
   `mixed-precision` format (NVFP4 experts with FP8 attention).
 - MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
