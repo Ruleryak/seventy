@@ -338,7 +338,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             if calls and reason == "stop":
                 reason = "tool_calls"
             message = {"role": "assistant", "content": content if (content or not calls) else None}
-            if thinking:
+            if thinking or reasoning:
                 message["reasoning_content"] = message["reasoning"] = reasoning
             if calls:
                 message["tool_calls"] = [{"id": c.id, "type": "function",

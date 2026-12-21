@@ -1081,3 +1081,51 @@ SEVENTY_API int seventy_moe_mma_wide(void *out, const void *x, int row_div, cons
                                      const int32_t *slot_count, const int32_t *num_slots, int max_slots,
                                      const float *pair_weight, int compact, int act, float clamp, int scale_group,
                                      cudaStream_t stream);
+
+/*
+ * seventy_dsa_select_sampled (csrc/dsa_prefill.cu): the selection of seventy_dsa_select for long prefill steps,
+ * without the scores of all keys: the scores of a 1/16 sample of the positions give each row a threshold, one pass
+ * over all keys keeps the keys at or above it (at most cap per row, uint32 pairs (order key, position)), and the top
+ * of those become the row. A row with fewer than top or more than cap candidates gets failed[row] = 1 (failed[rows]
+ * counts them; the kernel zeroes failed first) and keeps its sel row: select it again with seventy_dsa_select.
+ * sample_keys uint32 [rows, sample_ld] (sample_ld >= longest / 16 + 2), thr uint32 [rows], counts int32 [rows],
+ * cand [rows, cap] pairs, failed int32 [rows + 1]; none needs an initial value. longest: the most keys that a row of
+ * the call sees. The other arguments are those of seventy_dsa_select (max_rows_per_seq: any count of groups).
+ */
+SEVENTY_API int seventy_dsa_select_sampled(int *sel, int width, uint32_t *sample_keys, int64_t sample_ld,
+                                           uint32_t *thr, int *counts, void *cand, int cap, int *failed,
+                                           const void *q, const float *w, const void *idx_k, const float *idx_s,
+                                           const int *block_tables, int table_width, const int *query_start,
+                                           const int *context_lens, int num_seqs, int max_rows_per_seq, int longest,
+                                           int row0, int rows, int top, int block_size, cudaStream_t stream);
+
+/*
+ * seventy_dsa_attention_narrow (csrc/dsa_prefill.cu): seventy_dsa_attention with one split per row for hq <= 8 query
+ * heads (width <= 4096), bitwise the same output, with less shared memory and no work for empty heads.
+ */
+SEVENTY_API int seventy_dsa_attention_narrow(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                             const float *k_scale, const float *v_scale, const int *sel, int width,
+                                             const int *block_tables, int table_width, const int *query_start,
+                                             int num_seqs, int row0, int rows, int block_size, int hq, float scale,
+                                             cudaStream_t stream);
+
+/*
+ * Prefill attention for heads of 128 values (csrc/attention_hd_prefill.cu): q FP16 [tokens, hq, 128], the paged
+ * caches [blocks, block_size, hkv, 128] (kv_type 1: INT8 with FP32 scales [blocks, block_size, hkv]; 0: FP16), causal
+ * over each sequence's context_lens[s] cached keys and its own new tokens. tiles: int32 [num_tiles, 2] = (sequence,
+ * first new token) of every 128-token query tile. out FP16 [tokens, hq * 128] = attention, times sigmoid(gate) when
+ * gate is not null (gate[t * gate_ld + h * gate_head_stride + d], FP16, even strides); sink (FP16
+ * sink[t * sink_ld + h], or null) is one more logit per row with a zero value vector, not scaled. rel (FP32
+ * [tokens, hq, 16], or null) and proj_t (FP32 [extent, 16]) add the relative bias rel[t, h] . proj_t[d] to the scaled
+ * score of distance d = p_t - p_j < extent. splits > 1 splits the keys of each query tile and needs a workspace of
+ * seventy_prefill_hd128_workspace bytes.
+ */
+SEVENTY_API int64_t seventy_prefill_hd128_workspace(int tokens, int hq, int splits);
+SEVENTY_API int seventy_prefill_hd128(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                      const float *k_scale, const float *v_scale, int kv_type, const void *gate,
+                                      int gate_ld, int gate_head_stride, const void *sink, int sink_ld,
+                                      const int *tiles, int num_tiles, const int *block_tables, int table_width,
+                                      const int *query_start, const int *context_lens, int tokens, int block_size,
+                                      int hq, int hkv, float scale, const float *rel, const float *proj_t,
+                                      int extent, int splits, void *workspace, int64_t workspace_bytes,
+                                      cudaStream_t stream);

@@ -243,7 +243,8 @@ def test_prefix_cache_entries_are_counted_as_in_the_engine():
 
 def test_default_cache_entries_shrink_when_memory_is_tight():
     """With the host tier, the default entries take at most a tenth of the room for the KV cache and the states, and
-    never fewer than one per stream; a number set by hand and a setup without the host tier keep theirs."""
+    never fewer than one per stream while those take at most a quarter of the room; a number set by hand and a setup
+    without the host tier keep theirs."""
     gib, slot = 2**30, 72 << 20
     assert memory.prefix_entries(8, True, 0, 5 * gib, slot, True) == 8
     assert memory.prefix_entries(8, True, 0, 12 * gib, slot, True) == 17
@@ -262,8 +263,19 @@ def test_default_cache_entries_fit_the_kv_cache_without_the_host_tier():
     assert memory.prefix_entries(8, True, 0, 3 * gib, slot, False, floor) == 5
     assert memory.prefix_entries(8, True, 0, 2 * gib, slot, False, floor) == 0
     assert memory.prefix_entries(8, True, 0, 12 * gib, slot, False, floor) == 24
-    assert memory.prefix_entries(8, True, 0, 3 * gib, slot, True, floor) == 5
+    assert memory.prefix_entries(8, True, 0, 3 * gib, slot, True, floor) == 3
     assert memory.prefix_entries(8, True, 30, 3 * gib, slot, False, floor) == 30
+
+
+def test_default_cache_entries_leave_the_kv_cache_room_on_small_gpus():
+    """Inkling 2 Mini UD-Q4_K_XL with DFlash2 on two 16 GB V100s (1.6 GiB of room, 95 MB per state slot, 8 streams,
+    host tier on): one entry per stream left 5,648 KV tokens in 2.0.1; the default now keeps the entries that fit a
+    quarter of the room. A room of 4 GiB keeps one per stream, a large room three."""
+    room, slot = int(1.615 * 2**30), 95 * 10**6
+    assert memory.prefix_entries(8, True, 0, room, slot, True, 64 * 4096) == 4
+    assert memory.prefix_entries(8, True, 0, room // 4, slot, True, 64 * 4096) == 0
+    assert memory.prefix_entries(8, True, 0, 4 << 30, slot, True, 64 * 4096) == 8
+    assert memory.prefix_entries(8, True, 0, 20 * room, slot, True, 64 * 4096) == 24
 
 
 @pytest.mark.model
@@ -821,7 +833,8 @@ def test_recommended_models_are_found_installed(tmp_path):
     assert not any(r["installed"] for r in rec.values() if r["drafter"])
     assert {r["key"] for r in models.RECOMMENDED} == {"27b", "35b-a3b", "35b-a3b-q4", "qwen4-35b-a3b-nvfp4",
                                                       "qwen4-35b-a3b", "flash-next", "flash-next-coder", "nano",
-                                                      "nano-mxfp4", "inkling-2-mini", "inkling-2-mini-q4",
+                                                      "nano-mxfp4", "nano-ud-q3", "nano-ud-iq2", "inkling-2-mini",
+                                                      "inkling-2-mini-q4",
                                                       "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "minicpm5-15b",
                                                       "minicpm5-15b-q8", "minicpm5-15b-q4", "minicpm5-2b-q8",
                                                       "minicpm5-1b-q8"}
@@ -854,6 +867,20 @@ def test_gguf_gpu_bytes_counts_the_blocks_that_stay_on_the_gpu():
     assert gpu == 32 * 144 + 64 * 8 * 34 + 64 * 8 * 34 + 2 * 256 + 100 * 210
     tied, tied_host = q([("token_embd.weight", (256, 100), "Q8_0")])
     assert (tied, tied_host) == (100 * 8 * 34, 100 * 8 * 34)
+
+
+def test_gguf_gpu_bytes_of_inkling_count_the_embedding_and_the_head_in_fp16():
+    """Inkling 2 keeps the embedding table and the output head of a GGUF file in FP16 on the GPU (unsloth's
+    UD-Q4_K_XL: the engine's weights were 1.6 GiB over the estimate of the blocks). Other families keep a
+    block-quantized embedding table in host memory and the head in its blocks."""
+    tensors = [("blk.0.ffn_up_exps.weight", (256, 8, 4), "Q4_K"), ("token_embd.weight", (256, 100), "Q8_0"),
+               ("output.weight", (256, 100), "Q8_0")]
+    gpu, host = memory.gguf_gpu_bytes(tensors, fp16_tables=True)
+    assert (gpu, host) == (32 * 144 + 2 * (2 * 256 * 100), 0)
+    tied, _ = memory.gguf_gpu_bytes(tensors[:2], fp16_tables=True)
+    assert tied == 32 * 144 + 2 * (2 * 256 * 100)
+    assert memory.gguf_tables_on_gpu("inkling2_loop")
+    assert not any(memory.gguf_tables_on_gpu(a) for a in ("minicpm5_moe", "llama", "qwen35moe", "nemochonk", None))
 
 
 def test_expert_profile_check_takes_only_a_profile_of_the_model_or_a_new_file(moe_model_path, model_path, tmp_path):

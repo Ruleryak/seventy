@@ -104,7 +104,7 @@ These steps test a release wheel on a machine. The wheel and the tests must come
    ```
    uv venv --python 3.12 ~/seventy-test-env &&
    uv pip install --python ~/seventy-test-env --torch-backend=cu129 \
-     "seventy[test,reference] @ https://github.com/Ruleryak/seventy/releases/download/v2.0.0/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl"
+     "seventy[test,reference] @ https://github.com/Ruleryak/seventy/releases/download/v2.0.1/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
    ```
 
    From a wheel file:
@@ -112,13 +112,13 @@ These steps test a release wheel on a machine. The wheel and the tests must come
    ```
    uv venv --python 3.12 ~/seventy-test-env &&
    uv pip install --python ~/seventy-test-env --torch-backend=cu129 \
-     "seventy[test,reference] @ file:///path/to/seventy-2.0.0-py3-none-manylinux_2_28_x86_64.whl"
+     "seventy[test,reference] @ file:///path/to/seventy-2.0.1-py3-none-manylinux_2_28_x86_64.whl"
    ```
 
 2. Get the tests of the same release:
 
    ```
-   git clone --depth 1 --branch v2.0.0 https://github.com/Ruleryak/seventy.git seventy-src
+   git clone --depth 1 --branch v2.0.1 https://github.com/Ruleryak/seventy.git seventy-src
    ```
 
 3. Install `objdump` for the tests of the kernel library. It is in the binutils package. On Ubuntu or Debian:
@@ -234,6 +234,8 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_VERIFY_SPLITD_CONTEXT` | a number of tokens | Verify attention on the split-D kernel from this many cached keys, whatever the rows per KV head |
 | `SEVENTY_VERIFY_ATTN` | `wmma` | Verify attention on the WMMA kernel |
 | `SEVENTY_HD_DECODE` | `block` | Attention for heads of 128 (MiniCPM5, dense Llama models) on INT8 caches: decode and verify steps on `decode_i8_hd_kernel` (not on the warp kernel up to 16 rows per KV head, or on the verify kernel above 32 rows) |
+| `SEVENTY_HD_PREFILL` | `wmma` | Prefill attention for heads of 128 (MiniCPM5, dense Llama models) on the earlier WMMA kernel (64-token tiles, one block per tile and head) |
+| `SEVENTY_INKLING_PREFILL` | `group` | Inkling 2 global layers in prefill steps attend in groups of 21 tokens (not on the head-128 prefill kernel) |
 | `SEVENTY_VISION_ATTN` | `sdpa` | The vision towers of Mistral 5 Nano and Inkling 2 attend with PyTorch's SDPA (not the kernel of `csrc/dense_attention.cu`) |
 | `SEVENTY_AR` | `home` | All-reduce and norm where the home rank of a row also takes the norm |
 | `SEVENTY_AR` | `flags` | All-reduce on the flag protocol |
@@ -279,6 +281,8 @@ engine or for the tests. Without the variable, the default path runs.
 | `SEVENTY_MTP_HEAD` | `fp16` | MTP drafters: the drafts read the FP16 output head (not its NVFP4 copy) |
 | `SEVENTY_MXFP4_SCALES` | `0` | Mistral 5 Nano: the MXFP4 experts keep one scale per 16 values (3.54 MB instead of 3.34 MB per expert) |
 | `SEVENTY_DSA_SCORE_BLOCKS` | a number | Mistral 5 Nano: score blocks per SM of the sparse-attention select step (default `0`: as many as fit) |
+| `SEVENTY_DSA_SAMPLED` | `0` | Mistral 5 Nano: prefill selects the sparse-attention keys from the scores of all keys (not with the sampled threshold of `csrc/dsa_prefill.cu`; the same keys) |
+| `SEVENTY_DSA_NARROW` | `0` | Mistral 5 Nano: prefill sparse attention with up to 8 heads per GPU on the general kernel (not the narrow kernel of `csrc/dsa_prefill.cu`; the same output) |
 | `SEVENTY_INKLING_LOCAL_KV` | `kv` | Inkling 2: the rings of the local layers in the engine's KV format (not FP16) |
 | `SEVENTY_INKLING_DRAFT_WINDOW` | a number of tokens | Inkling 2: the positions that the global layer of the DSpark drafter reads (default 4096) |
 | `SEVENTY_MINICPM5_PACK_DENSE` | `0` | MiniCPM5: the dense FP16 weights of BF16 checkpoints on cuBLAS (not on the dense GEMM kernel) |
@@ -308,8 +312,8 @@ four runs of each cell, with the four tasks and the fixed sampling seeds of the 
 model's own sampling settings; about an hour on 4 GPUs):
 
 ```
-.venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.0 --key 27b \
-  --out bench/results/2.0.0-27b.json
+.venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.1 --key 27b \
+  --out bench/results/2.0.1-27b.json
 ```
 
 To measure longer contexts too, give the context lengths. The sweep does not measure a cell whose streams do not fit
@@ -318,7 +322,7 @@ under `omitted`. The charts extend the context axis past 256K when a context is 
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --contexts 2000,32000,100000,128000,192000,256000 \
-  --release 2.0.0 --key 27b --out bench/results/2.0.0-27b.json
+  --release 2.0.1 --key 27b --out bench/results/2.0.1-27b.json
 ```
 
 To make the README charts again (light and dark) from the newest results file of each model:

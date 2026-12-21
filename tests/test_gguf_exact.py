@@ -12,7 +12,8 @@ from seventy import gguf
 from seventy.ops import kernels_available
 
 GPU = torch.cuda.is_available() and kernels_available()
-EXACT = ["Q4_K", "Q5_K", "Q6_K", "Q8_0", "IQ4_NL", "IQ4_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0", "MXFP4"]
+EXACT = ["Q4_K", "Q5_K", "Q6_K", "Q8_0", "IQ4_NL", "IQ4_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0", "MXFP4", "Q2_K", "Q3_K",
+         "IQ2_XXS", "IQ2_XS", "IQ1_S", "IQ1_M", "Q5_0"]
 PLANAR = ["Q6_K", "Q8_0", "IQ4_NL", "Q2_0"]
 TILED = ["Q4_K", "Q5_K", "Q6_K"]
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")]

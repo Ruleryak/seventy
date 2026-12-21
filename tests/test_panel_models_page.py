@@ -63,6 +63,21 @@ def test_every_catalog_entry_has_a_tab_a_model_and_a_label():
     assert {r["model"] for r in models.RECOMMENDED_DRAFTERS} <= {r["model"] for r in models.RECOMMENDED}
 
 
+def test_every_recommended_build_has_shipped_facts():
+    """Every recommended build has GPU columns before a download (the facts of catalog_facts.json, made by
+    make_catalog_facts.py; MiniCPM5-2B, Qwen3.6-35B-A3B and Flash-Next had none and showed "not known before a
+    check"). On four 32 GB GPUs each GGUF build of Inkling 2 Mini and MiniCPM5 fits one GPU (tight: less than the
+    full context), Flash-Next NVFP4 needs 3, and its Coder GGUF fits one GPU."""
+    for r in models.RECOMMENDED:
+        rows = models.catalog_rows(r, 32 << 30, 4)
+        assert rows is not None, r["key"]
+        if r["tab"] in ("inkling", "minicpm5") and r["variant"]:
+            assert rows[0]["state"] in ("yes", "tight"), (r["key"], rows[0])
+    by_key = {r["key"]: models.catalog_rows(r, 32 << 30, 4) for r in models.RECOMMENDED}
+    assert [x["state"] for x in by_key["flash-next"]][:2] == ["no", "no"] and by_key["flash-next"][2]["state"] != "no"
+    assert by_key["flash-next-coder"][0]["state"] in ("yes", "tight", "ram")
+
+
 def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_entry(monkeypatch, tmp_path):
     """openbmb's MiniCPM5-2B GGUF card names no base model: the check reads the configuration of the base model
     that its catalog entry names."""
@@ -98,6 +113,53 @@ def test_a_gguf_repository_without_a_base_model_takes_the_base_of_its_catalog_en
     assert not any("base model" in r for r in info.reasons)
 
 
+def test_a_gguf_repository_of_a_dspark_drafter_is_checked_as_a_drafter(monkeypatch):
+    """openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF holds one DSpark drafter file and no model variant: the check reads the
+    header of that file only and gives a DSpark drafter (gguf_drafter.config_from); a drafter that seventy does not
+    read (Inkling's, with a Markov context) is not ok, with the reason."""
+    import huggingface_hub
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            names = ["MiniCPM5-15B-A2.5B-DSpark.gguf", "README.md"]
+            return type("I", (), {"siblings": [type("S", (), {"rfilename": n, "size": 10})() for n in names],
+                                  "card_data": None})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            raise FileNotFoundError(path)
+
+    a = "dflash."
+    meta = {"general.architecture": "dflash", a + "block_count": 5, a + "embedding_length": 2048,
+            a + "feed_forward_length": 8192, a + "attention.head_count": 32, a + "attention.head_count_kv": 2,
+            a + "attention.key_length": 128, a + "rope.freq_base": 5000000.0,
+            a + "attention.layer_norm_rms_epsilon": 1e-06, a + "block_size": 7, a + "target_layers": [2, 8, 14, 20, 26],
+            a + "has_confidence_head": True, "tokenizer.ggml.mask_token_id": 5}
+    tensors = [("markov_w1.weight", (256, 130560), "BF16"), ("conf_proj.weight", (2304, 1), "BF16")]
+    read = []
+
+    def headers(fs, paths, tell):
+        read.extend(paths)
+        return {p: (meta, tensors) for p in paths}
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "_remote_headers", headers)
+    info = models.check_remote("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
+    assert read == ["openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/MiniCPM5-15B-A2.5B-DSpark.gguf"]
+    assert info.ok and info.kind == "drafter" and info.details["method"] == "DSpark"
+    assert info.details["drafts"] == 7 and info.details["target_layers"] == [1, 7, 13, 19, 25]
+    meta[a + "has_markov_context"] = True
+    other = models.check_remote("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
+    assert not other.ok and any("mtp" in r for r in other.reasons)
+
+
 def test_the_default_drafter_follows_the_family_order_and_the_paired_models():
     """MTP first for a family that lists it first; a DSpark drafter that fits a MiniCPM5 model; a drafter with
     default_with is the default only for the models that it names; no drafter: None."""
@@ -120,8 +182,9 @@ def test_the_default_drafter_follows_the_family_order_and_the_paired_models():
 
 
 def test_the_plan_of_each_gpu_count(cache, tmp_path):
-    """MiniCPM5 BF16: one GPU holds less than one full request, two hold several; Inkling does not split over 3
-    GPUs; Nano does not fit one GPU; the rows go up to the machine's GPU count."""
+    """MiniCPM5 BF16: one GPU holds less than one full request, two hold several; Inkling splits over 1 to 4 GPUs
+    (on 3 its 8 KV heads split 3, 3 and 2), with more KV tokens on more GPUs; Nano does not fit one GPU; the rows go
+    up to the machine's GPU count."""
     cpm, inkling, nano = skeleton(MINICPM5, cache), skeleton(INKLING, cache), skeleton(NANO, cache)
     inv = fake_inventory()
     rows = planner.count_plans(str(cpm), None, inv)
@@ -130,7 +193,8 @@ def test_the_plan_of_each_gpu_count(cache, tmp_path):
     assert rows[1]["state"] == "yes" and rows[1]["tokens"] > rows[1]["max_len"] and rows[1]["source"] == "estimate"
     assert rows[3]["tokens"] > rows[1]["tokens"]
     split = planner.count_plans(str(inkling), None, inv)
-    assert split[2]["state"] == "split" and "3 GPUs" in split[2]["note"]
+    assert [r["state"] for r in split][1:] == ["yes"] * 3
+    assert split[1]["tokens"] < split[2]["tokens"] < split[3]["tokens"]
     no = planner.count_plans(str(nano), "mtp", fake_inventory(2))
     assert len(no) == 2 and no[0]["state"] == "no" and "no room" in no[0]["note"]
     assert planner.count_plans(str(tmp_path / "none"), None, inv)[0]["state"] == "no"
@@ -153,6 +217,24 @@ def test_a_model_whose_experts_can_stay_in_host_memory_shows_the_share_that_fits
     rows = planner.count_plans(str(cpm), None, fake_inventory(1))
     assert rows[0]["state"] == "ram" and rows[0]["offload"] == planner.OFFLOAD_TRIES[0]
     assert "25%" in rows[0]["note"]
+
+
+def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
+    """A recommended build with routed_size that four 16 GB V100s do not hold without offload (Mistral 5 Nano: it
+    ran on boxP with --expert-offload 0.25, 150,016 KV tokens with the GGUF build) is "ram" with the first share that
+    fits; on 32 GB GPUs, 2 GPUs take the first share (with its vision tower, as the README says) and 3 or 4 none, and
+    a build without routed_size stays "no"."""
+    gpu16, gpu32 = 17179869184, 34359738368
+    nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO)
+    rows = models.catalog_rows(nano, gpu16, 4)
+    assert [r["state"] for r in rows] == ["no", "no", "ram", "ram"]
+    assert rows[3]["offload"] == planner.OFFLOAD_TRIES[0] and rows[3]["tokens"] > 50_000
+    assert "25% of the experts in host memory" in rows[3]["note"] and rows[3]["source"] == "catalog"
+    assert rows[2]["offload"] == planner.OFFLOAD_TRIES[1]
+    big = models.catalog_rows(nano, gpu32, 4)
+    assert [r["offload"] for r in big] == [0.0, planner.OFFLOAD_TRIES[0], 0.0, 0.0] and big[3]["state"] == "yes"
+    bf16 = next(r for r in models.RECOMMENDED if r["repo"] == MINICPM5 and not r.get("variant"))
+    assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
 
 
 def test_remote_rows_say_why_a_count_does_not_fit():
@@ -294,7 +376,7 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
         assert q4["rows"][0]["source"] == "catalog" and q4["rows"][0]["tokens"] > 1_000_000
         nano = by_key["nano"]
         assert nano["rows"][0]["state"] == "no" and nano["rows"][3]["state"] == "yes"
-        assert by_key["35b-a3b"]["rows"] is None
+        assert by_key["35b-a3b"]["rows"][0]["source"] == "catalog"
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         plans = c.post("/api/models/plans", json={"paths": [path, "/elsewhere"]}).json()
         assert plans[path]["draft_model"].endswith("abc") and "DSpark" in plans[path]["draft_model"]

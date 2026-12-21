@@ -237,6 +237,39 @@ def main() -> None:
     started = None
     counts = [int(x) for x in args.streams.split(",")]
     kv, max_len = info.get("kv_tokens"), info.get("max_model_len")
+
+    def save() -> None:
+        """Write the results measured so far, so that a sweep that stops early keeps its finished cells."""
+        draft = info.get("draft_name") or ("yes" if info.get("draft") else "none")
+        results = {
+            "format": 1,
+            "method": 3,
+            "release": args.release,
+            "key": args.key,
+            "name": args.name or args.release,
+            "note": args.note,
+            "commit": commit() if args.commit is None else args.commit,
+            "date": datetime.datetime.fromtimestamp(started or time.time(), datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%MZ"),
+            "setup": {
+                "gpus": args.gpus or gpus(),
+                "power_limit": args.power_limit or power_limit(),
+                "tensor_parallel": info.get("tensor_parallel"),
+                "model": info.get("model_name") or Path(info.get("model", model)).name,
+                "drafter": draft,
+                "kv_cache": info.get("kv_dtype", ""),
+                "thinking": think,
+                "output_tokens": args.output_tokens,
+                "sampling": info.get("sampling") or "the model's own (generation_config.json)",
+                "prompt": "Python standard library source code",
+            },
+            "decode": [dict(context=c, streams=s, **v) for (c, s), v in sorted(decode.items())],
+            "prefill": [{"context": c, "tokens_per_s": v} for c, v in sorted(prefill.items())],
+        }
+        if omitted:
+            results["omitted"] = omitted
+        write(results, args.out)
+
     for ctx in (int(x) for x in args.contexts.split(",")):
         if max_len and ctx + args.output_tokens + 64 > max_len:
             omitted.append(f"{ctx:,} tokens of context and {args.output_tokens:,} output tokens do not fit in the "
@@ -262,6 +295,7 @@ def main() -> None:
             if ready and ready > warm["t0"] and warm["prompt"]:
                 prefill.setdefault(ctx, []).append(round(warm["prompt"] / (ready - warm["t0"])))
         print(f"context {ctx:>7,}: cold prefill {statistics.mean(prefill.get(ctx, [0])):,.0f} tok/s", flush=True)
+        save()
         for streams in cells:
             for rep in range(args.repeats):
                 run_msgs = [messages(bodies[j], j, args.seed, rep) for j in range(streams)]
@@ -289,36 +323,9 @@ def main() -> None:
                 print(f"context {ctx:>7,} streams {streams} run {rep + 1}: "
                       f"{cell['per_stream'][-1] if rates else 0:6.1f} tok/s per stream, {total_text}, "
                       f"first token {cell['ttft_cached'][-1]:.2f} s", flush=True)
+                save()
 
-    draft = info.get("draft_name") or ("yes" if info.get("draft") else "none")
-    results = {
-        "format": 1,
-        "method": 3,
-        "release": args.release,
-        "key": args.key,
-        "name": args.name or args.release,
-        "note": args.note,
-        "commit": commit() if args.commit is None else args.commit,
-        "date": datetime.datetime.fromtimestamp(started or time.time(), datetime.timezone.utc).strftime(
-            "%Y-%m-%dT%H:%MZ"),
-        "setup": {
-            "gpus": args.gpus or gpus(),
-            "power_limit": args.power_limit or power_limit(),
-            "tensor_parallel": info.get("tensor_parallel"),
-            "model": info.get("model_name") or Path(info.get("model", model)).name,
-            "drafter": draft,
-            "kv_cache": info.get("kv_dtype", ""),
-            "thinking": think,
-            "output_tokens": args.output_tokens,
-            "sampling": info.get("sampling") or "the model's own (generation_config.json)",
-            "prompt": "Python standard library source code",
-        },
-        "decode": [dict(context=c, streams=s, **v) for (c, s), v in sorted(decode.items())],
-        "prefill": [{"context": c, "tokens_per_s": v} for c, v in sorted(prefill.items())],
-    }
-    if omitted:
-        results["omitted"] = omitted
-    write(results, args.out)
+    save()
     print(args.out)
 
 

@@ -471,14 +471,21 @@ The planner and the engine use one memory model. Per GPU:
 - Gated DeltaProduct (`csrc/gdp.cu`, `csrc/gdp_chunk.cu`): 24 heads (keys of 128, values of 64), 3 Householder
   updates per token, a convolution of 4 taps. Decode, verify and commit kernels keep the state FP32
   `[slots, heads, 64, 128]`; prefill runs a chunked scan. The input projection is one FP16 product.
-- Sparse attention (`csrc/dsa.cu`): one KV head of 256 for 16 query heads, the KV cache in the engine's format (INT8 by
-  default, or FP16). The indexer (4 heads of 128, keys in FP8 E4M3 with power-of-two scales) scores the cached tokens;
-  each query row attends to its top 2048. Rows with 2048 or fewer visible tokens attend to all of them. Decode and
-  verify select with a score, collect and finish kernel in one workspace per GPU (sized by the widest block table of the
-  graphs); prefill selects in parts of at most 4,096 rows, with work buffers of at most 512 MiB (`PREFILL_SCORE_BYTES`
-  in `seventy/ops/dsa.py`). On several GPUs, when the longest row of a prefill step sees more than 4,096 keys
-  (`SEVENTY_NANO_SELECT_SPLIT`), each GPU selects the keys for its share of the rows, and one all-gather gives every
-  GPU the selections of all rows. The selection is the same as on one GPU.
+- Sparse attention (`csrc/dsa.cu`, `csrc/dsa_prefill.cu`): one KV head of 256 for 16 query heads, the KV cache in
+  the engine's format (INT8 by default, or FP16). The indexer (4 heads of 128, keys in FP8 E4M3 with power-of-two
+  scales) scores the cached tokens; each query row attends to its top 2048. Rows with 2048 or fewer visible tokens
+  attend to all of them. Decode and verify select with a score, collect and finish kernel in one workspace per GPU
+  (sized by the widest block table of the graphs). Prefill rows that see more than 4,096 keys select with a sampled
+  threshold (`SEVENTY_DSA_SAMPLED`): the scores of 1/16 of the positions give each row a threshold a little below its
+  2048th score, one pass over all keys keeps the keys at or above it, and the top 2048 of those are the selection,
+  the same keys as with the scores of all keys (a row with too few or too many candidates selects again that way).
+  Shorter prefills select in parts of at most 4,096 rows, with work buffers of at most 512 MiB
+  (`PREFILL_SCORE_BYTES` in `seventy/ops/dsa.py`). On several GPUs, when the longest row of a prefill step sees
+  more than 4,096 keys (`SEVENTY_NANO_SELECT_SPLIT`), each GPU selects the keys for its share of the rows, and one
+  all-gather gives every GPU the selections of all rows. The selection is the same as on one GPU. Prefill attention
+  with up to 8 query heads per GPU (every multi-GPU run) takes a narrow kernel (`SEVENTY_DSA_NARROW`): two warps per
+  row, K and V loaded straight into the tensor-core fragments, one head tile; the output is bitwise that of the
+  general kernel.
 - Latent MoE (`seventy/model/latent_moe.py`, `csrc/latent_moe.cu`): the router (sigmoid scores, the top 10 of 512 by
   score plus bias, the picked scores renormalized and times 3.16), the latent down projection (3072 to 768, on every
   GPU), the routed experts (MXFP4 with one E8M0 scale per 32 values, squared ReLU, on the tensor cores), the RMS norm
@@ -494,6 +501,13 @@ The planner and the engine use one memory model. Per GPU:
   and up projections, the indexer key and weight projection) give FP16 directly (`latent_moe.mm_fp16`: cuBLAS with
   FP32 sums, the FP16 reductions of split k turned off for the call). The bits are the same as those of an FP32
   product rounded to FP16.
+- GGUF files (`seventy/gguf_nemochonk.py`): projections stay in their GGUF blocks (Q8_0 on the FP8 block kernel,
+  the other types on the exact GGUF kernel of `csrc/gguf_gemv.cu`), and so does the output head (the MTP drafts
+  use an NVFP4 copy of it). Routed experts of other types than MXFP4 (unsloth's UD files mix MXFP4, K-quants and
+  i-quants by layer and projection) stay as stored and run on the exact GGUF kernel: `gguf_gemv` for steps of up to
+  64 rows (plan slots of 8 pairs), `gguf_moe_gemm` for prefill (slots of 64 pairs), with `relu2_clamp` between the
+  two products. The exact kernel turns each run of 32 values into exact FP16 integers for the tensor cores and
+  applies the scales in FP32; IQ1_S and IQ1_M go in as 8 grid +- 1 with the scale d (2 sc + 1) / 8.
 - Tensor parallel: the Gated DeltaProduct heads, the query heads of the KV head (the KV head and the indexer are on
   every GPU), the shared expert, the dense FFN and the vocabulary are split; the routed experts are expert parallel
   (512 / N per GPU). A block costs one all-reduce, two with an FFN. In steps of up to 64 rows on the peer-to-peer
@@ -507,7 +521,8 @@ The planner and the engine use one memory model. Per GPU:
   and convolution taps in head-major order, the gates from their stored sigmoids, A_log from -exp(A_log), MXFP4
   nibbles). The Q8_0 mixer projections and shared experts keep their blocks and run on the FP8 block kernel
   (`latent_moe.gguf_q8_weight`, `csrc/fp8_block.cu`); other GGUF types run on the GGUF kernels of `Linear`. Only
-  MXFP4 experts are read.
+  one-file builds with MXFP4 experts are read (ggml-org's MXFP4 build); the reader refuses split files and other
+  expert formats, and the panel's Hub check marks those builds as refused (`models.nano_gguf_refused`).
 - API: `seventy/api/mistral_chat.py` and `seventy/api/tekken.py` encode chats as `mistral_common` does (Tekken
   tokenizer, `[MODEL_SETTINGS]` with `reasoning_effort`), and parse the replies (thinking, tool calls). The levels
   and the default come from `tekken.json` (`low`, `high`, `max`; default `high`). The default sampling is the
@@ -543,15 +558,24 @@ The planner and the engine use one memory model. Per GPU:
   FP16 rings add about 90 MB per sequence on one GPU (178 MB instead of 92 MB, a quarter of it per GPU on 4 GPUs) and
   1.8 to 3.4 % to the decode step at 2K tokens of context. A prep kernel applies the clips and convolutions and stores k
   and v; the attention kernels read 8 lanes per 128-byte key row on `mma.m8n8k4` and merge their splits in the kernel
-  (counters). Steps of more than 64 rows per KV head (prefill) run in groups of 21 tokens. The q, k and v projections of
+  (counters). Steps of more than 64 rows per KV head (prefill) run in groups of 21 tokens. On the global layers, prefill
+  steps of more than 21 new tokens per sequence run on the head-128 prefill kernel (`seventy_prefill_hd128`, with the
+  relative bias and the sinks; see [MiniCPM5 and dense Llama models](#minicpm5-and-dense-llama-models)), 14 to 16 %
+  faster at 128K to 243K tokens on 4 GPUs. The q, k and v projections of
   a visit are one GEMM launch (`seventy_dense_gemm_wk_seg`) over one packed weight.
 - MoE (`Inkling2MoE` in `seventy/model/moe.py`): sigmoid router plus bias, top 8 of 128, the picked scores
   renormalized and times 8 (`moe_route_sigmoid_plan`: route and plan in one launch); SiTU-GLU experts on
   `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 stay in FP16 on the GPUs (exact).
-- Tensor parallel (`tp_problems`): the query heads, the KV heads with their taps and convolutions, and the experts
-  split; all-reduce after the output projection and after the MoE. The mixes, gates and hidden-size convolutions run
-  whole on every GPU. The vocabulary is the checkpoint's padded one; the padding rows get -inf logits. 8 KV heads:
-  1, 2 or 4 GPUs.
+  `--expert-offload` moves a share of the experts of the layers whose projections are NVFP4 stacks or GGUF blocks
+  on the exact kernels (`Inkling2MoE.offloadable`) to host memory, as `moe.MoE` does: the expert cache in decode
+  and verify steps, the prefill stage in prefill steps. The stage copies the layers in the visit order of the loop
+  (`PrefillStage` order), so that the turns from layer 17 back to layer 6 find their experts in a bank.
+- Tensor parallel (`tp_problems`): each GPU keeps whole KV heads with their taps and convolutions and computes all
+  their query heads (`split.head_split`), and keeps a part of the experts (`split.balanced`): on 3 GPUs 3, 3 and 2 of
+  the 8 KV heads (9, 9 and 6 query heads) and 43, 43 and 42 of the 128 experts. The cache layout of each GPU has its
+  own KV heads; the memory plan sizes the fullest GPU. All-reduce after the output projection and after the MoE. The
+  mixes, gates and hidden-size convolutions run whole on every GPU. The vocabulary is the checkpoint's padded one; the
+  padding rows get -inf logits. 1 to 4 GPUs.
 - Drafters read the inputs of the visits 5, 23 and 41 and the final normed state (target_layer_ids 5, 23, 41, 48, as
   Mistral's vLLM fork). The DSpark drafter of `mtp.safetensors` (`seventy/model/inkling2_dspark.py`) runs whole on
   every GPU: each GPU gives the top candidates of its part of the head, and an all-gather makes them equal. The
@@ -586,8 +610,8 @@ The planner and the engine use one memory model. Per GPU:
   router and the expert plan in one kernel) and an ungated shared expert (moe_finish with a gate logit whose sigmoid
   is 1.0).
 - Attention for heads of 128 (`csrc/attention_hd.cu`): a prep kernel (RoPE, the KV cache writes), decode kernels for
-  steps of up to 512 query rows per KV head (`DECODE_ROWS`: 32 new tokens for MiniCPM5-15B), and a WMMA prefill
-  kernel (64-token query tiles per head). The decode kernels split the context; a combine kernel merges the splits and
+  steps of up to 512 query rows per KV head (`DECODE_ROWS`: 32 new tokens for MiniCPM5-15B), and a prefill kernel
+  (`csrc/attention_hd_prefill.cu`, below). The decode kernels split the context; a combine kernel merges the splits and
   applies the gate. The decode kernel of a step depends on the query rows per sequence and KV head (row r: new token
   r / group, query head r % group):
   - INT8 caches with blocks of a power of 2 tokens, 8 or more, up to 16 rows (the decode steps of MiniCPM5: 16 query
@@ -603,6 +627,15 @@ The planner and the engine use one memory model. Per GPU:
     One sequence gets about one block per SM in total, row groups included; more sequences get about two blocks per
     SM. In its combine kernel, each warp adds every 4th split.
   - Other caches: `decode_mma_hd_kernel` (4 warps, 64-key tiles).
+  - Prefill (`seventy_prefill_hd128`, `attention_hd.prefill_mma`; INT8 or FP16 caches; optional output gate, sinks
+    and relative bias): one block of 8 warps per 128 new tokens of a sequence, query head and key split. Each warp
+    owns 16 rows. Q and P stay in registers. 64-key tiles are double-buffered in shared memory. INT8 keys and values
+    become exact FP16 integers; the key scale multiplies the score columns and the value scale the P columns.
+    Key splits merge in a combine kernel. At 8,192 new tokens on one GPU (8 query heads, 1 KV head, INT8), it takes
+    19.8 ms at 32K tokens of context and 150.2 ms at 256K (57.8 and 369.6 ms on the earlier WMMA kernel; about 60
+    TFLOPS). Its largest error against FP32 in MiniCPM5's last layer at 128K and 500K is 0.012 (WMMA: 0.45 to 1.37).
+    MiniCPM5-15B-A2.5B BF16 on 4 GPUs: time to the first token 24.6 s at 129K tokens (47.7 s before), 98.3 s at 254K
+    and 354.4 s at 500K.
 
   `SEVENTY_HD_DECODE=block` sends all steps on INT8 caches with blocks of a power of 2 tokens to
   `decode_i8_hd_kernel`. Against it, one stream of MiniCPM5-15B Q4_K_M on one GPU decodes 18 % faster at 32K tokens

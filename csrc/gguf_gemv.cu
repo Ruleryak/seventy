@@ -509,6 +509,64 @@ struct GQ8_0 {
   }
 };
 
+/* Q5_0: 32 values in 22 bytes (d, 4 bytes qh of the fifth bits, 16 bytes of 4-bit qs: values 0 .. 15 the low
+   halves, 16 .. 31 the high halves). Value j = d (((qs[j % 16] >> 4 (j / 16)) & 15) + 16 ((qh >> j) & 1) - 16), as
+   ggml's dequantize_row_q5_0. Unit p: blocks 8 b + 2 p + r (run r); 2-byte aligned. */
+struct GQ5_0 {
+  static constexpr int kValues = 32, kBytes = 22, kSubs = 1;
+  static constexpr bool kMin = false;
+  static constexpr int kGrid = 0;
+  static constexpr bool kMid = false;
+  static constexpr bool kPlanar = false;
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[2][4];
+    uint32_t qh[2], d[2];
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    Raw raw;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint8_t *blk = row + (8 * b + 2 * l.p + r) * kBytes;
+      const uint16_t *h = reinterpret_cast<const uint16_t *>(blk);
+      raw.d[r] = __ldg(h);
+      raw.qh[r] = static_cast<uint32_t>(__ldg(h + 1)) | (static_cast<uint32_t>(__ldg(h + 2)) << 16);
+      load_words<4>(blk + 6, raw.q[r]);
+    }
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &, float (&s)[2][1], float (&mn)[2][1]) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = h2f(raw.d[r]);
+      mn[r][0] = 0.0f;
+    }
+  }
+  /* Bits 0 .. 3 of x at bit 4 of bytes 0 .. 3. */
+  static __device__ __forceinline__ uint32_t spread4(uint32_t x) {
+    return ((x & 1u) << 4) | ((x & 2u) << 11) | ((x & 4u) << 18) | ((x & 8u) << 25);
+  }
+  /* Four unsigned 5-bit values u (one per byte) as two exact FP16 pairs u - 16. */
+  static __device__ __forceinline__ void u5_h2(uint32_t u, uint32_t &a, uint32_t &b) {
+    a = hsub2_bits(__byte_perm(u, 0x64646464u, 0x5140), 0x64106410u);
+    b = hsub2_bits(__byte_perm(u, 0x64646464u, 0x5342), 0x64106410u);
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+    const uint32_t qh = raw.qh[r];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t q = raw.q[r][w];
+      u5_h2((q & 0x0F0F0F0Fu) | spread4((qh >> (4 * w)) & 15u), a[2 * w], a[2 * w + 1]);
+      u5_h2(((q >> 4) & 0x0F0F0F0Fu) | spread4((qh >> (16 + 4 * w)) & 15u), a[8 + 2 * w], a[8 + 2 * w + 1]);
+    }
+  }
+};
+
 /* IQ4_NL: 32 values in 18 bytes (d, 16 bytes of 4-bit indices into the 16 values of IQ4_NL: values 0 .. 15 the low
    halves, 16 .. 31 the high halves). Unit p: blocks 8 b + 2 p + r (run r); 2-byte aligned. */
 struct GIQ4_NL {
@@ -802,6 +860,325 @@ struct GIQ3_S {
       const uint32_t sg = (raw.sg[r] >> (8 * g)) & 0xff;
       grid_h2(grid[i0], sg, a[4 * g], a[4 * g + 1]);
       grid_h2(grid[i1], sg >> 4, a[4 * g + 2], a[4 * g + 3]);
+    }
+  }
+};
+
+/* Q2_K: 256 values in 84 bytes (16 scale bytes, each a 4-bit scale and a 4-bit min of 16 values; 64 bytes of 2-bit q;
+   d, dmin). Value 128 n + 32 j + l = d (sc & 15) ((qs[32 n + l] >> 2 j) & 3) - dmin (sc >> 4), sc = scales[8 n + 2 j +
+   l / 16]. Unit p: n = p / 2; run r: j = 2 (p & 1) + r. The scale bytes of unit p are bytes 4 p .. 4 p + 3 (run r,
+   half h: byte 2 r + h). 4-byte aligned. */
+struct GQ2_K {
+  static constexpr int kValues = 256, kBytes = 84, kSubs = 2;
+  static constexpr bool kMin = true;
+  static constexpr int kGrid = 0;
+  static constexpr bool kMid = false;
+  static constexpr bool kPlanar = false;
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[8];
+    uint32_t sc, dm;
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    const uint32_t *blk = reinterpret_cast<const uint32_t *>(row + b * kBytes);
+    Raw raw;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) raw.q[i] = __ldg(blk + 4 + 8 * (l.p >> 1) + i);
+    raw.sc = __ldg(blk + l.p);
+    raw.dm = __ldg(blk + 20);
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &, float (&s)[2][2], float (&mn)[2][2]) {
+    const float d = h2f(raw.dm), dm = h2f(raw.dm >> 16);
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const uint32_t sc = (raw.sc >> (8 * (2 * r + h))) & 0xff;
+        s[r][h] = d * ubyte_f(sc & 15);
+        mn[r][h] = dm * ubyte_f(sc >> 4);
+      }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &l, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+    const int sh = 2 * (2 * (l.p & 1) + r);
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      a[2 * w] = hsub2_bits(((__byte_perm(raw.q[w], 0, 0x4140) >> sh) & 0x00030003u) | kMagic, kMagic);
+      a[2 * w + 1] = hsub2_bits(((__byte_perm(raw.q[w], 0, 0x4342) >> sh) & 0x00030003u) | kMagic, kMagic);
+    }
+  }
+};
+
+/* Q3_K: 256 values in 110 bytes (32 bytes of high bits hmask, 64 bytes of 2-bit q, 12 bytes of 6-bit scales, d).
+   Value 128 n + 32 j + l = d (sc - 32) (((qs[32 n + l] >> 2 j) & 3) + 4 ((hmask[l] >> (4 n + j)) & 1) - 4), sc = scale
+   8 n + 2 j + l / 16. Unit p: n = p / 2; run r: j = 2 (p & 1) + r. Scale 4 p + i (i = 2 r + h) has its low 4 bits in
+   byte 4 (p & 1) + i of the scale bytes (low halves for p < 2, high halves else) and its high 2 bits at bit 2 p of
+   byte 8 + i. The values go to FP16 as 1024 + (q + 4 high bit) less 1028. 2-byte aligned. */
+struct GQ3_K {
+  static constexpr int kValues = 256, kBytes = 110, kSubs = 2;
+  static constexpr bool kMin = false;
+  static constexpr int kGrid = 0;
+  static constexpr bool kMid = false;
+  static constexpr bool kPlanar = false;
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[8], hm[8], sl[1], sh[1];
+    uint32_t d;
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    const uint8_t *blk = row + b * kBytes;
+    Raw raw;
+    load_words<8>(blk + 32 + 32 * (l.p >> 1), raw.q);
+    load_words<8>(blk, raw.hm);
+    load_words<1>(blk + 96 + 4 * (l.p & 1), raw.sl);
+    load_words<1>(blk + 104, raw.sh);
+    raw.d = __ldg(reinterpret_cast<const uint16_t *>(blk + 108));
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &l, float (&s)[2][2], float (&mn)[2][2]) {
+    const float d = h2f(raw.d);
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int i = 2 * r + h;
+        const uint32_t lo = (raw.sl[0] >> (8 * i + 4 * (l.p >> 1))) & 15;
+        const uint32_t hi = (raw.sh[0] >> (8 * i + 2 * l.p)) & 3;
+        s[r][h] = d * static_cast<float>(static_cast<int>(lo | (hi << 4)) - 32);
+        mn[r][h] = 0.0f;
+      }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &l, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+    const int sh = 2 * (2 * (l.p & 1) + r), hb = 4 * (l.p >> 1) + 2 * (l.p & 1) + r;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const uint32_t q0 = (__byte_perm(raw.q[w], 0, 0x4140) >> sh) & 0x00030003u;
+      const uint32_t q1 = (__byte_perm(raw.q[w], 0, 0x4342) >> sh) & 0x00030003u;
+      const uint32_t h0 = ((__byte_perm(raw.hm[w], 0, 0x4140) >> hb) & 0x00010001u) << 2;
+      const uint32_t h1 = ((__byte_perm(raw.hm[w], 0, 0x4342) >> hb) & 0x00010001u) << 2;
+      a[2 * w] = hsub2_bits(q0 | h0 | kMagic, 0x64046404u);
+      a[2 * w + 1] = hsub2_bits(q1 | h1 | kMagic, 0x64046404u);
+    }
+  }
+};
+
+/* IQ2_XXS: 256 values in 66 bytes (d; per 32 values two words: 4 grid index bytes, then 4 sign indices of 7 bits and
+   a 4-bit scale). value = d (2 sc + 1) / 8 * grid * sign. Unit p: sub-blocks 2 p + r. 2-byte aligned. */
+struct GIQ2_XXS {
+  static constexpr int kValues = 256, kBytes = 66, kSubs = 1;
+  static constexpr bool kMin = false;
+  static constexpr int kGrid = 512;
+  static constexpr bool kMid = true;
+  static constexpr bool kPlanar = false;
+  static __device__ __forceinline__ const uint32_t *grid_src() {
+    return reinterpret_cast<const uint32_t *>(gguf::kIq2xxsGrid);
+  }
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[4];
+    uint32_t d;
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    const uint8_t *blk = row + b * kBytes;
+    Raw raw;
+    load_words<4>(blk + 2 + 16 * l.p, raw.q);
+    raw.d = __ldg(reinterpret_cast<const uint16_t *>(blk));
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &, float (&s)[2][1], float (&mn)[2][1]) {
+    const float d = h2f(raw.d) * 0.125f;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = d * static_cast<float>(2 * (raw.q[2 * r + 1] >> 28) + 1);
+      mn[r][0] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t idx = (raw.q[2 * r] >> (8 * g)) & 0xff;
+      const uint2 gv = *reinterpret_cast<const uint2 *>(grid + 2 * idx);
+      const uint32_t sg = ksigns((raw.q[2 * r + 1] >> (7 * g)) & 127);
+      grid_h2(gv.x, sg, a[4 * g], a[4 * g + 1]);
+      grid_h2(gv.y, sg >> 4, a[4 * g + 2], a[4 * g + 3]);
+    }
+  }
+};
+
+/* IQ2_XS: 256 values in 74 bytes (d; 32 16-bit entries, each a 9-bit grid index and a 7-bit sign index; 8 bytes of
+   4-bit scales, one per 16 values). value = d (2 sc + 1) / 8 * grid * sign. Unit p: sub-blocks 2 p + r. 2-byte
+   aligned. */
+struct GIQ2_XS {
+  static constexpr int kValues = 256, kBytes = 74, kSubs = 2;
+  static constexpr bool kMin = false;
+  static constexpr int kGrid = 1024;
+  static constexpr bool kMid = true;
+  static constexpr bool kPlanar = false;
+  static __device__ __forceinline__ const uint32_t *grid_src() {
+    return reinterpret_cast<const uint32_t *>(gguf::kIq2xsGrid);
+  }
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[4];
+    uint32_t d, sc;
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    const uint8_t *blk = row + b * kBytes;
+    Raw raw;
+    load_words<4>(blk + 2 + 16 * l.p, raw.q);
+    raw.d = __ldg(reinterpret_cast<const uint16_t *>(blk));
+    raw.sc = __ldg(reinterpret_cast<const uint16_t *>(blk + 66 + 2 * l.p));
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &, float (&s)[2][2], float (&mn)[2][2]) {
+    const float d = h2f(raw.d) * 0.125f;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint32_t sc = (raw.sc >> (8 * r)) & 0xff;
+      s[r][0] = d * static_cast<float>(2 * (sc & 15) + 1);
+      s[r][1] = d * static_cast<float>(2 * (sc >> 4) + 1);
+      mn[r][0] = mn[r][1] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t v = (raw.q[2 * r + (g >> 1)] >> (16 * (g & 1))) & 0xffff;
+      const uint2 gv = *reinterpret_cast<const uint2 *>(grid + 2 * (v & 511));
+      const uint32_t sg = ksigns(v >> 9);
+      grid_h2(gv.x, sg, a[4 * g], a[4 * g + 1]);
+      grid_h2(gv.y, sg >> 4, a[4 * g + 2], a[4 * g + 3]);
+    }
+  }
+};
+
+/* Eight IQ1 grid values (kIq1sGrid entry gw: byte j holds value j + 1 low and value j + 5 high) plus the delta of
+   their group as exact FP16 integers 8 v + delta (delta +1 or -1: off = 1024 + 8 - delta, both halves). */
+__device__ __forceinline__ void iq1_h2(uint32_t gw, uint32_t off, uint32_t *a) {
+  const uint32_t lo = __byte_perm(gw, 0, 0x4140), hi = __byte_perm(gw, 0, 0x4342);
+  a[0] = hsub2_bits(((lo & 0x000F000Fu) << 3) | kMagic, off);
+  a[1] = hsub2_bits(((hi & 0x000F000Fu) << 3) | kMagic, off);
+  a[2] = hsub2_bits(((lo & 0x00F000F0u) >> 1) | kMagic, off);
+  a[3] = hsub2_bits(((hi & 0x00F000F0u) >> 1) | kMagic, off);
+}
+
+/* IQ1_S: 256 values in 50 bytes (d; 32 grid index bytes; per 32 values a 16-bit word: the 3 high index bits of its 4
+   groups, a 3-bit scale and the sign of the delta). value = d (2 sc + 1) (grid + delta), delta = +-1/8, taken as
+   d (2 sc + 1) / 8 times the exact integer 8 grid +- 1. Unit p: sub-blocks 2 p + r. 2-byte aligned. */
+struct GIQ1_S {
+  static constexpr int kValues = 256, kBytes = 50, kSubs = 1;
+  static constexpr bool kMin = false;
+  static constexpr int kGrid = 2048;
+  static constexpr bool kMid = true;
+  static constexpr bool kPlanar = false;
+  static __device__ __forceinline__ const uint32_t *grid_src() { return gguf::kIq1sGrid; }
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[2], h[1];
+    uint32_t d;
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    const uint8_t *blk = row + b * kBytes;
+    Raw raw;
+    load_words<2>(blk + 2 + 8 * l.p, raw.q);
+    load_words<1>(blk + 34 + 4 * l.p, raw.h);
+    raw.d = __ldg(reinterpret_cast<const uint16_t *>(blk));
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &, float (&s)[2][1], float (&mn)[2][1]) {
+    const float d = h2f(raw.d) * 0.125f;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = d * static_cast<float>(2 * ((raw.h[0] >> (16 * r + 12)) & 7) + 1);
+      mn[r][0] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+    const uint32_t qh = (raw.h[0] >> (16 * r)) & 0xffff;
+    const uint32_t off = (qh & 0x8000) ? 0x64096409u : 0x64076407u;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t idx = ((raw.q[r] >> (8 * g)) & 0xff) | (((qh >> (3 * g)) & 7) << 8);
+      iq1_h2(grid[idx], off, a + 4 * g);
+    }
+  }
+};
+
+/* IQ1_M: 256 values in 56 bytes (32 grid index bytes; 16 bytes, per group of 8 values 3 high index bits and the sign
+   of its delta; 8 bytes of 3-bit scales, one per 16 values, whose top 4 bits of each 16-bit word make d). value =
+   d (2 sc + 1) (grid + delta), taken as d (2 sc + 1) / 8 times 8 grid +- 1. Unit p: sub-blocks 2 p + r. 8-byte
+   aligned. */
+struct GIQ1_M {
+  static constexpr int kValues = 256, kBytes = 56, kSubs = 2;
+  static constexpr bool kMin = false;
+  static constexpr int kGrid = 2048;
+  static constexpr bool kMid = true;
+  static constexpr bool kPlanar = false;
+  static __device__ __forceinline__ const uint32_t *grid_src() { return gguf::kIq1sGrid; }
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint2 q, sc;
+    uint32_t qh;
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    const uint8_t *blk = row + b * kBytes;
+    Raw raw;
+    raw.q = __ldg(reinterpret_cast<const uint2 *>(blk + 8 * l.p));
+    raw.qh = __ldg(reinterpret_cast<const uint32_t *>(blk + 32 + 4 * l.p));
+    raw.sc = __ldg(reinterpret_cast<const uint2 *>(blk + 48));
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &l, float (&s)[2][2], float (&mn)[2][2]) {
+    const uint32_t packed = (raw.sc.x >> 12 & 0x000fu) | (raw.sc.x >> 24 & 0x00f0u) | (raw.sc.y >> 4 & 0x0f00u) |
+                            (raw.sc.y >> 16 & 0xf000u);
+    const float d = h2f(packed) * 0.125f;
+    const uint32_t word = ((l.p < 2 ? raw.sc.x : raw.sc.y) >> (16 * (l.p & 1))) & 0xffff;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint32_t sc = word >> (6 * r);
+      s[r][0] = d * static_cast<float>(2 * (sc & 7) + 1);
+      s[r][1] = d * static_cast<float>(2 * ((sc >> 3) & 7) + 1);
+      mn[r][0] = mn[r][1] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+    const uint32_t qs = r ? raw.q.y : raw.q.x, qh2 = raw.qh >> (16 * r);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t qh = (qh2 >> (8 * (g >> 1))) & 0xff;
+      const uint32_t idx = ((qs >> (8 * g)) & 0xff) | (((g & 1) ? qh << 4 : qh << 8) & 0x700);
+      const uint32_t off = (qh & ((g & 1) ? 0x80 : 0x08)) ? 0x64096409u : 0x64076407u;
+      iq1_h2(grid[idx], off, a + 4 * g);
     }
   }
 };
@@ -2094,6 +2471,15 @@ __global__ void __launch_bounds__(kUntileQ6) gguf_untile_q6_kernel(uint8_t *out,
     *reinterpret_cast<uint16_t *>(o + i) = *reinterpret_cast<const uint16_t *>(src + i);
 }
 
+/* Launches with a plan: at most about kPlannedBlocks blocks over the slots. The blocks of a column loop over the
+   live slots (gguf_gemv_body), so the plan's unused slots (max_slots counts one per local expert) cost no empty
+   blocks. The result does not depend on the grid. */
+constexpr int kPlannedBlocks = 4096;
+int planned_rows(int max_slots, int columns) {
+  const int rows = kPlannedBlocks / (columns > 0 ? columns : 1);
+  return rows < 1 ? 1 : rows < max_slots ? rows : max_slots;
+}
+
 /* The tiled types of gguf_kt_kernel: Q4_KT 212, Q5_KT 213, Q6_KT 214. */
 bool kt_type(int type) { return type >= 212 && type <= 214; }
 
@@ -2123,6 +2509,13 @@ int gemv_dispatch(int type, Fn &&f) {
     case 22: f(GIQ2_S{}); return SEVENTY_OK;
     case 23: f(GIQ4_XS{}); return SEVENTY_OK;
     case 42: f(GQ2_0{}); return SEVENTY_OK;
+    case 10: f(GQ2_K{}); return SEVENTY_OK;
+    case 11: f(GQ3_K{}); return SEVENTY_OK;
+    case 16: f(GIQ2_XXS{}); return SEVENTY_OK;
+    case 17: f(GIQ2_XS{}); return SEVENTY_OK;
+    case 19: f(GIQ1_S{}); return SEVENTY_OK;
+    case 29: f(GIQ1_M{}); return SEVENTY_OK;
+    case 6: f(GQ5_0{}); return SEVENTY_OK;
     default: return SEVENTY_ERR_INVALID_ARGUMENT;
   }
 }
@@ -2242,7 +2635,8 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
     const bool mid_rows = !short_rows && !tail && F::kMid;
     const bool stage = !short_rows && !mid_rows && !planned && cols >= 2 && cols <= 4 && stage_bytes <= 24 * 1024;
     const int groups = short_rows ? 4 : mid_rows ? 2 : 1;
-    const dim3 grid(((n + 7) / 8 + groups - 1) / groups, planned ? max_slots : 1);
+    const int columns = ((n + 7) / 8 + groups - 1) / groups;
+    const dim3 grid(columns, planned ? planned_rows(max_slots, columns) : 1);
 #define SEVENTY_LAUNCH(NT, ST)                                                                                 \
   do {                                                                                                              \
     if (short_rows && F::kValues < 256 && k % 256 && NT == 1)                                                       \
@@ -2344,7 +2738,8 @@ SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, i
     const bool tail = F::kValues < 256 && k % 256;
     const bool short_rows = (k + 255) / 256 <= 4;
     const int groups = short_rows ? 4 : 2;
-    const dim3 grid(((n + 7) / 8 + groups - 1) / groups, planned ? max_slots : 1);
+    const int columns = ((n + 7) / 8 + groups - 1) / groups;
+    const dim3 grid(columns, planned ? planned_rows(max_slots, columns) : 1);
     if (short_rows && tail)
       gguf_gemv_kernel<F, 1, 2, false, F::kValues < 256, 1, false, 4, true><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,

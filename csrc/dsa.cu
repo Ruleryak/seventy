@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "dsa_common.cuh"
 
 #include <cuda_fp8.h>
 
@@ -49,15 +49,7 @@
 namespace seventy {
 namespace {
 
-constexpr int kIdxDim = 128;
-constexpr int kIdxHeads = 4;
-constexpr int kHeadDim = 256;
-constexpr int kBins = 2048;
-constexpr int kBinShift = 21;
-constexpr int kTile = 128;
 constexpr int kFlushTiles = 256;
-constexpr int kMaxTop = 2048;
-constexpr int kMaxGroups = 512;
 constexpr float kE4m3Max = 448.0f;
 
 __device__ __forceinline__ float bf16_round(float x) {
@@ -75,16 +67,6 @@ __device__ __forceinline__ uint8_t e4m3_byte(float x) {
   return static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(x, -kE4m3Max), kE4m3Max), __NV_SATFINITE, __NV_E4M3));
 }
 
-__device__ __forceinline__ uint32_t e4m3x2_to_half2(uint32_t u) {
-  return (u & 0x80008000u) | ((u >> 1) & 0x3f803f80u);
-}
-
-__device__ __forceinline__ uint32_t order_key(float v) {
-  uint32_t u = __float_as_uint(v);
-  if ((u << 1) == 0) u = 0;
-  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-
 __device__ __forceinline__ float block_max_abs(float v, float *scratch) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = (blockDim.x + 31) >> 5;
 #pragma unroll
@@ -98,11 +80,6 @@ __device__ __forceinline__ float block_max_abs(float v, float *scratch) {
   return v;
 }
 
-__device__ __forceinline__ int seq_of_row(const int *query_start, int num_seqs, int t) {
-  int b = 0;
-  while (b + 1 < num_seqs && query_start[b + 1] <= t) ++b;
-  return b;
-}
 
 template <typename T>
 __device__ __forceinline__ float load_float(const T *p);
@@ -183,21 +160,6 @@ __global__ void __launch_bounds__(kHeadDim) dsa_kv_prep_kernel(half *q_out, T *k
     store_token<T>(v_cache, v_scale, slot, __half2float(v[t * ld + d]), scratch);
 }
 
-struct Group {
-  int seq, first, rows, last_visible, tiles;
-};
-
-__device__ __forceinline__ Group group_info(int g, const int *query_start, const int *context_lens, int groups_per_seq,
-                                            int rows_per, int row0, int rows, int top) {
-  Group out{g / groups_per_seq, 0, 0, 0, 0};
-  const int lo = max(query_start[out.seq], row0), hi = min(query_start[out.seq + 1], row0 + rows);
-  out.first = lo + (g % groups_per_seq) * rows_per;
-  out.rows = max(0, min(hi, out.first + rows_per) - out.first);
-  if (out.rows == 0) return out;
-  out.last_visible = context_lens[out.seq] + (out.first + out.rows - 1 - query_start[out.seq]) + 1;
-  out.tiles = out.last_visible > top ? (out.last_visible + kTile - 1) / kTile : 0;
-  return out;
-}
 
 template <int kMT>
 struct ScoreSmem {
@@ -374,7 +336,7 @@ __global__ void __launch_bounds__(128) dsa_score_kernel(float *scores, int64_t l
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
         const int j = (c & 1) + 4 * (c >> 1);
-        float sc = w0 * fmaxf(acc[m][j], 0.0f) + w2 * fmaxf(acc[m][j + 2], 0.0f);
+        float sc = index_score(w0, acc[m][j], w2, acc[m][j + 2]);
         sc += __shfl_xor_sync(0xffffffffu, sc, 1);
         const int col = (j & 1) + 2 * ((idx >> 1) & 1) + 4 * (j >> 2);
         const int pos = key0 + 4 * col;
@@ -408,77 +370,6 @@ __global__ void __launch_bounds__(128) dsa_score_kernel(float *scores, int64_t l
     lb = lookup(i + 5);
   }
   flush();
-}
-
-template <typename T, int kU = 8>
-__device__ __forceinline__ void copy_batched(T *dst, const T *src, int n) {
-  for (int i0 = threadIdx.x; i0 < n; i0 += kU * blockDim.x) {
-    T v[kU];
-#pragma unroll
-    for (int u = 0; u < kU; ++u) {
-      const int i = i0 + u * blockDim.x;
-      if (i < n) v[u] = src[i];
-    }
-#pragma unroll
-    for (int u = 0; u < kU; ++u) {
-      const int i = i0 + u * blockDim.x;
-      if (i < n) dst[i] = v[u];
-    }
-  }
-}
-
-/*
- * The bin T of a 2048-bin histogram (h, in shared memory) that holds the need-th largest value (counting from the
- * highest bin), and the count of the bins above it. Every thread gets both. blockDim.x: a multiple of 32 that
- * divides 2048. scratch: kScratch ints of shared memory.
- */
-constexpr int kScratch = 68;
-
-__device__ __forceinline__ int2 threshold_bin(const int *h, int need, int *scratch) {
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, warps = blockDim.x >> 5;
-  const int per = kBins / blockDim.x;
-  int local = 0;
-  for (int i = 0; i < per; ++i) local += h[tid * per + i];
-  int incl = local;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int v = __shfl_up_sync(0xffffffffu, incl, o);
-    if (lane >= o) incl += v;
-  }
-  if (tid == 0) {
-    scratch[64] = 0;
-    scratch[65] = 0;
-  }
-  if (lane == 31) scratch[warp] = incl;
-  __syncthreads();
-  if (warp == 0) {
-    int v = lane < warps ? scratch[lane] : 0;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-      const int u = __shfl_up_sync(0xffffffffu, v, o);
-      if (lane >= o) v += u;
-    }
-    scratch[32 + lane] = v;
-  }
-  __syncthreads();
-  const int before = warp > 0 ? scratch[32 + warp - 1] : 0, total = scratch[32 + warps - 1];
-  const int above_me = total - (before + incl);
-  if (above_me < need && above_me + local >= need) {
-    int cum = above_me;
-    for (int i = per - 1; i >= 0; --i) {
-      const int c = h[tid * per + i];
-      if (cum + c >= need) {
-        scratch[64] = tid * per + i;
-        scratch[65] = cum;
-        break;
-      }
-      cum += c;
-    }
-  }
-  __syncthreads();
-  const int2 out = make_int2(scratch[64], scratch[65]);
-  __syncthreads();
-  return out;
 }
 
 __device__ __forceinline__ int warp_exclusive_append(int count, int *counter, int lane) {
@@ -756,13 +647,6 @@ __global__ void __launch_bounds__(kFinishThreads) dsa_finish_kernel(int *sel, in
  * With one split the block writes the FP16 output; else the unnormalized partial output and (max, sum) for
  * dsa_combine_kernel.
  */
-constexpr int kAttnTile = 64;
-constexpr int kAttnHeads = 16;
-constexpr int kAttnQStride = kHeadDim + 8;
-constexpr int kAttnKStride = kHeadDim + 4;
-constexpr int kAttnVStride = kHeadDim + 32;
-constexpr int kAttnPStride = kAttnTile + 8;
-constexpr int kAttnOStride = kHeadDim + 4;
 constexpr int kMaxSplits = 256;
 
 struct AttnSmem {
@@ -775,24 +659,6 @@ struct AttnSmem {
   float red[2][kAttnHeads];
   float alpha[kAttnHeads];
 };
-
-__device__ __forceinline__ uint2 int8x4_to_half4(uint32_t w) {
-  const uint32_t u = w ^ 0x80808080u;
-  uint32_t lo = __byte_perm(u, 0x64646464u, 0x5140);
-  uint32_t hi = __byte_perm(u, 0x64646464u, 0x7362);
-  const __half2 bias = __float2half2_rn(1152.0f);
-  const __half2 a = __hsub2(*reinterpret_cast<const __half2 *>(&lo), bias);
-  const __half2 b = __hsub2(*reinterpret_cast<const __half2 *>(&hi), bias);
-  return make_uint2(*reinterpret_cast<const uint32_t *>(&a), *reinterpret_cast<const uint32_t *>(&b));
-}
-
-__device__ __forceinline__ void mma_rr(float (&c)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
-      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
-      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
-      : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
-}
 
 __global__ void __launch_bounds__(128) dsa_attention_kernel(half *out, float *partial_o, float *partial_ml,
                                                             const half *q, const int8_t *k_cache,

@@ -35,7 +35,6 @@ head with SEVENTY_DSPARK_HEAD=nvfp4 or fp16. The layers split by heads and the M
 
 from __future__ import annotations
 
-import json
 import math
 import os
 from dataclasses import dataclass
@@ -57,10 +56,13 @@ TOP_K = 32
 
 
 def is_dspark(path: str | Path) -> bool:
-    """Whether the folder holds a DSpark drafter checkpoint (config.json with a DSpark architecture)."""
+    """Whether the folder holds a DSpark drafter checkpoint (config.json with a DSpark architecture, or a DSpark GGUF
+    file: seventy/gguf_drafter.py)."""
+    from ..memory import drafter_config
+
     try:
-        raw = json.loads((Path(path) / "config.json").read_text())
-    except (OSError, ValueError):
+        raw = drafter_config(path)
+    except (OSError, ValueError, KeyError):
         return False
     return any(a in ARCHITECTURES for a in raw.get("architectures") or [])
 
@@ -86,7 +88,9 @@ class DSparkConfig:
 
     @staticmethod
     def load(path: str | Path) -> "DSparkConfig":
-        raw = json.loads((Path(path) / "config.json").read_text())
+        from ..memory import drafter_config
+
+        raw = drafter_config(path)
         if not any(a in ARCHITECTURES for a in raw.get("architectures") or []):
             raise ValueError(f"{path} is not a DSpark drafter (architectures {raw.get('architectures')})")
         if str(raw.get("markov_head_type", "vanilla")).lower() != "vanilla":

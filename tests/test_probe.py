@@ -52,3 +52,47 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
         del model
         gc.collect()
         torch.cuda.empty_cache()
+
+
+@pytest.mark.gpu
+@pytest.mark.model
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_probe_of_inkling_moves_only_the_nvfp4_experts():
+    """Inkling 2 Mini on 2 GPUs (rank 0): the probe counts the experts of the NVFP4 layers as experts that can leave
+    the GPU and the FP16 experts of the MXFP8 layers 20 to 23 as layer weights, so its scaled estimate gives what the
+    whole shard takes to 1 %, without offload and with half of the NVFP4 experts in host memory."""
+    from test_inkling2_offload import checkpoint_path
+
+    path = checkpoint_path()
+    if path is None:
+        pytest.skip("needs the Inkling 2 Mini checkpoint")
+    measured = probe.probe(str(path), 2)
+    gc.collect()
+    torch.cuda.empty_cache()
+    assert {k: v for k, v in measured["experts"].items() if "mxfp8" in k} == {
+        "local_attention+mxfp8": 0, "global_attention+mxfp8": 0}
+    for offload in (0.0, 0.5):
+        model, used = probe.build_rank0(str(path), 2, None, True, offload)
+        est, _ = memory.probe_weights(measured, offload)
+        assert abs(est - used) < 0.01 * used, (offload, est, used)
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_the_probe_runs_collectives_of_rank_0_alone():
+    """Without a process group, the probe's collectives give buffers of the real size: all_gather tp copies of the
+    tensor (the Inkling 2 DSpark drafter gathers its vocabulary parts when it loads; the probe of Inkling-2-Mini for
+    2 and 4 GPUs failed with "Default process group has not been initialized" in 2.0.1), all_reduce the tensor."""
+    import torch
+
+    from seventy.parallel import Parallel
+    from seventy.probe import alone
+
+    x = torch.arange(6.0).reshape(3, 2)
+    kept = Parallel.all_gather
+    with alone():
+        pieces = Parallel(0, 4).all_gather(x)
+        assert len(pieces) == 4 and all(torch.equal(p, x) for p in pieces)
+        assert Parallel(0, 2).all_reduce(x) is x
+    assert Parallel.all_gather is kept

@@ -218,6 +218,10 @@ class Family:
     model_types: tuple[str, ...] = ()
     gguf_architectures: dict[str, str] = {}
     """GGUF general.architecture names of the family, with the Hugging Face architecture of each."""
+    gguf_tables_on_gpu = False
+    """Whether the family's model keeps the embedding table and the output head of a GGUF file in FP16 on the GPUs
+    (Inkling 2), not a block-quantized embedding table in host memory and the head in its blocks
+    (memory.gguf_gpu_bytes)."""
     mtp_tokens = 4
     """Drafts per step of the family's MTP drafter when --mtp-tokens is not given."""
     sampling_defaults: dict = {}
@@ -325,6 +329,11 @@ class Family:
     expert_offload: bool = True
     """True when the family's mixture of experts can keep a share of its routed experts in host memory
     (--expert-offload; memory.can_offload checks the expert format)."""
+
+    def gpu_expert_layers(self, path) -> frozenset[int]:
+        """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
+        (memory.routed_expert_bytes leaves them out): none by default."""
+        return frozenset()
     vision_prefixes: tuple[str, ...] = ("model.visual.",)
     """The name starts of the vision tower's tensors in the family's checkpoints (memory.vision_bytes)."""
 
@@ -362,9 +371,10 @@ class Family:
         is an attention layer of the model's cache layout."""
         return 0
 
-    def activation_bytes(self, cfg, rows: int) -> int:
-        """The memory of a prompt step of rows tokens on one GPU beyond the shared terms of
-        memory.activation_estimate (the family's own buffers, fitted to measured starts); 0 by default."""
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+        """The memory of a prompt step of rows tokens on one GPU of tp beyond the shared terms of
+        memory.activation_estimate (the family's own buffers, fitted to measured starts; gguf: a GGUF checkpoint);
+        0 by default."""
         return 0
 
     @property
@@ -441,8 +451,9 @@ def gguf_architectures() -> dict[str, str]:
 
 
 def folder_config(path: str | Path) -> dict | None:
-    """The raw configuration of a checkpoint folder: its config.json, else the first family's folder_config; None
-    when there is neither."""
+    """The raw configuration of a checkpoint folder: its config.json, else the first family's folder_config, else
+    the configuration of a GGUF drafter file (gguf_drafter.folder_config: ValueError for a layout that seventy does
+    not read); None when there is none of them."""
     p = Path(path)
     if (p / "config.json").is_file():
         return json.loads((p / "config.json").read_text())
@@ -450,4 +461,8 @@ def folder_config(path: str | Path) -> dict | None:
         raw = f.folder_config(p)
         if raw is not None:
             return raw
+    if p.is_dir() and any(p.glob("*.gguf")):
+        from ..gguf_drafter import folder_config as drafter_config
+
+        return drafter_config(p)
     return None

@@ -36,14 +36,15 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill` | BF16, 3 or more 32 GB GPUs |
 | Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: routed experts MXFP4; attention, indexer, shared experts and dense FFN layers BF16 with one scale per 32 values for FP8 E4M3 (FP8 on the GPUs); the rest BF16; 63 GB, with its MTP layer and its vision encoder; 3 or 4 GPUs of 32 GB |
 | Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: routed experts MXFP4, the rest Q8_0 (53.4 GB), the MTP layer in a separate file (3.5 GB), the vision projector Q8_0 (1.8 GB); 3 or 4 GPUs of 32 GB |
-| Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | ModelOpt: routed experts NVFP4 (MXFP8 in layers 20 to 23, FP16 on the GPUs), the rest BF16, the DSpark drafter in `mtp.safetensors`; 21.5 GiB on one GPU; 1, 2 or 4 GPUs |
+| Mistral 5 Nano | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (UD-Q3_K_XL, UD-IQ2_XXS) | GGUF: routed experts MXFP4, K-quants or i-quants by layer, the rest Q8_0, K-quants and BF16 (UD-Q3_K_XL 49.9 GB, UD-IQ2_XXS 26.8 GB), the MTP layer in a separate file (Q8_0, 3.5 GB), the vision projector BF16 (3.4 GB); UD-Q3_K_XL: tested on 3 GPUs of 32 GB, and on 2 with `--expert-offload 0.3`; UD-IQ2_XXS: tested on 2, 3 and 4 |
+| Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | ModelOpt: routed experts NVFP4 (MXFP8 in layers 20 to 23, FP16 on the GPUs), the rest BF16, the DSpark drafter in `mtp.safetensors`; 21.5 GiB on one GPU; 1 to 4 GPUs |
 | Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` | DFlash2 drafter (BF16, 1.0 GB) |
-| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0 and BF16; 17.6 GB; the vision projector BF16 (0.64 GB); 1 GPU |
-| Inkling 2 Mini | `ggml-org/Inkling-2-Mini-GGUF` (NVFP4) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0; 17.6 GB; 1 GPU |
-| Inkling 2 Mini | `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF: Q4_K, Q5_0, Q6_K and Q8_0; 1 GPU |
+| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0 and BF16; 17.6 GB; the vision projector BF16 (0.64 GB); tested on 1 to 4 GPUs |
+| Inkling 2 Mini | `ggml-org/Inkling-2-Mini-GGUF` (NVFP4) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0; 17.6 GB; tested on 1 and 2 GPUs (with unsloth's vision projector file, and on 2 with its own) |
+| Inkling 2 Mini | `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF: Q4_K, Q5_0, Q6_K and Q8_0; tested on 1 GPU |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | BF16, 30 GB; 2 to 4 GPUs of 32 GB |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-GGUF` (Q4_K_M, Q8_0) | GGUF, 9.1 GB (Q4_K_M) or 16.0 GB (Q8_0); 1 GPU |
-| MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-DSpark` | DSpark drafter (BF16, 0.9 GB) for the BF16 and GGUF checkpoints |
+| MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-DSpark` | DSpark drafter (BF16, 0.9 GB), tested with the BF16 checkpoint and the GGUF Q4_K_M |
 
 The empero-ai checkpoints are Qwen3.6-35B-A3B distilled from Qwen3.8.
 
@@ -229,12 +230,15 @@ cache. The start and request commands are in [Run Mistral 5 Nano](../README.md#r
 - The KV cache of each GPU holds about 1.7 million tokens on 3 GPUs and 2.5 million on 4 (with MTP; 2.9 million on 4
   GPUs without MTP). This is more than the 1,048,576-token context of one request.
 - The MTP layer drafts 3 tokens per step (`--mtp-tokens`).
-- With the checkpoint in the page cache, the engine on 4 GPUs is ready 50 to 140 s after the start.
-- Prefill on 3 GPUs (250 W, INT8 KV cache, real text) reads 9,400 to 9,800 tokens per second. The first token comes
-  after 0.8 s for a prompt of 7,900 tokens, 3.2 s for 31,000 tokens and 13.7 s for 129,000 tokens.
-- Contexts are tested up to 918,000 tokens (4 GPUs, MTP): the model finds a fact at 10 %, 50 % and 90 % of a
-  918,000-token prompt, and each reply comes after 282 to 332 s. The time to the first token is 27.8 s at 199,000
-  tokens and 99.5 s at 498,000 tokens.
+- With the checkpoint in the page cache, the engine on 4 GPUs is ready 60 to 140 s after the start.
+- Prefill on 3 GPUs (250 W, INT8 KV cache, real text) reads 9,400 to 9,800 tokens per second for prompts of 7,900 to
+  129,000 tokens. The first token comes after 0.8 s for a prompt of 7,900 tokens, 3.2 s for 31,000 tokens and 13.7 s
+  for 129,000 tokens.
+- Contexts are tested up to 917,000 tokens (4 GPUs, MTP): the model finds a fact at 10 %, 50 % and 90 % of a
+  917,000-token prompt (each reply after 282 to 332 s), at 60 % of a 199,000-token prompt and at 35 % of a
+  498,000-token prompt. The time to the first token was 27.8 s at 199,000 tokens and 99.5 s at 498,000 tokens
+  (before the prefill changes of 2.0.0).
+- Images are tested on 3 and 4 GPUs, with the checkpoint and with the GGUF build.
 - The vision tower takes 3.3 GB, divided over the GPUs (about 1.1 GB per GPU on 3 GPUs). `--no-vision` gives this
   memory to the KV cache. Image sizes and limits: [Images](ADVANCED.md#images).
 
@@ -242,27 +246,46 @@ cache. The start and request commands are in [Run Mistral 5 Nano](../README.md#r
 head (the router stays FP16). This uses 0.9 GiB less memory per GPU on 3 GPUs, which goes to the KV cache. Over
 716 tokens of real text, the mean KL divergence of the next-token distribution is 0.002 nats per token, and 97 % of
 the most likely tokens stay the same. For Mistral 5 Nano, it is a memory option, not a speed option: with MTP, the
-drafts are accepted less often (43 % instead of 48 %), so the speed stays the same. Without a drafter, its decode
-steps on 4 GPUs are about 8 % shorter.
+drafts are accepted less often (43 % instead of 48 %), so the speed stays the same (4 GPUs, one stream: 217 tokens
+per second with it, 219 without it).
 
 ### The GGUF model of Mistral 5 Nano without the panel
 
-Make the model folder (`./nano-gguf`, 59 GB):
+seventy reads the GGUF files of llama.cpp's `nemochonk` architecture: routed experts in MXFP4 (as released), in
+K-quants (Q2_K to Q8_0) or in i-quants (IQ1_S to IQ4_XS), often a different type per layer, as in unsloth's UD files.
+A model split into several files (`-00001-of-0000n.gguf`) is read from all of them.
 
-1. Download the model file (53.4 GB), the MTP file (3.5 GB) and the vision projector file (1.8 GB):
+Make the model folder:
 
-   ```bash
-   ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-     NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-     mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
-   ```
+1. Download the model file, the MTP file and the vision projector file. Do one of these:
 
-   Or, for text only, without the vision projector file:
+   - ggml-org's MXFP4 build (`./nano-gguf`, 58.7 GB: experts MXFP4, the rest Q8_0):
 
-   ```bash
-   ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-     NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --local-dir ./nano-gguf
-   ```
+     ```bash
+     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+       NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+       mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
+     ```
+
+   - unsloth's UD-Q3_K_XL build (`./nano-gguf`, 56.8 GB: experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and
+     BF16):
+
+     ```bash
+     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+       NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+       mmproj-BF16.gguf --local-dir ./nano-gguf
+     ```
+
+   - unsloth's UD-IQ2_XXS build (`./nano-gguf`, 33.7 GB: experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0
+     and K-quants):
+
+     ```bash
+     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+       NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+       mmproj-BF16.gguf --local-dir ./nano-gguf
+     ```
+
+   For text only, leave out the vision projector file (`mmproj-*.gguf`).
 
 2. Download the tokenizer file of the Mistral checkpoint into the same folder:
 
@@ -282,15 +305,36 @@ Make the model folder (`./nano-gguf`, 59 GB):
    ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0,1,2,3 --draft-model mtp
    ```
 
-You can run each download again: `hf download` skips the files that it has. Without the vision projector file, the
-KV cache of each GPU holds about 1.8 million tokens on 3 GPUs and 2.5 million on 4 GPUs (with MTP). From a network
-disk, the GGUF model on 3 GPUs took 610 s to start.
+Speed on 3 GPUs (250 W) with MTP: 1, 4 and 8 streams of 256 tokens (greedy) after the same 305-token prompt,
+tokens per second of all streams together; llama.cpp (sm_70 build, `-fa on -np 8`) on the same file and GPUs:
+
+| Build | Size | KV tokens per GPU | seventy, 1 / 4 / 8 streams | llama.cpp, 1 / 4 / 8 streams |
+|---|---:|---:|---|---|
+| ggml-org MXFP4 | 53.4 GB | 1,683,152 | 288 / 768 / 1,150 | 56 / 138 / 170 |
+| unsloth UD-Q3_K_XL | 49.9 GB | 1,841,840 | 230 / 639 / 977 | 61 / 105 / 173 |
+| unsloth UD-IQ2_XXS | 26.8 GB | 3,163,456 | 242 / 651 / 946 | 60 / 94 / 158 |
+
+On 2 GPUs, UD-IQ2_XXS holds 2,299,312 KV tokens per GPU (with MTP and images) and decodes 211 / 590 / 781 tokens
+per second; on 4 GPUs, 3,646,640 KV tokens per GPU and 271 / 762 / 1,113 tokens per second. UD-Q3_K_XL runs on 2
+GPUs with 30 % of its experts in host memory (`--expert-offload 0.3`): 1,464,448 KV tokens per GPU, 58 / 159 / 240
+tokens per second.
+
+The i-quant experts read fewer bytes than MXFP4, but their decoding takes more GPU work, so the requantized builds
+decode about 15 to 20 % slower than ggml-org's MXFP4 build. seventy computes the products of the dequantized values
+exactly (FP16 activations, FP32 sums). Against llama.cpp on the same file (which rounds the activations to 8 bits),
+seventy picks llama.cpp's greedy token at 161 of 163 positions with either unsloth build (the median difference of
+the log-probabilities of llama.cpp's three best tokens: 0.03 to 0.04).
+
+You can run each download again: `hf download` skips the files that it has. Put one model in a folder: the engine
+reads the first model file of the folder. Without the vision projector file, the KV cache of each GPU holds about
+1.8 million tokens on 3 GPUs with ggml-org's build (with MTP). From a network disk, the GGUF model on 3 GPUs took
+610 s to start.
 
 ## Inkling 2 Mini
 
-Inkling 2 Mini runs on 1, 2 or 4 GPUs of 32 GB. The start and request commands are in
+Inkling 2 Mini runs on 1 to 4 GPUs of 32 GB. The start and request commands are in
 [Run Inkling 2 Mini](../README.md#run-inkling-2-mini). Its vision tower takes 0.64 GB; `--no-vision` gives this memory
-to the KV cache. Image sizes and limits: [Images](ADVANCED.md#images).
+to the KV cache. Images are tested on 1, 2 and 4 GPUs, with and without the DFlash2 drafter. Image sizes and limits: [Images](ADVANCED.md#images).
 
 ### DFlash2 or DSpark
 
@@ -304,8 +348,7 @@ second than plain decode steps, so the engine takes plain steps there by itself 
 and runs at about the speed of no drafter.
 
 Tokens per second of all streams (engine step times, 4 chat prompts, temperature 1, 384 tokens per request, 250 W).
-The rows of 2 and 4 GPUs come from an earlier 2.0 build, before the FP16 rings of the local layers (2 to 3 % slower
-steps) and the plain steps:
+The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V100-SXM2 32 GB, NVLink, 250 W):
 
 | GPUs | Drafter | 1 stream | 4 streams | 8 streams |
 |---|---|---:|---:|---:|
@@ -313,10 +356,12 @@ steps) and the plain steps:
 | 1 | DFlash2 | 97.7 | 180.6 | 278.0 |
 | 1 | DSpark, 2 drafts | 85.4 | 191.3 | 268.2 |
 | 1 | DSpark, 7 drafts | 66.0 | 142.6 | |
-| 2 | none | 71.0 | 210.4 | 324.5 |
-| 2 | DFlash2 | 115.2 | 200.6 | 357.8 |
-| 4 | none | 79.2 | 248.1 | 403.8 |
-| 4 | DFlash2 | 131.2 | 265.0 | 452.0 |
+| 2 | none | 80.9 | 225.4 | 347.4 |
+| 2 | DFlash2 | 127.9 | 208.8 | 372.8 |
+| 3 | none | 86.9 | 252.4 | 403.9 |
+| 3 | DFlash2 | 142.5 | 258.9 | 412.5 |
+| 4 | none | 93.8 | 283.3 | 454.4 |
+| 4 | DFlash2 | 154.8 | 287.7 | 451.7 |
 
 Accepted tokens per verify step (with the bonus token) on GSM8K questions and a code prompt, one stream: DFlash2
 4.13, DSpark (7 drafts) 2.66.
@@ -359,9 +404,13 @@ You can run each download again: `hf download` skips the files that it has.
 ## MiniCPM5
 
 MiniCPM5-15B-A2.5B has a dense first layer and 27 mixture-of-experts layers, attention with 32 query heads and 2 KV
-heads, and a context of up to 524,288 tokens. The panel recommends the BF16 checkpoint and OpenBMB's GGUF Q4_K_M,
-each with the DSpark drafter `openbmb/MiniCPM5-15B-A2.5B-DSpark`. The start and request commands of the BF16
-checkpoint are in [Run MiniCPM5](../README.md#run-minicpm5).
+heads. Its configuration gives a context of up to 524,288 tokens. seventy is tested with contexts of up to
+128,000 tokens (GGUF Q4_K_M, one GPU) and up to 499,500 tokens (BF16, 4 GPUs). In a needle test (one fact in a long
+prompt, greedy, thinking off), the model finds the fact in a prompt of 245,700 tokens at 10 %, 50 % and 90 % depth.
+In a prompt of 499,500 tokens, it finds the fact at 90 % depth but not at 10 % depth (about 450,000 tokens back). The
+earlier prefill kernel gives the same reply, so this is a limit of the model. The panel recommends the BF16
+checkpoint and OpenBMB's GGUF Q4_K_M, each with the DSpark drafter `openbmb/MiniCPM5-15B-A2.5B-DSpark`. The start
+and request commands of the BF16 checkpoint are in [Run MiniCPM5](../README.md#run-minicpm5).
 
 On one 32 GB GPU with the DSpark drafter and 8 streams, the BF16 checkpoint leaves a KV cache of about 32,000 tokens,
 and the GGUF Q4_K_M about 1.37 million.
@@ -370,8 +419,11 @@ and the GGUF Q4_K_M about 1.37 million.
 
 The DSpark drafter drafts 7 tokens per step and gives each draft a confidence. The engine verifies only as many of
 them as pay off at the current speed of the GPUs: 2, 3, 4, 6 or 8 rows per sequence
-([adaptive verify rows](ADVANCED.md#adaptive-verify-rows)). The drafter also serves the GGUF files of the model.
-`openbmb/MiniCPM5-2B-DSpark` is the drafter of MiniCPM5-2B.
+([adaptive verify rows](ADVANCED.md#adaptive-verify-rows)). The drafter also serves the GGUF files of the model
+(tested with Q4_K_M and Q8_0).
+`openbmb/MiniCPM5-2B-DSpark` is the drafter of MiniCPM5-2B. seventy also reads OpenBMB's GGUF files of the two
+drafters (`openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF`, `openbmb/MiniCPM5-2B-DSpark-GGUF`): give the folder of the GGUF
+file to `--draft-model`. They hold the same BF16 values.
 
 ### The GGUF model of MiniCPM5 without the panel
 
@@ -474,8 +526,12 @@ You can run each download again: `hf download` skips the files that it has.
 GPU memory for the KV cache, or runs a model on GPUs that cannot hold all of its experts. The MTP layer's experts stay
 on the GPUs.
 
-- It works for NVFP4, MXFP4 and GGUF experts, except those of Inkling 2 Mini. With other models, the engine stops
-  before it loads the model.
+- It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
+- Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs), and
+  so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
+  for each token, and each pass can pick other experts, so a step copies more experts than in other models. One GPU,
+  one stream: 70 tokens per second without offload, 18 with half of the experts in host memory (`--expert-offload
+  0.5`, 4.7 GiB less GPU memory), 10 with 90 % (8.6 GiB less). A prompt of 8,192 tokens takes 2.1, 2.2 and 2.6 s.
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next and the Flash-Next Coder have built-in
   profiles.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the
@@ -500,11 +556,13 @@ on the GPUs.
 - Experts in host memory are copied to the GPU when a step needs them. seventy does not compute them on the CPU.
 - Flash-Next drafts with its MTP layer. seventy has no DFlash2 drafter for Flash-Next, and it does not read GGUF
   drafter files (`dflash-*.gguf`).
-- Mistral 5 Nano: images, no videos. Of its GGUF builds, seventy reads the MXFP4 experts of
-  `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`; it refuses files with other expert formats. Its contexts are tested
-  up to 918,000 tokens.
-- Inkling 2 Mini: images, no videos; 1, 2 or 4 GPUs (its 8 KV heads do not split over 3); no `--expert-offload`. The
-  GGUF files are tested on one GPU.
+- Mistral 5 Nano: images, no videos (tested on 3 and 4 GPUs). seventy reads the GGUF builds of llama.cpp's
+  `nemochonk` architecture, with experts in any GGUF block format that it reads (engine runs: ggml-org's MXFP4 and
+  unsloth's UD-Q3_K_XL and UD-IQ2_XXS). It does not read the `mistral5` GGUF files of two llama.cpp forks (the
+  `mrfakename`, `danil-van` and `antirez` repositories). Its contexts are tested up to 917,000 tokens.
+- Inkling 2 Mini: images, no videos (tested on 1 to 4 GPUs). The GGUF files are tested with images on 1 to 4 GPUs
+  (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 2, 3 and 4, both with unsloth's vision projector file;
+  ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M is tested on 1 GPU.
 - seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
   `mixed-precision` format (NVFP4 experts with FP8 attention).
 - MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,

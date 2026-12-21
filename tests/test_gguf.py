@@ -2,6 +2,7 @@
 the CPU dequantization of known blocks, the GPU dequantization of every format against the CPU one, and the
 grouped expert product of the decode path against dense products."""
 
+import json
 import struct
 
 import numpy as np
@@ -373,6 +374,51 @@ def test_checkpoint_reads_a_separate_mtp_file(tmp_path, where):
     np.testing.assert_array_equal(ckpt.rows("mtp.fc_embedding.weight", 2, 5).numpy(), eh[2:5, :h])
     assert ckpt.experts("mtp.layers.0.mlp.experts")["gate"].type == "Q8_0"
     assert not any(n.startswith("model.") and "lm_head" in n for n in ckpt.names("mtp."))
+
+
+def test_a_drafter_file_beside_the_model_is_not_a_model_file(tmp_path):
+    """llama.cpp's repositories keep a DSpark drafter file (architecture dflash, for example
+    dspark-Inkling-2-Mini-Q8_0.gguf) beside the model files. In a model folder it is not a model file, also when its
+    name sorts first, and its bytes do not count on the GPUs; the panel's variant list of a repository leaves it out
+    (AtomicChat's Q8_0 variant is the model file only); --draft-model with a folder of such a file is refused with
+    the reason."""
+    from seventy import memory
+    from seventy.panel import models
+
+    meta = {"general.architecture": "qwen4exp", "qwen4exp.ssm.group_count": 2, "qwen4exp.ssm.time_step_rank": 2,
+            "qwen4exp.ssm.state_size": 4, "qwen4exp.ssm.inner_size": 8, "qwen4exp.block_count": 1}
+    _write_meta(tmp_path / "m.gguf", meta, [("blk.0.ssm_norm.weight", (4,), "F32", np.ones(4, np.float32).tobytes())])
+    alone = memory.checkpoint_bytes(tmp_path)
+    drafter = {"general.architecture": "dflash", "dflash.block_count": 1, "dflash.block_size": 7}
+    _write_meta(tmp_path / "MiniCPM5-DSpark.gguf", drafter,
+                [("blk.0.attn_q.weight", (64, 64), "F32", np.zeros((64, 64), np.float32).tobytes())])
+    assert [f.name for f in gguf.model_files(tmp_path)[0]] == ["m.gguf"]
+    assert gguf.model_files(tmp_path)[1] == []
+    assert memory.checkpoint_bytes(tmp_path) == alone
+    files = {"Inkling-2-Mini-Uncensored-Q8_0.gguf": 27_800_000_000, "dspark-Inkling-2-Mini-Q8_0.gguf": 500_000_000,
+             "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf": 16_500_000_000}
+    assert models.gguf_variants(files, files) == {"Q8_0": ["Inkling-2-Mini-Uncensored-Q8_0.gguf"],
+                                                  "Q4_K": ["Inkling-2-Mini-Uncensored-AD-Q4_K.gguf"]}
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    (tmp_path / "MiniCPM5-DSpark.gguf").rename(draft / "MiniCPM5-DSpark.gguf")
+    reasons = memory.drafter_problems(None, draft)
+    assert len(reasons) == 1 and "safetensors" in reasons[0]
+
+
+def test_a_gguf_file_of_an_architecture_that_the_family_does_not_read_is_refused_before_loading(tmp_path):
+    """AtomicChat's Inkling-2-Mini Q4_K_M and Q5_K_M are of the early "inkling2" GGUF architecture: with Inkling 2
+    Mini's config.json, load_config (the engine's check before loading, the plan, the panel's folder check) refuses
+    the folder and names the architecture that seventy reads, instead of a failure while the weights load."""
+    from seventy.config import UnsupportedModel, load_config
+
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Inkling2LoopForConditionalGeneration"],
+                                                      "model_type": "inkling2_loop"}))
+    write_gguf(tmp_path / "Inkling-2-Mini-Q4_K_M.gguf", {"general.architecture": "inkling2"},
+               [("blk.0.attn_norm.weight", (4,), "F32", np.ones(4, np.float32).tobytes())])
+    assert gguf.model_architecture(tmp_path) == "inkling2"
+    with pytest.raises(UnsupportedModel, match="'inkling2' is not one that seventy reads.*inkling2_loop"):
+        load_config(tmp_path)
 
 
 def test_checkpoint_reads_the_vision_projector_file(tmp_path):
