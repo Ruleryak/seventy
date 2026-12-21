@@ -157,7 +157,7 @@ def test_the_catalog_says_that_nano_and_inkling_read_images():
     tabs = {t["tab"]: t["about"] for t in models.CATALOG_TABS}
     assert tabs["nano"].endswith("Text and images.") and tabs["inkling"].endswith("Text and images.")
     builds = [r for r in models.RECOMMENDED if r["tab"] in ("nano", "inkling")]
-    assert len(builds) == 6
+    assert len(builds) == 8
     for r in builds:
         assert "text and images" in r["about"] and "does not read" not in r["about"], r["key"]
         assert ("vision projector file" in r["about"]) == bool(r["variant"]), r["key"]
@@ -293,13 +293,17 @@ def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
         assert not memory.ROUTED_EXPERT.search(name), name
 
 
-def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache):
+def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
     """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
     estimate moves the offloaded share of those experts off the GPUs and leaves the MXFP8 experts of layers 20 to 23
-    (FP16 on the GPUs) out of it, the plan takes it, and the engine's check before loading passes."""
+    (FP16 on the GPUs) out of it, the plan takes it, and the engine's check before loading passes (on a 32 GB GPU)."""
     from types import SimpleNamespace
 
+    import torch
+
     from seventy.engine import engine
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=34072559616))
     from seventy.families import of
 
     inkling = skeleton(INKLING, cache)
@@ -530,15 +534,13 @@ def test_a_gguf_repository_of_a_mistral_format_model_takes_its_base_configuratio
     assert "params.json" in models.GGUF_BASE_FILES and "tekken.json" in models.GGUF_BASE_FILES
 
 
-def test_the_check_refuses_the_nano_gguf_builds_that_the_engine_refuses():
-    """Of the Mistral 5 Nano GGUF builds, the check accepts one file with MXFP4 experts (ggml-org's build), and
-    refuses split files and experts in other block formats (unsloth's UD-IQ2_XXS, UD-Q3_K_XL), as the engine does."""
-    mxfp4 = [("blk.0.ffn_up_exps.weight", [1], "MXFP4"), ("blk.0.attn_q.weight", [1], "Q8_0")]
-    iq2 = [("blk.0.ffn_up_exps.weight", [1], "IQ2_XXS"), ("blk.0.attn_q.weight", [1], "Q8_0")]
-    assert not models.nano_gguf_refused(["Nano-MXFP4.gguf"], mxfp4)
-    assert models.nano_gguf_refused(["Nano-UD-IQ2_XXS.gguf"], iq2)
-    assert models.nano_gguf_refused(["a-00001-of-00002.gguf", "a-00002-of-00002.gguf"], mxfp4)
-    assert "ggml-org's MXFP4" in models.NANO_GGUF_REFUSAL
+def test_the_check_takes_every_nano_gguf_build():
+    """The engine reads the Mistral 5 Nano GGUF builds with experts in any block format and split files, so the
+    check of a repository lists them without a reason against them (2.0.1 refused all but ggml-org's MXFP4)."""
+    assert not hasattr(models, "nano_gguf_refused") and not hasattr(models, "NANO_GGUF_REFUSAL")
+    keys = {r["key"]: r for r in models.RECOMMENDED}
+    assert keys["nano-ud-iq2"]["variant"] == "IQ2_XXS" and keys["nano-ud-q3"]["variant"] == "Q3_K_XL"
+    assert all("refuses" not in r["about"] for r in models.RECOMMENDED if r["tab"] == "nano")
 
 
 def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_of_its_name(monkeypatch):
@@ -665,7 +667,8 @@ def test_gguf_recommendations_wait_for_their_architecture(monkeypatch, tmp_path)
     without = keys()
     assert "inkling-2-mini-q4" not in without and "nano-mxfp4" not in without and "minicpm5-15b-q4" in without
     monkeypatch.setattr(gguf, "ARCHITECTURES", {**gguf.ARCHITECTURES, "inkling2_loop": "x", "nemochonk": "y"})
-    assert keys() - without == {"inkling-2-mini-q4", "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "nano-mxfp4"}
+    assert keys() - without == {"inkling-2-mini-q4", "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "nano-mxfp4",
+                                "nano-ud-q3", "nano-ud-iq2"}
 
 
 def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):

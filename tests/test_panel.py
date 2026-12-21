@@ -833,7 +833,8 @@ def test_recommended_models_are_found_installed(tmp_path):
     assert not any(r["installed"] for r in rec.values() if r["drafter"])
     assert {r["key"] for r in models.RECOMMENDED} == {"27b", "35b-a3b", "35b-a3b-q4", "qwen4-35b-a3b-nvfp4",
                                                       "qwen4-35b-a3b", "flash-next", "flash-next-coder", "nano",
-                                                      "nano-mxfp4", "inkling-2-mini", "inkling-2-mini-q4",
+                                                      "nano-mxfp4", "nano-ud-q3", "nano-ud-iq2", "inkling-2-mini",
+                                                      "inkling-2-mini-q4",
                                                       "inkling-2-mini-nvfp4", "inkling-2-mini-q4km", "minicpm5-15b",
                                                       "minicpm5-15b-q8", "minicpm5-15b-q4", "minicpm5-2b-q8",
                                                       "minicpm5-1b-q8"}

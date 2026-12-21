@@ -606,17 +606,6 @@ def _gguf_gpu_bytes(tensors: list, arch: str | None = None) -> tuple[int, int, l
     return gpu, host, unknown
 
 
-NANO_GGUF_REFUSAL = ("Mistral 5 Nano: seventy reads one GGUF build, ggml-org's MXFP4 (one file, MXFP4 experts); "
-                     "it refuses the other builds for now")
-"""The reason of a Mistral 5 Nano GGUF variant that the engine refuses (seventy.gguf_nemochonk)."""
-
-
-def nano_gguf_refused(shards: list[str], tensors: list) -> bool:
-    """Whether the engine refuses a Mistral 5 Nano GGUF variant: split files, or routed experts (the _exps tensors)
-    in a block format other than MXFP4."""
-    return len(shards) > 1 or any("_exps." in name and kind != "MXFP4" for name, _, kind in tensors)
-
-
 HEADER_READS = 8
 """The GGUF headers that the check of a GGUF repository reads at the same time."""
 
@@ -734,8 +723,6 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
         if only is None or name != only:
             if listed_arch and listed_arch not in ARCHITECTURES:
                 v["reasons"].append(f"GGUF architecture {listed_arch!r}: seventy reads {', '.join(ARCHITECTURES)}")
-            elif listed_arch == "nemochonk" and (len(shards) > 1 or "MXFP4" not in name.upper()):
-                v["reasons"].append(NANO_GGUF_REFUSAL)
             variants.append(v)
             continue
         try:
@@ -755,8 +742,6 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             if unknown:
                 v["reasons"].append(f"{len(unknown)} tensors in block formats that seventy does not read yet")
             v["mtp"] = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) > 0
-            if arch == "nemochonk" and nano_gguf_refused(shards, tensors):
-                v["reasons"].append(NANO_GGUF_REFUSAL)
         except Exception as e:
             v["reasons"].append(f"the header cannot be read: {type(e).__name__}")
         variants.append(v)
@@ -868,8 +853,21 @@ RECOMMENDED = (
      "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "MXFP4", "size": 53.4e9,
      "gguf_arch": "nemochonk", "needs": "3 or 4 GPUs of 32 GB",
      "about": "ggml-org's GGUF MXFP4 (experts MXFP4 as released, the rest Q8_0), text and images (with its vision "
-              "projector file), with its MTP file. The only Nano GGUF build that seventy reads: it refuses the "
-              "other builds (for example unsloth's) for now"},
+              "projector file), with its MTP file"},
+    {"key": "nano-ud-q3", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF UD-Q3_K_XL",
+     "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
+     "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "Q3_K_XL", "size": 49.91e9,
+     "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+     "needs": "3 or 4 GPUs of 32 GB, or 2 with --expert-offload 0.3",
+     "about": "unsloth's GGUF UD-Q3_K_XL (experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and BF16), text and "
+              "images (with its vision projector file), with its MTP file"},
+    {"key": "nano-ud-iq2", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF UD-IQ2_XXS",
+     "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
+     "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "IQ2_XXS", "size": 26.76e9,
+     "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+     "needs": "2, 3 or 4 GPUs of 32 GB",
+     "about": "unsloth's smallest GGUF, UD-IQ2_XXS (experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0 and "
+              "K-quants), text and images (with its vision projector file), with its MTP file"},
     {"key": "inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "Official (NVFP4)",
      "flavor": "Inkling 2 Mini", "kind": "mixture of experts, 128 experts, looped layers",
      "repo": "thinkingmachines/Inkling-2-Mini", "variant": None, "size": 20.2e9,

@@ -508,6 +508,13 @@ The planner and the engine use one memory model. Per GPU:
   and up projections, the indexer key and weight projection) give FP16 directly (`latent_moe.mm_fp16`: cuBLAS with
   FP32 sums, the FP16 reductions of split k turned off for the call). The bits are the same as those of an FP32
   product rounded to FP16.
+- GGUF files (`seventy/gguf_nemochonk.py`): projections stay in their GGUF blocks (Q8_0 on the FP8 block kernel,
+  the other types on the exact GGUF kernel of `csrc/gguf_gemv.cu`), and so does the output head (the MTP drafts
+  use an NVFP4 copy of it). Routed experts of other types than MXFP4 (unsloth's UD files mix MXFP4, K-quants and
+  i-quants by layer and projection) stay as stored and run on the exact GGUF kernel: `gguf_gemv` for steps of up to
+  64 rows (plan slots of 8 pairs), `gguf_moe_gemm` for prefill (slots of 64 pairs), with `relu2_clamp` between the
+  two products. The exact kernel turns each run of 32 values into exact FP16 integers for the tensor cores and
+  applies the scales in FP32; IQ1_S and IQ1_M go in as 8 grid +- 1 with the scale d (2 sc + 1) / 8.
 - Tensor parallel: the Gated DeltaProduct heads, the query heads of the KV head (the KV head and the indexer are on
   every GPU), the shared expert, the dense FFN and the vocabulary are split; the routed experts are expert parallel
   (512 / N per GPU). A block costs one all-reduce, two with an FFN. In steps of up to 64 rows on the peer-to-peer
@@ -558,7 +565,10 @@ The planner and the engine use one memory model. Per GPU:
   FP16 rings add about 90 MB per sequence on one GPU (178 MB instead of 92 MB, a quarter of it per GPU on 4 GPUs) and
   1.8 to 3.4 % to the decode step at 2K tokens of context. A prep kernel applies the clips and convolutions and stores k
   and v; the attention kernels read 8 lanes per 128-byte key row on `mma.m8n8k4` and merge their splits in the kernel
-  (counters). Steps of more than 64 rows per KV head (prefill) run in groups of 21 tokens. The q, k and v projections of
+  (counters). Steps of more than 64 rows per KV head (prefill) run in groups of 21 tokens. On the global layers, prefill
+  steps of more than 21 new tokens per sequence run on the head-128 prefill kernel (`seventy_prefill_hd128`, with the
+  relative bias and the sinks; see [MiniCPM5 and dense Llama models](#minicpm5-and-dense-llama-models)), 14 to 16 %
+  faster at 128K to 243K tokens on 4 GPUs. The q, k and v projections of
   a visit are one GEMM launch (`seventy_dense_gemm_wk_seg`) over one packed weight.
 - MoE (`Inkling2MoE` in `seventy/model/moe.py`): sigmoid router plus bias, top 8 of 128, the picked scores
   renormalized and times 8 (`moe_route_sigmoid_plan`: route and plan in one launch); SiTU-GLU experts on
@@ -607,8 +617,8 @@ The planner and the engine use one memory model. Per GPU:
   router and the expert plan in one kernel) and an ungated shared expert (moe_finish with a gate logit whose sigmoid
   is 1.0).
 - Attention for heads of 128 (`csrc/attention_hd.cu`): a prep kernel (RoPE, the KV cache writes), decode kernels for
-  steps of up to 512 query rows per KV head (`DECODE_ROWS`: 32 new tokens for MiniCPM5-15B), and a WMMA prefill
-  kernel (64-token query tiles per head). The decode kernels split the context; a combine kernel merges the splits and
+  steps of up to 512 query rows per KV head (`DECODE_ROWS`: 32 new tokens for MiniCPM5-15B), and a prefill kernel
+  (`csrc/attention_hd_prefill.cu`, below). The decode kernels split the context; a combine kernel merges the splits and
   applies the gate. The decode kernel of a step depends on the query rows per sequence and KV head (row r: new token
   r / group, query head r % group):
   - INT8 caches with blocks of a power of 2 tokens, 8 or more, up to 16 rows (the decode steps of MiniCPM5: 16 query
@@ -624,6 +634,15 @@ The planner and the engine use one memory model. Per GPU:
     One sequence gets about one block per SM in total, row groups included; more sequences get about two blocks per
     SM. In its combine kernel, each warp adds every 4th split.
   - Other caches: `decode_mma_hd_kernel` (4 warps, 64-key tiles).
+  - Prefill (`seventy_prefill_hd128`, `attention_hd.prefill_mma`; INT8 or FP16 caches; optional output gate, sinks
+    and relative bias): one block of 8 warps per 128 new tokens of a sequence, query head and key split. Each warp
+    owns 16 rows. Q and P stay in registers. 64-key tiles are double-buffered in shared memory. INT8 keys and values
+    become exact FP16 integers; the key scale multiplies the score columns and the value scale the P columns.
+    Key splits merge in a combine kernel. At 8,192 new tokens on one GPU (8 query heads, 1 KV head, INT8), it takes
+    19.8 ms at 32K tokens of context and 150.2 ms at 256K (57.8 and 369.6 ms on the earlier WMMA kernel; about 60
+    TFLOPS). Its largest error against FP32 in MiniCPM5's last layer at 128K and 500K is 0.012 (WMMA: 0.45 to 1.37).
+    MiniCPM5-15B-A2.5B BF16 on 4 GPUs: time to the first token 24.6 s at 129K tokens (47.7 s before), 98.3 s at 254K
+    and 354.4 s at 500K.
 
   `SEVENTY_HD_DECODE=block` sends all steps on INT8 caches with blocks of a power of 2 tokens to
   `decode_i8_hd_kernel`. Against it, one stream of MiniCPM5-15B Q4_K_M on one GPU decodes 18 % faster at 32K tokens

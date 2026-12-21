@@ -170,6 +170,53 @@ KV cache:
 The GGUF files of `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M, see [docs/MOE.md](MOE.md)) run on two 16 GB GPUs
 with their MTP layer as the drafter.
 
+MiniCPM5, Inkling 2 Mini and Mistral 5 Nano are tested on four Tesla V100-PCIE-16GB GPUs (no NVLink). These starts
+run (KV tokens on each GPU; DSpark: the drafter of the model; the GGUF model folders as in [docs/MOE.md](MOE.md)):
+
+| Model | Build | GPUs | Options | KV tokens |
+|---|---|---|---|---:|
+| MiniCPM5-1B | GGUF Q8_0 | 1 | none | 1,147,472 |
+| MiniCPM5-2B | GGUF Q8_0 | 1 | DSpark | 497,840 |
+| MiniCPM5-15B-A2.5B | GGUF Q4_K_M | 1 | DSpark | 219,616 |
+| MiniCPM5-15B-A2.5B | GGUF Q4_K_M | 2 | DSpark | 1,149,456 |
+| MiniCPM5-15B-A2.5B | GGUF Q8_0 | 2 | DSpark | 678,224 |
+| MiniCPM5-15B-A2.5B | GGUF Q8_0 | 1 | DSpark, `--expert-offload 0.5` (about 20 tokens per second) | 205,056 |
+| MiniCPM5-15B-A2.5B | BF16 | 3 or 4 | DSpark | 484,032 or 847,392 |
+| Inkling 2 Mini | NVFP4 | 2 | `--max-num-seqs 2` | 56,112 |
+| Inkling 2 Mini | NVFP4 | 2 | DFlash2, `--max-num-seqs 2 --prefill-budget 4096` | 63,616 |
+| Inkling 2 Mini | NVFP4 | 4 | DFlash2 | 1,057,328 |
+| Inkling 2 Mini | unsloth UD-Q4_K_XL, `mmproj-BF16.gguf` | 2 | DFlash2, `--max-num-seqs 2` | 181,376 |
+| Inkling 2 Mini | ggml-org NVFP4 GGUF, its own `mmproj-Inkling-2-Mini-BF16.gguf` | 2 | none | 177,712 |
+| Mistral 5 Nano | ggml-org MXFP4 GGUF | 4 | `--draft-model mtp --expert-offload 0.25` | 150,016 |
+| Mistral 5 Nano | Mistral's checkpoint | 4 | `--draft-model mtp --expert-offload 0.5` | 500,816 |
+
+For example, Inkling 2 Mini on two 16 GB GPUs:
+
+```bash
+~/seventy-env/bin/seventy engine \
+  --model thinkingmachines/Inkling-2-Mini \
+  --gpus 0,1 \
+  --max-num-seqs 2
+```
+
+Mistral 5 Nano on four 16 GB GPUs:
+
+```bash
+~/seventy-env/bin/seventy engine \
+  --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --gpus 0,1,2,3 \
+  --draft-model mtp \
+  --expert-offload 0.5
+```
+
+- With 8 streams (the default), Inkling 2 Mini on two 16 GB GPUs keeps only about 5,500 KV tokens (NVFP4). The engine
+  prints a warning that names `--max-num-seqs`.
+- A start that does not fit stops before it serves, with a message that names the options to change. For example:
+  MiniCPM5 Q8_0 with DSpark on one GPU, BF16 with DSpark on two GPUs.
+- Without NVLink, each all-reduce crosses PCIe, so more GPUs can decode slower. MiniCPM5 Q4_K_M with DSpark and 4
+  streams gives 934 tokens per second on 2 GPUs, 492 on 3 and 435 on 4. Use the fewest GPUs that hold the model and
+  the KV cache that you need.
+
 ### Three GPUs
 
 The 27B model has 4 KV heads, so on 3 GPUs each GPU keeps 2 of them. The results:
@@ -504,8 +551,7 @@ seventy reads the GGUF files of llama.cpp for these architectures:
 - `qwen35moe`: Qwen3.6-35B-A3B.
 - `qwen4exp`: Qwen3.8 Flash-Next (also with pruned experts, such as
   `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`) and Qwen4-35B-A3B.
-- `nemochonk`: Mistral 5 Nano. seventy reads one build: `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4). It
-  refuses the other builds (for example unsloth's UD-IQ2_XXS and UD-Q3_K_XL) for now.
+- `nemochonk`: Mistral 5 Nano, with experts in any of the block formats below (as in unsloth's UD files).
 - `inkling2_loop`: Inkling 2 Mini.
 - `minicpm5_moe`: MiniCPM5-15B-A2.5B.
 - `llama`: dense Llama models with heads of 128 values, such as MiniCPM5-2B and MiniCPM5-1B.
@@ -520,9 +566,10 @@ F16 and BF16.
 - `--draft-model mtp` uses the MTP layer in the model file if it has one (for example unsloth's 27B files and
   empero-ai's 35B-A3B files), else an MTP file (`mtp-*.gguf`) in the same folder or in its `MTP` subfolder.
 - Images (and the videos of Qwen models) need llama.cpp's vision projector file (`mmproj-*.gguf`) in the model
-  folder. For Mistral 5 Nano, use the Pixtral projector of ggml-org
-  (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`). For Inkling 2 Mini, use the projector of unsloth
-  (`mmproj-BF16.gguf`). Without a projector file, the model reads text only.
+  folder. For Mistral 5 Nano, use a Pixtral projector, for example ggml-org's
+  (`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`) or unsloth's (`mmproj-BF16.gguf`). For Inkling 2 Mini, use the
+  projector of unsloth (`mmproj-BF16.gguf`), or ggml-org's (`mmproj-Inkling-2-Mini-BF16.gguf`, tested with its
+  NVFP4 build). Without a projector file, the model reads text only.
 - A GGUF model folder holds all shards of one variant, plus the `config.json` and the tokenizer files of the Hugging
   Face model. For Qwen4 models, it also holds `encoding_qwen4.py` and the `tokenizer-compat` folder. For Mistral 5
   Nano, it holds `tekken.json` of the Mistral checkpoint instead.
