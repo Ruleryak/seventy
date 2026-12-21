@@ -435,6 +435,19 @@ def test_the_qwen4_estimate_holds_its_measured_reserve_on_one_gpu(key, dflash2, 
     assert reserve - 0.05 * 2**30 <= estimate <= reserve + 0.2 * 2**30
 
 
+@pytest.mark.parametrize("tp, gguf, reserve", [(1, False, 2_501_618_176), (1, True, 2_628_211_200),
+                                               (2, False, 2_438_700_544)])
+def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memory(tp, gguf, reserve):
+    """Before a first start, Mistral 5 Nano's activation reserve with its MTP layer holds what engine starts with a
+    share of the experts in host memory measured (est202, 12-21): the official checkpoint on one GPU (0.8 in host
+    memory: CUDA graphs 0.463 GiB, ONE_GPU_GRAPHS more than on 2 to 4 GPUs) and on two (0.25), unsloth's UD-IQ2_XXS on
+    one GPU (0.25: the prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB), within 0.05 GiB
+    below and 0.2 GiB above. Before, the estimate was 2.30 GiB for each."""
+    cfg = load_config(snapshot(NANO))
+    estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf)
+    assert reserve - 0.05 * 2**30 <= estimate <= reserve + 0.2 * 2**30
+
+
 def test_nano_vision_tensors_count_in_the_estimate(cache):
     """Nano's vision tower (3 GiB) is loaded: the GPU estimate keeps it; --no-vision leaves its bytes out."""
     nano = skeleton(NANO, cache)
