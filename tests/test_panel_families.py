@@ -362,6 +362,19 @@ def test_the_inkling_estimate_keeps_its_measured_prompt_step():
     assert 2.82 * 2**30 <= reserve <= 3.3 * 2**30
 
 
+@pytest.mark.parametrize("tp, gguf, measured", [
+    (1, True, 2.42), (2, True, 1.92), (3, True, 1.62), (4, True, 1.57),
+    (1, False, 1.24), (2, False, 1.13), (3, False, 1.18), (4, False, 1.20)])
+def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
+    """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter holds what the engine
+    measured: GGUF Q4_K_M and Q8_0 on 16 GB V100s (the tiled GGUF expert kernel keeps a buffer per token and expert),
+    BF16 on 16 GB and 32 GB V100s (engine logs of boxP and of the 12-19 starts), within 0.1 GiB below and 0.3 GiB
+    above."""
+    cfg = load_config(snapshot(MINICPM5))
+    reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf) / 2**30
+    assert measured - 0.1 <= reserve <= measured + 0.3
+
+
 def test_nano_vision_tensors_count_in_the_estimate(cache):
     """Nano's vision tower (3 GiB) is loaded: the GPU estimate keeps it; --no-vision leaves its bytes out."""
     nano = skeleton(NANO, cache)

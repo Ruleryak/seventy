@@ -39,8 +39,8 @@ environment of the [quickstart](../README.md#quickstart).
 | Mistral 5 Nano | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (UD-Q3_K_XL, UD-IQ2_XXS) | GGUF: routed experts MXFP4, K-quants or i-quants by layer, the rest Q8_0, K-quants and BF16 (UD-Q3_K_XL 49.9 GB, UD-IQ2_XXS 26.8 GB), the MTP layer in a separate file (Q8_0, 3.5 GB), the vision projector BF16 (3.4 GB); UD-Q3_K_XL: tested on 3 GPUs of 32 GB, and on 2 with `--expert-offload 0.3`; UD-IQ2_XXS: tested on 2, 3 and 4 |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | ModelOpt: routed experts NVFP4 (MXFP8 in layers 20 to 23, FP16 on the GPUs), the rest BF16, the DSpark drafter in `mtp.safetensors`; 21.5 GiB on one GPU; 1 to 4 GPUs |
 | Inkling 2 Mini | `incoai/Inkling-2-Mini-DFlash2` | DFlash2 drafter (BF16, 1.0 GB) |
-| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0 and BF16; 17.6 GB; the vision projector BF16 (0.64 GB); tested on 1, 3 and 4 GPUs |
-| Inkling 2 Mini | `ggml-org/Inkling-2-Mini-GGUF` (NVFP4) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0; 17.6 GB; tested on 1 and 2 GPUs (with unsloth's vision projector file) |
+| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF` (UD-Q4_K_XL) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0 and BF16; 17.6 GB; the vision projector BF16 (0.64 GB); tested on 1 to 4 GPUs |
+| Inkling 2 Mini | `ggml-org/Inkling-2-Mini-GGUF` (NVFP4) | GGUF: experts NVFP4 (Q8_0 in layers 20 to 23), the rest Q8_0; 17.6 GB; tested on 1 and 2 GPUs (with unsloth's vision projector file, and on 2 with its own) |
 | Inkling 2 Mini | `lmstudio-community/Inkling-2-Mini-GGUF` (Q4_K_M) | GGUF: Q4_K, Q5_0, Q6_K and Q8_0; tested on 1 GPU |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | BF16, 30 GB; 2 to 4 GPUs of 32 GB |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-GGUF` (Q4_K_M, Q8_0) | GGUF, 9.1 GB (Q4_K_M) or 16.0 GB (Q8_0); 1 GPU |
@@ -561,8 +561,8 @@ on the GPUs.
   unsloth's UD-Q3_K_XL and UD-IQ2_XXS). It does not read the `mistral5` GGUF files of two llama.cpp forks (the
   `mrfakename`, `danil-van` and `antirez` repositories). Its contexts are tested up to 917,000 tokens.
 - Inkling 2 Mini: images, no videos (tested on 1 to 4 GPUs). The GGUF files are tested with images on 1 to 4 GPUs
-  (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 3 and 4, both with unsloth's vision projector file).
-  lmstudio's Q4_K_M is tested on 1 GPU.
+  (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 2, 3 and 4, both with unsloth's vision projector file;
+  ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M is tested on 1 GPU.
 - seventy does not read AWQ or AutoRound INT4 checkpoints, or compressed-tensors checkpoints in the
   `mixed-precision` format (NVFP4 experts with FP8 attention).
 - MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
