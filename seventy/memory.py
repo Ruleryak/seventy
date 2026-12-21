@@ -708,7 +708,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     LOGIT_ROWS at a time), the hidden states of the
     step (12 bytes a value; Qwen4-Exp models also their hc_count residual streams in FP32, 3 copies) and, with
     DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
-    buffers (Family.activation_bytes; gguf: a GGUF checkpoint); the vision tower holds
+    buffers (Family.activation_bytes; gguf: a GGUF checkpoint), or the family's model of its largest layer when that
+    is more (Family.layer_peak_bytes); the vision tower holds
     about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
     for smaller patches; a Pixtral tower's largest image is max_image_size squared), and its q, k, v and attention
     output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take up to a quarter GiB;
@@ -725,6 +726,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     from . import families
 
     prompt += families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
+    prompt = max(prompt, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp))
     image = 0
     if vision and cfg.vision is not None:
         v = cfg.vision
@@ -736,6 +738,22 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         image = max(image, prompt + pixels // (v.patch_size * v.spatial_merge_size) ** 2 * 2 * t.hidden_size)
     activations = max(prompt, image)
     return activations + (256 << 20 if graphs else 0) + max(512 << 20, activations // 10)
+
+
+def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
+    """The buffers of moe.MoE's tiled GGUF expert kernel in a prompt step of rows tokens on the fullest of tp GPUs
+    (the Qwen and MiniCPM5 families; 0 for a model without routed experts): for each (token, expert) pair, the FP32
+    output of the down projection (4 bytes per hidden value) and the FP16 gate and up values and their SwiGLU product
+    (6 bytes per expert intermediate value). Each GPU computes the pairs of its own experts, and the engine's profile
+    prompt (one token repeated) sends them to few experts: the share of the pairs on the fullest GPU is 0.25 + 0.8 /
+    tp (at most 1). Qwen4-35B-A3B UD-Q4_K_XL on one GPU: 0.69 GiB at 8192 rows, as the engine's allocations show
+    (moe.MoE._gguf_call 512 + 128 MiB, silu_mul 64 MiB)."""
+    t = cfg.text
+    if not t.is_moe:
+        return 0
+    pair = 4 * t.hidden_size + 6 * t.moe_intermediate_size
+    share = min(1.0, 0.25 + 0.8 / max(1, tp))
+    return int(rows * t.experts_per_token * pair * share)
 
 
 def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",)) -> int:
@@ -751,12 +769,13 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
 
 def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:
     """Bytes of the MTP layer's tensors in a safetensors checkpoint (the family's mtp_prefixes): the engine loads them
-    only with the MTP drafter (--draft-model mtp). 0 for a GGUF folder."""
+    only with the MTP drafter (--draft-model mtp). A GGUF folder: the family's count of an MTP layer inside its model
+    files (Family.gguf_mtp_layer_bytes), which checkpoint_bytes holds."""
     from . import families
     from .config import is_gguf_folder
 
     if is_gguf_folder(path):
-        return 0
+        return families.of(cfg).gguf_mtp_layer_bytes(path)
     return _tensor_bytes(path, lambda name: name.startswith(families.of(cfg).mtp_prefixes))
 
 
@@ -1060,19 +1079,27 @@ def gguf_tables_on_gpu(arch: str | None) -> bool:
     return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
 
 
+def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
+    """The name parts of GGUF tensors that the family of a GGUF architecture keeps in FP16 on the GPUs whatever their
+    type (families.Family.gguf_fp16_names)."""
+    from . import families
+
+    return next((f.gguf_fp16_names for f in families.families() if arch in f.gguf_architectures), ())
+
+
 MXFP4_GPU_GROWTH = 1.027
 """GPU bytes of GGUF MXFP4 routed experts per stored byte (the engine's MXFP4 expert layout, latent_moe): the 1-GPU
 probes of Mistral 5 Nano's ggml-org MXFP4 build measured 53.7 GB for the model without its vision tower, where the
 file's blocks are 52.4 GB, of which 47.9 GB experts."""
 
 
-def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
+def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = ()) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts, the
     output head and the block-quantized projections in their blocks (as stored), the PLE table and a block-quantized
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
     1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
-    the GPUs."""
+    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs."""
     from .gguf import BLOCKS
 
     gpu = host = 0
@@ -1090,7 +1117,7 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False) -> tuple[int, int]:
         stored = values // per * size
         blocked_table = (name == "token_embd.weight" and kind not in ("F32", "F16", "BF16") and dims[0] % 8 == 0
                          and dims[0] <= 8192)
-        if fp16_tables and name in tables:
+        if (fp16_tables and name in tables) or any(part in name for part in fp16_names):
             gpu += 2 * values
         elif name.startswith("per_layer_token_embd") or blocked_table:
             host += stored
@@ -1155,7 +1182,7 @@ def checkpoint_bytes(path: str | Path) -> int:
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
         arch = header(main[0]).metadata.get("general.architecture") if main else None
         tower = sum(2 * math.prod(dims) for _, dims, _, _ in header(vision).tensors) if vision else 0
-        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch))[0] + tower
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch))[0] + tower
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 

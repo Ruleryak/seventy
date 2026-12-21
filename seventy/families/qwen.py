@@ -15,6 +15,10 @@ IDX_RING = 32
 slot (csrc/qsa.cu, qsa_pool)."""
 
 
+GDN_CHUNK = 64
+"""Rows per chunk of the chunked gated delta rule in a prompt step (ops.gdn_prefill.CHUNK)."""
+
+
 class QwenFamily(Family):
     """The qwen family (module docstring)."""
 
@@ -23,6 +27,9 @@ class QwenFamily(Family):
     gguf_architectures = {"qwen35": "Qwen3_5ForConditionalGeneration",
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
                           "qwen4exp": "Qwen4ExpForConditionalGeneration"}
+    gguf_fp16_names = ("hc_",)
+    """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16
+    (unsloth's Qwen4-35B-A3B UD-Q4_K_XL stores 356 M of their values in Q8_0 and Q5_K: 0.32 GB more on the GPU)."""
 
     @property
     def architectures(self) -> tuple[str, ...]:
@@ -224,6 +231,69 @@ class QwenFamily(Family):
     def split_counts(self, cfg) -> list[tuple[str, int]]:
         """Attention heads and Gated DeltaNet value heads."""
         return [("attention heads", cfg.text.num_heads), ("Gated DeltaNet value heads", cfg.text.gdn_v_heads)]
+
+    @staticmethod
+    def _nextn_inside(path) -> list:
+        """The tensors (name, dims, type) of the MTP layer (llama.cpp's nextn block) inside the model files of a GGUF
+        folder, without the block's own embedding table and output head; [] without one. gguf.GGUFCheckpoint loads
+        this block, not a separate MTP file, when the model files hold it."""
+        from ..config import is_gguf_folder
+        from ..gguf import header, model_files
+
+        if not is_gguf_folder(path):
+            return []
+        main = model_files(path)[0]
+        if not main:
+            return []
+        meta = header(main[0]).metadata
+        arch = meta.get("general.architecture")
+        nextn = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+        if not nextn:
+            return []
+        block = f"blk.{int(meta[f'{arch}.block_count']) - nextn}."
+        own = ("nextn.embed_tokens.weight", "nextn.shared_head_head.weight")
+        return [(name, dims, kind) for f in main for name, dims, kind, _ in header(f).tensors
+                if name.startswith(block) and not name.endswith(own)]
+
+    def gguf_mtp_bytes(self, path) -> int:
+        """Family.gguf_mtp_bytes, or 0 when the model files hold the MTP layer (checkpoint_bytes counts it there)."""
+        return 0 if self._nextn_inside(path) else super().gguf_mtp_bytes(path)
+
+    def gguf_mtp_layer_bytes(self, path) -> int:
+        """The MTP layer inside the model files (_nextn_inside) as memory.gguf_gpu_bytes keeps it. Unsloth's
+        Qwen4-35B-A3B UD-Q4_K_XL: 0.61 GB; the engine's MTP drafter took 0.62 GB (its separate Q8_0 MTP file counts
+        0.91 GB and stays unread)."""
+        from ..memory import gguf_gpu_bytes
+
+        inside = self._nextn_inside(path)
+        return gguf_gpu_bytes(inside, False, self.gguf_fp16_names)[0] if inside else 0
+
+    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
+        """The buffers of the tiled GGUF expert kernel of a mixture-of-experts model with GGUF experts
+        (memory.moe_gguf_pair_bytes); 0 otherwise. Qwen4-35B-A3B UD-Q4_K_XL with its MTP file on one GPU measured a
+        prompt step of 1.73 GiB at 8192 rows, in the MTP layer's experts."""
+        from ..memory import moe_gguf_pair_bytes
+
+        return moe_gguf_pair_bytes(cfg, rows, tp) if gguf else 0
+
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1) -> int:
+        """A Qwen4-Exp model on one GPU: a Gated DeltaNet layer of the prompt step holds the old and the new residual
+        streams (FP32, hc_count of them), the embeddings (FP32) and the layer's input (FP16), the in_proj and the
+        convolution outputs (FP16), and the chunked gated delta rule's buffers (ops.gdn_prefill, FP16, per value
+        head: w, u, gq and klt over the key dimension and vt and the output over the value dimension for each row,
+        p for each row and chunk position, and hs for each chunk of GDN_CHUNK rows). Qwen4-35B-A3B NVFP4 with
+        RadixArk's DFlash2 drafter measured a prompt step of 1.443 GiB at 8192 rows in its first Gated DeltaNet
+        layer (this model: 1.439 GiB); the shared terms of memory.activation_estimate give 1.21 GiB. On more GPUs
+        the prompt step splits the streams by rows (Qwen4ExpTextModel._forward_sp): 0, the shared terms."""
+        t = cfg.text
+        if t.exp is None or tp > 1 or not t.gdn_v_heads:
+            return 0
+        hidden, heads, dk, dv = t.hidden_size, t.gdn_v_heads, t.gdn_k_dim, t.gdn_v_dim
+        streams = rows * hidden * (8 * t.exp.hc_count + 4 + 2)
+        projections = rows * (t.conv_dim + t.gdn_value_size + 2 * heads) * 2 + rows * t.conv_dim * 2
+        chunks = -(-rows // GDN_CHUNK)
+        rule = heads * (chunks * GDN_CHUNK * (4 * dk + 2 * dv + GDN_CHUNK) + chunks * dk * dv) * 2
+        return streams + projections + rule
 
 
 FAMILY = QwenFamily()
