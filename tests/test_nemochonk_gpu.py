@@ -128,6 +128,36 @@ def test_mtp_layer_on_the_gpu():
     assert diff < 0.02 * scale
 
 
+def test_mtp_overlap_gives_the_same_bits(monkeypatch):
+    """The MTP layer with its routed experts on a side stream beside the attention (nemochonk_mtp.MOE_OVERLAP) gives
+    the same output bits as with the experts after the attention."""
+    from seventy.model import nemochonk_mtp
+    from seventy.model.nemochonk import NemoChonkTextModel
+    from seventy.model.qwen3_5 import FINAL
+
+    path = checkpoint_path()
+    if path is None:
+        pytest.skip("needs the NemoChonk checkpoint")
+    cfg = load_config(path)
+    dev = torch.device("cuda")
+    with Checkpoint(path) as ckpt:
+        ours = NemoChonkTextModel(cfg, ckpt, dev, torch.float16, layers=BLOCKS)
+    drafter = nemochonk_mtp.NanoMtpDrafter(path, ours, dev, torch.float16)
+    blocks = -(-len(PROMPT) // 16)
+    cache = ModelCache(cfg.text, num_blocks=blocks + 2, block_size=16, num_slots=2, dtype=torch.float16, device=dev,
+                       extra_attention_layers=(cfg.text.num_layers,))
+    step = StepInput.build([SequenceChunk(PROMPT[:-1], 0, list(range(1, blocks + 1)), 1, logits="all")], 16, dev)
+    _, captured = ours.forward(step, cache, capture=(FINAL,))
+    hidden = captured[FINAL]
+    tokens = torch.tensor(PROMPT[1:], device=dev)
+    outs = {}
+    for overlap in (False, True, False):
+        monkeypatch.setattr(nemochonk_mtp, "MOE_OVERLAP", overlap)
+        outs.setdefault(overlap, []).append(drafter.run(tokens, hidden, step, cache).clone())
+    assert torch.equal(outs[False][0], outs[False][1])
+    assert torch.equal(outs[True][0], outs[False][0])
+
+
 def test_decode_graphs_match_eager():
     """Decode steps of two sequences through the CUDA graphs (seventy.engine.graphs.DecodeGraphs) give the logits of
     the same steps run eagerly."""
