@@ -521,9 +521,15 @@ def _index_file(path: Path) -> Path | None:
 
 
 def _shard_files(path: Path) -> list[Path]:
+    """The safetensors files of a checkpoint folder's model: those of its index, else all; none in a GGUF folder (its
+    drafter file beside the GGUF files, config.GGUF_DRAFTER_SAFETENSORS, is not the model)."""
+    from .config import is_gguf_folder
+
     index = path / "model.safetensors.index.json"
     if index.is_file():
         return [path / f for f in index_files(index)]
+    if is_gguf_folder(path):
+        return []
     return sorted(path.glob("*.safetensors"))
 
 
@@ -659,13 +665,19 @@ def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
 
 def own_drafter_bytes(path: str | Path) -> int:
     """Bytes of the safetensors files of a checkpoint folder that its index does not name: a drafter in files of its
-    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors). A GGUF folder: the drafter of an Inkling 2
-    DSpark GGUF file beside the model at two bytes a value (gguf_drafter.markov_context_file)."""
+    own (families.Family.folder_has_mtp, as Inkling's mtp.safetensors). A GGUF folder: its drafter file in safetensors
+    (config.GGUF_DRAFTER_SAFETENSORS, which the drafter reads first), else the drafter of an Inkling 2 DSpark GGUF file
+    beside the model at two bytes a value (gguf_drafter.markov_context_file)."""
+    from .config import GGUF_DRAFTER_SAFETENSORS
+
     p = Path(path)
     index = _index_file(p)
     if index is None:
         from .gguf_drafter import markov_context_file
 
+        own = [p / name for name in GGUF_DRAFTER_SAFETENSORS if (p / name).is_file()]
+        if own:
+            return sum(f.stat().st_size for f in own)
         f = markov_context_file(p)
         return _gguf_values(f) * 2 if f is not None else 0
     named = set(index_files(index))
