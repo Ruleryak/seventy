@@ -1,13 +1,18 @@
 """Prefix-cache entries on real models: the state that an entry keeps (every state slot tensor, the drafter's ring rows
-of its window, and the KV rows of its tokens) equals the state of a cold prefill of the same tokens, for a branch
-entry, for the prompt snapshot of a request that resumed from a branch entry, and for one that resumed from a final
-entry; and the first token of a request through a branch entry has the log probabilities of a cold request.
+of its window, and the KV rows of its tokens) equals the state of a cold prefill of the same tokens in the same steps,
+for a branch entry, and for the prompt snapshot of a request that resumed from a branch entry or from a final entry;
+the greedy tokens and log probabilities of a resumed request equal those of a cold request in the same steps; against
+an engine without a prefix cache (other step sizes) the first token has the same log probabilities, and greedy tokens
+differ only after a near tie.
 
 The engine runs in this process (tensor parallel ranks as worker processes); the checks read rank 0. Each model needs
-its checkpoint in the Hugging Face cache and the GPUs of its tensor-parallel size (CUDA_VISIBLE_DEVICES). Select one
-with -k, for example: wt.sh gpus 0,1,2,3 wt.sh test cachefix -q -s -m gpu tests/test_prefix_branch_gpu.py -k inkling
+its checkpoint in the Hugging Face cache (Qwen4: or SEVENTY_TEST_QWEN4_NVFP4 and SEVENTY_TEST_QWEN4_DFLASH2, folders)
+and the GPUs of its tensor-parallel size (CUDA_VISIBLE_DEVICES). Select one with -k, for example:
+wt.sh gpus 0,1,2,3 wt.sh test cachefix -q -s -m gpu tests/test_prefix_branch_gpu.py -k inkling
 """
 
+import contextlib
+import os
 import random
 
 import pytest
@@ -20,15 +25,17 @@ MODELS = {
     "minicpm5-dspark": ("openbmb/MiniCPM5-15B-A2.5B", "openbmb/MiniCPM5-15B-A2.5B-DSpark", 2),
     "nano-mtp": ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "mtp", 3),
     "qwen-dflash2": ("QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4", "incoai/Qwen3.8-27B-DFlash2", 1),
+    "qwen4-dflash2": ("RadixArk/Qwen4-35B-A3B-NVFP4", "RadixArk/Qwen4-35B-A3B-Dflash2", 2),
 }
+FOLDERS = {"RadixArk/Qwen4-35B-A3B-NVFP4": "SEVENTY_TEST_QWEN4_NVFP4",
+           "RadixArk/Qwen4-35B-A3B-Dflash2": "SEVENTY_TEST_QWEN4_DFLASH2"}
+"""Environment variables that give the folder of a checkpoint instead of the Hugging Face cache."""
 DOC = 3000
-STATE_TOLERANCE = 0.02
-"""Mean error of a resumed entry's tensors against the cold prefill, relative to the mean size of the cold tensor's
-values: the prefill steps split the tokens at other points, which changes the order of sums (and in a MoE model can
-change the experts of a token whose scores are near a tie). A state that misses rows is off by about 1."""
-BRANCH_TOLERANCE = 1e-3
-"""Largest relative error of a branch entry against the cold prefill of its tokens: both split the tokens at the
-same points."""
+SAME_STEPS_TOLERANCE = 1e-3
+"""Largest error of an entry's tensors against a cold prefill in the same steps, relative to the largest value of the
+cold tensor. The same steps give the same sums: the error is 0 unless a kernel is not repeatable. A state that misses
+rows or has rows of other tokens is off by about 1."""
+OUT = 16
 LOGPROB_TOLERANCE = 0.15
 NEAR_TIE = 1.0
 """The greedy token may differ from the uncached one when the uncached top two candidates are this close (log
@@ -38,6 +45,9 @@ probability)."""
 def local(repo: str) -> str | None:
     from huggingface_hub import snapshot_download
 
+    folder = os.environ.get(FOLDERS.get(repo, ""))
+    if folder:
+        return folder
     try:
         return snapshot_download(repo, local_files_only=True)
     except Exception:
@@ -95,6 +105,26 @@ def uncached(eng, prompt: list[int], tokens: int = 1, logprobs: int | None = Non
         cache.max_entries = keep
 
 
+@contextlib.contextmanager
+def chunks_of(eng, tokens: int):
+    """Prefill steps of at most this many tokens (the scheduler's prefill budget) while the block runs."""
+    keep, eng.scheduler.prefill_budget = eng.scheduler.prefill_budget, tokens
+    try:
+        yield
+    finally:
+        eng.scheduler.prefill_budget = keep
+
+
+def same_output(got, want, repeatable: bool) -> None:
+    """A repeatable engine (two cold runs in the same steps gave the same tokens and log probabilities) gives the same
+    output bit for bit. Otherwise (the decode step of Inkling 2 Mini is not bit-repeatable run to run) the same rules
+    as against other steps apply (same_first_token)."""
+    if repeatable:
+        assert got == want
+    else:
+        same_first_token(got, want)
+
+
 def same_first_token(got, want) -> None:
     """The log probabilities of the first token's top candidates agree, and the greedy tokens are equal up to the end or
     up to a near tie of the uncached top two."""
@@ -113,9 +143,12 @@ def entry(eng, tokens: list[int]):
     return [e for e in eng.scheduler.cache.entries if e.tokens == tokens][-1]
 
 
-def state(eng, e) -> dict[str, torch.Tensor]:
+def state(eng, e, upto: int | None = None) -> dict[str, torch.Tensor]:
     """The tensors of an entry on rank 0: each slot tensor at its slot (a drafter ring: the rows of the window before
-    the entry's end), and each block tensor's rows of the entry's tokens."""
+    the entry's end), and the rows of the entry's tokens of each KV group (all layers; this rank's share of a split
+    KV cache; complete pools of a pooled one) and per-token tensor. The DSA indexer keys ("index", uint8) keep
+    16-byte pieces of a block's tokens apart (seventy.ops.dsa.index_keys). With upto: only the KV rows and per-token
+    rows of the first upto tokens."""
     n = len(e.tokens)
     out = {}
     drafter = eng.drafter.slot_tensors() if eng.drafter is not None else []
@@ -130,29 +163,38 @@ def state(eng, e) -> dict[str, torch.Tensor]:
             out[f"drafter slot tensor {i}"] = x.float().clone()
         else:
             out[f"slot tensor {i}"] = x.float().clone()
+    if upto is not None:
+        out, n = {}, upto
     bs = eng.cache.block_size
-    for i, (t, d) in enumerate(eng.cache.block_tensors()):
-        parts = []
-        for j in range(-(-n // bs)):
-            x = t.select(d, e.blocks[j])
-            rows = x.shape[d]
-            used = rows if (j + 1) * bs <= n else (n - j * bs if rows == bs else 0)
-            parts.append(x.narrow(d, 0, used).float().clone())
-        out[f"block tensor {i}"] = torch.cat(parts, dim=d)
-    return out
-
-
-def errors(got: dict, want: dict, mean: bool = False) -> dict[str, float]:
-    """Per tensor: the largest difference relative to the largest value, or (mean) the mean difference relative to
-    the mean size of the values."""
-    out = {}
-    for k, w in want.items():
-        d = (got[k] - w).abs()
-        if mean:
-            out[k] = d.mean().item() / (w.abs().mean().item() or 1.0)
+    slots = [e.blocks[p // bs] * bs + p % bs for p in range(n)]
+    specs = {spec.name: spec for spec in eng.cache.layout.token}
+    specs.update({name: group.spec for name, group in eng.cache.kv_groups.items()})
+    tensors = [(name, which, getattr(group, which)) for name, group in eng.cache.kv_groups.items()
+               if not group.spec.window for which in ("k", "v", "k_scale", "v_scale")]
+    tensors += [(name, "", t[None]) for name, t in eng.cache.token_data.items()]
+    for name, which, t in tensors:
+        if t is None:
+            continue
+        spec = specs[name]
+        if name == "index" and t.dtype == torch.uint8:
+            pieces = t.view(t.shape[0], t.shape[1], -1, bs, 16)
+            at = torch.tensor(slots, device=t.device)
+            out[f"{name}.{which}"] = pieces[:, at // bs, :, at % bs].float().clone()
+            continue
+        if spec.pool > 1:
+            rows = [s // spec.pool for p, s in enumerate(slots) if p % spec.pool == spec.pool - 1]
+        elif spec.split > 1:
+            rows = [s // spec.split for s in slots if s % spec.split == eng.cache.kv_part]
         else:
-            out[k] = d.max().item() / (w.abs().max().item() or 1.0)
+            rows = slots
+        flat = t.reshape((t.shape[0], -1) + tuple(t.shape[3:]))
+        out[f"{name}.{which}"] = flat[:, torch.tensor(rows, device=t.device)].float().clone()
     return out
+
+
+def errors(got: dict, want: dict) -> dict[str, float]:
+    """Per tensor: the largest difference relative to the largest value of want."""
+    return {k: (got[k] - w).abs().max().item() / (w.abs().max().item() or 1.0) for k, w in want.items()}
 
 
 def tokens(seed: int, n: int) -> list[int]:
@@ -161,6 +203,8 @@ def tokens(seed: int, n: int) -> list[int]:
 
 
 def test_branch_entry_equals_the_cold_state(engine):
+    """doc + q1 and doc + q2 make a branch entry of len(doc) - 1 tokens; a cold doc (prompt snapshot at the same point,
+    the same prefill steps) has the same state."""
     doc = tokens(1, DOC)
     run(engine, doc + [30001] + tokens(2, 40))
     run(engine, doc + [30002] + tokens(3, 40))
@@ -168,16 +212,26 @@ def test_branch_entry_equals_the_cold_state(engine):
     assert [len(e.tokens) for e in branches] == [DOC - 1]
     cold(engine, doc)
     err = errors(state(engine, branches[0]), state(engine, entry(engine, doc[:-1])))
-    assert max(err.values()) <= BRANCH_TOLERANCE, {k: v for k, v in err.items() if v}
+    assert max(err.values()) <= SAME_STEPS_TOLERANCE, {k: v for k, v in err.items() if v}
 
 
-@pytest.mark.parametrize("through", ["branch", "final"])
-def test_a_resumed_prompt_snapshot_equals_the_cold_state(engine, through):
-    doc = tokens(10 if through == "branch" else 11, DOC)
+@pytest.mark.parametrize("through", ["branch", "snapshot", "final"])
+def test_a_resumed_request_equals_a_cold_one_in_the_same_steps(engine, through):
+    """A request resumes from the branch entry of doc + q1 and doc + q2, from the prompt snapshot of doc alone (both
+    len(doc) - 1 tokens), or from the final entry of doc alone (len(doc) tokens; its last token ran in a decode step).
+    It prefills the rest of its prompt but the last token, takes its prompt snapshot, and runs the last token in a
+    decode step. A cold request with prefill steps of len(doc) - 1 tokens runs the same steps as one that resumed at
+    len(doc) - 1: the same prompt snapshot and (if the engine is repeatable) the same greedy output; after a final
+    entry the KV rows before len(doc) - 1 are the same. An engine without a prefix cache (other steps) gives the first
+    token's log probabilities and the same greedy tokens up to a near tie."""
+    doc = tokens({"branch": 10, "snapshot": 11, "final": 12}[through], DOC)
     prompt = doc + [30003] + tokens(4, 40)
-    want = uncached(engine, prompt, 1, 20)
-    cold(engine, prompt)
-    want_state = state(engine, entry(engine, prompt[:-1]))
+    want = uncached(engine, prompt, OUT, 20)
+    with chunks_of(engine, DOC - 1):
+        same_steps = cold(engine, prompt, OUT, 20)
+        repeatable = cold(engine, prompt, OUT, 20) == same_steps
+    cold_entry = entry(engine, prompt[:-1])
+    want_state = state(engine, cold_entry, DOC - 1 if through == "final" else None)
     engine.scheduler.cache.clear()
     if through == "branch":
         run(engine, doc + [30001] + tokens(5, 40))
@@ -185,18 +239,27 @@ def test_a_resumed_prompt_snapshot_equals_the_cold_state(engine, through):
         assert any(e.branch for e in engine.scheduler.cache.entries)
     else:
         run(engine, doc)
-    before = engine.scheduler.cache.hit_tokens
-    got = run(engine, prompt, 1, 20)
-    assert engine.scheduler.cache.hit_tokens - before >= DOC - 1
-    err = errors(state(engine, entry(engine, prompt[:-1])), want_state, mean=True)
-    assert max(err.values()) <= STATE_TOLERANCE, err
+    cache = engine.scheduler.cache
+    hidden = [e for e in cache.entries if through == "snapshot" and e.tokens == doc]
+    cache.entries = [e for e in cache.entries if not any(e is h for h in hidden)]
+    before = cache.hit_tokens
+    try:
+        got = run(engine, prompt, OUT, 20)
+    finally:
+        cache.entries = hidden + cache.entries
+    assert cache.hit_tokens - before == (DOC if through == "final" else DOC - 1)
+    resumed = entry(engine, prompt[:-1])
+    err = errors(state(engine, resumed, DOC - 1 if through == "final" else None), want_state)
+    assert max(err.values()) <= SAME_STEPS_TOLERANCE, {k: v for k, v in err.items() if v}
+    if through != "final":
+        same_output(got, same_steps, repeatable)
     same_first_token(got, want)
 
 
 def test_a_prompt_with_the_prefix_cache_on_gives_the_uncached_output(engine):
     """With the prefix cache on and nothing to match, prefill stops one token before the end of the prompt (the
     prompt snapshot), and the last prompt token runs in the next step (with the first drafts): the output must equal
-    that of the engine without a prefix cache, which samples from the prefill's last row."""
+    that of the engine without a prefix cache, which samples from the prefill's last row, up to a near tie."""
     prompt = tokens(20, DOC) + [30004] + tokens(21, 40)
     want = uncached(engine, prompt, 8, 20)
     got = cold(engine, prompt, 8, 20)
