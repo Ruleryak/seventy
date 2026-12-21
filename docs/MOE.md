@@ -663,13 +663,9 @@ on the GPUs.
   unsloth's UD-Q3_K_XL and UD-IQ2_XXS, AtomicChat's Q3_K_M, foobarbif's B70 MXFP4_MOE, grokked-it's IQ3_M and
   detectivevoke's Concise v2 IQ1_M), and the `mistral5` files of DwarfStar (engine run: antirez's
   Q8_0-IQ2_XXS-Q2_K). Its contexts are tested up to 917,000 tokens.
-- Mistral 5 Nano: seventy does not read Basalt files (`*.basalt`, for example `jesdga/Mistral-5-Nano-Basalt`). A
-  Basalt file is the container of the Basalt engine, which runs only on NVIDIA Blackwell GPUs (sm_120): a
-  `BASALTMF` header (version 2), the tokenizer files, the routed experts, the other tensors and a JSON index in one
-  file. Its routed experts are the release's MXFP4 bits; its projections and output head are MXFP8 (E4M3 values with
-  power-of-two scales per block of 32, a type that GGUF does not have), and 65 of them are rounded from BF16 with
-  Basalt's own scales. No engine for V100 reads the container. Use the official checkpoint (the same expert bits) or
-  ggml-org's MXFP4 GGUF build.
+- Mistral 5 Nano: seventy does not read Basalt files (`*.basalt`, for example `jesdga/Mistral-5-Nano-Basalt`), the
+  container of the Basalt engine. Use the official checkpoint (the same routed-expert bits) or ggml-org's MXFP4 GGUF
+  build.
 - Inkling 2 Mini: images, no videos (tested on 1 to 4 GPUs). The GGUF files are tested with images on 1 to 4 GPUs
   (ggml-org's NVFP4 on 1 and 2, unsloth's UD-Q4_K_XL on 2, 3 and 4, both with unsloth's vision projector file;
   ggml-org's NVFP4 also with ggml-org's projector file on 2). lmstudio's Q4_K_M and every other UD file of unsloth
