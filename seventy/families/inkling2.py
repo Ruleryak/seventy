@@ -171,52 +171,72 @@ class Inkling2Config:
         return layer if p == 0 else p * LOOP_INDEX + layer
 
     @staticmethod
-    def from_raw(raw: dict) -> "Inkling2Config":
+    def from_raw(raw: dict, generation: dict | None = None) -> "Inkling2Config":
         """The configuration of config.json (the whole file, or its text_config); raises ValueError with every problem
-        that the model module cannot run."""
+        that the model module cannot run. Every key that sets a shape, a token id or a number of the model is
+        required (config.RequiredKeys): a config without it is refused with its name, never given Inkling 2 Mini's
+        value. Each key is read under the checkpoint's name or transformers' name (Inkling2LoopTextConfig: for example
+        moe_intermediate_size, conv_kernel_size, layer_types, loop_layer_index_start). The end tokens are those of
+        config.json and of generation_config.json (generation)."""
+        from ..config import RequiredKeys
+
         text = raw.get("text_config", raw)
-        loop = text.get("loop_config") or {}
-        n = int(text["num_hidden_layers"])
-        local = text.get("local_layer_ids")
-        if local is None:
-            local = [i for i in range(n) if (i + 1) % 6 != 0]
-        eos = raw.get("eos_token_id", text.get("eos_token_id", 200006))
+        need = RequiredKeys(text, "config.json text_config")
+        loop = text.get("loop_config")
+        loop_need = RequiredKeys(loop, "config.json loop_config") if isinstance(loop, dict) else need
+        loop = loop if isinstance(loop, dict) else {}
+        n = need("num_hidden_layers")
+        if text.get("local_layer_ids") is not None:
+            local = [int(i) for i in text["local_layer_ids"]]
+        elif text.get("layer_types") is not None:
+            local = [i for i, kind in enumerate(text["layer_types"]) if kind == "hybrid_sliding"]
+        else:
+            need.missing.append("local_layer_ids or layer_types")
+            local = []
+        eos = [raw.get("eos_token_id"), text.get("eos_token_id"), (generation or {}).get("eos_token_id")]
+        eos_ids = tuple(dict.fromkeys(int(i) for e in eos if e is not None for i in (e if isinstance(e, list) else [e])))
+        if not eos_ids:
+            need.missing.append("eos_token_id")
         cfg = Inkling2Config(
-            hidden_size=int(text["hidden_size"]),
+            hidden_size=need("hidden_size"),
             num_layers=n,
-            vocab_size=int(text["vocab_size"]),
-            unpadded_vocab_size=int(text.get("unpadded_vocab_size", text["vocab_size"])),
-            num_heads=int(text["num_attention_heads"]),
-            num_kv_heads=int(text["num_key_value_heads"]),
-            head_dim=int(text.get("head_dim", 128)),
-            swa_num_heads=int(text.get("swa_num_attention_heads", text["num_attention_heads"])),
-            swa_num_kv_heads=int(text.get("swa_num_key_value_heads", text["num_key_value_heads"])),
-            swa_head_dim=int(text.get("swa_head_dim", text.get("head_dim", 128))),
-            d_rel=int(text.get("d_rel", 16)),
-            rel_extent=int(text.get("rel_extent", 1024)),
-            window=int(text.get("sliding_window_size", 1024)),
-            log_floor=int(text.get("log_scaling_n_floor", 8192)),
-            log_alpha=float(text.get("log_scaling_alpha", 0.1)),
-            rms_norm_eps=float(text.get("rms_norm_eps", 1e-6)),
-            qk_clip=float(text.get("qk_l2_clip_threshold", 22.627416997969522)),
-            rel_clip=float(text.get("rel_l2_clip_threshold", 8.0)),
-            local_layers=tuple(int(i) for i in local),
-            conv_kernel=int(text.get("sconv_kernel_size", 4)),
-            block_layers=int(text.get("n_layers_per_attn_res_block", 6)),
-            num_experts=int(text.get("n_routed_experts", 128)),
-            experts_per_token=int(text.get("num_experts_per_tok", 8)),
-            moe_intermediate_size=int(text.get("intermediate_size", 1152)),
-            gate_softcap=float(text.get("mlp_gate_softcap", 4.0)),
-            up_softcap=float(text.get("mlp_up_softcap", 25.0)),
-            route_scale=float(text.get("route_scale", 1.0)),
-            logit_softcap=float(text.get("final_logit_softcapping", 0.0) or 0.0),
-            loop_start=int(loop.get("core_start", n)),
-            loop_end=int(loop.get("core_end", n)),
-            loop_passes=int(loop.get("num_passes", 1)),
-            gate_rank=int(loop.get("gate_rank", 64)),
-            eos_token_ids=tuple(eos) if isinstance(eos, list) else (int(eos),),
-            max_position_embeddings=int(text.get("model_max_length", text.get("max_position_embeddings", 1 << 20))),
+            vocab_size=need("vocab_size"),
+            unpadded_vocab_size=need("unpadded_vocab_size"),
+            num_heads=need("num_attention_heads"),
+            num_kv_heads=need("num_key_value_heads"),
+            head_dim=need("head_dim"),
+            swa_num_heads=need("swa_num_attention_heads"),
+            swa_num_kv_heads=need("swa_num_key_value_heads"),
+            swa_head_dim=need("swa_head_dim"),
+            d_rel=need("d_rel"),
+            rel_extent=need("rel_extent"),
+            window=need("sliding_window_size", "sliding_window"),
+            log_floor=need("log_scaling_n_floor"),
+            log_alpha=need("log_scaling_alpha", kind=float),
+            rms_norm_eps=need("rms_norm_eps", kind=float),
+            qk_clip=need("qk_l2_clip_threshold", kind=float),
+            rel_clip=need("rel_l2_clip_threshold", kind=float),
+            local_layers=tuple(local),
+            conv_kernel=need("sconv_kernel_size", "conv_kernel_size"),
+            block_layers=need("n_layers_per_attn_res_block"),
+            num_experts=need("n_routed_experts", "num_local_experts"),
+            experts_per_token=need("num_experts_per_tok"),
+            moe_intermediate_size=need("intermediate_size", "moe_intermediate_size"),
+            gate_softcap=need("mlp_gate_softcap", kind=float),
+            up_softcap=need("mlp_up_softcap", kind=float),
+            route_scale=need("route_scale", "routed_scaling_factor", kind=float),
+            logit_softcap=float(text["final_logit_softcapping"] or 0.0) if "final_logit_softcapping" in text
+            else need("final_logit_softcapping", kind=float),
+            loop_start=loop_need("core_start", "loop_layer_index_start"),
+            loop_end=loop_need("core_end", "loop_layer_index_end"),
+            loop_passes=loop_need("num_passes", "loop_num_passes"),
+            gate_rank=loop_need("gate_rank", "loop_gate_rank"),
+            eos_token_ids=eos_ids,
+            max_position_embeddings=need("model_max_length", "max_position_embeddings"),
         )
+        if loop_need is not need:
+            need.missing += loop_need.missing
+        need.check()
         problems = cfg.problems(loop)
         if problems:
             raise ValueError("; ".join(problems))
@@ -273,25 +293,32 @@ IMAGE_TOKEN_ID = 200054
 def vision_config(raw: dict):
     """The config.VisionConfig of config.json's vision_config (an inkling2_vision tower: patch embedding without bias,
     exact GELU, projector without biases), or None when there is none, it is of another kind, or the config is for the
-    language model only (a GGUF folder without a projector file): the model then takes text only."""
-    from ..config import VisionConfig
+    language model only (a GGUF folder without a projector file): the model then takes text only. The keys that set
+    the tower's shapes are required (ValueError with their names); the keys that Inkling 2 Mini's config.json does
+    not hold take the defaults of transformers' Inkling2VisionConfig: 3 channels, rope_theta 10000, intermediate size
+    mlp_ratio x hidden size."""
+    from ..config import RequiredKeys, VisionConfig
 
     v = raw.get("vision_config") or {}
     if not v or raw.get("language_model_only") or v.get("model_type", "inkling2_vision") != "inkling2_vision" \
             or v.get("projector_bias") \
             or v.get("hidden_act", "gelu") != "gelu" or "text_hidden_size" not in v:
         return None
-    hidden = int(v.get("hidden_size", 1024))
+    need = RequiredKeys(v, "config.json vision_config")
+    hidden = need("hidden_size")
     rope = v.get("rope_parameters") or {}
-    return VisionConfig(
-        depth=int(v.get("num_hidden_layers", 23)), hidden_size=hidden,
-        intermediate_size=int(v.get("intermediate_size") or hidden * float(v.get("mlp_ratio", 4.0))),
-        num_heads=int(v.get("num_attention_heads", 16)), in_channels=int(v.get("num_channels", 3)),
-        patch_size=int(v.get("native_patch_size", v.get("patch_size", 20))), temporal_patch_size=1,
-        spatial_merge_size=int(v.get("adapter_merge_size", v.get("spatial_merge_size", 2))),
-        out_hidden_size=int(v["text_hidden_size"]), num_position_embeddings=int(v.get("posemb_grid_size", 32)) ** 2,
+    intermediate = int(v["intermediate_size"]) if v.get("intermediate_size") else \
+        int(hidden * need("mlp_ratio", kind=float))
+    cfg = VisionConfig(
+        depth=need("num_hidden_layers"), hidden_size=hidden, intermediate_size=intermediate,
+        num_heads=need("num_attention_heads"), in_channels=int(v.get("num_channels", 3)),
+        patch_size=need("native_patch_size", "patch_size"), temporal_patch_size=1,
+        spatial_merge_size=need("adapter_merge_size", "spatial_merge_size"),
+        out_hidden_size=int(v["text_hidden_size"]), num_position_embeddings=need("posemb_grid_size") ** 2,
         hidden_act="gelu", rope_theta=float(rope.get("rope_theta", 10000.0)),
-        norm_eps=float(v.get("layer_norm_eps", 1e-5)), max_image_size=MAX_IMAGE_SIDE)
+        norm_eps=need("layer_norm_eps", kind=float), max_image_size=MAX_IMAGE_SIDE)
+    need.check()
+    return cfg
 
 
 class Inkling2Family(Family):
@@ -331,7 +358,7 @@ class Inkling2Family(Family):
         if yarn_factor:
             reasons.append("YaRN does not apply to Inkling 2 models (no rotary positions)")
         try:
-            ic = Inkling2Config.from_raw(raw)
+            ic = Inkling2Config.from_raw(raw, generation)
         except (KeyError, ValueError, TypeError) as e:
             raise UnsupportedModel([f"Inkling 2 configuration: {e}"]) from None
         quant = raw.get("quantization_config") or {}
@@ -364,7 +391,10 @@ class Inkling2Family(Family):
             family=self.name,
             family_config=ic,
         )
-        vision = vision_config(raw)
+        try:
+            vision = vision_config(raw)
+        except ValueError as e:
+            raise UnsupportedModel([f"Inkling 2 configuration: {e}"]) from None
         if vision is not None and path is not None:
             from ..config import is_gguf_folder
             from ..gguf_inkling2 import vision_projector

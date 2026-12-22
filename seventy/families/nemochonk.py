@@ -374,9 +374,13 @@ class NemoChonkFamily(Family):
             from ..config import is_gguf_folder
 
             if is_gguf_folder(path):
+                from ..config import UnsupportedModel
                 from ..gguf_nemochonk import params_from_gguf
 
-                params = params_from_gguf(path)
+                try:
+                    params = params_from_gguf(path)
+                except ValueError as e:
+                    raise UnsupportedModel([str(e)]) from None
         return None if params is None else {"architectures": [ARCHITECTURE], "params": params}
 
     def gguf_checkpoint(self, path: Path):
@@ -402,7 +406,7 @@ class NemoChonkFamily(Family):
             from ..config import is_gguf_folder
             from ..gguf_nemochonk import vision_params
 
-            if is_gguf_folder(path) and vision_params(path, []) is None:
+            if is_gguf_folder(path) and vision_params(path, None) is None:
                 vision = None
         text = TextConfig(
             hidden_size=int(params["dim"]),

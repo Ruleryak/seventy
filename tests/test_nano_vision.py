@@ -188,7 +188,7 @@ def test_gguf_projector_follows_the_checkpoint(tmp_path):
     for f in files:
         (tmp_path / f.name).symlink_to(f)
     params = json.loads((path / "params.json").read_text())
-    ours = vision_params(tmp_path, [])
+    ours = vision_params(tmp_path, sorted(f for f in files if not f.name.startswith("mmproj"))[0])
     for key, value in params["vision_encoder"].items():
         assert ours.get(key, value) == value, key
     with NemoChonkGGUF(tmp_path) as g, Checkpoint(path) as ckpt:

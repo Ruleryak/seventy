@@ -583,6 +583,33 @@ def _require(raw: dict, key: str, reasons: list[str], kind=int):
     return kind(value)
 
 
+class RequiredKeys:
+    """Reads the keys of one configuration section that set shapes, token ids or numbers of the model. A key that
+    is not there (or is null) is recorded instead of taking another model's value; check() then raises ValueError
+    with every missing key. Aliases: the first name that the section holds is used (for example a checkpoint's
+    "intermediate_size" and transformers' "moe_intermediate_size")."""
+
+    def __init__(self, section: dict, where: str):
+        self.section, self.where, self.missing = section, where, []
+
+    def __call__(self, *names: str, kind=int):
+        """The value of the first of names that the section holds, converted by kind; when none is there, the name is
+        recorded and kind of 0 (or of an empty tuple, for kinds that take a sequence) comes back as a stand-in."""
+        for name in names:
+            if self.section.get(name) is not None:
+                return kind(self.section[name])
+        self.missing.append(" or ".join(names))
+        try:
+            return kind(0)
+        except TypeError:
+            return kind(())
+
+    def check(self) -> None:
+        """Raises ValueError naming every missing key."""
+        if self.missing:
+            raise ValueError(f"{self.where} has no {', '.join(self.missing)}")
+
+
 def _parse_text(raw: dict, generation: dict | None, reasons: list[str]) -> TextConfig | None:
     model_type = raw.get("model_type")
     if model_type not in TEXT_MODEL_TYPES:
@@ -705,29 +732,43 @@ def _parse_text(raw: dict, generation: dict | None, reasons: list[str]) -> TextC
     )
 
 
+NGRAM_SEED = 1234
+"""The seed of the n-gram hash when the text config has no "seed": the default of transformers' Qwen4ExpTextConfig.
+No released Flash-Next or Qwen4 MoE config holds the key."""
+
+
 def _parse_exp(raw: dict, reasons: list[str]) -> ExpConfig:
+    """The ExpConfig of a Qwen4-Exp or Qwen4 MoE text config. Every key that sets a shape, a hash or the attention
+    pattern is required: Flash-Next and Qwen4 MoE use other values (hc_lowrank 320 and 256, n-gram tables of 20 and
+    10 million rows), so a missing key is a refusal that names it, not one model's value."""
+    if raw.get("ple_layer_ids") is None:
+        reasons.append("text config has no ple_layer_ids")
     ple_ids = sorted(set(raw.get("ple_layer_ids") or ()))
     num_layers = int(raw.get("num_hidden_layers") or 0)
-    if raw.get("indexer_kv_heads", 1) != 1:
+    indexer_kv_heads = _require(raw, "indexer_kv_heads", reasons)
+    if raw.get("indexer_kv_heads") is not None and indexer_kv_heads != 1:
         reasons.append("the QSA indexer needs one key head")
-    if raw.get("output_gate_type", "sigmoid") != "sigmoid":
-        reasons.append(f"attention output gate {raw.get('output_gate_type')!r} is not supported (only sigmoid)")
+    gate = raw.get("output_gate_type")
+    if gate is None:
+        reasons.append("text config has no output_gate_type")
+    elif gate != "sigmoid":
+        reasons.append(f"attention output gate {gate!r} is not supported (only sigmoid)")
     return ExpConfig(
-        hc_count=int(raw.get("hc_count", 4)),
-        hc_lowrank=int(raw.get("hc_lowrank", 320)),
+        hc_count=_require(raw, "hc_count", reasons),
+        hc_lowrank=_require(raw, "hc_lowrank", reasons),
         ple_layers=tuple(i for i in range(num_layers) if i + 1 in ple_ids),
-        ple_embed_dim=int(raw.get("ple_embed_dim") or raw.get("hidden_size") or 0),
-        ple_conv_kernel=int(raw.get("ple_conv_kernel_size", 4)),
-        ngram_size=int(raw.get("ngram_size", 3)),
-        heads_per_ngram=int(raw.get("heads_per_ngram", 8)),
-        ngram_vocab_base=int(raw.get("ngram_vocab_size_base", 20_000_000)),
-        ngram_divisor=int(raw.get("make_ngram_vocab_size_divisible_by", 128)),
-        ngram_seed=int(raw.get("seed", 1234)),
-        indexer_heads=int(raw.get("indexer_n_heads") or 0),
-        indexer_kv_heads=int(raw.get("indexer_kv_heads") or 0),
-        indexer_head_dim=int(raw.get("indexer_head_dim") or 0),
-        indexer_budget=int(raw.get("indexer_budget") or 0),
-        indexer_compress=int(raw.get("indexer_compress_ratio") or 0),
+        ple_embed_dim=_require(raw, "ple_embed_dim", reasons),
+        ple_conv_kernel=_require(raw, "ple_conv_kernel_size", reasons),
+        ngram_size=_require(raw, "ngram_size", reasons),
+        heads_per_ngram=_require(raw, "heads_per_ngram", reasons),
+        ngram_vocab_base=_require(raw, "ngram_vocab_size_base", reasons),
+        ngram_divisor=_require(raw, "make_ngram_vocab_size_divisible_by", reasons),
+        ngram_seed=int(raw.get("seed", NGRAM_SEED)),
+        indexer_heads=_require(raw, "indexer_n_heads", reasons),
+        indexer_kv_heads=indexer_kv_heads,
+        indexer_head_dim=_require(raw, "indexer_head_dim", reasons),
+        indexer_budget=_require(raw, "indexer_budget", reasons),
+        indexer_compress=_require(raw, "indexer_compress_ratio", reasons),
         mtp_full_norm=str(raw.get("model_type", "")).startswith("qwen4_moe"),
     )
 

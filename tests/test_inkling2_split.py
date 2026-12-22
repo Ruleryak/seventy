@@ -1,24 +1,20 @@
 """How tensor parallel splits Inkling 2 models (seventy/families/inkling2.py, seventy/model/inkling2.py): on 1 to 4
 GPUs every rank keeps whole KV heads with all their query heads (split.head_split), so that 3 GPUs keep 3, 3 and 2 of
 the 8 KV heads of Inkling 2 Mini; each rank's cache layout has its own KV heads, and the plan sizes every rank as the
-fullest. No checkpoint needed: the configuration is Inkling 2 Mini's config.json, cut to the fields that matter."""
+fullest. No checkpoint needed: the configuration is Inkling 2 Mini's config.json text_config."""
 
 import pytest
 
 from seventy import memory
 from seventy.families.inkling2 import FAMILY, Inkling2Config, kv_heads_of_rank, tp_problems
 from seventy.split import head_split
+from test_config_keys import INKLING_TEXT
 
 RAW = {
     "architectures": ["Inkling2LoopForConditionalGeneration"],
     "model_type": "inkling2_loop",
-    "text_config": {
-        "hidden_size": 2304, "num_hidden_layers": 24, "vocab_size": 201024, "unpadded_vocab_size": 200058,
-        "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128, "swa_num_attention_heads": 24,
-        "swa_num_key_value_heads": 8, "swa_head_dim": 128, "n_routed_experts": 128, "num_experts_per_tok": 8,
-        "intermediate_size": 1152,
-        "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64, "is_varloop": False},
-    },
+    "eos_token_id": 200006,
+    "text_config": INKLING_TEXT,
 }
 
 

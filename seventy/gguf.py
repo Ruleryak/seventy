@@ -212,6 +212,31 @@ def header(path: str | Path) -> Header:
     return _header(str(path), st.st_size, st.st_mtime_ns)
 
 
+def token_ids(path: str | Path, names: tuple[str, ...]) -> dict[str, int]:
+    """The ids of the tokens names in the vocabulary of a GGUF file (tokenizer.ggml.tokens; the first id of a token
+    that is there twice), for the names that it holds. Header leaves the vocabulary out; this reads it once per version
+    of the file and names."""
+    st = Path(path).stat()
+    return dict(_token_ids(str(path), st.st_size, st.st_mtime_ns, tuple(names)))
+
+
+@functools.lru_cache(maxsize=16)
+def _token_ids(path: str, size: int, mtime: int, names: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
+    want, found = set(names), {}
+    for i, token in enumerate(GGUFFile(path).metadata.get("tokenizer.ggml.tokens") or ()):
+        if token in want and token not in found:
+            found[token] = i
+    return tuple(found.items())
+
+
+def embedding_rows(h: Header, name: str = "token_embd.weight") -> int | None:
+    """The rows (vocabulary size) of the token embedding tensor of a GGUF header, or None without one."""
+    for tensor, dims, _, _ in h.tensors:
+        if tensor == name:
+            return int(dims[1]) if len(dims) > 1 else None
+    return None
+
+
 @functools.lru_cache(maxsize=64)
 def _header(path: str, size: int, mtime: int) -> Header:
     g = GGUFFile(path)
