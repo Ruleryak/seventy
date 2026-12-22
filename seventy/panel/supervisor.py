@@ -361,11 +361,18 @@ class Supervisor:
             time.sleep(2.0)
 
     def _follow(self, log: Path, offset: int) -> int:
+        """Read the engine log from offset for the start stages; the new offset. A log that is not there yet gives
+        nothing; one that cannot be read is a problem of the panel (the stages then stay where they are)."""
         try:
             with open(log, "rb") as f:
                 f.seek(offset)
                 data = f.read()
-        except OSError:
+        except FileNotFoundError:
+            return offset
+        except OSError as e:
+            if self.problems is not None:
+                self.problems.add("engine-log", f"the panel cannot read the engine log {log} ({e}); the start "
+                                  "stages are not shown")
             return offset
         if not data:
             return offset
@@ -417,21 +424,27 @@ class Supervisor:
                     self._launch(good)
 
     def reports(self) -> list[dict]:
+        """The newest 50 error reports (name, time, reason, stage); a report file that cannot be read is listed with
+        its error ("error") instead of left out."""
         out = []
         for f in sorted((self.home / "reports").glob("*.json"), reverse=True)[:50]:
             try:
                 r = json.loads(f.read_text())
                 out.append({"name": f.name, "time": r.get("time"), "reason": r.get("reason"), "stage": r.get("stage")})
-            except (OSError, ValueError):
-                continue
+            except (OSError, ValueError, AttributeError) as e:
+                out.append({"name": f.name, "time": f.stat().st_mtime if f.exists() else None, "reason": None,
+                            "stage": None, "error": f"the report cannot be read ({type(e).__name__}: {e})"})
         return out
 
     def report(self, name: str) -> dict | None:
+        """The error report name; None when there is none; {"name", "error"} when its file cannot be read."""
         f = self.home / "reports" / Path(name).name
         try:
             return json.loads(f.read_text())
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
+        except (OSError, ValueError) as e:
+            return {"name": f.name, "error": f"the report cannot be read ({type(e).__name__}: {e})"}
 
     def log_tail(self, lines: int = 400) -> str:
         p = self.log_path()

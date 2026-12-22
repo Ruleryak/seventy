@@ -141,3 +141,28 @@ def test_guided_takes_the_share_of_experts_in_host_memory_that_the_models_page_s
     gpus = {r["key"]: r for r in out["slots"]["gpus"]}
     assert gpus[1]["derived"]["expert_offload"] == row["offload"] and gpus[4]["derived"]["expert_offload"] == 0.0
     assert "expert_offload" in guided.SLOT_KEYS["gpus"]
+
+
+def test_a_failed_plan_without_a_reason_is_not_called_no_room(monkeypatch):
+    """A Guided choice whose plan fails is blocked with the plan's reason; "no room for conversations" only when the
+    plan says that there is no room, and a plan that gives no KV cache without a reason says so."""
+    calls = []
+
+    def fake_plan(s, inv, profiles=None, probes=None):
+        calls.append(s)
+        n = len(s.gpus)
+        if n == 1:
+            return {"ok": False, "errors": ["the GPUs have no room left for a KV cache with these settings"]}
+        if n == 2:
+            return {"ok": True, "errors": [], "kv_tokens": 0}
+        if n == 3:
+            return {"ok": False, "errors": ["the drafter cannot be read"]}
+        return {"ok": True, "errors": [], "kv_tokens": 500_000, "max_model_len": 262_144}
+
+    monkeypatch.setattr(guided, "plan", fake_plan)
+    details = {"gpu_counts": [1, 2, 3, 4], "kv_dtypes": ["int8", "fp16"]}
+    out = guided.choices({"model": "/m", "gpus": 4, "use": "agents", "priority": "balanced", "think": "normal"},
+                         details, fake_inventory(4))
+    blocked = {r["key"]: r["blocked"] for r in out["slots"]["gpus"]}
+    assert blocked == {4: None, 3: "the drafter cannot be read", 2: "the plan gives no KV cache and names no reason",
+                       1: "no room for conversations"}

@@ -1421,3 +1421,182 @@ def test_a_damaged_file_is_kept_aside_reported_and_stops_the_automatic_start(tmp
         kept = [p for p in home.iterdir() if p.name.startswith(name + ".damaged-")]
         assert len(kept) == 1 and kept[0].read_text() == text, name
     assert profiles.get(Settings(model="/m", gpus=[0]), 1) == {"weights": 7}
+
+
+def test_failed_readings_show_as_not_read_never_as_zero_or_no_engine(tmp_path, monkeypatch):
+    """A reading that fails is None with its error (sample["errors"]): the GPUs, the memory in use, the engine's
+    /metrics (which then keeps the energy baseline of the run instead of reading as "no engine") and seventy's
+    memory. From the third failure in a row the panel's problems list it, and the next good reading clears it."""
+    from seventy.panel import store
+
+    problems = store.Problems()
+    url = ["http://127.0.0.1:9"]
+    tele = telemetry.Telemetry(tmp_path, lambda: url[0], problems=problems)
+
+    def broken():
+        raise RuntimeError("NVML: GPU is lost")
+
+    monkeypatch.setattr(hardware, "sample", broken)
+    monkeypatch.setattr(hardware, "ram_used", lambda: (_ for _ in ()).throw(OSError("meminfo")))
+    monkeypatch.setattr(hardware, "seventy_memory", lambda pid: (_ for _ in ()).throw(PermissionError("proc")))
+    tele._run_energy = (100.0, 5.0, 101.0)
+    tele._energy = 9.0
+    s = tele.read()
+    assert s["gpus"] is None and s["ram_used"] is None and s["engine"] is None and s["seventy_ram"] is None
+    assert set(s["errors"]) == {"gpus", "ram_used", "engine", "seventy_ram"} and "GPU is lost" in s["errors"]["gpus"]
+    assert tele._energy == 9.0 and tele._run_energy == (100.0, 5.0, 101.0)
+    assert problems.items() == []
+    tele.read()
+    tele.read()
+    assert {p["key"] for p in problems.items()} == {"reading:gpus", "reading:ram_used", "reading:engine",
+                                                     "reading:seventy_ram"}
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    url[0] = None
+    s = tele.read()
+    assert s["gpus"] == [] and s["engine"] is None and "gpus" not in s["errors"] and "engine" not in s["errors"]
+    assert {p["key"] for p in problems.items()} == {"reading:ram_used", "reading:seventy_ram"}
+    rows = [{"t": 1.0, "engine": {"ttft_p95": None}}, {"t": 2.0, "engine": {"ttft_p95": None}}]
+    assert telemetry.Telemetry._mean(rows)["engine"]["ttft_p95"] is None
+
+
+def test_a_history_that_cannot_be_stored_is_reported_with_its_time(tmp_path, monkeypatch):
+    """The telemetry loop does not drop a failed store of the history: the panel's problems say since when the
+    history is not stored, and the problem goes when a store works again."""
+    from seventy.panel import store
+
+    problems = store.Problems()
+    tele = telemetry.Telemetry(tmp_path, lambda: None, problems=problems)
+    monkeypatch.setattr(tele, "read", lambda: {"t": time.time(), "cpu": 1.0, "engine": None, "gpus": []})
+    real = tele._store
+    monkeypatch.setattr(tele, "_store", lambda rows: (_ for _ in ()).throw(__import__("sqlite3").OperationalError(
+        "database or disk is full")))
+    for _ in range(telemetry.STORE_EVERY):
+        tele.step(time.time(), time.time())
+    assert [p["key"] for p in problems.items()] == ["history"]
+    assert "not stored since" in problems.items()[0]["text"] and "disk is full" in problems.items()[0]["text"]
+    monkeypatch.setattr(tele, "_store", real)
+    tele.step(time.time(), time.time())
+    assert problems.items() == []
+
+
+class FakeNvmlError(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+def fake_nvml(link_error=None, missing=()):
+    """A stand-in pynvml with 2 GPUs joined by one NVLink link; link_error: the NVML error code of every link query
+    of GPU 0 after its first link; missing: the readings that raise "not supported"."""
+    from types import SimpleNamespace
+
+    def maybe(name, value):
+        def get(h, *a):
+            if name in missing:
+                raise FakeNvmlError(3)
+            return value
+        return get
+
+    def state(h, link):
+        if link == 0:
+            return 1
+        raise FakeNvmlError(link_error if h == 0 and link_error is not None else 3)
+
+    return SimpleNamespace(
+        NVMLError=FakeNvmlError, NVML_ERROR_NOT_SUPPORTED=3, NVML_ERROR_INVALID_ARGUMENT=2, NVML_TEMPERATURE_GPU=0,
+        NVML_CLOCK_SM=1, nvmlDeviceGetCount=lambda: 2, nvmlDeviceGetHandleByIndex=lambda i: i,
+        nvmlDeviceGetPciInfo=lambda h: SimpleNamespace(busId=f"0000:0{h}:00.0"),
+        nvmlDeviceGetNvLinkState=state,
+        nvmlDeviceGetNvLinkRemotePciInfo=lambda h, link: SimpleNamespace(busId=f"0000:0{1 - h}:00.0"),
+        nvmlDeviceGetUtilizationRates=maybe("util", SimpleNamespace(gpu=50)),
+        nvmlDeviceGetMemoryInfo=maybe("memory", SimpleNamespace(used=1 << 30, total=32 << 30)),
+        nvmlDeviceGetTemperature=maybe("temperature", 40), nvmlDeviceGetPowerUsage=maybe("power", 100_000),
+        nvmlDeviceGetEnforcedPowerLimit=maybe("limit", 250_000), nvmlDeviceGetClockInfo=maybe("clock", 1380),
+        nvmlDeviceGetTotalEnergyConsumption=maybe("energy", 5_000_000))
+
+
+def test_gpu_readings_and_nvlink_links_that_nvml_cannot_give_are_unknown(monkeypatch):
+    """A GPU reading that NVML cannot give is None (the dashboard shows "–", never 0 W or 0 °C); an NVLink query
+    that fails with another error than "not supported" makes the links unknown, and the plan says that it could
+    not read them instead of "not every GPU pair has NVLink"."""
+    nv = fake_nvml(missing=("power", "temperature"))
+    monkeypatch.setattr(hardware, "_nvml", lambda: nv)
+    g = hardware.sample()[0]
+    assert g.power is None and g.temperature is None and g.util == 50 and g.power_limit == 250.0
+    assert g.energy == 5000.0 and g.memory_used == 1 << 30
+    assert hardware.nvlinks(nv, 0, {"0000:01:00.0": 1}) == {1: 1}
+    lost = fake_nvml(link_error=15)
+    assert hardware.nvlinks(lost, 0, {"0000:01:00.0": 1}) is None
+    inv = fake_inventory(2)
+    inv.gpus[0].links = None
+    assert hardware.nvlink_full(inv, [0, 1]) is None
+    assert inv.to_dict()["gpus"][0]["links"] is None
+    inv.gpus[0].links = {}
+    assert hardware.nvlink_full(inv, [0, 1]) is False
+
+
+def test_the_disk_free_is_that_of_the_hub_cache_with_hf_home(tmp_path, monkeypatch):
+    """With HF_HOME set and HF_HUB_CACHE not set, the disk figure is that of $HF_HOME/hub, where downloads go."""
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    (tmp_path / "hf" / "hub").mkdir(parents=True)
+    monkeypatch.setattr(hardware, "driver_version", lambda: (_ for _ in ()).throw(RuntimeError("no NVML")))
+    assert hardware.inventory().disk_path == str(tmp_path / "hf" / "hub")
+
+
+def test_unreadable_reports_logs_and_a_failed_autostart_are_shown(tmp_path, monkeypatch):
+    """An error report that cannot be read is listed with its error (not left out, so the page does not say "No
+    error reports"), and opening it gives the error; an engine log that cannot be read and an automatic start that
+    fails are panel problems."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel import store
+    from seventy.panel.supervisor import Supervisor
+
+    home = tmp_path / "home"
+    sup = Supervisor(home, problems=(problems := store.Problems()))
+    (home / "reports" / "20261222-1.json").write_text('{"time": 1')
+    (home / "reports" / "20261222-2.json").write_text(json.dumps({"time": 2.0, "reason": "crash", "stage": "cache"}))
+    listed = sup.reports()
+    assert [r["name"] for r in listed] == ["20261222-2.json", "20261222-1.json"]
+    assert listed[1]["error"].startswith("the report cannot be read") and listed[0]["reason"] == "crash"
+    assert sup.report("20261222-1.json")["error"].startswith("the report cannot be read")
+    assert sup.report("none.json") is None
+    log = home / "a-folder"
+    log.mkdir()
+    assert sup._follow(home / "missing.log", 0) == 0 and problems.items() == []
+    assert sup._follow(log, 7) == 7 and [p["key"] for p in problems.items()] == ["engine-log"]
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+
+    def fails(self, s):
+        raise RuntimeError("GPU 3 is gone")
+
+    monkeypatch.setattr(Supervisor, "start", fails)
+    Supervisor(home)._save_good(Settings(model="/m", gpus=[0]))
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
+        got = c.get("/api/state").json()["problems"]
+        assert [p["key"] for p in got] == ["autostart"] and "GPU 3 is gone" in got[0]["text"]
+        assert c.get("/api/reports/20261222-1.json").json()["error"].startswith("the report cannot be read")
+
+
+def test_the_dashboard_names_the_drafter_method_and_the_held_memory():
+    """The dashboard's verify tile takes the drafter method from the engine (/info draft_method of the drafter
+    class), never a fixed "DFlash2"; the GPUs field warns about the memory that other programs hold
+    (Gpu.memory_held, which the plan leaves out)."""
+    from seventy.model.dflash2 import Drafter
+    from seventy.model.dspark import DSparkDrafter
+    from seventy.model.inkling2_dspark import Inkling2Drafter
+    from seventy.model.mtp import MtpDrafter
+    from seventy.model.nemochonk_mtp import NanoMtpDrafter
+
+    assert (Drafter.method, DSparkDrafter.method, Inkling2Drafter.method, MtpDrafter.method,
+            NanoMtpDrafter.method) == ("DFlash2", "DSpark", "DSpark", "MTP", "MTP")
+    core = (Path(planner.__file__).parent.parent / "api" / "core.py").read_text()
+    assert '"draft_method": engine.drafter.method' in core
+    web = Path(planner.__file__).parent / "webui"
+    js = "".join((web / f).read_text() for f in ("app.js", "models.js", "start.js"))
+    assert '"DFlash2 verify"' not in js and '|| "DFlash2"' not in js and "info.draft_method" in js
+    assert "g.memory_used > 1 << 30" not in js and "g.memory_held > 1 << 30" in js
+    assert "the plan counts the whole GPU" not in js

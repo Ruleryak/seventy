@@ -83,6 +83,9 @@ def _nvfp4_head(w, rows: int = 1024):
 
 
 class MtpDrafter:
+    method = "MTP"
+    """The drafter method that /info reports (draft_method)."""
+
     def __init__(self, path: str | Path, target, device, dtype=torch.float16, par: Parallel = SINGLE,
                  tokens: int = 4):
         t = target.cfg

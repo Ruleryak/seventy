@@ -145,7 +145,8 @@ def choices(profile: dict, details: dict, inv: Inventory, profiles: Profiles | N
             derived = mine if other == profile else derive(other, details, inv, profiles, probes)
             p = _summary(plan(_settings(other["model"], derived["gpus"], derived), inv, profiles, probes))
             if not p["ok"]:
-                blocked = "no room for conversations" if not p["error"] or "no room" in p["error"] else p["error"]
+                blocked = ("no room for conversations" if p["error"] and "no room" in p["error"] else
+                           p["error"] or "the plan gives no KV cache and names no reason")
             rows.append({"key": key, "derived": derived, "plan": p, "blocked": blocked})
         out["slots"][slot] = rows
     return out

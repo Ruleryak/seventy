@@ -421,7 +421,10 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         listed = " and ".join(f"{b / 2**30:.0f} GiB" for b in sizes)
         warnings.append(f"the GPUs have different memory sizes ({listed}); every GPU gets the KV cache of the smallest "
                         f"one, so the larger GPUs keep memory unused (this plan shows the smallest GPU)")
-    if tp > 1 and not out["nvlink_full"]:
+    if tp > 1 and out["nvlink_full"] is None:
+        warnings.append("NVML could not read the NVLink links of these GPUs; without NVLink between every pair, "
+                        "tensor parallel is slower")
+    elif tp > 1 and not out["nvlink_full"]:
         warnings.append("not every GPU pair has NVLink; tensor parallel will be slower")
     if inv.ram_available and inv.ram_available < 16 << 30:
         warnings.append(f"only {inv.ram_available / 2**30:.0f} GiB of RAM is available; loading may be slow")

@@ -255,7 +255,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return hardware.inventory()
 
     tele = Telemetry(home, engine_url, engine_pid=lambda: sup.status.pid if sup.status.state != "cold" else None,
-                     engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None)
+                     engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None, problems=problems)
 
     watch_stop = threading.Event()
 
@@ -286,8 +286,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                             "reserve": int(mem["reserve"]),
                             "reserve_for": planner.reserve_settings(sup.settings)})
                     seen = st.run
-                except Exception:
-                    pass
+                    problems.clear("measure")
+                except Exception as e:
+                    problems.add("measure", f"the panel cannot read or store what the engine measured at its start "
+                                 f"({type(e).__name__}: {e}); the plans of these settings stay estimates")
             elif st.state != "ready":
                 seen = None if st.state in ("cold", "crashed") else seen
 
@@ -305,8 +307,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         elif p["autostart"] and good is not None:
             try:
                 sup.start(good)
-            except Exception:
-                pass
+            except Exception as e:
+                problems.add("autostart", f"the automatic start of the last good settings failed ({type(e).__name__}: "
+                             f"{e}); start the engine from the Start page")
         yield
         watch_stop.set()
         tele.stop()

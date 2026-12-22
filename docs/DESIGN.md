@@ -254,6 +254,10 @@ engine is stopped.
   leaves the earlier file. A file that cannot be read or is not valid JSON is kept as `NAME.damaged-TIME`, the panel
   uses the defaults for it, and the dashboard lists it under Panel problem until the user dismisses it. With a damaged
   `prefs.json` the panel makes no automatic start.
+- Panel problems (`GET /api/state` "problems", the dashboard): a damaged home file, a failed automatic start, start
+  measurements that cannot be read or stored, an engine log that cannot be read, a history that is not stored (with
+  the time since when), and a reading (GPUs, memory, `/metrics`) that fails 3 times in a row. A value that cannot be
+  read is shown as not read or "–", never as 0 or as "no engine"; NVLink links that NVML cannot read are unknown.
 - Download source (Settings): Hugging Face (huggingface.co, also when `HF_ENDPOINT` is set) or a custom mirror at
   an http or https address (`prefs.json`: `download_source`, `hf_endpoint`). Settings of 1.10 and 2.0 have no
   `download_source`: a saved address or `HF_ENDPOINT` means the custom mirror. Checks, searches and downloads use it.

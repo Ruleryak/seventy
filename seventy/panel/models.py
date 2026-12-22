@@ -1149,7 +1149,10 @@ def catalog_drafter(entry: dict, cfg) -> dict:
         raw = facts["configs"].get(known.get("config"))
         if d["model"] != entry["model"] or raw is None:
             continue
-        drafters.append((d, drafter_method(raw) or "DFlash2", raw))
+        method = drafter_method(raw)
+        if method is None:
+            raise ValueError(f"the catalog facts of {d['repo']} name no drafter architecture (a packaging defect)")
+        drafters.append((d, method, raw))
     head = not entry.get("variant") or families.of(cfg).gguf_tables_on_gpu
 
     def chosen(d: dict, method: str, raw: dict) -> dict:
@@ -1339,7 +1342,7 @@ def default_drafter(target: ModelInfo, found: list[ModelInfo]) -> str | None:
             if details.get("mtp"):
                 return "mtp"
             continue
-        hit = next((d for d in drafters if pairs(d) and d.details.get("method", "DFlash2") == method), None)
+        hit = next((d for d in drafters if pairs(d) and d.details.get("method") == method), None)
         if hit is not None:
             return hit.path
     return drafters[0].path if drafters else None
@@ -1519,6 +1522,8 @@ class Download:
     gguf: dict | None = None
     after: str | None = None
     """The id of the download of the same repository that this one waits for while it is queued, or None."""
+    progress_error: str | None = None
+    """Why the progress (done) cannot be read from the Hugging Face cache, or None."""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1678,11 +1683,14 @@ class Downloads:
         while not stop.wait(1.0):
             total = 0
             for blobs in dirs:
-                for f in blobs.glob("*") if blobs.is_dir() else ():
-                    try:
-                        total += f.stat().st_size
-                    except OSError:
-                        pass
+                try:
+                    for f in blobs.glob("*") if blobs.is_dir() else ():
+                        try:
+                            total += f.stat().st_size
+                        except FileNotFoundError:
+                            continue
+                except OSError as e:
+                    d.progress_error = f"the progress cannot be read ({e})"
             if repos:
                 start = total if start is None else start
                 total -= start

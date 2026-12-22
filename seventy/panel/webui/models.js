@@ -7,7 +7,7 @@
 const MODELS = {
   tab: "recommended", family: null, instFamily: "all",
   catalog: null, list: null, inv: null, prefs: null, downloads: [], confirm: null, removePlans: {}, removeMode: "list",
-  notice: null, removing: false,
+  notice: null, removing: false, readErrors: {},
   plans: {}, errors: {}, checking: {},
   find: { view: null, check: null, checkRepo: "", folder: null, folderPath: "", search: null, query: "", busy: null, error: null },
 };
@@ -22,7 +22,8 @@ function gpuCount() { return Math.max(1, Math.min(8, (MODELS.inv && MODELS.inv.g
 
 /* One cell of a GPU column, from a row of /api/models/plans or of the catalog (shipped facts). */
 function fitCell(row) {
-  if (!row) return el("span", { class: "cell na" }, "…");
+  if (!row || !row.state && MODELS.readErrors.plans) return el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read");
+  if (!row.state) return el("span", { class: "cell na", title: "Planning…" }, "…");
   const kind = row.state === "split" ? "na" : row.state;
   const tokens = row.tokens ? `${fmt.short(row.tokens)} tokens` : "";
   const text = ["yes", "tight", "ram"].includes(row.state) ? tokens || "fits" : row.state === "no" ? "no" : "–";
@@ -49,7 +50,7 @@ function hostParts(parts) {
 }
 function hostText(h) { return h.most - h.least > 2 ** 30 ? `${fmt.gib(h.least)} to ${fmt.gib(h.most)}` : fmt.gib(h.most); }
 function hostCell(h) {
-  if (h === "loading") return el("span", { class: "cell na" }, "…");
+  if (h === "loading") return MODELS.readErrors.plans ? el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read") : el("span", { class: "cell na" }, "…");
   if (!h) return el("span", { class: "cell na", title: "No GPU count of this machine runs the build." }, "–");
   const text = hostText(h);
   const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""}: ${fmt.gib(r.host)} (${hostParts(r.host_parts)})`);
@@ -134,7 +135,7 @@ function aboutTarget(d) {
 }
 function aboutDrafter(d, list) {
   const names = (d.targets || []).map((p) => modelName((list.find((m) => m.path === p) || { name: p }).name));
-  const what = `${d.method || "DFlash2"} drafter, ${d.drafts ? `${d.drafts} drafts per step` : `block of ${d.block_size}`}`;
+  const what = `${drafterLabel(d)}, ${d.drafts ? `${d.drafts} drafts per step` : `block of ${d.block_size}`}`;
   return sentence(`${what}; ${d.targets ? (names.length ? `fits ${names.join(", ")}` : "fits no model on this machine") : d.base ? `for ${d.base}` : ""}`);
 }
 function whereText(path) {
@@ -142,10 +143,19 @@ function whereText(path) {
 }
 
 /* ---------- loading ---------- */
+/* A request of the page that failed: its error under the tabs (MODELS.readErrors[what]) until it works again. */
+function readError(what, e) {
+  if (e) MODELS.readErrors[what] = e.message; else delete MODELS.readErrors[what];
+}
 async function loadModelsPage(full) {
-  const want = [api("/api/downloads").catch(() => [])];
+  const want = [api("/api/downloads").then((d) => { readError("downloads"); return d; }).catch((e) => { readError("downloads", e); return MODELS.downloads; })];
   if (full || !MODELS.catalog) want.push(api("/api/models").then(async (list) => [await api("/api/catalog"), list]), api("/api/inventory"), api("/api/prefs"));
-  const [downloads, pair, inv, prefs] = await Promise.all(want);
+  let downloads, pair, inv, prefs;
+  try { [downloads, pair, inv, prefs] = await Promise.all(want); readError("page"); }
+  catch (e) {
+    if (!MODELS.catalog) { $("page-models").replaceChildren(pageHead("Models"), el("div", { class: "msg bad" }, `The panel cannot read the models, the catalog or the GPUs: ${e.message}`)); return; }
+    readError("page", e); renderModels(); return;
+  }
   const [catalog, list] = pair || [];
   MODELS.downloads = downloads;
   if (catalog) {
@@ -155,7 +165,7 @@ async function loadModelsPage(full) {
     renderModels();
     const paths = list.filter((m) => m.kind === "target" && m.ok).map((m) => m.path);
     if (paths.length) {
-      try { Object.assign(MODELS.plans, await api("/api/models/plans", { body: { paths } })); } catch (_) { }
+      try { Object.assign(MODELS.plans, await api("/api/models/plans", { body: { paths } })); readError("plans"); } catch (e) { readError("plans", e); }
     }
   }
   renderModels();
@@ -172,7 +182,7 @@ function watchCheck(id, onStep) {
   (async () => {
     while (busy) {
       await new Promise((r) => setTimeout(r, 400));
-      const p = await api(`/api/models/check-progress?id=${id}`).catch(() => null);
+      const p = await api(`/api/models/check-progress?id=${id}`).catch((e) => ({ error: e.message }));
       if (busy) onStep(p);
     }
   })();
@@ -181,7 +191,7 @@ function watchCheck(id, onStep) {
 async function startDownload(key, body, btn) {
   const id = Math.random().toString(36).slice(2);
   if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
-  const stop = watchCheck(id, (p) => { if (btn && p && p.total) btn.textContent = `Checking ${p.done} of ${p.total}`; });
+  const stop = watchCheck(id, (p) => { if (btn && p && p.error) btn.textContent = "Checking (progress not read)"; else if (btn && p && p.total) btn.textContent = `Checking ${p.done} of ${p.total}`; });
   delete MODELS.errors[key];
   try { await api("/api/downloads", { body: { ...body, check_id: id } }); }
   catch (e) { MODELS.errors[key] = e.message; }
@@ -300,7 +310,7 @@ function installedRow(m, list) {
   const rows = [];
   const saved = savedUse(m.path) ? el("span", { class: "badge acc", title: "The saved start settings use it." }, "In the saved start settings") : "";
   if (m.kind === "drafter") {
-    rows.push(itemRow({ sub: true, name: `${d.method || "DFlash2"} drafter`, tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
+    rows.push(itemRow({ sub: true, name: drafterLabel(d), tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
       repo: m.name, about: (m.ok ? aboutDrafter(d, list) : sentence(m.reasons.join("; "))) + " " + whereText(m.path),
       size: fmt.gb(m.size), span: "used with its model, on the model's GPUs", bad: !m.ok, action: removeButton(m) }));
   } else if (!m.ok) {
@@ -384,7 +394,7 @@ function readyRow(m, list, short, repo, saved) {
   const d = m.details || {};
   const plan = MODELS.plans[m.path];
   const rows = plan && plan.rows ? plan.rows : Array.from({ length: gpuCount() }, (_, i) => ({ gpus: i + 1 }));
-  const drafter = plan && plan.draft_model ? (plan.draft_model === "mtp" ? (d.mtp_name || "MTP layer") : `${((list.find((x) => x.path === plan.draft_model) || {}).details || {}).method || "DFlash2"} drafter`) : null;
+  const drafter = plan && plan.draft_model ? (plan.draft_model === "mtp" ? (d.mtp_name || "MTP layer") : drafterLabel((list.find((x) => x.path === plan.draft_model) || {}).details)) : null;
   return itemRow({ name: short, tags: [el("span", { class: "badge ok" }, "Ready"), saved], repo: repo || m.path,
     about: `${aboutTarget(d)} ${whereText(m.path)}${drafter ? ` The plan uses the ${drafter}.` : ""}`, size: fmt.gb(m.size), rows,
     host: plan && plan.rows ? plan.host || null : "loading", action: el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)) });
@@ -547,7 +557,7 @@ function findPage() {
     const label = d.state === "failed" ? "failed" : d.state === "done" ? "done" : d.state === "queued" && d.after ? queuedText(d) : d.total ? `${fmt.gb(d.done)} of ${fmt.gb(d.total)}` : d.state;
     return el("div", { class: "download" }, el("div", { class: "row" }, el("strong", { class: "grow" }, d.repo + (d.gguf ? ` (${d.gguf.variant})` : "")), el("span", { class: "small muted" }, label)),
       ["queued", "running"].includes(d.state) ? el("div", { class: "meter-thin" }, el("div", { style: `width:${(share * 100).toFixed(1)}%` })) : "",
-      d.error ? el("div", { class: "small bad-ink" }, d.error) : "");
+      d.error ? el("div", { class: "small bad-ink" }, d.error) : "", d.progress_error ? el("div", { class: "small bad-ink" }, d.progress_error) : "");
   })), { meta: `${downs.filter((d) => ["queued", "running"].includes(d.state)).length} running` }));
   return out;
 }
@@ -565,6 +575,8 @@ function renderModels() {
       el("button", { type: "button", role: "tab", "aria-selected": String(MODELS.tab === k), onclick: () => go(k === "recommended" ? `models/recommended/${MODELS.family}` : `models/${k}`) },
         l, c !== undefined ? el("span", { class: "count" }, String(c)) : "")));
   const out = [pageHead("Models", sub), tabs];
+  const READ_WHAT = { plans: "the plans of the GPU columns", downloads: "the downloads", page: "the models, the catalog or the GPUs again (the page shows the last answer)" };
+  for (const [what, err] of Object.entries(MODELS.readErrors)) out.push(el("div", { class: "msg bad notice", "data-read-error": what }, el("span", {}, `The panel cannot read ${READ_WHAT[what] || what}: ${err}`)));
   hostColumn = MODELS.tab !== "find";
   if (MODELS.tab === "recommended") {
     const fam = MODELS.catalog.tabs.find((t) => t.tab === MODELS.family) || MODELS.catalog.tabs[0];
@@ -601,7 +613,8 @@ PAGES.models = {
     api("/api/downloads").then((list) => {
       const done = list.some((d) => d.state === "done" && MODELS.downloads.some((o) => o.id === d.id && o.state !== "done"));
       MODELS.downloads = list;
+      readError("downloads");
       if (done) loadModelsPage(true); else renderModels();
-    }).catch(() => { });
+    }).catch((e) => { readError("downloads", e); renderModels(); });
   },
 };

@@ -11,7 +11,7 @@ const START = {
   models: null, inv: null, adapters: [], loaded: false,
   base: null, over: {}, profile: null, guided: null,
   mode: localStorage.getItem("seventy-start-mode") || "guided", countPlans: {}, catalogEntries: [], restoring: false,
-  plan: null, planError: null, planSeq: 0, planTimer: null, planRetry: null,
+  plan: null, planError: null, planSeq: 0, planTimer: null, planRetry: null, guidedError: null, readErrors: {},
   recalc: { plan: false }, blockedPick: null, probeAsked: false,
   profileCheck: null, starting: false, startError: "", open: null, downloads: [],
 };
@@ -378,7 +378,7 @@ const FIELDS = [
     const m = curModel();
     const opts = [];
     if (d.mtp) opts.push(["mtp", d.mtp_name || "MTP layer"]);
-    for (const dr of drafters()) if (fitsTarget(dr, m)) opts.push([dr.path, `${(dr.details && dr.details.method) || "DFlash2"} drafter`]);
+    for (const dr of drafters()) if (fitsTarget(dr, m)) opts.push([dr.path, drafterLabel(dr.details)]);
     const names = new Map();
     for (const [v, t] of opts) names.set(t, (names.get(t) || 0) + 1);
     const label = (v, t) => (names.get(t) > 1 && v !== "mtp" ? `${t} (${modelName(v).split("/").pop()})` : t);
@@ -386,9 +386,9 @@ const FIELDS = [
     const ctl = pillsEl(opts.map(([v, t]) => [v, label(v, t)]), s.draft_model || "", (v) => set("draft_model", v || null), "Drafter", { "data-key": "draft_model" });
     const noteOf = (v) => {
       const dr = drafters().find((x) => x.path === v);
-      const method = (dr && dr.details && dr.details.method) || "DFlash2";
+      const method = dr && dr.details ? dr.details.method : null;
       return v === "mtp" ? `The model's ${d.mtp_name || "MTP layer"} drafts the tokens${d.mtp_tokens_fixed && d.mtp_tokens ? ` (${d.mtp_tokens} per step)` : ""}; no download.`
-        : v ? `The ${method} drafter drafts the tokens.${method === "DSpark" ? " It gives a confidence for each draft, and the engine checks only as many as pay off." : ""}${dr && dr.details && dr.details.note ? " " + dr.details.note : ""}`
+        : v ? `The ${drafterLabel(dr && dr.details)} drafts the tokens.${method === "DSpark" ? " It gives a confidence for each draft, and the engine checks only as many as pay off." : ""}${dr && dr.details && dr.details.note ? " " + dr.details.note : ""}`
           : "Each step makes one token for each stream.";
     };
     const others = drafters().filter((x) => x.ok && !fitsTarget(x, m)).length;
@@ -414,7 +414,8 @@ const FIELDS = [
     const m = curModel();
     const other = ok && a.base && m && !`${m.name} ${m.path}`.toLowerCase().includes(a.base.toLowerCase());
     const note = ok ? `Adapter ${a.repo}${a.passes ? `; its own count is ${a.passes} passes` : ""}.${other ? ` It was trained for ${a.base}; with this model the results can differ.` : ""}`
-      : a ? el("div", { class: "field-note" }, "Download the loop adapter on the Models page to use it. ", el("a", { href: "#models/recommended/qwen" }, "Open the Qwen models")) : "Only models with a loop adapter have loop passes.";
+      : a ? el("div", { class: "field-note" }, "Download the loop adapter on the Models page to use it. ", el("a", { href: "#models/recommended/qwen" }, "Open the Qwen models"))
+        : START.readErrors.catalog ? el("div", { class: "field-note bad-ink" }, `The catalog of loop adapters cannot be read: ${START.readErrors.catalog}`) : "Only models with a loop adapter have loop passes.";
     return [ctl, note, { na: !ok }];
   } },
   { id: "dense_q8", g: "model", label: "Dense weights in 8-bit blocks", tip: "q8", render(s, d, set) {
@@ -442,11 +443,11 @@ const FIELDS = [
       el("strong", {}, `GPU ${g.id}`), el("span", {}, fmt.gib(g.memory_total)));
     }));
     const counts = gpuCounts(), n = s.gpus.length;
-    const busy = gpus.filter((g) => s.gpus.includes(g.id) && g.memory_used > 1 << 30 && !(state && ["starting", "ready"].includes(state.status.state)));
+    const busy = gpus.filter((g) => g.memory_held > 1 << 30);
     const notes = [];
     if (counts.length) notes.push(counts.includes(n) ? `This model runs on ${listWords(counts)} GPU${counts.length === 1 && counts[0] === 1 ? "" : "s"}.`
       : el("div", { class: "field-note warn" }, `This model runs on ${listWords(counts)} GPU${counts.length === 1 && counts[0] === 1 ? "" : "s"}, not on ${n}. Choose ${listWords(counts.filter((c) => c <= gpus.length))}.`));
-    if (busy.length) notes.push(el("div", { class: "field-note warn" }, `${busy.map((g) => `GPU ${g.id}`).join(" and ")} ${busy.length > 1 ? "have" : "has"} ${busy.map((g) => fmt.gib(g.memory_used)).join(" and ")} in use by other programs; the plan counts the whole GPU.`));
+    if (busy.length) notes.push(el("div", { class: "field-note warn" }, `Memory held by other programs or the driver: ${busy.map((g) => `GPU ${g.id} ${fmt.gib(g.memory_held)}`).join(", ")}. The plan leaves it out.`));
     return [ctl, notes];
   } },
   { id: "gpu_memory_utilization", g: "gpus", label: "GPU memory budget", tip: "util", render(s, d, set) {
@@ -743,13 +744,14 @@ async function runPlan() {
    Recalculating; the Guided choices do the same while their numbers are those of an earlier profile. */
 function showRecalc() {
   const side = document.querySelector("#start-side .section");
+  const waiting = !guidedFresh() && !START.guidedError;
   if (side) {
-    side.classList.toggle("recalculating", START.recalc.plan || !guidedFresh());
+    side.classList.toggle("recalculating", START.recalc.plan || waiting);
     const btn = $("btn-start");
     if (btn && (START.recalc.plan || !guidedFresh())) btn.disabled = true;
   }
   const tray = document.querySelector("#sec-tray");
-  if (tray) tray.classList.toggle("recalculating", !guidedFresh());
+  if (tray) tray.classList.toggle("recalculating", waiting);
 }
 function recalcLabel() { return el("span", { class: "recalc-label", role: "status" }, el("i", { class: "spin", "aria-hidden": "true" }), "Recalculating…"); }
 async function measureWeights() {
@@ -814,7 +816,7 @@ function sideFacts(s, p) {
   const d = details();
   if (s.draft_model) {
     const dr = drafters().find((x) => x.path === s.draft_model);
-    out.push(`${s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : `${(dr && dr.details && dr.details.method) || "DFlash2"} drafter`} on: faster replies, the same answers.`);
+    out.push(`${s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : drafterLabel(dr && dr.details)} on: faster replies, the same answers.`);
   }
   const host = (p.host_table || 0) + (p.host_experts || 0) + (p.host_buffers || 0) + (p.host_cache || 0);
   if (host) out.push(`Host RAM: ${fmt.gib(host)} (${[p.host_table ? `n-gram tables ${fmt.gib(p.host_table)}` : "", p.host_experts ? `experts ${fmt.gib(p.host_experts)}` : "", p.host_buffers ? `engine buffers ${fmt.gib(p.host_buffers)}` : "", p.host_cache ? `prefix cache up to ${fmt.gib(p.host_cache)}` : ""].filter(Boolean).join(", ")}) of ${fmt.gib(p.ram_available)} free.`);
@@ -822,9 +824,10 @@ function sideFacts(s, p) {
 }
 function startBar(ok) {
   const live = state && ["starting", "ready", "stopping"].includes(state.status.state);
+  const failed = !guidedFresh() && START.guidedError;
   const busy = START.recalc.plan || !guidedFresh();
   const btn = el("button", { class: "btn primary big", type: "button", id: "btn-start", disabled: !ok || live || busy || START.starting || null, onclick: startEngine }, START.starting ? "Starting…" : "Start engine");
-  const why = live ? "An engine is running: stop it first (top right)." : busy ? "Waits for the new numbers." : START.startError || "";
+  const why = live ? "An engine is running: stop it first (top right)." : failed ? "Waits for Guided choices that work." : busy ? "Waits for the new numbers." : START.startError || "";
   return el("div", { class: "startbar" }, btn, why ? el("span", { class: "small " + (START.startError ? "bad-ink" : "muted"), role: "alert" }, why) : "");
 }
 async function startEngine() {
@@ -847,6 +850,7 @@ function renderSide() {
   if (m && pick) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "This cannot start. "), cap(pick.reason) + ".")),
     el("p", { class: "small ink2 flat" }, `Your choice in ${SLOT_TITLES[pick.slot].toLowerCase()} stays selected; choose another one to start.`), startBar(false));
   else if (!m) inner = el("div", { class: "stack" }, el("p", { class: "ink2 flat" }, "Nothing to plan yet. Once a model is installed, this shows how many conversations of what length fit, and the memory of each GPU."), startBar(false));
+  else if (!guidedFresh() && START.guidedError) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "The Guided choices failed. "), START.guidedError)), startBar(false));
   else if (START.planError) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "The plan failed. "), START.planError)), startBar(false));
   else if (!p) inner = el("div", { class: "stack" }, el("p", { class: "muted flat" }, "Planning…"), startBar(false));
   else if (p.errors.length || !p.kv_tokens) inner = el("div", { class: "stack" }, ...p.errors.map((e) => el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "This cannot start. "), cap(e) + "."))), startBar(false));
@@ -1023,10 +1027,12 @@ async function loadGuided() {
   const seq = ++guidedSeq;
   if (guidedAbort) guidedAbort.abort();
   guidedAbort = new AbortController();
+  START.guidedError = null;
   let g;
   try { g = await api("/api/guided", { body: { profile: { ...START.profile, model: m.path } }, signal: guidedAbort.signal }); }
-  catch (e) { if (e.name !== "AbortError" && seq === guidedSeq) START.planError = e.message; return; }
+  catch (e) { if (e.name !== "AbortError" && seq === guidedSeq) START.guidedError = e.message; return; }
   if (seq !== guidedSeq) return;
+  START.guidedError = null;
   START.guided = g;
   START.profile = { ...g.profile };
   START.base = { ...modelDefaults(m), ...g.derived };
@@ -1090,7 +1096,7 @@ function valueText(id, s) {
     case "max_num_seqs": return String(v);
     case "prefill_budget": return fmt.int(v);
     case "max_tokens_default": return v ? fmt.int(v) : "no limit";
-    case "draft_model": { if (!v) return "none"; if (v === "mtp") return d.mtp_name || "MTP layer"; const dr = drafters().find((x) => x.path === v); return `${(dr && dr.details && dr.details.method) || "DFlash2"} drafter`; }
+    case "draft_model": { if (!v) return "none"; if (v === "mtp") return d.mtp_name || "MTP layer"; const dr = drafters().find((x) => x.path === v); return drafterLabel(dr && dr.details); }
     case "kv_cache_dtype": return String(v).toUpperCase();
     case "dense_q8": return d.weights === "gguf" ? null : v ? "on" : "off";
     case "gguf_int8": return d.weights === "gguf" ? (v ? "on" : "off") : null;
@@ -1258,20 +1264,25 @@ function renderStart() {
   const sub = mode === "guided" ? "Choose outcomes; the panel picks the settings." : `Every setting, on top of your ${GUIDED} choices.`;
   const empty = [notReady(), el("section", { class: "section dim" }, el("div", { class: "section-body pad-top" }, greySentence(), el("p", { class: "sentence-hint" }, "The choices open once a model is installed.")))];
   const main = el("div", { class: "col-main" + (mode === "advanced" && ready ? " stack tight" : "") }, ...(!ready ? (mode === "guided" ? empty : [notReady()]) : mode === "guided" ? guidedView() : renderAdvanced()));
-  page.replaceChildren(pageHead("Start the engine", sub, modes), el("div", { class: "layout-start" }, main, el("div", { class: "col-side", id: "start-side" })));
+  const READ_WHAT = { downloads: "the downloads", catalog: "the catalog (first model, loop adapters)", plans: "the plans of each GPU count" };
+  const errors = Object.entries(START.readErrors).map(([what, err]) => el("div", { class: "msg bad", "data-read-error": what }, el("span", {}, `The panel cannot read ${READ_WHAT[what] || what}: ${err}`)));
+  page.replaceChildren(pageHead("Start the engine", sub, modes), ...errors, el("div", { class: "layout-start" }, main, el("div", { class: "col-side", id: "start-side" })));
   renderSide();
   if (focusKey) { const again = page.querySelector(`[data-key="${CSS.escape(focusKey)}"]`); if (again) again.focus({ preventScroll: true }); }
 }
 
 async function loadStart() {
   try {
-    const [inv, models, downloads] = await Promise.all([api("/api/inventory"), api("/api/models"), api("/api/downloads").catch(() => [])]);
-    const catalog = await api("/api/catalog").catch(() => ({ entries: [] }));
+    const failed = (what, empty) => (e) => { START.readErrors[what] = e.message; return empty; };
+    const read = (what, p) => p.then((v) => { delete START.readErrors[what]; return v; });
+    const [inv, models, downloads] = await Promise.all([api("/api/inventory"), api("/api/models"), read("downloads", api("/api/downloads")).catch(failed("downloads", START.downloads || []))]);
+    const catalog = await read("catalog", api("/api/catalog")).catch(failed("catalog", { entries: [] }));
     Object.assign(START, { inv, models, downloads, catalogEntries: catalog.entries, adapters: catalog.entries.filter((r) => r.adapter), loaded: true });
   } catch (e) { $("page-start").replaceChildren(pageHead("Start the engine"), el("div", { class: "msg bad" }, e.message)); return; }
   if (!START.base || startPick || !targets().some((m) => m.path === S().model)) restoreSaved();
   const ok = targets().filter((m) => m.ok).map((m) => m.path);
-  const [plans] = await Promise.all([ok.length ? api("/api/models/plans", { body: { paths: ok } }).catch(() => ({})) : {}, loadGuided()]);
+  const [plans] = await Promise.all([ok.length ? api("/api/models/plans", { body: { paths: ok } }).then((v) => { delete START.readErrors.plans; return v; })
+    .catch((e) => { START.readErrors.plans = e.message; return {}; }) : {}, loadGuided()]);
   START.countPlans = plans;
   renderStart();
   schedulePlan();
@@ -1284,7 +1295,8 @@ PAGES.start = {
   },
   tick() {
     if (START.loaded && !targets().some((m) => m.ok) && START.downloads.some((d) => ["queued", "running"].includes(d.state))) {
-      api("/api/downloads").then((list) => { const done = list.some((d) => d.state === "done" && START.downloads.some((o) => o.id === d.id && o.state !== "done")); START.downloads = list; if (done) loadStart(); else renderStart(); }).catch(() => { });
+      api("/api/downloads").then((list) => { delete START.readErrors.downloads; const done = list.some((d) => d.state === "done" && START.downloads.some((o) => o.id === d.id && o.state !== "done")); START.downloads = list; if (done) loadStart(); else renderStart(); })
+        .catch((e) => { START.readErrors.downloads = e.message; renderStart(); });
     }
     const btn = $("btn-start");
     const live = state && ["starting", "ready", "stopping"].includes(state.status.state);
