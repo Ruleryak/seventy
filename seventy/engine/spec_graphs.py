@@ -31,8 +31,8 @@ real ones: a mixture of experts routes them to few experts, so its 6- and 8-row 
 on MiniCPM5. The moving average corrects a cost after one or two real steps, and every RECHECK_EVERY steps of a bucket
 choose() takes the plausible option that was measured longest ago, so costs that change get measured again. With
 plain steps, speculation turns itself off at the batch sizes where it does not pay: on one V100, Inkling 2 Mini with
-DFlash2 verifies 8 rows of a mixture of experts per sequence, and at 4 or more sequences those steps gave fewer tokens
-per second than plain decode steps.
+DFlash2 verifies 8 rows of a mixture of experts per sequence, and at 4 to 6 sequences of chat prompts those steps gave
+fewer tokens per second than plain decode steps.
 The choices follow measured times, so two runs of the same requests can take different steps (the same tokens, a
 few other drafter counts). The tokens stay the same because the target gives each row the same bits in a step of any
 number of rows: its GPU kernels, and the CPU experts of --expert-compute cpu (csrc/cpu/cpu_experts.cpp), which add
