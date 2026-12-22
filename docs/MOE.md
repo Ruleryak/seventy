@@ -693,7 +693,7 @@ the host experts** under **Experts in host memory** (**Start**, **Advanced**, **
    [The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel).
 2. Start the engine on one GPU. Do one of these:
 
-   - All experts in host memory (the least GPU memory; the panel keeps at most 95 %):
+   - All experts in host memory (the least GPU memory):
 
      ```bash
      ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 \
@@ -717,7 +717,7 @@ prompts of 3,600 to 3,900 tokens with `-ngl 99 -t 16 -lm none`.
 |---|---|---:|---:|
 | UD-IQ2_XXS | `--expert-offload 1 --expert-compute cpu` | 30.3 to 31.3 | 268 |
 | UD-IQ2_XXS | `--expert-offload 1` | 15.2 to 15.4 | 264 |
-| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu` (the panel's largest share) | 30.9 to 31.4 | 299 |
+| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu` | 30.9 to 31.4 | 299 |
 | UD-IQ2_XXS | `--expert-offload 0.95` | 24.1 to 27.8 | 292 |
 | UD-IQ2_XXS | `--expert-offload 0.5 --expert-compute cpu` | 45.9 to 53.3 | 457 |
 | UD-IQ2_XXS | `--expert-offload 0.5` | 41.5 to 47.2 | 494 |

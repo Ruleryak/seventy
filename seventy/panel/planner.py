@@ -282,8 +282,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if offload and not memory.can_offload(cfg, s.model):
         errors.append("only the NVFP4, MXFP4 or GGUF routed experts of a mixture-of-experts model can stay in host "
                       "memory; set Experts in host memory to 0")
-    if not 0 <= offload <= 0.95:
-        errors.append("Experts in host memory is a share from 0 to 95 %")
+    if not 0 <= offload <= 1:
+        errors.append("Experts in host memory is a share from 0 to 100 %")
     if offload and s.gguf_int8:
         errors.append("Experts in host memory work with the exact GGUF products only; turn off GGUF products with "
                       "8-bit activations")

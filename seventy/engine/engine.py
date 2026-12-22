@@ -150,7 +150,7 @@ def _plain_load_shortage(part: str, config: EngineConfig, tp: int, cfg, device: 
     except torch.OutOfMemoryError:
         used = torch.cuda.memory_allocated(device)
         total = torch.cuda.get_device_properties(device).total_memory
-        offload = config.expert_offload < 0.95 and memory.can_offload(cfg, config.model)
+        offload = config.expert_offload < 1.0 and memory.can_offload(cfg, config.model)
         raise RuntimeError(memory.load_shortage(part, used, total, tp, bool(config.draft_model), offload)) from None
 
 
@@ -198,7 +198,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     per_gpu = memory.weights_per_gpu(cfg, need, len(devices), config.model, config.draft_model == "mtp") + own
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
     if per_gpu + memory.START_MINIMUM > total:
-        offloadable = offload < 0.95 and memory.can_offload(cfg, config.model)
+        offloadable = offload < 1.0 and memory.can_offload(cfg, config.model)
         raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable))
 
 
@@ -308,7 +308,7 @@ class Engine:
         state = (total_slots + 1) * per_slot
         num_blocks = (budget_min - state) // per_block
         if num_blocks < min(need, 64):
-            offload = getattr(config, "expert_offload", 0.0) < 0.95 and memory.can_offload(self.model_config,
+            offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
             raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries, offload))
         num_blocks = min(num_blocks, need * total_slots)
@@ -445,7 +445,7 @@ class Engine:
             while self.has_work():
                 self.step()
         except torch.OutOfMemoryError:
-            offload = getattr(config, "expert_offload", 0.0) < 0.95 and memory.can_offload(self.model_config,
+            offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
             raise RuntimeError(memory.activation_shortage(total - free, total, config.prefill_budget,
                                                           self.drafter is not None, offload, self.vision)) from None

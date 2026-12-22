@@ -447,6 +447,30 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
                                                                V100)
 
 
+
+def test_all_experts_in_host_memory_as_the_docs_start_them(cache, monkeypatch):
+    """The panel plans the documented start with every expert in host memory (--expert-offload 1, with and without
+    --expert-compute cpu), as the engine accepts it (0 to 1); a share above 1 is refused. With every expert in host
+    memory a layer has no GPU slots (moe.MoE: pool 0), so host memory keeps each expert once."""
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    inv = fake_inventory()
+    inv.cpu_experts = True
+    monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: True)
+    moe = frozenset(i for i in range(100) if memory.routed_expert_bytes(nano, only={i}))
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(moe, moe, ()))
+    routed, per_gpu = memory.routed_expert_bytes(nano), cfg.text.num_experts
+    cpu = Settings(model=str(nano), gpus=[0], expert_offload=1.0, expert_compute="cpu")
+    p = planner.plan(cpu, inv)
+    assert p["errors"] == [] and p["host_experts"] == routed
+    cmd = cpu.command()
+    assert cmd[cmd.index("--expert-offload") + 1] == "1" and cmd[cmd.index("--expert-compute") + 1] == "cpu"
+    gpu_path = planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=1.0), inv)
+    assert gpu_path["errors"] == [] and gpu_path["host_experts"] == routed
+    assert memory.expert_host_share(cfg, 1, 0.95) == (round(per_gpu * 0.95) + 16) / per_gpu
+    assert planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=1.05), inv)["errors"] == [
+        "Experts in host memory is a share from 0 to 100 %"]
+
 def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
     """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
     estimate moves the offloaded share of those experts off the GPUs (less the extra slots of the loop core) and
