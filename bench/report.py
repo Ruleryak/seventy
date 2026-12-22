@@ -25,9 +25,12 @@ nvidia-smi). A release is compared only with earlier releases of the same method
 at the same power limit: the change, the lighter lines and the best value so far of each figure.
 
 key names the model of a run (27b when it is missing); MODELS lists every key with the model's name, in the order of
-the README speed section. omitted, when there, lists the cells that were not measured and why (for the README). A
-results file can have any set of context lengths: the context axis ends at 256K, or at the power of two above the
-longest context. A chart that has no measured value is not written.
+the README speed section. omitted, when there, lists the cells that were not measured: {"context", "streams" (null:
+every cell of that context and its prefill), "charts" (the charts that miss it), "why" (a sentence for the README),
+"note" (a few words for the chart), "partial" (true: the cell has values from fewer runs)}; results files before method
+4 have the sentences only. Each chart names under its axis the cells that it misses, and the README tables have a "not
+measured" row for each of them. A results file can have any set of context lengths: the context axis ends at 256K, or
+at the power of two above the longest context. A chart that has no measured value is not written.
 
 --markdown prints the README speed block of the newest release of each model, in the order of MODELS: the model, its
 checkpoint, drafter, GPU count and sampling as the results file records them, the cells that were not measured, the
@@ -42,6 +45,7 @@ import argparse
 import html
 import json
 import math
+import re
 import statistics
 import sys
 import textwrap
@@ -191,6 +195,53 @@ def best_points(runs: list[dict], kind: str) -> dict:
     return best
 
 
+OMITTED_KV = re.compile(r"(\d+) streams at ([\d,]+) tokens of context need more KV cache than .*?\(([\d.]+M) "
+                        r"against ([\d.]+M) tokens\)")
+OMITTED_LENGTH = re.compile(r"([\d,]+) tokens of context and [\d,]+ output tokens do not fit in the server's context "
+                            r"length \(([\d,]+) tokens\)")
+
+
+def omissions(run: dict) -> list[dict]:
+    """The cells that a run did not measure, each as {"context", "streams", "charts", "why", "note"}. The sentences of
+    results files before method 4 are read back into cells; a sentence that names no cell stays a note for every
+    chart (context None)."""
+    out = []
+    for o in run.get("omitted", []):
+        if isinstance(o, dict):
+            out.append(o)
+            continue
+        kv, length = OMITTED_KV.match(o), OMITTED_LENGTH.match(o)
+        if kv:
+            out.append({"context": int(kv.group(2).replace(",", "")), "streams": int(kv.group(1)),
+                        "charts": ["total", "stream"], "why": o,
+                        "note": f"needs {kv.group(3)} KV tokens, the server has {kv.group(4)}"})
+        elif length:
+            out.append({"context": int(length.group(1).replace(",", "")), "streams": None,
+                        "charts": ["total", "stream", "prefill"], "why": o,
+                        "note": f"longer than the server's context length ({length.group(2)} tokens)"})
+        else:
+            out.append({"context": None, "streams": None, "charts": list(CHARTS), "why": o, "note": o})
+    return out
+
+
+def omission_notes(run: dict, kind: str) -> list[str]:
+    """The lines under a chart that name the cells it misses, for example "Not measured: 8 streams at 256K (needs
+    2.06M KV tokens, the server has 1.96M)"."""
+    lines = []
+    for o in omissions(run):
+        if kind not in o["charts"]:
+            continue
+        if o["context"] is None:
+            where = ""
+        elif o["streams"] is None or kind == "prefill":
+            where = f"{short_tokens(o['context'])} "
+        else:
+            where = f"{stream_name(o['streams'])} at {short_tokens(o['context'])} "
+        head = "Fewer runs" if o.get("partial") else "Not measured"
+        lines.append(f"{head}: {where}({o['note']})" if where else f"{head}: {o['note']}")
+    return lines
+
+
 def k_label(tokens: int) -> str:
     """Tick label in units of 1024 tokens (context windows are powers of two: 256K = 262,144, 1M = 1,048,576)."""
     if tokens == 0:
@@ -272,13 +323,15 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
     range of the runs as a vertical bar at each point, and the context lengths that were not measured as a band."""
     pal = THEMES[theme]
     narrow = width < 520
+    notes = omission_notes(run, kind)
+    height += 20 * len(notes)
     cur, old = series(run, kind), series(prev, kind) if prev else {}
     values = [p[3] for pts in list(cur.values()) + list(old.values()) for p in pts]
     step, top_v = axis_top(max(values) if values else 1.0)
     end = axis_end(cur, old)
     measured = max((p[0] for pts in cur.values() for p in pts), default=0)
     labels = max((7.6 * len(stream_name(k)) + 22 for k in cur), default=0) if len(cur) > 1 else 0
-    left, right, bottom = (46 if narrow else 58), 16 + (labels if measured > end * 0.8 else 0), 48
+    left, right, bottom = (46 if narrow else 58), 16 + (labels if measured > end * 0.8 else 0), 48 + 20 * len(notes)
     names = [stream_name(k) for k in cur] if len(cur) > 1 else []
     lighter = f"Lighter lines: {prev['name']}" if prev and not narrow else ""
     row_end = left + sum(24 + 7.4 * len(n) + 18 for n in names)
@@ -324,6 +377,8 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
         anchor = "end" if c == end else ("start" if c == 0 else "middle")
         out.append(text(px(c), top + ph + 20, k_label(c), pal, 13, "muted", anchor))
     out.append(text(left + pw / 2, top + ph + 40, "Context length (tokens)", pal, 13, "muted", "middle"))
+    for i, line in enumerate(notes):
+        out.append(text(left - 34 if not narrow else 16, top + ph + 64 + 20 * i, line, pal, 13, "ink2"))
 
     keys = list(cur) or list(old)
     color = {s: pal["series"][i % SLOTS] for i, s in enumerate(keys)}
@@ -427,15 +482,29 @@ def write_images(runs: list[dict], folder: Path) -> list[Path]:
 def markdown(run: dict) -> str:
     """The decode and prefill tables of one release as Markdown (a table without cells is left out)."""
     lines = []
-    if run.get("decode"):
-        lines += ["| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |", "|---:|---:|---:|---:|"]
-        for c in run["decode"]:
-            lines.append(f"| {c['context']:,} | {c['streams']} | {figure(mean(c.get('per_stream')))} | "
-                         f"{figure(mean(c.get('total')))} |")
-    rows = [(c["context"], mean(c["tokens_per_s"])) for c in run.get("prefill", []) if c["tokens_per_s"]]
+    gone = omissions(run)
+    counts = sorted({c["streams"] for c in run.get("decode", [])} | {o["streams"] for o in gone if o["streams"]})
+    rows = {(c["context"], c["streams"]): (figure(mean(c.get("per_stream"))), figure(mean(c.get("total"))))
+            for c in run.get("decode", [])}
+    for o in gone:
+        if o["context"] is None:
+            continue
+        for n in ([o["streams"]] if o["streams"] else counts):
+            per, tot = rows.get((o["context"], n), ("", ""))
+            rows[(o["context"], n)] = (per if "stream" not in o["charts"] or per else "not measured",
+                                       tot if "total" not in o["charts"] or tot else "not measured")
     if rows:
+        lines += ["| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |", "|---:|---:|---:|---:|"]
+        lines += [f"| {ctx:,} | {n} | {per} | {tot} |" for (ctx, n), (per, tot) in sorted(rows.items())]
+    pre = {c["context"]: f"| {c['context']:,} | {mean(c['tokens_per_s']):,.0f} | "
+                         f"{c['context'] / mean(c['tokens_per_s']):.1f} s |"
+           for c in run.get("prefill", []) if c["tokens_per_s"]}
+    for o in gone:
+        if o["context"] is not None and "prefill" in o["charts"] and o["context"] not in pre:
+            pre[o["context"]] = f"| {o['context']:,} | not measured | |"
+    if pre:
         lines += ["", "| Prompt (tokens) | Prefill tokens/s | Time to the first token |", "|---:|---:|---:|"]
-        lines += [f"| {ctx:,} | {v:,.0f} | {ctx / v:.1f} s |" for ctx, v in rows]
+        lines += [pre[ctx] for ctx in sorted(pre)]
     return "\n".join(lines).strip("\n")
 
 
@@ -491,7 +560,7 @@ def readme_block(run: dict) -> str:
     the chart links and the tables."""
     k, m = key(run), model(run)
     out = ["<details>", f"<summary><b>{m.name}</b><br>Select to show the charts and tables.</summary>", ""]
-    for paragraph in [about(run)] + run.get("omitted", []):
+    for paragraph in [about(run)] + [o["why"] for o in omissions(run)]:
         out += [textwrap.fill(paragraph, 120, break_long_words=False, break_on_hyphens=False), ""]
     for kind in CHARTS:
         if has_chart(run, kind):
@@ -644,7 +713,7 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
 with tensor parallel {s.get('tensor_parallel', '')}:
 {html.escape(s.get('model', ''))}, drafter {html.escape(s.get('drafter', 'none'))}, {html.escape(s.get('kv_cache', ''))}
 KV cache, thinking {'on' if s.get('thinking') else 'off'}, {s.get('output_tokens', '')} output tokens per request.
-{compare}</p>
+{compare}{''.join(' ' + html.escape(o['why']) for o in omissions(run))}</p>
 <div class="tiles">{''.join(tiles)}</div></section>
 <section class="band charts"><h2>Total decode speed</h2><p class="sub">Output tokens per second of all streams together.
 The bar at a point is the range of the runs.</p>{fig('total', 880)}

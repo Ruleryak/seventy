@@ -342,8 +342,10 @@ counts that the server sends in every stream chunk, and stops when a reply canno
 ```
 
 To measure longer contexts too, give the context lengths. The sweep does not measure a cell whose streams do not fit
-in the KV cache, or a context length that does not fit in the server's context length. The results file lists them
-under `omitted`. The charts extend the context axis past 256K when a context is longer:
+in the KV cache or exceed the server's `--max-num-seqs`, or a context length that does not fit in the server's context
+length. The results file lists them under `omitted` with the reason, together with runs that have no total (streams
+that did not all run at the same time); the charts name them under the axis and the README tables show "not
+measured". The sweep then exits with code 3. The charts extend the context axis past 256K when a context is longer:
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --contexts 2000,32000,100000,128000,192000,256000 \

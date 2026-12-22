@@ -33,7 +33,8 @@ def test_a_stopped_sweep_keeps_its_finished_cells(tmp_path, monkeypatch):
     def get(url, path, key):
         if path == "/v1/models":
             return {"data": [{"id": "stub"}]}
-        return {"kv_tokens": 10_000_000, "max_model_len": 1_000_000, "tensor_parallel": 4, "model_name": "stub"}
+        return {"kv_tokens": 10_000_000, "max_model_len": 1_000_000, "max_num_seqs": 8, "tensor_parallel": 4,
+                "model_name": "stub"}
 
     def request(url, key, model, messages, max_tokens, think, seed=None):
         if max_tokens > 1:

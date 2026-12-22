@@ -20,10 +20,14 @@ than it asked for stops the sweep (method 4; method 3 estimated the tokens from 
 
     python bench/sweep.py --url http://127.0.0.1:8000 --release 1.1.0 --out bench/results/1.1.0.json
 
-A cell needs room in the KV cache for all of its streams: streams x (context + output tokens). The sweep does not
-measure a cell that needs more than the server's KV cache (kv_tokens of /info) and lists it under "omitted". It also
-lists there a context length whose prompt and output tokens do not fit in the server's context length (max_model_len
-of /info).
+A cell needs room in the KV cache for all of its streams: streams x (context + output tokens), and a server that runs
+all of its streams at the same time (max_num_seqs). The sweep does not measure a cell that needs more KV cache than
+the server has (kv_tokens of /info) or more streams than max_num_seqs, nor a context length whose prompt and output
+tokens do not fit in the server's context length (max_model_len of /info). A run whose streams do not all run at the
+same time has no total. The results file lists each of these under "omitted" (the cell, the charts that miss it, the
+reason in a sentence and a short note for the chart); bench/report.py writes them under the charts and into the
+tables. The sweep then prints the list again and exits with code 3 (EXIT_OMITTED), so that a script that runs it
+cannot take an incomplete grid for a complete one.
 
 --key names the model in the results file and in the chart files. It must be one of the keys of MODELS in
 bench/report.py, which gives each model its name and its place in the README.
@@ -98,6 +102,9 @@ METHOD = 4
 exact token counts from the server's usage counts in every stream chunk; 3 estimated the tokens of a stream inside the
 total's window from its share of the output text."""
 
+EXIT_OMITTED = 3
+"""The exit code of a sweep that wrote its results file but did not measure every cell that it was asked for."""
+
 TOKEN_COUNT = "exact: the server's usage counts in every stream chunk (stream_options continuous_usage_stats)"
 
 SAMPLE_SEEDS = (1009, 2027, 3049, 4073)
@@ -168,6 +175,15 @@ def together(send, count: int) -> list[dict]:
     if errors:
         raise errors[0]
     return res
+
+
+def omission(context: int, streams: int | None, charts: list[str], why: str, note: str, partial: bool = False) -> dict:
+    """One entry of "omitted": a cell (streams None: every cell of the context and its prefill), the charts that miss
+    it, the reason as a sentence (README) and as a short note (chart); partial: the cell has values from fewer runs."""
+    entry = {"context": context, "streams": streams, "charts": charts, "why": why, "note": note}
+    if partial:
+        entry["partial"] = True
+    return entry
 
 
 def tokens_at(events: list[tuple[float, int]], t: float) -> int:
@@ -275,13 +291,22 @@ def main() -> None:
     model = get(url, "/v1/models", key)["data"][0]["id"]
     try:
         info = get(url, "/info", key)
-    except urllib.error.HTTPError:
-        info = {}
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"the server has no /info ({e}); the sweep needs its kv_tokens, max_model_len and "
+                         "max_num_seqs to know which cells fit") from e
+    missing = [k for k in ("kv_tokens", "max_model_len", "max_num_seqs") if not info.get(k)]
+    if missing:
+        raise SystemExit(f"/info of the server has no {', '.join(missing)}; the sweep needs them to know which cells "
+                         "fit")
     prompts = Prompts(url, key)
     decode, prefill, omitted = {}, {}, []
     started = None
     counts = [int(x) for x in args.streams.split(",")]
-    kv, max_len = info.get("kv_tokens"), info.get("max_model_len")
+    kv, max_len, seqs = info["kv_tokens"], info["max_model_len"], info["max_num_seqs"]
+
+    def omit(entry: dict) -> None:
+        omitted.append(entry)
+        print("NOT MEASURED: " + entry["why"], flush=True)
 
     def save() -> None:
         """Write the results measured so far, so that a sweep that stops early keeps its finished cells."""
@@ -317,19 +342,26 @@ def main() -> None:
         write(results, args.out)
 
     for ctx in (int(x) for x in args.contexts.split(",")):
-        if max_len and ctx + args.output_tokens + 64 > max_len:
-            omitted.append(f"{ctx:,} tokens of context and {args.output_tokens:,} output tokens do not fit in the "
-                           f"server's context length ({max_len:,} tokens), so that context is not measured.")
-            print(omitted[-1], flush=True)
+        if ctx + args.output_tokens + 64 > max_len:
+            omit(omission(ctx, None, ["total", "stream", "prefill"],
+                          f"{ctx:,} tokens of context and {args.output_tokens:,} output tokens do not fit in the "
+                          f"server's context length ({max_len:,} tokens), so that context is not measured.",
+                          f"longer than the server's context length ({max_len:,} tokens)"))
             continue
         need = {n: n * (ctx + args.output_tokens + 64) for n in counts}
-        cells = [n for n in counts if not kv or need[n] <= kv]
+        cells = [n for n in counts if need[n] <= kv and n <= seqs]
         for n in counts:
-            if n not in cells:
-                omitted.append(f"{n} streams at {ctx:,} tokens of context need more KV cache than the server has "
-                               f"({need[n] / 1e6:.2f}M against {kv / 1e6:.2f}M tokens), so that cell is not "
-                               "measured.")
-                print(omitted[-1], flush=True)
+            if need[n] > kv:
+                omit(omission(ctx, n, ["total", "stream"],
+                              f"{n} streams at {ctx:,} tokens of context need more KV cache than the server has "
+                              f"({need[n] / 1e6:.2f}M against {kv / 1e6:.2f}M tokens), so that cell is not "
+                              "measured.",
+                              f"needs {need[n] / 1e6:.2f}M KV tokens, the server has {kv / 1e6:.2f}M"))
+            elif n > seqs:
+                omit(omission(ctx, n, ["total", "stream"],
+                              f"{n} streams at {ctx:,} tokens of context: the server runs at most {seqs} requests at "
+                              "the same time (max_num_seqs), so that cell is not measured.",
+                              f"the server runs at most {seqs} requests at once"))
         if not cells:
             continue
         bodies = [prompts.body(ctx, 100_000 * args.seed + 7919 * i + ctx) for i in range(max(cells))]
@@ -348,23 +380,45 @@ def main() -> None:
                 base = SAMPLE_SEEDS[rep % len(SAMPLE_SEEDS)] + 100_000 * (rep // len(SAMPLE_SEEDS))
                 res = together(lambda j: request(url, key, model, run_msgs[j], args.output_tokens, think, base + j),
                                streams)
-                rates = [r["rate"] for r in res if r["rate"]]
+                if any(r["rate"] is None for r in res):
+                    raise SweepError(f"a stream of {streams} at {ctx:,} tokens got all of its tokens in one chunk, so "
+                                     "it has no rate")
                 total = total_rate(res)
                 cell = decode.setdefault((ctx, streams), {"per_stream": [], "total": [], "ttft_cached": []})
-                if rates:
-                    cell["per_stream"].append(round(statistics.mean(rates), 1))
-                if total:
+                cell["per_stream"].append(round(statistics.mean(r["rate"] for r in res), 1))
+                if total is not None:
                     cell["total"].append(round(total, 1))
-                cell["ttft_cached"].append(round(statistics.mean(r["ttft"] for r in res if r["ttft"]), 3))
-                total_text = f"{total:6.1f} in total" if total else "no total (the streams did not all run together)"
+                cell["ttft_cached"].append(round(statistics.mean(r["ttft"] for r in res), 3))
+                total_text = (f"{total:6.1f} in total" if total is not None else
+                              "no total (the streams did not all run together)")
                 print(f"context {ctx:>7,} streams {streams} run {rep + 1}: "
-                      f"{cell['per_stream'][-1] if rates else 0:6.1f} tok/s per stream, {total_text}, "
+                      f"{cell['per_stream'][-1]:6.1f} tok/s per stream, {total_text}, "
                       f"first token {cell['ttft_cached'][-1]:.2f} s", flush=True)
+                save()
+            short = args.repeats - len(decode[(ctx, streams)]["total"])
+            if short:
+                omit(omission(ctx, streams, ["total"],
+                              f"{streams} streams at {ctx:,} tokens of context: in {short} of {args.repeats} runs the "
+                              "streams did not all run at the same time, so those runs have no total"
+                              + (" and the cell has no total." if short == args.repeats else
+                                 f"; the total is the mean of the other {args.repeats - short}."),
+                              "the streams did not all run at once in any run" if short == args.repeats else
+                              f"total of {args.repeats - short} of {args.repeats} runs: in the others the streams did "
+                              "not all run at once", partial=short < args.repeats))
                 save()
 
     save()
     print(args.out)
+    if omitted:
+        print(f"{len(omitted)} cells or context lengths were not measured (see \"omitted\" in {args.out}):",
+              flush=True)
+        for entry in omitted:
+            print("  " + entry["why"], flush=True)
+        raise SystemExit(EXIT_OMITTED)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SweepError as e:
+        raise SystemExit(f"the sweep stopped: {e} (the results file keeps the cells measured before)") from e
