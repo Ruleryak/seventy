@@ -64,6 +64,15 @@ def _llguidance():
     return llguidance
 
 
+def available() -> bool:
+    """Whether the llguidance package can be imported."""
+    try:
+        _llguidance()
+    except ValueError:
+        return False
+    return True
+
+
 def check_grammar(grammar: str) -> None:
     """Raise ValueError with llguidance's message when the grammar text is not a valid grammar."""
     llg = _llguidance()

@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from .. import __version__, families, multimodal
 from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, load_config, model_sampling
+from ..engine import constrain
 from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
 from . import qwen4_chat
@@ -146,10 +147,12 @@ def create_app(config: ServerConfig) -> FastAPI:
     reply_format = None
     if chat_setup.reply_format is not None:
         try:
+            if not constrain.available():
+                raise ValueError("the llguidance package is not installed")
             reply_format = ReplyFormat.of(chat_setup.reply_format, tokenizer, model_cfg.text.eos_token_ids)
         except ValueError as e:
-            print(f"seventy: no constrained decoding for this model ({e}); response_format and tool_choice are "
-                  "checked on the finished reply", flush=True)
+            print(f"seventy: no constrained decoding ({e}); response_format and tool_choice are checked on the "
+                  "finished reply", flush=True)
     defaults = sampling_settings(model_path, config.sampling, config.generation_config)
     client = EngineClient(config.engine)
     max_len = config.engine.max_model_len

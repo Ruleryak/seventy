@@ -239,6 +239,7 @@ def test_requests_carry_the_grammar_of_their_fields(app_and_engine):
     enforces it while sampling): JSON and forced calls from the start of the reply, tool_choice auto from the
     [TOOL_CALLS] token; a request without these fields and with tool_choice none carries none. With the grammar, a
     stream sends the content as it comes (it is not held back)."""
+    pytest.importorskip("llguidance", reason="constrained decoding needs the llguidance package")
     client, engine, enc = app_and_engine
     msgs = [{"role": "user", "content": "Weather in Paris?"}]
     schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
@@ -263,3 +264,24 @@ def test_requests_carry_the_grammar_of_their_fields(app_and_engine):
     contents = [json.loads(line[6:])["choices"][0]["delta"].get("content") for line in r.text.splitlines()
                 if line.startswith("data: {")]
     assert len([c for c in contents if c]) > 1 and "".join(c or "" for c in contents) == '{"city": "Paris"}'
+
+
+def test_without_llguidance_the_reply_is_checked_only(tmp_path, monkeypatch):
+    """A server without the llguidance package sends no grammar and holds a constrained stream's content until the
+    reply ends (the check of the finished reply is then the only one)."""
+    from seventy.engine import constrain
+
+    monkeypatch.setattr(constrain, "available", lambda: False)
+    gen = app_and_engine.__wrapped__(tmp_path, monkeypatch)
+    client, engine, enc = next(gen)
+    try:
+        engine.reply = _reply(enc, '{"city": "Paris"}')
+        body = {"model": "nano", "messages": [{"role": "user", "content": "City?"}], "stream": True,
+                "response_format": {"type": "json_object"}}
+        r = client.post("/v1/chat/completions", json=body)
+        contents = [json.loads(line[6:])["choices"][0]["delta"].get("content") for line in r.text.splitlines()
+                    if line.startswith("data: {")]
+        assert engine.params[-1].constraint is None
+        assert [c for c in contents if c] == ['{"city": "Paris"}']
+    finally:
+        gen.close()
