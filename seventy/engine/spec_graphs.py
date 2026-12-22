@@ -90,11 +90,13 @@ ROW_OPTIONS = (2, 3, 4, 6, 8)
 PLAIN = 0
 """The option of a step without drafts: one row per sequence; the drafter takes the row's context and drafts nothing."""
 YIELD_WEIGHT = 0.01
-"""Weight of one sequence of a new step in the moving average of the tokens per sequence of a speculative option (a
-step of n sequences weighs 1 - (1 - YIELD_WEIGHT) ** n; the first 1 / YIELD_WEIGHT sequences make a plain mean). The
-average follows the drafter's acceptance over about a hundred sequence steps: a faster one (0.25, 0.05) turned plain
-steps on after short dips of the acceptance, which the next steps did not repeat, and one stream of Inkling 2 Mini
-with DFlash2 lost 5 to 12 % instead of gaining."""
+"""Weight of one sequence step in the moving average of the tokens per sequence of a speculative option: a step of n
+sequences weighs 1 - (1 - YIELD_WEIGHT) ** (n + idle), where idle counts the sequences of the steps (any option, any
+bucket) since the option's last step, so the average forgets at the same rate per sequence step while other options
+run (the first 1 / YIELD_WEIGHT sequences make a plain mean). The average follows the drafter's acceptance over
+about a hundred sequence steps: a faster one (0.25, 0.05) turned plain steps on after short dips of the acceptance,
+which the next steps did not repeat, and one stream of Inkling 2 Mini with DFlash2 lost 5 to 12 % instead of
+gaining."""
 MIN_YIELD_SAMPLES = 16
 """Sequences of an option's steps that choose() needs before it compares the option with plain steps."""
 SWITCH_MARGIN = 0.05
@@ -102,6 +104,10 @@ SWITCH_MARGIN = 0.05
 second."""
 RECHECK_EVERY = 32
 """Every this many steps of a bucket, choose() takes the plausible option measured longest ago (see choose)."""
+STALE_RECHECK_EVERY = 4 * RECHECK_EVERY
+"""Every this many steps of a bucket in plain steps, the recheck takes every speculative option as plausible, so that
+an average of tokens per sequence is measured again however low it fell (else a bucket stays in plain steps when the
+text changes)."""
 PLAUSIBLE = 0.7
 """An option is plausible when its expected tokens per second are at least this share of the best option's."""
 COST_WEIGHT = 0.5
@@ -162,6 +168,7 @@ class SpecGraphs:
         self.costs: dict[tuple[int, int], float] = {}
         self.yields: dict[int, float] = {}
         self.samples: dict[int, int] = {}
+        self.idle: dict[int, int] = {}
         self.pending: dict[int, int] = {}
         self.mode: dict[int, int] = {}
         self.steps: dict[int, int] = {}
@@ -370,10 +377,10 @@ class SpecGraphs:
         them); with plain steps, PLAIN instead when n tokens per plain step's cost beat the measured tokens per second
         of every speculative option that ran in the bucket (its moving average of tokens per sequence over all
         buckets, never the confidences, so both modes use one measure; its cost in this bucket from real steps, not
-        only the random-token replays) by SWITCH_MARGIN, and back to speculation by the same margin. Every RECHECK_EVERY steps of the bucket: the
-        plausible option (PLAUSIBLE) whose cost was measured longest ago. drafts: the fewest drafts that a sequence
-        has; when the chosen option needs more, the step verifies 1 row and drafts (and a recheck runs at the next
-        step)."""
+        only the random-token replays) by SWITCH_MARGIN, and back to speculation by the same margin. Every
+        RECHECK_EVERY steps of the bucket: the plausible option (PLAUSIBLE; in plain steps every STALE_RECHECK_EVERY
+        steps every speculative option too) whose cost was measured longest ago. drafts: the fewest drafts that a sequence has; when the chosen option
+        needs more, the step verifies 1 row and drafts (and a recheck runs at the next step)."""
         b = self.bucket(n)
         opts = tuple(v for v in self.options[b] if v != 1 or not self.plain)
         if len(opts) == 1 or any((b, v) not in self.costs for v in opts):
@@ -405,7 +412,8 @@ class SpecGraphs:
         self.mode[b] = best
         self.steps[b] = self.steps.get(b, 0) + 1
         if self.steps[b] % RECHECK_EVERY == 0:
-            plausible = [v for v in value if value[v] >= PLAUSIBLE * value[best]]
+            stale = best == PLAIN and self.steps[b] % STALE_RECHECK_EVERY == 0
+            plausible = [v for v in value if value[v] >= PLAUSIBLE * value[best] or stale]
             best = min(plausible, key=lambda v: self.seen.get((b, v), -1))
             choice = self._runnable(b, best, drafts)
             if choice != best:
@@ -422,18 +430,21 @@ class SpecGraphs:
     def observe(self, n: int, rows: int, seconds: float, tokens: int | None = None) -> None:
         """Add the measured time of a step of n sequences with rows verify rows (or PLAIN) to the moving average of
         its graph, and for a speculative step its new tokens (all sequences) to the moving average of the option's
-        tokens per sequence."""
+        tokens per sequence (YIELD_WEIGHT; the other options' idle sequences grow by n)."""
         b = self.bucket(n)
         key = (b, rows)
         if key in self.costs:
             self.costs[key] = (1 - COST_WEIGHT) * self.costs[key] + COST_WEIGHT * seconds
             self.seen[key] = self.steps.get(b, 0)
+        for v in self.idle:
+            self.idle[v] += n
         if tokens is not None and rows > 1:
             y = tokens / n
             seen = self.samples.get(rows, 0)
-            w = max(1 - (1 - YIELD_WEIGHT) ** n, n / (seen + n))
+            w = max(1 - (1 - YIELD_WEIGHT) ** (n + self.idle.get(rows, 0)), n / (seen + n))
             self.yields[rows] = (1 - w) * self.yields.get(rows, 0.0) + w * y
             self.samples[rows] = seen + n
+            self.idle[rows] = 0
 
     def pack(self, rows: list[dict], verify: int | None = None) -> tuple:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
