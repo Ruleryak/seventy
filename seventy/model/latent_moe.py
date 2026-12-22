@@ -169,7 +169,7 @@ class DenseFP16:
 
 class BlockLinear:
     """A linear layer of an FP8 block-32 weight (latent_moe.Fp8BlockWeight) or an FP16 one (DenseFP16), with an
-    optional clamped squared ReLU on the output."""
+    optional clamped squared ReLU on the output (FP32 math and one rounding to FP16 in both forms)."""
 
     def __init__(self, weight):
         self.weight = weight
@@ -186,7 +186,9 @@ class BlockLinear:
             y = latent_moe.fp8_block_linear(x, self.weight, out_fp32=out_fp32, act=act, clamp=clamp)
             return y if addend is None else y + addend
         y = self.weight(x, out_fp32=act == 1 or out_fp32)
-        if act == 1:
+        if act == 1 and not out_fp32 and y.is_cuda:
+            y = latent_moe.scale_act_f16(y, None, act=1, clamp=clamp)
+        elif act == 1:
             y = latent_moe.relu2_clamp_reference(y, clamp)
         y = y if out_fp32 else y.half()
         return y if addend is None else y + addend
