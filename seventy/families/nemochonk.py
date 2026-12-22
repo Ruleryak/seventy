@@ -615,9 +615,10 @@ class NemoChonkFamily(Family):
         return [("attention heads", cfg.text.num_heads), ("GDP heads", cfg.text.family_config.gdp_heads)]
 
 
-ONE_GPU_GRAPHS = 64 << 20
+ONE_GPU_GRAPHS = 100 << 20
 """The CUDA graphs of Mistral 5 Nano on one GPU beyond those on 2 to 4: starts on one GPU measured 0.463 GiB (official
-checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB."""
+checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB: up to
+0.1 GiB more. With 64 MiB the estimate of the UD-IQ2_XXS start was 9 MiB below its measured reserve."""
 MTP_GGUF_GROWTH = 1.215
 """The MTP drafter of ggml-org's MXFP4 GGUF build takes 2.27 GB on one GPU (probe), its nextn block 1.87 GB in the
 count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter

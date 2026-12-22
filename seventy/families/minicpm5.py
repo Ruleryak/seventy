@@ -218,14 +218,18 @@ class MiniCPM5Family(Family):
         return [("attention heads", cfg.text.num_heads)]
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
-        """The expert buffers of a prompt step of a mixture-of-experts model with GGUF experts (0 for the dense
-        models and for BF16 experts, whose prompt step of 8192 rows measured 0.56 GiB on 1 to 4 GPUs, as the shared
-        terms give): 0.96 of memory.moe_gguf_pair_bytes, fitted to starts of MiniCPM5-15B-A2.5B GGUF with DSpark on
-        16 GB V100s (prompt step of 8192 rows: 1.73 GiB on one GPU, 1.23 GiB with Q4_K_M and 1.27 GiB with Q8_0 on
-        two, 1.02 GiB on three, 0.96 GiB on four)."""
+        """The expert buffers of a prompt step of a mixture-of-experts model (0 for the dense models). GGUF experts:
+        0.96 of memory.moe_gguf_pair_bytes, fitted to starts of MiniCPM5-15B-A2.5B GGUF with DSpark on 16 GB V100s
+        (prompt step of 8192 rows: 1.73 GiB on one GPU, 1.23 GiB with Q4_K_M and 1.27 GiB with Q8_0 on two, 1.02 GiB
+        on three, 0.96 GiB on four). BF16 experts: 10 bytes per hidden value of each row: MiniCPM5-15B-A2.5B with
+        DSpark measured a prompt step of 0.56 GiB at 8192 rows on 1, 2, 3 and 4 GPUs, 0.15 GiB more than the shared
+        terms of memory.activation_estimate (0.41 GiB); without this term the estimate on one GPU was 0.08 GiB below
+        the measured reserve (CUDA graphs 0.18 GiB there)."""
         from ..memory import moe_gguf_pair_bytes
 
-        return int(0.96 * moe_gguf_pair_bytes(cfg, rows, tp)) if gguf else 0
+        if not cfg.text.is_moe:
+            return 0
+        return int(0.96 * moe_gguf_pair_bytes(cfg, rows, tp)) if gguf else rows * cfg.text.hidden_size * 10
 
 
 FAMILY = MiniCPM5Family()

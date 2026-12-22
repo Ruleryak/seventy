@@ -736,11 +736,10 @@ def test_the_inkling_estimate_keeps_its_measured_prompt_step():
 def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
     """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter holds what the engine
     measured: GGUF Q4_K_M and Q8_0 on 16 GB V100s (the tiled GGUF expert kernel keeps a buffer per token and expert),
-    BF16 on 16 GB and 32 GB V100s (engine logs), within 0.1 GiB below and 0.3 GiB
-    above."""
+    BF16 on 16 GB and 32 GB V100s (engine logs), and at most 0.3 GiB more."""
     cfg = load_config(snapshot(MINICPM5))
     reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf) / 2**30
-    assert measured - 0.1 <= reserve <= measured + 0.3
+    assert measured <= reserve <= measured + 0.3
 
 
 @pytest.mark.parametrize("key, dflash2, gguf, tp, prompt, reserve", [
@@ -792,11 +791,11 @@ def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memor
     """Before a first start, Mistral 5 Nano's activation reserve with its MTP layer holds what engine starts with a
     share of the experts in host memory measured: the official checkpoint on one GPU (0.8 in host memory: CUDA graphs
     0.463 GiB, ONE_GPU_GRAPHS more than on 2 to 4 GPUs) and on two (0.25), unsloth's UD-IQ2_XXS on one GPU (0.25: the
-    prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB), within 0.05 GiB below and 0.2 GiB
-    above. Before, the estimate was 2.30 GiB for each."""
+    prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB), and at most 0.2 GiB more. Before,
+    the estimate was 2.30 GiB for each."""
     cfg = load_config(snapshot(NANO))
     estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf)
-    assert reserve - 0.05 * 2**30 <= estimate <= reserve + 0.2 * 2**30
+    assert reserve <= estimate <= reserve + 0.2 * 2**30
 
 
 def test_nano_vision_tensors_count_in_the_estimate(cache):
