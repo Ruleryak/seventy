@@ -369,14 +369,14 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         return _f16(b[:, 0:2])[:, None] * v
     if kind in ("Q4_1", "Q5_0", "Q5_1"):
         d = _f16(b[:, 0:2])
-        m = _f16(b[:, 2:4]) if kind != "Q5_0" else np.zeros_like(d)
+        m = _f16(b[:, 2:4]) if kind != "Q5_0" else None
         q = b[:, -16:]
         v = np.concatenate((q & 0xF, q >> 4), axis=1).astype(np.int32)
         if kind != "Q4_1":
             qh = _u32(b[:, (2 if kind == "Q5_0" else 4) : (6 if kind == "Q5_0" else 8)])
             v |= (((qh >> np.arange(32, dtype=np.uint32)) & 1) << 4).astype(np.int32)
         if kind == "Q5_0":
-            v -= 16
+            return d[:, None] * (v - 16).astype(np.float32)
         return d[:, None] * v.astype(np.float32) + m[:, None]
     if kind == "Q2_K":
         sc = b[:, 0:16].astype(np.int32)
