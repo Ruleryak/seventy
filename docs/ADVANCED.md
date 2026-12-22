@@ -340,7 +340,7 @@ Limits:
   seconds and 200 MB of host memory for a vocabulary of 248,000 tokens. Each request then compiles its grammar on a
   worker thread (a few milliseconds).
 - Host time per token of a constrained reply: about 10 µs in the reasoning and 30 to 70 µs in JSON or a call (one
-  CPU thread, 248,000 tokens); a verify step of 8 rows about 8 times that. The first time a free-text argument of an
+  CPU thread, 248,000 tokens); a verify step of 8 rows up to 8 times that. The first time a free-text argument of an
   XML call reaches each part of its end tag, the mask takes about 3.5 ms (about 25 ms for each such argument).
   Requests without these fields take no grammar work.
 - The models of the four families have a reply format (Qwen, Mistral 5 Nano, Inkling 2, MiniCPM5). A tokenizer without

@@ -232,3 +232,34 @@ def test_tags_written_with_ordinary_tokens_stay_text(app_and_engine, stream):
         reasoning, content, calls = msg["reasoning_content"], msg["content"], msg.get("tool_calls", [])
     assert reasoning == "Plan [/THINK] in the reasoning."
     assert content == text and not calls
+
+
+def test_requests_carry_the_grammar_of_their_fields(app_and_engine):
+    """The server sends the grammar of response_format and tool_choice with the sampling parameters (the engine
+    enforces it while sampling): JSON and forced calls from the start of the reply, tool_choice auto from the
+    [TOOL_CALLS] token; a request without these fields and with tool_choice none carries none. With the grammar, a
+    stream sends the content as it comes (it is not held back)."""
+    client, engine, enc = app_and_engine
+    msgs = [{"role": "user", "content": "Weather in Paris?"}]
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    engine.reply = _reply(enc, '{"city": "Paris"}')
+    for body, triggers in (({"response_format": {"type": "json_object"}}, ()),
+                           ({"response_format": {"type": "json_schema", "json_schema": {"schema": schema}}}, ()),
+                           ({"tools": TOOLS, "tool_choice": "required"}, ()),
+                           ({"tools": TOOLS}, (enc.calls,))):
+        r = client.post("/v1/chat/completions", json={"model": "nano", "messages": msgs, **body})
+        assert r.status_code in (200, 500), r.text
+        c = engine.params[-1].constraint
+        assert c is not None and c.triggers == triggers and "%json" in c.grammar
+    for body in ({}, {"tools": TOOLS, "tool_choice": "none"}, {"tools": TOOLS, "min_tokens": 2}):
+        client.post("/v1/chat/completions", json={"model": "nano", "messages": msgs, **body})
+        assert engine.params[-1].constraint is None
+    r = client.post("/v1/chat/completions", json={"model": "nano", "messages": msgs, "min_tokens": 2,
+                                                  "response_format": {"type": "json_object"}})
+    assert r.status_code == 400 and "min_tokens" in r.json()["error"]["message"]
+    r = client.post("/v1/chat/completions", json={"model": "nano", "messages": msgs, "stream": True,
+                                                  "response_format": {"type": "json_schema",
+                                                                      "json_schema": {"schema": schema}}})
+    contents = [json.loads(line[6:])["choices"][0]["delta"].get("content") for line in r.text.splitlines()
+                if line.startswith("data: {")]
+    assert len([c for c in contents if c]) > 1 and "".join(c or "" for c in contents) == '{"city": "Paris"}'
