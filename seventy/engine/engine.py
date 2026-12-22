@@ -99,6 +99,16 @@ def _stage(name: str, detail: str = "") -> None:
     print(f"seventy-stage: {name} {detail}".rstrip(), flush=True)
 
 
+def _say_cpu_layers(model) -> None:
+    """Say how many MoE layers of the model the CPU computes with --expert-compute cpu (the others stay on the GPU
+    path: memory.cpu_expert_types_ok)."""
+    mlps = [getattr(layer, "mlp", None) for layer in getattr(model, "layers", [])]
+    moe = [m for m in mlps if hasattr(m, "cpu_mode")]
+    if moe:
+        print(f"seventy: --expert-compute cpu: the CPU computes the experts of {sum(m.cpu is not None for m in moe)} "
+              f"of {len(moe)} MoE layers", flush=True)
+
+
 def _gpu_label(index: int) -> str:
     """The GPU id as the user gave it in --gpus (CUDA_VISIBLE_DEVICES), for the CUDA device index."""
     ids = [s.strip() for s in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if s.strip()]
@@ -252,6 +262,8 @@ class Engine:
                                        vision=config.vision, loop=loop, expert_compute=compute)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
+        if (compute or cpu_experts.COMPUTE) == "cpu":
+            _say_cpu_layers(self.model)
         self.drafter = None
         if config.draft_model:
             _stage("drafter", "loading the MTP layer" if config.draft_model == "mtp"
