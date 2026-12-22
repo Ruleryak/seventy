@@ -191,8 +191,7 @@ def test_step_in_a_cuda_graph_matches_run():
     w_d.copy_(w_d.flip(0))
     graph.replay()
     torch.cuda.synchronize()
-    flipped = want.flip(0)
-    assert (out.cpu() - flipped).norm() / flipped.norm() < 1e-6
+    assert torch.equal(out.cpu(), want.flip(0))
 
 
 @pytest.mark.gpu
