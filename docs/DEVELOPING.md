@@ -370,3 +370,10 @@ To make a page that shows each release over the release before it:
 ```
 python bench/report.py --html speed-sheet.html
 ```
+
+To compare two sweeps of the same cells run by run (the speed ratio of each run, and whether the run made the same
+text; a run with other text also had other drafts accepted):
+
+```
+python bench/report.py --repeat bench/results/A.json bench/results/B.json
+```
