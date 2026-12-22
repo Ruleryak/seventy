@@ -426,6 +426,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if sup.status.state in BUSY:
             raise HTTPException(409, "an engine runs; the probe waits until it stops")
         busy = await asyncio.to_thread(hardware.busy_gpus)
+        if isinstance(busy, str):
+            return {"probe": f"failed: {busy}, so it cannot tell which GPU is free"}
         free = next((g for g in s.gpus if g not in busy), None)
         if free is None:
             return {"probe": "waiting"}
@@ -610,8 +612,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             return p
         if p.get("probe") == "none" and s.gpus and not p.get("measured") and sup.status.state not in BUSY:
             busy = await asyncio.to_thread(hardware.busy_gpus)
-            free = next((g for g in s.gpus if g not in busy), None)
-            if free is None:
+            free = None if isinstance(busy, str) else next((g for g in s.gpus if g not in busy), None)
+            if isinstance(busy, str):
+                p["probe"] = f"failed: {busy}, so it cannot tell which GPU is free"
+            elif free is None:
                 p["probe"] = "waiting"
             else:
                 probes.run(s.model, len(s.gpus), free, s.dense_q8)

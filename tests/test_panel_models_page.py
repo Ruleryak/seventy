@@ -868,3 +868,30 @@ def test_a_program_error_of_the_folder_check_is_not_called_a_damaged_file(monkey
     assert info.reasons == ["the check of this folder failed with a program error (AttributeError: 'NoneType' "
                             "object has no attribute 'shape'); the panel's log has the traceback"]
     assert "AttributeError" in capsys.readouterr().err
+
+
+def test_no_probe_starts_when_nvml_cannot_tell_which_gpu_is_free(cache, tmp_path, monkeypatch):
+    """busy_gpus gives the reason when NVML cannot list the GPUs' processes (it gave "no GPU is busy"): no probe
+    starts, and the plan says why (a probe on a GPU that another program uses could find "does not fit")."""
+    import pynvml
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    def no_list(*a):
+        raise pynvml.NVMLError(pynvml.NVML_ERROR_NO_PERMISSION)
+
+    monkeypatch.setattr(hardware, "_nvml", lambda: type("Nv", (), {"nvmlDeviceGetCount": no_list})())
+    why = hardware.busy_gpus()
+    assert isinstance(why, str) and why.startswith("NVML cannot list the GPUs' processes")
+    skeleton(MINICPM5, cache)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    runs = []
+    monkeypatch.setattr(planner.Probes, "run", lambda self, *a: runs.append(a))
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
+        path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
+        got = c.post("/api/probe", json={"model": path, "gpus": [0, 1]}).json()["probe"]
+        assert got == f"failed: {why}, so it cannot tell which GPU is free" and not runs
+        p = c.post("/api/plan", json={"model": path, "gpus": [0, 1]}).json()
+        assert p["probe"] == got and not runs
