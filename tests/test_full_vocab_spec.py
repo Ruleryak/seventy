@@ -87,7 +87,7 @@ def test_matches_the_float64_reference(seed):
     got = run_device(*case)
     want = run_reference(*case)
     assert [int(x) for x in got[0]] == want[0]
-    assert _agree(got, want, case[0].shape[0]) >= 0.98
+    assert _agree(got, want, case[0].shape[0]) == 1.0
 
 
 def test_kept_tokens_beyond_the_top_64_are_sampled():
@@ -201,7 +201,7 @@ def test_shards_give_the_single_rank_result(size):
         p.join(timeout=60)
     single = run_device(*_case(4, v=3001))
     assert (torch.from_numpy(n) == single[0]).all()
-    assert (torch.from_numpy(new) == single[1]).all(-1).float().mean() >= 0.98
+    assert (torch.from_numpy(new) == single[1]).all()
 
 
 def test_chunk_sums_reference_matches_a_direct_sum():
@@ -236,7 +236,7 @@ def test_gpu_eager_and_graph_match_the_cpu():
     gpu_case = tuple(t.cuda() for t in case)
     eager = run_device(*gpu_case)
     assert torch.equal(eager[0].cpu(), cpu[0])
-    assert (eager[1].cpu() == cpu[1]).all(-1).float().mean() >= 0.98
+    assert (eager[1].cpu() == cpu[1]).all()
     static = tuple(t.clone() for t in gpu_case)
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
