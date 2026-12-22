@@ -456,6 +456,9 @@ The planner and the engine use one memory model. Per GPU:
 - Host memory: the host tier of the prefix cache (`--host-cache-gib`, by default a quarter of the free RAM) is
   page-locked when the engine starts. Each rank keeps its own share of the KV blocks and states, in the layout of
   its GPU cache, so moving an entry is one copy per kind of data on each GPU.
+- Prefix-cache lookup (`PrefixIndex` in `seventy/engine/scheduler.py`): the entries of the GPU and of the host tier
+  are in a tree of 256-token chunks (exact keys), so the matches of a request cost about its own length, not the sum
+  of the entries' lengths.
 
 ## Mixture-of-experts models
 

@@ -1,0 +1,303 @@
+"""The prefix-cache index (seventy.engine.scheduler.PrefixIndex): the cache finds the same entries, marks the same
+ones spare and keeps the same lists as the list scans it replaced (the reference classes below, the code of 2.0.2),
+over random sequences of adds, lookups, finds, branch points and evictions with a host tier; and a lookup reads
+about the request's tokens, not the sum of the entries' lengths."""
+
+import itertools
+import random
+
+import pytest
+
+from seventy.engine import scheduler
+from seventy.engine.scheduler import (BlockAllocator, CacheEntry, HostTier, PrefixCache, SlotAllocator,
+                                      common_prefix)
+
+
+class OldHostTier:
+    """HostTier of 2.0.2 (list scans), the reference."""
+
+    """Host blocks and slots for prefix-cache entries off the GPU, and those entries. The spill copies collect in
+    `spills` until the scheduler puts them at the start of a plan's copies (before anything reuses the GPU blocks
+    and slots they read); entries in `busy` are being fetched by the plan in the making and stay."""
+
+    def __init__(self, num_blocks: int, num_slots: int, block_size: int):
+        self.blocks = BlockAllocator(num_blocks)
+        self.slots = SlotAllocator(num_slots)
+        self.block_size = block_size
+        self.entries: list[CacheEntry] = []
+        self.spills: list[tuple] = []
+        self.busy: set[int] = set()
+        self.stored = 0
+        self.hits = 0
+        self.hit_tokens = 0
+
+    def _evict(self) -> bool:
+        candidates = [e for e in self.entries if id(e) not in self.busy]
+        if not candidates:
+            return False
+        e = min(candidates, key=lambda x: (not x.spare, x.used))
+        self.entries.remove(e)
+        self.blocks.give(e.host_blocks)
+        self.slots.give(e.host_slot)
+        return True
+
+    def store(self, e: CacheEntry) -> bool:
+        """Move a GPU entry here (spill copies of its blocks and slot); False when it does not fit."""
+        n = len(e.blocks)
+        if n > self.blocks.total or not self.slots.total:
+            return False
+        got = self.blocks.take(n)
+        while got is None and self._evict():
+            got = self.blocks.take(n)
+        if got is None:
+            return False
+        slot = self.slots.take()
+        while slot is None and self._evict():
+            slot = self.slots.take()
+        if slot is None:
+            self.blocks.give(got)
+            return False
+        self.spills.append(("spill", list(e.blocks), got))
+        self.spills.append(("spill_slot", e.slot, slot))
+        self.entries.append(CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot,
+                                       e.branch))
+        self.stored += 1
+        return True
+
+    def clear(self) -> None:
+        """Drop every host entry."""
+        for e in self.entries:
+            self.blocks.give(e.host_blocks)
+            self.slots.give(e.host_slot)
+        self.entries = []
+
+    def take_spills(self) -> list[tuple]:
+        """The spill copies since the last call; the entries fetched meanwhile can be evicted again."""
+        out = self.spills
+        self.spills = []
+        self.busy.clear()
+        return out
+
+
+class OldPrefixCache:
+    """PrefixCache of 2.0.2 (list scans), the reference."""
+
+    def __init__(self, blocks: BlockAllocator, slots: SlotAllocator, max_entries: int,
+                 host: OldHostTier | None = None):
+        self.blocks = blocks
+        self.slots = slots
+        self.max_entries = max_entries
+        self.host = host
+        self.entries: list[CacheEntry] = []
+        self.clock = itertools.count()
+        self.pinned: CacheEntry | None = None
+        self.hits = 0
+        self.hit_tokens = 0
+
+    def _all(self) -> list[CacheEntry]:
+        return self.entries + self.host.entries if self.host is not None else self.entries
+
+    def lookup(self, tokens: list[int]) -> CacheEntry | None:
+        """The entry with the longest token prefix of `tokens` (leaving at least one token to compute), on the GPU
+        or in the host tier; the GPU entry when both have the same tokens."""
+        best = None
+        for e in self._all():
+            n = len(e.tokens)
+            if n < len(tokens) and (best is None or n > len(best.tokens)) and tokens[:n] == e.tokens:
+                best = e
+        if best is not None:
+            best.used = next(self.clock)
+            n = len(best.tokens)
+            for e in self._all():
+                if len(e.tokens) > n and not e.diverged and not e.branch and e.tokens[:n] == best.tokens:
+                    e.diverged = True
+        return best
+
+    def find(self, tokens: list[int]) -> CacheEntry | None:
+        """The entry with exactly these tokens."""
+        n = len(tokens)
+        return next((e for e in self.entries if len(e.tokens) == n and e.tokens == tokens), None)
+
+    def branch_point(self, tokens: list[int], matched: int, end: int) -> int | None:
+        """Where a request with these key tokens keeps a branch snapshot: one token before the end of the longest
+        start that it shares with an entry (on the GPU or in the host tier), when that start is at least
+        SNAPSHOT_MIN + 1 tokens longer than matched (the tokens that it reuses) and ends before end (the point of its
+        prompt snapshot). None otherwise. An entry is compared in full only when its token at the last position of
+        a longer start than the best so far is the same."""
+        need = matched + scheduler.SNAPSHOT_MIN + 1
+        best = 0
+        for e in self._all():
+            m = max(need, best + 1)
+            if m <= end and len(e.tokens) >= m and e.tokens[m - 1] == tokens[m - 1]:
+                best = max(best, common_prefix(tokens, e.tokens, end))
+        return best - 1 if need <= best < end else None
+
+    def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
+            branch: bool = False) -> None:
+        if not self.max_entries:
+            self.blocks.give(blocks)
+            self.slots.give(slot)
+            return
+        n = len(tokens)
+        for e in self.entries:
+            if len(e.tokens) == n and e.tokens == tokens:
+                e.used = next(self.clock)
+                e.snapshot = e.snapshot and snapshot
+                e.branch = e.branch or branch
+                self.blocks.give(blocks)
+                self.slots.give(slot)
+                return
+        for e in self._all():
+            if (not e.branch and (not e.snapshot or snapshot) and len(e.tokens) < n
+                    and tokens[: len(e.tokens)] == e.tokens):
+                e.superseded = True
+        if self.host is not None:
+            for e in self.host.entries:
+                if len(e.tokens) == n and e.tokens == tokens:
+                    e.superseded = True
+        while len(self.entries) >= self.max_entries:
+            self.evict()
+        self.entries.append(CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch))
+
+    def evict(self) -> bool:
+        """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
+        not spare moves to the host tier if there is one."""
+        if not self.entries:
+            return False
+        candidates = [x for x in self.entries if x is not self.pinned]
+        if not candidates:
+            return False
+        e = min(candidates, key=lambda x: (not x.spare, x.used))
+        self.entries.remove(e)
+        if self.host is not None and not e.spare:
+            self.host.store(e)
+        self.blocks.give(e.blocks)
+        self.slots.give(e.slot)
+        return True
+
+    def clear(self) -> None:
+        while self.evict():
+            pass
+
+
+
+def _state(cache) -> tuple:
+    """Everything the scheduler can see of a cache: each GPU and host entry's tokens, blocks, slot, clock and flags,
+    in list order."""
+    def row(e):
+        return (tuple(e.tokens), tuple(e.blocks), e.slot, tuple(e.host_blocks), e.host_slot, e.used, e.snapshot,
+                e.superseded, e.diverged, e.branch)
+    host = cache.host
+    return ([row(e) for e in cache.entries], [row(e) for e in host.entries] if host else [],
+            list(host.spills) if host else [])
+
+
+def _where(cache, e) -> tuple | None:
+    if e is None:
+        return None
+    for tier, entries in (("gpu", cache.entries), ("host", cache.host.entries if cache.host else [])):
+        for i, x in enumerate(entries):
+            if x is e:
+                return tier, i
+    raise AssertionError("the entry is in no list")
+
+
+def _tokens(rng: random.Random, docs: list[list[int]]) -> list[int]:
+    """A token list that shares a start with one of docs (often all of it, sometimes none) and goes on randomly."""
+    doc = rng.choice(docs)
+    cut = rng.choice([0, len(doc), rng.randrange(len(doc) + 1)])
+    return doc[:cut] + [rng.randrange(3) for _ in range(rng.randrange(0, 12))] or [rng.randrange(3)]
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 8])
+@pytest.mark.parametrize("seed", range(8))
+def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, chunk, seed):
+    """Random adds (prompt snapshots, branch and final entries), lookups (with pinning and host fetches), finds,
+    branch points, evictions to the host tier and clears on the cache and on the 2.0.2 list scans: equal results and
+    equal lists after every step, with index levels of 1, 3 and 8 tokens. The same token list often goes to several
+    calls in a row, with changes of the cache between them (the kept paths of the last list)."""
+    monkeypatch.setattr(scheduler, "INDEX_CHUNK", chunk)
+    monkeypatch.setattr(scheduler, "SNAPSHOT_MIN", 4)
+    rng = random.Random(seed)
+    docs = [[rng.randrange(3) for _ in range(rng.randrange(1, 40))] for _ in range(4)]
+    caches, most = [], rng.choice([3, 5, 8])
+    for host_cls, cache_cls in ((HostTier, PrefixCache), (OldHostTier, OldPrefixCache)):
+        caches.append(cache_cls(BlockAllocator(400), SlotAllocator(40), most, host_cls(60, 6, 16)))
+    new, old = caches
+    tokens = _tokens(rng, docs)
+    for _ in range(400):
+        op = rng.choice(["add", "add", "add", "lookup", "lookup", "find", "branch", "evict", "spills", "clear"])
+        if rng.random() < 0.6:
+            tokens = _tokens(rng, docs)
+        if op == "add":
+            snapshot, branch, nblocks = rng.random() < 0.4, rng.random() < 0.2, rng.randrange(1, 4)
+            for cache in caches:
+                blocks, slot = cache.blocks.take(nblocks), cache.slots.take()
+                if blocks is None or slot is None:
+                    if blocks:
+                        cache.blocks.give(blocks)
+                    if slot is not None:
+                        cache.slots.give(slot)
+                    continue
+                cache.add(tokens, blocks, slot, snapshot, branch)
+        elif op == "lookup":
+            got = [cache.lookup(tokens) for cache in caches]
+            assert _where(new, got[0]) == _where(old, got[1])
+            if rng.random() < 0.5:
+                for cache, e in zip(caches, got):
+                    cache.pinned = e
+                    if e is not None and e.on_host:
+                        cache.host.busy.add(id(e))
+        elif op == "find":
+            assert _where(new, new.find(tokens)) == _where(old, old.find(tokens))
+        elif op == "branch":
+            matched, end = rng.randrange(0, 6), rng.randrange(0, len(tokens) + 1)
+            assert new.branch_point(tokens, matched, end) == old.branch_point(tokens, matched, end)
+        elif op == "evict":
+            assert new.evict() == old.evict()
+        elif op == "spills":
+            assert new.host.take_spills() == old.host.take_spills()
+            new.pinned = old.pinned = None
+        elif rng.random() < 0.3:
+            new.clear()
+            old.clear()
+        assert _state(new) == _state(old)
+
+
+class Counted(list):
+    """A token list that counts the tokens read through slices of it."""
+
+    reads = 0
+
+    def __getitem__(self, i):
+        out = super().__getitem__(i)
+        if isinstance(i, slice):
+            Counted.reads += len(out)
+        return out
+
+
+@pytest.mark.parametrize("cls", [PrefixCache, OldPrefixCache])
+def test_a_lookup_reads_about_the_request_not_every_entry(cls):
+    """200 entries of 4,000 tokens that share a 1,000-token document and go on differently: a request with the same
+    document and another question reads at most a few times its own length in lookup, branch_point, find and add.
+    The list scans read more than 40 times that in lookup and add (every entry: 800,000 tokens)."""
+    doc = list(range(1000))
+    cache = cls(BlockAllocator(70000), SlotAllocator(300), 300)
+    for i in range(200):
+        tail = [10_000 + 3_000 * i + j for j in range(3000)]
+        cache.add(doc + tail, cache.blocks.take(250), cache.slots.take())
+    query = Counted(doc + [5] * 3500)
+    bound = 4 * len(query)
+    steps = {"lookup": lambda: cache.lookup(query), "branch": lambda: cache.branch_point(query, 0, len(query) - 1),
+             "find": lambda: cache.find(query),
+             "add": lambda: cache.add(query, cache.blocks.take(250), cache.slots.take())}
+    results, reads = {}, {}
+    for name, step in steps.items():
+        Counted.reads = 0
+        results[name] = step()
+        reads[name] = Counted.reads
+    assert (results["lookup"], results["branch"], results["find"]) == (None, 999, None)
+    if cls is OldPrefixCache:
+        assert min(reads["lookup"], reads["add"]) > 40 * bound
+    else:
+        assert max(reads.values()) <= bound, reads
