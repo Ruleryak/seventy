@@ -339,6 +339,8 @@ def _ue4m3_half_table() -> np.ndarray:
 
 
 _UE4M3_HALF = _ue4m3_half_table()
+_IQ1S_DELTA = np.float32(tables.IQ1S_DELTA)
+_HALF, _QUARTER = np.float32(0.5), np.float32(0.25)
 _BITS8 = np.array(tables.KMASK_IQ2XS, dtype=np.uint8)
 
 
@@ -384,8 +386,9 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         d, dmin = _f16(b[:, 80:82]), _f16(b[:, 82:84])
         codes = (q[:, :, None, :, :] >> (2 * np.arange(4, dtype=np.uint8))[None, None, :, None, None]) & 3
         s = sc.reshape(len(b), 2, 4, 2)
-        dd, mm = d[:, None, None, None, None], dmin[:, None, None, None, None]
-        return (dd * (s & 0xF)[..., None] * codes - mm * (s >> 4)[..., None]).reshape(len(b), 256)
+        dl = d[:, None, None, None, None] * (s & 0xF)[..., None].astype(np.float32)
+        ml = dmin[:, None, None, None, None] * (s >> 4)[..., None].astype(np.float32)
+        return (dl * codes.astype(np.float32) - ml).reshape(len(b), 256)
     if kind == "Q3_K":
         hm = b[:, 0:32].reshape(len(b), 2, 16)
         q = b[:, 32:96].reshape(len(b), 2, 2, 16)
@@ -398,14 +401,15 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         h = np.arange(2, dtype=np.uint8)[None, :, None, None, None]
         codes = ((q[:, :, None, :, :] >> (2 * j)) & 3).astype(np.int32)
         high = (hm[:, None, None, :, :] >> (4 * h + j)) & 1
-        v = codes - np.where(high != 0, 0, 4)
-        return (d[:, None, None, None, None] * sc.reshape(len(b), 2, 4, 2)[..., None] * v).reshape(len(b), 256)
+        v = (codes - np.where(high != 0, 0, 4)).astype(np.float32)
+        dl = d[:, None] * sc.astype(np.float32)
+        return (dl.reshape(len(b), 2, 4, 2)[..., None] * v).reshape(len(b), 256)
     if kind == "IQ1_S":
         d = _f16(b[:, 0:2])
         qs = b[:, 2:34].reshape(len(b), 8, 4).astype(np.int32)
         qh = b[:, 34:50].copy().view("<u2").astype(np.int32)
-        dl = d[:, None] * (2 * ((qh >> 12) & 7) + 1)
-        delta = np.where(qh & 0x8000, -tables.IQ1S_DELTA, tables.IQ1S_DELTA)
+        dl = d[:, None] * (2 * ((qh >> 12) & 7) + 1).astype(np.float32)
+        delta = np.where(qh & 0x8000, -_IQ1S_DELTA, _IQ1S_DELTA)
         idx = qs | (((qh[:, :, None] >> (3 * np.arange(4))) & 7) << 8)
         return (dl[:, :, None, None] * (_IQ1S[idx] + delta[:, :, None, None])).reshape(len(b), 256)
     if kind == "IQ1_M":
@@ -416,11 +420,11 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         d = packed.astype(np.uint16).view(np.float16).astype(np.float32)
         ib = np.arange(8)
         s = sc[:, ib // 2] >> (6 * (ib % 2))
-        dl = np.stack((2 * (s & 7) + 1, 2 * ((s >> 3) & 7) + 1), axis=2) * d[:, None, None]
+        dl = d[:, None, None] * np.stack((2 * (s & 7) + 1, 2 * ((s >> 3) & 7) + 1), axis=2).astype(np.float32)
         idx = np.stack((qs[:, :, 0] | ((qh[:, :, 0] << 8) & 0x700), qs[:, :, 1] | ((qh[:, :, 0] << 4) & 0x700),
                         qs[:, :, 2] | ((qh[:, :, 1] << 8) & 0x700), qs[:, :, 3] | ((qh[:, :, 1] << 4) & 0x700)), axis=2)
         bits = np.stack((qh[:, :, 0] & 0x08, qh[:, :, 0] & 0x80, qh[:, :, 1] & 0x08, qh[:, :, 1] & 0x80), axis=2)
-        delta = np.where(bits != 0, -tables.IQ1S_DELTA, tables.IQ1S_DELTA)
+        delta = np.where(bits != 0, -_IQ1S_DELTA, _IQ1S_DELTA)
         scale = np.repeat(dl, 2, axis=2)
         return (scale[..., None] * (_IQ1S[idx] + delta[..., None])).reshape(len(b), 256)
     if kind == "Q2_0":
@@ -446,7 +450,8 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         ls = ((sl[:, ib // 2] >> (4 * (ib % 2))) & 0xF) | (((sh[:, None] >> (2 * ib)) & 3) << 4)
         q = b[:, 8:].reshape(len(b), 8, 16)
         v = _KVALUES[np.concatenate((q & 0xF, q >> 4), axis=2)]
-        return (d[:, None, None] * (ls - 32)[:, :, None] * v).reshape(len(b), 256)
+        dl = d[:, None] * (ls - 32).astype(np.float32)
+        return (dl[:, :, None] * v).reshape(len(b), 256)
     if kind == "Q4_K":
         d, dmin = _f16(b[:, 0:2]), _f16(b[:, 2:4])
         sc, mn = _scale_min_k4(b[:, 4:16])
@@ -487,8 +492,8 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
     if kind == "IQ2_XS":
         d = _f16(b[:, 0:2])
         q = b[:, 2:66].copy().view("<u2").reshape(len(b), 8, 4).astype(np.int32)
-        s = b[:, 66:74].astype(np.float32)
-        db = d[:, None, None] * (0.5 + np.stack((s.astype(np.int32) & 0xF, s.astype(np.int32) >> 4), axis=2)) * 0.25
+        s = b[:, 66:74].astype(np.int32)
+        db = d[:, None, None] * (_HALF + np.stack((s & 0xF, s >> 4), axis=2).astype(np.float32)) * _QUARTER
         v = _IQ2XS[q & 511] * _signs(_KSIGNS[q >> 9])
         return (np.repeat(db, 2, axis=2)[:, :, :, None] * v).reshape(len(b), 256)
     if kind == "IQ2_S":
@@ -498,7 +503,7 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         qh = b[:, 66:74].astype(np.int32)
         s = b[:, 74:82].astype(np.int32)
         idx = qs | (((qh[:, :, None] >> (2 * np.arange(4))) & 3) << 8)
-        db = d[:, None, None] * (0.5 + np.stack((s & 0xF, s >> 4), axis=2)) * 0.25
+        db = d[:, None, None] * (_HALF + np.stack((s & 0xF, s >> 4), axis=2).astype(np.float32)) * _QUARTER
         v = _IQ2S[idx] * _signs(sg)
         return (np.repeat(db, 2, axis=2)[:, :, :, None] * v).reshape(len(b), 256)
     if kind == "IQ3_XXS":

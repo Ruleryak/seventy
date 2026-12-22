@@ -3,8 +3,8 @@
 tests/data/gguf_reference.json holds SHA-256 sums of the FP32 values that ggml's C functions dequantize_row_*
 (ggml/src/ggml-quants.c, MIT License) give for the blocks of reference_blocks: 32 parts per type, enough blocks to
 reach every entry of the codebooks. tests/make_gguf_reference.py writes the file from a llama.cpp source tree (and
-compares gguf-py's quants.dequantize when it is there). The values must be equal bit for bit, the sign of zeros
-included. The float types are checked against Python's struct module."""
+compares gguf-py's quants.dequantize when it is there). The values must be FP32 and equal bit for bit, the sign of
+zeros included. The float types are checked against Python's struct module."""
 
 import hashlib
 import json
@@ -73,9 +73,8 @@ def test_dequantize_gives_the_bits_of_the_ggml_reference(kind):
     assert hashlib.sha256(blocks.tobytes()).hexdigest() == ref["input_sha256"], "the test blocks changed"
     got = gguf.dequantize(blocks, kind)
     assert got.shape == (blocks.shape[0], gguf.BLOCKS[kind][0])
-    exact = got.astype(np.float32)
-    assert np.array_equal(exact.astype(got.dtype), got, equal_nan=True), "values that FP32 does not hold"
-    sums = part_sums(exact)
+    assert got.dtype == np.float32, f"{kind}: {got.dtype} values, not FP32"
+    sums = part_sums(got)
     wrong = [i for i in range(PARTS) if sums[i] != ref["sha256"][i]]
     assert not wrong, f"{kind}: parts {wrong} of {PARTS} differ from ggml's dequantize_row"
 
@@ -101,9 +100,9 @@ def test_float_types_against_struct():
     raw = rng.bytes(2 * 4096)
     f16 = np.array(struct.unpack("<4096e", raw), dtype=np.float32)
     got = gguf.dequantize(np.frombuffer(raw, dtype=np.uint8).reshape(64, -1), "F16")
-    assert np.array_equal(got.reshape(-1), f16, equal_nan=True)
+    assert got.dtype == np.float32 and np.array_equal(got.reshape(-1), f16, equal_nan=True)
     words = struct.unpack("<4096H", raw)
     bf16 = np.array(struct.unpack("<4096f", struct.pack("<4096I", *(w << 16 for w in words))), dtype=np.float32)
     got = gguf.dequantize(np.frombuffer(raw, dtype=np.uint8).reshape(64, -1), "BF16")
-    assert np.array_equal(got.reshape(-1), bf16, equal_nan=True)
+    assert got.dtype == np.float32 and np.array_equal(got.reshape(-1), bf16, equal_nan=True)
     assert np.signbit(got.reshape(-1)[~np.isnan(bf16)]).tolist() == np.signbit(bf16[~np.isnan(bf16)]).tolist()
