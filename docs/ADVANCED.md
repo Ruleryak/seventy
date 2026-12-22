@@ -8,6 +8,9 @@ model downloads, network access, and the panel as a service.
 - Linux x86_64 with glibc 2.28 or later, for example Ubuntu 20.04, Debian 11 or RHEL 8, or later. The release notes
   list the systems that each release was tested on.
 - 1, 2, 3 or 4 NVIDIA V100 or V100S GPUs (16 GB or 32 GB), or 8 (not tested). Other GPUs are not supported.
+  - 8 GPUs: only Inkling 2 Mini splits over 8 GPUs. On more than 4 GPUs every count of heads must divide evenly,
+    and the KV heads of the Qwen models (Qwen3.8-27B: 4; Qwen4, Qwen3.6-35B-A3B and Flash-Next: 2), MiniCPM5 (2)
+    and Mistral 5 Nano (1) do not. The panel shows these counts as "does not run on this count".
   - On a machine with more GPUs, choose the GPUs with `--gpus`. For 3 GPUs, see [Three GPUs](#three-gpus).
   - With more than one GPU, NVLink is recommended. Without NVLink or PCIe peer-to-peer access, every all-reduce goes
     through NCCL, which is slower. `seventy info` shows the peer access that the driver reports. The engine checks

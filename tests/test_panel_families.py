@@ -1311,3 +1311,21 @@ def test_plans_name_the_files_they_cannot_read(cache, monkeypatch):
     assert "cannot be read" in bad["errors"][0]
     rows = planner.count_plans(str(folder), None, fake_inventory(2))
     assert [r["state"] for r in rows] == ["no", "no"] and str(shard) in rows[0]["note"]
+
+
+def test_eight_gpu_plans_say_that_8_gpus_are_not_tested(cache):
+    """Only Inkling 2 Mini splits over 8 GPUs (docs/ADVANCED.md requirements: the other families' KV heads do not
+    divide by 8); its 8-GPU plan warns that 8 GPUs are not tested, a 4-GPU plan does not."""
+    from seventy.config import parse_config
+
+    facts = models.catalog_facts()
+    for r in models.RECOMMENDED:
+        cfg = parse_config(facts["configs"][facts["entries"][r["key"]]["config"]])
+        assert (not memory.split_problems(cfg, 8)) == (r["tab"] == "inkling"), r["key"]
+    ink = skeleton(INKLING, cache)
+    eight = planner.plan(Settings(model=str(ink), gpus=list(range(8))), fake_inventory(8))
+    assert eight["errors"] == [] and any("8 GPUs in tensor parallel are not tested" in w for w in eight["warnings"])
+    four = planner.plan(Settings(model=str(ink), gpus=[0, 1, 2, 3]), fake_inventory(8))
+    assert not any("not tested" in w for w in four["warnings"])
+    text = (Path(models.__file__).parents[2] / "docs" / "ADVANCED.md").read_text()
+    assert "8 GPUs: only Inkling 2 Mini splits over 8 GPUs" in text
