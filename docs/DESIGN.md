@@ -242,13 +242,15 @@ engine is stopped.
 - Crash: an exit nobody asked for, a dead tensor-parallel worker (the engine ends itself), or 8 failed health
   checks. The panel kills what is left of the session, writes a report and, if allowed, starts the last good
   settings again (3 times in 10 minutes at most).
-- Access: with a `--host` other than a loopback address (or with `--require-token`), every `/api/` request needs the
-  UI token (`ui_token` in the home); the panel prints the URL with the token. `--no-token` turns it off. Without
-  the token, the panel answers only requests whose Host header names this machine (loopback, the listen address,
-  an IP address when it listens on all of them, or the host name): a page of another site cannot reach it through
-  DNS rebinding. A POST whose Origin (else Referer) header is another site gets 403, with or without the token.
-  The engine's API key goes to the engine in its environment, never on the command line; the last good settings
-  keep it in `api_key` in the home (mode 0600), not in `last_good.json`.
+- Access: with `--require-token`, every `/api/` request needs the UI token (`ui_token` in the home); the panel
+  prints the URL with the token. Always (with or without the token), the panel answers only requests whose Host
+  header is a name that no web site can point at it: an IP address, a name without a dot (`luna`), a name of a
+  local-network domain (`luna.local`, `luna.lan`, `localhost`), the host name or the listen address; so a page of
+  another site cannot reach it through DNS rebinding. A POST whose Origin (else Referer) header names another origin
+  than the Host it reached gets 403 (cross-site requests). The panel's own page sends its own origin, and clients
+  without a browser (curl, scripts) send neither header. The engine's API key goes to the engine in its
+  environment, never on the command line; the last good settings keep it in `api_key` in the home (mode 0600), not
+  in `last_good.json`.
 - Download source (Settings): Hugging Face (huggingface.co, also when `HF_ENDPOINT` is set) or a custom mirror at
   an http or https address (`prefs.json`: `download_source`, `hf_endpoint`). Settings of 1.10 and 2.0 have no
   `download_source`: a saved address or `HF_ENDPOINT` means the custom mirror. Checks, searches and downloads use it.
