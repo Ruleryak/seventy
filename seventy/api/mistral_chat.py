@@ -514,4 +514,4 @@ def chat_setup(model_path, cfg=None):
     return ChatSetup(tokenizer=tok, prompt=prompt,
                      parser=lambda reasoning, tools: MistralParser(reasoning, tools, marks=True),
                      closing=closing, images=images if vision is not None and encoder.patch else None,
-                     reply_tokenizer=tok.marked())
+                     reply_tokenizer=tok.marked(), reply_format="mistral")

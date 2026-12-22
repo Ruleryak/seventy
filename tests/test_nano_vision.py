@@ -234,7 +234,8 @@ def test_server_sends_the_image_grid(tmp_path, monkeypatch):
                           num_position_embeddings=0, hidden_act="silu", norm_eps=1e-5, max_image_size=1540,
                           break_token_id=12, end_token_id=13)
     cfg = types.SimpleNamespace(image_token_id=10, video_token_id=None, vision_start_token_id=None,
-                                vision_end_token_id=None, vision=vision, text=types.SimpleNamespace(vocab_size=131072))
+                                vision_end_token_id=None, vision=vision,
+                                text=types.SimpleNamespace(vocab_size=131072, eos_token_ids=(2,)))
     family = types.SimpleNamespace(chat=mistral_chat.chat_setup, sampling_defaults={})
     monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
     monkeypatch.setattr(server.families, "of", lambda c: family)

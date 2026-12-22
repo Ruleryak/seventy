@@ -30,7 +30,7 @@ def app_and_engine(tmp_path, monkeypatch):
     family = types.SimpleNamespace(chat=mistral_chat.chat_setup,
                                    sampling_defaults={"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
     cfg = types.SimpleNamespace(image_token_id=None, video_token_id=None, vision_start_token_id=None,
-                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=262144))
+                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=262144, eos_token_ids=(2,)))
     monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
     monkeypatch.setattr(server.families, "of", lambda c: family)
     monkeypatch.setattr(server, "model_sampling", lambda path: dict(family.sampling_defaults))

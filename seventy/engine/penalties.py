@@ -158,11 +158,13 @@ class SlotPenalties:
 
     def context(self, slots: torch.Tensor, tokens: torch.Tensor | None, rows_per_seq: int, presence: torch.Tensor,
                 frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
-                force: tuple[torch.Tensor, ...] | None = None) -> dict:
+                force: tuple[torch.Tensor, ...] | None = None,
+                mask: tuple[torch.Tensor, torch.Tensor] | None = None) -> dict:
         """What Qwen35TextModel.penalize takes, for the rows of a step (static tensors of a graph). leaving: the
-        tokens that leave each sequence's window before each row; force: (force_off, close, close_len, think_end)."""
+        tokens that leave each sequence's window before each row; force: (force_off, close, close_len, think_end);
+        mask: (mask words, mask row of each logits row) of the grammars (seventy.engine.constrain)."""
         return {"state": self, "slots": slots, "tokens": tokens, "rows_per_seq": rows_per_seq, "presence": presence,
-                "frequency": frequency, "repetition": repetition, "leaving": leaving, "force": force}
+                "frequency": frequency, "repetition": repetition, "leaving": leaving, "force": force, "mask": mask}
 
 
 def apply(logits: torch.Tensor, ctx: dict) -> None:
@@ -172,19 +174,29 @@ def apply(logits: torch.Tensor, ctx: dict) -> None:
     s = ctx["state"]
     kernels.apply_penalties(logits, s.counts, s.prompt, ctx["slots"].int(), ctx["tokens"], ctx["rows_per_seq"],
                             s.lo, ctx["presence"], ctx["frequency"], ctx["repetition"], ctx.get("leaving"),
-                            ctx.get("force"))
+                            ctx.get("force"), ctx.get("mask"))
 
 
 def reference_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Tensor, slots: torch.Tensor,
                         tokens: torch.Tensor | None, rows_per_seq: int, lo: int, presence: torch.Tensor,
                         frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
-                        force: tuple[torch.Tensor, ...] | None = None) -> torch.Tensor:
+                        force: tuple[torch.Tensor, ...] | None = None,
+                        mask: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
     """seventy_apply_penalties in torch (a new tensor): row r is position r % rows_per_seq of sequence
     r // rows_per_seq, whose output is its slot's counts plus the drafts before the position, less the tokens that
-    leave its window (leaving); force: the rows that take a forced token."""
+    leave its window (leaving); force: the rows that take a forced token; mask: (mask words, mask row of each row) of
+    the grammars, applied after the penalties to the rows without a forced token."""
     out = logits.clone()
     rows, width = logits.shape
+    if mask is not None:
+        from .constrain import unpack
+
+        bits, mask_row = mask
+        keep = unpack(bits, lo + width)[:, lo:]
     for r in range(rows):
+        refuse = None
+        if mask is not None and int(mask_row[r]) >= 0:
+            refuse = ~keep[int(mask_row[r])]
         b, j = divmod(r, rows_per_seq)
         if force is not None:
             off, close, close_len, think_end = (int(force[0][b]), force[1][b], int(force[2][b]), int(force[3][b]))
@@ -199,6 +211,8 @@ def reference_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torc
                     continue
         p, f, rp = float(presence[b]), float(frequency[b]), float(repetition[b])
         if p == 0.0 and f == 0.0 and rp == 1.0:
+            if refuse is not None:
+                out[r] = out[r].masked_fill(refuse, float("-inf"))
             continue
         c = counts[int(slots[b]), :width].clone().long()
         if tokens is not None:
@@ -215,4 +229,6 @@ def reference_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torc
             x[seen] = torch.where(x[seen] > 0, x[seen] / rp, x[seen] * rp)
         x -= f * c.float()
         x -= p * (c > 0).float()
+        if refuse is not None:
+            x.masked_fill_(refuse, float("-inf"))
     return out

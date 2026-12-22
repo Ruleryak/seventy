@@ -441,7 +441,9 @@ SEVENTY_API int seventy_inkling_conv_commit(const int64_t *entries, int num_entr
  * leaving int64 [rows / rows_per_seq, rows_per_seq] or null: per sequence with a penalty window, the tokens that
  * leave its window as the drafts join it (-1: none). force_off int32 [rows / rows_per_seq] or null: the row of each
  * verify block that takes close[b, 0] (forced tokens of the thinking budget; close int64 [rows / rows_per_seq,
- * close_ld], close_len int32 and think_end int64 [rows / rows_per_seq]).
+ * close_ld], close_len int32 and think_end int64 [rows / rows_per_seq]). mask_row int32 [rows] or null: the row of
+ * mask_bits (int32 [*, mask_ld], bit t % 32 of word t / 32 allows token t of the whole vocabulary) that each logits
+ * row takes (-1: none; grammars of constrained decoding): the tokens that it refuses get -inf.
  */
 SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int width, const int *counts,
                                         const uint8_t *prompt, int64_t counts_ld, const int *slots,
@@ -449,6 +451,7 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
                                         const float *presence, const float *frequency, const float *repetition,
                                         const int64_t *leaving, const int *force_off, const int64_t *close,
                                         int close_ld, const int *close_len, const int64_t *think_end,
+                                        const int *mask_bits, int64_t mask_ld, const int *mask_row,
                                         cudaStream_t stream);
 
 /*

@@ -87,6 +87,8 @@ class Request:
     blocks_epoch: int = 0
     think_scan: int = 0
     think_closed: bool = False
+    grammar: object = None
+    """The request's seventy.engine.constrain.Constrained (the grammar of its reply), or None."""
 
     def __setattr__(self, name, value):
         """A new blocks list (not an append to the current one) bumps blocks_epoch, so that the spec graphs know

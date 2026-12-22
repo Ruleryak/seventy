@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .constrain import Constraint
 from .penalties import CLOSE_MAX, forced_token, windowed
 
 KMAX = 64
@@ -41,6 +42,10 @@ class SamplingParams:
     thinking_budget: int = 0
     thinking_close: tuple[int, ...] = ()
     think_end: int = -1
+    constraint: Constraint | None = None
+
+    def __post_init__(self):
+        self.constraint = Constraint.of(self.constraint)
 
     def check(self) -> None:
         if self.max_tokens < 1:
@@ -70,6 +75,9 @@ class SamplingParams:
         for n in (self.logprobs, self.prompt_logprobs):
             if n is not None and not 0 <= n <= 20:
                 raise ValueError("logprobs and prompt_logprobs must be between 0 and 20")
+        if self.constraint is not None and (self.min_tokens or self.ignore_eos):
+            raise ValueError("min_tokens and ignore_eos cannot be used with response_format or tool calls that the "
+                             "grammar enforces: a complete reply allows only its end token")
 
 
 @dataclass
@@ -243,11 +251,13 @@ def greedy_ids(logits: torch.Tensor) -> torch.Tensor:
     return logits.argmax(-1)
 
 
-def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] = ()) -> tuple[list[int], list]:
+def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] = (),
+           raw: torch.Tensor | None = None) -> tuple[list[int], list]:
     """The next token of each row, and its logprobs (None for rows that did not ask for them). The rows that
     on_device accepts take sample_top together (greedy ones only: the argmax), with one random number each from their
     generator; the others, and the min_p_only and top_p_only rows whose top logits do not hold every kept token, take
-    the host path (penalties, min_tokens, any top_k) one at a time."""
+    the host path (penalties, min_tokens, any top_k) one at a time. raw: the logits of the logprobs, when logits have
+    grammar masks (the logprobs are those of the model's own distribution); None: logits."""
     tokens = [0] * len(rows)
     fast = [i for i, r in enumerate(rows) if on_device(r)]
     done = set()
@@ -286,7 +296,8 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
     want = [i for i, r in enumerate(rows) if r.params.logprobs is not None]
     if want:
         n = max(rows[i].params.logprobs for i in want)
-        got = logprobs_of(logits[want], torch.tensor([tokens[i] for i in want], device=logits.device), n)
+        got = logprobs_of((logits if raw is None else raw)[want],
+                          torch.tensor([tokens[i] for i in want], device=logits.device), n)
         for i, lp in zip(want, got):
             lp.top = lp.top[: rows[i].params.logprobs]
             lps[i] = lp

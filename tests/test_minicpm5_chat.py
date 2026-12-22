@@ -125,8 +125,10 @@ def test_the_reasoning_that_the_model_opens_itself_is_in_the_reply(minicpm5_path
         "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
         "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}")
     family = types.SimpleNamespace(chat=lambda path, cfg: minicpm5_chat.chat_setup(path), sampling_defaults={})
+    end = minicpm5_chat.decoding_tokenizer(tmp_path / "tokenizer.json").token_to_id("<|im_end|>")
     cfg = types.SimpleNamespace(image_token_id=None, video_token_id=None, vision_start_token_id=None,
-                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=200000))
+                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=200000,
+                                                                                    eos_token_ids=(end,)))
     monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
     monkeypatch.setattr(server.families, "of", lambda c: family)
     monkeypatch.setattr(server, "model_sampling", lambda path: {})

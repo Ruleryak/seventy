@@ -25,6 +25,7 @@ dependencies = [
     "opencv-python-headless==5.1.0.95",
     "nvidia-ml-py==13.615.71",
     "pyzmq==27.3.0",
+    "llguidance==1.11.0",
 ]
 
 [project.optional-dependencies]

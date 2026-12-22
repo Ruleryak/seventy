@@ -11,9 +11,11 @@ is never returned as a success.
   the content must be JSON that matches the schema. A schema keyword that this check cannot apply is refused (400). A
   reply that does not match ends with an error.
 
-When the reply must be checked (a required call or a JSON format), the server holds the content back until the reply
-ends; the reasoning streams as usual. A reply cut at max_tokens (finish reason "length") is returned as it is, as the
-OpenAI API does.
+The engine enforces these fields while it samples (constrained decoding: seventy.api.grammars and
+seventy.engine.constrain), so a reply matches them by construction; the check of the finished reply stays as the last
+guard. For a model without a reply format (ChatSetup.reply_format None) the check is the only one: the server then
+holds the content back until the reply ends; the reasoning streams as usual. A reply cut at max_tokens (finish reason
+"length") is returned as it is, as the OpenAI API does.
 """
 from __future__ import annotations
 
@@ -190,6 +192,19 @@ class ReplyRules:
             elif kind != "text":
                 raise ValueError(f"response_format type {kind!r} is not supported (text, json_object, json_schema)")
         self.calls = 0
+        self.enforced = False
+
+    def constraint(self, fmt, tools: list | None, thinking: bool, lazy: bool = True):
+        """The grammar that the engine enforces for the reply (seventy.api.grammars.constraint), or None. fmt: the
+        model's ReplyFormat (None: no grammar); tools: the tools of the prompt; thinking: the prompt ends inside the
+        reasoning; lazy: also the grammar of the calls of tool_choice "auto"."""
+        from .grammars import constraint
+
+        schema = {"type": ["object", "array"]} if self.json == "object" else self.schema
+        out = constraint(fmt, forced=self.forced is not None, single=self.single, json_schema=schema, tools=tools,
+                         thinking=thinking, lazy=lazy)
+        self.enforced = out is not None
+        return out
 
     def tools(self, tools: list | None) -> list | None:
         """The tools the prompt offers: none for tool_choice "none", only the named function for a named choice."""
@@ -201,8 +216,9 @@ class ReplyRules:
 
     @property
     def hold(self) -> bool:
-        """True when the content must be held back until the reply ends (it is checked then)."""
-        return self.forced is not None or self.json is not None
+        """True when the content must be held back until the reply ends (it is checked then): a required call or a
+        JSON format that the engine does not enforce."""
+        return (self.forced is not None or self.json is not None) and not self.enforced
 
     def keep(self, calls: list) -> tuple[list, bool]:
         """(the calls of calls to return, True when generation must stop): with parallel_tool_calls false, the first

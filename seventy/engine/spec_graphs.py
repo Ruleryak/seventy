@@ -173,6 +173,10 @@ class SpecGraphs:
         self.slot_len: dict[int, int] = {}
         self.table_version = 0
         self.tables_sent: dict[tuple[int, int], tuple] = {}
+        parts = getattr(model, "vocab_parts", None) or [model.vocab_span]
+        self.words = (max(stop for _, stop in parts) + 31) // 32
+        self.mask_bits: torch.Tensor | None = None
+        self.mask_host: torch.Tensor | None = None
 
     def bucket(self, n: int) -> int | None:
         return next((b for b in self.buckets if b >= n), None)
@@ -201,6 +205,7 @@ class SpecGraphs:
             ("think_end", (b,), torch.long, -1), ("wide_temp", (b,), torch.float32, 0.0),
             ("full_temp", (b * v,), torch.float32, 0.0), ("full_min_p", (b * v,), torch.float32, 0.0),
             ("probe", (b * v,), torch.long, -1), ("full_top_p", (b * v,), torch.float32, 1.0),
+            ("mask_row", (b * v,), torch.int32, -1),
         ]
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
@@ -255,7 +260,7 @@ class SpecGraphs:
         stash: dict | None = None if blk == 1 else {}
         self.model.penalty_ctx = self.penalties.context(
             x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],
-            (x["force_off"], x["close"], x["close_len"], x["think_end"]))
+            (x["force_off"], x["close"], x["close_len"], x["think_end"]), (self.mask_bits, x["mask_row"]))
         full = None
         if FULL_VOCAB:
             full = FullVocab(x["full_temp"], x["full_min_p"], x["probe"], top_p=x["full_top_p"])
@@ -310,6 +315,9 @@ class SpecGraphs:
         stream that allocated it, so warm-ups on many streams would keep their blocks reserved."""
         pool = torch.cuda.graph_pool_handle()
         side = torch.cuda.Stream(self.device)
+        most = max(b * step_rows(option) for b, option in self.keys())
+        self.mask_bits = torch.full((most, self.words), -1, dtype=torch.int32, device=self.device)
+        self.mask_host = torch.empty((most, self.words), dtype=torch.int32).pin_memory()
         for key in sorted(self.keys(), reverse=True):
             x = self._inputs(key)
             side.wait_stream(torch.cuda.current_stream(self.device))
@@ -435,12 +443,14 @@ class SpecGraphs:
         which the graph transforms), stop (up to STOP_SLOTS ids), limit (most new
         tokens), presence, frequency, repetition, leaving (the tokens that leave the penalty window, one per row),
         force_off, close, think_end (forced tokens of the thinking budget)} (host values), table_key (sequence id, blocks epoch) to send only
-        appended blocks, and rebuild ((prompt or None, output) to set the slot's penalty counts before the step).
+        appended blocks, rebuild ((prompt or None, output) to set the slot's penalty counts before the step), and mask
+        ((int32 mask words [rows, words], whether each row takes its mask): the grammar masks of the sequence's rows,
+        seventy.engine.constrain).
         verify: the option of the step (one of options[b]: the verify rows of each sequence, or PLAIN; default
         rows[b]).
         Returns what run_packed takes (and what rank 0 sends to the other ranks): the block tables travel as updates
         of each rank's per-slot tables, whole when a slot's sequence or block list changed, else the appended
-        blocks."""
+        blocks; the masks of the step travel as one array of the rows that take one (None: none)."""
         b = self.bucket(len(rows))
         option = self.rows[b] if verify is None else verify
         v = step_rows(option)
@@ -481,7 +491,17 @@ class SpecGraphs:
                     val = val.numpy() if isinstance(val, torch.Tensor) else np.asarray(val)
                     views[key][i] = val[: views[key].shape[1]]
         rebuilds = [(r["slot"], *r["rebuild"]) for r in rows if r.get("rebuild") is not None]
-        return (b, option), len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
+        masks = []
+        for i, r in enumerate(rows):
+            if r.get("mask") is None:
+                continue
+            bits, has = r["mask"]
+            for j in range(v):
+                if j < len(has) and has[j]:
+                    views["mask_row"][i * v + j] = len(masks)
+                    masks.append(bits[j])
+        masks = np.stack(masks) if masks else None
+        return (b, option), len(rows), flat.tobytes(), self._table_updates(rows), rebuilds, masks
 
     def _table_updates(self, rows: list[dict]) -> list[tuple]:
         """(slot, first, total, ids) for each row whose block table differs from what the ranks have: the appended
@@ -516,12 +536,16 @@ class SpecGraphs:
             self.slot_len[slot] = total
 
     def run_packed(self, key: tuple[int, int], n: int, data: bytes, updates: list,
-                   rebuilds: list = ()) -> dict[str, torch.Tensor]:
+                   rebuilds: list = (), masks: np.ndarray | None = None) -> dict[str, torch.Tensor]:
         graph, x, out = self.graphs[key]
         dev_buf, host_buf, views, _ = self.packed[key]
         b = key[0]
         host_buf.numpy()[:] = np.frombuffer(data, dtype=np.uint8)
         dev_buf.copy_(host_buf, non_blocking=True)
+        if masks is not None:
+            m = len(masks)
+            self.mask_host.numpy()[:m] = masks
+            self.mask_bits[:m].copy_(self.mask_host[:m], non_blocking=True)
         self._apply_tables(updates)
         for slot, prompt, output in rebuilds:
             self.penalties.rebuild(slot, prompt, output)

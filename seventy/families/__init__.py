@@ -210,6 +210,9 @@ class ChatSetup:
     reply_tokenizer: object = None
     """The tokenizer that decodes chat replies for the parser, when it differs from tokenizer (Mistral: the tags as
     marks, so that the parser finds them by token); None: tokenizer."""
+    reply_format: str | None = None
+    """The kind of seventy.api.grammars.ReplyFormat of the replies (the grammars of constrained decoding), or None:
+    the server checks the finished reply only."""
 
 
 class Family:

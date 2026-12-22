@@ -24,6 +24,11 @@
  * -inf, so every sampler and the acceptance pick it. A draft tokens[b, i] equal to think_end[b] at a position before
  * the forced ones (i - 1 < force_off[b]) means the thinking closed by itself: the later rows of the block take no
  * forced token.
+ *
+ * Grammar masks (mask_row, may be null; constrained decoding, seventy/engine/constrain.py): row r takes the mask
+ * mask_bits[mask_row[r], :] (bit t % 32 of word t / 32 allows token t of the whole vocabulary) when mask_row[r] >= 0:
+ * the logits of the tokens that it refuses become -inf, after the penalties. A row with mask_row -1 costs one read.
+ * A forced row takes its forced token and no mask (the grammars allow the closing tokens of the reasoning).
  */
 
 namespace seventy {
@@ -38,7 +43,8 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
                                        const int64_t *tokens, int rows_per_seq, int64_t vocab_lo,
                                        const float *presence, const float *frequency, const float *repetition,
                                        const int64_t *leaving, const int *force_off, const int64_t *close,
-                                       int close_ld, const int *close_len, const int64_t *think_end) {
+                                       int close_ld, const int *close_len, const int64_t *think_end,
+                                       const int *mask_bits, int64_t mask_ld, const int *mask_row) {
   const int row = blockIdx.y;
   const int b = row / rows_per_seq, j = row % rows_per_seq;
   float *x_row = logits + static_cast<int64_t>(row) * ld;
@@ -61,7 +67,16 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
     }
   }
   const float pres = presence[b], freq = frequency[b], rep = repetition[b];
-  if (pres == 0.0f && freq == 0.0f && rep == 1.0f) return;
+  const int m = mask_row != nullptr ? mask_row[row] : -1;
+  const int *bits = m >= 0 ? mask_bits + static_cast<int64_t>(m) * mask_ld : nullptr;
+  if (pres == 0.0f && freq == 0.0f && rep == 1.0f) {
+    if (bits == nullptr) return;
+    for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x) {
+      const int64_t t = vocab_lo + v;
+      if (!((bits[t >> 5] >> (t & 31)) & 1)) x_row[v] = -INFINITY;
+    }
+    return;
+  }
   __shared__ int64_t drafts[kPenaltyMaxRows];
   __shared__ int64_t gone[kPenaltyMaxRows];
   const int nd = tokens != nullptr ? j : 0;
@@ -82,6 +97,7 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
     if (rep != 1.0f && (c > 0 || p_row[v])) x = x > 0.0f ? x / rep : x * rep;
     x -= freq * static_cast<float>(c);
     if (c > 0) x -= pres;
+    if (bits != nullptr && !((bits[(vocab_lo + v) >> 5] >> ((vocab_lo + v) & 31)) & 1)) x = -INFINITY;
     x_row[v] = x;
   }
 }
@@ -95,18 +111,20 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
                                         const float *presence, const float *frequency, const float *repetition,
                                         const int64_t *leaving, const int *force_off, const int64_t *close,
                                         int close_ld, const int *close_len, const int64_t *think_end,
+                                        const int *mask_bits, int64_t mask_ld, const int *mask_row,
                                         cudaStream_t stream) {
   using namespace seventy;
   if (logits == nullptr || counts == nullptr || prompt == nullptr || slots == nullptr || presence == nullptr ||
       frequency == nullptr || repetition == nullptr || rows < 0 || width < 1 || ld < width ||
       counts_ld < width || rows_per_seq < 1 || rows_per_seq > kPenaltyMaxRows || rows % rows_per_seq ||
-      (force_off != nullptr && (close == nullptr || close_len == nullptr || think_end == nullptr || close_ld < 1)))
+      (force_off != nullptr && (close == nullptr || close_len == nullptr || think_end == nullptr || close_ld < 1)) ||
+      (mask_row != nullptr && (mask_bits == nullptr || mask_ld < (vocab_lo + width + 31) / 32)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (rows == 0) return SEVENTY_OK;
   const dim3 grid((width + kPenaltyChunk - 1) / kPenaltyChunk, rows);
   apply_penalties_kernel<<<grid, kPenaltyThreads, 0, stream>>>(logits, ld, width, counts, prompt, counts_ld, slots,
                                                                tokens, rows_per_seq, vocab_lo, presence, frequency,
                                                                repetition, leaving, force_off, close, close_ld,
-                                                               close_len, think_end);
+                                                               close_len, think_end, mask_bits, mask_ld, mask_row);
   return launch_status();
 }
