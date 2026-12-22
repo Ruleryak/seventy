@@ -352,7 +352,8 @@ Where the masks go:
   budget takes no mask (the grammars allow the reasoning's end tag).
 
 Cost (Qwen3.8 tokenizer, 248,320 logits, one CPU thread; `bench/bench_constrained.py`): requests without a constraint
-add two attribute checks per row per step; the speculative graphs read one int per row. A constrained row takes about
+add two attribute checks per row per step (0.03 µs for 1 row, 2.1 µs for 64 rows); the speculative graphs read one int
+per row (the penalties kernel of 8 rows on a V100: 13.1 µs with mask_row -1, 12.1 µs without the mask input). A constrained row takes about
 10 µs in the reasoning, 30 µs in JSON, 70 µs in an XML call (median); llguidance walks the vocabulary trie for each
 new lexer state (about 3.5 ms), which the free text of an XML string argument reaches about 7 times.
 
