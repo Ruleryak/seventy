@@ -29,7 +29,7 @@ from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can
                       catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp, drafter_gpu_bytes,
                       drafter_method, drafter_problems, drafter_quant_problem, expert_host_share, index_files,
                       kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
-                      state_bytes_per_slot, tied_head_bytes, unloaded_bytes, vision_bytes)
+                      state_bytes_per_slot, unloaded_bytes, vision_bytes, weights_per_gpu)
 
 
 def hub_cache() -> Path:
@@ -57,7 +57,8 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
                gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, dict[int, int]] | None = None,
                mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None) -> dict[int, int]:
     """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as NVML reports)
-    that the code splits over, with the weights (size bytes, plus the head copy of tied embeddings) and the default
+    that the code splits over, with the weights (size bytes of all GPUs together, per GPU as the plan counts them:
+    memory.weights_per_gpu, with the head copy of tied embeddings and the parts that every GPU holds) and the default
     settings: the memory model and the guesses of the panel's plan before a first start. With offload, that share of
     the routed experts (routed bytes of size) stays in host memory, and each GPU keeps two prefill banks of the
     largest layer's host experts (memory.catalog_bank_bytes of bank_arrays, the catalog fact; without it, of the
@@ -86,7 +87,7 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
                          else 2 * host // max(1, cfg.text.num_layers))
             on_gpus = size - int(routed * offload) + banks + int(routed * loop_pool_share(cfg, n, offload))
         drafted = bool(mtp or mtp_layer or shape is not None)
-        used = (on_gpus // n + tied_head_bytes(cfg, n) + overhead_guess(cfg, n, drafted, cfg.text.max_context)
+        used = (weights_per_gpu(cfg, on_gpus, n) + overhead_guess(cfg, n, drafted, cfg.text.max_context)
                 + mtp // n + drafter_bytes.get(n, 0))
         reserve = activation_estimate(cfg, n, gguf=gguf, dflash2=shape is not None)
         extra = 1 if mtp or mtp_layer else 0
@@ -1111,8 +1112,11 @@ each base model (configs) and, per entry (entries), its base and the bytes that 
 of these experts (routed_size), for a build whose default drafter is its MTP layer (Mistral 5 Nano) the GPU bytes
 of that drafter on all GPUs together (mtp_size, measured in engine starts), the bytes of the n-gram tables that
 stay in host memory (host_table, Qwen4 builds), for a build with routed_size whose family keeps prefill banks the
-bytes of the largest layer of each bank array (bank_arrays: memory.bank_layer_bytes), and for a GGUF build the bytes
-of its embedding table in host memory (host_embed: memory.gguf_host_embedding_bytes). The Models page computes the GPU columns and the host-memory column
+bytes of the largest layer of each bank array (bank_arrays: memory.bank_layer_bytes), for a GGUF build the bytes
+of its embedding table in host memory (host_embed: memory.gguf_host_embedding_bytes), and for a gpu_size that an
+engine start or a probe measured on one GPU the part of it that the family's loader adds on every GPU (size_growth:
+Family.weight_growth on one GPU), which the rows take out before they split the rest over the GPUs and add the
+growth of each GPU count (memory.weights_per_gpu). The Models page computes the GPU columns and the host-memory column
 of a build that is not on the machine from them, this machine's GPUs and its free host memory, with no request to
 the Hub."""
 
@@ -1187,7 +1191,7 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
         cfg = parse_config(raw)
     except (UnsupportedModel, ValueError, KeyError, TypeError):
         return None
-    size = int(facts.get("gpu_size") or entry["size"])
+    size = int(facts.get("gpu_size") or entry["size"]) - int(facts.get("size_growth") or 0)
     gguf = bool(entry.get("variant"))
     chosen = catalog_drafter(entry, cfg)
     mtp, mtp_layer = int(chosen.get("mtp") or 0), bool(chosen.get("mtp_layer"))

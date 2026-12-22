@@ -77,6 +77,30 @@ def gguf_gpu_expert_layers(path: str | Path) -> frozenset[int]:
     return frozenset(out)
 
 
+def gguf_nvfp4_factor_bytes(path: str | Path | None) -> int:
+    """Bytes of the FP32 row factors (alpha, one per row of each expert) that Inkling2MoE._load_gguf makes for the
+    NVFP4 experts of a GGUF folder (the files hold one F32 factor per expert); they stay on the GPUs with
+    --expert-offload. 0 for other folders."""
+    from .. import gguf
+    from ..config import is_gguf_folder
+
+    if path is None or not is_gguf_folder(path):
+        return 0
+    out = 0
+    for f in gguf.model_files(path)[0]:
+        for name, dims, kind, _ in gguf.header(f).tensors:
+            if kind == "NVFP4" and name.endswith("_exps.weight") and len(dims) == 3:
+                out += 4 * dims[1] * dims[2]
+    return out
+
+
+SMALL_FP32 = 10 << 20
+"""GPU bytes beyond the files of the small tensors that Inkling 2 Mini keeps in FP32 (norms, convolution weights,
+the residual queries, the relative-position tables and their transposed copies; the files count 2 bytes per value)
+and of the allocator's blocks of all tensors: 8.0 MB measured (lmstudio Q4_K_M, engine starts on one GPU at
+--expert-offload 0.5 and 0.9), with a margin."""
+
+
 LOOP_INDEX = 1000
 """Cache index of layer l in pass p >= 1 of the loop core: p * LOOP_INDEX + l (as config.LoopSpec.visit_index)."""
 
@@ -431,6 +455,23 @@ class Inkling2Family(Family):
         prompt step. Fitted to a start of Inkling-2-Mini on one GPU (prompt step of 8192 rows: 2.27 GiB, of which the
         shared terms of memory.activation_estimate are 0.31 GiB)."""
         return rows * cfg.text.hidden_size * 112
+
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+        """Family.weight_growth, on every GPU: the message gates of the loop core (model.inkling2.MessageGate: four
+        per layer, each a down [gate_rank, 2 x hidden] and a forget and a gain [hidden, gate_rank]) in FP32 and the
+        layer's stacked copies of them in FP32 and BF16 for the gate kernels (10 bytes per value), and each MoE
+        layer's router in FP32 with its FP16 copy (moe.Inkling2MoE._fp16_router: 6 bytes per value); the files hold
+        both at 2 bytes per value (BF16, or GGUF F32 as memory.gguf_gpu_bytes counts it). Also the FP32 row factors
+        of a GGUF folder's NVFP4 experts (gguf_nvfp4_factor_bytes, split with the experts: 47 MB for unsloth's
+        UD-Q4_K_XL) and the small FP32 tensors (SMALL_FP32). lmstudio-community's Q4_K_M on one GPU without offload
+        (a census of its GPU tensors): 18.911 GB allocated where the files count 18.605 GB; the gates 0.226 GB and
+        the routers 0.028 GB of the difference, the Q8_0 experts' row padding 0.028 GB (memory.gguf_stack_bytes)."""
+        ic = cfg.text.family_config
+        h = cfg.text.hidden_size
+        gates = (ic.loop_end - ic.loop_start) * 16 * ic.gate_rank * h if ic.loop_passes > 1 else 0
+        router = ic.num_layers * ic.num_experts * h
+        return (10 * gates - 2 * gates // tp + 6 * router - 2 * router // tp + gguf_nvfp4_factor_bytes(path) // tp
+                + SMALL_FP32)
 
     def drafter_layers(self, cfg) -> tuple[int, int]:
         """(layer visits, layer visits): a drafter reads the inputs of layer visits (Inkling2Config.visits order) and

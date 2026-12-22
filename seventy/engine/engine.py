@@ -158,7 +158,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger than
     the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take about
     the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the
-    output head of a model with tied embeddings; a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
+    output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the rule
+    of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
     With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
     (memory.expert_host_share; no GPU slots in the layers that the CPU computes, memory.cpu_expert_layers), and each
     GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory check counts these experts,
@@ -194,7 +195,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     mtp_file = families.of(cfg).gguf_mtp_bytes(config.model) if config.draft_model == "mtp" else 0
     need += mtp_file
     drafter = drafter or mtp_file > 0
-    per_gpu = need // len(devices) + memory.tied_head_bytes(cfg, len(devices)) + own
+    per_gpu = memory.weights_per_gpu(cfg, need, len(devices), config.model, config.draft_model == "mtp") + own
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
     if per_gpu + memory.START_MINIMUM > total:
         offloadable = offload < 0.95 and memory.can_offload(cfg, config.model)

@@ -1188,13 +1188,13 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, p
                   cpu_layers: frozenset[int] = frozenset()) -> tuple[int, int]:
     """(bytes on the GPUs of all ranks together, bytes of experts in host memory) with --expert-offload offload: the
     GPUs keep the checkpoint less the offloaded share of the routed experts (round(experts per GPU x offload) of them,
-    as moe.MoE and latent_moe.LatentMoE count them), plus the two prefill banks (prefill_bank_bytes) and the extra
-    slots of layers that run more than once per token (loop_pool_bytes); host memory keeps the offloaded experts and
-    copies of those that take turns in the GPU slots (expert_host_share with pool), with the rows of GGUF_PLANES padded
-    as the GPU keeps them. cpu_layers: the layers whose experts the CPU computes (--expert-compute cpu,
-    cpu_expert_layers), which have no GPU slots. The routed experts of the layers that keep them on the GPUs
-    (families.Family.gpu_expert_layers) do not move. Tables that always stay in host memory (host_table_bytes) are not
-    counted."""
+    as moe.MoE and latent_moe.LatentMoE count them; GGUF rows padded as checkpoint_bytes counts them), plus the two
+    prefill banks (prefill_bank_bytes) and the extra slots of layers that run more than once per token
+    (loop_pool_bytes); host memory keeps the offloaded experts and copies of those that take turns in the GPU slots
+    (expert_host_share with pool), with the rows of GGUF_PLANES padded as the GPU keeps them. cpu_layers: the layers
+    whose experts the CPU computes (--expert-compute cpu, cpu_expert_layers), which have no GPU slots. The routed
+    experts of the layers that keep them on the GPUs (families.Family.gpu_expert_layers) do not move. Tables that
+    always stay in host memory (host_table_bytes) are not counted."""
     total = checkpoint_bytes(path)
     if offload <= 0 or not cfg.text.is_moe:
         return total, 0
@@ -1208,7 +1208,7 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, p
                + on_cpu * expert_host_share(cfg, tp, offload, 0))
     banks = prefill_bank_bytes(path, cfg, tp, offload, pool, cpu_layers) if family.prefill_banks else 0
     per_gpu = max(1, cfg.text.num_experts // tp)
-    moved = int(routed * round(per_gpu * offload) / per_gpu)
+    moved = int(grown * round(per_gpu * offload) / per_gpu)
     return total - moved + banks + loop_pool_bytes(path, cfg, tp, offload), host
 
 
@@ -1515,8 +1515,9 @@ file's blocks with the latent projections in FP16 (Family.gguf_fp16_names) and t
 
 
 def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = ()) -> tuple[int, int]:
-    """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts, the
-    output head and the block-quantized projections in their blocks (as stored), the PLE table and a block-quantized
+    """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts in their
+    blocks with the rows of GGUF_PLANES padded (gguf_stack_bytes), the output head and the block-quantized
+    projections in their blocks (as stored), the PLE table and a block-quantized
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
     1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
@@ -1542,7 +1543,9 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
             host += stored
         elif "_exps" in name and kind == "MXFP4":
             gpu += int(stored * MXFP4_GPU_GROWTH)
-        elif "_exps" in name or (kind not in ("F32", "F16", "BF16") and rank == 2):
+        elif "_exps" in name:
+            gpu += gguf_stack_bytes(kind, tuple(dims)) if kind in BLOCKS else stored
+        elif kind not in ("F32", "F16", "BF16") and rank == 2:
             gpu += stored
         else:
             gpu += 2 * values
@@ -1618,6 +1621,17 @@ def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
         return 0
     v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
     return (v1 - v0) * t.hidden_size * 2
+
+
+def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | None = None, mtp: bool = False) -> int:
+    """GPU bytes of the weights on each of tp GPUs: total (the bytes of all GPUs together that the files give, as
+    checkpoint_bytes and offload_split count them) split over the GPUs, the head copy of tied embeddings
+    (tied_head_bytes) and what the family's loader keeps beyond that on every GPU (Family.weight_growth: second
+    copies, parts that every GPU holds in full; path: the model folder, None for the catalog; mtp: with the MTP
+    drafter). The rule of the engine's weights check, of the panel's first plan and of its catalog rows."""
+    from . import families
+
+    return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp)
 
 
 START_MINIMUM = 800 << 20

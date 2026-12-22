@@ -381,8 +381,8 @@ def test_the_estimate_counts_an_mtp_layer_inside_the_model_files_once(tmp_path):
     builds do), gguf.GGUFCheckpoint loads it and leaves a separate MTP file unread: the qwen family counts that block
     (in memory.checkpoint_bytes, and as gguf_mtp_layer_bytes, which plans without the MTP drafter leave out) and the
     separate file as 0 (gguf_mtp_bytes). Hyper-connection weights count at two bytes a value in any type
-    (gguf_fp16_names: model.qwen4_exp.HyperConnection keeps them in FP16). Without the block inside, the separate
-    file counts."""
+    (gguf_fp16_names: model.qwen4_exp.HyperConnection keeps them in FP16), and expert rows of the planar types with
+    their padding to 16 bytes (memory.gguf_stack_bytes). Without the block inside, the separate file counts."""
     from seventy import memory
     from seventy.families.qwen import FAMILY
 
@@ -398,14 +398,15 @@ def test_the_estimate_counts_an_mtp_layer_inside_the_model_files_once(tmp_path):
     _write_meta(tmp_path / "m-00002-of-00002.gguf", {"split.count": 2}, inside)
     separate = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 2, "qwen4exp.nextn_predict_layers": 1}
     _write_meta(tmp_path / "mtp-m.gguf", separate, [("blk.1.ffn_gate_exps.weight", (32, h, 3), "Q8_0", q8(3 * h, 4))])
-    block = 3 * h * 34 + 2 * 32 * h
+    block = memory.gguf_stack_bytes("Q8_0", (32, h, 3)) + 2 * 32 * h
+    assert block == 3 * h * 48 + 2 * 32 * h
     assert FAMILY.gguf_mtp_bytes(tmp_path) == 0 and FAMILY.gguf_mtp_layer_bytes(tmp_path) == block
     assert memory.checkpoint_bytes(tmp_path) == 4 * 2 + 2 * 32 * h + block
     assert memory.gguf_gpu_bytes([("blk.0.hc_attn_up.weight", (32, h), "Q8_0")])[0] == h * 34
     (tmp_path / "m-00002-of-00002.gguf").unlink()
     _write_meta(tmp_path / "m-00001-of-00002.gguf", {**meta, "split.count": 1, "qwen4exp.nextn_predict_layers": 0},
                 [("blk.0.ssm_norm.weight", (4,), "F32", np.ones(4, np.float32).tobytes())] * 101)
-    assert FAMILY.gguf_mtp_layer_bytes(tmp_path) == 0 and FAMILY.gguf_mtp_bytes(tmp_path) == 3 * h * 34
+    assert FAMILY.gguf_mtp_layer_bytes(tmp_path) == 0 and FAMILY.gguf_mtp_bytes(tmp_path) == 3 * h * 48
 
 
 def test_a_drafter_file_beside_the_model_is_not_a_model_file(tmp_path):
@@ -531,7 +532,7 @@ def test_header_of_the_first_bytes_and_the_repository_accounting(tmp_path):
             gguf.read_header(arrays.read_bytes()[:cut])
     assert gguf.read_header(arrays.read_bytes())[0]["scores"].shape == (1000,)
     gpu, host, unknown = models._gguf_gpu_bytes(tensors)
-    assert gpu == 8 * 34 + 2 * 32 * 4 and host == 2 * 34 and unknown == []
+    assert gpu == 8 * 48 + 2 * 32 * 4 and host == 2 * 34 and unknown == []
     files = ["IQ3_XXS/M-IQ3_XXS-00001-of-00002.gguf", "IQ3_XXS/M-IQ3_XXS-00002-of-00002.gguf", "M-Q8_0.gguf",
              "mtp-M-Q8_0.gguf", "mmproj-M-BF16.gguf", "dflash-M-Q4_0.gguf", "imatrix_M.gguf", "README.md"]
     assert models.gguf_variants(files) == {"IQ3_XXS": files[:2], "Q8_0": ["M-Q8_0.gguf"]}
