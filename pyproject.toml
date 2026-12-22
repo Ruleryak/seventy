@@ -39,7 +39,7 @@ wheel.py-api = "py3"
 wheel.packages = ["seventy"]
 cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
-sdist.include = ["csrc", "CMakeLists.txt"]
+sdist.include = ["csrc", "cmake", "CMakeLists.txt"]
 
 [[tool.scikit-build.overrides]]
 if.platform-system = "^linux$"

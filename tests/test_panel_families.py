@@ -302,8 +302,9 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
     """The switch "CPU computes the host experts" (--expert-compute cpu): the model check gives it to the GGUF builds
     of Mistral 5 Nano only (the checkpoint would keep its experts twice in host memory); the plan refuses it on two
     GPUs, for other models and on a CPU without the kernels' features, and ignores it without experts in host memory;
-    with it, host memory keeps no copies for the GPU slots (the CPU path has none), the GPU memory stays the same, and
-    the measured profile is a profile of its own."""
+    with it, host memory keeps no copies for the GPU slots in the layers that the CPU computes (the CPU path has none;
+    memory.cpu_expert_layers, all or some of them), the GPU memory stays the same, and the measured profile is a
+    profile of its own."""
     nano, inkling = skeleton(NANO, cache), skeleton(INKLING, cache)
     cfg = load_config(nano)
     assert models.check(nano).details["cpu_experts_family"] is True
@@ -322,15 +323,18 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
     assert planner.plan(one, inv)["errors"] == [
         "the CPU computes the experts of GGUF builds of Mistral 5 Nano only; turn off CPU computes the host experts"]
     monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: True)
+    moe = frozenset(i for i in range(100) if memory.routed_expert_bytes(nano, only={i}))
     gpu_path = planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=0.9), inv)
-    cpu_path = planner.plan(one, inv)
-    assert gpu_path["errors"] == [] and cpu_path["errors"] == []
-    assert cpu_path["weights"] == gpu_path["weights"]
     routed = memory.routed_expert_bytes(nano)
     per_gpu = cfg.text.num_experts
     hosted = round(per_gpu * 0.9)
-    assert cpu_path["host_experts"] == int(routed * hosted / per_gpu)
-    assert gpu_path["host_experts"] == int(routed * (hosted + 16) / per_gpu)
+    assert gpu_path["errors"] == [] and gpu_path["host_experts"] == int(routed * (hosted + 16) / per_gpu)
+    for cpu in (moe, frozenset(sorted(moe)[::2])):
+        monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(cpu, moe, ("Q4_K",)))
+        cpu_path = planner.plan(one, inv)
+        on_cpu = memory.routed_expert_bytes(nano, only=cpu)
+        assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] and 0 < on_cpu < routed
+        assert cpu_path["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu + on_cpu * hosted / per_gpu)
     two = planner.plan(Settings(model=str(nano), gpus=[0, 1], expert_offload=0.5, expert_compute="cpu"), inv)
     assert two["errors"] == ["the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes "
                              "the host experts"]

@@ -55,7 +55,7 @@ Object.assign(TIPS, {
   offload: null,
   mtp: ["MTP draft tokens per step",
     "How many tokens the model's MTP layer guesses ahead in each step. The model then checks all the guesses in one step and keeps the ones it agrees with, so a step can make several tokens.",
-    "More guesses help when the text is predictable (code, quoted text) and cost a little time when they are rejected. The model's own count is the default and suits most uses: 4 for most models, 3 for Qwen4-35B-A3B and Mistral 5 Nano."],
+    "More guesses help when the text is predictable (code, quoted text) and cost a little time when they are rejected. The model's own count is the default and suits most uses: 4 for most models, 3 for Qwen4-35B-A3B and Mistral 5 Nano, 2 for Inkling 2."],
   mtpexperts: ["MTP drafter's experts",
     "The MTP layer of a GGUF mixture-of-experts model has its own experts. 2-bit stores them in about a quarter of the memory of 8 bits: Flash-Next's MTP layer then takes 0.7 GB of GPU memory instead of 1.7 GB, which leaves more room for the model's own experts and the KV cache.",
     "The answers do not change: the model checks every guess. With 2-bit experts a few more guesses can be rejected. On one GPU, 2-bit is usually faster overall."],

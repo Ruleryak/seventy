@@ -8,8 +8,9 @@
  * on node n (first touch by a thread of the node with the MPOL_BIND policy of that node, so that the kernel frees
  * page cache there instead of placing the page on the other node; after loading, the regions get the MPOL_BIND policy
  * of both nodes, which keeps automatic NUMA balancing away from them and moves no page). Node n computes its half of
- * the hidden values h = act(W1 l); after both nodes are done, it computes its half of the output rows y = W2 h. The
- * decoders are in csrc/cpu/cpu_quants.h.
+ * the hidden values h = act(W1 l); after both nodes are done, it computes its half of the output rows y = W2 h. On a
+ * host with one NUMA node with CPUs, its CPUs make both node groups and the memory gets no policy. The decoders are
+ * in csrc/cpu/cpu_quants.h.
  *
  * Numerics follow the exact GPU kernels: the FP16 activations become FP32 without rounding, each run of 32 weights is
  * decoded to the dequantized FP32 weights s q - m, and the products add up in FP32 (only the order of the sums
@@ -23,7 +24,6 @@
  */
 #include "cpu_quants.h"
 
-#include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -162,15 +162,18 @@ std::atomic<int> g_generation{0};
 std::atomic<int> g_finished{0};
 std::atomic<bool> g_stop{false};
 int g_workers[kNodes] = {0, 0};
+int g_numa[kNodes] = {-1, -1};
 std::vector<int> g_cpus[kNodes];
 bool g_started = false;
 float *g_y = nullptr;
 
+/* Pin the calling thread to one CPU: sched_setaffinity with pid 0 (glibc 2.3.4). Built on glibc 2.34 or later,
+   pthread_setaffinity_np would need glibc 2.34, more than the wheel tag manylinux_2_28 allows. */
 void pin_to(int cpu) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
-    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    sched_setaffinity(0, sizeof(set), &set);
 }
 
 char *alloc_region(size_t bytes) {
@@ -178,9 +181,17 @@ char *alloc_region(size_t bytes) {
     return p == MAP_FAILED ? nullptr : static_cast<char *>(p);
 }
 
+/* The NUMA node mask of the node groups that have a NUMA node (g_numa), or 0. */
+unsigned long numa_mask() {
+    unsigned long mask = 0;
+    for (int n = 0; n < kNodes; n++)
+        if (g_numa[n] >= 0) mask |= 1UL << g_numa[n];
+    return mask;
+}
+
 void bind_both_nodes(void *p, size_t bytes) {
-    unsigned long mask = (1UL << kNodes) - 1;
-    syscall(SYS_mbind, p, bytes, kMpolBind, &mask, 64, 0);
+    unsigned long mask = numa_mask();
+    if (mask) syscall(SYS_mbind, p, bytes, kMpolBind, &mask, 64, 0);
 }
 
 float tanh_gpu_formula(float u) {
@@ -356,12 +367,18 @@ int compute(int layer, int tokens, int k, const uint16_t *latent, const int32_t 
 
 extern "C" {
 
-/* Start the workers: cpus0 (count n0) on NUMA node 0 and cpus1 (count n1) on node 1. Returns 0. */
-__attribute__((visibility("default"))) int seventy_cpu_experts_init(const int *cpus0, int n0, const int *cpus1,
-                                                                     int n1) {
+/* Start the workers of the two node groups: cpus0 (count n0) and cpus1 (count n1). numa0 and numa1: the NUMA node
+   (0 to 63) of each group, whose half of every expert goes to that node's memory, or -1 (no memory policy: a host
+   with one NUMA node with CPUs, whose CPUs make both groups). Returns 0, or -1 without workers (n0 + n1 < 1) or
+   with a NUMA node out of range. */
+__attribute__((visibility("default"))) int seventy_cpu_experts_init(const int *cpus0, int n0, int numa0,
+                                                                     const int *cpus1, int n1, int numa1) {
+    if (n0 < 0 || n1 < 0 || n0 + n1 < 1 || numa0 < -1 || numa0 > 63 || numa1 < -1 || numa1 > 63) return -1;
     if (g_started) return 0;
     g_workers[0] = n0;
     g_workers[1] = n1;
+    g_numa[0] = numa0;
+    g_numa[1] = numa1;
     g_cpus[0].assign(cpus0, cpus0 + n0);
     g_cpus[1].assign(cpus1, cpus1 + n1);
     for (int i = 0; i < n0; i++) std::thread(worker_main, 0, cpus0[i]).detach();
@@ -414,8 +431,10 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_add_layer(int up_
 void copy_halves(Layer *L, int node, int count, const int *slots, const char *up, size_t up_stride, const char *down,
                  size_t down_stride) {
     if (!g_cpus[node].empty()) pin_to(g_cpus[node][0]);
-    unsigned long mask = 1UL << node;
-    syscall(SYS_set_mempolicy, kMpolBind, &mask, 64);
+    if (g_numa[node] >= 0) {
+        unsigned long mask = 1UL << g_numa[node];
+        syscall(SYS_set_mempolicy, kMpolBind, &mask, 64);
+    }
     const size_t up_half = L->up_row * L->half, down_half = L->down_row * (L->latent / kNodes);
     for (int i = 0; i < count; i++) {
         memcpy(L->up + slots[i] * L->up_expert + node * up_half, up + i * up_stride + node * up_half, up_half);

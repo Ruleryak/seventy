@@ -16,6 +16,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from .config import ModelConfig
 
@@ -980,13 +981,81 @@ def cpu_expert_families() -> list[str]:
     return [f.display_name for f in families.families() if f.cpu_experts]
 
 
-def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
-                  pool: int | None = None) -> tuple[int, int]:
+CPU_EXPERT_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "MXFP4", "Q2_K",
+                    "Q3_K")
+"""The GGUF types of routed experts that --expert-compute cpu computes on the CPU: the types of the CPU expert kernels
+(csrc/cpu/cpu_experts.cpp) that the exact GPU kernels read as stored, so that prefill steps on the GPU read the CPU's
+copy in host memory. The GPU kernels read Q4_K, Q5_K and Q6_K as 32-row tiles and Q8_0, IQ4_NL and Q2_0 as planes
+(ops.kernels.GGUF_TILED, GGUF_PLANAR): a MoE layer with experts of these types stays on the GPU path."""
+
+
+def cpu_expert_types_ok(*kinds: str) -> bool:
+    """Whether --expert-compute cpu computes on the CPU a MoE layer whose routed experts have these GGUF types (for
+    example up and down): all of them in CPU_EXPERT_TYPES. The engine keeps the other layers on the GPU path, with
+    their expert_pool GPU slots."""
+    return bool(kinds) and all(k in CPU_EXPERT_TYPES for k in kinds)
+
+
+class CpuExpertLayers(NamedTuple):
+    """The MoE layers of a GGUF build for --expert-compute cpu (cpu_expert_layers)."""
+
+    cpu: frozenset[int]
+    """The GGUF block numbers whose routed experts the CPU computes (cpu_expert_types_ok)."""
+    moe: frozenset[int]
+    """All GGUF block numbers with routed experts, without the MTP layer."""
+    refused: tuple[str, ...]
+    """The GGUF expert types (sorted) of the blocks that stay on the GPU path."""
+
+
+def cpu_expert_layers(path: str | Path) -> CpuExpertLayers:
+    """The MoE layers of a GGUF folder whose routed experts the CPU computes with --expert-compute cpu, from the
+    headers of its model files (gguf.model_files): blk.N.*_exps tensors, without the MTP layer (blocks from block_count
+    less nextn_predict_layers, or MTP files). Empty for a folder without GGUF files."""
+    from .config import is_gguf_folder
+
+    if not is_gguf_folder(path):
+        return CpuExpertLayers(frozenset(), frozenset(), ())
+    from .gguf import header, model_files
+
+    files = model_files(path)[0]
+    if not files:
+        return CpuExpertLayers(frozenset(), frozenset(), ())
+    meta = header(files[0]).metadata
+    arch = meta.get("general.architecture")
+    blocks = meta.get(f"{arch}.block_count")
+    last = int(blocks) - int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) if blocks is not None else None
+    kinds: dict[int, set[str]] = {}
+    for f in files:
+        for name, _, kind, _ in header(f).tensors:
+            parts = name.split(".")
+            if parts[0] != "blk" or not parts[1].isdigit() or "_exps" not in parts[2]:
+                continue
+            if last is None or int(parts[1]) < last:
+                kinds.setdefault(int(parts[1]), set()).add(kind)
+    cpu = frozenset(b for b, k in kinds.items() if cpu_expert_types_ok(*k))
+    refused = sorted({k for b, ks in kinds.items() if b not in cpu for k in ks if k not in CPU_EXPERT_TYPES})
+    return CpuExpertLayers(cpu, frozenset(kinds), tuple(refused))
+
+
+def cpu_experts_type_problem(path: str | Path) -> str | None:
+    """Why --expert-compute cpu computes no MoE layer of a GGUF build (cpu_expert_layers; the end of a sentence after
+    "--expert-compute cpu"), or None when it computes at least one."""
+    layers = cpu_expert_layers(path)
+    if not layers.moe or layers.cpu:
+        return None
+    return (f"computes no layer of this build: every MoE layer has experts of {', '.join(layers.refused)}, which "
+            f"stay on the GPU path (the CPU computes the expert types {', '.join(CPU_EXPERT_TYPES)})")
+
+
+def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, pool: int | None = None,
+                  cpu_layers: frozenset[int] = frozenset()) -> tuple[int, int]:
     """(bytes on the GPUs of all ranks together, bytes of experts in host memory) with --expert-offload offload: the
     GPUs keep the checkpoint less the offloaded share of the routed experts, plus two prefill banks of one layer's
     host experts (moe.PrefillStage) and the extra slots of layers that run more than once per token
     (loop_pool_bytes); host memory keeps the offloaded experts and copies of those that take turns in the GPU slots
-    (expert_host_share with pool). Tables that always stay in host memory (host_table_bytes) are not counted."""
+    (expert_host_share with pool). cpu_layers: the layers whose experts the CPU computes (--expert-compute cpu,
+    cpu_expert_layers), which have no GPU slots. Tables that always stay in host memory (host_table_bytes) are not
+    counted."""
     total = checkpoint_bytes(path)
     if offload <= 0 or not cfg.text.is_moe:
         return total, 0
@@ -994,7 +1063,9 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
 
     family = families.of(cfg)
     routed = routed_expert_bytes(path, family.gpu_expert_layers(path))
-    host = int(routed * expert_host_share(cfg, tp, offload, pool))
+    on_cpu = routed_expert_bytes(path, family.gpu_expert_layers(path), cpu_layers) if cpu_layers else 0
+    host = int((routed - on_cpu) * expert_host_share(cfg, tp, offload, pool)
+               + on_cpu * expert_host_share(cfg, tp, offload, 0))
     banks = 2 * host // max(1, cfg.text.num_layers) if family.prefill_banks else 0
     return total - int(routed * offload) + banks + loop_pool_bytes(path, cfg, tp, offload), host
 
@@ -1055,7 +1126,8 @@ PROBE_VERSION = 2
 
 def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: bool = False,
                   mtp_experts: str = "model", banks: bool = True,
-                  visits: dict[int, int] | None = None, pool: int | None = None) -> tuple[int, int]:
+                  visits: dict[int, int] | None = None, pool: int | None = None,
+                  cpu_layers: frozenset[int] = frozenset()) -> tuple[int, int]:
     """(bytes of the weights on the GPU of rank 0, bytes of experts in host memory on all ranks) from a measurement
     of seventy.probe, with --expert-offload offload: each MoE layer keeps on the GPU the experts that are not
     offloaded (resident ones and expert_pool slots, moe.MoE), the FP32 row factors of all its experts (alpha), and
@@ -1066,7 +1138,8 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     probe's per-layer scales (GGUF models), each layer's other tensors and experts scale from the measured layer of
     its kind. banks: the family keeps the prefill banks (families.Family.prefill_banks). visits: the layers that run
     more than once per token and their runs (Family.expert_visits), with their extra expert slots on the GPU
-    (extra_pool_slots). pool: the expert_pool slots of the model (default expert_pool())."""
+    (extra_pool_slots). pool: the expert_pool slots of the model (default expert_pool()). cpu_layers: the layers whose
+    experts the CPU computes (--expert-compute cpu, cpu_expert_layers), which have no slots."""
     n = probe.get("experts_per_rank") or 0
     hosted = round(n * offload) if n else 0
     pool_slots = expert_pool() if pool is None else pool
@@ -1082,8 +1155,9 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
         per = (stack - alpha) * e / n if n else 0.0
         extra = extra_pool_slots(n, offload, (visits or {}).get(i, 1), pool_slots) if n else 0
         gpu += int((probe["layer"][kind] - stack) * o + stack * e - per * (hosted - extra))
-        host += int(per * (hosted + pool))
-        bank = max(bank, int(per * (hosted + pool)))
+        slots = 0 if i in cpu_layers else pool
+        host += int(per * (hosted + slots))
+        bank = max(bank, int(per * (hosted + slots)))
     return gpu + (2 * bank if banks else 0), host * probe["tp"]
 
 
@@ -1094,14 +1168,17 @@ ROUTED_EXPERT = re.compile(r"\.mlp\.experts\.|(^|\.)experts\.\d+\.")
 layers.N.experts.E.* (Mistral's format; not shared_experts)."""
 
 
-def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset()) -> int:
+def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset(),
+                        only: frozenset[int] | None = None) -> int:
     """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT, also the MTP layer's), from the headers of
     its files: the part that --expert-offload can keep in host memory. gpu_layers: layers whose experts stay on the
-    GPUs (families.Family.gpu_expert_layers), left out."""
+    GPUs (families.Family.gpu_expert_layers), left out. only: count these layers only."""
     from .config import is_gguf_folder
 
     def kept(name: str) -> bool:
         layer = LAYER_NUMBER.search(name)
+        if only is not None and (layer is None or int(layer.group(1)) not in only):
+            return True
         return layer is not None and int(layer.group(1)) in gpu_layers
 
     if is_gguf_folder(path):
