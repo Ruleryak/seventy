@@ -173,11 +173,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if args.mtp_experts != "model":
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
     from . import memory
-    from .api.server import ServerConfig, run
+    from .api.server import ServerConfig, SettingsError, run
     from .config import (ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems,
                          load_config, loop_default_passes)
     from .engine.engine import EngineConfig
-    from .engine.sampling import SamplingParams
     from .hub import ModelNotFound, resolve, resolve_loop_adapter, served_name
 
     tp = args.tensor_parallel or (len(args.gpus.split(",")) if args.gpus else 1)
@@ -239,13 +238,6 @@ def cmd_engine(args: argparse.Namespace) -> int:
                                                               / "generation_config.json").is_file():
         print(f"seventy: no generation_config.json in {args.generation_config}", file=sys.stderr)
         return 1
-    try:
-        if (sampling.get("thinking_budget") or 0) < 0:
-            raise ValueError("thinking_budget must not be negative")
-        SamplingParams(**{k: v for k, v in sampling.items() if k != "thinking_budget"}).check()
-    except ValueError as e:
-        print(f"seventy: {e}", file=sys.stderr)
-        return 1
     engine = EngineConfig(
         model=model, max_num_seqs=args.max_num_seqs,
         max_model_len=min(args.max_model_len or cfg.text.max_context, cfg.text.max_context),
@@ -267,7 +259,11 @@ def cmd_engine(args: argparse.Namespace) -> int:
         max_images_per_request=args.max_images_per_request, max_videos_per_request=args.max_videos_per_request,
         sampling=sampling, generation_config=args.generation_config,
     )
-    run(server, args.host, args.port)
+    try:
+        run(server, args.host, args.port)
+    except SettingsError as e:
+        print(f"seventy: {e}", file=sys.stderr)
+        return 1
     return 0
 
 
