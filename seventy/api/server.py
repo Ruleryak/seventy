@@ -24,6 +24,7 @@ from .chat import TemplateError
 from .core import EngineClient
 from .detok import IncrementalDecoder
 from .prefix_tokens import encode_text
+from .reply_rules import ReplyError, ReplyRules
 
 
 @dataclass
@@ -231,7 +232,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         if n_vid > config.max_videos_per_request:
             raise ValueError(f"the request has {n_vid} videos; the limit is {config.max_videos_per_request}")
         kwargs = template_kwargs(config.default_chat_template_kwargs, body)
-        tools = body.get("tools") if body.get("tool_choice") != "none" else None
+        tools = ReplyRules(body).tools(body.get("tools"))
         if urls and chat_setup.images is not None:
             if n_vid:
                 raise ValueError("this model does not take videos")
@@ -296,6 +297,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         if int(body.get("n") or 1) != 1:
             return error(400, "only n = 1 is supported")
         try:
+            rules = ReplyRules(body)
             prompt, thinking, tools, images = await asyncio.to_thread(chat_prompt, body)
             params = sampling(body, len(prompt), thinking)
         except (ValueError, TemplateError) as e:
@@ -310,7 +312,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         async def run():
             dec = IncrementalDecoder(tokenizer)
             parser = chat_setup.parser(thinking, tools)
-            out_tokens = 0
+            out_tokens, held, made = 0, "", []
             async for out in client.generate(prompt, params, rid, images=images, arrival=arrival):
                 out_tokens = out.output_tokens
                 text = dec.push(out.new_tokens)
@@ -318,11 +320,18 @@ def create_app(config: ServerConfig) -> FastAPI:
                     text += dec.flush()
                 d = parser.feed(text, final=out.finished)
                 content = stops.feed(d.content, final=out.finished)
+                calls, enough = rules.keep(d.tool_calls)
+                made += calls
                 reason = out.finish_reason
-                if stops.hit and not out.finished:
+                if (stops.hit or enough) and not out.finished:
                     await client.abort(rid)
                     reason, out.finished = "stop", True
-                yield (d.reasoning, content, d.tool_calls, out.new_logprobs, out.finished, reason, out.prompt_tokens,
+                if rules.hold:
+                    held, content = held + content, ""
+                    if out.finished:
+                        rules.check(held, made, reason)
+                        content = held
+                yield (d.reasoning, content, calls, out.new_logprobs, out.finished, reason, out.prompt_tokens,
                        out_tokens)
                 if out.finished:
                     return
@@ -333,6 +342,8 @@ def create_app(config: ServerConfig) -> FastAPI:
                 async for r, c, tc, lp, done, why, pt, ct in run():
                     reasoning, content, calls, lps = reasoning + r, content + c, calls + tc, lps + lp
                     reason, ptok, ctok = why, pt or ptok, ct
+            except ReplyError as e:
+                return error(500, str(e), "server_error")
             except ValueError as e:
                 return error(400, str(e))
             if calls and reason == "stop":
@@ -377,7 +388,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     if done:
                         reason = "tool_calls" if (n_calls and why == "stop") else why
                         yield chunk({}, reason=reason)
-            except (ValueError, RuntimeError) as e:
+            except (ValueError, RuntimeError, ReplyError) as e:
                 yield "data: " + json.dumps({"error": {"message": str(e), "type": "server_error"}}) + "\n\n"
             if include_usage:
                 yield "data: " + json.dumps({"id": rid, "object": "chat.completion.chunk", "created": created,
