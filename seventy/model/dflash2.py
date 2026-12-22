@@ -45,6 +45,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from .. import fallbacks
 from ..checkpoint import Checkpoint
 from ..ops import reference as R
 from ..parallel import MLP_ALIGN, SINGLE, Parallel
@@ -93,6 +94,28 @@ class DrafterConfig:
     def ring(self) -> int:
         return -(-(self.window + self.block) // 16) * 16
 
+
+
+WALK_CANDIDATES = 32
+"""Most candidates per draft position that the drafter walk kernels take (kernels.drafter_walk, dspark_walk)."""
+
+
+def walk_on_kernel(name: str, candidates: int, dtype, rank: int, step: int, most: int) -> bool:
+    """Whether a drafter's walk on a GPU takes its kernel: at most WALK_CANDIDATES candidates per position, FP16
+    factors of a rank that is a multiple of step up to most, and SEVENTY_DRAFTER_WALK not "torch". Else the walk takes
+    PyTorch operations, reported with the reason (seventy.fallbacks)."""
+    if os.environ.get("SEVENTY_DRAFTER_WALK") == "torch":
+        why = "SEVENTY_DRAFTER_WALK=torch"
+    elif candidates > WALK_CANDIDATES:
+        why = f"{candidates} candidates per draft position (the kernel takes up to {WALK_CANDIDATES})"
+    elif dtype != torch.float16:
+        why = f"factors in {dtype} (the kernel takes FP16)"
+    elif rank % step or rank > most:
+        why = f"factors of rank {rank} (the kernel takes multiples of {step} up to {most})"
+    else:
+        return True
+    fallbacks.report(f"the {name} drafter's walk with {why} uses PyTorch operations, which are slower")
+    return False
 
 @dataclass
 class Draft:
@@ -416,8 +439,7 @@ class Drafter:
         """The selector walk for a batch, on the device. gumbel: [B, positions, top_k] noise (or None: greedy)."""
         b, n, kk = ids.shape
         hid = self._mm(h, self.sel_hidden).view(b, n, -1)
-        if (ids.is_cuda and kk <= 32 and self.pred.dtype == torch.float16 and self.pred.shape[1] % 32 == 0
-                and self.pred.shape[1] <= 1024 and os.environ.get("SEVENTY_DRAFTER_WALK") != "torch"):
+        if ids.is_cuda and walk_on_kernel("DFlash2", kk, self.pred.dtype, self.pred.shape[1], 32, 1024):
             from ..ops import kernels
 
             tokens, probs = kernels.drafter_walk(anchors.view(b), values, ids, hid, self.pred, self.succ, temps,

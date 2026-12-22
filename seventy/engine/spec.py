@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 import torch
 
+from .. import fallbacks
 from .sampling import KMAX, RowState, _apply_penalties, _filter
 
 FULL_VOCAB = os.environ.get("SEVENTY_SPEC_FULL_VOCAB", "1") != "0"
@@ -35,6 +36,33 @@ FULL_CHUNK = 1024
 """Vocabulary entries per chunk of the whole-vocabulary sums (ops.vocab_chunk_sums)."""
 FULL_KERNELS = os.environ.get("SEVENTY_SPEC_FULL_VOCAB_KERNELS", "1") != "0"
 """Whether CUDA steps take the kernels of csrc/vocab_sample.cu (else the PyTorch steps of full_vocab_accept)."""
+FULL_KERNEL_CANDIDATES = 64
+"""Most drafter candidates per draft position that the acceptance kernels take."""
+FULL_KERNEL_CHUNKS = 4096
+"""Most chunks of FULL_CHUNK tokens of a rank's vocabulary shard that the acceptance kernels take."""
+
+
+def vocab_kernels(local: torch.Tensor, candidates: int = 0) -> bool:
+    """Whether the whole-vocabulary steps on this rank's logits local take the kernels of csrc/vocab_sample.cu: CUDA
+    logits in FP32 with stride 1 in the vocabulary (every model head gives them), SEVENTY_SPEC_FULL_VOCAB_KERNELS on,
+    at most FULL_KERNEL_CANDIDATES candidates per draft position and FULL_KERNEL_CHUNKS chunks. On a GPU, any other
+    case takes the PyTorch steps and is reported with its reason (seventy.fallbacks)."""
+    if not local.is_cuda:
+        return False
+    chunks = -(-local.shape[1] // FULL_CHUNK)
+    if not FULL_KERNELS:
+        why = "SEVENTY_SPEC_FULL_VOCAB_KERNELS=0"
+    elif local.dtype != torch.float32 or local.stride(1) != 1:
+        why = f"logits in {local.dtype} with stride {local.stride(1)} (the kernels take FP32 with stride 1)"
+    elif candidates > FULL_KERNEL_CANDIDATES:
+        why = f"{candidates} candidates per draft position (the kernels take up to {FULL_KERNEL_CANDIDATES})"
+    elif chunks > FULL_KERNEL_CHUNKS:
+        why = (f"a vocabulary shard of {local.shape[1]} tokens (the kernels take up to "
+               f"{FULL_KERNEL_CHUNKS * FULL_CHUNK})")
+    else:
+        return True
+    fallbacks.report(f"whole-vocabulary sampling steps with {why} use PyTorch operations, which are slower")
+    return False
 
 
 def _plain(r: RowState) -> bool:
@@ -215,10 +243,8 @@ def _radix_hist(local: torch.Tensor, top: torch.Tensor, inv: torch.Tensor, prefi
                 active: torch.Tensor) -> torch.Tensor:
     """FP32 [rows, 256]: the weights exp((x - top) * inv) of the logits x of each row whose key (ordered_keys) has
     the bits above shift + 8 equal to prefix, summed by bits shift .. shift + 7; zeros where active is False. On CUDA
-    with the kernel library, seventy_vocab_radix_hist; else PyTorch."""
-    from ..ops import kernels_available
-
-    if local.is_cuda and kernels_available() and local.dtype == torch.float32 and local.stride(1) == 1:
+    when the kernels take the logits (vocab_kernels), seventy_vocab_radix_hist; else PyTorch."""
+    if vocab_kernels(local):
         from ..ops import kernels
 
         return kernels.vocab_radix_hist(local, top, inv, prefix, shift, active)
@@ -243,11 +269,9 @@ def nucleus_floor(local: torch.Tensor, top: torch.Tensor, temp: torch.Tensor, to
     bins weigh at most top_p times the total. CUDA-graph safe; on tensor parallel ranks, one all-gather of [rows]
     and one of [rows, 256] per pass. One rank on CUDA: one launch of seventy_nucleus_floor."""
     from .. import ops
-    from ..ops import kernels_available
 
     size = par.size if par is not None else 1
-    if (size == 1 and local.is_cuda and kernels_available() and local.dtype == torch.float32
-            and local.stride(1) == 1):
+    if size == 1 and vocab_kernels(local):
         from ..ops import kernels
 
         return kernels.nucleus_floor(local, top, temp, top_p, vals, NUCLEUS_MARGIN)
@@ -257,7 +281,7 @@ def nucleus_floor(local: torch.Tensor, top: torch.Tensor, temp: torch.Tensor, to
     total = ops.vocab_chunk_sums(local, top, torch.where(on, temp, zero), zero, FULL_CHUNK).sum(-1)
     if size > 1:
         total = torch.stack(par.all_gather(total)).sum(0)
-    if local.is_cuda and kernels_available() and local.dtype == torch.float32 and local.stride(1) == 1:
+    if vocab_kernels(local):
         from ..ops import kernels
 
         target, tau_held, active = kernels.nucleus_held(total, top, temp, top_p, vals)
@@ -324,11 +348,8 @@ class FullVocab:
 
     @property
     def on_kernels(self) -> bool:
-        """Whether the steps run the kernels of csrc/vocab_sample.cu (CUDA logits and the kernel library)."""
-        from ..ops import kernels_available
-
-        return (self.local is not None and self.local.is_cuda and kernels_available() and FULL_KERNELS
-                and (self.par is None or self.par.size <= 8))
+        """Whether the steps run the kernels of csrc/vocab_sample.cu (vocab_kernels: CUDA logits that they take)."""
+        return self.local is not None and vocab_kernels(self.local) and (self.par is None or self.par.size <= 8)
 
     def weights(self, logits: torch.Tensor, rows: torch.Tensor | None = None) -> torch.Tensor:
         """exp((logits - top) / temp) of logits [n, m] (all rows, or the given rows), 0 where it is below min_p."""
@@ -445,7 +466,7 @@ def full_vocab_step(fv: FullVocab, drafts: torch.Tensor, q: torch.Tensor, cand: 
     vocabulary, else 0) taken over by full_vocab_accept and cut at their stop tokens and token limits. On CUDA the
     kernels of csrc/vocab_sample.cu run the steps (n and new change in place); else the PyTorch reference."""
     c = q.shape[-1]
-    if fv.on_kernels and c <= 64 and fv.sums.shape[1] <= 4096:
+    if fv.on_kernels and vocab_kernels(fv.local, c):
         from ..ops import kernels
 
         lo = fv.span[0]

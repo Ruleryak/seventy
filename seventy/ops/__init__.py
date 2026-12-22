@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import torch
 
+from .. import fallbacks
 from ..nvfp4 import Nvfp4Weight
 from . import kernels, reference
 from ._lib import KernelError
@@ -58,10 +59,16 @@ def nvfp4_dequantize(w: Nvfp4Weight) -> torch.Tensor:
 
 
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
-    """silu(gate) * up, where gate_up holds [gate | up] along the last dimension."""
-    if gate_up.is_cuda and gate_up.dtype == torch.float16 and gate_up.dim() == 2 and gate_up.is_contiguous() \
-            and gate_up.shape[1] % 4 == 0:
-        return kernels.silu_mul(gate_up)
+    """silu(gate) * up, where gate_up holds [gate | up] along the last dimension. FP16 CUDA tensors of any shape take
+    the kernel (kernels.silu_mul, which takes an even number of gate values); an odd number takes PyTorch operations
+    and is reported (seventy.fallbacks)."""
+    if gate_up.is_cuda and gate_up.dtype == torch.float16:
+        width = gate_up.shape[-1]
+        if width % 4 == 0:
+            out = kernels.silu_mul(gate_up.reshape(-1, width).contiguous())
+            return out.reshape(*gate_up.shape[:-1], width // 2)
+        fallbacks.report(f"SwiGLU layers of {width // 2} gate values (an odd number; the kernel takes even numbers) "
+                         "use PyTorch operations, which are slower")
     return reference.silu_mul(gate_up)
 
 
