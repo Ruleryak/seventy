@@ -148,8 +148,7 @@ def gpu_logits(model, cfg, kv: str) -> torch.Tensor:
 def test_gpu_kernels_match_transformers(tmp_path, monkeypatch):
     """The model on one GPU in FP16 (attention kernels for heads of 128, the MoE kernels with FP16 experts): with an
     FP16 KV cache against transformers in FP32 on the CPU; with an INT8 KV cache against the PyTorch attention of
-    seventy (FP32 products) on its own INT8 cache: the median row and the argmax of 90 % of the rows (in this random
-    model a few rows react strongly to the FP16 rounding of the kernels' keys and probabilities)."""
+    seventy (FP32 products) on its own INT8 cache: every logit to 1 % of the largest one."""
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     from seventy.ops import attention_hd
@@ -172,9 +171,7 @@ def test_gpu_kernels_match_transformers(tmp_path, monkeypatch):
     got = gpu_logits(ours, cfg, "int8")
     monkeypatch.setattr(attention_hd, "fits", lambda head_dim: False)
     want = gpu_logits(ours, cfg, "int8")
-    rows = (got - want).abs().max(-1).values
-    assert rows.median().item() < 1e-2 * max(scale, 1.0), rows
-    assert (got.argmax(-1) == want.argmax(-1)).float().mean().item() >= 0.9
+    assert (got - want).abs().max().item() < 1e-2 * max(scale, 1.0)
 
 
 @pytest.mark.gpu
