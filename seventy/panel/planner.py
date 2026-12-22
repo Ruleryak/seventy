@@ -458,12 +458,33 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     return out
 
 
-OFFLOAD_TRIES = (0.25, 0.5)
-"""The shares of experts in host memory that count_plans tries for a GPU count whose memory does not hold a model
-whose experts can stay in host memory, or holds it with a tiny KV cache (TINY_KV_TOKENS)."""
+OFFLOAD_SHARES = tuple(round(0.05 * i, 2) for i in range(1, 20))
+"""The shares of experts in host memory that count_plans, the catalog rows and Guided search (0.05 to 0.95 in steps
+of 0.05, the steps of the Start page's slider) for a GPU count whose memory does not hold a model whose experts can
+stay in host memory, or holds it with a tiny KV cache (TINY_KV_TOKENS)."""
+
+
+def smallest_share(gpu_fits) -> float | None:
+    """The smallest share of OFFLOAD_SHARES for which gpu_fits(share) is true, or None when it is false for all.
+    A larger share leaves more GPU memory (each GPU keeps fewer experts; the experts in host memory and their buffers
+    take host memory only), so gpu_fits does not turn false at a larger share, and a bisection finds the smallest
+    share with at most 5 calls."""
+    lo, hi = 0, len(OFFLOAD_SHARES) - 1
+    if not gpu_fits(OFFLOAD_SHARES[hi]):
+        return None
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if gpu_fits(OFFLOAD_SHARES[mid]):
+            hi = mid
+        else:
+            lo = mid + 1
+    return OFFLOAD_SHARES[lo]
+
+
 TINY_KV_TOKENS = 65536
 """A KV cache of fewer tokens than this (less than one long agent conversation) counts as tiny: count_plans and the
-catalog rows then show the first share of OFFLOAD_TRIES that gives at least this many tokens, when there is one (the
+catalog rows then show the smallest share of OFFLOAD_SHARES that gives at least this many tokens, when there is
+one (the
 engine refuses some of these starts, for example Mistral 5 Nano GGUF with MTP on four 16 GB GPUs)."""
 
 
@@ -478,9 +499,11 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
     """(the share of experts in host memory that settings s need, its plan), by the rule of the Models page's rows
     (count_plans) and of Guided (guided.derive): 0 and the plan of s when that plan fits with at least TINY_KV_TOKENS,
     when s already keeps experts in host memory or when the model's experts cannot stay there (memory.can_offload);
-    else the first share of OFFLOAD_TRIES whose plan fits with at least TINY_KV_TOKENS (with any KV cache when the
-    plan of s does not fit at all), or 0 when none does. cfg: the model's ModelConfig, first: the plan of s, when
-    known."""
+    else the smallest share of OFFLOAD_SHARES (smallest_share) whose plan gives at least TINY_KV_TOKENS (when the
+    plan of s does not fit at all and no share gives that many, the smallest that gives a KV cache), when that plan
+    also passes the host-memory checks (a larger share needs
+    more host memory, so no larger share passes them then), or 0 when none does. cfg: the model's ModelConfig,
+    first: the plan of s, when known."""
     p = first if first is not None else plan(s, inv, profiles, probes)
     plain = p.get("kv_tokens") if _fits(p) else None
     if (plain is not None and plain >= TINY_KV_TOKENS) or s.expert_offload:
@@ -492,10 +515,18 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
             return 0.0, p
     if not memory.can_offload(cfg, s.model):
         return 0.0, p
-    for share in OFFLOAD_TRIES:
-        tried = plan(dataclasses.replace(s, expert_offload=share), inv, profiles, probes)
-        if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS):
-            return share, tried
+    tried: dict[float, dict] = {}
+
+    def planned(share: float) -> dict:
+        if share not in tried:
+            tried[share] = plan(dataclasses.replace(s, expert_offload=share), inv, profiles, probes)
+        return tried[share]
+
+    share = smallest_share(lambda x: bool(planned(x).get("ok")) and planned(x)["kv_tokens"] >= TINY_KV_TOKENS)
+    if share is None and plain is None:
+        share = smallest_share(lambda x: bool(planned(x).get("ok")))
+    if share is not None and _fits(tried[share]):
+        return share, tried[share]
     return 0.0, p
 
 

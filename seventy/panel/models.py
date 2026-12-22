@@ -1170,22 +1170,13 @@ def catalog_drafter(entry: dict, cfg) -> dict:
     return chosen(*drafters[0]) if drafters else {}
 
 
-def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int = 0) -> list[dict] | None:
-    """The rows of planner.count_plans for a recommended build that is not on this machine, from CATALOG_FACTS, this
-    machine's GPUs (the smallest GPU's memory and the GPU count) and its free host memory (ram_available; 0: unknown),
-    with no network request: the estimate of fit_tokens, with the default drafter of catalog_drafter (each row's
-    drafter names it). A count that does not hold a build with routed_size gets the state "ram" with the first share
-    of planner.OFFLOAD_TRIES that fits on the GPUs and in host memory, as count_plans gives it; so does a count whose
-    KV cache would be tiny (planner.TINY_KV_TOKENS) when a share gives at least that many tokens. Each count that runs
-    the build has host (bytes) and host_parts: its n-gram tables, its experts in host memory, the engine's buffers in
-    host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix cache in host memory
-    (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
-    from ..memory import host_memory, ngram_mode
-    from .planner import HOST_SPARE, OFFLOAD_TRIES, TINY_KV_TOKENS
-
+def _catalog_parts(entry: dict):
+    """(facts, ModelConfig, catalog_drafter, tokens) of a recommended build from CATALOG_FACTS, or None without facts:
+    tokens(gpu_bytes, gpu_count, share) is fit_tokens of the build with its default drafter and share of the experts
+    in host memory (the catalog fact routed_size; 0 keeps them on the GPUs), by GPU count."""
     facts = catalog_facts()["entries"].get(entry["key"])
     raw = catalog_facts()["configs"].get(facts["config"]) if facts else None
-    if raw is None or not gpu_bytes or not gpu_count:
+    if raw is None:
         return None
     try:
         cfg = parse_config(raw)
@@ -1196,7 +1187,46 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     chosen = catalog_drafter(entry, cfg)
     mtp, mtp_layer = int(chosen.get("mtp") or 0), bool(chosen.get("mtp_layer"))
     drafter = (chosen["shape"], chosen["per_gpu"]) if "shape" in chosen else None
-    tokens = fit_tokens(cfg, size, gpu_bytes, gpu_count, gguf=gguf, mtp=mtp, drafter=drafter, mtp_layer=mtp_layer)
+    routed = int(facts.get("routed_size") or 0)
+
+    def tokens(gpu_bytes: int, gpu_count: int, share: float) -> dict[int, int]:
+        if not share:
+            return fit_tokens(cfg, size, gpu_bytes, gpu_count, gguf=gguf, mtp=mtp, drafter=drafter,
+                              mtp_layer=mtp_layer)
+        return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf, mtp, drafter, mtp_layer,
+                          facts.get("bank_arrays"))
+
+    return facts, cfg, chosen, tokens
+
+
+def catalog_tokens(entry: dict, gpu_bytes: int, gpu_count: int, share: float = 0.0) -> dict[int, int]:
+    """The KV tokens per GPU count (1 to gpu_count) of the catalog estimate of a recommended build with its default
+    drafter and share of the experts in host memory, the estimate of catalog_rows; empty without facts."""
+    parts = _catalog_parts(entry)
+    return parts[3](gpu_bytes, gpu_count, share) if parts else {}
+
+
+def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int = 0) -> list[dict] | None:
+    """The rows of planner.count_plans for a recommended build that is not on this machine, from CATALOG_FACTS, this
+    machine's GPUs (the smallest GPU's memory and the GPU count) and its free host memory (ram_available; 0: unknown),
+    with no network request: the estimate of fit_tokens, with the default drafter of catalog_drafter (each row's
+    drafter names it). A count that does not hold a build with routed_size gets the state "ram" with the smallest
+    share of planner.OFFLOAD_SHARES that gives at least planner.TINY_KV_TOKENS on the GPUs (else the smallest that
+    gives a KV cache; planner.smallest_share), when the host memory holds it, as count_plans gives it; so does a count
+    whose KV cache would be tiny when a share gives at least that many tokens. Each count that runs
+    the build has host (bytes) and host_parts: its n-gram tables, its experts in host memory, the engine's buffers in
+    host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix cache in host memory
+    (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
+    from ..memory import host_memory, ngram_mode
+    from .planner import HOST_SPARE, TINY_KV_TOKENS, smallest_share
+
+    parts = _catalog_parts(entry)
+    if parts is None or not gpu_bytes or not gpu_count:
+        return None
+    facts, cfg, chosen, at = parts
+    size = int(facts.get("gpu_size") or entry["size"]) - int(facts.get("size_growth") or 0)
+    mtp, mtp_layer = int(chosen.get("mtp") or 0), bool(chosen.get("mtp_layer"))
+    tokens = at(gpu_bytes, gpu_count, 0.0)
     info = ModelInfo(entry["repo"], entry["repo"], "target", True, size, [], {
         "fit_tokens": {str(n): t for n, t in tokens.items()}, "max_context": cfg.text.max_context,
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)]})
@@ -1210,20 +1240,25 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
         experts = 0
         plain = row.get("tokens") if row["state"] in ("yes", "tight") else None
         if routed and (row["state"] == "no" or (plain is not None and plain < TINY_KV_TOKENS)):
-            for share in OFFLOAD_TRIES:
-                got = fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf, mtp, drafter,
-                                 mtp_layer, facts.get("bank_arrays")).get(n, 0)
-                host = int(routed * expert_host_share(cfg, n, share))
-                if ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
-                    row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
-                                   f"{(in_ram + host + buffers) / 2**30:.0f} GiB of host memory, more than is free")
-                    break
-                if got >= (1024 if plain is None else TINY_KV_TOKENS):
-                    experts = host
-                    row.update(state="ram", tokens=got, offload=share,
-                               note=f"with {share:.0%} of the experts in host memory ({host / 2**30:.0f} GiB)" +
-                               (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
-                    break
+            got = {}
+
+            def tokens_at(share: float) -> int:
+                if share not in got:
+                    got[share] = at(gpu_bytes, gpu_count, share).get(n, 0)
+                return got[share]
+
+            share = smallest_share(lambda x: tokens_at(x) >= TINY_KV_TOKENS)
+            if share is None and plain is None:
+                share = smallest_share(lambda x: tokens_at(x) >= 1024)
+            host = int(routed * expert_host_share(cfg, n, share)) if share else 0
+            if share and ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
+                row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
+                               f"{(in_ram + host + buffers) / 2**30:.0f} GiB of host memory, more than is free")
+            elif share:
+                experts = host
+                row.update(state="ram", tokens=got[share], offload=share,
+                           note=f"with {share:.0%} of the experts in host memory ({host / 2**30:.0f} GiB)" +
+                           (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
         if row["state"] in ("yes", "tight", "ram"):
             row["host_parts"] = {"tables": table, "experts": experts, "buffers": buffers,
                                  "prefix_cache": host_tier_floor(cfg, n, mtp > 0 or mtp_layer)}

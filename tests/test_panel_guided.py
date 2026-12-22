@@ -132,7 +132,7 @@ def test_guided_takes_the_share_of_experts_in_host_memory_that_the_models_page_s
     monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: True)
     inv = fake_inventory()
     row = planner.count_plans(str(cpm), None, inv)[0]
-    assert row["state"] == "ram" and row["offload"] == planner.OFFLOAD_TRIES[0]
+    assert row["state"] == "ram" and row["offload"] == planner.OFFLOAD_SHARES[0]
     one = guided.derive(profile(cpm, gpus=1, priority="fast"), {**d, "weights": "gguf"}, inv)
     assert one["expert_offload"] == row["offload"] and one["gguf_int8"] is False
     assert guided.derive(profile(cpm, gpus=4), d, inv)["expert_offload"] == 0.0
