@@ -142,6 +142,7 @@ class Projection:
         self.block = None
         self.dense = None
         self.clamp = clamp
+        refused = ""
         cuda = torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense
         if cuda and FP8_BLOCKS and all(ckpt.kind(s.module) == "mxfp8" for s in sources):
             from ..ops.latent_moe import Fp8BlockWeight
@@ -159,7 +160,10 @@ class Projection:
                 self.block = BlockLinear(weight)
                 return
             except ValueError:
-                pass
+                from .latent_moe import MXFP8_IN_FP16
+
+                refused = "+".join(src.module for src in sources)
+                fallbacks.report(MXFP8_IN_FP16, refused)
         if cuda and FP8_BLOCKS and hasattr(ckpt, "gguf_part"):
             from .latent_moe import BlockLinear, gguf_q8_weight
 
@@ -176,7 +180,9 @@ class Projection:
                      for s in sources for r in (s.rows or ((0, ckpt.out_rows(s.module)),))]
             weight = torch.cat(parts)
             if weight.shape[1] % 64 == 0 and weight.float().abs().max().item() <= 65504.0:
-                self.dense = DenseFP16(to_device(weight.half(), device))
+                from .latent_moe import _fp16
+
+                self.dense = DenseFP16(to_device(_fp16(weight, refused), device))
                 self.out_features = self.dense.n
                 return
         self.linear = Linear(ckpt, sources, dtype, device, cols=cols, keep_dense=keep_dense)
