@@ -16,7 +16,8 @@ seventy/model/moe.py (expert offload and expert profiles included). GGUF files w
 i-quants: unsloth's UD files and the other requantized builds) keep their blocks as stored, on the exact GGUF kernels
 of the Qwen GGUF experts (kernels.gguf_gemv for decode, kernels.gguf_moe_gemm for prefill, csrc/gguf_gemv.cu), with
 relu2_clamp between the two products; a type without the exact kernel runs on the FP32 GGUF kernel (gguf_moe). The
-shared expert keeps the FP8 block-32 weights of Mistral's serving (Fp8BlockWeight), or FP16 (fp8_shared=False). The
+shared expert keeps the checkpoint's master weights in FP16, or with fp8_shared their FP8 block-32 form of Mistral's
+serving (Fp8BlockWeight: lossy). The
 router, the latent projections and the norm stay FP16 and FP32.
 
 Expert and tensor parallel: each rank keeps the experts [e0, e1) (split.balanced), and computes the router and l for
@@ -78,9 +79,10 @@ and the latent input (up to 64 tokens, kernels.dense_gemm_group), the sparse att
 FUSED_ADD = os.environ.get("SEVENTY_NANO_FUSED_ADD", "1") != "0"
 """Steps of up to 64 tokens add the routed output to the shared expert's FP8 down projection in its own launch
 (latent_moe.fp8_block_gemm addend, the same bits as the FP16 sum); SEVENTY_NANO_FUSED_ADD=0: a separate add."""
-FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
-"""The shared expert in FP8 with block-32 scales, as Mistral's reference serves it (SEVENTY_NANO_FP8=1), or the
-checkpoint's BF16 master weights in FP16 (0: twice the memory and the bytes per step)."""
+FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
+"""The shared expert's 16-bit master weights in FP16 (exact; default), or with SEVENTY_NANO_FP8=1 (engine option
+--nano-fp8) rounded to FP8 with block-32 scales as Mistral's reference serves them (lossy, half the memory and the
+bytes per step; seventy.model.nemochonk.FP8_MASTERS)."""
 MXFP4_GGUF = os.environ.get("SEVENTY_NANO_MXFP4_GGUF", "0") == "1"
 """A GGUF file's MXFP4 experts stay GGUF blocks on the exact GGUF kernel (SEVENTY_NANO_MXFP4_GGUF=1; always with the
 CPU experts, which then keep one copy in host memory) instead of NVFP4 stacks: the GPU path with the CPU path's
@@ -214,17 +216,19 @@ def gguf_q8_weight(ckpt, parts: list[tuple[str, tuple[int, int] | None]], cols: 
 
 def block_linear(ckpt, module: str, device, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None,
                  fp8: bool = True) -> BlockLinear:
-    """The BlockLinear of a checkpoint module ([rows) x [cols) of its weight): FP8 block-32 when the module has
-    block scales (ckpt.mxfp8_blocks) and fp8, the Q8_0 blocks of a GGUF weight (gguf_q8_weight), the blocks of a GGUF
-    weight of another type (gguf_shared_linear), else FP16."""
-    if fp8 and hasattr(ckpt, "mxfp8_blocks") and ckpt.kind(module) == "mxfp8":
+    """The BlockLinear of a checkpoint module ([rows) x [cols) of its weight): FP8 block-32 when the module stores
+    FP8 values with block scales (ckpt.mxfp8_blocks), or holds 16-bit masters (ckpt.has_masters) and fp8 (their FP8
+    serving form: lossy); the Q8_0 blocks of a GGUF weight (gguf_q8_weight), the blocks of a GGUF weight of another
+    type (gguf_shared_linear); else FP16 (the masters as stored)."""
+    masters = getattr(ckpt, "has_masters", lambda m: False)(module)
+    if (fp8 or not masters) and hasattr(ckpt, "mxfp8_blocks") and ckpt.kind(module) == "mxfp8":
         codes, exps = ckpt.mxfp8_blocks(module, rows=rows, cols=cols)
         try:
             return BlockLinear(latent_moe.Fp8BlockWeight.from_fp8(to_device(codes, device),
                                                                     to_device(exps.to(torch.int32) - 127, device)))
         except ValueError:
             pass
-    if fp8 and torch.device(device).type == "cuda":
+    if torch.device(device).type == "cuda":
         q8 = gguf_q8_weight(ckpt, [(module, rows)], cols, device)
         if q8 is not None:
             return BlockLinear(q8)

@@ -1010,12 +1010,15 @@ def mxfp8_stack_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> 
     return out
 
 
-def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]], fp8: bool | None = None) -> int:
     """Bytes that the GPUs hold beyond the files (negative: less) for the BF16 weights of Mistral's format that have an
     FP8 scale tensor (<name>.qscale_weight, FP32 per 32 values; Mistral 5 Nano's attention, indexer, shared experts,
     dense FFN layers and MTP projections), from (dtype, shape, bytes) of each tensor (name: tuple): the engine keeps
-    them in FP8 E4M3 with an exponent byte per 32 values and an FP32 factor per output row (latent_moe block_linear),
-    not in BF16 with the FP32 scales."""
+    the masters in FP16 (two bytes a value, as stored) without the FP32 scales; with fp8 (default: SEVENTY_NANO_FP8=1,
+    the option --nano-fp8) in FP8 E4M3 with an exponent byte per 32 values and an FP32 factor per output row
+    (latent_moe block_linear)."""
+    if fp8 is None:
+        fp8 = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
     out = 0
     suffix = ".qscale_weight"
     for name, (_, _, nbytes) in meta.items():
@@ -1025,7 +1028,7 @@ def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
         if weight is None or weight[0] != "BF16" or len(weight[1]) != 2:
             continue
         values = weight[2] // 2
-        out += values + values // 32 + 4 * weight[1][0] - weight[2] - nbytes
+        out += (values + values // 32 + 4 * weight[1][0] - weight[2] - nbytes) if fp8 else -nbytes
     return out
 
 
@@ -1580,8 +1583,9 @@ def fp8_growth(path: str | Path, keep=None) -> int:
     """Bytes that the GPUs hold beyond the files for the formats that the engine keeps in another size: the
     block-scaled FP8 weights of a checkpoint (the weights with a weight_scale_inv tensor) and its stacked MXFP8 experts
     (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their scales; the BF16 weights with
-    FP8 scales of Mistral's format, which it keeps in FP8 (qscale_growth_of, negative); and the FP32 row factors of
-    NVFP4 and MXFP4 routed experts (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
+    FP8 scales of Mistral's format, which it keeps in FP16 without the scales, or in FP8 with --nano-fp8
+    (qscale_growth_of, negative); and the FP32 row factors of NVFP4 and MXFP4 routed experts
+    (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
     meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for f in _shard_files(Path(path)):
         try:

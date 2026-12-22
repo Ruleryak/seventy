@@ -937,6 +937,14 @@ class DenseWeightFP8:
         vals = q.view(torch.float8_e4m3fn).float() * (self.col_scale / 256.0)[:, None]
         return vals[: self.n]
 
+    def scaled_fp16(self) -> torch.Tensor:
+        """FP16 [n, k] of the E4M3 values times 2^-8, as the GEMM decodes them (exact): times col_scale per row it is
+        the weight. Prefill multiplies with it in FP32 and applies col_scale after (no rounding of the weight)."""
+        inv = torch.empty(32, dtype=torch.long)
+        inv[torch.tensor(_LANES)] = torch.arange(32)
+        q = self.wpk.permute(0, 2, 1, 3)[:, inv.to(self.wpk.device)].reshape(self.n_padded, self.k)[: self.n]
+        return q.view(torch.float8_e4m3fn).to(torch.float16) * (2.0 ** -8)
+
 
 FP8_WK = os.environ.get("SEVENTY_DRAFTER_FP8_WK", "1") != "0"
 _COUNTERS: dict = {}

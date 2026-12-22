@@ -278,7 +278,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_MOE_ROWS` | `4` or `8` | Pairs per slot of the grouped MoE GEMM (default 2) |
 | `SEVENTY_MOE_COLS` | `4` or `8` | Output columns per warp of the grouped MoE GEMM (default 2) |
 | `SEVENTY_FP8_LINEAR` | `0` | FP8 and MXFP8 modules load as FP16 (not kept for the FP8 GEMM) |
-| `SEVENTY_MXFP8_ROWS` | `0` | MXFP8 modules load as FP16 (exact), not as FP8 with one scale per row |
+| `SEVENTY_MXFP8_ROWS` | `1` | MXFP8 modules load as FP8 with one scale per row (lossy), not with their scale per 32 values (the engine option `--mxfp8-rows`) |
 | `SEVENTY_SPEC_ROW_BUDGET` | a number of rows | Rows of a speculative step before each sequence verifies fewer drafts (default 32; `0`: every sequence verifies the whole drafter block) |
 | `SEVENTY_HC_SPLIT` | `0` | Hyper-connections without the sliced first product |
 | `SEVENTY_DENSE_WK_SPLIT` | `0` | Narrow FP16 GEMMs (fewer than 3200 columns, at most 64 rows) without the k split over blocks |
@@ -290,7 +290,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_SP_ROWS` | a number of rows | Prefill steps of Qwen4-Exp models (Flash-Next, Qwen4-35B-A3B) on several GPUs split the streams by rows from this many rows (default 256; `0`: off) |
 | `SEVENTY_NANO_GDP` | `0` | Mistral 5 Nano: the Gated DeltaProduct layers in PyTorch (not the kernels of `csrc/gdp.cu`) |
 | `SEVENTY_NANO_DSA` | `0` | Mistral 5 Nano: the sparse attention in PyTorch (not the kernels of `csrc/dsa.cu`) |
-| `SEVENTY_NANO_FP8` | `0` | Mistral 5 Nano: the FP8 block-32 projections and shared experts as FP16 dense weights (twice the memory) |
+| `SEVENTY_NANO_FP8` | `1` | Mistral 5 Nano: the BF16 masters of the FP8 projections and shared experts rounded to FP8 with block-32 scales, as Mistral's reference serves them (lossy, half the memory of these layers; the engine option `--nano-fp8`) |
 | `SEVENTY_NANO_SELECT_SPLIT` | `0` or a number of keys | Mistral 5 Nano on several GPUs: every GPU selects the sparse-attention keys of all prefill rows (default: from 4096 keys, each GPU selects for its share of the rows and an all-gather joins them) |
 | `SEVENTY_NANO_MOE_OVERLAP` | `0` | Mistral 5 Nano: the routed experts after the mixer (not on a side stream beside it) |
 | `SEVENTY_NANO_MOE_OVERLAP_PREFILL` | `0` | Mistral 5 Nano: in prefill steps, the routed experts after the mixer (not on a side stream beside it) |

@@ -63,9 +63,13 @@ DSA_KERNELS = os.environ.get("SEVENTY_NANO_DSA", "1") != "0"
 """GPU steps run the DSA kernels (seventy.ops.dsa) when the library has them (SEVENTY_NANO_DSA=1), else PyTorch."""
 GDP_KERNELS = os.environ.get("SEVENTY_NANO_GDP", "1") != "0"
 """GPU steps run the GDP kernels (seventy.ops.gdp) when the library has them (SEVENTY_NANO_GDP=1), else PyTorch."""
-FP8_BLOCKS = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
-"""The FP8 projections (DSA, indexer queries, dense FFN, MTP input) keep the FP8 block-32 values of Mistral's
-serving for the block GEMM (SEVENTY_NANO_FP8=1), or become FP16 dense weights (0)."""
+FP8_MASTERS = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
+"""Mistral's checkpoint stores its FP8 projections (DSA, indexer queries, dense FFN, MTP input) and shared experts
+as 16-bit master weights with a power-of-two FP8 scale per 32 inputs (Checkpoint.has_masters). By default they stay
+16-bit (FP16 copies of the masters: exact, as every BF16 weight of the engine). With SEVENTY_NANO_FP8=1 (engine
+option --nano-fp8) they are rounded to FP8 E4M3 at load as Mistral's reference server does, for the FP8 block GEMM:
+half the memory and the bytes per step of these layers, lossy (94 % of the values move, about 2.8 % of each weight's
+norm). Modules that store FP8 values, and GGUF Q8_0 weights, always keep their blocks (exact)."""
 
 E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
@@ -143,7 +147,8 @@ class Projection:
         self.dense = None
         self.clamp = clamp
         cuda = torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense
-        if cuda and FP8_BLOCKS and all(ckpt.kind(s.module) == "mxfp8" for s in sources):
+        masters = any(getattr(ckpt, "has_masters", lambda m: False)(s.module) for s in sources)
+        if cuda and (FP8_MASTERS or not masters) and all(ckpt.kind(s.module) == "mxfp8" for s in sources):
             from ..ops.latent_moe import Fp8BlockWeight
             from .latent_moe import BlockLinear
 
@@ -160,7 +165,7 @@ class Projection:
                 return
             except ValueError:
                 pass
-        if cuda and FP8_BLOCKS and hasattr(ckpt, "gguf_part"):
+        if cuda and hasattr(ckpt, "gguf_part"):
             from .latent_moe import BlockLinear, gguf_q8_weight
 
             weight = gguf_q8_weight(ckpt, [(s.module, r) for s in sources

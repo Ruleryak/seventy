@@ -10,7 +10,7 @@ the model families, the numerics and the memory model.
 | Area | What seventy does |
 |---|---|
 | Architecture | Qwen: `Qwen3_5ForConditionalGeneration` (`model_type: qwen3_5`): Qwen3.8-27B and dense Qwen3.5 models. Gated DeltaNet layers plus gated full-attention layers, and the vision tower. Also the mixture-of-experts architectures `Qwen3_5MoeForConditionalGeneration` (Qwen3.6-35B-A3B), `Qwen4ExpForConditionalGeneration` (Qwen3.8 Flash-Next) and `Qwen4MoeForConditionalGeneration` (Qwen4-35B-A3B, the same architecture), see [MOE.md](MOE.md). Mistral 5 Nano: `NemoChonkForCausalLM` (text and images), see [Mistral 5 Nano](#mistral-5-nano). Inkling 2: `Inkling2LoopForConditionalGeneration` (text and images), see [Inkling 2 models](#inkling-2-models). MiniCPM5: `MiniCPM5MoEForCausalLM` and `LlamaForCausalLM` with heads of 128 (text), see [MiniCPM5 and dense Llama models](#minicpm5-and-dense-llama-models). |
-| Weights | NVFP4 (`compressed-tensors` `nvfp4-pack-quantized` and ModelOpt, used weight-only), FP8 and MXFP8 (ModelOpt), Mistral's format (MXFP4 experts; BF16 projections with FP8 block scales, kept as FP8), BF16 and FP16 (computed in FP16), and GGUF files in 22 block formats. |
+| Weights | NVFP4 (`compressed-tensors` `nvfp4-pack-quantized` and ModelOpt, used weight-only), FP8 and MXFP8 (ModelOpt), Mistral's format (MXFP4 experts; BF16 projections with FP8 block scales, kept in FP16, or in FP8 with `--nano-fp8`), BF16 and FP16 (computed in FP16), and GGUF files in 22 block formats. |
 | Speculative decoding | DFlash2 drafters (`DFlash2DraftModel`), DSpark drafters (MiniCPM5's, and Inkling 2's `mtp.safetensors`), or the MTP layer of the model (`--draft-model mtp`). |
 | GPUs | V100 16 GB and 32 GB; 1, 2, 3 or 4 GPUs in tensor parallel (8 GPUs are not tested); any set of GPU ids; NVLink or PCIe. Without peer-to-peer access between all GPUs, every all-reduce uses NCCL. The engine also checks at start that peer writes arrive: if they do not on a host that reports peer access, every all-reduce uses NCCL without peer-to-peer transfers. The waits of the peer-to-peer all-reduce end after 30 s: the engine then stops with an error instead of a hang. |
 | API | OpenAI-compatible HTTP: chat completions (streaming, tools, thinking on or off, reasoning effort, images and videos), completions with logprobs and prompt logprobs, tokenize, models, Prometheus metrics. |
@@ -400,7 +400,7 @@ The planner and the engine use one memory model. Per GPU:
 
 - Weights: what the probe measures (above). Without a probe, the checkpoint files divided over the GPUs, with the
   formats that the engine keeps in another size (`memory.fp8_growth`: block-scaled FP8 and stacked MXFP8 in FP16,
-  Mistral's BF16 weights with FP8 scales in FP8, an FP32 factor per row of each NVFP4 or MXFP4 expert), and the
+  Mistral's BF16 weights with FP8 scales in FP16 (FP8 with `--nano-fp8`), an FP32 factor per row of each NVFP4 or MXFP4 expert), and the
   family's copies (`Family.weight_growth`: parts that every GPU holds in full, such as Qwen's routers, indexers,
   hyper-connections and the query rows of shared KV heads; second copies in another layout, such as the FP16 router
   copy of the decode product; with the MTP drafter, Nano's NVFP4 copy of the head). With tied embeddings
@@ -477,7 +477,8 @@ The planner and the engine use one memory model. Per GPU:
   (coalesced). The outputs are bitwise equal to those of the `seventy_moe_mma` kernel, which `SEVENTY_MOE_WIDE=0`
   selects (test: `test_moe_wide.py`).
 - Checkpoint formats (`seventy/checkpoint.py`): ModelOpt NVFP4 (CSF-coded block scales), FP8 with one scale per
-  tensor or row (kept for the FP8 GEMM), MXFP8 (kept as FP8 with one scale per row, `Checkpoint.mxfp8_rows`),
+  tensor or row (kept for the FP8 GEMM), MXFP8 (kept as FP8 with its E8M0 scale per 32 inputs for the FP8 block GEMM,
+  `Fp8BlockWeight`: exact; with `--mxfp8-rows` one scale per row, `Checkpoint.mxfp8_rows`),
   block-scaled FP8 (`weight_scale_inv`, 128 x 128 blocks, FP16 on the GPUs), the fused experts of BF16 checkpoints,
   and GGUF.
 - With 2 KV heads on 3 or 4 GPUs, the GPUs share each KV head (`seventy/split.py`). KV split (Flash-Next on 4 GPUs):
@@ -564,7 +565,8 @@ The planner and the engine use one memory model. Per GPU:
   (`SEVENTY_NANO_MOE_OVERLAP`). Their FP32 latent sums cross the GPUs in the peer-to-peer all-reduce as rows of the
   hidden width.
 - Weights: the attention, indexer, shared expert and dense FFN projections are BF16 masters with power-of-two block
-  scales in the checkpoint. seventy keeps them as FP8 E4M3 with one E8M0 scale per 32 inputs (`Fp8BlockWeight`,
+  scales in the checkpoint. seventy keeps the masters in FP16 (`Checkpoint.has_masters`, `latent_moe.DenseFP16`).
+  With `--nano-fp8` it rounds them to FP8 E4M3 with one E8M0 scale per 32 inputs (`Fp8BlockWeight`,
   `csrc/fp8_block.cu`), the values that Mistral's FP8 serving uses. The Gated DeltaProduct projections, the router,
   the latent projections and the output head are FP16. With `--dense-q8`, all of them except the router are Q8_0
   blocks on the same kernel. In prefill, the FP16 products (the Gated DeltaProduct input and output, the latent down
