@@ -42,6 +42,8 @@ class Gpu:
     memory_total: int
     compute_capability: tuple[int, int]
     links: dict[int, int] = field(default_factory=dict)
+    memory_held: int = 0
+    """Memory that an engine of the panel cannot get (held_memory): other programs' and the driver's."""
 
 
 @dataclass
@@ -88,8 +90,38 @@ def _cpu_name() -> str:
     return "unknown"
 
 
-def gpus() -> list[Gpu]:
-    """The GPUs in PCI bus order, with NVLink link counts to each other GPU."""
+def _session(pid: int) -> int | None:
+    """The process session of pid, or None when the process is gone or not visible."""
+    try:
+        return os.getsid(pid)
+    except OSError:
+        return None
+
+
+def held_memory(nv, h, engine_session: int | None = None) -> int:
+    """The memory of a GPU (NVML handle h) that an engine of the panel cannot get: NVML's used memory (version 2,
+    without the driver's reserved memory, which planner.CUDA_HIDDEN counts) less that of the processes of the panel's
+    engine (engine_session: its process session, which a new start replaces). That is other programs' memory and the
+    memory that no process accounts for (about 4 MiB on an idle V100; 0.12 GiB on a V100 where the driver keeps
+    memory), which the engine then does not get either. 0 when NVML cannot tell (also when it lists the engine
+    without its memory)."""
+    try:
+        used = int(nv.nvmlDeviceGetMemoryInfo(h, version=nv.nvmlMemory_v2).used)
+        own = 0
+        if engine_session:
+            for proc in nv.nvmlDeviceGetComputeRunningProcesses(h):
+                if _session(proc.pid) == engine_session:
+                    if proc.usedGpuMemory is None:
+                        return 0
+                    own += int(proc.usedGpuMemory)
+        return max(0, used - own)
+    except Exception:
+        return 0
+
+
+def gpus(engine_session: int | None = None) -> list[Gpu]:
+    """The GPUs in PCI bus order, with NVLink link counts to each other GPU and the memory that an engine of the
+    panel cannot get (held_memory; engine_session: the process session of the panel's engine)."""
     nv = _nvml()
     found = []
     for i in range(nv.nvmlDeviceGetCount()):
@@ -112,7 +144,7 @@ def gpus() -> list[Gpu]:
                 links[j] = links.get(j, 0) + 1
         out.append(Gpu(i, _text(nv.nvmlDeviceGetName(h)), _text(nv.nvmlDeviceGetUUID(h)), bus,
                        int(nv.nvmlDeviceGetMemoryInfo(h).total), tuple(nv.nvmlDeviceGetCudaComputeCapability(h)),
-                       links))
+                       links, held_memory(nv, h, engine_session)))
     return out
 
 
@@ -136,7 +168,9 @@ def driver_version() -> str:
     return _text(_nvml().nvmlSystemGetDriverVersion())
 
 
-def inventory(disk_path: str | None = None) -> Inventory:
+def inventory(disk_path: str | None = None, engine_session: int | None = None) -> Inventory:
+    """The machine; engine_session: the process session of the panel's engine, whose GPU memory a new start frees
+    (gpus)."""
     mem = _meminfo()
     path = disk_path or os.environ.get("HF_HUB_CACHE") or str(Path.home() / ".cache" / "huggingface")
     probe = Path(path)
@@ -144,11 +178,17 @@ def inventory(disk_path: str | None = None) -> Inventory:
         probe = probe.parent
     disk = shutil.disk_usage(probe).free if probe.exists() else 0
     try:
-        driver, found, error = driver_version(), gpus(), None
+        driver, found, error = driver_version(), gpus(engine_session), None
     except Exception as e:
         driver, found, error = "", [], f"NVML is not available: {e}"
     return Inventory(driver, found, _cpu_name(), os.cpu_count() or 0, mem.get("MemTotal", 0),
                      memory.available_host_bytes(), disk, str(probe), error, memory.cpu_has_expert_kernels())
+
+
+def usable_memory(gpus: list[Gpu]) -> int:
+    """The memory of the smallest GPU less what other programs and the driver hold on it (Gpu.memory_held), as NVML
+    reports it: what the Models page sizes the rows of every GPU count with. 0 without GPUs."""
+    return min((g.memory_total - g.memory_held for g in gpus), default=0)
 
 
 def gpu_set_problems(inv: Inventory, ids: list[int]) -> list[str]:

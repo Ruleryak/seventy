@@ -26,10 +26,10 @@ from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
                       mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_cpu_experts, can_offload,
-                      checkpoint_bytes, drafter_base, drafter_for_exp, drafter_gpu_bytes, drafter_method,
-                      drafter_problems, drafter_quant_problem, expert_host_share, index_files, kv_bytes_per_block,
-                      kv_split, loop_pool_share, plan, prefix_entries, split_problems, state_bytes_per_slot,
-                      tied_head_bytes, unloaded_bytes, vision_bytes)
+                      catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp, drafter_gpu_bytes,
+                      drafter_method, drafter_problems, drafter_quant_problem, expert_host_share, index_files,
+                      kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
+                      state_bytes_per_slot, unloaded_bytes, vision_bytes, weights_per_gpu)
 
 
 def hub_cache() -> Path:
@@ -55,12 +55,14 @@ GPU_COUNTS = (1, 2, 3, 4, 8)
 
 def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, offload: float = 0.0,
                gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, dict[int, int]] | None = None,
-               mtp_layer: bool = False) -> dict[int, int]:
+               mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None) -> dict[int, int]:
     """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as NVML reports)
-    that the code splits over, with the weights (size bytes, plus the head copy of tied embeddings) and the default
+    that the code splits over, with the weights (size bytes of all GPUs together, per GPU as the plan counts them:
+    memory.weights_per_gpu, with the head copy of tied embeddings and the parts that every GPU holds) and the default
     settings: the memory model and the guesses of the panel's plan before a first start. With offload, that share of
-    the routed experts (routed bytes of size) stays in host memory, and each GPU keeps two prefill banks of one
-    layer's host experts and the extra slots of layers that run more than once per token (memory.offload_split,
+    the routed experts (routed bytes of size) stays in host memory, and each GPU keeps two prefill banks of the
+    largest layer's host experts (memory.catalog_bank_bytes of bank_arrays, the catalog fact; without it, of the
+    average layer) and the extra slots of layers that run more than once per token (memory.offload_split,
     memory.loop_pool_share). gguf: a GGUF build (memory.activation_estimate). The default drafter counts as the plan
     counts it: mtp, the GPU bytes of the model's MTP drafter on all GPUs together (they split over them) and its
     attention layer in the KV cache; mtp_layer, an MTP layer whose bytes
@@ -79,10 +81,13 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
         on_gpus = size
         if offload > 0 and routed:
             host = int(routed * expert_host_share(cfg, n, offload))
-            banks = 2 * host // max(1, cfg.text.num_layers) if families.of(cfg).prefill_banks else 0
+            banks = 0
+            if families.of(cfg).prefill_banks:
+                banks = (catalog_bank_bytes(bank_arrays, cfg, n, offload) if bank_arrays
+                         else 2 * host // max(1, cfg.text.num_layers))
             on_gpus = size - int(routed * offload) + banks + int(routed * loop_pool_share(cfg, n, offload))
         drafted = bool(mtp or mtp_layer or shape is not None)
-        used = (on_gpus // n + tied_head_bytes(cfg, n) + overhead_guess(cfg, n, drafted, cfg.text.max_context)
+        used = (weights_per_gpu(cfg, on_gpus, n) + overhead_guess(cfg, n, drafted, cfg.text.max_context)
                 + mtp // n + drafter_bytes.get(n, 0))
         reserve = activation_estimate(cfg, n, gguf=gguf, dflash2=shape is not None)
         extra = 1 if mtp or mtp_layer else 0
@@ -929,13 +934,13 @@ RECOMMENDED = (
     {"key": "nano", "tab": "nano", "model": "Mistral 5 Nano", "label": "Official (MXFP4 experts)",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "variant": None, "size": 63.3e9,
-     "needs": "3 or 4 GPUs of 32 GB, or 2 with --expert-offload 0.25 (text)",
+     "needs": "3 or 4 GPUs of 32 GB; for text also 2 with --expert-offload 0.25 or 1 with --expert-offload 0.8",
      "about": "Mistral's own checkpoint (experts MXFP4, the rest BF16), text and images (images tested on 3 and 4 "
               "GPUs), MTP layer, reasoning effort low, high or max"},
     {"key": "nano-mxfp4", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF MXFP4",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "MXFP4", "size": 53.4e9,
-     "gguf_arch": "nemochonk", "needs": "3 or 4 GPUs of 32 GB",
+     "gguf_arch": "nemochonk", "needs": "3 or 4 GPUs of 32 GB; for text also 2 with --expert-offload 0.25",
      "about": "ggml-org's GGUF MXFP4 (experts MXFP4 as released, the rest Q8_0), text and images (with its vision "
               "projector file), with its MTP file"},
     {"key": "nano-ud-q3", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF UD-Q3_K_XL",
@@ -1105,8 +1110,13 @@ CATALOG_FACTS = Path(__file__).with_name("catalog_facts.json")
 each base model (configs) and, per entry (entries), its base and the bytes that its weights take on the GPUs
 (gpu_size; without it, the size of its files), for a build whose routed experts can stay in host memory the bytes
 of these experts (routed_size), for a build whose default drafter is its MTP layer (Mistral 5 Nano) the GPU bytes
-of that drafter on all GPUs together (mtp_size, measured in engine starts), and the bytes of the n-gram tables that
-stay in host memory (host_table, Qwen4 builds). The Models page computes the GPU columns and the host-memory column
+of that drafter on all GPUs together (mtp_size, measured in engine starts), the bytes of the n-gram tables that
+stay in host memory (host_table, Qwen4 builds), for a build with routed_size whose family keeps prefill banks the
+bytes of the largest layer of each bank array (bank_arrays: memory.bank_layer_bytes), for a GGUF build the bytes
+of its embedding table in host memory (host_embed: memory.gguf_host_embedding_bytes), and for a gpu_size that an
+engine start or a probe measured on one GPU the part of it that the family's loader adds on every GPU (size_growth:
+Family.weight_growth on one GPU), which the rows take out before they split the rest over the GPUs and add the
+growth of each GPU count (memory.weights_per_gpu). The Models page computes the GPU columns and the host-memory column
 of a build that is not on the machine from them, this machine's GPUs and its free host memory, with no request to
 the Hub."""
 
@@ -1126,11 +1136,11 @@ def catalog_drafter(entry: dict, cfg) -> dict:
     the family's DRAFTER_ORDER that the build has (MTP: the catalog fact mtp_size, a drafter in a file of its own, or
     mtp, an MTP layer in the build's weights) or that a recommended drafter of that method gives (with default_with:
     only for the builds that it names), else the first recommended drafter of the model. {} without one, else
-    {"method", "name"} and for MTP "mtp" (bytes) and "mtp_layer", for a DFlash2 or DSpark drafter "shape"
-    (memory.DrafterShape), "per_gpu" (its GPU bytes on one GPU for each count of GPU_COUNTS: memory.drafter_gpu_bytes
-    from its config, with the FP8 copy of the build's head when the build keeps it in FP16: every safetensors build,
-    and the GGUF builds of a family that keeps its head in FP16) and "bytes" (per_gpu on one GPU; the catalog fact
-    gpu_size of the drafter is what engine starts measured on one GPU)."""
+    {"method", "name", "drafts" (memory.draft_tokens)} and for MTP "mtp" (bytes) and "mtp_layer", for a DFlash2 or
+    DSpark drafter "shape" (memory.DrafterShape), "per_gpu" (its GPU bytes on one GPU for each count of GPU_COUNTS:
+    memory.drafter_gpu_bytes from its config, with the FP8 copy of the build's head when the build keeps it in FP16:
+    every safetensors build, and the GGUF builds of a family that keeps its head in FP16) and "bytes" (per_gpu on one
+    GPU; the catalog fact gpu_size of the drafter is what engine starts measured on one GPU)."""
     facts = catalog_facts()
     own = facts["entries"].get(entry["key"]) or {}
     drafters = []
@@ -1144,14 +1154,15 @@ def catalog_drafter(entry: dict, cfg) -> dict:
 
     def chosen(d: dict, method: str, raw: dict) -> dict:
         per_gpu = {n: drafter_gpu_bytes(raw, cfg, n, head) for n in GPU_COUNTS}
+        block = _drafter_block(raw)[1]
         return {"method": method, "name": d["repo"], "shape": DrafterShape.from_config(raw), "per_gpu": per_gpu,
-                "bytes": per_gpu[1]}
+                "bytes": per_gpu[1], "drafts": block - 1 if method == "DFlash2" else block}
 
     for method in DRAFTER_ORDER.get(cfg.text.family, DEFAULT_DRAFTER_ORDER):
         if method == "MTP":
             if own.get("mtp_size") or own.get("mtp"):
                 return {"method": "MTP", "name": "MTP", "mtp": int(own.get("mtp_size") or 0),
-                        "mtp_layer": bool(own.get("mtp"))}
+                        "mtp_layer": bool(own.get("mtp")), "drafts": mtp_tokens_default(cfg.architecture)}
             continue
         for d, kind, raw in drafters:
             if kind == method and (not d.get("default_with") or entry["repo"] in d["default_with"]):
@@ -1166,9 +1177,10 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     drafter names it). A count that does not hold a build with routed_size gets the state "ram" with the first share
     of planner.OFFLOAD_TRIES that fits on the GPUs and in host memory, as count_plans gives it; so does a count whose
     KV cache would be tiny (planner.TINY_KV_TOKENS) when a share gives at least that many tokens. Each count that runs
-    the build has host (bytes) and host_parts: its n-gram tables, its experts in host memory and the smallest prefix
-    cache in host memory (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
-    from ..memory import ngram_mode
+    the build has host (bytes) and host_parts: its n-gram tables, its experts in host memory, the engine's buffers in
+    host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix cache in host memory
+    (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
+    from ..memory import host_memory, ngram_mode
     from .planner import HOST_SPARE, OFFLOAD_TRIES, TINY_KV_TOKENS
 
     facts = catalog_facts()["entries"].get(entry["key"])
@@ -1179,7 +1191,7 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
         cfg = parse_config(raw)
     except (UnsupportedModel, ValueError, KeyError, TypeError):
         return None
-    size = int(facts.get("gpu_size") or entry["size"])
+    size = int(facts.get("gpu_size") or entry["size"]) - int(facts.get("size_growth") or 0)
     gguf = bool(entry.get("variant"))
     chosen = catalog_drafter(entry, cfg)
     mtp, mtp_layer = int(chosen.get("mtp") or 0), bool(chosen.get("mtp_layer"))
@@ -1192,6 +1204,7 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     routed = int(facts.get("routed_size") or 0)
     table = int(facts.get("host_table") or 0)
     in_ram = table if table and ngram_mode(None, table, ram_available or 2**62) == "preload" else 0
+    buffers = host_memory(None, cfg, 0, 8, int(chosen.get("drafts") or 0), int(facts.get("host_embed") or 0)).buffers
     for row in rows:
         n = row["gpus"]
         experts = 0
@@ -1199,11 +1212,11 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
         if routed and (row["state"] == "no" or (plain is not None and plain < TINY_KV_TOKENS)):
             for share in OFFLOAD_TRIES:
                 got = fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf, mtp, drafter,
-                                 mtp_layer).get(n, 0)
+                                 mtp_layer, facts.get("bank_arrays")).get(n, 0)
                 host = int(routed * expert_host_share(cfg, n, share))
-                if ram_available and in_ram + host > ram_available - HOST_SPARE:
+                if ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
                     row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
-                                   f"{(in_ram + host) / 2**30:.0f} GiB of host memory, more than is free")
+                                   f"{(in_ram + host + buffers) / 2**30:.0f} GiB of host memory, more than is free")
                     break
                 if got >= (1024 if plain is None else TINY_KV_TOKENS):
                     experts = host
@@ -1212,7 +1225,7 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
                                (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
                     break
         if row["state"] in ("yes", "tight", "ram"):
-            row["host_parts"] = {"tables": table, "experts": experts,
+            row["host_parts"] = {"tables": table, "experts": experts, "buffers": buffers,
                                  "prefix_cache": host_tier_floor(cfg, n, mtp > 0 or mtp_layer)}
             row["host"] = sum(row["host_parts"].values())
         row["source"] = "catalog"

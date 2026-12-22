@@ -236,6 +236,13 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     def engine_url() -> str | None:
         return sup.settings.url if sup.status.state == "ready" and sup.settings else None
 
+    def machine() -> hardware.Inventory:
+        """hardware.inventory with the process session of the panel's engine, whose GPU memory a new start frees (the
+        engine leads its own session: supervisor)."""
+        if sup.status.state != "cold" and sup.status.pid:
+            return hardware.inventory(engine_session=sup.status.pid)
+        return hardware.inventory()
+
     tele = Telemetry(home, engine_url, engine_pid=lambda: sup.status.pid if sup.status.state != "cold" else None,
                      engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None)
 
@@ -259,10 +266,12 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                         util = sup.settings.gpu_memory_utilization
                         overhead = (int(mem["gpu_total"] * util) - int(mem["reserve"]) - int(mem["budget_min"])
                                     - int(mem["weights"]) - int(mem.get("drafter", 0)))
-                        gpu_bytes = planner.gpu_memory(hardware.inventory(), sup.settings.gpus)
+                        inv = machine()
+                        gpu_bytes = planner.gpu_memory(inv, sup.settings.gpus)
                         profiles.put(sup.settings, gpu_bytes, {
                             "gpu_total": mem["gpu_total"], "weights": mem["weights"], "drafter": mem.get("drafter", 0),
                             "graphs": mem.get("graphs", 0), "overhead": max(0, overhead),
+                            "held": planner.gpu_held(inv, sup.settings.gpus),
                             "reserve": int(mem["reserve"]),
                             "reserve_for": planner.reserve_settings(sup.settings)})
                     seen = st.run
@@ -338,16 +347,16 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.get("/api/inventory")
     async def inventory():
-        return (await asyncio.to_thread(hardware.inventory)).to_dict()
+        return (await asyncio.to_thread(machine)).to_dict()
 
     last_scan: dict = {}
 
     def scan_models() -> list[models.ModelInfo]:
         """models.scan of the added folders and the panel's own model folder, with this machine's GPUs (the
         smallest GPU's memory and the GPU count, for the GPU counts that hold each model)."""
-        gpus = hardware.inventory().gpus
+        gpus = machine().gpus
         dirs = prefs.load()["model_dirs"] + [str(home / "models")]
-        found = models.scan(dirs, min((g.memory_total for g in gpus), default=0), len(gpus))
+        found = models.scan(dirs, hardware.usable_memory(gpus), len(gpus))
         last_scan.update(time=time.monotonic(), dirs=dirs, found=found)
         return found
 
@@ -371,18 +380,18 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.get("/api/catalog")
     async def catalog():
         found = await asyncio.to_thread(recent_scan)
-        inv = await asyncio.to_thread(hardware.inventory)
+        inv = await asyncio.to_thread(machine)
         gpus = inv.gpus
         return {"tabs": list(models.CATALOG_TABS),
                 "entries": await asyncio.to_thread(models.recommended, found, downloads.gguf_dir,
-                                                   min((g.memory_total for g in gpus), default=0), len(gpus),
+                                                   hardware.usable_memory(gpus), len(gpus),
                                                    inv.ram_available)}
 
     @app.post("/api/models/plans")
     async def model_plans(body: dict):
         paths = [str(x) for x in body.get("paths") or []][:64]
         found = {m.path: m for m in await asyncio.to_thread(recent_scan)}
-        inv = await asyncio.to_thread(hardware.inventory)
+        inv = await asyncio.to_thread(machine)
         out = {}
         for path in paths:
             m = found.get(path)
@@ -404,7 +413,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         m = found.get(str(profile.get("model", "")))
         if m is None or m.kind != "target" or not m.ok:
             raise HTTPException(400, "choose a model of this machine that seventy can serve")
-        inv = await asyncio.to_thread(hardware.inventory)
+        inv = await asyncio.to_thread(machine)
         profile = guided.normalize({**profile, "model": m.path}, m.details, len(inv.gpus))
         return await asyncio.to_thread(kept_answer, "guided", profile,
                                        lambda: guided.choices(profile, m.details, inv, profiles, probes))
@@ -458,7 +467,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if "model_dirs" in out:
             prefs.update(model_dirs=out["model_dirs"])
         last_scan.clear()
-        out["disk_free"] = (await asyncio.to_thread(hardware.inventory)).disk_free
+        out["disk_free"] = (await asyncio.to_thread(machine)).disk_free
         return out
 
     @app.get("/api/hub/search")
@@ -485,9 +494,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.post("/api/models/check-folder")
     async def model_check_folder(body: dict):
-        gpus = (await asyncio.to_thread(hardware.inventory)).gpus
+        gpus = (await asyncio.to_thread(machine)).gpus
         return await asyncio.to_thread(models.check_folder, str(body.get("path", "")),
-                                       min((g.memory_total for g in gpus), default=0), len(gpus),
+                                       hardware.usable_memory(gpus), len(gpus),
                                        prefs.load()["model_dirs"] + [str(home / "models")])
 
     @app.post("/api/expert_profile")
@@ -497,9 +506,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.post("/api/models/check")
     async def model_check(body: dict):
-        gpus = (await asyncio.to_thread(hardware.inventory)).gpus
+        gpus = (await asyncio.to_thread(machine)).gpus
         return vars(await asyncio.to_thread(models.check, str(body.get("path", "")),
-                                            min((g.memory_total for g in gpus), default=0), len(gpus)))
+                                            hardware.usable_memory(gpus), len(gpus)))
 
     def hub_access(body: dict) -> tuple[str | None, str | None]:
         return (body.get("endpoint") or download_endpoint(prefs.load()),
@@ -522,8 +531,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             listed = next((v for v in (kept[1].details or {}).get("variants") or () if v["name"] == only), None)
             if listed is None or "arch" in listed:
                 return kept[1]
-        inv = await asyncio.to_thread(hardware.inventory)
-        gpu_bytes = min((g.memory_total for g in inv.gpus), default=0)
+        inv = await asyncio.to_thread(machine)
+        gpu_bytes = hardware.usable_memory(inv.gpus)
         cid = str(body.get("check_id") or "")[:64]
 
         def tell(step: str, done: int, total: int) -> None:
@@ -587,7 +596,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         """The plan of the settings in body; with "ladder": [stream counts], also the KV cache tokens of each count.
         "probe": false starts no probe (a click on the Start page never starts one; POST /api/probe does)."""
         s = settings_from(body)
-        inv = await asyncio.to_thread(hardware.inventory)
+        inv = await asyncio.to_thread(machine)
         steps = [int(n) for n in body.get("ladder") or [] if 0 < int(n) <= 256]
 
         def make():
@@ -612,7 +621,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.post("/api/start")
     async def start(body: dict):
         s = settings_from(body)
-        inv = await asyncio.to_thread(hardware.inventory)
+        inv = await asyncio.to_thread(machine)
         for _ in range(1200):
             if not probes.running:
                 break

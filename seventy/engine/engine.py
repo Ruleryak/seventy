@@ -158,11 +158,13 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger than
     the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take about
     the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the
-    output head of a model with tied embeddings; a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
+    output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the rule
+    of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
     With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
     (memory.expert_host_share; no GPU slots in the layers that the CPU computes, memory.cpu_expert_layers), and each
-    GPU keeps two banks of its host experts for prefill (moe.PrefillStage). An MTP drafter in a separate GGUF file
-    (Family.gguf_mtp_bytes) counts as a drafter."""
+    GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory check counts these experts,
+    the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory, the rule
+    of the panel's figure). An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -177,10 +179,13 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
     if offload > 0:
         table = memory.host_table_bytes(config.model)
+        pinned = memory.host_memory(config.model, cfg, host, getattr(config, "max_num_seqs", 8),
+                                    memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None)))
         free = memory.available_host_memory()
-        if free is not None and host + table > free:
+        if free is not None and pinned.total + table > free:
             raise RuntimeError(f"--expert-offload {offload} keeps about {host / 2**30:.1f} GiB of "
-                               f"experts in host memory (and the model's n-gram tables take {table / 2**30:.1f} GiB), "
+                               f"experts in host memory (and the model's n-gram tables take {table / 2**30:.1f} GiB, "
+                               f"its embedding table and logits buffer {pinned.buffers / 2**30:.1f} GiB), "
                                f"but {free / 2**30:.1f} GiB is available; use a smaller share")
     drafter = bool(config.draft_model and config.draft_model != "mtp")
     own = 0
@@ -190,7 +195,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     mtp_file = families.of(cfg).gguf_mtp_bytes(config.model) if config.draft_model == "mtp" else 0
     need += mtp_file
     drafter = drafter or mtp_file > 0
-    per_gpu = need // len(devices) + memory.tied_head_bytes(cfg, len(devices)) + own
+    per_gpu = memory.weights_per_gpu(cfg, need, len(devices), config.model, config.draft_model == "mtp") + own
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
     if per_gpu + memory.START_MINIMUM > total:
         offloadable = offload < 0.95 and memory.can_offload(cfg, config.model)
