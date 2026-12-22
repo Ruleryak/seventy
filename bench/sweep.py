@@ -1,19 +1,18 @@
 """Measure the decode and prefill speed of a running seventy server and write a results file for bench/report.py.
 
-For each context length, the sweep makes one prompt per stream of the largest cell from Python source code (the
-standard library of the Python that runs this script). It sends each prompt once with max_tokens 1: this is the
-cold prefill (the time to the chunk whose usage count shows the one output token), and the prompt is then in the
-prefix cache. Then, for each number of streams N and each run, it
-sends the first N prompts again with max_tokens 1 (so that all N are in the prefix cache), then all N at the same
-time, and times the output tokens of each request (ignore_eos, thinking on, and the model's own sampling settings: the
-request sets none, so the server takes those of the model's generation_config.json, which /info reports). Run r of
-each cell asks for the task TASKS[r] on the same code and samples with the fixed seed SAMPLE_SEEDS[r] (plus the
-stream's number): with sampling, the text of a run
-sets how many drafts the drafter gets accepted, so runs of different text differ by several percent, and the fixed
-seeds make a sweep run again (and the sweep of the next release, where the code did not change) sample the same text.
-Each run records a hash of the text of its streams (texts) and the server's step counters
-during the run (steps: decode rows without drafts, verify rows, draft tokens proposed and accepted, preemptions), so
-that two sweeps can be compared run by run (bench/report.py --repeat).
+For each context length, the sweep makes one prompt per stream of the largest cell from Python source code (the standard
+library of the Python that runs this script). It sends each prompt once with max_tokens 1: this is the cold prefill (the
+time to the chunk whose usage count shows the one output token), and the prompt is then in the prefix cache. Then, for
+each number of streams N and each run, it sends the first N prompts again with max_tokens 1 (so that all N are in the
+prefix cache), then all N at the same time, and times the output tokens of each request (ignore_eos, thinking on, and
+the model's own sampling settings: the request sets none, so the server takes those of the model's
+generation_config.json, which /info reports). Run r of each cell asks for the task TASKS[r] on the same code and samples
+with the fixed seed SAMPLE_SEEDS[r] (plus the stream's number): with sampling, the text of a run sets how many drafts
+the drafter gets accepted, so runs of different text differ by several percent, and the fixed seeds make a sweep run
+again (and the sweep of the next release, where the code did not change) sample the same text.
+Each run records a hash of the text of its streams (texts) and the server's step counters during the run (steps: decode
+rows without drafts, verify rows, draft tokens proposed and accepted, preemptions), so that two sweeps can be compared
+run by run (bench/report.py --repeat).
 Per stream is the output rate of one request from its first to its last token; total is the output rate of all
 requests together while all of them run. A run whose streams do not all run at the same time has no total; the sweep
 says so. The sweep counts tokens exactly: each request asks for usage counts in every stream chunk (stream_options
