@@ -314,6 +314,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                 weights += families.of(cfg).gguf_mtp_bytes(s.model) // tp
             else:
                 weights -= memory.mtp_layer_bytes(cfg, s.model) // tp
+            weights += families.of(cfg).weight_growth(cfg, s.model, tp, mtp)
         if s.draft_model and not mtp:
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
                                                 memory.head_in_fp16(cfg, s.model, s.dense_q8))

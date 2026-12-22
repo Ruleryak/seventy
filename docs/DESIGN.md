@@ -398,15 +398,19 @@ The planner and the engine use one memory model. Per GPU:
 
 `weights (shard) + workspace + CUDA graph pools + per-request state x requests + KV bytes per token x tokens`
 
-- Weights: what the probe measures (above). Without a probe, the checkpoint files divided over the GPUs; with
-  tied embeddings (`tie_word_embeddings`), the engine also keeps its own FP16 copy of the output head (the rank's
-  vocab rows), which the files do not hold. The file sizes can be far from the GPU memory: Flash-Next on 4 GPUs
-  takes 19.2 GiB per GPU, not the 17.1 GiB of its files, because its hyper-connections, router, indexer and MTP
-  layer are on every GPU, its attention keeps the query weights in FP16, and the checkpoint compresses the
-  NVFP4 scales of its experts.
+- Weights: what the probe measures (above). Without a probe, the checkpoint files divided over the GPUs, with the
+  formats that the engine keeps in another size (`memory.fp8_growth`: block-scaled FP8 and stacked MXFP8 in FP16,
+  Mistral's BF16 weights with FP8 scales in FP8, an FP32 factor per row of each NVFP4 or MXFP4 expert), and the
+  family's copies (`Family.weight_growth`: parts that every GPU holds in full, such as Qwen's routers, indexers,
+  hyper-connections and the query rows of shared KV heads; second copies in another layout, such as the FP16 router
+  copy of the decode product; with the MTP drafter, Nano's NVFP4 copy of the head). With tied embeddings
+  (`tie_word_embeddings`), the engine also keeps its own FP16 copy of the output head (the rank's vocab rows).
+  Qwen4-35B-A3B NVFP4: the estimate is within 0.2 % of the measured weights on 1, 2 and 4 GPUs (24.88, 12.88 and
+  6.98 GB on rank 0; the files over the GPUs give 24.68, 12.34 and 6.17 GB).
 - Experts in host memory (`--expert-offload`, `memory.offload_split`): the GPUs keep the experts that stay, the
   expert slots, and the two prefill banks of `moe.PrefillStage`. Each bank array is as large as that array of the
-  largest layer (`memory.prefill_bank_bytes`), not of the average layer. Host memory keeps the moved experts. The
+  largest layer (`memory.prefill_bank_bytes`), not of the average layer. Host memory keeps the moved experts:
+  `round(experts per GPU x share)` of them; the MTP layer's experts and the row factors stay on the GPUs. The
   estimate and the loader use one rule for the experts that move: in Inkling 2 GGUF builds, NVFP4 and all block
   types move and float experts stay (`families.inkling2.gguf_expert_offloads`).
 - Drafter: a DFlash2 or DSpark drafter takes `memory.drafter_gpu_bytes` on each GPU, not its file size: its
@@ -436,7 +440,11 @@ The planner and the engine use one memory model. Per GPU:
   activation reserve (`--activation-reserve`). Before a first start, `memory.activation_estimate` gives it: shared
   terms, the family's buffers (`Family.activation_bytes`, for example the tiled GGUF expert kernel's pair buffers,
   `memory.moe_gguf_pair_bytes`), or the family's model of its largest layer when that is more
-  (`Family.layer_peak_bytes`: Qwen4-Exp on one GPU peaks in a Gated DeltaNet layer).
+  (`Family.layer_peak_bytes`: Qwen4-Exp on one GPU peaks in a Gated DeltaNet layer, on more GPUs in the n-gram
+  embedding layer, which runs all rows of the step in FP32 while the streams are split by rows), and the family's
+  CUDA graphs (`Family.graph_bytes`: a quarter GiB by default; Qwen less without a DFlash2 or DSpark drafter and on
+  more GPUs, Inkling 2 Mini 192 MiB). Qwen4-35B-A3B NVFP4 with its DFlash2 drafter: 2.25 / 2.38 / 2.06 GiB estimated,
+  2.22 to 2.24 / 2.36 / 2.05 GiB measured on 1 / 2 / 4 GPUs.
 - Prefix-cache entries (`memory.prefix_entries`): by default 3 states per stream. With the host tier, the default
   goes down to 1 per stream when 3 per stream would take more than a tenth of the memory for the KV cache and the
   states. Without it, the default stays 3 per stream when they leave room for the smallest KV cache (1,024 tokens, or
@@ -499,8 +507,9 @@ The planner and the engine use one memory model. Per GPU:
   count comes from the GGUF file. From an MTP file, the loader uses only the layer; the drafter uses the main file's
   embedding and output head. The PLE table stays in its blocks in pinned host memory (`seventy_gguf_gather`).
 - YaRN (`seventy/rope.py`): rope parameters from the config, or `--yarn-factor`.
-- Experts in host memory: 8 GPU slots per layer and GPU (16 for Qwen, Inkling 2, MiniCPM5 and Mistral 5 Nano:
-  `Family.expert_pool`; `SEVENTY_EXPERT_POOL` sets it; for each run per token in layers that run more than once,
+- Experts in host memory: 8 GPU slots per layer and GPU (16 for Qwen4-35B-A3B, Qwen3.6-35B-A3B, Inkling 2, MiniCPM5
+  and Mistral 5 Nano: `Family.model_expert_pool`; Flash-Next keeps 8, not measured; `SEVENTY_EXPERT_POOL` sets it; for
+  each run per token in layers that run more than once,
   `Family.expert_visits`) take turns holding the experts in host memory. The plan kernel of
   each decode step gives such an expert the least recently used slot that the step does not use, and copies it in
   the same kernel (one block of 1,024 threads: 9.5 GB/s, 0.47 ms for an expert of Inkling 2 Mini; a copy over all
@@ -613,13 +622,15 @@ The planner and the engine use one memory model. Per GPU:
 - MTP (`seventy/model/nemochonk_mtp.py`): one layer (sparse attention with its own caches and a latent MoE) drafts 3
   tokens per step. The drafts read an NVFP4 copy of the output head shard (`draft_head`); the target's head verifies
   them.
-- GGUF (`seventy/gguf_nemochonk.py`): reads the model file and `mtp-*.gguf` under the names of the checkpoint and
-  undoes llama.cpp's converter (the sublayer pattern from the head counts and FFN sizes, the Gated DeltaProduct rows
-  and convolution taps in head-major order, the gates from their stored sigmoids, A_log from -exp(A_log), MXFP4
-  nibbles). The Q8_0 mixer projections and shared experts keep their blocks and run on the FP8 block kernel
-  (`latent_moe.gguf_q8_weight`, `csrc/fp8_block.cu`); other GGUF types run on the GGUF kernels of `Linear`. Only
-  one-file builds with MXFP4 experts are read (ggml-org's MXFP4 build); the reader refuses split files and other
-  expert formats, and the panel's Hub check marks those builds as refused (`models.nano_gguf_refused`).
+- GGUF (`seventy/gguf_nemochonk.py`): reads the model files (one file or split files) and the MTP layer (the last
+  block of the model file, or `mtp-*.gguf`) under the names of the checkpoint and undoes llama.cpp's converter (the
+  sublayer pattern from the head counts and FFN sizes, the Gated DeltaProduct rows and convolution taps in head-major
+  order, the gates from their stored sigmoids, A_log from -exp(A_log), MXFP4 nibbles). DwarfStar's `mistral5` files
+  keep the checkpoint's layout and are only renamed. MXFP4 experts become the checkpoint's NVFP4 stacks; experts of
+  other types (unsloth's UD builds, K-quants, i-quants: a type per block and projection) stay in their blocks for the
+  exact GGUF expert kernels (`latent_moe.gguf_expert_kinds`). The Q8_0 mixer projections and shared experts keep
+  their blocks and run on the FP8 block kernel (`latent_moe.gguf_q8_weight`, `csrc/fp8_block.cu`); other GGUF types
+  run on the GGUF kernels of `Linear`.
 - API: `seventy/api/mistral_chat.py` and `seventy/api/tekken.py` encode chats as `mistral_common` does (Tekken
   tokenizer, `[MODEL_SETTINGS]` with `reasoning_effort`), and parse the replies (thinking, tool calls). The levels
   and the default come from `tekken.json` (`low`, `high`, `max`; default `high`). The default sampling is the

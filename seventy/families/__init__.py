@@ -341,6 +341,11 @@ class Family:
     """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
     --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""
 
+    def model_expert_pool(self, cfg) -> int:
+        """The expert cache slots per MoE layer and GPU of one of the family's models (memory.expert_pool):
+        expert_pool by default."""
+        return self.expert_pool
+
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
         (memory.routed_expert_bytes leaves them out): none by default."""
@@ -396,6 +401,15 @@ class Family:
         0 by default."""
         return 0
 
+    graph_reserve: int = 256 << 20
+    """The CUDA graphs' memory in the reserve estimate before a start measures it (memory.activation_estimate):
+    a quarter GiB by default, the most that starts of most families measured."""
+
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+        """The CUDA graphs' memory on each of tp GPUs in the reserve estimate (memory.activation_estimate); captures:
+        the prompt steps capture features for a DFlash2 or DSpark drafter. graph_reserve by default."""
+        return self.graph_reserve
+
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1) -> int:
         """The memory of the largest layer of a prompt step of rows tokens on one GPU of tp, all of its tensors
         together, where the family models it: memory.activation_estimate keeps the larger of it and the shared
@@ -427,6 +441,13 @@ class Family:
         """GPU bytes on all GPUs together of an MTP layer inside the model files of a GGUF folder, which
         memory.checkpoint_bytes counts and the engine loads only with the MTP drafter (memory.mtp_layer_bytes); 0 by
         default."""
+        return 0
+
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+        """GPU bytes on each of tp GPUs that the family's loader keeps beyond its share of memory.checkpoint_bytes
+        (the files' bytes over tp, with the format terms of memory.fp8_growth): copies that every GPU holds, second
+        copies in another layout, and with mtp the MTP drafter's own copies. The plan adds them until a probe or a
+        start measures the weights; 0 by default."""
         return 0
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:

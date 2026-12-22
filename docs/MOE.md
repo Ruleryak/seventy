@@ -29,7 +29,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | routed experts in block-scaled FP8, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; the GPUs keep the experts in FP16, so it needs the GPU memory of the BF16 checkpoint |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | ModelOpt: routed experts NVFP4, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; 26.4 GB on the GPUs: one 32 GB GPU (455,000 KV tokens without a drafter, 606,000 with `--dense-q8`), or 2 or more |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-Dflash2` | DFlash2 drafter (BF16, 0.8 GB) for the Qwen4-35B-A3B checkpoints |
-| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF with the MTP layer in the model file (seventy reads it there, not from the separate MTP file); 39.2 GB with the MTP and vision projector files, of which the n-gram table (11.5 GB) is in host memory; one 32 GB GPU, or 2 or more |
+| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF with the MTP layer in the model file; 37.2 GB with the vision projector file, of which the n-gram table (11.5 GB) is in host memory; one 32 GB GPU, or 2 or more |
 | Qwen3.6-35B-A3B | `nvidia/Qwen3.6-35B-A3B-NVFP4` | ModelOpt: routed and shared experts and the output head NVFP4, attention and Gated DeltaNet FP8, the MTP layer BF16; 23.5 GB |
 | Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF with the MTP layer in the file |
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | GGUF with the MTP layer in the file; 21.7 GB |
@@ -93,7 +93,7 @@ With `mapped` or `stream`, keep the model on a local disk. A network disk makes 
 
 ### The GGUF model of Qwen4-35B-A3B without the panel
 
-Make the model folder (`./qwen4-gguf/UD-Q4_K_XL`, 39.2 GB):
+Make the model folder (`./qwen4-gguf/UD-Q4_K_XL`, 37.2 GB; the model files hold the MTP layer):
 
 1. Download the UD-Q4_K_XL files (36.2 GB) into the `UD-Q4_K_XL` folder:
 
@@ -101,12 +101,10 @@ Make the model folder (`./qwen4-gguf/UD-Q4_K_XL`, 39.2 GB):
    ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir ./qwen4-gguf
    ```
 
-2. Download the vision projector file (0.9 GB) and the MTP file (2.0 GB, into the `MTP` subfolder) into the same
-   folder:
+2. Download the vision projector file (0.9 GB) into the same folder:
 
    ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-     --local-dir ./qwen4-gguf/UD-Q4_K_XL
+   ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir ./qwen4-gguf/UD-Q4_K_XL
    ```
 
 3. Download the configuration, the chat encoding, the tokenizer and the image settings of the Hugging Face model
@@ -647,9 +645,9 @@ on the GPUs.
   faster than no drafter (8 slots, 0.5: 38.7, 50.6 and 58.7 tokens per second). A prompt of 8,192 tokens takes 2.1,
   2.1 and 2.25 s at 0, 0.5 and 0.9.
 - Each MoE layer keeps 16 GPU slots per GPU in which the experts in host memory take turns (`SEVENTY_EXPERT_POOL`
-  sets the count). The slots come out of the experts that stay on the GPUs. Tokens per second with 8 and 16 slots, no
-  drafter (engine step times, 4 chat prompts, temperature 1, 256 tokens per request; the same replies with 8 and 16
-  slots):
+  sets the count). Flash-Next and the Flash-Next Coder keep 8: 16 is not measured for them. The slots come out of the
+  experts that stay on the GPUs. Tokens per second with 8 and 16 slots, no drafter (engine step times, 4 chat
+  prompts, temperature 1, 256 tokens per request; the same replies with 8 and 16 slots):
 
   | Model | GPUs | `--expert-offload` | slots | 1 stream | 4 streams | 8 streams |
   |---|---:|---:|---:|---:|---:|---:|
@@ -661,6 +659,8 @@ on the GPUs.
   | Qwen4-35B-A3B (RadixArk NVFP4) | 1 | 0.5 | 16 | 44.3 | 53.1 | 59.8 |
   | Qwen4-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 8 | 38.6 | 37.3 | 44.0 |
   | Qwen4-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 43.2 | 40.9 | 46.1 |
+  | Qwen3.6-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 8 | 41.1 | 42.9 | 50.5 |
+  | Qwen3.6-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 48.1 | 50.7 | 56.7 |
 
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
   have built-in profiles.

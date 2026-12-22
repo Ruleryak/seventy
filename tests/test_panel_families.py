@@ -275,7 +275,8 @@ def test_plans_of_the_new_families(cache, tmp_path):
 
 def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
     """The MXFP4 routed experts of Nano's checkpoint (layers.N.experts.E.*, Mistral's names) can stay in host memory:
-    the model check offers it, the estimate moves the offloaded share of the experts off the GPUs, the plan takes
+    the model check offers it, the estimate moves the offloaded share of the experts off the GPUs (47.9 GB of experts:
+    the MTP layer's 1.7 GB stay on the GPU, as in ggml-org's MXFP4 build), the plan takes
     it, and the Models page offers 2 GPUs with a share of the experts in host memory. Each layer keeps 16 expert cache
     slots (Family.expert_pool): on 3 GPUs decode was 16 to 37 % faster than with 8 at a quarter and a half of the
     experts in host memory, with the same tokens (est202 runs pool-nano3-*)."""
@@ -284,7 +285,7 @@ def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
     assert memory.expert_pool(cfg) == families.of(cfg).expert_pool == 16
     assert models.check(nano).details["offload"] is True
     routed = memory.routed_expert_bytes(nano)
-    assert 49e9 < routed < 50.5e9
+    assert 47.5e9 < routed < 48.5e9
     total, host = memory.offload_split(nano, cfg, 3, 0.25)
     assert total < memory.checkpoint_bytes(nano) - 0.2 * routed and host > 0.25 * routed
     plan = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2], expert_offload=0.25), fake_inventory())
@@ -333,7 +334,7 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
         monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(cpu, moe, ("Q4_K",)))
         cpu_path = planner.plan(one, inv)
         on_cpu = memory.routed_expert_bytes(nano, only=cpu)
-        assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] and 0 < on_cpu < routed
+        assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] and 0 < on_cpu <= routed
         assert cpu_path["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu + on_cpu * hosted / per_gpu)
     two = planner.plan(Settings(model=str(nano), gpus=[0, 1], expert_offload=0.5, expert_compute="cpu"), inv)
     assert two["errors"] == ["the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes "
@@ -611,28 +612,47 @@ def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
     assert measured - 0.1 <= reserve <= measured + 0.3
 
 
-@pytest.mark.parametrize("key, dflash2, gguf, prompt, reserve", [
-    ("qwen4-35b-a3b-nvfp4", True, False, 1_549_244_928, 2_386_008_576),
-    ("qwen4-35b-a3b", False, True, 1_857_612_288, 2_585_324_032)])
-def test_the_qwen4_estimate_holds_its_measured_reserve_on_one_gpu(key, dflash2, gguf, prompt, reserve):
-    """Before a first start, the activation reserve of Qwen4-35B-A3B on one GPU holds what engine starts measured
-    (est202, 12-21; loose202's starts measured the same prompt steps): RadixArk's NVFP4 build with its DFlash2 drafter
-    peaks in the first Gated DeltaNet layer (Family.layer_peak_bytes: within 1 % of the measured prompt step), and
-    unsloth's UD-Q4_K_XL build with its MTP file in the MTP layer's GGUF experts (memory.moe_gguf_pair_bytes: 512 +
-    128 + 64 MiB, as the allocations show). The reserve is within 0.05 GiB below and 0.2 GiB above (the estimate's
-    CUDA graphs take a quarter GiB, the starts 0.12 and 0.22). With experts in host memory, 16 expert cache slots
-    per layer (Family.expert_pool): both builds decoded 5 to 21 % faster than with 8 at 0.5 on one GPU, with the same
-    tokens (est202 runs pool-qwen4*)."""
+@pytest.mark.parametrize("key, dflash2, gguf, tp, prompt, reserve", [
+    ("qwen4-35b-a3b-nvfp4", True, False, 1, 1_549_244_928, 2_386_008_576),
+    ("qwen4-35b-a3b", False, True, 1, 1_857_612_288, 2_585_324_032),
+    ("qwen4-35b-a3b-nvfp4", True, False, 2, 1_782_097_920, 2_534_975_488),
+    ("qwen4-35b-a3b-nvfp4", True, False, 4, 1_496_852_480, 2_205_689_856),
+    ("qwen4-35b-a3b", False, True, 2, 1_782_098_432, 2_465_769_984),
+    ("qwen4-35b-a3b", False, True, 4, 1_496_852_992, 2_182_621_696)])
+def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, prompt, reserve):
+    """Before a first start, the activation reserve of Qwen4-35B-A3B holds what engine starts measured, and at most
+    0.1 GiB more: on one GPU (est202, 12-21; loose202's starts measured the same prompt steps) RadixArk's NVFP4 build
+    with its DFlash2 drafter peaks in the first Gated DeltaNet layer (Family.layer_peak_bytes: within 1 % of the
+    measured prompt step), and unsloth's UD-Q4_K_XL build with the MTP layer in the MTP layer's GGUF experts
+    (memory.moe_gguf_pair_bytes: 512 + 128 + 64 MiB, as the allocations show); on 2 and 4 GPUs (close202) both peak
+    in the n-gram embedding layer (qwen.ple_layer_peak_bytes: within 1 % of rank 0's peak), and the CUDA graphs take
+    less (Family.graph_bytes). Before close202 the estimate on 2 and 4 GPUs was 0.3 GiB short (NVFP4: 2.03 GiB for
+    2.36 and 2.05 measured). With experts in host memory, 16 expert cache slots per layer (Family.expert_pool): both
+    builds decoded 5 to 21 % faster than with 8 at 0.5 on one GPU, with the same tokens (est202 runs pool-qwen4*)."""
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
     assert memory.expert_pool(cfg) == 16
-    if dflash2:
-        assert abs(families.of(cfg).layer_peak_bytes(cfg, 8192, 1) - prompt) < 0.01 * prompt
-        assert families.of(cfg).layer_peak_bytes(cfg, 8192, 2) == 0
+    peak = families.of(cfg).layer_peak_bytes(cfg, 8192, tp)
+    if tp > 1 or dflash2:
+        assert abs(peak - prompt) < 0.01 * prompt
     else:
         assert memory.moe_gguf_pair_bytes(cfg, 8192, 1) == (512 + 128 + 64) << 20
-    estimate = memory.activation_estimate(cfg, 1, 8192, dflash2=dflash2, gguf=gguf)
-    assert reserve - 0.05 * 2**30 <= estimate <= reserve + 0.2 * 2**30
+    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=dflash2, gguf=gguf)
+    assert reserve <= estimate <= reserve + 0.1 * 2**30
+
+
+@pytest.mark.parametrize("key, slots", [("35b-a3b", 16), ("35b-a3b-q4", 16), ("qwen4-35b-a3b", 16),
+                                        ("flash-next", 8), ("flash-next-coder", 8)])
+def test_qwen_models_keep_the_expert_slots_that_were_measured(key, slots, monkeypatch):
+    """With experts in host memory, the Qwen models that route the top 8 of 256 experts keep 16 GPU slots per layer
+    (Family.model_expert_pool): Qwen3.6-35B-A3B (unsloth's UD-Q4_K_XL, one GPU, --expert-offload 0.5, no drafter)
+    decoded 41.1 / 42.9 / 50.5 tok/s at 1 / 4 / 8 streams with 8 slots and 48.1 / 50.7 / 56.7 with 16, the same in
+    both rounds of 8 / 16 / 8 / 16, with the same tokens and log probabilities (close202 runs pool-q36-*); Qwen4-35B-A3B
+    as in est202. Flash-Next and its Coder build (top 10) keep 8: 16 is not measured for them."""
+    monkeypatch.delenv("SEVENTY_EXPERT_POOL", raising=False)
+    facts = models.catalog_facts()
+    cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
+    assert memory.expert_pool(cfg) == slots
 
 
 @pytest.mark.parametrize("tp, gguf, reserve", [(1, False, 2_501_618_176), (1, True, 2_628_211_200),
@@ -915,33 +935,39 @@ def folder(env: str, repo: str | None = None) -> Path:
     return snapshot(repo)
 
 
-@pytest.mark.parametrize("model, drafter, gpus, engine_tokens, low, high", [
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 1, (103_344,), 0.97,
-     1.02),
-    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 2, (1_665_024,), 0.97,
-     1.02),
-    ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 1, (296_752, 306_432), 0.97, 1.08),
-    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 1, (300_080, 309_568), 0.9, 1.02),
+@pytest.mark.parametrize("model, drafter, gpus, offload, engine_tokens", [
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 1, 0.0, (103_344,)),
+    ((INKLING, "SEVENTY_TEST_INKLING_MODEL"), (INKLING_DFLASH2, "SEVENTY_TEST_INKLING_DFLASH2"), 2, 0.0, (1_665_024,)),
+    ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 1, 0.0, (306_432, 308_320)),
+    ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 2, 0.0, (2_636_176,)),
+    ((None, "SEVENTY_TEST_QWEN4_NVFP4"), (None, "SEVENTY_TEST_QWEN4_DFLASH2"), 4, 0.0, (6_844_336,)),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 1, 0.0, (300_080,)),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 2, 0.0, (2_428_912,)),
+    ((None, "SEVENTY_TEST_QWEN4_GGUF"), "mtp", 4, 0.0, (6_272_896,)),
+    ((NANO, "SEVENTY_TEST_NANO_MODEL"), "mtp", 1, 0.8, (839_392,)),
 ])
-def test_a_first_plan_with_the_default_drafter_is_close_to_the_engine(model, drafter, gpus, engine_tokens, low, high,
+def test_a_first_plan_with_the_default_drafter_is_close_to_the_engine(model, drafter, gpus, offload, engine_tokens,
                                                                        tmp_path):
     """The first plan (no start, no probe: the estimate of the files) against the KV tokens of engine starts with the
-    default drafter and the default settings on this machine (NVML: 32 GiB per GPU): Inkling 2 Mini with incoai's
-    DFlash2 drafter on one GPU (loose202) and two (est202), RadixArk's Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and
-    unsloth's UD-Q4_K_XL with the MTP layer inside its model file on one GPU (loose202 and est202; the two starts
-    differ by the allocator's cached free blocks). The drafter counts as the engine loads it
-    (memory.drafter_gpu_bytes), and the reserve holds the measured prompt steps (Qwen4: Family.layer_peak_bytes,
-    memory.moe_gguf_pair_bytes). Before this, the plans were 9 % (Inkling) and 19 % (Qwen4 NVFP4) above the engine.
-    Qwen4 NVFP4 stays up to 8 % above: its weights take 0.18 GiB more than its files (the experts' FP32 row factors
-    and FP32 routers), which the probe measures; the Qwen4 GGUF reserve counts a quarter GiB of CUDA graphs where its
-    starts took 0.12."""
+    default drafter and the default settings on this machine (NVML: 32 GiB per GPU): at most 2 % more tokens than any
+    start, and at most 5 % fewer. Starts: Inkling 2 Mini with incoai's DFlash2 drafter on one GPU (loose202) and two
+    (est202); RadixArk's Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the MTP layer
+    inside its model file on 1, 2 and 4 GPUs (loose202, est202, close202); Mistral 5 Nano's checkpoint with its MTP
+    layer on one GPU with 80 % of the experts in host memory (est202). The weights count the formats that the engine
+    keeps in another size (memory.fp8_growth) and the family's copies (Family.weight_growth), the drafter counts as the
+    engine loads it (memory.drafter_gpu_bytes), and the reserve holds the measured prompt steps (Qwen4:
+    Family.layer_peak_bytes, memory.moe_gguf_pair_bytes) and the family's CUDA graphs (Family.graph_bytes). What stays
+    is the overhead guess (planner.OVERHEAD_GUESS_DRAFTER: starts measured 0.84 to 1.21 GiB on one GPU). GPU 0 of this
+    machine holds 0.12 GiB at idle with no process listed: its 1-GPU starts get 2 to 3 % fewer tokens (Qwen4 NVFP4
+    296,752, Nano 822,288, UD-IQ2_XXS 537,696; the 2- and 4-GPU starts include it). Before close202 the plans were
+    +7.5 % (Qwen4 NVFP4), +5.5 / +4.1 % (2 / 4 GPUs) and +14 % (Nano) from the engine."""
     target = folder(model[1], model[0])
     draft = drafter if drafter == "mtp" else str(folder(drafter[1], drafter[0]))
     inv = fake_inventory(mem=34359738368)
-    p = planner.plan(Settings(model=str(target), gpus=list(range(gpus)), draft_model=draft), inv,
-                     planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    p = planner.plan(Settings(model=str(target), gpus=list(range(gpus)), draft_model=draft, expert_offload=offload),
+                     inv, planner.Profiles(tmp_path), planner.Probes(tmp_path))
     assert p["errors"] == [] and p["weights_source"] == "estimate"
-    assert low * max(engine_tokens) <= p["kv_tokens"] <= high * min(engine_tokens), p["kv_tokens"]
+    assert 0.95 * min(engine_tokens) <= p["kv_tokens"] <= 1.02 * min(engine_tokens), p["kv_tokens"]
 
 
 def test_the_inkling_estimate_without_a_probe_counts_its_mxfp8_experts_in_fp16(tmp_path):
@@ -1031,7 +1057,8 @@ def test_a_plan_without_the_mtp_drafter_leaves_out_the_mtp_layer(cache):
     """The engine loads the MTP layer of a safetensors checkpoint only with --draft-model mtp: a plan with another
     drafter or none leaves its bytes out (memory.mtp_layer_bytes, the family's mtp_prefixes; RadixArk's Qwen4 NVFP4
     with its DFlash2 drafter: the engine's weights 24.88 GB, the checkpoint 26.40 GB of which the MTP layer is
-    1.72 GB)."""
+    1.72 GB). With the MTP drafter the plan also counts the drafter's own copies (Family.weight_growth: Nano's NVFP4
+    copy of the output head shard and the MTP layer's router)."""
     nano = skeleton(NANO, cache)
     cfg = load_config(nano)
     layer = memory.mtp_layer_bytes(cfg, nano)
@@ -1039,7 +1066,8 @@ def test_a_plan_without_the_mtp_drafter_leaves_out_the_mtp_layer(cache):
     inv = fake_inventory()
     with_mtp = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3], draft_model="mtp"), inv)
     plain = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2, 3]), inv)
-    assert with_mtp["weights"] - plain["weights"] == layer // 4
+    own = families.of(cfg).weight_growth(cfg, nano, 4, True) - families.of(cfg).weight_growth(cfg, nano, 4, False)
+    assert own > 0 and with_mtp["weights"] - plain["weights"] == layer // 4 + own
 
 
 def test_the_overhead_guess_counts_the_drafter_and_nanos_selection_workspace(cache):
