@@ -341,6 +341,11 @@ class Family:
     """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
     --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""
 
+    def model_expert_pool(self, cfg) -> int:
+        """The expert cache slots per MoE layer and GPU of one of the family's models (memory.expert_pool):
+        expert_pool by default."""
+        return self.expert_pool
+
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
         (memory.routed_expert_bytes leaves them out): none by default."""

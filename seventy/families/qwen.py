@@ -32,14 +32,21 @@ class QwenFamily(Family):
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
                           "qwen4exp": "Qwen4ExpForConditionalGeneration"}
     expert_pool = 16
-    """16 expert cache slots per layer and GPU (8 by default) for the mixture-of-experts models (top 8 of 256 experts
-    for Qwen4-35B-A3B and Qwen3.6-35B-A3B, top 10 of 512 for Flash-Next). Qwen4-35B-A3B on one GPU with
-    --expert-offload 0.5, decode at 1 / 4 / 8 streams, 8 -> 16 slots: RadixArk's NVFP4 37.5 / 43.8 / 52.3 -> 44.3 /
-    53.1 / 59.8 tok/s, unsloth's UD-Q4_K_XL 38.6 / 37.3 / 44.0 -> 43.2 / 40.9 / 46.1 (the same tokens and log
-    probabilities). The slots come out of the experts that stay on the GPU: the same GPU memory."""
+    """16 expert cache slots per layer and GPU (8 by default) for the mixture-of-experts models that route the top 8 of
+    256 experts (Qwen4-35B-A3B, Qwen3.6-35B-A3B; model_expert_pool). Qwen4-35B-A3B on one GPU with --expert-offload
+    0.5, decode at 1 / 4 / 8 streams, 8 -> 16 slots: RadixArk's NVFP4 37.5 / 43.8 / 52.3 -> 44.3 / 53.1 / 59.8
+    tok/s, unsloth's UD-Q4_K_XL 38.6 / 37.3 / 44.0 -> 43.2 / 40.9 / 46.1; Qwen3.6-35B-A3B UD-Q4_K_XL (unsloth) 41.1 /
+    42.9 / 50.5 -> 48.1 / 50.7 / 56.7 (close202, two rounds each); the same tokens and log probabilities. The slots
+    come out of the experts that stay on the GPU: the same GPU memory."""
     gguf_fp16_names = ("hc_",)
     """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16
     (unsloth's Qwen4-35B-A3B UD-Q4_K_XL stores 356 M of their values in Q8_0 and Q5_K: 0.32 GB more on the GPU)."""
+
+    def model_expert_pool(self, cfg) -> int:
+        """Family.model_expert_pool: expert_pool for the measured router shape (top 8 of 256 experts); 8 for the others
+        (Flash-Next and its Coder build route the top 10: not measured)."""
+        t = cfg.text
+        return self.expert_pool if (t.num_experts, t.experts_per_token) == (256, 8) else 8
 
     @property
     def architectures(self) -> tuple[str, ...]:

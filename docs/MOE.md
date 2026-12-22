@@ -637,9 +637,9 @@ on the GPUs.
   faster than no drafter (8 slots, 0.5: 38.7, 50.6 and 58.7 tokens per second). A prompt of 8,192 tokens takes 2.1,
   2.1 and 2.25 s at 0, 0.5 and 0.9.
 - Each MoE layer keeps 16 GPU slots per GPU in which the experts in host memory take turns (`SEVENTY_EXPERT_POOL`
-  sets the count). The slots come out of the experts that stay on the GPUs. Tokens per second with 8 and 16 slots, no
-  drafter (engine step times, 4 chat prompts, temperature 1, 256 tokens per request; the same replies with 8 and 16
-  slots):
+  sets the count). Flash-Next and the Flash-Next Coder keep 8: 16 is not measured for them. The slots come out of the
+  experts that stay on the GPUs. Tokens per second with 8 and 16 slots, no drafter (engine step times, 4 chat
+  prompts, temperature 1, 256 tokens per request; the same replies with 8 and 16 slots):
 
   | Model | GPUs | `--expert-offload` | slots | 1 stream | 4 streams | 8 streams |
   |---|---:|---:|---:|---:|---:|---:|
@@ -651,6 +651,8 @@ on the GPUs.
   | Qwen4-35B-A3B (RadixArk NVFP4) | 1 | 0.5 | 16 | 44.3 | 53.1 | 59.8 |
   | Qwen4-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 8 | 38.6 | 37.3 | 44.0 |
   | Qwen4-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 43.2 | 40.9 | 46.1 |
+  | Qwen3.6-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 8 | 41.1 | 42.9 | 50.5 |
+  | Qwen3.6-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 48.1 | 50.7 | 56.7 |
 
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
   have built-in profiles.

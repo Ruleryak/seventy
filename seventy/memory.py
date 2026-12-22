@@ -942,15 +942,15 @@ def expert_factor_bytes_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) ->
 
 def expert_pool(cfg: ModelConfig | None = None) -> int:
     """GPU slots per MoE layer and GPU for offloaded experts (the expert cache, seventy/model/moe.py), out of the GPU
-    share of --expert-offload: SEVENTY_EXPERT_POOL, else the family's default (families.Family.expert_pool; 8 without
-    cfg)."""
+    share of --expert-offload: SEVENTY_EXPERT_POOL, else the model's count in its family
+    (families.Family.model_expert_pool; 8 without cfg)."""
     if os.environ.get("SEVENTY_EXPERT_POOL"):
         return int(os.environ["SEVENTY_EXPERT_POOL"])
     if cfg is None:
         return 8
     from . import families
 
-    return families.of(cfg).expert_pool
+    return families.of(cfg).model_expert_pool(cfg)
 
 
 def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | None = None) -> float:
