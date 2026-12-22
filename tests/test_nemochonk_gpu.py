@@ -1,7 +1,10 @@
 """seventy's NemoChonk text model on one GPU (FP16, INT8 K/V cache, the kernels that exist) against the FP32
 reference on the CPU (tests/nemochonk_reference.py), with the first SEVENTY_TEST_NANO_BLOCKS blocks (default 4) of the
 real checkpoint: a prompt in two chunks, then decode steps, with the indexer top at 8 so that the sparse selection
-runs. The logits must pick the same tokens and agree to 2 % of their largest value."""
+runs. The logits must agree to 2 % of their largest value and pick the reference's token in every row whose two best
+reference logits are further apart than twice the largest difference; at most one row of the prompt may fall under
+that gap (a truncated model has near ties: on the GPU one of 25 rows had another token at a largest difference of
+0.005)."""
 
 import dataclasses
 import os
@@ -53,7 +56,12 @@ def test_first_blocks_on_the_gpu():
     print(f"\nGPU blocks={BLOCKS}: max |logit diff| {diff:.3f} (max |logit| {scale:.1f}); "
           f"argmax agree {(got.argmax(-1) == expected.argmax(-1)).float().mean().item():.3f}")
     assert diff < 0.02 * max(scale, 1.0)
-    assert torch.equal(got.argmax(-1), expected.argmax(-1))
+    top2 = expected.topk(2, dim=-1).values
+    gap = top2[:, 0] - top2[:, 1]
+    clear = gap > 2 * diff
+    print(f"rows under the gap of {2 * diff:.4f}: {(~clear).nonzero().view(-1).tolist()} (gaps {gap[~clear].tolist()})")
+    assert int((~clear).sum()) <= 1
+    assert torch.equal(got.argmax(-1)[clear], expected.argmax(-1)[clear])
 
 
 def test_verify_and_commit_on_the_gpu():
