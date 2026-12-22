@@ -6,7 +6,7 @@ an engine without a prefix cache (other step sizes) the first token has the same
 differ only after a near tie.
 
 The engine runs in this process (tensor parallel ranks as worker processes); the checks read rank 0. Each model needs
-its checkpoint in the Hugging Face cache (Qwen4: or SEVENTY_TEST_QWEN4_NVFP4 and SEVENTY_TEST_QWEN4_DFLASH2, folders)
+its checkpoint in the Hugging Face cache or a folder in the variable of FOLDERS
 and the GPUs of its tensor-parallel size (CUDA_VISIBLE_DEVICES). Select one with -k, for example:
 CUDA_VISIBLE_DEVICES=0,1,2,3 python -m pytest -q -s -m gpu tests/test_prefix_branch_gpu.py -k inkling
 """
@@ -17,6 +17,7 @@ import random
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 pytestmark = [pytest.mark.gpu, pytest.mark.model, pytest.mark.slow]
 
@@ -28,8 +29,16 @@ MODELS = {
     "qwen4-dflash2": ("RadixArk/Qwen4-35B-A3B-NVFP4", "RadixArk/Qwen4-35B-A3B-Dflash2", 2),
 }
 FOLDERS = {"RadixArk/Qwen4-35B-A3B-NVFP4": "SEVENTY_TEST_QWEN4_NVFP4",
-           "RadixArk/Qwen4-35B-A3B-Dflash2": "SEVENTY_TEST_QWEN4_DFLASH2"}
-"""Environment variables that give the folder of a checkpoint instead of the Hugging Face cache."""
+           "RadixArk/Qwen4-35B-A3B-Dflash2": "SEVENTY_TEST_QWEN4_DFLASH2",
+           "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4": "SEVENTY_TEST_MODEL",
+           "incoai/Qwen3.8-27B-DFlash2": "SEVENTY_TEST_DRAFTER",
+           "thinkingmachines/Inkling-2-Mini": "SEVENTY_TEST_INKLING_MODEL",
+           "incoai/Inkling-2-Mini-DFlash2": "SEVENTY_TEST_INKLING_DFLASH2",
+           "openbmb/MiniCPM5-15B-A2.5B": "SEVENTY_TEST_MINICPM5_MODEL",
+           "openbmb/MiniCPM5-15B-A2.5B-DSpark": "SEVENTY_TEST_DSPARK",
+           "mistralai/NemoChonk-Nano-95B-A7B-Preview": "SEVENTY_TEST_NANO_MODEL"}
+"""Environment variables that give the folder of a checkpoint instead of the Hugging Face cache (the names that the
+other tests use for these checkpoints)."""
 DOC = 3000
 SAME_STEPS_TOLERANCE = 0.0
 """Largest error of an entry's tensors against a cold prefill in the same steps: the same steps give the same sums, so
@@ -51,7 +60,7 @@ def local(repo: str) -> str | None:
         return folder
     try:
         return snapshot_download(repo, local_files_only=True)
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
 
 

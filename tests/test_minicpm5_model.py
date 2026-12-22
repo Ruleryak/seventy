@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from conftest import available_memory
 from seventy.checkpoint import Checkpoint
@@ -39,7 +40,7 @@ def minicpm5_model_path():
 
     try:
         path = Path(snapshot_download("openbmb/MiniCPM5-15B-A2.5B", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("openbmb/MiniCPM5-15B-A2.5B is not in the Hugging Face cache")
     if not (path / "model.safetensors.index.json").is_file():
         pytest.skip("the MiniCPM5 checkpoint is not complete")

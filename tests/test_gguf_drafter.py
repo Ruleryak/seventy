@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 from safetensors.torch import save_file
 
 from seventy import memory
@@ -213,7 +214,7 @@ def test_openbmb_dspark_gguf_equals_its_safetensors_drafter():
         from huggingface_hub import snapshot_download
 
         st = Path(snapshot_download("openbmb/MiniCPM5-15B-A2.5B-DSpark", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("openbmb/MiniCPM5-15B-A2.5B-DSpark is not in the Hugging Face cache")
     raw, want = memory.drafter_config(folder), json.loads((st / "config.json").read_text())
     assert {k: raw[k] for k in KEYS if k in want} == {k: want[k] for k in KEYS if k in want}
@@ -367,7 +368,7 @@ def _inkling_dspark_files():
 
         base = Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True,
                                       allow_patterns=["config.json", "mtp.safetensors"]))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache")
     if not (base / "mtp.safetensors").is_file():
         pytest.skip("mtp.safetensors of thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache")

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 import nano_vision_reference as ref
 from seventy import multimodal as mm
@@ -31,7 +32,7 @@ def checkpoint_path() -> Path | None:
         from nemochonk_reference import snapshot
 
         path = snapshot()
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
     return path if (path / "params.json").is_file() else None
 

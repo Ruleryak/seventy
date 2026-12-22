@@ -15,6 +15,7 @@ import struct
 from pathlib import Path
 
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy import families, memory
 from seventy.config import has_mtp, load_config
@@ -41,7 +42,7 @@ def snapshot(repo: str) -> Path:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(repo, local_files_only=True, cache_dir=HUB))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"{repo} is not in the Hugging Face cache")
 
 

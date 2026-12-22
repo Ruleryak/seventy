@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.ops import kernels_available
 
@@ -126,7 +127,7 @@ def _find_model() -> Path | None:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(MODEL_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
 
 
@@ -145,7 +146,7 @@ def moe_model_path() -> Path:
             from huggingface_hub import snapshot_download
 
             path = Path(snapshot_download(MOE_REPO, local_files_only=True))
-        except Exception:
+        except LocalEntryNotFoundError:
             path = None
     if path is None or not (path / "config.json").is_file():
         pytest.skip(f"MoE checkpoint not found (set SEVENTY_TEST_MOE_MODEL or download {MOE_REPO})")
@@ -167,7 +168,7 @@ def flash_next_path() -> Path:
             from huggingface_hub import snapshot_download
 
             path = Path(snapshot_download(FLASH_NEXT_REPO, local_files_only=True))
-        except Exception:
+        except LocalEntryNotFoundError:
             path = None
     if path is None or not (path / "config.json").is_file():
         pytest.skip(f"Flash-Next checkpoint not found (set SEVENTY_TEST_FLASH_NEXT or download {FLASH_NEXT_REPO})")
@@ -224,7 +225,7 @@ def moe_loop_model_path() -> Path:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(MOE_LOOP_MODEL_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"Qwen3.6-35B-A3B not found (set SEVENTY_TEST_MOE_LOOP_MODEL or download {MOE_LOOP_MODEL_REPO})")
 
 
@@ -272,5 +273,5 @@ def drafter_path() -> Path:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(DRAFTER_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"drafter checkpoint not found (set SEVENTY_TEST_DRAFTER or download {DRAFTER_REPO})")

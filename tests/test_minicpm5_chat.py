@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.api.minicpm5_chat import MiniCPM5OutputParser
 
@@ -60,7 +61,7 @@ def minicpm5_path():
     try:
         path = Path(snapshot_download("openbmb/MiniCPM5-15B-A2.5B", local_files_only=True,
                                       allow_patterns=["*.json", "*.jinja"]))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("openbmb/MiniCPM5-15B-A2.5B is not in the Hugging Face cache")
     if not (path / "tokenizer.json").is_file():
         pytest.skip("the MiniCPM5 checkpoint has no tokenizer.json in the cache yet")

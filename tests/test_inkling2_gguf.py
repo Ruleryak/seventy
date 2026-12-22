@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 pytestmark = pytest.mark.model
 
@@ -25,7 +26,7 @@ def folders():
             from huggingface_hub import snapshot_download
 
             model = snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True)
-        except Exception:
+        except LocalEntryNotFoundError:
             pytest.skip("thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache")
     return Path(gguf), Path(model)
 
