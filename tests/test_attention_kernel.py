@@ -76,10 +76,7 @@ def test_prep_and_attention_match_reference(lengths, ctx, hkv, kv):
                            slots.int().to(dev), kk, kvv, hq, hkv, eps, dks, dvs)
     torch.testing.assert_close(qd.cpu().float(), q.float(), rtol=0, atol=2e-3)
     if kv == "int8":
-        mism = (kk.cpu() != rk).sum().item()
-        print(f"\nINT8 key codes: {mism} of {kk.numel()} differ")
-        assert mism <= kk.numel() * 1e-4, mism
-        assert (kk.cpu().int() - rk.int()).abs().max().item() <= 1
+        assert torch.equal(kk.cpu(), rk)
         torch.testing.assert_close(dks.cpu(), rks, rtol=1e-3, atol=0)
         assert torch.equal(kvv.cpu(), rv) and torch.equal(dvs.cpu(), rvs)
     else:
