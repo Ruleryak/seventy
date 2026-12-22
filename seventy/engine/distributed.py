@@ -146,6 +146,7 @@ class FailureWord:
         self.abort_collectives = abort or abort_collectives
         self.aborted = threading.Event()
         self.abort_thread: threading.Thread | None = None
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         threading.Thread(target=self._watch, daemon=True, name="seventy-failure-watch").start()
 
@@ -181,11 +182,13 @@ class FailureWord:
         """abort_collectives in a thread of its own: NCCL ends the kernels of the communicators at once, but the
         abort itself returns only when no CUDA graph that holds their work is left, so the caller goes on and drops
         its graphs (Engine.close, worker_main) while it waits."""
-        if not self.aborted.is_set():
+        with self._lock:
+            if self.abort_thread is not None:
+                return
+            thread = threading.Thread(target=self.abort_collectives, daemon=True, name="seventy-nccl-abort")
+            thread.start()
+            self.abort_thread = thread
             self.aborted.set()
-            self.abort_thread = threading.Thread(target=self.abort_collectives, daemon=True,
-                                                 name="seventy-nccl-abort")
-            self.abort_thread.start()
 
     def _watch(self) -> None:
         while not self._stop.is_set() and not self.aborted.is_set():
