@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 LIB_NAME = "libseventy_kernels.so"
 
 _P = ctypes.c_void_p
