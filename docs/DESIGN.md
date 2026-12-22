@@ -139,6 +139,13 @@ API server process ──requests/tokens──────┘
   18 of the 48 value heads). The kernels see the usual uniform groups. Uneven splits are allowed on up to 4 GPUs;
   on 8 GPUs every count must divide evenly.
 - The API server is a separate process, so tokenizing, detokenizing and parsing never delay a GPU step.
+- Slower paths (`seventy/fallbacks.py`): a path that keeps the output but costs speed or memory, because a shape, a
+  type or the host does not fit the fast path, is reported once with its reason and the modules it applies to: NCCL
+  without peer-to-peer transfers after a failed peer check, weight copies from pageable memory, PyTorch operations
+  instead of a kernel (DSA indexer shape, SwiGLU width, whole-vocabulary sampling, drafter walks), MXFP8 weights in
+  FP16, GGUF rows that the exact kernel does not take. The load, the profile run and the graph captures reach these
+  paths, and the engine collects the reasons of every rank before it is ready: `/info` gives them as `fallbacks`, and
+  the panel's dashboard shows them.
 
 ## Control panel
 
