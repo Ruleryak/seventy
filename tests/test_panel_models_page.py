@@ -847,3 +847,24 @@ def test_gguf_downloads_take_only_the_base_files_that_seventy_reads():
     for f in root.rglob("*.py"):
         text = f.read_text()
         assert '"vocab.json"' not in text and '"merges.txt"' not in text and "'merges.txt'" not in text, f
+
+
+def test_a_program_error_of_the_folder_check_is_not_called_a_damaged_file(monkeypatch, tmp_path, capsys):
+    """_check: a reader's error (OSError, ValueError, ...) means a folder that cannot be read; any other exception is
+    a defect of the check, said so in the reason, with the traceback in the panel's log."""
+    def damaged(p, *a):
+        raise OSError(5, "Input/output error")
+
+    def defect(p, *a):
+        raise AttributeError("'NoneType' object has no attribute 'shape'")
+
+    monkeypatch.setattr(models, "_check_folder", damaged)
+    info, cfg = models._check(tmp_path)
+    assert cfg is None and not info.ok
+    assert info.reasons == ["the folder cannot be read (OSError: [Errno 5] Input/output error)"]
+    monkeypatch.setattr(models, "_check_folder", defect)
+    info, cfg = models._check(tmp_path)
+    assert cfg is None and not info.ok
+    assert info.reasons == ["the check of this folder failed with a program error (AttributeError: 'NoneType' "
+                            "object has no attribute 'shape'); the panel's log has the traceback"]
+    assert "AttributeError" in capsys.readouterr().err

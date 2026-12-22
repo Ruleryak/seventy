@@ -205,13 +205,26 @@ def check(path: str | Path, gpu_bytes: int = 0, gpu_count: int = 0) -> ModelInfo
 
 
 def _check(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
-    """(check of folder p, its ModelConfig or None). A folder whose files cannot be read (a damaged weight file)
-    is a model that seventy cannot serve, with the reason; the other folders of a scan stay unaffected."""
+    """(check of folder p, its ModelConfig or None). A folder whose files cannot be read (a damaged weight file:
+    the readers' OSError, ValueError, EOFError, struct.error) is a model that seventy cannot serve, with the reason.
+    Any other exception is a defect of the check: its reason says so and the traceback goes to the panel's log. In
+    both cases the other folders of a scan stay unaffected."""
+    import struct
+
     try:
         return _check_folder(p, gpu_bytes, gpu_count)
-    except Exception as e:
+    except (OSError, ValueError, EOFError, struct.error) as e:
         return ModelInfo(str(p), _name(p), "unknown", False, 0,
                          [f"the folder cannot be read ({type(e).__name__}: {str(e)[:200] or 'damaged file'})"]), None
+    except Exception as e:
+        import sys
+        import traceback
+
+        print(f"seventy panel: the check of {p} failed:", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        return ModelInfo(str(p), _name(p), "unknown", False, 0,
+                         [f"the check of this folder failed with a program error ({type(e).__name__}: "
+                          f"{str(e)[:200]}); the panel's log has the traceback"]), None
 
 
 def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
