@@ -409,6 +409,147 @@ def test_inkling_loop_layers_get_expert_slots_for_each_pass(cache):
     assert abs(memory.loop_pool_share(cfg, 1, 0.5) - 12 * 32 / (128 * cfg.text.num_layers)) < 1e-9
 
 
+V100_16 = 16945512448
+"""The memory of a Tesla V100-SXM2-16GB as torch reports it."""
+
+
+def sparse_gguf(path: Path, metadata: dict, tensors: list[tuple[str, tuple[int, ...], str]]) -> int:
+    """A GGUF v3 file with string and uint32 metadata and the header entries of tensors (name, dims fastest first,
+    type) whose data is a hole of their real size (no weights are written). Returns the bytes of the data."""
+    from seventy import gguf
+
+    ids = {v: k for k, v in gguf.TYPE_NAMES.items()}
+    text = lambda v: struct.pack("<Q", len(v.encode())) + v.encode()
+    head = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(metadata))
+    for k, v in metadata.items():
+        head += text(k) + (struct.pack("<I", 8) + text(v) if isinstance(v, str) else struct.pack("<II", 4, v))
+    offset = 0
+    for name, dims, kind in tensors:
+        per, size = gguf.BLOCKS[kind]
+        values = 1
+        for d in dims:
+            values *= d
+        head += text(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        head += struct.pack("<IQ", ids[kind], offset)
+        offset += -(-(values // per * size) // 32) * 32
+    head += b"\0" * (-len(head) % 32)
+    with open(path, "wb") as fh:
+        fh.write(head)
+        fh.truncate(len(head) + offset)
+    return offset
+
+
+def inkling_gguf(cache: Path, folder: Path, down: dict[int, str]) -> dict[str, int]:
+    """A GGUF folder of Inkling 2 Mini in the layout of lmstudio-community's Q4_K_M (Q4_K expert gate and up rows,
+    the down projection of layer i in down.get(i, "Q5_0"), the embedding table and the head) with the config.json
+    of the checkpoint, and no other tensors. Returns the bytes of one layer's gate_up and of one down projection of
+    each type."""
+    from seventy import gguf
+
+    src = snapshot(INKLING)
+    folder.mkdir()
+    for name in ("config.json", "generation_config.json"):
+        shutil.copyfile(src / name, folder / name)
+    hidden, width, experts, vocab = 2304, 1152, 128, 201024
+    tensors = [("token_embd.weight", (hidden, vocab), "Q4_K"), ("output.weight", (hidden, vocab), "Q6_K")]
+    for i in range(24):
+        tensors += [(f"blk.{i}.ffn_gate_up_exps.weight", (hidden, 2 * width, experts), "Q4_K"),
+                    (f"blk.{i}.ffn_down_exps.weight", (width, hidden, experts), down.get(i, "Q5_0"))]
+    sparse_gguf(folder / "Inkling-2-Mini-Q4_K_M.gguf", {"general.architecture": "inkling2_loop",
+                                                        "inkling2_loop.expert_count": experts,
+                                                        "inkling2_loop.expert_used_count": 8}, tensors)
+    size = lambda kind, values: values // gguf.BLOCKS[kind][0] * gguf.BLOCKS[kind][1]
+    out = {"gate_up": size("Q4_K", hidden * 2 * width * experts)}
+    for kind in {"Q5_0", *down.values()}:
+        out[kind] = size(kind, width * hidden * experts)
+    return out
+
+
+def test_inkling_gguf_experts_in_blocks_leave_the_gpu_and_fit_a_16_gb_gpu(cache, tmp_path, monkeypatch):
+    """Inkling 2 GGUF experts in K-quant and other block types move to host memory with --expert-offload, as the loader
+    moves them (families.inkling2.gguf_expert_offloads): the estimate keeps none of their layers on the GPU,
+    lmstudio-community's Q4_K_M layout starts on one 16 GB GPU with a half and 0.9 of the experts in host memory
+    (seventy 2.0.2 refused both and told to use --expert-offload), and the check of host memory sees the experts
+    there (Q8_0 rows padded to 16 bytes, as the loader pins them). The two prefill banks are as large as the largest
+    layer's host arrays (moe.PrefillStage; Q8_0 rows padded to 16 bytes, as the GPU keeps them), not the average
+    layer's, with the pointer tables of each layer (under a MiB). A layer with float experts (FP16 on the GPU) keeps
+    them, with no prefill bank and no extra loop slots."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from seventy.engine import engine
+    from seventy.families import of
+
+    q8 = {0, 1, 2, 3, 4, 5, 8, 11, 14, 17, 20, 23}
+    folder = tmp_path / "q4km"
+    sizes = inkling_gguf(cache, folder, {i: "Q8_0" for i in q8})
+    cfg = load_config(folder)
+    assert of(cfg).gpu_expert_layers(folder) == frozenset()
+    routed = memory.routed_expert_bytes(folder)
+    assert routed == 24 * sizes["gate_up"] + 12 * sizes["Q8_0"] + 12 * sizes["Q5_0"]
+    q8_rows = memory.gguf_stack_bytes("Q8_0", (1152, 2304, 128))
+    assert q8_rows == sizes["Q8_0"] + 8 * 2304 * 128
+    for offload in (0.5, 0.9):
+        share = memory.expert_host_share(cfg, 1, offload)
+        banks = memory.prefill_bank_bytes(folder, cfg, 1, offload)
+        assert 0 <= banks - 2 * share * (sizes["gate_up"] + q8_rows + 2 * memory.BANK_PLACEHOLDER * 128) < 1 << 20
+        total, host = memory.offload_split(folder, cfg, 1, offload)
+        assert host == int((routed + 12 * (q8_rows - sizes["Q8_0"])) * share) > 0
+        assert total == (memory.checkpoint_bytes(folder) - int(routed * offload) + banks
+                         + memory.loop_pool_bytes(folder, cfg, 1, offload))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=V100_16))
+    monkeypatch.setattr(memory, "available_host_memory", lambda: 64 << 30)
+    start = lambda offload: SimpleNamespace(model=str(folder), draft_model=None, expert_offload=offload, vision=True)
+    for offload in (0.5, 0.9):
+        engine._check_weights_fit(start(offload), [0], cfg)
+    with pytest.raises(RuntimeError, match="does not fit"):
+        engine._check_weights_fit(start(0.0), [0], cfg)
+    monkeypatch.setattr(memory, "available_host_memory", lambda: 8 << 30)
+    with pytest.raises(RuntimeError, match="experts in host memory"):
+        engine._check_weights_fit(start(0.9), [0], cfg)
+
+    mixed = tmp_path / "f16"
+    sizes = inkling_gguf(cache, mixed, {7: "F16", 23: "F16", 0: "Q8_0"})
+    cfg = load_config(mixed)
+    assert of(cfg).gpu_expert_layers(mixed) == frozenset({7, 23})
+    assert memory.routed_expert_bytes(mixed, frozenset({7, 23})) == (22 * sizes["gate_up"] + sizes["Q8_0"]
+                                                                     + 21 * sizes["Q5_0"])
+    share = memory.expert_host_share(cfg, 1, 0.5)
+    assert 0 <= (memory.prefill_bank_bytes(mixed, cfg, 1, 0.5)
+                 - 2 * share * (sizes["gate_up"] + q8_rows + 2 * memory.BANK_PLACEHOLDER * 128)) < 1 << 20
+    slots = memory.extra_pool_slots(128, 0.5, 3, memory.expert_pool(cfg))
+    loop = 11 * (sizes["gate_up"] + sizes["Q5_0"]) * slots // 128
+    assert abs(memory.loop_pool_bytes(mixed, cfg, 1, 0.5) - loop) < 1e6
+
+
+def test_minicpm5_counts_its_prefill_banks(cache, tmp_path):
+    """MiniCPM5's model links the prefill stage of Qwen35TextModel (moe.link_prefill_stage), so with
+    --expert-offload the estimate counts its two banks: each as large as the largest layer's host arrays of each
+    projection (openbmb's Q4_K_M: Q6_K down projections in some layers, Q4_K in the others)."""
+    from seventy import gguf
+
+    assert families.of(load_config(skeleton(MINICPM5, cache))).prefill_banks
+    folder = tmp_path / "cpm"
+    folder.mkdir()
+    shutil.copyfile(snapshot(MINICPM5) / "config.json", folder / "config.json")
+    hidden, width, experts = 2048, 768, 160
+    tensors = [("token_embd.weight", (hidden, 1024), "Q4_K")]
+    six = {1, 2, 5, 8}
+    for i in range(1, 12):
+        tensors += [(f"blk.{i}.ffn_{w}_exps.weight", (hidden, width, experts), "Q4_K") for w in ("gate", "up")]
+        tensors.append((f"blk.{i}.ffn_down_exps.weight", (width, hidden, experts), "Q6_K" if i in six else "Q4_K"))
+    sparse_gguf(folder / "MiniCPM5-Q4_K_M.gguf", {"general.architecture": "minicpm5_moe"}, tensors)
+    cfg = load_config(folder)
+    values = hidden * width * experts
+    q4, q6 = (values // gguf.BLOCKS[k][0] * gguf.BLOCKS[k][1] for k in ("Q4_K", "Q6_K"))
+    share = memory.expert_host_share(cfg, 1, 0.5)
+    banks = memory.prefill_bank_bytes(folder, cfg, 1, 0.5)
+    assert 0 <= banks - 2 * share * (2 * q4 + q6 + 3 * memory.BANK_PLACEHOLDER * cfg.text.num_experts) < 1 << 20
+    total, _ = memory.offload_split(folder, cfg, 1, 0.5)
+    assert total == memory.checkpoint_bytes(folder) - int(memory.routed_expert_bytes(folder) * 0.5) + banks
+
+
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):
     """With --dense-q8 the plan takes the weights of a probe that ran with SEVENTY_DENSE_Q8=1 (here a fake with
     smaller layers), so its memory numbers change; a measured start keeps a profile of its own."""

@@ -983,10 +983,12 @@ def cpu_expert_families() -> list[str]:
 def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
                   pool: int | None = None) -> tuple[int, int]:
     """(bytes on the GPUs of all ranks together, bytes of experts in host memory) with --expert-offload offload: the
-    GPUs keep the checkpoint less the offloaded share of the routed experts, plus two prefill banks of one layer's
-    host experts (moe.PrefillStage) and the extra slots of layers that run more than once per token
-    (loop_pool_bytes); host memory keeps the offloaded experts and copies of those that take turns in the GPU slots
-    (expert_host_share with pool). Tables that always stay in host memory (host_table_bytes) are not counted."""
+    GPUs keep the checkpoint less the offloaded share of the routed experts, plus the two prefill banks
+    (prefill_bank_bytes) and the extra slots of layers that run more than once per token (loop_pool_bytes); host
+    memory keeps the offloaded experts and copies of those that take turns in the GPU slots (expert_host_share with
+    pool), with the rows of GGUF_PLANES padded as the GPU keeps them. The routed experts of the layers that keep
+    them on the GPUs (families.Family.gpu_expert_layers) do not move. Tables that always stay in host memory
+    (host_table_bytes) are not counted."""
     total = checkpoint_bytes(path)
     if offload <= 0 or not cfg.text.is_moe:
         return total, 0
@@ -994,9 +996,118 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
 
     family = families.of(cfg)
     routed = routed_expert_bytes(path, family.gpu_expert_layers(path))
-    host = int(routed * expert_host_share(cfg, tp, offload, pool))
-    banks = 2 * host // max(1, cfg.text.num_layers) if family.prefill_banks else 0
+    banks = prefill_bank_bytes(path, cfg, tp, offload, pool) if family.prefill_banks else 0
+    grown = routed + sum(_bank_arrays(path, cfg, padding=True).values())
+    host = int(grown * expert_host_share(cfg, tp, offload, pool))
     return total - int(routed * offload) + banks + loop_pool_bytes(path, cfg, tp, offload), host
+
+
+BANK_PLACEHOLDER = 16
+"""Bytes per expert of the placeholder array that a projection in GGUF blocks has beside its blocks in host memory
+(moe.MoE._offload_gguf, moe.Inkling2MoE._host_gguf)."""
+
+
+EXPERT_INDEX = re.compile(r"(^|\.)experts\.\d+\.")
+"""The expert number in the name of a per-expert tensor (experts.E.)."""
+
+
+GGUF_PLANES = ("Q6_K", "Q8_0", "IQ4_NL", "Q2_0")
+"""GGUF types that the GPU keeps in planes, each row padded to a multiple of 16 bytes (ops.kernels.GGUF_PLANAR). Q6_K
+loads as 32-row tiles of its own size instead when its rows fill the tiles (ops.kernels.GGUF_TILED)."""
+
+
+def gguf_stack_bytes(kind: str, dims: tuple[int, ...]) -> int:
+    """Bytes on the GPU of a GGUF tensor of routed experts (dims fastest first: row length, rows, experts) of a block
+    type: its blocks, with the rows padded to 16 bytes for GGUF_PLANES."""
+    from .gguf import BLOCKS
+
+    per, size = BLOCKS[kind]
+    row = dims[0] // per * size
+    rows = math.prod(dims[1:])
+    if kind in GGUF_PLANES and not (kind == "Q6_K" and len(dims) > 1 and dims[1] % 32 == 0):
+        row = -(-row // 16) * 16
+    return row * rows
+
+
+def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> dict[tuple[int, str], int]:
+    """{(layer, array): bytes} of the routed experts of the layers whose experts can move to host memory, as the host
+    arrays of moe.PrefillStage hold them for all experts: an NVFP4 projection has its 4-bit values (32 of 36 bytes of
+    a GGUF NVFP4 block) and its scales, another GGUF projection its blocks as the GPU keeps them (gguf_stack_bytes)
+    and BANK_PLACEHOLDER bytes per expert. The names of a safetensors checkpoint give the arrays (experts.E. of
+    per-expert tensors summed). Not the MTP layer, not the layers of families.Family.gpu_expert_layers. padding: only
+    the bytes that the GPU layout adds to the stored GGUF blocks (gguf_stack_bytes less the stored size)."""
+    from . import families
+    from .config import is_gguf_folder
+
+    kept = families.of(cfg).gpu_expert_layers(path)
+    count = cfg.text.num_layers
+    out: dict[tuple[int, str], int] = {}
+
+    def add(layer: int, array: str, nbytes: int) -> None:
+        if layer < count and layer not in kept:
+            out[layer, array] = out.get((layer, array), 0) + nbytes
+
+    if is_gguf_folder(path):
+        from .gguf import header, model_files
+
+        for f in model_files(path)[0]:
+            for name, dims, kind, nbytes in header(f).tensors:
+                parts = name.split(".")
+                if not (len(parts) == 4 and parts[0] == "blk" and parts[2].endswith("_exps") and parts[3] == "weight"):
+                    continue
+                layer = int(parts[1])
+                if padding:
+                    add(layer, parts[2], gguf_stack_bytes(kind, dims) - nbytes if kind != "NVFP4" else 0)
+                elif kind == "NVFP4":
+                    add(layer, parts[2], nbytes * 32 // 36)
+                    add(layer, parts[2] + ".scales", nbytes - nbytes * 32 // 36)
+                else:
+                    add(layer, parts[2], gguf_stack_bytes(kind, dims))
+                    add(layer, parts[2] + ".placeholder", BANK_PLACEHOLDER * cfg.text.num_experts)
+        return out
+    if padding:
+        return out
+    for f in _shard_files(Path(path)):
+        try:
+            st = f.stat()
+            sizes = _shard_sizes(str(f), st.st_size, st.st_mtime_ns)
+        except (OSError, ValueError):
+            continue
+        for name, nbytes in sizes:
+            layer = LAYER_NUMBER.search(name)
+            if layer is None or name.startswith("mtp.") or ROUTED_EXPERT.search(name) is None:
+                continue
+            array = EXPERT_INDEX.sub(r"\1experts.", name[layer.end():])
+            add(int(layer.group(1)), array, nbytes)
+    return out
+
+
+def bank_arrays(path: str | Path, cfg: ModelConfig) -> dict[str, dict[str, int]]:
+    """_bank_arrays as {layer: {array: bytes}} with the layer as text (seventy.probe stores it in its JSON)."""
+    out: dict[str, dict[str, int]] = {}
+    for (layer, array), nbytes in _bank_arrays(path, cfg).items():
+        out.setdefault(str(layer), {})[array] = nbytes
+    return out
+
+
+def prefill_bank_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float, pool: int | None = None,
+                       cpu_layers: frozenset[int] = frozenset()) -> int:
+    """Bytes on the GPUs of all ranks together of the two banks of moe.PrefillStage with --expert-offload offload:
+    each bank has an array for each host array of a layer, as large as the largest of that array over the layers
+    whose experts move (_bank_arrays), each layer with its share of experts in host memory (expert_host_share with
+    pool slots; none in cpu_layers, the layers whose experts the CPU computes). Each of those layers also has four
+    pointer tables per bank (8 bytes per expert of the rank). The allocator gives each array blocks of 512 bytes."""
+    shares = {False: expert_host_share(cfg, tp, offload, pool), True: expert_host_share(cfg, tp, offload, 0)}
+    largest: dict[str, float] = {}
+    layers = set()
+    for (layer, array), nbytes in _bank_arrays(path, cfg).items():
+        largest[array] = max(largest.get(array, 0.0), nbytes * shares[layer in cpu_layers])
+        layers.add(layer)
+    if not largest or not (shares[False] or shares[True]):
+        return 0
+    block = lambda nbytes: -(-int(nbytes) // 512) * 512
+    tables = len(layers) * 2 * 4 * block(8 * max(1, cfg.text.num_experts // tp))
+    return tp * (2 * sum(block(nbytes / tp) for nbytes in largest.values()) + tables)
 
 
 def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int | None = None) -> int:
@@ -1026,16 +1137,19 @@ def loop_pool_share(cfg: ModelConfig, tp: int, offload: float) -> float:
 
 def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -> int:
     """Bytes on the GPUs of all ranks together of the extra expert slots (extra_pool_slots) of the MoE layers that run
-    more than once per token (Family.expert_visits), from the size of their routed experts in the checkpoint."""
+    more than once per token (Family.expert_visits), from the size of their routed experts in the checkpoint. Layers
+    whose experts stay on the GPUs (Family.gpu_expert_layers) have no slots."""
     from . import families
 
-    visits = families.of(cfg).expert_visits(cfg) if offload > 0 and cfg.text.is_moe else {}
+    family = families.of(cfg)
+    visits = family.expert_visits(cfg) if offload > 0 and cfg.text.is_moe else {}
     if not visits:
         return 0
+    kept = family.gpu_expert_layers(path)
     per_gpu = max(1, cfg.text.num_experts // tp)
     total = 0
     for runs in sorted(set(visits.values())):
-        layers = {i for i, v in visits.items() if v == runs}
+        layers = {i for i, v in visits.items() if v == runs and i not in kept}
         slots = extra_pool_slots(per_gpu, offload, runs, expert_pool(cfg))
         if not slots:
             continue
@@ -1059,8 +1173,9 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     """(bytes of the weights on the GPU of rank 0, bytes of experts in host memory on all ranks) from a measurement
     of seventy.probe, with --expert-offload offload: each MoE layer keeps on the GPU the experts that are not
     offloaded (resident ones and expert_pool slots, moe.MoE), the FP32 row factors of all its experts (alpha), and
-    the two prefill banks of one layer's host experts (moe.PrefillStage); host memory keeps the offloaded experts
-    and the copies of those in the slots. vision and
+    the two prefill banks of moe.PrefillStage: each as large as the largest layer's host experts, or, with the
+    probe's bank_arrays (bank_arrays of the files), as the sum of the largest layer's bytes of each host array, when
+    that is more; host memory keeps the offloaded experts and the copies of those in the slots. vision and
     mtp: count the vision tower and the MTP layer (the probe measures both when the model has them); mtp_experts
     q2_0: the MTP layer with its experts in Q2_0 (--mtp-experts q2_0, GGUF models; the probe's mtp_q2_0). With the
     probe's per-layer scales (GGUF models), each layer's other tensors and experts scale from the measured layer of
@@ -1084,6 +1199,12 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
         gpu += int((probe["layer"][kind] - stack) * o + stack * e - per * (hosted - extra))
         host += int(per * (hosted + pool))
         bank = max(bank, int(per * (hosted + pool)))
+    if probe.get("bank_arrays") and hosted:
+        largest: dict[str, float] = {}
+        for arrays in probe["bank_arrays"].values():
+            for array, nbytes in arrays.items():
+                largest[array] = max(largest.get(array, 0.0), nbytes * (hosted + pool) / (n * probe["tp"]))
+        bank = max(bank, int(sum(largest.values())))
     return gpu + (2 * bank if banks else 0), host * probe["tp"]
 
 

@@ -124,7 +124,8 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     kind its bytes, its routed experts' bytes (0 when the layer's experts cannot leave the GPU: an MLP whose
     offloadable is False) and the routed experts per rank, and the count of each kind in the model. For a GGUF model
     also the kind of each layer and, from the file headers, each layer's other tensors and routed experts in bytes
-    over those of the measured layer of its kind (other_scale, expert_scale)."""
+    over those of the measured layer of its kind (other_scale, expert_scale). For a MoE model also the bytes of each
+    host array of the prefill banks per layer, from the file headers (memory.bank_arrays)."""
     from .config import has_mtp, is_gguf_folder, load_config
     from .engine.engine import make_drafter
 
@@ -197,6 +198,10 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
     out = {"version": PROBE_VERSION, "tp": tp, "vision": vision_bytes, "base": base, "mtp": mtp_bytes,
            "mtp_q2_0": mtp_q2_0, "layer": per_kind, "experts": experts, "alpha": alpha, "experts_per_rank": per_rank,
            "count": {k: kinds.count(k) for k in first}, "layers_built": layers}
+    if cfg.text.is_moe:
+        from .memory import bank_arrays
+
+        out["bank_arrays"] = bank_arrays(model_path, cfg)
     sizes = gguf_layer_bytes(model_path, count)
     if sizes is not None:
         ratio = lambda v, i: v[i] / v[first[kinds[i]]] if v[first[kinds[i]]] else 1.0
