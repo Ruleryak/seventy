@@ -815,15 +815,45 @@ def run(host: str, port: int, home: Path | None = None, require_token: bool = Fa
     import uvicorn
 
     app = create_app(host, home, require_token)
-    shown = host if host not in WILDCARD_HOSTS else _lan_address()
-    url = f"http://{shown}:{port}/" + (f"?token={app.state.token}" if app.state.need_token else "")
-    print(f"seventy panel {__version__}: {url}", flush=True)
+    query = f"?token={app.state.token}" if app.state.need_token else ""
+    print(f"seventy panel {__version__}: {panel_address(host, port, query)}", flush=True)
     if app.state.need_token:
         print("seventy panel: every request needs the UI token, which is in the URL above", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=10)
 
 
-def _lan_address() -> str:
+CONTAINER_MARKERS = ("/.dockerenv", "/run/.containerenv")
+"""Files that Docker and Podman put in a container."""
+
+
+def in_container() -> bool:
+    """Whether the panel runs in a container (CONTAINER_MARKERS): its own addresses are then not those of the
+    machine, and its port may be published as another one."""
+    return any(Path(m).exists() for m in CONTAINER_MARKERS)
+
+
+def panel_address(host: str, port: int, query: str = "") -> str:
+    """What the panel prints at start: the URL to open. On one address, that address. On every address
+    (WILDCARD_HOSTS): in a container, the way to the published port (the container's own address does not open from
+    the machine or the network); else the machine's network address (_lan_address), or when it is not known, the
+    loopback URL for this machine and the form of the URL for others."""
+    if host not in WILDCARD_HOSTS:
+        shown = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        return f"http://{shown}:{port}/{query}"
+    if in_container():
+        return (f"listening on port {port} in a container: open the port that `docker run -p` publishes for it; "
+                f"with -p {port}:{port}, http://127.0.0.1:{port}/{query} on the machine that runs the container, or "
+                f"http://ADDRESS:{port}/{query} with that machine's address from other computers")
+    lan = _lan_address()
+    if lan is None:
+        return (f"http://127.0.0.1:{port}/{query} on this machine; the network address of this machine is not known: "
+                f"from other computers open http://ADDRESS:{port}/{query} with its address")
+    return f"http://{lan}:{port}/{query}"
+
+
+def _lan_address() -> str | None:
+    """The machine's address on the network that a packet to the outside leaves from (no packet is sent), or None
+    when there is no such route."""
     import socket
 
     try:
@@ -831,4 +861,4 @@ def _lan_address() -> str:
             s.connect(("192.0.2.1", 9))
             return s.getsockname()[0]
     except OSError:
-        return "127.0.0.1"
+        return None

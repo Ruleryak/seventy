@@ -1681,3 +1681,53 @@ def test_files_that_cannot_be_read_are_errors_not_zero_bytes(tmp_path):
     (drafter / "README.md").mkdir()
     with pytest.raises(memory.UnreadableFile, match="README.md cannot be read"):
         memory.drafter_base(drafter)
+
+
+def test_the_printed_address_opens_from_where_the_user_is(tmp_path, monkeypatch, capsys):
+    """At start the panel prints an address that opens: on one listen address, that address; on every address, the
+    machine's network address; in a container (Docker, Podman), not the container's own address (on Docker's bridge
+    network, which neither the machine nor the network opens) but the published port; when the machine's address is not known, the
+    loopback URL for this machine and the form for other computers, not a loopback URL as if for everyone."""
+    import socket
+
+    import uvicorn
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(panel, "CONTAINER_MARKERS", (str(tmp_path / "none"),), raising=False)
+
+    class Route:
+        def __init__(self, address):
+            self.address = address
+
+        def __call__(self, *a, **k):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def connect(self, target):
+            if self.address is None:
+                raise OSError("Network is unreachable")
+
+        def getsockname(self):
+            return (self.address, 40000)
+
+    def printed(host, address):
+        monkeypatch.setattr(socket, "socket", Route(address))
+        panel.run(host, 8270, tmp_path / "home")
+        return capsys.readouterr().out.splitlines()[0]
+
+    assert printed("127.0.0.1", "203.0.113.5").endswith(": http://127.0.0.1:8270/")
+    assert printed("0.0.0.0", "203.0.113.5").endswith(": http://203.0.113.5:8270/")
+    unknown = printed("0.0.0.0", None)
+    assert "not known" in unknown and "http://ADDRESS:8270/" in unknown
+    (tmp_path / "dockerenv").touch()
+    monkeypatch.setattr(panel, "CONTAINER_MARKERS", (str(tmp_path / "dockerenv"),), raising=False)
+    docker = printed("0.0.0.0", "198.51.100.7")
+    assert "198.51.100.7" not in docker and "in a container" in docker and "docker run -p" in docker
