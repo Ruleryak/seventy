@@ -304,3 +304,13 @@ def test_reply_tokens_through_the_decoder_and_the_parser(tekken):
         assert reasoning == "Paris weather, 3 days. 😀" and content == "Checking."
         assert [(c.name, json.loads(c.arguments)) for c in calls] == [("get_weather", {"city": "Paris", "days": 3}),
                                                                        ("ls", {})]
+
+
+def test_family_sampling_defaults_of_an_unreadable_config_raise(tmp_path):
+    """Without generation_config.json, a configuration that cannot be read raises its error instead of giving the
+    server's generic sampling values."""
+    from seventy.config import model_sampling
+
+    (tmp_path / "config.json").write_text("{broken")
+    with pytest.raises(ValueError):
+        model_sampling(tmp_path)

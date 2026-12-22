@@ -92,23 +92,29 @@ def decoding_tokenizer(tokenizer_file: Path):
     return Tokenizer.from_str(json.dumps(raw))
 
 
-def bos_text(model_path: Path, tokenizer) -> str:
+def bos_text(model_path: Path, tokenizer, needed: bool = True) -> str:
     """The bos_token of the checkpoint's tokenizer_config.json (its text), else the token of config.json's
-    bos_token_id, else ""."""
+    bos_token_id. A file that is there but cannot be read raises its error. Without either, "" when the chat template
+    does not use bos_token (needed False), else ValueError: the prompts would start without the model's BOS token."""
     path = Path(model_path)
-    try:
+    bos = None
+    if (path / "tokenizer_config.json").is_file():
         bos = json.loads((path / "tokenizer_config.json").read_text()).get("bos_token")
-    except (OSError, ValueError):
-        bos = None
     if isinstance(bos, dict):
         bos = bos.get("content")
-    if isinstance(bos, str):
+    if isinstance(bos, str) and bos:
         return bos
-    try:
-        token = tokenizer.id_to_token(int(json.loads((path / "config.json").read_text())["bos_token_id"]))
-    except (OSError, ValueError, KeyError, TypeError):
-        token = None
-    return token or ""
+    token = None
+    if (path / "config.json").is_file():
+        bos_id = json.loads((path / "config.json").read_text()).get("bos_token_id")
+        if isinstance(bos_id, int) and not isinstance(bos_id, bool):
+            token = tokenizer.id_to_token(bos_id)
+    if token:
+        return token
+    if needed:
+        raise ValueError(f"{path} names no BOS token (tokenizer_config.json bos_token, config.json bos_token_id) "
+                         f"and its chat template starts the prompt with bos_token")
+    return ""
 
 
 def chat_setup(model_path: Path):
@@ -121,7 +127,7 @@ def chat_setup(model_path: Path):
     tokenizer = decoding_tokenizer(Path(model_path) / "tokenizer.json")
     template = ChatTemplate(model_path)
     prompt_tokens = PrefixTokenizer(tokenizer)
-    bos = bos_text(model_path, tokenizer)
+    bos = bos_text(model_path, tokenizer, needed="bos_token" in template.source)
 
     def prompt(messages, tools, kwargs, has_media):
         if has_media:
