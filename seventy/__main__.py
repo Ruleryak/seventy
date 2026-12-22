@@ -135,7 +135,12 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
                 "memory; ggml-org's MXFP4 GGUF holds the same weights)")
     if not cpu_experts.cpu_supported():
         return "needs a CPU with " + ", ".join(cpu_experts.CPU_FLAGS)
-    return None
+    from .memory import cpu_experts_type_problem
+
+    problem = cpu_experts_type_problem(path)
+    if problem:
+        return f"{problem}; leave out --expert-compute cpu"
+    return cpu_experts.load_problem()
 
 
 def cmd_engine(args: argparse.Namespace) -> int:
@@ -268,6 +273,8 @@ def cmd_panel(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES
+
     parser = argparse.ArgumentParser(prog="seventy", description=__doc__)
     parser.add_argument("--version", action="version", version=f"seventy {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -314,8 +321,9 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "
-                          "with the GPU's numerics; one GPU, a GGUF build of Mistral 5 Nano, a CPU with AVX2 or "
-                          "AVX-512)")
+                          "with the GPU's numerics; one GPU, a GGUF build of Mistral 5 Nano, a CPU with "
+                          f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
+                          f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "

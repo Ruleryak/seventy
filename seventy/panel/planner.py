@@ -272,7 +272,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         errors.extend(cpu_experts_problems(cfg, s.model, tp, inv))
     if errors:
         return out
-    pool = 0 if s.expert_compute == "cpu" and offload else memory.expert_pool(cfg)
+    pool = memory.expert_pool(cfg)
+    on_cpu = memory.cpu_expert_layers(s.model).cpu if s.expert_compute == "cpu" and offload else frozenset()
     known = {g.id: g for g in inv.gpus}
     nvml_bytes = gpu_memory(inv, s.gpus)
     measured = profiles.get(s, nvml_bytes) if profiles else None
@@ -289,9 +290,10 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         if probe:
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
                                                          families.of(cfg).prefill_banks,
-                                                         visits=families.of(cfg).expert_visits(cfg), pool=pool)
+                                                         visits=families.of(cfg).expert_visits(cfg), pool=pool,
+                                                         cpu_layers=on_cpu)
         else:
-            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool)
+            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
             weights = gpu_total // tp + memory.tied_head_bytes(cfg, tp) - memory.unloaded_bytes(cfg, s.model) // tp
             if not s.vision and cfg.vision is not None:
                 weights -= memory.vision_bytes(s.model, families.of(cfg).vision_prefixes) // tp
@@ -338,7 +340,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     })
     table = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
-        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool)
+        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
     host_cache = 0
     if s.prefix_cache and s.host_cache_gib is None and inv.ram_available:
         host_cache = int(max(0, inv.ram_available - table - host_experts) * memory.HOST_CACHE_SHARE)

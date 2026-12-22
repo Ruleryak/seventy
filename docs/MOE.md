@@ -737,8 +737,11 @@ Limits:
   the sums differs. At one share, the replies repeat exactly from run to run. Against the GPU path, 3 of 5 greedy
   replies were the same over 129 to 257 tokens; the 2 others changed where two tokens were almost tied
   (log-probability gaps of 0.003 and 0.04). Another share also changes the order of the sums.
-- Expert layers in GGUF types that the GPU reads as tiles or planes (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL) stay on the GPU
-  path; the engine says so once in its log.
+- The CPU computes the expert layers of the types IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS,
+  MXFP4, Q2_K and Q3_K. Layers with experts of other types (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, Q2_0: the GPU reads them as
+  tiles or planes) stay on the GPU path with their 16 GPU slots; the engine says so once in its log, and the panel's
+  plan counts them. The engine refuses a build in which no layer can use the CPU, before it loads the model (for
+  example AtomicChat's Q3_K_M: Q4_K experts in every layer).
 
 ## Limits
 
