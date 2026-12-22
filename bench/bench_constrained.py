@@ -80,7 +80,7 @@ def host_unconstrained(rows: int, reps: int = 20000) -> float:
 def matcher_costs(grammars, cons, ids: list[int], block: int) -> tuple[list[float], list[float]]:
     """(seconds of one row's mask at each token of the reply, seconds of a verify block of `block` rows whose drafts
     are the next tokens of the reply)."""
-    c = constrain.Constrained(cons, grammars.compile(cons.grammar))
+    c = constrain.Constrained(cons, grammars.compile(cons.grammar), grammars.eos)
     one = np.empty((1, grammars.words), dtype=np.int32)
     many = np.empty((block, grammars.words), dtype=np.int32)
     c.masks([], one)

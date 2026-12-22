@@ -145,6 +145,7 @@ class Grammars:
 
         self.width = width
         self.words = (width + 31) // 32
+        self.eos = tuple(eos)
         self.pool = ThreadPoolExecutor(threads, thread_name_prefix="seventy-grammar")
         self.vocab = self.pool.submit(Vocabulary, model_path, tokenizer_file, width, eos)
 
@@ -156,11 +157,12 @@ class Grammars:
 class Constrained:
     """The matcher of one request and where its reply is: in the grammar (GRAMMAR), before a trigger (FREE), or
     before the end of the reasoning that the triggers wait for (WAIT). matcher: the llguidance matcher, or a future of
-    it (Grammars.compile)."""
+    it (Grammars.compile); eos: the end tokens of the model (those of the Vocabulary)."""
 
-    def __init__(self, constraint: Constraint, matcher):
+    def __init__(self, constraint: Constraint, matcher, eos: tuple[int, ...]):
         self.constraint = constraint
         self._m = matcher
+        self.eos = frozenset(int(t) for t in eos)
         self.state = GRAMMAR if not constraint.triggers else (WAIT if constraint.after else FREE)
         self.failed: str | None = None
 
@@ -204,7 +206,10 @@ class Constrained:
     def masks(self, drafts: list[int], out: np.ndarray) -> list[bool]:
         """The masks of the rows of a step: row j (0 .. len(drafts)) predicts the token after drafts[:j]. Fills
         out[j] (int32 [rows, words]) for the rows that take a mask and returns, for each row, whether it takes one.
-        At the first draft that the grammar refuses, the rows after it take none. The matcher ends where it started."""
+        At the first draft that the grammar refuses, the rows after it take none. An end token among the drafts also
+        ends the masks: the reply ends there, and the matcher does not take it (llguidance keeps no history entry for
+        an end token, so a rollback that counts it would take back one more token of the reply). The matcher ends
+        where it started."""
         rows = [False] * (len(drafts) + 1)
         if not self.needs(drafts) or self.m is None:
             return rows
@@ -217,6 +222,8 @@ class Constrained:
                 if j == len(drafts):
                     break
                 t = int(drafts[j])
+                if t in self.eos:
+                    break
                 if state == GRAMMAR:
                     if not allowed(out[j], t) or not self.m.consume_token(t):
                         break

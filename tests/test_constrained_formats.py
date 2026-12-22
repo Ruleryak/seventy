@@ -69,7 +69,7 @@ def _check(vocab, fmt, kw, parts, encode, ok: bool) -> None:
     """Feed a reply (text parts and @tag names) through the grammar of kw: ok, it passes and the end token may follow;
     not ok, a token is refused."""
     cons = constraint(fmt, **kw)
-    c = constrain.Constrained(cons, vocab.matcher(cons.grammar))
+    c = constrain.Constrained(cons, vocab.matcher(cons.grammar), vocab.eos)
     ids = []
     for p in parts:
         ids += [fmt.ids[p[1:]]] if p.startswith("@") else encode(p)

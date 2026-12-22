@@ -156,6 +156,7 @@ def run(s, cons, params: SamplingParams, seed: int, drafts: bool = False, prompt
             eng._sample([Work(r, r.length - 1, 1, "last")], model.logits(1), {})
             if drafts and r.status is not Status.FINISHED:
                 eng._draft([r])
+    assert r.grammar is None or r.grammar.failed is None, r.grammar.failed
     return r.output, r.finish_reason
 
 
@@ -227,7 +228,7 @@ def test_drafts_are_cut_at_the_first_token_that_breaks_the_grammar(setup):
     """Engine verify rows: row j takes the mask after the drafts before it; a refused draft leaves the rows after it
     without a mask, and the matcher ends where it started."""
     cons = constraint(setup.fmt, forced=False, single=False, json_schema=SCHEMA, tools=None, thinking=False)
-    c = constrain.Constrained(cons, setup.grammars.compile(cons.grammar))
+    c = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
     ids = lambda t: setup.tok.encode(t).ids
     good, bad = ids('{"city'), ids("x")
     out = np.zeros((len(good) + len(bad) + 2, setup.grammars.words), dtype=np.int32)
@@ -239,12 +240,31 @@ def test_drafts_are_cut_at_the_first_token_that_breaks_the_grammar(setup):
     assert not constrain.allowed(out[0], WIDTH - 1)
 
 
+def test_drafts_past_the_end_token_leave_the_matcher_where_it_was(setup):
+    """Drafts that complete the reply and go on past its end token (the drafters repeat the end token): the masks
+    stop at the end token, the matcher ends where it started, and the kept tokens up to the end token pass."""
+    cons = constraint(setup.fmt, forced=False, single=False, json_schema=SCHEMA, tools=None, thinking=False)
+    c = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+    ids = lambda t: setup.tok.encode(t).ids
+    c.advance(ids('{"city": "Lyon", "days": 3'))
+    close, end = ids("}"), setup.eos[0]
+    drafts = close + [end] * 3 + ids("x")
+    out = np.zeros((len(drafts) + 1, setup.grammars.words), dtype=np.int32)
+    rows = c.masks(drafts, out)
+    assert rows == [True] * (len(close) + 1) + [False] * (len(drafts) - len(close))
+    assert constrain.allowed(out[0], close[0]) and constrain.allowed(out[len(close)], end)
+    again = np.zeros_like(out)
+    assert c.masks([], again) == [True] and np.array_equal(again[0], out[0])
+    c.advance(close + [end])
+    assert c.failed is None and c.m.is_stopped()
+
+
 def test_tool_calls_of_auto_take_a_mask_only_after_the_trigger(setup):
     """tool_choice auto: no mask before the end of the reasoning and the call tag (the matcher is not even asked),
     the call grammar after it."""
     cons = constraint(setup.fmt, forced=False, single=False, json_schema=None, tools=TOOLS, thinking=True)
     assert cons.triggers == (setup.fmt.ids["call"],) and cons.after == (setup.fmt.ids["think_end"],)
-    c = constrain.Constrained(cons, None)
+    c = constrain.Constrained(cons, None, setup.eos)
     ids = lambda t: setup.tok.encode(t).ids
     free = ids("I may use <tool_call> later") + [setup.fmt.ids["call"]]
     assert not c.needs(free) and c.masks(free, np.zeros((len(free) + 1, setup.grammars.words), np.int32)) == \
