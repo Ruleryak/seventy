@@ -86,6 +86,7 @@ def _gguf_source() -> NemoChonkGGUF:
         f = GGUFFile(path)
         g = NemoChonkGGUF.__new__(NemoChonkGGUF)
         g.path = Path(path)
+        g.plain = False
         g._setup(f.metadata, g.path)
         g._add(f.tensors, "mtp:", len(g.blocks), mtp_only=True)
         return g
