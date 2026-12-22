@@ -16,10 +16,23 @@ from seventy.ops import kernels_available
 MODEL_REPO = "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    gpu_ok = torch.cuda.is_available() and kernels_available()
-    for item in items:
-        if "gpu" in item.keywords and not gpu_ok:
+    """GPU tests skip on a machine without a CUDA GPU. With a GPU, a kernel library that does not load stops the run
+    with its error when GPU tests are selected (they would all skip, and the run would look green)."""
+    gpu = [item for item in items if "gpu" in item.keywords]
+    if not gpu:
+        return
+    if torch.cuda.is_available() and not kernels_available():
+        from seventy.ops import _lib
+
+        try:
+            _lib.lib()
+        except (_lib.KernelError, OSError) as e:
+            raise pytest.UsageError(f"{len(gpu)} GPU tests are selected and CUDA GPUs are visible, but the kernel "
+                                    f"library does not load: {e}") from e
+    if not torch.cuda.is_available():
+        for item in gpu:
             item.add_marker(pytest.mark.skip(reason="needs a CUDA GPU and the kernel library"))
 
 
