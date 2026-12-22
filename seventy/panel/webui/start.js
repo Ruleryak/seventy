@@ -733,6 +733,7 @@ async function runPlan() {
   }
   if (seq !== START.planSeq) return;
   clearTimeout(START.planRetry);
+  if (p.probe && p.probe.startsWith("failed")) START.probeAsked = false;
   if (p.probe === "running" || p.probe === "waiting") START.planRetry = setTimeout(() => { if (seq === START.planSeq) runPlan(); }, p.probe === "running" ? 3000 : 15000);
   START.plan = p;
   START.plannedBody = key;
@@ -857,6 +858,8 @@ function renderSide() {
       el("div", {}, el("div", { class: "xsmall muted mem-title", title: planSource(p) }, `Memory of one GPU (${fmt.gib(p.gpu_bytes)})`), memBar(p)),
       p.weights_source === "estimate" && p.probe === "none" ? el("div", { class: "row small ink2" }, "The weights are an estimate from the file sizes.",
         el("button", { class: "btn small", type: "button", disabled: START.probeAsked || null, onclick: measureWeights }, "Measure them on a free GPU (about a minute)")) : "",
+      p.weights_source === "estimate" && p.probe && p.probe.startsWith("failed") && !p.probe.startsWith("failed: does not fit") ? el("div", { class: "row small ink2" }, `The measurement of the weights ${p.probe}.`,
+        el("button", { class: "btn small", type: "button", disabled: START.probeAsked || null, onclick: measureWeights }, "Measure again on a free GPU (about a minute)")) : "",
       startBar(true));
   }
   const meta = m ? `${m.name.split("/").pop()} on ${s.gpus.length} GPU${s.gpus.length > 1 ? "s" : ""}` : "";

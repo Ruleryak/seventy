@@ -734,7 +734,8 @@ def test_a_gguf_check_reads_no_header_until_one_variant_is_chosen(monkeypatch):
 
 def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, monkeypatch):
     """POST /api/plan with "probe": false starts no probe; with "ladder" it gives the KV cache tokens of each stream
-    count; the same request again gets the kept answer (no new plan). POST /api/probe starts the probe."""
+    count; the same request again gets the kept answer (no new plan). POST /api/probe (a user's click) starts the
+    probe, also after a failed one."""
     from fastapi.testclient import TestClient
 
     from seventy.panel import app as panel
@@ -744,7 +745,7 @@ def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, mon
     monkeypatch.setattr(hardware, "sample", lambda: [])
     monkeypatch.setattr(hardware, "busy_gpus", lambda: set())
     runs, plans = [], []
-    monkeypatch.setattr(planner.Probes, "run", lambda self, *a: runs.append(a))
+    monkeypatch.setattr(planner.Probes, "run", lambda self, *a, **k: runs.append((a, k)))
     real = planner.plan
     monkeypatch.setattr(planner, "plan", lambda *a, **k: plans.append(1) or real(*a, **k))
     with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
@@ -754,7 +755,8 @@ def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, mon
         assert runs == [] and set(p["ladder"]) == {"1", "2", "8"} and all(v > 0 for v in p["ladder"].values())
         count = len(plans)
         assert c.post("/api/plan", json=body).json()["kv_tokens"] == p["kv_tokens"] and len(plans) == count
-        assert c.post("/api/probe", json={"model": path, "gpus": [0, 1]}).json()["probe"] == "running" and runs
+        assert c.post("/api/probe", json={"model": path, "gpus": [0, 1]}).json()["probe"] == "running"
+        assert runs and runs[-1][1] == {"retry": True}
 
 
 def test_an_inkling_gguf_repository_adds_its_dspark_drafter_file_to_the_download(monkeypatch):

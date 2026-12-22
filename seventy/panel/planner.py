@@ -22,6 +22,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -190,11 +191,13 @@ class Probes:
             return "failed: " + self.failed[k]
         return "measured" if self.get(model, tp, dense_q8) else "none"
 
-    def run(self, model: str, tp: int, gpu: int, dense_q8: bool = False) -> None:
+    def run(self, model: str, tp: int, gpu: int, dense_q8: bool = False, retry: bool = False) -> None:
         """Start a probe of model for tp GPUs (with --dense-q8: dense_q8) on GPU gpu, unless one has run, runs or
-        failed."""
+        failed; retry (a user's click) starts it again after a failure."""
         k = self.key(model, tp, dense_q8)
         with self.lock:
+            if retry:
+                self.failed.pop(k, None)
             if k in self.running or k in self.failed or self.get(model, tp, dense_q8):
                 return
             self.running.add(k)
@@ -224,10 +227,31 @@ class Probes:
             self.running.discard(k)
 
 
+OOM_FIGURES = re.compile(r"total capacity of ([0-9.]+) (GiB|MiB) of which ([0-9.]+) (GiB|MiB) is free\..*?"
+                         r"this process has ([0-9.]+) (GiB|MiB) memory in use", re.S)
+"""The figures of PyTorch's CUDA out-of-memory error: the GPU's memory, its free memory and the memory of the process
+that failed, each with two decimals in GiB or MiB."""
+
+
 def probe_failure(stderr: str, tp: int) -> str:
-    """The reason of a failed probe in plain words, from its error output: "does not fit on N GPUs" when the GPU ran
-    out of memory (the share of one GPU of tp does not fit in one GPU), else the last line of the output."""
+    """The reason of a failed probe in plain words, from its error output. Out of GPU memory: "does not fit on N GPUs"
+    (the share of one GPU of tp does not fit in one GPU) only when PyTorch's figures (OOM_FIGURES) show that no other
+    program held memory on the GPU: the GPU's memory less its free memory and the probe's own is at most the rounding
+    of the three figures (half a unit of the last digit each). Else the memory that others held, or that the error
+    gives no figures; the plan does not refuse a start for these, and the user can measure again. Any other failure:
+    the last line of the output."""
     if "OutOfMemoryError" in stderr or "CUDA out of memory" in stderr:
+        m = OOM_FIGURES.search(stderr)
+        if m is None:
+            return ("ran out of GPU memory, and the error does not give the memory that other programs held on the "
+                    "GPU; measure again when the GPU is free")
+        unit = {"GiB": 2**30, "MiB": 2**20}
+        total, free, own = (float(m.group(i)) * unit[m.group(i + 1)] for i in (1, 3, 5))
+        rounding = sum(0.005 * unit[m.group(i + 1)] for i in (1, 3, 5))
+        other = total - free - own
+        if other > rounding:
+            return (f"ran out of GPU memory while other programs held {other / 2**30:.2f} GiB of the GPU; measure "
+                    f"again when the GPU is free")
         return f"does not fit on {tp} GPU{'s' if tp > 1 else ''}: one GPU's share is more than its memory"
     return (stderr.strip().splitlines() or ["no output"])[-1][:300]
 

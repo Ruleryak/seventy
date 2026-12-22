@@ -412,7 +412,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.post("/api/probe")
     async def start_probe(body: dict):
         """Measure the weights of a model for a GPU count with a probe on a chosen GPU that no other process uses
-        (a user's click; plans of the Start page start none)."""
+        (a user's click; plans of the Start page start none). A probe that failed runs again."""
         s = settings_from(body)
         if sup.status.state in BUSY:
             raise HTTPException(409, "an engine runs; the probe waits until it stops")
@@ -420,7 +420,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         free = next((g for g in s.gpus if g not in busy), None)
         if free is None:
             return {"probe": "waiting"}
-        probes.run(s.model, len(s.gpus), free, s.dense_q8)
+        probes.run(s.model, len(s.gpus), free, s.dense_q8, retry=True)
         return {"probe": "running"}
 
     def model_users() -> list[tuple[str, str]]:

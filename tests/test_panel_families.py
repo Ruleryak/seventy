@@ -1143,12 +1143,25 @@ def test_gguf_recommendations_wait_for_their_architecture(monkeypatch, tmp_path)
                                 "nano-ud-q3", "nano-ud-iq2"}
 
 
+OOM_IDLE = ("Traceback (most recent call last):\n...\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1.50 "
+            "GiB. GPU 0 has a total capacity of 31.73 GiB of which 1.16 GiB is free. Including non-PyTorch memory, this "
+            "process has 30.56 GiB memory in use. Of the allocated memory 30.09 GiB is allocated by PyTorch, and 116.74 "
+            "MiB is reserved by PyTorch but unallocated.")
+"""PyTorch's error of a probe that ran out of memory on a V100 that no other program used (2026-12-20)."""
+OOM_SHARED = ("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 162.00 MiB. GPU 0 has a total capacity of "
+              "31.73 GiB of which 82.75 MiB is free. Process 2575492 has 24.00 GiB memory in use. Including non-PyTorch "
+              "memory, this process has 7.60 GiB memory in use. Of the allocated memory 7.06 GiB is allocated by "
+              "PyTorch, and 171.51 MiB is reserved by PyTorch but unallocated.")
+"""PyTorch's error of a probe that ran out of memory on a V100 where an engine held 24 GiB (2026-12-20)."""
+
+
 def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):
-    """A memory check (probe) that runs out of GPU memory fails with "does not fit on N GPUs" instead of the CUDA
-    error, and the plan for that count without experts in host memory then refuses with that reason (the probe of
-    rank 0 needs less than the whole share, so the share does not fit either); the Models page then offers that count
-    with a share of the experts in host memory only."""
-    oom = "Traceback (most recent call last):\n...\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB"
+    """A memory check (probe) that runs out of GPU memory on a GPU that no other program used (PyTorch's figures:
+    total less free less the probe's own memory within their rounding) fails with "does not fit on N GPUs" instead
+    of the CUDA error, and the plan for that count without experts in host memory then refuses with that reason (the
+    probe of rank 0 needs less than the whole share, so the share does not fit either); the Models page then offers
+    that count with a share of the experts in host memory only."""
+    oom = OOM_IDLE
     assert planner.probe_failure(oom, 1) == "does not fit on 1 GPU: one GPU's share is more than its memory"
     assert planner.probe_failure("ValueError: no config.json\n", 2) == "ValueError: no config.json"
     inkling = skeleton(INKLING, cache)
@@ -1159,6 +1172,31 @@ def test_a_probe_out_of_gpu_memory_says_does_not_fit(cache, tmp_path):
     assert planner.count_plans(str(inkling), None, fake_inventory(1), None, probes)[0]["state"] == "ram"
     assert not planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, None)["errors"]
 
+
+
+def test_a_probe_out_of_memory_on_a_shared_gpu_does_not_refuse_the_start_and_can_run_again(cache, tmp_path,
+                                                                                           monkeypatch):
+    """A probe that runs out of memory while another program holds memory on its GPU (24 GiB by PyTorch's figures),
+    or whose error has no figures, says so: the plan keeps the estimate and does not refuse the start. A failed probe
+    does not start again by itself; the user's click (Probes.run with retry) starts it again."""
+    shared = planner.probe_failure(OOM_SHARED, 1)
+    assert shared.startswith("ran out of GPU memory while other programs held 24.05 GiB")
+    bare = planner.probe_failure("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB", 1)
+    assert bare.startswith("ran out of GPU memory, and the error does not give")
+    inkling = skeleton(INKLING, cache)
+    probes = planner.Probes(tmp_path)
+    key = probes.key(str(inkling), 1)
+    for reason in (shared, bare):
+        probes.failed[key] = reason
+        p = planner.plan(Settings(model=str(inkling), gpus=[0]), fake_inventory(), None, probes)
+        assert not p["errors"] and p["weights_source"] == "estimate" and p["probe"] == "failed: " + reason
+    started = []
+    monkeypatch.setattr(planner.threading, "Thread", lambda target, args, **k: type(
+        "T", (), {"start": lambda self: started.append(args)})())
+    probes.run(str(inkling), 1, 0)
+    assert started == [] and probes.status(str(inkling), 1).startswith("failed")
+    probes.run(str(inkling), 1, 0, retry=True)
+    assert len(started) == 1 and probes.status(str(inkling), 1) == "running"
 
 ENGINE_DRAFTER_TP2 = 695_704_064
 """The drafter bytes on GPU 0 of an engine start of Inkling-2-Mini with incoai's DFlash2 drafter on two GPUs."""
