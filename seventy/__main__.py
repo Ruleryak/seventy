@@ -145,9 +145,8 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
 
 def cmd_engine(args: argparse.Namespace) -> int:
     """Start the engine and its API server. The PyTorch allocator uses expandable segments (less fragmentation, so the
-    measured activation reserve holds), and NCCL does not register the buffers of collectives in CUDA graphs
-    (NCCL_GRAPH_REGISTER=0): with expandable segments, the registered all-gather of a replayed decode graph on 2 GPUs
-    wrote past its buffer (compute-sanitizer memcheck, Flash-Next GGUF without a drafter)."""
+    measured activation reserve holds); the process groups then keep NCCL from registering the buffers of collectives
+    in CUDA graphs (distributed.nccl_environment)."""
     import json
     import os
     from pathlib import Path
@@ -156,7 +155,6 @@ def cmd_engine(args: argparse.Namespace) -> int:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
     os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
     if args.gguf_int8:
         if args.expert_offload:
             print("seventy: --expert-offload works with the exact GGUF products only; leave out --gguf-int8",

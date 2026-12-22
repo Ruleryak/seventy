@@ -45,14 +45,42 @@ def init(rank: int, size: int, port: int, backend: str, store: dist.TCPStore | N
     """Join the process group: with the store of rank 0 (master_store), else with a TCP store at port. NCCL makes
     its communicator at the first collective, so environment settings for NCCL still take effect until then. The
     count of store_key starts again at 0. With more than one rank, every rank also maps the group's failure word
-    (FailureWord)."""
+    (FailureWord). NCCL takes the settings of nccl_environment."""
     global _store, _keys, _failure
+    if backend == "nccl":
+        nccl_environment()
     if store is None:
         store = dist.TCPStore("127.0.0.1", port, size, is_master=rank == 0, timeout=TIMEOUT, wait_for_workers=False)
     dist.init_process_group(backend=backend, store=store, rank=rank, world_size=size, timeout=TIMEOUT)
     _store = store
     _keys = itertools.count()
     _failure = FailureWord(store, store_key("seventy/failure"), rank, size) if size > 1 else None
+
+
+def expandable_segments() -> bool:
+    """Whether PyTorch's CUDA allocator uses expandable segments (PYTORCH_CUDA_ALLOC_CONF, else PYTORCH_ALLOC_CONF,
+    as PyTorch reads them)."""
+    import re
+
+    conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", ""))
+    return re.search(r"(?:^|,)\s*expandable_segments\s*:\s*True\s*(?:,|$)", conf) is not None
+
+
+def nccl_environment() -> None:
+    """NCCL settings that every NCCL process group of the engine needs (set before NCCL makes its communicator).
+
+    With expandable segments, NCCL_GRAPH_REGISTER=0: NCCL 2.27.5 (PyTorch 2.10) registers the buffers of the
+    collectives that a CUDA graph captures, and a registered all-gather into a buffer of an expandable segment writes
+    the wrong memory. On 2 V100s, an all-gather of FP32 logit shards [16, 124160] captured in a graph gave a wrong
+    own part at every replay (8 rows and fewer were right); without the registration, or without expandable
+    segments, every replay was right. A value that the user set is replaced, with a message."""
+    if not expandable_segments():
+        return
+    given = os.environ.get("NCCL_GRAPH_REGISTER")
+    if given not in (None, "0"):
+        print(f"seventy: NCCL_GRAPH_REGISTER={given} is replaced by 0: with expandable segments, NCCL's registered "
+              "all-gathers in CUDA graphs write the wrong memory", flush=True)
+    os.environ["NCCL_GRAPH_REGISTER"] = "0"
 
 
 class SharedPage:

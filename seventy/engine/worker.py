@@ -123,6 +123,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
     distributed.share_cpus(size)
+    model = drafter = cache = runner = graphs = None
     try:
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         device = torch.device(device_name)
@@ -239,4 +240,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         if first is None:
             raise
     finally:
+        graphs = cache = drafter = None
+        if runner is not None:
+            runner.spec_graphs = runner.graphs = None
+        runner = model = None
         distributed.shutdown()
