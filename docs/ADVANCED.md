@@ -371,8 +371,11 @@ Batches with more sequences than the speculative steps take (64 rows divided by 
 a DFlash2 drafter) always take plain steps, in CUDA graphs, up to `--max-num-seqs`.
 
 With a drafter, these requests run their steps outside the CUDA graphs, which is slower: requests with `logprobs`,
-`prompt_logprobs` or `logit_bias`, requests that have not reached their `min_tokens`, and requests with more than 8
-stop tokens.
+`prompt_logprobs` or `logit_bias`, requests that have not reached their `min_tokens`, and requests with more than 32
+stop tokens. One such request takes the steps of the whole batch outside the graphs. The metric
+`seventy:spec_host_steps_total` of `/metrics` counts these steps by reason (`logprobs`, `logit_bias`, `min_tokens`,
+`stop_tokens`, `sampling`: top_k above 64; `drafts`: a sequence with too few drafts; `no_graph`:
+`--no-cuda-graphs`, or more sequences than the graphs hold).
 
 | Setting | Default | Effect |
 |---|---|---|

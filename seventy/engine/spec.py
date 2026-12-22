@@ -168,7 +168,10 @@ def device_accept_top(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor,
     return n, new
 
 
-STOP_SLOTS = 8
+STOP_SLOTS = 32
+"""Most stop tokens (end of sequence and stop_token_ids) of a request in a speculative graph step (the stop inputs are
+this wide); a request with more takes the step outside the graphs (engine.host_steps "stop_tokens"). The kernels
+compare each new token with every slot, so a wider input costs a few compares per token."""
 
 
 def cut_at_stops(n: torch.Tensor, new: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor) -> torch.Tensor:

@@ -47,7 +47,8 @@ assume one architecture.
   buckets replay a plain graph of the next decode bucket (`plain_buckets`), up to `--max-num-seqs`. For sampled rows,
   the graph makes the drafter's Gumbel noise from uniform draws (`u_gumbel`); the host draws only the uniforms, so a
   speculative step does little CPU work. Requests that the graphs do not take (`logprobs`, `prompt_logprobs`,
-  `logit_bias`, `min_tokens` not reached, more than 8 stop tokens) and `--no-cuda-graphs` verify outside the graphs.
+  `logit_bias`, `min_tokens` not reached, more than 32 stop tokens) and `--no-cuda-graphs` verify outside the graphs
+  (`seventy:spec_host_steps_total` counts these steps by reason).
 - PyTorch provides tensors, the caching allocator, cuBLAS (dense FP16 GEMMs), NCCL (`torch.distributed`), and
   CUDA graphs.
 

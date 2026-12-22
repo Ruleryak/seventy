@@ -581,8 +581,18 @@ class SpecGraphs:
 def eligible(params, top_k_max: int = KMAX) -> bool:
     """Whether a request's sampling fits the graph's device acceptance (penalties included): greedy, a top_k of 1 ..
     top_k_max, or top_k 0 with any top_p (the whole vocabulary, spec.full_vocab_row)."""
-    if params.logprobs is not None or params.prompt_logprobs is not None or params.logit_bias:
-        return False
+    return not_eligible(params, top_k_max) is None
+
+
+def not_eligible(params, top_k_max: int = KMAX) -> str | None:
+    """Why a request's sampling does not fit the graph's device acceptance ("logprobs", "logit_bias" or "sampling":
+    a top_k above top_k_max, or top_k 0 with SEVENTY_SPEC_FULL_VOCAB=0), or None when it fits (eligible)."""
+    if params.logprobs is not None or params.prompt_logprobs is not None:
+        return "logprobs"
+    if params.logit_bias:
+        return "logit_bias"
     if params.temperature == 0:
-        return True
-    return 1 <= params.top_k <= top_k_max or full_vocab_row(params.temperature, params.top_k, params.top_p)
+        return None
+    if 1 <= params.top_k <= top_k_max or full_vocab_row(params.temperature, params.top_k, params.top_p):
+        return None
+    return "sampling"

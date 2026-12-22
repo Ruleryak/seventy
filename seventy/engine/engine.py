@@ -751,10 +751,11 @@ class Engine:
         """The packed rows of a speculative graph step and its option (SpecGraphs.choose: the verify rows per
         sequence, or PLAIN for a step without drafts), or None when the work needs the step outside the graphs."""
         from .spec import STOP_SLOTS
-        from .spec_graphs import PLAIN, eligible, step_rows
+        from .spec_graphs import PLAIN, not_eligible, step_rows
 
         g = self.runner.spec_graphs
         if g is None or g.bucket(len(work)) is None:
+            self._host_step("no_graph")
             return None
         verify = g.choose(len(work), [w.request.draft_conf for w in work], min(len(w.request.draft) for w in work))
         k = step_rows(verify) - 1
@@ -763,8 +764,11 @@ class Engine:
             r = w.request
             p = r.params
             stop, limit = self._stops(r)
-            if (len(r.draft) < k or not eligible(p)
-                    or len(r.output) < p.min_tokens or len(stop) > STOP_SLOTS):
+            reason = ("drafts" if len(r.draft) < k else not_eligible(p)
+                      or ("min_tokens" if len(r.output) < p.min_tokens else None)
+                      or ("stop_tokens" if len(stop) > STOP_SLOTS else None))
+            if reason is not None:
+                self._host_step(reason)
                 return None
             row = {"tokens": [r.last_token] + r.draft, "start": w.start, "delta": r.rope_delta, "slot": r.slot,
                    "table": r.blocks, "table_key": (r.id, r.blocks_epoch),
@@ -789,6 +793,14 @@ class Engine:
                 row["u_gumbel"] = torch.rand(g.block - 1, g.top, generator=gen)
             rows.append(row)
         return rows, verify
+
+    def _host_step(self, reason: str) -> None:
+        """Count a speculative decode step that runs outside the CUDA graphs (the whole batch takes the host verify
+        path), by the reason of the first sequence that needs it: "no_graph" (no graphs, or more sequences than the
+        largest bucket), "drafts" (too few drafts), "logprobs", "logit_bias", "sampling", "min_tokens" or
+        "stop_tokens" (/metrics: spec_host_steps_total)."""
+        steps = self.stats.setdefault("host_steps", {})
+        steps[reason] = steps.get(reason, 0) + 1
 
     def _spec_decode(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
         from .spec import accept, cut_host
