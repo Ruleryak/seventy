@@ -90,13 +90,11 @@ ROW_OPTIONS = (2, 3, 4, 6, 8)
 PLAIN = 0
 """The option of a step without drafts: one row per sequence; the drafter takes the row's context and drafts nothing."""
 YIELD_WEIGHT = 0.01
-"""Weight of one sequence step in the moving average of the tokens per sequence of a speculative option: a step of n
-sequences weighs 1 - (1 - YIELD_WEIGHT) ** (n + idle), where idle counts the sequences of the steps (any option, any
-bucket) since the option's last step, so the average forgets at the same rate per sequence step while other options
-run (the first 1 / YIELD_WEIGHT sequences make a plain mean). The average follows the drafter's acceptance over
-about a hundred sequence steps: a faster one (0.25, 0.05) turned plain steps on after short dips of the acceptance,
-which the next steps did not repeat, and one stream of Inkling 2 Mini with DFlash2 lost 5 to 12 % instead of
-gaining."""
+"""Weight of one sequence of a new step in the moving average of the tokens per sequence of a speculative option (a
+step of n sequences weighs 1 - (1 - YIELD_WEIGHT) ** n; the first 1 / YIELD_WEIGHT sequences make a plain mean). The
+average follows the drafter's acceptance over about a hundred sequence steps: a faster one (0.25, 0.05) turned plain
+steps on after short dips of the acceptance, which the next steps did not repeat, and one stream of Inkling 2 Mini
+with DFlash2 lost 5 to 12 % instead of gaining."""
 MIN_YIELD_SAMPLES = 16
 """Sequences of an option's steps that choose() needs before it compares the option with plain steps."""
 SWITCH_MARGIN = 0.05
@@ -108,6 +106,9 @@ STALE_RECHECK_EVERY = 4 * RECHECK_EVERY
 """Every this many steps of a bucket in plain steps, the recheck takes every speculative option as plausible, so that
 an average of tokens per sequence is measured again however low it fell (else a bucket stays in plain steps when the
 text changes)."""
+STALE_WEIGHT = 0.5
+"""Least weight of the step of such a recheck in the average of an option that was not plausible: the average is
+from text of long ago, the step stands for the text now."""
 PLAUSIBLE = 0.7
 """An option is plausible when its expected tokens per second are at least this share of the best option's."""
 COST_WEIGHT = 0.5
@@ -168,7 +169,7 @@ class SpecGraphs:
         self.costs: dict[tuple[int, int], float] = {}
         self.yields: dict[int, float] = {}
         self.samples: dict[int, int] = {}
-        self.idle: dict[int, int] = {}
+        self.stale: set[int] = set()
         self.pending: dict[int, int] = {}
         self.mode: dict[int, int] = {}
         self.steps: dict[int, int] = {}
@@ -413,8 +414,11 @@ class SpecGraphs:
         self.steps[b] = self.steps.get(b, 0) + 1
         if self.steps[b] % RECHECK_EVERY == 0:
             stale = best == PLAIN and self.steps[b] % STALE_RECHECK_EVERY == 0
-            plausible = [v for v in value if value[v] >= PLAUSIBLE * value[best] or stale]
+            top = value[best]
+            plausible = [v for v in value if value[v] >= PLAUSIBLE * top or stale]
             best = min(plausible, key=lambda v: self.seen.get((b, v), -1))
+            if value[best] < PLAUSIBLE * top:
+                self.stale.add(best)
             choice = self._runnable(b, best, drafts)
             if choice != best:
                 self.pending[b] = best
@@ -430,21 +434,21 @@ class SpecGraphs:
     def observe(self, n: int, rows: int, seconds: float, tokens: int | None = None) -> None:
         """Add the measured time of a step of n sequences with rows verify rows (or PLAIN) to the moving average of
         its graph, and for a speculative step its new tokens (all sequences) to the moving average of the option's
-        tokens per sequence (YIELD_WEIGHT; the other options' idle sequences grow by n)."""
+        tokens per sequence (YIELD_WEIGHT; at least STALE_WEIGHT for the step of a stale recheck)."""
         b = self.bucket(n)
         key = (b, rows)
         if key in self.costs:
             self.costs[key] = (1 - COST_WEIGHT) * self.costs[key] + COST_WEIGHT * seconds
             self.seen[key] = self.steps.get(b, 0)
-        for v in self.idle:
-            self.idle[v] += n
         if tokens is not None and rows > 1:
             y = tokens / n
             seen = self.samples.get(rows, 0)
-            w = max(1 - (1 - YIELD_WEIGHT) ** (n + self.idle.get(rows, 0)), n / (seen + n))
+            w = max(1 - (1 - YIELD_WEIGHT) ** n, n / (seen + n))
+            if rows in self.stale:
+                self.stale.discard(rows)
+                w = max(w, STALE_WEIGHT)
             self.yields[rows] = (1 - w) * self.yields.get(rows, 0.0) + w * y
             self.samples[rows] = seen + n
-            self.idle[rows] = 0
 
     def pack(self, rows: list[dict], verify: int | None = None) -> tuple:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,

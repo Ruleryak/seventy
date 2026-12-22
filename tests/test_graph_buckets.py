@@ -95,7 +95,7 @@ def test_adaptive_rows_choose_the_most_tokens_per_second():
     g.buckets, g.rows, g.options = (1, 2), {1: 8, 2: 8}, {1: (2, 4, 8), 2: (2, 4, 8)}
     g.costs = {(1, 2): 1.0, (1, 4): 1.5, (1, 8): 3.0, (2, 2): 1.0, (2, 4): 2.0, (2, 8): 4.0}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, True, False
-    g.samples, g.mode, g.idle = {}, {}, {}
+    g.samples, g.mode, g.stale = {}, {}, set()
     sure, unsure = [0.95] * 7, [0.3] + [0.9] * 6
     assert g.choose(1, [np.array(sure)]) == 4
     assert g.choose(1, [np.array(unsure)]) == 2
@@ -118,7 +118,7 @@ def test_adaptive_rows_recheck_the_stalest_plausible_option():
     g.buckets, g.rows, g.options = (1,), {1: 8}, {1: (2, 4, 8)}
     g.costs = {(1, 2): 1.0, (1, 4): 1.5, (1, 8): 30.0}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, True, False
-    g.samples, g.mode, g.idle = {}, {}, {}
+    g.samples, g.mode, g.stale = {}, {}, set()
     conf = [np.array([0.95] * 7)]
     picks = []
     for _ in range(3 * spec_graphs.RECHECK_EVERY):
@@ -151,7 +151,7 @@ def test_plain_steps_turn_speculation_off_where_it_does_not_pay():
     g.options = {b: row_options(b, 8, False, True) for b in g.buckets}
     g.costs = {(1, PLAIN): 0.0153, (1, 1): 0.018, (1, 8): 0.025, (4, PLAIN): 0.0215, (4, 1): 0.026, (4, 8): 0.030}
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, False, True
-    g.samples, g.mode, g.idle = {}, {}, {}
+    g.samples, g.mode, g.stale = {}, {}, set()
     assert g.choose(4, [None] * 4, 7) == 8
     g.observe(4, 8, 0.0492, 4 * 1.0)
     assert g.yields[8] == 1.0 and g.choose(4, [None] * 4, 7) == 8
@@ -188,7 +188,7 @@ def test_plain_steps_with_adaptive_rows_compare_the_best_measured_option():
     g.options = {1: row_options(1, 8, True, True)}
     g.costs = {(1, v): c for v, c in ((PLAIN, 6.0), (1, 7.5), (2, 8.6), (3, 9.5), (4, 10.5), (6, 48.0), (8, 57.0))}
     g.steps, g.seen, g.pending, g.adaptive, g.plain, g.mode = {}, {(1, 2): 0, (1, 4): 0}, {}, True, True, {}
-    g.yields, g.samples, g.idle = {2: 1.2, 4: 2.9}, {2: 100, 4: 100}, {}
+    g.yields, g.samples, g.stale = {2: 1.2, 4: 2.9}, {2: 100, 4: 100}, set()
     unsure = [np.array([0.1] + [0.5] * 6)]
     assert g.choose(1, unsure, 7) == 2
     g.yields[4] = 1.5
@@ -252,7 +252,7 @@ def test_repeatable_step_options_without_plain_steps_and_adaptive_rows(monkeypat
 def test_a_bucket_in_plain_steps_measures_speculation_again():
     """A bucket in plain steps runs a speculative step at least every STALE_RECHECK_EVERY steps, even when the average
     tokens per sequence of the speculative option fell below PLAUSIBLE times the plain steps' rate, and that step
-    weighs as much as the sequence steps it missed (YIELD_WEIGHT). So the bucket turns speculation on again when the
+    weighs at least STALE_WEIGHT in the average. So the bucket turns speculation on again when the
     text starts to draft well (before, it stayed in plain steps for the life of the process). Step costs of one V100:
     Inkling 2 Mini with DFlash2 at 4 streams."""
     from seventy.engine.spec_graphs import PLAIN, row_options, verify_rows
@@ -263,7 +263,7 @@ def test_a_bucket_in_plain_steps_measures_speculation_again():
     g.rows, g.options = {4: verify_rows(4, 8)}, {4: row_options(4, 8, False, True)}
     g.costs = dict(costs)
     g.steps, g.seen, g.yields, g.pending, g.adaptive, g.plain = {}, {}, {}, {}, False, True
-    g.samples, g.mode, g.idle = {}, {}, {}
+    g.samples, g.mode, g.stale = {}, {}, set()
 
     def run(steps: int, tokens_per_verify: int) -> int:
         drafts, plain = 7, 0
@@ -276,4 +276,4 @@ def test_a_bucket_in_plain_steps_measures_speculation_again():
 
     assert run(300, 5) > 270
     assert g.yields[8] < 0.7 * 0.0604 / 0.0219
-    assert run(600, 18) < 120
+    assert run(600, 18) < 200
