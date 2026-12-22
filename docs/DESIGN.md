@@ -65,6 +65,7 @@ assume one architecture.
 | `seventy/nvfp4.py` | The NVFP4 format: unpack, dequantize, and the layout our GEMM kernels read. |
 | `seventy/mxfp4.py` | The MXFP4 format of Mistral 5 Nano's routed experts (checkpoint and GGUF). |
 | `seventy/gguf.py` | GGUF files: the header, the tensors as memory-mapped blocks, dequantization. The families whose GGUF names or layouts differ have their own readers: `gguf_nemochonk.py`, `gguf_inkling2.py`, `gguf_minicpm5.py`. |
+| `seventy/mapped.py` | Parallel reads of the memory-mapped GGUF files: slices of 8 MiB or more come in 4 MiB preads, 8 at once (page faults keep one 128 KiB request in flight on NFS), into the copy that the loader makes or the pinned upload buffers. |
 | `seventy/ops/` | One Python function per operation, with a kernel path. Most have a PyTorch reference in `reference.py`; the others are checked against PyTorch definitions in their tests. CPU tensors always use the reference. |
 | `seventy/model/` | Model definitions: the text models (`qwen3_5.py`, `qwen4_exp.py`, `nemochonk.py`, `inkling2.py`, `minicpm5.py`), the mixture-of-experts MLPs (`moe.py`, `latent_moe.py`), the vision towers (`vision.py` for Qwen, `pixtral.py` for Mistral 5 Nano, `inkling_vision.py`), the DFlash2 and DSpark drafters (`dflash2.py`, `dspark.py`, `inkling2_dspark.py`), the MTP drafters (`mtp.py`, `mtp_exp.py`, `nemochonk_mtp.py`). |
 | `seventy/multimodal.py` | The image and video rules of each family: fetch, decode, resize, token grid, prompt spans and positions. |

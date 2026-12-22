@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import families
+from . import families, mapped
 from . import gguf_tables as tables
 
 TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K",
@@ -159,6 +159,7 @@ class GGUFFile:
         self.path = Path(path)
         with open(self.path, "rb") as f:
             self.map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        mapped.register(self.map, self.path)
         buf = memoryview(self.map)
         h = _Header(buf)
         magic = h.take("4s")
@@ -864,8 +865,11 @@ class GGUFCheckpoint:
             from .ops import kernels, kernels_available
 
             if torch.cuda.is_available() and kernels_available():
-                raw = torch.from_numpy(np.ascontiguousarray(t.data)).cuda()
+                from .upload import to_device
+
+                raw = to_device(torch.from_numpy(np.ascontiguousarray(t.data)), "cuda")
                 return kernels.gguf_dequant(raw, t.type, t.dims[0]).float().cpu().numpy().reshape(t.shape)
+        mapped.prefetch(t.data)
         return t.dequantize()
 
     def _restore(self, name: str) -> np.ndarray:
@@ -938,8 +942,11 @@ class GGUFCheckpoint:
                 from .ops import kernels, kernels_available
 
                 if kernels_available():
-                    raw = torch.from_numpy(np.ascontiguousarray(t.data[start:stop])).cuda()
+                    from .upload import to_device
+
+                    raw = to_device(torch.from_numpy(np.ascontiguousarray(t.data[start:stop])), "cuda")
                     return kernels.gguf_dequant(raw, t.type, t.dims[0]).reshape(stop - start, *t.shape[1:])
+            mapped.prefetch(t.data[start:stop])
             return torch.from_numpy(dequantize(t.data[start:stop], t.type).reshape(stop - start, *t.shape[1:]))
         return torch.from_numpy(np.array(self._value(name)[start:stop]))
 
@@ -995,11 +1002,14 @@ class GGUFCheckpoint:
             if any(a % values or b % values for a, b in spans):
                 return None
             data = t.data[base + r0 : base + r1]
+            mapped.prefetch(data)
             return (np.ascontiguousarray(np.concatenate([data[:, a // values * size : b // values * size]
                                                          for a, b in spans], axis=1)), t.type, c1 - c0)
         if c0 % values or c1 % values:
             return None
         order = self._row_order(name, n)
+        mapped.prefetch(t.data[base + int(order[r0:r1].min()) : base + int(order[r0:r1].max()) + 1]
+                        if order is not None and r1 > r0 else t.data[base + r0 : base + r1])
         data = t.data[base + order[r0:r1]] if order is not None else t.data[base + r0 : base + r1]
         return np.ascontiguousarray(data[:, c0 // values * size : c1 // values * size]), t.type, c1 - c0
 

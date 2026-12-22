@@ -36,6 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import mapped
 from .gguf import BLOCKS, GGUFFile, Tensor, model_files, open_model
 
 ARCH = "nemochonk"
@@ -605,6 +606,7 @@ class NemoChonkGGUF:
         if t.type != "MXFP4":
             raise ValueError(f"{raw}: routed experts of GGUF type {t.type} are not supported yet (MXFP4 is)")
         values, rows = t.dims[0], t.dims[1]
+        mapped.prefetch(t.data)
         codes, scales = unpack_mxfp4(np.asarray(t.data), values)
         out = codes.reshape(count, rows, values // 2), scales.reshape(count, rows, values // 32)
         self._experts.clear()
@@ -623,6 +625,7 @@ class NemoChonkGGUF:
         t = self.raw[raw]
         values, rows = t.dims[0], t.dims[1]
         data = np.asarray(t.data).reshape(count, rows, -1)
+        mapped.prefetch(data[e0:e1])
         return np.ascontiguousarray(data[e0:e1]), t.type, values
 
     def mxfp4_experts(self, prefix: str, proj: str, e0: int, e1: int, device=None) -> StackedMxfp4:
@@ -642,6 +645,7 @@ class NemoChonkGGUF:
 
             codes, scales = unpack_mxfp4_torch(to_device(torch.from_numpy(data), device), values)
         else:
+            mapped.prefetch(data)
             codes, scales = (torch.from_numpy(x) for x in unpack_mxfp4(data, values))
         return StackedMxfp4(codes.reshape(e1 - e0, rows, values // 2), scales.reshape(e1 - e0, rows, values // 32))
 
@@ -678,11 +682,14 @@ class NemoChonkGGUF:
             from .ops import kernels, kernels_available
 
             if kernels_available():
-                data = torch.from_numpy(np.ascontiguousarray(t.data[start:stop])).cuda()
+                from .upload import to_device
+
+                data = to_device(torch.from_numpy(np.ascontiguousarray(t.data[start:stop])), "cuda")
                 return kernels.gguf_dequant(data, t.type, t.dims[0]).reshape(stop - start, t.dims[0])
         if suffix in ("token_embd.weight", "output.weight"):
             from .gguf import dequantize
 
+            mapped.prefetch(t.data[start:stop])
             return torch.from_numpy(dequantize(t.data[start:stop], t.type).reshape(stop - start, t.dims[0]))
         return torch.from_numpy(np.array(self._value(name)[start:stop]))
 
@@ -710,6 +717,8 @@ class NemoChonkGGUF:
         if c0 % values or c1 % values:
             return None
         order = self._row_order(name, n)
+        mapped.prefetch(t.data[int(order[r0:r1].min()) : int(order[r0:r1].max()) + 1]
+                        if order is not None and r1 > r0 else t.data[r0:r1])
         data = t.data[order[r0:r1]] if order is not None else t.data[r0:r1]
         return np.ascontiguousarray(data[:, c0 // values * size : c1 // values * size]), kind, c1 - c0
 

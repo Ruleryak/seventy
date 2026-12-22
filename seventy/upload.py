@@ -16,6 +16,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from . import mapped
+
 CHUNK_BYTES = 32 << 20
 MIN_BYTES = 1 << 20
 
@@ -57,6 +59,7 @@ def to_device(t: torch.Tensor, device) -> torch.Tensor:
             return t.to(device)
     src = t.contiguous().reshape(-1).view(torch.uint8)
     src_np = src.numpy()
+    place = mapped.locate(src_np) if nbytes >= mapped.READ_MIN else None
     out = torch.empty(tuple(t.shape), dtype=t.dtype, device=device)
     dst = out.reshape(-1).view(torch.uint8)
     stream = torch.cuda.current_stream(device)
@@ -67,7 +70,10 @@ def to_device(t: torch.Tensor, device) -> torch.Tensor:
         if _stage.events[i] is not None:
             _stage.events[i].synchronize()
         buf = _stage.buffers[i]
-        np.copyto(_stage.arrays[i][:n], src_np[start:start + n])
+        if place is not None:
+            mapped.fill(_stage.arrays[i][:n], place[0], place[1] + start)
+        else:
+            np.copyto(_stage.arrays[i][:n], src_np[start:start + n])
         dst[start:start + n].copy_(buf[:n], non_blocking=True)
         event = torch.cuda.Event()
         event.record(stream)
