@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 import torch
 
+from . import noise
 from .noise import pick_vocab, scaled
 from .sampling import KMAX, RowState, _apply_penalties, _filter
 
@@ -135,22 +136,25 @@ def top_of(logits: torch.Tensor, kmax: int = KMAX) -> tuple[torch.Tensor, torch.
 
 def device_accept(logits: torch.Tensor, drafts: torch.Tensor, q: torch.Tensor, cand: torch.Tensor,
                   temp: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor, min_p: torch.Tensor,
-                  u_accept: torch.Tensor, u_residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                  u_accept: torch.Tensor, u_residual: torch.Tensor,
+                  keys: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """device_accept_top on full FP32 logits [B, k + 1, V]."""
-    return device_accept_top(*top_of(logits), drafts, q, cand, temp, top_k, top_p, min_p, u_accept, u_residual)
+    return device_accept_top(*top_of(logits), drafts, q, cand, temp, top_k, top_p, min_p, u_accept, u_residual, keys)
 
 
 def device_accept_top(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, drafts: torch.Tensor,
                       q: torch.Tensor, cand: torch.Tensor, temp: torch.Tensor, top_k: torch.Tensor,
-                      top_p: torch.Tensor, min_p: torch.Tensor, u_accept: torch.Tensor,
-                      u_residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                      top_p: torch.Tensor, min_p: torch.Tensor, u_accept: torch.Tensor, u_residual: torch.Tensor,
+                      keys: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Acceptance for a batch of verify blocks on the device, without host synchronization (CUDA-graph safe).
 
     pred: [B, k + 1] argmax of each row's target logits; vals, idx: [B, k + 1, KMAX] the top logits (descending) and
     their token ids; drafts: [B, k]; q, cand: [B, k, C] (draft probabilities over candidates); temp, top_p, min_p:
     [B]; top_k: int [B] in 1..KMAX (sampled rows); u_accept: [B, k], u_residual: [B, k + 1], uniform random numbers.
-    Rows with temp == 0 are greedy. Returns (accepted drafts [B], new tokens [B, k + 1], of which the first
-    accepted + 1 are valid).
+    Rows with temp == 0 are greedy. keys: int64 [B, 3] of (keyed flag, key, position of the token of row 0) or None:
+    sampled keyed rows take the keyed token of the kept top logits at each position (seventy.engine.noise), accept the
+    drafts that equal them and take the keyed token of the first other position. Returns (accepted drafts [B], new
+    tokens [B, k + 1], of which the first accepted + 1 are valid).
     """
     b, k1 = pred.shape
     k = k1 - 1
@@ -186,6 +190,13 @@ def device_accept_top(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor,
     greedy = temp == 0
     n = torch.where(greedy, n_greedy, n_sampled)
     nxt = torch.where(greedy, pred[rows, n_greedy], sampled_next)
+    if keys is not None:
+        pos = keys[:, 2:3] + torch.arange(k1, device=pred.device)
+        target = noise.pick(vals, idx, keep, keys[:, 1:2].expand(b, k1), pos)
+        n_keyed = (drafts == target[:, :k]).long().cumprod(-1).sum(-1)
+        keyed = (keys[:, 0] > 0) & ~greedy
+        n = torch.where(keyed, n_keyed, n)
+        nxt = torch.where(keyed, target[rows, n_keyed], nxt)
     new = torch.cat((drafts, drafts.new_zeros(b, 1)), dim=1)
     new[rows, n] = nxt
     return n, new
@@ -330,7 +341,7 @@ class FullVocab:
     temp: FP32 [rows], the temperature of the rows that take the whole vocabulary and 0 for the others; min_p: FP32
     [rows]; probe: int64 [rows], the draft token that each row's distribution tests (-1 for the last row of a block);
     top_p: FP32 [rows] or None (all 1): measure() raises the min_p of the rows with a top_p below 1 to their
-    nucleus_floor."""
+    nucleus_floor; keys: int64 [rows, 3] (keyed flag, key, position of the row's token) or None (keyed_vocab_best)."""
 
     temp: torch.Tensor
     min_p: torch.Tensor
@@ -344,6 +355,7 @@ class FullVocab:
     total: torch.Tensor | None = None
     probe_e: torch.Tensor | None = None
     top_p: torch.Tensor | None = None
+    keys: torch.Tensor | None = None
 
     @property
     def on_kernels(self) -> bool:
@@ -460,13 +472,58 @@ def full_vocab_accept(fv: FullVocab, drafts: torch.Tensor, q: torch.Tensor, cand
     return n, new
 
 
+def keyed_vocab_best(fv: FullVocab) -> tuple[torch.Tensor, torch.Tensor]:
+    """(best FP32 [rows], token int64 [rows]) of keyed sampling over this rank's vocabulary span, after
+    FullVocab.measure: for the rows with a keyed flag and temp > 0, the largest logit / temp + Gumbel number
+    (seventy.engine.noise) of the kept tokens (weights) and its token; (-inf, noise.BIG_ID) for the others. On CUDA
+    the kernel of csrc/vocab_sample.cu."""
+    if fv.on_kernels:
+        from ..ops import kernels
+
+        return kernels.keyed_vocab_best(fv.local, fv.span[0], fv.top, fv.temp, fv.min_p, fv.keys)
+    local, temp, keys = fv.local.float(), fv.temp, fv.keys
+    on = (temp > 0) & (keys[:, 0] > 0)
+    kept = (fv.weights(local) > 0) & on[:, None]
+    scores = local / torch.where(temp > 0, temp, torch.ones_like(temp))[:, None]
+    ids = fv.span[0] + torch.arange(local.shape[1], device=local.device)
+    return noise.best(scores, ids.expand_as(local), kept, keys[:, 1], keys[:, 2])
+
+
+def keyed_vocab_tokens(fv: FullVocab) -> torch.Tensor:
+    """The keyed token of each row over the whole vocabulary (keyed_vocab_best of every rank; one all-gather of
+    [rows, 2] FP64 on tensor parallel ranks)."""
+    value, token = keyed_vocab_best(fv)
+    par = fv.par
+    if par is None or par.size == 1:
+        return token
+    every = torch.stack(par.all_gather(torch.stack((value.double(), token.double()), -1)))
+    return noise.combine(every[..., 0], every[..., 1].long())
+
+
 def full_vocab_step(fv: FullVocab, drafts: torch.Tensor, q: torch.Tensor, cand: torch.Tensor,
                     u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor,
-                    wide_temp: torch.Tensor, n: torch.Tensor, new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    wide_temp: torch.Tensor, n: torch.Tensor, new: torch.Tensor,
+                    keys: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """The accepted counts n [B] and new tokens new [B, k + 1] of a step whose top-k acceptance gave n and new, with
     the sequences of wide_temp > 0 (FP32 [B]: the temperature of the sequences that sample from the whole
     vocabulary, else 0) taken over by full_vocab_accept and cut at their stop tokens and token limits. On CUDA the
-    kernels of csrc/vocab_sample.cu run the steps (n and new change in place); else the PyTorch reference."""
+    kernels of csrc/vocab_sample.cu run the steps (n and new change in place); else the PyTorch reference. keys:
+    int64 [B, 3] (keyed flag, key, position of the token of row 0) or None; the keyed sequences that take the whole
+    vocabulary then accept the drafts that equal their keyed tokens (keyed_vocab_tokens, fv.keys) instead."""
+    n, new = _full_vocab_steps(fv, drafts, q, cand, u_accept, u_residual, stop, limit, wide_temp, n, new)
+    if keys is None:
+        return n, new
+    b, k = drafts.shape
+    target = keyed_vocab_tokens(fv).view(b, k + 1)
+    n_keyed = cut_at_stops((drafts == target[:, :k]).long().cumprod(-1).sum(-1), target, stop, limit)
+    keyed = (wide_temp > 0) & (keys[:, 0] > 0)
+    return torch.where(keyed, n_keyed, n), torch.where(keyed[:, None], target, new)
+
+
+def _full_vocab_steps(fv: FullVocab, drafts: torch.Tensor, q: torch.Tensor, cand: torch.Tensor,
+                      u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor,
+                      wide_temp: torch.Tensor, n: torch.Tensor, new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rejection-sampling part of full_vocab_step."""
     c = q.shape[-1]
     if fv.on_kernels and c <= 64 and fv.sums.shape[1] <= 4096:
         from ..ops import kernels

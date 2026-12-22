@@ -441,6 +441,36 @@ def nucleus_select(prefix: torch.Tensor, above: torch.Tensor, floor: torch.Tenso
         _stream(hist)))
 
 
+def draft_noise(ids: torch.Tensor, keys: torch.Tensor, accepted: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    """FP32 [B, N, C]: the Gumbel noise of a drafter's candidates ids [B, N, C] (csrc/spec.cu). noise.draft_noise is
+    the reference."""
+    b, n, c = ids.shape
+    ids, keys, accepted = ids.contiguous(), keys.contiguous(), accepted.contiguous()
+    u = u.float()
+    if u.stride(-1) != 1 or u.stride(-2) != c:
+        u = u.contiguous()
+    out = torch.empty(b, n, c, dtype=torch.float32, device=ids.device)
+    code = lib().seventy_draft_noise(out.data_ptr(), ids.data_ptr(), keys.data_ptr(), accepted.data_ptr(),
+                                     u.data_ptr(), u.stride(0), b, n, c, _stream(ids))
+    check("draft_noise", code)
+    return out
+
+
+def keyed_vocab_best(x: torch.Tensor, lo: int, top: torch.Tensor, temp: torch.Tensor, min_p: torch.Tensor,
+                     keys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """(best FP32 [rows], token int64 [rows]): keyed sampling over this rank's vocabulary span from lo for logits x
+    [rows, n] (csrc/vocab_sample.cu). spec.keyed_vocab_best is the reference."""
+    rows, n = x.shape
+    best = torch.empty(rows, dtype=torch.float32, device=x.device)
+    best_id = torch.empty(rows, dtype=torch.int64, device=x.device)
+    keys = keys.contiguous()
+    code = lib().seventy_keyed_vocab_best(best.data_ptr(), best_id.data_ptr(), x.data_ptr(), x.stride(0), rows, n, lo,
+                                          top.data_ptr(), temp.data_ptr(), min_p.data_ptr(), keys.data_ptr(),
+                                          _stream(x))
+    check("keyed_vocab_best", code)
+    return best, best_id
+
+
 def vocab_row_stats(sums: torch.Tensor, x: torch.Tensor, lo: int, probe: torch.Tensor, top: torch.Tensor,
                     temp: torch.Tensor, min_p: torch.Tensor) -> torch.Tensor:
     """FP32 [rows, 2]: (sum of each row's chunk sums, the kept weight of its probe token in this rank's vocabulary
@@ -541,10 +571,10 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
 
 def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, drafts: torch.Tensor, q: torch.Tensor,
                 cand: torch.Tensor, temp: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor, min_p: torch.Tensor,
-                u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor
-                ) -> tuple[torch.Tensor, torch.Tensor]:
+                u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor,
+                keys: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """device_accept_top followed by cut_at_stops (seventy/engine/spec.py) in one kernel: (accepted drafts after the
-    cut int64 [B], new tokens int64 [B, k + 1])."""
+    cut int64 [B], new tokens int64 [B, k + 1]). keys: int64 [B, 3] of keyed rows (device_accept_top) or None."""
     b, k1, top = vals.shape
     k = k1 - 1
     c = q.shape[-1]
@@ -557,8 +587,10 @@ def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, draft
             top_p.float().contiguous(), min_p.float().contiguous(), u_accept.float().contiguous(),
             u_residual.float().contiguous()]
     st, lim = stop.contiguous(), limit.contiguous()
+    keys = keys.contiguous() if keys is not None else None
     code = lib().seventy_spec_accept(n.data_ptr(), new.data_ptr(), *(x.data_ptr() for x in t), drafts.data_ptr(),
-                                     drafts.stride(0), *(x.data_ptr() for x in rest), st.data_ptr(), st.shape[1],
+                                     drafts.stride(0), *(x.data_ptr() for x in rest),
+                                     keys.data_ptr() if keys is not None else None, st.data_ptr(), st.shape[1],
                                      lim.data_ptr(), b, k, top, c, _stream(vals))
     check("spec_accept", code)
     return n, new

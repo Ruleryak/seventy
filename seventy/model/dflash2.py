@@ -445,11 +445,14 @@ class Drafter:
     def propose(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temps: torch.Tensor,
                 gumbel: torch.Tensor | None) -> Draft:
         """block - 1 drafts of each sequence on the device (CUDA-graph safe): the block pass from the anchor at
-        position start, the candidates and the selector walk. gumbel: [B, block - 1, top_k] noise (or None)."""
+        position start, the candidates and the selector walk. gumbel: [B, block - 1, top_k] noise, a function of the
+        candidate ids [B, block - 1, top_k] that gives it (seventy.engine.noise.draft_noise), or None."""
         b, db = anchors.numel(), self.cfg.block
         h = self.hidden(anchors, starts, slots).view(b, db, -1)[:, 1:].reshape(b * (db - 1), -1)
         values, ids = self._candidates(h)
-        return self.walk(anchors, values.view(b, db - 1, -1), ids.view(b, db - 1, -1), h, temps, gumbel)
+        ids = ids.view(b, db - 1, -1)
+        noise = gumbel(ids) if callable(gumbel) else gumbel
+        return self.walk(anchors, values.view(b, db - 1, -1), ids, h, temps, noise)
 
     def draft(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temperatures: list[float],
               generators: list) -> Draft:

@@ -540,19 +540,38 @@ SEVENTY_API int seventy_full_vocab_finish(int64_t *n_io, int64_t *new_io, const 
                                           const float *wide_temp, int rows, int k, cudaStream_t stream);
 
 /*
+ * Keyed sampling over this rank's vocabulary span (csrc/vocab_sample.cu; reference: keyed_vocab_best in
+ * seventy/engine/spec.py). x: FP32 logits [rows, n] (row stride ld) of the vocabulary from lo; top, temp, min_p FP32
+ * [rows] (the kept weights of FullVocab); keys int64 [rows, 3] = (keyed flag, key, position). For each keyed row with
+ * temp > 0: best FP32 [rows] = the largest x / temp + Gumbel number (csrc/keyed.cuh) of the kept tokens and best_id
+ * int64 [rows] its token (the smallest of equal values); other rows get (-inf, 2^62).
+ */
+SEVENTY_API int seventy_keyed_vocab_best(float *best, int64_t *best_id, const float *x, int64_t ld, int rows, int n,
+                                         int64_t lo, const float *top, const float *temp, const float *min_p,
+                                         const int64_t *keys, cudaStream_t stream);
+
+/*
  * Speculative acceptance on the device (csrc/spec.cu): device_accept_top and cut_at_stops of seventy/engine/spec.py
  * in one kernel. pred int64 [rows, k + 1]; vals FP32 and idx int64 [rows, k + 1, top] (top = 64, descending);
  * drafts int64 [rows, k] (row stride drafts_ld); q FP32 and cand int64 [rows, k, c]; temp, top_p, min_p FP32 [rows];
  * top_k int64 [rows]; u_accept FP32 [rows, k]; u_residual FP32 [rows, k + 1]; stop int64 [rows, stops] (-1 pads);
- * limit int64 [rows]. Writes n_out int64 [rows] (accepted drafts after the cut) and new_out int64 [rows, k + 1].
- * k = 0 (a step without drafts) samples each row's token; drafts, q, cand and u_accept may then be null.
+ * limit int64 [rows]; keys int64 [rows, 3] = (keyed flag, key, position of the token of row 0) or null (no keyed
+ * rows). Writes n_out int64 [rows] (accepted drafts after the cut) and new_out int64 [rows, k + 1]. k = 0 (a step
+ * without drafts) samples each row's token; drafts, q, cand and u_accept may then be null.
  */
+/*
+ * Gumbel noise of a drafter's candidates after a speculative step (csrc/spec.cu; reference: draft_noise in
+ * seventy/engine/noise.py): out FP32 and ids int64 [b, n, c]; keys int64 [b, 3]; accepted int64 [b]; u FP32 [b, *]
+ * (row stride u_ld >= n * c).
+ */
+SEVENTY_API int seventy_draft_noise(float *out, const int64_t *ids, const int64_t *keys, const int64_t *accepted,
+                                    const float *u, int64_t u_ld, int b, int n, int c, cudaStream_t stream);
 SEVENTY_API int seventy_spec_accept(int64_t *n_out, int64_t *new_out, const int64_t *pred, const float *vals,
                                     const int64_t *idx, const int64_t *drafts, int64_t drafts_ld, const float *q,
                                     const int64_t *cand, const float *temp, const int64_t *top_k, const float *top_p,
                                     const float *min_p, const float *u_accept, const float *u_residual,
-                                    const int64_t *stop, int stops, const int64_t *limit, int rows, int k, int top,
-                                    int c, cudaStream_t stream);
+                                    const int64_t *keys, const int64_t *stop, int stops, const int64_t *limit,
+                                    int rows, int k, int top, int c, cudaStream_t stream);
 
 /*
  * The DFlash2 selector walk on the device (csrc/spec.cu): tokens int64 [rows, n] and probs FP32 [rows, n, k] from

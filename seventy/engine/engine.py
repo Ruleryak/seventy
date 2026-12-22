@@ -27,6 +27,7 @@ from ..ops import cpu_experts
 from ..parallel import Parallel
 from . import distributed, penalties
 from .cache import ModelCache
+from .noise import key_of
 from .runner import ModelRunner
 from .sampling import RowState, SamplingParams, TokenLogprobs, logprobs_of, sample
 from .scheduler import Plan, Request, Scheduler, Status, Work
@@ -780,7 +781,9 @@ class Engine:
             off, close, end = penalties.force_inputs(r)
             if close:
                 row.update(force_off=off, close=close, think_end=end)
-            if p.temperature > 0 and verify == PLAIN:
+            if p.temperature > 0 and p.seed is not None:
+                row["keys"] = (1, key_of(p.seed), len(r.prompt) + len(r.output))
+            elif p.temperature > 0 and verify == PLAIN:
                 row["u_residual"] = torch.rand(1, generator=r.generator)
             elif p.temperature > 0:
                 gen = r.generator

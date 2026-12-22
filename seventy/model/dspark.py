@@ -433,11 +433,13 @@ class DSparkDrafter:
     def propose(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temps: torch.Tensor,
                 gumbel: torch.Tensor | None) -> Draft:
         """N drafts of each sequence on the device (CUDA-graph safe): the block pass from the anchor at position
-        start, the candidates and the Markov walk. gumbel: [B, N, C] noise for the sampled rows (or None)."""
+        start, the candidates and the Markov walk. gumbel: [B, N, C] noise for the sampled rows, a function of the
+        candidate ids [B, N, C] that gives it (seventy.engine.noise.draft_noise), or None."""
         b, n = anchors.numel(), self.cfg.query
         h = self.hidden(anchors, starts, slots)
         values, ids = self._candidates(h)
-        d = self.walk(anchors, values.view(b, n, -1), ids.view(b, n, -1), temps, gumbel)
+        ids = ids.view(b, n, -1)
+        d = self.walk(anchors, values.view(b, n, -1), ids, temps, gumbel(ids) if callable(gumbel) else gumbel)
         if self.conf_w is not None:
             prev = torch.cat((anchors.view(b, 1).long(), d.tokens[:, :-1]), dim=1)
             d.confidence = self.confidence(h, prev).view(b, n)

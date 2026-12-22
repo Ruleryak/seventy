@@ -403,7 +403,8 @@ class Inkling2Drafter:
     def propose(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temps: torch.Tensor,
                 gumbel: torch.Tensor | None) -> Draft:
         """draft() without host synchronization (the speculative CUDA graphs): temperatures as a device tensor, and
-        the Gumbel noise [B, block - 1, top_k] of the sampled rows (None: all greedy)."""
+        the Gumbel noise [B, block - 1, top_k] of the sampled rows, a function of the candidate ids that gives it
+        (seventy.engine.noise.draft_noise), or None (all greedy)."""
         return self._draft(anchors, starts, slots, temps.float(), None, gumbel)
 
     def draft(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temperatures: list[float],
@@ -422,6 +423,8 @@ class Inkling2Drafter:
         flat = h.reshape(b * n, -1)
         values, ids = self._base_top(flat, kk)
         values, ids = values.view(b, n, kk), ids.view(b, n, kk)
+        if callable(gumbel):
+            gumbel = gumbel(ids)
         f = self.f_rnn[slots.reshape(-1).long(), (starts.reshape(-1) - 1) % F_RING]
         ctx = self._mm(torch.cat((flat, f.repeat_interleave(n, dim=0)), dim=-1), self.rnn_ctx).view(b, n, -1)
         ctx = ctx + self.rnn_bias

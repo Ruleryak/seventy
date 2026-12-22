@@ -62,6 +62,7 @@ import torch
 
 from ..model.mtp import STEP_ROWS_KERNEL
 from .cache import ModelCache
+from .noise import draft_noise
 from .penalties import CLOSE_MAX, NO_FORCE
 from .spec import (FULL_VOCAB, KMAX, STOP_SLOTS, FullVocab, cut_at_stops, device_accept_top, full_vocab_row,
                    full_vocab_step)
@@ -201,6 +202,7 @@ class SpecGraphs:
             ("think_end", (b,), torch.long, -1), ("wide_temp", (b,), torch.float32, 0.0),
             ("full_temp", (b * v,), torch.float32, 0.0), ("full_min_p", (b * v,), torch.float32, 0.0),
             ("probe", (b * v,), torch.long, -1), ("full_top_p", (b * v,), torch.float32, 1.0),
+            ("keys", (b, 3), torch.long, 0),
         ]
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
@@ -258,7 +260,10 @@ class SpecGraphs:
             (x["force_off"], x["close"], x["close_len"], x["think_end"]))
         full = None
         if FULL_VOCAB:
-            full = FullVocab(x["full_temp"], x["full_min_p"], x["probe"], top_p=x["full_top_p"])
+            keys = x["keys"]
+            row_keys = torch.stack((keys[:, 0].repeat_interleave(blk), keys[:, 1].repeat_interleave(blk),
+                                    (keys[:, 2:3] + torch.arange(blk, device=dev)).reshape(-1)), dim=-1)
+            full = FullVocab(x["full_temp"], x["full_min_p"], x["probe"], top_p=x["full_top_p"], keys=row_keys)
             self.model.full_vocab = full
         try:
             (pred, vals, idx), cap = self.model.forward(step, self.cache, capture=self.layers, stash=stash, top=KMAX)
@@ -271,15 +276,16 @@ class SpecGraphs:
 
             n, new = kernels.spec_accept(pred.view(b, blk), vals.view(b, blk, -1), idx.view(b, blk, -1),
                                          x["tokens"][:, 1:], x["q"], x["cand"], x["temp"], top_k, x["top_p"],
-                                         x["min_p"], x["u_accept"], x["u_residual"], x["stop"], x["limit"])
+                                         x["min_p"], x["u_accept"], x["u_residual"], x["stop"], x["limit"],
+                                         x["keys"])
         else:
             n, new = device_accept_top(pred.view(b, blk), vals.view(b, blk, -1), idx.view(b, blk, -1),
                                        x["tokens"][:, 1:], x["q"], x["cand"], x["temp"], top_k, x["top_p"],
-                                       x["min_p"], x["u_accept"], x["u_residual"])
+                                       x["min_p"], x["u_accept"], x["u_residual"], x["keys"])
             n = cut_at_stops(n, new, x["stop"], x["limit"])
         if full is not None:
             n, new = full_vocab_step(full, x["tokens"][:, 1:], x["q"], x["cand"], x["u_accept"], x["u_residual"],
-                                     x["stop"], x["limit"], x["wide_temp"], n, new)
+                                     x["stop"], x["limit"], x["wide_temp"], n, new, x["keys"])
         if stash is not None:
             self.model.commit(step, self.cache, stash, (n + 1).int())
         self.penalties.add(x["slots"], new, n + 1, x["leaving"])
@@ -297,8 +303,8 @@ class SpecGraphs:
         feats = torch.cat([cap[i] for i in self.layers], dim=-1)
         self.drafter.write_context(feats, pos.reshape(-1), x["slots"].repeat_interleave(blk))
         anchors = new[torch.arange(b, device=dev), n]
-        gumbel = -torch.log(-torch.log(x["u_gumbel"].clamp(1e-20, 1.0)))
-        d = self.drafter.propose(anchors, x["starts"] + n + 1, x["slots"], x["temp"], gumbel)
+        d = self.drafter.propose(anchors, x["starts"] + n + 1, x["slots"], x["temp"],
+                                 lambda ids: draft_noise(ids, x["keys"], n, x["u_gumbel"]))
         out = {"n": n, "new": new, "drafts": d.tokens, "probs": d.probs, "cand": d.candidates}
         if d.confidence is not None:
             out["conf"] = d.confidence
@@ -432,7 +438,8 @@ class SpecGraphs:
     def pack(self, rows: list[dict], verify: int | None = None) -> tuple:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
         top_k, top_p, min_p, q, cand, u_accept, u_residual, u_gumbel (the uniform draws of the drafter's Gumbel noise,
-        which the graph transforms), stop (up to STOP_SLOTS ids), limit (most new
+        which the graph transforms), keys ((1, key, position of the next token) for keyed rows, seventy.engine.noise;
+        then no uniform draws), stop (up to STOP_SLOTS ids), limit (most new
         tokens), presence, frequency, repetition, leaving (the tokens that leave the penalty window, one per row),
         force_off, close, think_end (forced tokens of the thinking budget)} (host values), table_key (sequence id, blocks epoch) to send only
         appended blocks, and rebuild ((prompt or None, output) to set the slot's penalty counts before the step).
@@ -475,6 +482,8 @@ class SpecGraphs:
                 views["close"][i, : len(r["close"])] = r["close"]
                 views["close_len"][i] = len(r["close"])
                 views["think_end"][i] = r["think_end"]
+            if r.get("keys") is not None:
+                views["keys"][i] = r["keys"]
             for key in ("q", "cand", "u_accept", "u_residual", "u_gumbel"):
                 val = r.get(key)
                 if val is not None:
