@@ -770,6 +770,18 @@ def _check_gguf_drafter_remote(repo: str, fs, path: str, size: int, tell) -> Mod
     return out
 
 
+def ggml_org_mtp(base: str, endpoint: str | None = None, token: str | None = None) -> dict | None:
+    """The MTP file of ggml-org's GGUF repository of the base model ({"repo", "file"}, Q8_0 first), for builds of
+    the architectures of MTP_FROM_GGML_ORG without an MTP layer; None when that repository has none. Raises the
+    Hub's error when its file list cannot be read."""
+    from huggingface_hub import HfApi
+
+    guess = "ggml-org/" + base.split("/")[-1] + "-GGUF"
+    names = [x.rfilename for x in HfApi(endpoint=endpoint or None, token=token or None).model_info(guess).siblings]
+    found = sorted(n for n in names if n.startswith("mtp-") and n.endswith(".gguf"))
+    return {"repo": guess, "file": next((n for n in found if "Q8_0" in n), found[0])} if found else None
+
+
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
                       gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants with their files and
@@ -857,13 +869,8 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     if own:
         mtp = {"repo": repo, "file": next((f for f in own if "Q8_0" in f), own[0])}
     elif base and any(v.get("arch") in MTP_FROM_GGML_ORG for v in variants):
-        guess = "ggml-org/" + base.split("/")[-1] + "-GGUF"
         try:
-            api = HfApi(endpoint=endpoint or None, token=token or None)
-            names = [x.rfilename for x in api.model_info(guess).siblings]
-            found = sorted(n for n in names if n.startswith("mtp-") and n.endswith(".gguf"))
-            if found:
-                mtp = {"repo": guess, "file": next((n for n in found if "Q8_0" in n), found[0])}
+            mtp = ggml_org_mtp(base, endpoint, token)
         except Exception:
             pass
     hub_arch = (getattr(info, "gguf", None) or {}).get("architecture")
@@ -1579,6 +1586,43 @@ def gguf_folder(gguf_dir: Path, repo: str, variant: str) -> Path:
     return plain
 
 
+def gguf_fetch(repo: str, g: dict, revision: str | None = None, endpoint: str | None = None,
+               token: str | None = None) -> dict[str, Path]:
+    """The files of the model folder of a GGUF variant, downloaded into the Hugging Face cache when it does not hold
+    them: {name in the folder: cached file}. g: {"variant": name, "files": [repository paths], "base": the base
+    model repository, "mtp" and "mmproj": {"repo", "file"} or None (an MTP or drafter file, a vision projector
+    file)}. The base model gives the files of GGUF_BASE_FILES that it has."""
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+    api = HfApi(endpoint=endpoint or None, token=token or None)
+    base_files = [s.rfilename for s in api.model_info(g["base"]).siblings if s.rfilename in GGUF_BASE_FILES]
+    snap = Path(snapshot_download(repo, revision=revision, endpoint=endpoint or None, token=token or None,
+                                  allow_patterns=list(g["files"])))
+    links = {Path(f).name: snap / f for f in g["files"]}
+    for f in base_files:
+        links[f] = Path(hf_hub_download(g["base"], f, endpoint=endpoint or None, token=token or None))
+    for x in (g.get("mtp"), g.get("mmproj")):
+        if x:
+            links[Path(x["file"]).name] = Path(hf_hub_download(x["repo"], x["file"], endpoint=endpoint or None,
+                                                               token=token or None))
+    return links
+
+
+def gguf_link(gguf_dir: Path, repo: str, variant: str, links: dict[str, Path]) -> Path:
+    """Make (or update) the model folder of repo's GGUF variant in gguf_dir (gguf_folder): its GGUF_SOURCE file and a
+    link to each file of links (gguf_fetch). Returns the folder."""
+    folder = gguf_folder(gguf_dir, repo, variant)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / GGUF_SOURCE).write_text(f"{repo}\n{variant}\n")
+    for name, target in links.items():
+        link = folder / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target.resolve())
+    return folder
+
+
 class Downloads:
     """Hub downloads in background threads, one at a time per repository: a download of a repository that another
     download of it is queued for or runs (another GGUF variant, for example) waits in state "queued" and starts when
@@ -1627,7 +1671,7 @@ class Downloads:
     def _run_gguf(self, d: Download, token: str | None) -> None:
         """gguf: {"variant": name, "files": [repo paths], "base": base model repo, "mtp" and "mmproj": {"repo", "file"}
         or None (an MTP file, a vision projector file)}."""
-        from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+        from huggingface_hub import HfApi
 
         d.state = "running"
         g = d.gguf
@@ -1635,7 +1679,6 @@ class Downloads:
             api = HfApi(endpoint=d.endpoint or None, token=token or None)
             sizes = {s.rfilename: s.size or 0 for s in api.model_info(d.repo, revision=d.revision,
                                                                       files_metadata=True).siblings}
-            base_files = [s.rfilename for s in api.model_info(g["base"]).siblings if s.rfilename in GGUF_BASE_FILES]
             d.total = sum(sizes.get(f, 0) for f in g["files"])
             extra = [x for x in (g.get("mtp"), g.get("mmproj")) if x]
             for x in extra:
@@ -1646,27 +1689,10 @@ class Downloads:
             watcher = threading.Thread(target=self._watch, args=(d, stop, repos), daemon=True)
             watcher.start()
             try:
-                snap = Path(snapshot_download(d.repo, revision=d.revision, endpoint=d.endpoint or None,
-                                              token=token or None, allow_patterns=list(g["files"])))
-                links = {Path(f).name: snap / f for f in g["files"]}
-                for f in base_files:
-                    links[f] = Path(hf_hub_download(g["base"], f, endpoint=d.endpoint or None, token=token or None))
-                for x in extra:
-                    links[Path(x["file"]).name] = Path(hf_hub_download(x["repo"], x["file"],
-                                                                       endpoint=d.endpoint or None,
-                                                                       token=token or None))
+                links = gguf_fetch(d.repo, g, d.revision, d.endpoint, token)
             finally:
                 stop.set()
-            folder = gguf_folder(self.gguf_dir, d.repo, g["variant"])
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / GGUF_SOURCE).write_text(f"{d.repo}\n{g['variant']}\n")
-            for name, target in links.items():
-                link = folder / name
-                link.parent.mkdir(parents=True, exist_ok=True)
-                if link.is_symlink() or link.exists():
-                    link.unlink()
-                link.symlink_to(target.resolve())
-            d.path = str(folder)
+            d.path = str(gguf_link(self.gguf_dir, d.repo, g["variant"], links))
             d.done = d.total
             d.state = "done"
         except Exception as e:
