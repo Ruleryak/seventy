@@ -257,9 +257,12 @@ def unpack(bits: torch.Tensor, width: int) -> torch.Tensor:
     return ((bits[:, :, None] >> shifts) & 1).bool().reshape(bits.shape[0], -1)[:, :width]
 
 
+@torch.inference_mode()
 def apply_masks(logits: torch.Tensor, rows: list[int], bits: np.ndarray) -> None:
     """Set the logits of the tokens that the masks refuse to -inf, in place: logits[rows[i]] takes bits[i] (int32
-    mask words). For the steps outside the speculative graphs (the sampler on the host side)."""
+    mask words). For the steps outside the speculative graphs (the sampler on the host side). The forward passes give
+    inference tensors (torch.inference_mode), and torch refuses in-place writes to them outside that mode: the write
+    runs in it."""
     if not rows:
         return
     mask = torch.from_numpy(np.ascontiguousarray(bits[: len(rows)])).to(logits.device, non_blocking=True)

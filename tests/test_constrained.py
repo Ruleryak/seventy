@@ -89,7 +89,9 @@ class Adversary:
         self.bias[tok.token_to_id("</think>")] += 6.0
         self.bias[tok.get_vocab_size():] += 4.0
 
+    @torch.inference_mode()
     def logits(self, rows: int) -> torch.Tensor:
+        """Inference tensors, as the forward passes of the models give (they run in torch.inference_mode)."""
         return torch.randn(rows, WIDTH, generator=self.g) * 2.0 + self.bias
 
 
@@ -102,6 +104,7 @@ class Runner:
         self.mtp = False
         self.spec_graphs = None
 
+    @torch.inference_mode()
     def verify(self, work):
         return torch.cat([self.model.logits(w.count if w.logits == "all" else 1) for w in work])
 

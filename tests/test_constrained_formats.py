@@ -103,7 +103,8 @@ def test_qwen_xml_calls_and_json():
     _check(vocab, fmt, FORCED, ["I call it.\n", "@think_end", "\n\n"] + QWEN_CALL, enc, True)
     _check(vocab, fmt, FORCED, ["x", "@think_end", "\n\n", "@call",
                                 "\n<function=get_weather>\n<parameter=days>\n3\n</parameter>\n<parameter=city>\nLyon\n"
-                                "</parameter>\n<parameter=unit>\nc\n</parameter>\n</function>\n", "@call_end"], enc, True)
+                                "</parameter>\n<parameter=unit>\nc\n</parameter>\n</function>\n", "@call_end"],
+           enc, True)
     _check(vocab, fmt, FORCED, ["x", "@think_end", "\n\n", "@call", "\n<function=get_weather>\n<parameter=city>\n"
                                 "Lyon\n</parameter>\n<parameter=days>\nthree"], enc, False)
     _check(vocab, fmt, FORCED, ["x", "@think_end", "\n\n", "@call", "\n<function=get_weather>\n<parameter=city>\n"
