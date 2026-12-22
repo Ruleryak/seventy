@@ -52,6 +52,7 @@ def test_probe_banks_hold_the_largest_layer_of_each_host_array():
     assert arrays - plain == 2 * int(((17 << 20) + (1 << 20) + 16 * 8) * 2 / 8)
 
 
+@pytest.mark.gpu
 @pytest.mark.model
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_probe_scales_to_the_whole_shard(flash_next_path):

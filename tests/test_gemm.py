@@ -38,6 +38,7 @@ def test_splits_agree(splits):
     torch.testing.assert_close(kernels.nvfp4_gemm(x, w, splits=splits), base, rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.model
 def test_model_shape_from_checkpoint(model_path):
     from seventy.checkpoint import Checkpoint
 

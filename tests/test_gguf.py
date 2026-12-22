@@ -163,6 +163,7 @@ def test_grouped_expert_product_matches_dense(kind, tokens):
     torch.testing.assert_close(y, want * pw[:, None], rtol=2e-2, atol=2e-2 * float(want.abs().max()))
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
 @pytest.mark.parametrize("kind", [k for k in KINDS if k not in ("F32", "F16", "BF16")])
 @pytest.mark.parametrize("cols", [1, 3, 8])
@@ -301,6 +302,7 @@ def _q8_0(x: np.ndarray) -> np.ndarray:
     return out.reshape(rows, -1)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
 def test_dense_weights_stay_in_blocks(tmp_path):
     """A qwen35 (dense) GGUF model: its Q8_0 projections stay in their blocks on the GPU (gguf_part), with the value

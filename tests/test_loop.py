@@ -154,6 +154,7 @@ def test_lora_group_on_the_gpu_matches_the_products(rows):
     torch.testing.assert_close(y.float(), want, rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("rows", [3, 17])
 def test_lora_group_splits_its_parts_into_launches_of_eight(rows):
     """Ten parts (ranks 16 and 32, or 256 and 64) take two lora_add launches; a rank that is not a multiple of 16
@@ -183,12 +184,11 @@ def test_lora_group_splits_its_parts_into_launches_of_eight(rows):
         torch.testing.assert_close(y.float(), want, rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("rows", [3, 70])
-def test_mixer_pass_matches_the_mixers_and_the_norm(rows):
+def test_mixer_pass_matches_the_mixers_and_the_norm(rows, device):
     """MixerPass (all deltas of a pass from one product, then mix with the layer's input norm) against each Mixer and
-    an RMS norm, on the CPU and (with the kernel library) on the GPU; 70 rows take the per-mixer product."""
-    from seventy.ops import kernels_available
-
+    an RMS norm, on the CPU and on the GPU; 70 rows take the per-mixer product."""
     torch.manual_seed(rows)
     dim, rank, layers = 64, 8, 3
     t = {}
@@ -199,22 +199,20 @@ def test_mixer_pass_matches_the_mixers_and_the_norm(rows):
         t[p + "dkappa_pass"], t[p + "dkappa_rem"] = torch.randn(3, dim) * 0.1, torch.randn(3, dim) * 0.1
         t[p + "norm.weight"] = 1 + torch.randn(dim) * 0.1
         t[p + "mix_a"], t[p + "mix_b"] = torch.randn(rank, dim) * 0.1, torch.randn(dim, rank) * 0.1
-    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() and kernels_available() else [])
-    for device in devices:
-        mixers = [loop.Mixer(t, i, 1, 0, device, {}) for i in range(layers)]
-        mp = loop.MixerPass(mixers, {})
-        m = torch.randn(rows, dim, device=device).half()
-        x = torch.randn(rows, dim, device=device).half()
-        state = mp.prepare(m)
-        assert state.dim() == (3 if rows <= loop.MIX_ROWS else 2)
-        weight = (1 + torch.randn(dim) * 0.1).to(device)
-        for j in range(layers):
-            normed, s = mp.mix(j, x, state, weight, 1e-6)
-            want_s = mixers[j](x, m)
-            torch.testing.assert_close(s.float(), want_s.float(), rtol=2e-3, atol=2e-3)
-            sf = want_s.float()
-            want = sf * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * weight
-            torch.testing.assert_close(normed.float(), want, rtol=4e-3, atol=4e-3)
+    mixers = [loop.Mixer(t, i, 1, 0, device, {}) for i in range(layers)]
+    mp = loop.MixerPass(mixers, {})
+    m = torch.randn(rows, dim, device=device).half()
+    x = torch.randn(rows, dim, device=device).half()
+    state = mp.prepare(m)
+    assert state.dim() == (3 if rows <= loop.MIX_ROWS else 2)
+    weight = (1 + torch.randn(dim) * 0.1).to(device)
+    for j in range(layers):
+        normed, s = mp.mix(j, x, state, weight, 1e-6)
+        want_s = mixers[j](x, m)
+        torch.testing.assert_close(s.float(), want_s.float(), rtol=2e-3, atol=2e-3)
+        sf = want_s.float()
+        want = sf * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * weight
+        torch.testing.assert_close(normed.float(), want, rtol=4e-3, atol=4e-3)
 
 
 def test_prompt_steps_run_the_loop_math_in_pieces(monkeypatch):
