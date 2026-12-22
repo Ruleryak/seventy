@@ -1464,3 +1464,28 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
                  "if (d.yarn_problem) out.yarn_factor = null;",
                  "if (!(out.expert_offload > 0)) out.expert_profile = null;"):
         assert line in body, line
+
+
+def test_dashboard_shows_the_slower_paths_of_the_engine():
+    """The dashboard shows each slower path that the running engine reported (/info "fallbacks"), each with its
+    reason, in a box that stays hidden when there is none (and when no engine runs)."""
+    import re
+
+    web = Path(planner.__file__).parent / "webui"
+    html = (web / "index.html").read_text()
+    js = (web / "app.js").read_text()
+    assert '<div id="fallbacks" class="msg warn banner stack tight" role="status" hidden></div>' in html
+    assert "renderFallbacks(info && info.fallbacks ? info.fallbacks : []);" in js
+    body = re.search(r"function renderFallbacks\(list\) \{.*?\n\}", js, re.S).group(0)
+    script = ("const box = { dataset: {}, hidden: true, rows: [], replaceChildren(...r) { this.rows = r; } };"
+              "const $ = () => box;"
+              "const el = (tag, attrs, ...kids) => kids.map((k) => (typeof k === 'string' ? k : k.join(''))).join('');"
+              + body +
+              "const out = [];"
+              "renderFallbacks(['every all-reduce uses NCCL without peer-to-peer transfers']);"
+              "out.push([box.hidden, box.rows]);"
+              "renderFallbacks([]);"
+              "out.push([box.hidden, box.rows]);"
+              "console.log(JSON.stringify(out));")
+    got = run_rules(script)
+    assert got == [[False, ["Slower path: every all-reduce uses NCCL without peer-to-peer transfers"]], [True, []]]
