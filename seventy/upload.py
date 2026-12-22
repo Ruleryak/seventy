@@ -8,13 +8,16 @@ stayed at 3 GB/s or more there.
 to_device copies a tensor in chunks through two pinned buffers: while the GPU reads one buffer, the CPU fills the
 other (a plain memcpy in one thread: with PyTorch's threaded copy, the tensor-parallel processes slowed each other
 down). A CUDA event per buffer tells when the GPU has read it. Each process keeps the buffers while it loads;
-release() frees them. The bytes on the GPU are the same as with Tensor.to.
+release() frees them. The bytes on the GPU are the same as with Tensor.to. When the pinned buffers cannot be allocated,
+the process copies from pageable memory until release() and reports it with the reason (seventy.fallbacks).
 """
 
 from __future__ import annotations
 
 import numpy as np
 import torch
+
+from . import fallbacks
 
 CHUNK_BYTES = 32 << 20
 MIN_BYTES = 1 << 20
@@ -36,25 +39,20 @@ class _Stage:
 
 
 _stage: _Stage | None = None
+_pageable = False
 
 
 def to_device(t: torch.Tensor, device) -> torch.Tensor:
     """A contiguous copy of t on device. Tensors under MIN_BYTES, tensors not in host memory and devices other than
-    CUDA use Tensor.to; so does every copy when pinned memory cannot be allocated."""
-    global _stage
+    CUDA use Tensor.to; so does every copy until release() when the pinned buffers cannot be allocated (staged)."""
     device = torch.device(device)
     nbytes = t.numel() * t.element_size()
     if device.type != "cuda" or t.device.type != "cpu" or nbytes < MIN_BYTES:
         return t.to(device)
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    if _stage is not None and _stage.device != device:
-        release()
-    if _stage is None:
-        try:
-            _stage = _Stage(device)
-        except RuntimeError:
-            return t.to(device)
+    if staged(device) is None:
+        return t.to(device)
     src = t.contiguous().reshape(-1).view(torch.uint8)
     src_np = src.numpy()
     out = torch.empty(tuple(t.shape), dtype=t.dtype, device=device)
@@ -75,9 +73,27 @@ def to_device(t: torch.Tensor, device) -> torch.Tensor:
     return out
 
 
+def staged(device: torch.device) -> _Stage | None:
+    """The pinned buffers for copies to device, made at the first copy; None when they cannot be allocated: the
+    first failure reports the reason (seventy.fallbacks), and the copies until release() go from pageable memory."""
+    global _stage, _pageable
+    if _stage is not None and _stage.device != device:
+        release()
+    if _stage is None and not _pageable:
+        try:
+            _stage = _Stage(device)
+        except RuntimeError as e:
+            _pageable = True
+            fallbacks.report(f"pinned host buffers for the weight copies to {device} cannot be allocated ({e}); the "
+                             "weights load from pageable memory, which can be much slower")
+    return _stage
+
+
 def release() -> None:
-    """Wait for the copies in flight and free the pinned buffers (after the model is loaded)."""
-    global _stage
+    """Wait for the copies in flight and free the pinned buffers (after the model is loaded); the next copy tries
+    to allocate them again."""
+    global _stage, _pageable
     if _stage is not None:
         _stage.wait()
     _stage = None
+    _pageable = False
