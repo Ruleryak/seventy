@@ -1328,3 +1328,96 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
                  "if (d.yarn_problem) out.yarn_factor = null;",
                  "if (!(out.expert_offload > 0)) out.expert_profile = null;"):
         assert line in body, line
+
+
+FULL_DISK_WRITE = """
+import resource, signal, sys
+from pathlib import Path
+from seventy.panel import app, planner
+from seventy.panel.supervisor import Settings, Supervisor
+
+home = Path(sys.argv[1])
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+big = "x" * 20000
+writers = {
+    "profiles": lambda: planner.Profiles(home).put(Settings(model="/m", gpus=[0]), 1, {"note": big}),
+    "prefs": lambda: app.Prefs(home).update(instance_name=big),
+    "last_good": lambda: Supervisor(home)._save_good(Settings(model="/m" + big, gpus=[0])),
+}
+try:
+    writers[sys.argv[2]]()
+except OSError as e:
+    print("refused", e.errno)
+"""
+
+
+@pytest.mark.parametrize("name", ["profiles", "prefs", "last_good"])
+def test_a_write_that_fails_halfway_keeps_the_earlier_file(tmp_path, name):
+    """The panel's JSON files are replaced in one step (store.write_json): a write that fails halfway (here a full
+    file system: the process may write only 4 KiB per file) leaves the earlier file as it was, so that the measured
+    profiles, the settings and the last good settings survive a crash or a full disk."""
+    import subprocess
+
+    from seventy.panel import app as panel
+    from seventy.panel.supervisor import Supervisor
+
+    home = tmp_path / "home"
+    home.mkdir()
+    first = Settings(model="/first", gpus=[0])
+    planner.Profiles(home).put(first, 1, {"weights": 7})
+    panel.Prefs(home).update(instance_name="lab", autostart=False)
+    Supervisor(home)._save_good(first)
+    files = {"profiles": "profiles.json", "prefs": "prefs.json", "last_good": "last_good.json"}
+    before = (home / files[name]).read_text()
+    r = subprocess.run([sys.executable, "-c", FULL_DISK_WRITE, str(home), name], capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 0 and r.stdout.startswith("refused"), r.stderr[-2000:]
+    assert (home / files[name]).read_text() == before
+    assert planner.Profiles(home).get(first, 1) == {"weights": 7}
+    assert panel.Prefs(home).load()["autostart"] is False and Supervisor(home).last_good().model == "/first"
+    assert not [p for p in home.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_a_damaged_file_is_kept_aside_reported_and_stops_the_automatic_start(tmp_path, monkeypatch):
+    """A prefs.json, profiles.json, probes.json or last_good.json that is not valid JSON is not read as empty and then
+    replaced: the panel keeps it as NAME.damaged-TIME with its bytes, lists the problem in GET /api/state (the
+    dashboard shows it until the user dismisses it) and, with damaged settings, makes no automatic start (the file
+    held that choice)."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel.supervisor import Supervisor
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    started = []
+    monkeypatch.setattr(Supervisor, "start", lambda self, s: started.append(s))
+    home = tmp_path / "home"
+    home.mkdir()
+    Supervisor(home)._save_good(Settings(model="/m", gpus=[0]))
+    prefs = '{"autostart": false, "model_dirs": ["/data/mod'
+    (home / "prefs.json").write_text(prefs)
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
+        assert started == []
+        problems = c.get("/api/state").json()["problems"]
+        assert [p["key"] for p in problems] == ["file:prefs.json", "autostart"]
+        kept = [p for p in home.iterdir() if p.name.startswith("prefs.json.damaged-")]
+        assert len(kept) == 1 and kept[0].read_text() == prefs and str(kept[0]) in problems[0]["text"]
+        r = c.post("/api/problems/dismiss", json={"key": "autostart"})
+        assert r.status_code == 200 and [p["key"] for p in r.json()["problems"]] == ["file:prefs.json"]
+        assert c.post("/api/problems/dismiss", json={"key": "autostart"}).status_code == 404
+    damaged = {"profiles.json": '{"[\\"/m\\"', "probes.json": "\x00\x00\x00",
+               "last_good.json": '{"model": "/m", "gpus": [0'}
+    for name, text in damaged.items():
+        (home / name).write_text(text)
+    problems = panel.store.Problems()
+    profiles, probes = planner.Profiles(home, problems), planner.Probes(home, problems)
+    assert profiles.get(Settings(model="/m", gpus=[0]), 1) is None and probes.get("/m", 1) is None
+    assert Supervisor(home, problems=problems).last_good() is None
+    profiles.put(Settings(model="/m", gpus=[0]), 1, {"weights": 7})
+    assert [p["key"] for p in problems.items()] == ["file:profiles.json", "file:probes.json", "file:last_good.json"]
+    for name, text in damaged.items():
+        kept = [p for p in home.iterdir() if p.name.startswith(name + ".damaged-")]
+        assert len(kept) == 1 and kept[0].read_text() == text, name
+    assert profiles.get(Settings(model="/m", gpus=[0]), 1) == {"weights": 7}

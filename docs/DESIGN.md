@@ -249,6 +249,11 @@ engine is stopped.
   sends its own origin, and clients without a browser (curl, scripts) send neither header. The engine's API key goes to
   the engine in its environment, never on the command line; the last good settings keep it in `api_key` in the home
   (mode 0600), not in `last_good.json`.
+- Files of the home (`prefs.json`, `profiles.json`, `probes.json`, `last_good.json`, `api_key`): each write goes to a
+  temporary file in the home, then replaces the file in one step (`seventy.panel.store`), so a crash or a full disk
+  leaves the earlier file. A file that cannot be read or is not valid JSON is kept as `NAME.damaged-TIME`, the panel
+  uses the defaults for it, and the dashboard lists it under Panel problem until the user dismisses it. With a damaged
+  `prefs.json` the panel makes no automatic start.
 - Download source (Settings): Hugging Face (huggingface.co, also when `HF_ENDPOINT` is set) or a custom mirror at
   an http or https address (`prefs.json`: `download_source`, `hf_endpoint`). Settings of 1.10 and 2.0 have no
   `download_source`: a saved address or `HF_ENDPOINT` means the custom mirror. Checks, searches and downloads use it.

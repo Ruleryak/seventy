@@ -38,7 +38,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from .. import __version__
-from . import guided, hardware, models, planner, removal
+from . import guided, hardware, models, planner, removal, store
 from .supervisor import Settings, Supervisor
 from .telemetry import Telemetry
 
@@ -152,15 +152,25 @@ class Prefs:
     DEFAULTS = {"hf_endpoint": "", "download_source": None, "model_dirs": [], "instance_name": "", "autostart": True,
                 "auto_restart": True, "last_settings": None}
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = home / "prefs.json"
+        self.problems = problems
+        self.damaged = False
         self.lock = threading.Lock()
 
     def load(self) -> dict:
-        """The saved settings over DEFAULTS; a mirror address of 2.0.1 without a scheme gets one (normal_address)."""
+        """The saved settings over DEFAULTS; a mirror address of 2.0.1 without a scheme gets one (normal_address).
+        A prefs.json that cannot be read or holds no settings is kept aside and reported (store.read_json), and
+        damaged becomes True: the panel then makes no automatic start, whose choice that file held."""
         try:
             data = json.loads(self.path.read_text())
-        except (OSError, ValueError):
+            if not isinstance(data, dict):
+                raise ValueError("the file holds no settings")
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError) as e:
+            store.keep_aside(self.path, e, self.problems)
+            self.damaged = True
             data = {}
         out = {**self.DEFAULTS, **data}
         out["hf_endpoint"] = normal_address(out["hf_endpoint"])
@@ -170,7 +180,7 @@ class Prefs:
         with self.lock:
             data = self.load()
             data.update({k: v for k, v in changes.items() if k in self.DEFAULTS})
-            self.path.write_text(json.dumps(data, indent=1))
+            store.write_json(self.path, data)
             return data
 
 
@@ -225,11 +235,12 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             token_file.write_text(secrets.token_urlsafe(24))
             token_file.chmod(0o600)
         token = token_file.read_text().strip()
-    prefs = Prefs(home)
-    sup = Supervisor(home, gpu_snapshot=lambda: [vars(g) for g in hardware.sample()])
+    problems = store.Problems()
+    prefs = Prefs(home, problems)
+    sup = Supervisor(home, gpu_snapshot=lambda: [vars(g) for g in hardware.sample()], problems=problems)
     sup.auto_restart = bool(prefs.load()["auto_restart"])
-    profiles = planner.Profiles(home)
-    probes = planner.Probes(home)
+    profiles = planner.Profiles(home, problems)
+    probes = planner.Probes(home, problems)
     downloads = models.Downloads(home / "models")
     engine_info: dict = {}
 
@@ -288,7 +299,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         watcher.start()
         p = prefs.load()
         good = sup.last_good()
-        if p["autostart"] and good is not None:
+        if prefs.damaged and good is not None:
+            problems.add("autostart", "no automatic start: the panel settings file was damaged, so the choice of "
+                         "automatic starts is not known; check the Settings page and start the engine")
+        elif p["autostart"] and good is not None:
             try:
                 sup.start(good)
             except Exception:
@@ -341,7 +355,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 "auto_restart": sup.auto_restart, "autostart": p["autostart"],
                 "last_good": good.public() if good else None, "last_settings": p["last_settings"],
                 "engine": dict(engine_info) if st.state == "ready" else None, "token_required": need_token,
-                "network": not is_loopback(host),
+                "network": not is_loopback(host), "problems": problems.items(),
                 "hf_endpoint_env": os.environ.get("HF_ENDPOINT") or None,
                 "download_source": download_source(p)[0], "download_endpoint": download_endpoint(p)}
 
@@ -684,6 +698,15 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.get("/api/prefs")
     async def get_prefs():
         return prefs_view(prefs.load())
+
+    @app.post("/api/problems/dismiss")
+    async def dismiss_problem(body: dict):
+        """Remove a problem of the panel (GET /api/state "problems") from the list after the user read it."""
+        key = body.get("key")
+        if not isinstance(key, str) or not any(p["key"] == key for p in problems.items()):
+            raise HTTPException(404, "no such problem")
+        problems.clear(key)
+        return {"problems": problems.items()}
 
     @app.post("/api/api_key")
     async def new_api_key():

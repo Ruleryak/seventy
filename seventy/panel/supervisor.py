@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS
+from . import store
 
 STAGES = ("process", "workers", "weights", "drafter", "cache", "graphs", "server", "ready")
 
@@ -193,8 +194,9 @@ class Status:
 
 
 class Supervisor:
-    def __init__(self, home: Path, gpu_snapshot=None):
+    def __init__(self, home: Path, gpu_snapshot=None, problems: store.Problems | None = None):
         self.home = Path(home)
+        self.problems = problems
         (self.home / "runs").mkdir(parents=True, exist_ok=True)
         (self.home / "reports").mkdir(parents=True, exist_ok=True)
         self.status = Status()
@@ -217,31 +219,36 @@ class Supervisor:
 
     def last_good(self) -> Settings | None:
         """The last settings that reached ready, with their API key from key_file (a key that a 2.0.1 last_good.json
-        holds moves to key_file first)."""
-        try:
-            raw = json.loads(self.last_good_file.read_text())
-            if raw.get("api_key"):
-                self._save_good(Settings.from_dict(raw))
-                raw = json.loads(self.last_good_file.read_text())
-            s = Settings.from_dict(raw)
-        except (OSError, ValueError, TypeError, AttributeError):
+        holds moves to key_file first). A last_good.json that cannot be read or holds no settings is kept aside and
+        reported (store.read_json, store.keep_aside)."""
+        raw = store.read_json(self.last_good_file, None, self.problems)
+        if raw is None:
             return None
         try:
+            s = Settings.from_dict(raw)
+        except (ValueError, TypeError, AttributeError) as e:
+            store.keep_aside(self.last_good_file, e, self.problems)
+            return None
+        if raw.get("api_key"):
+            self._save_good(s)
+        try:
             s.api_key = self.key_file.read_text().strip() or None
-        except OSError:
+        except FileNotFoundError:
             s.api_key = None
+        except OSError as e:
+            if self.problems is not None:
+                self.problems.add("file:api_key", f"{self.key_file} cannot be read ({e}); the panel does not use the "
+                                  "last good settings without their API key")
+            return None
         return s
 
     def _save_good(self, settings: Settings) -> None:
         """Write settings as the last good settings: last_good.json without the API key, the key in key_file."""
         if settings.api_key:
-            fd = os.open(self.key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(settings.api_key)
-            self.key_file.chmod(0o600)
+            store.write_text(self.key_file, settings.api_key, mode=0o600)
         else:
             self.key_file.unlink(missing_ok=True)
-        self.last_good_file.write_text(json.dumps({**asdict(settings), "api_key": None}))
+        store.write_json(self.last_good_file, {**asdict(settings), "api_key": None}, indent=None)
 
     def log_path(self) -> Path | None:
         return self.home / "runs" / self.status.run / "engine.log" if self.status.run else None

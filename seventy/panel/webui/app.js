@@ -304,7 +304,25 @@ async function refreshState() {
         state.last_good ? el("span", {}, " or ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); restart(); } }, "start the last good settings")) : "", "."));
     } else banner.hidden = true;
   }
+  renderProblems(state.problems || []);
   renderStarting(st);
+}
+
+/* The panel's own problems (a damaged settings file kept aside, a failed automatic start, a history that is not
+   stored), each with a button that removes it from the list. */
+function renderProblems(list) {
+  const box = $("problems");
+  const key = JSON.stringify(list.map((p) => [p.key, p.text]));
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.hidden = !list.length;
+  box.replaceChildren(...list.map((p) => el("div", { class: "row", "data-problem": p.key },
+    el("span", { class: "grow" }, el("b", {}, "Panel problem: "), p.text),
+    el("button", { type: "button", class: "btn small", onclick: async () => {
+      try { await api("/api/problems/dismiss", { body: { key: p.key } }); }
+      catch (e) { alert(e.message); }
+      refreshState();
+    } }, "Dismiss"))));
 }
 
 function setChip(kind, label, title) {

@@ -29,6 +29,7 @@ from pathlib import Path
 
 from .. import families, memory
 from ..config import UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config
+from . import store
 from .hardware import Inventory, gpu_set_problems, nvlink_full
 from .supervisor import Settings
 
@@ -105,14 +106,15 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
 
 
 class Profiles:
-    def __init__(self, home: Path):
+    """What starts measured, in profiles.json of the panel home (store.write_json; a damaged file is kept aside and
+    reported to problems)."""
+
+    def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = Path(home) / "profiles.json"
+        self.problems = problems
 
     def load(self) -> dict:
-        try:
-            return json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {}
+        return store.read_json(self.path, {}, self.problems)
 
     def get(self, s: Settings, gpu_bytes: int) -> dict | None:
         """What a start of s measured on GPUs whose smallest has gpu_bytes of memory (NVML)."""
@@ -121,7 +123,7 @@ class Profiles:
     def put(self, s: Settings, gpu_bytes: int, measured: dict) -> None:
         data = self.load()
         data[profile_key(s, gpu_bytes)] = measured
-        self.path.write_text(json.dumps(data, indent=1))
+        store.write_json(self.path, data)
 
 
 class Probes:
@@ -129,8 +131,9 @@ class Probes:
     measures in the background, in a process of its own on one GPU (it takes a few seconds to a minute and up to a few
     GiB of that GPU's memory, which the process gives back when it ends)."""
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = Path(home) / "probes.json"
+        self.problems = problems
         self.running: set[str] = set()
         self.failed: dict[str, str] = {}
         self.lock = threading.Lock()
@@ -141,10 +144,7 @@ class Probes:
         return json.dumps([str(Path(model).resolve()), tp] + (["dense q8"] if dense_q8 else []))
 
     def load(self) -> dict:
-        try:
-            return json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {}
+        return store.read_json(self.path, {}, self.problems)
 
     def get(self, model: str, tp: int, dense_q8: bool = False) -> dict | None:
         """The stored measurement of model on tp GPUs (with --dense-q8: dense_q8) in the current format
@@ -188,7 +188,7 @@ class Probes:
             with self.lock:
                 data = self.load()
                 data[k] = result
-                self.path.write_text(json.dumps(data, indent=1))
+                store.write_json(self.path, data)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
             self.failed[k] = str(e)
         finally:
