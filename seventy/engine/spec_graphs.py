@@ -34,8 +34,10 @@ plain steps, speculation turns itself off at the batch sizes where it does not p
 DFlash2 verifies 8 rows of a mixture of experts per sequence, and at 4 or more sequences those steps gave fewer tokens
 per second than plain decode steps.
 The choices follow measured times, so two runs of the same requests can take different steps (the same tokens, a
-few other drafter counts). With SEVENTY_SPEC_PLAIN=0 and SEVENTY_SPEC_ADAPTIVE=0 the steps depend on the requests
-alone (repeatable counters).
+few other drafter counts). The tokens stay the same because the target gives each row the same bits in a step of any
+number of rows: its GPU kernels, and the CPU experts of --expert-compute cpu (csrc/cpu/cpu_experts.cpp), which add
+up each row's picks in the order of that row's own picks. With SEVENTY_SPEC_PLAIN=0 and SEVENTY_SPEC_ADAPTIVE=0 the
+steps depend on the requests alone (repeatable counters).
 
 Batches larger than the speculative buckets (64 / block sequences) get only a PLAIN graph (plain_buckets, the decode
 buckets above them): their steps would else verify all their drafts outside the graphs.

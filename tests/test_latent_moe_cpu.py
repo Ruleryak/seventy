@@ -1,7 +1,8 @@
 """The latent MoE layer of Mistral 5 Nano with its experts in host memory computed on the CPU (--expert-compute cpu,
 seventy/ops/cpu_experts.py) against the same layer on the GPU path (the GPU reads the host experts over PCIe): decode
-steps with and without GPU-resident experts and with a share of the host experts read by the GPU, prefill steps
-(the same GPU kernels on the same host copy), MXFP4 layers on the GGUF kernels, and decode in a CUDA graph."""
+steps with and without GPU-resident experts and with a share of the host experts read by the GPU, decode rows that
+do not depend on the step, prefill steps (the same GPU kernels on the same host copy), MXFP4 layers on the GGUF
+kernels, and decode in a CUDA graph."""
 
 import pytest
 import torch
@@ -39,6 +40,19 @@ def test_cpu_decode_matches_the_gpu_path(kinds, offload, share, monkeypatch):
         want, got = gpu(r, f), cpu(r, f)
         _close(got, _reference(t, ckpt, r.cpu(), f.cpu()))
         _close(got, want.float().cpu(), rel=2e-3)
+
+
+@pytest.mark.parametrize("offload", [1.0, 0.5])
+def test_cpu_decode_rows_do_not_depend_on_the_step(offload, monkeypatch):
+    """Each row of a decode step with CPU experts gives the same bits alone and in a step of more rows (a plain step
+    against a speculative verify step of the same tokens): the engine's choice of step does not change the tokens."""
+    _, _, _, cpu = _pair(("IQ2_XXS", "IQ1_S"), offload, monkeypatch)
+    r, f = (x.cuda() for x in _inputs(8, 8))
+    full = cpu(r, f).clone()
+    for i in range(8):
+        assert torch.equal(cpu(r[i : i + 1], f[i : i + 1]), full[i : i + 1]), f"row {i}"
+    for rows in (2, 4):
+        assert torch.equal(cpu(r[-rows:], f[-rows:]), full[-rows:]), f"{rows} rows"
 
 
 def test_cpu_prefill_is_the_gpu_path(monkeypatch):
