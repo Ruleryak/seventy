@@ -396,7 +396,7 @@ class HostTier:
         self.slots = SlotAllocator(num_slots)
         self.block_size = block_size
         self._entries: list[CacheEntry] = []
-        self.index = PrefixIndex()
+        self._index = PrefixIndex()
         self.spills: list[tuple] = []
         self.busy: set[int] = set()
         self.stored = 0
@@ -405,21 +405,28 @@ class HostTier:
 
     @property
     def entries(self) -> list[CacheEntry]:
-        """The host entries, oldest first (read only: changes go through store, _evict and clear)."""
+        """The host entries, oldest first (changes go through store, _evict and clear; see index)."""
         return self._entries
 
     @entries.setter
     def entries(self, entries: list[CacheEntry]) -> None:
         self._entries = list(entries)
-        self.index = PrefixIndex(self._entries)
+        self._index = PrefixIndex(self._entries)
+
+    @property
+    def index(self) -> PrefixIndex:
+        """The PrefixIndex of the entries, made again from the list when code changed the list's length directly."""
+        if len(self._index.order) != len(self._entries):
+            self._index = PrefixIndex(self._entries)
+        return self._index
 
     def _evict(self) -> bool:
         candidates = [e for e in self.entries if id(e) not in self.busy]
         if not candidates:
             return False
         e = min(candidates, key=lambda x: (not x.spare, x.used))
-        self._entries.remove(e)
         self.index.remove(e)
+        self._entries.remove(e)
         self.blocks.give(e.host_blocks)
         self.slots.give(e.host_slot)
         return True
@@ -443,8 +450,8 @@ class HostTier:
         self.spills.append(("spill", list(e.blocks), got))
         self.spills.append(("spill_slot", e.slot, slot))
         entry = CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot, e.branch)
-        self._entries.append(entry)
         self.index.add(entry)
+        self._entries.append(entry)
         self.stored += 1
         return True
 
@@ -475,7 +482,7 @@ class PrefixCache:
         self.max_entries = max_entries
         self.host = host
         self._entries: list[CacheEntry] = []
-        self.index = PrefixIndex()
+        self._index = PrefixIndex()
         self._walked: tuple | None = None
         self.clock = itertools.count()
         self.pinned: CacheEntry | None = None
@@ -484,13 +491,20 @@ class PrefixCache:
 
     @property
     def entries(self) -> list[CacheEntry]:
-        """The GPU entries, oldest first (read only: changes go through add, evict and clear)."""
+        """The GPU entries, oldest first (changes go through add, evict and clear; see index)."""
         return self._entries
 
     @entries.setter
     def entries(self, entries: list[CacheEntry]) -> None:
         self._entries = list(entries)
-        self.index = PrefixIndex(self._entries)
+        self._index = PrefixIndex(self._entries)
+
+    @property
+    def index(self) -> PrefixIndex:
+        """The PrefixIndex of the entries, made again from the list when code changed the list's length directly."""
+        if len(self._index.order) != len(self._entries):
+            self._index = PrefixIndex(self._entries)
+        return self._index
 
     def _all(self) -> list[CacheEntry]:
         return self.entries + self.host.entries if self.host is not None else self.entries
@@ -573,8 +587,9 @@ class PrefixCache:
         while len(self.entries) >= self.max_entries:
             self.evict()
         entry = CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch)
+        index = self.index
+        index.add(entry, paths[0][1] if index is paths[0][0] and index.version == version else None)
         self._entries.append(entry)
-        self.index.add(entry, paths[0][1] if self.index.version == version else None)
 
     def evict(self) -> bool:
         """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
@@ -585,8 +600,8 @@ class PrefixCache:
         if not candidates:
             return False
         e = min(candidates, key=lambda x: (not x.spare, x.used))
-        self._entries.remove(e)
         self.index.remove(e)
+        self._entries.remove(e)
         if self.host is not None and not e.spare:
             self.host.store(e)
         self.blocks.give(e.blocks)

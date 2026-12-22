@@ -301,3 +301,17 @@ def test_a_lookup_reads_about_the_request_not_every_entry(cls):
         assert min(reads["lookup"], reads["add"]) > 40 * bound
     else:
         assert max(reads.values()) <= bound, reads
+
+
+def test_entries_put_into_the_lists_directly_are_found():
+    """The entry lists stay the truth: entries that code appends to cache.entries or cache.host.entries (or removes
+    from them) directly are found as before (the index is made again from a list whose length changed)."""
+    cache = PrefixCache(BlockAllocator(10), SlotAllocator(10), 24, HostTier(10, 10, 16))
+    body = list(range(3000))
+    cache.entries.append(CacheEntry(body[:1000] + [5], [], 0, 0))
+    cache.host.entries.append(CacheEntry(body[:2000] + [6], [], None, 1, host_slot=1))
+    cache.host.entries.append(CacheEntry(body[:2500], [], None, 2, host_slot=2))
+    assert cache.lookup(body + [7]) is cache.host.entries[1]
+    cache.host.entries.pop()
+    assert cache.lookup(body + [7]) is None and cache.lookup(body[:1000] + [5, 9]) is cache.entries[0]
+    assert cache.branch_point(body + [7], 0, 2900) == 1999
