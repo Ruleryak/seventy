@@ -34,6 +34,9 @@ from .scheduler import Plan, Request, Scheduler, Status, Work
 
 @dataclass
 class EngineConfig:
+    """The engine's settings. The defaults are those of `seventy engine` without options (host_cache_gib None: a
+    quarter of the free RAM for the host tier of the prefix cache; 0 turns it off)."""
+
     model: str
     device: str = "cuda"
     max_num_seqs: int = 8
@@ -47,7 +50,7 @@ class EngineConfig:
     cuda_graphs: bool = True
     prefix_cache: bool = True
     cache_entries: int = 0
-    host_cache_gib: float | None = 0.0
+    host_cache_gib: float | None = None
     draft_model: str | None = None
     mtp_tokens: int | None = None
     yarn_factor: float | None = None
