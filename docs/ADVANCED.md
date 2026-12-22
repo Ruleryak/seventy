@@ -80,9 +80,13 @@ For a browser on another computer:
 ~/seventy-env/bin/seventy panel --host 0.0.0.0
 ```
 
-Open the printed URL. Anyone who can reach the port can use the panel. On a shared network, add `--require-token`:
-each API request then needs the token in the printed URL, so keep that URL secret. The panel token and the engine's API
-key are separate.
+Open the printed URL. Anyone who can reach the port can use the panel. Web pages of other sites cannot use it through
+your browser. Open the panel by the computer's IP address or host name (for example `luna`, `luna.local` or
+`luna.lan`): it answers other domain names with 403.
+
+For advanced setups, such as a network that other people use, you can turn on a UI token with `--require-token`. Each
+API request then needs the token in the printed URL, so keep that URL secret. The panel token and the engine's API key
+are separate.
 
 The panel downloads models, makes the memory plan, starts and stops the engine, and shows speed, cache use and GPU
 activity. Its **Start** page has two modes: **Guided** sets the main choices in one sentence, and **Advanced** shows
