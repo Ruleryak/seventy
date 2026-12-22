@@ -177,9 +177,9 @@ def test_config_has_the_vision_tower():
     assert (v.break_token_id, v.end_token_id, v.out_hidden_size) == (12, 13, 3072)
 
 
-def _tower_and_reference(depth: int | None):
-    """(seventy's tower embeddings, the FP32 reference's, columns, rows) of the test image, with the first depth
-    encoder blocks (None: all)."""
+def _tower_and_reference(depth: int | None, fp32: bool = False, device: str = "cuda", rgb: np.ndarray | None = None):
+    """(seventy's tower embeddings, the FP32 reference's, columns, rows) of the test image (or rgb), with the first
+    depth encoder blocks (None: all); fp32: the tower's FP32 path (PixtralTower fp32)."""
     import dataclasses
 
     from seventy.checkpoint import Checkpoint
@@ -188,13 +188,14 @@ def _tower_and_reference(depth: int | None):
     from seventy.parallel import SINGLE
 
     path = checkpoint_path()
-    if path is None or not torch.cuda.is_available():
-        pytest.skip("needs the Nano checkpoint and a GPU")
+    if path is None or (device == "cuda" and not torch.cuda.is_available()):
+        pytest.skip("needs the Nano checkpoint" + (" and a GPU" if device == "cuda" else ""))
     torch.set_num_threads(16)
     weights = ref.VisionWeights.load(path)
     if depth is not None:
         weights.args = dataclasses.replace(weights.args, num_hidden_layers=depth)
-    rgb = ref.load_rgb(IMAGE) if IMAGE else synthetic_image(488, 640)
+    if rgb is None:
+        rgb = ref.load_rgb(IMAGE) if IMAGE else synthetic_image(488, 640)
     cols, rows = ref.token_grid(rgb.shape[1], rgb.shape[0], weights.args)
     want = ref.with_breaks(ref.encode(weights, ref.preprocess(rgb, weights.args)), rows, cols, weights.break_row)
     del weights
@@ -202,7 +203,11 @@ def _tower_and_reference(depth: int | None):
     if depth is not None:
         cfg = dataclasses.replace(cfg, vision=dataclasses.replace(cfg.vision, depth=depth))
     with Checkpoint(path) as ckpt:
-        tower = of(cfg).vision_tower(cfg, ckpt, "cuda", SINGLE)
+        tower = of(cfg).vision_tower(cfg, ckpt, device, SINGLE)
+        if fp32:
+            from seventy.model.pixtral import PixtralTower
+
+            tower = PixtralTower(cfg.vision, ckpt, device, SINGLE, tower.break_row.cpu(), fp32=True)
     img = mm.prepare_pixtral_image(rgb, mm.PixtralSettings())
     got = tower.encode(torch.from_numpy(img.pixels)).float().cpu()
     assert got.shape == want.shape == (rows * (cols + 1) - 1, 3072)
@@ -238,6 +243,26 @@ def test_tower_matches_reference():
     got, want, _, _ = _tower_and_reference(None)
     err, cos = _compare(got, want)
     assert err < 5e-2 and cos.quantile(0.01).item() > 0.98, (err, cos.quantile(0.01).item())
+
+
+@pytest.mark.model
+def test_fp32_tower_matches_reference_on_the_cpu():
+    """The tower's FP32 path (SEVENTY_VISION_FP32=1) with all 30 blocks on the CPU, a 112 x 84 image: within 0.1 % of
+    the FP32 reference, cosine above 0.99999 in every row (the output is FP16)."""
+    got, want, _, _ = _tower_and_reference(None, fp32=True, device="cpu", rgb=synthetic_image(84, 112, 3))
+    err, cos = _compare(got, want)
+    assert err < 1e-3 and cos.min().item() > 0.99999, (err, cos.min().item())
+
+
+@pytest.mark.gpu
+@pytest.mark.model
+@pytest.mark.slow
+def test_fp32_tower_matches_reference():
+    """The tower's FP32 path with all 30 blocks on the GPU: within 0.1 % of the FP32 reference, cosine above 0.99999
+    in every row."""
+    got, want, _, _ = _tower_and_reference(None, fp32=True)
+    err, cos = _compare(got, want)
+    assert err < 1e-3 and cos.min().item() > 0.99999, (err, cos.min().item())
 
 
 @pytest.mark.gpu
