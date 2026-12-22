@@ -334,11 +334,13 @@ def test_memory_that_the_driver_or_other_programs_hold_is_not_planned(cache, tmp
     fake = SimpleNamespace(nvmlMemory_v2=2, nvmlDeviceGetMemoryInfo=lambda h, version=1: SimpleNamespace(
         used=6 * gib + (126 << 20)), nvmlDeviceGetComputeRunningProcesses=lambda h: procs)
     monkeypatch.setattr(hardware, "_session", lambda pid: mine if pid == 10 else other)
-    assert hardware.held_memory(fake, None, mine) == gib + (126 << 20)
-    assert hardware.held_memory(fake, None, None) == 6 * gib + (126 << 20)
+    assert hardware.held_memory(fake, None, mine) == (gib + (126 << 20), "")
+    assert hardware.held_memory(fake, None, None) == (6 * gib + (126 << 20), "")
     procs[0].usedGpuMemory = None
-    assert hardware.held_memory(fake, None, mine) == 0
-    assert hardware.held_memory(SimpleNamespace(), None, mine) == 0
+    held, problem = hardware.held_memory(fake, None, mine)
+    assert held == 0 and "engine process 10" in problem
+    held, problem = hardware.held_memory(SimpleNamespace(), None, mine)
+    assert held == 0 and "AttributeError" in problem
     inkling = skeleton(INKLING, cache)
     s = Settings(model=str(inkling), gpus=[0])
     idle, driver = fake_inventory(), fake_inventory()
@@ -352,6 +354,10 @@ def test_memory_that_the_driver_or_other_programs_hold_is_not_planned(cache, tmp
                                                     "overhead": gib, "reserve": 3 * gib, "held": 4 << 20})
     assert planner.plan(s, driver, profiles)["overhead"] == gib + (122 << 20)
     assert planner.plan(s, idle, profiles)["overhead"] == gib
+    assert not [w for w in planner.plan(s, idle)["warnings"] if "could not be read" in w]
+    idle.gpus[0].memory_held_problem = "NVML cannot read the GPU memory in use (NVMLError: Unknown Error)"
+    warned = [w for w in planner.plan(s, idle)["warnings"] if "could not be read" in w]
+    assert len(warned) == 1 and "GPU 0" in warned[0] and "Unknown Error" in warned[0]
 
 
 def test_inkling_weights_count_the_copies_that_every_gpu_holds(cache, tmp_path, monkeypatch):

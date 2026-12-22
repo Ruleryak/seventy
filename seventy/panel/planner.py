@@ -65,6 +65,15 @@ def gpu_held(inv: Inventory, ids: list[int]) -> int:
     return max(known[i].memory_held for i in ids)
 
 
+def gpu_held_problems(inv: Inventory, ids: list[int]) -> list[str]:
+    """Plan warnings for the GPUs in ids whose held memory NVML could not read (hardware.held_memory): the plan
+    counts none of it there."""
+    known = {g.id: g for g in inv.gpus}
+    return [f"the memory that other programs hold on GPU {i} could not be read: {known[i].memory_held_problem}. The "
+            "plan counts none, so the engine can get less KV cache than planned"
+            for i in ids if known[i].memory_held_problem]
+
+
 def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
     """Why the CPU cannot compute the experts in host memory of model on tp GPUs (--expert-compute cpu; the panel's
     switch "CPU computes the host experts"), empty when it can (memory.can_cpu_experts, and memory.
@@ -425,6 +434,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         warnings.append("not every GPU pair has NVLink; tensor parallel will be slower")
     if inv.ram_available and inv.ram_available < 16 << 30:
         warnings.append(f"only {inv.ram_available / 2**30:.0f} GiB of RAM is available; loading may be slow")
+    warnings.extend(gpu_held_problems(inv, s.gpus))
     return out
 
 
