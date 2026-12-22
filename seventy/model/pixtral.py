@@ -24,6 +24,12 @@ FP32 accumulation) when the kernel library has it, else on PyTorch's memory-effi
 library, the rotary embedding of q and k and the move of q, k, v to head-major rows take one launch
 (seventy.ops.vit_fused.rope_qkv, the same bits).
 
+The last two blocks amplify any rounding of their input (attention logits up to about 500), so the FP16 tower is
+1.7 to 3.2 % off the FP32 reference on photos and charts, while it is within 0.3 % after 28 blocks; no single
+rounding point or block causes it, and an unlimited FP16 exponent range does not reduce it (precision, not range).
+With SEVENTY_VISION_FP32=1 the tower keeps the weights as stored (16-bit) and computes every product, norm and the
+attention (PyTorch SDPA) in FP32: within 0.02 % of the reference (the FP16 output rounding).
+
 Memory: the FP32 residual stream, q, k, v and the attention output cover the whole image; the row-wise work runs on
 CHUNK rows at a time (seventy.model.vision.CHUNK).
 
@@ -38,6 +44,8 @@ precompute_freqs_cis_2d, PatchMerger, VisionLanguageAdapter) and vllm/models/mis
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -46,6 +54,7 @@ from ..checkpoint import Checkpoint
 from ..config import VisionConfig
 from ..ops import dense_attention, vit_fused
 from ..parallel import SINGLE, Parallel
+from ..upload import to_device
 from .vision import CHUNK, _f16, _f32, block_major
 
 MEAN = (0.48145466, 0.4578275, 0.40821073)
@@ -54,6 +63,9 @@ PREFIXES = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "visio
 """The name starts of the tower's tensors in the consolidated checkpoint."""
 SWIGLU_LIMIT = 2.0 ** 14
 """Rows of the SwiGLU product with values above this are scaled down by a power of two before the FP16 GEMM."""
+VISION_FP32 = os.environ.get("SEVENTY_VISION_FP32", "0") == "1"
+"""The tower in FP32 (SEVENTY_VISION_FP32=1): the weights as stored (16-bit) and every product, norm and the
+attention in FP32; else FP16 GEMM inputs (module notes)."""
 
 
 def pair_order(head_dim: int) -> torch.Tensor:
@@ -66,10 +78,15 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     return F.rms_norm(x, (x.shape[-1],), weight, eps).half()
 
 
+def _stored(t: torch.Tensor, device) -> torch.Tensor:
+    """t on device in its own dtype when it is 16-bit (exact), else FP32."""
+    return to_device(t if t.dtype in (torch.float16, torch.bfloat16) else t.float(), device)
+
+
 class PixtralBlock:
     """One encoder block's weights on this rank."""
 
-    def __init__(self, ckpt: Checkpoint, p: str, cfg: VisionConfig, par: Parallel, device):
+    def __init__(self, ckpt: Checkpoint, p: str, cfg: VisionConfig, par: Parallel, device, fp32: bool = False):
         d, heads = cfg.hidden_size, cfg.num_heads
         hd = d // heads
         h0, h1 = par.span(heads)
@@ -81,11 +98,12 @@ class PixtralBlock:
             return (w[:, order] if reorder else w).reshape(-1, d)
 
         self.heads, self.head_dim, self.dim, self.columns = h1 - h0, hd, d, i1 - i0
-        self.qkv_w = _f16(torch.cat([heads_of("wq", True), heads_of("wk", True), heads_of("wv", False)]), device)
-        self.wo = _f16(ckpt.tensor(f"{p}.attention.wo.weight")[:, h0 * hd : h1 * hd], device)
-        self.w13 = _f16(torch.cat([ckpt.tensor(f"{p}.feed_forward.w1.weight")[i0:i1],
+        conv = _stored if fp32 else _f16
+        self.qkv_w = conv(torch.cat([heads_of("wq", True), heads_of("wk", True), heads_of("wv", False)]), device)
+        self.wo = conv(ckpt.tensor(f"{p}.attention.wo.weight")[:, h0 * hd : h1 * hd], device)
+        self.w13 = conv(torch.cat([ckpt.tensor(f"{p}.feed_forward.w1.weight")[i0:i1],
                                    ckpt.tensor(f"{p}.feed_forward.w3.weight")[i0:i1]]), device)
-        self.w2 = _f16(ckpt.tensor(f"{p}.feed_forward.w2.weight")[:, i0:i1], device)
+        self.w2 = conv(ckpt.tensor(f"{p}.feed_forward.w2.weight")[:, i0:i1], device)
         self.attention_norm = _f32(ckpt.tensor(f"{p}.attention_norm.weight"), device)
         self.ffn_norm = _f32(ckpt.tensor(f"{p}.ffn_norm.weight"), device)
 
@@ -95,23 +113,25 @@ class PixtralTower:
     [hidden] (None: the output holds the image rows only)."""
 
     def __init__(self, cfg: VisionConfig, ckpt: Checkpoint, device: torch.device | str, par: Parallel = SINGLE,
-                 break_row: torch.Tensor | None = None):
+                 break_row: torch.Tensor | None = None, fp32: bool | None = None):
         if cfg.hidden_size % cfg.num_heads or (cfg.hidden_size // cfg.num_heads) % 4:
             raise ValueError("vision head size must be a multiple of 4")
         self.cfg, self.par, self.device = cfg, par, torch.device(device)
+        self.fp32 = VISION_FP32 if fp32 is None else fp32
         dev = self.device
         self.eps = cfg.norm_eps
-        self.blocks = [PixtralBlock(ckpt, f"vision_encoder.transformer.layers.{i}", cfg, par, dev)
+        self.blocks = [PixtralBlock(ckpt, f"vision_encoder.transformer.layers.{i}", cfg, par, dev, self.fp32)
                        for i in range(cfg.depth)]
+        conv = _stored if self.fp32 else _f16
         w = ckpt.tensor("vision_encoder.patch_conv.weight")
-        self.patch_w = _f16(w.reshape(w.shape[0], -1), dev)
+        self.patch_w = conv(w.reshape(w.shape[0], -1), dev)
         self.ln_pre = _f32(ckpt.tensor("vision_encoder.ln_pre.weight"), dev)
         self.projector_norm = _f32(ckpt.tensor("pre_mm_projector_norm.weight"), dev)
         m, d = cfg.spatial_merge_size, cfg.hidden_size
         merge = ckpt.tensor("patch_merger.merging_layer.weight")
-        self.merge_w = _f16(merge.view(merge.shape[0], d, m * m).transpose(1, 2).reshape(merge.shape[0], -1), dev)
-        self.w_in = _f16(ckpt.tensor("vision_language_adapter.w_in.weight"), dev)
-        self.w_out = _f16(ckpt.tensor("vision_language_adapter.w_out.weight"), dev)
+        self.merge_w = conv(merge.view(merge.shape[0], d, m * m).transpose(1, 2).reshape(merge.shape[0], -1), dev)
+        self.w_in = conv(ckpt.tensor("vision_language_adapter.w_in.weight"), dev)
+        self.w_out = conv(ckpt.tensor("vision_language_adapter.w_out.weight"), dev)
         self.break_row = None if break_row is None else _f16(break_row.reshape(-1), dev)
         hd = d // cfg.num_heads
         freqs = 1.0 / (cfg.rope_theta ** (torch.arange(0, hd, 2, dtype=torch.float32, device=dev) / hd))
@@ -155,8 +175,41 @@ class PixtralTower:
         scale = torch.exp2(torch.ceil(torch.log2((torch.maximum(-low, high) / SWIGLU_LIMIT).clamp_min(1.0))))
         return torch.mm(product.div_(scale).half(), blk.w2.T, out_dtype=torch.float32) * scale
 
+    def _block32(self, blk: PixtralBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """One encoder block on x (FP32 [n, dim], updated in place), all in FP32."""
+        n, hd, d = x.shape[0], blk.head_dim, x.shape[1]
+        q, k, v = (torch.empty(1, blk.heads, n, hd, dtype=torch.float32, device=x.device) for _ in range(3))
+        half = hd // 2
+
+        def rotate(t, a, b):
+            rot = torch.cat([-t[..., half:], t[..., :half]], dim=-1)
+            return t * cos[a:b, None] + rot * sin[a:b, None]
+
+        w = blk.qkv_w.float()
+        for a in range(0, n, CHUNK):
+            b = min(n, a + CHUNK)
+            qkv = (F.rms_norm(x[a:b], (d,), blk.attention_norm, self.eps) @ w.T).view(b - a, 3, blk.heads, hd)
+            q[0, :, a:b] = rotate(qkv[:, 0], a, b).transpose(0, 1)
+            k[0, :, a:b] = rotate(qkv[:, 1], a, b).transpose(0, 1)
+            v[0, :, a:b] = qkv[:, 2].transpose(0, 1)
+        del w
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            o = F.scaled_dot_product_attention(q, k, v)
+        del q, k, v
+        wo, w13, w2 = blk.wo.float(), blk.w13.float(), blk.w2.float()
+        c = blk.columns
+        for a in range(0, n, CHUNK):
+            b = min(n, a + CHUNK)
+            xa = x[a:b]
+            xa += self._reduce(o[0, :, a:b].transpose(0, 1).reshape(b - a, blk.heads * hd) @ wo.T)
+            gate_up = F.rms_norm(xa, (d,), blk.ffn_norm, self.eps) @ w13.T
+            xa += self._reduce((F.silu(gate_up[:, :c]) * gate_up[:, c:]) @ w2.T)
+        return x
+
     def _block(self, blk: PixtralBlock, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         """One encoder block on x (FP32 [n, dim], updated in place)."""
+        if self.fp32:
+            return self._block32(blk, x, cos, sin)
         n, hd = x.shape[0], blk.head_dim
         q, k, v = (torch.empty(1, blk.heads, n, hd, dtype=torch.float16, device=x.device) for _ in range(3))
         fused = vit_fused.enabled(x)
@@ -184,14 +237,14 @@ class PixtralTower:
             xa += self._reduce(self._down(blk, gate_up))
         return x
 
-    def _patches(self, image: torch.Tensor) -> torch.Tensor:
-        """Normalized FP16 patches [h * w, 3 * patch * patch] of image rows (FP32 [H, W, 3], 0 to 255), block-major,
-        each patch's (channel, row, column) values flattened."""
+    def _patches(self, image: torch.Tensor, dtype: torch.dtype = torch.float16) -> torch.Tensor:
+        """Normalized patches [h * w, 3 * patch * patch] (dtype) of image rows (FP32 [H, W, 3], 0 to 255),
+        block-major, each patch's (channel, row, column) values flattened."""
         p, m = self.cfg.patch_size, self.cfg.spatial_merge_size
         hh, ww = image.shape[0] // p, image.shape[1] // p
         x = ((image / 255.0 - self.mean) / self.std).permute(2, 0, 1)
         x = x.reshape(3, hh // m, m, p, ww // m, m, p).permute(1, 4, 2, 5, 0, 3, 6)
-        return x.reshape(hh * ww, 3 * p * p).half()
+        return x.reshape(hh * ww, 3 * p * p).to(dtype)
 
     @torch.inference_mode()
     def encode(self, image: torch.Tensor) -> torch.Tensor:
@@ -210,7 +263,10 @@ class PixtralTower:
         for a in range(0, h, band):
             b = min(h, a + band)
             xa = x[a * w : b * w]
-            xa.copy_(torch.mm(self._patches(image[a * p : b * p]), self.patch_w.T, out_dtype=torch.float32))
+            if self.fp32:
+                xa.copy_(self._patches(image[a * p : b * p], torch.float32) @ self.patch_w.float().T)
+            else:
+                xa.copy_(torch.mm(self._patches(image[a * p : b * p]), self.patch_w.T, out_dtype=torch.float32))
             xa.copy_(F.rms_norm(xa, (c.hidden_size,), self.ln_pre, self.eps))
         del image
         cos, sin = self._rotary(h, w)
@@ -226,7 +282,12 @@ class PixtralTower:
         step = max(1, CHUNK // (m * m) // cols) * cols
         for a in range(0, rows * cols, step):
             b = min(rows * cols, a + step)
-            y = rms_norm(x[a * m * m : b * m * m], self.projector_norm, self.eps).view(b - a, -1)
-            y = F.linear(F.gelu(F.linear(F.linear(y, self.merge_w), self.w_in), approximate="tanh"), self.w_out)
+            if self.fp32:
+                y = F.rms_norm(x[a * m * m : b * m * m], (c.hidden_size,), self.projector_norm, self.eps)
+                y = F.linear(F.gelu(F.linear(F.linear(y.view(b - a, -1), self.merge_w.float()), self.w_in.float()),
+                                    approximate="tanh"), self.w_out.float())
+            else:
+                y = rms_norm(x[a * m * m : b * m * m], self.projector_norm, self.eps).view(b - a, -1)
+                y = F.linear(F.gelu(F.linear(F.linear(y, self.merge_w), self.w_in), approximate="tanh"), self.w_out)
             grid[a // cols : b // cols, :cols] = y.view(-1, cols, c.out_hidden_size)
         return out[: self.span_tokens(rows, cols)]
