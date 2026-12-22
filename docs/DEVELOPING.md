@@ -333,7 +333,8 @@ its first sweep. The docstring of `bench/report.py` gives the format.
 
 To measure a running server and write a results file (2K, 32K and 100K tokens of context with 1, 4 and 8 streams;
 four runs of each cell, with the four tasks and the fixed sampling seeds of the sweep, 1,024 tokens per request and the
-model's own sampling settings; about an hour on 4 GPUs):
+model's own sampling settings; about an hour on 4 GPUs). The sweep counts the tokens of each stream from the usage
+counts that the server sends in every stream chunk, and stops when a reply cannot be counted:
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.1 --key 27b \

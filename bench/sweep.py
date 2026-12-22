@@ -2,8 +2,8 @@
 
 For each context length, the sweep makes one prompt per stream of the largest cell from Python source code (the
 standard library of the Python that runs this script). It sends each prompt once with max_tokens 1: this is the
-cold prefill (the time to the first token, or to the end of the reply when its one token gives no text, for example a
-thinking tag), and the prompt is then in the prefix cache. Then, for each number of streams N and each run, it
+cold prefill (the time to the chunk whose usage count shows the one output token), and the prompt is then in the
+prefix cache. Then, for each number of streams N and each run, it
 sends the first N prompts again with max_tokens 1 (so that all N are in the prefix cache), then all N at the same
 time, and times the output tokens of each request (ignore_eos, thinking on, and the model's own sampling settings: the
 request sets none, so the server takes those of the model's generation_config.json, which /info reports). Run r of
@@ -13,7 +13,10 @@ sets how many drafts the drafter gets accepted, so runs of different text differ
 seeds make a sweep run again (and the sweep of the next release, where the code did not change) sample the same text.
 Per stream is the output rate of one request from its first to its last token; total is the output rate of all
 requests together while all of them run. A run whose streams do not all run at the same time has no total; the sweep
-says so.
+says so. The sweep counts tokens exactly: each request asks for usage counts in every stream chunk (stream_options
+include_usage and continuous_usage_stats, as in vLLM), and the tokens of a stream between two times are the difference
+of its counts. A request that ends with an error, sends chunks without usage counts or gives another number of tokens
+than it asked for stops the sweep (method 4; method 3 estimated the tokens from each stream's share of the text).
 
     python bench/sweep.py --url http://127.0.0.1:8000 --release 1.1.0 --out bench/results/1.1.0.json
 
@@ -29,6 +32,7 @@ bench/report.py, which gives each model its name and its place in the README.
 from __future__ import annotations
 
 import argparse
+import bisect
 import datetime
 import importlib.util
 import json
@@ -89,56 +93,97 @@ class Prompts:
             return json.load(resp)["prompt"]
 
 
+METHOD = 4
+"""The method version that a results file records (bench/report.py compares only runs of one method). 4: method 3 with
+exact token counts from the server's usage counts in every stream chunk; 3 estimated the tokens of a stream inside the
+total's window from its share of the output text."""
+
+TOKEN_COUNT = "exact: the server's usage counts in every stream chunk (stream_options continuous_usage_stats)"
+
 SAMPLE_SEEDS = (1009, 2027, 3049, 4073)
-"""The sampling seed of each run of a cell (method 3: four runs of 1,024 tokens, four tasks, the model's own sampling
-settings)."""
+"""The sampling seed of each run of a cell (methods 3 and 4: four runs of 1,024 tokens, four tasks, the model's own
+sampling settings)."""
+
+
+class SweepError(Exception):
+    """A request that the sweep cannot count exactly: an error event, a stream without usage counts, or a reply of
+    another length than asked."""
 
 
 def request(url: str, key: str | None, model: str, messages: list, max_tokens: int, think: bool,
             seed: int | None = None) -> dict:
+    """One streamed request. events: (arrival time, output tokens so far) at each chunk whose usage count grew; the
+    server sends its usage counts in every chunk (stream_options continuous_usage_stats), so the count at a time is
+    exact. first and last: the times of the first and the last output token."""
     body = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": True,
-            "stream_options": {"include_usage": True}, "ignore_eos": max_tokens > 1,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True}, "ignore_eos": max_tokens > 1,
             "chat_template_kwargs": {"enable_thinking": think}}
     if seed is not None:
         body["seed"] = seed
     t0 = time.time()
-    first = last = done = None
-    usage = {}
-    pieces = []
+    usage: dict = {}
+    events: list[tuple[float, int]] = []
     with post(url, "/v1/chat/completions", body, key, timeout=7200) as resp:
         for raw in resp:
             line = raw.decode().strip()
             if not line.startswith("data: ") or line == "data: [DONE]":
                 continue
+            now = time.time()
             chunk = json.loads(line[6:])
+            if chunk.get("error"):
+                raise SweepError(f"the server sent an error: {chunk['error'].get('message', chunk['error'])}")
+            if chunk.get("choices") and "usage" not in chunk:
+                raise SweepError("the server sends no usage counts in its stream chunks (stream_options "
+                                 "continuous_usage_stats); the sweep counts the tokens of each stream from them")
             usage = chunk.get("usage") or usage
-            if chunk.get("choices"):
-                if chunk["choices"][0].get("finish_reason"):
-                    done = time.time()
-                delta = chunk["choices"][0].get("delta", {})
-                text = (delta.get("content") or "") + (delta.get("reasoning_content") or delta.get("reasoning") or "")
-                if text:
-                    last = time.time()
-                    first = first or last
-                    pieces.append((last, len(text)))
+            n = usage.get("completion_tokens", 0)
+            if n > (events[-1][1] if events else 0):
+                events.append((now, n))
     n = usage.get("completion_tokens", 0)
-    return {"t0": t0, "first": first, "last": last, "done": done, "out": n, "prompt": usage.get("prompt_tokens", 0),
-            "ttft": first - t0 if first else None, "pieces": pieces,
-            "rate": (n - 1) / (last - first) if first and last and last > first and n > 1 else None}
+    if not events or n != max_tokens:
+        raise SweepError(f"the reply has {n} tokens; the request asked for {max_tokens} (with ignore_eos)")
+    first, last = events[0][0], events[-1][0]
+    return {"t0": t0, "first": first, "last": last, "out": n, "prompt": usage.get("prompt_tokens", 0),
+            "ttft": first - t0, "events": events,
+            "rate": (n - events[0][1]) / (last - first) if last > first else None}
+
+
+def together(send, count: int) -> list[dict]:
+    """send(j) for j in range(count), all at the same time (one thread each). An exception in any request stops the
+    sweep after all of them end."""
+    res: list = [None] * count
+    errors: list[BaseException] = []
+
+    def one(j: int) -> None:
+        try:
+            res[j] = send(j)
+        except BaseException as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=one, args=(j,)) for j in range(count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    return res
+
+
+def tokens_at(events: list[tuple[float, int]], t: float) -> int:
+    """The output tokens of a stream that had arrived at time t (the count of its last chunk at or before t)."""
+    i = bisect.bisect_right([e[0] for e in events], t)
+    return events[i - 1][1] if i else 0
 
 
 def total_rate(res: list[dict]) -> float | None:
     """Output tokens per second of all streams together while every stream runs (from the first token of the last
-    stream to start to the last token of the first stream to end). A stream's tokens in that window are estimated
-    from its share of the output text, because a streamed chunk can hold several tokens."""
+    stream to start to the last token of the first stream to end). The tokens of a stream in that window are the
+    difference of its exact usage counts at the two ends."""
     win0, win1 = max(r["first"] for r in res), min(r["last"] for r in res)
     if win1 <= win0:
         return None
-    tokens = 0.0
-    for r in res:
-        chars = sum(c for _, c in r["pieces"])
-        inside = sum(c for t, c in r["pieces"] if win0 < t <= win1)
-        tokens += r["out"] * inside / chars if chars else 0.0
+    tokens = sum(tokens_at(r["events"], win1) - tokens_at(r["events"], win0) for r in res)
     return tokens / (win1 - win0)
 
 
@@ -243,7 +288,8 @@ def main() -> None:
         draft = info.get("draft_name") or ("yes" if info.get("draft") else "none")
         results = {
             "format": 1,
-            "method": 3,
+            "method": METHOD,
+            "token_count": TOKEN_COUNT,
             "release": args.release,
             "key": args.key,
             "name": args.name or args.release,
@@ -291,9 +337,7 @@ def main() -> None:
         started = started or time.time()
         for m in msgs:
             warm = request(url, key, model, m, 1, think)
-            ready = warm["first"] or warm["done"]
-            if ready and ready > warm["t0"] and warm["prompt"]:
-                prefill.setdefault(ctx, []).append(round(warm["prompt"] / (ready - warm["t0"])))
+            prefill.setdefault(ctx, []).append(round(warm["prompt"] / (warm["first"] - warm["t0"])))
         print(f"context {ctx:>7,}: cold prefill {statistics.mean(prefill.get(ctx, [0])):,.0f} tok/s", flush=True)
         save()
         for streams in cells:
@@ -301,16 +345,9 @@ def main() -> None:
                 run_msgs = [messages(bodies[j], j, args.seed, rep) for j in range(streams)]
                 for m in run_msgs:
                     request(url, key, model, m, 1, think)
-                res: list = [None] * streams
                 base = SAMPLE_SEEDS[rep % len(SAMPLE_SEEDS)] + 100_000 * (rep // len(SAMPLE_SEEDS))
-                seeds = [base + j for j in range(streams)]
-                threads = [threading.Thread(target=lambda j=j: res.__setitem__(
-                    j, request(url, key, model, run_msgs[j], args.output_tokens, think, seeds[j])))
-                    for j in range(streams)]
-                for t in threads:
-                    t.start()
-                for t in threads:
-                    t.join()
+                res = together(lambda j: request(url, key, model, run_msgs[j], args.output_tokens, think, base + j),
+                               streams)
                 rates = [r["rate"] for r in res if r["rate"]]
                 total = total_rate(res)
                 cell = decode.setdefault((ctx, streams), {"per_stream": [], "total": [], "ttft_cached": []})

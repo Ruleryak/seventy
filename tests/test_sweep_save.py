@@ -41,8 +41,8 @@ def test_a_stopped_sweep_keeps_its_finished_cells(tmp_path, monkeypatch):
         elif calls["timed"] == 3:
             raise _Stop
         t = 100.0 + calls["timed"]
-        return {"t0": t, "first": t + 0.1, "last": t + 2.0, "done": t + 2.0, "out": max_tokens, "prompt": 2000,
-                "ttft": 0.1, "pieces": [(t + 0.1, 4), (t + 2.0, 4)], "rate": 50.0 if max_tokens > 1 else None}
+        return {"t0": t, "first": t + 0.1, "last": t + 2.0, "out": max_tokens, "prompt": 2000, "ttft": 0.1,
+                "events": [(t + 0.1, 1), (t + 2.0, max_tokens)], "rate": 50.0 if max_tokens > 1 else None}
 
     class Prompts:
         def __init__(self, url, key):
