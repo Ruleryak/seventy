@@ -438,7 +438,8 @@ class Inkling2Family(Family):
     def mtp_ring_bytes(self, path, tp: int = 1) -> int:
         """The FP16 key and value rings of the DSpark drafter in mtp.safetensors (mtp_config of config.json) and its
         FP32 Markov context, as Inkling2Drafter.ring_bytes_per_slot: rings of the longest window that a drafter layer
-        reads (SEVENTY_INKLING_DRAFT_WINDOW, default 4096) plus a block, in steps of 16 positions."""
+        reads (SEVENTY_INKLING_DRAFT_WINDOW, default 4096) plus a block, in steps of 16 positions. memory.UnreadableFile
+        when config.json or its mtp_config cannot be read (the plan then names it instead of counting no rings)."""
         try:
             m = json.loads((Path(path) / "config.json").read_text()).get("mtp_config") or {}
             block = int(m.get("block_size", 8))
@@ -447,8 +448,11 @@ class Inkling2Family(Family):
             ring = -(-(window + block) // 16) * 16
             rings = 2 * int(m["num_hidden_layers"]) * ring * int(m["num_key_value_heads"]) * int(m.get("head_dim", 128))
             return rings * 2 + 4 * int(m["hidden_size"])
-        except (OSError, ValueError, KeyError, TypeError):
-            return 0
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            from ..memory import UnreadableFile
+
+            raise UnreadableFile(f"the DSpark drafter configuration (mtp_config of {Path(path) / 'config.json'}) "
+                                 f"cannot be read ({type(e).__name__}: {e})") from e
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
         """112 bytes per hidden value of each row: the FP32 block sums, the stream and the short convolutions of a

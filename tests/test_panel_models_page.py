@@ -847,3 +847,85 @@ def test_gguf_downloads_take_only_the_base_files_that_seventy_reads():
     for f in root.rglob("*.py"):
         text = f.read_text()
         assert '"vocab.json"' not in text and '"merges.txt"' not in text and "'merges.txt'" not in text, f
+
+
+def test_read_errors_of_a_folder_check_are_reasons_not_silent_defaults(cache, tmp_path, monkeypatch):
+    """The folder check names what it cannot read instead of a quiet default: a configuration that load_config cannot
+    read (the model is then not ready, with the reason), the YaRN check (its error, not "YaRN works"), a damaged
+    safetensors index (not "no missing files"), a damaged header of a weight file (the file named) and a damaged
+    catalog facts file (a packaging defect). A defect of seventy's own check code is not called a damaged file."""
+    from seventy import memory
+
+    folder = skeleton(MINICPM5, cache)
+    assert models.check(folder).ok
+    real = models.load_config
+    monkeypatch.setattr(models, "load_config", lambda p, **k: (_ for _ in ()).throw(KeyError("rope_theta")))
+    info = models.check(folder)
+    assert not info.ok and "the configuration cannot be read (KeyError: 'rope_theta')" in info.reasons
+    monkeypatch.setattr(models, "load_config", real)
+    monkeypatch.setattr(models, "parse_config", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad rope")))
+    assert models.yarn_problem({}, folder, None) == "the configuration with YaRN cannot be read (ValueError: bad rope)"
+    monkeypatch.undo()
+    index = next(folder / n for n in memory.INDEX_FILES if (folder / n).is_file())
+    good = index.read_text()
+    index.write_text(good[: len(good) // 2])
+    with pytest.raises(memory.UnreadableFile, match=f"the index {index.name} cannot be read"):
+        models.missing_files(folder)
+    assert not models.check(folder).ok
+    index.write_text(good)
+    shard = sorted(folder.glob("*.safetensors"))[0]
+    with open(shard, "r+b") as f:
+        f.seek(8)
+        f.write(b"{{{{")
+    info = models.check(folder)
+    assert not info.ok and str(shard) in info.reasons[0] and "cannot be read" in info.reasons[0]
+
+    def broken(p, gpu_bytes=0, gpu_count=0):
+        raise AttributeError("'NoneType' object has no attribute 'text'")
+
+    monkeypatch.setattr(models, "_check_folder", broken)
+    info = models.check(folder)
+    assert "defect of seventy" in info.reasons[0] and "cannot be read" not in info.reasons[0]
+    monkeypatch.undo()
+    facts = tmp_path / "facts.json"
+    facts.write_text('{"configs": {')
+    monkeypatch.setattr(models, "CATALOG_FACTS", facts)
+    models.catalog_facts.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="catalog facts that ship with seventy"):
+            models.catalog_facts()
+    finally:
+        monkeypatch.undo()
+        models.catalog_facts.cache_clear()
+
+
+def test_a_gguf_check_names_the_errors_of_its_base_model_search(monkeypatch):
+    """When no base model of a GGUF repository can be read, the reason lists what each try gave (here the mirror is
+    down), not only "names no base model"."""
+    import huggingface_hub
+
+    entry = next(r for r in models.RECOMMENDED if r.get("base"))
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            if repo != entry["repo"]:
+                raise ConnectionError("the mirror does not answer")
+            sibling = type("S", (), {"rfilename": f"x-{entry['variant']}.gguf", "size": 10})()
+            return type("I", (), {"siblings": [sibling], "card_data": None})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            raise ConnectionError("the mirror does not answer")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "_remote_headers", lambda fs, paths, tell: {p: ValueError("x") for p in paths})
+    info = models.check_remote(entry["repo"], only=entry["variant"])
+    why = next(r for r in info.reasons if "names no base model" in r)
+    assert f"tried {entry['base']}: ConnectionError: the mirror does not answer" in why

@@ -94,7 +94,7 @@ def test_seventy_memory_counts_this_process_and_the_engine_session():
 
 def test_inventory_gives_the_free_host_memory_that_the_engine_sizes_from(monkeypatch):
     """The panel's free RAM is the engine's (less under a cgroup memory limit), so its plan matches the engine."""
-    monkeypatch.setattr(memory, "available_host_bytes", lambda: 5 << 30)
+    monkeypatch.setattr(memory, "available_host_bytes", lambda notes=None: 5 << 30)
     assert hardware.inventory().ram_available == 5 << 30
 
 
@@ -1600,3 +1600,83 @@ def test_the_dashboard_names_the_drafter_method_and_the_held_memory():
     assert '"DFlash2 verify"' not in js and '|| "DFlash2"' not in js and "info.draft_method" in js
     assert "g.memory_used > 1 << 30" not in js and "g.memory_held > 1 << 30" in js
     assert "the plan counts the whole GPU" not in js
+
+
+def test_unknown_settings_keys_are_refused_with_their_names(tmp_path, monkeypatch):
+    """POST /api/plan, /api/start and /api/probe refuse a key that is no setting (a misspelled or newer setting would
+    start with the default) with its name; the request keys of the Start page (guided, probe, ladder, check_id) pass.
+    Saved settings of an older version still load without their old keys."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    monkeypatch.setattr(Supervisor, "start", lambda self, s: None)
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
+        for path in ("/api/plan", "/api/start", "/api/probe"):
+            r = c.post(path, json={"model": "/m", "gpus": [0], "max_num_seq": 4, "kv_dtype": "int8"})
+            assert r.status_code == 400
+            assert r.json()["detail"] == "bad settings: unknown settings: kv_dtype, max_num_seq"
+        r = c.post("/api/plan", json={"model": "/m", "gpus": [0], "guided": {}, "probe": False, "ladder": [4],
+                                      "check_id": "x"})
+        assert r.status_code == 200
+    s = Settings.from_dict({"model": "/m", "gpus": [0], "an_old_setting": 1})
+    assert s.model == "/m"
+    with pytest.raises(ValueError, match="unknown settings: an_old_setting"):
+        Settings.from_dict({"model": "/m", "gpus": [0], "an_old_setting": 1}, strict=True)
+
+
+def test_unknown_host_memory_figures_are_plan_warnings(tmp_path, monkeypatch):
+    """A cgroup with a memory limit whose memory in use cannot be read counts its whole limit as free (an upper
+    bound, as before), and says so: the notes go to the inventory and the plan's warnings. /proc/meminfo that
+    cannot be read is a note too."""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       524288000 kB\nMemAvailable:   419430400 kB\n")
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/job\n")
+    leaf = tmp_path / "cgroup" / "job"
+    leaf.mkdir(parents=True)
+    (leaf / "memory.max").write_text(f"{48 << 30}\n")
+    (leaf / "memory.current").write_text("not a number\n")
+    notes: list[str] = []
+    assert memory.available_host_bytes(str(tmp_path / "cgroup"), str(proc_cg), str(meminfo), notes=notes) == 48 << 30
+    assert len(notes) == 1 and "memory.current" in notes[0] and "counts that whole limit as free" in notes[0]
+    notes = []
+    assert memory.available_host_memory(str(tmp_path / "none"), str(proc_cg), str(tmp_path / "none"),
+                                        notes=notes) is None
+    assert notes[0].startswith("MemAvailable of") and notes[-1].startswith("the free host memory is not known")
+    monkeypatch.setattr(memory, "available_host_bytes", lambda notes=None: notes.append("a note") or 7)
+    inv = hardware.inventory()
+    assert inv.ram_available == 7 and inv.ram_notes == ["a note"]
+
+
+def test_files_that_cannot_be_read_are_errors_not_zero_bytes(tmp_path):
+    """A loop adapter, a drafter configuration, Inkling's DSpark drafter configuration and the files of a GGUF folder
+    that cannot be read raise memory.UnreadableFile with the file named (the plan shows it as its error), instead of
+    counting 0 bytes; a drafter card that is there but cannot be read too. A drafter without a card has no base."""
+    from types import SimpleNamespace
+
+    from seventy.families.inkling2 import Inkling2Family
+
+    bad = tmp_path / "adapter.safetensors"
+    bad.write_bytes(b"\x10\x00\x00\x00\x00\x00\x00\x00{not json}")
+    cfg = SimpleNamespace(text=SimpleNamespace(loop=SimpleNamespace(adapter=str(bad)), hidden_size=8))
+    for fn in (memory.loop_adapter_bytes, lambda c: memory.loop_activation_bytes(c, 16)):
+        with pytest.raises(memory.UnreadableFile, match="adapter.safetensors cannot be read"):
+            fn(cfg)
+    (tmp_path / "ink").mkdir()
+    (tmp_path / "ink" / "config.json").write_text(json.dumps({"mtp_config": {"block_size": 8}}))
+    with pytest.raises(memory.UnreadableFile, match="mtp_config of .*config.json"):
+        Inkling2Family().mtp_ring_bytes(tmp_path / "ink")
+    gguf = tmp_path / "gguf"
+    gguf.mkdir()
+    (gguf / "mmproj-F16.gguf").write_bytes(b"")
+    with pytest.raises(memory.UnreadableFile, match="has no GGUF model file"):
+        memory.head_in_fp16(None, gguf)
+    drafter = tmp_path / "drafter"
+    drafter.mkdir()
+    assert memory.drafter_base(drafter) is None
+    (drafter / "README.md").mkdir()
+    with pytest.raises(memory.UnreadableFile, match="README.md cannot be read"):
+        memory.drafter_base(drafter)

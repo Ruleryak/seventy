@@ -1287,3 +1287,27 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
     inv.cpu_experts = True
     p = planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=0.9, expert_compute="cpu"), inv)
     assert p["errors"] == [f"--expert-compute cpu {why}; turn off CPU computes the host experts"]
+
+
+def test_plans_name_the_files_they_cannot_read(cache, monkeypatch):
+    """A weight file whose header cannot be read is the plan's error, with the file named (the plan counted 0 bytes for
+    it before); the Models page rows of a model whose default drafter cannot be read carry that error and are
+    planned without it; a host-memory figure that is not known is a warning of the plan."""
+    folder = skeleton(MINICPM5, cache)
+    inv = fake_inventory()
+    inv.ram_notes = ["the free host memory is not known; the plan does not check host memory"]
+    ok = planner.plan(Settings(model=str(folder), gpus=[0, 1]), inv)
+    assert ok["errors"] == [] and inv.ram_notes[0] in ok["warnings"]
+    drafter = folder.parent / "gone-drafter"
+    rows = planner.count_plans(str(folder), str(drafter), fake_inventory(2))
+    assert rows and all(r["drafter_error"].startswith(f"the default drafter {drafter} cannot be read") for r in rows)
+    assert all(r["note"].startswith("the default drafter") for r in rows)
+    shard = sorted(folder.glob("*.safetensors"))[0]
+    with open(shard, "r+b") as f:
+        f.seek(8)
+        f.write(b"{{{{")
+    bad = planner.plan(Settings(model=str(folder), gpus=[0, 1]), fake_inventory())
+    assert bad["ok"] is False and len(bad["errors"]) == 1 and str(shard) in bad["errors"][0]
+    assert "cannot be read" in bad["errors"][0]
+    rows = planner.count_plans(str(folder), None, fake_inventory(2))
+    assert [r["state"] for r in rows] == ["no", "no"] and str(shard) in rows[0]["note"]

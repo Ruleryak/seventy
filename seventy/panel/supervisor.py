@@ -85,8 +85,15 @@ class Settings:
     loop_passes: int = 1
 
     @staticmethod
-    def from_dict(raw: dict) -> "Settings":
+    def from_dict(raw: dict, strict: bool = False, extra: tuple[str, ...] = ()) -> "Settings":
+        """Settings from a dict. strict (a request of the panel's page or of a client): a key that is not a setting
+        and not one of extra (the request's own keys) raises ValueError with its name, so a misspelled or newer
+        setting never starts with the default. Without strict (saved settings of an older version) such keys are
+        left out."""
         known = {f for f in Settings.__dataclass_fields__}
+        unknown = sorted(k for k in raw if k not in known and k not in extra)
+        if strict and unknown:
+            raise ValueError(f"unknown settings: {', '.join(unknown)}")
         s = Settings(**{k: v for k, v in raw.items() if k in known})
         s.gpus = [int(g) for g in s.gpus]
         return s

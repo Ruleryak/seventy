@@ -60,6 +60,8 @@ class Inventory:
     error: str | None = None
     cpu_experts: bool = False
     """Whether the CPU has the features of the CPU expert kernels (memory.CPU_EXPERT_FLAGS)."""
+    ram_notes: list[str] = field(default_factory=list)
+    """Why the free host memory (ram_available) is not fully known (memory.available_host_memory notes)."""
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -207,8 +209,10 @@ def inventory(disk_path: str | None = None, engine_session: int | None = None) -
         driver, found, error = driver_version(), gpus(engine_session), None
     except Exception as e:
         driver, found, error = "", [], f"NVML is not available: {e}"
-    return Inventory(driver, found, _cpu_name(), os.cpu_count() or 0, mem.get("MemTotal"),
-                     memory.available_host_bytes(), disk, str(probe), error, memory.cpu_has_expert_kernels())
+    notes: list[str] = []
+    free = memory.available_host_bytes(notes=notes)
+    return Inventory(driver, found, _cpu_name(), os.cpu_count() or 0, mem.get("MemTotal"), free, disk, str(probe),
+                     error, memory.cpu_has_expert_kernels(), notes)
 
 
 def usable_memory(gpus: list[Gpu]) -> int:

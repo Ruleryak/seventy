@@ -20,6 +20,7 @@ shows that GPU.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 import subprocess
@@ -227,6 +228,19 @@ def captures(s: Settings, cfg, drafter) -> bool:
     return drafter is not None or (s.draft_model == "mtp" and families.of(cfg).mtp_ring_bytes(s.model) > 0)
 
 
+def _named_read_errors(fn):
+    """plan with a file that cannot be read (memory.UnreadableFile: a weight shard, a loop adapter, a drafter
+    configuration) as the plan's error that names the file, instead of a plan that counts 0 bytes for it."""
+    @functools.wraps(fn)
+    def checked(s: Settings, inv: Inventory, *args, **kwargs) -> dict:
+        try:
+            return fn(s, inv, *args, **kwargs)
+        except memory.UnreadableFile as e:
+            return {"ok": False, "errors": [str(e)], "warnings": [], "tp": max(1, len(s.gpus))}
+    return checked
+
+
+@_named_read_errors
 def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None) -> dict:
     errors, warnings = list(gpu_set_problems(inv, s.gpus)), []
     tp = max(1, len(s.gpus))
@@ -428,6 +442,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         warnings.append("not every GPU pair has NVLink; tensor parallel will be slower")
     if inv.ram_available and inv.ram_available < 16 << 30:
         warnings.append(f"only {inv.ram_available / 2**30:.0f} GiB of RAM is available; loading may be slow")
+    warnings.extend(inv.ram_notes)
     return out
 
 
@@ -472,6 +487,18 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
     return 0.0, p
 
 
+def _rows_name_read_errors(fn):
+    """count_plans with a file that cannot be read (memory.UnreadableFile) as the note of every row ("no")."""
+    @functools.wraps(fn)
+    def checked(model: str, draft_model: str | None, inv: Inventory, *args, **kwargs) -> list[dict]:
+        try:
+            return fn(model, draft_model, inv, *args, **kwargs)
+        except memory.UnreadableFile as e:
+            return [{"gpus": n, "state": "no", "note": str(e)} for n in range(1, min(8, len(inv.gpus)) + 1)]
+    return checked
+
+
+@_rows_name_read_errors
 def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: Profiles | None = None,
                 probes: Probes | None = None, **settings) -> list[dict]:
     """The plan of model with its default drafter and the default settings (plus settings) on 1 GPU, 2 GPUs and so
@@ -486,11 +513,13 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
     except (OSError, ValueError, KeyError) as e:
         reasons = e.reasons if isinstance(e, UnsupportedModel) else [str(e)]
         return [{"gpus": n, "state": "no", "note": "; ".join(reasons)} for n in range(1, min(8, len(inv.gpus)) + 1)]
-    drafter = None
+    drafter, drafter_error = None, None
     if draft_model and draft_model != "mtp":
         try:
             drafter = memory.DrafterShape.from_checkpoint(draft_model)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError) as e:
+            drafter_error = (f"the default drafter {draft_model} cannot be read ({type(e).__name__}: {e}); this row is "
+                             f"planned without it")
             draft_model = None
     host_table = memory.host_table_bytes(model)
     for n in range(1, min(8, len(inv.gpus)) + 1):
@@ -529,6 +558,8 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
                                  "prefix_cache": int(p.get("host_tier_min") or 0)}
             row["host"] = sum(row["host_parts"].values())
         out.append(row)
+    for row in out if drafter_error else ():
+        row.update(drafter_error=drafter_error, note=drafter_error + (f"; {row['note']}" if row.get("note") else ""))
     return out
 
 

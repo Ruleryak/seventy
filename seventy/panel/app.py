@@ -54,6 +54,10 @@ PLAN_REUSE = 15.0
 probes and profiles stay the same: the Start page asks again at each click."""
 HUB_REQUESTS = 2
 """Hub checks and searches that run at the same time at most (the others wait)."""
+REQUEST_KEYS = ("guided", "probe", "ladder", "check_id")
+"""Keys of POST /api/plan, /api/start and /api/probe bodies that are not settings: the Guided state that the Start
+page saves with the last settings, whether a plan may start a probe, the stream counts of the Ladder, the id of a
+check's progress."""
 HUB_URL = "https://huggingface.co"
 """The public Hugging Face Hub: the address of the download source "huggingface"."""
 DOWNLOAD_SOURCES = ("huggingface", "custom")
@@ -330,8 +334,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return await call_next(request)
 
     def settings_from(body: dict) -> Settings:
+        """The Settings of a request body; 400 for a key that is neither a setting nor one of REQUEST_KEYS."""
         try:
-            s = Settings.from_dict(body)
+            s = Settings.from_dict(body, strict=True, extra=REQUEST_KEYS)
         except (TypeError, ValueError) as e:
             raise HTTPException(400, f"bad settings: {e}")
         if not s.model or not s.gpus:
@@ -420,7 +425,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             else:
                 draft = m.details.get("default_drafter")
                 rows = await asyncio.to_thread(planner.count_plans, path, draft, inv, profiles, probes)
-                out[path] = {"draft_model": draft, "rows": rows, "host": planner.host_fit(rows, inv.ram_available)}
+                error = next((r["drafter_error"] for r in rows if r.get("drafter_error")), None)
+                out[path] = {"draft_model": None if error else draft, "drafter_error": error, "rows": rows,
+                             "host": planner.host_fit(rows, inv.ram_available)}
         return out
 
     @app.post("/api/guided")

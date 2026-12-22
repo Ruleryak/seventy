@@ -302,7 +302,8 @@ def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_pa
         (tmp_path / method / "config.json").write_text(json.dumps(raw))
     assert memory.draft_tokens(cfg, str(tmp_path / "DFlash2")) == 15
     assert memory.draft_tokens(cfg, str(tmp_path / "DSpark")) == 8
-    assert memory.draft_tokens(cfg, str(tmp_path / "none")) == 0
+    with pytest.raises(memory.UnreadableFile, match="the drafter .*none cannot be read"):
+        memory.draft_tokens(cfg, str(tmp_path / "none"))
     table = bytes(68 * 32)
     for arch, host in (("qwen35", 68 * 32), ("inkling2_loop", 0)):
         folder = tmp_path / arch

@@ -396,7 +396,7 @@ function readyRow(m, list, short, repo, saved) {
   const rows = plan && plan.rows ? plan.rows : Array.from({ length: gpuCount() }, (_, i) => ({ gpus: i + 1 }));
   const drafter = plan && plan.draft_model ? (plan.draft_model === "mtp" ? (d.mtp_name || "MTP layer") : drafterLabel((list.find((x) => x.path === plan.draft_model) || {}).details)) : null;
   return itemRow({ name: short, tags: [el("span", { class: "badge ok" }, "Ready"), saved], repo: repo || m.path,
-    about: `${aboutTarget(d)} ${whereText(m.path)}${drafter ? ` The plan uses the ${drafter}.` : ""}`, size: fmt.gb(m.size), rows,
+    about: `${aboutTarget(d)} ${whereText(m.path)}${drafter ? ` The plan uses the ${drafter}.` : ""}${plan && plan.drafter_error ? ` ${sentence(plan.drafter_error)}` : ""}`, size: fmt.gb(m.size), rows,
     host: plan && plan.rows ? plan.host || null : "loading", action: el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)) });
 }
 
