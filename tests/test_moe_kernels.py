@@ -224,7 +224,7 @@ def test_gpu_moe_matches_the_per_expert_loop(fmt):
         got = m(x)
         ids, weights = m.route(x)
         want = m._loop(x, ids, weights, m._shared(x)).to(torch.float16)
-        torch.testing.assert_close(got.float(), want.float(), rtol=3e-3, atol=3e-3)
+        torch.testing.assert_close(got.float(), want.float(), rtol=2e-3, atol=2e-3)
     if fmt == "nvfp4-cache":
         owners = m.cache.residents()
         assert sorted(e for e in owners if e >= 0) == sorted(set(e for e in owners if e >= 0))
@@ -313,7 +313,7 @@ def test_prefill_stage_feeds_each_layer_its_experts():
             got = m(x)
             ids, weights = m.route(x)
             want = m._loop(x, ids, weights, m._shared(x)).to(torch.float16)
-            torch.testing.assert_close(got.float(), want.float(), rtol=3e-3, atol=3e-3)
+            torch.testing.assert_close(got.float(), want.float(), rtol=2e-3, atol=2e-3)
     assert stage.held[0] in (0, 2) and stage.held[1] == 1
 
 
@@ -338,7 +338,7 @@ def test_prefill_stage_follows_the_visit_order():
             got = m(x)
             ids, weights = m.route(x)
             want = m._loop(x, ids, weights, m._shared(x)).to(torch.float16)
-            torch.testing.assert_close(got.float(), want.float(), rtol=3e-3, atol=3e-3)
+            torch.testing.assert_close(got.float(), want.float(), rtol=2e-3, atol=2e-3)
     assert copies == [0, 1, 2, 0, 2]
 
 
