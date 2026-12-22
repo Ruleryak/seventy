@@ -7,6 +7,7 @@ import faulthandler
 import os
 import pickle
 import signal
+import sys
 import traceback
 from pathlib import Path
 
@@ -124,6 +125,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     _watch_parent()
     distributed.share_cpus(size)
     model = drafter = cache = runner = graphs = None
+    failed = False
     try:
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         device = torch.device(device_name)
@@ -233,15 +235,18 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         first = distributed.failure_reason()
         distributed.fail(f"{type(e).__name__}: {e}")
         text = f"stopped because {first}" if first is not None else traceback.format_exc()
+        if first is None:
+            print(text, file=sys.stderr, flush=True)
+            failed = True
         try:
             conn.send(("error", text))
         except (BrokenPipeError, EOFError, OSError):
             pass
-        if first is None:
-            raise
     finally:
         graphs = cache = drafter = None
         if runner is not None:
             runner.spec_graphs = runner.graphs = None
         runner = model = None
         distributed.shutdown()
+    if failed:
+        raise SystemExit(1)

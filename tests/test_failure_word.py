@@ -18,6 +18,7 @@ def run_rank(rank: int, size: int, port: int, queue, events, failed_at) -> None:
 
     aborts = []
     distributed.abort_collectives = lambda: aborts.append(time.monotonic())
+    distributed.ABORT_WAIT_S = 5.0
     distributed.init(rank, size, port, "gloo")
     events["ready"].wait(WAIT)
     if rank == 1:
@@ -84,6 +85,7 @@ def test_the_word_of_an_all_reduce_wait_and_the_engine_check(monkeypatch):
     group.fail("OSError: no space left on device")
     with pytest.raises(RuntimeError, match="^tensor parallel stopped: rank 0 stopped: OSError: no space left"):
         Engine._check_collectives(None)
+    group.abort_thread.join(5)
     assert aborts == [1]
     group.close()
 
@@ -109,6 +111,7 @@ def test_a_failed_step_records_its_reason_and_names_the_first_failure(monkeypatc
     monkeypatch.setattr(distributed, "_failure", group)
     with pytest.raises(ValueError, match="bad request state"):
         Engine.step(failing(ValueError("bad request state")))
+    group.abort_thread.join(5)
     assert group.reason() == "rank 0 stopped: ValueError: bad request state" and aborts == [1]
     group.close()
 
@@ -121,3 +124,27 @@ def test_a_failed_step_records_its_reason_and_names_the_first_failure(monkeypatc
     with pytest.raises(CollectiveFailure, match="^tensor parallel stopped: rank 1 stopped: OOM in the expert$"):
         Engine.step(failing(RuntimeError("NCCL communicator was aborted")))
     group.close()
+
+
+def test_the_abort_runs_beside_the_caller_and_shutdown_waits_for_it(monkeypatch, capsys):
+    """NCCL's abort returns only when no CUDA graph with its work is left: fail() starts it in a thread of its own,
+    so the caller can drop its graphs; shutdown waits for it (ABORT_WAIT_S) and leaves the process group alone when it
+    does not end."""
+    import threading
+
+    from seventy.engine import distributed
+
+    released = threading.Event()
+    monkeypatch.setattr(distributed, "abort_collectives", lambda: released.wait(30))
+    monkeypatch.setattr(distributed, "ABORT_WAIT_S", 0.5)
+    store = distributed.master_store(1)
+    group = distributed.FailureWord(store, "test/abort-thread", 0, 1)
+    monkeypatch.setattr(distributed, "_failure", group)
+    t0 = time.monotonic()
+    distributed.fail("RuntimeError: a step failed")
+    assert time.monotonic() - t0 < 0.5 and group.abort_thread.is_alive()
+    distributed.shutdown()
+    assert "the abort of the NCCL communicators did not end in" in capsys.readouterr().out
+    released.set()
+    group.abort_thread.join(5)
+    assert not group.abort_thread.is_alive() and distributed.failure() is None

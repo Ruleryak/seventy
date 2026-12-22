@@ -105,12 +105,12 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
     except BaseException:
         failed = True
         traceback.print_exc()
-        raise
-    finally:
-        print("seventy: stopping the engine", flush=True)
-        _exit_after(60 if failed else 300, 70)
-        engine.close()
-        print("seventy: engine stopped", flush=True)
+    print("seventy: stopping the engine", flush=True)
+    _exit_after(60 if failed else 300, 70)
+    engine.close()
+    print("seventy: engine stopped", flush=True)
+    if failed:
+        raise SystemExit(1)
 
 
 def _exit_after(seconds: float, code: int) -> None:

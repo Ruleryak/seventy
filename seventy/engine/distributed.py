@@ -120,6 +120,8 @@ REASON_AT = 64
 """The first byte of the ranks' reasons in the failure page: rank r's reason is at REASON_AT + r * reason_bytes."""
 WATCH_S = 0.05
 """Seconds between two reads of the failure word by each rank's watch thread."""
+ABORT_WAIT_S = 30.0
+"""Seconds that shutdown waits for the abort of the NCCL communicators after a failure."""
 
 
 def describe(word: int) -> str:
@@ -134,7 +136,8 @@ class FailureWord:
     word as their abort flag, seventy_ar_guard), and fail() writes FAILED << 8 | rank + 1 with the reason in the
     rank's part of the page. A thread on each rank reads the word every WATCH_S seconds; once it is nonzero, the
     thread aborts this rank's NCCL communicators (abort_collectives). A rank that waits in a collective for a rank
-    that failed then gets an error from the collective at once, instead of waiting until NCCL's time limit."""
+    that failed then leaves the collective at once (its result is not used: the engine checks the word after each
+    step), instead of waiting until NCCL's time limit."""
 
     def __init__(self, store, key: str, rank: int, world: int, abort=None):
         self.page = SharedPage(store, key, rank, world)
@@ -142,6 +145,7 @@ class FailureWord:
         self.reason_bytes = (mmap.PAGESIZE - REASON_AT) // world
         self.abort_collectives = abort or abort_collectives
         self.aborted = threading.Event()
+        self.abort_thread: threading.Thread | None = None
         self._stop = threading.Event()
         threading.Thread(target=self._watch, daemon=True, name="seventy-failure-watch").start()
 
@@ -174,9 +178,14 @@ class FailureWord:
         self._stop.set()
 
     def _abort(self) -> None:
+        """abort_collectives in a thread of its own: NCCL ends the kernels of the communicators at once, but the
+        abort itself returns only when no CUDA graph that holds their work is left, so the caller goes on and drops
+        its graphs (Engine.close, worker_main) while it waits."""
         if not self.aborted.is_set():
             self.aborted.set()
-            self.abort_collectives()
+            self.abort_thread = threading.Thread(target=self.abort_collectives, daemon=True,
+                                                 name="seventy-nccl-abort")
+            self.abort_thread.start()
 
     def _watch(self) -> None:
         while not self._stop.is_set() and not self.aborted.is_set():
@@ -226,17 +235,25 @@ def store() -> dist.Store:
 
 
 def shutdown() -> None:
-    """Tear the process group down. Call it on every rank, after dropping CUDA graphs that contain collectives. Only
-    an NCCL group waits for the GPU first: a CPU (gloo) group does not touch CUDA, also when an earlier user of the
-    process left CUDA in an error state."""
+    """Tear the process group down. Call it on every rank, after dropping CUDA graphs that contain collectives (NCCL
+    waits until they are gone). Only an NCCL group waits for the GPU first: a CPU (gloo) group does not touch CUDA,
+    also when an earlier user of the process left CUDA in an error state. After a failure, the abort of the
+    collectives (FailureWord) ends first."""
     global _store, _failure
     _store = None
-    if _failure is not None:
-        _failure.close()
-        _failure = None
-    if dist.is_initialized():
-        import gc
+    import gc
 
+    gc.collect()
+    if _failure is not None:
+        failure, _failure = _failure, None
+        failure.close()
+        if failure.abort_thread is not None:
+            failure.abort_thread.join(ABORT_WAIT_S)
+            if failure.abort_thread.is_alive():
+                print(f"seventy: the abort of the NCCL communicators did not end in {ABORT_WAIT_S:.0f} s (a CUDA "
+                      "graph with NCCL work is still referenced); the process group is left as it is", flush=True)
+                return
+    if dist.is_initialized():
         gc.collect()
         if dist.get_backend() == "nccl" and torch.cuda.is_available() and torch.cuda.is_initialized():
             torch.cuda.synchronize()
