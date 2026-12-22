@@ -39,8 +39,16 @@ def write_gguf(path, metadata: dict, tensors: list[tuple[str, tuple[int, ...], s
 
 
 def random_blocks(kind: str, count: int, seed: int) -> np.ndarray:
-    """count random blocks of kind, with small finite FP16 scales."""
+    """count random blocks of kind, with small finite FP16 scales; of a float type (gguf.FLOAT_TYPES), count small
+    random values (BF16: the upper half of FP32 values)."""
     rng = np.random.default_rng(seed)
+    if kind in gguf.FLOAT_TYPES:
+        v = (rng.standard_normal(count) * 0.05).astype(np.float32)
+        if kind == "F16":
+            v = v.astype(np.float16)
+        elif kind == "BF16":
+            v = (v.view(np.uint32) >> 16).astype(np.uint16)
+        return v.view(np.uint8).reshape(count, -1)
     values, size = gguf.BLOCKS[kind]
     b = rng.integers(0, 256, (count, size), dtype=np.uint8)
     two = [(0, 2), (2, 4)]

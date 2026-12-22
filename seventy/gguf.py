@@ -44,6 +44,10 @@ BLOCKS = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q8_0"
           "MXFP4": (32, 17), "NVFP4": (64, 36)}
 """(values, bytes) of one block of each type."""
 
+FLOAT_TYPES = ("F32", "F16", "BF16")
+"""The types that hold values, not blocks. Routed experts of these types load as FP16 values and stay on the GPUs
+with --expert-offload (expert_values, memory.gguf_float_expert_layers)."""
+
 _VALUE_TYPES = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
 
@@ -532,6 +536,28 @@ def dequantize(data: np.ndarray, kind: str) -> np.ndarray:
     values, size = BLOCKS[kind]
     blocks = np.ascontiguousarray(data).reshape(-1, size)
     return _blocks(kind, blocks).reshape(rows, -1)
+
+
+def float_values(data: np.ndarray, kind: str):
+    """A copy of the values of raw rows data (uint8 [..., bytes per row]) of a float type (FLOAT_TYPES) as a torch
+    tensor [..., values per row] of that type (FP32, FP16 or BF16)."""
+    import torch
+
+    dtype = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}[kind]
+    return torch.from_numpy(np.array(data, dtype=np.uint8)).view(dtype)
+
+
+def expert_values(t: Tensor, e0: int, e1: int):
+    """Experts e0 .. e1 - 1 of a tensor of stacked routed experts t (dims: values per row k, rows n, experts) as a
+    torch tensor [experts, n, k]: a float type in its own dtype (float_values), a block type dequantized to FP32."""
+    import torch
+
+    k, n = t.dims[0], t.dims[1]
+    values, size = BLOCKS[t.type]
+    rows = t.data.reshape(-1, n, k // values * size)[e0:e1]
+    if t.type in FLOAT_TYPES:
+        return float_values(rows, t.type)
+    return torch.from_numpy(dequantize(rows.reshape((e1 - e0) * n, -1), t.type).reshape(e1 - e0, n, k))
 
 
 def nvfp4_blocks_to_modelopt(data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

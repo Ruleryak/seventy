@@ -1,8 +1,8 @@
 """The latent MoE layer of Mistral 5 Nano with routed experts in GGUF blocks (seventy/model/latent_moe.py, the
 requantized GGUF builds such as unsloth's UD files) against the FP32 reference of the dequantized blocks: every type
-of the exact GGUF kernel and one of the FP32 GGUF kernel, decode and prefill, a different type per projection,
-expert-parallel ranks, experts in host memory and CUDA graphs. MXFP4 blocks in both projections take the MXFP4
-path of the release's experts."""
+of the exact GGUF kernel, one of the FP32 GGUF kernel and the float types (FP16 values on the GPU), decode and
+prefill, a different type per projection, expert-parallel ranks, experts in host memory (float experts stay on the
+GPU) and CUDA graphs. MXFP4 blocks in both projections take the MXFP4 path of the release's experts."""
 
 import numpy as np
 import pytest
@@ -25,6 +25,7 @@ SPEC = lm.LatentMoESpec(hidden=256, latent=256, experts=16, top_k=4, expert_hidd
                         routed_scale=3.16, clamp=16.0, eps=1e-5)
 EXACT = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS",
          "IQ3_S", "IQ4_XS", "IQ4_NL", "MXFP4"]
+FLOAT = ["BF16", "F16", "F32"]
 
 
 class GGUFExpertCheckpoint(DictCheckpoint):
@@ -82,18 +83,20 @@ def _close(got, ref, rel=4e-3):
     assert err <= rel * ref.abs().max().item(), (err, ref.abs().max().item())
 
 
-@pytest.mark.parametrize("kind", EXACT + ["Q4_0"])
+@pytest.mark.parametrize("kind", EXACT + ["Q4_0"] + FLOAT)
 @pytest.mark.parametrize("tokens", [1, 7, 100])
 def test_layer_with_gguf_experts_matches_reference(kind, tokens):
     t, ckpt = _layer({"w1": kind, "w2": kind}, 11)
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
     assert (layer.gguf is None) == (kind == "MXFP4")
-    assert layer.gguf is None or layer.gguf_exact == (kind != "Q4_0")
+    assert layer.gguf is None or layer.gguf_exact == (kind in EXACT)
+    assert layer.gguf_float == (kind in FLOAT)
     r, f = _inputs(tokens, tokens)
     _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
 
 
-@pytest.mark.parametrize("kinds", [("MXFP4", "IQ3_S"), ("IQ2_XXS", "IQ1_S"), ("Q4_K", "Q6_K"), ("MXFP4", "MXFP4")])
+@pytest.mark.parametrize("kinds", [("MXFP4", "IQ3_S"), ("IQ2_XXS", "IQ1_S"), ("Q4_K", "Q6_K"), ("MXFP4", "MXFP4"),
+                                   ("F16", "Q4_K")])
 @pytest.mark.parametrize("tokens", [3, 90])
 def test_a_type_per_projection(kinds, tokens):
     t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 12)
@@ -132,14 +135,27 @@ def test_gguf_experts_in_host_memory(kind):
         moe.EXPERT_POOL = saved
 
 
+def test_float_experts_stay_on_the_gpu_with_experts_in_host_memory():
+    """--expert-offload keeps a layer with float experts on the GPU (LatentMoE.offloadable; the memory estimate keeps
+    the layer too: memory.gguf_float_expert_layers)."""
+    t, ckpt = _layer({"w1": "BF16", "w2": "F16"}, 17)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    assert not layer.offloadable and layer.cache is None and not layer.gguf_ptrs
+    assert all(w.dtype == torch.float16 and w.shape[0] == SPEC.experts for w, _, _ in layer.gguf.values())
+    for tokens in (9, 150):
+        r, f = _inputs(tokens, 7)
+        _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
+
+
 def test_host_memory_needs_the_exact_kernel():
     _, ckpt = _layer({"w1": "Q4_0", "w2": "Q4_0"}, 15)
     with pytest.raises(ValueError, match="host memory"):
         lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
 
 
-def test_gguf_decode_runs_in_a_cuda_graph():
-    _, ckpt = _layer({"w1": "IQ2_XS", "w2": "IQ1_M"}, 16)
+@pytest.mark.parametrize("kinds", [("IQ2_XS", "IQ1_M"), ("BF16", "BF16")])
+def test_gguf_decode_runs_in_a_cuda_graph(kinds):
+    _, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 16)
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
     r, f = (x.cuda() for x in _inputs(8, 8))
     eager = layer(r, f)

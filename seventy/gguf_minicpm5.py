@@ -6,7 +6,8 @@ The names follow llama.cpp's converter (MIT), conversion/minicpm.py (MiniCPM5MoE
 gate rows of each head of the checkpoint's q_proj (here interleaved again per head: query rows, then gate rows); the
 llama converter permutes the rows of q_proj and k_proj for llama.cpp's interleaved rotary pairs (LlamaModel.permute;
 here undone); the routed experts are stacked (ffn_gate_exps, ffn_up_exps, ffn_down_exps) and stay in their GGUF
-blocks; the norms are stored as they are (no 1 + w offset)."""
+blocks (float experts load as FP16: moe.MoE._load_gguf_float); the norms are stored as they are (no 1 + w
+offset)."""
 
 from __future__ import annotations
 

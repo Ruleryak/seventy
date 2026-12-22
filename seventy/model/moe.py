@@ -469,7 +469,9 @@ class MoE:
         ep = f"{p}.experts"
         self.gguf = None
         self.cache = None
-        if hasattr(ckpt, "experts"):
+        if hasattr(ckpt, "experts") and any(t.type in gguf.FLOAT_TYPES for t in ckpt.experts(ep).values()):
+            self._load_gguf_float(ckpt.experts(ep), dtype, device)
+        elif hasattr(ckpt, "experts"):
             self._load_gguf(ckpt.experts(ep), device)
         elif f"{ep}.gate_up_proj" in ckpt:
             gate_up = _to_dtype(ckpt._slice(f"{ep}.gate_up_proj")[self.e0 : self.e1], dtype)
@@ -518,6 +520,23 @@ class MoE:
         self.gate_scale = 1.0
         if self.device.type == "cuda" and dtype == torch.float16:
             self.use_fp16_gates()
+
+    @property
+    def offloadable(self) -> bool:
+        """Whether --expert-offload can keep a share of this layer's experts in host memory: NVFP4 stacks and GGUF
+        blocks, not dense stacks (BF16 checkpoints, GGUF float experts: _load_gguf_float)."""
+        return getattr(self.gate_up, "weight", None) is None
+
+    def _load_gguf_float(self, experts: dict, dtype, device) -> None:
+        """Routed experts of a GGUF file with a projection of a float type (gguf.FLOAT_TYPES) load as the experts of
+        a BF16 checkpoint do: dense stacks gate_up [experts, 2 x width, hidden] (the gate rows, then the up rows) and
+        down [experts, hidden, width] in dtype (FP16 on the GPU), from this rank's experts e0 .. e1 - 1
+        (gguf.expert_values; a block type in such a layer is dequantized). They stay on the GPU with --expert-offload
+        (memory.gguf_float_expert_layers, the rule of the memory estimate)."""
+        w = {name: _to_dtype(gguf.expert_values(experts[name], self.e0, self.e1), dtype)
+             for name in ("gate", "up", "down")}
+        self.gate_up = ExpertStack(weight=to_device(torch.cat((w.pop("gate"), w.pop("up")), dim=1), device))
+        self.down = ExpertStack(weight=to_device(w.pop("down"), device))
 
     def _load_router(self, ckpt: Checkpoint, p: str, device) -> None:
         """The router (FP32 [E, H]) and the shared expert's gate (FP32 [1, H])."""

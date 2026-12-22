@@ -348,8 +348,14 @@ class Family:
 
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
-        (memory.routed_expert_bytes leaves them out): none by default."""
-        return frozenset()
+        (memory.routed_expert_bytes leaves them out): by default the layers of a GGUF folder with float experts
+        (memory.gguf_float_expert_layers), else none."""
+        if path is None:
+            return frozenset()
+        from ..config import is_gguf_folder
+        from ..memory import gguf_float_expert_layers
+
+        return gguf_float_expert_layers(path) if is_gguf_folder(path) else frozenset()
 
     def expert_visits(self, cfg) -> dict[int, int]:
         """The MoE layers that run more than once for each token, with their runs per token: with --expert-offload

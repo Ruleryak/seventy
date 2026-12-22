@@ -626,6 +626,7 @@ GPU memory for the KV cache, or runs a model on GPUs that cannot hold all of its
 on the GPUs.
 
 - It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
+  GGUF experts in F32, F16 or BF16 stay on the GPUs.
 - Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs), and
   so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
   for each token, and each pass can pick other experts. These layers get 16 GPU slots for each pass (48), so the
