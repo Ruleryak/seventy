@@ -315,6 +315,46 @@ statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one 
 (`seventy_ar_gather` in `csrc/allreduce.cu`, `Parallel.gather_into`) instead of NCCL: each GPU writes its bytes into
 every peer's slot and sets a flag; the bytes are those of NCCL. `SEVENTY_AR_GATHER=0` keeps NCCL.
 
+## Constrained decoding
+
+`response_format` and `tool_choice` become a grammar of the whole reply (`seventy/api/grammars.py`), in the Lark
+syntax of llguidance (MIT, a pip dependency without GPU code; the grammar engine of vLLM, SGLang and llama.cpp's
+`--llguidance`): the reasoning (any tokens up to its end tag, not the end tokens), then JSON of the schema (`%json`,
+llguidance's JSON schema compiler) or the tool calls in the family's format, with control tokens by id (`<[id]>`) so
+that only the tag token matches a tag. The call grammars follow llama.cpp's chat parsers for the same formats
+(`common/parsers/qwen3-coder.cpp`, `ministral3.cpp`, `inkling.cpp`, `minicpm5.cpp`): Qwen's XML calls take the
+required parameters in any order (all orders up to 3 of them), then the optional ones; a string parameter is text up to
+`\n</parameter>\n` (lazy lexeme). tool_choice `auto` gives a constraint with triggers: the grammar starts at the
+call tag (`<tool_call>`, `[TOOL_CALLS]`, `<function`, `<|content_invoke_tool_json|>`) and, for Qwen and MiniCPM5 with
+thinking, only after `</think>`. The API process validates the grammar (HTTP 400) and sends it with the sampling
+parameters (`SamplingParams.constraint`).
+
+The engine (`seventy/engine/constrain.py`) builds the llguidance tokenizer of the model at the first constrained
+request and compiles each request's grammar into a matcher, both on worker threads (llguidance drops the GIL), so steps
+go on; a request waits for its matcher at its first mask. Before a step, `Constrained.masks` gives the bit mask of
+each row of the request: row j of a verify block predicts the token after the drafts before it, so the matcher takes
+the drafts, gives each row's mask, and rolls back. The first draft that the grammar refuses ends the masks of the block
+(the rows after it take none): its row gives it probability zero, so greedy, keyed and rejection-sampled acceptance
+all stop there, which cuts the draft at that token. After the step, the matcher takes the kept tokens. Rows in a free
+part (before a trigger) take no mask and do not touch the matcher.
+
+Where the masks go:
+
+- Steps outside the graphs (prefill, decode graphs, verify steps on the host): rank 0 has the whole logits; the masks
+  set the refused tokens to -inf before the sampler (`constrain.apply_masks`). The logprobs come from the logits
+  before the masks.
+- Speculative graphs: the penalties kernel (`csrc/penalties.cu`) takes a mask row index per logits row (`mask_row` in
+  the packed inputs, -1: none) and the mask words of the step (one static buffer of the largest graph's rows); it sets
+  the refused tokens of each rank's vocabulary shard to -inf after the penalties, before the top-k and the
+  whole-vocabulary statistics, so every rank's acceptance sees the same masked logits. The host copies only the rows
+  that have a mask and sends them to the other ranks with the step's inputs. A forced closing token of a thinking
+  budget takes no mask (the grammars allow the reasoning's end tag).
+
+Cost (Qwen3.8 tokenizer, 248,320 logits, one CPU thread; `bench/bench_constrained.py`): requests without a constraint
+add two attribute checks per row per step; the speculative graphs read one int per row. A constrained row takes about
+10 µs in the reasoning, 30 µs in JSON, 70 µs in an XML call (median); llguidance walks the vocabulary trie for each
+new lexer state (about 3.5 ms), which the free text of an XML string argument reaches about 7 times.
+
 ## Images and videos
 
 - The API process fetches (`data:` or `http(s):` URLs only, at most 64 MiB), decodes and resizes each image. Qwen: the

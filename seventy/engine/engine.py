@@ -607,7 +607,7 @@ class Engine:
                 penalized: list[bool] | None = None) -> None:
         """Sample the next token of each work item that asked for logits. penalized[i]: work item i's logits
         already have its sampling penalties (a decode graph applied them)."""
-        rows, owners, done, row = [], [], [], 0
+        rows, owners, done, bound, row = [], [], [], [], 0
         for i, w in enumerate(work):
             r = w.request
             n = w.count if w.logits == "all" else (1 if w.logits == "last" else 0)
@@ -622,6 +622,8 @@ class Engine:
                     r.prompt_logprobs += lps[: max(0, len(r.prompt) - len(r.prompt_logprobs))]
             r.computed = w.start + w.count
             if r.computed == r.length and n:
+                if r.grammar is not None:
+                    bound.append(len(owners))
                 rows.append(row + n - 1)
                 owners.append(r)
                 done.append(bool(penalized and penalized[i]))
@@ -631,7 +633,6 @@ class Engine:
         states = [RowState(r.params, r.prompt, r.output, r.generator, pen) for r, pen in zip(owners, done)]
         picked = logits if rows == list(range(logits.shape[0])) else logits[rows]
         picked = picked.to(self.device)
-        bound = [i for i, r in enumerate(owners) if r.grammar is not None]
         raw = None
         if bound:
             if any(owners[i].params.logprobs is not None for i in bound):

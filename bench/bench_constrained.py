@@ -1,0 +1,200 @@
+"""Per-step cost of constrained decoding (seventy.engine.constrain), in microseconds.
+
+    python bench/bench_constrained.py --tokenizer /path/to/model/tokenizer.json --width 248320 --eos 248046 248044
+        [--format qwen] [--rows 1 8]
+
+Host side (CPU): the grammar work that a step of requests without a constraint adds (the checks of Engine._sample),
+and per constrained sequence the mask of one row and of a verify block (the matcher takes the drafts and gives them
+back) for the grammars of a JSON schema, a forced tool call and the reasoning before them. GPU (when there is one, and
+the kernel library): the masks of the steps outside the graphs (seventy.engine.constrain.apply_masks), the copy of a
+verify block's masks to the GPU, and the penalties kernel of the speculative graphs with and without the mask rows
+(mask_row -1 for every row: the cost for requests without a constraint).
+"""
+
+from __future__ import annotations
+
+import argparse
+import statistics
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from seventy.api.grammars import ReplyFormat, constraint
+from seventy.engine import constrain
+
+SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}, "score": {"type": "integer"},
+                                           "tags": {"type": "array", "items": {"type": "string"}}},
+          "required": ["answer", "score"]}
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+    "required": ["city", "days"]}}}]
+REPLIES = {
+    "qwen": {"json": ["</think>", "\n\n", '{"answer": "The capital of France is Paris.", "score": 9, "tags": ["geo"]}'],
+             "call": ["</think>", "\n\n", "<tool_call>",
+                      "\n<function=get_weather>\n<parameter=city>\nLyon\n</parameter>\n<parameter=days>\n3\n"
+                      "</parameter>\n</function>\n", "</tool_call>"],
+             "think": ["The user asks for the weather in Lyon, so I should call the tool with the city and the days. "
+                       * 3]},
+}
+
+
+def tokens(tok, parts: list[str]) -> list[int]:
+    """The token ids of reply parts (a part that is one control token by itself becomes that token)."""
+    out = []
+    for p in parts:
+        t = tok.token_to_id(p)
+        out += [t] if t is not None and len(p) > 1 and p.startswith("<") else tok.encode(p, add_special_tokens=False).ids
+    return out
+
+
+def us(seconds: list[float]) -> str:
+    s = sorted(seconds)
+    return f"median {statistics.median(s) * 1e6:7.1f} us, p90 {s[int(0.9 * (len(s) - 1))] * 1e6:7.1f} us"
+
+
+def host_unconstrained(rows: int, reps: int = 20000) -> float:
+    """Seconds per step of the checks that a step adds for rows without a constraint: one test of the request's
+    grammar where the step takes the row, one where it keeps its tokens."""
+    owners = [SimpleNamespace(grammar=None) for _ in range(rows)]
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        for r in owners:
+            if r.grammar is not None:
+                raise AssertionError
+        for r in owners:
+            if r.grammar is not None:
+                raise AssertionError
+    loops = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        for r in owners:
+            pass
+        for r in owners:
+            pass
+    return (loops - (time.perf_counter() - t0)) / reps
+
+
+def matcher_costs(grammars, cons, ids: list[int], block: int) -> tuple[list[float], list[float]]:
+    """(seconds of one row's mask at each token of the reply, seconds of a verify block of `block` rows whose drafts
+    are the next tokens of the reply)."""
+    c = constrain.Constrained(cons, grammars.compile(cons.grammar))
+    one = np.empty((1, grammars.words), dtype=np.int32)
+    many = np.empty((block, grammars.words), dtype=np.int32)
+    c.masks([], one)
+    singles, blocks = [], []
+    for i, t in enumerate(ids):
+        t0 = time.perf_counter()
+        c.masks([], one)
+        singles.append(time.perf_counter() - t0)
+        drafts = ids[i : i + block - 1]
+        t0 = time.perf_counter()
+        c.masks(drafts, many[: len(drafts) + 1])
+        blocks.append(time.perf_counter() - t0)
+        c.advance([t])
+    return singles, blocks
+
+
+def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
+    from seventy.ops import kernels, kernels_available
+
+    dev = torch.device("cuda")
+    g = torch.Generator().manual_seed(0)
+    bits = torch.randint(-2**31, 2**31 - 1, (64, words), generator=g, dtype=torch.int64).int()
+    pinned = bits.pin_memory()
+    for rows in rows_list:
+        logits = torch.randn(rows, width, device=dev)
+        host = bits[:rows].numpy()
+        times = []
+        for _ in range(200):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            constrain.apply_masks(logits, list(range(rows)), host)
+            torch.cuda.synchronize()
+            times.append(time.perf_counter() - t0)
+        print(f"  apply_masks (steps outside the graphs), {rows} rows: {us(times)}")
+        dst = torch.empty(rows, words, dtype=torch.int32, device=dev)
+        times = []
+        for _ in range(200):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            dst.copy_(pinned[:rows], non_blocking=True)
+            torch.cuda.synchronize()
+            times.append(time.perf_counter() - t0)
+        print(f"  copy of {rows} mask rows to the GPU ({rows * words * 4 / 1024:.0f} KiB): {us(times)}")
+    if not kernels_available():
+        print("  kernel library not found: no penalties-kernel timing")
+        return
+    for b, k1 in ((1, 8), (4, 8), (16, 2)):
+        rows = b * k1
+        logits = torch.randn(rows, width, device=dev)
+        counts = torch.zeros(b, width + 1, dtype=torch.int32, device=dev)
+        prompt = torch.zeros(b, width + 1, dtype=torch.uint8, device=dev)
+        slots = torch.arange(b, dtype=torch.int32, device=dev)
+        tok = torch.zeros(b, k1, dtype=torch.long, device=dev)
+        neutral = (torch.zeros(b, device=dev), torch.zeros(b, device=dev), torch.ones(b, device=dev))
+        dbits = bits.to(dev)
+        cases = {"no mask input": None,
+                 "mask_row -1 on every row": (dbits, torch.full((rows,), -1, dtype=torch.int32, device=dev)),
+                 "a mask on every row": (dbits, torch.arange(rows, dtype=torch.int32, device=dev) % 64)}
+        for name, mask in cases.items():
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            for _ in range(20):
+                kernels.apply_penalties(logits, counts, prompt, slots, tok, k1, 0, *neutral, mask=mask)
+            start.record()
+            for _ in range(500):
+                kernels.apply_penalties(logits, counts, prompt, slots, tok, k1, 0, *neutral, mask=mask)
+            end.record()
+            torch.cuda.synchronize()
+            print(f"  penalties kernel, {b} x {k1} rows, {name}: {start.elapsed_time(end) / 500 * 1e3:6.1f} us")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--tokenizer", required=True, help="tokenizer.json of the model")
+    ap.add_argument("--width", type=int, required=True, help="logits per row (the model's vocab_size)")
+    ap.add_argument("--eos", type=int, nargs="+", required=True, help="end token ids")
+    ap.add_argument("--format", default="qwen", choices=sorted(REPLIES))
+    ap.add_argument("--rows", type=int, nargs="+", default=[1, 8])
+    args = ap.parse_args()
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(args.tokenizer)
+    print("host, requests without a constraint (the checks of Engine._sample):")
+    for rows in (1, 16, 64):
+        print(f"  {rows} rows: {host_unconstrained(rows) * 1e6:.2f} us per step")
+    t0 = time.perf_counter()
+    grammars = constrain.Grammars(Path(args.tokenizer).parent, args.tokenizer, args.width, tuple(args.eos))
+    grammars.vocab.result()
+    print(f"tokenizer of the matchers: built in {time.perf_counter() - t0:.2f} s (once, at the first constrained "
+          "request)")
+    fmt = ReplyFormat.of(args.format, tok, tuple(args.eos))
+    reply = REPLIES[args.format]
+    cases = {
+        "json_schema content": (constraint(fmt, forced=False, single=False, json_schema=SCHEMA, tools=None,
+                                           thinking=True), reply["think"] + reply["json"]),
+        "forced tool call": (constraint(fmt, forced=True, single=False, json_schema=None, tools=TOOLS,
+                                        thinking=True), reply["think"] + reply["call"]),
+    }
+    print("host, per constrained sequence (llguidance masks, one thread):")
+    for name, (cons, parts) in cases.items():
+        t0 = time.perf_counter()
+        grammars.compile(cons.grammar).result()
+        print(f"  {name}: grammar compiled in {(time.perf_counter() - t0) * 1e3:.1f} ms (worker thread)")
+        ids = tokens(tok, parts)
+        think = len(tokens(tok, reply["think"]))
+        for block in args.rows[1:]:
+            singles, blocks = matcher_costs(grammars, cons, ids, block)
+            print(f"    reasoning tokens, 1 row: {us(singles[:think])}; {block}-row verify block: "
+                  f"{us(blocks[:think])}")
+            print(f"    {name} tokens, 1 row: {us(singles[think:])}; {block}-row verify block: "
+                  f"{us(blocks[think:])}")
+    if torch.cuda.is_available():
+        print("GPU:")
+        gpu_costs(args.width, grammars.words, args.rows)
+
+
+if __name__ == "__main__":
+    main()
