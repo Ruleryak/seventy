@@ -205,10 +205,13 @@ CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv build --wheel
 ```
 
 The wheel is `dist/seventy-<version>-py3-none-manylinux_2_28_x86_64.whl`. It contains
-`seventy/_lib/libseventy_kernels.so` compiled for sm_70.
+`seventy/_lib/libseventy_kernels.so` compiled for sm_70 and the CPU expert libraries `libseventy_cpu.so` (AVX-512)
+and `libseventy_cpu_avx2.so`.
 
-- The tag `manylinux_2_28` comes from `pyproject.toml`. `tests/test_kernel_library.py` makes sure that the
-  library needs glibc 2.28 at most and links the shared CUDA runtime. Run it on each new build:
+- The tag `manylinux_2_28` comes from `pyproject.toml`. The last install step of the build
+  (`cmake/glibc_check.cmake`) stops the build when a shared library of the wheel needs a newer glibc than the tag
+  (the glibc symbols that `objdump -T` lists; it needs binutils). `tests/test_kernel_library.py` makes sure that the
+  kernel library needs glibc 2.28 at most and links the shared CUDA runtime. Run it on each new build:
 
   ```
   SEVENTY_KERNELS_LIB=/path/to/libseventy_kernels.so pytest tests/test_kernel_library.py

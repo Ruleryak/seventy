@@ -41,3 +41,14 @@ target_compile_options(seventy_cpu_avx2 PRIVATE -O3 -mavx2 -mbmi2 -mfma -mf16c)
 target_link_libraries(seventy_cpu_avx2 PRIVATE pthread)
 set_target_properties(seventy_cpu_avx2 PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 install(TARGETS seventy_cpu_avx2 LIBRARY DESTINATION seventy/_lib)
+
+# Last install step: the glibc check of the wheel (cmake/glibc_check.cmake) against the glibc version of the wheel
+# tag in pyproject.toml. It runs in `uv build --wheel` and in source installs.
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml SEVENTY_WHEEL_TAG REGEX "manylinux_[0-9]+_[0-9]+")
+if(NOT SEVENTY_WHEEL_TAG MATCHES "manylinux_([0-9]+)_([0-9]+)")
+  message(FATAL_ERROR "pyproject.toml has no manylinux wheel tag for the glibc check")
+endif()
+install(CODE "set(SEVENTY_GLIBC_MAX \"${CMAKE_MATCH_1}.${CMAKE_MATCH_2}\")
+set(SEVENTY_OBJDUMP \"${CMAKE_OBJDUMP}\")
+set(SEVENTY_SOURCE_DIR \"${CMAKE_CURRENT_SOURCE_DIR}\")")
+install(SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/cmake/glibc_check.cmake)
