@@ -194,7 +194,8 @@ class Inkling2Config:
             need.missing.append("local_layer_ids or layer_types")
             local = []
         eos = [raw.get("eos_token_id"), text.get("eos_token_id"), (generation or {}).get("eos_token_id")]
-        eos_ids = tuple(dict.fromkeys(int(i) for e in eos if e is not None for i in (e if isinstance(e, list) else [e])))
+        eos_ids = tuple(dict.fromkeys(int(i) for e in eos if e is not None
+                                      for i in (e if isinstance(e, list) else [e])))
         if not eos_ids:
             need.missing.append("eos_token_id")
         cfg = Inkling2Config(

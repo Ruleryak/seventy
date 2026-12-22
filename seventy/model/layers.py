@@ -335,6 +335,8 @@ class Linear:
                 self.block = block_ops.Fp8BlockWeight.from_fp8(
                     to_device(torch.cat(values), device), to_device(torch.cat(scales).to(torch.int32) - 127, device))
             except ValueError:
+                print(f"seventy: {sources[0].module}: the MXFP8 block scales of a row span more than the FP8 block "
+                      f"GEMM takes; the module loads in FP16 (exact, twice the memory)", flush=True)
                 return False
         else:
             self.fp8 = kernels.DenseWeightFP8.from_fp8(to_device(torch.cat(values), device), torch.cat(scales))

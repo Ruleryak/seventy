@@ -217,9 +217,9 @@ def decimal(value) -> float:
 
 def params_from_gguf(path: str | Path) -> dict | None:
     """A params.json of a nemochonk GGUF folder (or file), from the metadata of its model file, or None when it holds
-    no nemochonk model (ValueError when its model file cannot be read). The values that GGUF files do not hold are the Preview's, which llama.cpp keeps fixed too
-    (HOUSEHOLDER, CLAMP, MAX_FORGET, MTP_DEPTH); every attention block runs its own indexer; the projections have no
-    FP8 quantization section."""
+    no nemochonk model (ValueError when its model file cannot be read). The values that GGUF files do not hold are the
+    Preview's, which llama.cpp keeps fixed too (HOUSEHOLDER, CLAMP, MAX_FORGET, MTP_DEPTH); every attention block runs
+    its own indexer; the projections have no FP8 quantization section."""
     from .gguf import header
 
     try:

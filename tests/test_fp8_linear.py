@@ -47,7 +47,8 @@ def _mxfp8_module(tmp_path, seed: int) -> None:
     g = torch.Generator().manual_seed(seed)
     w = torch.randn(64, 128, generator=g)
     exps = torch.randint(122, 128, (64, 4), generator=g, dtype=torch.int32).to(torch.uint8)
-    save_file({"m.weight": (w * 8).to(torch.float8_e4m3fn), "m.weight_scale": exps}, str(tmp_path / "model.safetensors"))
+    save_file({"m.weight": (w * 8).to(torch.float8_e4m3fn), "m.weight_scale": exps},
+              str(tmp_path / "model.safetensors"))
 
 
 def test_mxfp8_module_keeps_its_block_scales(tmp_path):
