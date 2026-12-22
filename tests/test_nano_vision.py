@@ -244,8 +244,10 @@ def test_tower_matches_reference():
 @pytest.mark.model
 def test_gguf_projector_follows_the_checkpoint(tmp_path):
     """ggml-org's Q8_0 projector file (mmproj-*.gguf) in a Nano GGUF folder: the vision_encoder settings of its metadata
-    equal params.json's, every tower tensor is there under the checkpoint's name, within Q8_0 rounding of the
-    checkpoint's, and the [IMG_BREAK] row is the checkpoint's embedding row."""
+    equal params.json's, every tower tensor is there under the checkpoint's name, each within Q8_0 rounding of the
+    checkpoint's (half a step of 1/127 of its block's largest value, plus the FP16 rounding of the step: at most
+    4.4e-3 of the tensor's largest value; 6e-3 is checked), and the [IMG_BREAK] row is the checkpoint's embedding
+    row."""
     from test_nemochonk_gguf import gguf_dir
 
     from seventy.checkpoint import Checkpoint
@@ -265,7 +267,7 @@ def test_gguf_projector_follows_the_checkpoint(tmp_path):
     with NemoChonkGGUF(tmp_path) as g, Checkpoint(path) as ckpt:
         want = sorted(n for n in ckpt.names() if n.startswith(ref.PREFIXES))
         assert sorted(n for p in ref.PREFIXES for n in g.names(p) if n != IMG_BREAK_ROW) == want
-        for name in want[:3] + want[-6:]:
+        for name in want:
             a, b = g.tensor(name).float(), ckpt.tensor(name).float()
             assert a.shape == b.shape, name
             assert float((a - b).abs().max() / b.abs().max()) <= 6e-3, name
