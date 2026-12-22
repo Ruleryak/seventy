@@ -341,8 +341,9 @@ part (before a trigger) take no mask and do not touch the matcher.
 Where the masks go:
 
 - Steps outside the graphs (prefill, decode graphs, verify steps on the host): rank 0 has the whole logits; the masks
-  set the refused tokens to -inf before the sampler (`constrain.apply_masks`). The logprobs come from the logits
-  before the masks.
+  set the refused tokens to -inf before the sampler (`constrain.apply_masks`: one kernel, `seventy_apply_token_mask`,
+  for FP32 rows on the GPU; PyTorch for other rows). The forward passes give inference tensors, so the write runs in
+  `torch.inference_mode`. The logprobs come from the logits before the masks.
 - Speculative graphs: the penalties kernel (`csrc/penalties.cu`) takes a mask row index per logits row (`mask_row` in
   the packed inputs, -1: none) and the mask words of the step (one static buffer of the largest graph's rows); it sets
   the refused tokens of each rank's vocabulary shard to -inf after the penalties, before the top-k and the

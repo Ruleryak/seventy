@@ -260,12 +260,21 @@ def unpack(bits: torch.Tensor, width: int) -> torch.Tensor:
 @torch.inference_mode()
 def apply_masks(logits: torch.Tensor, rows: list[int], bits: np.ndarray) -> None:
     """Set the logits of the tokens that the masks refuse to -inf, in place: logits[rows[i]] takes bits[i] (int32
-    mask words). For the steps outside the speculative graphs (the sampler on the host side). The forward passes give
-    inference tensors (torch.inference_mode), and torch refuses in-place writes to them outside that mode: the write
-    runs in it."""
+    mask words). For the steps outside the speculative graphs (the sampler on the host side): FP32 rows on the GPU
+    take one kernel (seventy.ops.kernels.apply_token_mask), other rows PyTorch. The forward passes give inference
+    tensors (torch.inference_mode), and torch refuses in-place writes to them outside that mode: the writes run in
+    it."""
     if not rows:
         return
     mask = torch.from_numpy(np.ascontiguousarray(bits[: len(rows)])).to(logits.device, non_blocking=True)
+    if logits.is_cuda and logits.dtype == torch.float32 and logits.stride(-1) == 1:
+        from ..ops import kernels, kernels_available
+
+        if kernels_available():
+            index = np.full(logits.shape[0], -1, dtype=np.int32)
+            index[rows] = np.arange(len(rows), dtype=np.int32)
+            kernels.apply_token_mask(logits, mask, torch.from_numpy(index).to(logits.device, non_blocking=True))
+            return
     keep = unpack(mask, logits.shape[-1])
     index = torch.tensor(rows, dtype=torch.long, device=logits.device)
     logits[index] = logits[index].masked_fill(~keep, float("-inf"))

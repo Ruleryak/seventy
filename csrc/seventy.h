@@ -455,6 +455,14 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
                                         cudaStream_t stream);
 
 /*
+ * Grammar masks on whole FP32 logits rows [rows, width] (row stride ld), in place (csrc/penalties.cu): row r takes
+ * the mask bits[mask_row[r], :] (int32 words of row stride bits_ld; bit t % 32 of word t / 32 allows token t) and its
+ * refused tokens get -inf; mask_row -1: the row stays (constrained decoding outside the speculative graphs).
+ */
+SEVENTY_API int seventy_apply_token_mask(float *logits, int64_t ld, int rows, int width, const int *bits,
+                                         int64_t bits_ld, const int *mask_row, cudaStream_t stream);
+
+/*
  * The k <= 64 largest values of every row of x [rows, n] (FP32, row stride ld) and their ids, sorted by value
  * descending and then id ascending (csrc/topk.cu): values [rows, k], ids_out [rows, k] (int32). The id of element e
  * is ids[r * ids_ld + e] if ids is given (negative ids are skipped), else id_offset + e. Rows with fewer than k

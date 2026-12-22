@@ -549,6 +549,19 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
     check("apply_penalties", code)
 
 
+def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.Tensor) -> None:
+    """Grammar masks on FP32 logits [rows, width] of the whole vocabulary, in place: row r takes bits[mask_row[r]]
+    (int32 words; bit t % 32 of word t // 32 allows token t), its refused tokens get -inf; mask_row -1 leaves the row
+    (seventy.engine.constrain.apply_masks)."""
+    rows, width = logits.shape
+    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or bits.dtype != torch.int32 or bits.stride(1) != 1
+            or mask_row.dtype != torch.int32 or not mask_row.is_contiguous() or mask_row.numel() != rows):
+        raise ValueError("apply_token_mask takes FP32 logits, int32 mask words and one int32 mask row per row")
+    code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, bits.data_ptr(),
+                                          bits.stride(0), mask_row.data_ptr(), _stream(logits))
+    check("apply_token_mask", code)
+
+
 def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, drafts: torch.Tensor, q: torch.Tensor,
                 cand: torch.Tensor, temp: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor, min_p: torch.Tensor,
                 u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor

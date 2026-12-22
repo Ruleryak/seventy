@@ -102,8 +102,32 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
   }
 }
 
+__global__ void apply_token_mask_kernel(float *logits, int64_t ld, int width, const int *bits, int64_t bits_ld,
+                                        const int *mask_row) {
+  const int row = blockIdx.y;
+  const int m = mask_row[row];
+  if (m < 0) return;
+  float *x_row = logits + static_cast<int64_t>(row) * ld;
+  const int *b_row = bits + static_cast<int64_t>(m) * bits_ld;
+  const int v1 = min(width, static_cast<int>(blockIdx.x + 1) * kPenaltyChunk);
+  for (int v = blockIdx.x * kPenaltyChunk + threadIdx.x; v < v1; v += blockDim.x)
+    if (!((b_row[v >> 5] >> (v & 31)) & 1)) x_row[v] = -INFINITY;
+}
+
 }  // namespace
 }  // namespace seventy
+
+SEVENTY_API int seventy_apply_token_mask(float *logits, int64_t ld, int rows, int width, const int *bits,
+                                         int64_t bits_ld, const int *mask_row, cudaStream_t stream) {
+  using namespace seventy;
+  if (logits == nullptr || bits == nullptr || mask_row == nullptr || rows < 0 || width < 1 || ld < width ||
+      bits_ld < (width + 31) / 32)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (rows == 0) return SEVENTY_OK;
+  const dim3 grid((width + kPenaltyChunk - 1) / kPenaltyChunk, rows);
+  apply_token_mask_kernel<<<grid, kPenaltyThreads, 0, stream>>>(logits, ld, width, bits, bits_ld, mask_row);
+  return launch_status();
+}
 
 SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int width, const int *counts,
                                         const uint8_t *prompt, int64_t counts_ld, const int *slots,

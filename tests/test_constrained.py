@@ -373,3 +373,27 @@ def test_the_kernel_masks_rows_as_the_reference():
                             freq.to(dev), rep.to(dev), leaving.to(dev), tuple(t.to(dev) for t in force),
                             (bits.to(dev), mask_row.to(dev)))
     assert torch.equal(got.cpu(), ref)
+
+
+@pytest.mark.gpu
+def test_the_token_mask_kernel_matches_the_torch_masks():
+    """seventy_apply_token_mask (the masks of the steps outside the speculative graphs) gives the logits of the
+    PyTorch path of constrain.apply_masks: masked rows lose exactly the refused tokens, other rows keep theirs."""
+    from seventy.ops import kernels_available
+
+    if not torch.cuda.is_available() or not kernels_available():
+        pytest.skip("needs a CUDA GPU and the kernel library")
+    g = torch.Generator().manual_seed(4)
+    rows, width = 6, 248320
+    words = (width + 31) // 32
+    logits = torch.randn(rows, width, generator=g)
+    bits = torch.randint(-2**31, 2**31 - 1, (3, words), generator=g, dtype=torch.int64).int().numpy()
+    picked = [0, 2, 5]
+    ref = logits.clone()
+    constrain.apply_masks(ref, picked, bits)
+    got = logits.cuda()
+    constrain.apply_masks(got, picked, bits)
+    assert torch.equal(got.cpu(), ref)
+    keep = constrain.unpack(torch.from_numpy(bits), width)
+    assert bool(torch.isneginf(ref[2][~keep[1]]).all()) and torch.equal(ref[2][keep[1]], logits[2][keep[1]])
+    assert torch.equal(ref[1], logits[1])
