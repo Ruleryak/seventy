@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import mmap
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -245,7 +246,9 @@ model file, as llama.cpp's repositories keep it."""
 def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
     """(the model's GGUF files, the MTP files) in a GGUF folder (or a single GGUF file), the first file of a split
     model first (folder_files). An MTP file is a single file with llama.cpp's nextn layer and few tensors. Vision
-    projector files (vision_file) and drafter files (DRAFTER_ARCHITECTURES) are neither."""
+    projector files (vision_file) and drafter files (DRAFTER_ARCHITECTURES) are neither. A folder with the files of
+    more than one model (names that differ beyond the split suffix -0000k-of-0000n) raises ValueError with their names:
+    seventy reads one model per folder and never picks one of them."""
     files = ([f for f in folder_files(path) if not f.name.startswith("mmproj")]
              if Path(path).is_dir() else [Path(path)])
     heads = {f: header(f) for f in files}
@@ -257,6 +260,10 @@ def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
                                                               ".nextn_predict_layers", 0) or 0) > 0
            and int(g.metadata.get("split.count", 1)) == 1 and len(g.tensors) < 100]
     main = [f for f in files if f not in mtp]
+    models = sorted({re.sub(r"-\d{5}-of-\d{5}$", "", f.stem) for f in main})
+    if len(models) > 1:
+        raise ValueError(f"{path} holds {len(models)} GGUF models ({', '.join(models)}); seventy reads one model per "
+                         f"folder: put each model in a folder of its own")
     first = [f for f in main if "-00001-of-" in f.name] or main[:1]
     return first + [f for f in main if f not in first], mtp
 

@@ -102,7 +102,9 @@ Settings, logs and history are in `~/.local/state/seventy`. Use `--home` to choo
 ## Start without the panel
 
 `--model` and `--draft-model` take a Hugging Face model ID or a local model folder. With a model ID, the engine
-downloads missing files into the Hugging Face cache.
+downloads missing files into the Hugging Face cache. A model ID of GGUF files with more than one model, or without
+the base model's config.json, is refused before the download: make a GGUF model folder as the GGUF steps of
+[docs/MOE.md](MOE.md) show, or use **Download** on the panel's **Models** page.
 
 The commands below start Qwen3.8-27B. For the other model families, see
 [Run Mistral 5 Nano](../README.md#run-mistral-5-nano), [Run Inkling 2 Mini](../README.md#run-inkling-2-mini) and

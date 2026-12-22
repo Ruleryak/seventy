@@ -1,7 +1,9 @@
 """Model names on the command line: a checkpoint folder or a Hugging Face model ID. No PyTorch.
 
 A name that is a folder on this machine is used as it is. Any other name of the form owner/name is a model ID:
-huggingface_hub.snapshot_download gets it into the Hugging Face cache and gives its folder there. It uses the
+huggingface_hub.snapshot_download gets it into the Hugging Face cache and gives its folder there. A repository of GGUF
+files with several models, or without the base model's config.json, is refused before any download
+(gguf_repo_problem). It uses the
 settings of huggingface_hub (HF_HOME, HF_HUB_CACHE, HF_ENDPOINT, HF_TOKEN, HF_HUB_OFFLINE) and does not download
 again the files that are already in the cache, the same as `hf download`.
 """
@@ -36,9 +38,43 @@ def resolve(name: str, what: str = "model") -> str:
     from huggingface_hub import snapshot_download
 
     try:
+        why = gguf_repo_problem(name)
+    except Exception as e:
+        try:
+            return snapshot_download(name, local_files_only=True)
+        except Exception as cached:
+            raise ModelNotFound(f"cannot get the {what} {name} from the Hugging Face Hub (its file list: "
+                                f"{type(e).__name__}: {e}; the cache: {type(cached).__name__}: {cached})") from e
+    if why:
+        raise ModelNotFound(why)
+    try:
         return snapshot_download(name)
     except Exception as e:
         raise ModelNotFound(f"cannot get the {what} {name} from the Hugging Face Hub: {type(e).__name__}: {e}") from e
+
+
+def gguf_repo_problem(name: str) -> str | None:
+    """Why the model ID name cannot be downloaded as one checkpoint folder, or None: a repository of GGUF files (no
+    safetensors) with more than one model variant (panel.models.gguf_variants; the download would fetch all of them),
+    or with one variant but without the base model's config.json (the folder could not start). The Hub's file list
+    only; no file is read. Raises the Hub's error when the list cannot be read (resolve then takes the cached
+    snapshot, as snapshot_download does offline, or reports both)."""
+    from huggingface_hub import HfApi
+
+    files = HfApi().list_repo_files(name)
+    if not any(f.endswith(".gguf") for f in files) or any(f.endswith(".safetensors") for f in files):
+        return None
+    from .panel.models import gguf_variants
+
+    variants = sorted(gguf_variants(files))
+    how = (f"download one variant into a folder with the base model's config.json and tokenizer (docs/MOE.md, "
+           f"\"without the panel\" steps), or use Download on the panel's Models page, which builds that folder")
+    if len(variants) > 1:
+        return (f"{name} holds {len(variants)} GGUF models ({', '.join(variants)}); a download of the whole "
+                f"repository would fetch all of them, and seventy reads one model per folder: {how}")
+    if variants and "config.json" not in files:
+        return f"{name} holds GGUF files without the base model's config.json: {how}"
+    return None
 
 
 def resolve_loop_adapter(name: str) -> str:

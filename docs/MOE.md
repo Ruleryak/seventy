@@ -405,7 +405,7 @@ IQ1_M, which its author marks as "emergency only", the tool call came without it
 all its tokens on thinking. The checksums of the downloaded files are those of their repositories.
 
 You can run each download again: `hf download` skips the files that it has. Put one model in a folder: the engine
-reads the first model file of the folder. Without the vision projector file, the KV cache of each GPU holds about
+refuses a folder with the files of more than one model, and names them. Without the vision projector file, the KV cache of each GPU holds about
 1.8 million tokens on 3 GPUs with ggml-org's build (with MTP). From a network disk, the GGUF model on 3 GPUs took
 610 s to start.
 
