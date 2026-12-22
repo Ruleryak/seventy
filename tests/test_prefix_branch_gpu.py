@@ -31,19 +31,13 @@ FOLDERS = {"RadixArk/Qwen4-35B-A3B-NVFP4": "SEVENTY_TEST_QWEN4_NVFP4",
            "RadixArk/Qwen4-35B-A3B-Dflash2": "SEVENTY_TEST_QWEN4_DFLASH2"}
 """Environment variables that give the folder of a checkpoint instead of the Hugging Face cache."""
 DOC = 3000
-SAME_STEPS_TOLERANCE = 1e-3
-"""Largest error of an entry's tensors against a cold prefill in the same steps, relative to the largest value of the
-cold tensor. The same steps give the same sums: the error is 0 unless a kernel is not repeatable. A state that misses
-rows or has rows of other tokens is off by about 1."""
+SAME_STEPS_TOLERANCE = 0.0
+"""Largest error of an entry's tensors against a cold prefill in the same steps: the same steps give the same sums, so
+the tensors are equal bit for bit."""
 OUT = 16
-LOGPROB_TOLERANCE = 0.5
+LOGPROB_TOLERANCE = 0.15
 """Largest difference of the first token's top log probabilities against other step sizes (the exact checks are those
-against the same steps). Other steps change the order of sums, and in a MoE model the experts of a row near a tie;
-these prompts of random tokens give flat distributions (top candidates near -6 to -8), where that moves the log
-probabilities most. Measured with no entry used: one more chunk boundary, up to 0.07 for the first token and 0.93 over
-64 tokens (MiniCPM5-15B-A2.5B); the last prompt token in a decode step instead of the prefill, up to 0.21 (MiniCPM5).
-Through a final entry (whose last token ran in a decode step): 0.35 (Inkling 2 Mini, whose decode step alone varies by
-up to 0.085 run to run)."""
+against the same steps)."""
 NEAR_TIE = 1.0
 """The greedy token may differ from the uncached one when the uncached top two candidates are this close (log
 probability)."""
@@ -122,16 +116,6 @@ def chunks_of(eng, tokens: int):
         eng.scheduler.prefill_budget = keep
 
 
-def same_output(got, want, repeatable: bool) -> None:
-    """A repeatable engine (two cold runs in the same steps gave the same tokens and log probabilities) gives the same
-    output bit for bit. Otherwise (the decode step of Inkling 2 Mini is not bit-repeatable run to run) the same rules
-    as against other steps apply (same_first_token)."""
-    if repeatable:
-        assert got == want
-    else:
-        same_first_token(got, want)
-
-
 def same_first_token(got, want) -> None:
     """The log probabilities of the first token's top candidates agree, and the greedy tokens are equal up to the end or
     up to a near tie of the uncached top two."""
@@ -150,12 +134,12 @@ def entry(eng, tokens: list[int]):
     return [e for e in eng.scheduler.cache.entries if e.tokens == tokens][-1]
 
 
-def state(eng, e, upto: int | None = None, mtp_from: int | None = None) -> dict[str, torch.Tensor]:
+def state(eng, e, upto: int | None = None) -> dict[str, torch.Tensor]:
     """The tensors of an entry on rank 0: each slot tensor at its slot (a drafter ring: the rows of the window before
     the entry's end), and the rows of the entry's tokens of each KV group (all layers; this rank's share of a split
     KV cache; complete pools of a pooled one) and per-token tensor. The DSA indexer keys ("index", uint8) keep
     16-byte pieces of a block's tokens apart (seventy.ops.dsa.index_keys). With upto: only the KV rows and per-token
-    rows of the first upto tokens. With mtp_from: the MTP layer's KV rows of the tokens from mtp_from on read as 0."""
+    rows of the first upto tokens."""
     n = len(e.tokens)
     out = {}
     drafter = eng.drafter.slot_tensors() if eng.drafter is not None else []
@@ -183,14 +167,10 @@ def state(eng, e, upto: int | None = None, mtp_from: int | None = None) -> dict[
         if t is None:
             continue
         spec = specs[name]
-        mtp = group_index(eng, name).get(eng.model_config.text.num_layers) if mtp_from is not None else None
         if name == "index" and t.dtype == torch.uint8:
             pieces = t.view(t.shape[0], t.shape[1], -1, bs, 16)
             at = torch.tensor(slots, device=t.device)
-            x = pieces[:, at // bs, :, at % bs].float().clone()
-            if mtp is not None:
-                x[mtp_from:, mtp] = 0
-            out[f"{name}.{which}"] = x
+            out[f"{name}.{which}"] = pieces[:, at // bs, :, at % bs].float().clone()
             continue
         if spec.pool > 1:
             tokens_rows = [(p, s // spec.pool) for p, s in enumerate(slots) if p % spec.pool == spec.pool - 1]
@@ -199,17 +179,8 @@ def state(eng, e, upto: int | None = None, mtp_from: int | None = None) -> dict[
         else:
             tokens_rows = list(enumerate(slots))
         flat = t.reshape((t.shape[0], -1) + tuple(t.shape[3:]))
-        x = flat[:, torch.tensor([r for _, r in tokens_rows], device=t.device)].float().clone()
-        if mtp is not None:
-            x[mtp, [i for i, (p, _) in enumerate(tokens_rows) if p >= mtp_from]] = 0
-        out[f"{name}.{which}"] = x
+        out[f"{name}.{which}"] = flat[:, torch.tensor([r for _, r in tokens_rows], device=t.device)].float().clone()
     return out
-
-
-def group_index(eng, name: str) -> dict[int, int]:
-    """{layer: stack position} of a KV group, or of nothing for a per-token tensor."""
-    group = eng.cache.kv_groups.get(name)
-    return group.index if group is not None else {}
 
 
 def errors(got: dict, want: dict) -> dict[str, float]:
@@ -241,21 +212,17 @@ def test_a_resumed_request_equals_a_cold_one_in_the_same_steps(engine, through):
     len(doc) - 1 tokens), or from the final entry of doc alone (len(doc) tokens; its last token ran in a decode step).
     It prefills the rest of its prompt but the last token, takes its prompt snapshot, and runs the last token in a
     decode step. A cold request with prefill steps of len(doc) - 1 tokens runs the same steps as one that resumed at
-    len(doc) - 1: the same prompt snapshot and (if the engine is repeatable) the same greedy output; after a final
-    entry the KV rows before len(doc) - 1 are the same. One step differs when doc alone ran: its prompt ended at
-    len(doc) - 1, so the MTP drafter computed its layer at the row before (len(doc) - 2) again in a one-row step for
-    its first draft; the MTP layer's keys from that row on (only it reads them) then differ by the rounding of other
-    step sizes, and so can the drafts. An engine without a prefix cache (other steps) gives the first token's log
-    probabilities and the same greedy tokens up to a near tie."""
+    len(doc) - 1: the same prompt snapshot and the same greedy output, bit for bit (two cold runs in the same steps are
+    equal too); after a final entry the KV rows before len(doc) - 1 are the same. An engine without a prefix cache
+    (other steps) gives the first token's log probabilities and the same greedy tokens up to a near tie."""
     doc = tokens({"branch": 10, "snapshot": 11, "final": 12}[through], DOC)
     prompt = doc + [30003] + tokens(4, 40)
-    mtp_from = DOC - 2 if engine.runner.mtp and through != "branch" else None
     upto = DOC - 1 if through == "final" else None
     want = uncached(engine, prompt, OUT, 20)
     with chunks_of(engine, DOC - 1):
         same_steps = cold(engine, prompt, OUT, 20)
-        repeatable = cold(engine, prompt, OUT, 20) == same_steps
-    want_state = state(engine, entry(engine, prompt[:-1]), upto, mtp_from)
+        assert cold(engine, prompt, OUT, 20) == same_steps
+    want_state = state(engine, entry(engine, prompt[:-1]), upto)
     engine.scheduler.cache.clear()
     if through == "branch":
         run(engine, doc + [30001] + tokens(5, 40))
@@ -272,10 +239,10 @@ def test_a_resumed_request_equals_a_cold_one_in_the_same_steps(engine, through):
     finally:
         cache.entries = hidden + cache.entries
     assert cache.hit_tokens - before == (DOC if through == "final" else DOC - 1)
-    err = errors(state(engine, entry(engine, prompt[:-1]), upto, mtp_from), want_state)
+    err = errors(state(engine, entry(engine, prompt[:-1]), upto), want_state)
     assert max(err.values()) <= SAME_STEPS_TOLERANCE, {k: v for k, v in err.items() if v}
     if through != "final":
-        same_output(got, same_steps, repeatable and mtp_from is None)
+        assert got == same_steps
     same_first_token(got, want)
 
 
