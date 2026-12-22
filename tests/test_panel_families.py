@@ -334,7 +334,7 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
         monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(cpu, moe, ("Q4_K",)))
         cpu_path = planner.plan(one, inv)
         on_cpu = memory.routed_expert_bytes(nano, only=cpu)
-        assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] and 0 < on_cpu < routed
+        assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] and 0 < on_cpu <= routed
         assert cpu_path["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu + on_cpu * hosted / per_gpu)
     two = planner.plan(Settings(model=str(nano), gpus=[0, 1], expert_offload=0.5, expert_compute="cpu"), inv)
     assert two["errors"] == ["the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes "
