@@ -19,6 +19,11 @@
  * FP32 product and rounds once. The clamped squared ReLU uses the GPU's formula (tanh_fast in csrc/common.cuh) with
  * the exact expf and division of the host.
  *
+ * Rows do not depend on the step: the dot products of a row do not depend on the other rows of the call, and the
+ * output of a row is the sum of its weighted pick products in the order of its own picks (the order of the GPU's
+ * latent sum). Thus a token gets the same bits in a step of one row per sequence and in a speculative verify step of
+ * several rows, and the step choice of the engine does not change the tokens.
+ *
  * Threads: one worker per given CPU, pinned, in two node groups. Work items (expert row chunks) are taken from atomic
  * counters per node and phase, so that a slow thread delays only its own item.
  */
@@ -140,13 +145,20 @@ struct Group {
     float weights[kMaxTokens];
 };
 
+/* A layer call. pick [tokens, k]: the pick index (group offset + place in the group) of each pick, or -1 for a pick
+   of an expert that the layer does not hold. d: the weighted down products of the picks, one block of picks x
+   kDownChunk values per down item (written and summed by that item only). */
 struct Job {
     Layer *layer = nullptr;
     int tokens = 0;
+    int k = 0;
+    int picks = 0;
     int groups = 0;
     std::vector<Group> group;
+    std::vector<int> pick;
     std::vector<float> x;
     std::vector<float> h;
+    std::vector<float> d;
 };
 
 Job g_job;
@@ -230,11 +242,18 @@ void up_item(const Job &job, const Layer &L, int node, int item, const float **x
     }
 }
 
+/* The down items of one node: chunks of kDownChunk output rows of the node's half. */
+int down_items(const Layer &L) { return (L.latent / kNodes + kDownChunk - 1) / kDownChunk; }
+
+/* Output rows [r0, r1) of every token: first the weighted down products of all picks (job.d, the item's block), then
+   each token's sum over its own picks in their order (job.pick), so that a token's sum does not depend on the order
+   in which the other tokens of the call bring up the experts. */
 void down_item(const Job &job, const Layer &L, int node, int item, const float **xs, float *out) {
     const int rows = L.latent / kNodes;
     const int r0 = rows * node + item * kDownChunk;
     const int r1 = r0 + kDownChunk < rows * (node + 1) ? r0 + kDownChunk : rows * (node + 1);
-    float *y = g_y;
+    const size_t block = static_cast<size_t>(node * down_items(L) + item) * job.picks * kDownChunk;
+    float *d = const_cast<float *>(job.d.data()) + block;
     for (int gi = 0; gi < job.groups; gi++) {
         const Group &g = job.group[gi];
         const char *base = L.down + static_cast<size_t>(g.slot) * L.down_expert;
@@ -244,8 +263,20 @@ void down_item(const Job &job, const Layer &L, int node, int item, const float *
             const uint8_t *row = reinterpret_cast<const uint8_t *>(base + static_cast<size_t>(r) * L.down_row);
             L.down_type->dot(row, L.hidden, xs, g.count, out);
             for (int t = 0; t < g.count; t++)
-                y[static_cast<size_t>(g.tokens[t]) * L.latent + r] += g.weights[t] * out[t];
+                d[static_cast<size_t>(g.offset + t) * kDownChunk + (r - r0)] = g.weights[t] * out[t];
         }
+    }
+    const int n = r1 - r0;
+    for (int t = 0; t < job.tokens; t++) {
+        float sum[kDownChunk] = {};
+        const int *picks = job.pick.data() + static_cast<size_t>(t) * job.k;
+        for (int j = 0; j < job.k; j++) {
+            if (picks[j] < 0) continue;
+            const float *p = d + static_cast<size_t>(picks[j]) * kDownChunk;
+            for (int i = 0; i < n; i++) sum[i] += p[i];
+        }
+        float *y = g_y + static_cast<size_t>(t) * L.latent + r0;
+        for (int i = 0; i < n; i++) y[i] = sum[i];
     }
 }
 
@@ -256,7 +287,7 @@ void run_node_part(int node) {
     Job &job = g_job;
     Layer &L = *job.layer;
     const int up_items = job.groups * (L.half / kUpChunk);
-    const int down_items = (L.latent / kNodes + kDownChunk - 1) / kDownChunk;
+    const int downs = down_items(L);
     const float *xs[kMaxTokens];
     float out[kMaxTokens];
     for (int k = 0; k < kNodes; k++) {
@@ -271,7 +302,7 @@ void run_node_part(int node) {
     for (int k = 0; k < kNodes; k++) {
         const int n = (node + k) % kNodes;
         NodeState &st = g_node[n];
-        for (int item = st.down_next.fetch_add(1); item < down_items; item = st.down_next.fetch_add(1))
+        for (int item = st.down_next.fetch_add(1); item < downs; item = st.down_next.fetch_add(1))
             down_item(job, L, n, item, xs, out);
     }
 }
@@ -317,40 +348,53 @@ struct Stats {
 
 Stats g_stats;
 
+/* A layer call on the workers. The picks of held experts make one group per expert (in the order in which the
+   tokens bring up the experts), each with its tokens in token order; job.pick keeps the place of each pick, so that
+   down_item sums each token's picks in their own order. */
 int compute(int layer, int tokens, int k, const uint16_t *latent, const int32_t *ids, const float *weights, float *y) {
     Layer &L = *g_layers[layer];
     Job &job = g_job;
     job.layer = &L;
     job.tokens = tokens;
+    job.k = k;
     job.groups = 0;
     if (static_cast<int>(job.group.size()) < tokens * k) job.group.resize(tokens * k);
+    job.pick.assign(static_cast<size_t>(tokens) * k, -1);
     std::vector<int> slot(L.experts, -1);
     int picks = 0;
-    for (int t = 0; t < tokens; t++)
-        for (int j = 0; j < k; j++) {
-            int e = ids[t * k + j];
-            if (e < 0 || e >= L.experts || L.slot_of[e] < 0) continue;
-            if (slot[e] < 0) {
-                slot[e] = job.groups;
-                job.group[job.groups].slot = L.slot_of[e];
-                job.group[job.groups].count = 0;
-                job.groups++;
-            }
-            Group &g = job.group[slot[e]];
-            g.tokens[g.count] = t;
-            g.weights[g.count] = weights[t * k + j];
-            g.count++;
-            picks++;
+    for (int i = 0; i < tokens * k; i++) {
+        const int e = ids[i];
+        if (e < 0 || e >= L.experts || L.slot_of[e] < 0) continue;
+        if (slot[e] < 0) {
+            slot[e] = job.groups;
+            job.group[job.groups].slot = L.slot_of[e];
+            job.group[job.groups].count = 0;
+            job.groups++;
         }
+        job.group[slot[e]].count++;
+        picks++;
+    }
     memset(y, 0, sizeof(float) * tokens * L.latent);
     if (!picks) return 0;
-    job.x.resize(static_cast<size_t>(tokens) * L.latent);
-    for (size_t i = 0; i < job.x.size(); i++) job.x[i] = _cvtsh_ss(latent[i]);
     for (int gi = 0, offset = 0; gi < job.groups; gi++) {
         job.group[gi].offset = offset;
         offset += job.group[gi].count;
+        job.group[gi].count = 0;
     }
+    for (int i = 0; i < tokens * k; i++) {
+        const int e = ids[i];
+        if (e < 0 || e >= L.experts || L.slot_of[e] < 0) continue;
+        Group &g = job.group[slot[e]];
+        job.pick[i] = g.offset + g.count;
+        g.tokens[g.count] = i / k;
+        g.weights[g.count] = weights[i];
+        g.count++;
+    }
+    job.picks = picks;
+    job.x.resize(static_cast<size_t>(tokens) * L.latent);
+    for (size_t i = 0; i < job.x.size(); i++) job.x[i] = _cvtsh_ss(latent[i]);
     job.h.resize(static_cast<size_t>(picks) * L.hidden);
+    job.d.resize(static_cast<size_t>(kNodes) * down_items(L) * picks * kDownChunk);
     g_y = y;
     for (int n = 0; n < kNodes; n++) {
         g_node[n].up_next.store(0);

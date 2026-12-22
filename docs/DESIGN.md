@@ -600,8 +600,11 @@ The planner and the engine use one memory model. Per GPU:
   norm. The kernels decode each run of 32 values of 16 GGUF types (Q8_0, MXFP4, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M,
   IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K to Q6_K) to the FP32 weights of the exact GPU kernel and multiply them
   with the FP16 activations in FP32; the up product is rounded to FP16 before the squared ReLU where the GGUF kernel
-  rounds it. Only the order of the FP32 sums differs from the GPU (layer test: relative difference below 1e-5). One
-  worker per physical core of each of the first two NUMA nodes with CPUs (`cpu_experts.worker_plan`;
+  rounds it. Only the order of the FP32 sums differs from the GPU (layer test: relative difference below 1e-5). A
+  row's result does not depend on the other rows of the call: the dot products of each row are its own, and the
+  weighted products of its picks add up in the order of its own picks (the order of the GPU's latent sum), so a
+  token gets the same bits in a plain step and in a verify step. One worker per physical core of each of the first
+  two NUMA nodes with CPUs (`cpu_experts.worker_plan`;
   `SEVENTY_CPU_EXPERT_THREADS`, 1 or more), pinned; with one such node its cores make both halves and the memory gets
   no policy. Work items of one pick and one row half, with stealing across nodes; idle workers back off to sleeps of
   2 ms. The engine is not bound to the GPU's
@@ -614,8 +617,9 @@ The planner and the engine use one memory model. Per GPU:
   the CPU above: 0.78 to 0.85 ms per layer for 10 picks (about 70 % of the 28 GB/s; the IQ grid decoding is
   compute-bound) and 0.36 to 0.40 ms of GPU work between calls. `SEVENTY_CPU_EXPERT_GPU_SHARE` (experimental) lets
   the GPU read a share of the host experts at the same time. Tests: `test_cpu_experts.py` (row kernels against FP64,
-  layers in both rounding modes, real UD-IQ2_XXS blocks, the graph step, the CPU layer against the GPU's GGUF
-  kernels), `test_latent_moe_cpu.py` (the layer's CPU path against its GPU path).
+  layers in both rounding modes, rows alone and in calls of more rows, real UD-IQ2_XXS blocks, the graph step, the
+  CPU layer against the GPU's GGUF kernels), `test_latent_moe_cpu.py` (the layer's CPU path against its GPU path,
+  decode rows alone and in steps of more rows).
 - Tensor parallel: the Gated DeltaProduct heads, the query heads of the KV head (the KV head and the indexer are on
   every GPU), the shared expert, the dense FFN and the vocabulary are split; the routed experts are expert parallel
   (512 / N per GPU). A block costs one all-reduce, two with an FFN. In steps of up to 64 rows on the peer-to-peer

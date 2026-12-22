@@ -1,7 +1,8 @@
 """Routed experts computed on the CPU (seventy/ops/cpu_experts.py, csrc/cpu) against FP64 products of the
 CPU-dequantized GGUF blocks: the row kernel of each GGUF type, a layer of experts in both rounding modes (the hidden
-values rounded to FP16 where the GPU kernels round them), the MXFP4 layout of Mistral's checkpoints, and the step in a
-CUDA graph. SEVENTY_TEST_NANO_GGUF (a Mistral 5 Nano GGUF file) adds a check on real expert blocks."""
+values rounded to FP16 where the GPU kernels round them), rows that give the same bits in a call of any number of
+rows, the MXFP4 layout of Mistral's checkpoints, and the step in a CUDA graph. SEVENTY_TEST_NANO_GGUF (a Mistral 5
+Nano GGUF file) adds a check on real expert blocks."""
 
 import ctypes
 import os
@@ -96,6 +97,26 @@ def test_layer_matches_fp64_with_the_gpu_roundings(up_kind, down_kind, mode):
 def test_layer_groups_tokens_of_one_expert():
     err = layer_case("IQ2_XXS", "IQ2_XS", 16.0, cpu_experts.MODE_GGUF, tokens=9, k=6, experts=4)
     assert err < 1e-4, f"relative error {err:.3e}"
+
+
+def test_layer_rows_do_not_depend_on_the_other_rows():
+    """Each row gives the same bits alone and in a call of more rows whose earlier rows bring up its experts in
+    another order (a plain decode step against a speculative verify step of the same tokens), also with picks of
+    experts that the layer does not hold."""
+    experts, k, tokens = 6, 4, 8
+    layer = cpu_experts.CpuExpertLayer("IQ2_XXS", "IQ2_XS", experts + 2, LATENT, HIDDEN, 16.0)
+    for e in range(experts):
+        layer.load([e], random_rows("IQ2_XXS", HIDDEN, LATENT, 60 + 2 * e),
+                   random_rows("IQ2_XS", LATENT, HIDDEN, 61 + 2 * e))
+    gen = torch.Generator().manual_seed(12)
+    lat = (torch.randn(tokens, LATENT, generator=gen) * 4.0).half()
+    ids = torch.stack([torch.randperm(experts + 2, generator=gen)[:k] for _ in range(tokens)]).int()
+    weights = torch.rand(tokens, k, generator=gen)
+    full = layer.run(lat, ids, weights)
+    for i in range(tokens):
+        assert torch.equal(layer.run(lat[i : i + 1], ids[i : i + 1], weights[i : i + 1])[0], full[i]), f"row {i}"
+    for rows in (2, 3, 5):
+        assert torch.equal(layer.run(lat[-rows:], ids[-rows:], weights[-rows:]), full[-rows:]), f"{rows} rows"
 
 
 def test_mxfp4_to_ggml_inverts_from_ggml():
