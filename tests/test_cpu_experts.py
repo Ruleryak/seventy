@@ -125,21 +125,18 @@ def test_mxfp4_to_ggml_inverts_from_ggml():
     assert np.array_equal(cpu_experts.mxfp4_to_ggml(w.packed, w.scales), rows)
 
 
-def test_flushed_mxfp4_groups_match_the_nvfp4_weights():
+def test_mxfp4_rows_keep_groups_far_below_the_largest_of_their_row():
+    """The ggml rows of MXFP4 experts hold every value as stored, also a group 60 exponents below its row's largest
+    (seventy 2.0.1 made such a group zero in these rows)."""
     rng = np.random.default_rng(7)
     packed = torch.from_numpy(rng.integers(0, 256, (16, 384), dtype=np.uint8))
     scales = torch.from_numpy(rng.integers(115, 131, (16, 24), dtype=np.uint8))
     scales[3, 5] = 60
-    rows = cpu_experts.mxfp4_to_ggml(packed, scales, flush=True)
-    e4m3, alpha = mxfp4.nvfp4_scales(scales)
-    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2).long()
-    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float64)
-    from seventy.nvfp4 import scale_values
-
-    s16 = scale_values(e4m3).double().repeat_interleave(16, dim=-1)
-    want = values[codes] * s16 * alpha.double()[:, None]
+    packed[3, 80:96] = 0x21
+    rows = cpu_experts.mxfp4_to_ggml(packed, scales)
+    want = mxfp4.dequantize(mxfp4.Mxfp4Weight(packed, scales), torch.float64)
     assert torch.equal(fp64(rows, "MXFP4"), want)
-    assert float(want[3, 160:192].abs().max()) == 0.0
+    assert float(want[3, 160:192].abs().min()) > 0.0
 
 
 @pytest.mark.skipif(not os.environ.get("SEVENTY_TEST_NANO_GGUF"), reason="SEVENTY_TEST_NANO_GGUF is not set")

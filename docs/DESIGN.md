@@ -632,7 +632,10 @@ The planner and the engine use one memory model. Per GPU:
   block of the model file, or `mtp-*.gguf`) under the names of the checkpoint and undoes llama.cpp's converter (the
   sublayer pattern from the head counts and FFN sizes, the Gated DeltaProduct rows and convolution taps in head-major
   order, the gates from their stored sigmoids, A_log from -exp(A_log), MXFP4 nibbles). DwarfStar's `mistral5` files
-  keep the checkpoint's layout and are only renamed. MXFP4 experts become the checkpoint's NVFP4 stacks; experts of
+  keep the checkpoint's layout and are only renamed. MXFP4 experts become the checkpoint's NVFP4 stacks with no
+  change of value (`mxfp4.nvfp4_scales`). A sublayer with a row that has no NVFP4 form (a group with values more
+  than 17 exponents below the row's largest, `mxfp4.fits_nvfp4`; Mistral 5 Nano has one such expert) keeps its
+  experts in MXFP4 blocks on the exact GGUF expert kernels (`latent_moe.mxfp4_block_experts`); experts of
   other types (unsloth's UD builds, K-quants, i-quants: a type per block and projection) stay in their blocks for the
   exact GGUF expert kernels (`latent_moe.gguf_expert_kinds`). The Q8_0 mixer projections and shared experts keep
   their blocks and run on the FP8 block kernel (`latent_moe.gguf_q8_weight`, `csrc/fp8_block.cu`); other GGUF types
