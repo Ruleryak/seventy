@@ -2,6 +2,7 @@
 model over the GPUs, and the memory of the weights (with the head copy of tied embeddings); the engine's own check of
 the GPUs; the message when the KV cache does not fit; and the CPU threads of each engine process."""
 
+import json
 import os
 from types import SimpleNamespace
 
@@ -492,3 +493,22 @@ def test_out_of_memory_while_loading_says_does_not_fit(monkeypatch):
     assert str(e.value) == ("the model and the drafter do not fit on 1 GPU: loading the drafter ran out of GPU memory "
                             "with 30.1 GiB of the GPU's 31.7 GiB in use; use more GPUs (--gpus), a part of the experts "
                             "in host memory (--expert-offload) or no drafter")
+
+
+def test_an_unreadable_checkpoint_file_stops_the_byte_counts(tmp_path):
+    """The memory model's byte counts read every safetensors header of a checkpoint: a file whose header cannot be
+    read (a partial download) raises UnreadableShard with its name (it counted 0 bytes, so plans and the start's
+    checks were too small)."""
+    import struct
+
+    from seventy import memory
+
+    header = json.dumps({"model.layers.0.mlp.weight": {"dtype": "F16", "shape": [4, 4], "data_offsets": [0, 32]}})
+    good = tmp_path / "model-00001-of-00002.safetensors"
+    good.write_bytes(struct.pack("<Q", len(header)) + header.encode() + bytes(32))
+    (tmp_path / "model-00002-of-00002.safetensors").write_bytes(struct.pack("<Q", 4096) + b'{"model.lay')
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+        "model.layers.0.mlp.weight": good.name, "model.layers.1.mlp.weight": "model-00002-of-00002.safetensors"}}))
+    with pytest.raises(memory.UnreadableShard, match="model-00002-of-00002.safetensors cannot be read"):
+        memory._tensor_bytes(tmp_path, lambda name: True)
+    assert issubclass(memory.UnreadableShard, OSError)
