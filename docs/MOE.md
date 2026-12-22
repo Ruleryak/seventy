@@ -29,7 +29,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | routed experts in block-scaled FP8, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; the GPUs keep the experts in FP16, so it needs the GPU memory of the BF16 checkpoint |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | ModelOpt: routed experts NVFP4, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; 26.4 GB on the GPUs: one 32 GB GPU (455,000 KV tokens without a drafter, 606,000 with `--dense-q8`), or 2 or more |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-Dflash2` | DFlash2 drafter (BF16, 0.8 GB) for the Qwen4-35B-A3B checkpoints |
-| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF with the MTP layer in the model file (seventy reads it there, not from the separate MTP file); 39.2 GB with the MTP and vision projector files, of which the n-gram table (11.5 GB) is in host memory; one 32 GB GPU, or 2 or more |
+| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF with the MTP layer in the model file; 37.2 GB with the vision projector file, of which the n-gram table (11.5 GB) is in host memory; one 32 GB GPU, or 2 or more |
 | Qwen3.6-35B-A3B | `nvidia/Qwen3.6-35B-A3B-NVFP4` | ModelOpt: routed and shared experts and the output head NVFP4, attention and Gated DeltaNet FP8, the MTP layer BF16; 23.5 GB |
 | Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF with the MTP layer in the file |
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | GGUF with the MTP layer in the file; 21.7 GB |
@@ -93,7 +93,7 @@ With `mapped` or `stream`, keep the model on a local disk. A network disk makes 
 
 ### The GGUF model of Qwen4-35B-A3B without the panel
 
-Make the model folder (`./qwen4-gguf/UD-Q4_K_XL`, 39.2 GB):
+Make the model folder (`./qwen4-gguf/UD-Q4_K_XL`, 37.2 GB; the model files hold the MTP layer):
 
 1. Download the UD-Q4_K_XL files (36.2 GB) into the `UD-Q4_K_XL` folder:
 
@@ -101,12 +101,10 @@ Make the model folder (`./qwen4-gguf/UD-Q4_K_XL`, 39.2 GB):
    ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir ./qwen4-gguf
    ```
 
-2. Download the vision projector file (0.9 GB) and the MTP file (2.0 GB, into the `MTP` subfolder) into the same
-   folder:
+2. Download the vision projector file (0.9 GB) into the same folder:
 
    ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-     --local-dir ./qwen4-gguf/UD-Q4_K_XL
+   ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir ./qwen4-gguf/UD-Q4_K_XL
    ```
 
 3. Download the configuration, the chat encoding, the tokenizer and the image settings of the Hugging Face model

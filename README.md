@@ -62,7 +62,7 @@ GPUs: the number of 32 GB GPUs, unless the row names another size.
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` | BF16; text, images, videos | 3 or 4 | the MTP layer |
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | block-scaled FP8 experts (FP16 on the GPUs) | 3 or 4 | the MTP layer |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | NVFP4 experts (ModelOpt) | 1 to 4 (on 1 GPU, `--dense-q8` gives more KV cache) | `RadixArk/Qwen4-35B-A3B-Dflash2`, or the MTP layer |
-| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF, with the vision projector | 1 to 4 | the MTP file of the repository, or `RadixArk/Qwen4-35B-A3B-Dflash2` |
+| Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF, with the vision projector | 1 to 4 | the MTP layer in the file, or `RadixArk/Qwen4-35B-A3B-Dflash2` |
 | Qwen3.8 Flash-Next | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | NVFP4; text, images, videos | 4, or 3 with `--expert-offload 0.25` | the MTP layer |
 | Qwen3.8 Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (IQ3_XXS) | GGUF | 3 or 4 | the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` |
 | Qwen3.8 Flash-Next Coder | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` (IQ1_M) | GGUF, 256 of the 512 experts of each layer | 1 to 4 (1 GPU: 1 or 2 streams, `--prefill-budget 2048`, `--expert-offload 0.1` and `--max-image-pixels 4194304`, or `--no-vision` and `--expert-offload 0.05`) | the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` |

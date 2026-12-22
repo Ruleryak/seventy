@@ -863,7 +863,7 @@ RECOMMENDED = (
               "images and video, MTP layer; the target of the RadixArk DFlash2 drafter"},
     {"key": "qwen4-35b-a3b", "tab": "qwen", "model": "Qwen4-35B-A3B", "label": "GGUF UD-Q4_K_XL",
      "flavor": "Qwen4-35B-A3B", "kind": "mixture of experts, 3B active",
-     "repo": "unsloth/Qwen4-35B-A3B-GGUF", "variant": "UD-Q4_K_XL", "size": 39.2e9,
+     "repo": "unsloth/Qwen4-35B-A3B-GGUF", "variant": "UD-Q4_K_XL", "size": 37.2e9,
      "needs": "1 GPU of 32 GB and 12 GB of free host memory, or 2 or more GPUs",
      "about": "GGUF UD-Q4_K_XL of the Qwen4 architecture (its n-gram tables in host memory), images and video, "
               "MTP layer"},
