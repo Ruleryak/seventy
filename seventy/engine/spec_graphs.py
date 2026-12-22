@@ -46,6 +46,12 @@ A step of one row per sequence (PLAIN, and 1: no drafts to verify) keeps that ro
 step: the recurrent and convolution states take the row directly (no stash, no commit), on the kernels of the decode
 graphs.
 
+Whole-vocabulary rows (spec.full_vocab_row: sampled rows of top_k 0) need the work of spec.FullVocab in the step:
+sums over the whole vocabulary, and on tensor parallel ranks several all-gathers. With SEVENTY_SPEC_FULL_VOCAB on
+(the default), each (bucket, option) has two graphs on the same inputs: one without that work, which steps replay
+when no row samples from the whole vocabulary, and one with it (wide_graphs). The rows of a step get the same tokens
+from both graphs: the whole-vocabulary work changes only the rows of wide_temp > 0.
+
 Inputs: all but the block tables live in one device buffer per graph (the graph reads views of it). Rank 0 fills the
 matching pinned host buffer through numpy views and sends its bytes to the other ranks; every rank copies them with
 one transfer. The block tables are copied up to the widest row when they changed since the graph's last step (new
@@ -166,6 +172,7 @@ class SpecGraphs:
         self.steps: dict[int, int] = {}
         self.seen: dict[tuple[int, int], int] = {}
         self.graphs: dict[tuple[int, int], tuple] = {}
+        self.wide_graphs: dict[tuple[int, int], tuple] = {}
         self.packed: dict[tuple[int, int], tuple] = {}
         self.host_out: dict[tuple, torch.Tensor] = {}
         self.sent: dict[int, tuple] = {}
@@ -224,7 +231,8 @@ class SpecGraphs:
         dev_buf.copy_(torch.from_numpy(defaults))
         return x
 
-    def _body(self, key: tuple[int, int], x: dict[str, torch.Tensor]):
+    def _body(self, key: tuple[int, int], x: dict[str, torch.Tensor], wide: bool = False):
+        """The step of the graph of key on the inputs x; wide: with the whole-vocabulary rows (FullVocab)."""
         (b, option), bs, dev = key, self.cache.block_size, self.device
         blk = step_rows(option)
         if STEP_ROWS_KERNEL:
@@ -257,7 +265,7 @@ class SpecGraphs:
             x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],
             (x["force_off"], x["close"], x["close_len"], x["think_end"]))
         full = None
-        if FULL_VOCAB:
+        if wide:
             full = FullVocab(x["full_temp"], x["full_min_p"], x["probe"], top_p=x["full_top_p"])
             self.model.full_vocab = full
         try:
@@ -305,22 +313,24 @@ class SpecGraphs:
         return out
 
     def capture(self) -> None:
-        """The graphs of every bucket, in one memory pool. The warm-up runs before each capture use one side stream,
-        and the allocator's cache is emptied at the end: the caching allocator reuses a freed block only on the
-        stream that allocated it, so warm-ups on many streams would keep their blocks reserved."""
+        """The graphs of every bucket, in one memory pool, and with FULL_VOCAB the whole-vocabulary graph of each on
+        the same inputs (wide_graphs). The warm-up runs before each capture use one side stream, and the allocator's
+        cache is emptied at the end: the caching allocator reuses a freed block only on the stream that allocated it,
+        so warm-ups on many streams would keep their blocks reserved."""
         pool = torch.cuda.graph_pool_handle()
         side = torch.cuda.Stream(self.device)
         for key in sorted(self.keys(), reverse=True):
             x = self._inputs(key)
-            side.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(side):
-                for _ in range(2):
-                    self._body(key, x)
-            torch.cuda.current_stream(self.device).wait_stream(side)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool):
-                out = self._body(key, x)
-            self.graphs[key] = (graph, x, out)
+            for wide in (False, True) if FULL_VOCAB else (False,):
+                side.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(side):
+                    for _ in range(2):
+                        self._body(key, x, wide)
+                torch.cuda.current_stream(self.device).wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool):
+                    out = self._body(key, x, wide)
+                (self.wide_graphs if wide else self.graphs)[key] = (graph, x, out)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if any(len(opts) > 1 for opts in self.options.values()):
@@ -517,10 +527,10 @@ class SpecGraphs:
 
     def run_packed(self, key: tuple[int, int], n: int, data: bytes, updates: list,
                    rebuilds: list = ()) -> dict[str, torch.Tensor]:
-        graph, x, out = self.graphs[key]
         dev_buf, host_buf, views, _ = self.packed[key]
         b = key[0]
         host_buf.numpy()[:] = np.frombuffer(data, dtype=np.uint8)
+        graph, x, out = self.graph_of(key, views, n)
         dev_buf.copy_(host_buf, non_blocking=True)
         self._apply_tables(updates)
         for slot, prompt, output in rebuilds:
@@ -536,6 +546,14 @@ class SpecGraphs:
             self.tables_sent[key] = sent
         graph.replay()
         return {k: v[:n] for k, v in out.items()}
+
+    def graph_of(self, key: tuple[int, int], views: dict, n: int) -> tuple:
+        """(graph, inputs, outputs) that a step of key replays: the whole-vocabulary graph when one of its n rows
+        samples from the whole vocabulary (wide_temp > 0 in the packed views), else the graph without that work.
+        Every rank reads the same packed bytes, so all ranks replay the same graph."""
+        if key in self.wide_graphs and bool((views["wide_temp"][:n] > 0).any()):
+            return self.wide_graphs[key]
+        return self.graphs[key]
 
     def to_host(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """The outputs of a step in pinned host memory: one asynchronous copy for each and one wait for all (not one

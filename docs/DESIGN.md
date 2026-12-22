@@ -307,8 +307,10 @@ the sum over every kept token, so the step keeps the target's distribution exact
 `FullVocab.measure` raises the row's min_p to the weight of the last token of its nucleus
 (`seventy.engine.spec.nucleus_floor`): from the merged top 64 logits when they hold the nucleus, else four radix
 passes over order-preserving keys of the logits (`csrc/nucleus.cu`; one kernel launch on one GPU, histograms summed
-over the ranks on more). The min_p path then samples the nucleus exactly. `SEVENTY_SPEC_FULL_VOCAB=0` sends every row
-of top_k 0 to the host verify path.
+over the ranks on more). The min_p path then samples the nucleus exactly. Each speculative graph has a second graph
+on the same inputs without this work: a step replays it when no row samples from the whole vocabulary, so batches of
+greedy and top-k rows do not pay for the sums and their all-gathers. `SEVENTY_SPEC_FULL_VOCAB=0` sends every row of
+top_k 0 to the host verify path.
 
 On several GPUs with the peer-to-peer all-reduce, the small all-gathers of these steps (the vocabulary shards'
 statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one launch over the peer buffers
