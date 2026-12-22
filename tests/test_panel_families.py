@@ -1329,3 +1329,19 @@ def test_eight_gpu_plans_say_that_8_gpus_are_not_tested(cache):
     assert not any("not tested" in w for w in four["warnings"])
     text = (Path(models.__file__).parents[2] / "docs" / "ADVANCED.md").read_text()
     assert "8 GPUs: only Inkling 2 Mini splits over 8 GPUs" in text
+
+
+def test_models_without_a_built_in_profile_say_expert_number_order(cache):
+    """The panel shows "Built-in profile" only for models that have one (Inkling 2 Mini here; Flash-Next and its
+    Coder too); for Mistral 5 Nano the details say none, and a plan with experts in host memory and no profile file
+    warns that the GPUs keep the experts with the lowest numbers."""
+    nano, ink = skeleton(NANO, cache), skeleton(INKLING, cache)
+    assert models.check(ink).details["builtin_profile"] is True
+    assert models.check(nano).details["builtin_profile"] is False
+    p = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2], expert_offload=0.25), fake_inventory())
+    assert any("no built-in expert profile" in w for w in p["warnings"])
+    mine = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2], expert_offload=0.25, expert_profile="/p.json"),
+                        fake_inventory())
+    assert not any("no built-in expert profile" in w for w in mine["warnings"])
+    q = planner.plan(Settings(model=str(ink), gpus=[0], expert_offload=0.5), fake_inventory())
+    assert not any("no built-in expert profile" in w for w in q["warnings"])

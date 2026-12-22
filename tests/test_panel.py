@@ -1296,7 +1296,8 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
     assert ".note-stack > .ghost { visibility: hidden; }" in css and "height: 40px" in css
     assert 'if (tag && opts.na) { tag.style.visibility = "hidden";' in js and "samp-chip" not in js
     assert "Leave the box clear" not in js and "Empty uses" not in js and "TIPS.pixels[2]" not in js
-    assert 'pillsEl([["builtin", "Built-in profile"], ["mine", "My profile file", why]]' in js
+    assert ('pillsEl([["builtin", d.builtin_profile ? "Built-in profile" : "Expert number order"], ["mine", "My profile '
+            'file", why]]') in js
     assert 'pillsEl([["none", "None"], ["mine", "My options"]]' in js
     assert 'await api("/api/api_key"' not in js and "newApiKey()" in js
     rules = start_rule(js, "listJoin", "mtpTokensBlock", "mtpExpertsBlock", "int8Block", "newApiKey")

@@ -27,6 +27,7 @@ from .. import families
 from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
                       mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
+from ..expert_profiles import has_builtin_profile
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, UnreadableFile, _drafter_block, can_cpu_experts,
                       can_offload, catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp,
                       drafter_gpu_bytes, drafter_method, drafter_problems, drafter_quant_problem, expert_host_share,
@@ -197,6 +198,7 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "fits": [n for n, t in tokens.items() if t >= 1024] if tokens is not None else None,
         "fit_tokens": {str(n): t for n, t in tokens.items()} if tokens is not None else None,
         "sampling": sampling, "sampling_source": source,
+        "builtin_profile": bool(t.is_moe) and has_builtin_profile(t),
     })
 
 
@@ -336,7 +338,7 @@ def check_expert_profile(path: str, model: str) -> dict:
     the experts, and each run adds its counts), or a new file in a folder that can be written (the engine makes it
     with the run's counts when it stops). A file that is not a profile would stop the engine at start, and a profile of
     another model would be replaced. Returns {"ok", "message", "path" (absolute, as the engine takes it)}."""
-    from ..model.moe import PROFILE_VERSION, profile_key
+    from ..expert_profiles import PROFILE_VERSION, profile_key
 
     if not path.strip():
         return {"ok": False, "message": "enter the path of a profile file", "path": ""}

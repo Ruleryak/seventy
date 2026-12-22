@@ -15,6 +15,7 @@ import torch
 from ..checkpoint import Checkpoint
 from .. import families, memory, upload
 from ..config import load_config
+from ..expert_profiles import builtin_profile, load_profile
 from ..model import moe
 from ..ops import cpu_experts
 from ..parallel import Parallel
@@ -45,8 +46,8 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     moe.EXPERT_COUNT = bool(expert_profile)
     moe.EXPERT_PROFILE = None
     if expert_offload > 0:
-        moe.EXPERT_PROFILE = (moe.load_profile(expert_profile, cfg.text) if expert_profile else None) or \
-            moe.builtin_profile(cfg.text)
+        moe.EXPERT_PROFILE = (load_profile(expert_profile, cfg.text) if expert_profile else None) or \
+            builtin_profile(cfg.text)
     family = families.of(cfg)
     with Checkpoint(Path(model_path)) as ckpt:
         model = family.text_model(cfg)(cfg, ckpt, device, dtype, par=Parallel(rank, size), layers=layers)

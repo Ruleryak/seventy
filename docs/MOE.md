@@ -664,11 +664,13 @@ on the GPUs.
   | Qwen3.6-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 48.1 | 50.7 | 56.7 |
 
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
-  have built-in profiles.
+  have built-in profiles. The other models (Mistral 5 Nano, Qwen4, Qwen3.6-35B-A3B, MiniCPM5) have none: without
+  `--expert-profile` the experts with the lowest numbers stay on the GPUs, and the panel's plan says so.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the
   most misses. Decoding gets slower as the share grows. Flash-Next on four 16 GB GPUs needs about 60 % of its experts
   in host memory.
 - `--expert-profile FILE` places the experts by FILE and adds the counts of the run to FILE when the engine stops.
+  A FILE of another model or version, or a file that is not a profile, stops the start with the reason.
   Run once without offload to learn the profile of your work, then use it with offload (GGUF experts: the counts
   come only from runs with offload):
 

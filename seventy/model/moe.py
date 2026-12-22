@@ -30,6 +30,7 @@ import torch.nn.functional as F
 from .. import gguf, nvfp4, ops, pinned
 from ..checkpoint import Checkpoint
 from ..config import TextConfig
+from ..expert_profiles import PROFILE_VERSION, builtin_profile, load_profile, profile_key
 from ..parallel import MLP_ALIGN, Parallel
 from ..split import balanced
 from ..upload import to_device
@@ -60,47 +61,6 @@ EXPERT_PROFILE: dict[str, list[int]] | None = None
 experts are offloaded (default: by index)."""
 EXPERT_COUNT = False
 """Count each expert's (token, expert) pairs on the GPU, for save_profile."""
-PROFILE_VERSION = 1
-
-
-def profile_key(cfg: TextConfig) -> dict:
-    """What an expert profile must match: the model family and the shape of its experts and router (quantizations of
-    one model match)."""
-    family = getattr(cfg, "family", "qwen")
-    if family == "qwen":
-        family = "qwen4_exp" if cfg.exp is not None else "qwen3_5_moe"
-    return {"family": family, "layers": cfg.num_layers,
-            "experts": cfg.num_experts, "top_k": cfg.experts_per_token, "hidden": cfg.hidden_size}
-
-
-def load_profile(path, cfg: TextConfig) -> dict[str, list[int]] | None:
-    """The expert ranking of a profile file (save_profile, or the built-in files in seventy/profiles) for cfg: per MoE
-    layer prefix, the expert ids by count, most used first. None when the file is missing or is for another model."""
-    import json
-    from pathlib import Path
-
-    p = Path(path)
-    if not p.is_file():
-        return None
-    data = json.loads(p.read_text())
-    if data.get("version") != PROFILE_VERSION or data.get("key") != profile_key(cfg):
-        return None
-    if "ranking" in data:
-        return {k: list(v) for k, v in data["ranking"].items()}
-    return {k: sorted(range(len(v)), key=lambda e: (-v[e], e)) for k, v in data["counts"].items()}
-
-
-def builtin_profile(cfg: TextConfig) -> dict[str, list[int]] | None:
-    """The built-in expert profile for cfg's model (seventy/profiles/*.json), if one matches."""
-    from pathlib import Path
-
-    for f in sorted((Path(__file__).resolve().parent.parent / "profiles").glob("*.json")):
-        found = load_profile(f, cfg)
-        if found is not None:
-            return found
-    return None
-
-
 def save_profile(path, cfg: TextConfig, mlps: list) -> None:
     """Add this rank's expert counts (the MoE layers of mlps that count) to the profile file at path, under a file
     lock, so that the ranks of a run (each with its own experts) and later runs add up. A file for another model is

@@ -31,6 +31,7 @@ from pathlib import Path
 
 from .. import families, memory
 from ..config import UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config
+from ..expert_profiles import has_builtin_profile
 from . import store
 from .hardware import Inventory, gpu_set_problems, nvlink_full
 from .supervisor import Settings
@@ -436,6 +437,10 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         listed = " and ".join(f"{b / 2**30:.0f} GiB" for b in sizes)
         warnings.append(f"the GPUs have different memory sizes ({listed}); every GPU gets the KV cache of the smallest "
                         f"one, so the larger GPUs keep memory unused (this plan shows the smallest GPU)")
+    if offload and not s.expert_profile and not has_builtin_profile(cfg.text):
+        warnings.append("this model has no built-in expert profile: with experts in host memory the GPUs keep the "
+                        "experts with the lowest numbers, not the most used ones; a profile file of your own prompts "
+                        "(Expert profile) keeps the most used")
     if tp > memory.UNEVEN_MAX_GPUS:
         warnings.append(f"{tp} GPUs in tensor parallel are not tested; the plan's figures for {tp} GPUs are "
                         f"estimates of the 4-GPU rules")

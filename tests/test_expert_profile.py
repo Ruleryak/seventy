@@ -4,6 +4,7 @@ Qwen3.8-Flash-Next and Inkling 2 Mini match their shapes."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from seventy.model import moe
@@ -49,3 +50,31 @@ def test_builtin_inkling_profile():
     ranking = moe.builtin_profile(cfg)
     assert ranking is not None and set(ranking) == {f"model.llm.layers.{i}.mlp" for i in range(20)}
     assert all(sorted(r) == list(range(128)) for r in ranking.values())
+
+
+def test_a_profile_file_that_does_not_fit_the_model_stops_the_start(tmp_path):
+    """--expert-profile with a file of another model or version, or a file that is not a profile, stops the engine
+    before it loads (it would not use the file and would replace it); a new file and a profile of the model start.
+    Which models have a built-in profile is known without reading the rankings."""
+    from seventy import expert_profiles
+    from seventy.engine.engine import _check_expert_profile
+
+    cfg = _cfg()
+    good = tmp_path / "good.json"
+    moe.save_profile(good, cfg, [_layer("l.0.mlp", 0, [5, 0, 1, 9])])
+    other = tmp_path / "other.json"
+    moe.save_profile(other, _cfg(experts=16), [_layer("l.0.mlp", 0, [1] * 16)])
+    (tmp_path / "text.json").write_text("not json")
+    model = SimpleNamespace(text=cfg)
+    for ok in (good, tmp_path / "new.json"):
+        _check_expert_profile(SimpleNamespace(expert_profile=str(ok)), model)
+    _check_expert_profile(SimpleNamespace(expert_profile=None), model)
+    for bad, why in ((other, "the profile of another model"), (tmp_path / "text.json", "not an expert profile"),
+                     (tmp_path, "it is a folder")):
+        with pytest.raises(ValueError, match=f"--expert-profile {bad}: .*{why}"):
+            _check_expert_profile(SimpleNamespace(expert_profile=str(bad)), model)
+    assert moe.load_profile(other, _cfg(experts=16)) is not None
+    flash = SimpleNamespace(exp=object(), num_layers=48, num_experts=512, experts_per_token=10, hidden_size=2560)
+    assert expert_profiles.has_builtin_profile(flash) and not expert_profiles.has_builtin_profile(_cfg())
+    nano = SimpleNamespace(family="nemochonk", num_layers=56, num_experts=512, experts_per_token=22, hidden_size=4096)
+    assert not expert_profiles.has_builtin_profile(nano)

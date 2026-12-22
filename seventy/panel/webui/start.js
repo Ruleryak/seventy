@@ -114,7 +114,7 @@ Object.assign(TIPS, {
     "Options for the model's chat template in every request, as a JSON object, when the model's template reads them. For example {\"reasoning_effort\": \"medium\"}: Qwen3.8 templates take xhigh (their default), medium or low. For models with a Reasoning effort field above, set the effort there. Thinking by default and the thinking of earlier turns are set above.",
     "None sends no options. A request's own chat_template_kwargs take the place of these. Choose None if you are not sure."],
   profile: ["Expert profile",
-    "With experts in host memory, the experts that the model uses most stay on the GPU. The profile says which ones those are. Built-in profile: the profile built into seventy for the model.",
+    "With experts in host memory, the experts that the model uses most stay on the GPU. The profile says which ones those are. Built-in profile: the profile built into seventy for the model (Inkling 2 Mini, Qwen3.8-Flash-Next and its Coder). The other models have none: Expert number order keeps the experts with the lowest numbers on the GPU.",
     "My profile file: the path of a profile file with your own counts (select Check). The engine adds the counts of each run to the file when it stops, so the profile learns from your own prompts."],
   images: ["Images per request",
     "The most images that one request can contain. Each image adds hundreds to thousands of prompt tokens.",
@@ -165,7 +165,7 @@ TIP_MAKERS.offload = () => {
     ? "This model's experts cannot stay in host memory yet (only NVFP4, MXFP4 and GGUF experts can), so this option does nothing."
     : "Only mixture-of-experts models have experts. This model is dense, so this option does nothing."];
   return ["Experts in host memory",
-    "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones, by the model's expert profile. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it.",
+    "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones by the model's expert profile, or the ones with the highest numbers for a model without one. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it.",
     "When a token needs an expert that is in RAM, the GPU copies it first, so decoding gets slower as the share grows (Flash-Next on 4 GPUs with MTP: about 131 tok/s at 0 %, 120 at 10 %, 95 at 25 %). Use the smallest share that fits."];
 };
 
@@ -501,7 +501,8 @@ const FIELDS = [
     const why = !d.offload ? "Only models whose experts can stay in host memory have a profile." : !(s.expert_offload > 0) ? "On with experts in host memory (above)." : null;
     const mine = !why && (START.profileMine || !!s.expert_profile);
     const pc = START.profileCheck;
-    const pills = pillsEl([["builtin", "Built-in profile"], ["mine", "My profile file", why]], mine ? "mine" : "builtin", (v) => {
+    const own = d.builtin_profile ? "The built-in profile" : "Expert number order";
+    const pills = pillsEl([["builtin", d.builtin_profile ? "Built-in profile" : "Expert number order"], ["mine", "My profile file", why]], mine ? "mine" : "builtin", (v) => {
       START.profileMine = v === "mine";
       if (v === "builtin") { START.profileCheck = null; setValue("expert_profile", null); }
       renderStart();
@@ -510,10 +511,12 @@ const FIELDS = [
     const input = el("input", { type: "text", class: "grow", value: (pc && pc.input) || s.expert_profile || "", placeholder: "/path/to/profile", spellcheck: "false", disabled: mine ? null : true, "aria-labelledby": "lbl-expert_profile", "data-key": "expert_profile" });
     input.addEventListener("input", () => { START.profileCheck = { input: input.value.trim(), state: "unchecked" }; setValue("expert_profile", null); });
     const check = el("button", { class: "btn small", type: "button", disabled: mine ? null : true, onclick: () => checkProfile(input.value.trim()) }, "Check");
-    const words = why || (!mine ? "The model's built-in profile. For your own counts, select My profile file and give its path." : !pc || !pc.input ? "Type the path of your profile file, then select Check. The built-in profile is used until then."
-      : pc.state === "unchecked" ? "Not checked yet: select Check. The built-in profile is used until then." : pc.state === "checking" ? "Checking…" : pc.message);
-    const alts = ["On with experts in host memory (above).", "The model's built-in profile. For your own counts, select My profile file and give its path.",
-      "Type the path of your profile file, then select Check. The built-in profile is used until then.", "Not checked yet: select Check. The built-in profile is used until then."];
+    const base = d.builtin_profile ? "The model's built-in profile. For your own counts, select My profile file and give its path."
+      : "This model has no built-in profile: the experts with the lowest numbers stay on the GPU. For the most used ones, select My profile file and give its path.";
+    const words = why || (!mine ? base : !pc || !pc.input ? `Type the path of your profile file, then select Check. ${own} is used until then.`
+      : pc.state === "unchecked" ? `Not checked yet: select Check. ${own} is used until then.` : pc.state === "checking" ? "Checking…" : pc.message);
+    const alts = ["On with experts in host memory (above).", base,
+      `Type the path of your profile file, then select Check. ${own} is used until then.`, `Not checked yet: select Check. ${own} is used until then.`];
     return [el("div", { class: "stack tight" }, pills, el("div", { class: "row" }, input, check)), words, { na: !!why, warn: mine && pc && pc.state === "bad", alts }];
   } },
   { id: "activation_reserve", g: "gpus", label: "Activation reserve", tip: "reserve", render(s, d, set) {
@@ -699,12 +702,13 @@ function newApiKey() {
 }
 
 async function checkProfile(input) {
-  if (!input) { START.profileCheck = { input: "", state: "bad", message: "Type the path of the profile file first. The built-in profile is used until then." }; setValue("expert_profile", null); renderStart(); return; }
+  const own = details().builtin_profile ? "The built-in profile" : "Expert number order";
+  if (!input) { START.profileCheck = { input: "", state: "bad", message: `Type the path of the profile file first. ${own} is used until then.` }; setValue("expert_profile", null); renderStart(); return; }
   START.profileCheck = { input, state: "checking" };
   renderStart();
   try {
     const r = await api("/api/expert_profile", { body: { path: input, model: S().model } });
-    START.profileCheck = { input, state: r.ok ? "ok" : "bad", message: cap(r.message) + (r.ok ? "." : ". The built-in profile is used.") };
+    START.profileCheck = { input, state: r.ok ? "ok" : "bad", message: cap(r.message) + (r.ok ? "." : `. ${own} is used.`) };
     setValue("expert_profile", r.ok ? r.path : null);
   } catch (e) { START.profileCheck = { input, state: "bad", message: e.message }; setValue("expert_profile", null); }
   renderStart();

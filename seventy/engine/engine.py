@@ -154,6 +154,18 @@ def _plain_load_shortage(part: str, config: EngineConfig, tp: int, cfg, device: 
         raise RuntimeError(memory.load_shortage(part, used, total, tp, bool(config.draft_model), offload)) from None
 
 
+def _check_expert_profile(config: EngineConfig, cfg) -> None:
+    """Stop before loading when --expert-profile names a file that cannot be this model's profile
+    (expert_profiles.profile_problem): the engine would not use it and would replace it when it stops."""
+    if getattr(config, "expert_profile", None):
+        from ..expert_profiles import profile_problem
+
+        why = profile_problem(config.expert_profile, cfg.text)
+        if why:
+            raise ValueError(f"--expert-profile {config.expert_profile}: {why}; give a profile of this model or the "
+                             f"path of a new file")
+
+
 def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger than
     the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take about
@@ -226,6 +238,7 @@ class Engine:
         if config.kv_dtype not in family.kv_dtypes:
             raise ValueError(f"{family.display_name} models take only the KV cache format "
                              f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")
+        _check_expert_profile(config, self.model_config)
         if self.device.type == "cuda":
             devices = [self.device.index] if tp == 1 else list(range(tp))
             _check_gpus(devices)
