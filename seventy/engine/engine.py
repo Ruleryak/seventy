@@ -636,6 +636,7 @@ class Engine:
             if self.drafter is not None:
                 self._draft_after_prefill(plan.prefill)
         self._check_collectives()
+        self._check_reads()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
         self.stats["cache_hit_tokens"] = self.scheduler.cache.hit_tokens
@@ -665,6 +666,16 @@ class Engine:
         if problem:
             raise RuntimeError(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
                                "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 to use NCCL")
+
+    def _check_reads(self) -> None:
+        """Stop when the step read weight rows from their files and a read failed (the n-gram table with
+        --ngram-table mapped or stream): the step computed with zeros in their place, so its tokens are not
+        returned. The sampled tokens synchronized the step, so the reads of this step are done."""
+        check = getattr(self.model, "read_error", None)
+        problem = check() if check is not None else None
+        if problem:
+            raise RuntimeError(f"the n-gram table could not be read: {problem}. The step that read it computed with "
+                               "zeros; its tokens are not returned. Check the checkpoint files and the disk")
 
     def _draft_after_prefill(self, work: list[Work]) -> None:
         """First drafts of the sequences whose prompt this prefill step finished."""
