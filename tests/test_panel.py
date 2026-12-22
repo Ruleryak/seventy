@@ -573,9 +573,9 @@ def test_panel_api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
-    with TestClient(panel.create_app("0.0.0.0", tmp_path / "lan", require_token=False), base_url=LOCAL) as c:
+    with TestClient(panel.create_app("0.0.0.0", tmp_path / "lan")) as c:
         assert c.get("/api/state").json()["token_required"] is False
-    open_app = panel.create_app("0.0.0.0", tmp_path / "net")
+    open_app = panel.create_app("0.0.0.0", tmp_path / "net", require_token=True)
     with TestClient(open_app) as c:
         assert c.get("/api/state").status_code == 401
         token = (tmp_path / "net" / "ui_token").read_text().strip()
@@ -1115,10 +1115,13 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     assert got == [want for *_, want in cases]
 
 
-def test_a_panel_on_the_network_needs_the_token_unless_no_token_is_given(tmp_path, monkeypatch, capsys):
-    """Secure default: a panel that listens on an address other than loopback needs the UI token (401 without it),
-    also without --require-token; --no-token turns it off and the panel says so at start; the loopback panel needs
-    none. The CLI refuses --require-token with --no-token."""
+def test_the_panel_answers_its_own_names_and_refuses_rebound_names(tmp_path, monkeypatch, capsys):
+    """DNS rebinding (review202 Panel 2), always on and with no token: a request whose Host header is a name that a web
+    site controls gets 403 on every path (the page and the API); the names that the owner uses on the LAN pass, for a
+    panel on all addresses, on its LAN address and on loopback: the LAN IP, luna, luna.local, localhost, 127.0.0.1,
+    [::1] and the listen address. The token stays opt-in (--require-token), as in 2.0.1."""
+    import socket
+
     from fastapi.testclient import TestClient
 
     from seventy import __main__ as cli
@@ -1126,60 +1129,36 @@ def test_a_panel_on_the_network_needs_the_token_unless_no_token_is_given(tmp_pat
 
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
-    for host in ("0.0.0.0", "::", "192.168.0.114"):
-        app = panel.create_app(host, tmp_path / host.replace(":", "_"))
-        assert app.state.need_token is True
-        with TestClient(app, base_url="http://192.168.0.114:8270") as c:
-            assert c.get("/api/state").status_code == 401
-            assert "printed" in c.get("/api/state").json()["error"]
-            assert c.get("/api/state", params={"token": app.state.token}).status_code == 200
-    for host in ("127.0.0.1", "localhost", "::1"):
-        assert panel.create_app(host, tmp_path / "lo").state.need_token is False
-    assert panel.create_app("127.0.0.1", tmp_path / "lo", require_token=True).state.need_token is True
-    assert panel.create_app("0.0.0.0", tmp_path / "lo", require_token=False).state.need_token is False
-    seen = []
-    monkeypatch.setattr(panel, "run", lambda host, port, home, require: seen.append(require))
-    for flags, want in (([], None), (["--require-token"], True), (["--no-token"], False)):
-        assert cli.main(["panel", "--host", "0.0.0.0", *flags]) == 0 and seen[-1] is want
-    assert cli.main(["panel", "--require-token", "--no-token"]) == 2 and len(seen) == 3
-    assert "not both" in capsys.readouterr().err
-
-
-def test_a_panel_without_token_answers_only_its_own_host_names(tmp_path, monkeypatch):
-    """DNS rebinding: without the UI token, a request whose Host header is a name that a web site controls gets 403
-    on every path (the page and the API), so a page of that site cannot read or change the panel; loopback names and
-    addresses, the machine's host name and (on all addresses) IP addresses pass."""
-    import socket
-
-    from fastapi.testclient import TestClient
-
-    from seventy.panel import app as panel
-
-    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
-    monkeypatch.setattr(hardware, "sample", lambda: [])
-    local = panel.create_app("127.0.0.1", tmp_path / "lo")
-    c = TestClient(local, base_url="http://attacker.example:8270")
-    for path in ("/", "/api/state", "/api/prefs", "/static/app.js"):
-        r = c.get(path)
-        assert r.status_code == 403 and "attacker.example" in r.json()["error"]
-    assert c.post("/api/stop").status_code == 403
-    assert c.post("/api/prefs", json={"model_dirs": [str(tmp_path)]}).status_code == 403
-    for base in ("http://127.0.0.1:8270", "http://localhost:8270", "http://[::1]:8270", "http://app.localhost"):
-        assert TestClient(local, base_url=base).get("/api/state").status_code == 200, base
-    assert TestClient(local, base_url="http://192.168.0.114:8270").get("/api/state").status_code == 403
-    lan = panel.create_app("0.0.0.0", tmp_path / "lan", require_token=False)
-    for base in ("http://192.168.0.114:8270", f"http://{socket.gethostname()}:8270", "http://127.0.0.1:8270"):
-        assert TestClient(lan, base_url=base).get("/api/state").status_code == 200, base
-    assert TestClient(lan, base_url="http://rebind.attacker.example:8270").get("/api/state").status_code == 403
-    one = panel.create_app("192.168.0.114", tmp_path / "one", require_token=False)
-    assert TestClient(one, base_url="http://192.168.0.114:8270").get("/api/state").status_code == 200
-    assert TestClient(one, base_url="http://10.0.0.9:8270").get("/api/state").status_code == 403
+    monkeypatch.setattr(socket, "gethostname", lambda: "luna")
+    monkeypatch.setattr(socket, "getfqdn", lambda *a: "luna")
+    own = ("192.168.0.114:8270", "luna:8270", "luna.local:8270", "luna.lan:8270", "localhost:8270", "127.0.0.1:8270",
+           "[::1]:8270", "app.localhost", "10.1.2.3", "testserver")
+    foreign = ("attacker.example:8270", "rebind.attacker.example", "192.168.0.114.nip.io:8270", "luna.example.com")
+    for bound in ("0.0.0.0", "192.168.0.114", "127.0.0.1", "panel.example.org"):
+        app = panel.create_app(bound, tmp_path / bound.replace(".", "_"))
+        assert app.state.need_token is False
+        for host in own + ((bound + ":8270",) if bound[0].isalpha() else ()):
+            c = TestClient(app, base_url=f"http://{host}")
+            assert c.get("/api/state").status_code == 200, (bound, host)
+            assert c.post("/api/stop", headers={"Origin": f"http://{host}"}).status_code == 200, (bound, host)
+        for host in foreign:
+            c = TestClient(app, base_url=f"http://{host}")
+            for path in ("/", "/api/state", "/static/app.js"):
+                r = c.get(path)
+                assert r.status_code == 403 and host.split(":")[0] in r.json()["error"], (bound, host, path)
+            assert c.post("/api/stop", headers={"Origin": f"http://{host}"}).status_code == 403
+            assert c.post("/api/prefs", json={"model_dirs": [str(tmp_path)]}).status_code == 403
+    assert panel.create_app("0.0.0.0", tmp_path / "tok", require_token=True).state.need_token is True
+    with pytest.raises(SystemExit):
+        cli.main(["panel", "--no-token"])
+    assert "--no-token" in capsys.readouterr().err
 
 
 def test_cross_site_requests_cannot_change_the_panel(tmp_path, monkeypatch):
-    """CSRF: a POST whose Origin (or, without one, Referer) is another site gets 403 and changes nothing: the
-    bodiless /api/stop, /api/restart and /api/totals/reset as simple text/plain requests, and /api/prefs; with or
-    without the token. The panel's own page (same origin) and clients without either header pass."""
+    """CSRF (review202 Panel 6): a POST whose Origin (or, without one, Referer) is another origin gets 403 and changes
+    nothing: the bodiless /api/stop, /api/restart and /api/totals/reset as simple text/plain requests, and
+    /api/prefs; with or without the token. The panel's own page (same origin, at whatever address it was opened: LAN
+    IP, luna, luna.local, localhost) and clients without either header pass."""
     from fastapi.testclient import TestClient
 
     from seventy.panel import app as panel
@@ -1207,10 +1186,18 @@ def test_cross_site_requests_cannot_change_the_panel(tmp_path, monkeypatch):
         assert c.post("/api/totals/reset").status_code == 200
         assert c.post("/api/prefs", json={"instance_name": "lab"}, headers=own).json()["instance_name"] == "lab"
         assert calls == ["stop", "stop", "reset"]
-    net = panel.create_app("0.0.0.0", tmp_path / "net")
+    net = panel.create_app("0.0.0.0", tmp_path / "net", require_token=True)
     with TestClient(net, base_url="http://192.168.0.114:8270") as c:
         r = c.post(f"/api/stop?token={net.state.token}", headers={"Origin": "https://attacker.example"})
         assert r.status_code == 403
+    lan = panel.create_app("0.0.0.0", tmp_path / "lan")
+    for host in ("192.168.0.114:8270", "luna:8270", "luna.local:8270", "localhost:8270"):
+        c = TestClient(lan, base_url=f"http://{host}")
+        assert c.post("/api/totals/reset", headers={"Origin": f"http://{host}", "Referer": f"http://{host}/#dashboard"}
+                      ).status_code == 200, host
+        r = c.post("/api/totals/reset", headers={"Origin": "http://luna.local:9999" if "local:" not in host
+                                                  else "http://luna:8270"})
+        assert r.status_code == 403, host
 
 
 def test_the_api_key_stays_out_of_last_good_json(tmp_path):

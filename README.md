@@ -352,8 +352,7 @@ If your browser is on another computer, use this command instead:
 ~/seventy-env/bin/seventy panel --host 0.0.0.0
 ```
 
-Open the URL printed in the terminal, with the address of the computer that runs seventy. The URL holds the panel's
-UI token, which every request needs; keep it secret.
+Open the URL printed in the terminal, with the address of the computer that runs seventy.
 
 With Docker, if your browser is on the GPU machine:
 
@@ -369,8 +368,8 @@ docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 8000:8000 \
   -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.0.1
 ```
 
-Open the URL from the container log (`docker logs seventy`): it holds the panel's UI token. Replace the address in it
-(the address inside the container) with `127.0.0.1`, or with the address of the computer that runs seventy.
+Open [http://127.0.0.1:8270/](http://127.0.0.1:8270/), or the address of the computer that runs seventy on port 8270.
+The address in the container log (`docker logs seventy`) is the address inside the container.
 
 - The image ([cr.hf.co/ruleryak/seventy](https://huggingface.co/containers/Ruleryak/seventy)) holds seventy,
   Python and PyTorch. [docker/Dockerfile](docker/Dockerfile) builds it.

@@ -1,16 +1,17 @@
 """The control panel's HTTP interface and web UI. No PyTorch.
 
 The panel home (default $XDG_STATE_HOME/seventy, else ~/.local/state/seventy) holds the settings, run folders,
-error reports, measured profiles and the dashboard history. With the UI token, every /api/ request needs it (header
-X-Seventy-Token or ?token=); the panel prints it in its URL at start and keeps it in ui_token in the home. The
-token is on by default when the panel listens on an address other than this machine's loopback address (seventy
-panel --host 0.0.0.0); --no-token turns it off there, --require-token turns it on for the loopback address.
+error reports, measured profiles and the dashboard history. With require_token (seventy panel --require-token),
+every /api/ request needs the UI token (header X-Seventy-Token or ?token=), which the panel prints in its URL at
+start and keeps in ui_token in the home.
 
-Requests from other web sites (access_problem): without the token, the panel answers only requests whose Host
-header names this machine (a loopback address, the address it listens on, an IP address when it listens on all
-of them, or the machine's host name), so that a web page cannot reach it through DNS rebinding. A POST, PUT, PATCH
-or DELETE request with an Origin header (or else a Referer header) of another site gets 403, with or without the
-token, so that a web page cannot stop, restart or change the panel with a simple cross-site request.
+Requests from other web sites (access_problem, always on, with or without the token): the panel answers only
+requests whose Host header is a name that no web site can point at it (host_allowed: an IP address, a name without
+a dot, a name of a local-network domain such as luna.local, the machine's host name or the listen address), so that
+a web page cannot reach it through DNS rebinding. A POST, PUT, PATCH or DELETE request whose Origin header (or else
+Referer header) names another origin than the Host it reached gets 403, so that a web page cannot stop, restart or
+change the panel with a simple cross-site request. The panel's own page sends the same origin, at whatever address
+it was opened, and clients without a browser send neither header.
 
 On SIGINT or SIGTERM (Ctrl+C, systemctl stop) the panel answers the open requests for at most 10 seconds, then
 stops the engine and waits for all its processes (seventy.panel.supervisor), then exits. Thus a service manager
@@ -62,6 +63,9 @@ PREFS_KEYS = ("hf_endpoint", "download_source", "model_dirs", "instance_name", "
 """The panel settings that POST /api/prefs changes (Prefs.DEFAULTS)."""
 WILDCARD_HOSTS = ("0.0.0.0", "::", "")
 """Listen addresses that take every address of the machine."""
+LOCAL_DOMAINS = ("localhost", "local", "lan", "internal", "localdomain", "home", "home.arpa")
+"""Domains of names that only a local network resolves (mDNS, home routers, special-use names): no web site can
+point such a name at the panel, so host_allowed takes them (luna.local, luna.lan)."""
 CHANGING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 """HTTP methods of requests that change something: the panel refuses them from other web sites."""
 
@@ -87,23 +91,21 @@ def _host_name(header: str) -> str:
 
 
 def host_allowed(header: str, bound: str) -> bool:
-    """Whether a request with Host header value header reaches this machine by a name that a web site cannot point
-    at it (DNS rebinding), for a panel that listens on bound: a loopback address, bound itself, an IP address when
-    bound takes every address (WILDCARD_HOSTS), or the machine's host name when bound is not a loopback address."""
+    """Whether a request with Host header value header reaches the panel (listening on bound) by a name that no web
+    site can point at it (DNS rebinding): an IP address, a name without a dot (luna), a name in LOCAL_DOMAINS
+    (localhost, luna.local), the machine's host name or full name, or the listen address itself."""
     name = _host_name(header).rstrip(".")
     if not name:
         return False
-    if is_loopback(name) or name == bound.strip("[]").lower():
-        return True
-    if is_loopback(bound):
-        return False
     try:
         ipaddress.ip_address(name)
-        return bound in WILDCARD_HOSTS
+        return True
     except ValueError:
         pass
+    if "." not in name or any(name == d or name.endswith("." + d) for d in LOCAL_DOMAINS):
+        return True
     own = socket.gethostname().lower()
-    return name in {own, own.split(".")[0], socket.getfqdn().lower()}
+    return name in {own, socket.getfqdn().lower(), bound.strip("[]").lower()}
 
 
 def same_site(value: str, header: str) -> bool:
@@ -113,14 +115,15 @@ def same_site(value: str, header: str) -> bool:
     return u.scheme in ("http", "https") and bool(u.netloc) and u.netloc.lower() == header.strip().lower()
 
 
-def access_problem(method: str, headers, bound: str, need_token: bool) -> str | None:
+def access_problem(method: str, headers, bound: str) -> str | None:
     """Why the panel refuses a request (method, headers: its headers) from another web site, or None: a Host that
-    host_allowed refuses (without the UI token only), or a request of CHANGING_METHODS whose Origin (else Referer)
-    is another origin ("null" included)."""
+    host_allowed refuses, or a request of CHANGING_METHODS whose Origin (else Referer) is another origin than the
+    Host ("null" included)."""
     host = headers.get("host") or ""
-    if not need_token and not host_allowed(host, bound):
+    if not host_allowed(host, bound):
         name = _host_name(host) or "a request without a Host header"
-        return f"this panel answers requests to this machine's addresses only, not to {name}; open it at its address"
+        return (f"this panel answers requests to this machine's addresses and names only, not to {name}; open it "
+                "at the machine's IP address or host name")
     if method.upper() in CHANGING_METHODS:
         origin = headers.get("origin")
         if origin is not None:
@@ -211,13 +214,11 @@ def checked_source(body: dict, p: dict) -> None:
         raise HTTPException(400, "the address of the mirror starts with http:// or https://")
 
 
-def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool | None = None) -> FastAPI:
-    """The panel app for listen address host. require_token: True: every /api/ request needs the UI token; False: no
-    token (--no-token); None: the token when host is not a loopback address (is_loopback)."""
+def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool = False) -> FastAPI:
     home = Path(home or default_home())
     home.mkdir(parents=True, exist_ok=True)
     home.chmod(0o700)
-    token, need_token = "", require_token if require_token is not None else not is_loopback(host)
+    token, need_token = "", require_token
     if need_token:
         token_file = home / "ui_token"
         if not token_file.is_file():
@@ -293,15 +294,13 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.middleware("http")
     async def auth(request: Request, call_next):
-        refused = access_problem(request.method, request.headers, host, need_token)
+        refused = access_problem(request.method, request.headers, host)
         if refused:
             return JSONResponse({"error": refused}, status_code=403)
         if need_token and request.url.path.startswith("/api/"):
             got = request.headers.get("x-seventy-token") or request.query_params.get("token")
             if not got or not secrets.compare_digest(got, token):
-                return JSONResponse({"error": "UI token required: open the URL with the token that the panel printed "
-                                              "when it started (the file ui_token in its home folder holds it)"},
-                                    status_code=401)
+                return JSONResponse({"error": "UI token required"}, status_code=401)
         return await call_next(request)
 
     def settings_from(body: dict) -> Settings:
@@ -769,9 +768,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     return app
 
 
-def run(host: str, port: int, home: Path | None = None, require_token: bool | None = None) -> None:
-    """Serve the panel on host:port (require_token: see create_app) and print its URL, with the UI token when it
-    needs one."""
+def run(host: str, port: int, home: Path | None = None, require_token: bool = False) -> None:
     import uvicorn
 
     app = create_app(host, home, require_token)
@@ -780,9 +777,6 @@ def run(host: str, port: int, home: Path | None = None, require_token: bool | No
     print(f"seventy panel {__version__}: {url}", flush=True)
     if app.state.need_token:
         print("seventy panel: every request needs the UI token, which is in the URL above", flush=True)
-    elif not is_loopback(host):
-        print(f"seventy panel: --no-token: any computer that reaches port {port} can use the panel (start and stop "
-              "the engine, download and delete models)", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=10)
 
 

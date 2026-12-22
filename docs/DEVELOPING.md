@@ -178,8 +178,7 @@ way: after 900 seconds of one test, pytest writes the stacks (`faulthandler_time
   .venv/bin/seventy panel
   ```
 
-- The control panel, open to the network (every request needs the UI token that it prints in its URL; `--no-token`
-  turns the token off):
+- The control panel, open to the network (add `--require-token` to require the UI token that it prints in its URL):
 
   ```
   .venv/bin/seventy panel --host 0.0.0.0
