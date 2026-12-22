@@ -58,3 +58,14 @@ def test_the_pointer_table_refuses_expert_memory_that_is_not_aligned(shift, monk
     rows = [host[shift + e * 6720 : shift + (e + 1) * 6720] for e in range(4)]
     with pytest.raises(RuntimeError, match=f"{shift} bytes after a multiple of 64"):
         moe.expert_table(rows, "cpu")
+
+
+def test_the_placeholders_of_a_stand_in_stack_follow_each_other_in_16_bytes(monkeypatch):
+    """The second array of a GGUF expert in a stand-in stack is a 16-byte placeholder per expert: its table takes
+    PAD_ALIGN, and the alignment of GGUF blocks refuses it."""
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: _Runtime())
+    host = pinned.empty((6, 1, moe.PAD_ALIGN))
+    table = moe.expert_table([host[e] for e in range(6)], "cpu", moe.PAD_ALIGN)
+    assert [ptr - table[0].item() for ptr in table.tolist()] == [16 * e for e in range(6)]
+    with pytest.raises(RuntimeError, match="16 bytes after a multiple of 64"):
+        moe.expert_table([host[e] for e in range(6)], "cpu")

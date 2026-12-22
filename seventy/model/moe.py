@@ -55,17 +55,21 @@ this many experts at a time (the size of the extra GPU memory while loading)."""
 TILE_ALIGN = 64
 """Bytes: the address of every expert's GGUF blocks in a pointer table is a multiple of this (expert_table). The tiled
 K-quant kernels (csrc/gguf_gemv.cu, GQ6_KT) keep the lane of a row in the low 6 bits of the row's address."""
+PAD_ALIGN = 16
+"""Bytes of the placeholder that stands for the second array of a GGUF expert in a stand-in stack, and the alignment
+of its addresses (the expert cache copies whole 16-byte words)."""
 
 
-def expert_table(rows: list, device) -> torch.Tensor:
+def expert_table(rows: list, device, align: int = TILE_ALIGN) -> torch.Tensor:
     """The pointer table (int64 [experts], on device) of the experts' blocks rows (one uint8 tensor per expert, in a
-    GPU bank or in host memory). RuntimeError when an address is not a multiple of TILE_ALIGN bytes: the kernels
-    would read other bytes than the expert's."""
+    GPU bank or in host memory). RuntimeError when an address is not a multiple of align bytes (TILE_ALIGN for GGUF
+    blocks; PAD_ALIGN for the 16-byte placeholders of a stand-in stack, which no product reads): the kernels would
+    read other bytes than the expert's."""
     table = [r.data_ptr() for r in rows]
-    bad = [e for e, ptr in enumerate(table) if ptr % TILE_ALIGN]
+    bad = [e for e, ptr in enumerate(table) if ptr % align]
     if bad:
-        raise RuntimeError(f"the blocks of expert {bad[0]} start {table[bad[0]] % TILE_ALIGN} bytes after a multiple "
-                           f"of {TILE_ALIGN}: the GGUF kernels need aligned expert memory")
+        raise RuntimeError(f"the blocks of expert {bad[0]} start {table[bad[0]] % align} bytes after a multiple "
+                           f"of {align}: the GGUF kernels need aligned expert memory")
     return torch.tensor(table, dtype=torch.int64, device=device)
 
 
@@ -642,7 +646,7 @@ class MoE:
             host.copy_(w[torch.tensor(off, device=w.device)].cpu())
             banks[name], hosts[name] = bank, host
             ptrs[name] = expert_table([bank[bank_index[e]] if e in keep else host[host_index[e]]
-                                       for e in range(local)], w.device)
+                                       for e in range(local)], w.device, PAD_ALIGN if name == "pad" else TILE_ALIGN)
             if name != "pad":
                 self.gguf[name] = (bank, *self.gguf[name][1:])
             del w
@@ -1154,7 +1158,7 @@ class Inkling2MoE:
             banks.append(bank)
             hosts.append(host)
             tables.append(expert_table([bank[bank_index[e]] if e in keep else host[host_index[e]]
-                                        for e in range(local)], t.device))
+                                        for e in range(local)], t.device, TILE_ALIGN if t is w else PAD_ALIGN))
         self.gguf[which] = (banks[0], kind, k)
         self.gguf_ptrs[which] = tables[0]
         del w, placeholder
