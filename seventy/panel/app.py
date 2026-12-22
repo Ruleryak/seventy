@@ -291,8 +291,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if p["autostart"] and good is not None:
             try:
                 sup.start(good)
-            except Exception:
-                pass
+            except Exception as e:
+                sup.start_failed(good, e)
         yield
         watch_stop.set()
         tele.stop()

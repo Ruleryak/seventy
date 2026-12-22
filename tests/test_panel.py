@@ -1151,6 +1151,35 @@ def test_automatic_starts_are_independent_settings(tmp_path, monkeypatch):
             assert (st["autostart"], st["auto_restart"]) == (autostart, auto_restart)
 
 
+def test_a_failed_automatic_start_is_reported(tmp_path, monkeypatch):
+    """The automatic start of the last good settings at panel start: when it fails before the engine process runs,
+    the status says so with the reason and an error report holds the traceback (it was dropped without a word)."""
+    from dataclasses import asdict
+
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel import supervisor
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+
+    def no_disk(self, settings):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(supervisor.Supervisor, "_launch", no_disk)
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "prefs.json").write_text(json.dumps({"autostart": True}))
+    (home / "last_good.json").write_text(json.dumps(asdict(Settings(model="/m", gpus=[0], port=free_port()))))
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
+        st = c.get("/api/state").json()["status"]
+        assert st["state"] == "crashed"
+        assert st["detail"] == "the engine did not start: OSError: [Errno 28] No space left on device"
+        report = c.get("/api/reports").json()[0]
+        assert report["reason"] == st["detail"] and report["name"] == st["last_report"]
+
+
 def test_settings_page_shows_the_mirror_address_always_and_groups_the_automatic_starts():
     """The Settings page keeps its layout when a choice changes: the mirror address field is always shown and is
     disabled unless "Custom mirror" is selected; the two automatic start switches are in one group with a heading and
