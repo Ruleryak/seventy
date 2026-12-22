@@ -58,6 +58,7 @@ class ModelRunner:
         self.layers = drafter.cfg.target_layers if drafter is not None else ()
         self._run_step = None
         self._feats = None
+        self._mtp_out = None
         self._stash = None
         self._step = None
         self.spec_graphs: SpecGraphs | None = None
@@ -243,18 +244,21 @@ class ModelRunner:
         return out.to(self.device)
 
     def mtp_prefill(self, row_tokens: list[int], send: bool = True) -> None:
-        """MTP keys and values of the last prefill step's rows (row_tokens: the token after each row)."""
+        """MTP keys and values of the last prefill step's rows (row_tokens: the token after each row); keeps the
+        pass's outputs for mtp_first."""
         if send:
             self._send(("mtp_prefill", row_tokens))
         (tokens,) = self._tensors(row_tokens)
-        self.drafter.run(tokens, self._feats, self._run_step, self.cache)
+        self._mtp_out = self.drafter.run(tokens, self._feats, self._run_step, self.cache)
 
-    def mtp_first(self, rows, tokens, positions, tables, deltas, slots, send: bool = True):
-        """First drafts after a prefill: rows index the last prefill step's rows (each sequence's last prompt row)."""
+    def mtp_first(self, rows, tokens, positions, tables, deltas, slots, ready=None, send: bool = True):
+        """First drafts after a prefill: rows index the last prefill step's rows (each sequence's last prefill row);
+        ready flags the rows whose token the prefill's MTP pass already took (MtpDrafter.first)."""
         if send:
-            self._send(("mtp_first", rows, tokens, positions, tables, deltas, slots))
+            self._send(("mtp_first", rows, tokens, positions, tables, deltas, slots, ready))
         r, tok, pos, dl, sl = self._tensors(rows, tokens, positions, deltas, slots)
-        return self.drafter.first(self._feats[r], tok, pos, self._tables(tables), dl, sl, self.cache)
+        out = self._mtp_out[r] if ready and any(ready) else None
+        return self.drafter.first(self._feats[r], tok, pos, self._tables(tables), dl, sl, self.cache, out, ready)
 
     def mtp_verify(self, row_tokens, last_rows, positions, tables, deltas, slots, send: bool = True):
         """Drafts after a verify step outside the CUDA graphs: row_tokens is the token after each verify row,
