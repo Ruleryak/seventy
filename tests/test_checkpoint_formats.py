@@ -86,8 +86,8 @@ def test_block_scaled_fp8_module_and_its_gpu_bytes(tmp_path):
 def test_stacked_mxfp8_experts_count_at_two_bytes_a_value(tmp_path):
     """Stacked MXFP8 experts (E4M3 [experts, rows, cols] with U8 exponents per 32 values, as the layers 20 to 23 of
     Inkling 2 Mini): memory.checkpoint_bytes counts them at two bytes a value (the engine keeps them in FP16) and not
-    their scales. An NVFP4 stack (U8 values, E4M3 scales, _amax) and a dense MXFP8 linear (kept in FP8) keep their file
-    sizes."""
+    their scales. An NVFP4 stack (U8 values, E4M3 scales, _amax) keeps its file size plus the FP32 row factor of each
+    expert's rows (moe.ExpertStack.alpha); a dense MXFP8 linear (kept in FP8) keeps its file size."""
     from seventy import memory
 
     tensors = {
@@ -100,6 +100,7 @@ def test_stacked_mxfp8_experts_count_at_two_bytes_a_value(tmp_path):
         "l.2.attn.q.weight_scale": torch.zeros(64, 4, dtype=torch.uint8),
     }
     save_file(tensors, str(tmp_path / "model.safetensors"))
-    assert memory.fp8_growth(tmp_path) == 4 * 64 * 128 - 4 * 64 * 4
+    factors = 4 * 64 * 4
+    assert memory.fp8_growth(tmp_path) == 4 * 64 * 128 - 4 * 64 * 4 + factors
     size = (tmp_path / "model.safetensors").stat().st_size
-    assert memory.checkpoint_bytes(tmp_path) == size + 4 * 64 * 128 - 4 * 64 * 4
+    assert memory.checkpoint_bytes(tmp_path) == size + 4 * 64 * 128 - 4 * 64 * 4 + factors

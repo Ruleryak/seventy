@@ -683,15 +683,15 @@ def _tensor_bytes(path: str | Path, keep) -> int:
 
 
 @functools.lru_cache(maxsize=4096)
-def _shard_meta(path: str, size: int, mtime: int) -> tuple[tuple[str, str, int, int], ...]:
-    """(tensor name, dtype, dimensions, bytes) of one safetensors file, from its header; cached by path, size and time
-    of change."""
+def _shard_meta(path: str, size: int, mtime: int) -> tuple[tuple[str, str, tuple[int, ...], int], ...]:
+    """(tensor name, dtype, shape, bytes) of one safetensors file, from its header; cached by path, size and time of
+    change."""
     import struct
 
     with open(path, "rb") as fh:
         n = struct.unpack("<Q", fh.read(8))[0]
         header = json.loads(fh.read(n))
-    return tuple((name, m["dtype"], len(m["shape"]), m["data_offsets"][1] - m["data_offsets"][0])
+    return tuple((name, m["dtype"], tuple(m["shape"]), m["data_offsets"][1] - m["data_offsets"][0])
                  for name, m in header.items() if name != "__metadata__")
 
 
@@ -712,8 +712,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     is more (Family.layer_peak_bytes); the vision tower holds
     about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
     for smaller patches; a Pixtral tower's largest image is max_image_size squared), and its q, k, v and attention
-    output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take up to a quarter GiB;
-    and a tenth (at least 512 MiB) is kept for the allocator."""
+    output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take the family's
+    Family.graph_bytes (up to a quarter GiB); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
 
@@ -737,7 +737,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         image = int(per_mp * pixels / 1e6 * (0.45 + 0.55 / tp))
         image = max(image, prompt + pixels // (v.patch_size * v.spatial_merge_size) ** 2 * 2 * t.hidden_size)
     activations = max(prompt, image)
-    return activations + (256 << 20 if graphs else 0) + max(512 << 20, activations // 10)
+    graph = families.of(cfg).graph_bytes(cfg, tp, dflash2) if graphs else 0
+    return activations + graph + max(512 << 20, activations // 10)
 
 
 def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
@@ -768,15 +769,16 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
 
 
 def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:
-    """Bytes of the MTP layer's tensors in a safetensors checkpoint (the family's mtp_prefixes): the engine loads them
-    only with the MTP drafter (--draft-model mtp). A GGUF folder: the family's count of an MTP layer inside its model
-    files (Family.gguf_mtp_layer_bytes), which checkpoint_bytes holds."""
+    """Bytes of the MTP layer's tensors in a safetensors checkpoint (the family's mtp_prefixes), with their format terms
+    (fp8_growth): the engine loads them only with the MTP drafter (--draft-model mtp). A GGUF folder: the family's
+    count of an MTP layer inside its model files (Family.gguf_mtp_layer_bytes), which checkpoint_bytes holds."""
     from . import families
     from .config import is_gguf_folder
 
     if is_gguf_folder(path):
         return families.of(cfg).gguf_mtp_layer_bytes(path)
-    return _tensor_bytes(path, lambda name: name.startswith(families.of(cfg).mtp_prefixes))
+    keep = lambda name: name.startswith(families.of(cfg).mtp_prefixes)
+    return _tensor_bytes(path, keep) + fp8_growth(path, keep)
 
 
 def unloaded_bytes(cfg: ModelConfig, path: str | Path) -> int:
@@ -892,16 +894,49 @@ def fp8_growth_of(sizes: dict[str, int]) -> int:
     return sum(sizes.get(name[: -len(suffix)], 0) - b for name, b in sizes.items() if name.endswith(suffix))
 
 
-def mxfp8_stack_growth_of(meta: dict[str, tuple[str, int, int]]) -> int:
-    """Bytes that the GPUs hold beyond the files for stacked MXFP8 experts, from (dtype, dimensions, bytes) of each
-    tensor (name: tuple): an F8_E4M3 tensor of three dimensions with a U8 <name>_scale and no <name>_amax (the MXFP8
-    expert layers of Inkling 2 Mini). The engine keeps these experts in FP16, at two bytes a value, and not their
-    scales (moe.Inkling2MoE)."""
+def mxfp8_stack_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """Bytes that the GPUs hold beyond the files for stacked MXFP8 experts, from (dtype, shape, bytes) of each tensor
+    (name: tuple): an F8_E4M3 tensor of three dimensions with a U8 <name>_scale and no <name>_amax (the MXFP8 expert
+    layers of Inkling 2 Mini). The engine keeps these experts in FP16, at two bytes a value, and not their scales
+    (moe.Inkling2MoE)."""
     out = 0
-    for name, (dtype, dims, nbytes) in meta.items():
+    for name, (dtype, shape, nbytes) in meta.items():
         scale = meta.get(f"{name}_scale")
-        if dtype == "F8_E4M3" and dims == 3 and scale and scale[0] == "U8" and f"{name}_amax" not in meta:
+        if dtype == "F8_E4M3" and len(shape) == 3 and scale and scale[0] == "U8" and f"{name}_amax" not in meta:
             out += nbytes - scale[2]
+    return out
+
+
+def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """Bytes that the GPUs hold beyond the files (negative: less) for the BF16 weights of Mistral's format that have an
+    FP8 scale tensor (<name>.qscale_weight, FP32 per 32 values; Mistral 5 Nano's attention, indexer, shared experts,
+    dense FFN layers and MTP projections), from (dtype, shape, bytes) of each tensor (name: tuple): the engine keeps
+    them in FP8 E4M3 with an exponent byte per 32 values and an FP32 factor per output row (latent_moe block_linear),
+    not in BF16 with the FP32 scales."""
+    out = 0
+    suffix = ".qscale_weight"
+    for name, (_, _, nbytes) in meta.items():
+        if not name.endswith(suffix):
+            continue
+        weight = meta.get(name[: -len(suffix)] + ".weight")
+        if weight is None or weight[0] != "BF16" or len(weight[1]) != 2:
+            continue
+        values = weight[2] // 2
+        out += values + values // 32 + 4 * weight[1][0] - weight[2] - nbytes
+    return out
+
+
+def expert_factor_bytes_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """GPU bytes of the FP32 row factors of a checkpoint's NVFP4 and MXFP4 routed experts (moe.ExpertStack.alpha: one
+    per output row of each expert's projection), which the files do not hold (they keep one global scale per
+    projection, or none), from (dtype, shape, bytes) of each tensor (name: tuple): the routed expert weights packed
+    two values per U8 byte. They stay on the GPUs for the offloaded experts too: Qwen4-35B-A3B NVFP4 126 MB, Mistral 5
+    Nano 279 MB (est202 and close202 runs)."""
+    out = 0
+    for name, (dtype, shape, _) in meta.items():
+        if dtype == "U8" and len(shape) in (2, 3) and name.endswith(("weight", "weight_packed", "_proj")) and \
+                ROUTED_EXPERT.search(name):
+            out += 4 * shape[-2] * (shape[0] if len(shape) == 3 else 1)
     return out
 
 
@@ -983,7 +1018,8 @@ def cpu_expert_families() -> list[str]:
 def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
                   pool: int | None = None) -> tuple[int, int]:
     """(bytes on the GPUs of all ranks together, bytes of experts in host memory) with --expert-offload offload: the
-    GPUs keep the checkpoint less the offloaded share of the routed experts, plus two prefill banks of one layer's
+    GPUs keep the checkpoint less the offloaded share of the routed experts (round(experts per GPU x offload) of them,
+    as moe.MoE and latent_moe.LatentMoE count them), plus two prefill banks of one layer's
     host experts (moe.PrefillStage) and the extra slots of layers that run more than once per token
     (loop_pool_bytes); host memory keeps the offloaded experts and copies of those that take turns in the GPU slots
     (expert_host_share with pool). Tables that always stay in host memory (host_table_bytes) are not counted."""
@@ -996,7 +1032,9 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
     routed = routed_expert_bytes(path, family.gpu_expert_layers(path))
     host = int(routed * expert_host_share(cfg, tp, offload, pool))
     banks = 2 * host // max(1, cfg.text.num_layers) if family.prefill_banks else 0
-    return total - int(routed * offload) + banks + loop_pool_bytes(path, cfg, tp, offload), host
+    per_gpu = max(1, cfg.text.num_experts // tp)
+    moved = int(routed * round(per_gpu * offload) / per_gpu)
+    return total - moved + banks + loop_pool_bytes(path, cfg, tp, offload), host
 
 
 def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int | None = None) -> int:
@@ -1095,19 +1133,21 @@ layers.N.experts.E.* (Mistral's format; not shared_experts)."""
 
 
 def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset()) -> int:
-    """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT, also the MTP layer's), from the headers of
-    its files: the part that --expert-offload can keep in host memory. gpu_layers: layers whose experts stay on the
-    GPUs (families.Family.gpu_expert_layers), left out."""
-    from .config import is_gguf_folder
+    """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT) without the MTP layer's (the names that start
+    with a family's mtp_prefixes, or mtp. in GGUF folders), from the headers of its files: the part that
+    --expert-offload can keep in host memory (the MTP layer keeps all its experts on the GPUs: moe.MoE,
+    latent_moe.LatentMoE). gpu_layers: layers whose experts stay on the GPUs (families.Family.gpu_expert_layers),
+    left out."""
+    from . import families
+
+    mtp = tuple(sorted({"mtp.", *(p for f in families.families() for p in f.mtp_prefixes)}))
 
     def kept(name: str) -> bool:
         layer = LAYER_NUMBER.search(name)
         return layer is not None and int(layer.group(1)) in gpu_layers
 
-    if is_gguf_folder(path):
-        return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp.")
-                             and not kept(name))
-    return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not kept(name))
+    return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not name.startswith(mtp)
+                         and not kept(name))
 
 
 def gguf_tables_on_gpu(arch: str | None) -> bool:
@@ -1126,10 +1166,12 @@ def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
     return next((f.gguf_fp16_names for f in families.families() if arch in f.gguf_architectures), ())
 
 
-MXFP4_GPU_GROWTH = 1.027
+MXFP4_GPU_GROWTH = 1.0223
 """GPU bytes of GGUF MXFP4 routed experts per stored byte (the engine's MXFP4 expert layout, latent_moe): the 1-GPU
-probes of Mistral 5 Nano's ggml-org MXFP4 build measured 53.7 GB for the model without its vision tower, where the
-file's blocks are 52.4 GB, of which 47.9 GB experts."""
+probes of Mistral 5 Nano's ggml-org MXFP4 build measured 53.70 GB for the model without its vision tower, where the
+file's blocks with the latent projections in FP16 (Family.gguf_fp16_names) and the routers' second copy
+(Family.weight_growth) are 52.63 GB, of which 47.92 GB experts. The rest (1.07 GB) holds the experts' FP32 row factors
+(0.28 GB in the official checkpoint's layout)."""
 
 
 def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = ()) -> tuple[int, int]:
@@ -1174,19 +1216,22 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
     return gpu, host
 
 
-def fp8_growth(path: str | Path) -> int:
-    """Bytes that the GPUs hold beyond the files for the block-scaled FP8 weights of a checkpoint (the weights with a
-    weight_scale_inv tensor) and its stacked MXFP8 experts (mxfp8_stack_growth_of): the engine keeps these weights in
-    FP16, at two bytes a value, and not their scales."""
-    meta: dict[str, tuple[str, int, int]] = {}
+def fp8_growth(path: str | Path, keep=None) -> int:
+    """Bytes that the GPUs hold beyond the files for the formats that the engine keeps in another size: the
+    block-scaled FP8 weights of a checkpoint (the weights with a weight_scale_inv tensor) and its stacked MXFP8 experts
+    (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their scales; the BF16 weights with
+    FP8 scales of Mistral's format, which it keeps in FP8 (qscale_growth_of, negative); and the FP32 row factors of
+    NVFP4 and MXFP4 routed experts (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
+    meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for f in _shard_files(Path(path)):
         try:
             st = f.stat()
             meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes
-                         in _shard_meta(str(f), st.st_size, st.st_mtime_ns)})
+                         in _shard_meta(str(f), st.st_size, st.st_mtime_ns) if keep is None or keep(name)})
         except (OSError, ValueError, KeyError):
             continue
-    return fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
+    return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
+            + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
 
 
 def _gguf_values(path: Path) -> int:

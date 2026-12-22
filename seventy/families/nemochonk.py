@@ -360,6 +360,10 @@ class NemoChonkFamily(Family):
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
     """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
+    gguf_fp16_names = ("ffn_latent_", "moe_down_proj", "moe_up_proj")
+    """The latent projections of the routed experts (llama.cpp's ffn_latent_down / ffn_latent_up, DwarfStar's
+    moe_down_proj / moe_up_proj): latent_moe.LatentMoE keeps them in FP16 (unsloth's UD-IQ2_XXS stores them in Q8_0:
+    0.12 GB more on the GPU, close202 census)."""
 
     def folder_config(self, path: Path) -> dict | None:
         """{"architectures": [ARCHITECTURE], "params": params} for a folder with a NemoChonk params.json, or for a
@@ -558,6 +562,27 @@ class NemoChonkFamily(Family):
         dense = rows * (-(-fc.dense_hidden // tp)) * 10 if gguf else 0
         pairs = rows * fc.experts_per_token * (2 * fc.expert_hidden + 4 * fc.latent_dim)
         return rows * cfg.text.hidden_size * 48 + max(0, dense - pairs) + (ONE_GPU_GRAPHS if tp == 1 else 0)
+
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+        """Family.weight_growth: each MoE layer's router [experts, hidden] on every GPU twice in FP16 (the router of
+        latent_moe.LatentMoE._set_router and its DenseWeight for the decode product; the files hold it once, 88 MB),
+        and with mtp the MTP layer's router so, and the drafts' NVFP4 copy of the output head shard
+        (nemochonk_mtp.draft_head: half a byte per value, a scale byte per 8 values in the product's layout and 8 bytes
+        per row; 0.45 GB on one GPU). The official checkpoint on one GPU, --expert-offload 0.8: 22.06 GB of weights and
+        2.27 GB of MTP drafter measured (close202 census), the estimate with these terms within 0.01 GB. A GGUF folder
+        with a separate MTP file: the head copy is in that file's count (gguf_mtp_bytes, MTP_GGUF_GROWTH); with the
+        MTP layer inside the model file (DwarfStar's mistral5 files) it counts here."""
+        from ..memory import VOCAB_ALIGN, balanced
+
+        t, n = cfg.text, cfg.text.family_config
+        router = n.num_experts * t.hidden_size * 2
+        layers = sum(1 for b in n.blocks if b.ffn == "E") + (n.mtp_layers if mtp else 0)
+        out = layers * (2 * router - router // tp)
+        if mtp and not self.gguf_mtp_bytes(path):
+            v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
+            values = (v1 - v0) * t.hidden_size
+            out += values // 2 + values // 8 + 8 * (v1 - v0)
+        return out
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
         """The sparse-attention selection workspace of decode and verify steps (model.nemochonk.select_workspace, one
