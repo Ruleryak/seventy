@@ -1,13 +1,14 @@
 """The MiniCPM5 MoE text model (seventy/model/minicpm5.py) against the transformers implementation, both in FP32 on
 the CPU, on a small model with random BF16 weights saved in the names of the Hugging Face checkpoints (q_proj with
-the query and gate rows of each head, one tensor per expert). Needs a transformers with models/minicpm5_moe (after
-5.24); without it, the tests skip."""
+the query and gate rows of each head, one tensor per expert). Needs transformers 5.25.0 (the reference extra), the
+first release with models/minicpm5_moe."""
 
 import json
 
 import pytest
 import torch
 
+from conftest import minicpm5_reference_module
 from seventy.checkpoint import Checkpoint
 from seventy.config import load_config
 from seventy.engine.cache import ModelCache
@@ -24,7 +25,7 @@ SMALL = dict(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_l
 
 def hf_model(**over):
     """A small transformers MiniCPM5MoeForCausalLM with random weights rounded to BF16 (FP32 values)."""
-    mod = pytest.importorskip("transformers.models.minicpm5_moe.modeling_minicpm5_moe")
+    mod = minicpm5_reference_module()
     from transformers.models.minicpm5_moe.configuration_minicpm5_moe import MiniCPM5MoeConfig
 
     cfg = MiniCPM5MoeConfig(**{**SMALL, **over})

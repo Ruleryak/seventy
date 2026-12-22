@@ -258,3 +258,16 @@ def drafter_path() -> Path:
         return Path(snapshot_download(DRAFTER_REPO, local_files_only=True))
     except Exception:
         pytest.skip(f"drafter checkpoint not found (set SEVENTY_TEST_DRAFTER or download {DRAFTER_REPO})")
+
+
+def minicpm5_reference_module():
+    """transformers' MiniCPM5 modeling module. Fails (no skip) when transformers has none: the reference extra pins
+    transformers 5.25.0, the first release with it; an older transformers would skip every MiniCPM5 reference test."""
+    transformers = pytest.importorskip("transformers")
+    try:
+        import transformers.models.minicpm5_moe.modeling_minicpm5_moe as mod
+    except ImportError:
+        pytest.fail(f"transformers {transformers.__version__} has no MiniCPM5 model; install the reference extra "
+                    "(transformers 5.25.0)")
+    return mod
+

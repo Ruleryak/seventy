@@ -152,11 +152,11 @@ These steps test a release wheel on a machine. The wheel and the tests must come
    the Python code of the source folder, not the code of the wheel.
 
 On 4 V100 GPUs with peer-to-peer access, no test fails. A test skips when its checkpoint is not in the Hugging Face
-cache (step 4 downloads only the 27B model). The MiniCPM5 reference tests skip with transformers 5.24.0, which has
-no MiniCPM5 model. Without peer-to-peer access between the GPUs, `tests/test_allreduce.py` and
-`tests/test_ar_nano_streams.py` skip: the engine does not use the custom all-reduce on these GPUs, and
-`tests/test_tensor_parallel_gpu.py` tests the NCCL all-reduce that it uses. With fewer than 2 GPUs, the tests
-for 2 or more GPUs skip.
+cache (step 4 downloads only the 27B model). The MiniCPM5 reference tests need transformers 5.25.0 (the
+`reference` extra), the first release with the MiniCPM5 model. Without peer-to-peer access between the GPUs,
+`tests/test_allreduce.py` and `tests/test_ar_nano_streams.py` skip: the engine does not use the custom all-reduce
+on these GPUs, and `tests/test_tensor_parallel_gpu.py` tests the NCCL all-reduce that it uses. With fewer than 2
+GPUs, the tests for 2 or more GPUs skip.
 
 Some tests need much free host memory, and skip with less: `tests/test_flash_next_reference.py` 70 GiB,
 `tests/test_model_reference.py` 50 GiB, `tests/test_moe_reference.py` 40 GiB, `tests/test_inkling2_reference.py`
