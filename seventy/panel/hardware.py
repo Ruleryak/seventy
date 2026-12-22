@@ -55,6 +55,8 @@ class Inventory:
     disk_free: int
     disk_path: str
     error: str | None = None
+    cpu_experts: bool = False
+    """Whether the CPU has the features of the CPU expert kernels (memory.CPU_EXPERT_FLAGS)."""
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -146,7 +148,7 @@ def inventory(disk_path: str | None = None) -> Inventory:
     except Exception as e:
         driver, found, error = "", [], f"NVML is not available: {e}"
     return Inventory(driver, found, _cpu_name(), os.cpu_count() or 0, mem.get("MemTotal", 0),
-                     memory.available_host_bytes(), disk, str(probe), error)
+                     memory.available_host_bytes(), disk, str(probe), error, memory.cpu_has_expert_kernels())
 
 
 def gpu_set_problems(inv: Inventory, ids: list[int]) -> list[str]:

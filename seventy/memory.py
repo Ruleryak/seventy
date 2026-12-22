@@ -918,15 +918,16 @@ def expert_pool(cfg: ModelConfig | None = None) -> int:
     return families.of(cfg).expert_pool
 
 
-def expert_host_share(cfg: ModelConfig, tp: int, offload: float) -> float:
+def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | None = None) -> float:
     """The share of a MoE model's routed experts in host memory with --expert-offload offload: the offloaded ones
-    and those that take turns in the GPU slots of the expert cache (expert_pool)."""
+    and those that take turns in the GPU slots of the expert cache (pool slots, default expert_pool; 0 with
+    --expert-compute cpu, which has no slots)."""
     t = cfg.text
     per_gpu = max(1, t.num_experts // tp) if t.is_moe else 1
     hosted = round(per_gpu * offload)
     if hosted == 0:
         return 0.0
-    pool = max(0, min(expert_pool(cfg), per_gpu - hosted - 1))
+    pool = max(0, min(expert_pool(cfg) if pool is None else pool, per_gpu - hosted - 1))
     return (hosted + pool) / per_gpu
 
 
@@ -942,12 +943,50 @@ def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
     return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
 
 
-def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -> tuple[int, int]:
+CPU_EXPERT_FLAGS = ("avx2", "bmi2", "fma", "f16c")
+"""The x86 features that the CPU expert kernels need (--expert-compute cpu: libseventy_cpu_avx2.so)."""
+
+
+def cpu_flags() -> set[str]:
+    """The x86 feature flags of this CPU (/proc/cpuinfo; empty when unknown)."""
+    try:
+        text = Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return set()
+    line = next((ln for ln in text.splitlines() if ln.startswith("flags")), "")
+    return set(line.split(":", 1)[-1].split())
+
+
+def cpu_has_expert_kernels() -> bool:
+    """Whether this CPU has the features of the CPU expert kernels (CPU_EXPERT_FLAGS)."""
+    flags = cpu_flags()
+    return all(f in flags for f in CPU_EXPERT_FLAGS)
+
+
+def can_cpu_experts(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether the CPU can compute the experts in host memory of a checkpoint in decode steps (--expert-compute cpu,
+    with --expert-offload above 0, on one GPU and a CPU with CPU_EXPERT_FLAGS): a GGUF build of a family that has it
+    (families.Family.cpu_experts). With a safetensors checkpoint the experts would be twice in host memory."""
+    from . import families
+    from .config import is_gguf_folder
+
+    return can_offload(cfg, path) and families.of(cfg).cpu_experts and is_gguf_folder(path)
+
+
+def cpu_expert_families() -> list[str]:
+    """The names of the families whose GGUF builds can compute their experts on the CPU (can_cpu_experts)."""
+    from . import families
+
+    return [f.display_name for f in families.families() if f.cpu_experts]
+
+
+def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
+                  pool: int | None = None) -> tuple[int, int]:
     """(bytes on the GPUs of all ranks together, bytes of experts in host memory) with --expert-offload offload: the
     GPUs keep the checkpoint less the offloaded share of the routed experts, plus two prefill banks of one layer's
     host experts (moe.PrefillStage) and the extra slots of layers that run more than once per token
     (loop_pool_bytes); host memory keeps the offloaded experts and copies of those that take turns in the GPU slots
-    (expert_host_share). Tables that always stay in host memory (host_table_bytes) are not counted."""
+    (expert_host_share with pool). Tables that always stay in host memory (host_table_bytes) are not counted."""
     total = checkpoint_bytes(path)
     if offload <= 0 or not cfg.text.is_moe:
         return total, 0
@@ -955,7 +994,7 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -
 
     family = families.of(cfg)
     routed = routed_expert_bytes(path, family.gpu_expert_layers(path))
-    host = int(routed * expert_host_share(cfg, tp, offload))
+    host = int(routed * expert_host_share(cfg, tp, offload, pool))
     banks = 2 * host // max(1, cfg.text.num_layers) if family.prefill_banks else 0
     return total - int(routed * offload) + banks + loop_pool_bytes(path, cfg, tp, offload), host
 

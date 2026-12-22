@@ -21,6 +21,9 @@ import torch
 
 from .. import pinned
 from ..gguf import TYPE_NAMES
+from ..memory import CPU_EXPERT_FLAGS as CPU_FLAGS
+from ..memory import cpu_flags as _cpu_flags
+from ..memory import cpu_has_expert_kernels as cpu_supported
 
 COMPUTE = os.environ.get("SEVENTY_EXPERT_COMPUTE", "gpu")
 """Where the routed experts in host memory (--expert-offload) run in decode steps: "gpu" (read over PCIe) or "cpu"
@@ -34,8 +37,6 @@ SMT = os.environ.get("SEVENTY_CPU_EXPERT_SMT", "0") == "1"
 """SEVENTY_CPU_EXPERT_SMT=1: a worker on every hardware thread (both threads of each core)."""
 TYPE_IDS = {name: tid for tid, name in TYPE_NAMES.items()}
 MAX_TOKENS = 64
-CPU_FLAGS = ("avx2", "bmi2", "fma", "f16c")
-"""The x86 features that the CPU kernels need (libseventy_cpu_avx2.so)."""
 AVX512_FLAGS = ("avx512f", "avx512bw", "avx512vl", "avx512dq")
 """The x86 features of the faster libseventy_cpu.so."""
 MODE_GGUF, MODE_NVFP4 = 0, 1
@@ -49,22 +50,6 @@ _cudart: ctypes.CDLL | None = None
 def enabled() -> bool:
     """Whether the CPU computes the routed experts in host memory (COMPUTE "cpu")."""
     return COMPUTE == "cpu"
-
-
-def _cpu_flags() -> set[str]:
-    """The x86 feature flags of this CPU (/proc/cpuinfo; empty when unknown)."""
-    try:
-        text = Path("/proc/cpuinfo").read_text()
-    except OSError:
-        return set()
-    line = next((ln for ln in text.splitlines() if ln.startswith("flags")), "")
-    return set(line.split(":", 1)[-1].split())
-
-
-def cpu_supported() -> bool:
-    """Whether this CPU has the features of the kernels (CPU_FLAGS)."""
-    flags = _cpu_flags()
-    return all(f in flags for f in CPU_FLAGS)
 
 
 def library_name() -> str:

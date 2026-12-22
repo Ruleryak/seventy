@@ -1059,3 +1059,46 @@ def test_settings_page_shows_the_mirror_address_always_and_groups_the_automatic_
     assert group and 'id="s-autostart"' in group.group(0) and 'id="s-restart"' in group.group(0)
     assert 'data-tip="autostarts"' in group.group(0) and "autostarts: [" in js
     assert not re.search(r'\$\("s-(autostart|restart)"\)\.disabled', js)
+
+
+def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
+    """The Start page's switch "CPU computes the host experts" follows "Experts in host memory" and is always shown
+    (the layout does not shift): a switch that is disabled, with the reason, unless the model is a GGUF build of
+    Mistral 5 Nano on one GPU with experts in host memory and the CPU has the kernels' features. Its tooltip gives
+    measured speeds. A switch that is on but disabled is not sent (the plan and the start get gpu). The inventory
+    tells the page whether this CPU has the features."""
+    import re
+    import shutil
+    import subprocess
+
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    fields = re.findall(r'\{ id: "(\w+)", g: "gpus"', js)
+    assert fields.index("expert_compute") == fields.index("expert_offload") + 1
+    block = re.search(r'\{ id: "expert_compute".*?\n  \} \},', js, re.S).group(0)
+    assert "hidden" not in block and "switchEl(" in block and "disabled: why" in block and "na: !!why" in block
+    assert 'expert_compute: "gpu"' in js
+    assert 'if (out.expert_compute === "cpu" && cpuExpertsBlock(out, details())) out.expert_compute = "gpu";' in js
+    tip = re.search(r'TIPS\.cpuexperts = \[(.*?)\];\n', js, re.S).group(1)
+    assert "tok/s" in tip and "UD-IQ2_XXS" in tip and "One GPU" in tip
+    assert "cpu_experts" in hardware.Inventory("580", [], "cpu", 32, 1, 1, 1, "/").to_dict()
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    rule = re.search(r"function cpuExpertsBlock\(s, d\) \{.*?\n\}", js, re.S).group(0)
+    cases = [
+        ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0.9}, True, None),
+        ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0, 1], "expert_offload": 0.9}, True,
+         "On one GPU only."),
+        ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0}, True,
+         "On with experts in host memory (above)."),
+        ({"cpu_experts_family": True, "cpu_experts": False}, {"gpus": [0], "expert_offload": 0.9}, True,
+         "Only the GGUF builds of this model have this option."),
+        ({}, {"gpus": [0], "expert_offload": 0.9}, True, "Only the GGUF builds of Mistral 5 Nano have this option."),
+        ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0.9}, False,
+         "This CPU does not have AVX2, FMA, F16C and BMI2."),
+    ]
+    script = "const START = { inv: {} };\n" + rule + "\nconst out = [];\n" + "".join(
+        f"START.inv.cpu_experts = {json.dumps(cpu)}; out.push(cpuExpertsBlock({json.dumps(s)}, {json.dumps(d)}));\n"
+        for d, s, cpu, _ in cases) + "console.log(JSON.stringify(out));\n"
+    got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert got == [want for *_, want in cases]

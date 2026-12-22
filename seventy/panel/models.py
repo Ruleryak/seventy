@@ -25,11 +25,11 @@ from .. import families
 from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
                       mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
-from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_offload, checkpoint_bytes,
-                      drafter_base, drafter_for_exp, drafter_gpu_bytes, drafter_method, drafter_problems,
-                      drafter_quant_problem, expert_host_share, index_files, kv_bytes_per_block, kv_split,
-                      loop_pool_share, plan, prefix_entries, split_problems, state_bytes_per_slot, tied_head_bytes,
-                      unloaded_bytes, vision_bytes)
+from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_cpu_experts, can_offload,
+                      checkpoint_bytes, drafter_base, drafter_for_exp, drafter_gpu_bytes, drafter_method,
+                      drafter_problems, drafter_quant_problem, expert_host_share, index_files, kv_bytes_per_block,
+                      kv_split, loop_pool_share, plan, prefix_entries, split_problems, state_bytes_per_slot,
+                      tied_head_bytes, unloaded_bytes, vision_bytes)
 
 
 def hub_cache() -> Path:
@@ -248,6 +248,8 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["moe"] = cfg.text.is_moe
         info.details["experts"] = cfg.text.num_experts if cfg.text.is_moe else 0
         info.details["offload"] = can_offload(cfg, p)
+        info.details["cpu_experts"] = can_cpu_experts(cfg, p)
+        info.details["cpu_experts_family"] = family.cpu_experts
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
     extra = [r for r in load_reasons if r not in info.reasons]
     if extra:

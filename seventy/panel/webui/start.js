@@ -156,6 +156,9 @@ TIP_MAKERS.vision = () => {
   return ["Vision tower", `The part of the model that reads images${d.video === false ? "" : " and videos"}. Turn it off to run the model as text only: the memory of its weights goes to the KV cache instead.` + size,
     "This helps most on a single GPU, where every gigabyte counts. Requests with images or videos are then refused."];
 };
+TIPS.cpuexperts = ["CPU computes the host experts",
+  "With experts in host memory, the GPU reads each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts where they are, and the GPU computes the experts in its own memory at the same time. The results are those of the GPU's kernels; only the order of the sums differs. Only in decoding steps: prompt steps still read the experts over PCIe.",
+  "Measured with Mistral 5 Nano UD-IQ2_XXS on one V100 and two Xeon CPUs with one memory channel each (28 GB/s), one stream: all experts in host memory 30 to 35 tok/s with the switch on, 14 to 15 tok/s with it off (llama.cpp with all experts on the CPU: 18 tok/s), with 7.4 GB of GPU memory in use. At 50 % in host memory both give 35 to 41 tok/s. The CPU must be free: other programs that use it make decoding slower (18 to 23 tok/s). One GPU only."];
 TIP_MAKERS.offload = () => {
   const m = curModel(), d = (m && m.details) || {};
   if (!d.offload) return ["Experts in host memory", d.moe
@@ -165,6 +168,17 @@ TIP_MAKERS.offload = () => {
     "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones, by the model's expert profile. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it.",
     "When a token needs an expert that is in RAM, the GPU copies it first, so decoding gets slower as the share grows (Flash-Next on 4 GPUs with MTP: about 131 tok/s at 0 %, 120 at 10 %, 95 at 25 %). Use the smallest share that fits."];
 };
+
+/* Why the CPU cannot compute the experts in host memory with settings s of the model with details d (--expert-compute
+   cpu), or null when it can. */
+function cpuExpertsBlock(s, d) {
+  if (!d.cpu_experts_family) return "Only the GGUF builds of Mistral 5 Nano have this option.";
+  if (!d.cpu_experts) return "Only the GGUF builds of this model have this option.";
+  if (!(START.inv && START.inv.cpu_experts)) return "This CPU does not have AVX2, FMA, F16C and BMI2.";
+  if ((s.gpus || []).length !== 1) return "On one GPU only.";
+  if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  return null;
+}
 
 /* ---------- the model and its facts ---------- */
 const SAMPLING_KEYS = ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"];
@@ -207,7 +221,7 @@ function modelDefaults(m) {
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: 8, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
-    cuda_graphs: true, prefix_cache: true, vision: true, expert_offload: 0, expert_profile: null, yarn_factor: null,
+    cuda_graphs: true, prefix_cache: true, vision: true, expert_offload: 0, expert_profile: null, expert_compute: "gpu", yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
@@ -404,6 +418,12 @@ const FIELDS = [
     const ctl = sliderEl({ key: "offload", label: "Experts in host memory", min: 0, max: 95, step: 5, value: Math.round((s.expert_offload || 0) * 100), ends: { min: "None" }, format: (v) => `${v} %`, disabled: !ok,
       onInput: (v, live) => set("expert_offload", (v || 0) / 100, live) });
     return [ctl, ok ? "The least used share of the experts stays in the computer's RAM; decoding gets slower as it grows." : d.moe ? "This model's experts cannot move to host memory." : "This model is dense: it has no experts.", { na: !ok }];
+  } },
+  { id: "expert_compute", g: "gpus", label: "CPU computes the host experts", tip: "cpuexperts", render(s, d, set) {
+    const why = cpuExpertsBlock(s, d);
+    return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
+      (v) => set("expert_compute", v ? "cpu" : "gpu")),
+    why || "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over PCIe.", { na: !!why }];
   } },
   { id: "expert_profile", g: "gpus", label: "Expert profile file", tip: "profile", hidden: (s, d) => !d.offload || !(s.expert_offload > 0), render(s) {
     const pc = START.profileCheck;
@@ -607,6 +627,7 @@ function body() {
   const out = { ...s };
   if (out.loop_passes > 1) { const a = modelAdapter(); out.loop_adapter = a && a.installed ? a.path : null; if (!out.loop_adapter) out.loop_passes = 1; } else out.loop_adapter = null;
   if (!curModel() || !(curModel().details || {}).offload) { out.expert_offload = 0; out.expert_profile = null; }
+  if (out.expert_compute === "cpu" && cpuExpertsBlock(out, details())) out.expert_compute = "gpu";
   out.guided = guidedState();
   return out;
 }

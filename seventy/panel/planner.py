@@ -55,6 +55,22 @@ def gpu_memory(inv: Inventory, ids: list[int]) -> int:
     return min(known[i].memory_total for i in ids)
 
 
+def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
+    """Why the CPU cannot compute the experts in host memory of model on tp GPUs (--expert-compute cpu; the panel's
+    switch "CPU computes the host experts"), empty when it can (memory.can_cpu_experts)."""
+    out = []
+    if not memory.can_cpu_experts(cfg, model):
+        out.append(f"the CPU computes the experts of GGUF builds of {' and '.join(memory.cpu_expert_families())} "
+                   "only; turn off CPU computes the host experts")
+    if tp > 1:
+        out.append("the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes the host "
+                   "experts")
+    if not inv.cpu_experts:
+        out.append(f"this CPU does not have {', '.join(memory.CPU_EXPERT_FLAGS)}, which the CPU expert kernels need; "
+                   "turn off CPU computes the host experts")
+    return out
+
+
 def profile_key(s: Settings, gpu_bytes: int) -> str:
     draft = s.draft_model if s.draft_model in (None, "", "mtp") else str(Path(s.draft_model).resolve())
     key = [str(Path(s.model).resolve()), draft or None, len(s.gpus), s.kv_cache_dtype, gpu_bytes]
@@ -62,6 +78,8 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key.append("no vision")
     if s.expert_offload > 0:
         key += ["expert offload", round(s.expert_offload, 3)]
+        if s.expert_compute == "cpu":
+            key.append("cpu experts")
     if s.yarn_factor and s.yarn_factor > 1:
         key += ["yarn", s.yarn_factor]
     if s.loop_adapter and s.loop_passes > 1:
@@ -248,8 +266,13 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if offload and s.gguf_int8:
         errors.append("Experts in host memory work with the exact GGUF products only; turn off GGUF products with "
                       "8-bit activations")
+    if s.expert_compute not in ("gpu", "cpu"):
+        errors.append("the experts in host memory are computed by the GPU or by the CPU (gpu or cpu)")
+    elif s.expert_compute == "cpu" and offload:
+        errors.extend(cpu_experts_problems(cfg, s.model, tp, inv))
     if errors:
         return out
+    pool = 0 if s.expert_compute == "cpu" and offload else memory.expert_pool(cfg)
     known = {g.id: g for g in inv.gpus}
     nvml_bytes = gpu_memory(inv, s.gpus)
     measured = profiles.get(s, nvml_bytes) if profiles else None
@@ -266,10 +289,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         if probe:
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
                                                          families.of(cfg).prefill_banks,
-                                                         visits=families.of(cfg).expert_visits(cfg),
-                                                         pool=memory.expert_pool(cfg))
+                                                         visits=families.of(cfg).expert_visits(cfg), pool=pool)
         else:
-            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload)
+            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool)
             weights = gpu_total // tp + memory.tied_head_bytes(cfg, tp) - memory.unloaded_bytes(cfg, s.model) // tp
             if not s.vision and cfg.vision is not None:
                 weights -= memory.vision_bytes(s.model, families.of(cfg).vision_prefixes) // tp
@@ -316,7 +338,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     })
     table = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
-        _, host_experts = memory.offload_split(s.model, cfg, tp, offload)
+        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool)
     host_cache = 0
     if s.prefix_cache and s.host_cache_gib is None and inv.ram_available:
         host_cache = int(max(0, inv.ram_available - table - host_experts) * memory.HOST_CACHE_SHARE)
