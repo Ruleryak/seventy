@@ -315,6 +315,14 @@ statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one 
 (`seventy_ar_gather` in `csrc/allreduce.cu`, `Parallel.gather_into`) instead of NCCL: each GPU writes its bytes into
 every peer's slot and sets a flag; the bytes are those of NCCL. `SEVENTY_AR_GATHER=0` keeps NCCL.
 
+Every all-reduce has one arithmetic: each value is the sum of the GPUs' values in GPU order in FP32, rounded once.
+The peer-to-peer kernels add so; the all-reduces that go through NCCL (prompt steps, more than 64 rows, GPUs without
+peer-to-peer access, vision towers) only move bytes on NCCL and add on each GPU (`ordered_all_reduce` in
+`seventy/parallel.py`): up to 1 MiB, one all-gather of every GPU's values; above, an exchange of shards
+(`all_to_all`), the sum of this GPU's shard and an all-gather of the sums (the bytes of a ring all-reduce). NCCL's
+own all-reduce adds in an order that depends on the value's place in the message and rounds FP16 sums at each step,
+so two equal rows of one step could get different sums.
+
 ## Images and videos
 
 - The API process fetches (`data:` or `http(s):` URLs only, at most 64 MiB), decodes and resizes each image. Qwen: the

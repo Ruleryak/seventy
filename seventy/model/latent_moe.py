@@ -40,7 +40,7 @@ import torch
 
 from .. import memory, mxfp4
 from ..ops import cpu_experts, kernels, latent_moe
-from ..parallel import MLP_ALIGN, Parallel
+from ..parallel import MLP_ALIGN, Parallel, ordered_all_reduce
 from ..split import balanced
 from ..upload import to_device
 from . import moe
@@ -793,18 +793,16 @@ class LatentMoE(moe.MoE):
         """The all-reduce of the FP32 latent sums [T, latent] over the ranks of par (default: the layer's). With the
         peer-to-peer all-reduce (par.custom), the sums travel as whole rows of its width: the flat sums cut into rows,
         the tail of the last row unused (the sums buffer holds them so, see _sums_view; other sums are copied
-        there). Else NCCL."""
+        there). Else NCCL in rank order (ordered_all_reduce)."""
         par = par or self.par
         t, width = sums.shape
         custom = par.custom
         if custom is None or not sums.is_cuda or not LATENT_CUSTOM_AR:
-            torch.distributed.all_reduce(sums)
-            return sums
+            return ordered_all_reduce(sums)
         rows = -(-t * width // custom.dim)
         buf = _SUMS_BUFFERS.get(sums.device.index)
         if rows > custom.max_rows or buf is None or rows * custom.dim > buf.numel():
-            torch.distributed.all_reduce(sums)
-            return sums
+            return ordered_all_reduce(sums)
         if sums.data_ptr() != buf.data_ptr() or not sums.is_contiguous():
             buf[: t * width].view(t, width).copy_(sums)
         out = custom.reduce(buf[: rows * custom.dim].view(rows, custom.dim))

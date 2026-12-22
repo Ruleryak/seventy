@@ -34,8 +34,9 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     its memory goes to the KV cache). loop: (loop adapter, passes) for recurrent depth (config.loop_spec).
     expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE).
-    With tensor parallel, it ends with a first NCCL all-reduce: NCCL then makes its communicator (and its buffers
-    in GPU memory) before the caller measures the memory that is left for the KV cache. Ranks that may split a KV
+    With tensor parallel, it ends with a first NCCL all-reduce and all_to_all (parallel.ordered_all_reduce): NCCL
+    then makes its communicator and its peer connections (and their buffers in GPU memory) before the caller measures
+    the memory that is left for the KV cache. Ranks that may split a KV
     head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
@@ -79,6 +80,8 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
             model.par = dataclasses.replace(model.par, kv_group=mine)
             torch.distributed.all_reduce(torch.zeros(1, device=device), group=mine)
         torch.distributed.all_reduce(torch.zeros(1, device=device))
+        warm = torch.zeros(size, device=device)
+        torch.distributed.all_to_all_single(torch.empty_like(warm), warm)
     return cfg, model
 
 
