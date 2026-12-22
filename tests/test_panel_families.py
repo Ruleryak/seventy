@@ -1110,7 +1110,8 @@ def test_the_inkling_estimate_without_a_probe_counts_its_mxfp8_experts_in_fp16(t
     model = str(snapshot(INKLING))
     p = planner.plan(Settings(model=model, gpus=[0], vision=False), fake_inventory(mem=32 << 30),
                      planner.Profiles(tmp_path), planner.Probes(tmp_path))
-    measured, _ = memory.probe_weights(INKLING_PROBE_1, 0.0, False, False, None)
+    measured, _ = memory.probe_weights(INKLING_PROBE_1, 0.0, False, False, None,
+                                       pool=memory.expert_pool(load_config(model)))
     assert p["errors"] == [] and p["weights_source"] == "estimate"
     assert abs(p["weights"] - measured) < 0.5 * 2**30
 
