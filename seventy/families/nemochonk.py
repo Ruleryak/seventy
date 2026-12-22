@@ -363,7 +363,7 @@ class NemoChonkFamily(Family):
     gguf_fp16_names = ("ffn_latent_", "moe_down_proj", "moe_up_proj")
     """The latent projections of the routed experts (llama.cpp's ffn_latent_down / ffn_latent_up, DwarfStar's
     moe_down_proj / moe_up_proj): latent_moe.LatentMoE keeps them in FP16 (unsloth's UD-IQ2_XXS stores them in Q8_0:
-    0.12 GB more on the GPU, close202 census)."""
+    0.12 GB more on the GPU, measured)."""
 
     def folder_config(self, path: Path) -> dict | None:
         """{"architectures": [ARCHITECTURE], "params": params} for a folder with a NemoChonk params.json, or for a
@@ -555,7 +555,7 @@ class NemoChonkFamily(Family):
         clamped_relu2 in FP32: the FP16 product and two FP32 temporaries of the rank's dense_hidden columns
         (10 bytes per value); the fit holds the MoE layer's pair buffers (the FP16 expert_hidden and FP32 latent
         values of each of the experts_per_token pairs of a row), so the dense layer adds what it holds beyond them.
-        UD-IQ2_XXS on one GPU (est202 runs/udiq2-off25-tp1, 8192 rows): the prompt step peaks in a dense layer at
+        UD-IQ2_XXS on one GPU (--expert-offload 0.25, 8192 rows): the prompt step peaks in a dense layer at
         1.46 GiB (two FP32 temporaries of 384 MiB), and the official checkpoint's fused FP8 kernel has no such
         temporaries (1.35 GiB on one GPU too)."""
         fc = cfg.text.family_config
@@ -569,7 +569,7 @@ class NemoChonkFamily(Family):
         and with mtp the MTP layer's router so, and the drafts' NVFP4 copy of the output head shard
         (nemochonk_mtp.draft_head: half a byte per value, a scale byte per 8 values in the product's layout and 8 bytes
         per row; 0.45 GB on one GPU). The official checkpoint on one GPU, --expert-offload 0.8: 22.06 GB of weights and
-        2.27 GB of MTP drafter measured (close202 census), the estimate with these terms within 0.01 GB. A GGUF folder
+        2.27 GB of MTP drafter measured, the estimate with these terms within 0.01 GB. A GGUF folder
         with a separate MTP file: the head copy is in that file's count (gguf_mtp_bytes, MTP_GGUF_GROWTH); with the
         MTP layer inside the model file (DwarfStar's mistral5 files) it counts here."""
         from ..memory import VOCAB_ALIGN, balanced
@@ -617,8 +617,7 @@ class NemoChonkFamily(Family):
 
 ONE_GPU_GRAPHS = 64 << 20
 """The CUDA graphs of Mistral 5 Nano on one GPU beyond those on 2 to 4: starts on one GPU measured 0.463 GiB (official
-checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB (est202
-and loose202 runs)."""
+checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB."""
 MTP_GGUF_GROWTH = 1.215
 """The MTP drafter of ggml-org's MXFP4 GGUF build takes 2.27 GB on one GPU (probe), its nextn block 1.87 GB in the
 count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter

@@ -111,10 +111,10 @@ def test_the_guided_api_answers_for_a_model_of_the_scan(cache, tmp_path, monkeyp
 
 
 def test_guided_takes_the_share_of_experts_in_host_memory_that_the_models_page_shows(cache, monkeypatch):
-    """review202 Panel 8: a GPU count that holds the model only with experts in host memory ("ram" on the Models page)
-    gets the same share in Guided (planner.offload_share, one rule for both pages), so "Start with this" lands on a
-    plan that starts; the 8-bit GGUF products stay off with it (the engine needs the exact products). A count that
-    holds the model without it gets no share."""
+    """A GPU count that holds the model only with experts in host memory ("ram" on the Models page) gets the same share
+    in Guided (planner.offload_share, one rule for both pages), so "Start with this" lands on a plan that starts; the
+    8-bit GGUF products stay off with it (the engine needs the exact products). A count that holds the model without it
+    gets no share."""
     from seventy.panel import planner
 
     cpm = skeleton(MINICPM5, cache)

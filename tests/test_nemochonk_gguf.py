@@ -384,9 +384,11 @@ UD_REPO = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 
 
 def _ud_files() -> dict[str, Path]:
-    """unsloth's Nano GGUF files on disk by repository path (SEVENTY_TEST_NANO_UD_FILES: their folder), the ones
-    there."""
-    folder = Path(os.environ.get("SEVENTY_TEST_NANO_UD_FILES", "/mnt/lab-store/v200/" + UD_REPO.replace("/", "--")))
+    """unsloth's Nano GGUF files on disk by repository path: the ones in the folder SEVENTY_TEST_NANO_UD_FILES
+    (none without it)."""
+    if not os.environ.get("SEVENTY_TEST_NANO_UD_FILES"):
+        return {}
+    folder = Path(os.environ["SEVENTY_TEST_NANO_UD_FILES"])
     names = ["NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
              "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "mmproj-BF16.gguf"]
     return {n: folder / n for n in names if (folder / n).is_file()}
@@ -405,9 +407,11 @@ def test_the_panel_check_accepts_the_requantized_builds(monkeypatch, variant):
 
     from seventy.panel import models
 
+    if not os.environ.get("SEVENTY_TEST_NANO_UD_FILES"):
+        pytest.skip(f"set SEVENTY_TEST_NANO_UD_FILES to a folder with unsloth's Nano GGUF files ({UD_REPO})")
     files = _ud_files()
     if len(files) < 4:
-        pytest.skip(f"needs unsloth's Nano GGUF files (set SEVENTY_TEST_NANO_UD_FILES); found {sorted(files)}")
+        pytest.skip(f"SEVENTY_TEST_NANO_UD_FILES does not hold the 4 files of {UD_REPO}; found {sorted(files)}")
     try:
         snap = Path(snapshot_download(NANO_REPO, local_files_only=True))
     except Exception:

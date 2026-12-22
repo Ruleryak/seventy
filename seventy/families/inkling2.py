@@ -292,7 +292,7 @@ class Inkling2Family(Family):
     0.4 GiB (0.9) to 0.8 GiB (0.5) more GPU memory on 1 GPU (memory.loop_pool_bytes)."""
     graph_reserve = 192 << 20
     """Family.graph_reserve: Inkling 2 Mini's CUDA graphs took 0.145 to 0.174 GiB in starts on 1 and 2 GPUs with and
-    without the DFlash2 drafter (loose202 and est202 runs)."""
+    without the DFlash2 drafter."""
     mtp_tokens = 2
     """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, 1 stream,
     temperature 1: 2 drafts 85.4 tokens per second, 7 drafts 66.0, no drafter 71.4 (the later drafts are seldom

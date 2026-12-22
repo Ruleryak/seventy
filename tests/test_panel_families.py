@@ -276,10 +276,10 @@ def test_plans_of_the_new_families(cache, tmp_path):
 def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
     """The MXFP4 routed experts of Nano's checkpoint (layers.N.experts.E.*, Mistral's names) can stay in host memory:
     the model check offers it, the estimate moves the offloaded share of the experts off the GPUs (47.9 GB of experts:
-    the MTP layer's 1.7 GB stay on the GPU, as in ggml-org's MXFP4 build), the plan takes
-    it, and the Models page offers 2 GPUs with a share of the experts in host memory. Each layer keeps 16 expert cache
-    slots (Family.expert_pool): on 3 GPUs decode was 16 to 37 % faster than with 8 at a quarter and a half of the
-    experts in host memory, with the same tokens (est202 runs pool-nano3-*)."""
+    the MTP layer's 1.7 GB stay on the GPU, as in ggml-org's MXFP4 build), the plan takes it, and the Models page offers
+    2 GPUs with a share of the experts in host memory. Each layer keeps 16 expert cache slots (Family.expert_pool): on 3
+    GPUs decode was 16 to 37 % faster than with 8 at a quarter and a half of the experts in host memory, with the same
+    tokens."""
     nano = skeleton(NANO, cache)
     cfg = load_config(nano)
     assert memory.expert_pool(cfg) == families.of(cfg).expert_pool == 16
@@ -475,12 +475,11 @@ def inkling_gguf(cache: Path, folder: Path, down: dict[int, str]) -> dict[str, i
 def test_inkling_gguf_experts_in_blocks_leave_the_gpu_and_fit_a_16_gb_gpu(cache, tmp_path, monkeypatch):
     """Inkling 2 GGUF experts in K-quant and other block types move to host memory with --expert-offload, as the loader
     moves them (families.inkling2.gguf_expert_offloads): the estimate keeps none of their layers on the GPU,
-    lmstudio-community's Q4_K_M layout starts on one 16 GB GPU with a half and 0.9 of the experts in host memory
-    (seventy 2.0.2 refused both and told to use --expert-offload), and the check of host memory sees the experts
-    there (Q8_0 rows padded to 16 bytes, as the loader pins them). The two prefill banks are as large as the largest
-    layer's host arrays (moe.PrefillStage; Q8_0 rows padded to 16 bytes, as the GPU keeps them), not the average
-    layer's, with the pointer tables of each layer (under a MiB). A layer with float experts (FP16 on the GPU) keeps
-    them, with no prefill bank and no extra loop slots."""
+    lmstudio-community's Q4_K_M layout starts on one 16 GB GPU with a half and 0.9 of the experts in host memory, and
+    the check of host memory sees the experts there (Q8_0 rows padded to 16 bytes, as the loader pins them). The two
+    prefill banks are as large as the largest layer's host arrays (moe.PrefillStage; Q8_0 rows padded to 16 bytes, as
+    the GPU keeps them), not the average layer's, with the pointer tables of each layer (under a MiB). A layer with
+    float experts (FP16 on the GPU) keeps them, with no prefill bank and no extra loop slots."""
     from types import SimpleNamespace
 
     import torch
@@ -606,7 +605,7 @@ def test_the_inkling_estimate_keeps_its_measured_prompt_step():
 def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
     """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter holds what the engine
     measured: GGUF Q4_K_M and Q8_0 on 16 GB V100s (the tiled GGUF expert kernel keeps a buffer per token and expert),
-    BF16 on 16 GB and 32 GB V100s (engine logs of boxP and of the 12-19 starts), within 0.1 GiB below and 0.3 GiB
+    BF16 on 16 GB and 32 GB V100s (engine logs), within 0.1 GiB below and 0.3 GiB
     above."""
     cfg = load_config(snapshot(MINICPM5))
     reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf) / 2**30
@@ -621,15 +620,15 @@ def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
     ("qwen4-35b-a3b", False, True, 2, 1_782_098_432, 2_465_769_984),
     ("qwen4-35b-a3b", False, True, 4, 1_496_852_992, 2_182_621_696)])
 def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, prompt, reserve):
-    """Before a first start, the activation reserve of Qwen4-35B-A3B holds what engine starts measured, and at most
-    0.1 GiB more: on one GPU (est202, 12-21; loose202's starts measured the same prompt steps) RadixArk's NVFP4 build
-    with its DFlash2 drafter peaks in the first Gated DeltaNet layer (Family.layer_peak_bytes: within 1 % of the
-    measured prompt step), and unsloth's UD-Q4_K_XL build with the MTP layer in the MTP layer's GGUF experts
-    (memory.moe_gguf_pair_bytes: 512 + 128 + 64 MiB, as the allocations show); on 2 and 4 GPUs (close202) both peak
-    in the n-gram embedding layer (qwen.ple_layer_peak_bytes: within 1 % of rank 0's peak), and the CUDA graphs take
-    less (Family.graph_bytes). Before close202 the estimate on 2 and 4 GPUs was 0.3 GiB short (NVFP4: 2.03 GiB for
-    2.36 and 2.05 measured). With experts in host memory, 16 expert cache slots per layer (Family.expert_pool): both
-    builds decoded 5 to 21 % faster than with 8 at 0.5 on one GPU, with the same tokens (est202 runs pool-qwen4*)."""
+    """Before a first start, the activation reserve of Qwen4-35B-A3B holds what engine starts measured, and at most 0.1
+    GiB more: on one GPU (two series of starts measured the same prompt steps) RadixArk's NVFP4 build with its DFlash2
+    drafter peaks in the first Gated DeltaNet layer (Family.layer_peak_bytes: within 1 % of the measured prompt step),
+    and unsloth's UD-Q4_K_XL build with the MTP layer in the MTP layer's GGUF experts (memory.moe_gguf_pair_bytes: 512 +
+    128 + 64 MiB, as the allocations show); on 2 and 4 GPUs both peak in the n-gram embedding layer
+    (qwen.ple_layer_peak_bytes: within 1 % of rank 0's peak), and the CUDA graphs take less (Family.graph_bytes).
+    Before, the estimate on 2 and 4 GPUs was 0.3 GiB short (NVFP4: 2.03 GiB for 2.36 and 2.05 measured). With experts in
+    host memory, 16 expert cache slots per layer (Family.expert_pool): both builds decoded 5 to 21 % faster than with 8
+    at 0.5 on one GPU, with the same tokens."""
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
     assert memory.expert_pool(cfg) == 16
@@ -647,9 +646,9 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, p
 def test_qwen_models_keep_the_expert_slots_that_were_measured(key, slots, monkeypatch):
     """With experts in host memory, the Qwen models that route the top 8 of 256 experts keep 16 GPU slots per layer
     (Family.model_expert_pool): Qwen3.6-35B-A3B (unsloth's UD-Q4_K_XL, one GPU, --expert-offload 0.5, no drafter)
-    decoded 41.1 / 42.9 / 50.5 tok/s at 1 / 4 / 8 streams with 8 slots and 48.1 / 50.7 / 56.7 with 16, the same in
-    both rounds of 8 / 16 / 8 / 16, with the same tokens and log probabilities (close202 runs pool-q36-*); Qwen4-35B-A3B
-    as in est202. Flash-Next and its Coder build (top 10) keep 8: 16 is not measured for them."""
+    decoded 41.1 / 42.9 / 50.5 tok/s at 1 / 4 / 8 streams with 8 slots and 48.1 / 50.7 / 56.7 with 16, the same in both
+    rounds of 8 / 16 / 8 / 16, with the same tokens and log probabilities; Qwen4-35B-A3B as in QwenFamily.expert_pool.
+    Flash-Next and its Coder build (top 10) keep 8: 16 is not measured for them."""
     monkeypatch.delenv("SEVENTY_EXPERT_POOL", raising=False)
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
@@ -660,10 +659,10 @@ def test_qwen_models_keep_the_expert_slots_that_were_measured(key, slots, monkey
                                                (2, False, 2_438_700_544)])
 def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memory(tp, gguf, reserve):
     """Before a first start, Mistral 5 Nano's activation reserve with its MTP layer holds what engine starts with a
-    share of the experts in host memory measured (est202, 12-21): the official checkpoint on one GPU (0.8 in host
-    memory: CUDA graphs 0.463 GiB, ONE_GPU_GRAPHS more than on 2 to 4 GPUs) and on two (0.25), unsloth's UD-IQ2_XXS on
-    one GPU (0.25: the prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB), within 0.05 GiB
-    below and 0.2 GiB above. Before, the estimate was 2.30 GiB for each."""
+    share of the experts in host memory measured: the official checkpoint on one GPU (0.8 in host memory: CUDA graphs
+    0.463 GiB, ONE_GPU_GRAPHS more than on 2 to 4 GPUs) and on two (0.25), unsloth's UD-IQ2_XXS on one GPU (0.25: the
+    prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB), within 0.05 GiB below and 0.2 GiB
+    above. Before, the estimate was 2.30 GiB for each."""
     cfg = load_config(snapshot(NANO))
     estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf)
     assert reserve - 0.05 * 2**30 <= estimate <= reserve + 0.2 * 2**30
@@ -951,17 +950,16 @@ def test_a_first_plan_with_the_default_drafter_is_close_to_the_engine(model, dra
                                                                        tmp_path):
     """The first plan (no start, no probe: the estimate of the files) against the KV tokens of engine starts with the
     default drafter and the default settings on this machine (NVML: 32 GiB per GPU): at most 2 % more tokens than any
-    start, and at most 5 % fewer. Starts: Inkling 2 Mini with incoai's DFlash2 drafter on one GPU (loose202) and two
-    (est202); RadixArk's Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the MTP layer
-    inside its model file on 1, 2 and 4 GPUs (loose202, est202, close202); Mistral 5 Nano's checkpoint with its MTP
-    layer on one GPU with 80 % of the experts in host memory (est202). The weights count the formats that the engine
-    keeps in another size (memory.fp8_growth) and the family's copies (Family.weight_growth), the drafter counts as the
-    engine loads it (memory.drafter_gpu_bytes), and the reserve holds the measured prompt steps (Qwen4:
-    Family.layer_peak_bytes, memory.moe_gguf_pair_bytes) and the family's CUDA graphs (Family.graph_bytes). What stays
-    is the overhead guess (planner.OVERHEAD_GUESS_DRAFTER: starts measured 0.84 to 1.21 GiB on one GPU). GPU 0 of this
-    machine holds 0.12 GiB at idle with no process listed: its 1-GPU starts get 2 to 3 % fewer tokens (Qwen4 NVFP4
-    296,752, Nano 822,288, UD-IQ2_XXS 537,696; the 2- and 4-GPU starts include it). Before close202 the plans were
-    +7.5 % (Qwen4 NVFP4), +5.5 / +4.1 % (2 / 4 GPUs) and +14 % (Nano) from the engine."""
+    start, and at most 5 % fewer. Starts: Inkling 2 Mini with incoai's DFlash2 drafter on one and two GPUs; RadixArk's
+    Qwen4-35B-A3B NVFP4 with its DFlash2 drafter and unsloth's UD-Q4_K_XL with the MTP layer inside its model file on 1,
+    2 and 4 GPUs; Mistral 5 Nano's checkpoint with its MTP layer on one GPU with 80 % of the experts in host memory. The
+    weights count the formats that the engine keeps in another size (memory.fp8_growth) and the family's copies
+    (Family.weight_growth), the drafter counts as the engine loads it (memory.drafter_gpu_bytes), and the reserve holds
+    the measured prompt steps (Qwen4: Family.layer_peak_bytes, memory.moe_gguf_pair_bytes) and the family's CUDA graphs
+    (Family.graph_bytes). What stays is the overhead guess (planner.OVERHEAD_GUESS_DRAFTER: starts measured 0.84 to 1.21
+    GiB on one GPU). GPU 0 of this machine holds 0.12 GiB at idle with no process listed: its 1-GPU starts get 2 to 3 %
+    fewer tokens (Qwen4 NVFP4 296,752, Nano 822,288, UD-IQ2_XXS 537,696; the 2- and 4-GPU starts include it). Before,
+    the plans were +7.5 % (Qwen4 NVFP4), +5.5 / +4.1 % (2 / 4 GPUs) and +14 % (Nano) from the engine."""
     target = folder(model[1], model[0])
     draft = drafter if drafter == "mtp" else str(folder(drafter[1], drafter[0]))
     inv = fake_inventory(mem=34359738368)
@@ -1102,12 +1100,11 @@ def test_the_overhead_guess_counts_the_drafter_and_nanos_selection_workspace(cac
 
 
 def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cache, monkeypatch):
-    """review202 Panel 3, 4 and 7: the check gives the Start page the engine's own rules. YaRN: the family's reason
-    when the engine refuses it (Mistral 5 Nano, Inkling 2), else None. Experts of the MTP layer in 2 bits: only GGUF
-    mixture-of-experts models of the qwen family (moe.MoE requantizes the "mtp." layer; Nano's MTP layer is a
-    LatentMoE, Inkling's a dense drafter). CPU experts: the layers whose GGUF expert types the CPU path takes
-    (memory.cpu_expert_layers), and the plan refuses the switch when it takes none (memory.cpu_experts_type_problem,
-    the CLI's sentence)."""
+    """The check gives the Start page the engine's own rules. YaRN: the family's reason when the engine refuses it
+    (Mistral 5 Nano, Inkling 2), else None. Experts of the MTP layer in 2 bits: only GGUF mixture-of-experts models of
+    the qwen family (moe.MoE requantizes the "mtp." layer; Nano's MTP layer is a LatentMoE, Inkling's a dense drafter).
+    CPU experts: the layers whose GGUF expert types the CPU path takes (memory.cpu_expert_layers), and the plan refuses
+    the switch when it takes none (memory.cpu_experts_type_problem, the CLI's sentence)."""
     import types
 
     nano, inkling, cpm = skeleton(NANO, cache), skeleton(INKLING, cache), skeleton(MINICPM5, cache)

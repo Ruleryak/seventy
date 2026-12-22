@@ -7,7 +7,7 @@ start and keeps in ui_token in the home.
 
 Requests from other web sites (access_problem, always on, with or without the token): the panel answers only
 requests whose Host header is a name that no web site can point at it (host_allowed: an IP address, a name without
-a dot, a name of a local-network domain such as luna.local, the machine's host name or the listen address), so that
+a dot, a name of a local-network domain such as myhost.local, the machine's host name or the listen address), so that
 a web page cannot reach it through DNS rebinding. A POST, PUT, PATCH or DELETE request whose Origin header (or else
 Referer header) names another origin than the Host it reached gets 403, so that a web page cannot stop, restart or
 change the panel with a simple cross-site request. The panel's own page sends the same origin, at whatever address
@@ -65,7 +65,7 @@ WILDCARD_HOSTS = ("0.0.0.0", "::", "")
 """Listen addresses that take every address of the machine."""
 LOCAL_DOMAINS = ("localhost", "local", "lan", "internal", "localdomain", "home", "home.arpa")
 """Domains of names that only a local network resolves (mDNS, home routers, special-use names): no web site can
-point such a name at the panel, so host_allowed takes them (luna.local, luna.lan)."""
+point such a name at the panel, so host_allowed takes them (myhost.local, myhost.lan)."""
 CHANGING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 """HTTP methods of requests that change something: the panel refuses them from other web sites."""
 
@@ -92,8 +92,8 @@ def _host_name(header: str) -> str:
 
 def host_allowed(header: str, bound: str) -> bool:
     """Whether a request with Host header value header reaches the panel (listening on bound) by a name that no web
-    site can point at it (DNS rebinding): an IP address, a name without a dot (luna), a name in LOCAL_DOMAINS
-    (localhost, luna.local), the machine's host name or full name, or the listen address itself."""
+    site can point at it (DNS rebinding): an IP address, a name without a dot (myhost), a name in LOCAL_DOMAINS
+    (localhost, myhost.local), the machine's host name or full name, or the listen address itself."""
     name = _host_name(header).rstrip(".")
     if not name:
         return False
@@ -136,7 +136,7 @@ def access_problem(method: str, headers, bound: str) -> str | None:
 
 def normal_address(address: str) -> str:
     """A saved mirror address with its scheme: seventy 2.0.1 saved an address without http:// or https:// (for
-    example 192.168.0.2:8088), which the Settings page then refused at every save; such an address gets http://."""
+    example 198.51.100.7:8080), which the Settings page then refused at every save; such an address gets http://."""
     a = str(address or "").strip()
     return a if not a or "://" in a else "http://" + a
 

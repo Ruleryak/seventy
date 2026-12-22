@@ -205,9 +205,9 @@ def test_only_model_folders_of_an_added_folder_can_be_deleted(cache, tmp_path):
 
 
 def test_the_api_refuses_to_add_or_delete_folders_that_are_not_models(cache, tmp_path, monkeypatch):
-    """The attack of review202 Panel 1: POST /api/prefs with the home folder (or /, a system folder, a relative or
-    missing path) as an added folder gets 400 and changes nothing, so POST /api/models/remove of a folder in it
-    finds no added folder (409) and deletes nothing. A real model folder in a valid added folder is still deleted."""
+    """An attack: POST /api/prefs with the home folder (or /, a system folder, a relative or missing path) as an added
+    folder gets 400 and changes nothing, so POST /api/models/remove of a folder in it finds no added folder (409) and
+    deletes nothing. A real model folder in a valid added folder is still deleted."""
     from fastapi.testclient import TestClient
 
     from seventy.panel import app as panel
@@ -257,4 +257,4 @@ def test_a_folder_check_refuses_the_root_home_and_system_folders(cache, tmp_path
         got = models.check_folder(path)
         assert got["state"] == "system" and got["reasons"] and not got["models"], path
     assert models.check_folder(str(user / "models"))["state"] == "empty"
-    assert models.folder_refusal("/var/lib/models") is None and models.folder_refusal("/mnt/lab-store") is None
+    assert models.folder_refusal("/var/lib/models") is None and models.folder_refusal("/srv/models") is None

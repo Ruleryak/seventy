@@ -932,7 +932,7 @@ def expert_factor_bytes_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) ->
     per output row of each expert's projection), which the files do not hold (they keep one global scale per
     projection, or none), from (dtype, shape, bytes) of each tensor (name: tuple): the routed expert weights packed
     two values per U8 byte. They stay on the GPUs for the offloaded experts too: Qwen4-35B-A3B NVFP4 126 MB, Mistral 5
-    Nano 279 MB (est202 and close202 runs)."""
+    Nano 279 MB (measured)."""
     out = 0
     for name, (dtype, shape, _) in meta.items():
         if dtype == "U8" and len(shape) in (2, 3) and name.endswith(("weight", "weight_packed", "_proj")) and \

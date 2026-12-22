@@ -81,8 +81,8 @@ For a browser on another computer:
 ```
 
 Open the printed URL. Anyone who can reach the port can use the panel. Web pages of other sites cannot use it through
-your browser. Open the panel by the computer's IP address or host name (for example `luna`, `luna.local` or
-`luna.lan`): it answers other domain names with 403.
+your browser. Open the panel by the computer's IP address or host name (for example `myhost`, `myhost.local` or
+`myhost.lan`): it answers other domain names with 403.
 
 For advanced setups, such as a network that other people use, you can turn on a UI token with `--require-token`. Each
 API request then needs the token in the printed URL, so keep that URL secret. The panel token and the engine's API key

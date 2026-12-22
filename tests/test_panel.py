@@ -1116,9 +1116,9 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
 
 
 def test_the_panel_answers_its_own_names_and_refuses_rebound_names(tmp_path, monkeypatch, capsys):
-    """DNS rebinding (review202 Panel 2), always on and with no token: a request whose Host header is a name that a web
-    site controls gets 403 on every path (the page and the API); the names that the owner uses on the LAN pass, for a
-    panel on all addresses, on its LAN address and on loopback: the LAN IP, luna, luna.local, localhost, 127.0.0.1,
+    """DNS rebinding, always on and with no token: a request whose Host header is a name that a web site controls
+    gets 403 on every path (the page and the API); the names of the machine on the local network pass, for a panel
+    on all addresses, on its LAN address and on loopback: the LAN IP, myhost, myhost.local, localhost, 127.0.0.1,
     [::1] and the listen address. The token stays opt-in (--require-token), as in 2.0.1."""
     import socket
 
@@ -1129,12 +1129,12 @@ def test_the_panel_answers_its_own_names_and_refuses_rebound_names(tmp_path, mon
 
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
-    monkeypatch.setattr(socket, "gethostname", lambda: "luna")
-    monkeypatch.setattr(socket, "getfqdn", lambda *a: "luna")
-    own = ("192.168.0.114:8270", "luna:8270", "luna.local:8270", "luna.lan:8270", "localhost:8270", "127.0.0.1:8270",
-           "[::1]:8270", "app.localhost", "10.1.2.3", "testserver")
-    foreign = ("attacker.example:8270", "rebind.attacker.example", "192.168.0.114.nip.io:8270", "luna.example.com")
-    for bound in ("0.0.0.0", "192.168.0.114", "127.0.0.1", "panel.example.org"):
+    monkeypatch.setattr(socket, "gethostname", lambda: "myhost")
+    monkeypatch.setattr(socket, "getfqdn", lambda *a: "myhost")
+    own = ("192.0.2.10:8270", "myhost:8270", "myhost.local:8270", "myhost.lan:8270", "localhost:8270",
+           "127.0.0.1:8270", "[::1]:8270", "app.localhost", "198.51.100.23", "testserver")
+    foreign = ("attacker.example:8270", "rebind.attacker.example", "192.0.2.10.nip.io:8270", "myhost.example.com")
+    for bound in ("0.0.0.0", "192.0.2.10", "127.0.0.1", "panel.example.org"):
         app = panel.create_app(bound, tmp_path / bound.replace(".", "_"))
         assert app.state.need_token is False
         for host in own + ((bound + ":8270",) if bound[0].isalpha() else ()):
@@ -1155,10 +1155,10 @@ def test_the_panel_answers_its_own_names_and_refuses_rebound_names(tmp_path, mon
 
 
 def test_cross_site_requests_cannot_change_the_panel(tmp_path, monkeypatch):
-    """CSRF (review202 Panel 6): a POST whose Origin (or, without one, Referer) is another origin gets 403 and changes
-    nothing: the bodiless /api/stop, /api/restart and /api/totals/reset as simple text/plain requests, and
-    /api/prefs; with or without the token. The panel's own page (same origin, at whatever address it was opened: LAN
-    IP, luna, luna.local, localhost) and clients without either header pass."""
+    """CSRF: a POST whose Origin (or, without one, Referer) is another origin gets 403 and changes nothing: the
+    bodiless /api/stop, /api/restart and /api/totals/reset as simple text/plain requests, and /api/prefs; with or
+    without the token. The panel's own page (same origin, at whatever address it was opened: LAN IP, myhost,
+    myhost.local, localhost) and clients without either header pass."""
     from fastapi.testclient import TestClient
 
     from seventy.panel import app as panel
@@ -1187,24 +1187,23 @@ def test_cross_site_requests_cannot_change_the_panel(tmp_path, monkeypatch):
         assert c.post("/api/prefs", json={"instance_name": "lab"}, headers=own).json()["instance_name"] == "lab"
         assert calls == ["stop", "stop", "reset"]
     net = panel.create_app("0.0.0.0", tmp_path / "net", require_token=True)
-    with TestClient(net, base_url="http://192.168.0.114:8270") as c:
+    with TestClient(net, base_url="http://192.0.2.10:8270") as c:
         r = c.post(f"/api/stop?token={net.state.token}", headers={"Origin": "https://attacker.example"})
         assert r.status_code == 403
     lan = panel.create_app("0.0.0.0", tmp_path / "lan")
-    for host in ("192.168.0.114:8270", "luna:8270", "luna.local:8270", "localhost:8270"):
+    for host in ("192.0.2.10:8270", "myhost:8270", "myhost.local:8270", "localhost:8270"):
         c = TestClient(lan, base_url=f"http://{host}")
         assert c.post("/api/totals/reset", headers={"Origin": f"http://{host}", "Referer": f"http://{host}/#dashboard"}
                       ).status_code == 200, host
-        r = c.post("/api/totals/reset", headers={"Origin": "http://luna.local:9999" if "local:" not in host
-                                                  else "http://luna:8270"})
+        r = c.post("/api/totals/reset", headers={"Origin": "http://myhost.local:9999" if "local:" not in host
+                                                  else "http://myhost:8270"})
         assert r.status_code == 403, host
 
 
 def test_the_api_key_stays_out_of_last_good_json(tmp_path):
-    """review202 Panel 11: the last good settings keep the engine's API key in the file api_key (mode 0600, as
-    ui_token), not in last_good.json, and a restart reads it from there; a start without a key removes the file; a
-    last_good.json of 2.0.1 with the key in it moves the key to api_key when it is read. The page's note says where
-    the key is."""
+    """The last good settings keep the engine's API key in the file api_key (mode 0600, as ui_token), not in
+    last_good.json, and a restart reads it from there; a start without a key removes the file; a last_good.json of
+    2.0.1 with the key in it moves the key to api_key when it is read. The page's note says where the key is."""
     from dataclasses import asdict
 
     sup = Supervisor(tmp_path)
@@ -1223,9 +1222,9 @@ def test_the_api_key_stays_out_of_last_good_json(tmp_path):
 
 
 def test_a_mirror_address_of_2_0_1_without_a_scheme_does_not_block_saving(tmp_path, monkeypatch):
-    """review202 Panel 13: an address that 2.0.1 saved without http:// gets http:// when the settings are read, so
-    every Settings save works again (with Hugging Face selected the address is not checked); a new custom address
-    without a scheme is still refused with the reason."""
+    """An address that 2.0.1 saved without http:// gets http:// when the settings are read, so every Settings save
+    works again (with Hugging Face selected the address is not checked); a new custom address without a scheme is
+    still refused with the reason."""
     from fastapi.testclient import TestClient
 
     from seventy.panel import app as panel
@@ -1235,17 +1234,17 @@ def test_a_mirror_address_of_2_0_1_without_a_scheme_does_not_block_saving(tmp_pa
     monkeypatch.delenv("HF_ENDPOINT", raising=False)
     home = tmp_path / "home"
     home.mkdir()
-    (home / "prefs.json").write_text(json.dumps({"hf_endpoint": "192.168.0.2:8088", "download_source": "huggingface"}))
-    save = {"instance_name": "lab", "download_source": "huggingface", "hf_endpoint": "192.168.0.2:8088",
+    (home / "prefs.json").write_text(json.dumps({"hf_endpoint": "198.51.100.7:8080", "download_source": "huggingface"}))
+    save = {"instance_name": "lab", "download_source": "huggingface", "hf_endpoint": "198.51.100.7:8080",
             "autostart": True, "auto_restart": True}
     with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
-        assert c.get("/api/prefs").json()["hf_endpoint"] == "http://192.168.0.2:8088"
+        assert c.get("/api/prefs").json()["hf_endpoint"] == "http://198.51.100.7:8080"
         r = c.post("/api/prefs", json=save)
         assert r.status_code == 200 and r.json()["instance_name"] == "lab"
-        r = c.post("/api/prefs", json={**save, "hf_endpoint": "http://192.168.0.2:8088", "download_source": "custom"})
+        r = c.post("/api/prefs", json={**save, "hf_endpoint": "http://198.51.100.7:8080", "download_source": "custom"})
         assert r.status_code == 200 and r.json()["download_source"] == "custom"
-        assert c.get("/api/state").json()["download_endpoint"] == "http://192.168.0.2:8088"
-        r = c.post("/api/prefs", json={**save, "hf_endpoint": "10.0.0.1:80", "download_source": "custom"})
+        assert c.get("/api/state").json()["download_endpoint"] == "http://198.51.100.7:8080"
+        r = c.post("/api/prefs", json={**save, "hf_endpoint": "203.0.113.1:80", "download_source": "custom"})
         assert r.status_code == 400 and "http://" in r.json()["detail"]
         assert c.post("/api/prefs", json={"autostart": "yes"}).status_code == 400
         assert c.post("/api/prefs", json={"ui_token": "x"}).status_code == 400
@@ -1271,14 +1270,13 @@ def run_rules(script: str) -> list:
 
 
 def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
-    """review202 Panel 4, 7, 9, 10, 11: no field of the Start page hides itself (each one is always shown, disabled
-    with the reason when it does not apply): Draft tokens per step, Experts of the MTP layer (Qwen GGUF MoE only),
-    the n-gram table, the expert profile (pills, no empty-box rule), the sliders of "Set by hand" and of the sampling
-    values, the API key row and the served name; YaRN is off with the family's reason, the 8-bit GGUF products with
-    experts in host memory; the API key pill selects at once (the key is made in the page); the template options are
-    pills. A note that changes with a click keeps the room of its longest text (alts), a disabled field keeps the room
-    of its Guided tag, and the overrides row has one height, so no click moves the page (panelfix2
-    scripts/start_shift.js measures it in Chromium)."""
+    """No field of the Start page hides itself (each one is always shown, disabled with the reason when it does not
+    apply): Draft tokens per step, Experts of the MTP layer (Qwen GGUF MoE only), the n-gram table, the expert profile
+    (pills, no empty-box rule), the sliders of "Set by hand" and of the sampling values, the API key row and the served
+    name; YaRN is off with the family's reason, the 8-bit GGUF products with experts in host memory; the API key pill
+    selects at once (the key is made in the page); the template options are pills. A note that changes with a click
+    keeps the room of its longest text (alts), a disabled field keeps the room of its Guided tag, and the overrides row
+    has one height, so no click moves the page."""
     import re
 
     js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()

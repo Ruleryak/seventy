@@ -19,7 +19,7 @@ GDN_CHUNK = 64
 """Rows per chunk of the chunked gated delta rule in a prompt step (ops.gdn_prefill.CHUNK)."""
 STEP_ROW_BYTES = 640
 """Bytes per row of a prompt step's small buffers beside the layer's tensors: the rotary cos and sin tables
-(kernels.rope_cos_sin, 1 MiB at 8192 rows) and the rest that the peaks of close202's starts on 2 and 4 GPUs held
+(kernels.rope_cos_sin, 1 MiB at 8192 rows) and the rest that the peaks of measured starts on 2 and 4 GPUs held
 (3.7 MB at 8192 rows)."""
 
 
@@ -36,7 +36,7 @@ class QwenFamily(Family):
     256 experts (Qwen4-35B-A3B, Qwen3.6-35B-A3B; model_expert_pool). Qwen4-35B-A3B on one GPU with --expert-offload
     0.5, decode at 1 / 4 / 8 streams, 8 -> 16 slots: RadixArk's NVFP4 37.5 / 43.8 / 52.3 -> 44.3 / 53.1 / 59.8
     tok/s, unsloth's UD-Q4_K_XL 38.6 / 37.3 / 44.0 -> 43.2 / 40.9 / 46.1; Qwen3.6-35B-A3B UD-Q4_K_XL (unsloth) 41.1 /
-    42.9 / 50.5 -> 48.1 / 50.7 / 56.7 (close202, two rounds each); the same tokens and log probabilities. The slots
+    42.9 / 50.5 -> 48.1 / 50.7 / 56.7 (two rounds each); the same tokens and log probabilities. The slots
     come out of the experts that stay on the GPU: the same GPU memory."""
     gguf_fp16_names = ("hc_",)
     """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16
@@ -298,7 +298,7 @@ class QwenFamily(Family):
         drafter (its blocks of 8 rows per stream; Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2: 0.217 and 0.236 GiB),
         else an eighth (the MTP layer's 4 rows per stream or none; UD-Q4_K_XL with MTP: 0.115 GiB); on tp GPUs half
         of it plus half over tp (the head's logits split over the GPUs), the most that starts on 2 and 4 GPUs took
-        (close202 runs: NVFP4 with DFlash2 0.14 and 0.10 GiB, UD-Q4_K_XL with MTP 0.074 and 0.076 GiB)."""
+        (NVFP4 with DFlash2 0.14 and 0.10 GiB, UD-Q4_K_XL with MTP 0.074 and 0.076 GiB)."""
         one = self.graph_reserve if captures else self.graph_reserve // 2
         return one // 2 + one // (2 * tp)
 
@@ -308,7 +308,7 @@ class QwenFamily(Family):
         gate rows of all query heads of the GPU's KV heads with fewer KV heads than GPUs (split.max_head_split); and for
         Qwen4-Exp models each attention layer's indexer projection and its FP16 copy (qwen4_exp.QSAIndexer.proj16),
         the hyper-connections (packed with their injection rows padded to 8) and the n-gram embedding's key and value
-        projections; with mtp the MTP layer's too. Qwen4-35B-A3B NVFP4, rank 0 of 1 / 2 / 4 GPUs (close202 census):
+        projections; with mtp the MTP layer's too. Qwen4-35B-A3B NVFP4, rank 0 of 1 / 2 / 4 GPUs, measured:
         24.877 / 12.884 / 6.983 GB of weights, the estimate with these terms within 0.3 %."""
         from ..split import max_head_split
 
@@ -367,7 +367,7 @@ def ple_layer_peak_bytes(cfg, rows: int, tp: int) -> int:
     the hidden size (the gathered block input), the FP32 embeddings and values, the FP16 n-gram embedding and the
     GPU's part of it; for its S rows the FP32 query, streams, key rows and output streams, and the FP16 block input;
     the step's small buffers (STEP_ROW_BYTES a row). Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 drafter at 8192 rows
-    (rank 0, the allocations of _gpu_call, grouped_rms_norm, ple_conv and _forward_sp, close202 runs): 1.782 GB on 2
+    (rank 0, the allocations of _gpu_call, grouped_rms_norm, ple_conv and _forward_sp, measured): 1.782 GB on 2
     GPUs and 1.497 GB on 4 (this model: 1.783 and 1.498 GB)."""
     t, e = cfg.text, cfg.text.exp
     width, hidden, embed = t.hidden_size * e.hc_count, t.hidden_size, e.ple_embed_dim

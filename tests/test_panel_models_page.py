@@ -308,9 +308,9 @@ DRAFTER_STARTS = {
     ("minicpm5-15b-q4", 1): 543_435_776, ("minicpm5-2b-q8", 1): 438_455_296,
 }
 """The drafter bytes on GPU 0 of engine starts with the default drafter (Engine.memory "drafter"), by (catalog key of
-the target build, GPUs): loose202's, quant-audit's and est202's starts of 2026-12-21 (incoai's Inkling DFlash2 with
-the official build on one and two GPUs, RadixArk's Qwen4 DFlash2 with its NVFP4 build: both with the FP8 copy of the
-target's FP16 head; openbmb's DSpark drafters with GGUF builds, whose heads stay in their GGUF blocks)."""
+the target build, GPUs): starts of 2026-12-21 (incoai's Inkling DFlash2 with the official build on one and two GPUs,
+RadixArk's Qwen4 DFlash2 with its NVFP4 build: both with the FP8 copy of the target's FP16 head; openbmb's DSpark
+drafters with GGUF builds, whose heads stay in their GGUF blocks)."""
 
 
 def test_the_drafter_takes_the_bytes_that_engine_starts_measured():
@@ -341,23 +341,22 @@ ENGINE_STARTS = {
     ("minicpm5-15b-q4", 1, 0.0): 1_368_880, ("minicpm5-2b-q8", 1, 0.0): 1_270_864,
     ("qwen4-35b-a3b-nvfp4", 1, 0.0): 306_432, ("qwen4-35b-a3b", 1, 0.0): 309_568,
 }
-"""KV tokens per GPU of engine starts on this machine (4 x V100-SXM2 32 GB, NVLink) with the default settings and
-the default drafter (Mistral 5 Nano: MTP; Inkling 2 Mini: incoai's DFlash2; MiniCPM5: openbmb's DSpark), by
-(catalog key, GPUs, share of experts in host memory): loose202's starts of 2026-12-21 (Nano official 3 and 4 GPUs,
-the GGUF MXFP4 build on 2 GPUs and UD-IQ2_XXS on 1 GPU with a quarter of the experts in host memory, Inkling's
-official and UD-Q4_K_XL builds, MiniCPM5's Q4_K_M, RadixArk's Qwen4 NVFP4 with its DFlash2 drafter and unsloth's
-Qwen4 UD-Q4_K_XL with its MTP file on 1 GPU),
-nano-gguf2's (the GGUF builds on 2 to 4 GPUs) and quant-audit's (MiniCPM5-2B)."""
+"""KV tokens per GPU of engine starts on this machine (4 x V100-SXM2 32 GB, NVLink) with the default settings and the
+default drafter (Mistral 5 Nano: MTP; Inkling 2 Mini: incoai's DFlash2; MiniCPM5: openbmb's DSpark), by (catalog key,
+GPUs, share of experts in host memory): starts of 2026-12-21 (Nano official 3 and 4 GPUs, the GGUF MXFP4 build on 2 GPUs
+and UD-IQ2_XXS on 1 GPU with a quarter of the experts in host memory, Inkling's official and UD-Q4_K_XL builds,
+MiniCPM5's Q4_K_M, RadixArk's Qwen4 NVFP4 with its DFlash2 drafter and unsloth's Qwen4 UD-Q4_K_XL with its MTP file on
+1 GPU; the GGUF builds on 2 to 4 GPUs; and MiniCPM5-2B)."""
 
 
 def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     """A recommended build with routed_size that four 16 GB V100s do not hold without offload is "ram" with the first
-    share that fits, counting the MTP drafter (the default drafter of Mistral 5 Nano). Engine starts with MTP: boxP
-    (4 x 16 GB) official 0.25 left 7,504 KV tokens, 0.5 gave 500,816; GGUF MXFP4 refused without offload, 0.25 gave
+    share that fits, counting the MTP drafter (the default drafter of Mistral 5 Nano). Engine starts with MTP on
+    4 x 16 GB: official 0.25 left 7,504 KV tokens, 0.5 gave 500,816; GGUF MXFP4 refused without offload, 0.25 gave
     150,016. On this machine (4 x 32 GB, NVLink) the catalog is within 10 % below to 5 % above the engine starts
     (ENGINE_STARTS); a tight row (one GPU nearly full) within 25 % below and 6 % above, about 0.5 GB of a 32 GB GPU
-    (Inkling 2 Mini's official build with DFlash2: 19 % below; Qwen4 NVFP4 with DFlash2: 5.5 % above, its reserve
-    is 0.23 GB more than the estimate). A build without routed_size stays "no"."""
+    (Inkling 2 Mini's official build with DFlash2: 19 % below; Qwen4 NVFP4 with DFlash2: 5.5 % above, its reserve is
+    0.23 GB more than the estimate). A build without routed_size stays "no"."""
     gpu16, gpu32 = 17179869184, 34359738368
     nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
@@ -764,9 +763,9 @@ def test_a_nano_gguf_build_without_an_mtp_layer_takes_ggml_orgs_mtp_file(monkeyp
 
 
 def test_a_second_variant_of_a_gguf_repository_waits_for_the_first_and_then_runs(tmp_path, monkeypatch):
-    """review202 Panel 5: a download of another variant of a repository that downloads now is queued (state
-    "queued", after: the running one) instead of dropped, and runs when the first ends (also when it fails); the
-    same variant again is the same download; another repository runs at once."""
+    """A download of another variant of a repository that downloads now is queued (state "queued", after: the running
+    one) instead of dropped, and runs when the first ends (also when it fails); the same variant again is the same
+    download; another repository runs at once."""
     import threading
 
     gate, ran = threading.Event(), []
@@ -801,8 +800,8 @@ def test_a_second_variant_of_a_gguf_repository_waits_for_the_first_and_then_runs
 
 
 def test_gguf_downloads_take_only_the_base_files_that_seventy_reads():
-    """review202 Panel 12: vocab.json and merges.txt are not downloaded with a GGUF variant; no code of seventy reads
-    them (the engine reads tokenizer.json or tekken.json)."""
+    """vocab.json and merges.txt are not downloaded with a GGUF variant; no code of seventy reads them (the engine
+    reads tokenizer.json or tekken.json)."""
     root = Path(models.__file__).parents[1]
     assert "vocab.json" not in models.GGUF_BASE_FILES and "merges.txt" not in models.GGUF_BASE_FILES
     assert {"tokenizer.json", "tokenizer_config.json", "tekken.json"} <= set(models.GGUF_BASE_FILES)

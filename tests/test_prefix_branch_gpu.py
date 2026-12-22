@@ -8,7 +8,7 @@ differ only after a near tie.
 The engine runs in this process (tensor parallel ranks as worker processes); the checks read rank 0. Each model needs
 its checkpoint in the Hugging Face cache (Qwen4: or SEVENTY_TEST_QWEN4_NVFP4 and SEVENTY_TEST_QWEN4_DFLASH2, folders)
 and the GPUs of its tensor-parallel size (CUDA_VISIBLE_DEVICES). Select one with -k, for example:
-wt.sh gpus 0,1,2,3 wt.sh test cachefix -q -s -m gpu tests/test_prefix_branch_gpu.py -k inkling
+CUDA_VISIBLE_DEVICES=0,1,2,3 python -m pytest -q -s -m gpu tests/test_prefix_branch_gpu.py -k inkling
 """
 
 import contextlib
