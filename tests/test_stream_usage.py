@@ -104,3 +104,43 @@ def test_without_continuous_usage_the_stream_is_unchanged(app_and_steps):
     assert {} not in deltas[:-1]
     only_flag = _chunks(client, {"continuous_usage_stats": True})
     assert all("usage" not in c for c in only_flag)
+
+
+def test_the_sweep_counts_the_tokens_of_this_server_exactly(app_and_steps):
+    import importlib.util
+    import socket
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+
+    import uvicorn
+
+    client, steps = app_and_steps
+    steps[:] = [[0], [1, 2, 3], [PARTIAL], [4, 5], [6]]
+    bench = Path(__file__).resolve().parents[1] / "bench"
+    spec = importlib.util.spec_from_file_location("sweep_server_under_test", bench / "sweep.py")
+    sweep = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(bench))
+    try:
+        spec.loader.exec_module(sweep)
+    finally:
+        sys.path.remove(str(bench))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(client.app, host="127.0.0.1", port=port, log_level="warning",
+                                          lifespan="off"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            time.sleep(0.05)
+        r = sweep.request(f"http://127.0.0.1:{port}", None, "stub", [{"role": "user", "content": "hi"}], 8, False)
+    finally:
+        server.should_exit = True
+        thread.join(10)
+    assert r["out"] == 8 and r["prompt"] == 3
+    assert [n for _, n in r["events"]] == [1, 4, 5, 7, 8]
