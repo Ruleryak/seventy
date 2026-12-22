@@ -1297,7 +1297,7 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
     for fid in ("mtp_tokens", "mtp_experts", "ngram_table", "expert_profile", "yarn_factor", "gguf_int8",
                 "chat_template_kwargs", "api_key", "served_model_name", "activation_reserve", "host_cache_gib"):
         block = re.search(rf'\{{ id: "{fid}".*?\n  \}} \}},', fields, re.S).group(0)
-        assert "disabled" in block, fid
+        assert "disabled" in block or "{ na: !" in block, fid
         assert "return [ctl];" not in block and "if (!on) return" not in block and "if (!custom) return" not in block
         assert "hand ? sliderEl" not in block and '"hand" ? sliderEl' not in block, fid
     assert "Leave the box clear" not in js and "Empty uses" not in js and "TIPS.pixels[2]" not in js

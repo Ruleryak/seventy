@@ -199,7 +199,7 @@ function mtpTokensBlock(s, d) {
    GGUF mixture-of-experts models of the Qwen family, details.mtp_experts_q2). */
 function mtpExpertsBlock(s, d) {
   if (!(d.weights === "gguf" && d.moe)) return "Only GGUF mixture-of-experts models have this option.";
-  if (!d.mtp_experts_q2) return `The ${d.mtp_name || "MTP layer"} of ${d.family_name || "this model"} keeps its experts as stored: only the MTP layer of Qwen GGUF models can take 2-bit experts.`;
+  if (!d.mtp_experts_q2) return `Only the MTP layer of Qwen GGUF models can take 2-bit experts; the ${d.mtp_name || "MTP layer"} of ${d.family_name || "this model"} loads as stored.`;
   if (!d.mtp) return "This model has no MTP layer.";
   if (s.draft_model !== "mtp") return "On with the MTP layer as drafter (above).";
   return null;

@@ -241,6 +241,12 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         errors.append("the model has no MTP layer; choose another drafter or none")
     if mtp and s.mtp_tokens is not None and not 1 <= s.mtp_tokens <= 7:
         errors.append("the MTP drafter drafts 1 to 7 tokens per step")
+    if mtp and s.mtp_experts == "q2_0":
+        from .models import MTP_Q2_FAMILIES
+
+        if not (is_gguf_folder(s.model) and t.is_moe and families.of(cfg).name in MTP_Q2_FAMILIES):
+            warnings.append("2-bit experts of the MTP layer apply to Qwen GGUF mixture-of-experts models only; this "
+                            "model's MTP layer loads as stored")
     if s.reasoning_effort:
         efforts = (families.of(cfg).panel_details(cfg).get("efforts") or {}).get("values") or ()
         if s.reasoning_effort not in efforts:

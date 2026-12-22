@@ -949,6 +949,8 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
              if 'MoE(t, ckpt, "mtp.' in f.read_text()}
     assert built == {"mtp.py"}
     assert n["cpu_expert_layers"] is None
+    q2 = planner.plan(Settings(model=str(inkling), gpus=[0], draft_model="mtp", mtp_experts="q2_0"), fake_inventory())
+    assert any("Qwen GGUF" in w for w in q2["warnings"])
     layers = types.SimpleNamespace(cpu=frozenset({1, 2}), moe=frozenset({1, 2, 3}), refused=("Q4_K",))
     monkeypatch.setattr(models, "can_cpu_experts", lambda cfg, path: True)
     monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: layers, raising=False)
