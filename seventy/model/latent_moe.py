@@ -38,7 +38,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from .. import mxfp4
+from .. import memory, mxfp4
 from ..ops import cpu_experts, kernels, latent_moe
 from ..parallel import MLP_ALIGN, Parallel
 from ..split import balanced
@@ -247,8 +247,8 @@ _NOTED_KINDS: set[tuple[str, ...]] = set()
 
 
 def _note_gpu_layout(kinds: tuple[str, ...]) -> None:
-    """Say once per pair of types that --expert-compute cpu leaves experts of these GGUF types to the GPU path (the
-    exact GPU kernel reads them as tiles or planes, so the CPU cannot share their host copy)."""
+    """Say once per pair of types that --expert-compute cpu leaves experts of these GGUF types to the GPU path
+    (memory.cpu_expert_types_ok)."""
     if kinds not in _NOTED_KINDS:
         _NOTED_KINDS.add(kinds)
         print(f"seventy: --expert-compute cpu: the {'/'.join(kinds)} experts stay on the GPU path (the GPU reads "
@@ -425,9 +425,10 @@ class LatentMoE(moe.MoE):
         torch.cuda.empty_cache()
 
     def _cpu_layout(self, raws: dict) -> bool:
-        """Whether the CPU kernels have both GGUF types and the GPU kernels read the experts as stored (not as tiles
-        or planes), so that the GPU can read the CPU store in prefill steps."""
-        return all(cpu_experts.has_type(kind) and self.gguf[proj][1] == kind for proj, (_, kind, _) in raws.items())
+        """Whether the CPU computes this layer's experts (memory.cpu_expert_types_ok of their GGUF types, the rule
+        that the panel's plan also follows): types of the CPU kernels that the GPU kernels read as stored, so that the
+        GPU can read the CPU store in prefill steps."""
+        return memory.cpu_expert_types_ok(*(kind for _, kind, _ in raws.values()))
 
     def _offload_gguf_cpu(self, hosted: int, raws: dict) -> None:
         """Expert offload with the experts in host memory computed on the CPU in decode steps (--expert-compute cpu):

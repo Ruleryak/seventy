@@ -10,6 +10,10 @@ ignore SIGINT, so all ranks tear down together); SIGKILL to the whole process se
 A crash is an exit nobody asked for, or 8 failed health checks in a row once ready. The supervisor then writes a
 report (settings, exit code, the end of the log, GPU readings) and, when automatic restart is on, starts again
 with the last settings that reached ready: at most 3 times in 10 minutes.
+
+The last settings that reached ready are in last_good.json, without the engine's API key: the key of those settings
+is in the file api_key (mode 0600, as the panel's ui_token), so that a restart after a crash or at the panel's start
+uses it. A last_good.json of 2.0.1 with the key in it moves the key to api_key when it is read.
 """
 
 from __future__ import annotations
@@ -206,11 +210,38 @@ class Supervisor:
     def last_good_file(self) -> Path:
         return self.home / "last_good.json"
 
+    @property
+    def key_file(self) -> Path:
+        """The API key of the last good settings (mode 0600), or no file when they have none."""
+        return self.home / "api_key"
+
     def last_good(self) -> Settings | None:
+        """The last settings that reached ready, with their API key from key_file (a key that a 2.0.1 last_good.json
+        holds moves to key_file first)."""
         try:
-            return Settings.from_dict(json.loads(self.last_good_file.read_text()))
-        except (OSError, ValueError, TypeError):
+            raw = json.loads(self.last_good_file.read_text())
+            if raw.get("api_key"):
+                self._save_good(Settings.from_dict(raw))
+                raw = json.loads(self.last_good_file.read_text())
+            s = Settings.from_dict(raw)
+        except (OSError, ValueError, TypeError, AttributeError):
             return None
+        try:
+            s.api_key = self.key_file.read_text().strip() or None
+        except OSError:
+            s.api_key = None
+        return s
+
+    def _save_good(self, settings: Settings) -> None:
+        """Write settings as the last good settings: last_good.json without the API key, the key in key_file."""
+        if settings.api_key:
+            fd = os.open(self.key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(settings.api_key)
+            self.key_file.chmod(0o600)
+        else:
+            self.key_file.unlink(missing_ok=True)
+        self.last_good_file.write_text(json.dumps({**asdict(settings), "api_key": None}))
 
     def log_path(self) -> Path | None:
         return self.home / "runs" / self.status.run / "engine.log" if self.status.run else None
@@ -310,7 +341,7 @@ class Supervisor:
                         with self.lock:
                             self.status.state, self.status.stage = "ready", "ready"
                             self.status.ready_at, self.status.detail = time.time(), "serving"
-                        self.last_good_file.write_text(json.dumps(asdict(settings)))
+                        self._save_good(settings)
                 elif self.status.state == "ready":
                     failures += 1
                     if failures >= 8:

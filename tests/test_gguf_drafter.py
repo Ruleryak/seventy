@@ -354,10 +354,14 @@ def test_a_gguf_folder_with_mtp_safetensors_is_a_gguf_model_with_that_drafter(tm
 
 def _inkling_dspark_files():
     """(the Inkling 2 Mini snapshot with mtp.safetensors, the folder of SEVENTY_TEST_INKLING_DSPARK_GGUF with
-    unsloth's dspark-Inkling-2-Mini-BF16.gguf), or a skip."""
+    unsloth's dspark-Inkling-2-Mini-BF16.gguf), or a skip when the variable is not set (a failure when its folder
+    does not hold the file)."""
     folder = os.environ.get("SEVENTY_TEST_INKLING_DSPARK_GGUF")
-    if not folder or not (Path(folder) / "dspark-Inkling-2-Mini-BF16.gguf").is_file():
-        pytest.skip("set SEVENTY_TEST_INKLING_DSPARK_GGUF to a folder with dspark-Inkling-2-Mini-BF16.gguf")
+    if not folder:
+        pytest.skip("set SEVENTY_TEST_INKLING_DSPARK_GGUF to the folder of dspark-Inkling-2-Mini-BF16.gguf")
+    if not (Path(folder) / "dspark-Inkling-2-Mini-BF16.gguf").is_file():
+        pytest.fail(f"SEVENTY_TEST_INKLING_DSPARK_GGUF={folder} has no dspark-Inkling-2-Mini-BF16.gguf: set the folder "
+                    "that holds the file (the dspark folder of a download of unsloth/Inkling-2-Mini-GGUF)")
     try:
         from huggingface_hub import snapshot_download
 

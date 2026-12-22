@@ -75,11 +75,15 @@ def test_cpu_decode_counts_every_pick(monkeypatch):
     assert int(cpu.cache.uses.sum()) == 5 * SPEC.top_k
 
 
-def test_tiled_types_stay_on_the_gpu_path(monkeypatch, capsys):
-    t, ckpt = _layer({"w1": "Q4_K", "w2": "Q6_K"}, 22)
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q6_K"), ("Q3_K", "Q4_K"), ("IQ4_NL", "Q8_0")])
+def test_tiled_types_stay_on_the_gpu_path(kinds, monkeypatch, capsys):
+    """Layers with an expert type outside memory.CPU_EXPERT_TYPES (tiles, planes) stay on the GPU path, with its
+    expert_pool slots, as the plan counts them."""
+    t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 22)
     monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
     monkeypatch.setattr(lm, "_NOTED_KINDS", set())
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
-    assert layer.cpu is None and "Q4_K/Q6_K experts stay on the GPU path" in capsys.readouterr().out
+    assert layer.cpu is None and f"{kinds[0]}/{kinds[1]} experts stay on the GPU path" in capsys.readouterr().out
+    assert layer.gate_up.pool > 0
     r, f = (x.cuda() for x in _inputs(3, 7))
     _close(layer(r, f), _reference(t, ckpt, r.cpu(), f.cpu()))

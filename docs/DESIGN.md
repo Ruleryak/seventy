@@ -30,7 +30,9 @@ assume one architecture.
   glibc 2.28 or later, the same as PyTorch.
 - The CPU expert kernels (`csrc/cpu/`, C++ with POSIX threads, no CUDA) build into `libseventy_cpu.so` (AVX-512)
   and `libseventy_cpu_avx2.so` (AVX2, FMA, F16C, BMI2), beside `libseventy_kernels.so`; `seventy/ops/cpu_experts.py`
-  loads the one that the CPU's flags in `/proc/cpuinfo` allow.
+  loads the one that the CPU's flags in `/proc/cpuinfo` allow. Like it, they need glibc 2.28 or later (threads pin with
+  `sched_setaffinity`). The last install step of the wheel build, `cmake/glibc_check.cmake`, checks the glibc
+  symbols of every shipped library against the wheel tag.
 - The wheel pins PyTorch (`torch==2.10.0+cu129`) and each other dependency to the version that the release was
   tested with.
 - No Triton, no TileLang, no `torch.compile`. Decode and verify steps run as CUDA graphs. This removes compile
@@ -155,7 +157,8 @@ engine is stopped.
   NVLink).
 - Start page, Guided: five choices (model, GPU count, what it is for, speed or exactness, thinking) written as one
   sentence with a fixed frame (`start.js`). `POST /api/guided` (`seventy/panel/guided.py`) gives the settings of each
-  choice with its plan. One person chatting: 2 streams. Agents: the most of 8, 4 or 2 streams that leaves each one
+  choice with its plan. A GPU count that holds the model only with experts in host memory gets the share of the
+  Models page's row (`planner.offload_share`). One person chatting: 2 streams. Agents: the most of 8, 4 or 2 streams that leaves each one
   32,768 tokens. Many short jobs: the most of 32, 16, 8 or 4 streams with 8,192 tokens each, a 32,768-token context
   and an 8,192-token reply limit. Long documents: 16,384 prompt tokens per step. Exactness: the FP16 KV cache (when
   the family takes it); a balance: the INT8 KV cache; speed: also `--dense-q8` (`--gguf-int8` for GGUF). Thinking:
@@ -165,8 +168,8 @@ engine is stopped.
 - Start page, Advanced: the Guided profile in one line and the overrides as chips; every engine option in seven
   sections (Model and drafter, GPUs and memory, Conversations, Thinking, Sampling, Images and video, Access; the last
   four closed at first). A setting that Guided sets has a link back to Guided; a value that differs from Guided is an
-  override, with its Remove. The start keeps the Guided state (`guided` in the saved settings; the API key is never
-  saved).
+  override, with its Remove. The start keeps the Guided state (`guided` in the saved settings, without the API key).
+  A field that does not apply stays in its place, disabled, with the reason.
 - What you get: the room of each conversation at 1, 2, 4, 8, 16 and 32 streams (the plan of each count, `ladder` in
   `POST /api/plan`), the chosen count marked, the memory of one GPU, and Start (disabled while the plan has an error).
   With no model, Start says so, links to Models and offers the catalog's first model (`first` in `RECOMMENDED`).
@@ -226,8 +229,11 @@ engine is stopped.
   - Installed: Remove (`POST /api/models/remove-plan`, `POST /api/models/remove`, `seventy/panel/removal.py`). A
     Hugging Face cache repository goes whole through huggingface_hub (`scan_cache_dir().delete_revisions()`); a GGUF
     folder of the panel takes its own files and leaves files that other folders or models use; an added folder can
-    leave the list or be deleted. Refused while the running engine, the saved start settings or a download uses the
-    model or drafter. A GGUF folder that the panel made (`.seventy-source`) counts as installed in any added folder.
+    leave the list, and a model folder that the page lists in it (one level) can be deleted. Never deleted: an added
+    folder itself, a folder above one, a folder without a model, a link. Refused while the running engine, the saved
+    start settings or a download uses the model or drafter. A GGUF folder that the panel made (`.seventy-source`)
+    counts as installed in any added folder. The root, home and system folders cannot be added
+    (`models.folder_refusal`).
 - Hub requests: the panel makes no request to the Hub (or to the download endpoint) on its own. Page loads,
   Recommended, Installed, plans and Guided use local data only. Check, Search and Download are the only Hub requests;
   at most 2 run at a time (`HUB_REQUESTS`).
@@ -237,8 +243,14 @@ engine is stopped.
   checks. The panel kills what is left of the session, writes a report and, if allowed, starts the last good
   settings again (3 times in 10 minutes at most).
 - Access: with `--require-token`, every `/api/` request needs the UI token (`ui_token` in the home); the panel
-  prints the URL with the token. The engine's API key goes to the engine in its environment, never
-  on the command line.
+  prints the URL with the token. Always (with or without the token), the panel answers only requests whose Host
+  header is a name that no web site can point at it: an IP address, a name without a dot (`luna`), a name of a
+  local-network domain (`luna.local`, `luna.lan`, `localhost`), the host name or the listen address; so a page of
+  another site cannot reach it through DNS rebinding. A POST whose Origin (else Referer) header names another origin
+  than the Host it reached gets 403 (cross-site requests). The panel's own page sends its own origin, and clients
+  without a browser (curl, scripts) send neither header. The engine's API key goes to the engine in its
+  environment, never on the command line; the last good settings keep it in `api_key` in the home (mode 0600), not
+  in `last_good.json`.
 - Download source (Settings): Hugging Face (huggingface.co, also when `HF_ENDPOINT` is set) or a custom mirror at
   an http or https address (`prefs.json`: `download_source`, `hf_endpoint`). Settings of 1.10 and 2.0 have no
   `download_source`: a saved address or `HF_ENDPOINT` means the custom mirror. Checks, searches and downloads use it.
@@ -580,11 +592,16 @@ The planner and the engine use one memory model. Per GPU:
   IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K to Q6_K) to the FP32 weights of the exact GPU kernel and multiply them
   with the FP16 activations in FP32; the up product is rounded to FP16 before the squared ReLU where the GGUF kernel
   rounds it. Only the order of the FP32 sums differs from the GPU (layer test: relative difference below 1e-5). One
-  worker per physical core of each node (`SEVENTY_CPU_EXPERT_THREADS`), pinned; work items of one pick and one row
-  half, with stealing across nodes; idle workers back off to sleeps of 2 ms. The engine is not bound to the GPU's
+  worker per physical core of each of the first two NUMA nodes with CPUs (`cpu_experts.worker_plan`;
+  `SEVENTY_CPU_EXPERT_THREADS`, 1 or more), pinned; with one such node its cores make both halves and the memory gets
+  no policy. Work items of one pick and one row half, with stealing across nodes; idle workers back off to sleeps of
+  2 ms. The engine is not bound to the GPU's
   NUMA node in this mode: there its threads shared the workers' cores (6.1 ms per layer call instead of 1.2). MXFP4
-  layers of GGUF files use the exact GGUF kernels in this mode (one host copy); types that the GPU reads as tiles
-  or planes stay on the GPU path with a note. Expert use counts include the CPU's picks. One step of UD-IQ2_XXS on
+  layers of GGUF files use the exact GGUF kernels in this mode (one host copy). The rule of the CPU layers is
+  `memory.cpu_expert_types_ok` (`CPU_EXPERT_TYPES`: the CPU kernels' types that the GPU reads as stored); layers of
+  other types stay on the GPU path with a note and their `pool` slots. `memory.cpu_expert_layers` applies the rule to
+  the GGUF headers for the plan (`cpu_layers` of `offload_split` and `probe_weights`), the engine's host memory check
+  and the CLI, which refuses a build without CPU layers. Expert use counts include the CPU's picks. One step of UD-IQ2_XXS on
   the CPU above: 0.78 to 0.85 ms per layer for 10 picks (about 70 % of the 28 GB/s; the IQ grid decoding is
   compute-bound) and 0.36 to 0.40 ms of GPU work between calls. `SEVENTY_CPU_EXPERT_GPU_SHARE` (experimental) lets
   the GPU read a share of the host experts at the same time. Tests: `test_cpu_experts.py` (row kernels against FP64,

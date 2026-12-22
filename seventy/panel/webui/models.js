@@ -187,8 +187,14 @@ async function startDownload(key, body, btn) {
   finally { stop(); }
   await loadModelsPage(false);
 }
+/* What a queued download waits for: another download of the same repository, which runs first. */
+function queuedText(d) {
+  const ahead = MODELS.downloads.find((x) => x.id === d.after);
+  return `Queued: starts after ${ahead && ahead.gguf ? ahead.gguf.variant : "the download of this repository"}`;
+}
 function downloadAction(key, entry, size, body) {
   const d = downloadOf(entry.repo, entry.variant);
+  if (d && d.state === "queued" && d.after) return el("div", { class: "dl-progress" }, el("div", { class: "xsmall ink2", title: "One download of a repository runs at a time; this one waits for the other." }, queuedText(d)));
   if (d && ["queued", "running"].includes(d.state)) {
     const share = d.total ? Math.min(1, d.done / d.total) : 0;
     return el("div", { class: "dl-progress" }, el("div", { class: "xsmall ink2" }, d.total ? `${fmt.gb(d.done)} of ${fmt.gb(d.total)}` : "Starting…"),
@@ -356,9 +362,10 @@ function confirmRow(m, short) {
   const path = (x) => el("span", { class: "path" }, x);
   const what = p.kind === "cache" ? [el("p", {}, `Deletes the entry of ${p.repo} in the Hugging Face cache, with every file and snapshot in it (${p.revisions.length} revision${p.revisions.length > 1 ? "s" : ""}):`), path(p.delete[0])]
     : p.kind === "gguf" ? [el("p", {}, "Deletes the folder that the panel made for this GGUF build, and the files of its repository that no other model uses:"), path(p.delete[0])]
-      : [pillsEl([["list", "Remove from the list"], ["files", "Delete the files"]], MODELS.removeMode, (v) => { MODELS.removeMode = v; renderModels(); }, "What to remove"),
+      : [pillsEl([["list", "Remove from the list"], ["files", "Delete the files", p.delete_blocked ? cap(p.delete_blocked) + "." : null]], MODELS.removeMode, (v) => { MODELS.removeMode = v; renderModels(); }, "What to remove"),
         MODELS.removeMode === "list" ? el("p", {}, `seventy stops reading the folder `, path(p.unlist.folder), ` (${p.unlist.models} model${p.unlist.models === 1 ? "" : "s"}). The files stay where they are.`)
-          : el("p", {}, "Deletes the folder and everything in it: ", path(p.delete[0]), ". seventy did not make this folder, so check that nothing else needs it.")];
+          : el("p", {}, "Deletes the folder and everything in it: ", path(p.delete[0]), ". seventy did not make this folder, so check that nothing else needs it."),
+        p.delete_blocked ? el("p", { class: "small muted" }, `Delete the files is not offered: ${p.delete_blocked}.`) : ""];
   const notes = [];
   if (p.keep && p.keep.length && files) notes.push(`Stays: ${p.keep.join("; ")}.`);
   const startModel = START.base ? START.base.model : null;
@@ -470,7 +477,7 @@ function checkRows(c) {
 function folderRows(f) {
   const rows = [];
   const names = { ok: ["ok", "Compatible"], problems: ["bad", "Cannot serve yet"], added: ["acc", "Already on the page"], empty: ["warn", "No model found"],
-    missing: ["bad", "Not found"], file: ["warn", "Not a folder"], denied: ["bad", "No permission"] };
+    missing: ["bad", "Not found"], file: ["warn", "Not a folder"], denied: ["bad", "No permission"], system: ["bad", "Cannot add"] };
   const [kind, word] = names[f.state] || ["warn", f.state];
   const add = ["ok", "problems"].includes(f.state) ? el("button", { class: "btn small primary", type: "button", onclick: () => addFolder(f.path) }, "Add folder") : "";
   rows.push(groupRow(f.path, "", el("span", { class: `badge ${kind}` }, word)));
@@ -536,7 +543,7 @@ function findPage() {
   const downs = MODELS.downloads.slice().reverse();
   if (downs.length) out.push(sectionEl("f-downloads", "Downloads", el("div", { class: "downloads" }, ...downs.map((d) => {
     const share = d.total ? Math.min(1, d.done / d.total) : 0;
-    const label = d.state === "failed" ? "failed" : d.state === "done" ? "done" : d.total ? `${fmt.gb(d.done)} of ${fmt.gb(d.total)}` : d.state;
+    const label = d.state === "failed" ? "failed" : d.state === "done" ? "done" : d.state === "queued" && d.after ? queuedText(d) : d.total ? `${fmt.gb(d.done)} of ${fmt.gb(d.total)}` : d.state;
     return el("div", { class: "download" }, el("div", { class: "row" }, el("strong", { class: "grow" }, d.repo + (d.gguf ? ` (${d.gguf.variant})` : "")), el("span", { class: "small muted" }, label)),
       ["queued", "running"].includes(d.state) ? el("div", { class: "meter-thin" }, el("div", { style: `width:${(share * 100).toFixed(1)}%` })) : "",
       d.error ? el("div", { class: "small bad-ink" }, d.error) : "");

@@ -99,6 +99,16 @@ def _stage(name: str, detail: str = "") -> None:
     print(f"seventy-stage: {name} {detail}".rstrip(), flush=True)
 
 
+def _say_cpu_layers(model) -> None:
+    """Say how many MoE layers of the model the CPU computes with --expert-compute cpu (the others stay on the GPU
+    path: memory.cpu_expert_types_ok)."""
+    mlps = [getattr(layer, "mlp", None) for layer in getattr(model, "layers", [])]
+    moe = [m for m in mlps if hasattr(m, "cpu_mode")]
+    if moe:
+        print(f"seventy: --expert-compute cpu: the CPU computes the experts of {sum(m.cpu is not None for m in moe)} "
+              f"of {len(moe)} MoE layers", flush=True)
+
+
 def _gpu_label(index: int) -> str:
     """The GPU id as the user gave it in --gpus (CUDA_VISIBLE_DEVICES), for the CUDA device index."""
     ids = [s.strip() for s in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if s.strip()]
@@ -150,8 +160,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the
     output head of a model with tied embeddings; a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
     With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
-    (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). An MTP
-    drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
+    (memory.expert_host_share; no GPU slots in the layers that the CPU computes, memory.cpu_expert_layers), and each
+    GPU keeps two banks of its host experts for prefill (moe.PrefillStage). An MTP drafter in a separate GGUF file
+    (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -159,7 +170,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         raise RuntimeError("--expert-offload keeps only the NVFP4, MXFP4 or GGUF routed experts of a "
                            "mixture-of-experts model in host memory, and this model has none that can stay there; "
                            "leave it out")
-    need, host = memory.offload_split(config.model, cfg, len(devices), offload)
+    on_cpu = (memory.cpu_expert_layers(config.model).cpu
+              if (getattr(config, "expert_compute", None) or cpu_experts.COMPUTE) == "cpu" else frozenset())
+    need, host = memory.offload_split(config.model, cfg, len(devices), offload, cpu_layers=on_cpu)
     if not getattr(config, "vision", True):
         need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
     if offload > 0:
@@ -249,6 +262,8 @@ class Engine:
                                        vision=config.vision, loop=loop, expert_compute=compute)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
+        if (compute or cpu_experts.COMPUTE) == "cpu":
+            _say_cpu_layers(self.model)
         self.drafter = None
         if config.draft_model:
             _stage("drafter", "loading the MTP layer" if config.draft_model == "mtp"

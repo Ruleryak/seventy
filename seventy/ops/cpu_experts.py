@@ -63,10 +63,8 @@ def has_type(kind: str) -> bool:
     return kind in TYPE_IDS and bool(_library().seventy_cpu_experts_has_type(TYPE_IDS[kind]))
 
 
-def _library() -> ctypes.CDLL:
-    global _lib
-    if _lib is not None:
-        return _lib
+def library_path() -> str:
+    """The path of the CPU kernel library: SEVENTY_CPU_LIB, else library_name() beside the GPU kernel library."""
     path = os.environ.get("SEVENTY_CPU_LIB")
     if not path:
         kernels = os.environ.get("SEVENTY_KERNELS_LIB")
@@ -75,11 +73,35 @@ def _library() -> ctypes.CDLL:
 
             kernels = lib()._name
         path = str(Path(kernels).parent / library_name())
+    return path
+
+
+def load_problem() -> str | None:
+    """Why the CPU experts cannot start (the end of a sentence after "--expert-compute cpu"): the CPU kernel library
+    does not load, or SEVENTY_CPU_EXPERT_THREADS is not 1 or more (threads_per_node). None when they can."""
+    try:
+        _library()
+        threads_per_node()
+    except (RuntimeError, ValueError) as e:
+        return str(e)
+    return None
+
+
+def _library() -> ctypes.CDLL:
+    global _lib
+    if _lib is not None:
+        return _lib
     if not cpu_supported():
         raise RuntimeError("the CPU expert kernels need a CPU with " + ", ".join(CPU_FLAGS))
-    handle = ctypes.CDLL(path)
-    handle.seventy_cpu_experts_init.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int,
-                                                ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    path = library_path()
+    try:
+        handle = ctypes.CDLL(path)
+    except OSError as e:
+        raise RuntimeError(f"cannot load the CPU expert kernels {path}: {e}. The library needs Linux x86_64 with "
+                           "glibc 2.28 or later; leave out --expert-compute cpu to run the experts on the GPU "
+                           "path") from None
+    handle.seventy_cpu_experts_init.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+                                                ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
     handle.seventy_cpu_experts_add_layer.argtypes = [ctypes.c_int] * 6 + [ctypes.c_float, ctypes.c_int]
     handle.seventy_cpu_experts_region.argtypes = [ctypes.c_int] * 2 + [ctypes.POINTER(ctypes.c_void_p),
                                                                        ctypes.POINTER(ctypes.c_size_t)]
@@ -95,41 +117,79 @@ def _library() -> ctypes.CDLL:
     return handle
 
 
-def _cpus(node: int) -> list[int]:
-    """The first hardware thread of each physical core of a NUMA node."""
-    text = Path(f"/sys/devices/system/node/node{node}/cpulist").read_text().strip()
+SYSFS = Path("/sys/devices/system")
+"""The sysfs folder of the CPUs and NUMA nodes (node/nodeN/cpulist, cpu/cpuN/topology/thread_siblings_list)."""
+
+
+def cpu_list(text: str) -> list[int]:
+    """The CPUs of a sysfs CPU list ("0-3,8,10-11"; empty for a node without CPUs, such as a memory-only node)."""
     cpus = []
-    for part in text.split(","):
-        a, _, b = part.partition("-")
-        cpus.extend(range(int(a), int(b or a) + 1))
+    for part in text.strip().split(","):
+        if part.strip():
+            a, _, b = part.partition("-")
+            cpus.extend(range(int(a), int(b or a) + 1))
+    return cpus
+
+
+def _cores(cpus: list[int]) -> list[int]:
+    """The first hardware thread of each physical core among cpus (all of them with SMT)."""
     if SMT:
         return cpus
     first = []
     for c in cpus:
-        sib = Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read_text().strip()
-        lead = int(sib.replace("-", ",").split(",")[0])
+        sib = SYSFS / f"cpu/cpu{c}/topology/thread_siblings_list"
+        lead = min(cpu_list(sib.read_text()) or [c]) if sib.is_file() else c
         if lead == c:
             first.append(c)
     return first
+
+
+def threads_per_node() -> int | None:
+    """THREADS as a number of workers per node group (None: one per core), or ValueError when it is not 1 or more."""
+    if not THREADS:
+        return None
+    if not THREADS.strip().isdigit() or int(THREADS) < 1:
+        raise ValueError(f"SEVENTY_CPU_EXPERT_THREADS is the number of CPU expert workers per NUMA node, 1 or more, "
+                         f"not {THREADS!r}")
+    return int(THREADS)
+
+
+def worker_plan() -> tuple[tuple[list[int], int], tuple[list[int], int]]:
+    """The two node groups of the CPU workers, each (CPUs, NUMA node or -1): the first two NUMA nodes that have CPUs
+    (SYSFS node/nodeN/cpulist; nodes with memory only are left out), each with the first thread of its cores. With
+    one such node (or no NUMA information: the CPUs of this process), its cores split into two halves without a NUMA
+    node. threads_per_node() limits each group."""
+    nodes = []
+    for d in sorted(SYSFS.glob("node/node[0-9]*"), key=lambda p: int(p.name[4:])):
+        cpus = cpu_list((d / "cpulist").read_text()) if (d / "cpulist").is_file() else []
+        if cpus:
+            nodes.append((_cores(cpus), int(d.name[4:])))
+    if len(nodes) >= 2:
+        groups = nodes[:2]
+    else:
+        cores = nodes[0][0] if nodes else _cores(sorted(os.sched_getaffinity(0)))
+        half = len(cores) // 2
+        groups = [(cores[:half], -1), (cores[half:], -1)]
+    limit = threads_per_node()
+    if limit is not None:
+        groups = [(cpus[:limit], numa) for cpus, numa in groups]
+    return groups[0], groups[1]
 
 
 _started = False
 
 
 def start() -> None:
-    """Start the CPU workers (once): one per physical core of each of the two NUMA nodes, or THREADS per node."""
+    """Start the CPU workers (once) on the node groups of worker_plan."""
     global _started
     if _started:
         return
     lib = _library()
-    nodes = [_cpus(0), _cpus(1) if Path("/sys/devices/system/node/node1").exists() else []]
-    if not nodes[1]:
-        half = len(nodes[0]) // 2
-        nodes = [nodes[0][:half], nodes[0][half:]]
-    if THREADS:
-        nodes = [n[: int(THREADS)] for n in nodes]
-    arrays = [(ctypes.c_int * len(n))(*n) for n in nodes]
-    lib.seventy_cpu_experts_init(arrays[0], len(nodes[0]), arrays[1], len(nodes[1]))
+    (cpus0, numa0), (cpus1, numa1) = worker_plan()
+    arrays = [(ctypes.c_int * len(c))(*c) for c in (cpus0, cpus1)]
+    if lib.seventy_cpu_experts_init(arrays[0], len(cpus0), numa0, arrays[1], len(cpus1), numa1):
+        raise RuntimeError(f"the CPU expert kernels cannot start workers on CPUs {cpus0} (NUMA node {numa0}) and "
+                           f"{cpus1} (NUMA node {numa1})")
     _started = True
 
 

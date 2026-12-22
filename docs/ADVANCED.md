@@ -563,6 +563,7 @@ seventy reads the GGUF files of llama.cpp for these architectures:
 - `qwen4exp`: Qwen3.8 Flash-Next (also with pruned experts, such as
   `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`) and Qwen4-35B-A3B.
 - `nemochonk`: Mistral 5 Nano, with experts in any of the block formats below (as in unsloth's UD files).
+- `mistral5`: Mistral 5 Nano in the layout of DwarfStar (`antirez/mistral-5-nano-gguf`).
 - `inkling2_loop`: Inkling 2 Mini.
 - `minicpm5_moe`: MiniCPM5-15B-A2.5B.
 - `llama`: dense Llama models with heads of 128 values, such as MiniCPM5-2B and MiniCPM5-1B.
@@ -607,7 +608,7 @@ Without the panel, for example `unsloth/Qwen3.8-27B-GGUF` (variant UD-Q4_K_M, 16
 
    ```bash
    ~/seventy-env/bin/hf download Qwen/Qwen3.8-27B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json vocab.json merges.txt chat_template.jinja preprocessor_config.json \
+     tokenizer_config.json chat_template.jinja preprocessor_config.json \
      video_preprocessor_config.json --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
    ```
 
