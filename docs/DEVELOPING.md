@@ -35,8 +35,8 @@
      --extra-index-url https://download.pytorch.org/whl/cu129
    ```
 
-   The tests that compare seventy with Hugging Face Transformers also need the `reference` extra. Without it, they
-   skip:
+   The tests that compare seventy with Hugging Face Transformers or mistral_common also need the `reference` extra.
+   Without it, they skip:
 
    ```
    CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv pip install -e ".[test,reference]"

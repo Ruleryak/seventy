@@ -522,8 +522,8 @@ class NemoChonkFamily(Family):
         return PixtralTower(cfg.vision, ckpt, device, par=par, break_row=row.cpu())
 
     def vision_probes(self, cfg, model_path, max_image_pixels):
-        """The largest image the server takes (a square at max_image_size, or within max_image_pixels): one image,
-        whose peak the engine takes as is."""
+        """The largest image the server takes (PixtralSettings.largest: the most tokens of one image, a square at
+        max_image_size without max_image_pixels): one image, whose peak the engine takes as is."""
         import numpy as np
 
         from .. import multimodal
