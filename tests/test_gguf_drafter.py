@@ -149,7 +149,8 @@ def test_the_gguf_drafter_of_inkling_is_refused_with_the_reason(tmp_path):
     _write_gguf(tmp_path / "dspark-Inkling-2-Mini-BF16.gguf", _meta(**{"dflash.has_markov_context": True}), tensors)
     reasons = memory.drafter_problems(None, tmp_path)
     assert len(reasons) == 1 and "mtp" in reasons[0]
-    assert not is_dspark(tmp_path)
+    with pytest.raises(ValueError, match="--draft-model mtp"):
+        is_dspark(tmp_path)
 
 
 @pytest.mark.parametrize("drafter", ["inkling", "dspark"])

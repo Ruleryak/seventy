@@ -62,8 +62,8 @@ def is_dspark(path: str | Path) -> bool:
 
     try:
         raw = drafter_config(path)
-    except (OSError, ValueError, KeyError):
-        return False
+    except (OSError, ValueError, KeyError) as e:
+        raise ValueError(f"the drafter configuration of {path} cannot be read ({type(e).__name__}: {e})") from None
     return any(a in ARCHITECTURES for a in raw.get("architectures") or [])
 
 

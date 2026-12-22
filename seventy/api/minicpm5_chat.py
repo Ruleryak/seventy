@@ -94,21 +94,29 @@ def decoding_tokenizer(tokenizer_file: Path):
 
 def bos_text(model_path: Path, tokenizer) -> str:
     """The bos_token of the checkpoint's tokenizer_config.json (its text), else the token of config.json's
-    bos_token_id, else ""."""
+    bos_token_id. The chat template starts every prompt with it: a file that cannot be read, or a checkpoint that
+    names no BOS token, raises ValueError with the reason (the prompt does not go without its BOS)."""
     path = Path(model_path)
-    try:
-        bos = json.loads((path / "tokenizer_config.json").read_text()).get("bos_token")
-    except (OSError, ValueError):
-        bos = None
+    bos = None
+    tok_config = path / "tokenizer_config.json"
+    if tok_config.is_file():
+        try:
+            bos = json.loads(tok_config.read_text()).get("bos_token")
+        except (OSError, ValueError) as e:
+            raise ValueError(f"{tok_config} cannot be read: {e}") from None
     if isinstance(bos, dict):
         bos = bos.get("content")
-    if isinstance(bos, str):
+    if isinstance(bos, str) and bos:
         return bos
     try:
-        token = tokenizer.id_to_token(int(json.loads((path / "config.json").read_text())["bos_token_id"]))
-    except (OSError, ValueError, KeyError, TypeError):
-        token = None
-    return token or ""
+        bos_id = json.loads((path / "config.json").read_text()).get("bos_token_id")
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{path / 'config.json'} cannot be read: {e}") from None
+    token = tokenizer.id_to_token(int(bos_id)) if isinstance(bos_id, int) else None
+    if not token:
+        raise ValueError(f"{path} names no BOS token: tokenizer_config.json has no bos_token, and config.json's "
+                         f"bos_token_id ({bos_id}) is not a token of tokenizer.json")
+    return token
 
 
 def chat_setup(model_path: Path):

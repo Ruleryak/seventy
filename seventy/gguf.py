@@ -287,23 +287,19 @@ def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
 
 
 def model_architecture(path: str | Path) -> str | None:
-    """The general.architecture of the first model file of a GGUF folder (model_files), or None without one."""
-    try:
-        main, _ = model_files(path)
-        return header(main[0]).metadata.get("general.architecture") if main else None
-    except (OSError, ValueError):
-        return None
+    """The general.architecture of the first model file of a GGUF folder (model_files), or None without one. A
+    file that cannot be read raises (OSError, ValueError)."""
+    main, _ = model_files(path)
+    return header(main[0]).metadata.get("general.architecture") if main else None
 
 
 def config_overrides(path: str | Path) -> dict:
     """The text config values that a GGUF model's metadata sets over the config.json of its Hugging Face model: the
     count of routed experts and of experts per token (an expert-pruned model, such as ISTA-DASLab's Coder release of
-    Flash-Next with 256 of each layer's 512 experts, keeps the original model's config.json)."""
-    try:
-        main, _ = model_files(path)
-        m = header(main[0]).metadata if main else {}
-    except (OSError, ValueError):
-        return {}
+    Flash-Next with 256 of each layer's 512 experts, keeps the original model's config.json). A file that cannot be
+    read raises (OSError, ValueError): the counts of the base config.json would then be wrong for a pruned model."""
+    main, _ = model_files(path)
+    m = header(main[0]).metadata if main else {}
     arch = m.get("general.architecture", "")
     out = {}
     for key, name in (("expert_count", "num_experts"), ("expert_used_count", "num_experts_per_tok")):

@@ -286,13 +286,16 @@ TEKKEN_TAIL = 1 << 16
 
 def tekken_settings(path: str | Path) -> dict:
     """The model settings of a folder's tekken.json (its model_settings_builder: reasoning_effort, json_schema), from
-    the end of the file; {} without them."""
+    the end of the file; {} without the file or without the settings. A tekken.json that cannot be read raises
+    ValueError with the reason (its settings are not dropped without a message)."""
     file = Path(path) / "tekken.json"
+    if not file.is_file():
+        return {}
     try:
         st = file.stat()
-    except OSError:
-        return {}
-    return _tekken_settings(str(file), st.st_size, st.st_mtime_ns)
+        return _tekken_settings(str(file), st.st_size, st.st_mtime_ns)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{file} cannot be read: {e}") from None
 
 
 @functools.lru_cache(maxsize=16)
@@ -313,10 +316,7 @@ def _tekken_settings(file: str, size: int, mtime: int) -> dict:
             return value if isinstance(value, dict) else {}
         except ValueError:
             pass
-    try:
-        value = json.loads(Path(file).read_text()).get("model_settings_builder")
-    except (OSError, ValueError):
-        return {}
+    value = json.loads(Path(file).read_text()).get("model_settings_builder")
     return value if isinstance(value, dict) else {}
 
 

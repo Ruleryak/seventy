@@ -217,7 +217,7 @@ def decimal(value) -> float:
 
 def params_from_gguf(path: str | Path) -> dict | None:
     """A params.json of a nemochonk GGUF folder (or file), from the metadata of its model file, or None when it holds
-    no nemochonk model. The values that GGUF files do not hold are the Preview's, which llama.cpp keeps fixed too
+    no nemochonk model (ValueError when its model file cannot be read). The values that GGUF files do not hold are the Preview's, which llama.cpp keeps fixed too
     (HOUSEHOLDER, CLAMP, MAX_FORGET, MTP_DEPTH); every attention block runs its own indexer; the projections have no
     FP8 quantization section."""
     from .gguf import header
@@ -225,8 +225,8 @@ def params_from_gguf(path: str | Path) -> dict | None:
     try:
         main, mtp = model_files(path)
         head = header(main[0]) if main else None
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"the GGUF model file of {path} cannot be read: {e}") from None
     meta = head.metadata if head else None
     if meta and meta.get("general.architecture") == M5_ARCH:
         params = m5_params(meta, vocabulary_size(main, meta.get(M5_ARCH + ".vocab_size")))

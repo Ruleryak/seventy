@@ -172,10 +172,12 @@ def test_gguf_folder_ignores_the_quantization_config(tmp_path):
     files, not the GGUF files, and does not count. In a safetensors folder it does."""
     import json
 
+    from test_gguf import write_gguf
+
     raw = small_config()
     raw["quantization_config"] = nvfp4_quant()
     (tmp_path / "config.json").write_text(json.dumps(raw))
-    (tmp_path / "m.gguf").write_bytes(b"GGUF")
+    write_gguf(tmp_path / "m.gguf", {"general.architecture": "qwen35"}, [])
     assert load_config(tmp_path).quant.method == "bf16"
     (tmp_path / "model.safetensors").write_bytes(b"")
     assert load_config(tmp_path).quant.method == "nvfp4"
@@ -189,7 +191,9 @@ def test_load_config_without_config_json_raises_unsupported_model(tmp_path, caps
         load_config(tmp_path)
     assert any("no config.json" in r for r in e.value.reasons)
 
-    (tmp_path / "model.gguf").write_bytes(b"GGUF")
+    from test_gguf import write_gguf
+
+    write_gguf(tmp_path / "model.gguf", {"general.architecture": "qwen35"}, [])
     with pytest.raises(UnsupportedModel) as e:
         load_config(tmp_path)
     assert any("GGUF folder" in r and "config.json" in r for r in e.value.reasons)
