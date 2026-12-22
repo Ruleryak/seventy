@@ -313,6 +313,18 @@ report). The model then writes its answer or tool call. Only chat requests with 
 thinking that repeats one sentence without end; set it above the longest thinking that your work needs (with
 Qwen4-35B-A3B in agent work, 16384 is a safe start).
 
+Tool and format fields (OpenAI API): seventy has no constrained decoding, so the server checks the reply.
+
+- `tool_choice`: `none`, `auto` (the default), `required`, or `{"type": "function", "function": {"name": ...}}` (the
+  prompt then offers only that function). A reply without the required call gets an error (HTTP 500, or an error
+  event in a stream).
+- `parallel_tool_calls: false`: the reply stops after its first call.
+- `response_format`: `text`, `json_object` (a JSON object or array) or `json_schema`. A reply that does not match gets
+  an error. A schema keyword that the check cannot apply (for example `if`, `patternProperties`, a remote `$ref`) gets
+  HTTP 400.
+- With a required call or a JSON format, a stream holds the content back until the reply ends (the reasoning streams
+  as usual). A reply cut at `max_tokens` (finish reason `length`) is returned without the check.
+
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in
 its memory plan.

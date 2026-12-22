@@ -2345,9 +2345,18 @@ class PleStager:
         check("ple_stage", lib().seventy_ple_stage(self.handle, ids.data_ptr(), ids_host.data_ptr(), ids.shape[1], h0,
                                                    h1, ids.shape[0], staging.data_ptr(), int(copy_ids), _stream(ids)))
 
-    def failed(self) -> bool:
-        """True once a row was outside the table or a read failed since the last call."""
-        return bool(lib().seventy_ple_stager_failed(self.handle))
+    def error(self) -> str | None:
+        """The reason of the first failure since the last call (a row outside the table, a failed read or the end of
+        a truncated file), or None. The staging rows of a failed read hold zeros: discard the step."""
+        reason = ctypes.create_string_buffer(512)
+        if not lib().seventy_ple_stager_error(self.handle, reason, len(reason)):
+            return None
+        return reason.value.decode(errors="replace")
+
+    def exit_on_failure(self) -> None:
+        """End the process with code 70 and the reason on stderr at a failure, before a kernel reads the zeros
+        (tensor-parallel workers: rank 0 then stops for the lost worker)."""
+        lib().seventy_ple_stager_exit_on_failure(self.handle, 1)
 
 
 def ple_gate(key: torch.Tensor, value: torch.Tensor, h: torch.Tensor, norm_key: torch.Tensor,

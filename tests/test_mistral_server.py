@@ -137,3 +137,98 @@ def test_text_prompts_start_with_bos(app_and_engine):
     assert client.post("/tokenize", json={"prompt": "2+2="}).json()["tokens"] == engine.prompts[-1]
     client.post("/v1/completions", json={"prompt": [5, 6, 7], "max_tokens": 4})
     assert engine.prompts[-1] == [5, 6, 7]
+
+
+def _chat(client, body, stream=False):
+    """(status, reply message or the stream's error, finish reason) of a chat request."""
+    r = client.post("/v1/chat/completions", json={**body, "stream": stream})
+    if not stream:
+        if r.status_code != 200:
+            return r.status_code, r.json()["error"]["message"], None
+        choice = r.json()["choices"][0]
+        return 200, choice["message"], choice["finish_reason"]
+    chunks = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: {")]
+    errors = [c["error"]["message"] for c in chunks if "error" in c]
+    if errors:
+        return 500, errors[0], None
+    deltas = [c["choices"][0]["delta"] for c in chunks if c.get("choices")]
+    calls = [t for d in deltas for t in d.get("tool_calls", [])]
+    msg = {"content": "".join(d.get("content") or "" for d in deltas), "tool_calls": calls}
+    return 200, msg, chunks[-1]["choices"][0]["finish_reason"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_choice_required_and_named_are_enforced(app_and_engine, stream):
+    client, engine, enc = app_and_engine
+    tools = TOOLS + [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}]
+    body = {"model": "nano", "messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": tools}
+    engine.reply = _reply(enc, "It is sunny.")
+    status, got, _ = _chat(client, {**body, "tool_choice": "required"}, stream)
+    assert status == 500 and "without calling a function" in got
+    named = {"type": "function", "function": {"name": "get_weather"}}
+    status, got, _ = _chat(client, {**body, "tool_choice": named}, stream)
+    assert status == 500 and "without calling the function 'get_weather'" in got
+    assert engine.prompts[-1] == enc.encode(body["messages"], TOOLS)
+    engine.reply = _reply(enc, enc.calls, "get_weather", enc.args, '{"city": "Paris"}')
+    status, got, reason = _chat(client, {**body, "tool_choice": named}, stream)
+    assert status == 200 and reason == "tool_calls" and got["tool_calls"][0]["function"]["name"] == "get_weather"
+    r = client.post("/v1/chat/completions", json={**body, "tool_choice": {"type": "function",
+                                                                          "function": {"name": "nope"}}})
+    assert r.status_code == 400 and "not in tools" in r.json()["error"]["message"]
+    r = client.post("/v1/chat/completions", json={**body, "tools": None, "tool_choice": "required"})
+    assert r.status_code == 400
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_parallel_tool_calls_false_keeps_one_call(app_and_engine, stream):
+    client, engine, enc = app_and_engine
+    engine.reply = _reply(enc, enc.calls, "get_weather", enc.args, '{"city": "Paris"}', enc.calls, "get_weather",
+                          enc.args, '{"city": "Rome"}')
+    body = {"model": "nano", "messages": [{"role": "user", "content": "Paris and Rome?"}], "tools": TOOLS}
+    status, got, reason = _chat(client, body, stream)
+    assert status == 200 and len(got["tool_calls"]) == 2
+    status, got, reason = _chat(client, {**body, "parallel_tool_calls": False}, stream)
+    assert status == 200 and reason == "tool_calls" and len(got["tool_calls"]) == 1
+    assert json.loads(got["tool_calls"][0]["function"]["arguments"]) == {"city": "Paris"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_response_format_json_is_enforced(app_and_engine, stream):
+    client, engine, enc = app_and_engine
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
+              "additionalProperties": False}
+    body = {"model": "nano", "messages": [{"role": "user", "content": "City?"}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "c", "schema": schema}}}
+    engine.reply = _reply(enc, '{"city": "Paris"}')
+    status, got, reason = _chat(client, body, stream)
+    assert status == 200 and json.loads(got["content"]) == {"city": "Paris"} and reason == "stop"
+    engine.reply = _reply(enc, '{"town": "Paris"}')
+    status, got, _ = _chat(client, body, stream)
+    assert status == 500 and "has no property 'city'" in got
+    engine.reply = _reply(enc, "Paris")
+    status, got, _ = _chat(client, {**body, "response_format": {"type": "json_object"}}, stream)
+    assert status == 500 and "not valid JSON" in got
+    bad = {"type": "json_schema", "json_schema": {"schema": {"type": "string", "contentEncoding": "base64"}}}
+    r = client.post("/v1/chat/completions", json={**body, "response_format": bad})
+    assert r.status_code == 400 and "contentEncoding" in r.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tags_written_with_ordinary_tokens_stay_text(app_and_engine, stream):
+    client, engine, enc = app_and_engine
+    text = "Write [THINK] then [/THINK], or [TOOL_CALLS]get_weather[ARGS]{} as text."
+    assert not set(enc.tok.ids(text)) & set(enc.tok.tag_ids)
+    engine.reply = _reply(enc, enc.think, "Plan [/THINK] in the reasoning.", enc.think_end, text)
+    body = {"model": "nano", "messages": [{"role": "user", "content": "Tags?"}], "tools": TOOLS}
+    r = client.post("/v1/chat/completions", json={**body, "stream": stream})
+    if stream:
+        deltas = [json.loads(line[6:])["choices"][0]["delta"] for line in r.text.splitlines()
+                  if line.startswith("data: {") and "choices" in line]
+        reasoning = "".join(d.get("reasoning_content", "") for d in deltas)
+        content = "".join(d.get("content") or "" for d in deltas)
+        calls = [t for d in deltas for t in d.get("tool_calls", [])]
+    else:
+        msg = r.json()["choices"][0]["message"]
+        reasoning, content, calls = msg["reasoning_content"], msg["content"], msg.get("tool_calls", [])
+    assert reasoning == "Plan [/THINK] in the reasoning."
+    assert content == text and not calls

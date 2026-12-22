@@ -848,14 +848,17 @@ SEVENTY_API int seventy_gguf_gather(void *out, const int64_t *ids, int ids_ld, i
 /*
  * PLE n-gram tables that stay in their files (csrc/ple_stage.cu): a stager reads the step's rows into a pinned
  * staging buffer from a host function on the stream (mode 1: from the file mappings, mode 2: pread, no page cache),
- * so that the gather kernels read the staging buffer. Capturable in CUDA graphs.
+ * so that the gather kernels read the staging buffer. Capturable in CUDA graphs. seventy_ple_stager_error: 1 and the
+ * reason (at most len bytes with the zero) when a row was outside the table or a read failed since the last call;
+ * seventy_ple_stager_exit_on_failure: end the process with code 70 at a failure instead.
  */
 SEVENTY_API void *seventy_ple_stager_new(int mode, int nseg, const int64_t *first, const int64_t *rows,
                                          const uint64_t *maps, const int64_t *offsets, const char *paths,
                                          int64_t row_bytes);
 SEVENTY_API int seventy_ple_stage(void *stager, const int64_t *ids, int64_t *ids_host, int ids_ld, int h0, int h1,
                                   int tokens, void *staging, int copy_ids, cudaStream_t stream);
-SEVENTY_API int seventy_ple_stager_failed(void *stager);
+SEVENTY_API int seventy_ple_stager_error(void *stager, char *reason, int len);
+SEVENTY_API void seventy_ple_stager_exit_on_failure(void *stager, int on);
 SEVENTY_API void seventy_ple_stager_free(void *stager);
 
 /*

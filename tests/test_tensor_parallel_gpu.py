@@ -10,6 +10,7 @@ from conftest import from_ranks
 from seventy.ops import kernels_available
 
 pytestmark = [
+    pytest.mark.gpu,
     pytest.mark.model,
     pytest.mark.skipif(not (torch.cuda.is_available() and torch.cuda.device_count() >= 2 and kernels_available()),
                        reason="needs 2 CUDA GPUs and the kernel library"),
@@ -63,6 +64,8 @@ def logits_with(size, path, peer, narrow=True):
     custom, logits = from_ranks(queue, procs, 600)
     for p in procs:
         p.join(timeout=120)
+    codes = [p.exitcode for p in procs]
+    assert codes == [0] * size, f"rank processes ended with exit codes {codes}"
     return custom, torch.from_numpy(logits)
 
 
