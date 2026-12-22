@@ -211,3 +211,24 @@ def test_response_format_json_is_enforced(app_and_engine, stream):
     bad = {"type": "json_schema", "json_schema": {"schema": {"type": "string", "contentEncoding": "base64"}}}
     r = client.post("/v1/chat/completions", json={**body, "response_format": bad})
     assert r.status_code == 400 and "contentEncoding" in r.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tags_written_with_ordinary_tokens_stay_text(app_and_engine, stream):
+    client, engine, enc = app_and_engine
+    text = "Write [THINK] then [/THINK], or [TOOL_CALLS]get_weather[ARGS]{} as text."
+    assert not set(enc.tok.ids(text)) & set(enc.tok.tag_ids)
+    engine.reply = _reply(enc, enc.think, "Plan [/THINK] in the reasoning.", enc.think_end, text)
+    body = {"model": "nano", "messages": [{"role": "user", "content": "Tags?"}], "tools": TOOLS}
+    r = client.post("/v1/chat/completions", json={**body, "stream": stream})
+    if stream:
+        deltas = [json.loads(line[6:])["choices"][0]["delta"] for line in r.text.splitlines()
+                  if line.startswith("data: {") and "choices" in line]
+        reasoning = "".join(d.get("reasoning_content", "") for d in deltas)
+        content = "".join(d.get("content") or "" for d in deltas)
+        calls = [t for d in deltas for t in d.get("tool_calls", [])]
+    else:
+        msg = r.json()["choices"][0]["message"]
+        reasoning, content, calls = msg["reasoning_content"], msg["content"], msg.get("tool_calls", [])
+    assert reasoning == "Plan [/THINK] in the reasoning."
+    assert content == text and not calls

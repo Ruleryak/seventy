@@ -511,5 +511,7 @@ def chat_setup(model_path, cfg=None):
                                                    vision.spatial_merge_size)
 
     closing = (tuple(tok.ids(THINKING_CLOSE)) + (encoder.think_end,), encoder.think_end)
-    return ChatSetup(tokenizer=tok, prompt=prompt, parser=lambda reasoning, tools: MistralParser(reasoning, tools),
-                     closing=closing, images=images if vision is not None and encoder.patch else None)
+    return ChatSetup(tokenizer=tok, prompt=prompt,
+                     parser=lambda reasoning, tools: MistralParser(reasoning, tools, marks=True),
+                     closing=closing, images=images if vision is not None and encoder.patch else None,
+                     reply_tokenizer=tok.marked())

@@ -310,7 +310,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         want_lp = params.logprobs is not None
 
         async def run():
-            dec = IncrementalDecoder(tokenizer)
+            dec = IncrementalDecoder(chat_setup.reply_tokenizer or tokenizer)
             parser = chat_setup.parser(thinking, tools)
             out_tokens, held, made = 0, "", []
             async for out in client.generate(prompt, params, rid, images=images, arrival=arrival):

@@ -207,6 +207,9 @@ class ChatSetup:
     """images(messages, tools, template_options, urls, max_pixels): (token ids, whether thinking is on,
     seventy.multimodal.PromptImages) of a chat request with images, for a model whose image tokens depend on the
     image size (the images are fetched, decoded and resized); None: prompt, then seventy.multimodal.expand."""
+    reply_tokenizer: object = None
+    """The tokenizer that decodes chat replies for the parser, when it differs from tokenizer (Mistral: the tags as
+    marks, so that the parser finds them by token); None: tokenizer."""
 
 
 class Family:
