@@ -94,6 +94,11 @@ def display_name(path: str | Path) -> str:
     return Path(path).name
 
 
+class CollectiveFailure(RuntimeError):
+    """The tensor-parallel group stopped: another rank failed, or a wait of the peer-to-peer all-reduce gave up
+    (distributed.FailureWord). The message has the first reason."""
+
+
 FAILED_CLOSE_S = 10.0
 """Seconds that rank 0 may take to start closing after a recorded failure of a rank (Engine._watch_workers)."""
 
@@ -635,8 +640,8 @@ class Engine:
         except BaseException as e:
             first = distributed.failure_reason()
             distributed.fail(f"{type(e).__name__}: {e}")
-            if first is not None and not str(e).startswith("tensor parallel stopped"):
-                raise RuntimeError(f"tensor parallel stopped: {first}") from e
+            if first is not None and not isinstance(e, CollectiveFailure):
+                raise CollectiveFailure(f"tensor parallel stopped: {first}") from e
             raise
 
     def _step(self) -> list[RequestOutput]:
@@ -691,8 +696,8 @@ class Engine:
             return
         word = distributed.failure().word()
         if word >> 8 == distributed.FAILED:
-            raise RuntimeError(f"tensor parallel stopped: {problem}")
-        raise RuntimeError(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
+            raise CollectiveFailure(f"tensor parallel stopped: {problem}")
+        raise CollectiveFailure(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
                            "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 and NCCL_P2P_DISABLE=1 "
                            "to use NCCL without peer-to-peer transfers")
 

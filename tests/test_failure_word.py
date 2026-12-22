@@ -86,3 +86,38 @@ def test_the_word_of_an_all_reduce_wait_and_the_engine_check(monkeypatch):
         Engine._check_collectives(None)
     assert aborts == [1]
     group.close()
+
+
+def test_a_failed_step_records_its_reason_and_names_the_first_failure(monkeypatch):
+    """Engine.step: a step that fails writes its reason into the failure word (so the other ranks stop at once); when
+    another rank failed first (this rank's collective was aborted), the error names that rank's reason."""
+    from types import SimpleNamespace
+
+    from seventy.engine import distributed
+    from seventy.engine.engine import CollectiveFailure, Engine
+
+    aborts = []
+    monkeypatch.setattr(distributed, "abort_collectives", lambda: aborts.append(1))
+    store = distributed.master_store(1)
+
+    def failing(error):
+        def step():
+            raise error
+        return SimpleNamespace(_step=step)
+
+    group = distributed.FailureWord(store, "test/step-own", 0, 1)
+    monkeypatch.setattr(distributed, "_failure", group)
+    with pytest.raises(ValueError, match="bad request state"):
+        Engine.step(failing(ValueError("bad request state")))
+    assert group.reason() == "rank 0 stopped: ValueError: bad request state" and aborts == [1]
+    group.close()
+
+    group = distributed.FailureWord(store, "test/step-first", 0, 1)
+    group.reason_bytes = (4096 - distributed.REASON_AT) // 2
+    at = distributed.REASON_AT + group.reason_bytes
+    group.page.map[at : at + 18] = b"OOM in the expert\0"
+    group.page.map[0:4] = ((distributed.FAILED << 8) | 2).to_bytes(4, "little")
+    monkeypatch.setattr(distributed, "_failure", group)
+    with pytest.raises(CollectiveFailure, match="^tensor parallel stopped: rank 1 stopped: OOM in the expert$"):
+        Engine.step(failing(RuntimeError("NCCL communicator was aborted")))
+    group.close()
