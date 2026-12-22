@@ -1233,6 +1233,40 @@ def test_the_overhead_guess_counts_the_drafter_and_nanos_selection_workspace(cac
     assert planner.overhead_guess(load_config(cpm), 1, False, 4096) == planner.OVERHEAD_GUESS[1]
 
 
+def test_a_measured_start_is_used_only_for_its_mtp_settings_and_scales_nanos_workspace_to_the_context(cache, tmp_path):
+    """A profile is the start of the same MTP experts (2-bit or as stored), the same MTP draft count and the same GGUF
+    products: each changes the MTP layer's weights or the memory that the start measured outside the weights. The
+    context length changes only Nano's selection workspace (Family.workspace_bytes): a profile stores it apart, and a
+    plan for another context length counts the workspace of its own length, as the engine allocates it."""
+    nano = str(skeleton(NANO, cache))
+    cfg = load_config(nano)
+    family = families.of(cfg)
+    base = Settings(model=nano, gpus=[0, 1, 2, 3], draft_model="mtp")
+    keys = {planner.profile_key(s, V100) for s in (
+        base, Settings(model=nano, gpus=[0, 1, 2, 3], draft_model="mtp", mtp_experts="q2_0"),
+        Settings(model=nano, gpus=[0, 1, 2, 3], draft_model="mtp", mtp_tokens=3),
+        Settings(model=nano, gpus=[0, 1, 2, 3], draft_model="mtp", gguf_int8=True))}
+    assert len(keys) == 4
+    inv = fake_inventory()
+    info = {"max_model_len": 1_048_576, "memory": {
+        "gpu_total": 34072559616, "weights": 14_705 << 20, "drafter": 565 << 20, "graphs": 200 << 20,
+        "budget_min": 12_000 << 20, "reserve": 2_308 << 20}}
+    entry = planner.profile_entry(base, info, inv)
+    overhead = 34072559616 - (2_308 + 12_000 + 14_705 + 565 << 20)
+    assert entry["overhead"] == overhead and entry["max_model_len"] == 1_048_576
+    assert entry["workspace"] == family.workspace_bytes(cfg, 1_048_576, 4) == 319_309_824
+    profiles = planner.Profiles(tmp_path)
+    profiles.put(base, V100, entry)
+    full = planner.plan(base, inv, profiles)
+    short = planner.plan(Settings(model=nano, gpus=[0, 1, 2, 3], draft_model="mtp", max_model_len=131_072), inv,
+                         profiles)
+    assert full["measured"] and short["measured"]
+    assert full["overhead"] == overhead
+    assert short["overhead"] == overhead - entry["workspace"] + family.workspace_bytes(cfg, 131_072, 4)
+    q2 = planner.plan(Settings(model=nano, gpus=[0, 1, 2, 3], draft_model="mtp", mtp_experts="q2_0"), inv, profiles)
+    assert not q2["measured"]
+
+
 def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cache, monkeypatch):
     """The check gives the Start page the engine's own rules. YaRN: the family's reason when the engine refuses it
     (Mistral 5 Nano, Inkling 2), else None. Experts of the MTP layer in 2 bits: only GGUF mixture-of-experts models of

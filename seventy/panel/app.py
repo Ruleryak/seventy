@@ -261,19 +261,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                         info = json.load(r)
                     engine_info.clear()
                     engine_info.update(info)
-                    mem = info.get("memory") or {}
-                    if mem.get("gpu_total") and "budget_min" in mem:
-                        util = sup.settings.gpu_memory_utilization
-                        overhead = (int(mem["gpu_total"] * util) - int(mem["reserve"]) - int(mem["budget_min"])
-                                    - int(mem["weights"]) - int(mem.get("drafter", 0)))
-                        inv = machine()
-                        gpu_bytes = planner.gpu_memory(inv, sup.settings.gpus)
-                        profiles.put(sup.settings, gpu_bytes, {
-                            "gpu_total": mem["gpu_total"], "weights": mem["weights"], "drafter": mem.get("drafter", 0),
-                            "graphs": mem.get("graphs", 0), "overhead": max(0, overhead),
-                            "held": planner.gpu_held(inv, sup.settings.gpus),
-                            "reserve": int(mem["reserve"]),
-                            "reserve_for": planner.reserve_settings(sup.settings)})
+                    inv = machine()
+                    entry = planner.profile_entry(sup.settings, info, inv)
+                    if entry is not None:
+                        profiles.put(sup.settings, planner.gpu_memory(inv, sup.settings.gpus), entry)
                     seen = st.run
                 except Exception:
                     pass

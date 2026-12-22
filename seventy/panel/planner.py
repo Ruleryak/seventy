@@ -87,8 +87,17 @@ def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
 
 
 def profile_key(s: Settings, gpu_bytes: int) -> str:
+    """The key of a measured start (Profiles): every setting that changes the weights, the drafter or the memory
+    outside them that the start measured. The context length changes only the family's buffers
+    (Family.workspace_bytes), which a profile stores apart (profile_entry), so it is not in the key."""
     draft = s.draft_model if s.draft_model in (None, "", "mtp") else str(Path(s.draft_model).resolve())
     key = [str(Path(s.model).resolve()), draft or None, len(s.gpus), s.kv_cache_dtype, gpu_bytes]
+    if s.draft_model == "mtp" and s.mtp_experts != "model":
+        key += ["mtp experts", s.mtp_experts]
+    if s.draft_model == "mtp" and s.mtp_tokens:
+        key += ["mtp tokens", s.mtp_tokens]
+    if s.gguf_int8:
+        key.append("gguf int8")
     if not s.vision:
         key.append("no vision")
     if s.expert_offload > 0:
@@ -122,6 +131,26 @@ class Profiles:
         data = self.load()
         data[profile_key(s, gpu_bytes)] = measured
         self.path.write_text(json.dumps(data, indent=1))
+
+
+def profile_entry(s: Settings, info: dict, inv: Inventory) -> dict | None:
+    """What a ready engine started with settings s measured (its GET /info: info), as Profiles stores it, or None
+    when info has no memory figures. overhead: the memory in use after loading less the weights and the drafter, on
+    the GPU with the smallest KV budget; workspace: the part of it that the family's buffers take for the start's
+    context length (Family.workspace_bytes; a plan for another context length replaces it); held: the memory that
+    other programs held on the GPUs then (gpu_held)."""
+    mem = info.get("memory") or {}
+    if not mem.get("gpu_total") or "budget_min" not in mem:
+        return None
+    overhead = (int(mem["gpu_total"] * s.gpu_memory_utilization) - int(mem["reserve"]) - int(mem["budget_min"])
+                - int(mem["weights"]) - int(mem.get("drafter", 0)))
+    max_len = int(info.get("max_model_len") or s.max_model_len or 0)
+    cfg = load_config(s.model)
+    return {"gpu_total": mem["gpu_total"], "weights": mem["weights"], "drafter": mem.get("drafter", 0),
+            "graphs": mem.get("graphs", 0), "overhead": max(0, overhead),
+            "workspace": families.of(cfg).workspace_bytes(cfg, max_len or cfg.text.max_context, len(s.gpus)),
+            "max_model_len": max_len, "held": gpu_held(inv, s.gpus), "reserve": int(mem["reserve"]),
+            "reserve_for": reserve_settings(s)}
 
 
 class Probes:
@@ -303,7 +332,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if measured and "overhead" in measured:
         gpu_bytes = int(measured.get("gpu_total", nvml_bytes - CUDA_HIDDEN))
         weights = int(measured["weights"]) + int(measured.get("drafter", 0))
-        overhead = int(measured["overhead"]) + max(0, held - int(measured.get("held", 0)))
+        overhead = (int(measured["overhead"]) - int(measured.get("workspace", 0))
+                    + families.of(cfg).workspace_bytes(cfg, max_len, tp) + max(0, held - int(measured.get("held", 0))))
         graphs = int(measured.get("graphs", 0))
     else:
         measured = None
