@@ -743,8 +743,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             try:
                 gguf_repo = await asyncio.to_thread(models.remote_is_gguf, str(body.get("repo", "")),
                                                     body.get("revision") or None, endpoint, hf_token)
-            except Exception:
-                gguf_repo = False
+            except models.hub_errors() as e:
+                raise HTTPException(502, f"the file list of {body.get('repo')} cannot be read, so the download does "
+                                         f"not start: {models.hub_error(e)}")
             if gguf_repo:
                 raise HTTPException(422, f"{body.get('repo')} is a GGUF repository: give the variant to download "
                                          f"(Check on the Models page lists them)")
