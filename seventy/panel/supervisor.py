@@ -352,10 +352,10 @@ class Supervisor:
                 if self._health(settings.url):
                     failures = 0
                     if self.status.state == "starting":
+                        self._save_good(settings)
                         with self.lock:
                             self.status.state, self.status.stage = "ready", "ready"
                             self.status.ready_at, self.status.detail = time.time(), "serving"
-                        self._save_good(settings)
                 elif self.status.state == "ready":
                     failures += 1
                     if failures >= 8:
