@@ -433,6 +433,8 @@ class LatentMoE(moe.MoE):
                     _note_gpu_layout(tuple(kind for _, kind, _ in raws.values()))
                 self.cpu_mode = False
                 self._offload_gguf(hosted, (("w1", "pad"), ("w2", "pad")))
+        if self.cache is None and moe.EXPERT_COUNT and not self.prefix.startswith("mtp"):
+            self.cache = moe.ExpertCache.counting(n, self.device)
         torch.cuda.empty_cache()
 
     @property

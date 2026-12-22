@@ -260,6 +260,24 @@ class ExpertCache:
             [s.gemm_ptrs[a] if pool else None for s, a in arrays], [s.host[a] if pool else None for s, a in arrays],
             [b[base:] for b in banks], pool)
 
+    @classmethod
+    def counting(cls, experts: int, device) -> "ExpertCache":
+        """A cache without slots for a layer whose experts all stay in GPU memory, in any form (NVFP4, GGUF blocks,
+        FP16): the plan kernels and count_prefill only add the layer's picks to uses (for save_profile)."""
+        from ..ops.kernels import expert_cache_struct
+
+        c = cls.__new__(cls)
+        dev = torch.device(device)
+        c.pool = 0
+        c.slot_of = torch.full((experts,), -2, dtype=torch.int32, device=dev)
+        c.owner = torch.full((1,), -1, dtype=torch.int32, device=dev)
+        c.stamp = torch.zeros(1, dtype=torch.int32, device=dev)
+        c.clock = torch.zeros(1, dtype=torch.int32, device=dev)
+        c.host_index = torch.full((experts,), -1, dtype=torch.int32, device=dev)
+        c.uses = torch.zeros(experts, dtype=torch.int32, device=dev)
+        c.dev = expert_cache_struct(c.slot_of, c.owner, c.stamp, c.clock, c.host_index, c.uses, [], [], [], 0)
+        return c
+
     def residents(self) -> list[int]:
         """The offloaded experts now in a slot (slot order; -1: empty slot)."""
         return self.owner.tolist()[: self.pool]
@@ -475,6 +493,8 @@ class MoE:
                 if EXPERT_COUNT and not p.startswith("mtp."):
                     self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
             torch.cuda.empty_cache()
+        if self.cache is None and EXPERT_COUNT and self.device.type == "cuda" and not p.startswith("mtp."):
+            self.cache = ExpertCache.counting(self.e1 - self.e0, self.device)
         self.width = cfg.moe_intermediate_size
         self.gates = None
         self.gate_scale = 1.0
@@ -905,6 +925,8 @@ class MoE:
 
     def _loop(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """One dense product per picked local expert (prefill and the CPU)."""
+        if self.cache is not None:
+            self.cache.count_prefill(ids, self.e0)
         t = x.shape[0]
         flat = ids.reshape(-1).long()
         token = torch.arange(t, device=x.device).repeat_interleave(self.top_k)
@@ -1035,6 +1057,8 @@ class Inkling2MoE:
         elif self.device.type == "cuda" and dtype == torch.float16:
             self._to_gemm(local)
             torch.cuda.empty_cache()
+        if self.cache is None and EXPERT_COUNT and self.device.type == "cuda":
+            self.cache = ExpertCache.counting(local, self.device)
 
     @property
     def offloadable(self) -> bool:
@@ -1054,8 +1078,6 @@ class Inkling2MoE:
             for stack in (self.gate_up, self.down):
                 if stack.packed is not None:
                     stack.to_gemm()
-            if EXPERT_COUNT and self.offloadable and not self.gguf:
-                self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
             return
         pool = max(0, min(EXPERT_POOL, local - hosted - 1))
         prefer = MoE._preference(self, self.prefix)
@@ -1356,6 +1378,8 @@ class Inkling2MoE:
 
     def _loop(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """One dense product per picked local expert (prefill of FP16 experts, and the CPU)."""
+        if self.cache is not None:
+            self.cache.count_prefill(ids, self.e0)
         t = x.shape[0]
         flat = ids.reshape(-1).long()
         token = torch.arange(t, device=x.device).repeat_interleave(self.top_k)

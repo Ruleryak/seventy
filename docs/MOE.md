@@ -671,8 +671,7 @@ on the GPUs.
   in host memory.
 - `--expert-profile FILE` places the experts by FILE and adds the counts of the run to FILE when the engine stops.
   A FILE of another model or version, or a file that is not a profile, stops the start with the reason.
-  Run once without offload to learn the profile of your work, then use it with offload (GGUF experts: the counts
-  come only from runs with offload):
+  Run once without offload to learn the profile of your work, then use it with offload:
 
   ```bash
   ~/seventy-env/bin/seventy engine --model nvidia/Qwen3.8-Flash-Next-FP4-Local --gpus 0,1,2,3 \

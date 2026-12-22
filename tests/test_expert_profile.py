@@ -78,3 +78,21 @@ def test_a_profile_file_that_does_not_fit_the_model_stops_the_start(tmp_path):
     assert expert_profiles.has_builtin_profile(flash) and not expert_profiles.has_builtin_profile(_cfg())
     nano = SimpleNamespace(family="nemochonk", num_layers=56, num_experts=512, experts_per_token=22, hidden_size=4096)
     assert not expert_profiles.has_builtin_profile(nano)
+
+
+def test_a_counting_cache_needs_no_expert_stack(tmp_path):
+    """A layer whose experts all stay on the GPU, in any form (GGUF blocks, FP16), counts its picks in a cache
+    without slots (ExpertCache.counting): prefill picks of this rank's experts add up, others are not counted, and
+    save_profile writes them (the plan kernels add the decode picks: tests/test_expert_counts.py)."""
+    from seventy.ops import kernels_available
+
+    if not kernels_available():
+        pytest.skip("needs the kernel library")
+    cache = moe.ExpertCache.counting(4, "cpu")
+    assert cache.pool == 0 and cache.residents() == [] and cache.uses.tolist() == [0, 0, 0, 0]
+    cache.count_prefill(torch.tensor([[4, 7], [5, 2], [4, 9]], dtype=torch.int32), 4)
+    assert cache.uses.tolist() == [2, 1, 0, 1]
+    layer = _layer("l.0.mlp", 4, [0, 0, 0, 0])
+    layer.cache = cache
+    moe.save_profile(tmp_path / "p.json", _cfg(), [layer])
+    assert moe.load_profile(tmp_path / "p.json", _cfg())["l.0.mlp"][:3] == [4, 5, 7]
