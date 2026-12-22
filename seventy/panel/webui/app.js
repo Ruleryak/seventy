@@ -614,6 +614,17 @@ function renderTiles() {
     ["GPU power", gpus.length ? Math.round(power) + " W" : "–", gpus.length ? `${gpus.length} GPUs` : ""],
     ["System memory", last && last.seventy_ram ? fmt.gib(last.seventy_ram) : "–", "used by seventy"],
   ]);
+  renderFallbacks(info && info.fallbacks ? info.fallbacks : []);
+}
+
+/* The slower paths that the running engine reported at its start (its /info "fallbacks"), each with its reason. */
+function renderFallbacks(list) {
+  const box = $("fallbacks");
+  const key = JSON.stringify(list);
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.hidden = !list.length;
+  box.replaceChildren(...list.map((text) => el("div", {}, el("b", {}, "Slower path: "), text)));
 }
 
 function fillTiles(box, tiles) {

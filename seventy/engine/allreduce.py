@@ -17,6 +17,7 @@ import os
 
 import torch
 
+from .. import fallbacks
 from ..ops._lib import KernelError, check, lib
 from . import distributed
 from .distributed import SharedPage, describe
@@ -29,7 +30,7 @@ class CustomAllReduce:
     """The peer-to-peer all-reduce of rank of world ranks on device. Every rank must make it at the same time. Its
     setup (peer buffers, context) and its start check run on every rank; a failure of either on any rank becomes
     the problem of every rank (usable False, problem names the GPUs and the reasons), so no rank stops or waits for
-    another, and NCCL then runs without peer-to-peer transfers."""
+    another, and NCCL then runs without peer-to-peer transfers (rank 0 reports it: seventy.fallbacks)."""
 
     def __init__(self, rank: int, world: int, device: torch.device, max_rows: int = 64, dim: int = 5120):
         self.rank, self.world, self.max_rows, self.dim = rank, world, max_rows, dim
@@ -89,6 +90,10 @@ class CustomAllReduce:
                                                      RUN_TIMEOUT_NS))
         else:
             os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+            if rank == 0:
+                fallbacks.report(f"the GPUs report peer access, but the peer-to-peer check failed ({self.problem}); "
+                                 f"every all-reduce uses NCCL without peer-to-peer transfers "
+                                 f"(NCCL_P2P_DISABLE={os.environ.get('NCCL_P2P_DISABLE')}), which is slower")
 
     def check(self) -> str:
         """Run every kernel of this all-reduce on small integers (exact sums in any order) and compare: '' when all

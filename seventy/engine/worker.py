@@ -14,7 +14,7 @@ from pathlib import Path
 import torch
 
 from ..checkpoint import Checkpoint
-from .. import families, memory, upload
+from .. import fallbacks, families, memory, upload
 from ..config import load_config
 from ..model import moe
 from ..ops import cpu_experts
@@ -83,19 +83,15 @@ def peer_check(rank: int, size: int, device, dim: int):
     """The peer-to-peer all-reduce (allreduce.CustomAllReduce, its setup and start check on every rank) when the GPUs
     report peer access, before any NCCL collective: some hosts report peer access but drop or delay the peer writes,
     and NCCL's own peer-to-peer transfers would then wait forever too. When the check fails, NCCL runs without
-    peer-to-peer transfers (NCCL_P2P_DISABLE=1, read when NCCL makes its communicator at the first collective). The
-    check also runs with SEVENTY_CUSTOM_ALLREDUCE=0, which only keeps the kernels out of use. Returns the all-reduce
-    for Parallel.custom, or None."""
+    peer-to-peer transfers (NCCL_P2P_DISABLE=1, read when NCCL makes its communicator at the first collective), and
+    rank 0 reports it (seventy.fallbacks). The check also runs with SEVENTY_CUSTOM_ALLREDUCE=0, which only keeps the
+    kernels out of use. Returns the all-reduce for Parallel.custom, or None."""
     if size == 1 or torch.device(device).type != "cuda" or not distributed.peer_access(size):
         return None
     from .allreduce import CustomAllReduce
 
     custom = CustomAllReduce(rank, size, torch.device(device), dim=dim)
     if not custom.usable:
-        if rank == 0:
-            print(f"seventy: the GPUs report peer access, but the peer-to-peer check failed ({custom.problem}); "
-                  f"every all-reduce uses NCCL without peer-to-peer transfers "
-                  f"(NCCL_P2P_DISABLE={os.environ.get('NCCL_P2P_DISABLE')}), which is slower", flush=True)
         return None
     return custom if os.environ.get("SEVENTY_CUSTOM_ALLREDUCE", "1") != "0" else None
 
@@ -151,6 +147,9 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             if msg[0] == "budget":
                 conn.send(("budget", distributed.memory_budget(device, utilization, msg[1]) if device.type == "cuda"
                            else (1 << 40, 1 << 40)))
+                continue
+            if msg[0] == "fallbacks":
+                conn.send(("fallbacks", fallbacks.taken()))
                 continue
             if msg[0] in ("init", "free"):
                 graphs = None

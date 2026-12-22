@@ -45,7 +45,7 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
                           "draft_name": display_name(c.draft_model) if engine.drafter is not None else None,
                           "tensor_parallel": c.tensor_parallel,
                           "max_model_len": c.max_model_len, "max_num_seqs": c.max_num_seqs,
-                          "kv_dtype": c.kv_dtype, "memory": engine.memory}))
+                          "kv_dtype": c.kv_dtype, "memory": engine.memory, "fallbacks": engine.fallbacks}))
     ctx = zmq.Context()
     pull = ctx.socket(zmq.PULL)
     pull.connect(req_addr)

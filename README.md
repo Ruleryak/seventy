@@ -669,6 +669,7 @@ The API base URL on the GPU machine is `http://127.0.0.1:8000/v1`. For a client 
 | `/detokenize` | Detokenization |
 | `/health` | Engine health |
 | `/metrics` | Prometheus metrics |
+| `/info` | The running engine's settings and memory, and the slower paths that it takes with their reasons (`fallbacks`; the panel shows them on its dashboard) |
 
 ## Credits
 

@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 
-from .. import families, memory, upload
+from .. import fallbacks, families, memory, upload
 from ..config import load_config, mtp_tokens_default
 from ..ops import cpu_experts
 from ..parallel import Parallel
@@ -221,6 +221,8 @@ class Engine:
 
     def __init__(self, config: EngineConfig):
         self.config = config
+        self.fallbacks: list[str] = []
+        fallbacks.taken()
         faulthandler.register(signal.SIGUSR1, all_threads=True)
         tp = config.tensor_parallel
         distributed.share_cpus(tp)
@@ -240,8 +242,8 @@ class Engine:
             _check_gpus(devices)
             _check_weights_fit(config, devices, self.model_config)
         if self.device.type == "cuda" and tp > 1 and not distributed.peer_access(tp):
-            print("seventy: not every pair of these GPUs has peer-to-peer access (NVLink or PCIe P2P); every "
-                  "all-reduce uses NCCL, which is slower", flush=True)
+            fallbacks.report("not every pair of these GPUs has peer-to-peer access (NVLink or PCIe P2P); every "
+                             "all-reduce uses NCCL, which is slower")
         torch.cuda.set_device(self.device)
         kv_dtype = torch.int8 if config.kv_dtype == "int8" else torch.float16
         self.workers, peers = [], []
@@ -335,6 +337,7 @@ class Engine:
             _stage("cache", f"{host[0] * config.block_size} KV tokens and {host[1]} states in host memory "
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
         graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host)
+        self.fallbacks = self._fallbacks()
         self.memory = {"gpu_total": tightest_total, "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
                        "graphs": graphs, "budget_min": budget_min, "reserve": reserve, **measured}
@@ -409,6 +412,14 @@ class Engine:
             _expect(conn, "ok", proc)
         gc.collect()
         torch.cuda.empty_cache()
+
+    def _fallbacks(self) -> list[str]:
+        """The reasons for slower paths that every rank reported while it loaded, measured and captured
+        (seventy.fallbacks), each once."""
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("fallbacks",)))
+        workers = [_expect(conn, "fallbacks", proc) for conn, proc in zip(self._peers, self.workers)]
+        return fallbacks.merged(fallbacks.taken(), *workers)
 
     def _peak_reset(self) -> None:
         for conn in self._peers:

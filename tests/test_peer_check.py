@@ -1,7 +1,8 @@
 """The setup of the peer-to-peer all-reduce (allreduce.CustomAllReduce) on the CPU over gloo, with a stand-in kernel
 library: when opening a peer's buffer fails on one rank (a host that reports peer access that it does not give),
 every rank ends the setup at once with the same problem, no rank runs the start check, and NCCL is set to run
-without peer-to-peer transfers. No rank stops with the error or waits for the other."""
+without peer-to-peer transfers; rank 0 reports this slower path with its reason (seventy.fallbacks, /info). No rank
+stops with the error or waits for the other."""
 
 import ctypes
 import os
@@ -58,8 +59,11 @@ def run_rank(rank: int, size: int, port: int, queue) -> None:
     distributed.init(rank, size, port, "gloo")
     t0 = time.monotonic()
     ar = allreduce.CustomAllReduce(rank, size, "cuda:0", dim=256)
-    queue.put((rank, (ar.usable, ar.problem, os.environ.get("NCCL_P2P_DISABLE"), fake.calls,
-                      time.monotonic() - t0)))
+    took = time.monotonic() - t0
+    from seventy import fallbacks
+
+    queue.put((rank, (ar.usable, ar.problem, os.environ.get("NCCL_P2P_DISABLE"), fake.calls, took,
+                      fallbacks.taken())))
     distributed.shutdown()
 
 
@@ -81,9 +85,12 @@ def test_a_peer_buffer_that_does_not_open_turns_the_kernels_off_on_every_rank():
                 p.kill()
     want = ("GPU 1: ar_open failed: peer access is not supported between these two devices (code 217) (the buffer "
             "of GPU 0)")
-    for rank, (usable, problem, p2p_off, calls, took) in got.items():
+    for rank, (usable, problem, p2p_off, calls, took, reasons) in got.items():
         assert not usable and p2p_off == "1", (rank, got[rank])
         assert problem == want, (rank, problem)
         assert took < 10, (rank, took)
+        assert reasons == ([f"the GPUs report peer access, but the peer-to-peer check failed ({want}); every "
+                            "all-reduce uses NCCL without peer-to-peer transfers (NCCL_P2P_DISABLE=1), which is "
+                            "slower"] if rank == 0 else []), (rank, reasons)
     assert "guard" in got[0][3] and "guard" not in got[1][3]
     assert all(p.exitcode == 0 for p in procs)
