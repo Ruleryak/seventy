@@ -30,7 +30,9 @@ assume one architecture.
   glibc 2.28 or later, the same as PyTorch.
 - The CPU expert kernels (`csrc/cpu/`, C++ with POSIX threads, no CUDA) build into `libseventy_cpu.so` (AVX-512)
   and `libseventy_cpu_avx2.so` (AVX2, FMA, F16C, BMI2), beside `libseventy_kernels.so`; `seventy/ops/cpu_experts.py`
-  loads the one that the CPU's flags in `/proc/cpuinfo` allow.
+  loads the one that the CPU's flags in `/proc/cpuinfo` allow. Like it, they need glibc 2.28 or later (threads pin with
+  `sched_setaffinity`). The last install step of the wheel build, `cmake/glibc_check.cmake`, checks the glibc
+  symbols of every shipped library against the wheel tag.
 - The wheel pins PyTorch (`torch==2.10.0+cu129`) and each other dependency to the version that the release was
   tested with.
 - No Triton, no TileLang, no `torch.compile`. Decode and verify steps run as CUDA graphs. This removes compile
