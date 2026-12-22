@@ -276,6 +276,8 @@ class Engine:
             with _plain_load_shortage("the drafter", config, tp, self.model_config, self.device):
                 self.drafter = make_drafter(self._draft_spec(config), str(path), self.model, self.device,
                                             torch.float16, self.model.par)
+            if getattr(self.drafter, "notice", None):
+                print(f"seventy: {self.drafter.notice}", flush=True)
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
         upload.release()

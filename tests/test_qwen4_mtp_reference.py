@@ -241,3 +241,22 @@ def test_mtp_passes_match_the_reference_on_the_cpu(mtp_case, qwen4_path):
         assert _rel(h, rh) < 1e-5, f"pass {i}: streams differ by {_rel(h, rh):.2e}"
         assert _rel(x, rx) < 1e-5, f"pass {i}: final mix differs by {_rel(x, rx):.2e}"
         assert ref.draft(x) == ref.draft(rx), f"pass {i}: other draft"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kv", ["fp16", "int8"])
+def test_mtp_passes_match_the_reference_on_the_gpu(mtp_case, qwen4_path, kv):
+    """FP16 on the GPU (the engine's kernels, FP32 streams) with an FP16 or int8 MTP key/value cache: each pass's
+    streams within 1e-2 and its final mix within 2e-2 of the reference's largest value; the draft of each pass is the
+    reference's wherever the reference's top two logits are more than 0.5 apart."""
+    cfg, ref, tokens, streams = mtp_case
+    kv_dtype = torch.float16 if kv == "fp16" else torch.int8
+    ours = _passes(cfg, qwen4_path, "cuda", torch.float16, tokens, streams, kv_dtype=kv_dtype)
+    want = _reference_passes(ref, tokens, streams)
+    head = ref.w["lm_head.weight"].float()
+    for i, ((x, h), (rx, rh)) in enumerate(zip(ours, want)):
+        assert _rel(h, rh) < 1e-2, f"pass {i}: streams differ by {_rel(h, rh):.2e}"
+        assert _rel(x, rx) < 2e-2, f"pass {i}: final mix differs by {_rel(x, rx):.2e}"
+        top = F.linear(rx[-1:], head)[0].topk(2).values
+        if float(top[0] - top[1]) > 0.5:
+            assert ref.draft(x) == ref.draft(rx), f"pass {i}: other draft"

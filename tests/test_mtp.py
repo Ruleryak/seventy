@@ -82,3 +82,20 @@ def test_an_mtp_layer_is_found_in_a_single_file_checkpoint(tmp_path):
     save_file({names[0]: torch.zeros(2)}, str(tmp_path / "model.safetensors"))
     assert not has_mtp(tmp_path)
     assert not has_mtp(tmp_path / "missing")
+
+
+def test_the_first_qwen4_mtp_layer_is_recognized(monkeypatch):
+    """first_qwen4_mtp compares the sha256 of the FP32 values of mtp.pre_fc_norm_embedding.weight with
+    QWEN4_FIRST_MTP, in any storage type of the checkpoint (BF16 here, as the FP32 values that a GGUF file keeps)."""
+    import hashlib
+
+    from seventy.model import mtp_exp
+
+    first = torch.linspace(-0.5, 0.5, 2048).bfloat16()
+    ckpt = types.SimpleNamespace(tensor=lambda name: first)
+    monkeypatch.setattr(mtp_exp, "QWEN4_FIRST_MTP", hashlib.sha256(first.float().numpy().tobytes()).hexdigest())
+    assert mtp_exp.first_qwen4_mtp(ckpt)
+    ckpt.tensor = lambda name: first.float()
+    assert mtp_exp.first_qwen4_mtp(ckpt)
+    ckpt.tensor = lambda name: first.float() * 1.001
+    assert not mtp_exp.first_qwen4_mtp(ckpt)
