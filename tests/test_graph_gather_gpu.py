@@ -1,7 +1,7 @@
 """An all-gather of FP32 logit shards captured in CUDA graphs (as the decode graphs gather the logits) on 2 GPUs,
 with PyTorch's expandable segments, through seventy's process group (distributed.init, as Engine used as a library
 makes it): every replay gives every rank's part. With NCCL's registration of graph buffers (NCCL 2.27.5), the
-16-row graph gave a wrong own part at every replay."""
+16-row graph gave a wrong own part at every replay. The graphs go before the process group (NCCL waits for them)."""
 
 import os
 
@@ -17,8 +17,11 @@ BUCKETS = (1, 2, 4, 8, 16)
 
 
 def run_rank(rank: int, world: int, port: int, queue) -> None:
+    import faulthandler
+
     from seventy.engine import distributed
 
+    faulthandler.dump_traceback_later(240, exit=True)
     torch.cuda.set_device(rank)
     distributed.init(rank, world, port, "nccl")
     dev = torch.device("cuda", rank)
@@ -64,6 +67,7 @@ def run_rank(rank: int, world: int, port: int, queue) -> None:
     peer_ok = all(torch.equal(graphs[b][2].view(world, b, shard)[r].sum(), gathered.view(world, -1)[r][i])
                   for i, b in enumerate(graphs) for r in range(world))
     queue.put((rank, (wrong, peer_ok, os.environ.get("NCCL_GRAPH_REGISTER"))))
+    del g, x, out
     graphs.clear()
     distributed.shutdown()
 

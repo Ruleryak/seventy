@@ -698,8 +698,8 @@ class Engine:
         if word >> 8 == distributed.FAILED:
             raise CollectiveFailure(f"tensor parallel stopped: {problem}")
         raise CollectiveFailure(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
-                           "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 and NCCL_P2P_DISABLE=1 "
-                           "to use NCCL without peer-to-peer transfers")
+                                "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 and "
+                                "NCCL_P2P_DISABLE=1 to use NCCL without peer-to-peer transfers")
 
     def _draft_after_prefill(self, work: list[Work]) -> None:
         """First drafts of the sequences whose prompt this prefill step finished."""
