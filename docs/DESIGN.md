@@ -593,13 +593,15 @@ The planner and the engine use one memory model. Per GPU:
 - MTP (`seventy/model/nemochonk_mtp.py`): one layer (sparse attention with its own caches and a latent MoE) drafts 3
   tokens per step. The drafts read an NVFP4 copy of the output head shard (`draft_head`); the target's head verifies
   them.
-- GGUF (`seventy/gguf_nemochonk.py`): reads the model file and `mtp-*.gguf` under the names of the checkpoint and
-  undoes llama.cpp's converter (the sublayer pattern from the head counts and FFN sizes, the Gated DeltaProduct rows
-  and convolution taps in head-major order, the gates from their stored sigmoids, A_log from -exp(A_log), MXFP4
-  nibbles). The Q8_0 mixer projections and shared experts keep their blocks and run on the FP8 block kernel
-  (`latent_moe.gguf_q8_weight`, `csrc/fp8_block.cu`); other GGUF types run on the GGUF kernels of `Linear`. Only
-  one-file builds with MXFP4 experts are read (ggml-org's MXFP4 build); the reader refuses split files and other
-  expert formats, and the panel's Hub check marks those builds as refused (`models.nano_gguf_refused`).
+- GGUF (`seventy/gguf_nemochonk.py`): reads the model files (one file or split files) and the MTP layer (the last
+  block of the model file, or `mtp-*.gguf`) under the names of the checkpoint and undoes llama.cpp's converter (the
+  sublayer pattern from the head counts and FFN sizes, the Gated DeltaProduct rows and convolution taps in head-major
+  order, the gates from their stored sigmoids, A_log from -exp(A_log), MXFP4 nibbles). DwarfStar's `mistral5` files
+  keep the checkpoint's layout and are only renamed. MXFP4 experts become the checkpoint's NVFP4 stacks; experts of
+  other types (unsloth's UD builds, K-quants, i-quants: a type per block and projection) stay in their blocks for the
+  exact GGUF expert kernels (`latent_moe.gguf_expert_kinds`). The Q8_0 mixer projections and shared experts keep
+  their blocks and run on the FP8 block kernel (`latent_moe.gguf_q8_weight`, `csrc/fp8_block.cu`); other GGUF types
+  run on the GGUF kernels of `Linear`.
 - API: `seventy/api/mistral_chat.py` and `seventy/api/tekken.py` encode chats as `mistral_common` does (Tekken
   tokenizer, `[MODEL_SETTINGS]` with `reasoning_effort`), and parse the replies (thinking, tool calls). The levels
   and the default come from `tekken.json` (`low`, `high`, `max`; default `high`). The default sampling is the
