@@ -2,11 +2,13 @@
 
 The target verifies [anchor, d1 .. dk] in one step and produces k + 1 distributions: row i is the target's
 distribution for the token after position i. Greedy requests accept the longest prefix of drafts that equals the
-target's argmax, then take the target's next argmax. Sampled requests use standard rejection sampling, which keeps
-the target's distribution exactly: draft d_i is accepted with probability min(1, p_i(d_i) / q_i(d_i)); on the first
-rejection the next token is drawn from max(0, p_i - q_i), normalized; if all drafts pass, from p_k. Here q_i is the
-drafter's distribution over its candidates at position i (zero elsewhere), and p_i is the target's distribution
-after the request's penalties, temperature and filters.
+target's argmax, then take the target's next argmax. Sampled requests with a seed take keyed sampling
+(seventy.engine.noise): they accept the longest prefix of drafts that equals the target's keyed tokens, then take the
+next keyed token, so their tokens do not depend on the drafts or on the step. Other sampled requests use standard
+rejection sampling, which keeps the target's distribution exactly: draft d_i is accepted with probability
+min(1, p_i(d_i) / q_i(d_i)); on the first rejection the next token is drawn from max(0, p_i - q_i), normalized; if all
+drafts pass, from p_k. Here q_i is the drafter's distribution over its candidates at position i (zero elsewhere), and
+p_i is the target's distribution after the request's penalties, temperature and filters.
 
 Rows of a speculative graph whose filters can keep tokens outside the target's top KMAX (top_k 0, with any top_p
 and min_p: plain temperature sampling, min_p sampling, top-p sampling) take the whole vocabulary (FullVocab,
@@ -23,6 +25,7 @@ from dataclasses import dataclass
 
 import torch
 
+from .noise import pick_vocab, scaled
 from .sampling import KMAX, RowState, _apply_penalties, _filter
 
 FULL_VOCAB = os.environ.get("SEVENTY_SPEC_FULL_VOCAB", "1") != "0"
@@ -44,12 +47,25 @@ def _plain(r: RowState) -> bool:
             and len(r.output) >= p.min_tokens)
 
 
-def _target_probs(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> torch.Tensor:
+def _target_logits(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> torch.Tensor:
+    """A row's logits after its penalties and the min_tokens ban of its stop tokens."""
     p = row.params
     x = _apply_penalties(logits.clone(), row)
     if len(row.output) < p.min_tokens:
         for t in (*eos_ids, *p.stop_token_ids):
             x[t] = float("-inf")
+    return x
+
+
+def keyed_token(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> int:
+    """The keyed token of a sampled row with a seed (seventy.engine.noise) at row.position, as sample() takes it."""
+    p = row.params
+    return pick_vocab(_filter(scaled(_target_logits(logits, row, eos_ids), p.temperature), p), row.key, row.position)
+
+
+def _target_probs(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> torch.Tensor:
+    p = row.params
+    x = _target_logits(logits, row, eos_ids)
     if p.temperature == 0:
         out = torch.zeros_like(x)
         out[int(x.argmax())] = 1.0
@@ -68,6 +84,13 @@ def accept(logits: torch.Tensor, drafts: list[int], q: torch.Tensor | None, cand
         while n < k and drafts[n] == pred[n]:
             n += 1
         return n, drafts[:n] + [pred[n]]
+    if row.key is not None:
+        out = []
+        for i in range(k + 1):
+            t = keyed_token(logits[i], RowState(row.params, row.prompt, row.output + out, None), eos_ids)
+            out.append(t)
+            if i == k or drafts[i] != t:
+                return i, out
     gen = row.generator
     out: list[int] = []
     for i in range(k + 1):
