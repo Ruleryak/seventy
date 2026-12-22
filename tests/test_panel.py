@@ -1296,8 +1296,8 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
     assert ".note-stack > .ghost { visibility: hidden; }" in css and "height: 40px" in css
     assert 'if (tag && opts.na) { tag.style.visibility = "hidden";' in js and "samp-chip" not in js
     assert "Leave the box clear" not in js and "Empty uses" not in js and "TIPS.pixels[2]" not in js
-    assert ('pillsEl([["builtin", d.builtin_profile ? "Built-in profile" : "Expert number order"], ["mine", "My profile '
-            'file", why]]') in js
+    assert ('pillsEl([["builtin", d.builtin_profile ? "Built-in profile" : "Expert number order"], '
+            '["mine", "My profile file", why]]') in js
     assert 'pillsEl([["none", "None"], ["mine", "My options"]]' in js
     assert 'await api("/api/api_key"' not in js and "newApiKey()" in js
     rules = start_rule(js, "listJoin", "mtpTokensBlock", "mtpExpertsBlock", "int8Block", "newApiKey")
@@ -1686,8 +1686,9 @@ def test_files_that_cannot_be_read_are_errors_not_zero_bytes(tmp_path):
 def test_the_printed_address_opens_from_where_the_user_is(tmp_path, monkeypatch, capsys):
     """At start the panel prints an address that opens: on one listen address, that address; on every address, the
     machine's network address; in a container (Docker, Podman), not the container's own address (on Docker's bridge
-    network, which neither the machine nor the network opens) but the published port; when the machine's address is not known, the
-    loopback URL for this machine and the form for other computers, not a loopback URL as if for everyone."""
+    network, which neither the machine nor the network opens) but the published port; when the machine's address is
+    not known, the loopback URL for this machine and the form for other computers, not a loopback URL as if for
+    everyone."""
     import socket
 
     import uvicorn
