@@ -339,3 +339,124 @@ def test_dense_tiles_untile_select_and_dequant_on_the_gpu():
         assert torch.equal(kernels.gguf_dequant(tw, tk, k), kernels.gguf_dequant(w[0], kind, k))
         index = torch.randperm(n, generator=torch.Generator().manual_seed(1))[:64].cuda()
         assert torch.equal(kernels.gguf_select(tw, tk, k, index), kernels.gguf_tile_k(w[0][index], kind))
+
+
+IQ = ["IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_XS"]
+
+
+def _pairs_alone(kernels, x, w, kind, k, ids, top, pw, half_out=False):
+    """Each pair's product on the general kernel without a plan (one activation row: the block shape of the planned
+    kernel), times its pair weight (FP32), or FP16 without pair weights."""
+    pairs = ids.reshape(-1).tolist()
+    out = []
+    for p, e in enumerate(pairs):
+        alone = torch.zeros(1, w.shape[1], dtype=torch.float16 if half_out else torch.float32, device="cuda")
+        kernels.gguf_gemv(x[p // top : p // top + 1], w[e], kind, k, alone)
+        out.append(alone[0] if pw is None else alone[0] * pw[p])
+    return torch.stack(out)
+
+
+@pytest.mark.parametrize("k", [512, 768, 1024, 2048, 4096, 1280])
+def test_iq_decode_kernel_keeps_the_bits_of_the_general_kernel(k):
+    """Planned i-quant decode products (gguf_iq_kernel: activations staged whole for 2 or 3 steps, in chunks above;
+    1 to 4 steps on one warp, more on 2 or 4; k 1280 with 5 steps stays on the general kernel) on GGUF rows and on
+    8-row tiles (GGUF_IQ_TILED), directly and from a pointer table, with pair weights (FP32) and without (FP16): each
+    pair bit for bit what the general kernel gives the expert's rows for that activation row alone, for slots of 1 to
+    8 pairs (an expert with more than 8 pairs takes several slots)."""
+    from seventy.ops import kernels
+
+    for kind in IQ:
+        experts, n, top, tokens = 5, 64, 3, 13
+        w, _, _ = weights(kind, False, experts, n, k, k + len(kind))
+        tw, tk = kernels.gguf_tile_k(w, kind), kernels.GGUF_IQ_TILED[kind]
+        g = torch.Generator().manual_seed(k)
+        x = (torch.randn(tokens, k, generator=g) * 0.3).half().cuda()
+        ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int()
+        ids[:4] = torch.tensor([0, 1, 2], dtype=torch.int32)
+        pw = torch.rand(tokens * top, generator=g).cuda()
+        plan = kernels.moe_plan(ids.reshape(-1).cuda(), 0, experts, 8)
+        want = _pairs_alone(kernels, x, w, kind, k, ids, top, pw)
+        want16 = _pairs_alone(kernels, x, w, kind, k, ids, top, None, half_out=True)
+        for weight, wk in ((w, kind), (tw, tk)):
+            y = torch.full((tokens * top, n), float("nan"), dtype=torch.float32, device="cuda")
+            kernels.gguf_gemv(x, weight, wk, k, y, plan, row_div=top, pair_weight=pw)
+            assert torch.equal(y, want), (kind, wk)
+            ptrs = torch.tensor([weight[e].data_ptr() for e in range(experts)], dtype=torch.int64, device="cuda")
+            yp = torch.full_like(y, float("nan"))
+            kernels.gguf_gemv(x, weight, wk, k, yp, plan, row_div=top, pair_weight=pw, ptrs=ptrs)
+            assert torch.equal(yp, want), (kind, wk)
+            h = torch.full((tokens * top, n), float("nan"), dtype=torch.float16, device="cuda")
+            kernels.gguf_gemv(x, weight, wk, k, h, plan, row_div=top)
+            assert torch.equal(h, want16), (kind, wk)
+
+
+@pytest.mark.parametrize("k", [512, 2048])
+def test_iq_tiles_read_bit_for_bit_as_the_rows(k):
+    """The 8-row i-quant tiles (GGUF_IQ_TILED) give the GGUF rows' bits on the general kernel without a plan (1 to
+    29 activation rows), in the fused gate, up and SwiGLU, and in the prefill expert GEMM."""
+    from seventy.ops import kernels
+
+    for kind in IQ:
+        experts, n, top, tokens = 3, 96, 2, 40
+        w, _, _ = weights(kind, False, experts, n, k, 5 + len(kind))
+        u, _, _ = weights(kind, False, experts, n, k, 9 + len(kind))
+        tk = kernels.GGUF_IQ_TILED[kind]
+        tw, tu = kernels.gguf_tile_k(w, kind), kernels.gguf_tile_k(u, kind)
+        g = torch.Generator().manual_seed(k + len(kind))
+        x = (torch.randn(tokens, k, generator=g) * 0.1).half().cuda()
+        for cols in (1, 8, 20, 29):
+            a, b = (torch.zeros(cols, n, dtype=torch.float32, device="cuda") for _ in range(2))
+            kernels.gguf_gemv(x[:cols], w[1], kind, k, a)
+            kernels.gguf_gemv(x[:cols], tw[1], tk, k, b)
+            assert torch.equal(a, b), (kind, cols)
+        ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int().reshape(-1).cuda()
+        plan = kernels.moe_plan(ids[: 5 * top], 0, experts, 8)
+        h, ht = (torch.zeros(5 * top, n, dtype=torch.float16, device="cuda") for _ in range(2))
+        kernels.gguf_gemv_swiglu(x[:5], w, u, kind, k, h, plan, row_div=top)
+        kernels.gguf_gemv_swiglu(x[:5], tw, tu, tk, k, ht, plan, row_div=top)
+        assert torch.equal(h, ht), kind
+        pw = torch.rand(tokens * top, generator=g).cuda()
+        big, _, _ = kernels.moe_plan_large(ids, 0, experts, 64)
+        a, b = (torch.zeros(tokens * top, n, dtype=torch.float32, device="cuda") for _ in range(2))
+        kernels.gguf_moe_gemm(x, w, kind, k, a, big, row_div=top, pair_weight=pw)
+        kernels.gguf_moe_gemm(x, tw, tk, k, b, big, row_div=top, pair_weight=pw)
+        assert torch.equal(a, b), kind
+
+
+def test_iq_decode_weights_are_the_reference_values():
+    """One-hot activation rows read the i-quant decode kernel's weights out of its products (each sum holds one exact
+    product with 1.0): on GGUF rows and on tiles they equal gguf.dequantize (FP32) bit for bit."""
+    from seventy.ops import kernels
+
+    for kind in IQ:
+        n, k = 32, 512
+        w, _, _ = weights(kind, False, 1, n, k, 77 + len(kind))
+        ref = torch.from_numpy(gguf.dequantize(w[0].cpu().numpy().reshape(n * k // 256, -1), kind)).reshape(n, k)
+        tw, tk = kernels.gguf_tile_k(w, kind), kernels.GGUF_IQ_TILED[kind]
+        eye = torch.eye(k, dtype=torch.float16, device="cuda")
+        ids = torch.zeros(k, dtype=torch.int32, device="cuda")
+        plan = kernels.moe_plan(ids, 0, 1, 8)
+        ones = torch.ones(k, device="cuda")
+        for weight, wk in ((w, kind), (tw, tk)):
+            got = torch.zeros(k, n, dtype=torch.float32, device="cuda")
+            kernels.gguf_gemv(eye, weight, wk, k, got, plan, pair_weight=ones)
+            assert torch.equal(got.T.cpu(), ref), (kind, wk)
+
+
+def test_iq_tiles_round_trip_select_and_dequant():
+    """gguf_untile_k (CPU and GPU) undoes gguf_tile_k of the i-quant types, gguf_dequant reads the tiles as the rows,
+    and gguf_select of tiles gives the tiles of the selected rows."""
+    from seventy.ops import kernels
+
+    for kind in IQ:
+        n, k = 64, 1024
+        w, _, _ = weights(kind, False, 2, n, k, 13 + len(kind))
+        tw, tk = kernels.gguf_tile_k(w, kind), kernels.GGUF_IQ_TILED[kind]
+        assert tw.shape == w.shape and not torch.equal(tw, w)
+        back, base = kernels.gguf_untile_k(tw.cpu(), tk)
+        assert base == kind and torch.equal(back, w.cpu())
+        back, base = kernels.gguf_untile_k_gpu(tw[1], tk, k)
+        assert base == kind and torch.equal(back, w[1])
+        assert torch.equal(kernels.gguf_dequant(tw[1], tk, k), kernels.gguf_dequant(w[1], kind, k))
+        index = torch.randperm(n, generator=torch.Generator().manual_seed(2))[:32].cuda()
+        assert torch.equal(kernels.gguf_select(tw[0], tk, k, index), kernels.gguf_tile_k(w[0][index], kind))
