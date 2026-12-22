@@ -924,12 +924,13 @@ class LatentMoE(moe.MoE):
 
 
 def reference(spec: LatentMoESpec, tensors, r: torch.Tensor, f: torch.Tensor,
-              shared_fp8: bool = True, expert_weight=None) -> torch.Tensor:
+              shared_fp8: bool | None = None, expert_weight=None) -> torch.Tensor:
     """The FP32 reference of the whole layer (one rank holding everything): tensors(name) gives a checkpoint tensor
     of the layer by its name after the prefix ("gate.weight", "experts.7.w1.weight", ...). The experts are the
     exact MXFP4 values, or expert_weight(e, "w1" or "w2") (FP32, for example dequantized GGUF blocks); the shared
-    expert the FP8 block-32 values (shared_fp8, Mistral's serving) or the BF16 master weights. r, f: [T, H] (any
-    float dtype)."""
+    expert the FP8 block-32 values (shared_fp8 true: Mistral's serving) or the BF16 master weights (false); None
+    follows the layer's default (FP8_SHARED). r, f: [T, H] (any float dtype)."""
+    shared_fp8 = FP8_SHARED if shared_fp8 is None else shared_fp8
     rf, ff = r.float(), f.float()
     logits = rf @ tensors("gate.weight").float().T
     bias = tensors("router_biases").float() if spec.router_bias else None
