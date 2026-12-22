@@ -3,6 +3,7 @@ CPU-dequantized GGUF blocks: the row kernel of each GGUF type, a layer of expert
 values rounded to FP16 where the GPU kernels round them), the MXFP4 layout of Mistral's checkpoints, and the step in a
 CUDA graph. SEVENTY_TEST_NANO_GGUF (a Mistral 5 Nano GGUF file) adds a check on real expert blocks."""
 
+import ctypes
 import os
 
 import numpy as np
@@ -205,25 +206,96 @@ def test_cpu_layer_matches_the_gpu_gguf_kernels(up_kind, down_kind):
     assert err < 1e-5, f"{up_kind}/{down_kind}: relative difference {err:.3e}"
 
 
+def test_cpu_expert_types_are_the_cpu_kernel_types_that_the_gpu_reads_as_stored():
+    """memory.CPU_EXPERT_TYPES (the rule of the engine and the panel, no PyTorch) = the types of the CPU library less
+    those that the GPU kernels repack as tiles or planes."""
+    from seventy import memory
+    from seventy.ops import kernels
+
+    library = {kind for kind in gguf.TYPE_NAMES.values() if cpu_experts.has_type(kind)}
+    assert set(memory.CPU_EXPERT_TYPES) == library - set(kernels.GGUF_TILED) - set(kernels.GGUF_PLANAR)
+    assert memory.cpu_expert_types_ok("IQ2_XXS", "IQ1_S") and not memory.cpu_expert_types_ok("Q3_K", "Q4_K")
+
+
+def _nano_gguf(path, layers: dict[int, tuple[str, str]]) -> None:
+    """A GGUF model file with the routed experts of these blocks (block: (up type, down type), one block of values
+    each), the MTP block 4 (nextn_predict_layers 1, Q8_0 experts) and 100 small tensors (gguf.model_files takes a
+    file with fewer for an MTP file)."""
+    from test_gguf import write_gguf
+
+    tensors = [(f"blk.0.norm_{i}.weight", (1,), "F32", bytes(4)) for i in range(100)]
+    for block, kinds in {**layers, 4: ("Q8_0", "Q8_0")}.items():
+        for proj, kind in zip(("up", "down"), kinds):
+            values, size = gguf.BLOCKS[kind]
+            tensors.append((f"blk.{block}.ffn_{proj}_exps.weight", (values, 1, 1), kind, bytes(size)))
+    write_gguf(path, {"general.architecture": "nemochonk", "nemochonk.block_count": 5,
+                      "nemochonk.nextn_predict_layers": 1}, tensors)
+
+
 def test_engine_option_checks(tmp_path, monkeypatch):
-    """--expert-compute cpu: the refusals of seventy/__main__.py (offload, GPUs, family, checkpoint format)."""
+    """--expert-compute cpu: the refusals of seventy/__main__.py (offload, GPUs, family, checkpoint format, a build
+    whose MoE layers all stay on the GPU path, a library that does not load) and the layers of a build that the CPU
+    computes (memory.cpu_expert_layers, without the MTP layer)."""
     import argparse
     from types import SimpleNamespace
 
     from seventy import __main__ as cli
-    from seventy import families
+    from seventy import families, memory
 
     nano = SimpleNamespace(cpu_experts=True, title="Mistral 5 Nano")
     monkeypatch.setattr(families, "of", lambda cfg: cfg)
-    (tmp_path / "gguf").mkdir()
-    (tmp_path / "gguf" / "m.gguf").write_bytes(b"")
-    (tmp_path / "st").mkdir()
+    for name in ("gguf", "q3_k_m", "st"):
+        (tmp_path / name).mkdir()
+    _nano_gguf(tmp_path / "gguf" / "m.gguf", {1: ("Q3_K", "Q4_K"), 2: ("IQ3_S", "IQ3_S"), 3: ("MXFP4", "IQ1_S")})
+    _nano_gguf(tmp_path / "q3_k_m" / "m.gguf", {1: ("Q3_K", "Q4_K"), 2: ("Q3_K", "Q4_K")})
     (tmp_path / "st" / "consolidated-00001.safetensors").write_bytes(b"")
+    assert memory.cpu_expert_layers(tmp_path / "gguf") == (frozenset({2, 3}), frozenset({1, 2, 3}), ("Q4_K",))
+    assert memory.cpu_expert_layers(tmp_path / "st") == (frozenset(), frozenset(), ())
     args = argparse.Namespace(expert_offload=0.5)
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "gguf") is None
+    assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "q3_k_m") == (
+        "computes no layer of this build: every MoE layer has experts of Q4_K, which stay on the GPU path (the CPU "
+        f"computes the expert types {', '.join(memory.CPU_EXPERT_TYPES)}); leave out --expert-compute cpu")
     assert "GGUF build" in cli._cpu_experts_problem(args, 1, nano, tmp_path / "st")
     assert "one GPU" in cli._cpu_experts_problem(args, 2, nano, tmp_path / "gguf")
     assert "--expert-offload" in cli._cpu_experts_problem(argparse.Namespace(expert_offload=0.0), 1, nano,
                                                           tmp_path / "gguf")
     other = SimpleNamespace(cpu_experts=False, title="Inkling 2")
     assert "not available for Inkling 2" in cli._cpu_experts_problem(args, 1, other, tmp_path / "gguf")
+    monkeypatch.setattr(cpu_experts, "_lib", None)
+    monkeypatch.setenv("SEVENTY_CPU_LIB", str(tmp_path / "missing.so"))
+    assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "gguf").startswith(
+        f"cannot load the CPU expert kernels {tmp_path / 'missing.so'}: ")
+
+
+def _sysfs(root, nodes: dict[int, str], siblings: dict[int, str]):
+    """A fake sysfs folder: node/nodeN/cpulist and cpu/cpuN/topology/thread_siblings_list."""
+    for n, text in nodes.items():
+        (root / f"node/node{n}").mkdir(parents=True)
+        (root / f"node/node{n}/cpulist").write_text(text + "\n")
+    for c, text in siblings.items():
+        (root / f"cpu/cpu{c}/topology").mkdir(parents=True)
+        (root / f"cpu/cpu{c}/topology/thread_siblings_list").write_text(text + "\n")
+    return root
+
+
+def test_worker_plan_uses_the_numa_nodes_that_have_cpus(tmp_path, monkeypatch):
+    """Two NUMA nodes with CPUs: one worker per core of each, on its node; a node with memory only (empty cpulist)
+    is left out, and the one node with CPUs makes both groups without a NUMA node; SEVENTY_CPU_EXPERT_THREADS limits
+    each group and must be 1 or more; the C++ start refuses no workers."""
+    siblings = {c: f"{c % 4},{c % 4 + 4}" for c in range(8)}
+    two = _sysfs(tmp_path / "two", {0: "0-1,4-5", 1: "2-3,6-7"}, siblings)
+    monkeypatch.setattr(cpu_experts, "SYSFS", two)
+    assert cpu_experts.worker_plan() == (([0, 1], 0), ([2, 3], 1))
+    memory_only = _sysfs(tmp_path / "cxl", {0: "0-3,4-7", 1: ""}, siblings)
+    monkeypatch.setattr(cpu_experts, "SYSFS", memory_only)
+    assert cpu_experts.worker_plan() == (([0, 1], -1), ([2, 3], -1))
+    monkeypatch.setattr(cpu_experts, "THREADS", "1")
+    assert cpu_experts.worker_plan() == (([0], -1), ([2], -1))
+    for bad in ("0", "-2", "two"):
+        monkeypatch.setattr(cpu_experts, "THREADS", bad)
+        with pytest.raises(ValueError, match="1 or more"):
+            cpu_experts.worker_plan()
+        assert "SEVENTY_CPU_EXPERT_THREADS" in cpu_experts.load_problem()
+    none = (ctypes.c_int * 1)()
+    assert cpu_experts._library().seventy_cpu_experts_init(none, 0, -1, none, 0, -1) == -1

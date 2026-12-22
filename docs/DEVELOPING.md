@@ -87,7 +87,7 @@
   | `SEVENTY_TEST_MINICPM5_MODEL` | `openbmb/MiniCPM5-15B-A2.5B` |
   | `SEVENTY_TEST_DSPARK` | `openbmb/MiniCPM5-15B-A2.5B-DSpark` |
   | `SEVENTY_TEST_DSPARK_GGUF` | none: set a folder with `MiniCPM5-15B-A2.5B-DSpark.gguf` of `openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF` |
-  | `SEVENTY_TEST_INKLING_DSPARK_GGUF` | none: set a folder with `dspark/dspark-Inkling-2-Mini-BF16.gguf` of `unsloth/Inkling-2-Mini-GGUF` |
+  | `SEVENTY_TEST_INKLING_DSPARK_GGUF` | none: set the folder that holds `dspark-Inkling-2-Mini-BF16.gguf` (the `dspark` folder of `unsloth/Inkling-2-Mini-GGUF`); the test fails when the file is not there |
   | `SEVENTY_TEST_NANO_M5_DIR` | none: set a folder with a GGUF file of `antirez/mistral-5-nano-gguf` |
 
 - The tests of the Qwen4 chat encoding read the tokenizer of a Qwen4 checkpoint (`Qwen/Qwen4-35B-A3B` or
@@ -178,7 +178,8 @@ way: after 900 seconds of one test, pytest writes the stacks (`faulthandler_time
   .venv/bin/seventy panel
   ```
 
-- The control panel, open to the network (add `--require-token` to require the UI token that it prints in its URL):
+- The control panel, open to the network (every request needs the UI token that it prints in its URL; `--no-token`
+  turns the token off):
 
   ```
   .venv/bin/seventy panel --host 0.0.0.0
@@ -205,10 +206,13 @@ CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv build --wheel
 ```
 
 The wheel is `dist/seventy-<version>-py3-none-manylinux_2_28_x86_64.whl`. It contains
-`seventy/_lib/libseventy_kernels.so` compiled for sm_70.
+`seventy/_lib/libseventy_kernels.so` compiled for sm_70 and the CPU expert libraries `libseventy_cpu.so` (AVX-512)
+and `libseventy_cpu_avx2.so`.
 
-- The tag `manylinux_2_28` comes from `pyproject.toml`. `tests/test_kernel_library.py` makes sure that the
-  library needs glibc 2.28 at most and links the shared CUDA runtime. Run it on each new build:
+- The tag `manylinux_2_28` comes from `pyproject.toml`. The last install step of the build
+  (`cmake/glibc_check.cmake`) stops the build when a shared library of the wheel needs a newer glibc than the tag
+  (the glibc symbols that `objdump -T` lists; it needs binutils). `tests/test_kernel_library.py` makes sure that the
+  kernel library needs glibc 2.28 at most and links the shared CUDA runtime. Run it on each new build:
 
   ```
   SEVENTY_KERNELS_LIB=/path/to/libseventy_kernels.so pytest tests/test_kernel_library.py

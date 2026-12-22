@@ -31,6 +31,8 @@ V100 = 34089730048
 """The memory of a Tesla V100-SXM2-32GB as NVML reports it."""
 HUB = models.hub_cache()
 """The Hugging Face cache of this machine (the tests' scans use a cache of their own)."""
+LOCAL = "http://127.0.0.1:8270"
+"""The base URL of the panel test clients: the panel without a token answers requests to this machine only."""
 
 
 def snapshot(repo: str) -> Path:
@@ -301,8 +303,9 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
     """The switch "CPU computes the host experts" (--expert-compute cpu): the model check gives it to the GGUF builds
     of Mistral 5 Nano only (the checkpoint would keep its experts twice in host memory); the plan refuses it on two
     GPUs, for other models and on a CPU without the kernels' features, and ignores it without experts in host memory;
-    with it, host memory keeps no copies for the GPU slots (the CPU path has none), the GPU memory stays the same, and
-    the measured profile is a profile of its own."""
+    with it, host memory keeps no copies for the GPU slots in the layers that the CPU computes (the CPU path has none;
+    memory.cpu_expert_layers, all or some of them), the GPU memory stays the same, and the measured profile is a
+    profile of its own."""
     nano, inkling = skeleton(NANO, cache), skeleton(INKLING, cache)
     cfg = load_config(nano)
     assert models.check(nano).details["cpu_experts_family"] is True
@@ -321,15 +324,18 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
     assert planner.plan(one, inv)["errors"] == [
         "the CPU computes the experts of GGUF builds of Mistral 5 Nano only; turn off CPU computes the host experts"]
     monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: True)
+    moe = frozenset(i for i in range(100) if memory.routed_expert_bytes(nano, only={i}))
     gpu_path = planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=0.9), inv)
-    cpu_path = planner.plan(one, inv)
-    assert gpu_path["errors"] == [] and cpu_path["errors"] == []
-    assert cpu_path["weights"] == gpu_path["weights"]
     routed = memory.routed_expert_bytes(nano)
     per_gpu = cfg.text.num_experts
     hosted = round(per_gpu * 0.9)
-    assert cpu_path["host_experts"] == int(routed * hosted / per_gpu)
-    assert gpu_path["host_experts"] == int(routed * (hosted + 16) / per_gpu)
+    assert gpu_path["errors"] == [] and gpu_path["host_experts"] == int(routed * (hosted + 16) / per_gpu)
+    for cpu in (moe, frozenset(sorted(moe)[::2])):
+        monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(cpu, moe, ("Q4_K",)))
+        cpu_path = planner.plan(one, inv)
+        on_cpu = memory.routed_expert_bytes(nano, only=cpu)
+        assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] and 0 < on_cpu < routed
+        assert cpu_path["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu + on_cpu * hosted / per_gpu)
     two = planner.plan(Settings(model=str(nano), gpus=[0, 1], expert_offload=0.5, expert_compute="cpu"), inv)
     assert two["errors"] == ["the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes "
                              "the host experts"]
@@ -593,7 +599,7 @@ def test_the_probe_runs_only_on_a_chosen_gpu_that_no_other_process_uses(tmp_path
     monkeypatch.setattr(planner, "plan", lambda *a, **k: {"probe": "none", "errors": [], "measured": False})
     runs = []
     monkeypatch.setattr(planner.Probes, "run", lambda self, model, tp, gpu, dense_q8=False: runs.append((tp, gpu)))
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         monkeypatch.setattr(hardware, "busy_gpus", lambda: {0, 1})
         assert c.post("/api/plan", json={"model": "/m", "gpus": [0, 1]}).json()["probe"] == "waiting" and not runs
         assert c.post("/api/plan", json={"model": "/m", "gpus": [0, 1, 2]}).json()["probe"] == "running"
@@ -951,3 +957,36 @@ def test_the_overhead_guess_counts_the_drafter_and_nanos_selection_workspace(cac
     assert planner.overhead_guess(cfg, 1, True, 4096) == planner.OVERHEAD_GUESS_DRAFTER[1] + family.workspace_bytes(
         cfg, 4096)
     assert planner.overhead_guess(load_config(cpm), 1, False, 4096) == planner.OVERHEAD_GUESS[1]
+
+
+def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cache, monkeypatch):
+    """review202 Panel 3, 4 and 7: the check gives the Start page the engine's own rules. YaRN: the family's reason
+    when the engine refuses it (Mistral 5 Nano, Inkling 2), else None. Experts of the MTP layer in 2 bits: only GGUF
+    mixture-of-experts models of the qwen family (moe.MoE requantizes the "mtp." layer; Nano's MTP layer is a
+    LatentMoE, Inkling's a dense drafter). CPU experts: the layers whose GGUF expert types the CPU path takes
+    (memory.cpu_expert_layers), and the plan refuses the switch when it takes none (memory.cpu_experts_type_problem,
+    the CLI's sentence)."""
+    import types
+
+    nano, inkling, cpm = skeleton(NANO, cache), skeleton(INKLING, cache), skeleton(MINICPM5, cache)
+    n, i, c = (models.check(x).details for x in (nano, inkling, cpm))
+    assert "YaRN" in n["yarn_problem"] and "YaRN" in i["yarn_problem"] and c["yarn_problem"] is None
+    assert models.MTP_Q2_FAMILIES == ("qwen",)
+    assert not n["mtp_experts_q2"] and not i["mtp_experts_q2"] and not c["mtp_experts_q2"]
+    built = {f.name for f in Path(models.__file__).parents[1].joinpath("model").glob("*.py")
+             if 'MoE(t, ckpt, "mtp.' in f.read_text()}
+    assert built == {"mtp.py"}
+    assert n["cpu_expert_layers"] is None
+    q2 = planner.plan(Settings(model=str(inkling), gpus=[0], draft_model="mtp", mtp_experts="q2_0"), fake_inventory())
+    assert any("Qwen GGUF" in w for w in q2["warnings"])
+    layers = types.SimpleNamespace(cpu=frozenset({1, 2}), moe=frozenset({1, 2, 3}), refused=("Q4_K",))
+    monkeypatch.setattr(models, "can_cpu_experts", lambda cfg, path: True)
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: layers, raising=False)
+    assert models.check(nano).details["cpu_expert_layers"] == {"cpu": 2, "moe": 3, "refused": ["Q4_K"]}
+    monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: True)
+    why = "computes no layer of this build: every MoE layer has experts of Q4_K, which stay on the GPU path"
+    monkeypatch.setattr(memory, "cpu_experts_type_problem", lambda path: why, raising=False)
+    inv = fake_inventory()
+    inv.cpu_experts = True
+    p = planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=0.9, expert_compute="cpu"), inv)
+    assert p["errors"] == [f"--expert-compute cpu {why}; turn off CPU computes the host experts"]

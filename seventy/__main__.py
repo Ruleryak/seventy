@@ -135,7 +135,12 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
                 "memory; ggml-org's MXFP4 GGUF holds the same weights)")
     if not cpu_experts.cpu_supported():
         return "needs a CPU with " + ", ".join(cpu_experts.CPU_FLAGS)
-    return None
+    from .memory import cpu_experts_type_problem
+
+    problem = cpu_experts_type_problem(path)
+    if problem:
+        return f"{problem}; leave out --expert-compute cpu"
+    return cpu_experts.load_problem()
 
 
 def cmd_engine(args: argparse.Namespace) -> int:
@@ -259,15 +264,23 @@ def cmd_engine(args: argparse.Namespace) -> int:
 
 
 def cmd_panel(args: argparse.Namespace) -> int:
+    """The control panel. The UI token is on by default for a --host other than this machine's loopback address
+    (--no-token turns it off there) and off for the loopback address (--require-token turns it on)."""
     from pathlib import Path
 
     from .panel.app import run
 
-    run(args.host, args.port, Path(args.home) if args.home else None, args.require_token)
+    if args.require_token and args.no_token:
+        print("seventy panel: give --require-token or --no-token, not both", file=sys.stderr)
+        return 2
+    run(args.host, args.port, Path(args.home) if args.home else None,
+        True if args.require_token else False if args.no_token else None)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES
+
     parser = argparse.ArgumentParser(prog="seventy", description=__doc__)
     parser.add_argument("--version", action="version", version=f"seventy {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -314,8 +327,9 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "
-                          "with the GPU's numerics; one GPU, a GGUF build of Mistral 5 Nano, a CPU with AVX2 or "
-                          "AVX-512)")
+                          "with the GPU's numerics; one GPU, a GGUF build of Mistral 5 Nano, a CPU with "
+                          f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
+                          f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "
@@ -388,8 +402,11 @@ def main(argv: list[str] | None = None) -> int:
     pan = sub.add_parser("panel", help="the control panel: start, watch and stop the engine from a browser")
     pan.add_argument("--host", default="127.0.0.1", help="0.0.0.0 opens the panel to the network")
     pan.add_argument("--require-token", action="store_true",
-                     help="every API request needs the UI token, which the panel prints in its URL (for a network that "
-                          "other people use)")
+                     help="every API request needs the UI token, which the panel prints in its URL (the default for a "
+                          "--host other than 127.0.0.1)")
+    pan.add_argument("--no-token", action="store_true",
+                     help="with a --host other than 127.0.0.1: no UI token, so any computer that reaches the port can "
+                          "use the panel (start and stop the engine, download and delete models)")
     pan.add_argument("--port", type=int, default=8270)
     pan.add_argument("--home", help="settings, logs and history (default: $SEVENTY_HOME, else "
                      "$XDG_STATE_HOME/seventy, else ~/.local/state/seventy)")

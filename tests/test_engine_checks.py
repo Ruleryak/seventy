@@ -253,16 +253,25 @@ def test_cgroup_mountinfo_preserves_control_bytes_in_paths(tmp_path, ctrl):
 
 
 def test_offload_check_rejects_measured_zero_host_memory(monkeypatch):
+    """The host memory check of --expert-offload: no host memory stops the start; with --expert-compute cpu, the
+    layers that the CPU computes (memory.cpu_expert_layers) count without GPU slot copies, as in the plan."""
     from seventy.engine import engine
 
-    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload: (10 << 30, 4 << 30))
+    split = []
+    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(): (
+        split.append(cpu_layers) or (10 << 30, 4 << 30)))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
     monkeypatch.setattr(memory, "available_host_memory", lambda: 0)
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(
+        frozenset({3}), frozenset({3, 4}), ("Q4_K",)))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
     config = SimpleNamespace(model="m", draft_model=None, expert_offload=0.5, vision=True)
     with pytest.raises(RuntimeError, match=r"0\.0 GiB is available"):
         engine._check_weights_fit(config, [0], tiny_config(False))
+    with pytest.raises(RuntimeError, match=r"0\.0 GiB is available"):
+        engine._check_weights_fit(SimpleNamespace(**vars(config), expert_compute="cpu"), [0], tiny_config(False))
+    assert split == [frozenset(), frozenset({3})]
 
 
 def test_share_cpus_splits_the_cpus_and_keeps_omp_num_threads(monkeypatch):

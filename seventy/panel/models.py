@@ -250,7 +250,10 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["offload"] = can_offload(cfg, p)
         info.details["cpu_experts"] = can_cpu_experts(cfg, p)
         info.details["cpu_experts_family"] = family.cpu_experts
+        info.details["cpu_expert_layers"] = cpu_layers(p) if info.details["cpu_experts"] else None
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
+        info.details["mtp_experts_q2"] = gguf and cfg.text.is_moe and family.name in MTP_Q2_FAMILIES
+        info.details["yarn_problem"] = yarn_problem(raw, p, generation)
     extra = [r for r in load_reasons if r not in info.reasons]
     if extra:
         info.ok = False
@@ -261,6 +264,35 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.reasons = list(info.reasons) + [f"{len(missing)} weight files of the index are missing (an unfinished "
                                              f"download?), for example {missing[0]}"]
     return info, cfg if info.kind == "target" else None
+
+
+MTP_Q2_FAMILIES = ("qwen",)
+"""Families whose GGUF MTP layer takes --mtp-experts q2_0 (the Start page's "Experts of the MTP layer: 2-bit"):
+moe.MoE requantizes the routed experts of a layer under the "mtp." prefix, which only the qwen family's MTP layer
+(seventy.model.mtp) has. Mistral 5 Nano's MTP layer is a LatentMoE (mtp_layers.0), and Inkling 2's "MTP" is its
+dense DSpark drafter."""
+
+
+def cpu_layers(p: Path) -> dict:
+    """The GGUF blocks of folder p whose routed experts the CPU computes with --expert-compute cpu (memory.
+    cpu_expert_layers, the engine's rule; from the local GGUF headers): {"cpu": blocks the CPU computes, "moe": MoE
+    blocks without the MTP layer, "refused": the GGUF types of the other blocks}."""
+    from .. import memory
+
+    got = memory.cpu_expert_layers(p)
+    return {"cpu": len(got.cpu), "moe": len(got.moe), "refused": list(got.refused)}
+
+
+def yarn_problem(raw: dict, p: Path, generation: dict | None) -> str | None:
+    """Why the engine refuses --yarn-factor for the checkpoint of folder p (raw configuration raw, which parses
+    without YaRN), or None: the family's own reason, from parse_config with a factor of 2."""
+    try:
+        parse_config(raw, path=p, generation=generation, yarn_factor=2.0)
+    except UnsupportedModel as e:
+        return e.reasons[0] if e.reasons else "the model does not take YaRN"
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
 
 
 def missing_files(p: Path) -> list[str]:
@@ -419,13 +451,14 @@ def remote_skeleton(fs, base: str, files: dict, folder: Path) -> Path:
     return folder
 
 
-GGUF_BASE_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json",
-                   "merges.txt", "chat_template.jinja", "preprocessor_config.json", "video_preprocessor_config.json",
+GGUF_BASE_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+                   "chat_template.jinja", "preprocessor_config.json", "video_preprocessor_config.json",
                    "encoding_qwen4.py", "tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json",
                    "tokenizer-compat/chat_template.jinja", "params.json", "tekken.json")
 """The files of the Hugging Face base model that a GGUF folder takes (configuration and tokenizer; Qwen4 models
 keep the Hugging Face tokenizer in tokenizer-compat, and encoding_qwen4.py marks their chat encoding; models in
-Mistral's format have params.json and tekken.json)."""
+Mistral's format have params.json and tekken.json). The engine reads the tokenizer from tokenizer.json (or
+tekken.json), so vocab.json and merges.txt are not taken."""
 
 
 GGUF_NOT_MODELS = (("mtp-", "dflash", "mmproj", "imatrix"), ("lora", "engram", "dflash", "dspark"))
@@ -909,14 +942,14 @@ RECOMMENDED = (
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "Q3_K_XL", "size": 49.91e9,
      "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-     "needs": "3 or 4 GPUs of 32 GB, or 2 with --expert-offload 0.3",
+     "needs": "3 GPUs of 32 GB, 2 with --expert-offload 0.3, or 1 with --expert-offload 0.55",
      "about": "unsloth's GGUF UD-Q3_K_XL (experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and BF16), text and "
               "images (with its vision projector file), with its MTP file"},
     {"key": "nano-ud-iq2", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF UD-IQ2_XXS",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "IQ2_XXS", "size": 26.76e9,
      "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-     "needs": "2, 3 or 4 GPUs of 32 GB",
+     "needs": "2, 3 or 4 GPUs of 32 GB, or 1 with --expert-offload 0.25",
      "about": "unsloth's smallest GGUF, UD-IQ2_XXS (experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0 and "
               "K-quants), text and images (with its vision projector file), with its MTP file"},
     {"key": "inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "Official (NVFP4)",
@@ -1331,13 +1364,60 @@ def remote_counts(info: ModelInfo, variant: str | None, gpu_count: int) -> list[
     return rows
 
 
+SYSTEM_TREES = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/sbin", "/sys",
+                "/usr")
+"""System folders that cannot be added on the Models page, with every folder in them."""
+SYSTEM_FOLDERS = ("/", "/home", "/media", "/mnt", "/opt", "/root", "/run", "/run/media", "/snap", "/srv", "/tmp",
+                  "/var", "/var/lib", "/var/tmp")
+"""Folders that cannot be added on the Models page themselves (the folders in them can)."""
+
+
+def folder_refusal(path: str | Path) -> str | None:
+    """Why the folder at path cannot be an added folder of the Models page, or None: the root folder, the user's home
+    folder or a folder above it, SYSTEM_FOLDERS, or a folder in SYSTEM_TREES. The panel deletes model folders in
+    an added folder, so an added folder must hold models only."""
+    p = Path(os.path.realpath(Path(path).expanduser()))
+    home = Path(os.path.realpath(Path.home()))
+    if p == Path("/"):
+        return "the root folder holds the whole system; add the folder that holds your models"
+    if p == home or p in home.parents:
+        return "this is your home folder or a folder above it; add the folder that holds your models"
+    if str(p) in SYSTEM_FOLDERS or any(p == Path(t) or Path(t) in p.parents for t in SYSTEM_TREES):
+        return "this is a system folder; add the folder that holds your models"
+    return None
+
+
+def checked_model_dirs(new: object, old: list[str]) -> list[str]:
+    """The added folders of the Models page after a change to new (the list that POST /api/prefs gives), with the
+    saved list old. Raises ValueError with the reason when new is not a list of paths, when folder_refusal refuses a
+    folder, or when a folder that old does not have is not the full path of an existing folder (a saved folder on a
+    disk that is not mounted now keeps its place)."""
+    if not isinstance(new, list) or len(new) > 64 or not all(isinstance(d, str) for d in new):
+        raise ValueError("model_dirs is a list of at most 64 folder paths")
+    out: list[str] = []
+    for raw in new:
+        d = raw.strip()
+        if d in out:
+            continue
+        p = Path(d).expanduser()
+        if d not in old and (not d or not p.is_absolute()):
+            raise ValueError(f"{d or 'an empty path'}: give the full path of the folder, from /")
+        if d not in old and not p.is_dir():
+            raise ValueError(f"{d}: there is no folder at this path on this machine")
+        why = folder_refusal(p)
+        if why:
+            raise ValueError(f"{d}: {why}")
+        out.append(d)
+    return out
+
+
 def check_folder(path: str, gpu_bytes: int = 0, gpu_count: int = 0, added: list[str] = ()) -> dict:
     """What Add on the Models page would bring from a folder, before it is added: the folder itself when it holds a
     checkpoint, else its subfolders that do (one level, as scan reads them), each with its check. state: "ok" (at
     least one model or drafter that seventy can serve), "problems" (checkpoints, none that seventy can serve),
-    "empty" (no checkpoint), "missing", "file" (a file, not a folder), "denied" (no permission to read) or "added"
-    (the folder or a folder above it is already in added, or it is in the Hugging Face cache). reasons: why,
-    in plain words."""
+    "empty" (no checkpoint), "missing", "file" (a file, not a folder), "denied" (no permission to read), "system"
+    (folder_refusal: a folder that cannot be added) or "added" (the folder or a folder above it is already in added,
+    or it is in the Hugging Face cache). reasons: why, in plain words."""
     raw = str(path or "").strip()
     out = {"path": raw, "state": "missing", "models": [], "reasons": []}
     if not raw:
@@ -1364,6 +1444,10 @@ def check_folder(path: str, gpu_bytes: int = 0, gpu_count: int = 0, added: list[
         return out
     if not os.access(p, os.R_OK | os.X_OK):
         out.update(state="denied", reasons=["the panel has no permission to read this folder"])
+        return out
+    refused = folder_refusal(p)
+    if refused:
+        out.update(state="system", reasons=[refused])
         return out
     resolved = p.resolve()
     cache = hub_cache().resolve()
@@ -1420,6 +1504,8 @@ class Download:
     error: str | None = None
     started: float = field(default_factory=time.time)
     gguf: dict | None = None
+    after: str | None = None
+    """The id of the download of the same repository that this one waits for while it is queued, or None."""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1451,31 +1537,49 @@ def gguf_folder(gguf_dir: Path, repo: str, variant: str) -> Path:
 
 
 class Downloads:
-    """Hub downloads in background threads, one at a time per repository. A GGUF variant becomes a folder of links
-    in gguf_dir: its files, the base model's configuration and tokenizer files, and an MTP file."""
+    """Hub downloads in background threads, one at a time per repository: a download of a repository that another
+    download of it is queued for or runs (another GGUF variant, for example) waits in state "queued" and starts when
+    that one ends, so that the progress of each counts its own files. A GGUF variant becomes a folder of links in
+    gguf_dir: its files, the base model's configuration and tokenizer files, and an MTP file."""
 
     def __init__(self, gguf_dir: Path | None = None):
         self.items: dict[str, Download] = {}
+        self.ended: dict[str, threading.Event] = {}
         self.lock = threading.Lock()
         self.gguf_dir = gguf_dir
 
     def start(self, repo: str, revision: str | None = None, endpoint: str | None = None,
               token: str | None = None, gguf: dict | None = None, adapter: bool = False) -> Download:
-        """adapter: a loop adapter repository; only its adapter file and the JSON file beside it
+        """Start (or queue) a download. The same download (repository and GGUF variant) while it is queued or runs
+        is the one returned; adapter: a loop adapter repository; only its adapter file and the JSON file beside it
         (config.loop_adapter_choice)."""
         repo = repo.strip()
         if repo.count("/") != 1 or any(c.isspace() for c in repo):
             raise ValueError("a repository id looks like owner/name")
+        variant = gguf.get("variant") if gguf else None
         with self.lock:
-            for d in self.items.values():
-                if d.repo == repo and d.state in ("queued", "running"):
+            busy = [d for d in sorted(self.items.values(), key=lambda x: x.started)
+                    if d.repo == repo and d.state in ("queued", "running")]
+            for d in busy:
+                if (d.gguf or {}).get("variant") == variant:
                     return d
-            d = Download(uuid.uuid4().hex[:10], repo, revision, endpoint, gguf=gguf)
+            d = Download(uuid.uuid4().hex[:10], repo, revision, endpoint, gguf=gguf,
+                         after=busy[-1].id if busy else None)
             self.items[d.id] = d
+            self.ended[d.id] = threading.Event()
         target = self._run_gguf if gguf else self._run
-        threading.Thread(target=target, args=(d, token, adapter) if not gguf else (d, token), daemon=True,
-                         name=f"download-{repo}").start()
+        args = (d, token, adapter) if not gguf else (d, token)
+        threading.Thread(target=self._in_turn, args=(d, target, args), daemon=True, name=f"download-{repo}").start()
         return d
+
+    def _in_turn(self, d: Download, target, args: tuple) -> None:
+        """Run target(*args) for d once the download that d waits for (d.after) has ended, then mark d as ended."""
+        try:
+            if d.after is not None:
+                self.ended[d.after].wait()
+            target(*args)
+        finally:
+            self.ended[d.id].set()
 
     def _run_gguf(self, d: Download, token: str | None) -> None:
         """gguf: {"variant": name, "files": [repo paths], "base": base model repo, "mtp" and "mmproj": {"repo", "file"}

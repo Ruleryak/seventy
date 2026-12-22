@@ -17,6 +17,7 @@ shows that GPU.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -57,11 +58,16 @@ def gpu_memory(inv: Inventory, ids: list[int]) -> int:
 
 def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
     """Why the CPU cannot compute the experts in host memory of model on tp GPUs (--expert-compute cpu; the panel's
-    switch "CPU computes the host experts"), empty when it can (memory.can_cpu_experts)."""
+    switch "CPU computes the host experts"), empty when it can (memory.can_cpu_experts, and memory.
+    cpu_experts_type_problem: no layer whose GGUF expert types the CPU path takes, the engine's rule)."""
     out = []
     if not memory.can_cpu_experts(cfg, model):
         out.append(f"the CPU computes the experts of GGUF builds of {' and '.join(memory.cpu_expert_families())} "
                    "only; turn off CPU computes the host experts")
+    else:
+        types = memory.cpu_experts_type_problem(model)
+        if types:
+            out.append(f"--expert-compute cpu {types}; turn off CPU computes the host experts")
     if tp > 1:
         out.append("the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes the host "
                    "experts")
@@ -235,6 +241,12 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         errors.append("the model has no MTP layer; choose another drafter or none")
     if mtp and s.mtp_tokens is not None and not 1 <= s.mtp_tokens <= 7:
         errors.append("the MTP drafter drafts 1 to 7 tokens per step")
+    if mtp and s.mtp_experts == "q2_0":
+        from .models import MTP_Q2_FAMILIES
+
+        if not (is_gguf_folder(s.model) and t.is_moe and families.of(cfg).name in MTP_Q2_FAMILIES):
+            warnings.append("2-bit experts of the MTP layer apply to Qwen GGUF mixture-of-experts models only; this "
+                            "model's MTP layer loads as stored")
     if s.reasoning_effort:
         efforts = (families.of(cfg).panel_details(cfg).get("efforts") or {}).get("values") or ()
         if s.reasoning_effort not in efforts:
@@ -272,7 +284,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         errors.extend(cpu_experts_problems(cfg, s.model, tp, inv))
     if errors:
         return out
-    pool = 0 if s.expert_compute == "cpu" and offload else memory.expert_pool(cfg)
+    pool = memory.expert_pool(cfg)
+    on_cpu = memory.cpu_expert_layers(s.model).cpu if s.expert_compute == "cpu" and offload else frozenset()
     known = {g.id: g for g in inv.gpus}
     nvml_bytes = gpu_memory(inv, s.gpus)
     measured = profiles.get(s, nvml_bytes) if profiles else None
@@ -289,9 +302,10 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         if probe:
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
                                                          families.of(cfg).prefill_banks,
-                                                         visits=families.of(cfg).expert_visits(cfg), pool=pool)
+                                                         visits=families.of(cfg).expert_visits(cfg), pool=pool,
+                                                         cpu_layers=on_cpu)
         else:
-            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool)
+            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
             weights = gpu_total // tp + memory.tied_head_bytes(cfg, tp) - memory.unloaded_bytes(cfg, s.model) // tp
             if not s.vision and cfg.vision is not None:
                 weights -= memory.vision_bytes(s.model, families.of(cfg).vision_prefixes) // tp
@@ -339,7 +353,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     })
     table = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
-        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool)
+        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
     host_cache = 0
     if s.prefix_cache and s.host_cache_gib is None and inv.ram_available:
         host_cache = int(max(0, inv.ram_available - table - host_experts) * memory.HOST_CACHE_SHARE)
@@ -416,6 +430,32 @@ def count_gpus(inv: Inventory, n: int) -> list[int]:
     return sorted(g.id for g in ranked[:n])
 
 
+def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None,
+                  cfg=None, first: dict | None = None) -> tuple[float, dict]:
+    """(the share of experts in host memory that settings s need, its plan), by the rule of the Models page's rows
+    (count_plans) and of Guided (guided.derive): 0 and the plan of s when that plan fits with at least TINY_KV_TOKENS,
+    when s already keeps experts in host memory or when the model's experts cannot stay there (memory.can_offload);
+    else the first share of OFFLOAD_TRIES whose plan fits with at least TINY_KV_TOKENS (with any KV cache when the
+    plan of s does not fit at all), or 0 when none does. cfg: the model's ModelConfig, first: the plan of s, when
+    known."""
+    p = first if first is not None else plan(s, inv, profiles, probes)
+    plain = p.get("kv_tokens") if _fits(p) else None
+    if (plain is not None and plain >= TINY_KV_TOKENS) or s.expert_offload:
+        return 0.0, p
+    if cfg is None:
+        try:
+            cfg = load_config(s.model)
+        except (OSError, ValueError, KeyError):
+            return 0.0, p
+    if not memory.can_offload(cfg, s.model):
+        return 0.0, p
+    for share in OFFLOAD_TRIES:
+        tried = plan(dataclasses.replace(s, expert_offload=share), inv, profiles, probes)
+        if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS):
+            return share, tried
+    return 0.0, p
+
+
 def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: Profiles | None = None,
                 probes: Probes | None = None, **settings) -> list[dict]:
     """The plan of model with its default drafter and the default settings (plus settings) on 1 GPU, 2 GPUs and so
@@ -447,14 +487,9 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
         row = {"gpus": n, "tokens": p.get("kv_tokens"), "max_len": p.get("max_model_len"),
                "source": p.get("weights_source"), "offload": 0.0}
         plain = p.get("kv_tokens") if _fits(p) else None
-        if (plain is None or plain < TINY_KV_TOKENS) and memory.can_offload(cfg, model) and not s.expert_offload:
-            for share in OFFLOAD_TRIES:
-                s.expert_offload = share
-                tried = plan(s, inv, profiles, probes)
-                if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS):
-                    p = tried
-                    row.update(tokens=tried.get("kv_tokens"), offload=share, source=tried.get("weights_source"))
-                    break
+        share, p = offload_share(s, inv, profiles, probes, cfg=cfg, first=p)
+        if share:
+            row.update(tokens=p.get("kv_tokens"), offload=share, source=p.get("weights_source"))
         if not _fits(p):
             errors = p.get("errors") or []
             room = any("no room left" in e or "does not fit on" in e for e in errors)

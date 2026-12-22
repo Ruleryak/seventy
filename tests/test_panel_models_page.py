@@ -13,6 +13,9 @@ from test_panel_families import DSPARK, INKLING, MINICPM5, NANO, fake_inventory,
 
 from seventy.panel import hardware, models, planner
 
+LOCAL = "http://127.0.0.1:8270"
+"""The base URL of the panel test clients: the panel without a token answers requests to this machine only."""
+
 
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
@@ -442,7 +445,7 @@ def test_hub_search_goes_through_the_download_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
     SearchApi.calls.clear()
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         c.post("/api/prefs", json={"hf_endpoint": "http://mirror.invalid"})
         r = c.get("/api/hub/search", params={"q": "MiniCPM5"})
         assert r.status_code == 200 and r.json()["endpoint"] == "http://mirror.invalid"
@@ -486,7 +489,7 @@ def test_a_folder_is_checked_before_it_is_added(cache, tmp_path, monkeypatch):
     assert "full path" in models.check_folder("relative/path")["reasons"][0]
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         r = c.post("/api/models/check-folder", json={"path": str(shelf)}).json()
         assert r["state"] == "ok" and 2 in r["models"][0]["details"]["fits"]
         c.post("/api/prefs", json={"model_dirs": [str(shelf)]})
@@ -505,7 +508,7 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
     skeleton(DSPARK, cache)
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         cat = c.get("/api/catalog").json()
         assert [t["tab"] for t in cat["tabs"]] == ["qwen", "nano", "inkling", "minicpm5"]
         by_key = {e["key"]: e for e in cat["entries"]}
@@ -547,7 +550,7 @@ def test_the_recommended_and_installed_tabs_make_no_network_request(cache, tmp_p
     monkeypatch.setattr(socket, "create_connection", refuse)
     for name in ("HfApi", "HfFileSystem", "hf_hub_download", "snapshot_download"):
         monkeypatch.setattr(huggingface_hub, name, refuse)
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         listed = c.get("/api/models").json()
         path = next(m["path"] for m in listed if m["name"] == MINICPM5)
         for r in (c.get("/api/catalog"), c.get("/api/inventory"), c.get("/api/downloads"), c.get("/api/prefs"),
@@ -586,7 +589,7 @@ def test_a_source_without_search_gets_a_message_and_the_public_hub_fallback(tmp_
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
     SearchApi.calls.clear()
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         c.post("/api/prefs", json={"hf_endpoint": "http://mirror.invalid"})
         r = c.get("/api/hub/search", params={"q": "MiniCPM5"})
         assert r.status_code == 200 and r.json()["unsupported"] and r.json()["results"] == []
@@ -675,7 +678,7 @@ def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, mon
     monkeypatch.setattr(planner.Probes, "run", lambda self, *a: runs.append(a))
     real = planner.plan
     monkeypatch.setattr(planner, "plan", lambda *a, **k: plans.append(1) or real(*a, **k))
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         body = {"model": path, "gpus": [0, 1], "probe": False, "ladder": [1, 2, 8]}
         p = c.post("/api/plan", json=body).json()
@@ -758,3 +761,51 @@ def test_a_nano_gguf_build_without_an_mtp_layer_takes_ggml_orgs_mtp_file(monkeyp
     got = models.check_gguf_remote("AtomicChat/m", info, files, None, None, None, only="M-Q3_K_M").details
     assert got["mtp_file"] == {"repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
                                "file": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"}
+
+
+def test_a_second_variant_of_a_gguf_repository_waits_for_the_first_and_then_runs(tmp_path, monkeypatch):
+    """review202 Panel 5: a download of another variant of a repository that downloads now is queued (state
+    "queued", after: the running one) instead of dropped, and runs when the first ends (also when it fails); the
+    same variant again is the same download; another repository runs at once."""
+    import threading
+
+    gate, ran = threading.Event(), []
+
+    def run(self, d, token):
+        d.state = "running"
+        ran.append(d.gguf["variant"])
+        if d.gguf["variant"] == "Q3":
+            gate.wait(10)
+            d.state, d.error = "failed", "stopped"
+            return
+        d.state = "done"
+
+    monkeypatch.setattr(models.Downloads, "_run_gguf", run)
+    dl = models.Downloads(tmp_path)
+    first = dl.start("o/m-GGUF", gguf={"variant": "Q3"})
+    for _ in range(100):
+        if first.state == "running":
+            break
+        threading.Event().wait(0.02)
+    second = dl.start("o/m-GGUF", gguf={"variant": "Q2"})
+    assert second.id != first.id and second.state == "queued" and second.after == first.id
+    assert dl.start("o/m-GGUF", gguf={"variant": "Q2"}).id == second.id
+    assert dl.start("o/m-GGUF", gguf={"variant": "Q3"}).id == first.id
+    other = dl.start("o/other-GGUF", gguf={"variant": "Q4"})
+    dl.ended[other.id].wait(5)
+    assert other.state == "done" and second.state == "queued" and ran == ["Q3", "Q4"]
+    assert {d["id"]: d["after"] for d in dl.list()}[second.id] == first.id
+    gate.set()
+    dl.ended[second.id].wait(5)
+    assert first.state == "failed" and second.state == "done" and ran == ["Q3", "Q4", "Q2"]
+
+
+def test_gguf_downloads_take_only_the_base_files_that_seventy_reads():
+    """review202 Panel 12: vocab.json and merges.txt are not downloaded with a GGUF variant; no code of seventy reads
+    them (the engine reads tokenizer.json or tekken.json)."""
+    root = Path(models.__file__).parents[1]
+    assert "vocab.json" not in models.GGUF_BASE_FILES and "merges.txt" not in models.GGUF_BASE_FILES
+    assert {"tokenizer.json", "tokenizer_config.json", "tekken.json"} <= set(models.GGUF_BASE_FILES)
+    for f in root.rglob("*.py"):
+        text = f.read_text()
+        assert '"vocab.json"' not in text and '"merges.txt"' not in text and "'merges.txt'" not in text, f
