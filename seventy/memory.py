@@ -1469,6 +1469,22 @@ ROUTED_EXPERT = re.compile(r"\.mlp\.experts\.|(^|\.)experts\.\d+\.")
 layers.N.experts.E.* (Mistral's format; not shared_experts)."""
 
 
+def gguf_float_expert_layers(path: str | Path) -> frozenset[int]:
+    """The layers (GGUF block numbers) of a GGUF folder's model files with a routed expert tensor
+    (blk.N.*_exps.weight) of a float type (gguf.FLOAT_TYPES), from the file headers. The loaders keep these experts
+    as FP16 values on the GPUs, also with --expert-offload (moe.MoE, latent_moe.LatentMoE, moe.Inkling2MoE)."""
+    from .gguf import FLOAT_TYPES, header, model_files
+
+    out = set()
+    for f in model_files(path)[0]:
+        for name, _, kind, _ in header(f).tensors:
+            parts = name.split(".")
+            if (len(parts) == 4 and parts[0] == "blk" and parts[1].isdigit() and parts[2].endswith("_exps")
+                    and parts[3] == "weight" and kind in FLOAT_TYPES):
+                out.add(int(parts[1]))
+    return frozenset(out)
+
+
 def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset(),
                         only: frozenset[int] | None = None) -> int:
     """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT) without the MTP layer's (the names that start
@@ -1516,13 +1532,14 @@ file's blocks with the latent projections in FP16 (Family.gguf_fp16_names) and t
 
 def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = ()) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts in their
-    blocks with the rows of GGUF_PLANES padded (gguf_stack_bytes), the output head and the block-quantized
+    blocks with the rows of GGUF_PLANES padded (gguf_stack_bytes), or in FP16 when their type is a float type
+    (gguf.FLOAT_TYPES: the loaders keep them as FP16 values), the output head and the block-quantized
     projections in their blocks (as stored), the PLE table and a block-quantized
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
     1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
     the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs."""
-    from .gguf import BLOCKS
+    from .gguf import BLOCKS, FLOAT_TYPES
 
     gpu = host = 0
     names = set()
@@ -1543,6 +1560,8 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
             host += stored
         elif "_exps" in name and kind == "MXFP4":
             gpu += int(stored * MXFP4_GPU_GROWTH)
+        elif name.endswith("_exps.weight") and kind in FLOAT_TYPES:
+            gpu += 2 * values
         elif "_exps" in name:
             gpu += gguf_stack_bytes(kind, tuple(dims)) if kind in BLOCKS else stored
         elif kind not in ("F32", "F16", "BF16") and rank == 2:

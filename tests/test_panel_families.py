@@ -653,6 +653,40 @@ def test_minicpm5_counts_its_prefill_banks(cache, tmp_path):
     assert total == memory.checkpoint_bytes(folder) - int(memory.routed_expert_bytes(folder) * 0.5) + banks
 
 
+def test_float_gguf_experts_stay_on_the_gpus_in_the_estimate(tmp_path):
+    """GGUF experts of a float type (openbmb's BF16 GGUF of MiniCPM5-15B-A2.5B) load as FP16 values and stay on the
+    GPUs with --expert-offload (moe.MoE._load_gguf_float): the estimate counts them at two bytes a value, F32 too,
+    and moves no expert of their layers (Family.gpu_expert_layers, memory.gguf_float_expert_layers). In a folder
+    with float experts in one layer, the experts of the other layers move."""
+    from seventy import gguf
+
+    hidden, width, experts = 2048, 768, 160
+    values = hidden * width * experts
+
+    def folder(name: str, kinds: dict[int, str]) -> Path:
+        out = tmp_path / name
+        out.mkdir()
+        shutil.copyfile(snapshot(MINICPM5) / "config.json", out / "config.json")
+        tensors = [("token_embd.weight", (hidden, 1024), "BF16")]
+        for i, kind in kinds.items():
+            tensors += [(f"blk.{i}.ffn_{w}_exps.weight", (hidden, width, experts), kind) for w in ("gate", "up")]
+            tensors.append((f"blk.{i}.ffn_down_exps.weight", (width, hidden, experts), kind))
+        sparse_gguf(out / f"{name}.gguf", {"general.architecture": "minicpm5_moe"}, tensors)
+        return out
+
+    assert memory.gguf_gpu_bytes([("blk.1.ffn_up_exps.weight", (hidden, width, experts), "F32")]) == (2 * values, 0)
+    bf16 = folder("bf16", {i: "F32" if i == 3 else "BF16" for i in range(1, 12)})
+    cfg = load_config(bf16)
+    assert families.of(cfg).gpu_expert_layers(bf16) == frozenset(range(1, 12))
+    assert memory.routed_expert_bytes(bf16, families.of(cfg).gpu_expert_layers(bf16)) == 0
+    assert memory.offload_split(bf16, cfg, 1, 0.5) == (memory.checkpoint_bytes(bf16), 0)
+    mixed = folder("mixed", {i: "BF16" if i == 3 else "Q4_K" for i in range(1, 12)})
+    assert families.of(cfg).gpu_expert_layers(mixed) == frozenset({3})
+    q4 = values // gguf.BLOCKS["Q4_K"][0] * gguf.BLOCKS["Q4_K"][1]
+    assert memory.routed_expert_bytes(mixed, frozenset({3})) == 10 * 3 * q4
+    assert memory.offload_split(mixed, cfg, 1, 0.5)[1] > 0
+
+
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):
     """With --dense-q8 the plan takes the weights of a probe that ran with SEVENTY_DENSE_Q8=1 (here a fake with
     smaller layers), so its memory numbers change; a measured start keeps a profile of its own."""

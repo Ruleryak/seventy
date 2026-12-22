@@ -411,8 +411,9 @@ The planner and the engine use one memory model. Per GPU:
   expert slots, and the two prefill banks of `moe.PrefillStage`. Each bank array is as large as that array of the
   largest layer (`memory.prefill_bank_bytes`), not of the average layer. Host memory keeps the moved experts:
   `round(experts per GPU x share)` of them; the MTP layer's experts and the row factors stay on the GPUs. The
-  estimate and the loader use one rule for the experts that move: in Inkling 2 GGUF builds, NVFP4 and all block
-  types move and float experts stay (`families.inkling2.gguf_expert_offloads`).
+  estimate and the loader use one rule for the experts that move: GGUF experts of a float type (F32, F16, BF16)
+  load as FP16 values and their layers stay (`memory.gguf_float_expert_layers`, `Family.gpu_expert_layers`); in
+  Inkling 2 GGUF builds, NVFP4 and all block types move (`families.inkling2.gguf_expert_offloads`).
 - Drafter: a DFlash2 or DSpark drafter takes `memory.drafter_gpu_bytes` on each GPU, not its file size: its
   projections in FP8 (the key and value projections twice), its codebooks or Markov head in FP16, its first context
   rings, and an FP8 copy of the target's head rows when the target keeps its head in FP16 (Inkling 2 Mini's DFlash2:
@@ -468,7 +469,8 @@ The planner and the engine use one memory model. Per GPU:
   runs the same products over a plan built with PyTorch, on this GPU's pairs only.
 - Expert weights: NVFP4 experts are repacked at load for the tensor cores (`seventy_moe_mma` in
   `csrc/nvfp4_gemm.cu`). FP16 experts (BF16 checkpoints) use `seventy_moe_gemm`, and cuBLAS per expert in prefill.
-  GGUF experts stay in their blocks.
+  GGUF experts stay in their blocks; GGUF experts of a float type load as FP16 experts (`MoE._load_gguf_float`;
+  Nano's `LatentMoE`: FP16 values per projection on the same two paths).
 - Prefill plans of NVFP4 and MXFP4 experts (slots of 64 rows) run on `seventy_moe_mma_wide` (`csrc/moe_wide.cu`):
   two 32-column tiles per warp, so each A fragment that a warp reads from shared memory feeds both tiles. The k loop
   is not unrolled, so that the loop body fits the instruction cache. The epilogue stores through shared memory

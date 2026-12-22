@@ -579,6 +579,8 @@ F16 and BF16.
 - The weights stay in their GGUF blocks, so they take about the size of the files on the GPUs. A block-quantized
   embedding table stays in host memory. Inkling 2 Mini keeps its embedding table and its output head in FP16 on the
   GPU (about 1.2 GB more than the file). `--expert-offload` works as with NVFP4 experts.
+- Routed experts in F32, F16 or BF16 load in FP16 (2 bytes per value) and stay on the GPUs, also with
+  `--expert-offload`.
 - `--draft-model mtp` uses the MTP layer in the model file if it has one (for example unsloth's 27B files and
   empero-ai's 35B-A3B files), else an MTP file (`mtp-*.gguf`) in the same folder or in its `MTP` subfolder.
 - Images (and the videos of Qwen models) need llama.cpp's vision projector file (`mmproj-*.gguf`) in the model
