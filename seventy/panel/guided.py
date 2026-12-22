@@ -10,7 +10,7 @@ Advanced, where a value set by hand overrides the Guided value of its slot.
 from __future__ import annotations
 
 from .hardware import Inventory
-from .planner import Profiles, Probes, count_gpus, plan
+from .planner import Profiles, Probes, count_gpus, offload_share, plan
 from .supervisor import Settings
 
 USES = ("chat", "agents", "docs", "jobs")
@@ -25,7 +25,7 @@ JOBS_CONTEXT = 32768
 JOBS_REPLY = 8192
 DOCS_PREFILL = 16384
 SLOT_KEYS = {
-    "gpus": ("gpus",),
+    "gpus": ("gpus", "expert_offload"),
     "use": ("max_num_seqs", "max_model_len", "prefill_budget", "max_tokens_default", "draft_model"),
     "priority": ("kv_cache_dtype", "dense_q8", "gguf_int8"),
     "think": ("thinking", "reasoning_effort", "thinking_budget"),
@@ -66,7 +66,9 @@ def thinking_values(details: dict, think: str) -> dict:
 def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | None = None,
            probes: Probes | None = None) -> dict:
     """The settings that the profile decides (SLOT_KEYS, and the model): its GPUs (the GPU count with the most
-    memory), the stream count of its use that leaves each stream enough room by the plan, the context and the reply
+    memory), the share of experts in host memory that the GPU count needs (planner.offload_share, the rule of the
+    Models page's rows, with the fewest streams of the use; the 8-bit GGUF products stay off with it, as the engine
+    needs), the stream count of its use that leaves each stream enough room by the plan, the context and the reply
     limit of many short jobs, the KV cache format, the 8-bit options of "speed" and the thinking of its choice. The
     maximum context shrinks to what the KV cache holds when one full request does not fit."""
     model, n = profile["model"], int(profile["gpus"])
@@ -81,6 +83,12 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
            "max_tokens_default": JOBS_REPLY if use == "jobs" else None,
            **thinking_values(details, profile["think"])}
     longest = details.get("max_context") or 0
+    fewest = STREAM_STEPS[use][0][-1] if use in STREAM_STEPS else out["max_num_seqs"]
+    share, _ = offload_share(_settings(model, gpus, {**out, "max_num_seqs": fewest, "gguf_int8": False}), inv,
+                             profiles, probes)
+    out["expert_offload"] = share
+    if share:
+        out["gguf_int8"] = False
     if use in STREAM_STEPS:
         steps, least = STREAM_STEPS[use]
         out["max_num_seqs"] = steps[-1]

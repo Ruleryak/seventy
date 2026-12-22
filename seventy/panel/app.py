@@ -1,9 +1,16 @@
 """The control panel's HTTP interface and web UI. No PyTorch.
 
 The panel home (default $XDG_STATE_HOME/seventy, else ~/.local/state/seventy) holds the settings, run folders,
-error reports, measured profiles and the dashboard history. With require_token (seventy panel --require-token),
-every /api/ request needs the UI token (header X-Seventy-Token or ?token=), which the panel prints in its URL at
-start and keeps in ui_token in the home.
+error reports, measured profiles and the dashboard history. With the UI token, every /api/ request needs it (header
+X-Seventy-Token or ?token=); the panel prints it in its URL at start and keeps it in ui_token in the home. The
+token is on by default when the panel listens on an address other than this machine's loopback address (seventy
+panel --host 0.0.0.0); --no-token turns it off there, --require-token turns it on for the loopback address.
+
+Requests from other web sites (access_problem): without the token, the panel answers only requests whose Host
+header names this machine (a loopback address, the address it listens on, an IP address when it listens on all
+of them, or the machine's host name), so that a web page cannot reach it through DNS rebinding. A POST, PUT, PATCH
+or DELETE request with an Origin header (or else a Referer header) of another site gets 403, with or without the
+token, so that a web page cannot stop, restart or change the panel with a simple cross-site request.
 
 On SIGINT or SIGTERM (Ctrl+C, systemctl stop) the panel answers the open requests for at most 10 seconds, then
 stops the engine and waits for all its processes (seventy.panel.supervisor), then exits. Thus a service manager
@@ -14,14 +21,17 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import ipaddress
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -47,6 +57,85 @@ HUB_URL = "https://huggingface.co"
 """The public Hugging Face Hub: the address of the download source "huggingface"."""
 DOWNLOAD_SOURCES = ("huggingface", "custom")
 """The download sources of the Settings page: the public Hub, or a custom mirror at the address hf_endpoint."""
+PREFS_KEYS = ("hf_endpoint", "download_source", "model_dirs", "instance_name", "autostart", "auto_restart",
+              "last_settings")
+"""The panel settings that POST /api/prefs changes (Prefs.DEFAULTS)."""
+WILDCARD_HOSTS = ("0.0.0.0", "::", "")
+"""Listen addresses that take every address of the machine."""
+CHANGING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+"""HTTP methods of requests that change something: the panel refuses them from other web sites."""
+
+
+def is_loopback(host: str) -> bool:
+    """Whether host (a name or an IP address, IPv6 with or without brackets) is this machine's loopback address:
+    localhost, a name that ends in .localhost, 127.0.0.0/8 or ::1."""
+    h = host.strip("[]").lower().rstrip(".")
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_name(header: str) -> str:
+    """The host of a Host header value (without the port; IPv6 without brackets), in lower case."""
+    h = header.strip().lower()
+    if h.startswith("["):
+        return h[1:h.find("]")] if "]" in h else h[1:]
+    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+
+
+def host_allowed(header: str, bound: str) -> bool:
+    """Whether a request with Host header value header reaches this machine by a name that a web site cannot point
+    at it (DNS rebinding), for a panel that listens on bound: a loopback address, bound itself, an IP address when
+    bound takes every address (WILDCARD_HOSTS), or the machine's host name when bound is not a loopback address."""
+    name = _host_name(header).rstrip(".")
+    if not name:
+        return False
+    if is_loopback(name) or name == bound.strip("[]").lower():
+        return True
+    if is_loopback(bound):
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return bound in WILDCARD_HOSTS
+    except ValueError:
+        pass
+    own = socket.gethostname().lower()
+    return name in {own, own.split(".")[0], socket.getfqdn().lower()}
+
+
+def same_site(value: str, header: str) -> bool:
+    """Whether the Origin or Referer header value value (a URL) names the scheme http or https and the host and port
+    of the Host header value header: the panel's own page."""
+    u = urlsplit(value.strip())
+    return u.scheme in ("http", "https") and bool(u.netloc) and u.netloc.lower() == header.strip().lower()
+
+
+def access_problem(method: str, headers, bound: str, need_token: bool) -> str | None:
+    """Why the panel refuses a request (method, headers: its headers) from another web site, or None: a Host that
+    host_allowed refuses (without the UI token only), or a request of CHANGING_METHODS whose Origin (else Referer)
+    is another origin ("null" included)."""
+    host = headers.get("host") or ""
+    if not need_token and not host_allowed(host, bound):
+        name = _host_name(host) or "a request without a Host header"
+        return f"this panel answers requests to this machine's addresses only, not to {name}; open it at its address"
+    if method.upper() in CHANGING_METHODS:
+        origin = headers.get("origin")
+        if origin is not None:
+            if not same_site(origin, host):
+                return "the panel refuses changes from another web site"
+        elif headers.get("referer") and not same_site(headers.get("referer"), host):
+            return "the panel refuses changes from another web site"
+    return None
+
+
+def normal_address(address: str) -> str:
+    """A saved mirror address with its scheme: seventy 2.0.1 saved an address without http:// or https:// (for
+    example 192.168.0.2:8088), which the Settings page then refused at every save; such an address gets http://."""
+    a = str(address or "").strip()
+    return a if not a or "://" in a else "http://" + a
 
 
 def default_home() -> Path:
@@ -65,11 +154,14 @@ class Prefs:
         self.lock = threading.Lock()
 
     def load(self) -> dict:
+        """The saved settings over DEFAULTS; a mirror address of 2.0.1 without a scheme gets one (normal_address)."""
         try:
             data = json.loads(self.path.read_text())
         except (OSError, ValueError):
             data = {}
-        return {**self.DEFAULTS, **data}
+        out = {**self.DEFAULTS, **data}
+        out["hf_endpoint"] = normal_address(out["hf_endpoint"])
+        return out
 
     def update(self, **changes) -> dict:
         with self.lock:
@@ -105,7 +197,8 @@ def prefs_view(p: dict) -> dict:
 
 def checked_source(body: dict, p: dict) -> None:
     """Raises HTTPException 400 when body (a change of the settings p) chooses a download source that is not one of
-    DOWNLOAD_SOURCES, or a custom mirror without an http or https address."""
+    DOWNLOAD_SOURCES, or a custom mirror without an http or https address. With Hugging Face, the address (which
+    the page keeps for the custom mirror) is not checked."""
     if "download_source" not in body and "hf_endpoint" not in body:
         return
     source = body.get("download_source", p.get("download_source"))
@@ -114,15 +207,17 @@ def checked_source(body: dict, p: dict) -> None:
     address = str(body.get("hf_endpoint", p.get("hf_endpoint")) or "").strip()
     if source == "custom" and not address:
         raise HTTPException(400, "enter the address of the custom mirror")
-    if address and not address.startswith(("http://", "https://")) or " " in address:
+    if source == "custom" and (not address.startswith(("http://", "https://")) or " " in address):
         raise HTTPException(400, "the address of the mirror starts with http:// or https://")
 
 
-def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool = False) -> FastAPI:
+def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool | None = None) -> FastAPI:
+    """The panel app for listen address host. require_token: True: every /api/ request needs the UI token; False: no
+    token (--no-token); None: the token when host is not a loopback address (is_loopback)."""
     home = Path(home or default_home())
     home.mkdir(parents=True, exist_ok=True)
     home.chmod(0o700)
-    token, need_token = "", require_token
+    token, need_token = "", require_token if require_token is not None else not is_loopback(host)
     if need_token:
         token_file = home / "ui_token"
         if not token_file.is_file():
@@ -198,10 +293,15 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.middleware("http")
     async def auth(request: Request, call_next):
+        refused = access_problem(request.method, request.headers, host, need_token)
+        if refused:
+            return JSONResponse({"error": refused}, status_code=403)
         if need_token and request.url.path.startswith("/api/"):
             got = request.headers.get("x-seventy-token") or request.query_params.get("token")
             if not got or not secrets.compare_digest(got, token):
-                return JSONResponse({"error": "UI token required"}, status_code=401)
+                return JSONResponse({"error": "UI token required: open the URL with the token that the panel printed "
+                                              "when it started (the file ui_token in its home folder holds it)"},
+                                    status_code=401)
         return await call_next(request)
 
     def settings_from(body: dict) -> Settings:
@@ -233,7 +333,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 "auto_restart": sup.auto_restart, "autostart": p["autostart"],
                 "last_good": good.public() if good else None, "last_settings": p["last_settings"],
                 "engine": dict(engine_info) if st.state == "ready" else None, "token_required": need_token,
-                "network": host not in ("127.0.0.1", "localhost", "::1"),
+                "network": not is_loopback(host),
                 "hf_endpoint_env": os.environ.get("HF_ENDPOINT") or None,
                 "download_source": download_source(p)[0], "download_endpoint": download_endpoint(p)}
 
@@ -546,9 +646,29 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.post("/api/prefs")
     async def set_prefs(body: dict):
-        checked_source(body, prefs.load())
+        """Change the panel settings of PREFS_KEYS. A new added folder must pass models.checked_model_dirs (the full
+        path of an existing folder, not the root, home or a system folder); another key, or a value of the wrong
+        type, gets 400."""
+        unknown = sorted(k for k in body if k not in PREFS_KEYS)
+        if unknown:
+            raise HTTPException(400, f"these settings cannot change here: {', '.join(unknown)}")
+        for key in ("autostart", "auto_restart"):
+            if key in body and not isinstance(body[key], bool):
+                raise HTTPException(400, f"{key} is true or false")
+        for key in ("instance_name", "hf_endpoint", "download_source"):
+            if key in body and body[key] is not None and not isinstance(body[key], str):
+                raise HTTPException(400, f"{key} is a text")
+        if body.get("last_settings") is not None and not isinstance(body["last_settings"], dict):
+            raise HTTPException(400, "last_settings is an object of start settings")
+        saved = prefs.load()
+        checked_source(body, saved)
         if "hf_endpoint" in body:
             body = {**body, "hf_endpoint": str(body["hf_endpoint"] or "").strip()}
+        if "model_dirs" in body:
+            try:
+                body = {**body, "model_dirs": models.checked_model_dirs(body["model_dirs"], saved["model_dirs"])}
+            except ValueError as e:
+                raise HTTPException(400, str(e))
         data = prefs.update(**body)
         sup.auto_restart = bool(data["auto_restart"])
         return prefs_view(data)
@@ -649,15 +769,20 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     return app
 
 
-def run(host: str, port: int, home: Path | None = None, require_token: bool = False) -> None:
+def run(host: str, port: int, home: Path | None = None, require_token: bool | None = None) -> None:
+    """Serve the panel on host:port (require_token: see create_app) and print its URL, with the UI token when it
+    needs one."""
     import uvicorn
 
     app = create_app(host, home, require_token)
-    shown = host if host not in ("0.0.0.0", "::") else _lan_address()
+    shown = host if host not in WILDCARD_HOSTS else _lan_address()
     url = f"http://{shown}:{port}/" + (f"?token={app.state.token}" if app.state.need_token else "")
     print(f"seventy panel {__version__}: {url}", flush=True)
     if app.state.need_token:
         print("seventy panel: every request needs the UI token, which is in the URL above", flush=True)
+    elif not is_loopback(host):
+        print(f"seventy panel: --no-token: any computer that reaches port {port} can use the panel (start and stop "
+              "the engine, download and delete models)", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=10)
 
 

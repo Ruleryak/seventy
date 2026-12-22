@@ -1,0 +1,45 @@
+# Last install step of the wheel build (CMakeLists.txt), as auditwheel checks a wheel: every shared library that the
+# wheel ships (the installed ones and any in the seventy package) may need glibc SEVENTY_GLIBC_MAX at most, the
+# version of the wheel tag in pyproject.toml (manylinux_2_28: glibc 2.28). A library that needs a newer symbol fails
+# the build with the library, the version and the symbols. objdump -T lists the symbols that a library imports.
+# Input variables: SEVENTY_GLIBC_MAX, SEVENTY_OBJDUMP, SEVENTY_SOURCE_DIR.
+if(NOT SEVENTY_OBJDUMP)
+  message(FATAL_ERROR "the glibc check of the wheel needs objdump (binutils)")
+endif()
+file(GLOB_RECURSE seventy_libs
+  "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/seventy/*.so" "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/seventy/*.so.*"
+  "${SEVENTY_SOURCE_DIR}/seventy/*.so" "${SEVENTY_SOURCE_DIR}/seventy/*.so.*")
+if(NOT seventy_libs)
+  message(FATAL_ERROR "the glibc check of the wheel found no shared library under seventy/")
+endif()
+set(seventy_failed "")
+foreach(lib IN LISTS seventy_libs)
+  execute_process(COMMAND "${SEVENTY_OBJDUMP}" -T "${lib}" OUTPUT_VARIABLE out RESULT_VARIABLE rc)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "objdump -T ${lib} failed (${rc})")
+  endif()
+  string(REGEX MATCHALL "GLIBC_[0-9]+(\\.[0-9]+)+\\)?[ \t]+[A-Za-z0-9_.@]+" uses "${out}")
+  set(newer "")
+  set(need "${SEVENTY_GLIBC_MAX}")
+  foreach(use IN LISTS uses)
+    string(REGEX REPLACE "^GLIBC_([0-9.]+)\\)?[ \t]+(.*)$" "\\1;\\2" parts "${use}")
+    list(GET parts 0 version)
+    list(GET parts 1 symbol)
+    if(version VERSION_GREATER SEVENTY_GLIBC_MAX)
+      list(APPEND newer "${symbol}@GLIBC_${version}")
+      if(version VERSION_GREATER need)
+        set(need "${version}")
+      endif()
+    endif()
+  endforeach()
+  if(newer)
+    list(JOIN newer ", " names)
+    string(APPEND seventy_failed "\n  ${lib} needs glibc ${need}: ${names}")
+  endif()
+endforeach()
+if(seventy_failed)
+  message(FATAL_ERROR "the wheel tag promises glibc ${SEVENTY_GLIBC_MAX}, but these libraries need more:"
+                      "${seventy_failed}")
+endif()
+list(LENGTH seventy_libs count)
+message(STATUS "glibc check: ${count} libraries need glibc ${SEVENTY_GLIBC_MAX} at most")
