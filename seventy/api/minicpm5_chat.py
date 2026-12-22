@@ -16,7 +16,7 @@ import json
 import re
 from pathlib import Path
 
-from .parsing import OutputParser, ToolCall, _convert
+from .parsing import OutputParser, ToolCall, convert
 
 THINK_OPEN = "<think>\n"
 """The end of a prompt whose reply starts with reasoning (thinking on)."""
@@ -52,7 +52,7 @@ class MiniCPM5OutputParser(OutputParser):
             return None
         name = m.group(1).strip()
         props = self.schemas.get(name, {})
-        args, pos = {}, m.end()
+        args, pos, problems = {}, m.end(), []
         while True:
             p = _PARAM_OPEN.search(block, pos)
             if not p:
@@ -66,14 +66,16 @@ class MiniCPM5OutputParser(OutputParser):
                 end = block.find("</param>", close + len(CDATA_CLOSE))
                 if end < 0:
                     return None
-                args[key] = _convert(value, props.get(key))
             else:
                 end = block.find("</param>", start)
                 if end < 0:
                     return None
-                args[key] = _convert(block[start:end], props.get(key))
+                value = block[start:end]
+            args[key], problem = convert(value, props.get(key))
+            if problem:
+                problems.append(f"parameter {key}: {problem}")
             pos = end + len("</param>")
-        return ToolCall(name=name, arguments=json.dumps(args, ensure_ascii=False))
+        return ToolCall(name=name, arguments=json.dumps(args, ensure_ascii=False), error="; ".join(problems))
 
 
 TEXT_TAGS = ("<function", "</function>", "<param", "</param>", "<think>", "</think>")

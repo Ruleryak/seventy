@@ -39,6 +39,7 @@ def app_and_engine(tmp_path, monkeypatch):
     class StandIn:
         def __init__(self, config):
             self.info, self.stats, self.dead = {"vision": False}, {}, None
+            self.ttft = self.latency = types.SimpleNamespace(lines=lambda name, text: [])
 
         async def start(self):
             pass
@@ -113,9 +114,9 @@ def test_history_tool_results_and_tokenize(app_and_engine):
     engine.reply = _reply(enc, enc.think, "Done.", enc.think_end, "It is 22 C in Paris.")
     msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather in Paris?"},
             {"role": "assistant", "content": None, "reasoning_content": "Check it.",
-             "tool_calls": [{"id": "call_0123456789", "type": "function",
+             "tool_calls": [{"id": "k3XyZ0q1w", "type": "function",
                              "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
-            {"role": "tool", "tool_call_id": "call_0123456789", "content": "22 C"}]
+            {"role": "tool", "tool_call_id": "k3XyZ0q1w", "content": "22 C"}]
     r = client.post("/v1/chat/completions", json={"messages": msgs, "tools": TOOLS})
     assert r.status_code == 200, r.text
     assert r.json()["choices"][0]["message"]["content"] == "It is 22 C in Paris."
@@ -137,3 +138,26 @@ def test_text_prompts_start_with_bos(app_and_engine):
     assert client.post("/tokenize", json={"prompt": "2+2="}).json()["tokens"] == engine.prompts[-1]
     client.post("/v1/completions", json={"prompt": [5, 6, 7], "max_tokens": 4})
     assert engine.prompts[-1] == [5, 6, 7]
+
+
+def test_server_sends_the_error_and_counts_it(app_and_engine):
+    client, engine, enc = app_and_engine
+    engine.reply = _reply(enc, enc.calls, "get_weather", enc.args, '{"city": "Paris", "days": "two"}')
+    body = {"messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": TOOLS}
+    r = client.post("/v1/chat/completions", json=body)
+    call = r.json()["choices"][0]["message"]["tool_calls"][0]
+    assert "days" in call["error"]
+    r = client.post("/v1/chat/completions", json={**body, "stream": True})
+    calls = [t for line in r.text.splitlines() if line.startswith("data: {")
+             for c in json.loads(line[6:]).get("choices", []) for t in c["delta"].get("tool_calls", [])]
+    assert "days" in calls[0]["error"]
+    metrics = client.get("/metrics").text
+    assert "seventy:invalid_tool_calls_total 2" in metrics
+
+
+def test_valid_calls_have_no_error_field(app_and_engine):
+    client, engine, enc = app_and_engine
+    engine.reply = _reply(enc, enc.calls, "get_weather", enc.args, '{"city": "Paris", "days": 2}')
+    r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Weather?"}],
+                                                   "tools": TOOLS})
+    assert "error" not in r.json()["choices"][0]["message"]["tool_calls"][0]

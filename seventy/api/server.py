@@ -101,10 +101,19 @@ def template_kwargs(defaults: dict, body: dict) -> dict:
     set them (a chat encoding may put them in the prompt, as Mistral's model settings do)."""
     own = body.get("chat_template_kwargs") or {}
     kwargs = {**defaults, **own}
-    for key in ("reasoning_effort", "response_format"):
+    for key in ("reasoning_effort", "response_format", "continue_final_message"):
         if body.get(key) and key not in own:
             kwargs[key] = body[key]
     return kwargs
+
+
+def call_entry(call) -> dict:
+    """The OpenAI form of a tool call of a reply (id, type, function), with an "error" field that says why the call
+    is not valid when the reply parser found it so (arguments that are not JSON, a value not of its schema's type)."""
+    out = {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
+    if call.error:
+        out["error"] = call.error
+    return out
 
 
 def _stop_list(stop) -> list[str]:
@@ -143,6 +152,7 @@ def create_app(config: ServerConfig) -> FastAPI:
     tokenizer = chat_setup.tokenizer
     defaults = sampling_settings(model_path, config.sampling, config.generation_config)
     client = EngineClient(config.engine)
+    invalid_calls = [0]
     max_len = config.engine.max_model_len
     images_cfg = multimodal.ImageSettings.from_model(model_path)
     videos_cfg = multimodal.VideoSettings.from_model(model_path)
@@ -341,8 +351,8 @@ def create_app(config: ServerConfig) -> FastAPI:
             if thinking or reasoning:
                 message["reasoning_content"] = message["reasoning"] = reasoning
             if calls:
-                message["tool_calls"] = [{"id": c.id, "type": "function",
-                                          "function": {"name": c.name, "arguments": c.arguments}} for c in calls]
+                message["tool_calls"] = [call_entry(c) for c in calls]
+                invalid_calls[0] += sum(1 for c in calls if c.error)
             choice = {"index": 0, "message": message, "finish_reason": reason,
                       "logprobs": {"content": [logprob_entry(x) for x in lps]} if want_lp else None}
             return {"id": rid, "object": "chat.completion", "created": created, "model": config.served_model_name,
@@ -371,8 +381,8 @@ def create_app(config: ServerConfig) -> FastAPI:
                         yield chunk({"content": c}, lp=lp)
                         lp = None
                     for call in tc:
-                        yield chunk({"tool_calls": [{"index": n_calls, "id": call.id, "type": "function",
-                                                     "function": {"name": call.name, "arguments": call.arguments}}]})
+                        yield chunk({"tool_calls": [{"index": n_calls, **call_entry(call)}]})
+                        invalid_calls[0] += 1 if call.error else 0
                         n_calls += 1
                     if done:
                         reason = "tool_calls" if (n_calls and why == "stop") else why
@@ -487,6 +497,8 @@ def create_app(config: ServerConfig) -> FastAPI:
         m("requests_aborted_total", "counter", s.get("aborted", 0), "Requests aborted.")
         m("preemptions_total", "counter", s.get("preemptions", 0), "Sequences preempted.")
         m("engine_steps_total", "counter", s.get("steps", 0), "Engine iterations.")
+        m("invalid_tool_calls_total", "counter", invalid_calls[0],
+          "Tool calls of replies sent with an error field (arguments not JSON or not of the schema's types).")
         m("step_time_ms", "gauge", round(s.get("step_ms", 0.0), 3), "Smoothed engine iteration time.")
         m("prefix_cache_hits_total", "counter", s.get("cache_hits", 0), "Requests that reused a prefix-cache entry.")
         m("prefix_cache_hit_tokens_total", "counter", s.get("cache_hit_tokens", 0),

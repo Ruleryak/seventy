@@ -659,6 +659,13 @@ The API base URL on the GPU machine is `http://127.0.0.1:8000/v1`. For a client 
   `http(s):` URL, as in [Run Mistral 5 Nano](#run-mistral-5-nano). Qwen models also read videos (`video_url` parts).
   Sizes and limits: [Images](docs/ADVANCED.md#images).
 - For streaming, add `"stream": true` and use curl's `--no-buffer` option.
+- A tool call whose arguments are not JSON, or have a value that the tool's schema does not allow (for example text
+  for an `integer` parameter), comes back with an `error` field that gives the reason. `/metrics` counts these calls
+  in `seventy:invalid_tool_calls_total`.
+- Mistral 5 Nano takes the requests that Mistral's request validation takes: the last message is a user or tool
+  message, or an assistant message that the request continues (`"continue_final_message": true`, or `"prefix": true`
+  on that message); tool call ids have 9 letters and digits (as in the replies), and the tool results answer the
+  calls of the assistant message before them.
 
 | Endpoint | Purpose |
 | --- | --- |

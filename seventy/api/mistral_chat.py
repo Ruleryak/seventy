@@ -19,15 +19,18 @@ Consecutive user messages (and assistant messages) become one, their texts joine
 follow the order of the calls of the assistant turns before them. The prompt ends after the last message: the model
 opens its reply itself.
 
-Differences from the reference, where it rejects a request: a final assistant message is continued (the reference
-needs continue_final_message for that); an assistant message without content and tool calls is only its </s>;
-tool call ids are not checked (Mistral v13+ does not encode them); reasoning_effort values that the model does not
-take map to the nearest one it takes (EFFORT_ALIASES).
+The request rules of mistral_common's serving validation apply: the last message is a user or tool message, or an
+assistant message that the request continues (continue_final_message, or the message's prefix); every assistant
+message has content or tool calls; each tool call has an id of 9 letters and digits (the ids that the reply parser
+gives), and the tool results that follow an assistant message answer its calls, each once. One difference,
+documented in the README: the OpenAI reasoning_effort values that the model does not take select the nearest
+level it takes (EFFORT_ALIASES).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections import OrderedDict
 
@@ -36,6 +39,8 @@ from .tekken import Tekken, cut_points
 
 EFFORT_ALIASES = {"none": "low", "minimal": "low", "medium": "high", "xhigh": "max"}
 """OpenAI reasoning_effort values and the model's level that each takes when the model does not have it."""
+CALL_ID = re.compile(r"[a-zA-Z0-9]{9}")
+"""The form of a tool call id that mistral_common's serving validation takes (and that the reply parser gives)."""
 OBJECT_OR_ARRAY = {"anyOf": [{"type": "object"}, {"type": "array"}]}
 """The JSON schema of the json_object response format (mistral_common's _JSON_OBJECT_OR_ARRAY_SCHEMA)."""
 CACHE_MIN_CHARS = 2048
@@ -318,6 +323,7 @@ class Encoder:
                 if calls is not None and not isinstance(calls, list):
                     raise ValueError("tool_calls must be a list")
                 msg["calls"] = [_call(c) for c in calls] if calls else []
+                msg["prefix"] = bool(m.get("prefix"))
                 _check_parts(content, role, ("text", "think"))
             elif role == "tool":
                 msg["call_id"] = str(m.get("tool_call_id") or "null")
@@ -362,6 +368,48 @@ class Encoder:
                 latest_calls.clear()
             i = j
         return out
+
+    @staticmethod
+    def check_calls(messages: list[dict], continue_final: bool) -> None:
+        """The rules of mistral_common's serving validation (MistralRequestValidatorV13) on the converted messages:
+        assistant messages have content or tool calls; tool calls have ids of 9 letters and digits (CALL_ID),
+        distinct within a message; the tool results after an assistant message answer its calls, each once and all of
+        them; only the last message may be an assistant message with prefix, and the last message is a user or tool
+        message unless the request continues it (continue_final_message, or prefix)."""
+        expected: set[str] = set()
+        observed: set[str] = set()
+        for k, m in enumerate(messages):
+            if m["role"] == "assistant":
+                if not m["content"] and not m["calls"]:
+                    raise ValueError("an assistant message needs content or tool calls")
+                if m["prefix"] and k != len(messages) - 1:
+                    raise ValueError("only the last message can be an assistant message with prefix")
+                if len(observed) != len(expected):
+                    raise ValueError("the tool results do not answer every tool call of the assistant message "
+                                     "before them")
+                expected, observed = set(), set()
+                for call in m["calls"]:
+                    if not CALL_ID.fullmatch(call["id"]):
+                        raise ValueError(f"tool call {call['name']!r}: the id {call['id']!r} is not 9 letters and "
+                                         f"digits")
+                    if call["id"] in expected:
+                        raise ValueError(f"tool call id {call['id']!r} is used twice in one assistant message")
+                    expected.add(call["id"])
+            elif m["role"] == "tool":
+                if m["call_id"] in observed:
+                    raise ValueError(f"tool call id {m['call_id']!r} has two tool results")
+                if m["call_id"] not in expected:
+                    raise ValueError(f"tool result for call id {m['call_id']!r}: the assistant message before it made "
+                                     f"no call with that id")
+                observed.add(m["call_id"])
+        if len(observed) != len(expected):
+            raise ValueError("the tool results do not answer every tool call of the assistant message before them")
+        last = messages[-1] if messages else None
+        if last is not None and last["role"] == "assistant" and not (continue_final or last["prefix"]):
+            raise ValueError("the last message is an assistant message: set continue_final_message (or the "
+                             "message's prefix) to continue it")
+        if continue_final and (last is None or last["role"] != "assistant" or last["prefix"]):
+            raise ValueError("continue_final_message needs a last assistant message without prefix")
 
     @staticmethod
     def validate(messages: list[dict]) -> None:
@@ -416,11 +464,15 @@ class Encoder:
         return out
 
     def encode(self, messages: list[dict], tools=None, *, reasoning_effort: str | None = None,
-               response_format=None, image_sizes: list[tuple[int, int]] | None = None) -> list[int]:
+               response_format=None, image_sizes: list[tuple[int, int]] | None = None,
+               continue_final_message: bool = False) -> list[int]:
         """The token ids of a chat request. image_sizes: (width, height) of each image of the messages, in order.
-        A final assistant message is continued (no </s>, its trailing spaces removed)."""
-        msgs = self.normalize(self._convert(messages, image_sizes))
+        A final assistant message, which the request must continue (continue_final_message or prefix, check_calls),
+        is continued (no </s>, its trailing spaces removed)."""
+        converted = self._convert(messages, image_sizes)
+        msgs = self.normalize(converted)
         self.validate(msgs)
+        self.check_calls(converted, bool(continue_final_message))
         if msgs[-1]["role"] == "assistant":
             msgs[-1]["prefix"] = True
         tool_list = openai_tools(tools)
@@ -479,7 +531,8 @@ def effort_option(options: dict) -> str | None:
 def chat_setup(model_path, cfg=None):
     """The API process's chat handling of a Mistral checkpoint folder (families.ChatSetup): the Tekken tokenizer of
     its tekken.json, this encoding, the reply parser of seventy.api.mistral_parsing, and the thinking budget's
-    closing tokens (THINKING_CLOSE, then [/THINK])."""
+    closing tokens (THINKING_CLOSE, then [/THINK]). A model with more token rows than tekken.json has tokens is
+    refused: the ids past the vocabulary would have no text."""
     from pathlib import Path
 
     from ..families import ChatSetup
@@ -487,6 +540,10 @@ def chat_setup(model_path, cfg=None):
     from .server import THINKING_CLOSE
 
     tok = Tekken(Path(model_path) / "tekken.json")
+    rows = getattr(getattr(cfg, "text", None), "vocab_size", None)
+    if rows is not None and rows > tok.vocab_size:
+        raise ValueError(f"the model has {rows} token rows and its tekken.json {tok.vocab_size} tokens: the ids past "
+                         f"the vocabulary have no text")
     encoder = Encoder(tok)
 
     vision = getattr(cfg, "vision", None)
@@ -495,7 +552,8 @@ def chat_setup(model_path, cfg=None):
         if has_media:
             raise ValueError("this model does not take images")
         return encoder.encode(messages, tools, reasoning_effort=effort_option(options),
-                              response_format=options.get("response_format")), True
+                              response_format=options.get("response_format"),
+                              continue_final_message=bool(options.get("continue_final_message"))), True
 
     def images(messages, tools, options, urls, max_pixels):
         from .. import multimodal
@@ -506,7 +564,8 @@ def chat_setup(model_path, cfg=None):
                   for url in urls]
         sizes = [(img.pixels.shape[1], img.pixels.shape[0]) for img in loaded]
         ids = encoder.encode(messages, tools, reasoning_effort=effort_option(options),
-                             response_format=options.get("response_format"), image_sizes=sizes)
+                             response_format=options.get("response_format"), image_sizes=sizes,
+                             continue_final_message=bool(options.get("continue_final_message")))
         return ids, True, multimodal.pixtral_spans(ids, loaded, encoder.img, encoder.img_break,
                                                    vision.spatial_merge_size)
 

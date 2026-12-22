@@ -89,11 +89,14 @@ def _sizes_back(case):
 
 
 def test_conversations_encode_as_the_reference(encoder):
+    """The reference continued the conversations that end with an assistant message (its serving validation needs
+    continue_final_message for them)."""
     cases = json.loads((DATA / "mistral_chat_cases.json").read_text())["cases"]
     assert any(c["image_sizes"] for c in cases) and any(c["tools"] for c in cases)
     for case in cases:
         ids = encoder.encode(case["messages"], case["tools"], reasoning_effort=case["reasoning_effort"],
-                             response_format=case["response_format"], image_sizes=_sizes_back(case))
+                             response_format=case["response_format"], image_sizes=_sizes_back(case),
+                             continue_final_message=case["messages"][-1]["role"] == "assistant")
         assert ids == case["ids"]
 
 
@@ -144,13 +147,17 @@ def test_image_grid(encoder):
     assert ids[ids.index(encoder.inst) + 1 : ids.index(encoder.inst) + 3] == [img, end]
 
 
-def test_lenient_cases_and_errors(encoder):
+def test_request_rules_and_errors(encoder):
+    """A final assistant message is continued when the request says so (continue_final_message, or prefix), as
+    mistral_common's serving validation requires; an assistant message without content and tool calls is refused."""
     msgs = [{"role": "user", "content": "Count: "}, {"role": "assistant", "content": "1, 2, "}]
-    ids = encoder.encode(msgs)
+    with pytest.raises(ValueError, match="continue_final_message"):
+        encoder.encode(msgs)
+    ids = encoder.encode(msgs, continue_final_message=True)
     assert ids[-1] != encoder.eos and encoder.tok.decode(ids).endswith("1, 2,")
-    empty = encoder.encode([{"role": "user", "content": "a"}, {"role": "assistant", "content": ""},
-                            {"role": "user", "content": "b"}])
-    assert empty[empty.index(encoder.inst_end) + 1] == encoder.eos
+    with pytest.raises(ValueError, match="content or tool calls"):
+        encoder.encode([{"role": "user", "content": "a"}, {"role": "assistant", "content": ""},
+                        {"role": "user", "content": "b"}])
     with pytest.raises(ValueError, match="cannot follow a user message"):
         encoder.encode([{"role": "user", "content": "a"}, {"role": "tool", "tool_call_id": "x", "content": "r"}])
     with pytest.raises(ValueError, match="role"):

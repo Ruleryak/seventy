@@ -181,6 +181,26 @@ def tool_properties(tools: list[dict] | None) -> dict[str, dict]:
     return out
 
 
+def argument_problems(arguments: str, properties: dict) -> str:
+    """Why the arguments of a tool call are not valid ("" when they are): text that is not a JSON object, or a
+    value whose schema does not allow strings but that stayed text (fix_arguments could not convert it)."""
+    try:
+        args = json.loads(arguments)
+    except ValueError:
+        return f"the arguments are not JSON: {arguments[:200]!r}"
+    if not isinstance(args, dict):
+        return "the arguments are not a JSON object"
+    problems = []
+    for key, value in args.items():
+        schema = properties.get(key)
+        if not isinstance(value, str) or not isinstance(schema, dict):
+            continue
+        types = {TYPE_ALIASES.get(t.strip().lower(), t.strip().lower()) for t in schema_types(schema)}
+        if types and "string" not in types:
+            problems.append(f"parameter {key}: {value!r} is not of type {'/'.join(sorted(types))}")
+    return "; ".join(problems)
+
+
 def fix_arguments(arguments: str, properties: dict) -> str:
     """The arguments with each value in the type of its schema property (unchanged text when nothing changes)."""
     if not properties:
@@ -286,8 +306,9 @@ class MistralParser:
     def _finish_call(self, out: Delta) -> None:
         call, self.call = self.call, None
         name = call.name.strip()
-        made = ToolCall(name=name, arguments=fix_arguments(first_json(call.args), self.properties.get(name, {})),
-                        id=call.id)
+        props = self.properties.get(name, {})
+        arguments = fix_arguments(first_json(call.args), props)
+        made = ToolCall(name=name, arguments=arguments, id=call.id, error=argument_problems(arguments, props))
         out.tool_calls.append(made)
         self.calls.append(made)
         self.state = "after_call"
