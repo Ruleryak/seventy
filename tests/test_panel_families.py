@@ -299,6 +299,27 @@ def test_nano_mxfp4_experts_can_stay_in_host_memory(cache):
         assert not memory.ROUTED_EXPERT.search(name), name
 
 
+def test_the_host_memory_figure_counts_the_engine_buffers(cache):
+    """The plan's host memory counts what the engine's host check counts (memory.host_memory): the experts in host
+    memory and the engine's buffers in page-locked memory (host_buffers: the logits buffer of rank 0, a GGUF model's
+    embedding table), with the streams and the drafts per step of its settings; the Models page rows list the buffers
+    among the host parts."""
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    inv = fake_inventory()
+    plain = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2]), inv)
+    row = cfg.text.vocab_size * 4
+    assert plain["errors"] == [] and plain["host_buffers"] == memory.host_logits_bytes(cfg) == 519 * row
+    many = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2], draft_model="mtp", mtp_tokens=7, max_num_seqs=96),
+                        inv)
+    assert many["host_buffers"] == 96 * 8 * row
+    off = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2], expert_offload=0.25), inv)
+    pinned = memory.host_memory(nano, cfg, off["host_experts"])
+    assert off["host_experts"] > 0 and off["host_buffers"] == pinned.buffers and pinned.total > off["host_experts"]
+    rows = {r["gpus"]: r for r in planner.count_plans(str(nano), "mtp", inv)}
+    assert rows[3]["host_parts"]["buffers"] == 519 * row and rows[3]["host"] == sum(rows[3]["host_parts"].values())
+
+
 def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache, tmp_path, monkeypatch):
     """The switch "CPU computes the host experts" (--expert-compute cpu): the model check gives it to the GGUF builds
     of Mistral 5 Nano only (the checkpoint would keep its experts twice in host memory); the plan refuses it on two

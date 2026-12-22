@@ -274,6 +274,62 @@ def test_offload_check_rejects_measured_zero_host_memory(monkeypatch):
     assert split == [frozenset(), frozenset({3})]
 
 
+def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_path, monkeypatch):
+    """The page-locked host memory besides the experts (memory.host_memory, the rule of the engine's check and of the
+    panel's figure): rank 0's buffer of the logits of whole prompts (the profile run made 513 rows with 8 streams:
+    0.38 GiB for Inkling 2 Mini, 0.25 GiB for MiniCPM5; the rule counts the most rows that a prompt step or a verify
+    step outside the CUDA graphs can have) and the block-quantized embedding table of a GGUF model (none for a family
+    that keeps its tables in FP16 on the GPUs). The engine refuses a start whose experts and buffers do not fit."""
+    import json
+
+    from test_gguf import write_gguf
+
+    from seventy.engine import engine
+
+    cfg = tiny_config(False, vocab=1 << 16)
+    row = (1 << 16) * 4
+    assert memory.host_logits_bytes(cfg) == 519 * row
+    assert memory.host_logits_bytes(cfg, 64, 15) == 64 * 16 * row
+    assert memory.host_logits_bytes(cfg, 1, 0) == memory.PROMPT_LOGPROBS_CHUNK * row
+    for name, rows in (("inkling", 201024), ("minicpm5", 130560)):
+        assert 513 * rows * 4 < memory.host_logits_bytes(tiny_config(False, rows)) < 1.02 * 513 * rows * 4, name
+    assert memory.draft_tokens(cfg, None) == 0 and memory.draft_tokens(cfg, "mtp", 5) == 5
+    drafters = {"DFlash2": {"architectures": ["DFlash2DraftModel"], "dflash_config": {"block_size": 16}},
+                "DSpark": {"architectures": ["Qwen3DSparkModel"], "block_size": 8}}
+    for method, raw in drafters.items():
+        assert memory.drafter_method(raw) == method, raw
+        (tmp_path / method).mkdir()
+        (tmp_path / method / "config.json").write_text(json.dumps(raw))
+    assert memory.draft_tokens(cfg, str(tmp_path / "DFlash2")) == 15
+    assert memory.draft_tokens(cfg, str(tmp_path / "DSpark")) == 8
+    assert memory.draft_tokens(cfg, str(tmp_path / "none")) == 0
+    table = bytes(68 * 32)
+    for arch, host in (("qwen35", 68 * 32), ("inkling2_loop", 0)):
+        folder = tmp_path / arch
+        folder.mkdir()
+        write_gguf(folder / "model.gguf", {"general.architecture": arch},
+                   [("token_embd.weight", (64, 32), "Q8_0", table)])
+        assert memory.gguf_host_embedding_bytes(folder) == host, arch
+        tensors = [("token_embd.weight", (64, 32), "Q8_0"), ("output.weight", (64, 32), "Q8_0")]
+        assert memory.gguf_gpu_bytes(tensors, memory.gguf_tables_on_gpu(arch))[1] == host, arch
+        assert memory.host_memory(folder, cfg, 1 << 30) == (1 << 30, host, 519 * row)
+    assert memory.gguf_host_embedding_bytes(tmp_path / "DFlash2") == 0
+    pinned = memory.host_memory(tmp_path / "qwen35", cfg, 4 << 30, 8, 3)
+    assert pinned.total == (4 << 30) + pinned.buffers and pinned.buffers == 68 * 32 + 519 * row
+    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(): (
+        10 << 30, 4 << 30))
+    monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
+    monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
+    config = SimpleNamespace(model=str(tmp_path / "qwen35"), draft_model="mtp", mtp_tokens=3, expert_offload=0.5,
+                             vision=True, max_num_seqs=8)
+    monkeypatch.setattr(memory, "available_host_memory", lambda: pinned.total)
+    engine._check_weights_fit(config, [0], cfg)
+    monkeypatch.setattr(memory, "available_host_memory", lambda: pinned.total - 1)
+    with pytest.raises(RuntimeError, match=r"its embedding table and logits buffer 0\.1 GiB"):
+        engine._check_weights_fit(config, [0], cfg)
+
+
 def test_share_cpus_splits_the_cpus_and_keeps_omp_num_threads(monkeypatch):
     from seventy.engine import distributed
 

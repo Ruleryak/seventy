@@ -43,6 +43,7 @@ function hostParts(parts) {
   const out = [];
   if (parts.tables) out.push(`n-gram tables ${fmt.gib(parts.tables)}`);
   if (parts.experts) out.push(`experts ${fmt.gib(parts.experts)}`);
+  if (parts.buffers) out.push(`engine buffers ${fmt.gib(parts.buffers)}`);
   if (parts.prefix_cache) out.push(`prefix cache at least ${fmt.gib(parts.prefix_cache)}`);
   return out.join(", ") || "nothing";
 }
@@ -78,7 +79,7 @@ function colCount() { return gpuCount() + 3 + (hostColumn ? 1 : 0); }
 function colClasses() { return ["col-name", "col-size", ...Array(gpuCount()).fill("col-gpu"), ...(hostColumn ? ["col-host"] : []), "col-act"]; }
 Object.assign(TIPS, {
   hostcol: ["Host memory",
-    "What the build needs in the computer's RAM besides the GPUs: its n-gram tables (Qwen4 builds), the experts that stay in host memory when the GPUs do not hold them all, and the smallest prefix cache in host memory. A range means that it depends on the GPU count; the cell's tooltip lists each count.",
+    "What the build needs in the computer's RAM besides the GPUs: its n-gram tables (Qwen4 builds), the experts that stay in host memory when the GPUs do not hold them all, the engine's buffers (the logits of whole prompts, the embedding table of a GGUF build), and the smallest prefix cache in host memory. A range means that it depends on the GPU count; the cell's tooltip lists each count.",
     "The color compares the least of these with the free RAM, as the GPU columns do: green, at most half of it; amber (tight), more than half, so the n-gram tables are read from their files and the prefix cache in host memory gets less room; grey, more than the free RAM less 4 GiB."],
 });
 function modelsTable(rows, label) {

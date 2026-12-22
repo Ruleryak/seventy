@@ -816,8 +816,8 @@ function sideFacts(s, p) {
     const dr = drafters().find((x) => x.path === s.draft_model);
     out.push(`${s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : `${(dr && dr.details && dr.details.method) || "DFlash2"} drafter`} on: faster replies, the same answers.`);
   }
-  const host = (p.host_table || 0) + (p.host_experts || 0) + (p.host_cache || 0);
-  if (host) out.push(`Host RAM: ${fmt.gib(host)} (${[p.host_table ? `n-gram tables ${fmt.gib(p.host_table)}` : "", p.host_experts ? `experts ${fmt.gib(p.host_experts)}` : "", p.host_cache ? `prefix cache up to ${fmt.gib(p.host_cache)}` : ""].filter(Boolean).join(", ")}) of ${fmt.gib(p.ram_available)} free.`);
+  const host = (p.host_table || 0) + (p.host_experts || 0) + (p.host_buffers || 0) + (p.host_cache || 0);
+  if (host) out.push(`Host RAM: ${fmt.gib(host)} (${[p.host_table ? `n-gram tables ${fmt.gib(p.host_table)}` : "", p.host_experts ? `experts ${fmt.gib(p.host_experts)}` : "", p.host_buffers ? `engine buffers ${fmt.gib(p.host_buffers)}` : "", p.host_cache ? `prefix cache up to ${fmt.gib(p.host_cache)}` : ""].filter(Boolean).join(", ")}) of ${fmt.gib(p.ram_available)} free.`);
   return out;
 }
 function startBar(ok) {

@@ -283,6 +283,44 @@ def test_a_tiny_kv_cache_shows_a_share_of_experts_in_host_memory(monkeypatch, ca
     assert "without them the KV cache holds" in rows[1]["note"]
 
 
+BANK_STARTS = {("minicpm5-15b-q4", 0.5): 391_977_984, ("minicpm5-15b-q4", 0.9): 648_995_840,
+               ("minicpm5-15b-q8", 0.5): 642_063_360, ("minicpm5-15b-q8", 0.9): 1_063_199_744}
+"""The prefill banks of engine starts on one GPU (Engine load group load:prefill_banks) by (catalog key, share of the
+experts in host memory): estfix2's runs cpm-q4km-off50/90 and cpm-q8-off50/90 of 2026-12-21."""
+
+
+def test_catalog_banks_and_host_buffers_come_from_the_catalog_facts():
+    """The catalog sizes the prefill banks of a build with experts in host memory from the largest layer of each bank
+    array (catalog fact bank_arrays, memory.catalog_bank_bytes), as the plan and the engine do (memory.
+    prefill_bank_bytes): within 32 KiB of engine starts (BANK_STARTS), where the average layer gave 3.6 % (Q8_0) and
+    10 % (Q4_K_M) less. Each build with routed_size whose family keeps prefill banks has the fact, each GGUF build of a
+    family that keeps its embedding table in host memory has host_embed, and the rows count that table and the logits
+    buffer as the engine's buffers (memory.host_memory)."""
+    from seventy import families, memory
+
+    facts = models.catalog_facts()
+    for entry in models.RECOMMENDED:
+        own = facts["entries"].get(entry["key"]) or {}
+        cfg = models.parse_config(facts["configs"][own["config"]])
+        if own.get("routed_size") and families.of(cfg).prefill_banks:
+            assert own.get("bank_arrays"), entry["key"]
+        if entry.get("variant") and not families.of(cfg).gguf_tables_on_gpu:
+            assert own.get("host_embed", 0) > 0, entry["key"]
+    for (key, share), engine in BANK_STARTS.items():
+        own = facts["entries"][key]
+        cfg = models.parse_config(facts["configs"][own["config"]])
+        assert 0 <= memory.catalog_bank_bytes(own["bank_arrays"], cfg, 1, share) - engine < 32 << 10, (key, share)
+        average = 2 * int(own["routed_size"] * memory.expert_host_share(cfg, 1, share)) // cfg.text.num_layers
+        assert average < 0.97 * engine, (key, share)
+    cpm = next(r for r in models.RECOMMENDED if r["key"] == "minicpm5-15b-q4")
+    own = facts["entries"]["minicpm5-15b-q4"]
+    cfg = models.parse_config(facts["configs"][own["config"]])
+    logits = memory.host_logits_bytes(cfg)
+    assert 0.24 * 2**30 < logits < 0.26 * 2**30 and own["host_embed"] == 150_405_120
+    rows = models.catalog_rows(cpm, 34359738368, 4, 100 * 2**30)
+    assert all(r["host_parts"]["buffers"] == logits + own["host_embed"] for r in rows if r["state"] != "no")
+
+
 def test_catalog_rows_count_the_default_drafter():
     """The catalog rows count the drafter that the Start page picks once the build and the recommended drafters of its
     model are on the machine (models.catalog_drafter): DFlash2 for Inkling 2 Mini and for the Qwen builds without a

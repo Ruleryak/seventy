@@ -354,22 +354,25 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     table = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
         _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
+    pinned = memory.host_memory(s.model, cfg, host_experts, s.max_num_seqs,
+                                memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens))
     host_cache = 0
     if s.prefix_cache and s.host_cache_gib is None and inv.ram_available:
-        host_cache = int(max(0, inv.ram_available - table - host_experts) * memory.HOST_CACHE_SHARE)
+        host_cache = int(max(0, inv.ram_available - table - pinned.total) * memory.HOST_CACHE_SHARE)
     elif s.prefix_cache and s.host_cache_gib:
         host_cache = int(s.host_cache_gib * 2**30)
     mode = memory.ngram_mode(s.ngram_table, table, inv.ram_available or None) if table else None
     if mode not in (None, "preload"):
         table = 0
     tier_min = memory.host_tier_minimum(per_slot, per_block, tp) if s.prefix_cache and s.host_cache_gib != 0 else 0
-    out.update({"host_table": table, "host_experts": host_experts, "host_cache": host_cache,
-                "host_tier_min": tier_min, "ram_available": inv.ram_available, "ngram_mode": mode})
-    if inv.ram_available and table + host_experts > inv.ram_available - (4 << 30):
-        errors.append(f"host memory: the n-gram tables and the experts in host memory need "
-                      f"{(table + host_experts) / 2**30:.1f} GiB, but {inv.ram_available / 2**30:.1f} GiB is free; "
+    out.update({"host_table": table, "host_experts": host_experts, "host_buffers": pinned.buffers,
+                "host_cache": host_cache, "host_tier_min": tier_min, "ram_available": inv.ram_available,
+                "ngram_mode": mode})
+    if inv.ram_available and table + pinned.total > inv.ram_available - (4 << 30):
+        errors.append(f"host memory: the n-gram tables, the experts in host memory and the engine's buffers need "
+                      f"{(table + pinned.total) / 2**30:.1f} GiB, but {inv.ram_available / 2**30:.1f} GiB is free; "
                       f"keep fewer experts in host memory, or read the n-gram table from its file")
-    elif inv.ram_available and table + host_experts + host_cache > inv.ram_available - (4 << 30):
+    elif inv.ram_available and table + pinned.total + host_cache > inv.ram_available - (4 << 30):
         errors.append(f"host memory: the prefix cache in host memory ({host_cache / 2**30:.1f} GiB) and the rest "
                       f"need more than the {inv.ram_available / 2**30:.1f} GiB that is free; give it less")
     budget = int(gpu_bytes * s.gpu_memory_utilization)
@@ -509,6 +512,7 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
                            f"its n-gram tables take {host_table / 2**30:.0f} GiB of host memory")
         if row["state"] != "no":
             row["host_parts"] = {"tables": host_table, "experts": int(p.get("host_experts") or 0),
+                                 "buffers": int(p.get("host_buffers") or 0),
                                  "prefix_cache": int(p.get("host_tier_min") or 0)}
             row["host"] = sum(row["host_parts"].values())
         out.append(row)

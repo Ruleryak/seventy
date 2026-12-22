@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .. import memory
 from .sampling import SamplingParams, TokenLogprobs
 
 
@@ -197,9 +198,9 @@ class SlotAllocator:
 
 
 SNAPSHOT_MIN = 512
-PROMPT_LOGPROBS_CHUNK = 512
-"""Most prompt tokens per step of all requests with prompt_logprobs together: every row of their chunks gets FP32
-logits over the whole vocabulary (about 1 MB per row for the Qwen3.8 vocabulary)."""
+PROMPT_LOGPROBS_CHUNK = memory.PROMPT_LOGPROBS_CHUNK
+"""Most prompt tokens per step of all requests with prompt_logprobs together (memory.PROMPT_LOGPROBS_CHUNK, which
+the host-memory rule memory.host_logits_bytes also counts)."""
 COMMON_PREFIX_STEP = 256
 """Tokens of the first slice comparison of common_prefix."""
 

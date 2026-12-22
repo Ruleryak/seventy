@@ -889,6 +889,108 @@ def host_table_bytes(path: str | Path) -> int:
     return _tensor_bytes(path, lambda name: HOST_TABLE in name)
 
 
+PROMPT_LOGPROBS_CHUNK = 512
+"""Most prompt tokens per step of all requests with prompt_logprobs together (engine.scheduler): every row of their
+chunks gets FP32 logits over the whole vocabulary (about 1 MB per row for the Qwen3.8 vocabulary)."""
+
+
+def host_logits_bytes(cfg: ModelConfig, max_num_seqs: int = 8, drafts: int = 0) -> int:
+    """Bytes of the page-locked buffer of FP32 logits over the whole vocabulary that rank 0 keeps for the steps that
+    need the logits of every row (model.qwen3_5 logits with host): a prompt step with prompt_logprobs
+    (PROMPT_LOGPROBS_CHUNK rows and the last row of each other prompt of the step) and a verify step outside the CUDA
+    graphs (each stream's token and its drafts). The engine's profile run makes it (513 rows with 8 streams); a later
+    step can make it as large as the larger of the two. drafts: most drafts per stream of a step (draft_tokens)."""
+    rows = max(PROMPT_LOGPROBS_CHUNK + max_num_seqs - 1, max_num_seqs * (1 + drafts))
+    return rows * cfg.text.vocab_size * 4
+
+
+def draft_tokens(cfg: ModelConfig, draft_model: str | None, mtp_tokens: int | None = None) -> int:
+    """Most drafts per stream of a verify step: for the MTP drafter (draft_model "mtp") mtp_tokens or the model's
+    default (config.mtp_tokens_default); for a DFlash2 drafter its block less one, for a DSpark drafter its block
+    (drafter_config); 0 without a drafter or when its config cannot be read."""
+    if not draft_model:
+        return 0
+    if draft_model == "mtp":
+        from .config import mtp_tokens_default
+
+        return mtp_tokens or mtp_tokens_default(cfg.architecture)
+    try:
+        raw = drafter_config(draft_model)
+        _, block, _ = _drafter_block(raw)
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+    return block - 1 if drafter_method(raw) == "DFlash2" else block
+
+
+def _host_embedding(name: str, dims: tuple[int, ...], kind: str) -> bool:
+    """Whether a GGUF tensor is a block-quantized embedding table that the engine keeps in page-locked host memory
+    (model.qwen3_5.load_embedding: rows of a multiple of 8 values, at most 8192), when the family does not keep its
+    tables in FP16 on the GPUs (gguf_tables_on_gpu)."""
+    return name == "token_embd.weight" and kind not in ("F32", "F16", "BF16") and dims[0] % 8 == 0 and dims[0] <= 8192
+
+
+def gguf_host_embedding_bytes(path: str | Path) -> int:
+    """Bytes of a GGUF model's embedding table in page-locked host memory (_host_embedding, as gguf_gpu_bytes counts
+    it): 0 for safetensors checkpoints and for families that keep their tables in FP16 on the GPUs."""
+    if _shard_files(Path(path)) or not any(Path(path).glob("*.gguf")):
+        return 0
+    from .gguf import header, model_files
+
+    main, _ = model_files(path)
+    if not main:
+        return 0
+    arch = header(main[0]).metadata.get("general.architecture")
+    return gguf_host_embedding_of([(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors], arch)
+
+
+def gguf_host_embedding_of(tensors, arch: str | None) -> int:
+    """gguf_host_embedding_bytes of the tensors (name, dims, type) of a GGUF model of an architecture."""
+    from .gguf import BLOCKS
+
+    if gguf_tables_on_gpu(arch):
+        return 0
+    fp16 = gguf_fp16_names(arch)
+    total = 0
+    for name, dims, kind in tensors:
+        if _host_embedding(name, dims, kind) and not any(part in name for part in fp16):
+            per, size = BLOCKS.get(kind, (1, 2))
+            total += math.prod(dims) // per * size
+    return total
+
+
+class HostMemory(NamedTuple):
+    """The page-locked host memory of an engine start besides the n-gram tables (host_table_bytes) and the prefix
+    cache in host memory (host_memory)."""
+
+    experts: int
+    """The routed experts that --expert-offload keeps in host memory (offload_split, or a probe's measurement)."""
+    embedding: int
+    """A GGUF model's embedding table (gguf_host_embedding_bytes)."""
+    logits: int
+    """Rank 0's buffer of the logits of every row (host_logits_bytes)."""
+
+    @property
+    def buffers(self) -> int:
+        """The bytes besides the experts: the embedding table and the logits buffer."""
+        return self.embedding + self.logits
+
+    @property
+    def total(self) -> int:
+        """All of it."""
+        return self.experts + self.embedding + self.logits
+
+
+def host_memory(path: str | Path | None, cfg: ModelConfig, experts: int, max_num_seqs: int = 8, drafts: int = 0,
+                embedding: int | None = None) -> HostMemory:
+    """The page-locked host memory of a start of the model in path with experts bytes of routed experts in host
+    memory, max_num_seqs streams and drafts drafts per stream and step (draft_tokens): the one rule of the engine's
+    host-memory check and of the panel's host-memory figures. embedding: the bytes of gguf_host_embedding_bytes when
+    the files are not there (the catalog fact host_embed)."""
+    if embedding is None:
+        embedding = gguf_host_embedding_bytes(path) if path is not None else 0
+    return HostMemory(experts, embedding, host_logits_bytes(cfg, max_num_seqs, drafts))
+
+
 def fp8_growth_of(sizes: dict[str, int]) -> int:
     """fp8_growth from the bytes of each tensor (name: bytes)."""
     suffix = "_scale_inv"
@@ -1158,21 +1260,8 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
     if is_gguf_folder(path):
         from .gguf import header, model_files
 
-        for f in model_files(path)[0]:
-            for name, dims, kind, nbytes in header(f).tensors:
-                parts = name.split(".")
-                if not (len(parts) == 4 and parts[0] == "blk" and parts[2].endswith("_exps") and parts[3] == "weight"):
-                    continue
-                layer = int(parts[1])
-                if padding:
-                    add(layer, parts[2], gguf_stack_bytes(kind, dims) - nbytes if kind != "NVFP4" else 0)
-                elif kind == "NVFP4":
-                    add(layer, parts[2], nbytes * 32 // 36)
-                    add(layer, parts[2] + ".scales", nbytes - nbytes * 32 // 36)
-                else:
-                    add(layer, parts[2], gguf_stack_bytes(kind, dims))
-                    add(layer, parts[2] + ".placeholder", BANK_PLACEHOLDER * cfg.text.num_experts)
-        return out
+        tensors = [t for f in model_files(path)[0] for t in header(f).tensors]
+        return gguf_bank_arrays(tensors, cfg, kept, padding)
     if padding:
         return out
     for f in _shard_files(Path(path)):
@@ -1187,6 +1276,32 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
                 continue
             array = EXPERT_INDEX.sub(r"\1experts.", name[layer.end():])
             add(int(layer.group(1)), array, nbytes)
+    return out
+
+
+def gguf_bank_arrays(tensors, cfg: ModelConfig, kept: frozenset[int] = frozenset(),
+                     padding: bool = False) -> dict[tuple[int, str], int]:
+    """_bank_arrays of the tensors (name, dims, type, bytes) of a GGUF model's files; kept: the layers whose experts
+    stay on the GPUs."""
+    out: dict[tuple[int, str], int] = {}
+
+    def add(layer: int, array: str, nbytes: int) -> None:
+        if layer < cfg.text.num_layers and layer not in kept:
+            out[layer, array] = out.get((layer, array), 0) + nbytes
+
+    for name, dims, kind, nbytes in tensors:
+        parts = name.split(".")
+        if not (len(parts) == 4 and parts[0] == "blk" and parts[2].endswith("_exps") and parts[3] == "weight"):
+            continue
+        layer = int(parts[1])
+        if padding:
+            add(layer, parts[2], gguf_stack_bytes(kind, dims) - nbytes if kind != "NVFP4" else 0)
+        elif kind == "NVFP4":
+            add(layer, parts[2], nbytes * 32 // 36)
+            add(layer, parts[2] + ".scales", nbytes - nbytes * 32 // 36)
+        else:
+            add(layer, parts[2], gguf_stack_bytes(kind, dims))
+            add(layer, parts[2] + ".placeholder", BANK_PLACEHOLDER * cfg.text.num_experts)
     return out
 
 
@@ -1211,11 +1326,38 @@ def prefill_bank_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: flo
     for (layer, array), nbytes in _bank_arrays(path, cfg).items():
         largest[array] = max(largest.get(array, 0.0), nbytes * shares[layer in cpu_layers])
         layers.add(layer)
-    if not largest or not (shares[False] or shares[True]):
+    if not (shares[False] or shares[True]):
+        return 0
+    return _banks_of(largest, len(layers), cfg, tp)
+
+
+def _banks_of(largest: dict[str, float], layers: int, cfg: ModelConfig, tp: int) -> int:
+    """prefill_bank_bytes of the host bytes of each bank array (all experts of the layer with the largest one, times
+    the share in host memory) and the count of layers whose experts move."""
+    if not largest:
         return 0
     block = lambda nbytes: -(-int(nbytes) // 512) * 512
-    tables = len(layers) * 2 * 4 * block(8 * max(1, cfg.text.num_experts // tp))
+    tables = layers * 2 * 4 * block(8 * max(1, cfg.text.num_experts // tp))
     return tp * (2 * sum(block(nbytes / tp) for nbytes in largest.values()) + tables)
+
+
+def bank_layer_bytes(arrays: dict[tuple[int, str], int]) -> dict[str, int]:
+    """{array: bytes} of the largest layer of each host array of moe.PrefillStage, from _bank_arrays or
+    gguf_bank_arrays (all experts): the catalog fact bank_arrays, from which catalog_bank_bytes sizes the prefill banks
+    of a build that is not on the machine."""
+    out: dict[str, int] = {}
+    for (_, array), nbytes in arrays.items():
+        out[array] = max(out.get(array, 0), nbytes)
+    return out
+
+
+def catalog_bank_bytes(arrays: dict[str, int], cfg: ModelConfig, tp: int, offload: float) -> int:
+    """prefill_bank_bytes of a build from its catalog fact bank_arrays (bank_layer_bytes) with --expert-offload
+    offload on tp GPUs, every MoE layer's experts moving (as in the recommended builds), the default slots."""
+    share = expert_host_share(cfg, tp, offload)
+    if not share:
+        return 0
+    return _banks_of({a: b * share for a, b in arrays.items()}, cfg.text.num_layers, cfg, tp)
 
 
 def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int | None = None) -> int:
@@ -1394,11 +1536,9 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
             rank -= 1
         per, size = BLOCKS.get(kind, (1, 2))
         stored = values // per * size
-        blocked_table = (name == "token_embd.weight" and kind not in ("F32", "F16", "BF16") and dims[0] % 8 == 0
-                         and dims[0] <= 8192)
         if (fp16_tables and name in tables) or any(part in name for part in fp16_names):
             gpu += 2 * values
-        elif name.startswith("per_layer_token_embd") or blocked_table:
+        elif name.startswith("per_layer_token_embd") or _host_embedding(name, dims, kind):
             host += stored
         elif "_exps" in name and kind == "MXFP4":
             gpu += int(stored * MXFP4_GPU_GROWTH)
