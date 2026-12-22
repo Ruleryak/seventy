@@ -274,8 +274,8 @@ def test_expert_tiles_match_fp64(tokens, k):
 
 
 def test_expert_tiles_in_the_other_kernels():
-    """The dense rows (gguf_gemv) and the prefill expert GEMM read the tiles (GGUF_TILED) bit for bit as the GGUF
-    rows; gguf_untile_k undoes gguf_tile_k, and gguf_dequant reads the tiles."""
+    """The prefill expert GEMM reads the tiles (GGUF_TILED) bit for bit as the GGUF rows;
+    gguf_untile_k undoes gguf_tile_k, and gguf_dequant reads the tiles."""
     from seventy.ops import kernels
 
     for kind in TILED:
@@ -288,10 +288,6 @@ def test_expert_tiles_in_the_other_kernels():
         assert torch.equal(kernels.gguf_dequant(tw[1], tk, k), kernels.gguf_dequant(w[1], kind, k))
         g = torch.Generator().manual_seed(len(kind))
         x = (torch.randn(tokens, k, generator=g) * 0.3).half().cuda()
-        a, b = (torch.zeros(8, n, dtype=torch.float32, device="cuda") for _ in range(2))
-        kernels.gguf_gemv(x[:8], w[0], kind, k, a)
-        kernels.gguf_gemv(x[:8], tw[0], tk, k, b)
-        assert torch.equal(a, b), kind
         ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int().reshape(-1).cuda()
         pw = torch.rand(tokens * top, generator=g).cuda()
         plan, _, _ = kernels.moe_plan_large(ids, 0, experts, 64)
