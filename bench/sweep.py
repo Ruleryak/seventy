@@ -11,6 +11,9 @@ each cell asks for the task TASKS[r] on the same code and samples with the fixed
 stream's number): with sampling, the text of a run
 sets how many drafts the drafter gets accepted, so runs of different text differ by several percent, and the fixed
 seeds make a sweep run again (and the sweep of the next release, where the code did not change) sample the same text.
+Each run records a hash of the text of its streams (texts) and the server's step counters
+during the run (steps: decode rows without drafts, verify rows, draft tokens proposed and accepted, preemptions), so
+that two sweeps can be compared run by run (bench/report.py --repeat).
 Per stream is the output rate of one request from its first to its last token; total is the output rate of all
 requests together while all of them run. A run whose streams do not all run at the same time has no total; the sweep
 says so. The sweep counts tokens exactly: each request asks for usage counts in every stream chunk (stream_options
@@ -38,6 +41,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -130,6 +134,7 @@ def request(url: str, key: str | None, model: str, messages: list, max_tokens: i
     t0 = time.time()
     usage: dict = {}
     events: list[tuple[float, int]] = []
+    digest = hashlib.sha256()
     with post(url, "/v1/chat/completions", body, key, timeout=7200) as resp:
         for raw in resp:
             line = raw.decode().strip()
@@ -146,12 +151,16 @@ def request(url: str, key: str | None, model: str, messages: list, max_tokens: i
             n = usage.get("completion_tokens", 0)
             if n > (events[-1][1] if events else 0):
                 events.append((now, n))
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                digest.update(((delta.get("reasoning_content") or delta.get("reasoning") or "") + "\x1e"
+                               + (delta.get("content") or "") + "\x1f").encode())
     n = usage.get("completion_tokens", 0)
     if not events or n != max_tokens:
         raise SweepError(f"the reply has {n} tokens; the request asked for {max_tokens} (with ignore_eos)")
     first, last = events[0][0], events[-1][0]
     return {"t0": t0, "first": first, "last": last, "out": n, "prompt": usage.get("prompt_tokens", 0),
-            "ttft": first - t0, "events": events,
+            "ttft": first - t0, "events": events, "text": digest.hexdigest(),
             "rate": (n - events[0][1]) / (last - first) if last > first else None}
 
 
@@ -175,6 +184,34 @@ def together(send, count: int) -> list[dict]:
     if errors:
         raise errors[0]
     return res
+
+
+STEP_COUNTERS = {"plain": "spec_plain_steps_total", "verify": "spec_verify_steps_total",
+                 "drafted": "spec_draft_tokens_total", "accepted": "spec_accepted_tokens_total",
+                 "preempted": "preemptions_total"}
+"""The server counters (/metrics, prefix seventy:) that a run records as differences: decode rows without drafts,
+verify rows, draft tokens proposed and accepted, and preemptions. Two runs of one cell with the same seeds that differ
+in these (or in their text) did not compute the same thing."""
+
+
+def counters(url: str, key: str | None) -> dict:
+    """The STEP_COUNTERS of the server now."""
+    req = urllib.request.Request(url + "/metrics", headers={"Authorization": f"Bearer {key}"} if key else {})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        found = {}
+        for line in r.read().decode().splitlines():
+            name, _, value = line.partition(" ")
+            found[name] = value
+    missing = [v for v in STEP_COUNTERS.values() if "seventy:" + v not in found]
+    if missing:
+        raise SweepError(f"/metrics of the server has no {', '.join(missing)}")
+    return {k: int(float(found["seventy:" + v])) for k, v in STEP_COUNTERS.items()}
+
+
+def run_text(res: list[dict]) -> str:
+    """One short hash of the text of all streams of a run, in stream order: two runs with the same hash made the same
+    text."""
+    return hashlib.sha256("".join(r["text"] for r in res).encode()).hexdigest()[:16]
 
 
 def omission(context: int, streams: int | None, charts: list[str], why: str, note: str, partial: bool = False) -> dict:
@@ -378,13 +415,18 @@ def main() -> None:
                 for m in run_msgs:
                     request(url, key, model, m, 1, think)
                 base = SAMPLE_SEEDS[rep % len(SAMPLE_SEEDS)] + 100_000 * (rep // len(SAMPLE_SEEDS))
+                before = counters(url, key)
                 res = together(lambda j: request(url, key, model, run_msgs[j], args.output_tokens, think, base + j),
                                streams)
+                after = counters(url, key)
                 if any(r["rate"] is None for r in res):
                     raise SweepError(f"a stream of {streams} at {ctx:,} tokens got all of its tokens in one chunk, so "
                                      "it has no rate")
                 total = total_rate(res)
-                cell = decode.setdefault((ctx, streams), {"per_stream": [], "total": [], "ttft_cached": []})
+                cell = decode.setdefault((ctx, streams), {"per_stream": [], "total": [], "ttft_cached": [],
+                                                          "texts": [], "steps": []})
+                cell["texts"].append(run_text(res))
+                cell["steps"].append({k: after[k] - before[k] for k in STEP_COUNTERS})
                 cell["per_stream"].append(round(statistics.mean(r["rate"] for r in res), 1))
                 if total is not None:
                     cell["total"].append(round(total, 1))
@@ -393,7 +435,8 @@ def main() -> None:
                               "no total (the streams did not all run together)")
                 print(f"context {ctx:>7,} streams {streams} run {rep + 1}: "
                       f"{cell['per_stream'][-1]:6.1f} tok/s per stream, {total_text}, "
-                      f"first token {cell['ttft_cached'][-1]:.2f} s", flush=True)
+                      f"first token {cell['ttft_cached'][-1]:.2f} s, text {cell['texts'][-1]}, "
+                      f"steps {cell['steps'][-1]}", flush=True)
                 save()
             short = args.repeats - len(decode[(ctx, streams)]["total"])
             if short:

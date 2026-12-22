@@ -43,7 +43,7 @@ def test_a_stopped_sweep_keeps_its_finished_cells(tmp_path, monkeypatch):
             raise _Stop
         t = 100.0 + calls["timed"]
         return {"t0": t, "first": t + 0.1, "last": t + 2.0, "out": max_tokens, "prompt": 2000, "ttft": 0.1,
-                "events": [(t + 0.1, 1), (t + 2.0, max_tokens)], "rate": 50.0 if max_tokens > 1 else None}
+                "events": [(t + 0.1, 1), (t + 2.0, max_tokens)], "text": "t", "rate": 50.0 if max_tokens > 1 else None}
 
     class Prompts:
         def __init__(self, url, key):
@@ -56,6 +56,7 @@ def test_a_stopped_sweep_keeps_its_finished_cells(tmp_path, monkeypatch):
     monkeypatch.setattr(sweep, "request", request)
     monkeypatch.setattr(sweep, "Prompts", Prompts)
     monkeypatch.setattr(sweep, "commit", lambda: "test")
+    monkeypatch.setattr(sweep, "counters", lambda url, key: dict.fromkeys(sweep.STEP_COUNTERS, 0))
     out = tmp_path / "result.json"
     monkeypatch.setattr(sys, "argv", ["sweep.py", "--contexts", "2000,32000", "--streams", "1", "--repeats", "2",
                                       "--release", "9.9.9", "--key", "27b", "--gpus", "stub", "--power-limit",

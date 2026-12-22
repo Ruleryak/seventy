@@ -44,8 +44,8 @@ def _stub(sweep, monkeypatch, info: dict, apart: set):
         stream = int(messages[0]["content"].split("[stream ")[1].split(",")[0])
         t = 10.0 * (seed - stream if seed else 0) + (3.0 * stream if ctx in apart else 0.0)
         return {"t0": t, "first": t + 0.1, "last": t + 1.1, "out": max_tokens, "prompt": ctx, "ttft": 0.1,
-                "events": [(t + 0.1, 1), (t + 1.1, max_tokens)], "rate": (max_tokens - 1) / 1.0 if max_tokens > 1
-                else None}
+                "events": [(t + 0.1, 1), (t + 1.1, max_tokens)], "text": "t",
+                "rate": (max_tokens - 1) / 1.0 if max_tokens > 1 else None}
 
     class Prompts(_Prompts):
         def body(self, tokens, seed):
@@ -55,6 +55,7 @@ def _stub(sweep, monkeypatch, info: dict, apart: set):
     monkeypatch.setattr(sweep, "request", request)
     monkeypatch.setattr(sweep, "Prompts", Prompts)
     monkeypatch.setattr(sweep, "commit", lambda: "test")
+    monkeypatch.setattr(sweep, "counters", lambda url, key: dict.fromkeys(sweep.STEP_COUNTERS, 0))
 
 
 def _argv(monkeypatch, out: Path, contexts: str, streams: str = "1,4,8"):

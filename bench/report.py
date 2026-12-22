@@ -3,6 +3,7 @@
     python bench/report.py --images docs/images
     python bench/report.py --html speed-sheet.html
     python bench/report.py --markdown
+    python bench/report.py --repeat bench/results/A.json bench/results/B.json
 
 Each file in bench/results/ (or the folder that --results gives) holds the speed of one release:
 
@@ -831,6 +832,35 @@ document.addEventListener('focusin',e=>{const t=e.target.closest('[data-tip]');i
 """
 
 
+def repeat(a: dict, b: dict) -> list[str]:
+    """Two sweeps of the same cells compared run by run (for example the same build measured twice): the ratio of
+    each run's per-stream and total speed, and whether the run made the same text (results files of method 4 record a
+    hash of each run's text and its step counters). A run with the same text measures only the timing; a run with
+    other text also measures other drafts."""
+    lines, spread = [], {"same text": [], "other text": [], "text not recorded": []}
+    other = {(c["context"], c["streams"]): c for c in b.get("decode", [])}
+    for c in a.get("decode", []):
+        d = other.get((c["context"], c["streams"]))
+        if not d:
+            continue
+        for i, (p, q) in enumerate(zip(c.get("per_stream", []), d.get("per_stream", []))):
+            ta, tb = (c.get("texts") or [])[i:i + 1], (d.get("texts") or [])[i:i + 1]
+            kind = "text not recorded" if not (ta and tb) else ("same text" if ta == tb else "other text")
+            tot = ""
+            if i < len(c.get("total", [])) and i < len(d.get("total", [])):
+                tot = f", total {c['total'][i]:,.1f} / {d['total'][i]:,.1f} = {c['total'][i] / d['total'][i]:.3f}"
+            steps = ""
+            if i < len(c.get("steps", [])) and i < len(d.get("steps", [])):
+                steps = f", steps {c['steps'][i]} / {d['steps'][i]}"
+            spread[kind].append(abs(p / q - 1))
+            lines.append(f"{c['context']:>7,} x {c['streams']} run {i + 1}: per stream {p:,.1f} / {q:,.1f} = "
+                         f"{p / q:.3f}{tot}, {kind}{steps}")
+    for kind, values in spread.items():
+        if values:
+            lines.append(f"{kind}: {len(values)} runs, per-stream speed differs by at most {max(values) * 100:.1f} %")
+    return lines
+
+
 def write_html(runs: list[dict], path: Path) -> None:
     """One page with every release, newest first in the picker; each release is drawn over the one before it."""
     blocks, pick = [], []
@@ -853,7 +883,12 @@ def main() -> None:
     ap.add_argument("--html", type=Path, help="file for the speed sheet")
     ap.add_argument("--markdown", action="store_true",
                     help="print the README speed block of the newest release of each model")
+    ap.add_argument("--repeat", nargs=2, type=Path, metavar=("A", "B"),
+                    help="compare two results files of the same cells run by run (speed ratio, same text or not)")
     args = ap.parse_args()
+    if args.repeat:
+        print("\n".join(repeat(*(json.loads(p.read_text()) for p in args.repeat))))
+        return
     runs = load(args.results)
     if not runs:
         raise SystemExit(f"no results files in {args.results}")

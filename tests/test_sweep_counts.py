@@ -141,3 +141,51 @@ def test_an_error_in_one_stream_stops_the_run(server):
 
     with pytest.raises(sweep.SweepError, match="stream 1 failed"):
         sweep.together(send, 2)
+
+
+def test_a_run_records_the_hash_of_its_text_and_the_step_counters(server, monkeypatch):
+    sweep = _sweep()
+    srv, url = server
+    res = _both(sweep, url)
+    again = _both(sweep, url)
+    assert sweep.run_text(res) == sweep.run_text(again)
+    assert res[0]["text"] != res[1]["text"]
+    assert sweep.run_text(res) != sweep.run_text(res[::-1])
+
+    metrics = "\n".join(["# HELP seventy:spec_plain_steps_total x", "seventy:spec_plain_steps_total 12",
+                         "seventy:spec_verify_steps_total 30", "seventy:spec_draft_tokens_total 210",
+                         "seventy:spec_accepted_tokens_total 95.0", "seventy:preemptions_total 0"])
+
+    class Reply:
+        def __init__(self, text):
+            self.text = text
+
+        def read(self):
+            return self.text.encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(sweep.urllib.request, "urlopen", lambda req, timeout=60: Reply(metrics))
+    assert sweep.counters(url, None) == {"plain": 12, "verify": 30, "drafted": 210, "accepted": 95, "preempted": 0}
+    monkeypatch.setattr(sweep.urllib.request, "urlopen", lambda req, timeout=60: Reply(metrics.split("\n", 2)[2]))
+    with pytest.raises(sweep.SweepError, match="spec_plain_steps_total"):
+        sweep.counters(url, None)
+
+
+def test_repeat_tells_runs_of_the_same_text_from_runs_of_other_text():
+    spec = importlib.util.spec_from_file_location("report_repeat_under_test", ROOT / "bench" / "report.py")
+    report = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(report)
+    a = {"decode": [{"context": 32000, "streams": 4, "per_stream": [140.0, 150.0], "total": [560.0, 600.0],
+                     "texts": ["aaaa", "bbbb"], "steps": [{"plain": 0}, {"plain": 5}]}]}
+    b = {"decode": [{"context": 32000, "streams": 4, "per_stream": [141.4, 136.5], "total": [565.6, 546.0],
+                     "texts": ["aaaa", "cccc"], "steps": [{"plain": 0}, {"plain": 40}]}]}
+    lines = report.repeat(a, b)
+    assert "run 1" in lines[0] and "same text" in lines[0]
+    assert "run 2" in lines[1] and "other text" in lines[1] and "{'plain': 5} / {'plain': 40}" in lines[1]
+    assert lines[-2] == "same text: 1 runs, per-stream speed differs by at most 1.0 %"
+    assert lines[-1] == "other text: 1 runs, per-stream speed differs by at most 9.9 %"
