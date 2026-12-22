@@ -438,7 +438,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if m is None or m.kind != "target" or not m.ok:
             raise HTTPException(400, "choose a model of this machine that seventy can serve")
         inv = await asyncio.to_thread(machine)
-        profile = guided.normalize({**profile, "model": m.path}, m.details, len(inv.gpus))
+        profile = guided.normalize({**profile, "model": m.path}, m.details, inv, lambda: planner.count_plans(
+            m.path, m.details.get("default_drafter"), inv, profiles, probes))
         return await asyncio.to_thread(kept_answer, "guided", profile,
                                        lambda: guided.choices(profile, m.details, inv, profiles, probes))
 

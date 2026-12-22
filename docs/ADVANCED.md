@@ -219,7 +219,9 @@ Mistral 5 Nano on four 16 GB GPUs:
   MiniCPM5 Q8_0 with DSpark on one GPU, BF16 with DSpark on two GPUs.
 - Without NVLink, each all-reduce crosses PCIe, so more GPUs can decode slower. MiniCPM5 Q4_K_M with DSpark and 4
   streams gives 934 tokens per second on 2 GPUs, 492 on 3 and 435 on 4. Use the fewest GPUs that hold the model and
-  the KV cache that you need.
+  the KV cache that you need. When NVLink does not join all the GPUs, the panel (Start, Guided) selects by default
+  the fewest GPUs that hold one request at the full context, and for a GPU count it takes GPUs that NVLink joins when
+  there are such.
 
 ### Three GPUs
 

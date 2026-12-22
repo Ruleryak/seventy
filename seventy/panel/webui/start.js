@@ -229,18 +229,40 @@ function fitsTarget(dr, m) { return dr.ok && !!m && Array.isArray(dr.details && 
 function hostTotalGib() { return Math.max(1, Math.floor(((START.inv && START.inv.ram_total) || 0) / 2 ** 30)); }
 function quarterGib() { return Math.floor(((START.inv && START.inv.ram_available) || 0) / 2 ** 30 / 4); }
 function gpuCounts() { return details().gpu_counts || []; }
+/* Whether NVLink joins every pair of the GPUs ids: true, false, or null when NVML could not read the links of one. */
+function linked(ids) {
+  const by = Object.fromEntries(((START.inv && START.inv.gpus) || []).map((g) => [g.id, g]));
+  if (ids.some((i) => by[i] && !by[i].links)) return null;
+  return ids.every((a) => ids.every((b) => a === b || !by[a] || !by[b] || (by[a].links[b] || 0) > 0));
+}
+/* The GPUs of a plan for n GPUs, as planner.count_gpus: the n with the most memory (lowest ids among equals), or the
+   first set of the same memory sizes whose every pair has NVLink when the first set has a pair without it. */
 function firstGpus(n) {
   const gpus = ((START.inv && START.inv.gpus) || []).slice().sort((a, b) => b.memory_total - a.memory_total || a.id - b.id);
-  return gpus.slice(0, n).map((g) => g.id).sort((a, b) => a - b);
+  const first = gpus.slice(0, n).map((g) => g.id).sort((a, b) => a - b);
+  if (n < 2 || linked(first) !== false) return first;
+  const mem = Object.fromEntries(gpus.map((g) => [g.id, g.memory_total]));
+  const sizes = JSON.stringify(first.map((i) => mem[i]).sort((a, b) => a - b));
+  const ids = gpus.map((g) => g.id).sort((a, b) => a - b);
+  const pick = (from, k) => (k === 0 ? [[]] : from.flatMap((x, i) => pick(from.slice(i + 1), k - 1).map((rest) => [x, ...rest])));
+  return pick(ids, n).find((c) => JSON.stringify(c.map((i) => mem[i]).sort((a, b) => a - b)) === sizes && linked(c)) || first;
+}
+/* The GPU count of model m when the user chose none, as planner.default_gpu_count: the most of counts, or over PCIe
+   (NVLink does not join every pair of those GPUs) the fewest whose Models page row holds a full request. */
+function defaultCount(m, counts) {
+  const most = Math.max(...counts);
+  if (most < 2 || linked(firstGpus(most)) !== false) return most;
+  const rows = ((START.countPlans || {})[m.path] || {}).rows || [];
+  return counts.slice().sort((a, b) => a - b).find((n) => (rows.find((r) => r.gpus === n) || {}).state === "yes") || most;
 }
 
-/* The settings of a model with nothing changed: the model's own drafter, context, thinking and sampling, all GPUs
-   that it can use, and the engine's defaults for the rest. */
+/* The settings of a model with nothing changed: the model's own drafter, context, thinking and sampling, the GPUs
+   of defaultCount, and the engine's defaults for the rest. */
 function modelDefaults(m) {
   const d = (m && m.details) || {};
   const all = ((START.inv && START.inv.gpus) || []).length;
   const counts = (d.gpu_counts || []).filter((n) => n <= all);
-  const n = counts.length ? Math.max(...counts) : Math.max(1, all);
+  const n = counts.length ? defaultCount(m, counts) : Math.max(1, all);
   return {
     model: m ? m.path : "", draft_model: d.default_drafter || null, mtp_tokens: null, mtp_experts: "model", gguf_int8: false, dense_q8: false,
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: 8, gpu_memory_utilization: 1, prefill_budget: 8192,

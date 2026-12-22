@@ -7,7 +7,7 @@ test skips when its checkpoint is not in the cache."""
 import pytest
 from test_panel_families import INKLING, MINICPM5, fake_inventory, skeleton
 
-from seventy.panel import guided, hardware, models
+from seventy.panel import guided, hardware, models, planner
 
 LOCAL = "http://127.0.0.1:8270"
 """The base URL of the panel test clients: the panel without a token answers requests to this machine only."""
@@ -80,8 +80,8 @@ def test_choices_say_why_a_choice_is_not_offered(cache, monkeypatch):
     only_int8 = guided.choices(profile(ink), {**d, "kv_dtypes": ["int8"]}, fake_inventory())
     exact = next(r for r in only_int8["slots"]["priority"] if r["key"] == "exact")
     assert "INT8" in exact["blocked"]
-    assert guided.normalize({"model": "m", "gpus": 3, "use": "x"}, d, 4) == profile("m", gpus=3)
-    assert guided.normalize({"model": "m", "gpus": 9}, d, 4)["gpus"] == 4
+    assert guided.normalize({"model": "m", "gpus": 3, "use": "x"}, d, fake_inventory()) == profile("m", gpus=3)
+    assert guided.normalize({"model": "m", "gpus": 9}, d, fake_inventory())["gpus"] == 4
     chosen = guided.choices(profile(ink, gpus=3), d, fake_inventory())
     assert chosen["profile"]["gpus"] == 3 and not chosen["plan"]["ok"] and "3 GPUs" in chosen["plan"]["error"]
 
@@ -166,3 +166,42 @@ def test_a_failed_plan_without_a_reason_is_not_called_no_room(monkeypatch):
     blocked = {r["key"]: r["blocked"] for r in out["slots"]["gpus"]}
     assert blocked == {4: None, 3: "the drafter cannot be read", 2: "the plan gives no KV cache and names no reason",
                        1: "no room for conversations"}
+
+
+def links_inventory(pairs, n=4):
+    """fake_inventory with NVLink only between the given pairs of GPU ids (None: links that NVML could not read)."""
+    inv = fake_inventory(n)
+    for g in inv.gpus:
+        g.links = {}
+    for a, b in pairs or ():
+        inv.gpus[a].links[b] = inv.gpus[b].links[a] = 2
+    if pairs is None:
+        inv.gpus[0].links = None
+    return inv
+
+
+def test_without_nvlink_the_default_is_the_fewest_gpus_that_hold_a_full_request():
+    """With NVLink between every pair the default GPU count stays the most (rows are not planned); when NVLink does
+    not join all the GPUs (PCIe), the default is the fewest count whose Models page row holds one request at the full
+    context, else the most; unknown links count as NVLink. A plan's GPUs are a set that NVLink joins when there is one
+    of the same memory sizes."""
+    rows = [{"gpus": 1, "state": "no"}, {"gpus": 2, "state": "yes"}, {"gpus": 3, "state": "yes"},
+            {"gpus": 4, "state": "yes"}]
+    asked = []
+
+    def planned():
+        asked.append(1)
+        return rows
+
+    full = fake_inventory(4)
+    assert planner.default_gpu_count(full, [1, 2, 3, 4], planned) == 4 and asked == []
+    pcie = links_inventory([])
+    assert planner.default_gpu_count(pcie, [1, 2, 3, 4], planned) == 2 and asked == [1]
+    assert planner.default_gpu_count(pcie, [1, 2, 4], lambda: [{"gpus": 4, "state": "ram"}]) == 4
+    assert planner.default_gpu_count(links_inventory(None), [1, 2, 3, 4], planned) == 4
+    assert guided.normalize({"model": "m"}, {"gpu_counts": [1, 2, 3, 4]}, pcie, planned)["gpus"] == 2
+    assert guided.normalize({"model": "m"}, {"gpu_counts": [1, 2, 3, 4]}, full, planned)["gpus"] == 4
+    crossed = links_inventory([(0, 2), (1, 3)])
+    assert planner.count_gpus(crossed, 2) == [0, 2] and planner.count_gpus(crossed, 4) == [0, 1, 2, 3]
+    assert planner.count_gpus(full, 2) == [0, 1] and planner.count_gpus(pcie, 2) == [0, 1]
+    assert planner.default_gpu_count(crossed, [1, 2, 3, 4], planned) == 2

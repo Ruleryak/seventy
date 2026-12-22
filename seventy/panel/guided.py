@@ -10,7 +10,7 @@ Advanced, where a value set by hand overrides the Guided value of its slot.
 from __future__ import annotations
 
 from .hardware import Inventory
-from .planner import Profiles, Probes, count_gpus, offload_share, plan
+from .planner import Profiles, Probes, count_gpus, default_gpu_count, offload_share, plan
 from .supervisor import Settings
 
 USES = ("chat", "agents", "docs", "jobs")
@@ -152,12 +152,14 @@ def choices(profile: dict, details: dict, inv: Inventory, profiles: Profiles | N
     return out
 
 
-def normalize(profile: dict, details: dict, gpu_total: int) -> dict:
+def normalize(profile: dict, details: dict, inv: Inventory, rows=None) -> dict:
     """A profile with every slot set to a choice that exists: a GPU count from 1 to the machine's GPUs (one that the
-    model does not run on stays chosen, and its plan says why it cannot start; no count: the most GPUs that it runs
-    on), the default choice for an unknown one."""
+    model does not run on stays chosen, and its plan says why it cannot start; no count: planner.default_gpu_count,
+    the most GPUs that it runs on, or over PCIe the fewest that hold a full request by rows(), the model's
+    count_plans), the default choice for an unknown one."""
+    gpu_total = len(inv.gpus)
     counts = [n for n in details.get("gpu_counts") or range(1, gpu_total + 1) if n <= gpu_total] or [1]
-    n = int(profile.get("gpus") or max(counts))
+    n = int(profile.get("gpus") or default_gpu_count(inv, counts, rows))
     return {"model": profile["model"], "gpus": n if 1 <= n <= gpu_total else max(counts),
             "use": profile.get("use") if profile.get("use") in USES else "agents",
             "priority": profile.get("priority") if profile.get("priority") in PRIORITIES else "balanced",

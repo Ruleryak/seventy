@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import itertools
 import json
 import os
 import subprocess
@@ -456,9 +457,32 @@ engine refuses some of these starts, for example Mistral 5 Nano GGUF with MTP on
 
 
 def count_gpus(inv: Inventory, n: int) -> list[int]:
-    """The n GPUs of the machine with the most memory (the lowest ids among equals): the GPUs of a plan for n GPUs."""
+    """The GPUs of a plan for n GPUs: the n GPUs with the most memory (the lowest ids among equals). When NVLink does
+    not join every pair of them, the first set of n GPUs (lowest ids first) of the same memory sizes whose every pair
+    has NVLink, if there is one (each all-reduce then stays on NVLink)."""
     ranked = sorted(inv.gpus, key=lambda g: (-g.memory_total, g.id))
-    return sorted(g.id for g in ranked[:n])
+    first = sorted(g.id for g in ranked[:n])
+    if n < 2 or nvlink_full(inv, first) is not False:
+        return first
+    sizes = sorted(g.memory_total for g in ranked[:n])
+    by_id = {g.id: g for g in inv.gpus}
+    for ids in itertools.combinations(sorted(by_id), n):
+        if sorted(by_id[i].memory_total for i in ids) == sizes and nvlink_full(inv, list(ids)):
+            return list(ids)
+    return first
+
+
+def default_gpu_count(inv: Inventory, counts: list[int], rows=None) -> int:
+    """The GPU count of a model when the user chose none (counts: those that the model splits over, at most the
+    machine's): the most of them, except when NVLink does not join every pair of those GPUs (count_gpus). Over PCIe
+    each all-reduce crosses PCIe and more GPUs can decode slower (docs/ADVANCED.md, 16 GB GPUs), so there it is the
+    fewest count whose row of count_plans (rows(), computed only then) holds one request at the full context (state
+    "yes"), else the most. NVLink links that NVML cannot read count as NVLink."""
+    most = max(counts)
+    if most < 2 or nvlink_full(inv, count_gpus(inv, most)) is not False:
+        return most
+    states = {r["gpus"]: r.get("state") for r in (rows() if rows else [])}
+    return next((n for n in sorted(counts) if states.get(n) == "yes"), most)
 
 
 def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None,
