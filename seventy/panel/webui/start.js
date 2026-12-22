@@ -339,10 +339,20 @@ function sliderEl(o) {
   });
   return el("div", { class: "slider" + (o.disabled ? " is-na" : "") }, range, box);
 }
+/* A field: its head (label, tip, Guided tag), its control and its notes. opts.alts: the other texts that the first
+   note takes in other states of the page; they hold its room (hidden), so that no click changes the field's height. */
 function fieldEl(f, ctl, note, opts = {}) {
   const head = el("div", { class: "field-head" }, el("span", { class: "field-label", id: `lbl-${f.id}` }, f.label), f.tip ? tipButton(f.tip, f.label) : "");
   if (opts.tag) head.append(opts.tag);
-  const notes = (Array.isArray(note) ? note : [note]).filter(Boolean).map((n) => (n instanceof Node ? n : el("div", { class: "field-note" + (opts.warn ? " warn" : "") }, n)));
+  const list = Array.isArray(note) ? note : [note];
+  const make = (n, cls) => (n instanceof Node ? n : el("div", { class: "field-note" + (opts.warn ? " warn" : "") + cls }, n));
+  let notes = list.filter(Boolean).map((n) => make(n, ""));
+  if (opts.alts) {
+    const first = list[0] ? notes.shift() : el("div", { class: "field-note" });
+    const room = opts.alts.filter((t) => t && t !== list[0]).map((t) => make(t, " ghost"));
+    room.forEach((g) => g.setAttribute("aria-hidden", "true"));
+    notes = [el("div", { class: "note-stack" }, first, ...room), ...notes];
+  }
   return el("div", { class: "field" + (opts.na ? " na" : "") + (f.wide ? " wide" : ""), "data-field": f.id }, head, ctl, ...notes);
 }
 const fmtInt = (v) => fmt.int(v);
@@ -374,24 +384,28 @@ const FIELDS = [
     const label = (v, t) => (names.get(t) > 1 && v !== "mtp" ? `${t} (${modelName(v).split("/").pop()})` : t);
     opts.push(["", "None"]);
     const ctl = pillsEl(opts.map(([v, t]) => [v, label(v, t)]), s.draft_model || "", (v) => set("draft_model", v || null), "Drafter", { "data-key": "draft_model" });
-    const dr = drafters().find((x) => x.path === s.draft_model);
-    const method = (dr && dr.details && dr.details.method) || "DFlash2";
-    const note = s.draft_model === "mtp" ? `The model's ${d.mtp_name || "MTP layer"} drafts the tokens${d.mtp_tokens_fixed && d.mtp_tokens ? ` (${d.mtp_tokens} per step)` : ""}; no download.`
-      : s.draft_model ? `The ${method} drafter drafts the tokens.${method === "DSpark" ? " It gives a confidence for each draft, and the engine checks only as many as pay off." : ""}${dr && dr.details && dr.details.note ? " " + dr.details.note : ""}`
-        : "Each step makes one token for each stream.";
+    const noteOf = (v) => {
+      const dr = drafters().find((x) => x.path === v);
+      const method = (dr && dr.details && dr.details.method) || "DFlash2";
+      return v === "mtp" ? `The model's ${d.mtp_name || "MTP layer"} drafts the tokens${d.mtp_tokens_fixed && d.mtp_tokens ? ` (${d.mtp_tokens} per step)` : ""}; no download.`
+        : v ? `The ${method} drafter drafts the tokens.${method === "DSpark" ? " It gives a confidence for each draft, and the engine checks only as many as pay off." : ""}${dr && dr.details && dr.details.note ? " " + dr.details.note : ""}`
+          : "Each step makes one token for each stream.";
+    };
     const others = drafters().filter((x) => x.ok && !fitsTarget(x, m)).length;
-    return [ctl, [note, others ? `${others} other drafter${others > 1 ? "s" : ""} on this machine fit${others > 1 ? "" : "s"} other models.` : ""]];
+    return [ctl, [noteOf(s.draft_model), others ? `${others} other drafter${others > 1 ? "s" : ""} on this machine fit${others > 1 ? "" : "s"} other models.` : ""],
+      { alts: opts.map(([v]) => noteOf(v)) }];
   } },
   { id: "mtp_tokens", g: "model", label: "Draft tokens per step", tip: "mtp", render(s, d, set) {
     const why = mtpTokensBlock(s, d);
     return [sliderEl({ key: "mtp_tokens", label: "Draft tokens per step", min: 1, max: 7, value: why ? d.mtp_tokens ?? 4 : s.mtp_tokens ?? d.mtp_tokens ?? 4, disabled: !!why,
       onInput: (v, live) => set("mtp_tokens", v === (d.mtp_tokens ?? null) ? null : v, live) }),
-    why || `The model's own count: ${d.mtp_tokens ?? 4}.`, { na: !!why }];
+    why || `The model's own count: ${d.mtp_tokens ?? 4}.`, { na: !!why, alts: [mtpTokensBlock({ ...s, draft_model: null }, d), `The model's own count: ${d.mtp_tokens ?? 4}.`] }];
   } },
   { id: "mtp_experts", g: "model", label: "Experts of the MTP layer", tip: "mtpexperts", render(s, d, set) {
     const why = mtpExpertsBlock(s, d);
     return [pillsEl([["model", "As in the model file"], ["q2_0", "2-bit (Q2_0)", why]], why ? "model" : s.mtp_experts, (v) => set("mtp_experts", v), "Experts of the MTP layer", { "data-key": "mtp_experts" }),
-      why || (s.mtp_experts === "q2_0" ? "The MTP layer's experts take about a quarter of the memory of 8 bits." : "The MTP layer's experts load as the file stores them."), { na: !!why }];
+      why || (s.mtp_experts === "q2_0" ? "The MTP layer's experts take about a quarter of the memory of 8 bits." : "The MTP layer's experts load as the file stores them."),
+    { na: !!why, alts: [mtpExpertsBlock({ ...s, draft_model: null }, d), "The MTP layer's experts take about a quarter of the memory of 8 bits.", "The MTP layer's experts load as the file stores them."] }];
   } },
   { id: "loop_passes", g: "model", label: "Loop passes", tip: "loop", render(s, d, set) {
     const a = modelAdapter(), ok = !!(a && a.installed);
@@ -411,7 +425,7 @@ const FIELDS = [
   { id: "gguf_int8", g: "model", label: "GGUF products with 8-bit activations", tip: "int8", render(s, d, set) {
     const why = int8Block(s, d);
     return [switchEl({ "aria-labelledby": "lbl-gguf_int8", "data-key": "gguf_int8", disabled: why ? true : null }, s.gguf_int8 && !why, (v) => set("gguf_int8", v)),
-      why || "Faster on some shapes; answers are not exact.", { na: !!why }];
+      why || "Faster on some shapes; answers are not exact.", { na: !!why, alts: [int8Block({ ...s, expert_offload: 0.5 }, d), "Faster on some shapes; answers are not exact."] }];
   } },
   { id: "ngram_table", g: "model", label: "N-gram table", tip: "ngram", render(s, d, set) {
     const has = (d.streams || 1) > 1;
@@ -443,7 +457,8 @@ const FIELDS = [
     const ok = d.kv_dtypes || ["int8", "fp16"];
     const why = `${d.family_name || "This model"} runs only with the ${ok.map((x) => x.toUpperCase()).join(" or ")} KV cache.`;
     return [pillsEl([["int8", "INT8"], ["fp16", "FP16"]].map(([v, t]) => [v, t, ok.includes(v) ? null : why]), s.kv_cache_dtype, (v) => set("kv_cache_dtype", v), "KV cache format", { "data-key": "kv_cache_dtype" }),
-      ok.length < 2 ? why : s.kv_cache_dtype === "int8" ? "Twice the conversation memory of FP16; a very small effect on answers." : "The exact values; half the conversation memory of INT8."];
+      ok.length < 2 ? why : s.kv_cache_dtype === "int8" ? "Twice the conversation memory of FP16; a very small effect on answers." : "The exact values; half the conversation memory of INT8.",
+      { alts: ["Twice the conversation memory of FP16; a very small effect on answers.", "The exact values; half the conversation memory of INT8."] }];
   } },
   { id: "expert_offload", g: "gpus", label: "Experts in host memory", tip: "offload", render(s, d, set) {
     const ok = !!d.offload;
@@ -454,9 +469,10 @@ const FIELDS = [
   { id: "expert_compute", g: "gpus", label: "CPU computes the host experts", tip: "cpuexperts", render(s, d, set) {
     const why = cpuExpertsBlock(s, d), layers = d.cpu_expert_layers;
     const part = layers && layers.cpu < layers.moe ? ` It takes ${layers.cpu} of the ${layers.moe} expert layers of this build: the ${listJoin(layers.refused)} experts of the others stay on the GPU path.` : "";
+    const ok = "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over PCIe." + part;
+    const alts = [ok, ...[[0], [0, 1]].flatMap((g) => [0, 0.5].map((x) => cpuExpertsBlock({ ...s, gpus: g, expert_offload: x }, d)))];
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
-      (v) => set("expert_compute", v ? "cpu" : "gpu")),
-    why || "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over PCIe." + part, { na: !!why }];
+      (v) => set("expert_compute", v ? "cpu" : "gpu")), why || ok, { na: !!why, alts }];
   } },
   { id: "expert_profile", g: "gpus", label: "Expert profile", tip: "profile", render(s, d) {
     const why = !d.offload ? "Only models whose experts can stay in host memory have a profile." : !(s.expert_offload > 0) ? "On with experts in host memory (above)." : null;
@@ -471,9 +487,11 @@ const FIELDS = [
     const input = el("input", { type: "text", class: "grow", value: (pc && pc.input) || s.expert_profile || "", placeholder: "/path/to/profile", spellcheck: "false", disabled: mine ? null : true, "aria-labelledby": "lbl-expert_profile", "data-key": "expert_profile" });
     input.addEventListener("input", () => { START.profileCheck = { input: input.value.trim(), state: "unchecked" }; setValue("expert_profile", null); });
     const check = el("button", { class: "btn small", type: "button", disabled: mine ? null : true, onclick: () => checkProfile(input.value.trim()) }, "Check");
-    const words = why || (!mine ? "The model's built-in profile." : !pc || !pc.input ? "Type the path of your profile file, then select Check. The built-in profile is used until then."
+    const words = why || (!mine ? "The model's built-in profile. For your own counts, select My profile file and give its path." : !pc || !pc.input ? "Type the path of your profile file, then select Check. The built-in profile is used until then."
       : pc.state === "unchecked" ? "Not checked yet: select Check. The built-in profile is used until then." : pc.state === "checking" ? "Checking…" : pc.message);
-    return [el("div", { class: "stack tight" }, pills, el("div", { class: "row" }, input, check)), el("div", { class: "field-note" + (mine && pc && pc.state === "bad" ? " warn" : "") }, words), { na: !!why }];
+    const alts = ["On with experts in host memory (above).", "The model's built-in profile. For your own counts, select My profile file and give its path.",
+      "Type the path of your profile file, then select Check. The built-in profile is used until then.", "Not checked yet: select Check. The built-in profile is used until then."];
+    return [el("div", { class: "stack tight" }, pills, el("div", { class: "row" }, input, check)), words, { na: !!why, warn: mine && pc && pc.state === "bad", alts }];
   } },
   { id: "activation_reserve", g: "gpus", label: "Activation reserve", tip: "reserve", render(s, d, set) {
     const hand = s.activation_reserve !== null && s.activation_reserve !== undefined;
@@ -482,7 +500,8 @@ const FIELDS = [
       (v) => set("activation_reserve", v === "hand" ? Math.max(0.25, Math.round(planned * 4) / 4) : null), "Activation reserve", { "data-key": "activation_reserve" });
     const extra = sliderEl({ key: "reserve", label: "Activation reserve in GiB", min: 0.25, max: 16, step: 0.25, value: hand ? s.activation_reserve : Math.max(0.25, Math.round(planned * 4) / 4), format: (v) => `${(+v).toFixed(2)} GiB`, disabled: !hand,
       onInput: (v, live) => set("activation_reserve", v, live) });
-    return [el("div", { class: "stack tight" }, ctl, extra), hand ? "Less than the measured value gives more conversation memory, but a long prompt or a large image can then stop the engine." : "The engine measures what its largest step needs and keeps exactly that free."];
+    const notes = ["Less than the measured value gives more conversation memory, but a long prompt or a large image can then stop the engine.", "The engine measures what its largest step needs and keeps exactly that free."];
+    return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: notes }];
   } },
   { id: "max_model_len", g: "conv", label: "Maximum context per request", tip: "maxlen", render(s, d, set) {
     const top = Math.round((d.max_context || 262144) * Math.max(1, (!d.yarn_problem && s.yarn_factor) || 1));
@@ -493,7 +512,7 @@ const FIELDS = [
     const why = d.yarn_problem ? cap(d.yarn_problem) + "." : null;
     return [sliderEl({ key: "yarn", label: "YaRN factor", min: 1, max: 8, step: 0.25, value: why ? null : s.yarn_factor, ends: { min: "Off" }, format: (v) => `${(+v).toFixed(2).replace(/\.?0+$/, "")} ×`, disabled: !!why,
       onInput: (v, live) => { set("yarn_factor", v, live); if (!live) renderStart(); } }),
-    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(Math.round((d.max_context || 262144) * s.yarn_factor))} tokens.` : ""), { na: !!why }];
+    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(Math.round((d.max_context || 262144) * s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(Math.round((d.max_context || 262144) * 8))} tokens.`] }];
   } },
   { id: "max_num_seqs", g: "conv", label: "Concurrent streams", tip: "seqs", render(s, d, set) {
     return [sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: s.max_num_seqs, onInput: (v, live) => set("max_num_seqs", v, live) })];
@@ -511,7 +530,7 @@ const FIELDS = [
   { id: "cache_entries", g: "conv", label: "Saved prompts per stream", tip: "entries", render(s, d, set) {
     const per = s.cache_entries ? Math.max(1, Math.round(s.cache_entries / (s.max_num_seqs || 8))) : 0;
     return [sliderEl({ key: "entries", label: "Saved prompts per stream", min: 0, max: 8, value: per, ends: { min: "Automatic" }, disabled: !s.prefix_cache,
-      onInput: (v, live) => set("cache_entries", v ? v * (s.max_num_seqs || 8) : 0, live) }), s.prefix_cache ? "" : "On with the prefix cache.", { na: !s.prefix_cache }];
+      onInput: (v, live) => set("cache_entries", v ? v * (s.max_num_seqs || 8) : 0, live) }), s.prefix_cache ? "" : "On with the prefix cache.", { na: !s.prefix_cache, alts: ["On with the prefix cache."] }];
   } },
   { id: "host_cache_gib", g: "conv", label: "Prefix cache in host memory", tip: "hostcache", render(s, d, set) {
     const v = s.host_cache_gib, mode = v === 0 ? "off" : v === null || v === undefined ? "auto" : "hand";
@@ -519,10 +538,12 @@ const FIELDS = [
       (m) => set("host_cache_gib", m === "off" ? 0 : m === "auto" ? null : Math.max(1, quarterGib())), "Prefix cache in host memory", { "data-key": "host_cache_gib" });
     const extra = sliderEl({ key: "hostcache", label: "Prefix cache in host memory in GiB", min: 1, max: hostTotalGib(), value: mode === "hand" ? v : Math.max(1, quarterGib()), format: (x) => `${x} GiB`, disabled: !s.prefix_cache || mode !== "hand",
       onInput: (x, live) => set("host_cache_gib", x, live) });
-    return [el("div", { class: "stack tight" + (s.prefix_cache ? "" : " is-na") }, ctl, extra), s.prefix_cache ? "The engine locks this RAM while it runs." : "On with the prefix cache.", { na: !s.prefix_cache }];
+    return [el("div", { class: "stack tight" + (s.prefix_cache ? "" : " is-na") }, ctl, extra), s.prefix_cache ? "The engine locks this RAM while it runs." : "On with the prefix cache.",
+      { na: !s.prefix_cache, alts: ["The engine locks this RAM while it runs.", "On with the prefix cache."] }];
   } },
   { id: "cuda_graphs", g: "conv", label: "CUDA graphs", tip: "graphs", render(s, d, set) {
-    return [switchEl({ "aria-labelledby": "lbl-cuda_graphs", "data-key": "cuda_graphs" }, s.cuda_graphs, (v) => set("cuda_graphs", v)), s.cuda_graphs ? "" : "Decoding is much slower without them."];
+    return [switchEl({ "aria-labelledby": "lbl-cuda_graphs", "data-key": "cuda_graphs" }, s.cuda_graphs, (v) => set("cuda_graphs", v)), s.cuda_graphs ? "" : "Decoding is much slower without them.",
+      { alts: ["Decoding is much slower without them."] }];
   } },
   { id: "thinking", g: "think", label: "Thinking", tip: "thinking", render(s, d, set) {
     const mode = thinkingMode();
@@ -565,8 +586,8 @@ const FIELDS = [
       if (v) set("chat_template_kwargs", v, true); else setValue("chat_template_kwargs", null);
     });
     input.addEventListener("change", () => renderStart());
-    const note = !mine ? "The panel sends no options of its own." : bad ? "Type a JSON object; the panel sends no options until it is one." : "A JSON object for every request, for options that the model's chat template reads.";
-    return [el("div", { class: "stack tight" }, pills, input), note, { warn: bad }];
+    const notes = ["The panel sends no options of its own.", "Type a JSON object; the panel sends no options until it is one.", "A JSON object for every request, for options that the model's chat template reads."];
+    return [el("div", { class: "stack tight" }, pills, input), notes[!mine ? 0 : bad ? 1 : 2], { warn: bad, alts: notes }];
   } },
   { id: "sampling", g: "sampling", label: "Sampling values", tip: "sampmode", wide: true, render(s, d, set) {
     const mine = SAMPLING_KEYS.some((k) => s[k] !== null && s[k] !== undefined);
@@ -578,19 +599,13 @@ const FIELDS = [
       setValues(vals);
       renderStart();
     }, "Sampling values", { "data-key": "sampling" });
-    if (!mine) {
-      const chips = el("div", { class: "sampling" }, ...SAMPLING_ROWS.map(([k, label]) => {
-        const v = ms[k] ?? SAMPLING_OFF[k];
-        return el("span", { class: "samp-chip" + (v === SAMPLING_OFF[k] ? " off" : "") }, `${label} `, el("b", {}, String(v)));
-      }));
-      return [el("div", { class: "stack tight" }, ctl, chips), `From ${src}. Grey values change nothing. A request can still send its own.`];
-    }
     const rows = el("div", { class: "sampling" }, ...SAMPLING_ROWS.map(([k, label, min, max, step, end, tip]) => el("div", { class: "samp-row" },
       el("span", { class: "row" }, label, tipButton(tip, label)),
-      sliderEl({ key: k, label, min, max, step, value: s[k] ?? ms[k] ?? SAMPLING_OFF[k], ends: end ? { [end]: "Off" } : null, format: step < 1 ? fmtNum(2) : String,
+      sliderEl({ key: k, label, min, max, step, value: mine ? s[k] ?? ms[k] ?? SAMPLING_OFF[k] : ms[k] ?? SAMPLING_OFF[k], ends: end ? { [end]: "Off" } : null, format: step < 1 ? fmtNum(2) : String, disabled: !mine,
         onInput: (v, live) => set(k, v === null ? SAMPLING_OFF[k] : v, live) }))));
     const differs = SAMPLING_KEYS.filter((k) => !same(s[k] ?? SAMPLING_OFF[k], ms[k] ?? SAMPLING_OFF[k]));
-    return [el("div", { class: "stack tight" }, ctl, rows), differs.length ? `${differs.length} value${differs.length > 1 ? "s differ" : " differs"} from ${src}.` : `The same as ${src}.`];
+    const notes = [`From ${src}: the sliders show them. A request can still send its own.`, `${SAMPLING_KEYS.length} values differ from ${src}.`];
+    return [el("div", { class: "stack tight" }, ctl, rows), !mine ? notes[0] : differs.length ? `${differs.length} value${differs.length > 1 ? "s differ" : " differs"} from ${src}.` : `The same as ${src}.`, { alts: notes }];
   } },
   { id: "penalty_window", g: "sampling", label: "Penalty window", tip: "penwin", render(s, d, set) {
     return [sliderEl({ key: "penwin", label: "Penalty window", min: 0, max: 4096, step: 32, value: s.penalty_window || 0, ends: { min: "Whole reply" }, format: fmtInt,
@@ -599,7 +614,8 @@ const FIELDS = [
   { id: "vision", g: "vision", label: "Vision tower", tip: "vision", render(s, d, set) {
     const has = !!d.vision;
     return [switchEl({ "aria-labelledby": "lbl-vision", "data-key": "vision", disabled: !has || null }, has && s.vision, (v) => set("vision", v)),
-      has ? (s.vision ? `Reads images${d.video === false ? "" : " and video"}.` : "Text only: the vision weights' memory goes to conversations.") : "This model reads text only.", { na: !has }];
+      has ? (s.vision ? `Reads images${d.video === false ? "" : " and video"}.` : "Text only: the vision weights' memory goes to conversations.") : "This model reads text only.",
+      { na: !has, alts: has ? [`Reads images${d.video === false ? "" : " and video"}.`, "Text only: the vision weights' memory goes to conversations."] : null }];
   } },
   { id: "max_images_per_request", g: "vision", label: "Images per request", tip: "images", render(s, d, set) {
     const on = !!d.vision && s.vision;
@@ -612,11 +628,12 @@ const FIELDS = [
   { id: "max_image_pixels", g: "vision", label: "Largest image", tip: "pixels", render(s, d, set) {
     const on = !!d.vision && s.vision;
     return [sliderEl({ key: "pixels", label: "Largest image in pixels", min: 262144, max: 16777216, step: 262144, value: s.max_image_pixels, ends: { max: "Model limit" }, format: fmtInt, disabled: !on,
-      onInput: (v, live) => set("max_image_pixels", v, live) }), on ? "Larger images are made smaller to this many pixels." : "", { na: !on }];
+      onInput: (v, live) => set("max_image_pixels", v, live) }), on ? "Larger images are made smaller to this many pixels." : "", { na: !on, alts: ["Larger images are made smaller to this many pixels."] }];
   } },
   { id: "host", g: "access", label: "Listen on", tip: "host", render(s, d, set) {
     return [pillsEl([["127.0.0.1", "This machine only"], ["0.0.0.0", "The network"]], s.host, (v) => set("host", v), "Listen on", { "data-key": "host" }),
-      s.host === "0.0.0.0" && !s.api_key ? el("div", { class: "field-note warn" }, "Any machine that reaches this one can use the API: set an API key.") : ""];
+      s.host === "0.0.0.0" && !s.api_key ? "Any machine that reaches this one can use the API: set an API key." : "",
+      { warn: true, alts: ["Any machine that reaches this one can use the API: set an API key."] }];
   } },
   { id: "port", g: "access", label: "API port", tip: "port", render(s, d, set) {
     const input = el("input", { type: "number", min: 1, max: 65535, value: s.port, class: "port", "aria-labelledby": "lbl-port", "data-key": "port" });
@@ -634,8 +651,9 @@ const FIELDS = [
     const row = el("div", { class: "row" }, input,
       el("button", { class: "btn small", type: "button", disabled: on ? null : true, onclick: () => { START.showKey = !START.showKey; renderStart(); } }, START.showKey ? "Hide" : "Show"),
       el("button", { class: "btn small", type: "button", disabled: on ? null : true, onclick: () => { START.showKey = true; set("api_key", newApiKey()); } }, "New key"));
-    return [el("div", { class: "stack tight" }, ctl, row), on ? "Programs send it as Authorization: Bearer KEY. The panel keeps it in the file api_key of its home folder, which only your user can read, to start the engine again after a crash or when the panel starts."
-      : "Any program that reaches the port can use the API."];
+    const notes = ["Programs send it as Authorization: Bearer KEY. The panel keeps it in the file api_key of its home folder, which only your user can read, to start the engine again after a crash or when the panel starts.",
+      "Any program that reaches the port can use the API. A key goes in the file api_key of the panel's home folder, which only your user can read."];
+    return [el("div", { class: "stack tight" }, ctl, row), notes[on ? 0 : 1], { alts: notes }];
   } },
   { id: "served_model_name", g: "access", label: "Served model name", tip: "name", render(s, d, set) {
     const own = (curModel() && curModel().name.split("/").pop()) || "";
@@ -858,7 +876,8 @@ function renderAdvanced() {
     const fields = FIELDS.filter((f) => f.g === gid);
     const grid = el("div", { class: "fields" }, ...fields.map((f) => {
       const [ctl, note, opts = {}] = f.render(s, d, set);
-      const tag = opts.na ? null : fieldTag(f.id);
+      const tag = fieldTag(f.id);
+      if (tag && opts.na) { tag.style.visibility = "hidden"; tag.setAttribute("aria-hidden", "true"); }
       return fieldEl(f, ctl, note, { ...opts, tag });
     }));
     const changed = fields.filter((f) => fieldChanged(f.id)).length;
@@ -1191,9 +1210,9 @@ function guidedSetupSection() {
     el("div", {}, el("h2", { class: "box-title" }, `Your ${GUIDED} profile`), el("div", { class: "ink2" }, profileLine(), " ",
       el("button", { class: "btn link", type: "button", onclick: () => { START.open = null; go("start/guided"); } }, `Change it in ${GUIDED}`))),
     el("div", {}, el("h2", { class: "box-title" }, `Overrides (${ids.length})`), ids.length
-      ? el("div", { class: "row" }, ...ids.map((k) => el("span", { class: "chip-over" }, `${SET_LABELS[k] || fieldLabelOf(k)}: ${valueText(k, s) ?? s[k]} (${GUIDED}: ${valueText(k, base) ?? base[k]})`,
+      ? el("div", { class: "row overrides" }, ...ids.map((k) => el("span", { class: "chip-over" }, `${SET_LABELS[k] || fieldLabelOf(k)}: ${valueText(k, s) ?? s[k]} (${GUIDED}: ${valueText(k, base) ?? base[k]})`,
         el("button", { type: "button", "aria-label": `Remove the override of ${SET_LABELS[k] || fieldLabelOf(k)}`, onclick: () => { delete START.over[k]; renderStart(); schedulePlan(); } }, "×"))))
-      : el("div", { class: "small muted" }, `None. Change any setting below to override the profile. Overrides stay when you switch to ${GUIDED}, and ${GUIDED} lists them.`))));
+      : el("div", { class: "small muted overrides" }, `None. Change any setting below to override the profile. Overrides stay when you switch to ${GUIDED}, and ${GUIDED} lists them.`))));
 }
 const FIELD_KEYS = { thinking: ["thinking", "reasoning_effort"] };
 function fieldTag(fid) {
