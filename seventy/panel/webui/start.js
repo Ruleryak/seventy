@@ -157,8 +157,8 @@ TIP_MAKERS.vision = () => {
     "This helps most on a single GPU, where every gigabyte counts. Requests with images or videos are then refused."];
 };
 TIPS.cpuexperts = ["CPU computes the host experts",
-  "With experts in host memory, the GPU reads each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts where they are, and the GPU computes the experts in its own memory at the same time. The results are those of the GPU's kernels; only the order of the sums differs. Only in decoding steps: prompt steps still read the experts over PCIe.",
-  "Measured with Mistral 5 Nano UD-IQ2_XXS on one V100 and two Xeon CPUs with one memory channel each (28 GB/s), one stream: all experts in host memory 30 to 35 tok/s with the switch on, 14 to 15 tok/s with it off (llama.cpp with all experts on the CPU: 18 tok/s), with 7.4 GB of GPU memory in use. At 50 % in host memory both give 35 to 41 tok/s. The CPU must be free: other programs that use it make decoding slower (18 to 23 tok/s). One GPU only."];
+  "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
+  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream. Mistral 5 Nano UD-IQ2_XXS at 95 % in host memory: 31 tok/s with the switch on, 24 to 28 with it off; at 50 %: 46 to 53 on, 41 to 47 off. UD-Q3_K_XL at 55 %: 36 to 37 on, 26 to 32 off. Other programs that use the CPU make decoding slower. One GPU, GGUF builds of Mistral 5 Nano only."];
 TIP_MAKERS.offload = () => {
   const m = curModel(), d = (m && m.details) || {};
   if (!d.offload) return ["Experts in host memory", d.moe

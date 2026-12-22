@@ -228,7 +228,9 @@ You can run each download again: `hf download` skips the files that it has. The 
 
 Mistral 5 Nano needs 3 GPUs of 32 GB, or 2 with a quarter of its experts in host memory (`--expert-offload 0.25`,
 slower decoding; see [Experts in host memory](#experts-in-host-memory)). 4 GPUs decode faster and have a larger KV
-cache. The start and request commands are in [Run Mistral 5 Nano](../README.md#run-mistral-5-nano).
+cache. One GPU runs a GGUF build with its experts in host memory and the CPU computing them
+([The CPU computes the experts in host memory](#the-cpu-computes-the-experts-in-host-memory)). The start and request
+commands are in [Run Mistral 5 Nano](../README.md#run-mistral-5-nano).
 
 - The KV cache of each GPU holds about 1.7 million tokens on 3 GPUs and 2.5 million on 4 (with MTP; 2.9 million on 4
   GPUs without MTP). This is more than the 1,048,576-token context of one request.
@@ -671,9 +673,77 @@ on the GPUs.
     --expert-offload 0.25 --expert-profile ~/fn-experts.json
   ```
 
+### The CPU computes the experts in host memory
+
+With a GGUF build of Mistral 5 Nano on one GPU, the CPU can compute the experts in host memory in decoding steps
+(`--expert-compute cpu`). The GPU then does not copy them over PCIe; it computes the experts in its own memory at the
+same time. Prompt steps still read the experts in host memory over PCIe. On the panel, the switch is **CPU computes
+the host experts** under **Experts in host memory** (**Start**, **Advanced**, **GPUs and memory**; off by default).
+
+1. Make the GGUF model folder, as in
+   [The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel).
+2. Start the engine on one GPU. Do one of these:
+
+   - All experts in host memory (the least GPU memory; the panel keeps at most 95 %):
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 \
+       --expert-offload 1 --expert-compute cpu
+     ```
+
+   - The same, with less GPU memory (7.4 GB of a 32 GB V100 in use, a KV cache of 597,152 tokens; the same speed):
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 \
+       --expert-offload 1 --expert-compute cpu --gpu-memory-utilization 0.3
+     ```
+
+Speed on one V100 32 GB with two Xeon Gold 6244 (8 cores each, one memory channel each: 28 GB/s read together), no
+MTP, no images, one stream: four short prompts and one prompt of 3,947 tokens (`--max-num-seqs 4 --no-vision
+--host-cache-gib 1`, no other work on the machine). Without the option, each layer keeps 16 GPU slots in which the
+experts in host memory take turns; with all experts in host memory it has no slots. llama.cpp 76559a2 ran three
+prompts of 3,600 to 3,900 tokens with `-ngl 99 -t 16 -lm none`.
+
+| Build | Engine, options | Decode tok/s | Prompt tok/s |
+|---|---|---:|---:|
+| UD-IQ2_XXS | `--expert-offload 1 --expert-compute cpu` | 30.3 to 31.3 | 268 |
+| UD-IQ2_XXS | `--expert-offload 1` | 15.2 to 15.4 | 264 |
+| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu` (the panel's largest share) | 30.9 to 31.4 | 299 |
+| UD-IQ2_XXS | `--expert-offload 0.95` | 24.1 to 27.8 | 292 |
+| UD-IQ2_XXS | `--expert-offload 0.5 --expert-compute cpu` | 45.9 to 53.3 | 457 |
+| UD-IQ2_XXS | `--expert-offload 0.5` | 41.5 to 47.2 | 494 |
+| UD-IQ2_XXS | llama.cpp `-cmoe` (all experts on the CPU) | 17.9 to 18.4 | 283 to 298 |
+| UD-Q3_K_XL | `--expert-offload 1 --expert-compute cpu` | 24.3 to 25.0 | 212 |
+| UD-Q3_K_XL | `--expert-offload 0.55 --expert-compute cpu` | 36.0 to 36.8 | 361 |
+| UD-Q3_K_XL | `--expert-offload 0.55` | 25.7 to 32.1 | 467 |
+| UD-Q3_K_XL | llama.cpp `-cmoe` | 7.4 to 10.6 | 164 to 176 |
+| UD-Q3_K_XL | llama.cpp `-cmoe --moe-cache-fit` (a GPU cache of 22.8 GB; 31.6 GB in use) | 39.4 to 53.2 | 645 to 906 |
+
+Limits:
+
+- One GPU, GGUF builds of Mistral 5 Nano, `--expert-offload` above 0. With Mistral's checkpoint the experts would be
+  in host memory twice; ggml-org's MXFP4 GGUF build has the same weights. The engine refuses the other cases before
+  it loads the model, with the reason.
+- An x86-64 CPU with AVX2, FMA, F16C and BMI2. A CPU with AVX-512 uses a faster library (the AVX2 library is 20 to
+  25 % slower per layer on the CPU above).
+- The speed depends on the CPU's memory bandwidth and on free cores: other programs that use the CPU make decoding
+  slower (17.9 to 22.9 tokens per second for UD-IQ2_XXS with all experts in host memory while other processes loaded
+  models).
+- The gain is largest with all experts in host memory. With a smaller share, the GPU slots keep the experts that the
+  last tokens used, and the GPU path gets closer.
+- The MTP drafter: its verify steps read about 2.3 times the experts of a plain step. With all experts in host
+  memory it gave 25.2 to 37.3 tokens per second (30 to 35 without it).
+- The CPU uses the weights and number formats of the GPU's kernels (FP16 activations, FP32 sums); only the order of
+  the sums differs. At one share, the replies repeat exactly from run to run. Against the GPU path, 3 of 5 greedy
+  replies were the same over 129 to 257 tokens; the 2 others changed where two tokens were almost tied
+  (log-probability gaps of 0.003 and 0.04). Another share also changes the order of the sums.
+- Expert layers in GGUF types that the GPU reads as tiles or planes (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL) stay on the GPU
+  path; the engine says so once in its log.
+
 ## Limits
 
-- Experts in host memory are copied to the GPU when a step needs them. seventy does not compute them on the CPU.
+- Experts in host memory are copied to the GPU when a step needs them, except with `--expert-compute cpu` (Mistral 5
+  Nano GGUF builds on one GPU, decoding steps only).
 - Flash-Next drafts with its MTP layer. seventy has no DFlash2 drafter for Flash-Next, and it does not read GGUF
   drafter files (`dflash-*.gguf`).
 - Mistral 5 Nano: images, no videos (tested on 3 and 4 GPUs). seventy reads the GGUF builds of llama.cpp's

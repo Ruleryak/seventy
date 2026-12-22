@@ -28,6 +28,9 @@ assume one architecture.
   against PyTorch or Python, so one wheel (`py3-none-manylinux_2_28_x86_64`) works with any Python 3.12 build of
   the pinned PyTorch. It links the shared CUDA runtime (`libcudart.so.12`) that PyTorch installs, and needs
   glibc 2.28 or later, the same as PyTorch.
+- The CPU expert kernels (`csrc/cpu/`, C++ with POSIX threads, no CUDA) build into `libseventy_cpu.so` (AVX-512)
+  and `libseventy_cpu_avx2.so` (AVX2, FMA, F16C, BMI2), beside `libseventy_kernels.so`; `seventy/ops/cpu_experts.py`
+  loads the one that the CPU's flags in `/proc/cpuinfo` allow.
 - The wheel pins PyTorch (`torch==2.10.0+cu129`) and each other dependency to the version that the release was
   tested with.
 - No Triton, no TileLang, no `torch.compile`. Decode and verify steps run as CUDA graphs. This removes compile
@@ -51,6 +54,7 @@ assume one architecture.
 | Path | Contents |
 |---|---|
 | `csrc/` | CUDA kernels and the C ABI (`seventy.h`). |
+| `csrc/cpu/` | The CPU expert kernels (`cpu_experts.cpp`, the GGUF block decoders in `cpu_quants.h`). |
 | `seventy/config.py` | Model configuration: parse, check, derive sizes. |
 | `seventy/families/` | Model families: one module per family declares how it recognizes and parses a checkpoint, its text model, its cache layout (the KV caches and states of each layer, which the engine cache and the memory model use), its MTP drafter, its chat encoding and parsers, its panel details and its GGUF architectures. |
 | `seventy/checkpoint.py` | safetensors index, tensor lookup, slices for tensor parallel. |
@@ -93,7 +97,7 @@ the memory model, the API process, the panel and the GGUF reader ask the family 
 | `names_have_mtp`, `mtp_drafter`, `mtp_tokens` | The MTP layer for `--draft-model mtp`. |
 | `chat(model_path, cfg)` | The API process's `ChatSetup`: tokenizer, prompt renderer, reply parser (reasoning, content, tool calls), thinking-budget closing tokens, and `images` for a model whose image tokens depend on the image size (Mistral 5 Nano). |
 | `vision_prefixes`, `vision_tower(cfg, ckpt, device, par)`, `vision_probes(cfg, model_path, max_image_pixels)` | The names of the vision tower's tensors (memory model, `--no-vision`); the tower on one rank; the images that measure the tower's peak memory at start. |
-| `expert_offload`, `own_drafter_whole`, `kv_dtypes`, `max_gpus` | Whether the routed experts can stay in host memory (`memory.can_offload` also checks their format); whether every GPU holds the whole own drafter; the KV formats of the attention kernels; the most GPUs of the model code. |
+| `expert_offload`, `cpu_experts`, `own_drafter_whole`, `kv_dtypes`, `max_gpus` | Whether the routed experts can stay in host memory (`memory.can_offload` also checks their format); whether decoding steps can compute them on the CPU (`--expert-compute cpu`, `memory.can_cpu_experts`); whether every GPU holds the whole own drafter; the KV formats of the attention kernels; the most GPUs of the model code. |
 | `panel_details(cfg)`, `tokenizer_file(path)` | The panel's model details and tokenizer check. |
 | `gguf_architectures`, `gguf_checkpoint(path)` | The GGUF `general.architecture` values of the family and their reader (`seventy/gguf.py`, or a subclass with its own name map, as `seventy/gguf_minicpm5.py`). |
 
@@ -179,8 +183,14 @@ engine is stopped.
   On GPUs with different memory sizes, every GPU gets the KV cache of the smallest GPU (a warning, not an error).
   The engine prints `seventy-stage:` lines; the panel shows them.
   With `--dense-q8`, the probe measures the weights in a run of its own (a measured start's numbers stay apart), so the
-  plan shows the smaller weights and the larger KV cache. The plan also gives `cache_entries`, the prefix-cache entries
-  that the engine will use (`memory.prefix_entries`), and warns when none fit.
+  plan shows the smaller weights and the larger KV cache. The switch CPU computes the host experts
+  (`expert_compute`, `--expert-compute cpu`) follows Experts in host memory and is always shown. It is enabled only
+  when the model check gives `cpu_experts` (a GGUF build of a family with `Family.cpu_experts`), the inventory gives
+  `cpu_experts` (the CPU has `memory.CPU_EXPERT_FLAGS`), one GPU is selected and a share of the experts is in host
+  memory; else it is disabled with the reason and the page sends `gpu`. The plan refuses the other cases
+  (`planner.cpu_experts_problems`), counts no host copies for GPU slots and keeps a measured profile of its own. The
+  plan also gives `cache_entries`, the prefix-cache entries that the engine will use (`memory.prefix_entries`), and
+  warns when none fit.
 - Model scan: the scan reads every folder whose configuration a family reads (`config.json`, or Mistral's
   `params.json`). A target shows its family, experts, MTP drafter (an MTP layer, or Inkling's `mtp.safetensors`),
   context, the GPU counts that its code splits over (`memory.split_problems`, `Family.max_gpus`) and those whose
@@ -553,6 +563,28 @@ The planner and the engine use one memory model. Per GPU:
   applies the scales in FP32; IQ1_S and IQ1_M go in as 8 grid +- 1 with the scale d (2 sc + 1) / 8. Q2_K and Q3_K
   dense products of more than 16 rows (verify steps of 5 to 8 sequences) run in launches of 16 rows: the kernel
   variants for 17 to 32 rows of these types spill registers (`kernels.GGUF_SPLIT_ROWS`; the same bits).
+- CPU experts (`--expert-compute cpu`, one GPU, GGUF builds; `seventy/ops/cpu_experts.py`, `csrc/cpu/`): the
+  experts in host memory stay in their GGUF rows in one page-locked store. Each expert's rows are split in two
+  halves, one per NUMA node: loader threads bind to their node (`MPOL_BIND`, so the kernel frees page cache there),
+  then the regions get a both-node policy. The GPU's pointer tables point into the store, so prefill steps read the
+  same copy over PCIe (no GPU slots: `pool` 0, the bank holds the resident experts). Decoding steps of up to 64 rows
+  (`LatentMoE._cpu_sums`): `cpu_mask` marks the host experts, their picks become id -1 for the GPU's plan and sum,
+  the latent rows, picks and weights go to pinned buffers, and a CUDA host function (`cudaLaunchHostFunc`, captured
+  in the graphs) on side stream 5 runs the CPU layer; the FP32 sums come back and add to the GPU's before the latent
+  norm. The kernels decode each run of 32 values of 16 GGUF types (Q8_0, MXFP4, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K to Q6_K) to the FP32 weights of the exact GPU kernel and multiply them
+  with the FP16 activations in FP32; the up product is rounded to FP16 before the squared ReLU where the GGUF kernel
+  rounds it. Only the order of the FP32 sums differs from the GPU (layer test: relative difference below 1e-5). One
+  worker per physical core of each node (`SEVENTY_CPU_EXPERT_THREADS`), pinned; work items of one pick and one row
+  half, with stealing across nodes; idle workers back off to sleeps of 2 ms. The engine is not bound to the GPU's
+  NUMA node in this mode: there its threads shared the workers' cores (6.1 ms per layer call instead of 1.2). MXFP4
+  layers of GGUF files use the exact GGUF kernels in this mode (one host copy); types that the GPU reads as tiles
+  or planes stay on the GPU path with a note. Expert use counts include the CPU's picks. One step of UD-IQ2_XXS on
+  the CPU above: 0.78 to 0.85 ms per layer for 10 picks (about 70 % of the 28 GB/s; the IQ grid decoding is
+  compute-bound) and 0.36 to 0.40 ms of GPU work between calls. `SEVENTY_CPU_EXPERT_GPU_SHARE` (experimental) lets
+  the GPU read a share of the host experts at the same time. Tests: `test_cpu_experts.py` (row kernels against FP64,
+  layers in both rounding modes, real UD-IQ2_XXS blocks, the graph step, the CPU layer against the GPU's GGUF
+  kernels), `test_latent_moe_cpu.py` (the layer's CPU path against its GPU path).
 - Tensor parallel: the Gated DeltaProduct heads, the query heads of the KV head (the KV head and the indexer are on
   every GPU), the shared expert, the dense FFN and the vocabulary are split; the routed experts are expert parallel
   (512 / N per GPU). A block costs one all-reduce, two with an FFN. In steps of up to 64 rows on the peer-to-peer
