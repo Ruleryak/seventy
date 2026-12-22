@@ -27,10 +27,12 @@ GGUF_TILE_ROWS = 4096
 kernel, this many rows at a time (a multiple of 32)."""
 GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
 """GGUF weights: up to GGUF_ROWS rows of x in one launch of the exact tensor-core kernel (csrc/gguf_gemv.cu) per
-part; with SEVENTY_GGUF_INT8=1 (engine option --gguf-int8, and for types that kernel does not have) llama.cpp's int8
-product (csrc/gguf_mmvq.cu: the activations in Q8_1 blocks, GGUF_COLS rows per launch). Up to GGUF_STEP_ROWS rows (a
-verify step of several sequences) take the same kernels GGUF_ROWS rows at a time; more rows (prefill) dequantize the
-weight to FP16 for cuBLAS."""
+part; with SEVENTY_GGUF_INT8=1 (engine option --gguf-int8, and for rows that kernel does not take: reported, INT8_PATH)
+llama.cpp's int8 product (csrc/gguf_mmvq.cu: the activations in Q8_1 blocks, GGUF_COLS rows per launch). Up to
+GGUF_STEP_ROWS rows (a verify step of several sequences) take the same kernels GGUF_ROWS rows at a time; more rows
+(prefill) dequantize the weight to FP16 for cuBLAS."""
+INT8_PATH = "their products use llama.cpp's int8 kernel, which rounds the activations to 8 bits"
+"""The path of GGUF weights that the exact kernel does not take (kernels.gguf_exact)."""
 DENSE_Q8 = os.environ.get("SEVENTY_DENSE_Q8", "0") == "1"
 """With SEVENTY_DENSE_Q8=1 (engine option --dense-q8), the dense FP16 and BF16 projections on the GPU become Q8_0
 blocks when they load (one FP16 scale per 32 values, as GGUF's Q8_0), in the tiles of the Q8_0 kernel: half the
@@ -201,12 +203,12 @@ class Linear:
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf.append((w, kind, k))
         self.gguf_exact = [kind != "F16" and not GGUF_INT8 and torch.device(device).type == "cuda"
-                           and kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf]
+                           and kernels.gguf_exact(kind, k, "dense weights", INT8_PATH) for _, kind, k in self.gguf]
         return True
 
     def _gguf_call(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
         """x W^T for up to GGUF_ROWS rows: each part on the exact kernel (one launch), on the int8 kernel (GGUF_COLS
-        rows per launch; GGUF_INT8, or a type the exact kernel does not have), or an FP16 part on cuBLAS. With
+        rows per launch; GGUF_INT8, or rows the exact kernel does not take), or an FP16 part on cuBLAS. With
         several parts and up to PARALLEL_ROWS rows on the GPU, the parts after the first run on side streams beside it
         (they write their own columns)."""
         x = x.contiguous()
@@ -254,7 +256,7 @@ class Linear:
         lin.cols, lin.row_map = None, []
         lin.fp8 = lin.fp8_tail = None
         lin.gguf, lin.gguf_native = [(w, kind, k)], True
-        lin.gguf_exact = [not GGUF_INT8 and w.is_cuda and kernels.gguf_gemv_fits(kind, k)]
+        lin.gguf_exact = [not GGUF_INT8 and w.is_cuda and kernels.gguf_exact(kind, k, "dense weights", INT8_PATH)]
         lin.out_features = w.shape[0]
         return lin
 

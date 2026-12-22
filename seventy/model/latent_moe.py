@@ -13,11 +13,11 @@ read after the mixer):
 
 The routed experts are MXFP4 (seventy.mxfp4), repacked without rounding for the tensor-core expert products of
 seventy/model/moe.py (expert offload and expert profiles included). GGUF files with other expert types (K-quants,
-i-quants: unsloth's UD files and the other requantized builds) keep their blocks as stored, on the exact GGUF kernels
-of the Qwen GGUF experts (kernels.gguf_gemv for decode, kernels.gguf_moe_gemm for prefill, csrc/gguf_gemv.cu), with
-relu2_clamp between the two products; a type without the exact kernel runs on the FP32 GGUF kernel (gguf_moe). The
-shared expert keeps the FP8 block-32 weights of Mistral's serving (Fp8BlockWeight), or FP16 (fp8_shared=False). The
-router, the latent projections and the norm stay FP16 and FP32.
+i-quants: unsloth's UD files and the other requantized builds) keep their blocks as stored, on the exact GGUF kernels of
+the Qwen GGUF experts (kernels.gguf_gemv for decode, kernels.gguf_moe_gemm for prefill, csrc/gguf_gemv.cu), with
+relu2_clamp between the two products; rows that the exact kernel does not take run on the FP32 GGUF kernel (gguf_moe,
+reported: kernels.gguf_exact). The shared expert keeps the FP8 block-32 weights of Mistral's serving (Fp8BlockWeight),
+or FP16 (fp8_shared=False). The router, the latent projections and the norm stay FP16 and FP32.
 
 Expert and tensor parallel: each rank keeps the experts [e0, e1) (split.balanced), and computes the router and l for
 all tokens. The latent norm needs the whole y: routed_sums gives this rank's FP32 part for an all-reduce, normalize
@@ -278,7 +278,7 @@ def gguf_expert_kinds(ckpt, prefix: str) -> dict[str, str] | None:
 
 def gguf_shared_linear(ckpt, module: str, device, rows: tuple[int, int] | None, cols: tuple[int, int] | None):
     """A GGUF weight of a type other than Q8_0 kept in its blocks (layers.Linear on the exact GGUF kernel, or
-    llama.cpp's int8 product for the types that kernel does not have), or None for other weights."""
+    llama.cpp's int8 product for rows that kernel does not take: reported), or None for other weights."""
     from .layers import Linear, Source
 
     if not hasattr(ckpt, "gguf_part") or ckpt.gguf_type(module) in (None, "Q8_0"):
@@ -416,7 +416,8 @@ class LatentMoE(moe.MoE):
         if self.device.type != "cuda":
             self.gguf_exact = False
             return
-        self.gguf_exact = all(kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf.values())
+        self.gguf_exact = all([kernels.gguf_exact(kind, k, "routed experts", moe.EXPERT_PATH)
+                               for _, kind, k in self.gguf.values()])
         if self.gguf_exact:
             for proj, (w, kind, k) in list(self.gguf.items()):
                 if kind in kernels.GGUF_TILED and w.shape[1] % 32 == 0 and kernels.gguf_gemv_fits(

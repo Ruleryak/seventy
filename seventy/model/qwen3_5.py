@@ -45,13 +45,18 @@ from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from .loop import loop_cd
 
 
+HEAD_PATH = "it loads in FP16 (two bytes a value)"
+"""The path of a GGUF output head that the exact kernel does not take (kernels.gguf_exact, gguf_head)."""
+
+
 def gguf_head(ckpt, module: str, v0: int, v1: int, dtype, device):
     """The LM head rows v0 .. v1 kept in their GGUF blocks (a Linear for the exact GGUF kernel, see
     Linear.gguf_logits), or None when the checkpoint is not GGUF, the head is not block-quantized or the kernel does
-    not take its type."""
+    not take its rows (reported: HEAD_PATH)."""
     kind = ckpt.gguf_type(module) if hasattr(ckpt, "gguf_type") else None
     if (kind is None or kind not in kernels.GGUF_TYPE_IDS or torch.device(device).type != "cuda"
-            or dtype != torch.float16 or not kernels.gguf_gemv_fits(kind, ckpt.shape(f"{module}.weight")[1])):
+            or dtype != torch.float16 or not kernels.gguf_exact(kind, ckpt.shape(f"{module}.weight")[1],
+                                                                 "the output head", HEAD_PATH)):
         return None
     lin = Linear(ckpt, [Source(module, ((v0, v1),))], dtype, device)
     return lin if lin.gguf is not None else None

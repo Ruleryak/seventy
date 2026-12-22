@@ -73,6 +73,20 @@ def test_silu_mul_matches_reference():
 
 
 @pytest.mark.gpu
+def test_silu_mul_of_any_shape_takes_the_kernel_and_reports_an_odd_width():
+    from seventy import fallbacks, ops
+    from seventy.ops import reference as R
+
+    torch.manual_seed(5)
+    for x in ((torch.randn(3, 5, 256) * 4).half().cuda(), (torch.randn(7, 264) * 4).half().cuda()[:, 8:]):
+        assert torch.equal(ops.silu_mul(x), R.silu_mul(x))
+    fallbacks.taken()
+    odd = (torch.randn(4, 66) * 4).half().cuda()
+    assert torch.equal(ops.silu_mul(odd), R.silu_mul(odd))
+    assert len(fallbacks.taken()) == 1
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("m", [1, 32])
 def test_dense_gemm_fp8_matches_its_dequantized_weights(m):
     torch.manual_seed(m)
