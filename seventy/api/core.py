@@ -114,9 +114,9 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
 
 
 def _exit_after(seconds: float, code: int) -> None:
-    """End this process if it still runs after `seconds`: after a failed step the workers may wait in a collective
-    that never completes, and the shutdown would wait for them. The workers and the API process end when this
-    process is gone."""
+    """End this process if it still runs after `seconds`. A failed step aborts the collectives of every rank
+    (Engine.step, distributed.fail), so the shutdown does not wait for ranks in a collective; this timer only ends
+    a shutdown that still does not finish. The workers and the API process end when this process is gone."""
     import threading
 
     timer = threading.Timer(seconds, lambda: (print("seventy: the engine did not stop; exiting", flush=True),

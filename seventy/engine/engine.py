@@ -94,6 +94,10 @@ def display_name(path: str | Path) -> str:
     return Path(path).name
 
 
+FAILED_CLOSE_S = 10.0
+"""Seconds that rank 0 may take to start closing after a recorded failure of a rank (Engine._watch_workers)."""
+
+
 def _stage(name: str, detail: str = "") -> None:
     """A startup progress line for the control panel (see seventy.panel.supervisor)."""
     print(f"seventy-stage: {name} {detail}".rstrip(), flush=True)
@@ -484,16 +488,26 @@ class Engine:
         return peak, embeddings
 
     def _watch_workers(self) -> None:
-        """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever: end the process instead,
-        so whoever runs it (the API process, the panel) sees the failure."""
+        """A tensor-parallel worker that is gone without a recorded failure (killed, a crash of the process) leaves
+        rank 0 waiting in a collective: end the process instead, so whoever runs it (the API process, the panel)
+        sees the failure. After a recorded failure (distributed.FailureWord), the collectives of rank 0 are aborted
+        and its step stops with the reason; the process ends only if it has not started to close after
+        FAILED_CLOSE_S seconds."""
         import time
 
+        failed_at = None
         while not getattr(self, "_closing", False):
             for p in self.workers:
-                if not p.is_alive() and not getattr(self, "_closing", False):
-                    print(f"seventy: tensor-parallel worker {p.name} exited with code {p.exitcode}; stopping",
-                          flush=True)
-                    os._exit(70)
+                if p.is_alive() or getattr(self, "_closing", False):
+                    continue
+                why = distributed.failure_reason()
+                if why is not None:
+                    failed_at = failed_at or time.monotonic()
+                    if time.monotonic() - failed_at < FAILED_CLOSE_S:
+                        continue
+                print(f"seventy: tensor-parallel worker {p.name} exited with code {p.exitcode}"
+                      f"{f' ({why})' if why else ''}; stopping", flush=True)
+                os._exit(70)
             time.sleep(1.0)
 
     @property
@@ -614,6 +628,18 @@ class Engine:
                 self.scheduler.finish(r, reason)
 
     def step(self) -> list[RequestOutput]:
+        """One engine step. When it fails, the other ranks stop too (distributed.fail): a rank that waits in a
+        collective for this one gets an error at once. When another rank failed first, the error names it."""
+        try:
+            return self._step()
+        except BaseException as e:
+            first = distributed.failure_reason()
+            distributed.fail(f"{type(e).__name__}: {e}")
+            if first is not None and not str(e).startswith("tensor parallel stopped"):
+                raise RuntimeError(f"tensor parallel stopped: {first}") from e
+            raise
+
+    def _step(self) -> list[RequestOutput]:
         plan: Plan = self.scheduler.schedule()
         outputs: dict[str, RequestOutput] = {}
         if plan.copies:
@@ -659,12 +685,16 @@ class Engine:
 
     def _check_collectives(self) -> None:
         """Stop when a wait of the peer-to-peer all-reduce gave up on any rank (seventy.engine.allreduce): its sums
-        are wrong from then on."""
-        custom = self.model.par.custom
-        problem = custom.failure() if custom is not None else None
-        if problem:
-            raise RuntimeError(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
-                               "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 to use NCCL")
+        are wrong from then on. Also stop when another rank failed (distributed.FailureWord)."""
+        problem = distributed.failure_reason()
+        if problem is None:
+            return
+        word = distributed.failure().word()
+        if word >> 8 == distributed.FAILED:
+            raise RuntimeError(f"tensor parallel stopped: {problem}")
+        raise RuntimeError(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
+                           "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 and NCCL_P2P_DISABLE=1 "
+                           "to use NCCL without peer-to-peer transfers")
 
     def _draft_after_prefill(self, work: list[Work]) -> None:
         """First drafts of the sequences whose prompt this prefill step finished."""

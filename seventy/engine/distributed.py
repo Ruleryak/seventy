@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime
 import itertools
+import mmap
 import os
 import socket
+import tempfile
+import threading
+import time
 
 import torch
 import torch.distributed as dist
@@ -33,18 +38,148 @@ def master_store(size: int) -> dist.TCPStore:
 
 _store: dist.Store | None = None
 _keys = itertools.count()
+_failure: FailureWord | None = None
 
 
 def init(rank: int, size: int, port: int, backend: str, store: dist.TCPStore | None = None) -> None:
     """Join the process group: with the store of rank 0 (master_store), else with a TCP store at port. NCCL makes
     its communicator at the first collective, so environment settings for NCCL still take effect until then. The
-    count of store_key starts again at 0."""
-    global _store, _keys
+    count of store_key starts again at 0. With more than one rank, every rank also maps the group's failure word
+    (FailureWord)."""
+    global _store, _keys, _failure
     if store is None:
         store = dist.TCPStore("127.0.0.1", port, size, is_master=rank == 0, timeout=TIMEOUT, wait_for_workers=False)
     dist.init_process_group(backend=backend, store=store, rank=rank, world_size=size, timeout=TIMEOUT)
     _store = store
     _keys = itertools.count()
+    _failure = FailureWord(store, store_key("seventy/failure"), rank, size) if size > 1 else None
+
+
+class SharedPage:
+    """4096 bytes of host memory that all ranks map: a file in /dev/shm (else the temporary directory), removed
+    once every rank has mapped it."""
+
+    def __init__(self, store, key: str, rank: int, world: int):
+        if rank == 0:
+            folder = "/dev/shm" if os.access("/dev/shm", os.W_OK) else tempfile.gettempdir()
+            fd, path = tempfile.mkstemp(prefix="seventy-ar-", dir=folder)
+            os.ftruncate(fd, mmap.PAGESIZE)
+            store.set(f"{key}/page", path)
+        else:
+            path = store.get(f"{key}/page").decode()
+            fd = os.open(path, os.O_RDWR)
+        try:
+            self.map = mmap.mmap(fd, mmap.PAGESIZE)
+        finally:
+            os.close(fd)
+        self._view = ctypes.c_char.from_buffer(self.map)
+        self.address = ctypes.addressof(self._view)
+        store.set(f"{key}/mapped/{rank}", "1")
+        if rank == 0:
+            store.wait([f"{key}/mapped/{r}" for r in range(world)])
+            os.unlink(path)
+
+    def word(self) -> int:
+        return int.from_bytes(self.map[0:4], "little")
+
+
+SITES = {1: "FP16 push data", 2: "FP32 push data", 3: "one-shot flags", 4: "two-shot flags", 5: "two-shot gather",
+         6: "FP32 flags", 7: "split attention parts", 8: "all-gather flags"}
+"""The waits of the peer-to-peer all-reduce kernels (csrc/allreduce.cu) by the site number they write."""
+FAILED = 0xff
+"""The site of a rank that stopped with an error (FailureWord.fail)."""
+REASON_AT = 64
+"""The first byte of the ranks' reasons in the failure page: rank r's reason is at REASON_AT + r * reason_bytes."""
+WATCH_S = 0.05
+"""Seconds between two reads of the failure word by each rank's watch thread."""
+
+
+def describe(word: int) -> str:
+    """The failure that a nonzero failure word (site << 8 | rank + 1) records."""
+    site, rank = word >> 8, (word & 0xff) - 1
+    return f"rank {rank} waited more than the time limit for {SITES.get(site, f'site {site}')}"
+
+
+class FailureWord:
+    """The failure word of a tensor-parallel group: word 0 of a SharedPage that every rank maps. It is nonzero once
+    any rank failed: the peer-to-peer all-reduce kernels write site << 8 | rank + 1 when a wait gives up (they read the
+    word as their abort flag, seventy_ar_guard), and fail() writes FAILED << 8 | rank + 1 with the reason in the
+    rank's part of the page. A thread on each rank reads the word every WATCH_S seconds; once it is nonzero, the
+    thread aborts this rank's NCCL communicators (abort_collectives). A rank that waits in a collective for a rank
+    that failed then gets an error from the collective at once, instead of waiting until NCCL's time limit."""
+
+    def __init__(self, store, key: str, rank: int, world: int, abort=None):
+        self.page = SharedPage(store, key, rank, world)
+        self.rank, self.world = rank, world
+        self.reason_bytes = (mmap.PAGESIZE - REASON_AT) // world
+        self.abort_collectives = abort or abort_collectives
+        self.aborted = threading.Event()
+        self._stop = threading.Event()
+        threading.Thread(target=self._watch, daemon=True, name="seventy-failure-watch").start()
+
+    def word(self) -> int:
+        return self.page.word()
+
+    def reason(self) -> str | None:
+        """Why the group stopped (the first rank that failed), or None."""
+        word = self.word()
+        if not word:
+            return None
+        site, rank = word >> 8, (word & 0xff) - 1
+        if site != FAILED:
+            return describe(word)
+        at = REASON_AT + rank * self.reason_bytes
+        text = bytes(self.page.map[at : at + self.reason_bytes]).split(b"\0", 1)[0].decode(errors="replace")
+        return f"rank {rank} stopped: {text}"
+
+    def fail(self, reason: str) -> None:
+        """Record that this rank stopped with an error (the first rank's word stays), then abort this rank's NCCL
+        communicators. The other ranks abort theirs when their watch thread reads the word."""
+        at = REASON_AT + self.rank * self.reason_bytes
+        data = reason.encode(errors="replace")[: self.reason_bytes - 1]
+        self.page.map[at : at + len(data) + 1] = data + b"\0"
+        if not self.word():
+            self.page.map[0:4] = ((FAILED << 8) | (self.rank + 1)).to_bytes(4, "little")
+        self._abort()
+
+    def close(self) -> None:
+        self._stop.set()
+
+    def _abort(self) -> None:
+        if not self.aborted.is_set():
+            self.aborted.set()
+            self.abort_collectives()
+
+    def _watch(self) -> None:
+        while not self._stop.is_set() and not self.aborted.is_set():
+            if self.word():
+                self._abort()
+                return
+            time.sleep(WATCH_S)
+
+
+def abort_collectives() -> None:
+    """Abort every NCCL communicator of this process: their kernels end and their waits return an error. A CPU
+    (gloo) group cannot abort and keeps its own time limit."""
+    if dist.is_initialized() and dist.get_backend() == "nccl":
+        dist.distributed_c10d._abort_process_group()
+
+
+def failure() -> FailureWord | None:
+    """The failure word of the process group (init), or None with one rank."""
+    return _failure
+
+
+def failure_reason() -> str | None:
+    """Why the tensor-parallel group stopped (FailureWord.reason), or None."""
+    return _failure.reason() if _failure is not None else None
+
+
+def fail(reason: str) -> None:
+    """Record that this rank stopped with an error and abort its collectives (FailureWord.fail); nothing with one
+    rank."""
+    if _failure is not None:
+        _failure.fail(reason)
 
 
 def store_key(prefix: str) -> str:
@@ -66,8 +201,11 @@ def shutdown() -> None:
     """Tear the process group down. Call it on every rank, after dropping CUDA graphs that contain collectives. Only
     an NCCL group waits for the GPU first: a CPU (gloo) group does not touch CUDA, also when an earlier user of the
     process left CUDA in an error state."""
-    global _store
+    global _store, _failure
     _store = None
+    if _failure is not None:
+        _failure.close()
+        _failure = None
     if dist.is_initialized():
         import gc
 
