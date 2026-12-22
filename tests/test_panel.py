@@ -25,6 +25,8 @@ seventy:time_to_first_token_seconds_bucket{le="1.0"} 6
 seventy:time_to_first_token_seconds_bucket{le="+Inf"} 10
 seventy:time_to_first_token_seconds_count 10
 """
+LOCAL = "http://127.0.0.1:8270"
+"""The base URL of the panel test clients: the panel without a token answers requests to this machine only."""
 
 
 def test_parse_metrics_and_quantile():
@@ -516,7 +518,7 @@ def test_downloads_check_the_repository_first(tmp_path, monkeypatch):
     started = []
     monkeypatch.setattr(models.Downloads, "start",
                         lambda self, *a, **k: started.append(a) or models.Download("i", a[0], None, None))
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         r = c.post("/api/downloads", json={"repo": "o/m"})
         assert r.status_code == 422 and "architecture X" in r.json()["detail"] and not started
         assert c.post("/api/downloads", json={"repo": "o/m", "force": True}).status_code == 200 and started
@@ -550,7 +552,7 @@ def test_gguf_downloads_need_a_variant_and_reuse_the_check(tmp_path, monkeypatch
     started = []
     monkeypatch.setattr(models.Downloads, "start",
                         lambda self, *a, **k: started.append(k["gguf"]) or models.Download("i", a[0], None, None))
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "a")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "a"), base_url=LOCAL) as c:
         r = c.post("/api/downloads", json={"repo": "o/g"})
         assert r.status_code == 422 and "2 variants (Q4_K_M, Q8_0)" in r.json()["detail"] and not started
         r = c.post("/api/downloads", json={"repo": "o/g", "force": True})
@@ -559,7 +561,7 @@ def test_gguf_downloads_need_a_variant_and_reuse_the_check(tmp_path, monkeypatch
         assert started[-1]["variant"] == "Q8_0" and checks == [None, "Q8_0"]
         assert c.get("/api/models/check-progress?id=x").json() == {}
     checks.clear()
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "b")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "b"), base_url=LOCAL) as c:
         assert c.post("/api/downloads", json={"repo": "o/g", "variant": "Q4_K_M", "check_id": "x"}).status_code == 200
         assert started[-1]["variant"] == "Q4_K_M" and checks == ["Q4_K_M"]
 
@@ -571,9 +573,9 @@ def test_panel_api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
-    with TestClient(panel.create_app("0.0.0.0", tmp_path / "lan")) as c:
+    with TestClient(panel.create_app("0.0.0.0", tmp_path / "lan", require_token=False), base_url=LOCAL) as c:
         assert c.get("/api/state").json()["token_required"] is False
-    open_app = panel.create_app("0.0.0.0", tmp_path / "net", require_token=True)
+    open_app = panel.create_app("0.0.0.0", tmp_path / "net")
     with TestClient(open_app) as c:
         assert c.get("/api/state").status_code == 401
         token = (tmp_path / "net" / "ui_token").read_text().strip()
@@ -582,7 +584,7 @@ def test_panel_api(tmp_path, monkeypatch):
         assert c.get("/").status_code == 200
     assert oct((tmp_path / "net").stat().st_mode & 0o777) == "0o700"
     local = panel.create_app("127.0.0.1", tmp_path / "local")
-    with TestClient(local) as c:
+    with TestClient(local, base_url=LOCAL) as c:
         st = c.get("/api/state").json()
         assert st["status"]["state"] == "cold" and st["token_required"] is False
         assert "app.js" in c.get("/").text
@@ -633,7 +635,7 @@ def test_panel_shutdown_stops_the_engine_and_waits_for_its_processes(tmp_path, m
     monkeypatch.setattr(Settings, "command", lambda self: [sys.executable, str(script), "--port", str(self.port)])
     monkeypatch.setattr(hardware, "sample", lambda: [])
     app = panel.create_app("127.0.0.1", tmp_path / "home")
-    with TestClient(app):
+    with TestClient(app, base_url=LOCAL):
         sup = app.state.supervisor
         sup.start(Settings(model="/m", gpus=[0], port=free_port()))
         assert wait_for(sup, ("ready",)) == "ready"
@@ -988,7 +990,7 @@ def test_download_source_pills_and_saved_settings(tmp_path, monkeypatch):
     old = tmp_path / "old"
     old.mkdir()
     (old / "prefs.json").write_text(json.dumps({"hf_endpoint": "http://mirror.invalid:8088", "instance_name": "lab"}))
-    with TestClient(panel.create_app("127.0.0.1", old)) as c:
+    with TestClient(panel.create_app("127.0.0.1", old), base_url=LOCAL) as c:
         p = c.get("/api/prefs").json()
         assert (p["download_source"], p["hf_endpoint"], p["instance_name"]) == ("custom", "http://mirror.invalid:8088",
                                                                                  "lab")
@@ -1001,7 +1003,7 @@ def test_download_source_pills_and_saved_settings(tmp_path, monkeypatch):
     empty = tmp_path / "empty"
     empty.mkdir()
     (empty / "prefs.json").write_text(json.dumps({"hf_endpoint": "", "autostart": False}))
-    with TestClient(panel.create_app("127.0.0.1", empty)) as c:
+    with TestClient(panel.create_app("127.0.0.1", empty), base_url=LOCAL) as c:
         p = c.get("/api/prefs").json()
         assert (p["download_source"], p["hf_endpoint"], p["autostart"]) == ("huggingface", "", False)
         assert c.post("/api/prefs", json={"download_source": "custom", "hf_endpoint": " "}).status_code == 400
@@ -1032,7 +1034,7 @@ def test_automatic_starts_are_independent_settings(tmp_path, monkeypatch):
     home.mkdir()
     (home / "prefs.json").write_text(json.dumps({"autostart": False, "auto_restart": True}))
     (home / "last_good.json").write_text(json.dumps(asdict(Settings(model="/m", gpus=[0], port=free_port()))))
-    with TestClient(panel.create_app("127.0.0.1", home)) as c:
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
         st = c.get("/api/state").json()
         assert (st["status"]["state"], st["autostart"], st["auto_restart"]) == ("cold", False, True)
         assert st["last_good"] is not None
@@ -1077,7 +1079,7 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     block = re.search(r'\{ id: "expert_compute".*?\n  \} \},', js, re.S).group(0)
     assert "hidden" not in block and "switchEl(" in block and "disabled: why" in block and "na: !!why" in block
     assert 'expert_compute: "gpu"' in js
-    assert 'if (out.expert_compute === "cpu" && cpuExpertsBlock(out, details())) out.expert_compute = "gpu";' in js
+    assert 'if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";' in js
     tip = re.search(r'TIPS\.cpuexperts = \[(.*?)\];\n', js, re.S).group(1)
     assert "tok/s" in tip and "UD-IQ2_XXS" in tip and "One GPU" in tip
     assert "cpu_experts" in hardware.Inventory("580", [], "cpu", 32, 1, 1, 1, "/").to_dict()
@@ -1096,9 +1098,238 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
         ({}, {"gpus": [0], "expert_offload": 0.9}, True, "Only the GGUF builds of Mistral 5 Nano have this option."),
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0.9}, False,
          "This CPU does not have AVX2, FMA, F16C and BMI2."),
+        ({"cpu_experts_family": True, "cpu_experts": True, "cpu_expert_layers": {"cpu": 0, "moe": 28,
+                                                                                  "refused": ["Q4_K", "Q5_K"]}},
+         {"gpus": [0], "expert_offload": 0.9}, True,
+         "The experts of this build are Q4_K and Q5_K: the CPU kernels do not take them, so they stay on the GPU "
+         "path."),
+        ({"cpu_experts_family": True, "cpu_experts": True, "cpu_expert_layers": {"cpu": 20, "moe": 28,
+                                                                                  "refused": ["Q4_K"]}},
+         {"gpus": [0], "expert_offload": 0.9}, True, None),
     ]
-    script = "const START = { inv: {} };\n" + rule + "\nconst out = [];\n" + "".join(
+    join = re.search(r"function listJoin\(items\) \{.*?\}\n", js, re.S).group(0)
+    script = "const START = { inv: {} };\n" + join + rule + "\nconst out = [];\n" + "".join(
         f"START.inv.cpu_experts = {json.dumps(cpu)}; out.push(cpuExpertsBlock({json.dumps(s)}, {json.dumps(d)}));\n"
         for d, s, cpu, _ in cases) + "console.log(JSON.stringify(out));\n"
     got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
     assert got == [want for *_, want in cases]
+
+
+def test_a_panel_on_the_network_needs_the_token_unless_no_token_is_given(tmp_path, monkeypatch, capsys):
+    """Secure default: a panel that listens on an address other than loopback needs the UI token (401 without it),
+    also without --require-token; --no-token turns it off and the panel says so at start; the loopback panel needs
+    none. The CLI refuses --require-token with --no-token."""
+    from fastapi.testclient import TestClient
+
+    from seventy import __main__ as cli
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    for host in ("0.0.0.0", "::", "192.168.0.114"):
+        app = panel.create_app(host, tmp_path / host.replace(":", "_"))
+        assert app.state.need_token is True
+        with TestClient(app, base_url="http://192.168.0.114:8270") as c:
+            assert c.get("/api/state").status_code == 401
+            assert "printed" in c.get("/api/state").json()["error"]
+            assert c.get("/api/state", params={"token": app.state.token}).status_code == 200
+    for host in ("127.0.0.1", "localhost", "::1"):
+        assert panel.create_app(host, tmp_path / "lo").state.need_token is False
+    assert panel.create_app("127.0.0.1", tmp_path / "lo", require_token=True).state.need_token is True
+    assert panel.create_app("0.0.0.0", tmp_path / "lo", require_token=False).state.need_token is False
+    seen = []
+    monkeypatch.setattr(panel, "run", lambda host, port, home, require: seen.append(require))
+    for flags, want in (([], None), (["--require-token"], True), (["--no-token"], False)):
+        assert cli.main(["panel", "--host", "0.0.0.0", *flags]) == 0 and seen[-1] is want
+    assert cli.main(["panel", "--require-token", "--no-token"]) == 2 and len(seen) == 3
+    assert "not both" in capsys.readouterr().err
+
+
+def test_a_panel_without_token_answers_only_its_own_host_names(tmp_path, monkeypatch):
+    """DNS rebinding: without the UI token, a request whose Host header is a name that a web site controls gets 403
+    on every path (the page and the API), so a page of that site cannot read or change the panel; loopback names and
+    addresses, the machine's host name and (on all addresses) IP addresses pass."""
+    import socket
+
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    local = panel.create_app("127.0.0.1", tmp_path / "lo")
+    c = TestClient(local, base_url="http://attacker.example:8270")
+    for path in ("/", "/api/state", "/api/prefs", "/static/app.js"):
+        r = c.get(path)
+        assert r.status_code == 403 and "attacker.example" in r.json()["error"]
+    assert c.post("/api/stop").status_code == 403
+    assert c.post("/api/prefs", json={"model_dirs": [str(tmp_path)]}).status_code == 403
+    for base in ("http://127.0.0.1:8270", "http://localhost:8270", "http://[::1]:8270", "http://app.localhost"):
+        assert TestClient(local, base_url=base).get("/api/state").status_code == 200, base
+    assert TestClient(local, base_url="http://192.168.0.114:8270").get("/api/state").status_code == 403
+    lan = panel.create_app("0.0.0.0", tmp_path / "lan", require_token=False)
+    for base in ("http://192.168.0.114:8270", f"http://{socket.gethostname()}:8270", "http://127.0.0.1:8270"):
+        assert TestClient(lan, base_url=base).get("/api/state").status_code == 200, base
+    assert TestClient(lan, base_url="http://rebind.attacker.example:8270").get("/api/state").status_code == 403
+    one = panel.create_app("192.168.0.114", tmp_path / "one", require_token=False)
+    assert TestClient(one, base_url="http://192.168.0.114:8270").get("/api/state").status_code == 200
+    assert TestClient(one, base_url="http://10.0.0.9:8270").get("/api/state").status_code == 403
+
+
+def test_cross_site_requests_cannot_change_the_panel(tmp_path, monkeypatch):
+    """CSRF: a POST whose Origin (or, without one, Referer) is another site gets 403 and changes nothing: the
+    bodiless /api/stop, /api/restart and /api/totals/reset as simple text/plain requests, and /api/prefs; with or
+    without the token. The panel's own page (same origin) and clients without either header pass."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    app = panel.create_app("127.0.0.1", tmp_path / "home")
+    sup = app.state.supervisor
+    calls = []
+    monkeypatch.setattr(sup, "stop", lambda *a, **k: calls.append("stop"))
+    monkeypatch.setattr(app.state.telemetry, "reset", lambda: calls.append("reset") or {})
+    evil = [{"Origin": "https://attacker.example"}, {"Origin": "null"},
+            {"Referer": "https://attacker.example/page.html"}, {"Origin": "http://127.0.0.1:9999"}]
+    with TestClient(app, base_url=LOCAL) as c:
+        for headers in evil:
+            for path in ("/api/stop", "/api/restart", "/api/totals/reset"):
+                r = c.post(path, content=b"", headers={**headers, "Content-Type": "text/plain"})
+                assert r.status_code == 403 and "another web site" in r.json()["error"], (path, headers)
+            r = c.post("/api/prefs", json={"instance_name": "pwned"}, headers=headers)
+            assert r.status_code == 403
+        assert calls == [] and c.get("/api/prefs").json()["instance_name"] == ""
+        own = {"Origin": LOCAL, "Referer": LOCAL + "/#start"}
+        assert c.post("/api/stop", headers=own).status_code == 200
+        assert c.post("/api/stop", headers={"Referer": LOCAL + "/#dashboard"}).status_code == 200
+        assert c.post("/api/totals/reset").status_code == 200
+        assert c.post("/api/prefs", json={"instance_name": "lab"}, headers=own).json()["instance_name"] == "lab"
+        assert calls == ["stop", "stop", "reset"]
+    net = panel.create_app("0.0.0.0", tmp_path / "net")
+    with TestClient(net, base_url="http://192.168.0.114:8270") as c:
+        r = c.post(f"/api/stop?token={net.state.token}", headers={"Origin": "https://attacker.example"})
+        assert r.status_code == 403
+
+
+def test_the_api_key_stays_out_of_last_good_json(tmp_path):
+    """review202 Panel 11: the last good settings keep the engine's API key in the file api_key (mode 0600, as
+    ui_token), not in last_good.json, and a restart reads it from there; a start without a key removes the file; a
+    last_good.json of 2.0.1 with the key in it moves the key to api_key when it is read. The page's note says where
+    the key is."""
+    from dataclasses import asdict
+
+    sup = Supervisor(tmp_path)
+    sup._save_good(Settings(model="/m", gpus=[0], api_key="sk-secret"))
+    assert "sk-secret" not in sup.last_good_file.read_text()
+    assert sup.key_file.read_text() == "sk-secret" and oct(sup.key_file.stat().st_mode & 0o777) == "0o600"
+    assert sup.last_good().api_key == "sk-secret" and sup.last_good().public()["api_key"] == "set"
+    sup._save_good(Settings(model="/m", gpus=[0]))
+    assert not sup.key_file.exists() and sup.last_good().api_key is None
+    sup.last_good_file.write_text(json.dumps(asdict(Settings(model="/old", gpus=[1], api_key="sk-old"))))
+    good = sup.last_good()
+    assert good.model == "/old" and good.api_key == "sk-old" and good.environment()["SEVENTY_API_KEY"] == "sk-old"
+    assert "sk-old" not in sup.last_good_file.read_text() and sup.key_file.read_text() == "sk-old"
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    assert "does not store it" not in js and "keeps it in the file api_key" in js
+
+
+def test_a_mirror_address_of_2_0_1_without_a_scheme_does_not_block_saving(tmp_path, monkeypatch):
+    """review202 Panel 13: an address that 2.0.1 saved without http:// gets http:// when the settings are read, so
+    every Settings save works again (with Hugging Face selected the address is not checked); a new custom address
+    without a scheme is still refused with the reason."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "prefs.json").write_text(json.dumps({"hf_endpoint": "192.168.0.2:8088", "download_source": "huggingface"}))
+    save = {"instance_name": "lab", "download_source": "huggingface", "hf_endpoint": "192.168.0.2:8088",
+            "autostart": True, "auto_restart": True}
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
+        assert c.get("/api/prefs").json()["hf_endpoint"] == "http://192.168.0.2:8088"
+        r = c.post("/api/prefs", json=save)
+        assert r.status_code == 200 and r.json()["instance_name"] == "lab"
+        r = c.post("/api/prefs", json={**save, "hf_endpoint": "http://192.168.0.2:8088", "download_source": "custom"})
+        assert r.status_code == 200 and r.json()["download_source"] == "custom"
+        assert c.get("/api/state").json()["download_endpoint"] == "http://192.168.0.2:8088"
+        r = c.post("/api/prefs", json={**save, "hf_endpoint": "10.0.0.1:80", "download_source": "custom"})
+        assert r.status_code == 400 and "http://" in r.json()["detail"]
+        assert c.post("/api/prefs", json={"autostart": "yes"}).status_code == 400
+        assert c.post("/api/prefs", json={"ui_token": "x"}).status_code == 400
+    assert panel.normal_address("https://m.example/") == "https://m.example/" and panel.normal_address("") == ""
+
+
+def start_rule(js: str, *names: str) -> str:
+    """The source of the functions names of the Start page's script (each up to its closing line)."""
+    import re
+
+    return "\n".join(re.search(rf"function {n}\(.*?\n\}}\n", js, re.S).group(0) for n in names)
+
+
+def run_rules(script: str) -> list:
+    """The JSON that a node script prints, or a skip without node."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rules")
+    return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+
+
+def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
+    """review202 Panel 4, 7, 9, 10, 11: no field of the Start page hides itself (each one is always shown, disabled
+    with the reason when it does not apply): Draft tokens per step, Experts of the MTP layer (Qwen GGUF MoE only),
+    the n-gram table, the expert profile (pills, no empty-box rule), the sliders of "Set by hand", the API key row
+    and the served name; YaRN is off with the family's reason, the 8-bit GGUF products with experts in host
+    memory; the API key pill selects at once (the key is made in the page); the template options are pills."""
+    import re
+
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    fields = re.search(r"const FIELDS = \[(.*?)\n\];", js, re.S).group(1)
+    assert "hidden:" not in fields and "f.hidden" not in js
+    for fid in ("mtp_tokens", "mtp_experts", "ngram_table", "expert_profile", "yarn_factor", "gguf_int8",
+                "chat_template_kwargs", "api_key", "served_model_name", "activation_reserve", "host_cache_gib"):
+        block = re.search(rf'\{{ id: "{fid}".*?\n  \}} \}},', fields, re.S).group(0)
+        assert "disabled" in block, fid
+        assert "return [ctl];" not in block and "if (!on) return" not in block and "if (!custom) return" not in block
+        assert "hand ? sliderEl" not in block and '"hand" ? sliderEl' not in block, fid
+    assert "Leave the box clear" not in js and "Empty uses" not in js and "TIPS.pixels[2]" not in js
+    assert 'pillsEl([["builtin", "Built-in profile"], ["mine", "My profile file", why]]' in js
+    assert 'pillsEl([["none", "None"], ["mine", "My options"]]' in js
+    assert 'await api("/api/api_key"' not in js and "newApiKey()" in js
+    rules = start_rule(js, "listJoin", "mtpTokensBlock", "mtpExpertsBlock", "int8Block", "newApiKey")
+    qwen = {"weights": "gguf", "moe": True, "mtp": True, "mtp_experts_q2": True, "family_name": "Qwen"}
+    nano = {**qwen, "mtp_experts_q2": False, "family_name": "Mistral 5 Nano", "mtp_name": "MTP layer"}
+    cases = [
+        ("mtpTokensBlock", {"draft_model": "mtp"}, {"mtp": True}),
+        ("mtpTokensBlock", {"draft_model": None}, {"mtp": True}),
+        ("mtpTokensBlock", {"draft_model": "mtp"}, {"mtp": False}),
+        ("mtpExpertsBlock", {"draft_model": "mtp"}, qwen),
+        ("mtpExpertsBlock", {"draft_model": "mtp"}, nano),
+        ("mtpExpertsBlock", {"draft_model": None}, qwen),
+        ("mtpExpertsBlock", {"draft_model": "mtp"}, {"weights": "nvfp4", "moe": True, "mtp": True}),
+        ("int8Block", {"expert_offload": 0}, {"weights": "gguf", "offload": True}),
+        ("int8Block", {"expert_offload": 0.25}, {"weights": "gguf", "offload": True}),
+        ("int8Block", {"expert_offload": 0}, {"weights": "nvfp4"}),
+    ]
+    script = "const crypto = globalThis.crypto;\n" + rules + "\nconsole.log(JSON.stringify([" + ", ".join(
+        f"{f}({json.dumps(s)}, {json.dumps(d)})" for f, s, d in cases) + ", newApiKey(), newApiKey()]));"
+    got = run_rules(script)
+    assert got[0] is None and "MTP layer as drafter" in got[1] and "no MTP layer" in got[2]
+    assert got[3] is None and "Mistral 5 Nano" in got[4] and "Qwen GGUF" in got[4]
+    assert "drafter" in got[5] and "GGUF mixture-of-experts" in got[6]
+    assert got[7] is None and "host memory" in got[8] and "Only GGUF" in got[9]
+    assert all(re.fullmatch(r"sk-[A-Za-z0-9_-]{32}", k) for k in got[10:]) and got[10] != got[11]
+    body = re.search(r"function body\(\) \{.*?\n\}", js, re.S).group(0)
+    for line in ('if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;',
+                 'if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";',
+                 "if (d.yarn_problem) out.yarn_factor = null;",
+                 "if (!(out.expert_offload > 0)) out.expert_profile = null;"):
+        assert line in body, line

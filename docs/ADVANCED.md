@@ -80,9 +80,15 @@ For a browser on another computer:
 ~/seventy-env/bin/seventy panel --host 0.0.0.0
 ```
 
-Open the printed URL. Anyone who can reach the port can use the panel. On a shared network, add `--require-token`:
-each API request then needs the token in the printed URL, so keep that URL secret. The panel token and the engine's API
-key are separate.
+Open the printed URL. It holds the panel's UI token: with any `--host` other than `127.0.0.1`, every API request needs
+that token, so keep the URL secret. The panel token and the engine's API key are separate.
+
+On a network where you trust every computer, you can turn the token off. Then any computer that can reach the port
+can use the panel: start and stop the engine, and download and delete models.
+
+```bash
+~/seventy-env/bin/seventy panel --host 0.0.0.0 --no-token
+```
 
 The panel downloads models, makes the memory plan, starts and stops the engine, and shows speed, cache use and GPU
 activity. Its **Start** page has two modes: **Guided** sets the main choices in one sentence, and **Advanced** shows
@@ -704,8 +710,8 @@ systemctl --user enable --now seventy.service &&
 sudo loginctl enable-linger "$USER"
 ```
 
-The panel starts the engine with the last good settings. The service log shows the panel's URL (with the token, if
-you added `--require-token`):
+The panel starts the engine with the last good settings. The service log shows the panel's URL (with the UI token,
+when the panel listens on the network):
 
 ```bash
 journalctl --user -u seventy.service -b -n 50 --no-pager

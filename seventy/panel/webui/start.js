@@ -112,10 +112,10 @@ Object.assign(TIPS, {
     "It starts at a quarter of the RAM that is free. The engine locks this RAM while it runs, so other programs cannot use it."],
   ctk: ["More chat template options",
     "Options for the model's chat template in every request, as a JSON object, when the model's template reads them. For example {\"reasoning_effort\": \"medium\"}: Qwen3.8 templates take xhigh (their default), medium or low. For models with a Reasoning effort field above, set the effort there. Thinking by default and the thinking of earlier turns are set above.",
-    "A request's own chat_template_kwargs take the place of these. Leave the box clear if you are not sure."],
-  profile: ["Expert profile file",
-    "With experts in host memory, the experts that the model uses most stay on the GPU. The profile file says which ones those are: by default, the profile built into seventy for the model.",
-    "Give the path of a profile file to use your own counts: the engine adds the counts of each run to the file when it stops, so the profile learns from your own prompts."],
+    "None sends no options. A request's own chat_template_kwargs take the place of these. Choose None if you are not sure."],
+  profile: ["Expert profile",
+    "With experts in host memory, the experts that the model uses most stay on the GPU. The profile says which ones those are. Built-in profile: the profile built into seventy for the model.",
+    "My profile file: the path of a profile file with your own counts (select Check). The engine adds the counts of each run to the file when it stops, so the profile learns from your own prompts."],
   images: ["Images per request",
     "The most images that one request can contain. Each image adds hundreds to thousands of prompt tokens.",
     "0 refuses requests with images."],
@@ -124,7 +124,7 @@ Object.assign(TIPS, {
     "0 refuses requests with videos."],
   pixels: ["Largest image",
     "Larger images are made smaller to this number of pixels before the model sees them (1,000,000 pixels is about 1000 × 1000). Fewer pixels give fewer tokens and faster answers, but less detail.",
-    "The engine keeps memory free to read the largest image: about 0.06 GiB per million pixels on one GPU (about 1 GiB at the model limit of 16.8 million). A smaller limit, for example 4,000,000, gives that memory to the KV cache when the largest image needs more than a prompt step. Empty uses the model's own limit."],
+    "The engine keeps memory free to read the largest image: about 0.06 GiB per million pixels on one GPU (about 1 GiB at the model limit of 16.8 million). A smaller limit, for example 4,000,000, gives that memory to the KV cache. Model limit (the right end) uses the model's own limit."],
   name: ["Served model name",
     "The name that programs put in the \"model\" field of their API requests. It starts as the name of the selected model; change it if your programs ask for another name.",
     "Set a short name if your apps expect one, for example qwen3.8-27b."],
@@ -146,7 +146,6 @@ Object.assign(TIPS, {
   thinking: ["Thinking by default", "When it is on, the model writes out its reasoning before the answer: better answers to hard questions, more tokens and time.",
     "Each request can still turn it on or off (chat_template_kwargs: enable_thinking)."],
 });
-TIPS.pixels[2] = "The engine keeps memory free to read the largest image: about 0.06 GiB per million pixels on one GPU (about 1 GiB at the model limit of 16.8 million). A smaller limit, for example 4,000,000, gives that memory to the KV cache. Model limit (the right end) uses the model's own limit.";
 TIPS.sampling = TIPS.sampmode;
 TIP_MAKERS.vision = () => {
   const m = curModel(), d = (m && m.details) || {};
@@ -158,7 +157,8 @@ TIP_MAKERS.vision = () => {
 };
 TIPS.cpuexperts = ["CPU computes the host experts",
   "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
-  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream. Mistral 5 Nano UD-IQ2_XXS at 95 % in host memory: 31 tok/s with the switch on, 24 to 28 with it off; at 50 %: 46 to 53 on, 41 to 47 off. UD-Q3_K_XL at 55 %: 36 to 37 on, 26 to 32 off. Other programs that use the CPU make decoding slower. One GPU, GGUF builds of Mistral 5 Nano only."];
+  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream. Mistral 5 Nano UD-IQ2_XXS at 95 % in host memory: 31 tok/s with the switch on, 24 to 28 with it off; at 50 %: 46 to 53 on, 41 to 47 off. UD-Q3_K_XL at 55 %: 36 to 37 on, 26 to 32 off. Other programs that use the CPU make decoding slower. One GPU, GGUF builds of Mistral 5 Nano only.",
+  "The CPU takes a layer only when the CPU kernels have its expert types and the GPU reads them as stored. Layers with other types stay on the GPU path; the note under the switch names the types of the selected build. A build with no such layer cannot use the switch."];
 TIP_MAKERS.offload = () => {
   const m = curModel(), d = (m && m.details) || {};
   if (!d.offload) return ["Experts in host memory", d.moe
@@ -174,9 +174,34 @@ TIP_MAKERS.offload = () => {
 function cpuExpertsBlock(s, d) {
   if (!d.cpu_experts_family) return "Only the GGUF builds of Mistral 5 Nano have this option.";
   if (!d.cpu_experts) return "Only the GGUF builds of this model have this option.";
+  const layers = d.cpu_expert_layers;
+  if (layers && !layers.cpu) return `The experts of this build are ${listJoin(layers.refused)}: the CPU kernels do not take them, so they stay on the GPU path.`;
   if (!(START.inv && START.inv.cpu_experts)) return "This CPU does not have AVX2, FMA, F16C and BMI2.";
   if ((s.gpus || []).length !== 1) return "On one GPU only.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  return null;
+}
+
+/* Why GGUF products with 8-bit activations do not apply to settings s of the model with details d, or null. */
+function int8Block(s, d) {
+  if (d.weights !== "gguf") return "Only GGUF models have this option.";
+  if (s.expert_offload > 0 && d.offload) return "Off with experts in host memory: they use the exact GGUF products.";
+  return null;
+}
+/* Why Draft tokens per step does not apply to settings s of the model with details d, or null. */
+function mtpTokensBlock(s, d) {
+  if (!d.mtp) return "This model has no MTP layer.";
+  if (s.draft_model !== "mtp") return "On with the MTP layer as drafter (above).";
+  if (d.mtp_tokens_fixed) return `The ${d.mtp_name || "MTP layer"} drafts ${d.mtp_tokens || "its own count of"} tokens per step; the count is fixed.`;
+  return null;
+}
+/* Why Experts of the MTP layer does not apply to settings s of the model with details d, or null (--mtp-experts q2_0:
+   GGUF mixture-of-experts models of the Qwen family, details.mtp_experts_q2). */
+function mtpExpertsBlock(s, d) {
+  if (!(d.weights === "gguf" && d.moe)) return "Only GGUF mixture-of-experts models have this option.";
+  if (!d.mtp_experts_q2) return `The ${d.mtp_name || "MTP layer"} of ${d.family_name || "this model"} keeps its experts as stored: only the MTP layer of Qwen GGUF models can take 2-bit experts.`;
+  if (!d.mtp) return "This model has no MTP layer.";
+  if (s.draft_model !== "mtp") return "On with the MTP layer as drafter (above).";
   return null;
 }
 
@@ -233,6 +258,7 @@ const KEEP_ON_MODEL_CHANGE = ["host", "port", "api_key", "gpu_memory_utilization
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 function setModel(path) {
+  Object.assign(START, { ctkMine: false, ctkText: null, profileMine: false, profileCheck: null });
   const keep = {};
   for (const k of KEEP_ON_MODEL_CHANGE) if (k in START.over) keep[k] = START.over[k];
   const m = targets().find((x) => x.path === path);
@@ -356,12 +382,16 @@ const FIELDS = [
     const others = drafters().filter((x) => x.ok && !fitsTarget(x, m)).length;
     return [ctl, [note, others ? `${others} other drafter${others > 1 ? "s" : ""} on this machine fit${others > 1 ? "" : "s"} other models.` : ""]];
   } },
-  { id: "mtp_tokens", g: "model", label: "Draft tokens per step", tip: "mtp", hidden: (s, d) => s.draft_model !== "mtp" || d.mtp_tokens_fixed, render(s, d, set) {
-    return [sliderEl({ key: "mtp_tokens", label: "Draft tokens per step", min: 1, max: 7, value: s.mtp_tokens ?? d.mtp_tokens ?? 4, onInput: (v, live) => set("mtp_tokens", v === (d.mtp_tokens ?? null) ? null : v, live) }),
-      `The model's own count: ${d.mtp_tokens ?? 4}.`];
+  { id: "mtp_tokens", g: "model", label: "Draft tokens per step", tip: "mtp", render(s, d, set) {
+    const why = mtpTokensBlock(s, d);
+    return [sliderEl({ key: "mtp_tokens", label: "Draft tokens per step", min: 1, max: 7, value: why ? d.mtp_tokens ?? 4 : s.mtp_tokens ?? d.mtp_tokens ?? 4, disabled: !!why,
+      onInput: (v, live) => set("mtp_tokens", v === (d.mtp_tokens ?? null) ? null : v, live) }),
+    why || `The model's own count: ${d.mtp_tokens ?? 4}.`, { na: !!why }];
   } },
-  { id: "mtp_experts", g: "model", label: "Experts of the MTP layer", tip: "mtpexperts", hidden: (s, d) => s.draft_model !== "mtp" || !(d.weights === "gguf" && d.moe), render(s, d, set) {
-    return [pillsEl([["model", "As in the model file"], ["q2_0", "2-bit (Q2_0)"]], s.mtp_experts, (v) => set("mtp_experts", v), "Experts of the MTP layer", { "data-key": "mtp_experts" })];
+  { id: "mtp_experts", g: "model", label: "Experts of the MTP layer", tip: "mtpexperts", render(s, d, set) {
+    const why = mtpExpertsBlock(s, d);
+    return [pillsEl([["model", "As in the model file"], ["q2_0", "2-bit (Q2_0)", why]], why ? "model" : s.mtp_experts, (v) => set("mtp_experts", v), "Experts of the MTP layer", { "data-key": "mtp_experts" }),
+      why || (s.mtp_experts === "q2_0" ? "The MTP layer's experts take about a quarter of the memory of 8 bits." : "The MTP layer's experts load as the file stores them."), { na: !!why }];
   } },
   { id: "loop_passes", g: "model", label: "Loop passes", tip: "loop", render(s, d, set) {
     const a = modelAdapter(), ok = !!(a && a.installed);
@@ -379,13 +409,15 @@ const FIELDS = [
       gguf ? "GGUF weights are already in blocks." : "Half the memory of the BF16 projections; answers are not exact.", { na: gguf }];
   } },
   { id: "gguf_int8", g: "model", label: "GGUF products with 8-bit activations", tip: "int8", render(s, d, set) {
-    const gguf = d.weights === "gguf";
-    return [switchEl({ "aria-labelledby": "lbl-gguf_int8", "data-key": "gguf_int8", disabled: !gguf || null }, s.gguf_int8 && gguf, (v) => set("gguf_int8", v)),
-      gguf ? "Faster on some shapes; answers are not exact." : "Only GGUF models have this option.", { na: !gguf }];
+    const why = int8Block(s, d);
+    return [switchEl({ "aria-labelledby": "lbl-gguf_int8", "data-key": "gguf_int8", disabled: why ? true : null }, s.gguf_int8 && !why, (v) => set("gguf_int8", v)),
+      why || "Faster on some shapes; answers are not exact.", { na: !!why }];
   } },
-  { id: "ngram_table", g: "model", label: "N-gram table", tip: "ngram", hidden: (s, d) => (d.streams || 1) <= 1, render(s, d, set) {
-    return [pillsEl([["auto", "Automatic"], ["preload", "Copy in host memory"], ["mapped", "Read from the file as used"], ["stream", "Stream from the file"]], s.ngram_table,
-      (v) => set("ngram_table", v), "N-gram table", { "data-key": "ngram_table" })];
+  { id: "ngram_table", g: "model", label: "N-gram table", tip: "ngram", render(s, d, set) {
+    const has = (d.streams || 1) > 1;
+    const why = has ? null : "Only Qwen4 models have an n-gram table.";
+    return [pillsEl([["auto", "Automatic"], ["preload", "Copy in host memory", why], ["mapped", "Read from the file as used", why], ["stream", "Stream from the file", why]], has ? s.ngram_table : "auto",
+      (v) => set("ngram_table", v), "N-gram table", { "data-key": "ngram_table" }), why || "", { na: !has }];
   } },
   { id: "gpus", g: "gpus", label: "GPUs", tip: "gpus", wide: true, render(s, d, set) {
     const gpus = (START.inv && START.inv.gpus) || [];
@@ -420,37 +452,48 @@ const FIELDS = [
     return [ctl, ok ? "The least used share of the experts stays in the computer's RAM; decoding gets slower as it grows." : d.moe ? "This model's experts cannot move to host memory." : "This model is dense: it has no experts.", { na: !ok }];
   } },
   { id: "expert_compute", g: "gpus", label: "CPU computes the host experts", tip: "cpuexperts", render(s, d, set) {
-    const why = cpuExpertsBlock(s, d);
+    const why = cpuExpertsBlock(s, d), layers = d.cpu_expert_layers;
+    const part = layers && layers.cpu < layers.moe ? ` It takes ${layers.cpu} of the ${layers.moe} expert layers of this build: the ${listJoin(layers.refused)} experts of the others stay on the GPU path.` : "";
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
       (v) => set("expert_compute", v ? "cpu" : "gpu")),
-    why || "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over PCIe.", { na: !!why }];
+    why || "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over PCIe." + part, { na: !!why }];
   } },
-  { id: "expert_profile", g: "gpus", label: "Expert profile file", tip: "profile", hidden: (s, d) => !d.offload || !(s.expert_offload > 0), render(s) {
+  { id: "expert_profile", g: "gpus", label: "Expert profile", tip: "profile", render(s, d) {
+    const why = !d.offload ? "Only models whose experts can stay in host memory have a profile." : !(s.expert_offload > 0) ? "On with experts in host memory (above)." : null;
+    const mine = !why && (START.profileMine || !!s.expert_profile);
     const pc = START.profileCheck;
-    const input = el("input", { type: "text", class: "grow", value: (pc && pc.input) || s.expert_profile || "", placeholder: "/path/to/profile", spellcheck: "false", "aria-labelledby": "lbl-expert_profile", "data-key": "expert_profile" });
-    input.addEventListener("input", () => { START.profileCheck = { input: input.value.trim(), state: input.value.trim() ? "unchecked" : "none" }; setValue("expert_profile", null); });
-    const check = el("button", { class: "btn small", type: "button", onclick: () => checkProfile(input.value.trim()) }, "Check");
-    const words = !pc || pc.state === "none" ? "The model's built-in profile." : pc.state === "unchecked" ? "Not checked yet: select Check. The built-in profile is used until then."
-      : pc.state === "checking" ? "Checking…" : pc.message;
-    return [el("div", { class: "row" }, input, check), el("div", { class: "field-note" + (pc && pc.state === "bad" ? " warn" : "") }, words)];
+    const pills = pillsEl([["builtin", "Built-in profile"], ["mine", "My profile file", why]], mine ? "mine" : "builtin", (v) => {
+      START.profileMine = v === "mine";
+      if (v === "builtin") { START.profileCheck = null; setValue("expert_profile", null); }
+      renderStart();
+      if (v === "mine") { const box = document.querySelector('[data-key="expert_profile"]'); if (box) box.focus(); }
+    }, "Expert profile", { "data-key": "expert_profile_mode" });
+    const input = el("input", { type: "text", class: "grow", value: (pc && pc.input) || s.expert_profile || "", placeholder: "/path/to/profile", spellcheck: "false", disabled: mine ? null : true, "aria-labelledby": "lbl-expert_profile", "data-key": "expert_profile" });
+    input.addEventListener("input", () => { START.profileCheck = { input: input.value.trim(), state: "unchecked" }; setValue("expert_profile", null); });
+    const check = el("button", { class: "btn small", type: "button", disabled: mine ? null : true, onclick: () => checkProfile(input.value.trim()) }, "Check");
+    const words = why || (!mine ? "The model's built-in profile." : !pc || !pc.input ? "Type the path of your profile file, then select Check. The built-in profile is used until then."
+      : pc.state === "unchecked" ? "Not checked yet: select Check. The built-in profile is used until then." : pc.state === "checking" ? "Checking…" : pc.message);
+    return [el("div", { class: "stack tight" }, pills, el("div", { class: "row" }, input, check)), el("div", { class: "field-note" + (mine && pc && pc.state === "bad" ? " warn" : "") }, words), { na: !!why }];
   } },
   { id: "activation_reserve", g: "gpus", label: "Activation reserve", tip: "reserve", render(s, d, set) {
     const hand = s.activation_reserve !== null && s.activation_reserve !== undefined;
     const planned = START.plan && START.plan.reserve ? START.plan.reserve / 2 ** 30 : 1;
     const ctl = pillsEl([["measured", "Measured at start"], ["hand", "Set by hand"]], hand ? "hand" : "measured",
       (v) => set("activation_reserve", v === "hand" ? Math.max(0.25, Math.round(planned * 4) / 4) : null), "Activation reserve", { "data-key": "activation_reserve" });
-    const extra = hand ? sliderEl({ key: "reserve", label: "Activation reserve in GiB", min: 0.25, max: 16, step: 0.25, value: s.activation_reserve, format: (v) => `${(+v).toFixed(2)} GiB`, onInput: (v, live) => set("activation_reserve", v, live) }) : null;
+    const extra = sliderEl({ key: "reserve", label: "Activation reserve in GiB", min: 0.25, max: 16, step: 0.25, value: hand ? s.activation_reserve : Math.max(0.25, Math.round(planned * 4) / 4), format: (v) => `${(+v).toFixed(2)} GiB`, disabled: !hand,
+      onInput: (v, live) => set("activation_reserve", v, live) });
     return [el("div", { class: "stack tight" }, ctl, extra), hand ? "Less than the measured value gives more conversation memory, but a long prompt or a large image can then stop the engine." : "The engine measures what its largest step needs and keeps exactly that free."];
   } },
   { id: "max_model_len", g: "conv", label: "Maximum context per request", tip: "maxlen", render(s, d, set) {
-    const top = Math.round((d.max_context || 262144) * Math.max(1, s.yarn_factor || 1));
+    const top = Math.round((d.max_context || 262144) * Math.max(1, (!d.yarn_problem && s.yarn_factor) || 1));
     return [sliderEl({ key: "maxlen", label: "Maximum context per request", min: 4096, max: top, step: 4096, value: s.max_model_len, ends: { max: "Model limit" }, format: fmtInt,
       onInput: (v, live) => set("max_model_len", v, live) }), `The model's limit: ${fmt.int(top)} tokens.`];
   } },
   { id: "yarn_factor", g: "conv", label: "Longer context with YaRN", tip: "yarn", render(s, d, set) {
-    return [sliderEl({ key: "yarn", label: "YaRN factor", min: 1, max: 8, step: 0.25, value: s.yarn_factor, ends: { min: "Off" }, format: (v) => `${(+v).toFixed(2).replace(/\.?0+$/, "")} ×`,
+    const why = d.yarn_problem ? cap(d.yarn_problem) + "." : null;
+    return [sliderEl({ key: "yarn", label: "YaRN factor", min: 1, max: 8, step: 0.25, value: why ? null : s.yarn_factor, ends: { min: "Off" }, format: (v) => `${(+v).toFixed(2).replace(/\.?0+$/, "")} ×`, disabled: !!why,
       onInput: (v, live) => { set("yarn_factor", v, live); if (!live) renderStart(); } }),
-    s.yarn_factor > 1 ? `Up to ${fmt.int(Math.round((d.max_context || 262144) * s.yarn_factor))} tokens.` : ""];
+    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(Math.round((d.max_context || 262144) * s.yarn_factor))} tokens.` : ""), { na: !!why }];
   } },
   { id: "max_num_seqs", g: "conv", label: "Concurrent streams", tip: "seqs", render(s, d, set) {
     return [sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: s.max_num_seqs, onInput: (v, live) => set("max_num_seqs", v, live) })];
@@ -474,8 +517,8 @@ const FIELDS = [
     const v = s.host_cache_gib, mode = v === 0 ? "off" : v === null || v === undefined ? "auto" : "hand";
     const ctl = pillsEl([["off", "Off"], ["auto", `A quarter of free RAM (${quarterGib()} GiB)`], ["hand", "Set by hand"]], mode,
       (m) => set("host_cache_gib", m === "off" ? 0 : m === "auto" ? null : Math.max(1, quarterGib())), "Prefix cache in host memory", { "data-key": "host_cache_gib" });
-    const extra = mode === "hand" ? sliderEl({ key: "hostcache", label: "Prefix cache in host memory in GiB", min: 1, max: hostTotalGib(), value: v, format: (x) => `${x} GiB`, disabled: !s.prefix_cache,
-      onInput: (x, live) => set("host_cache_gib", x, live) }) : null;
+    const extra = sliderEl({ key: "hostcache", label: "Prefix cache in host memory in GiB", min: 1, max: hostTotalGib(), value: mode === "hand" ? v : Math.max(1, quarterGib()), format: (x) => `${x} GiB`, disabled: !s.prefix_cache || mode !== "hand",
+      onInput: (x, live) => set("host_cache_gib", x, live) });
     return [el("div", { class: "stack tight" + (s.prefix_cache ? "" : " is-na") }, ctl, extra), s.prefix_cache ? "The engine locks this RAM while it runs." : "On with the prefix cache.", { na: !s.prefix_cache }];
   } },
   { id: "cuda_graphs", g: "conv", label: "CUDA graphs", tip: "graphs", render(s, d, set) {
@@ -503,18 +546,27 @@ const FIELDS = [
       ok ? "" : "This model's chat format keeps or drops earlier thinking itself.", { na: !ok }];
   } },
   { id: "chat_template_kwargs", g: "think", label: "More chat template options", tip: "ctk", wide: true, render(s, d, set) {
+    const mine = START.ctkMine || !!s.chat_template_kwargs;
     const text = s.chat_template_kwargs ? JSON.stringify(s.chat_template_kwargs) : "";
-    const input = el("input", { type: "text", value: START.ctkText ?? text, placeholder: "{\"reasoning_effort\": \"medium\"}", spellcheck: "false", "aria-labelledby": "lbl-chat_template_kwargs", "data-key": "chat_template_kwargs" });
-    let bad = false;
-    if (START.ctkText) { try { const v = JSON.parse(START.ctkText); bad = !(v && typeof v === "object" && !Array.isArray(v)); } catch (_) { bad = true; } }
+    const pills = pillsEl([["none", "None"], ["mine", "My options"]], mine ? "mine" : "none", (v) => {
+      START.ctkMine = v === "mine";
+      if (v === "none") { START.ctkText = null; set("chat_template_kwargs", null); return; }
+      renderStart();
+      const box = document.querySelector('[data-key="chat_template_kwargs"]');
+      if (box) box.focus();
+    }, "More chat template options", { "data-key": "chat_template_kwargs_mode" });
+    const input = el("input", { type: "text", value: START.ctkText ?? text, placeholder: "{\"reasoning_effort\": \"medium\"}", spellcheck: "false", disabled: mine ? null : true, "aria-labelledby": "lbl-chat_template_kwargs", "data-key": "chat_template_kwargs" });
+    const parsed = (t) => { try { const v = JSON.parse(t); return v && typeof v === "object" && !Array.isArray(v) ? v : null; } catch (_) { return null; } };
+    const typed = (START.ctkText ?? text).trim();
+    const bad = mine && !parsed(typed);
     input.addEventListener("input", () => {
       START.ctkText = input.value;
-      const t = input.value.trim();
-      if (!t) { set("chat_template_kwargs", null); return; }
-      try { const v = JSON.parse(t); if (v && typeof v === "object" && !Array.isArray(v)) set("chat_template_kwargs", v); } catch (_) { }
+      const v = parsed(input.value.trim());
+      if (v) set("chat_template_kwargs", v, true); else setValue("chat_template_kwargs", null);
     });
     input.addEventListener("change", () => renderStart());
-    return [input, bad ? "This is not a JSON object; the panel sends none until it is." : "A JSON object for every request, for options that the model's chat template reads.", { warn: bad }];
+    const note = !mine ? "The panel sends no options of its own." : bad ? "Type a JSON object; the panel sends no options until it is one." : "A JSON object for every request, for options that the model's chat template reads.";
+    return [el("div", { class: "stack tight" }, pills, input), note, { warn: bad }];
   } },
   { id: "sampling", g: "sampling", label: "Sampling values", tip: "sampmode", wide: true, render(s, d, set) {
     const mine = SAMPLING_KEYS.some((k) => s[k] !== null && s[k] !== undefined);
@@ -573,34 +625,40 @@ const FIELDS = [
   } },
   { id: "api_key", g: "access", label: "API key", tip: "apikey", render(s, d, set) {
     const on = !!s.api_key || START.keyOn;
-    const ctl = pillsEl([["none", "No key"], ["key", "Require a key"]], on ? "key" : "none", async (v) => {
-      if (v === "none") { START.keyOn = false; set("api_key", null); renderStart(); return; }
-      START.keyOn = true;
-      try { const r = await api("/api/api_key", { method: "POST" }); set("api_key", r.api_key); } catch (_) { }
-      renderStart();
+    const ctl = pillsEl([["none", "No key"], ["key", "Require a key"]], on ? "key" : "none", (v) => {
+      START.keyOn = v === "key";
+      set("api_key", v === "key" ? s.api_key || newApiKey() : null);
     }, "API key", { "data-key": "api_key" });
-    if (!on) return [ctl, "Any program that reaches the port can use the API."];
-    const input = el("input", { type: START.showKey ? "text" : "password", class: "grow", value: s.api_key || "", autocomplete: "off", spellcheck: "false", "aria-label": "API key", "data-key": "api_key-text" });
-    input.addEventListener("input", () => set("api_key", input.value || null));
+    const input = el("input", { type: START.showKey && on ? "text" : "password", class: "grow", value: on ? s.api_key || "" : "", autocomplete: "off", spellcheck: "false", disabled: on ? null : true, "aria-label": "API key", "data-key": "api_key-text" });
+    input.addEventListener("input", () => set("api_key", input.value || null, true));
     const row = el("div", { class: "row" }, input,
-      el("button", { class: "btn small", type: "button", onclick: () => { START.showKey = !START.showKey; renderStart(); } }, START.showKey ? "Hide" : "Show"),
-      el("button", { class: "btn small", type: "button", onclick: async () => { const r = await api("/api/api_key", { method: "POST" }); set("api_key", r.api_key); START.showKey = true; renderStart(); } }, "New key"));
-    return [el("div", { class: "stack tight" }, ctl, row), "Programs send it as Authorization: Bearer KEY. The panel does not store it with the settings."];
+      el("button", { class: "btn small", type: "button", disabled: on ? null : true, onclick: () => { START.showKey = !START.showKey; renderStart(); } }, START.showKey ? "Hide" : "Show"),
+      el("button", { class: "btn small", type: "button", disabled: on ? null : true, onclick: () => { START.showKey = true; set("api_key", newApiKey()); } }, "New key"));
+    return [el("div", { class: "stack tight" }, ctl, row), on ? "Programs send it as Authorization: Bearer KEY. The panel keeps it in the file api_key of its home folder, which only your user can read, to start the engine again after a crash or when the panel starts."
+      : "Any program that reaches the port can use the API."];
   } },
   { id: "served_model_name", g: "access", label: "Served model name", tip: "name", render(s, d, set) {
     const own = (curModel() && curModel().name.split("/").pop()) || "";
     const custom = s.served_model_name !== null && s.served_model_name !== undefined;
-    const ctl = pillsEl([["model", `The model's name (${own})`], ["custom", "Another name"]], custom ? "custom" : "model", (v) => { set("served_model_name", v === "custom" ? own : null); renderStart(); }, "Served model name", { "data-key": "served_model_name" });
-    if (!custom) return [ctl];
-    const input = el("input", { type: "text", value: s.served_model_name, spellcheck: "false", "aria-label": "Served model name", "data-key": "served_model_name-text" });
-    input.addEventListener("input", () => set("served_model_name", input.value.trim() || own));
+    const ctl = pillsEl([["model", `The model's name (${own})`], ["custom", "Another name"]], custom ? "custom" : "model", (v) => {
+      set("served_model_name", v === "custom" ? own : null);
+      if (v === "custom") { const box = document.querySelector('[data-key="served_model_name-text"]'); if (box) box.focus(); }
+    }, "Served model name", { "data-key": "served_model_name" });
+    const input = el("input", { type: "text", value: custom ? s.served_model_name : own, spellcheck: "false", disabled: custom ? null : true, "aria-label": "Served model name", "data-key": "served_model_name-text" });
+    input.addEventListener("input", () => set("served_model_name", input.value.trim() || own, true));
     return [el("div", { class: "stack tight" }, ctl, input)];
   } },
 ];
 function listWords(items) { return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} or ${items[items.length - 1]}`; }
 
+/* A new API key, made in the browser at once: "sk-" and 24 random bytes in base64url (as POST /api/api_key makes it). */
+function newApiKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return "sk-" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 async function checkProfile(input) {
-  if (!input) { START.profileCheck = { input: "", state: "none" }; setValue("expert_profile", null); renderStart(); return; }
+  if (!input) { START.profileCheck = { input: "", state: "bad", message: "Type the path of the profile file first. The built-in profile is used until then." }; setValue("expert_profile", null); renderStart(); return; }
   START.profileCheck = { input, state: "checking" };
   renderStart();
   try {
@@ -627,7 +685,14 @@ function body() {
   const out = { ...s };
   if (out.loop_passes > 1) { const a = modelAdapter(); out.loop_adapter = a && a.installed ? a.path : null; if (!out.loop_adapter) out.loop_passes = 1; } else out.loop_adapter = null;
   if (!curModel() || !(curModel().details || {}).offload) { out.expert_offload = 0; out.expert_profile = null; }
-  if (out.expert_compute === "cpu" && cpuExpertsBlock(out, details())) out.expert_compute = "gpu";
+  if (!(out.expert_offload > 0)) out.expert_profile = null;
+  const d = details();
+  if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";
+  if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;
+  if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
+  if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
+  if (d.yarn_problem) out.yarn_factor = null;
+  if ((d.streams || 1) <= 1) out.ngram_table = "auto";
   out.guided = guidedState();
   return out;
 }
@@ -790,7 +855,7 @@ function renderAdvanced() {
   const setup = guidedSetupSection();
   if (setup) main.push(setup);
   for (const [gid, title, shut] of GROUPS) {
-    const fields = FIELDS.filter((f) => f.g === gid && !(f.hidden && f.hidden(s, d)));
+    const fields = FIELDS.filter((f) => f.g === gid);
     const grid = el("div", { class: "fields" }, ...fields.map((f) => {
       const [ctl, note, opts = {}] = f.render(s, d, set);
       const tag = opts.na ? null : fieldTag(f.id);
@@ -818,7 +883,7 @@ const SENTENCE_FRAME = ["Serve ", "model", " on ", "gpus", " for ", "use", ", tu
 const SLOTS = ["model", "gpus", "use", "priority", "think"];
 const SLOT_TITLES = { model: "Model", gpus: "GPUs", use: "What it is for", priority: "Speed or exactness", think: "Thinking" };
 const SLOT_KEYS = {
-  gpus: ["gpus"], use: ["max_num_seqs", "max_model_len", "prefill_budget", "max_tokens_default", "draft_model"],
+  gpus: ["gpus", "expert_offload"], use: ["max_num_seqs", "max_model_len", "prefill_budget", "max_tokens_default", "draft_model"],
   priority: ["kv_cache_dtype", "dense_q8", "gguf_int8"], think: ["thinking", "reasoning_effort", "thinking_budget"],
 };
 const USE_PHRASE = { chat: "one person chatting", agents: "several agents or people", docs: "long documents", jobs: "many short jobs" };
@@ -996,7 +1061,8 @@ function guidedState() {
 /* ---------- Guided: the page ---------- */
 const SET_LABELS = { reasoning_effort: "Reasoning effort", thinking: "Thinking by default", draft_model: "Drafter", max_num_seqs: "Concurrent streams",
   max_model_len: "Maximum context per request", prefill_budget: "Prompt tokens per step", max_tokens_default: "Default reply limit", kv_cache_dtype: "KV cache format",
-  dense_q8: "Dense weights in 8-bit blocks", gguf_int8: "GGUF products with 8-bit activations", thinking_budget: "Thinking budget", gpus: "GPUs" };
+  dense_q8: "Dense weights in 8-bit blocks", gguf_int8: "GGUF products with 8-bit activations", thinking_budget: "Thinking budget", gpus: "GPUs",
+  expert_offload: "Experts in host memory" };
 function valueText(id, s) {
   const d = details(), v = s[id];
   switch (id) {
@@ -1012,6 +1078,7 @@ function valueText(id, s) {
     case "thinking": return thinkingMode() === "switch" ? (v ? "on" : "off") : null;
     case "reasoning_effort": return thinkingMode() === "effort" ? v || `${(d.efforts || {}).default || "default"} (default)` : null;
     case "thinking_budget": return v ? fmt.int(v) : "no limit";
+    case "expert_offload": return v > 0 ? `${Math.round(v * 100)} %` : "none";
     default: return v === null || v === undefined ? "default" : String(v);
   }
 }
@@ -1061,7 +1128,8 @@ function trayEl(slot) {
   } else if (slot === "gpus") {
     const total = ((START.inv && START.inv.gpus) || []).length;
     for (const r of slotRows("gpus")) {
-      const n = r.key, get = r.blocked ? null : `${fmt.short(r.plan.kv_tokens)} tokens of conversation memory.`;
+      const n = r.key, host = r.derived && r.derived.expert_offload > 0 ? `, with ${Math.round(r.derived.expert_offload * 100)} % of the experts in host memory` : "";
+      const get = r.blocked ? null : `${fmt.short(r.plan.kv_tokens)} tokens of conversation memory${host}.`;
       const trade = n < total ? `Leaves ${total - n} GPU${total - n > 1 ? "s" : ""} free for other work; less room and slower replies.` : "No GPU is left for other work.";
       const title = r.derived ? PHRASE.gpus({ gpus: r.derived.gpus }) : n === 1 ? "1 GPU" : `${n} GPUs`;
       list.append(optEl(!("gpus" in START.over) && START.profile.gpus === n, title, get, trade, null, () => pickChoice("gpus", n, r.blocked), r.blocked));
@@ -1111,7 +1179,8 @@ function guidedView() {
 /* ---------- Guided in Advanced: the setup on top and the tags of the fields ---------- */
 function profileLine() {
   const p = START.profile, base = START.base;
-  return `${modelPhrase(curModel())} on ${PHRASE.gpus(base)}. ${cap(USE_PHRASE[p.use])}, ${base.max_num_seqs} at once. Tuned for ${PRIORITY_PHRASE[p.priority]}. ${cap(PHRASE.think(base))}.`;
+  const host = base.expert_offload > 0 ? `, with ${Math.round(base.expert_offload * 100)} % of the experts in host memory` : "";
+  return `${modelPhrase(curModel())} on ${PHRASE.gpus(base)}${host}. ${cap(USE_PHRASE[p.use])}, ${base.max_num_seqs} at once. Tuned for ${PRIORITY_PHRASE[p.priority]}. ${cap(PHRASE.think(base))}.`;
 }
 /* The top of Advanced: the Guided profile in one plain line, with the link back to Guided, and the overrides. */
 function guidedSetupSection() {

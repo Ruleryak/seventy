@@ -155,7 +155,8 @@ engine is stopped.
   NVLink).
 - Start page, Guided: five choices (model, GPU count, what it is for, speed or exactness, thinking) written as one
   sentence with a fixed frame (`start.js`). `POST /api/guided` (`seventy/panel/guided.py`) gives the settings of each
-  choice with its plan. One person chatting: 2 streams. Agents: the most of 8, 4 or 2 streams that leaves each one
+  choice with its plan. A GPU count that holds the model only with experts in host memory gets the share of the
+  Models page's row (`planner.offload_share`). One person chatting: 2 streams. Agents: the most of 8, 4 or 2 streams that leaves each one
   32,768 tokens. Many short jobs: the most of 32, 16, 8 or 4 streams with 8,192 tokens each, a 32,768-token context
   and an 8,192-token reply limit. Long documents: 16,384 prompt tokens per step. Exactness: the FP16 KV cache (when
   the family takes it); a balance: the INT8 KV cache; speed: also `--dense-q8` (`--gguf-int8` for GGUF). Thinking:
@@ -165,8 +166,8 @@ engine is stopped.
 - Start page, Advanced: the Guided profile in one line and the overrides as chips; every engine option in seven
   sections (Model and drafter, GPUs and memory, Conversations, Thinking, Sampling, Images and video, Access; the last
   four closed at first). A setting that Guided sets has a link back to Guided; a value that differs from Guided is an
-  override, with its Remove. The start keeps the Guided state (`guided` in the saved settings; the API key is never
-  saved).
+  override, with its Remove. The start keeps the Guided state (`guided` in the saved settings, without the API key).
+  A field that does not apply stays in its place, disabled, with the reason.
 - What you get: the room of each conversation at 1, 2, 4, 8, 16 and 32 streams (the plan of each count, `ladder` in
   `POST /api/plan`), the chosen count marked, the memory of one GPU, and Start (disabled while the plan has an error).
   With no model, Start says so, links to Models and offers the catalog's first model (`first` in `RECOMMENDED`).
@@ -226,8 +227,11 @@ engine is stopped.
   - Installed: Remove (`POST /api/models/remove-plan`, `POST /api/models/remove`, `seventy/panel/removal.py`). A
     Hugging Face cache repository goes whole through huggingface_hub (`scan_cache_dir().delete_revisions()`); a GGUF
     folder of the panel takes its own files and leaves files that other folders or models use; an added folder can
-    leave the list or be deleted. Refused while the running engine, the saved start settings or a download uses the
-    model or drafter. A GGUF folder that the panel made (`.seventy-source`) counts as installed in any added folder.
+    leave the list, and a model folder that the page lists in it (one level) can be deleted. Never deleted: an added
+    folder itself, a folder above one, a folder without a model, a link. Refused while the running engine, the saved
+    start settings or a download uses the model or drafter. A GGUF folder that the panel made (`.seventy-source`)
+    counts as installed in any added folder. The root, home and system folders cannot be added
+    (`models.folder_refusal`).
 - Hub requests: the panel makes no request to the Hub (or to the download endpoint) on its own. Page loads,
   Recommended, Installed, plans and Guided use local data only. Check, Search and Download are the only Hub requests;
   at most 2 run at a time (`HUB_REQUESTS`).
@@ -236,9 +240,13 @@ engine is stopped.
 - Crash: an exit nobody asked for, a dead tensor-parallel worker (the engine ends itself), or 8 failed health
   checks. The panel kills what is left of the session, writes a report and, if allowed, starts the last good
   settings again (3 times in 10 minutes at most).
-- Access: with `--require-token`, every `/api/` request needs the UI token (`ui_token` in the home); the panel
-  prints the URL with the token. The engine's API key goes to the engine in its environment, never
-  on the command line.
+- Access: with a `--host` other than a loopback address (or with `--require-token`), every `/api/` request needs the
+  UI token (`ui_token` in the home); the panel prints the URL with the token. `--no-token` turns it off. Without
+  the token, the panel answers only requests whose Host header names this machine (loopback, the listen address,
+  an IP address when it listens on all of them, or the host name): a page of another site cannot reach it through
+  DNS rebinding. A POST whose Origin (else Referer) header is another site gets 403, with or without the token.
+  The engine's API key goes to the engine in its environment, never on the command line; the last good settings
+  keep it in `api_key` in the home (mode 0600), not in `last_good.json`.
 - Download source (Settings): Hugging Face (huggingface.co, also when `HF_ENDPOINT` is set) or a custom mirror at
   an http or https address (`prefs.json`: `download_source`, `hf_endpoint`). Settings of 1.10 and 2.0 have no
   `download_source`: a saved address or `HF_ENDPOINT` means the custom mirror. Checks, searches and downloads use it.

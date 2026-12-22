@@ -9,6 +9,9 @@ from test_panel_families import INKLING, MINICPM5, fake_inventory, skeleton
 
 from seventy.panel import guided, hardware, models
 
+LOCAL = "http://127.0.0.1:8270"
+"""The base URL of the panel test clients: the panel without a token answers requests to this machine only."""
+
 
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
@@ -95,7 +98,7 @@ def test_the_guided_api_answers_for_a_model_of_the_scan(cache, tmp_path, monkeyp
     monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
     monkeypatch.setattr(hardware, "sample", lambda: [])
     monkeypatch.setattr(Supervisor, "start", lambda self, s: None)
-    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home")) as c:
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         r = c.post("/api/guided", json={"profile": {"model": path, "gpus": 9}})
         assert r.status_code == 200 and r.json()["profile"]["gpus"] == 4
@@ -105,3 +108,36 @@ def test_the_guided_api_answers_for_a_model_of_the_scan(cache, tmp_path, monkeyp
         assert c.post("/api/start", json=body).status_code == 200
         saved = c.get("/api/state").json()["last_settings"]
         assert saved["guided"]["profile"]["use"] == "agents" and "api_key" not in saved
+
+
+def test_guided_takes_the_share_of_experts_in_host_memory_that_the_models_page_shows(cache, monkeypatch):
+    """review202 Panel 8: a GPU count that holds the model only with experts in host memory ("ram" on the Models page)
+    gets the same share in Guided (planner.offload_share, one rule for both pages), so "Start with this" lands on a
+    plan that starts; the 8-bit GGUF products stay off with it (the engine needs the exact products). A count that
+    holds the model without it gets no share."""
+    from seventy.panel import planner
+
+    cpm = skeleton(MINICPM5, cache)
+    d = models.check(cpm, 32 << 30, 4).details
+    real = planner.plan
+
+    def plan(s, *a, **k):
+        p = real(s, *a, **k)
+        if len(s.gpus) == 1 and not s.expert_offload:
+            p = {**p, "ok": False, "errors": ["the GPUs have no room left for a KV cache with these settings"]}
+        return p
+
+    monkeypatch.setattr(planner, "plan", plan)
+    monkeypatch.setattr(guided, "plan", plan)
+    monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: True)
+    inv = fake_inventory()
+    row = planner.count_plans(str(cpm), None, inv)[0]
+    assert row["state"] == "ram" and row["offload"] == planner.OFFLOAD_TRIES[0]
+    one = guided.derive(profile(cpm, gpus=1, priority="fast"), {**d, "weights": "gguf"}, inv)
+    assert one["expert_offload"] == row["offload"] and one["gguf_int8"] is False
+    assert guided.derive(profile(cpm, gpus=4), d, inv)["expert_offload"] == 0.0
+    out = guided.choices(profile(cpm, gpus=1), d, inv)
+    assert out["plan"]["ok"] and out["derived"]["expert_offload"] == row["offload"]
+    gpus = {r["key"]: r for r in out["slots"]["gpus"]}
+    assert gpus[1]["derived"]["expert_offload"] == row["offload"] and gpus[4]["derived"]["expert_offload"] == 0.0
+    assert "expert_offload" in guided.SLOT_KEYS["gpus"]
