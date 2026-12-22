@@ -51,6 +51,21 @@ def drafter_file(path: str | Path) -> Path | None:
     return None
 
 
+def drafters_only(path: str | Path) -> bool:
+    """Whether a folder holds GGUF files and each of them, other than vision projector files (mmproj-*.gguf), is a
+    drafter file (DRAFTER_ARCHITECTURES): the folder of a GGUF drafter, not of a GGUF model with its drafter beside
+    it. A file whose header cannot be read counts as a model file."""
+    p = Path(path)
+    files = [f for f in sorted(p.glob("*.gguf")) if not f.name.startswith("mmproj")] if p.is_dir() else []
+    for f in files:
+        try:
+            if header(f).metadata.get("general.architecture") not in DRAFTER_ARCHITECTURES:
+                return False
+        except (OSError, ValueError):
+            return False
+    return bool(files)
+
+
 def gguf_name(name: str) -> str:
     """The GGUF name of a checkpoint tensor name of the drafter (KeyError for a name it does not have)."""
     if name in TOP:

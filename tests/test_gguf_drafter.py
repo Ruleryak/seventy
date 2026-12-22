@@ -152,6 +152,47 @@ def test_the_gguf_drafter_of_inkling_is_refused_with_the_reason(tmp_path):
     assert not is_dspark(tmp_path)
 
 
+@pytest.mark.parametrize("drafter", ["inkling", "dspark"])
+def test_a_gguf_model_folder_without_config_json_says_so_with_a_drafter_beside_the_model(tmp_path, monkeypatch,
+                                                                                         capsys, drafter):
+    """A GGUF model folder without config.json, with a GGUF drafter file beside the model file (unsloth's
+    dspark-Inkling-2-Mini-*.gguf, or a DSpark drafter): load_config and `seventy engine` say that the folder has no
+    config.json and that a GGUF folder needs the base model's config.json, not the drafter's problem, and the drafter's
+    configuration does not become the model's. The drafter's own folder still reads as the drafter."""
+    import seventy.__main__ as cli
+    from seventy import families
+    from seventy.config import UnsupportedModel, load_config
+
+    folder = tmp_path / "model"
+    folder.mkdir()
+    r = lambda *s: torch.zeros(*s, dtype=torch.bfloat16)
+    _write_gguf(folder / "Inkling-2-Mini-UD-Q4_K_XL.gguf", {"general.architecture": "inkling2_loop"},
+                {"token_embd.weight": r(64, 32), "output_norm.weight": r(32).float()})
+    if drafter == "inkling":
+        _write_gguf(folder / "dspark-Inkling-2-Mini-Q8_0.gguf", _meta(**{"dflash.has_markov_context": True}),
+                    {"markov_w1.weight": r(VOCAB, RANK), "joint_proj.weight": r(RANK, 2 * HIDDEN)})
+    else:
+        _write_gguf(folder / "Tiny-DSpark.gguf", _meta(), {gguf_name(n): t for n, t in _tensors().items()})
+    assert families.folder_config(folder) is None
+    with pytest.raises(UnsupportedModel) as e:
+        load_config(folder)
+    assert e.value.reasons == [f"no config.json in {folder} (a GGUF folder also needs the base model's config.json "
+                               f"and tokenizer.json)"]
+    monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
+    assert cli.main(["engine", "--model", str(folder)]) == 1
+    out = capsys.readouterr().out
+    assert "no config.json in" in out and "loop adapter" not in out and "drafter" not in out
+    alone = tmp_path / "drafter"
+    alone.mkdir()
+    name = next(f.name for f in folder.glob("*.gguf") if "Inkling-2-Mini-UD" not in f.name)
+    (alone / name).symlink_to(folder / name)
+    if drafter == "inkling":
+        with pytest.raises(ValueError, match="--draft-model mtp"):
+            families.folder_config(alone)
+    else:
+        assert families.folder_config(alone)["architectures"] == ["Qwen3DSparkModel"]
+
+
 def test_names_of_the_converter():
     """The GGUF names of llama.cpp's converter (gguf-py tensor_mapping: model.hidden_norm -> enc.output_norm, the
     Markov head and the confidence head) and of a layer."""

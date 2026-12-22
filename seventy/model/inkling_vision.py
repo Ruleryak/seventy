@@ -212,7 +212,9 @@ class InklingVisionTower:
     def _blocks_fused(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         """All encoder blocks on x (FP32 [n, dim], updated in place) with the fused element-wise kernels
         (seventy.ops.vit_fused): each chunk's MLP of one block runs on with the next block's LayerNorm, q, k and v,
-        so the residual adds, the biases and the LayerNorm after them take one pass over the rows."""
+        so the residual adds, the biases and the LayerNorm after them take one pass over the rows. A block's q, k and
+        v are released after its attention, before the next block's are allocated: the peak holds one set of them
+        and the attention output."""
         n, eps = x.shape[0], self.eps
 
         def heads_of(blk: InklingVisionBlock) -> tuple:
@@ -227,6 +229,7 @@ class InklingVisionTower:
         for i, blk in enumerate(self.blocks):
             nxt = self.blocks[i + 1] if i + 1 < len(self.blocks) else None
             q, k, v = qkv
+            del qkv
             if dense_attention.fits(q):
                 o = dense_attention.attention(q, k, v)
             else:

@@ -404,6 +404,11 @@ The planner and the engine use one memory model. Per GPU:
   takes 19.2 GiB per GPU, not the 17.1 GiB of its files, because its hyper-connections, router, indexer and MTP
   layer are on every GPU, its attention keeps the query weights in FP16, and the checkpoint compresses the
   NVFP4 scales of its experts.
+- Experts in host memory (`--expert-offload`, `memory.offload_split`): the GPUs keep the experts that stay, the
+  expert slots, and the two prefill banks of `moe.PrefillStage`. Each bank array is as large as that array of the
+  largest layer (`memory.prefill_bank_bytes`), not of the average layer. Host memory keeps the moved experts. The
+  estimate and the loader use one rule for the experts that move: in Inkling 2 GGUF builds, NVFP4 and all block
+  types move and float experts stay (`families.inkling2.gguf_expert_offloads`).
 - Drafter: a DFlash2 or DSpark drafter takes `memory.drafter_gpu_bytes` on each GPU, not its file size: its
   projections in FP8 (the key and value projections twice), its codebooks or Markov head in FP16, its first context
   rings, and an FP8 copy of the target's head rows when the target keeps its head in FP16 (Inkling 2 Mini's DFlash2:

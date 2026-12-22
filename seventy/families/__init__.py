@@ -509,9 +509,10 @@ def gguf_architectures() -> dict[str, str]:
 
 
 def folder_config(path: str | Path) -> dict | None:
-    """The raw configuration of a checkpoint folder: its config.json, else the first family's folder_config, else
-    the configuration of a GGUF drafter file (gguf_drafter.folder_config: ValueError for a layout that seventy does
-    not read); None when there is none of them."""
+    """The raw configuration of a checkpoint folder: its config.json, else the first family's folder_config, else,
+    in the folder of a GGUF drafter (gguf_drafter.drafters_only), the configuration of its drafter file
+    (gguf_drafter.folder_config: ValueError for a layout that seventy does not read); None when there is none of
+    them. A GGUF model folder without config.json gives None, also with a drafter file beside the model."""
     p = Path(path)
     if (p / "config.json").is_file():
         return json.loads((p / "config.json").read_text())
@@ -519,8 +520,6 @@ def folder_config(path: str | Path) -> dict | None:
         raw = f.folder_config(p)
         if raw is not None:
             return raw
-    if p.is_dir() and any(p.glob("*.gguf")):
-        from ..gguf_drafter import folder_config as drafter_config
+    from ..gguf_drafter import drafters_only, folder_config as drafter_config
 
-        return drafter_config(p)
-    return None
+    return drafter_config(p) if drafters_only(p) else None

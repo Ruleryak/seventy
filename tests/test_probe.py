@@ -34,6 +34,24 @@ def test_probe_weights_match_what_the_engine_measured_for_flash_next():
     assert full - memory.probe_weights(FLASH_NEXT_TP4, vision=False)[0] == FLASH_NEXT_TP4["vision"]
 
 
+def test_probe_banks_hold_the_largest_layer_of_each_host_array():
+    """moe.PrefillStage sizes each bank array by the largest layer's array: with layers of NVFP4 experts (values and
+    scales) and layers of Q8_0 experts (larger blocks, a 16-byte placeholder), as in unsloth's Inkling 2 UD-Q4_K_XL,
+    a bank holds the Q8_0 blocks and the NVFP4 scales. With the probe's bank_arrays, probe_weights counts that sum
+    (per rank: the host experts' share of each array), not the largest layer's total."""
+    nvfp4 = {"down": 9 << 20, "down.scales": 1 << 20}
+    q8 = {"down": 17 << 20, "down.placeholder": 16 * 8}
+    layers = {"x": 0, "y": 0}
+    probe_dict = {"tp": 2, "vision": 0, "base": 0, "mtp": 0, "layer": {"x": 10 << 19, "y": (17 << 19) + 64},
+                  "experts": {"x": 10 << 19, "y": (17 << 19) + 64}, "experts_per_rank": 4, "count": layers,
+                  "kinds": ["x", "y"], "expert_scale": [1.0, 1.0], "other_scale": [1.0, 1.0]}
+    per_layer, _ = memory.probe_weights(probe_dict, 0.5, banks=True, pool=0)
+    plain, _ = memory.probe_weights(probe_dict, 0.5, banks=False, pool=0)
+    assert per_layer - plain == 2 * (((17 << 19) + 64) * 2 // 4)
+    arrays, _ = memory.probe_weights({**probe_dict, "bank_arrays": {"0": nvfp4, "1": q8}}, 0.5, pool=0)
+    assert arrays - plain == 2 * int(((17 << 20) + (1 << 20) + 16 * 8) * 2 / 8)
+
+
 @pytest.mark.model
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_probe_scales_to_the_whole_shard(flash_next_path):

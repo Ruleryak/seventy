@@ -155,3 +155,62 @@ def test_gguf_experts_of_any_type_stay_in_their_blocks(gate_up, down, scaled):
         x = torch.from_numpy(rng.standard_normal((t, hidden)).astype(np.float32))
         got, want = moe(x.cuda().half()).float().cpu(), ref(x)
         torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
+
+
+def test_the_offload_rule_takes_the_types_of_the_gguf_kernels():
+    """Every GGUF type that families.inkling2.gguf_expert_offloads moves to host memory, other than NVFP4 (an NVFP4
+    stack), is a type of the GGUF kernels (kernels.GGUF_TYPE_IDS): the loader keeps those experts in their blocks.
+    Float types stay on the GPU."""
+    from seventy.families.inkling2 import gguf_expert_offloads
+    from seventy.ops import kernels
+
+    moved = [kind for kind in gguf.BLOCKS if gguf_expert_offloads(kind)]
+    assert set(gguf.BLOCKS) - set(moved) == {"F32", "F16", "BF16"}
+    assert all(kind in kernels.GGUF_TYPE_IDS for kind in moved if kind != "NVFP4")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind", sorted(gguf.BLOCKS))
+def test_the_loader_offloads_what_the_estimate_offloads(kind):
+    """For each GGUF type that seventy reads, an Inkling 2 MoE layer on the GPU can keep its experts in host memory
+    (Inkling2MoE.offloadable) exactly when the memory estimate before a start moves them
+    (families.inkling2.gguf_expert_offloads, gguf_gpu_expert_layers): the engine's check before the load and the
+    load agree."""
+    from seventy.families.inkling2 import gguf_expert_offloads
+
+    rng = np.random.default_rng(6)
+    hidden = width = 256
+    cfg = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, route_scale=8.0, gate_softcap=4.0,
+                          up_softcap=25.0, moe_intermediate_size=width)
+    router = torch.from_numpy(rng.standard_normal((EXPERTS, hidden)).astype(np.float32)) * 0.1
+    bias = torch.zeros(EXPERTS)
+    experts = {}
+    for which, (k, n) in (("gate_up", (hidden, 2 * width)), ("down", (width, hidden))):
+        per, size = gguf.BLOCKS[kind]
+        rows = EXPERTS * n
+        if kind in ("F32", "F16", "BF16"):
+            data = np.zeros((rows, k * size), dtype=np.uint8)
+        elif kind == "NVFP4":
+            data = _nvfp4(rng, rows, k)
+            experts[f"{which}_scale"] = gguf.Tensor(name=f"{which}.scale", dims=(EXPERTS,), type="F32",
+                                                    data=np.ones(EXPERTS, np.float32).view(np.uint8).reshape(-1, 4))
+        else:
+            data = _blocks(rng, kind, rows, k)
+        experts[which] = gguf.Tensor(name=which, dims=(k, n, EXPERTS), type=kind, data=data)
+    moe = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
+    assert moe.offloadable == gguf_expert_offloads(kind)
+
+
+def test_the_memory_model_pads_the_rows_that_the_loader_pads():
+    """memory.GGUF_PLANES are the types that the GPU keeps in planes (kernels.GGUF_PLANAR), and memory.gguf_stack_bytes
+    is the size of kernels.gguf_planar's output for them (rows padded to 16 bytes), of the stored blocks otherwise."""
+    from seventy import memory
+    from seventy.ops import kernels
+
+    assert set(memory.GGUF_PLANES) == set(kernels.GGUF_PLANAR)
+    rng = np.random.default_rng(7)
+    for kind in ("Q8_0", "Q2_0", "IQ4_NL", "Q5_0", "Q4_K"):
+        k = 1152 if gguf.BLOCKS[kind][0] <= 64 else 1280
+        rows = _blocks(rng, kind, 2 * 24, k).reshape(2, 24, -1)
+        stored = kernels.gguf_planar(torch.from_numpy(rows), kind) if kind in kernels.GGUF_PLANAR else rows
+        assert memory.gguf_stack_bytes(kind, (k, 24, 2)) == stored.nbytes, kind

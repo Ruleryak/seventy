@@ -1060,7 +1060,8 @@ class Inkling2MoE:
     @property
     def offloadable(self) -> bool:
         """Whether --expert-offload can keep a share of this layer's experts in host memory: each projection is an
-        NVFP4 stack (packed, or repacked for seventy_moe_mma) or GGUF blocks on the exact GGUF kernels (self.gguf)."""
+        NVFP4 stack (packed, or repacked for seventy_moe_mma) or GGUF blocks (self.gguf: the types of
+        families.inkling2.gguf_expert_offloads, the rule of the memory estimate too)."""
         return all(which in self.gguf or getattr(stack, "packed", None) is not None or stack.gemm is not None
                    for which, stack in (("gate_up", self.gate_up), ("down", self.down)))
 
@@ -1138,6 +1139,7 @@ class Inkling2MoE:
         import numpy as np
 
         from .. import gguf
+        from ..families.inkling2 import gguf_expert_offloads
         from ..ops import kernels
 
         cuda = self.device.type == "cuda" and dtype == torch.float16
@@ -1164,7 +1166,7 @@ class Inkling2MoE:
                     self.interleaved = True
                 out.append(ExpertStack(packed=to_device(packed, device), scales=to_device(scales, device),
                                        alpha=to_device(alpha, device)))
-            elif cuda and not keep_dense and t.type not in ("F32", "F16", "BF16") and t.type in kernels.GGUF_TYPE_IDS:
+            elif cuda and not keep_dense and gguf_expert_offloads(t.type):
                 w = to_device(torch.from_numpy(np.ascontiguousarray(rows)), device)
                 kind = t.type
                 exact = kernels.gguf_gemv_fits(kind, k)

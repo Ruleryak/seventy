@@ -194,14 +194,22 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy: {e}", file=sys.stderr)
         return 1
     passes = args.loop_passes or (loop_default_passes(loop_adapter) if loop_adapter else 1)
+    loop = (loop_adapter, passes) if loop_adapter and passes > 1 else None
     try:
-        cfg = load_config(model, yarn_factor=args.yarn_factor,
-                          loop=(loop_adapter, passes) if loop_adapter and passes > 1 else None)
-        reasons = kernel_problems(cfg)
+        cfg = load_config(model, yarn_factor=args.yarn_factor)
+        reasons = []
+        if loop is not None:
+            try:
+                cfg = load_config(model, yarn_factor=args.yarn_factor, loop=loop)
+            except UnsupportedModel:
+                raise
+            except (OSError, ValueError, KeyError) as e:
+                reasons = [f"the loop adapter {args.loop_adapter}: {e}"]
+        reasons = reasons or kernel_problems(cfg)
     except UnsupportedModel as e:
         reasons = e.reasons
     except (OSError, ValueError, KeyError) as e:
-        reasons = [f"the loop adapter {args.loop_adapter}: {e}"]
+        reasons = [f"{model}: {e}"]
     if reasons:
         print("seventy cannot serve this model:\n" + "\n".join(f"  - {r}" for r in reasons))
         return 1
