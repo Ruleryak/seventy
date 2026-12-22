@@ -60,7 +60,7 @@ def _engine_runs(gpus: int, path: str, draft: str | None, queue) -> None:
     os.environ["SEVENTY_SPEC_PLAIN"] = "0"
     _, prompt, _ = prompt_encoder(path)
     prompts = [prompt([{"role": "user", "content": t}], None, {}, False)[0] for t in TEXTS]
-    eng = Engine(EngineConfig(model=str(path), max_num_seqs=4, max_model_len=4096, tensor_parallel=gpus,
+    eng = Engine(EngineConfig(model=str(path), max_num_seqs=2, max_model_len=4096, tensor_parallel=gpus,
                               prefix_cache=False, host_cache_gib=0.0, gpu_memory_utilization=0.9,
                               draft_model=draft, vision=False))
     try:

@@ -384,6 +384,10 @@ The planner and the engine use one memory model. Per GPU:
   takes 19.2 GiB per GPU, not the 17.1 GiB of its files, because its hyper-connections, router, indexer and MTP
   layer are on every GPU, its attention keeps the query weights in FP16, and the checkpoint compresses the
   NVFP4 scales of its experts.
+- Drafter: a DFlash2 or DSpark drafter takes `memory.drafter_gpu_bytes` on each GPU, not its file size: its
+  projections in FP8 (the key and value projections twice), its codebooks or Markov head in FP16, its first context
+  rings, and an FP8 copy of the target's head rows when the target keeps its head in FP16 (Inkling 2 Mini's DFlash2:
+  1.17 GB on one GPU for a 0.99 GB file).
 - Per-request state: the states and windowed caches of the family's cache layout (for example the Gated DeltaNet or
   Gated DeltaProduct state and the convolution state of each linear-attention layer, or Inkling's local KV rings),
   plus the drafter state. This is independent of context length.
@@ -404,7 +408,10 @@ The planner and the engine use one memory model. Per GPU:
 - Activations: the profile run at start (`engine.profile_prompts`) fills the largest prompt step that the scheduler
   can make: the prefill budget, or `--max-num-seqs` prompts of `--max-model-len` - 1 tokens when those take less.
   Each profile prompt fits the context. The vision tower runs on the family's probe images. The peak is the
-  activation reserve (`--activation-reserve`).
+  activation reserve (`--activation-reserve`). Before a first start, `memory.activation_estimate` gives it: shared
+  terms, the family's buffers (`Family.activation_bytes`, for example the tiled GGUF expert kernel's pair buffers,
+  `memory.moe_gguf_pair_bytes`), or the family's model of its largest layer when that is more
+  (`Family.layer_peak_bytes`: Qwen4-Exp on one GPU peaks in a Gated DeltaNet layer).
 - Prefix-cache entries (`memory.prefix_entries`): by default 3 states per stream. With the host tier, the default
   goes down to 1 per stream when 3 per stream would take more than a tenth of the memory for the KV cache and the
   states. Without it, the default stays 3 per stream when they leave room for the smallest KV cache (1,024 tokens, or
@@ -467,9 +474,9 @@ The planner and the engine use one memory model. Per GPU:
   count comes from the GGUF file. From an MTP file, the loader uses only the layer; the drafter uses the main file's
   embedding and output head. The PLE table stays in its blocks in pinned host memory (`seventy_gguf_gather`).
 - YaRN (`seventy/rope.py`): rope parameters from the config, or `--yarn-factor`.
-- Experts in host memory: 8 GPU slots per layer and GPU (16 for Inkling 2 and MiniCPM5: `Family.expert_pool`;
-  `SEVENTY_EXPERT_POOL` sets it; for each run per token in layers that run more than once, `Family.expert_visits`)
-  take turns holding the experts in host memory. The plan kernel of
+- Experts in host memory: 8 GPU slots per layer and GPU (16 for Qwen, Inkling 2, MiniCPM5 and Mistral 5 Nano:
+  `Family.expert_pool`; `SEVENTY_EXPERT_POOL` sets it; for each run per token in layers that run more than once,
+  `Family.expert_visits`) take turns holding the experts in host memory. The plan kernel of
   each decode step gives such an expert the least recently used slot that the step does not use, and copies it in
   the same kernel (one block of 1,024 threads: 9.5 GB/s, 0.47 ms for an expert of Inkling 2 Mini; a copy over all
   SMs reaches 10.0 GB/s). The expert products read every expert through pointer tables; all

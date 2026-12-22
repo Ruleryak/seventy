@@ -148,9 +148,10 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger than
     the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take about
     the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the
-    output head of a model with tied embeddings. With offload, host memory holds the offloaded experts and the ones that
-    take turns in the GPU slots (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill
-    (moe.PrefillStage). An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
+    output head of a model with tied embeddings; a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
+    With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
+    (memory.expert_host_share), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). An MTP
+    drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -169,12 +170,14 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
                                f"experts in host memory (and the model's n-gram tables take {table / 2**30:.1f} GiB), "
                                f"but {free / 2**30:.1f} GiB is available; use a smaller share")
     drafter = bool(config.draft_model and config.draft_model != "mtp")
+    own = 0
     if drafter:
-        need += memory.checkpoint_bytes(config.draft_model)
+        head = memory.head_in_fp16(cfg, config.model, os.environ.get("SEVENTY_DENSE_Q8") == "1")
+        own = memory.drafter_gpu_bytes(memory.drafter_config(config.draft_model), cfg, len(devices), head)
     mtp_file = families.of(cfg).gguf_mtp_bytes(config.model) if config.draft_model == "mtp" else 0
     need += mtp_file
     drafter = drafter or mtp_file > 0
-    per_gpu = need // len(devices) + memory.tied_head_bytes(cfg, len(devices))
+    per_gpu = need // len(devices) + memory.tied_head_bytes(cfg, len(devices)) + own
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
     if per_gpu + memory.START_MINIMUM > total:
         offloadable = offload < 0.95 and memory.can_offload(cfg, config.model)

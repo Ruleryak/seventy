@@ -351,6 +351,11 @@ class NemoChonkFamily(Family):
     """The sampling of the model card."""
     prefill_banks = False
     """The latent MoE reads its offloaded experts from host memory in prefill too (no PrefillStage banks)."""
+    expert_pool = 16
+    """16 expert cache slots per layer and GPU (8 by default): top 10 of 512 experts. The official checkpoint on 3 GPUs,
+    decode at 1 / 4 / 8 streams with --expert-offload 0.25: 70.2 / 93.8 / 111.0 tok/s with 8 slots, 81.5 / 125.5 /
+    151.6 with 16; with 0.5: 46.8 / 57.7 / 66.6 and 55.4 / 67.4 / 76.5 (the same tokens and log probabilities). The
+    slots come out of the experts that stay on the GPU: the same GPU memory."""
     cpu_experts = True
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
@@ -541,8 +546,18 @@ class NemoChonkFamily(Family):
         """48 bytes per hidden value of each prompt row (the GDP, sparse-attention and MoE buffers of a prompt step,
         and the CUDA graphs beyond the shared quarter GiB): fitted to starts of the official checkpoint on 2, 3 and 4
         GPUs with and without MTP (prompt step of 8192 rows: 1.35 GiB, of which the shared terms of
-        memory.activation_estimate are 0.41 GiB; CUDA graphs 0.37 to 0.41 GiB)."""
-        return rows * cfg.text.hidden_size * 48
+        memory.activation_estimate are 0.41 GiB; CUDA graphs 0.37 to 0.41 GiB). On one GPU, ONE_GPU_GRAPHS more. A
+        GGUF build's dense layers (`-` in the layer pattern) run their up projection through Linear, then
+        clamped_relu2 in FP32: the FP16 product and two FP32 temporaries of the rank's dense_hidden columns
+        (10 bytes per value); the fit holds the MoE layer's pair buffers (the FP16 expert_hidden and FP32 latent
+        values of each of the experts_per_token pairs of a row), so the dense layer adds what it holds beyond them.
+        UD-IQ2_XXS on one GPU (est202 runs/udiq2-off25-tp1, 8192 rows): the prompt step peaks in a dense layer at
+        1.46 GiB (two FP32 temporaries of 384 MiB), and the official checkpoint's fused FP8 kernel has no such
+        temporaries (1.35 GiB on one GPU too)."""
+        fc = cfg.text.family_config
+        dense = rows * (-(-fc.dense_hidden // tp)) * 10 if gguf else 0
+        pairs = rows * fc.experts_per_token * (2 * fc.expert_hidden + 4 * fc.latent_dim)
+        return rows * cfg.text.hidden_size * 48 + max(0, dense - pairs) + (ONE_GPU_GRAPHS if tp == 1 else 0)
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
         """The sparse-attention selection workspace of decode and verify steps (model.nemochonk.select_workspace, one
@@ -575,6 +590,10 @@ class NemoChonkFamily(Family):
         return [("attention heads", cfg.text.num_heads), ("GDP heads", cfg.text.family_config.gdp_heads)]
 
 
+ONE_GPU_GRAPHS = 64 << 20
+"""The CUDA graphs of Mistral 5 Nano on one GPU beyond those on 2 to 4: starts on one GPU measured 0.463 GiB (official
+checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB (est202
+and loose202 runs)."""
 MTP_GGUF_GROWTH = 1.215
 """The MTP drafter of ggml-org's MXFP4 GGUF build takes 2.27 GB on one GPU (probe), its nextn block 1.87 GB in the
 count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter

@@ -376,6 +376,38 @@ def test_checkpoint_reads_a_separate_mtp_file(tmp_path, where):
     assert not any(n.startswith("model.") and "lm_head" in n for n in ckpt.names("mtp."))
 
 
+def test_the_estimate_counts_an_mtp_layer_inside_the_model_files_once(tmp_path):
+    """When the model files hold llama.cpp's nextn block (nextn_predict_layers, as unsloth's Qwen4-35B-A3B GGUF
+    builds do), gguf.GGUFCheckpoint loads it and leaves a separate MTP file unread: the qwen family counts that block
+    (in memory.checkpoint_bytes, and as gguf_mtp_layer_bytes, which plans without the MTP drafter leave out) and the
+    separate file as 0 (gguf_mtp_bytes). Hyper-connection weights count at two bytes a value in any type
+    (gguf_fp16_names: model.qwen4_exp.HyperConnection keeps them in FP16). Without the block inside, the separate
+    file counts."""
+    from seventy import memory
+    from seventy.families.qwen import FAMILY
+
+    h = 8
+    q8 = lambda rows, seed: random_blocks("Q8_0", rows, seed).tobytes()
+    meta = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 2, "qwen4exp.nextn_predict_layers": 1,
+            "split.count": 2}
+    _write_meta(tmp_path / "m-00001-of-00002.gguf", meta,
+                [("blk.0.ssm_norm.weight", (4,), "F32", np.ones(4, np.float32).tobytes()),
+                 ("blk.0.hc_attn_up.weight", (32, h), "Q8_0", q8(h, 1))])
+    inside = [("blk.1.ffn_gate_exps.weight", (32, h, 3), "Q8_0", q8(3 * h, 2)),
+              ("blk.1.hc_attn_up.weight", (32, h), "Q8_0", q8(h, 3))]
+    _write_meta(tmp_path / "m-00002-of-00002.gguf", {"split.count": 2}, inside)
+    separate = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 2, "qwen4exp.nextn_predict_layers": 1}
+    _write_meta(tmp_path / "mtp-m.gguf", separate, [("blk.1.ffn_gate_exps.weight", (32, h, 3), "Q8_0", q8(3 * h, 4))])
+    block = 3 * h * 34 + 2 * 32 * h
+    assert FAMILY.gguf_mtp_bytes(tmp_path) == 0 and FAMILY.gguf_mtp_layer_bytes(tmp_path) == block
+    assert memory.checkpoint_bytes(tmp_path) == 4 * 2 + 2 * 32 * h + block
+    assert memory.gguf_gpu_bytes([("blk.0.hc_attn_up.weight", (32, h), "Q8_0")])[0] == h * 34
+    (tmp_path / "m-00002-of-00002.gguf").unlink()
+    _write_meta(tmp_path / "m-00001-of-00002.gguf", {**meta, "split.count": 1, "qwen4exp.nextn_predict_layers": 0},
+                [("blk.0.ssm_norm.weight", (4,), "F32", np.ones(4, np.float32).tobytes())] * 101)
+    assert FAMILY.gguf_mtp_layer_bytes(tmp_path) == 0 and FAMILY.gguf_mtp_bytes(tmp_path) == 3 * h * 34
+
+
 def test_a_drafter_file_beside_the_model_is_not_a_model_file(tmp_path):
     """llama.cpp's repositories keep a DSpark drafter file (architecture dflash, for example
     dspark-Inkling-2-Mini-Q8_0.gguf) beside the model files. In a model folder it is not a model file, also when its
