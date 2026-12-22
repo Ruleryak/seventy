@@ -524,7 +524,8 @@ def test_inkling_gguf_experts_in_blocks_leave_the_gpu_and_fit_a_16_gb_gpu(cache,
         assert 0 <= banks - 2 * share * (sizes["gate_up"] + q8_rows + 2 * memory.BANK_PLACEHOLDER * 128) < 1 << 20
         total, host = memory.offload_split(folder, cfg, 1, offload)
         assert host == int((routed + 12 * (q8_rows - sizes["Q8_0"])) * share) > 0
-        assert total == (memory.checkpoint_bytes(folder) - int(routed * offload) + banks
+        moved = int(routed * round(cfg.text.num_experts * offload) / cfg.text.num_experts)
+        assert total == (memory.checkpoint_bytes(folder) - moved + banks
                          + memory.loop_pool_bytes(folder, cfg, 1, offload))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=V100_16))
     monkeypatch.setattr(memory, "available_host_memory", lambda: 64 << 30)
