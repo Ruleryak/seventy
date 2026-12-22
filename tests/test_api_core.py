@@ -128,6 +128,44 @@ def test_engine_client_start_failure_cleans_up_sockets(monkeypatch, tmp_path_fac
     asyncio.run(run())
 
 
+def _aborts(*args) -> None:
+    """An engine process that ends by a fatal signal before it sends its first message."""
+    os.abort()
+
+
+def test_engine_client_start_names_the_signal_of_an_engine_that_ends_early(monkeypatch, tmp_path_factory):
+    """An engine process that ends by a signal before "ready" gives an error with the signal name, not EOFError."""
+    import torch.multiprocessing as tmp
+
+    short_dir = _short_ipc_dir(tmp_path_factory, "s70a", "seventy-0123456789ab-out")
+    monkeypatch.setenv("SEVENTY_IPC_DIR", str(short_dir))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    orig_get_context = tmp.get_context
+
+    def aborting_context(method):
+        ctx = orig_get_context(method)
+
+        class AbortingCtx:
+            Pipe = staticmethod(ctx.Pipe)
+
+            @staticmethod
+            def Process(*args, **kwargs):
+                return ctx.Process(target=_aborts, name=kwargs.get("name"), args=kwargs.get("args", ()))
+
+        return AbortingCtx()
+
+    monkeypatch.setattr(tmp, "get_context", aborting_context)
+
+    async def run():
+        client = core.EngineClient(EngineConfig(model="unused", device="cpu"))
+        with pytest.raises(RuntimeError, match=r"stopped before it was ready \(signal SIGABRT\)"):
+            await client.start()
+        assert client.process is None and client.ctx is None
+        assert list(short_dir.iterdir()) == []
+
+    asyncio.run(run())
+
+
 def test_engine_client_spawn_failure_preserves_error_and_allows_repeat_shutdown(monkeypatch, tmp_path_factory):
     """Spawn failure must preserve original OSError, clean bound sockets, and leave repeat shutdown idempotent."""
     import torch.multiprocessing as tmp

@@ -113,6 +113,27 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
         print("seventy: engine stopped", flush=True)
 
 
+def _first_message(conn, proc) -> tuple:
+    """The first message of the engine process: ("ready", info) or ("error", text). An engine process that ends
+    before it sends one (a fatal signal, os._exit, a killed process) closes the pipe; the error then gives how the
+    process ended, as an exit code or a signal name."""
+    import signal
+
+    try:
+        return conn.recv()
+    except EOFError:
+        proc.join(30)
+        code = proc.exitcode
+        if code is None:
+            how = "it closed its pipe and still runs"
+        elif code < 0:
+            how = f"signal {signal.Signals(-code).name}" if -code in signal.valid_signals() else f"signal {-code}"
+        else:
+            how = f"exit code {code}"
+        raise RuntimeError(f"the engine process stopped before it was ready ({how}); the lines before this one show "
+                           "the last stage that it reached") from None
+
+
 def _exit_after(seconds: float, code: int) -> None:
     """End this process if it still runs after `seconds`: after a failed step the workers may wait in a collective
     that never completes, and the shutdown would wait for them. The workers and the API process end when this
@@ -231,7 +252,7 @@ class EngineClient:
             child.close()
             child = None
             loop = asyncio.get_running_loop()
-            kind, payload = await loop.run_in_executor(None, parent.recv)
+            kind, payload = await loop.run_in_executor(None, _first_message, parent, proc)
             if kind != "ready":
                 raise RuntimeError(f"the engine failed to start:\n{payload}")
             self.info = payload
