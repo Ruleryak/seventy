@@ -198,7 +198,7 @@ Make the model folder (`./flash-next-gguf/IQ3_XXS`, about 81 GB):
 
    ```bash
    ~/seventy-env/bin/hf download nvidia/Qwen3.8-Flash-Next-FP4-Local config.json generation_config.json \
-     tokenizer.json tokenizer_config.json vocab.json merges.txt chat_template.jinja preprocessor_config.json \
+     tokenizer.json tokenizer_config.json chat_template.jinja preprocessor_config.json \
      video_preprocessor_config.json --local-dir ./flash-next-gguf/IQ3_XXS
    ```
 
@@ -226,9 +226,11 @@ You can run each download again: `hf download` skips the files that it has. The 
 
 ## Mistral 5 Nano
 
-Mistral 5 Nano needs 3 GPUs of 32 GB, or 2 with a quarter of its experts in host memory (`--expert-offload 0.25`,
-slower decoding; see [Experts in host memory](#experts-in-host-memory)). 4 GPUs decode faster and have a larger KV
-cache. One GPU runs a GGUF build with its experts in host memory and the CPU computing them
+Mistral 5 Nano needs 3 GPUs of 32 GB, or fewer with part of its experts in host memory (`--expert-offload`, slower
+decoding; see [Experts in host memory](#experts-in-host-memory)). Tested: 2 GPUs with `--expert-offload 0.25`
+(Mistral's checkpoint, ggml-org's MXFP4 build); 1 GPU with `--expert-offload 0.8` (Mistral's checkpoint) or
+`--expert-offload 0.25` (unsloth's UD-IQ2_XXS, which also runs on 2 GPUs without it). 4 GPUs decode faster and have a
+larger KV cache. On one GPU, the CPU can also compute the experts in host memory of a GGUF build
 ([The CPU computes the experts in host memory](#the-cpu-computes-the-experts-in-host-memory)). The start and request
 commands are in [Run Mistral 5 Nano](../README.md#run-mistral-5-nano).
 
@@ -248,9 +250,11 @@ commands are in [Run Mistral 5 Nano](../README.md#run-mistral-5-nano).
   memory to the KV cache. Image sizes and limits: [Images](ADVANCED.md#images).
 
 `--dense-q8` keeps the FP16 weights in Q8_0 blocks: the Gated DeltaProduct and latent projections and the output
-head (the router stays FP16). This uses 0.9 GiB less memory per GPU on 3 GPUs, which goes to the KV cache. Over
-716 tokens of real text, the mean KL divergence of the next-token distribution is 0.002 nats per token, and 97 % of
-the most likely tokens stay the same. For Mistral 5 Nano, it is a memory option, not a speed option: with MTP, the
+head (the router stays FP16). This uses 0.9 GiB less memory per GPU on 3 GPUs, which goes to the KV cache. On
+3 GPUs, over two prompts (the first 420 tokens of an earlier DESIGN.md of seventy and the first 296 tokens of
+`seventy/split.py`), the KL divergence from the FP16 model's next-token distribution (all logits of each prompt
+position) has a mean of 0.0019 and 0.0020 nats per token (at most 0.032), and the most likely token stays the same
+at 97.4 % and 97.0 % of the positions. For Mistral 5 Nano, it is a memory option, not a speed option: with MTP, the
 drafts are accepted less often (43 % instead of 48 %), so the speed stays the same (4 GPUs, one stream: 217 tokens
 per second with it, 219 without it).
 
@@ -411,7 +415,8 @@ reads the first model file of the folder. Without the vision projector file, the
 
 Inkling 2 Mini runs on 1 to 4 GPUs of 32 GB. The start and request commands are in
 [Run Inkling 2 Mini](../README.md#run-inkling-2-mini). Its vision tower takes 0.64 GB; `--no-vision` gives this memory
-to the KV cache. Images are tested on 1, 2 and 4 GPUs, with and without the DFlash2 drafter. Image sizes and limits: [Images](ADVANCED.md#images).
+to the KV cache. Images are tested on 1, 2, 3 and 4 GPUs, with and without the DFlash2 drafter. Image sizes and
+limits: [Images](ADVANCED.md#images).
 
 ### DFlash2 or DSpark
 
@@ -454,8 +459,11 @@ The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V
 | 4 | none | 93.8 | 283.3 | 454.4 |
 | 4 | DFlash2 | 154.8 | 287.7 | 451.7 |
 
-Accepted tokens per verify step (with the bonus token) on GSM8K questions and a code prompt, one stream: DFlash2
-4.13, DSpark (7 drafts) 2.66.
+Tokens per verify step (with the bonus token), one GPU, one stream, temperature 1, up to 1,024 tokens per reply:
+DFlash2 4.13, DSpark (7 drafts) 2.66. The four prompts: three questions of the GSM8K test set (Janet's ducks, Josh's
+house, James's sprints), each with "Please reason step by step, and put your final answer within \boxed{}.", and a
+request for a Python function `has_close_elements(numbers: list[float], threshold: float) -> bool` (a HumanEval
+task).
 
 ### The GGUF model of Inkling 2 Mini without the panel
 
@@ -481,7 +489,7 @@ Make the model folder (`./inkling-gguf`, 18.3 GB):
 
    ```bash
    ~/seventy-env/bin/hf download thinkingmachines/Inkling-2-Mini config.json generation_config.json \
-     chat_template.jinja tokenizer.json tokenizer_config.json special_tokens_map.json --local-dir ./inkling-gguf
+     chat_template.jinja tokenizer.json tokenizer_config.json --local-dir ./inkling-gguf
    ```
 
 3. Start the engine on one GPU with the DFlash2 drafter:
@@ -539,14 +547,14 @@ same drafts, accepted drafts and steps on each of 6 greedy chat requests (GGUF Q
 
    ```bash
    ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json special_tokens_map.json chat_template.jinja --local-dir ./minicpm5-q4km
+     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-q4km
    ```
 
    For Q8_0:
 
    ```bash
    ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json special_tokens_map.json chat_template.jinja --local-dir ./minicpm5-q8
+     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-q8
    ```
 
 3. Start the engine on one GPU with the DSpark drafter. For Q4_K_M:
@@ -581,7 +589,7 @@ MiniCPM5-2B Q8_0 with its DSpark drafter:
 
    ```bash
    ~/seventy-env/bin/hf download openbmb/MiniCPM5-2B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json special_tokens_map.json chat_template.jinja --local-dir ./minicpm5-2b-q8
+     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-2b-q8
    ```
 
 3. Start the engine:
@@ -602,7 +610,7 @@ MiniCPM5-1B Q8_0 without a drafter:
 
    ```bash
    ~/seventy-env/bin/hf download openbmb/MiniCPM5-1B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json special_tokens_map.json chat_template.jinja --local-dir ./minicpm5-1b-q8
+     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-1b-q8
    ```
 
 3. Start the engine:

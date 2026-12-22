@@ -66,9 +66,9 @@ GPUs: the number of 32 GB GPUs, unless the row names another size.
 | Qwen3.8 Flash-Next | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | NVFP4; text, images, videos | 4, or 3 with `--expert-offload 0.25` | the MTP layer |
 | Qwen3.8 Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (IQ3_XXS) | GGUF | 3 or 4 | the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` |
 | Qwen3.8 Flash-Next Coder | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` (IQ1_M) | GGUF, 256 of the 512 experts of each layer | 1 to 4 (1 GPU: 1 or 2 streams, `--prefill-budget 2048`, `--expert-offload 0.1` and `--max-image-pixels 4194304`, or `--no-vision` and `--expert-offload 0.05`) | the MTP layer of `ggml-org/Qwen3.8-Flash-Next-GGUF` |
-| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: MXFP4 experts, the rest BF16; text, images | text: 3 or 4, or 2 with `--expert-offload 0.25`; images: 3 or 4 | the MTP layer |
-| Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: MXFP4 experts, the rest Q8_0; with the vision projector (Q8_0) | 3 or 4 | the MTP file of the repository |
-| Mistral 5 Nano | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (UD-Q3_K_XL, UD-IQ2_XXS) | GGUF: experts MXFP4, K-quants or i-quants (a type per layer); with the vision projector (BF16) | UD-Q3_K_XL: 3, or 2 with `--expert-offload 0.3`; UD-IQ2_XXS: 2, 3 or 4 | the MTP file of the repository |
+| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: MXFP4 experts, the rest BF16; text, images | text: 3 or 4, 2 with `--expert-offload 0.25`, or 1 with `--expert-offload 0.8`; images: 3 or 4 | the MTP layer |
+| Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: MXFP4 experts, the rest Q8_0; with the vision projector (Q8_0) | 3 or 4, or 2 with `--expert-offload 0.25` | the MTP file of the repository |
+| Mistral 5 Nano | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (UD-Q3_K_XL, UD-IQ2_XXS) | GGUF: experts MXFP4, K-quants or i-quants (a type per layer); with the vision projector (BF16) | UD-Q3_K_XL: 3, 2 with `--expert-offload 0.3`, or 1 with `--expert-offload 0.55`; UD-IQ2_XXS: 2, 3 or 4, or 1 with `--expert-offload 0.25` | the MTP file of the repository |
 | Mistral 5 Nano | `AtomicChat/NemoChonk-Nano-95B-A7B-GGUF` (Q3_K_M), `antirez/mistral-5-nano-gguf` (Q8_0-IQ2_XXS-Q2_K) | GGUF: K-quants (AtomicChat), DwarfStar's `mistral5` layout with IQ2_XXS and Q2_K experts (antirez); images with a BF16 vision projector | 3 | ggml-org's MTP file (AtomicChat), the MTP layer in the file (antirez) |
 | Mistral 5 Nano | `foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF` (MXFP4_MOE), `grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF` (IQ3_M), `detectivevoke/Mistral-5-Nano-Concise-GGUF` (IQ1_M, a fine-tune) | GGUF: experts MXFP4, IQ3_S or IQ1_M; images with a vision projector (grokked-it's own, else ggml-org's or unsloth's) | 3 | the MTP layer in the file |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | NVFP4 (ModelOpt); text, images | 1 to 4 | `incoai/Inkling-2-Mini-DFlash2`, or the DSpark drafter of the checkpoint (`mtp.safetensors`) |
@@ -291,11 +291,11 @@ Dense model `QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4`, with the DFlash2 drafter.
 
 </details>
 
-**Mistral 5 Nano**: the speed charts of this model come after the release of seventy 2.0.0.
+**Mistral 5 Nano**: the speed charts of this model come in a later update of this page.
 
-**Inkling 2 Mini**: the speed charts of this model come after the release of seventy 2.0.0.
+**Inkling 2 Mini**: the speed charts of this model come in a later update of this page.
 
-**MiniCPM5-15B-A2.5B**: the speed charts of this model come after the release of seventy 2.0.0.
+**MiniCPM5-15B-A2.5B**: the speed charts of this model come in a later update of this page.
 
 - A stream is one request. With 4 streams, 4 requests run at the same time.
 - In the decode tests, the prompt is in the prefix cache. Thus the decode tests measure only the generation of tokens.
@@ -385,7 +385,8 @@ In the panel:
    - Qwen3.6-35B-A3B: one 32 GB GPU, or two 16 GB GPUs without the vision tower or with 2 streams.
    - Qwen4-35B-A3B: one 32 GB GPU, and 21 GB of free host memory (NVFP4) or 12 GB (UD-Q4_K_XL GGUF).
    - Qwen3.8 Flash-Next: four 32 GB GPUs (its Coder release: one).
-   - Mistral 5 Nano: three or four 32 GB GPUs.
+   - Mistral 5 Nano: three or four 32 GB GPUs, or one or two with part of the experts in host memory (see
+     [Mistral 5 Nano](docs/MOE.md#mistral-5-nano)).
    - Inkling 2 Mini: one 32 GB GPU. Two to four GPUs are faster.
    - MiniCPM5-15B-A2.5B: two 32 GB GPUs (BF16), or one GPU (GGUF Q4_K_M).
 
