@@ -232,9 +232,12 @@ __global__ void full_vocab_pick_kernel(int64_t *pick, int64_t *owner_out, const 
       ends[s] = acc;
     }
     const float target = u_residual[b * k1 + n] * acc;
-    int owner = 0;
-    for (int s = 0; s < size; ++s) owner += ends[s] <= target ? 1 : 0;
-    owner_out[b] = min(owner, size - 1);
+    int owner = 0, last_rank = 0;
+    for (int s = 0; s < size; ++s) {
+      owner += ends[s] <= target ? 1 : 0;
+      if (per[s] > 0.0f) last_rank = s;
+    }
+    owner_out[b] = min(owner, last_rank);
     target_sh = fmaxf(target - (ends[rank] - per[rank]), 0.0f);
     use_sh = use;
   }

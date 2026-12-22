@@ -61,3 +61,32 @@ def test_draw_keeps_the_distribution_and_skips_masked_tokens():
     counts = torch.bincount(tokens, minlength=v).float() / trials
     assert counts[::7].sum() == 0
     assert (counts - torch.softmax(logits, dim=-1)).abs().max() < 0.01
+
+
+def test_a_uniform_number_at_the_top_picks_a_kept_token():
+    """The cumulative sum of the kept probabilities can end below 1 in FP32; a uniform number above that end (u = 1,
+    the bound of the uniform numbers) picks the last kept token, not a token after it (sample_top: a token outside
+    top_k, or one that a grammar mask refuses)."""
+    from seventy.engine.sampling import sample_top
+
+    g = torch.Generator().manual_seed(6)
+    b, v = 256, 500
+    logits = torch.randn(b, v, generator=g) * 2
+    logits[:, ::3] = float("-inf")
+    top_k = torch.randint(2, 21, (b,), generator=g).float()
+    settings = torch.stack([torch.full((b,), 0.8), top_k, torch.ones(b), torch.zeros(b), torch.ones(b)])
+    tokens, _ = sample_top(logits, settings, whole_vocab=False)
+    for i in range(b):
+        kept = torch.topk(logits[i], int(top_k[i])).indices
+        assert int(tokens[i]) in kept.tolist() and logits[i, tokens[i]] > float("-inf"), i
+
+
+def test_draw_at_the_top_takes_the_last_token_with_probability(monkeypatch):
+    """draw with u = 1 (the bound of the uniform numbers): the last token with probability, not a masked token after
+    it."""
+    from seventy.engine import sampling
+
+    logits = torch.full((40,), float("-inf"))
+    logits[[3, 9, 17]] = torch.tensor([0.5, 1.5, -0.25])
+    monkeypatch.setattr(sampling.torch, "rand", lambda *a, **k: torch.tensor(1.0))
+    assert sampling.draw(logits, None) == 17

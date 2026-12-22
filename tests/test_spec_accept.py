@@ -190,3 +190,47 @@ def test_spec_accept_kernel_takes_steps_without_drafts(sampled):
     n1, new1 = kernels.spec_accept(*(a.cuda() for a in args))
     assert torch.equal(n1.cpu(), n0) and not n0.any()
     assert torch.equal(new1.cpu(), new0)
+
+
+def _kept_at_top(n, new, idx, temp, top_k):
+    """Whether each sampled row's new token (at its accepted count n) is one of its top_k candidates."""
+    out = []
+    for i in range(n.shape[0]):
+        if temp[i] > 0:
+            m = int(n[i])
+            out.append(int(new[i, m]) in idx[i, m, : int(top_k[i])].tolist())
+    return out
+
+
+def test_device_accept_at_the_top_picks_a_kept_token():
+    """u_residual = 1 (the bound of the uniform numbers), where the FP32 cumulative sum of the weights can end below
+    it: the new token is the last candidate with weight, never a candidate after it (outside top_k, or masked)."""
+    from seventy.engine.spec import device_accept_top
+
+    g = torch.Generator().manual_seed(21)
+    args = list(_random_batch(g, 300, 7, 500, 16, True))
+    args[6][:] = 0.9
+    args[7].clamp_(max=40)
+    args[8][:] = 1.0
+    args[9][:] = 0.0
+    args[11] = torch.ones_like(args[11])
+    n, new = device_accept_top(*args[:12])
+    assert all(_kept_at_top(n, new, args[2], args[6], args[7]))
+
+
+@pytest.mark.gpu
+def test_spec_accept_kernel_at_the_top_picks_a_kept_token():
+    """The kernel with u_residual = 1: as test_device_accept_at_the_top_picks_a_kept_token."""
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(22)
+    args = list(_random_batch(g, 300, 7, 500, 16, True))
+    args[6][:] = 0.9
+    args[7].clamp_(max=40)
+    args[8][:] = 1.0
+    args[9][:] = 0.0
+    args[11] = torch.ones_like(args[11])
+    args[12][:] = -1
+    args[13][:] = 8
+    n, new = kernels.spec_accept(*(a.cuda() for a in args))
+    assert all(_kept_at_top(n.cpu(), new.cpu(), args[2], args[6], args[7]))

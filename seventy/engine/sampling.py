@@ -226,7 +226,8 @@ def sample_top(logits: torch.Tensor, settings: torch.Tensor,
     keep[:, 0] = True
     probs = probs * keep
     cdf = torch.cumsum(probs / probs.sum(-1, keepdim=True), -1)
-    pick = (cdf < u[:, None]).sum(-1).clamp(max=k - 1)
+    last = torch.where(probs > 0, ranks, torch.zeros_like(ranks)).amax(-1)
+    pick = torch.minimum((cdf < u[:, None]).sum(-1), last)
     return torch.where(temp > 0, idx.gather(1, pick[:, None])[:, 0], logits.argmax(-1)), exact
 
 
@@ -237,7 +238,8 @@ def draw(logits: torch.Tensor, generator: torch.Generator | None) -> int:
     cdf = torch.cumsum(torch.softmax(logits.float(), dim=-1), dim=-1)
     u = float(torch.rand((), generator=generator))
     target = torch.full((1,), u, dtype=cdf.dtype, device=cdf.device) * cdf[-1:]
-    return int(torch.searchsorted(cdf, target, right=True).clamp(max=cdf.numel() - 1))
+    last = torch.searchsorted(cdf, cdf[-1:])
+    return int(torch.minimum(torch.searchsorted(cdf, target, right=True), last))
 
 
 def greedy_ids(logits: torch.Tensor) -> torch.Tensor:
