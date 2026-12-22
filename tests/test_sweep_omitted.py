@@ -67,7 +67,7 @@ def _argv(monkeypatch, out: Path, contexts: str, streams: str = "1,4,8"):
 def test_every_cell_left_out_is_listed_and_the_sweep_exits_non_zero(tmp_path, monkeypatch):
     sweep = _load("sweep")
     info = {"kv_tokens": 300_000, "max_model_len": 120_000, "max_num_seqs": 6, "tensor_parallel": 4,
-            "model_name": "stub"}
+            "model_name": "stub", "version": "9.9.8"}
     _stub(sweep, monkeypatch, info, apart={2000})
     out = tmp_path / "r.json"
     _argv(monkeypatch, out, "2000,32000,100000,200000")
@@ -85,6 +85,7 @@ def test_every_cell_left_out_is_listed_and_the_sweep_exits_non_zero(tmp_path, mo
     assert left[(200000, None)]["charts"] == ["total", "stream", "prefill"]
     assert all(o["note"] for o in r["omitted"])
     assert r["method"] == sweep.METHOD and r["token_count"].startswith("exact")
+    assert r["setup"]["server_version"] == "9.9.8"
 
 
 def test_a_complete_sweep_exits_zero(tmp_path, monkeypatch):
@@ -135,3 +136,13 @@ def test_old_results_files_with_sentences_are_charted_too():
                              "against 1.95M tokens), so that cell is not measured."])
     assert "Not measured: 8 streams at 256K" in report.chart("total", run, None, "light", 880, 380, True)
     assert "| 256,000 | 8 | not measured | not measured |" in report.readme_block(run)
+
+
+def test_a_chart_names_the_build_that_was_measured():
+    report = _load("report")
+    carried = dict(RUN, release="1.10.0", name="1.10.0", measured_with="1.9.5")
+    assert "seventy 1.10.0 measured with 1.9.5" in report.chart("total", carried, None, "light", 880, 380, True)
+    swept = dict(RUN, setup=dict(RUN["setup"], server_version="9.9.8"))
+    assert "seventy 9.9.9 measured with 9.9.8" in report.chart("total", swept, None, "light", 880, 380, True)
+    same = dict(RUN, setup=dict(RUN["setup"], server_version="9.9.9"))
+    assert "measured with" not in report.chart("total", same, None, "light", 880, 380, True)

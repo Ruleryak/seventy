@@ -165,6 +165,14 @@ def drafter_label(setup: dict) -> str:
     return f"{kind} drafter" if kind else f"drafter {drafter.rsplit('/', 1)[-1]}"
 
 
+def measured_build(run: dict) -> str:
+    """The build that the numbers come from when it is not the release of the file: measured_with (a results file
+    carried to a later release) or setup.server_version (the server's /info version, recorded by bench/sweep.py), else
+    ""."""
+    built = run.get("measured_with") or run.get("setup", {}).get("server_version") or ""
+    return built if built and built != run["release"] else ""
+
+
 def run_label(run: dict) -> str:
     """The words after the release in a chart: the note (else the model and its drafter), the GPU count and the
     power limit, each only once."""
@@ -338,7 +346,8 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
     row_end = left + sum(24 + 7.4 * len(n) + 18 for n in names)
     wrap = bool(lighter) and bool(names) and row_end + 24 + 7.4 * len(lighter) > width - right
     label = run_label(run)
-    name = f"seventy {run['name']}" + (f" ({label})" if label else "")
+    built = measured_build(run)
+    name = f"seventy {run['name']}" + (f" measured with {built}" if built else "") + (f" ({label})" if label else "")
     aria = f"{model(run).name}: {CHARTS[kind][0]}"
     stacked = titled and (left - 34) + 10.6 * len(CHARTS[kind][0]) + 24 + 7.0 * len(name) > width - right
     top = (104 if titled else 44) + (20 if wrap else 0) + (22 if stacked else 0)
@@ -702,6 +711,7 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
               "the text)",
            2: "measured with bench/sweep.py before 1.9.3 (two unseeded runs of 512 tokens at temperature 0.6)"}.get(
         method(run), "measured with an earlier sweep (method 1: total is the sum of the per-stream rates)")
+    built = f" (the numbers of {html.escape(measured_build(run))})" if measured_build(run) else ""
     if history:
         compare = (f"Lighter lines in the charts are {html.escape(prev['name'])}. Changes and best values compare "
                    f"only with releases measured the same way ({len(history)} earlier).")
@@ -709,7 +719,7 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
         compare = "No earlier release was measured the same way, so there is nothing to compare with yet."
     return f"""<div class="run" data-id="{slug(run)}"{'' if latest else ' hidden'}>
 <section class="band head"><h1>{title}</h1>
-<p class="setup">Release {html.escape(run['release'])}{note}, {how}, on {html.escape(run['date'][:10])} on
+<p class="setup">Release {html.escape(run['release'])}{note}{built}, {how}, on {html.escape(run['date'][:10])} on
 {html.escape(s.get('gpus', ''))}{f" at a power limit of {html.escape(s['power_limit'])}" if s.get('power_limit') else ''}
 with tensor parallel {s.get('tensor_parallel', '')}:
 {html.escape(s.get('model', ''))}, drafter {html.escape(s.get('drafter', 'none'))}, {html.escape(s.get('kv_cache', ''))}

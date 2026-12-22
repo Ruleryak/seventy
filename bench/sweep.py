@@ -363,6 +363,7 @@ def main() -> None:
                 "gpus": args.gpus or gpus(),
                 "power_limit": args.power_limit or power_limit(),
                 "tensor_parallel": info.get("tensor_parallel"),
+                "server_version": info.get("version", ""),
                 "model": info.get("model_name") or Path(info.get("model", model)).name,
                 "drafter": draft,
                 "kv_cache": info.get("kv_dtype", ""),
