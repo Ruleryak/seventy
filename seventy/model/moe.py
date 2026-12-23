@@ -828,6 +828,8 @@ class MoE:
                 self.cache.count_prefill(ids, self.e0)
             m = max(1, int(local))
             bank = self.stage.acquire(self, ids) if self.stage is not None else None
+            if bank is None and self.disk_layer is not None:
+                self.disk_tier.stage(self.disk_layer, ids, None)
             gp = self.gguf_ptrs
             ptrs = ((self.stage_ptrs[bank][0][0], self.stage_ptrs[bank][0][1], self.stage_ptrs[bank][1][0])
                     if bank is not None else (gp.get("gate"), gp.get("up"), gp.get("down")))
