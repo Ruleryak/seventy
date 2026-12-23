@@ -228,6 +228,28 @@ def test_dense_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k
             assert torch.equal(one, seg[j : j + 1]), f"seg row {j}"
 
 
+@pytest.mark.parametrize("m", [2, 9, 16, 33, 64])
+@pytest.mark.parametrize("n,k", [(3072, 3072), (12288, 3072), (3072, 12288), (96, 640)])
+def test_fp8_block_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
+    """With kernels.ROW_INVARIANT, each row of fp8_block_gemm (and of a group launch) gets the same bits alone and in
+    a call of up to 64 rows (Mistral 5 Nano's FP8 shapes); without it, 9 or more rows take other warps, k splits or
+    the staged kernel."""
+    from seventy.ops import kernels, latent_moe
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    fw = _fp8_weight(n, k, n + 3 * k)
+    x = torch.randn(m, k, generator=_gen(m + n)).half().cuda()
+    full = latent_moe.fp8_block_gemm(x, fw, out_fp32=True)
+    half = latent_moe.fp8_block_gemm(x, fw, act=1, clamp=4.0)
+    for j in range(m):
+        assert torch.equal(latent_moe.fp8_block_gemm(x[j : j + 1], fw, out_fp32=True), full[j : j + 1]), f"row {j}"
+        assert torch.equal(latent_moe.fp8_block_gemm(x[j : j + 1], fw, act=1, clamp=4.0), half[j : j + 1]), j
+    if latent_moe.fp8_block_group_warps(m, [fw]) is not None:
+        assert torch.equal(latent_moe.fp8_block_gemm_group([(x, fw, True, 0, 0.0)])[0], full)
+    ref = x.double() @ fw.dequantize().double().T
+    assert (full.double() - ref).abs().max().item() <= 1e-5 * ref.abs().max().item()
+
+
 @pytest.mark.parametrize("m", [2, 17, 24, 40, 64])
 @pytest.mark.parametrize("n,k", [(12288, 5120), (5120, 17408), (34816, 5120)])
 def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
