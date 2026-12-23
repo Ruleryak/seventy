@@ -170,3 +170,38 @@ def test_gguf_decode_runs_in_a_cuda_graph(kinds):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
+
+
+@pytest.mark.parametrize("kinds", [("IQ2_XXS", "IQ3_S"), ("Q4_K", "Q6_K"), ("IQ4_XS", "Q8_0"), ("Q4_0", "Q4_0")])
+def test_int8_products_take_the_decode_steps(monkeypatch, kinds):
+    """--gguf-int8 (moe.GGUF_INT8) on the latent MoE: both projections stay in their GGUF rows (the int8 products read
+    the blocks as stored). Decode steps run on the int8 products: within 3e-2 of the reference's largest value (the
+    bound of the int8 kernel tests in test_gguf.py) and not the exact output (the Q8_1 rounding of the activations
+    shows). Prefill steps keep the exact products (tiles and rows give the same bits). Also in a CUDA graph."""
+    t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 18)
+    exact = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
+    monkeypatch.setattr(moe, "GGUF_INT8", True)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
+    assert layer.gguf_int8 and not exact.gguf_int8
+    assert [kind for _, kind, _ in layer.gguf.values()] == list(kinds)
+    for tokens in (1, 7, 100):
+        r, f = (x.cuda() for x in _inputs(tokens, 9))
+        got = layer(r, f)
+        if tokens <= lm.SMALL_TOKENS:
+            _close(got, _reference(t, ckpt, r.cpu(), f.cpu()), rel=3e-2)
+            assert not torch.equal(got, exact(r, f))
+        else:
+            assert torch.equal(got, exact(r, f))
+    r, f = (x.cuda() for x in _inputs(8, 8))
+    eager = layer(r, f)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        layer(r, f)
+    torch.cuda.current_stream().wait_stream(s)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = layer(r, f)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager)

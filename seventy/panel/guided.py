@@ -31,6 +31,11 @@ SLOT_KEYS = {
     "think": ("thinking", "reasoning_effort", "thinking_budget"),
 }
 """The settings that each slot of the sentence decides (the other settings keep the model's defaults)."""
+GGUF_INT8_FAMILIES: tuple[str, ...] = ()
+"""Families (details["family"]) whose GGUF models decode faster with --gguf-int8 than with the exact products: the
+only GGUF models for which "speed" turns it on. Not Mistral 5 Nano (expert products 4 to 161 % slower at every token
+count from 1 to 64, on one V100, IQ2_XXS to Q8_0) nor Inkling 2 (gate and up 10 to 102 % slower for IQ2_XXS, IQ3_S,
+Q4_K and Q6_K; faster only for IQ4_XS gate and up and 32-value down blocks)."""
 
 
 def _settings(model: str, gpus: list[int], values: dict) -> Settings:
@@ -69,15 +74,17 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
     memory), the share of experts in host memory that the GPU count needs (planner.offload_share, the rule of the
     Models page's rows, with the fewest streams of the use; the 8-bit GGUF products stay off with it, as the engine
     needs), the stream count of its use that leaves each stream enough room by the plan, the context and the reply
-    limit of many short jobs, the KV cache format, the 8-bit options of "speed" and the thinking of its choice. The
-    maximum context shrinks to what the KV cache holds when one full request does not fit."""
+    limit of many short jobs, the KV cache format, the 8-bit options of "speed" (--gguf-int8 for the GGUF models of
+    GGUF_INT8_FAMILIES only) and the thinking of its choice. The maximum context shrinks to what the KV cache holds
+    when one full request does not fit."""
     model, n = profile["model"], int(profile["gpus"])
     gpus = count_gpus(inv, n)
     use, priority = profile["use"], profile["priority"]
     gguf = details.get("weights") == "gguf"
     kv = "fp16" if priority == "exact" and "fp16" in (details.get("kv_dtypes") or ("int8", "fp16")) else "int8"
     out = {"model": model, "gpus": gpus, "draft_model": details.get("default_drafter"), "kv_cache_dtype": kv,
-           "dense_q8": priority == "fast" and not gguf, "gguf_int8": priority == "fast" and gguf,
+           "dense_q8": priority == "fast" and not gguf,
+           "gguf_int8": priority == "fast" and gguf and details.get("family") in GGUF_INT8_FAMILIES,
            "max_num_seqs": 2, "prefill_budget": DOCS_PREFILL if use == "docs" else 8192,
            "max_model_len": JOBS_CONTEXT if use == "jobs" else None,
            "max_tokens_default": JOBS_REPLY if use == "jobs" else None,
@@ -119,8 +126,9 @@ def choices(profile: dict, details: dict, inv: Inventory, profiles: Profiles | N
             probes: Probes | None = None) -> dict:
     """The profile's settings and plan, and for each slot every choice with its settings, its plan and blocked (the
     reason that the page shows instead of the choice's outcome, or None). A GPU count is blocked when the model's
-    layers do not split over it or its plan has no room; "exact" when the model takes only the INT8 KV cache; any
-    choice when its plan cannot start."""
+    layers do not split over it or its plan has no room; "exact" when the model takes only the INT8 KV cache; "fast"
+    for a GGUF model of a family outside GGUF_INT8_FAMILIES (it would set what "balanced" sets); any choice when its
+    plan cannot start."""
     gpu_total = len(inv.gpus)
     counts = [n for n in details.get("gpu_counts") or range(1, gpu_total + 1) if n <= gpu_total]
     out: dict = {"profile": dict(profile), "slots": {}}
@@ -138,6 +146,9 @@ def choices(profile: dict, details: dict, inv: Inventory, profiles: Profiles | N
                            if counts else "the model does not split over this count")
             if slot == "priority" and key == "exact" and "fp16" not in (details.get("kv_dtypes") or ("fp16",)):
                 blocked = f"{family} runs only with the INT8 KV cache"
+            if (slot == "priority" and key == "fast" and details.get("weights") == "gguf"
+                    and details.get("family") not in GGUF_INT8_FAMILIES):
+                blocked = f"the 8-bit GGUF products are not faster than the exact ones for {family}"
             if blocked:
                 rows.append({"key": key, "blocked": blocked})
                 continue

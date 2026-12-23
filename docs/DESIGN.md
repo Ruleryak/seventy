@@ -161,10 +161,11 @@ engine is stopped.
   Models page's row (`planner.offload_share`). One person chatting: 2 streams. Agents: the most of 8, 4 or 2 streams that leaves each one
   32,768 tokens. Many short jobs: the most of 32, 16, 8 or 4 streams with 8,192 tokens each, a 32,768-token context
   and an 8,192-token reply limit. Long documents: 16,384 prompt tokens per step. Exactness: the FP16 KV cache (when
-  the family takes it); a balance: the INT8 KV cache; speed: also `--dense-q8` (`--gguf-int8` for GGUF). Thinking:
-  quick (off, or the lowest effort above none), normal (the model's default with a 16,384-token thinking budget) or
-  deep (the highest effort, no budget). The context shrinks to what the KV cache holds when one full request does not
-  fit. A choice that the plan or the model's checks refuse shows why.
+  the family takes it); a balance: the INT8 KV cache; speed: also `--dense-q8` (for GGUF models `--gguf-int8`, only for
+  the families where it measures faster, `guided.GGUF_INT8_FAMILIES`). Thinking: quick (off, or the lowest effort above
+  none), normal (the model's default with a 16,384-token thinking budget) or deep (the highest effort, no budget). The
+  context shrinks to what the KV cache holds when one full request does not fit. A choice that the plan or the model's
+  checks refuse shows why.
 - Start page, Advanced: the Guided profile in one line and the overrides as chips; every engine option in seven
   sections (Model and drafter, GPUs and memory, Conversations, Thinking, Sampling, Images and video, Access; the last
   four closed at first). A setting that Guided sets has a link back to Guided; a value that differs from Guided is an

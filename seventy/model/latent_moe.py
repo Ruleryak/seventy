@@ -333,6 +333,7 @@ class LatentMoE(moe.MoE):
         self.cache = None
         self.gguf = None
         self.gguf_float = False
+        self.gguf_int8 = False
         self.e0, self.e1 = balanced(spec.experts, par.size, par.rank)
         self.c0, self.c1 = par.span(spec.latent, MLP_ALIGN)
         router = ckpt.tensor(f"{p}.gate.weight").float()
@@ -382,7 +383,8 @@ class LatentMoE(moe.MoE):
         [experts, rows, bytes per row], type, values per row). On the exact kernel the K-quants load as 32-row tiles,
         the i-quants as 8-row tiles (kernels.GGUF_IQ_TILED; not in a layer whose experts the CPU computes, which reads
         the GGUF rows as stored) and the types of kernels.GGUF_PLANAR as planes (as the Qwen GGUF experts,
-        moe.MoE._load_gguf); with offload,
+        moe.MoE._load_gguf); with moe.GGUF_INT8 and no offload (gguf_int8: both projections of types of
+        moe.gguf_int8_takes) the blocks stay as stored, for the int8 products of decode steps; with offload,
         the experts that moe.MoE._offload_gguf does not keep in the GPU bank go to pinned host memory. On the CPU the
         blocks stay in host memory for the reference. A projection of a float type (gguf.FLOAT_TYPES) holds FP16
         values [experts, rows, values per row] on the GPU instead (gguf_float: kernels.moe_gemm in decode steps,
@@ -409,7 +411,9 @@ class LatentMoE(moe.MoE):
             self.gguf_exact = False
             return
         self.gguf_exact = all(kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf.values())
-        if self.gguf_exact:
+        self.gguf_int8 = (moe.GGUF_INT8 and not offload and not self.gguf_float
+                          and all(moe.gguf_int8_takes(kind, k) for _, kind, k in self.gguf.values()))
+        if self.gguf_exact and not self.gguf_int8:
             cpu_store = self.cpu_mode and self._cpu_layout(raws)
             for proj, (w, kind, k) in list(self.gguf.items()):
                 if (kind in kernels.GGUF_EXPERT_TILED and not (cpu_store and kind in kernels.GGUF_IQ_TILED)
@@ -692,7 +696,8 @@ class LatentMoE(moe.MoE):
 
     def _gguf_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """_expert_pairs with GGUF experts: up to SMALL_TOKENS tokens on the exact GGUF kernel with the plan of 8
-        pairs per slot (kernels.gguf_gemv; else the FP32 GGUF kernel, kernels.gguf_moe), more on the tiled kernel with
+        pairs per slot (kernels.gguf_gemv; with gguf_int8 the int8 products, moe.gguf_int8_products; else the FP32
+        GGUF kernel, kernels.gguf_moe), more on the tiled kernel with
         slots of 64 pairs in plan order (kernels.gguf_moe_gemm; else one expert at a time, dequantized to FP16, on
         cuBLAS). relu2_clamp runs on the FP16 hidden rows between the products. With float experts (gguf_float) the
         plan has kernels.MOE_ROWS_PER_SLOT pairs per slot for kernels.moe_gemm (_gguf_moe)."""
@@ -714,7 +719,11 @@ class LatentMoE(moe.MoE):
             lat = self.latent(r)
             a = torch.empty(t * k, w1.shape[1], dtype=torch.float16, device=r.device)
             y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
-            if self.gguf_exact:
+            if self.gguf_int8:
+                moe.gguf_int8_products(lat, w1, kind1, k1, a, plan, row_div=k)
+                latent_moe.relu2_clamp(a, s.clamp, out=a)
+                moe.gguf_int8_products(a, w2, kind2, k2, y, plan, pair_weight=weights.reshape(-1))
+            elif self.gguf_exact:
                 kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
                 latent_moe.relu2_clamp(a, s.clamp, out=a)
                 kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=weights.reshape(-1), ptrs=gp.get("w2"))
