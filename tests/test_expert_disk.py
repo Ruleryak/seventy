@@ -235,3 +235,16 @@ def test_reads_ahead_fill_the_next_layer_cache_with_its_predicted_experts(tmp_pa
     st = tier.stats()
     assert st["ahead_used"] == 2 and st["misses"] == 3 and st["hits"] == 2
     tier.close()
+
+
+def test_reads_ahead_have_top_k_host_cache_slots_with_every_expert_on_disk(monkeypatch):
+    """slots: a layer with all offloaded experts on disk (share 1) has no host cache, so reads ahead would have no
+    place; with AHEAD it keeps top k slots (at most its offloaded experts), and a smaller share keeps its own count
+    when that is larger."""
+    tier = expert_disk.ExpertDisk(1.0, "cpu", threads=1)
+    assert tier.slots(10, 4) == 0
+    monkeypatch.setattr(expert_disk, "AHEAD", True)
+    assert tier.slots(10, 4) == 4 and tier.slots(3, 4) == 3 and tier.slots(10) == 0
+    tier.share = 0.2
+    assert tier.slots(10, 4) == 8
+    tier.close()

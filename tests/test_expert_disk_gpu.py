@@ -12,7 +12,7 @@ from seventy.ops import cpu_experts
 from seventy.parallel import Parallel
 
 from test_gguf import write_gguf
-from test_moe_host_tiles import CFG, HIDDEN, PREFIX, _Checkpoint
+from test_moe_host_tiles import CFG, HIDDEN, PREFIX, TOP_K, _Checkpoint
 
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")]
 
@@ -145,10 +145,17 @@ def test_the_split_router_and_plan_give_the_bits_of_one_launch(t):
         same_plan(plan, kernels.moe_plan(ids2, e0, e1, 8))
 
 
-def test_reads_ahead_keep_the_bits(tmp_path, monkeypatch):
+def _norm(y: torch.Tensor) -> torch.Tensor:
+    """The rows of a layer output scaled to the RMS of _x, as FP16 (the norm between two layers of a model)."""
+    y = y.float()
+    return (y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + 1e-6) * 0.02).half()
+
+
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+def test_reads_ahead_keep_the_bits(disk, tmp_path, monkeypatch):
     """With reads ahead (expert_disk.AHEAD), a decode step of a disk layer also reads the next disk layer's predicted
-    experts into its host cache: two chained disk layers still give the host layers' bits, eager and in prompt steps,
-    and some predicted experts are used."""
+    experts into its host cache (at least top k slots, also with all offloaded experts on disk): two chained disk
+    layers still give the host layers' bits, eager and in prompt steps, and some predicted experts are used."""
     from seventy.model import expert_disk
 
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
@@ -162,17 +169,19 @@ def test_reads_ahead_keep_the_bits(tmp_path, monkeypatch):
         ckpts.append(_FileCheckpoint(dict(zip(("gate", "up", "down"), kinds)), 21 + i, tmp_path / str(i)))
     monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
     host = [moe.MoE(CFG, c, PREFIX, Parallel(), torch.float16, "cuda", False) for c in ckpts]
-    monkeypatch.setattr(moe, "EXPERT_DISK", 0.5)
-    disk = [moe.MoE(CFG, c, PREFIX, Parallel(), torch.float16, "cuda", False) for c in ckpts]
-    moe.finish_disk_tiers(disk)
-    assert disk[0].disk_next is disk[1] and disk[1].disk_next is None
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    layers = [moe.MoE(CFG, c, PREFIX, Parallel(), torch.float16, "cuda", False) for c in ckpts]
+    moe.finish_disk_tiers(layers)
+    assert layers[0].disk_next is layers[1] and layers[1].disk_next is None
+    assert layers[1].disk_layer.slots >= TOP_K
     for step, t in enumerate([1, 2, 4, 1, 3, 150, 1, 2, 8, 1]):
         x = _x(t, 300 + step)
-        want = host[1](host[0](x).half())
-        got = disk[1](disk[0](x).half())
+        want = host[1](_norm(host[0](x)))
+        got = layers[1](_norm(layers[0](x)))
+        assert torch.isfinite(want).all(), (step, t)
         assert torch.equal(got, want), (step, t)
-    st = disk[0].disk_tier.stats()
-    disk[0].disk_tier.check()
+    st = layers[0].disk_tier.stats()
+    layers[0].disk_tier.check()
     assert st["ahead"] > 0 and st["ahead_used"] > 0
 
 

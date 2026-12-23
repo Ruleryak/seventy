@@ -1163,6 +1163,7 @@ class MoE:
         names = [name for pair in pairs for name in pair if name != "pad"] + ["pad"]
         disk = EXPERT_DISK > 0 and first.is_cuda
         cached = [e for e in prefer if e not in keep]
+        first_cached = cached[: disk_tier(first.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
         arrays = {}
         for name in names:
             w = self.gguf[name][0] if name != "pad" else placeholder
@@ -1171,8 +1172,7 @@ class MoE:
                 bank[: len(resident)] = w[torch.tensor(resident, device=w.device)]
             if disk:
                 host = None
-                arrays[name] = w[torch.tensor(cached[: disk_tier(w.device, self.par.rank).slots(len(off))] or [0],
-                                              device=w.device)].cpu()
+                arrays[name] = w[torch.tensor(first_cached or [0], device=w.device)].cpu()
             else:
                 host = pinned.empty((len(off), *w.shape[1:]))
                 host.copy_(w[torch.tensor(off, device=w.device)].cpu())
@@ -1478,7 +1478,7 @@ class MoE:
             descs.append(desc)
             shapes.append(tuple(banks[name].shape[1:]))
         hi = [host_index.get(e, -1) for e in range(local)]
-        slots = tier.slots(len(host_index))
+        slots = tier.slots(len(host_index), self.top_k)
         initial = [(e, [arrays[name][i] for name in names]) for i, e in enumerate(cached[:slots])]
         self.disk_tier = tier
         self.disk_pending = (names, ptrs, cached, pool)

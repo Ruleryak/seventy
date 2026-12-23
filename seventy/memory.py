@@ -1252,6 +1252,10 @@ def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
     return bool(cfg.text.is_moe and families.of(cfg).expert_offload)
 
 
+EXPERT_DISK_AHEAD = os.environ.get("SEVENTY_EXPERT_DISK_AHEAD", "0") == "1"
+"""Reads ahead of the expert disk tier (model/expert_disk.py AHEAD): each disk layer keeps at least top k experts in
+its host cache."""
+
 EXPERT_DISK_THREADS = int(os.environ.get("SEVENTY_EXPERT_DISK_THREADS", "8"))
 """Reads in parallel of the expert disk tier per rank (model/expert_disk.py; a disk reads faster with several
 requests in flight), each with a read buffer of one expert array."""
@@ -1299,6 +1303,8 @@ def expert_disk_split(path: str | Path, cfg: ModelConfig, tp: int, offload: floa
     per_gpu = max(1, cfg.text.num_experts // tp)
     off = round(per_gpu * hshare)
     kept = (off - round(off * share)) / off if off else 0.0
+    if EXPERT_DISK_AHEAD and off:
+        kept = max(kept, min(off, cfg.text.experts_per_token) / off)
     largest: dict[str, int] = {}
     for (_, array), nbytes in _bank_arrays(path, cfg).items():
         largest[array] = max(largest.get(array, 0), nbytes)

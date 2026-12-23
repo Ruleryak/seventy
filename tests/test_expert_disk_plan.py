@@ -48,6 +48,24 @@ def test_the_memory_model_keeps_the_disk_share_in_the_model_files(minicpm5_q4km)
     assert memory.expert_disk_split(folder, cfg, 1, 0.5, 1.0)[0] < host / 8
 
 
+def test_reads_ahead_keep_top_k_experts_per_layer_in_host_memory(minicpm5_q4km, monkeypatch):
+    """With reads ahead (memory.EXPERT_DISK_AHEAD) each layer keeps at least top k experts in its host cache, also
+    at share 1: expert_disk_split counts them in host memory, not in the files."""
+    from seventy import memory
+
+    folder, cfg = minicpm5_q4km
+    _, host = memory.offload_split(folder, cfg, 1, 0.5)
+    off = round(cfg.text.num_experts * memory.expert_host_share(cfg, 1, 0.5))
+    base = memory.expert_disk_split(folder, cfg, 1, 0.5, 1.0)
+    quarter = memory.expert_disk_split(folder, cfg, 1, 0.5, 0.25)
+    assert base[2] == host
+    monkeypatch.setattr(memory, "EXPERT_DISK_AHEAD", True)
+    ram, staging, in_files = memory.expert_disk_split(folder, cfg, 1, 0.5, 1.0)
+    kept = int(host * cfg.text.experts_per_token / off)
+    assert in_files == host - kept and ram == base[0] + kept and staging == base[1]
+    assert memory.expert_disk_split(folder, cfg, 1, 0.5, 0.25) == quarter
+
+
 def test_the_disk_tier_refusals(minicpm5_q4km, tmp_path):
     from seventy import memory
 

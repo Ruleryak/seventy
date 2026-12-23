@@ -35,9 +35,10 @@ DESC = 16
 THREADS = memory.EXPERT_DISK_THREADS
 """Reads in parallel (memory.EXPERT_DISK_THREADS)."""
 
-AHEAD = os.environ.get("SEVENTY_EXPERT_DISK_AHEAD", "0") == "1"
+AHEAD = memory.EXPERT_DISK_AHEAD
 """Decode steps also read the next disk layer's predicted experts (its router on this layer's input) into its host
-cache, in the same parallel batch as this layer's reads (more reads in flight; the replies do not change)."""
+cache, in the same parallel batch as this layer's reads (more reads in flight; the replies do not change). A layer
+then has at least top k host cache slots (slots), also with all of its offloaded experts on disk."""
 
 DIRECT = os.environ.get("SEVENTY_EXPERT_DISK_DIRECT", "1") != "0"
 """Read the model files with O_DIRECT (no page cache); 0: buffered reads that drop their pages after each read."""
@@ -154,9 +155,11 @@ class ExpertDisk:
             self.paths.append(path)
         return self.paths.index(path)
 
-    def slots(self, hosted: int) -> int:
-        """Host cache slots of a layer with `hosted` offloaded experts: the ones that the share does not move to disk."""
-        return hosted - int(round(hosted * self.share))
+    def slots(self, hosted: int, top_k: int = 0) -> int:
+        """Host cache slots of a layer with `hosted` offloaded experts: the ones that the share does not move to disk;
+        with AHEAD at least top_k (the reads ahead go into the host cache)."""
+        kept = hosted - int(round(hosted * self.share))
+        return max(kept, min(hosted, top_k)) if AHEAD else kept
 
     def add_layer(self, module, host_index: list[int], descs: list[list[int]], shapes: list[tuple],
                   cached: list[tuple[int, list[torch.Tensor]]]) -> _Layer:
@@ -166,7 +169,8 @@ class ExpertDisk:
         from ..ops import kernels
 
         hosted = sum(1 for h in host_index if h >= 0)
-        layer = _Layer(module, len(self.layers), list(host_index), descs, shapes, self.slots(hosted))
+        layer = _Layer(module, len(self.layers), list(host_index), descs, shapes,
+                       self.slots(hosted, getattr(module, "top_k", 0)))
         hi = (ctypes.c_int32 * len(host_index))(*host_index)
         desc = (ctypes.c_int64 * (4 * DESC))(*[v for d in descs for v in d])
         if kernels.lib().seventy_expert_disk_layer(self.handle, len(host_index), hi, desc, layer.slots) != layer.index:
