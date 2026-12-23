@@ -10,7 +10,7 @@ import os
 import pytest
 import torch
 import torch.multiprocessing as mp
-from conftest import from_ranks
+from conftest import from_ranks, start_check_outcome
 
 pytestmark = pytest.mark.gpu
 
@@ -125,19 +125,6 @@ def test_one_shot_and_two_shot_all_reduce(world):
     start_check_outcome(checks, world, distributed.peer_access(world))
     assert all(not e for e in results.values()), results
 
-
-def start_check_outcome(checks: dict, world: int, peer: bool) -> None:
-    """The result of a start check that failed (checks: rank -> "check: reason"): it fails on every rank or on none;
-    a skip only where these GPUs have no peer access (the kernels cannot run there; the engine uses NCCL); on GPUs
-    that report peer access (NVLink, or PCIe peer-to-peer) the failed check fails the test with its reason."""
-    if not checks:
-        return
-    assert len(checks) == world, checks
-    reason = checks[0][len("check: "):]
-    if not peer:
-        pytest.skip(f"these {world} GPUs have no peer access ({reason}); the engine uses NCCL here")
-    pytest.fail(f"the start check of the peer-to-peer all-reduce failed on every rank of {world} GPUs that report "
-                f"peer access: {reason}")
 
 
 def run_lone_rank(rank, world, port, queue):
