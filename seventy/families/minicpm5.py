@@ -9,11 +9,16 @@ The configuration follows transformers' MiniCPM5MoeConfig (Apache-2.0, models/mi
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from . import CacheLayout, ChatSetup, Family, KVSpec, LayerCache
 
 ARCHITECTURES = ("MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM")
+QUERY_PROJECTIONS = re.compile(r"(\.self_attn\.(q_proj|o_proj)\.weight|blk\.\d+\.attn_(q|output)\.weight)$")
+"""The names of the query and output projections of the attention layers, in safetensors and GGUF files."""
+KV_PROJECTIONS = re.compile(r"(\.self_attn\.(k_proj|v_proj)\.weight|blk\.\d+\.attn_(k|v)\.weight)$")
+"""The names of the key and value projections of the attention layers, in safetensors and GGUF files."""
 MODEL_TYPES = ("minicpm5_moe",)
 HEAD_DIMS = (128,)
 """The attention head sizes of the CUDA kernels for this family (csrc/attention_hd.cu)."""
@@ -217,6 +222,43 @@ class MiniCPM5Family(Family):
     def split_counts(self, cfg) -> list[tuple[str, int]]:
         """Attention heads."""
         return [("attention heads", cfg.text.num_heads)]
+
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+        """Family.weight_growth on the first GPU (rank 0, whose weights GET /info gives; the start overheads of
+        memory.start_overhead hold the other ranks' differences): each MoE layer's router [experts, hidden] and score
+        bias [experts] in FP32, whole on every GPU (model.minicpm5.SigmoidMoE._load_router; the files count them at
+        2 bytes a value: BF16, or GGUF F32 as memory.gguf_gpu_bytes counts it), and rank 0's part beyond an equal
+        share of the attention projections (split.head_split, narrowed: with 2 KV heads on 3 or 4 GPUs, rank 0 keeps
+        one KV head and 8 of the 32 query heads) and of the routed experts (split.balanced: 54 of 160 on 3 GPUs),
+        from the bytes of the files (QUERY_PROJECTIONS, KV_PROJECTIONS, memory.routed_expert_bytes; without a folder,
+        from the shapes at 2 bytes a value). MiniCPM5-15B BF16 starts of seventy 2.0.2 measured 16, 25, 40 and 44 MiB
+        more on the first GPU than the files' share on 1, 2, 3 and 4 GPUs."""
+        from ..split import balanced, head_split
+
+        t = cfg.text
+        moe = t.num_layers - len(t.family_config.dense_layers) if t.is_moe else 0
+        router = moe * (t.num_experts * t.hidden_size + t.num_experts)
+        out = 4 * router - 2 * router // tp
+        if tp == 1:
+            return out
+        split = head_split(t.num_heads, t.num_kv_heads, 0, tp).narrow()
+        heads, kv = split.heads[1] - split.heads[0], split.kv[1] - split.kv[0]
+        e0, e1 = balanced(t.num_experts, tp, 0) if t.is_moe else (0, 0)
+        if path is not None:
+            from ..memory import counted_bytes, routed_expert_bytes
+
+            q = counted_bytes(path, lambda name: QUERY_PROJECTIONS.search(name) is not None)
+            k = counted_bytes(path, lambda name: KV_PROJECTIONS.search(name) is not None)
+            experts = routed_expert_bytes(path) if t.is_moe else 0
+        else:
+            d, gate = t.head_dim, 2 if t.family_config.gated_attention else 1
+            q = 2 * t.num_layers * t.hidden_size * d * (gate + 1) * t.num_heads
+            k = 2 * t.num_layers * t.hidden_size * d * 2 * t.num_kv_heads
+            experts = 2 * moe * t.num_experts * 3 * t.hidden_size * t.moe_intermediate_size
+        out += int(q * heads / t.num_heads) - q // tp + int(k * kv / t.num_kv_heads) - k // tp
+        if t.is_moe:
+            out += int(experts * (e1 - e0) / t.num_experts) - experts // tp
+        return out
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
         """The expert buffers of a prompt step of a mixture-of-experts model with GGUF experts (0 for the dense

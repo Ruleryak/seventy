@@ -412,12 +412,16 @@ WEIGHT_STARTS = [
     (INKLING, "mtp", 1, 0.0, 24_533_090_304),
     (NANO, "mtp", 4, 0.0, 16_011_769_856), (NANO, None, 4, 0.0, 15_418_935_296),
     (NANO, "mtp", 3, 0.0, 21_290_451_968), (NANO, "mtp", 2, 0.25, 25_587_139_584),
+    (MINICPM5, None, 2, 0.0, 15_029_608_960), (MINICPM5, None, 3, 0.0, 10_044_661_760),
+    (MINICPM5, None, 4, 0.0, 7_547_475_968), (MINICPM5, DSPARK, 1, 0.0, 30_834_565_632),
+    (MINICPM5, DSPARK, 3, 0.0, 10_406_889_984),
 ]
 """Weights and drafter on the first GPU (GET /info: weights + drafter) of engine starts of seventy 2.0.2 on V100s
 with the default settings (vision on), by (model, drafter, GPUs, share of experts in host memory): Inkling 2 Mini's
 official build without a drafter on 1 to 4 GPUs, with incoai's DFlash2 drafter on 1 and 3 GPUs, with its own DSpark
 drafter (mtp.safetensors) on 1 GPU; Mistral 5 Nano's checkpoint with and without its MTP layer on 4 GPUs, with it
-on 3 GPUs and on 2 GPUs with a quarter of the experts in host memory."""
+on 3 GPUs and on 2 GPUs with a quarter of the experts in host memory; MiniCPM5-15B-A2.5B (BF16) on 2 to 4 GPUs, with
+openbmb's DSpark drafter on 1 and 3 GPUs."""
 
 
 GGUF_WEIGHT_STARTS = [
@@ -475,10 +479,11 @@ def test_the_weights_estimate_holds_what_every_gpu_keeps(repo, drafter, gpus, of
     down projections, the K/V heads and indexers of the sparse-attention layers, the vision tower's patch merger and
     adapter), the fullest GPU of an uneven split counts its larger share (on 3 GPUs: Inkling 2's 3 of 8 KV heads and
     43 of 128 experts, Nano's 171 of 512 experts and 6 of 16 attention heads, the vision towers' heads), and Inkling
-    2's DSpark drafter counts the Markov head that it folds at
-    load (0.10 GB). Before these terms the estimate was 0.44 to 0.70 GB low for Inkling 2 on 2 to 4 GPUs, 0.10 GB low
-    with its DSpark drafter and 0.10 to 0.24 GB low for Nano on 2 to 4 GPUs. The Nano starts kept their dense weights
-    in FP8 blocks (SEVENTY_NANO_FP8=1)."""
+    2's DSpark drafter counts the Markov head that it folds at load (0.10 GB); MiniCPM5 keeps its routers in FP32 on
+    every GPU, and its first GPU keeps one of the 2 KV heads, 8 of the 32 query heads and 54 of 160 experts on 3 GPUs.
+    Before these terms the estimate was 0.44 to 0.70 GB low for Inkling 2 on 2 to 4 GPUs, 0.10 GB low with its DSpark
+    drafter, 0.10 to 0.24 GB low for Nano on 2 to 4 GPUs and 16 to 44 MiB low for MiniCPM5 on 1 to 4 GPUs. The Nano
+    starts kept their dense weights in FP8 blocks (SEVENTY_NANO_FP8=1)."""
     monkeypatch.setenv("SEVENTY_NANO_FP8", "1")
     model = str(snapshot(repo))
     draft = drafter if drafter in (None, "mtp") else str(snapshot(drafter))
