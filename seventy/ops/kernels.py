@@ -824,6 +824,49 @@ def verify_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, 
     return out
 
 
+VERIFY_CANON = 40
+"""Most key ranges per row of the row-invariant attention (canon_attention): at one sequence, about as many blocks
+per KV head as the decode kernel takes at every context length."""
+_canon_groups: dict = {}
+
+
+def canon_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+                    block_tables: torch.Tensor, query_start_t: torch.Tensor, context_lens_t: torch.Tensor, tokens: int,
+                    scale: float, k_scale: torch.Tensor, v_scale: torch.Tensor) -> torch.Tensor:
+    """Gated causal attention [T, hq * 256] over INT8 caches for steps with `tokens` new tokens per sequence (decode
+    and verify steps, at most 64 rows per KV head) in the row-invariant mode (seventy_verify_attention_canon): a row
+    gets the same bits in a step of any number of rows and sequences. A sequence with more than 48 rows per KV head
+    runs its tokens in groups (rows of their own that share the sequence's block-table row)."""
+    t, hq, _ = q.shape
+    hkv, block_size = k_cache.shape[2], k_cache.shape[1]
+    seqs = context_lens_t.numel()
+    per = max(1, 48 // (hq // hkv))
+    query_start, context, table_rows, num, longest = query_start_t, context_lens_t, None, seqs, tokens
+    if tokens > per:
+        groups = -(-tokens // per)
+        key = (seqs, tokens, per, str(q.device))
+        fixed = _canon_groups.get(key)
+        if fixed is None:
+            starts = [b * tokens + j * per for b in range(seqs) for j in range(groups)] + [seqs * tokens]
+            fixed = _canon_groups[key] = (
+                torch.tensor(starts, dtype=torch.int32, device=q.device),
+                torch.tensor([j * per for j in range(groups)], dtype=torch.int32, device=q.device),
+                torch.tensor([b for b in range(seqs) for _ in range(groups)], dtype=torch.int32, device=q.device))
+        query_start, offsets, table_rows = fixed
+        context = (context_lens_t.view(seqs, 1) + offsets.view(1, groups)).reshape(-1).contiguous()
+        num, longest = seqs * groups, per
+    ws = torch.empty(t * hq * VERIFY_CANON * 258, dtype=torch.float32, device=q.device)
+    out = torch.empty(t, hq * 256, dtype=torch.float16, device=q.device)
+    code = lib().seventy_verify_attention_canon(
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        qkv.data_ptr(), qkv.shape[1], block_tables.data_ptr(), block_tables.shape[1],
+        table_rows.data_ptr() if table_rows is not None else None, query_start.data_ptr(), context.data_ptr(), num,
+        t, longest, block_size, hq, hkv, VERIFY_CANON, scale, ws.data_ptr(), ws.numel() * 4, _stream(q),
+    )
+    check("verify_attention_canon", code)
+    return out
+
+
 def flash_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
                     block_tables: torch.Tensor, query_start: list[int], query_start_t: torch.Tensor,
                     context_lens_t: torch.Tensor, scale: float, k_scale: torch.Tensor | None = None,

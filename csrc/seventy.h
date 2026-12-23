@@ -326,6 +326,21 @@ SEVENTY_API int seventy_verify_attention_hybrid(void *out, const void *q, const 
                                                 int64_t workspace_bytes, cudaStream_t stream);
 
 /*
+ * Row-invariant decode and verify attention over INT8 caches (head size 256) on the verify kernel's row-invariant mode
+ * (csrc/verify_int8.cu): each row's keys split into aligned ranges of its own (at most canon ranges per row), and a
+ * combine merges the row's ranges in order, so a row gets the same bits in a step of any number of rows and sequences.
+ * Sequence b (at most 48 rows per KV head) uses block-table row table_rows[b] (table_rows may be null: row b). The
+ * workspace holds tokens * hq * canon * 258 floats.
+ */
+SEVENTY_API int seventy_verify_attention_canon(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                               const float *k_scale, const float *v_scale, const void *qkv, int ld,
+                                               const int *block_tables, int table_width, const int *table_rows,
+                                               const int *query_start, const int *context_lens, int num_seqs,
+                                               int tokens, int max_query_len, int block_size, int hq, int hkv,
+                                               int canon, float scale, void *workspace, int64_t workspace_bytes,
+                                               cudaStream_t stream);
+
+/*
  * Prefill attention over the INT8 caches on the verify kernel (csrc/verify_int8.cu): the new tokens of each
  * sequence are cut into groups of at most max_group_tokens (with (hq / hkv) * max_group_tokens <= 48), and every
  * group runs as a verify sequence of its own. Group g owns token rows [group_start[g], group_start[g + 1]), sees

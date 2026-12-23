@@ -103,7 +103,11 @@ class AttentionLayer:
                                   step.kv_slots_t, cache.k[layer], cache.v[layer], self.heads, self.kv_heads, self.eps,
                                   ks, vs, rope_scale=self.rope_scale)
             n = step.max_query_len
-            if (kernels.VERIFY_SPLITD and ks is not None and step.num_seqs > 0
+            if (kernels.ROW_INVARIANT and ks is not None and step.num_seqs > 0
+                    and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 64):
+                o = kernels.canon_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
+                                            step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)
+            elif (kernels.VERIFY_SPLITD and ks is not None and step.num_seqs > 0
                     and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 48):
                 o = kernels.verify_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
                                              step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)

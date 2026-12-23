@@ -23,6 +23,8 @@ SIGNATURES = {
     "seventy_inkling_mix": (_I32, [_P, _I64, _I64, _P, _I64, _I64, _P, _P, _I64, _I32, _P, _P, _I32, _P, _I32, _I32,
                                    _I32, _F32, _F32, _P]),
     "seventy_inkling_rms": (_I32, [_P, _P, _P, _I64, _P, _P, _I32, _I32, _F32, _F32, _P]),
+    "seventy_verify_attention_canon": (_I32, [_P, _P, _P, _P, _P, _P, _P, _I32, _P, _I32, _P, _P, _P, _I32, _I32, _I32,
+                                              _I32, _I32, _I32, _I32, _F32, _P, _I64, _P]),
     "seventy_inkling_situ": (_I32, [_P, _P, _I64, _I32, _F32, _F32, _P]),
     "seventy_inkling_gate_prep": (_I32, [_P, _P, _I64, _I64, _P, _I64, _I64, _I32, _I32, _I32, _F32, _P]),
     "seventy_inkling_gate_out": (_I32, [_P, _I64, _I64, _P, _P, _I64, _I64, _P, _I64, _I64, _P, _I64, _I32, _I32,

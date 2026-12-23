@@ -26,6 +26,14 @@
  *     iteration earlier, so no load waits for a table lookup.
  * Precision: FP16 Q, K, V and P operands with FP32 accumulation and FP32 softmax statistics.
  *
+ * Row-invariant mode (canon > 0, seventy_verify_attention_canon): a row's keys split into aligned ranges of
+ * canon_tiles(n) 64-key tiles, n the row's own tile count, so at most canon ranges. Grid x: canon blocks of class 0
+ * (the ranges of the sequence's last row) and canon of class 1 (those of its first row, when they differ: the rows of
+ * a step cross a step of the ladder). A block writes the partial of its range for the rows of its class only, at index
+ * (range) of canon entries per row; seventy_verify_attention_canon's combine reads the row's own ranges in order. Each
+ * row's arithmetic (scores, softmax, P V) does not depend on the other rows of its 16-row tile, and tiles past a row's
+ * keys leave its state unchanged, so a row gets the same bits in a step of any number of rows and sequences.
+ *
  * Shared-memory layout: Q and P rows are XOR-swizzled (byte-offset bit 6 flips on rows with bit 3 set): an 8-lane
  * phase of a row_major A fragment load reads rows {0-3, 8-11} or {4-7, 12-15}, which a 16-byte-aligned stride maps
  * to the same banks without the swizzle.
@@ -113,13 +121,14 @@ __device__ __forceinline__ void ldg_f32_pred(float &r, const void *p, bool pred)
 
 __device__ __forceinline__ void bar_group(int id) { asm volatile("bar.sync %0, 128;" ::"r"(id) : "memory"); }
 
+
 __global__ void __launch_bounds__(kThreads, 1)
     verify_int8_kernel(float *__restrict__ partial_o, float *__restrict__ partial_ml, const half *__restrict__ q,
                        const int8_t *__restrict__ k_cache, const int8_t *__restrict__ v_cache,
                        const float *__restrict__ k_scale, const float *__restrict__ v_scale,
                        const int *__restrict__ block_tables, int table_width, const int *__restrict__ table_rows,
                        const int *__restrict__ query_start, const int *__restrict__ context_lens, int block_shift,
-                       int hq, int hkv, int splits, int min_split_keys, float qk_scale, int max_context) {
+                       int hq, int hkv, int splits, int min_split_keys, float qk_scale, int max_context, int canon) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
   Smem &s = *reinterpret_cast<Smem *>(smem_raw);
   const int split = blockIdx.x, b = gridDim.y - 1 - blockIdx.y, kh = blockIdx.z;
@@ -133,21 +142,48 @@ __global__ void __launch_bounds__(kThreads, 1)
   if (ctx > max_context) return;
   const int total = ctx + tokens;
   const int total_tiles = (total + kBN - 1) / kBN;
-  const int used = max(1, min(min(splits, total_tiles), (total + min_split_keys - 1) / min_split_keys));
-  auto pidx = [&](int r) {
-    return (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) * splits + split;
-  };
-  if (split >= used) {
-    for (int r = tid; r < rows; r += kThreads) {
-      partial_ml[pidx(r) * 2] = -FLT_MAX;
-      partial_ml[pidx(r) * 2 + 1] = 0.0f;
+  int tile0, ntiles, slot = split, stride = splits, cls = 0, level0 = 0;
+  if (canon > 0) {
+    stride = canon;
+    cls = split >= canon ? 1 : 0;
+    slot = split - cls * canon;
+    level0 = verify_canon_tiles(total_tiles, canon);
+    const int level1 = verify_canon_tiles((ctx + 1 + kBN - 1) / kBN, canon);
+    if (cls == 1 && level1 == level0) return;
+    int last_tiles = total_tiles;
+    if (cls == 1)
+      for (int j = 0; j < tokens; ++j) {
+        const int tj = (ctx + j + 1 + kBN - 1) / kBN;
+        if (verify_canon_tiles(tj, canon) == level1) last_tiles = tj;
+      }
+    const int level = cls ? level1 : level0;
+    if (slot * level >= last_tiles) return;
+    tile0 = slot * level;
+    ntiles = min(level, last_tiles - tile0);
+  } else {
+    const int used = max(1, min(min(splits, total_tiles), (total + min_split_keys - 1) / min_split_keys));
+    if (split >= used) {
+      for (int r = tid; r < rows; r += kThreads) {
+        const int64_t i = (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) * splits + split;
+        partial_ml[i * 2] = -FLT_MAX;
+        partial_ml[i * 2 + 1] = 0.0f;
+      }
+      return;
     }
-    return;
+    const int base_tiles = total_tiles / used;
+    const int extra = total_tiles - base_tiles * used;
+    tile0 = split * base_tiles + min(split, extra);
+    ntiles = base_tiles + (split < extra ? 1 : 0);
   }
-  const int base_tiles = total_tiles / used;
-  const int extra = total_tiles - base_tiles * used;
-  const int tile0 = split * base_tiles + min(split, extra);
-  const int ntiles = base_tiles + (split < extra ? 1 : 0);
+  auto pidx = [&](int r) {
+    return (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) * stride + slot;
+  };
+  auto writes = [&](int r) {
+    if (r >= rows) return false;
+    if (canon <= 0) return true;
+    const int tj = (ctx + r / group + 1 + kBN - 1) / kBN;
+    return (verify_canon_tiles(tj, canon) == level0 ? 0 : 1) == cls;
+  };
   const int row_tiles = (rows + 15) / 16;
 
   for (int idx = tid; idx < kRows * (kD / 8); idx += kThreads) {
@@ -392,12 +428,12 @@ __global__ void __launch_bounds__(kThreads, 1)
     for (int i = 0; i < 8; i += 2) {
       const int row = m * 16 + ar + ((i >> 1) & 1) * 2;
       const int col = warp * 16 + ac + ((i >> 2) & 1) * 4;
-      if (row < rows)
+      if (writes(row))
         *reinterpret_cast<float2 *>(partial_o + pidx(row) * kD + col) =
             make_float2(o[m].x[i] * kInv256, o[m].x[i + 1] * kInv256);
     }
   }
-  if (tid < rows) {
+  if (writes(tid)) {
     const float sm = s.row_sum[tid];
     partial_ml[pidx(tid) * 2] = sm > 0.f ? s.row_max[tid] : -FLT_MAX;
     partial_ml[pidx(tid) * 2 + 1] = sm;
@@ -415,16 +451,16 @@ int launch_verify_int8(float *partial_o, float *partial_ml, const half *q, const
                        const int8_t *v_cache, const float *k_scale, const float *v_scale, const int *block_tables,
                        int table_width, const int *table_rows, const int *query_start, const int *context_lens,
                        int num_seqs, int block_size, int hq, int hkv, int splits, int min_split_keys, float scale,
-                       cudaStream_t stream, int max_context) {
+                       cudaStream_t stream, int max_context, int canon) {
   cudaError_t e = cudaFuncSetAttribute(verify_int8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem));
   if (e == cudaSuccess)
     e = cudaFuncSetAttribute(verify_int8_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
   if (e != cudaSuccess) return static_cast<int>(e);
   int shift = 0;
   while ((1 << shift) < block_size) ++shift;
-  verify_int8_kernel<<<dim3(splits, num_seqs, hkv), kThreads, sizeof(Smem), stream>>>(
+  verify_int8_kernel<<<dim3(canon > 0 ? 2 * canon : splits, num_seqs, hkv), kThreads, sizeof(Smem), stream>>>(
       partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables, table_width, table_rows,
-      query_start, context_lens, shift, hq, hkv, splits, max(1, min_split_keys), scale, max_context);
+      query_start, context_lens, shift, hq, hkv, splits, max(1, min_split_keys), scale, max_context, canon);
   return launch_status();
 }
 
