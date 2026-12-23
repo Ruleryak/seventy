@@ -118,6 +118,37 @@ def test_block_scales_become_tile_step_scales():
     assert moe.fp8_tile_scales(fine, 64, 128) is None
 
 
+def _unpacked(f8: moe.Fp8Experts, e: int) -> torch.Tensor:
+    """Expert e's FP64 weight [n, k] as seventy_moe_fp8 reads it: the packed E4M3 values (lane l of a tile holds
+    column kernels._LANES[l]) times 2^-8 times the scale of their (tile, step) or of their row."""
+    tiles, steps = f8.n_padded // 32, f8.k // 64
+    v = f8.values[e].cpu().view(tiles, steps, 32, 64).view(torch.float8_e4m3fn).double() * 2.0**-8
+    w = torch.empty(f8.n_padded, f8.k, dtype=torch.float64)
+    cols = torch.tensor(kernels._LANES)
+    scales = f8.scales[e].cpu().double()
+    for t in range(tiles):
+        for st in range(steps):
+            block = v[t, st] * (scales[t * steps + st] if f8.scale_kind == 1 else 1.0)
+            w[t * 32 + cols, st * 64 : (st + 1) * 64] = block
+    if f8.scale_kind == 0:
+        w = w * scales[:, None]
+    return w[: f8.n]
+
+
+@pytest.mark.parametrize("kind", ["fp8-block", "fp8"])
+def test_the_packed_experts_are_the_checkpoint_weights(kind):
+    """The packed values and scales that seventy_moe_fp8 reads give each expert's checkpoint weight exactly (E4M3
+    value times its block or row scale), for the gate and up rows of one projection."""
+    ckpt = _Fp8Checkpoint(PREFIXES[:1], 21, kind)
+    p = PREFIXES[0]
+    f8 = moe.fp8_experts(ckpt, [[f"{p}.experts.{e}.gate_proj", f"{p}.experts.{e}.up_proj"] for e in range(EXPERTS)],
+                         "cpu")
+    for e in (0, 5, 15):
+        want = torch.cat((ckpt.linear_part(f"{p}.experts.{e}.gate_proj"),
+                          ckpt.linear_part(f"{p}.experts.{e}.up_proj"))).double()
+        assert torch.allclose(_unpacked(f8, e), want, rtol=1e-7, atol=0), e
+
+
 @pytest.mark.parametrize("kind", ["fp8-block", "fp8"])
 def test_the_cpu_layer_reads_fp8_experts_as_their_fp32_values(kind):
     """On the CPU the experts load as before (linear_part: FP32(e4m3) * scale)."""
