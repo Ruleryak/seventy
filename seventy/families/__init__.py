@@ -355,6 +355,12 @@ class Family:
         cpu_experts by default."""
         return self.cpu_experts
 
+    def gpu_path_expert_layers(self, path) -> frozenset[int]:
+        """The layers of an NVFP4 or MXFP4 safetensors checkpoint (memory.cpu_expert_quant) whose routed experts are
+        in another form, which the loader keeps on the GPU path with --expert-compute cpu (memory.cpu_expert_layers
+        leaves them out): none by default."""
+        return frozenset()
+
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
         (memory.routed_expert_bytes leaves them out): by default the layers of a GGUF folder with float experts

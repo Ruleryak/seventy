@@ -1215,14 +1215,17 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
     """The MoE layers of a checkpoint whose routed experts the CPU computes with --expert-compute cpu. A GGUF folder:
     from the headers of its model files (gguf.model_files), blk.N.*_exps weights, without the MTP layer (blocks from
     block_count less nextn_predict_layers, or MTP files). An NVFP4 checkpoint (cfg's quantization nvfp4 or modelopt):
-    every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles), and so for an MXFP4 checkpoint
-    (cpu_expert_quant). Empty for other checkpoints."""
+    every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles) less the layers whose experts are in
+    another form (families.Family.gpu_path_expert_layers: Inkling 2 Mini's MXFP8 layers), and so for an MXFP4
+    checkpoint (cpu_expert_quant). Empty for other checkpoints."""
     from .config import is_gguf_folder
 
     if not is_gguf_folder(path):
         if cfg is not None and cpu_expert_quant(cfg):
+            from . import families
+
             layers = _routed_layers(path)
-            return CpuExpertLayers(layers, layers, ())
+            return CpuExpertLayers(layers - families.of(cfg).gpu_path_expert_layers(path), layers, ())
         return CpuExpertLayers(frozenset(), frozenset(), ())
     from .gguf import header, model_files
 

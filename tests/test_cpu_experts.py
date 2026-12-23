@@ -595,3 +595,33 @@ def test_tensor_parallel_ranks_take_their_own_cores(tmp_path, monkeypatch):
     assert [cpu_experts._rank_part([3, 5], r, 4) for r in range(4)] == [[3], [3], [5], [5]]
     assert [cpu_experts._rank_part([3, 5], r, 3) for r in range(3)] == [[3], [3], [5]]
     assert cpu_experts.tensor_rank() == (0, 1)
+
+
+def test_the_mxfp8_layers_of_an_nvfp4_checkpoint_stay_on_the_gpu_path(tmp_path):
+    """Inkling 2 Mini's checkpoint has NVFP4 expert layers (w13_weight with w13_weight_amax) and MXFP8 expert layers
+    (no amax). With --expert-compute cpu the CPU computes the NVFP4 layers only (Inkling2MoE._cpu_nvfp4), so
+    memory.cpu_expert_layers leaves the MXFP8 layers out: the memory estimate (offload_split) must count them as GPU
+    path layers, with their GPU slots and host copies when --expert-offload moves them as FP16 stacks."""
+    import json
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+
+    tensors = {}
+    for layer in range(4):
+        p = f"model.layers.{layer}.mlp.experts."
+        tensors[p + "w13_weight"] = torch.zeros(2, 4, 8, dtype=torch.uint8)
+        tensors[p + "w2_weight"] = torch.zeros(2, 8, 4, dtype=torch.uint8)
+        if layer != 2:
+            tensors[p + "w13_weight_amax"] = torch.zeros(2)
+            tensors[p + "w2_weight_amax"] = torch.zeros(2)
+    shard = "model-00001-of-00001.safetensors"
+    save_file(tensors, tmp_path / shard)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {n: shard for n in tensors}}))
+    cfg = SimpleNamespace(text=SimpleNamespace(family="inkling2"), quant=SimpleNamespace(method="modelopt"))
+    got = memory.cpu_expert_layers(tmp_path, cfg)
+    assert got.moe == frozenset(range(4)) and got.cpu == frozenset({0, 1, 3})
+    qwen = SimpleNamespace(text=SimpleNamespace(family="qwen"), quant=SimpleNamespace(method="modelopt"))
+    assert memory.cpu_expert_layers(tmp_path, qwen).cpu == frozenset(range(4))

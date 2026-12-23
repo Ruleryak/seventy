@@ -411,6 +411,13 @@ class Inkling2Family(Family):
             layers.append(LayerCache(ic.cache_index(layer, p), (spec,), states))
         return CacheLayout(tuple(sorted(layers, key=lambda c: c.index)))
 
+    def gpu_path_expert_layers(self, path) -> frozenset[int]:
+        """The MXFP8 expert layers of a checkpoint (mxfp8_expert_layers): Inkling2MoE computes them on the GPU path
+        with --expert-compute cpu (the CPU reads NVFP4 stacks only, Inkling2MoE._cpu_nvfp4)."""
+        if path is None:
+            return frozenset()
+        return mxfp8_expert_layers(path)
+
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers whose experts stay on the GPUs with --expert-offload: in a checkpoint the MXFP8 layers
         (mxfp8_expert_layers, FP16 on the GPUs); in a GGUF folder the layers with an expert projection in a float
