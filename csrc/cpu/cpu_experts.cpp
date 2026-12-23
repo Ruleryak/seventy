@@ -26,9 +26,10 @@
  * differs from the GPU). The hidden values are rounded to FP16 as on the GPU. Squared ReLU: mode 0 (the GGUF kernels)
  * rounds the up product, applies the clamped squared ReLU in FP32 and rounds again; mode 1 (the NVFP4 kernels)
  * applies it to the FP32 product and rounds once; the clamp uses the GPU's formula (tanh_fast in csrc/common.cuh)
- * with the exact expf and division of the host. Gated forms: the gate and up products (times the expert's scale
- * factor, if any) are rounded to FP16, the activation runs in FP32 in the GPU's order of operations with the exp and
- * tanh of csrc/cpu/act_math.h (the GPU expert pool computes the same bits) and its result is rounded to FP16.
+ * with the exp and IEEE division of csrc/cpu/act_math.h (relu2_clamp), which the GPU expert pool compiles too.
+ * Gated forms: the gate and up products (times the expert's scale factor, if any) are rounded to FP16, the
+ * activation runs in FP32 in the GPU's order of operations with the exp and tanh of csrc/cpu/act_math.h (the GPU
+ * expert pool computes the same bits) and its result is rounded to FP16.
  *
  * Output: the weighted sum of each token's host picks (y [tokens][dim]), or each host pick's weighted output in the
  * row of its pair (y [tokens * k][dim], row t k + j for pick j of token t), so that the GPU adds them in the order of
@@ -363,21 +364,11 @@ void bind_both_nodes(void *p, size_t bytes) {
     if (mask) syscall(SYS_mbind, p, bytes, kMpolBind, &mask, 64, 0);
 }
 
-float tanh_gpu_formula(float u) {
-    const float a = fabsf(u);
-    const float u2 = u * u;
-    const float small = u * fmaf(u2, fmaf(u2, fmaf(u2, -0.053968254f, 0.133333333f), -0.333333333f), 1.0f);
-    const float big = 1.0f - 2.0f / (expf(2.0f * a) + 1.0f);
-    return a < 0.25f ? small : copysignf(big, u);
-}
-
 float round_half(float v) { return _cvtsh_ss(_cvtss_sh(v, _MM_FROUND_TO_NEAREST_INT)); }
 
 float hidden_value(float v, const Layer &L) {
     if (L.mode == 0) v = round_half(v);
-    const float c = L.clamp > 0.0f ? L.clamp * tanh_gpu_formula(v * L.inv_clamp) : v;
-    const float r = fmaxf(c, 0.0f);
-    return round_half(r * r);
+    return round_half(seventy_act::relu2_clamp(v, L.clamp, L.inv_clamp));
 }
 
 /* The FP16-rounded hidden value of a gated form from the gate and up products g and u (each times scale first),
@@ -904,6 +895,17 @@ __attribute__((visibility("default"))) void seventy_cpu_experts_gated_values(int
     L.gate_cap = gate_cap;
     L.up_cap = up_cap;
     for (int i = 0; i < n; i++) out[i] = _cvtss_sh(gated_value(g[i], u[i], scale[i], L), _MM_FROUND_TO_NEAREST_INT);
+}
+
+/* The FP16 bits of the hidden values of the latent MoE (hidden_value: clamp, mode) of n FP32 up products v (tests;
+   the GPU expert pool computes the same bits). */
+__attribute__((visibility("default"))) void seventy_cpu_experts_hidden_values(float clamp, int mode, const float *v,
+                                                                              int n, uint16_t *out) {
+    Layer L;
+    L.mode = mode;
+    L.clamp = clamp;
+    L.inv_clamp = clamp > 0.0f ? 1.0f / clamp : 0.0f;
+    for (int i = 0; i < n; i++) out[i] = _cvtss_sh(hidden_value(v[i], L), _MM_FROUND_TO_NEAREST_INT);
 }
 
 /* The hidden values of the latent MoE layers for every FP16 value v (bits b = 0 .. 65535): out[b] = the FP16 bits of

@@ -217,6 +217,7 @@ SIGNATURES = {
     "seventy_expert_pool_rows": (_I32, [_I32, _P, _P, _I32, _I32, _I32, _I64, _I32, _P, _I64, _I64, _I32, _P, _P, _P,
                                          _P, _P, _I32, _P, _P, _P, _I32, _P]),
     "seventy_expert_pool_gated": (_I32, [_P, _P, _P, _I32, _I32, _I32, _P, _P, _I32, _I32, _I32, _F32, _F32, _P]),
+    "seventy_expert_pool_relu2": (_I32, [_P, _P, _I32, _I32, _P, _I32, _F32, _F32, _I32, _P]),
     "seventy_expert_pool_merge": (_I32, [_P, _P, _P, _I32, _I32, _P]),
     "seventy_expert_pool_start": (_I32, [_I32, _P, _I32, _P, _P, _I32]),
     "seventy_expert_pool_add_layer": (_I32, [_I32, _I64, _I64, _I64, _I64, _P, _I32, _P, _P, _P, _P, _I32, _P]),

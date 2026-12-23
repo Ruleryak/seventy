@@ -130,6 +130,28 @@ SEVENTY_ACT float tanh(float x) {
     return from_bits(to_bits(t) | sign);
 }
 
+/* The clamped squared ReLU of the latent MoE (Nano): relu(clamp tanh(v / clamp))^2, or relu(v)^2 without a clamp
+   (clamp 0; inv_clamp: the host's 1 / clamp). The tanh is the formula of the GPU path's tanh_fast (csrc/common.cuh)
+   with the exp above: for |u| < 1/4 the odd polynomial of degree 7 (fused multiply-adds), else
+   1 - 2 / (exp(2 |u|) + 1) with the sign of u. NaN gives 0. */
+SEVENTY_ACT float relu2_clamp(float v, float clamp, float inv_clamp) {
+    float c = v;
+    if (clamp > 0.0f) {
+        const float u = mul(v, inv_clamp);
+        const float a = from_bits(to_bits(u) & 0x7fffffffu);
+        float t;
+        if (a < 0.25f) {
+            const float u2 = mul(u, u);
+            t = mul(u, fma(u2, fma(u2, fma(u2, -0.053968254f, 0.133333333f), -0.333333333f), 1.0f));
+        } else {
+            t = from_bits(to_bits(add(1.0f, -div(2.0f, add(exp(add(a, a)), 1.0f)))) | (to_bits(u) & 0x80000000u));
+        }
+        c = mul(clamp, t);
+    }
+    const float r = c > 0.0f ? c : 0.0f;
+    return mul(r, r);
+}
+
 /* v, with any NaN as the quiet NaN 0x7FC00000. */
 SEVENTY_ACT float canonical_nan(float v) { return v != v ? from_bits(0x7fc00000u) : v; }
 

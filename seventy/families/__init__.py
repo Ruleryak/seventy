@@ -378,8 +378,8 @@ class Family:
     """True when the family's GGUF layers that the CPU computes have a GPU expert pool (ops.expert_pool: the GPU
     share of the experts as LRU slots that the GPU computes with the CPU's numerics; memory.CPU_POOL_TYPES)."""
     cpu_expert_pool_nvfp4: bool = False
-    """True when the layers of the family's NVFP4 checkpoints that the CPU computes have a GPU expert pool too (the
-    gated experts of moe.MoE and moe.Inkling2MoE)."""
+    """True when the layers of the family's NVFP4 (and MXFP4) checkpoints that the CPU computes have a GPU expert pool
+    too (the NVFP4 GEMM tiles of moe.MoE, moe.Inkling2MoE and the latent MoE)."""
     expert_disk: bool = False
     """True when a GGUF build of the family's models can keep a share of its offloaded experts in the model files
     (--expert-disk: moe.MoE layers, the GGUF experts of the exact products)."""

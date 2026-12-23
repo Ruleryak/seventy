@@ -935,6 +935,24 @@ __global__ void __launch_bounds__(256) pool_gated_kernel(half *h, const float *g
 }
 
 /*
+ * pool_relu2_kernel: the hidden values h (FP16 [pairs, width]) of the pool's picks (pool_ids[pair] >= 0) of the latent
+ * MoE from the FP32 up sums (s[pair * ld + i]; times the NVFP4 row factor already), as the CPU's hidden_value: mode 0
+ * rounds the sum to FP16 first; relu2_clamp of csrc/cpu/act_math.h (clamp, the host's inv_clamp); rounded to FP16.
+ * blockIdx.y is the pair.
+ */
+__global__ void __launch_bounds__(256) pool_relu2_kernel(half *h, const float *s, int ld, int width,
+                                                         const int32_t *pool_ids, float clamp, float inv_clamp,
+                                                         int mode) {
+  const int p = blockIdx.y;
+  if (pool_ids[p] < 0) return;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < width; i += gridDim.x * blockDim.x) {
+    float v = s[static_cast<size_t>(p) * ld + i];
+    if (mode == 0) v = __half2float(__float2half_rn(v));
+    h[static_cast<size_t>(p) * width + i] = __float2half_rn(seventy_act::relu2_clamp(v, clamp, inv_clamp));
+  }
+}
+
+/*
  * pool_merge_kernel: block p copies the CPU's row p (cpu_out in host memory, FP32 [pairs, dim]) into y when the CPU
  * computed pick p (cpu_ids[p] >= 0, in host memory).
  */
@@ -1369,6 +1387,22 @@ SEVENTY_API int seventy_expert_pool_gated(void *h, const float *gate, const floa
   const dim3 grid((width + 255) / 256, pairs);
   pool_gated_kernel<<<grid, 256, 0, stream>>>(static_cast<half *>(h), gate, up, ld, width, interleaved, scale,
                                               pool_ids, act, mode, gate_cap, up_cap);
+  return launch_status();
+}
+
+/*
+ * pool_relu2_kernel on stream: the FP16 hidden values h [pairs, width] of the latent MoE's pool picks (pool_ids >= 0)
+ * from the FP32 up sums s (ld values per pair), with clamp, the host's inv_clamp and mode (0: the sum rounded to
+ * FP16 first).
+ */
+SEVENTY_API int seventy_expert_pool_relu2(void *h, const float *s, int ld, int width, const int32_t *pool_ids,
+                                          int pairs, float clamp, float inv_clamp, int mode, cudaStream_t stream) {
+  using namespace seventy;
+  if (h == nullptr || s == nullptr || pool_ids == nullptr || width < 1 || ld < width || pairs < 0)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (pairs == 0) return 0;
+  const dim3 grid((width + 255) / 256, pairs);
+  pool_relu2_kernel<<<grid, 256, 0, stream>>>(static_cast<half *>(h), s, ld, width, pool_ids, clamp, inv_clamp, mode);
   return launch_status();
 }
 

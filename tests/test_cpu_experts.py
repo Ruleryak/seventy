@@ -624,6 +624,26 @@ def test_the_mxfp8_layers_of_an_nvfp4_checkpoint_stay_on_the_gpu_path(tmp_path):
     assert memory.cpu_expert_layers(tmp_path, qwen).cpu == frozenset(range(4))
 
 
+@pytest.mark.parametrize("family,method", [("inkling2", "modelopt"), ("qwen", "nvfp4"), ("nemochonk", "mxfp4")])
+def test_the_cpu_layers_of_a_checkpoint_have_a_gpu_expert_pool(tmp_path, family, method, monkeypatch):
+    """The CPU layers of NVFP4 checkpoints (Qwen, Inkling 2) and of Mistral's MXFP4 checkpoint of Nano have a GPU
+    expert pool, whose experts the host memory counts too; none with SEVENTY_CPU_EXPERT_POOL=off."""
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+
+    tensors = {f"model.layers.{i}.mlp.experts.0.down_proj.weight": torch.zeros(4, 4, dtype=torch.uint8)
+               for i in range(3)}
+    save_file(tensors, tmp_path / "model.safetensors")
+    cfg = SimpleNamespace(text=SimpleNamespace(family=family), quant=SimpleNamespace(method=method))
+    got = memory.cpu_expert_layers(tmp_path, cfg)
+    assert got.cpu == frozenset(range(3)) and got.pool == got.cpu
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")
+    assert memory.cpu_expert_layers(tmp_path, cfg).pool == frozenset()
+
+
 def test_experts_left_to_the_gpu_path_are_a_reported_fallback(capsys):
     """moe.note_gpu_layout (expert types that the CPU kernels do not take with --expert-compute cpu) prints its line
     once and lists it among the engine's fallbacks (seventy.fallbacks, /info)."""

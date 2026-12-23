@@ -588,10 +588,14 @@ class LatentMoE(moe.MoE):
     def _to_gemm(self, offload: float) -> None:
         n = self.e1 - self.e0
         hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
+        self._pool_slots = 0
         if hosted:
             pool = 0 if self.cpu_mode else moe.gpu_path_slots(n, hosted)
+            if self.cpu_mode:
+                form = "NVFP4G32" if SCALE_GROUP == 32 else "NVFP4G"
+                self._pool_slots = moe.MoE._cpu_pool_slots(self, n, hosted, (form,))
             prefer = self._preference(self.prefix)
-            resident = prefer[: max(0, n - hosted - pool)]
+            resident = prefer[: max(0, n - hosted - pool - self._pool_slots)]
             for stack in (self.gate_up, self.down):
                 stack.to_gemm(resident, pool, scale_group=SCALE_GROUP)
             if pool or moe.EXPERT_COUNT:
@@ -606,11 +610,13 @@ class LatentMoE(moe.MoE):
     def _to_cpu(self) -> None:
         """Move the experts in host memory of the repacked NVFP4 stacks (Mistral's MXFP4 checkpoint: GEMM tiles with
         one scale per 32 values) into the CPU store (moe.MoE._nvfp4_to_cpu with the clamped squared ReLU), for the
-        decode steps (_cpu_sums): one host copy, which the prefill stage reads too."""
+        decode steps (_cpu_sums, or with GPU expert pool slots _pool_rows): one host copy, which the prefill stage
+        reads too."""
         if not self.gate_up.host_index:
             self.cpu_mode = False
             return
-        moe.MoE._nvfp4_to_cpu(self, self._preference(self.prefix), act=cpu_experts.ACT_RELU2, clamp=self.spec.clamp)
+        self.pool = moe.MoE._nvfp4_to_cpu(self, self._preference(self.prefix), act=cpu_experts.ACT_RELU2,
+                                          clamp=self.spec.clamp, slots=self._pool_slots)
 
     def _set_cpu_mask(self, hosted: list[int], prefer: list[int]) -> None:
         """cpu_mask (bool [local experts] on the GPU): the host experts that the CPU computes in decode steps, all
@@ -655,15 +661,23 @@ class LatentMoE(moe.MoE):
         y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
         if self.gpu_resident:
             plan = kernels.moe_plan(gids, self.e0, self.e1, 8)
-            (w1, kind1, k1), (w2, kind2, k2) = self.gguf["w1"], self.gguf["w2"]
-            gp = self.gguf_ptrs
-            a = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
-            kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
-            latent_moe.relu2_clamp(a, s.clamp, out=a)
-            kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
-        h = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
-        self.pool.rows(True, lat, pplan, h, row_div=k, tokens=t)
-        self.pool.rows(False, h, pplan, y, row_div=1, pair_weight=gw, tokens=t)
+            if self.gguf is not None:
+                (w1, kind1, k1), (w2, kind2, k2) = self.gguf["w1"], self.gguf["w2"]
+                gp = self.gguf_ptrs
+                a = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
+                kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
+                latent_moe.relu2_clamp(a, s.clamp, out=a)
+                kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
+            else:
+                a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=r.device)
+                latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
+                latent_moe.moe_mma_act(a, 1, self.down, plan, y, 8, 0.0, pair_weight=gw, act=0)
+        if self.pool.gated is not None:
+            self.pool.gated_rows(lat, pplan, pool_ids, y, k, gw.float(), None, tokens=t)
+        else:
+            h = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
+            self.pool.rows(True, lat, pplan, h, row_div=k, tokens=t)
+            self.pool.rows(False, h, pplan, y, row_div=1, pair_weight=gw, tokens=t)
         cur.wait_stream(side)
         self.pool.merge(y, y_cpu, cpu_ids)
         return y, flat

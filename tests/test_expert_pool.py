@@ -370,12 +370,14 @@ GATED_CASES = {
                           ("Q4_KT", "Q4_KT", "Q5_0"), True),
     "swiglu-nvfp4": (cpu_experts.ACT_SWIGLU, cpu_experts.FUSED_ROWS, None, None, False),
     "situ-nvfp4-interleaved": (cpu_experts.ACT_SITU, cpu_experts.INTERLEAVED, None, None, False),
+    "relu2-nvfp4g32": (cpu_experts.ACT_RELU2, 0, None, None, False),
 }
 
 
 def gated_layer(case: str, experts: int, slots: int, warm: list[int], top_k: int):
-    """(CpuExpertLayer, ExpertPool) of a gated layer of GATED_CASES (all experts in the CPU store) on the GPU."""
-    from test_cpu_experts import gpu_form, nvfp4_gemm
+    """(CpuExpertLayer, ExpertPool) of a gated layer of GATED_CASES (all experts in the CPU store) on the GPU; the
+    ACT_RELU2 case is the latent MoE of Mistral's MXFP4 checkpoint of Nano (NVFP4G32 tiles, clamp 16)."""
+    from test_cpu_experts import gpu_form, nvfp4_gemm, nvfp4_gemm32
 
     from seventy.ops import expert_pool
 
@@ -384,25 +386,28 @@ def gated_layer(case: str, experts: int, slots: int, warm: list[int], top_k: int
     caps = (4.0, 6.0) if act == cpu_experts.ACT_SITU else (1.0, 1.0)
     hosted = list(range(experts))
     if kinds is None:
-        mode = cpu_experts.MODE_NVFP4 if fused == cpu_experts.INTERLEAVED else cpu_experts.MODE_GGUF
-        cpu = cpu_experts.CpuExpertLayer("NVFP4G", "NVFP4G", experts, DIM, WIDTH, 0.0, device=dev, top_k=top_k,
-                                         act=act, gate_type="NVFP4G", fused=fused, caps=caps, pairs=True, mode=mode)
-        alpha = {0: torch.empty(experts, 2 * WIDTH), 1: torch.empty(experts, DIM)}
+        relu2 = act == cpu_experts.ACT_RELU2
+        mode = cpu_experts.MODE_NVFP4 if fused == cpu_experts.INTERLEAVED or relu2 else cpu_experts.MODE_GGUF
+        form, rows1, clamp = ("NVFP4G32", WIDTH, 16.0) if relu2 else ("NVFP4G", 2 * WIDTH, 0.0)
+        make = nvfp4_gemm32 if relu2 else nvfp4_gemm
+        cpu = cpu_experts.CpuExpertLayer(form, form, experts, DIM, WIDTH, clamp, device=dev, top_k=top_k, act=act,
+                                         gate_type=None if relu2 else form, fused=fused, caps=caps, pairs=True,
+                                         mode=mode)
+        alpha = {0: torch.empty(experts, rows1), 1: torch.empty(experts, DIM)}
         for e in hosted:
-            w1, _, a1 = nvfp4_gemm(2 * WIDTH, DIM, seed=10 + e, scale=0.05)
-            w2, _, a2 = nvfp4_gemm(DIM, WIDTH, seed=20 + e, scale=0.05)
+            w1, _, a1 = make(rows1, DIM, seed=10 + e, scale=0.05)
+            w2, _, a2 = make(DIM, WIDTH, seed=20 + e, scale=0.05)
             cpu.load([e], w1.wpk.numpy()[None], w2.wpk.numpy()[None], None, w1.wsc.numpy()[None],
                      w2.wsc.numpy()[None])
-            r1 = (torch.rand(1, 2 * WIDTH, generator=torch.Generator().manual_seed(e)) + 0.5) * a1
+            r1 = (torch.rand(1, rows1, generator=torch.Generator().manual_seed(e)) + 0.5) * a1
             r2 = (torch.rand(1, DIM, generator=torch.Generator().manual_seed(50 + e)) + 0.5) * a2
             cpu.set_alpha(0, [e], r1.numpy())
             cpu.set_alpha(1, [e], r2.numpy())
             alpha[0][e], alpha[1][e] = r1[0], r2[0]
         cpu.pin()
-        gated = expert_pool.Gated(act, mode, fused, caps, {0: "NVFP4G", 1: "NVFP4G"},
-                                  {r: a.to(dev) for r, a in alpha.items()})
-        return cpu, expert_pool.ExpertPool(cpu, hosted, slots, ("NVFP4G", "NVFP4G"), (0, 0), 0.0, dev, warm,
-                                           gated=gated)
+        gated = expert_pool.Gated(act, mode, fused, caps, {0: form, 1: form}, {r: a.to(dev) for r, a in alpha.items()},
+                                  clamp=clamp)
+        return cpu, expert_pool.ExpertPool(cpu, hosted, slots, (form, form), (0, 0), 0.0, dev, warm, gated=gated)
     cpu = cpu_experts.CpuExpertLayer(forms[1], forms[2], experts, DIM, WIDTH, 0.0, device=dev, top_k=top_k, act=act,
                                      gate_type=forms[0], fused=fused, caps=caps, pairs=True, scaled=scaled)
     for e in hosted:
@@ -453,3 +458,41 @@ def test_any_split_of_a_gated_layer_gives_the_cpu_bits(case):
             assert on_gpu == (0 if slots == 0 else int(sum(int(e) in warm for e in ids.reshape(-1))))
             assert same_bits(y.cpu(), want), \
                 f"{case} slots {slots} tokens {tokens}: {int((y.cpu() != want).sum())} of {want.numel()} differ"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("clamp", [16.0, 0.0])
+@pytest.mark.parametrize("mode", [cpu_experts.MODE_GGUF, cpu_experts.MODE_NVFP4])
+def test_pool_relu2_kernel_gives_the_cpu_hidden_values(clamp, mode):
+    """The pool's hidden values of the latent MoE (seventy_expert_pool_relu2: relu2_clamp of csrc/cpu/act_math.h on the
+    GPU) are the CPU's (seventy_cpu_experts_hidden_values), bit for bit: every finite FP16 value and random FP32
+    sums of up to 2^9."""
+    import ctypes
+
+    from seventy.ops._lib import lib
+    from seventy.ops.kernels import _stream, check
+
+    bits = np.arange(65536, dtype=np.uint16)
+    halves = bits.view(np.float16)[np.isfinite(bits.view(np.float16))].astype(np.float32)
+    rng = np.random.default_rng(5)
+    wide = (rng.standard_normal(65536) * np.exp2(rng.integers(-12, 9, 65536))).astype(np.float32)
+    v = np.ascontiguousarray(np.concatenate((halves, wide)))
+    fn = cpu_experts._library().seventy_cpu_experts_hidden_values
+    fn.argtypes = [ctypes.c_float, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    fn.restype = None
+    width = 512
+    pairs = -(-v.size // width)
+    v = np.concatenate((v, np.zeros(pairs * width - v.size, dtype=np.float32)))
+    want = np.empty(v.size, dtype=np.uint16)
+    fn(clamp, mode, v.ctypes.data, v.size, want.ctypes.data)
+    dev = torch.device("cuda")
+    vd = torch.from_numpy(v).to(dev)
+    h = torch.full((pairs, width), float("nan"), dtype=torch.float16, device=dev)
+    ids = torch.zeros(pairs, dtype=torch.int32, device=dev)
+    inv = float(np.float32(1.0) / np.float32(clamp)) if clamp > 0 else 0.0
+    check("expert_pool_relu2", lib().seventy_expert_pool_relu2(h.data_ptr(), vd.data_ptr(), width, width,
+                                                               ids.data_ptr(), pairs, clamp, inv, mode, _stream(vd)))
+    got = h.cpu().numpy().view(np.uint16).reshape(-1)
+    bad = np.flatnonzero(got != want)
+    assert bad.size == 0, f"{bad.size} of {got.size} differ, first v={v[bad[0]]!r}"

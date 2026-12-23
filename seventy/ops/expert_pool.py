@@ -140,16 +140,19 @@ _TABLES: dict = {}
 
 
 class Gated:
-    """The gated form of a pool layer (moe.MoE, moe.Inkling2MoE): act (cpu_experts.ACT_SWIGLU or ACT_SITU), mode
+    """The form of a pool layer whose hidden values the pool computes from FP32 sums (moe.MoE, moe.Inkling2MoE, and
+    the NVFP4 latent MoE: act ACT_RELU2 with clamp): act (cpu_experts.ACT_SWIGLU, ACT_SITU or ACT_RELU2), mode
     (cpu_experts.MODE_GGUF rounds the scaled gate and up sums to FP16 first), fused (0: gate rows in region 0, up rows
     in region 2; cpu_experts.FUSED_ROWS: region 0 holds the gate rows, then the up rows; cpu_experts.INTERLEAVED: gate
     and up rows alternating), caps (SiTU-GLU), kinds {region: stored form} of regions 0, 2 (two tensors) and 1,
     and the NVFP4 row factors alpha {region: FP32 [experts, rows]} of regions 0 and 1 (the CPU's set_alpha)."""
 
     def __init__(self, act: int, mode: int, fused: int, caps: tuple[float, float], kinds: dict[int, str],
-                 alpha: dict[int, torch.Tensor] | None = None):
+                 alpha: dict[int, torch.Tensor] | None = None, clamp: float = 0.0):
         self.act, self.mode, self.fused, self.caps, self.kinds = act, mode, fused, caps, kinds
         self.alpha = alpha or {}
+        self.clamp = float(np.float32(clamp))
+        self.inv_clamp = float(np.float32(1.0) / np.float32(clamp)) if clamp > 0 else 0.0
 
 
 class ExpertPool:
@@ -304,14 +307,22 @@ class ExpertPool:
                    pair_weight: torch.Tensor, scales: torch.Tensor | None = None,
                    tokens: int | None = None) -> torch.Tensor:
         """The weighted output rows (out FP32 [pairs, dim]) of the pool picks of plan (classify's; pool_ids >= 0) of a
-        gated layer, with the CPU kernels' numerics: the W1 sums of x[pair / top_k], the hidden values (CPU's
-        gated_value: scales, the pick's factor FP32 [pairs] on the gate and up sums, or None), the down sums times
-        pair_weight."""
+        layer of Gated form, with the CPU kernels' numerics: the W1 sums of x[pair / top_k], the hidden values (CPU's
+        gated_value: scales, the pick's factor FP32 [pairs] on the gate and up sums, or None; or its hidden_value of
+        the latent MoE), the down sums times pair_weight."""
         from ._lib import lib
         from .kernels import _stream, check
 
         g, pairs, width = self.gated, out.shape[0], self.hidden
         dev = x.device
+        if g.act == cpu_experts.ACT_RELU2:
+            s = torch.empty(pairs, width, dtype=torch.float32, device=dev)
+            self.project(0, x, plan, s, top_k, tokens=tokens)
+            h = torch.empty(pairs, width, dtype=torch.float16, device=dev)
+            check("expert_pool_relu2", lib().seventy_expert_pool_relu2(
+                h.data_ptr(), s.data_ptr(), width, width, pool_ids.data_ptr(), pairs, g.clamp, g.inv_clamp, g.mode,
+                _stream(x)))
+            return self.project(1, h, plan, out, 1, pair_weight=pair_weight, tokens=tokens)
         if g.fused:
             s = torch.empty(pairs, 2 * width, dtype=torch.float32, device=dev)
             self.project(0, x, plan, s, top_k, tokens=tokens)

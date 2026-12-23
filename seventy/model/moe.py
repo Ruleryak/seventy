@@ -928,7 +928,7 @@ class MoE:
                 for stack in (self.gate_up, self.down):
                     stack.to_gemm(resident, pool)
                 if cpu:
-                    self._nvfp4_to_cpu(prefer, slots=slots)
+                    self.cpu_pool = self._nvfp4_to_cpu(prefer, slots=slots)
                 if pool or EXPERT_COUNT:
                     self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
                                              count=EXPERT_COUNT, stage=EXPERT_PREFETCH)
@@ -1481,7 +1481,7 @@ class MoE:
         return "NVFP4G32" if getattr(self.gate_up, "scale_group", 16) == 32 else "NVFP4G"
 
     def _nvfp4_to_cpu(self, prefer: list[int], interleaved: bool = False, act: int | None = None,
-                      clamp: float = 0.0, slots: int = 0) -> None:
+                      clamp: float = 0.0, slots: int = 0) -> "expert_pool.ExpertPool | None":
         """Move the host experts of the repacked NVFP4 stacks (ExpertStack.to_gemm without GPU slots) into the CPU
         store (cpu_experts.CpuExpertLayer, NVFP4 GEMM tiles: codes and scales as the GPU kernels read them, one scale
         per 16 values or per 32 (ExpertStack.scale_group: NVFP4G32), the row factors alpha / 2^7): the stacks' host
@@ -1489,8 +1489,9 @@ class MoE:
         lead there. gate_up holds the gate rows, then the up rows (SwiGLU), or alternating rows (interleaved: SiTU-GLU
         of Inkling 2, as its kernel's epilogue, without FP16 rounding of the gate and up products), or the up rows of
         the clamped squared ReLU (act ACT_RELU2 with clamp: the latent MoE of Nano, applied to the FP32 product as
-        seventy_moe_mma_act does, and the sums per token). slots: the GPU expert pool slots (cpu_pool, gated forms
-        only; the store holds their experts too)."""
+        seventy_moe_mma_act does, and the sums per token). slots: the GPU expert pool slots (the store holds their
+        experts too, with one row per pick); returns the pool (expert_pool.ExpertPool) when there are slots, else
+        None."""
         from ..ops import cpu_experts, expert_pool
 
         gu, dn = self.gate_up, self.down
@@ -1505,7 +1506,7 @@ class MoE:
             kind, kind, local, dim, width, clamp, device=self.device, top_k=self.top_k, slots=len(hosted),
             act=act, gate_type=None if relu2 else kind,
             fused=0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS,
-            caps=getattr(self, "caps", (1.0, 1.0)), pairs=not relu2,
+            caps=getattr(self, "caps", (1.0, 1.0)), pairs=not relu2 or slots > 0,
             mode=cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF)
         shift = nvfp4.GEMM_ALPHA_SHIFT
         for a in range(0, len(hosted), 64):
@@ -1527,16 +1528,17 @@ class MoE:
                     tables[half][e] = where[e]
             stack.gemm_ptrs = tuple(t.to(self.device) for t in tables)
         MoE._set_cpu_mask(self, hosted, [e for e in prefer if e in set(hosted)])
-        if slots and not relu2:
-            self.gpu_resident = len(hosted) < local
-            alpha = {r: (stack.gemm.alpha.view(local, -1)[:, : stack.gemm.n] / shift).float().contiguous()
-                     for r, stack in ((0, gu), (1, dn))}
-            fused = cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS
-            mode = cpu_experts.MODE_NVFP4 if interleaved else cpu_experts.MODE_GGUF
-            self.cpu_pool = expert_pool.ExpertPool(
-                self.cpu, hosted, slots, (kind, kind), (0, 0), 0.0, self.device,
-                [e for e in prefer if e in set(hosted)], e0=self.e0,
-                gated=expert_pool.Gated(act, mode, fused, getattr(self, "caps", (1.0, 1.0)), {0: kind, 1: kind}, alpha))
+        if not slots:
+            return None
+        self.gpu_resident = len(hosted) < local
+        alpha = {r: (stack.gemm.alpha.view(local, -1)[:, : stack.gemm.n] / shift).float().contiguous()
+                 for r, stack in ((0, gu), (1, dn))}
+        fused = 0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS
+        mode = cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF
+        return expert_pool.ExpertPool(
+            self.cpu, hosted, slots, (kind, kind), (0, 0), 0.0, self.device, [e for e in prefer if e in set(hosted)],
+            e0=self.e0, gated=expert_pool.Gated(act, mode, fused, getattr(self, "caps", (1.0, 1.0)),
+                                                {0: kind, 1: kind}, alpha, clamp=clamp))
 
     def _disk_register(self, names: list[str], host_index: dict, banks: dict, ptrs: dict, arrays: dict,
                        cached: list[int], pool: int) -> None:
@@ -2258,7 +2260,8 @@ class Inkling2MoE:
         if cpu:
             from ..ops import cpu_experts
 
-            MoE._nvfp4_to_cpu(self, prefer, interleaved=self.interleaved, act=cpu_experts.ACT_SITU, slots=slots)
+            self.cpu_pool = MoE._nvfp4_to_cpu(self, prefer, interleaved=self.interleaved, act=cpu_experts.ACT_SITU,
+                                              slots=slots)
         if pool or EXPERT_COUNT:
             keep = set(resident)
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=EXPERT_COUNT)
