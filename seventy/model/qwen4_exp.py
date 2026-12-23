@@ -134,6 +134,25 @@ class HyperConnection:
             return x, None
         return x, 2.0 * torch.sigmoid(F.linear(n, self.inject.dense) / self.hc)
 
+    def after_injection(self, h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, inject) -> tuple:
+        """(block input, injection weights or None, new streams) of the streams h + y w (the previous block's output y
+        FP16 [T, hidden] added to every stream with its weights w [T, hc]): on the sliced fused kernels
+        (1 to 8 rows) the injection runs inside seventy_hc_down_split (one launch less, the same sums as
+        seventy_hc_inject), which writes the new streams to a new tensor; else inject(h, y, w) and then this
+        hyper-connection."""
+        if (self.packed is not None and self.work is not None and 0 < h.shape[0] <= 8 and h.is_cuda
+                and y.dtype == torch.float16):
+            from ..ops import kernels
+
+            first, up = self.packed
+            out = torch.empty_like(h)
+            s, inj, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps,
+                                         work=self.work, injection=(y, w, out))
+            return kernels.hc_up_combine(s, up, out, self.norm, rs, self.hc, lanes=self.lanes), inj, out
+        h = inject(h, y, w)
+        x, inj = self(h)
+        return x, inj, h
+
 
 class NGramTable:
     """The n-gram embedding table of one PLE layer, read where the checkpoint stores it (memory-mapped shards, no
@@ -979,8 +998,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             y = layer.mixer(xin, step, cache, ci, rope, slots, stash, self.gdn_slot[ci])
         else:
             y = layer.mixer(xin, step, cache, ci, rope, slots)
-        h = self._inject(h, self.par.all_reduce(y), inject)
-        x, inject = layer.mlp_hc(h)
+        x, inject, h = layer.mlp_hc.after_injection(h, self.par.all_reduce(y), inject, self._inject)
         return self._inject(h, self.par.all_reduce(layer.mlp(x.to(self.dtype))), inject)
 
     def _looped(self, h: torch.Tensor, run: tuple, capture: tuple[int, ...], captured: dict) -> torch.Tensor:
@@ -1074,8 +1092,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
                 y = layer.mixer(xin, step, cache, i, rope, slots, self)
             else:
                 y = layer.mixer(xin, step, cache, i, rope, slots)
-            h = self._inject(h, scatter(y), inject)
-            x, inject = layer.mlp_hc(h)
+            x, inject, h = layer.mlp_hc.after_injection(h, scatter(y), inject, self._inject)
             h = self._inject(h, scatter(layer.mlp(gather(x.to(self.dtype)))), inject)
             if i in capture and i not in taps:
                 captured[i] = gather(h)

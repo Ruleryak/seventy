@@ -256,13 +256,16 @@ __global__ void __launch_bounds__(256) hc_down_kernel(float *rs_out, float *s, f
  * slice's dot products and sums of squares to the workspace (dot_part [groups][slices][8][8], ss_part
  * [groups][slices][8]). The last block of each row group (counters[g], back to 0 after) adds them up in slice order:
  * rs = rsqrt(sum of squares of the stream / hidden + eps), d = sum over streams of rs times the dots of its slices,
- * and writes s, inject and (group 0) rs as hc_down does.
+ * and writes s, inject and (group 0) rs as hc_down does. With y (FP16 [R, hidden]) the streams are first h + y w
+ * (wi FP32 [R, hc]: the injection of the previous block, as seventy_hc_inject adds it), and the blocks of group 0
+ * write them to hout (FP32 [R, k], not h).
  */
 template <int R, int T>
 __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float *s, float *inject, const float *h,
                                                             const float *norm, const half *first, int k, int hidden,
                                                             int c_used, int rank, int hc, float eps, float *dot_part,
-                                                            float *ss_part, int *counters) {
+                                                            float *ss_part, int *counters, const half *y,
+                                                            const float *wi, float *hout) {
   constexpr int kRuns = T / 256;
   constexpr int kQ4 = T / 4;
   __shared__ float rs_s[R][kHcMaxStreams];
@@ -301,7 +304,22 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
 #pragma unroll
     for (int t = 0; t < R; ++t) {
       const float4 *ht = reinterpret_cast<const float4 *>(h + static_cast<int64_t>(t) * k + k0);
-      const float4 r0 = __ldg(ht + 2 * j), r1 = __ldg(ht + 2 * j + 1);
+      float4 r0 = __ldg(ht + 2 * j), r1 = __ldg(ht + 2 * j + 1);
+      if (y != nullptr) {
+        const uint4 yv = __ldg(reinterpret_cast<const uint4 *>(y + static_cast<int64_t>(t) * hidden + k0 % hidden) + j);
+        const float wv = __ldg(wi + t * hc + k0 / hidden);
+        const float2 y0 = __half22float2(*reinterpret_cast<const half2 *>(&yv.x));
+        const float2 y1 = __half22float2(*reinterpret_cast<const half2 *>(&yv.y));
+        const float2 y2 = __half22float2(*reinterpret_cast<const half2 *>(&yv.z));
+        const float2 y3 = __half22float2(*reinterpret_cast<const half2 *>(&yv.w));
+        r0 = make_float4(r0.x + y0.x * wv, r0.y + y0.y * wv, r0.z + y1.x * wv, r0.w + y1.y * wv);
+        r1 = make_float4(r1.x + y2.x * wv, r1.y + y2.y * wv, r1.z + y3.x * wv, r1.w + y3.y * wv);
+        if (grp == 0) {
+          float4 *ho = reinterpret_cast<float4 *>(hout + static_cast<int64_t>(t) * k + k0);
+          ho[2 * j] = r0;
+          ho[2 * j + 1] = r1;
+        }
+      }
       sq[t] = fmaf(r0.x, r0.x, fmaf(r0.y, r0.y, fmaf(r0.z, r0.z, fmaf(r0.w, r0.w, sq[t]))));
       sq[t] = fmaf(r1.x, r1.x, fmaf(r1.y, r1.y, fmaf(r1.z, r1.z, fmaf(r1.w, r1.w, sq[t]))));
       const float x[8] = {r0.x * g0.x, r0.y * g0.y, r0.z * g0.z, r0.w * g0.w,
@@ -559,12 +577,13 @@ SEVENTY_API int64_t seventy_hc_split_workspace(int c_used, int k) {
 SEVENTY_API int seventy_hc_down_split(float *rs, float *s, float *inject, const float *h, const float *norm,
                                       const void *first, int rows, int k, int hidden, int c_used, int rank, int hc,
                                       float eps, void *workspace, int64_t workspace_bytes, int *counters,
-                                      cudaStream_t stream) {
+                                      const void *y, const float *wi, float *hout, cudaStream_t stream) {
   using namespace seventy;
   if (rs == nullptr || s == nullptr || h == nullptr || norm == nullptr || first == nullptr || rows < 1 ||
       rows > kHcMaxRows || hc_tile(hidden) == 0 || k != hc * hidden || hc < 1 || hc > kHcMaxStreams || rank < 1 ||
       c_used < rank || (c_used > rank && inject == nullptr) || !aligned(h, 16) || !aligned(first, 16) ||
       workspace == nullptr || counters == nullptr || !aligned(workspace, 16) ||
+      (y != nullptr && (wi == nullptr || hout == nullptr || hout == h || !aligned(y, 16) || !aligned(hout, 16))) ||
       workspace_bytes < seventy_hc_split_workspace(c_used, k) - ((c_used + 7) / 8) * static_cast<int64_t>(sizeof(int)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   const int groups = (c_used + 7) / 8, slices = k / hc_tile(hidden);
@@ -576,7 +595,7 @@ SEVENTY_API int seventy_hc_down_split(float *rs, float *s, float *inject, const 
       constexpr int R = decltype(r)::value;
       hc_down_split_kernel<R, T><<<dim3(groups, slices), 128, 0, stream>>>(
           rs, s, inject, h, norm, static_cast<const half *>(first), k, hidden, c_used, rank, hc, eps, dot_part,
-          ss_part, counters);
+          ss_part, counters, static_cast<const half *>(y), wi, hout);
     });
   });
   return launch_status();

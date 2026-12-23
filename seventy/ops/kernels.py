@@ -2127,14 +2127,16 @@ def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tens
 
 
 def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
-            eps: float, work: tuple[torch.Tensor, torch.Tensor] | None = None
+            eps: float, work: tuple[torch.Tensor, torch.Tensor] | None = None,
+            injection: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
             ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """The norm, the first product and the act step of a hyper-connection in one launch (seventy_hc_down): of the
     streams h FP32 [rows, hc * hidden] (1 to HC_ROWS rows) with the norm weight FP32 [hc * hidden] (already 1 + w) and
     the first c_used rows of first (FP16 [>= c_used, hc * hidden], row-major), (s = silu(d / hc) FP32 [rows, rank],
     2 sigmoid(d / hc) FP32 [rows, hc] or None, the stream scales rs FP32 [rows, hc]). work (hc_split_work, up to 8
     rows): the weight rows in slices over more blocks (seventy_hc_down_split), the same values up to the order of
-    the FP32 sums."""
+    the FP32 sums. injection (y FP16 [rows, hidden], w FP32 [rows, hc], out FP32 like h; with work only): the
+    streams are h + y w per stream (hc_inject's sums), written to out, which the caller then uses as the streams."""
     _expect(h, "h", torch.float32)
     _expect(first, "first", torch.float16)
     h = h.contiguous()
@@ -2142,12 +2144,19 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
     rs = torch.empty(rows, hc, dtype=torch.float32, device=h.device)
     s = torch.empty(rows, rank, dtype=torch.float32, device=h.device)
     w = torch.empty(rows, hc, dtype=torch.float32, device=h.device) if c_used > rank else None
+    if injection is not None and work is None:
+        raise ValueError("hc_down: an injection needs the sliced kernel (work)")
+    y, wi, hout = injection if injection is not None else (None, None, None)
+    if y is not None:
+        _expect(y, "y", torch.float16)
+        y, wi = y.contiguous(), wi.contiguous()
     if work is not None:
         ws, counters = work
         check("hc_down_split", lib().seventy_hc_down_split(
             rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None, h.data_ptr(), norm.data_ptr(),
             first.data_ptr(), rows, k, k // hc, c_used, rank, hc, eps, ws.data_ptr(), ws.numel() * 4,
-            counters.data_ptr(), _stream(h)))
+            counters.data_ptr(), y.data_ptr() if y is not None else None, wi.data_ptr() if wi is not None else None,
+            hout.data_ptr() if hout is not None else None, _stream(h)))
         return s, w, rs
     check("hc_down", lib().seventy_hc_down(rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None,
                                            h.data_ptr(), norm.data_ptr(), first.data_ptr(), rows, k, k // hc, c_used,
