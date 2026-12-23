@@ -548,20 +548,25 @@ class Engine:
     def _masks(self, logits: torch.Tensor, rows: list[int], requests: list[Request],
                drafts: list[list[int]] | None = None) -> None:
         """Apply the grammars of requests to their logits rows in place (seventy.engine.constrain): requests[i] owns
-        the rows from rows[i]; with drafts, row rows[i] + j predicts the token after drafts[i][:j]."""
-        mask_rows, parts = [], []
+        the rows from rows[i]; with drafts, row rows[i] + j predicts the token after drafts[i][:j]. The matchers of
+        all requests compute at the same time into the host rows of the stage; one copy and one kernel apply them."""
+        jobs, at = [], 0
         for i, r in enumerate(requests):
             d = drafts[i] if drafts is not None else []
-            if not r.grammar.needs(d):
-                continue
-            bits = np.empty((len(d) + 1, self._grammars.words), dtype=np.int32)
-            has = r.grammar.masks(d, bits)
+            if r.grammar.needs(d):
+                jobs.append((r.grammar, d, at, rows[i]))
+                at += len(d) + 1
+        if not jobs:
+            return
+        stage = self._grammars.stage
+        out = stage.take(at, logits.shape[0])
+        index = np.full(logits.shape[0], -1, dtype=np.int32)
+        for (_, _, first, row), has in zip(jobs, self._grammars.fill([j[:3] for j in jobs], out)):
             for j, on in enumerate(has):
                 if on:
-                    mask_rows.append(rows[i] + j)
-                    parts.append(bits[j])
-        if mask_rows:
-            constrain.apply_masks(logits, mask_rows, np.stack(parts))
+                    index[row + j] = first + j
+        if (index >= 0).any():
+            stage.apply(logits, at, index)
 
     def abort(self, request_id: str) -> None:
         r = self.requests.get(request_id)
@@ -809,7 +814,7 @@ class Engine:
             return None
         verify = g.choose(len(work), [w.request.draft_conf for w in work], min(len(w.request.draft) for w in work))
         k = step_rows(verify) - 1
-        rows = []
+        rows, masked = [], []
         for w in work:
             r = w.request
             p = r.params
@@ -832,10 +837,7 @@ class Engine:
             if close:
                 row.update(force_off=off, close=close, think_end=end)
             if r.grammar is not None and r.grammar.needs(r.draft[:k]):
-                bits = np.empty((k + 1, self._grammars.words), dtype=np.int32)
-                has = r.grammar.masks(r.draft[:k], bits)
-                if any(has):
-                    row["mask"] = (bits, has)
+                masked.append((r.grammar, r.draft[:k], row))
             if p.temperature > 0 and verify == PLAIN:
                 row["u_residual"] = torch.rand(1, generator=r.generator)
             elif p.temperature > 0:
@@ -844,6 +846,12 @@ class Engine:
                 row["u_residual"] = torch.rand(k + 1, generator=gen)
                 row["u_gumbel"] = torch.rand(g.block - 1, g.top, generator=gen)
             rows.append(row)
+        if masked:
+            out = self._grammars.stage.take(len(masked) * (k + 1))
+            jobs = [(c, d, i * (k + 1)) for i, (c, d, _) in enumerate(masked)]
+            for (_, _, row), (_, _, first), has in zip(masked, jobs, self._grammars.fill(jobs, out)):
+                if any(has):
+                    row["mask"] = (out[first : first + k + 1], has)
         return rows, verify
 
     def _spec_decode(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
@@ -894,17 +902,27 @@ class Engine:
                 self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)
             return
         logits = self.runner.verify(work)
-        lens, rows, positions, slots, results, row = [], [], [], [], [], 0
-        for w in work:
+        spans, raws, bound, row = [], {}, ([], [], []), 0
+        for i, w in enumerate(work):
             r = w.request
             n_rows = w.count if w.logits == "all" else 1
-            L = logits[row : row + n_rows]
-            raw = L
+            spans.append((row, n_rows))
             if r.grammar is not None:
                 if r.params.logprobs is not None:
-                    raw = L.clone()
+                    raws[i] = logits[row : row + n_rows].clone()
                 drafted = bool(r.draft) and n_rows == 1 + len(r.draft)
-                self._masks(L, [0 if drafted else n_rows - 1], [r], [r.draft] if drafted else None)
+                bound[0].append(row if drafted else row + n_rows - 1)
+                bound[1].append(r)
+                bound[2].append(r.draft if drafted else [])
+            row += n_rows
+        if bound[1]:
+            self._masks(logits, *bound)
+        lens, rows, positions, slots, results = [], [], [], [], []
+        for i, w in enumerate(work):
+            r = w.request
+            row, n_rows = spans[i]
+            L = logits[row : row + n_rows]
+            raw = raws.get(i, L)
             state = RowState(r.params, r.prompt, r.output, r.generator)
             if r.draft and n_rows == 1 + len(r.draft):
                 n, new = accept(L, r.draft, r.draft_q.to(L.device), r.draft_cand.to(L.device), state, self.eos)
@@ -918,7 +936,6 @@ class Engine:
             rows += list(range(row, row + n + 1))
             positions += list(range(w.start, w.start + n + 1))
             slots += [r.slot] * (n + 1)
-            row += n_rows
         self.runner.accept(lens, rows, positions, slots)
         self.stats["verify_steps"] += len(work)
         mtp_drafts = self._mtp_after_verify(results) if self.runner.mtp else None

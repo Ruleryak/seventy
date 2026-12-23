@@ -4,11 +4,13 @@
         [--format qwen] [--rows 1 8]
 
 Host side (CPU): the grammar work that a step of requests without a constraint adds (the checks of Engine._sample),
-and per constrained sequence the mask of one row and of a verify block (the matcher takes the drafts and gives them
-back) for the grammars of a JSON schema, a forced tool call and the reasoning before them. GPU (when there is one, and
-the kernel library): the masks of the steps outside the graphs (seventy.engine.constrain.apply_masks), the copy of a
-verify block's masks to the GPU, and the penalties kernel of the speculative graphs with and without the mask rows
-(mask_row -1 for every row: the cost for requests without a constraint).
+per constrained sequence the mask of one row and of a verify block (the matcher takes the drafts and gives them back)
+for the grammars of a JSON schema, a forced tool call and the reasoning before them, and the masks of a step of
+several sequences in verify blocks: one sequence after another, and all at the same time (Grammars.fill, the
+engine's way). GPU (when there is one, and the kernel library): the masks of the steps outside the graphs
+(seventy.engine.constrain.MaskStage: take, index, apply), the copy of a verify block's masks to the GPU, and the
+penalties kernel of the speculative graphs with and without the mask rows (mask_row -1 for every row: the cost for
+requests without a constraint).
 """
 
 from __future__ import annotations
@@ -97,6 +99,40 @@ def matcher_costs(grammars, cons, ids: list[int], block: int) -> tuple[list[floa
     return singles, blocks
 
 
+def step_costs(grammars, cons, ids: list[int], start: int, sequences: int, block: int) -> tuple[list, list]:
+    """(seconds per step of the masks of `sequences` sequences one after another, seconds per step with all at the
+    same time): each sequence has its own matcher at its own place of the reply (from `start` on, 3 tokens apart),
+    verify blocks of `block` rows whose drafts are the next tokens of the reply; one token per step."""
+    serial, together = [], []
+    for out_list, at_once in ((serial, False), (together, True)):
+        span = len(ids) - start
+        seqs, places = [], []
+        for i in range(sequences):
+            c = constrain.Constrained(cons, grammars.compile(cons.grammar), grammars.eos)
+            places.append(start + (3 * i) % span)
+            c.advance(ids[: places[-1]])
+            seqs.append(c)
+        out = np.empty((sequences * block, grammars.words), dtype=np.int32)
+        for _ in range(span):
+            jobs = [(c, ids[places[i] : places[i] + block - 1], i * block) for i, c in enumerate(seqs)]
+            t0 = time.perf_counter()
+            if at_once:
+                grammars.fill(jobs, out)
+            else:
+                for c, drafts, first in jobs:
+                    c.masks(drafts, out[first : first + len(drafts) + 1])
+            out_list.append(time.perf_counter() - t0)
+            for i, c in enumerate(seqs):
+                if places[i] + 1 < len(ids):
+                    c.advance([ids[places[i]]])
+                    places[i] += 1
+                else:
+                    seqs[i] = constrain.Constrained(cons, grammars.compile(cons.grammar), grammars.eos)
+                    seqs[i].advance(ids[:start])
+                    places[i] = start
+    return serial, together
+
+
 def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
     from seventy.ops import kernels, kernels_available
 
@@ -104,6 +140,7 @@ def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
     g = torch.Generator().manual_seed(0)
     bits = torch.randint(-2**31, 2**31 - 1, (64, words), generator=g, dtype=torch.int64).int()
     pinned = bits.pin_memory()
+    stage = constrain.MaskStage(words)
     for rows in rows_list:
         logits = torch.randn(rows, width, device=dev)
         host = bits[:rows].numpy()
@@ -111,10 +148,16 @@ def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
         for _ in range(200):
             torch.cuda.synchronize()
             t0 = time.perf_counter()
-            constrain.apply_masks(logits, list(range(rows)), host)
+            out = stage.take(rows, rows)
+            t1 = time.perf_counter()
+            out[:] = host
+            t2 = time.perf_counter()
+            index = np.full(rows, -1, dtype=np.int32)
+            index[:] = np.arange(rows, dtype=np.int32)
+            stage.apply(logits, rows, index)
             torch.cuda.synchronize()
-            times.append(time.perf_counter() - t0)
-        print(f"  apply_masks (steps outside the graphs), {rows} rows: {us(times)}")
+            times.append(time.perf_counter() - t2 + t1 - t0)
+        print(f"  masks of the steps outside the graphs (MaskStage take + index + apply), {rows} rows: {us(times)}")
         dst = torch.empty(rows, words, dtype=torch.int32, device=dev)
         times = []
         for _ in range(200):
@@ -191,6 +234,15 @@ def main() -> None:
                   f"{us(blocks[:think])}")
             print(f"    {name} tokens, 1 row: {us(singles[think:])}; {block}-row verify block: "
                   f"{us(blocks[think:])}")
+    cons, parts = cases["forced tool call"]
+    ids = tokens(tok, parts)
+    think = len(tokens(tok, reply["think"]))
+    block = args.rows[-1]
+    print(f"host, masks of a step of sequences in {block}-row verify blocks (forced tool call tokens, "
+          f"{grammars.executor_threads} executor threads):")
+    for sequences in (1, 4, 8):
+        serial, together = step_costs(grammars, cons, ids, think, sequences, block)
+        print(f"  {sequences} sequences: one after another {us(serial)}; at the same time {us(together)}")
     if torch.cuda.is_available():
         print("GPU:")
         gpu_costs(args.width, grammars.words, args.rows)

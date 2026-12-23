@@ -24,6 +24,7 @@ row index (-1) per row (seventy.engine.penalties).
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -134,24 +135,50 @@ def allowed(bits: np.ndarray, token: int) -> bool:
     return bool((int(bits[token >> 5]) >> (token & 31)) & 1)
 
 
+def default_mask_threads() -> int:
+    """The threads of the masks of a step: half the CPUs, 1 to 16 (the engine's other threads and processes keep
+    the rest)."""
+    return max(1, min(16, (os.cpu_count() or 2) // 2))
+
+
+_EXECUTOR = None
+
+
+def default_executor():
+    """The llguidance executor of Constrained.masks (one thread; the engine's steps use Grammars.executor)."""
+    global _EXECUTOR
+    if _EXECUTOR is None:
+        _EXECUTOR = _llguidance().LLExecutor(1)
+    return _EXECUTOR
+
+
 class Grammars:
-    """The engine's grammar work: the Vocabulary (built when the first constrained request comes) and the matchers
-    of the requests, compiled on worker threads (llguidance drops the GIL), so that the steps go on meanwhile; a
-    request waits for its matcher at its first mask. width, eos: as Vocabulary."""
+    """The engine's grammar work: the Vocabulary (built when the first constrained request comes), the matchers of
+    the requests, compiled on worker threads (llguidance drops the GIL), so that the steps go on meanwhile (a request
+    waits for its matcher at its first mask), the executor that computes the masks of a step's requests at the same
+    time (fill), and the host rows of the masks (MaskStage). width, eos: as Vocabulary; threads: compile threads;
+    mask_threads: executor threads (default: default_mask_threads())."""
 
     def __init__(self, model_path: str | Path, tokenizer_file: str | Path, width: int, eos: tuple[int, ...],
-                 threads: int = 2):
+                 threads: int = 2, mask_threads: int | None = None):
         from concurrent.futures import ThreadPoolExecutor
 
         self.width = width
         self.words = (width + 31) // 32
         self.eos = tuple(eos)
+        self.executor_threads = mask_threads or default_mask_threads()
+        self.executor = _llguidance().LLExecutor(self.executor_threads)
+        self.stage = MaskStage(self.words)
         self.pool = ThreadPoolExecutor(threads, thread_name_prefix="seventy-grammar")
         self.vocab = self.pool.submit(Vocabulary, model_path, tokenizer_file, width, eos)
 
     def compile(self, grammar: str):
         """A future of the matcher of a grammar."""
         return self.pool.submit(lambda: self.vocab.result().matcher(grammar))
+
+    def fill(self, jobs: list, out: np.ndarray) -> list[list[bool]]:
+        """The masks of a step's requests at the same time (seventy.engine.constrain.fill on this executor)."""
+        return fill(self.executor, jobs, out)
 
 
 class Constrained:
@@ -203,41 +230,31 @@ class Constrained:
             state = self._next(state, int(t))
         return state == GRAMMAR
 
+    def plan(self, drafts: list[int]) -> tuple[int, int] | None:
+        """Where the matcher works in a step with these drafts: (the row from which it writes masks, the first row
+        that takes one), or None when no row takes a mask. In the grammar: (0, 0). Before a trigger: the trigger is
+        draft j; the matcher writes row j (the mask before the trigger, which the trigger must pass) and row j + 1
+        takes the first mask. An end token among the drafts before the grammar starts: None."""
+        if self.failed is not None:
+            return None
+        if self.state == GRAMMAR:
+            return 0, 0
+        state = self.state
+        for j, t in enumerate(drafts):
+            t = int(t)
+            if t in self.eos:
+                return None
+            state = self._next(state, t)
+            if state == GRAMMAR:
+                return j, j + 1
+        return None
+
     def masks(self, drafts: list[int], out: np.ndarray) -> list[bool]:
         """The masks of the rows of a step: row j (0 .. len(drafts)) predicts the token after drafts[:j]. Fills
-        out[j] (int32 [rows, words]) for the rows that take a mask and returns, for each row, whether it takes one.
-        At the first draft that the grammar refuses, the rows after it take none. An end token among the drafts also
-        ends the masks: the reply ends there, and the matcher does not take it (llguidance keeps no history entry for
-        an end token, so a rollback that counts it would take back one more token of the reply). The matcher ends
-        where it started."""
-        rows = [False] * (len(drafts) + 1)
-        if not self.needs(drafts) or self.m is None:
-            return rows
-        state, taken = self.state, 0
-        try:
-            for j in range(len(drafts) + 1):
-                if state == GRAMMAR:
-                    self.m.unsafe_compute_mask_ptr(out[j].ctypes.data, out.shape[1] * 4)
-                    rows[j] = True
-                if j == len(drafts):
-                    break
-                t = int(drafts[j])
-                if t in self.eos:
-                    break
-                if state == GRAMMAR:
-                    if not allowed(out[j], t) or not self.m.consume_token(t):
-                        break
-                    taken += 1
-                else:
-                    state = self._next(state, t)
-                    if state == GRAMMAR:
-                        if self.m.validate_tokens([t]) != 1 or not self.m.consume_token(t):
-                            break
-                        taken += 1
-        finally:
-            if taken and not self.m.rollback(taken):
-                self._fail(f"the matcher could not take back {taken} drafts: {self.m.get_error()}")
-        return rows
+        out[j] (C-contiguous int32 [rows, words]) for the rows that take a mask and returns, for each row, whether
+        it takes one. At the first draft that the grammar refuses, the rows after it take none. An end token among
+        the drafts also ends the masks: the reply ends there. The matcher ends where it started (fill)."""
+        return fill(default_executor(), [(self, drafts, 0)], out)[0]
 
     def advance(self, tokens: list[int]) -> None:
         """Take the tokens that the reply kept. A token that the grammar refuses (it cannot come from a masked row)
@@ -264,27 +281,120 @@ def unpack(bits: torch.Tensor, width: int) -> torch.Tensor:
     return ((bits[:, :, None] >> shifts) & 1).bool().reshape(bits.shape[0], -1)[:, :width]
 
 
-@torch.inference_mode()
-def apply_masks(logits: torch.Tensor, rows: list[int], bits: np.ndarray) -> None:
+def fill(executor, jobs: list, out: np.ndarray) -> list[list[bool]]:
+    """The masks of the rows of one step for several requests at once. jobs[i] = (Constrained, drafts, first row):
+    request i owns the rows out[first : first + len(drafts) + 1], and its row j predicts the token after drafts[:j]
+    (Constrained.masks). The matchers of all requests compute at the same time on the executor's threads (llguidance
+    LLExecutor, without the GIL): a step waits for its slowest request, not for the sum. The rows of one request come
+    in turn (row j + 1 needs the matcher after draft j): the executor takes the drafts, stops at the first draft that
+    the mask before it refuses and at an end token, and gives the drafts back (llguidance keeps no history entry for
+    an end token, and the executor does not take it). out: C-contiguous int32 [rows, words]. Returns, per job, the
+    rows that take a mask (the same rows that the executor writes)."""
+    if out.dtype != np.int32 or out.ndim != 2 or not out.flags["C_CONTIGUOUS"]:
+        raise ValueError("the mask rows must be C-contiguous int32 words [rows, words]")
+    plain, drafted, work, result = [], [], [], []
+    for c, drafts, first in jobs:
+        drafts = [int(t) for t in drafts]
+        rows = [False] * (len(drafts) + 1)
+        result.append(rows)
+        if first < 0 or first + len(drafts) + 1 > out.shape[0]:
+            raise ValueError(f"rows {first} .. {first + len(drafts)} are outside the {out.shape[0]} mask rows")
+        where = c.plan(drafts)
+        if where is None or c.m is None:
+            continue
+        at, keep = where
+        if at < len(drafts):
+            drafted.append((c.m, first + at, drafts[at:]))
+        else:
+            plain.append((c.m, first + at))
+        work.append((c, drafts, first, at, keep, rows))
+    size = out.shape[1] * 4
+    if plain:
+        executor.unsafe_compute_mask_ptr(plain, out.ctypes.data, size, out.shape[0])
+    if drafted:
+        executor.unsafe_compute_mask_ptr_with_draft_token(drafted, out.ctypes.data, size, out.shape[0])
+    for c, drafts, first, at, keep, rows in work:
+        if c.m.is_error():
+            c._fail(f"the matcher failed on the drafts: {c.m.get_error()}")
+            continue
+        for j in range(at, len(drafts) + 1):
+            rows[j] = j >= keep
+            if j == len(drafts) or drafts[j] in c.eos or not allowed(out[first + j], drafts[j]):
+                break
+    return result
+
+
+class MaskStage:
+    """The host rows of the masks of a step and their way to the GPU (the steps outside the speculative graphs): one
+    buffer (pinned memory with CUDA) that the matchers fill (take) and that goes to the GPU with one copy, together
+    with the mask row of each logits row; then one kernel (seventy.ops.kernels.apply_token_mask). A step waits for
+    the copy of the step before it before it writes the buffer again."""
+
+    def __init__(self, words: int):
+        self.words = words
+        self.host: torch.Tensor | None = None
+        self.view: np.ndarray | None = None
+        self.device: dict = {}
+        self.event = None
+
+    def take(self, rows: int, logits_rows: int = 0) -> np.ndarray:
+        """The host rows [rows, words] for the masks of a step, with room after them for the mask row of each of
+        logits_rows logits rows (apply)."""
+        if self.event is not None:
+            self.event.synchronize()
+        ints = rows * self.words + logits_rows
+        if self.host is None or self.host.numel() < ints:
+            n = max(ints, 2 * (0 if self.host is None else self.host.numel()))
+            self.host = torch.empty(n, dtype=torch.int32, pin_memory=torch.cuda.is_available())
+            self.view = self.host.numpy()
+        return self.view[: rows * self.words].reshape(rows, self.words)
+
+    @torch.inference_mode()
+    def apply(self, logits: torch.Tensor, rows: int, index: np.ndarray) -> None:
+        """Set the logits of the tokens that the masks refuse to -inf, in place: logits row r takes mask row
+        index[r] of the rows of take (rows of them), -1 none. FP32 rows on the GPU: one copy and one kernel; other
+        rows PyTorch. The forward passes give inference tensors (torch.inference_mode), and torch refuses in-place
+        writes to them outside that mode: the writes run in it."""
+        if len(index) != logits.shape[0]:
+            raise ValueError(f"{len(index)} mask rows for {logits.shape[0]} logits rows")
+        n = rows * self.words
+        if logits.is_cuda and logits.dtype == torch.float32 and logits.stride(-1) == 1:
+            from ..ops import kernels, kernels_available
+
+            if kernels_available():
+                total = n + len(index)
+                if self.host is None or self.host.numel() < total:
+                    raise ValueError("take() gave no room for the mask row of each logits row")
+                self.view[n:total] = index
+                dev = self.device.get(logits.device)
+                if dev is None or dev.numel() < total:
+                    dev = self.device[logits.device] = torch.empty(self.host.numel(), dtype=torch.int32,
+                                                                   device=logits.device)
+                dev[:total].copy_(self.host[:total], non_blocking=True)
+                kernels.apply_token_mask(logits, dev[:n].view(rows, self.words), dev[n:total])
+                if self.event is None:
+                    self.event = torch.cuda.Event()
+                self.event.record(torch.cuda.current_stream(logits.device))
+                return
+        picked = np.flatnonzero(index >= 0)
+        if not len(picked):
+            return
+        bits = torch.from_numpy(self.view[:n].reshape(rows, self.words)[index[picked]]).to(logits.device)
+        keep = unpack(bits, logits.shape[-1])
+        at = torch.from_numpy(picked).to(logits.device)
+        logits[at] = logits[at].masked_fill(~keep, float("-inf"))
+
+
+def apply_masks(logits: torch.Tensor, rows: list[int], bits: np.ndarray, stage: MaskStage | None = None) -> None:
     """Set the logits of the tokens that the masks refuse to -inf, in place: logits[rows[i]] takes bits[i] (int32
-    mask words). For the steps outside the speculative graphs (the sampler on the host side): FP32 rows on the GPU
-    take one kernel (seventy.ops.kernels.apply_token_mask), other rows PyTorch. The forward passes give inference
-    tensors (torch.inference_mode), and torch refuses in-place writes to them outside that mode: the writes run in
-    it."""
+    mask words), through a MaskStage (a new one by default; the engine fills its stage's rows directly)."""
     if not rows:
         return
-    mask = torch.from_numpy(np.ascontiguousarray(bits[: len(rows)])).to(logits.device, non_blocking=True)
-    if logits.is_cuda and logits.dtype == torch.float32 and logits.stride(-1) == 1:
-        from ..ops import kernels, kernels_available
-
-        if kernels_available():
-            index = np.full(logits.shape[0], -1, dtype=np.int32)
-            index[rows] = np.arange(len(rows), dtype=np.int32)
-            kernels.apply_token_mask(logits, mask, torch.from_numpy(index).to(logits.device, non_blocking=True))
-            return
-    keep = unpack(mask, logits.shape[-1])
-    index = torch.tensor(rows, dtype=torch.long, device=logits.device)
-    logits[index] = logits[index].masked_fill(~keep, float("-inf"))
+    stage = stage or MaskStage(bits.shape[1])
+    stage.take(len(rows), logits.shape[0])[:] = bits[: len(rows)]
+    index = np.full(logits.shape[0], -1, dtype=np.int32)
+    index[rows] = np.arange(len(rows), dtype=np.int32)
+    stage.apply(logits, len(rows), index)
 
 
 def grammar_json(value) -> str:

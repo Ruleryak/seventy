@@ -284,6 +284,186 @@ def test_tool_calls_of_auto_take_a_mask_only_after_the_trigger(setup):
     assert c.failed is not None and "breaks the reply grammar" in c.failed
 
 
+def serial_masks(c, drafts, out):
+    """The masks of one request's rows one after another (the reference of constrain.fill; Constrained.masks before
+    the masks of a step's requests were computed together): the matcher takes each draft that the row before allows,
+    up to an end token, and gives them back."""
+    rows = [False] * (len(drafts) + 1)
+    if not c.needs(drafts) or c.m is None:
+        return rows
+    state, taken = c.state, 0
+    try:
+        for j in range(len(drafts) + 1):
+            if state == constrain.GRAMMAR:
+                c.m.unsafe_compute_mask_ptr(out[j].ctypes.data, out.shape[1] * 4)
+                rows[j] = True
+            if j == len(drafts):
+                break
+            t = int(drafts[j])
+            if t in c.eos:
+                break
+            if state == constrain.GRAMMAR:
+                if not constrain.allowed(out[j], t) or not c.m.consume_token(t):
+                    break
+                taken += 1
+            else:
+                state = c._next(state, t)
+                if state == constrain.GRAMMAR:
+                    if c.m.validate_tokens([t]) != 1 or not c.m.consume_token(t):
+                        break
+                    taken += 1
+    finally:
+        if taken:
+            assert c.m.rollback(taken)
+    return rows
+
+
+class CountingExecutor:
+    """An llguidance executor that records the matchers of each call (and passes the call on)."""
+
+    def __init__(self, executor):
+        self.executor, self.calls = executor, []
+
+    def unsafe_compute_mask_ptr(self, jobs, *args):
+        self.calls.append(("plain", len(jobs)))
+        return self.executor.unsafe_compute_mask_ptr(jobs, *args)
+
+    def unsafe_compute_mask_ptr_with_draft_token(self, jobs, *args):
+        self.calls.append(("drafts", len(jobs)))
+        return self.executor.unsafe_compute_mask_ptr_with_draft_token(jobs, *args)
+
+
+def step_cases(s):
+    """Constraints of a step's requests with a reply path of each: JSON without and with reasoning, a named tool call,
+    and tool_choice auto (free reasoning and text, then the call tag that starts the grammar). The paths take random
+    tokens that the grammar allows (seeded)."""
+    ids = lambda t: s.tok.encode(t).ids
+    rng = np.random.default_rng(7)
+    cases = [(constraint(s.fmt, forced=False, single=False, json_schema=SCHEMA, tools=None, thinking=False), []),
+             (constraint(s.fmt, forced=False, single=False, json_schema=SCHEMA, tools=None, thinking=True),
+              ids("I think.") + [s.fmt.ids["think_end"]]),
+             (constraint(s.fmt, forced=True, single=True, json_schema=None, tools=TOOLS[:1], thinking=True),
+              ids("Weather.") + [s.fmt.ids["think_end"]]),
+             (constraint(s.fmt, forced=False, single=False, json_schema=None, tools=TOOLS, thinking=True),
+              ids("I may <tool_call>.") + [s.fmt.ids["think_end"]] + ids("\n\nSure.\n\n") + [s.fmt.ids["call"]])]
+    out = []
+    for cons, lead in cases:
+        c = constrain.Constrained(cons, s.grammars.compile(cons.grammar), s.eos)
+        path = []
+        bits = np.zeros((1, s.grammars.words), np.int32)
+        while len(path) < 40:
+            if c.state != constrain.GRAMMAR or (lead and len(path) < len(lead)):
+                t = lead[len(path)] if len(path) < len(lead) else ids("x")[0]
+            else:
+                assert c.masks([], bits) == [True]
+                ok = [t for t in range(WIDTH) if constrain.allowed(bits[0], t) and t not in s.eos]
+                if not ok:
+                    break
+                t = int(rng.choice(ok))
+            path.append(t)
+            c.advance([t])
+            assert c.failed is None
+        out.append((cons, path, len(lead)))
+    return out
+
+
+def test_the_masks_of_a_step_match_one_request_at_a_time(setup):
+    """constrain.fill (the masks of all requests of a step at the same time, on the executor's threads) gives the
+    rows and masks of the requests one after another (serial_masks), for drafts that the grammar allows, a refused
+    draft, drafts past the end token and drafts before and across the trigger of tool_choice auto; the matchers end
+    where they started."""
+    cases = step_cases(setup)
+    ref = [constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos) for cons, _, _ in cases]
+    got = [constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos) for cons, _, _ in cases]
+    rng = np.random.default_rng(3)
+    k, words, end = 5, setup.grammars.words, setup.eos[0]
+    for p in range(40):
+        variants = []
+        for _, path, _ in cases:
+            d = path[p : p + k]
+            bad = list(d)
+            if bad:
+                bad[int(rng.integers(len(bad)))] = int(rng.integers(WIDTH))
+            variants.append([d, bad, path[p : p + 2] + [end, end] + path[p + 2 : p + 3], []])
+        for v in range(4):
+            drafts = [variants[i][v] for i in range(len(cases))]
+            out = np.full((len(cases) * (k + 1), words), 7, dtype=np.int32)
+            jobs = [(c, d, i * (k + 1)) for i, (c, d) in enumerate(zip(got, drafts))]
+            has = setup.grammars.fill(jobs, out)
+            for i, (c, d) in enumerate(zip(ref, drafts)):
+                want = np.zeros((len(d) + 1, words), np.int32)
+                rows = serial_masks(c, d, want)
+                assert has[i] == rows, (i, p, v, d)
+                for j, on in enumerate(rows):
+                    if on:
+                        assert np.array_equal(out[i * (k + 1) + j], want[j]), (i, p, v, j)
+        for i, (_, path, _) in enumerate(cases):
+            if p < len(path):
+                ref[i].advance([path[p]])
+                got[i].advance([path[p]])
+                assert ref[i].failed is None and got[i].failed is None and ref[i].state == got[i].state
+
+
+def test_a_step_computes_the_masks_of_its_requests_together(setup, monkeypatch):
+    """The steps outside the graphs (Engine._sample, the verify steps of Engine._spec_decode) and the speculative
+    graph rows (Engine._spec_rows) give the matchers of all constrained requests of a step to the executor in one
+    call, and each request's rows take the masks of serial_masks."""
+    counter = CountingExecutor(setup.grammars.executor)
+    monkeypatch.setattr(setup.grammars, "executor", counter)
+    cases = step_cases(setup)
+    model = Adversary(setup.tok, setup.eos, 5)
+    eng = stand_in(setup, model)
+
+    def requests():
+        """One request per case, 3 drafts each (tool_choice auto: drafts across the call tag), and a reference
+        matcher at the same place."""
+        reqs, refs = [], []
+        for i, (cons, path, lead) in enumerate(cases):
+            at = lead - 2 if cons.triggers else min(len(path) - 4, 12)
+            params = SamplingParams(temperature=0.0, max_tokens=400, constraint=cons)
+            r = Request(f"r{i}", [5, 6, 7], params, generator=torch.Generator(), grammar=eng._grammar(cons))
+            r.output = list(path[:at])
+            r.grammar.advance(path[:at])
+            r.draft = path[at : at + 3]
+            r.status, r.slot, r.computed = Status.RUNNING, i, r.length - 1
+            ref = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+            ref.advance(path[:at])
+            reqs.append(r)
+            refs.append(ref)
+        return reqs, refs
+
+    reqs, refs = requests()
+    assert all(r.grammar.needs(r.draft) for r in reqs) and not reqs[-1].grammar.needs([])
+    logits = model.logits(len(reqs) * 4)
+    want = logits.clone()
+    for i, (r, ref) in enumerate(zip(reqs, refs)):
+        bits = np.zeros((4, setup.grammars.words), np.int32)
+        rows = serial_masks(ref, r.draft, bits)
+        keep = constrain.unpack(torch.from_numpy(bits), WIDTH)
+        for j, on in enumerate(rows):
+            if on:
+                want[i * 4 + j] = want[i * 4 + j].masked_fill(~keep[j], float("-inf"))
+    eng._masks(logits, [i * 4 for i in range(len(reqs))], reqs, [r.draft for r in reqs])
+    assert counter.calls == [("drafts", len(reqs))] and torch.equal(logits, want)
+    counter.calls.clear()
+    eng._sample([Work(r, r.length - 1, 1, "last") for r in reqs], model.logits(len(reqs)), {})
+    assert counter.calls == [("plain", len(reqs) - 1)]
+    from seventy.engine.spec_graphs import PLAIN
+
+    eng.runner.spec_graphs = SimpleNamespace(bucket=lambda n: n, choose=lambda n, conf, most: 4, block=4, top=2)
+    counter.calls.clear()
+    reqs, refs = requests()
+    work = [Work(r, r.length - 1, 4, "all", [r.last_token] + r.draft) for r in reqs]
+    rows, verify = eng._spec_rows(work)
+    assert verify != PLAIN and counter.calls == [("drafts", len(reqs))]
+    for row, r, ref in zip(rows, reqs, refs):
+        bits = np.zeros((4, setup.grammars.words), np.int32)
+        has = serial_masks(ref, r.draft, bits)
+        assert any(has)
+        got, got_has = row["mask"]
+        assert got_has == has and all(np.array_equal(got[j], bits[j]) for j in range(4) if has[j])
+
+
 def test_requests_without_a_grammar_take_no_grammar_work(setup, monkeypatch):
     """A step of requests without a constraint asks no matcher and changes no logits."""
     model = Adversary(setup.tok, setup.eos, 3)
@@ -398,7 +578,8 @@ def test_the_kernel_masks_rows_as_the_reference():
 @pytest.mark.gpu
 def test_the_token_mask_kernel_matches_the_torch_masks():
     """seventy_apply_token_mask (the masks of the steps outside the speculative graphs) gives the logits of the
-    PyTorch path of constrain.apply_masks: masked rows lose exactly the refused tokens, other rows keep theirs."""
+    PyTorch path of constrain.apply_masks: masked rows lose exactly the refused tokens, other rows keep theirs. One
+    MaskStage over two steps (its host rows written again after the copy of the step before) gives the same."""
     from seventy.ops import kernels_available
 
     if not torch.cuda.is_available() or not kernels_available():
@@ -417,3 +598,16 @@ def test_the_token_mask_kernel_matches_the_torch_masks():
     keep = constrain.unpack(torch.from_numpy(bits), width)
     assert bool(torch.isneginf(ref[2][~keep[1]]).all()) and torch.equal(ref[2][keep[1]], logits[2][keep[1]])
     assert torch.equal(ref[1], logits[1])
+    stage = constrain.MaskStage(words)
+    steps = [(picked, logits.cuda()) for picked in ([1, 3, 4], [5, 0])]
+    refs = []
+    for picked, got in steps:
+        bits = torch.randint(-2**31, 2**31 - 1, (len(picked), words), generator=g, dtype=torch.int64).int().numpy()
+        stage.take(len(picked), rows)[:] = bits
+        index = np.full(rows, -1, dtype=np.int32)
+        index[picked] = np.arange(len(picked), dtype=np.int32)
+        stage.apply(got, len(picked), index)
+        refs.append(logits.clone())
+        constrain.apply_masks(refs[-1], picked, bits)
+    for (_, got), ref in zip(steps, refs):
+        assert torch.equal(got.cpu(), ref)
