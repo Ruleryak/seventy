@@ -305,10 +305,16 @@ def vision_config(raw: dict):
 
 GRAPHS_PLAIN = 52 << 20
 """Inkling2Family.graph_bytes without a drafter: the most of the measured starts (28 to 52 MiB on 1 to 4 GPUs)."""
-GRAPHS_DRAFT = 96 << 20
-GRAPHS_DRAFT_SPLIT = 116 << 20
+GRAPHS_DRAFT = 89 << 20
+GRAPHS_DRAFT_SPLIT = 157 << 20
 """Inkling2Family.graph_bytes with a DFlash2 drafter: GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT / GPUs holds the measured
-212 (UD-IQ2_XXS), 152, 130 and 124 MiB on 1 to 4 GPUs."""
+246, 152 and 128 MiB of the official build on 1, 2 and 4 GPUs (Engine._build with the cached blocks given back
+first) and the 212 (UD-IQ2_XXS), 152, 130 and 124 MiB of the GGUF builds on 1 to 4 GPUs."""
+GRAPHS_DSPARK_ONE = 224 << 20
+GRAPHS_DSPARK = 194 << 20
+"""Inkling2Family.graph_bytes with the own DSpark drafter (--draft-model mtp), on one GPU and on more: the official
+build measured 192 MiB with 2 drafts (the default) and 224 MiB with 7 on one GPU, 160, 162 and 158 MiB with 2 drafts
+on 2, 3 and 4 GPUs; on more GPUs the most of these and the 32 MiB that 7 drafts added on one GPU."""
 LOOP_CORE_THIRDS = 355
 """Bytes per hidden value of each row of a prompt step in the loop core, times 3 (118 1/3): two mixes of 20 and 24
 bytes, the message gates (24, 24, 6 and 1/3), the block's stream and its FP32 sums (20 and 4) and the short
@@ -360,12 +366,17 @@ class Inkling2Family(Family):
     GPU, decode at 1 / 4 / 8 streams with --expert-offload 0.5 went from 37 / 39 / 48 tok/s to 41 / 58 / 70 (two
     rounds), at 0.9 from 15 / 13 / 15 to 20 / 17 / 20, with the same tokens. The loop core's extra slots take
     0.4 GiB (0.9) to 0.8 GiB (0.5) more GPU memory on 1 GPU (memory.loop_pool_bytes)."""
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """Family.graph_bytes: the most that Inkling 2 Mini's CUDA graphs took in starts with 8 streams of the
         official build and 21 GGUF builds: without a drafter 28 to 52 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DFlash2
-        (its blocks of verify rows and their logits, which split over the GPUs) up to 212, 152, 130 and 124 MiB on
-        1, 2, 3 and 4 GPUs: GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over the GPU count."""
-        return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp if captures else GRAPHS_PLAIN
+        (its blocks of verify rows and their logits, which split over the GPUs) GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT
+        over the GPU count; with the own DSpark drafter (drafter "DSpark") GRAPHS_DSPARK_ONE on one GPU and
+        GRAPHS_DSPARK on more."""
+        if not captures:
+            return GRAPHS_PLAIN
+        if drafter == "DSpark":
+            return GRAPHS_DSPARK_ONE if tp == 1 else GRAPHS_DSPARK
+        return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp
     mtp_tokens = 2
     """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, 1 stream,
     temperature 1: 2 drafts 85.4 tokens per second, 7 drafts 66.0, no drafter 71.4 (the later drafts are seldom

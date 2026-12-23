@@ -390,6 +390,8 @@ class DrafterShape:
     ring: int
     heads: int = 0
     intermediate: int = 0
+    method: str | None = None
+    """drafter_method of its config.json: "DFlash2" or "DSpark"."""
 
     @staticmethod
     def from_checkpoint(path: str | Path) -> "DrafterShape":
@@ -407,6 +409,7 @@ class DrafterShape:
             ring=-(-(window + block) // 16) * 16,
             heads=int(raw["num_attention_heads"]),
             intermediate=int(raw.get("intermediate_size") or 0),
+            method=drafter_method(raw),
         )
 
 
@@ -710,7 +713,7 @@ def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
                         vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False,
-                        scaled: bool = False) -> int:
+                        scaled: bool = False, drafter: str | None = None) -> int:
     """An estimate, before a first start, of the memory the engine keeps free on each GPU (the engine measures it
     when it starts: Engine._measure_reserve). Fitted to measured starts with a margin: the prompt step holds the
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
@@ -721,8 +724,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     is more (Family.layer_peak_bytes; scaled: GGUF experts with .scale factors, Family.gguf_scaled_experts); the
     vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image) beside the
     embeddings that wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes),
-    when that is more; the CUDA graphs take the
-    family's Family.graph_bytes (up to a quarter GiB); and a tenth (at least 512 MiB) is kept for the allocator."""
+    when that is more; the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
+    drafter_method); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
 
@@ -742,7 +745,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         held, waiting = pending_image_bytes(2 * t.hidden_size, tokens, prefill_budget)
         image = max(families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp) + waiting, prompt + held)
     activations = max(prompt, image)
-    graph = families.of(cfg).graph_bytes(cfg, tp, dflash2) if graphs else 0
+    graph = families.of(cfg).graph_bytes(cfg, tp, dflash2, drafter) if graphs else 0
     return activations + graph + max(RESERVE_MARGIN, activations // 10)
 
 
@@ -1992,7 +1995,8 @@ def plan(cfg: ModelConfig, gpu_bytes: int, used: int, tp: int, slots: int, block
     model's (1 for the MTP drafter); extra_slot_bytes: more bytes per state slot (the context of an MTP drafter in a
     file of its own, families.Family.mtp_ring_bytes)."""
     if reserve is None:
-        reserve = activation_estimate(cfg, tp, dflash2=drafter is not None)
+        reserve = activation_estimate(cfg, tp, dflash2=drafter is not None,
+                                      drafter=drafter.method if drafter is not None else None)
     per_slot = state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype) + (drafter_bytes_per_slot(drafter, tp) if drafter else 0)
     per_slot += extra_slot_bytes
     state = (slots + 1) * per_slot

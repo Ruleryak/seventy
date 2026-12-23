@@ -294,7 +294,7 @@ class QwenFamily(Family):
 
         return moe_gguf_pair_bytes(cfg, rows, tp) if gguf else 0
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """Family.graph_bytes: on one GPU a quarter GiB when the prompt steps capture features for a DFlash2 or DSpark
         drafter (its blocks of 8 rows per stream; Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2: 0.217 and 0.236 GiB),
         else an eighth (the MTP layer's 4 rows per stream or none; UD-Q4_K_XL with MTP: 0.115 GiB); on tp GPUs half

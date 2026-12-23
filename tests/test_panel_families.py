@@ -912,21 +912,26 @@ def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypa
 
 INKLING_RESERVES = [
     (1, "none", False, False, 3_154_724_864), (1, "none", True, False, 3_154_724_864),
-    (1, "dflash2", False, False, 3_448_326_144), (1, "dflash2", True, False, 3_454_618_112),
-    (1, "dflash2", True, True, 3_777_841_664), (1, "mtp", False, False, 3_253_291_008),
+    (1, "dflash2", False, False, 3_511_240_704), (1, "dflash2", True, False, 3_454_618_112),
+    (1, "dflash2", True, True, 3_777_841_664), (1, "mtp", False, False, 3_488_172_032),
     (1, "mtp", True, False, 3_395_897_856),
     (2, "none", False, False, 2_958_626_304), (2, "none", True, False, 2_958_626_304),
     (2, "dflash2", False, False, 3_216_576_000), (2, "dflash2", True, False, 3_208_187_904),
     (3, "none", False, False, 2_960_723_456), (3, "dflash2", False, False, 3_193_507_328),
     (3, "dflash2", True, False, 3_183_022_080), (4, "none", False, False, 2_958_626_304),
-    (4, "dflash2", False, False, 3_187_215_872), (4, "dflash2", True, False, 3_183_022_080)]
+    (4, "dflash2", False, False, 3_191_410_176), (4, "dflash2", True, False, 3_183_022_080),
+    (2, "mtp", False, False, 3_224_964_608), (3, "mtp", False, False, 3_227_061_760),
+    (4, "mtp", False, False, 3_222_867_456)]
 """The largest reserve that engine starts of Inkling 2 Mini measured with the default settings (8 streams, 8192
 prompt tokens per step, the vision tower), by (GPUs, drafter, GGUF, experts with .scale factors): 2026-12-22 starts
 of the official build and of 21 GGUF builds on V100-SXM2 32 GB (the GGUF builds with .scale factors: unsloth's
 UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL and UD-Q3_K_XL). Each value is the start's measured parts
 (prompt step, vision tower, CUDA graphs and the largest image's embeddings, 48,886,272 bytes on every GPU count) with
 the embeddings that a prompt step can hold (memory.pending_image_bytes): the start's reserve and 86,635,008 bytes
-(8192 rows of 4,608 bytes and one more image), as an engine start with that term measured on one GPU."""
+(8192 rows of 4,608 bytes and one more image), as an engine start with that term measured on one GPU. The rows of
+the official build with DFlash2 on 1 and 4 GPUs and with its own DSpark drafter (mtp; 7 drafts on one GPU) are
+2026-12-23 starts whose CUDA graphs Engine._build measured after it gave the allocator's cached blocks back (before,
+the capture's own release hid them: DSpark 0 bytes measured on 1 and 2 GPUs, DFlash2 186 instead of 246 MiB on 1)."""
 
 
 @pytest.mark.parametrize("tp, drafter, gguf, scaled, measured", INKLING_RESERVES)
@@ -934,14 +939,16 @@ def test_the_inkling_estimate_holds_every_measured_reserve(tp, drafter, gguf, sc
     """Before a first start, Inkling's activation reserve (memory.activation_estimate with Inkling2Family's peaks and
     graphs) holds what every start measured: never less, and at most 0.07 GiB more (one GPU with DFlash2: 0.068 GiB,
     of which 0.035 GiB are the five captured layers that it counts for the four that DFlash2 reads). With its own
-    DSpark drafter (MTP), the graphs of DFlash2 (0.21 GiB), while the official build's start with it captured none: at
-    most 0.26 GiB more. The MoE layer's buffers have no rows for the slots' padding (the
-    profile with spread tokens measured the same 65,536 pairs on one GPU as one token repeated). Before, the estimate
-    was the same on every GPU count (0.27 to 0.36 GiB more on 2 to 4 GPUs), 0.17 to 0.25 GiB below the starts of the
-    builds with .scale factors on one GPU, and then counted 0.12 GiB of slot padding on one GPU."""
+    DSpark drafter (MTP: the graphs of that drafter kind, Inkling2Family.graph_bytes) at most 0.26 GiB more (the 2.0.2
+    start of unsloth's UD-Q4_K_XL measured its graphs before the fix of Engine._build). The MoE layer's buffers have
+    no rows for the slots' padding (the profile with spread tokens measured the same 65,536 pairs on one GPU as one
+    token repeated). Before, the estimate was the same on every GPU count (0.27 to 0.36 GiB more on 2 to 4 GPUs),
+    0.17 to 0.25 GiB below the starts of the builds with .scale factors on one GPU, and then counted 0.12 GiB of slot
+    padding on one GPU."""
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"]["thinkingmachines/Inkling-2-Mini"])
-    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf, scaled=scaled)
+    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf, scaled=scaled,
+                                          drafter="DSpark" if drafter == "mtp" else None)
     slack = 0.26 if drafter == "mtp" else 0.07
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
 
@@ -959,6 +966,31 @@ def test_the_reserve_holds_the_image_embeddings_that_a_prompt_step_holds():
     held, waiting = memory.pending_image_bytes(row, tokens, 8192)
     assert 2_580_898_816 + row * tokens < 2_642_250_240 <= 2_580_898_816 + held
     assert waiting == held - row * tokens
+
+
+INKLING_GRAPHS = [("DFlash2", 1, 257_949_696), ("DFlash2", 2, 159_383_552), ("DFlash2", 4, 134_217_728),
+                  ("DSpark", 1, 234_881_024), ("DSpark", 2, 167_772_160), ("DSpark", 3, 169_869_312),
+                  ("DSpark", 4, 165_675_008)]
+"""The CUDA graphs (graphs_measured) of `seventy engine` starts of the official Inkling 2 Mini with 8 streams and its
+DFlash2 drafter, or its own DSpark drafter (--draft-model mtp: 7 drafts on one GPU, 2 on more), with Engine._build
+giving the allocator's cached blocks back before it measures (2026-12-23)."""
+
+
+@pytest.mark.parametrize("drafter, tp, measured", INKLING_GRAPHS)
+def test_the_inkling_graph_estimate_takes_the_drafter_kind(drafter, tp, measured, tmp_path):
+    """Inkling2Family.graph_bytes holds the CUDA graphs that starts measured with each kind of drafter, at most
+    64 MiB more: the DSpark drafter's graphs take more than DFlash2's on 2 to 4 GPUs. Before, the estimate took
+    DFlash2's for both (154, 135 and 125 MiB on 2, 3 and 4 GPUs). The planner gives the kind: the drafter
+    checkpoint's method, or DSpark for Inkling's own drafter in mtp.safetensors."""
+    facts = models.catalog_facts()["configs"]
+    cfg = models.parse_config(facts[INKLING])
+    got = families.of(cfg).graph_bytes(cfg, tp, True, drafter)
+    assert measured <= got <= measured + (64 << 20), (got - measured) / 2**20
+    (tmp_path / "config.json").write_text(json.dumps(facts[INKLING]))
+    own = Settings(model=str(tmp_path), gpus=list(range(tp)), draft_model="mtp")
+    assert planner.drafter_kind(own, cfg, None) == "DSpark"
+    shape = memory.DrafterShape.from_config(facts["incoai/Inkling-2-Mini-DFlash2"])
+    assert planner.drafter_kind(Settings(model=str(tmp_path), gpus=[0]), cfg, shape) == "DFlash2"
 
 
 INKLING_TOWER_PEAKS = [(1, 657_393_152), (2, 496_745_984), (3, 441_101_824), (4, 390_960_640)]

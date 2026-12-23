@@ -441,9 +441,10 @@ class Family:
     """The CUDA graphs' memory in the reserve estimate before a start measures it (memory.activation_estimate):
     a quarter GiB by default, the most that starts of most families measured."""
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """The CUDA graphs' memory on each of tp GPUs in the reserve estimate (memory.activation_estimate); captures:
-        the prompt steps capture features for a DFlash2 or DSpark drafter. graph_reserve by default."""
+        the prompt steps capture features for a DFlash2 or DSpark drafter, drafter: its method (memory.drafter_method:
+        "DFlash2" or "DSpark"; None: not known). graph_reserve by default."""
         return self.graph_reserve
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,

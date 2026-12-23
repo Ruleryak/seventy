@@ -117,7 +117,8 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
                    + int((split or {}).get(str(n), 0)) + mtp_share(n) + drafter_bytes.get(n, 0))
         ring = rings if on_mtp else 0
         reserve = activation_estimate(cfg, n, s.prefill_budget, s.max_image_pixels, s.vision,
-                                      dflash2=shape is not None or ring > 0, graphs=s.cuda_graphs, gguf=gguf)
+                                      dflash2=shape is not None or ring > 0, graphs=s.cuda_graphs, gguf=gguf,
+                                      drafter=shape.method if shape is not None else "DSpark" if ring > 0 else None)
         p = kv_plan(s, cfg, n, gpu_bytes, weights + overhead_guess(cfg, n, draft, max_len).most, reserve, shape,
                     ring, on_mtp)[0]
         out[n] = max(0, p.blocks * 16)

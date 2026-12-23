@@ -236,7 +236,7 @@ class MiniCPM5Family(Family):
         layer."""
         return "dense" if index in cfg.text.family_config.dense_layers else "moe"
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """Family.graph_bytes: the most that MiniCPM5's CUDA graphs took in starts with 8 streams (the 15B, 2B and 1B
         models, BF16 and GGUF builds): without a drafter 0 to 34 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DSpark (its
         blocks of verify rows and their logits, which split over the GPUs) up to 208, 150, 106 and 104 MiB on 1, 2, 3
