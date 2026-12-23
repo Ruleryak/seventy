@@ -626,8 +626,9 @@ def test_the_mxfp8_layers_of_an_nvfp4_checkpoint_stay_on_the_gpu_path(tmp_path):
 
 @pytest.mark.parametrize("family,method", [("inkling2", "modelopt"), ("qwen", "nvfp4"), ("nemochonk", "mxfp4")])
 def test_the_cpu_layers_of_a_checkpoint_have_a_gpu_expert_pool(tmp_path, family, method, monkeypatch):
-    """The CPU layers of NVFP4 checkpoints (Qwen, Inkling 2) and of Mistral's MXFP4 checkpoint of Nano have a GPU
-    expert pool, whose experts the host memory counts too; none with SEVENTY_CPU_EXPERT_POOL=off."""
+    """With memory.CPU_EXPERT_POOL_GATED the CPU layers of NVFP4 checkpoints (Qwen, Inkling 2) and of Mistral's MXFP4
+    checkpoint of Nano have a GPU expert pool, whose experts the host memory counts too; none without it (the
+    default) and none with SEVENTY_CPU_EXPERT_POOL=off."""
     from types import SimpleNamespace
 
     from safetensors.torch import save_file
@@ -638,6 +639,8 @@ def test_the_cpu_layers_of_a_checkpoint_have_a_gpu_expert_pool(tmp_path, family,
                for i in range(3)}
     save_file(tensors, tmp_path / "model.safetensors")
     cfg = SimpleNamespace(text=SimpleNamespace(family=family), quant=SimpleNamespace(method=method))
+    assert memory.cpu_expert_layers(tmp_path, cfg).pool == frozenset()
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
     got = memory.cpu_expert_layers(tmp_path, cfg)
     assert got.cpu == frozenset(range(3)) and got.pool == got.cpu
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")

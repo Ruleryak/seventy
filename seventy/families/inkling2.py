@@ -361,8 +361,9 @@ class Inkling2Family(Family):
     cpu_experts = True
     """--expert-compute cpu: GGUF experts (Inkling2MoE._cpu_layout) and NVFP4 experts (Inkling2MoE._cpu_nvfp4)."""
     cpu_expert_pool = True
-    """With --expert-compute cpu the GPU share of the gated experts is a GPU expert pool (ops.expert_pool), for GGUF
-    builds and NVFP4 checkpoints."""
+    """With --expert-compute cpu the GPU share of the gated experts can be a GPU expert pool (ops.expert_pool), for
+    GGUF builds and NVFP4 checkpoints, when memory.CPU_EXPERT_POOL_GATED is on."""
+    cpu_expert_pool_gated = True
     cpu_expert_pool_nvfp4 = True
 
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")

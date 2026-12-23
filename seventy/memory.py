@@ -1428,6 +1428,12 @@ class CpuExpertLayers(NamedTuple):
     slots either way."""
 
 
+CPU_EXPERT_POOL_GATED = False
+"""Whether layers other than the latent MoE's GGUF layers take a GPU expert pool (the gated layers of Qwen, MiniCPM5
+and Inkling 2, and NVFP4 GEMM tiles of any family): off. The pool kernels give the CPU's bits but are slower than
+the GPU's own kernels on the resident experts: Qwen4-35B-A3B NVFP4, 1 V100, --expert-offload 0.5 --expert-compute
+cpu: 33.4-34.6 tok/s with the pool, 42.2 without, and the start took 474 s instead of 78 s (2.0.2)."""
+
 CPU_POOL_TYPES = CPU_EXPERT_TYPES
 """The GGUF expert types whose form on the GPU the GPU expert pool reads (ops.expert_pool.POOL_TYPES: every form of
 the CPU store)."""
@@ -1465,7 +1471,7 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
             layers = _routed_layers(path)
             family = families.of(cfg)
             cpu = layers - family.gpu_path_expert_layers(path)
-            pooled = family.cpu_expert_pool_nvfp4 and cpu_expert_pool(1)
+            pooled = family.cpu_expert_pool_nvfp4 and CPU_EXPERT_POOL_GATED and cpu_expert_pool(1)
             return CpuExpertLayers(cpu, layers, (), cpu if pooled else frozenset())
         return CpuExpertLayers(frozenset(), frozenset(), ())
     from .gguf import header, model_files
@@ -1491,7 +1497,8 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
     if cfg is not None and cpu_expert_pool(1):
         from . import families
 
-        if families.of(cfg).cpu_expert_pool:
+        family = families.of(cfg)
+        if family.cpu_expert_pool and (not getattr(family, "cpu_expert_pool_gated", False) or CPU_EXPERT_POOL_GATED):
             pool = frozenset(b for b in cpu if all(k in CPU_POOL_TYPES for k in kinds[b]))
     return CpuExpertLayers(cpu, frozenset(kinds), tuple(refused), pool)
 
