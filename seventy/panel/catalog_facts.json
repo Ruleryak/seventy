@@ -1946,7 +1946,7 @@
   },
   "nano-mxfp4": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 56246763478,
+   "gpu_size": 56244530462,
    "host_embed": 855638016,
    "mtp_size": 2271508992,
    "routed_size": 47915728896,
@@ -1955,19 +1955,21 @@
   },
   "nano-ud-iq2": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 29805628922,
+   "gpu_size": 29745437982,
    "host_embed": 452984832,
    "mtp_size": 2272997888,
    "routed_size": 23303553024,
-   "size_growth": 88080384
+   "size_growth": 88080384,
+   "whole_size": 92241920
   },
   "nano-ud-q3": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 52192483941,
+   "gpu_size": 52942425374,
    "host_embed": 660602880,
    "mtp_size": 2271949312,
    "routed_size": 45487226880,
-   "size_growth": 88080384
+   "size_growth": 88080384,
+   "whole_size": 96763904
   },
   "qwen4-35b-a3b": {
    "config": "Qwen/Qwen4-35B-A3B",

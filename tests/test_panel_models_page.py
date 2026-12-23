@@ -889,7 +889,9 @@ def test_every_build_has_the_facts_of_its_rows_and_the_head_rule_of_the_engine()
     """Every recommended build has gpu_size (the 27B: its local copy's files less the MTP layer, before its file
     size), every build whose routed experts can stay in host memory has routed_size and, when its family keeps
     prefill banks, bank_arrays (Qwen3.6-35B-A3B NVFP4, Flash-Next, Qwen4 and Inkling 2 Mini: counted from local copies;
-    their rows offered no share of experts in host memory before), and a build counted from a local copy has
+    their rows offered no share of experts in host memory before), every Mistral 5 Nano build has whole_size (the
+    tensors that each GPU keeps whole: NemoChonkFamily.whole_bytes; unsloth's UD-Q3_K_XL and UD-IQ2_XXS had none, so
+    their rows on 3 and 4 GPUs counted 0.1 GB less than the engine keeps), and a build counted from a local copy has
     head_fp16, the engine's rule (memory.head_in_fp16): nvidia's Qwen3.6-35B-A3B NVFP4 keeps an NVFP4 head, so its
     DFlash2 drafter has no FP8 copy of it."""
     from seventy.memory import drafter_gpu_bytes
@@ -901,6 +903,8 @@ def test_every_build_has_the_facts_of_its_rows_and_the_head_rule_of_the_engine()
         assert own.get("gpu_size"), r["key"]
         if r["key"] in ("35b-a3b", "flash-next", "qwen4-35b-a3b", "qwen4-35b-a3b-nvfp4") or r["tab"] == "inkling":
             assert own.get("routed_size") and own.get("bank_arrays"), r["key"]
+        if r["tab"] == "nano":
+            assert own.get("whole_size"), r["key"]
     assert facts["entries"]["35b-a3b"]["head_fp16"] is False
     entry = next(r for r in models.RECOMMENDED if r["key"] == "35b-a3b")
     cfg = models.parse_config(facts["configs"][facts["entries"]["35b-a3b"]["config"]])
