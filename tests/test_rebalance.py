@@ -129,3 +129,121 @@ def test_moved_activations_land_in_the_home_rows():
             got[row : row + n] = received[at : at + n]
             at += n
         assert torch.equal(got, want), r
+
+
+HIDDEN, WIDTH = 16, 8
+
+
+def _poisoned(make):
+    """torch.empty or torch.empty_like whose floating-point results hold NaN: a row that no kernel writes is NaN."""
+
+    def empty(*args, **kwargs):
+        t = make(*args, **kwargs)
+        return t.fill_(float("nan")) if t.is_floating_point() else t
+
+    return empty
+
+
+def _stand_in_experts(x, row_div, stack, plan, per, out, pair_weight=None, compact=0, ptrs=None):
+    """A row-wise stand-in for MoE._experts (seventy_moe_mma): only the pairs of the plan's slots are computed (a
+    slot with no pairs ends at once, as in the kernel); compact bit 0: x rows in plan order, bit 1: out rows in plan
+    order."""
+    order, slot_expert, slot_start, slot_count, num, _ = plan
+    for s in range(int(num[0])):
+        expert = stack.experts[int(slot_expert[s])]
+        for pos in range(int(slot_start[s]), int(slot_start[s]) + int(slot_count[s])):
+            pair = int(order[pos])
+            row = x[pos] if compact & 1 else x[pair // row_div]
+            if stack.kind == "gate_up":
+                value = (torch.tanh(row.float() * (1 + expert % 5)) + expert % 3).half()
+            else:
+                value = (row.float() * (expert + 1) / 7).repeat(HIDDEN // WIDTH) * pair_weight[pair]
+            out[pos if compact & 2 else pair] = value
+    return out
+
+
+def _stand_in_finish(y, ids, k, e0, e1, shared, gate, rows=None, norm=None):
+    """A stand-in for kernels.moe_finish: the shared rows plus each token's rows of y of its local picks, in pick
+    order."""
+    out = shared.float().clone()
+    for p in range(ids.numel()):
+        if e0 <= int(ids[p]) < e1:
+            out[p // k] += y[int(rows[p]) if rows is not None else p]
+    return out.half()
+
+
+def test_rebalanced_steps_compute_the_down_product_of_the_moved_pairs(monkeypatch):
+    """MoE._large of four emulated GPUs with routing that loads GPU 0 more, row-wise stand-ins for the expert kernels
+    and every floating-point buffer filled with NaN: each GPU's rebalanced output equals its output without
+    rebalancing, bit for bit (the home GPU computes the down product of its moved pairs from the received
+    activations)."""
+    from types import SimpleNamespace
+
+    from seventy.model import moe as moe_module
+    from seventy.model.moe import MoE
+    from seventy.ops import kernels
+    from seventy.parallel import Parallel
+
+    world, experts, k, tokens = 4, 64, 8, 1500
+    spans = [balanced(experts, world, r) for r in range(world)]
+    g = torch.Generator().manual_seed(31)
+    weights = torch.ones(experts)
+    weights[: experts // world] = 6.0
+    ids = torch.multinomial(weights.expand(tokens, -1), k, generator=g).int()
+    pick_weights = torch.rand(tokens, k, generator=g)
+    x = torch.randn(tokens, HIDDEN, generator=g).half()
+    counts = torch.bincount(ids.reshape(-1).long(), minlength=experts).tolist()
+    ranking = sorted(range(experts), key=lambda e: (-counts[e], e))
+    replicas = [choose_replicas(spans, r, 4, ranking) for r in range(world)]
+    monkeypatch.setattr(torch, "empty", _poisoned(torch.empty))
+    monkeypatch.setattr(torch, "empty_like", _poisoned(torch.empty_like))
+    monkeypatch.setattr(kernels, "moe_finish", _stand_in_finish)
+    monkeypatch.setattr(moe_module, "REBALANCE_ROWS", 1)
+    rank_now = [0]
+    sent: dict[int, list] = {}
+
+    def gather(every, mine):
+        every.copy_(mine.expand_as(every))
+
+    def exchange(received, out, recv_split, send_split, async_op=False):
+        sent[rank_now[0]] = [b.clone() for b in torch.split(out, send_split)]
+        if all(r in sent for r in range(world)):
+            blocks = [sent[src][rank_now[0]] for src in range(world)]
+            received.copy_(torch.cat(blocks) if blocks else received)
+        return SimpleNamespace(wait=lambda: None)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+
+    def layer(rank):
+        m = MoE.__new__(MoE)
+        m.cache, m.stage, m.prefix = None, None, "layer"
+        m.cfg = SimpleNamespace(num_experts=experts, experts_per_token=k, norm_topk_prob=True)
+        m.par = Parallel(rank, world)
+        m.top_k = k
+        m.e0, m.e1 = spans[rank]
+        m.gate_up = SimpleNamespace(gemm=object(), n=2 * WIDTH, kind="gate_up", experts=list(range(m.e0, m.e1)))
+        m.down = SimpleNamespace(gemm=object(), n=HIDDEN, kind="down", experts=list(range(m.e0, m.e1)))
+        m._logits = lambda x: (None, None)
+        m._route_logits = lambda logits: (ids, pick_weights)
+        m.shared_gate_up = lambda x: x[:, : 2 * WIDTH]
+        m.shared_down = lambda a: a.repeat(1, HIDDEN // WIDTH)
+        m._experts = _stand_in_experts
+        stack = SimpleNamespace(gemm=object(), n=2 * WIDTH, kind="gate_up", experts=replicas[rank])
+        rb = SimpleNamespace(spans=spans, replicas=replicas, index={e: j for j, e in enumerate(replicas[rank])},
+                             stack=stack, moves=0, steps=0)
+        return m, rb
+
+    layers = [layer(r) for r in range(world)]
+    for r, (m, rb) in enumerate(layers):
+        rank_now[0] = r
+        m.rebalance = rb
+        m._large(x)
+    for r, (m, rb) in enumerate(layers):
+        rank_now[0] = r
+        got = m._large(x)
+        m.rebalance = None
+        want = m._large(x)
+        assert rb.moves > 0
+        assert not torch.isnan(want.float()).any(), r
+        assert torch.equal(got, want), (r, int(torch.isnan(got.float()).any(dim=1).sum()))

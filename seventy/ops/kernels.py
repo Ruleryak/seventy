@@ -2012,12 +2012,30 @@ def gguf_moe(x: torch.Tensor, row_div: int, weight: torch.Tensor, kind: str, k: 
     return out
 
 
-def moe_plan_large(ids: torch.Tensor, e0: int, e1: int, per: int, skip: torch.Tensor | None = None) -> tuple:
+def moe_plan_large(ids: torch.Tensor, e0: int, e1: int, per: int) -> tuple:
     """moe_plan for any number of pairs, with PyTorch on the GPU (no host synchronization): the local pairs in
     order of (local expert, pair), slots of at most per pairs, and rows int32 [pairs] (each local pair's position in
-    the order, -1 for other pairs). skip: int64 [e1 - e0] multiples of per; the first skip[e] pairs of local expert e
-    keep their rows, but their slots get no pairs (expert rebalancing: another GPU computes them). Returns (plan,
-    rows, local pairs = the GPU count of the local pairs)."""
+    the order, -1 for other pairs). Returns (plan, rows, local pairs = the GPU count of the local pairs)."""
+    plan, rows, local, _ = _plan_large(ids, e0, e1, per)
+    return plan, rows, local
+
+
+def moe_plan_large_skip(ids: torch.Tensor, e0: int, e1: int, per: int, skip: torch.Tensor) -> tuple:
+    """moe_plan_large for a prompt step with expert rebalancing: skip int64 [e1 - e0] (multiples of per) gives the
+    pairs that another GPU computes the gate_up products of: the first skip[e] pairs of local expert e. Returns
+    (gate_up plan, down plan, rows, local pairs): the gate_up plan gives no pairs to the slots of those pairs (they
+    keep their rows, which receive the helpers' activations), the down plan is the full plan of moe_plan_large (the
+    home GPU computes the down product of every local pair)."""
+    plan, rows, local, slot = _plan_large(ids, e0, e1, per)
+    order, e, start, count, num, max_slots = plan
+    if e1 > e0:
+        count = torch.where(slot * per < skip[e.long()], torch.zeros_like(count), count)
+    return (order, e, start, count, num, max_slots), plan, rows, local
+
+
+def _plan_large(ids: torch.Tensor, e0: int, e1: int, per: int) -> tuple:
+    """(plan, rows, local pairs, the index of each slot within its expert's slots int64 [max_slots]) of
+    moe_plan_large."""
     pairs = ids.numel()
     dev = ids.device
     experts = e1 - e0
@@ -2035,14 +2053,12 @@ def moe_plan_large(ids: torch.Tensor, e0: int, e1: int, per: int, skip: torch.Te
     j = s - (slot_end[e] - per_e[e])
     start = off[e] + j * per
     count = torch.clamp(counts[e] - j * per, 0, per)
-    if skip is not None and experts:
-        count = torch.where(j * per < skip[e], torch.zeros_like(count), count)
     num = slot_end[-1:].int() if experts else torch.zeros(1, dtype=torch.int32, device=dev)
     rows = torch.full((pairs,), -1, dtype=torch.int32, device=dev)
     rows[order.long()] = torch.arange(pairs, dtype=torch.int32, device=dev)
     rows = torch.where(local, rows, torch.full_like(rows, -1))
     plan = (order, e.int(), start.int(), count.int(), num, max_slots)
-    return plan, rows, counts.sum()
+    return plan, rows, counts.sum(), j
 
 
 def hc_norm(h: torch.Tensor, weight: torch.Tensor, hc: int, eps: float) -> torch.Tensor:

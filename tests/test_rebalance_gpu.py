@@ -1,6 +1,8 @@
 """Expert rebalancing of prompt steps on 2, 3 or 4 GPUs (MoE._large with seventy/model/rebalance.py): with routing that
 loads one GPU's experts more, the GPUs move slots of replicated experts, and every GPU's MoE output (its partial sum
-before the all-reduce) keeps the bits of the same step without rebalancing, over prompt steps of several sizes."""
+before the all-reduce) keeps the bits of the same step without rebalancing, over prompt steps of several sizes. Every
+floating-point buffer of torch.empty and torch.empty_like holds NaN before a kernel writes it, so a row that no kernel
+writes cannot take the values of an earlier step from the caching allocator."""
 
 import pytest
 import torch
@@ -61,10 +63,21 @@ def _layer(rank, world, dev):
     return m
 
 
+def _poison(make):
+    """torch.empty or torch.empty_like whose floating-point results hold NaN."""
+
+    def empty(*args, **kwargs):
+        t = make(*args, **kwargs)
+        return t.fill_(float("nan")) if t.is_floating_point() else t
+
+    return empty
+
+
 def run_rank(rank, world, port, queue):
     from seventy.engine import distributed
     from seventy.model import moe
 
+    torch.empty, torch.empty_like = _poison(torch.empty), _poison(torch.empty_like)
     torch.cuda.set_device(rank)
     distributed.init(rank, world, port, "nccl")
     dev = torch.device("cuda", rank)
@@ -73,15 +86,25 @@ def run_rank(rank, world, port, queue):
     rb = m.rebalance
     moe.REBALANCE_ROWS = 1
     g = torch.Generator().manual_seed(23)
-    for tokens in (700, 129, 2048, 333, 1500):
+    for step, tokens in enumerate((700, 129, 2048, 333, 1500, 2600)):
         x = (torch.randn(tokens, HIDDEN, generator=g) + 0.5).half().to(dev)
-        m.rebalance = None
-        want = m._large(x)
-        m.rebalance = rb
-        got = m._large(x)
+        moves = rb.moves
+        if step % 2:
+            m.rebalance = rb
+            got = m._large(x)
+            m.rebalance = None
+            want = m._large(x)
+        else:
+            m.rebalance = None
+            want = m._large(x)
+            m.rebalance = rb
+            got = m._large(x)
         torch.cuda.synchronize()
+        if torch.isnan(want.float()).any():
+            errors.append(f"{tokens} tokens: NaN in the output without rebalancing")
         if not torch.equal(got, want):
-            errors.append(f"{tokens} tokens: rebalanced output differs ({(got.float() - want.float()).abs().max()})")
+            bad = int((got != want).any(dim=1).sum())
+            errors.append(f"{tokens} tokens ({rb.moves - moves} moves): rebalanced output differs in {bad} rows")
     if rb.moves == 0:
         errors.append("no step moved any slot")
     queue.put((rank, errors))

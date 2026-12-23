@@ -1029,8 +1029,11 @@ class MoE:
         per = self._per(True)
         moves = self._rebalance_plan(ids, per) if self.rebalance is not None and x.shape[0] >= REBALANCE_ROWS \
             else None
-        skip = moves[1] if moves else None
-        plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, per, skip=skip)
+        if moves and moves[1] is not None:
+            up_plan, plan, rows, local = kernels.moe_plan_large_skip(ids, self.e0, self.e1, per, moves[1])
+        else:
+            plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, per)
+            up_plan = plan
         if self.cache is not None:
             self.cache.count_prefill(ids, self.e0)
         m = max(1, int(local) if moves is None else moves[2])
@@ -1038,7 +1041,7 @@ class MoE:
         bank = self.stage.acquire(self) if self.stage is not None else None
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         h = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=x.device)
-        self._experts(x, k, self.gate_up, plan, per, h, compact=2, ptrs=ptrs[0])
+        self._experts(x, k, self.gate_up, up_plan, per, h, compact=2, ptrs=ptrs[0])
         a = ops.silu_mul(h)
         if exchange is not None:
             work, received, places = exchange
