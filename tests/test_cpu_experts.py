@@ -448,7 +448,7 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     from seventy import families, memory
 
     nano = SimpleNamespace(cpu_experts=True, title="Mistral 5 Nano", cpu_experts_model=lambda cfg: True,
-                           quant=SimpleNamespace(method="mxfp4"))
+                           quant=SimpleNamespace(method="mxfp4"), cpu_expert_pool=True)
     nvfp4 = SimpleNamespace(cpu_experts=True, title="Qwen", cpu_experts_model=lambda cfg: True,
                             quant=SimpleNamespace(method="modelopt"))
     monkeypatch.setattr(families, "of", lambda cfg: cfg)
@@ -457,8 +457,13 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     _nano_gguf(tmp_path / "gguf" / "m.gguf", {1: ("Q4_0", "Q4_K"), 2: ("IQ3_S", "Q6_K"), 3: ("MXFP4", "IQ1_S")})
     _nano_gguf(tmp_path / "q3_k_m" / "m.gguf", {1: ("Q4_0", "Q4_K"), 2: ("Q4_1", "Q4_K")})
     (tmp_path / "st" / "consolidated-00001.safetensors").write_bytes(b"")
-    assert memory.cpu_expert_layers(tmp_path / "gguf") == (frozenset({2, 3}), frozenset({1, 2, 3}), ("Q4_0",))
-    assert memory.cpu_expert_layers(tmp_path / "st") == (frozenset(), frozenset(), ())
+    assert memory.cpu_expert_layers(tmp_path / "gguf")[:3] == (frozenset({2, 3}), frozenset({1, 2, 3}), ("Q4_0",))
+    assert memory.cpu_expert_layers(tmp_path / "st")[:3] == (frozenset(), frozenset(), ())
+    assert memory.cpu_expert_layers(tmp_path / "gguf").pool == frozenset()
+    assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset({3})
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")
+    assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset()
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
     args = argparse.Namespace(expert_offload=0.5)
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "gguf") is None
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "q3_k_m") == (

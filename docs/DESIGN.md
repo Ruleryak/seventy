@@ -636,6 +636,36 @@ The planner and the engine use one memory model. Per GPU:
   UD-IQ2_XXS on the CPU above: 0.78 to 0.85 ms per layer for 10 picks (about 70 % of the 28 GB/s; the IQ grid
   decoding is compute-bound) and 0.36 to 0.40 ms of GPU work between calls. `SEVENTY_CPU_EXPERT_GPU_SHARE`
   (experimental) lets the GPU read a share of the host experts at the same time.
+- GPU expert pool of the CPU experts ("cache mode", `seventy/ops/expert_pool.py`, `csrc/expert_pool.cu`): in each
+  CPU layer the GPU share of the experts is an LRU pool of slots (`SEVENTY_CPU_EXPERT_POOL`: `all` by default, a
+  number of slots with the rest of the share resident on the GPU's own kernels, or `off` for the step above), and
+  the CPU store holds every expert that is not resident (`memory.cpu_expert_pool`, counted by `offload_split` and
+  `probe_weights` for the pool layers, `CpuExpertLayers.pool`). Only Nano's layers whose experts are in a form that
+  the pool kernels read have a pool (`expert_pool.POOL_TYPES`: GGUF rows and the Q4_K and Q5_K tiles, which covers
+  the published Nano builds; `memory.CPU_POOL_TYPES` for the plan); in the others the CPU computes every host pick
+  (with a note). Decoding steps (`LatentMoE._pool_normed`): `pool_classify` (one block)
+  sorts the picks into resident ones, pool hits (a valid slot) and misses, writes the misses to the pinned pick
+  buffer of the CPU step, writes the plan of the pool hits, stamps the hit slots and requests up to
+  `SEVENTY_CPU_EXPERT_FILLS` fills per call (`SEVENTY_CPU_EXPERT_FILL_EVERY`: in every n-th call): each takes the
+  least recently used slot that the call does not use and that is not filling, marks it filling and writes a
+  request (layer, expert, slot) to a ring in mapped host memory. The CPU computes the misses at once in its host
+  function (a layer with one row per pick: `out * weight`), the GPU computes the pool
+  hits at the same time, `pool_merge` copies the CPU's rows among the GPU's, and `moe_latent_norm` adds all picks of
+  a token in pick order. The filler (a host thread in the kernel library) takes the requests and copies the expert's
+  rows from the store into the slot with `cudaMemcpyAsync` on its own stream (the copy engine; up to
+  `SEVENTY_CPU_EXPERT_INFLIGHT` fills in flight), then sets the slot's valid flag with a 4-byte copy after the data.
+  A filling slot is never read and never taken again until it is valid; a valid slot changes only in a decoding
+  step's `pool_classify`, so prefill steps read the valid slots (`ExpertPool.prefill_pointers`) and the store for
+  the rest with the GPU's GGUF kernels (the same bits either way). The pool kernels (`pool_rows_kernel`) compute an
+  expert with the CPU kernels' numerics: the same integers, scales and mins per run of 32 values, the CPU's per-lane
+  FMA order (4 threads per row; thread q keeps the CPU's lanes 4 q .. 4 q + 3, values l and l + 16 of each run), its
+  horizontal sum (lanes i + 8, i + 4, i + 2, i + 1), the CPU's own table of the clamped squared ReLU for every FP16
+  value (`seventy_cpu_experts_hidden_table`) and the product with the pick's weight. So the output does not depend
+  on which picks the GPU computes (pool size, history, fill timing), and with the default pool (no resident
+  experts) not on `--expert-offload`. The AVX2 and AVX-512 CPU libraries give the same bits. The pool kernels also
+  read the GPU's 32-row tiles of Q4_K and Q5_K (a half-warp stages its row's block in GGUF order). Tests:
+  `test_expert_pool.py` (16 types and both row lengths bit for bit against the CPU row kernel, tiles, any split of a
+  step between pool and CPU, fills in a CUDA graph, prefill pointers, the two CPU libraries).
 - Tensor parallel: the Gated DeltaProduct heads, the query heads of the KV head (the KV head and the indexer are on
   every GPU), the shared expert, the dense FFN and the vocabulary are split; the routed experts are expert parallel
   (512 / N per GPU). A block costs one all-reduce, two with an FFN. In steps of up to 64 rows on the peer-to-peer

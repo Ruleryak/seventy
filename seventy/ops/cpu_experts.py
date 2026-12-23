@@ -436,24 +436,49 @@ class CpuExpertLayer:
         copy back. scales: with scaled, FP32 [tokens, k]. Works in CUDA graph capture: the buffers (shared by the
         layers, up to MAX_TOKENS tokens) serve all token counts, and the steps of the layers never overlap."""
         t, k = ids.shape
-        job = self._jobs.get((t, k))
-        if job is None:
-            job = self._new_job(t, k)
-        lat_h, ids_h, w_h, s_h, y_h, y_d, args = job
+        lat_h, ids_h, w_h, s_h, y_h, y_d, args = self._job(t, k)
         lat_h.copy_(latent, non_blocking=True)
         ids_h.copy_(ids, non_blocking=True)
         w_h.copy_(weights, non_blocking=True)
         if self.scaled:
             s_h.copy_(scales, non_blocking=True)
-        stream = torch.cuda.current_stream(latent.device).cuda_stream
+        self._launch(latent.device, args)
+        y_d.copy_(y_h, non_blocking=True)
+        return y_d
+
+    def pick_ids(self, t: int, k: int) -> torch.Tensor:
+        """The pinned int32 picks [t * k] of a step_picks call of t tokens with k picks each: the caller writes them
+        in stream order before step_picks (-1: a pick that the CPU skips). Layers with pairs only."""
+        if not self.pairs:
+            raise ValueError("step_picks needs a layer with one row per pick (pairs)")
+        return self._job(t, k)[1].view(-1)
+
+    def step_picks(self, latent: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        """step with the picks that the caller wrote to pick_ids(t, k) (weights FP32 [t, k]): the weighted output of
+        each pick, FP32 [t * k, latent] in pinned host memory (the rows of the picks that the CPU computes; the
+        others are not written), in stream order, without the copy back (the GPU reads the rows from host memory:
+        expert_pool.ExpertPool.merge). Works in CUDA graph capture, as step."""
+        t, k = weights.shape
+        lat_h, _, w_h, _, y_h, _, args = self._job(t, k)
+        lat_h.copy_(latent, non_blocking=True)
+        w_h.copy_(weights, non_blocking=True)
+        self._launch(latent.device, args)
+        return y_h
+
+    def _launch(self, device: torch.device, args) -> None:
+        """The CPU experts of a job (args) as a CUDA host function on the current stream of device."""
+        stream = torch.cuda.current_stream(device).cuda_stream
         fn = ctypes.cast(self.lib.seventy_cpu_experts_host_fn, ctypes.c_void_p)
         err = _runtime().cudaLaunchHostFunc(ctypes.c_void_p(stream), fn, ctypes.byref(args))
         if err:
             raise RuntimeError(f"cudaLaunchHostFunc failed ({err})")
-        y_d.copy_(y_h, non_blocking=True)
-        return y_d
 
-    def _new_job(self, t: int, k: int):
+    def _job(self, t: int, k: int):
+        """The pinned buffers and the host-function arguments of steps of t tokens with k picks each (made once per
+        shape)."""
+        job = self._jobs.get((t, k))
+        if job is not None:
+            return job
         if self._buffers is None or t > MAX_TOKENS or k > self.top_k:
             raise ValueError(f"CPU experts: {t} tokens of {k} picks do not fit the step buffers")
         lat, ids, wts, scs, yh, yd = self._buffers

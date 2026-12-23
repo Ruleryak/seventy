@@ -294,7 +294,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if errors:
         return out
     pool = memory.expert_pool(cfg)
-    on_cpu = memory.cpu_expert_layers(s.model, cfg).cpu if s.expert_compute == "cpu" and offload else frozenset()
+    cpu_layers = memory.cpu_expert_layers(s.model, cfg) if s.expert_compute == "cpu" and offload else None
+    on_cpu = cpu_layers.cpu if cpu_layers else frozenset()
+    on_pool = cpu_layers.pool if cpu_layers else frozenset()
     known = {g.id: g for g in inv.gpus}
     nvml_bytes = gpu_memory(inv, s.gpus)
     held = gpu_held(inv, s.gpus)
@@ -313,9 +315,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
                                                          families.of(cfg).prefill_banks,
                                                          visits=families.of(cfg).expert_visits(cfg), pool=pool,
-                                                         cpu_layers=on_cpu)
+                                                         cpu_layers=on_cpu, pool_layers=on_pool)
         else:
-            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
+            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
             weights = (memory.weights_per_gpu(cfg, gpu_total, tp, s.model, mtp)
                        - memory.unloaded_bytes(cfg, s.model) // tp)
             if not s.vision and cfg.vision is not None:
@@ -363,7 +365,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     })
     table = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
-        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
+        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
     pinned = memory.host_memory(s.model, cfg, host_experts, s.max_num_seqs,
                                 memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens))
     host_cache = 0

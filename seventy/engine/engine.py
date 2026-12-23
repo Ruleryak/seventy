@@ -161,10 +161,11 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the rule
     of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
     With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
-    (memory.expert_host_share; no GPU slots in the layers that the CPU computes, memory.cpu_expert_layers), and each
-    GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory check counts these experts,
-    the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory, the rule
-    of the panel's figure). An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
+    (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
+    expert pool), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
+    check counts these experts, the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory
+    (memory.host_memory, the rule of the panel's figure). An MTP drafter in a separate GGUF file
+    (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -172,9 +173,11 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         raise RuntimeError("--expert-offload keeps only the NVFP4, MXFP4 or GGUF routed experts of a "
                            "mixture-of-experts model in host memory, and this model has none that can stay there; "
                            "leave it out")
-    on_cpu = (memory.cpu_expert_layers(config.model, cfg).cpu
-              if (getattr(config, "expert_compute", None) or cpu_experts.COMPUTE) == "cpu" else frozenset())
-    need, host = memory.offload_split(config.model, cfg, len(devices), offload, cpu_layers=on_cpu)
+    layers = (memory.cpu_expert_layers(config.model, cfg)
+              if (getattr(config, "expert_compute", None) or cpu_experts.COMPUTE) == "cpu" else None)
+    need, host = memory.offload_split(config.model, cfg, len(devices), offload,
+                                      cpu_layers=layers.cpu if layers else frozenset(),
+                                      pool_layers=layers.pool if layers else frozenset())
     if not getattr(config, "vision", True):
         need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
     if offload > 0:

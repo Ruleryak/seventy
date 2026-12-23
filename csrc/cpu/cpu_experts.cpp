@@ -887,6 +887,18 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_run(int layer, in
     return seventy_cpu_experts_run2(layer, tokens, k, latent, ids, weights, nullptr, y);
 }
 
+/* The hidden values of the latent MoE layers for every FP16 value v (bits b = 0 .. 65535): out[b] = the FP16 bits of
+   the clamped squared ReLU of v as the up products of rounding mode `mode` give it (hidden_value), for the GPU expert
+   pool (csrc/expert_pool.cu), whose kernels compute the CPU's numerics. */
+__attribute__((visibility("default"))) void seventy_cpu_experts_hidden_table(float clamp, int mode, uint16_t *out) {
+    Layer L;
+    L.mode = mode;
+    L.clamp = clamp;
+    L.inv_clamp = clamp > 0.0f ? 1.0f / clamp : 0.0f;
+    for (int b = 0; b < 65536; b++)
+        out[b] = _cvtss_sh(hidden_value(_cvtsh_ss(static_cast<uint16_t>(b)), L), _MM_FROUND_TO_NEAREST_INT);
+}
+
 /* The products of `rows` GGUF rows of type type_id (k values each, rows of row_bytes) with `tokens` FP32 vectors
    x [tokens, k]: out FP32 [rows, tokens]. One thread; for tests. Returns -1 for a type without kernel or a GPU
    form (seventy_cpu_unpack first). */

@@ -338,6 +338,9 @@ class Family:
     cpu_experts: bool = False
     """True when decode steps can compute the experts in host memory on the CPU (--expert-compute cpu) for the
     family's models (cpu_experts_model)."""
+    cpu_expert_pool: bool = False
+    """True when the family's GGUF layers that the CPU computes have a GPU expert pool (ops.expert_pool: the GPU
+    share of the experts as LRU slots that the GPU computes with the CPU's numerics; memory.CPU_POOL_TYPES)."""
     expert_pool: int = 8
     """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
     --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""
