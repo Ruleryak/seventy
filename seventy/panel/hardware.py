@@ -44,6 +44,9 @@ class Gpu:
     links: dict[int, int] = field(default_factory=dict)
     memory_held: int = 0
     """Memory that an engine of the panel cannot get (held_memory): other programs' and the driver's."""
+    memory_physical: int = 0
+    """The GPU's own memory size when the panel's memory cap (seventy panel --gpu-memory) sets memory_total to less,
+    else 0."""
 
 
 @dataclass
@@ -168,9 +171,20 @@ def driver_version() -> str:
     return _text(_nvml().nvmlSystemGetDriverVersion())
 
 
-def inventory(disk_path: str | None = None, engine_session: int | None = None) -> Inventory:
+def cap_gpus(gpus: list[Gpu], memory_cap: int | None) -> list[Gpu]:
+    """gpus with memory_total at most memory_cap (the panel's --gpu-memory, a memory size as NVML reports it), the
+    GPU's own size in memory_physical: the plans, the Models page and the starts then take each GPU as a GPU of that
+    size."""
+    for g in gpus:
+        if memory_cap and g.memory_total > memory_cap:
+            g.memory_physical, g.memory_total = g.memory_total, int(memory_cap)
+    return gpus
+
+
+def inventory(disk_path: str | None = None, engine_session: int | None = None,
+              memory_cap: int | None = None) -> Inventory:
     """The machine; engine_session: the process session of the panel's engine, whose GPU memory a new start frees
-    (gpus)."""
+    (gpus); memory_cap: the panel's GPU memory size (cap_gpus)."""
     mem = _meminfo()
     path = disk_path or os.environ.get("HF_HUB_CACHE") or str(Path.home() / ".cache" / "huggingface")
     probe = Path(path)
@@ -178,7 +192,7 @@ def inventory(disk_path: str | None = None, engine_session: int | None = None) -
         probe = probe.parent
     disk = shutil.disk_usage(probe).free if probe.exists() else 0
     try:
-        driver, found, error = driver_version(), gpus(engine_session), None
+        driver, found, error = driver_version(), cap_gpus(gpus(engine_session), memory_cap), None
     except Exception as e:
         driver, found, error = "", [], f"NVML is not available: {e}"
     return Inventory(driver, found, _cpu_name(), os.cpu_count() or 0, mem.get("MemTotal", 0),

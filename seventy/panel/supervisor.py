@@ -47,6 +47,7 @@ class Settings:
     max_model_len: int | None = None
     max_num_seqs: int = 8
     gpu_memory_utilization: float = 1.0
+    gpu_memory: float | None = None
     prefill_budget: int = 8192
     kv_cache_dtype: str = "int8"
     host: str = "127.0.0.1"
@@ -102,6 +103,8 @@ class Settings:
                "--prefill-budget", str(self.prefill_budget), "--kv-cache-dtype", self.kv_cache_dtype,
                "--max-images-per-request", str(self.max_images_per_request),
                "--max-videos-per-request", str(self.max_videos_per_request)]
+        if self.gpu_memory:
+            cmd += ["--gpu-memory", f"{self.gpu_memory:.4f}"]
         if self.max_model_len:
             cmd += ["--max-model-len", str(self.max_model_len)]
         if self.draft_model:

@@ -283,7 +283,10 @@ def cmd_panel(args: argparse.Namespace) -> int:
 
     from .panel.app import run
 
-    run(args.host, args.port, Path(args.home) if args.home else None, args.require_token)
+    if args.gpu_memory is not None and args.gpu_memory <= 0:
+        print("seventy: --gpu-memory is a memory size in GiB above 0", file=sys.stderr)
+        return 1
+    run(args.host, args.port, Path(args.home) if args.home else None, args.require_token, args.gpu_memory)
     return 0
 
 
@@ -419,6 +422,10 @@ def main(argv: list[str] | None = None) -> int:
                      help="every API request needs the UI token, which the panel prints in its URL (for a network that "
                           "other people use)")
     pan.add_argument("--port", type=int, default=8270)
+    pan.add_argument("--gpu-memory", type=float, default=None, metavar="GIB",
+                     help="take each GPU as a GPU with at most this much memory, in GiB as nvidia-smi shows it "
+                          "(default: the GPU's own memory): the plans, the Models page and every engine start use "
+                          "it, and the engine gets it as its --gpu-memory, less the memory that CUDA does not show")
     pan.add_argument("--home", help="settings, logs and history (default: $SEVENTY_HOME, else "
                      "$XDG_STATE_HOME/seventy, else ~/.local/state/seventy)")
     pan.set_defaults(fn=cmd_panel)

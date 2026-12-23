@@ -89,3 +89,38 @@ def test_guided_starts_nano_ud_iq2_xxs_on_one_12_gb_gpu():
     p = planner.plan(Settings(model=folder, **{k: v for k, v in derived.items() if k != "model"}), inventory())
     assert p["ok"] and not p["errors"] and p["kv_tokens"] > planner.TINY_KV_TOKENS
     assert p["gpu_bytes"] == TWELVE - planner.CUDA_HIDDEN
+
+
+def test_the_panel_cap_takes_each_gpu_as_a_smaller_gpu(monkeypatch, tmp_path):
+    """seventy panel --gpu-memory 12 on 32 GB V100s: the inventory gives 12 GiB GPUs (with the V100's own size for
+    the tooltip), the plan sizes the start with 12 GiB less planner.CUDA_HIDDEN, and the engine command gets that as
+    its --gpu-memory; without the cap the GPUs keep their size and the command has no --gpu-memory."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    v100 = 32 * GIB
+    monkeypatch.setattr(hardware, "driver_version", lambda: "580")
+    monkeypatch.setattr(hardware, "gpus", lambda session=None: [
+        hardware.Gpu(i, "Tesla V100-SXM2-32GB", f"u{i}", f"00000000:{i:02x}:00.0", v100, (7, 0)) for i in range(2)])
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    assert [g.memory_total for g in hardware.inventory(memory_cap=TWELVE).gpus] == [TWELVE] * 2
+    assert hardware.inventory(memory_cap=TWELVE).gpus[0].memory_physical == v100
+    assert hardware.inventory(memory_cap=40 * GIB).gpus[0].memory_physical == 0
+    starts = []
+    monkeypatch.setattr(panel.Supervisor, "start", lambda self, s: starts.append(s.command()))
+    monkeypatch.setattr(planner, "plan", lambda s, inv, *a, **k: {
+        "errors": [], "ok": True, "gpu_bytes": planner.gpu_memory(inv, s.gpus) - planner.CUDA_HIDDEN})
+    app = panel.create_app("127.0.0.1", tmp_path / "home", gpu_memory=12)
+    with TestClient(app, base_url="http://127.0.0.1:8270") as c:
+        inv = c.get("/api/inventory").json()
+        assert [g["memory_total"] for g in inv["gpus"]] == [TWELVE] * 2
+        plan = c.post("/api/plan", json={"model": "/m", "gpus": [0], "probe": False}).json()
+        assert plan["gpu_bytes"] == TWELVE - planner.CUDA_HIDDEN
+        assert c.post("/api/start", json={"model": "/m", "gpus": [0]}).status_code == 200
+    cmd = starts[-1]
+    assert float(cmd[cmd.index("--gpu-memory") + 1]) == pytest.approx((TWELVE - planner.CUDA_HIDDEN) / GIB, abs=1e-4)
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "other"), base_url="http://127.0.0.1:8270") as c:
+        assert [g["memory_total"] for g in c.get("/api/inventory").json()["gpus"]] == [v100] * 2
+        assert c.post("/api/start", json={"model": "/m", "gpus": [0]}).status_code == 200
+    assert "--gpu-memory" not in starts[-1]
