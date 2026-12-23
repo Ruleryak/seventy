@@ -258,9 +258,11 @@ __global__ void __launch_bounds__(256) hc_down_kernel(float *rs_out, float *s, f
  * rs = rsqrt(sum of squares of the stream / hidden + eps), d = sum over streams of rs times the dots of its slices,
  * and writes s, inject and (group 0) rs as hc_down does. With y (FP16 [R, hidden]) the streams are first h + y w
  * (wi FP32 [R, hc]: the injection of the previous block, as seventy_hc_inject adds it), and warp 0 of the blocks
- * of group 0 writes them to hout (FP32 [R, k], not h).
+ * of group 0 writes them to hout (FP32 [R, k], not h). kInject selects the injection at compile time, so that the
+ * launch without it has the machine code of the kernel without injection (a run-time test inside the unrolled loads
+ * of h changes their order).
  */
-template <int R, int T>
+template <int R, int T, bool kInject>
 __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float *s, float *inject, const float *h,
                                                             const float *norm, const half *first, int k, int hidden,
                                                             int c_used, int rank, int hc, float eps, float *dot_part,
@@ -305,7 +307,7 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
     for (int t = 0; t < R; ++t) {
       const float4 *ht = reinterpret_cast<const float4 *>(h + static_cast<int64_t>(t) * k + k0);
       float4 r0 = __ldg(ht + 2 * j), r1 = __ldg(ht + 2 * j + 1);
-      if (y != nullptr) {
+      if constexpr (kInject) {
         const uint4 yv = __ldg(reinterpret_cast<const uint4 *>(y + static_cast<int64_t>(t) * hidden + k0 % hidden) + j);
         const float wv = __ldg(wi + t * hc + k0 / hidden);
         const float2 y0 = __half22float2(*reinterpret_cast<const half2 *>(&yv.x));
@@ -536,6 +538,12 @@ static void hc_tiles(int tile, F &&f) {
     f(std::integral_constant<int, kHcTileNarrow>{});
 }
 
+/* Devices that seventy_hc_down keeps a shared-memory attribute for. */
+constexpr int kHcDevices = 64;
+
+/* hc_down_kernel takes 2 R T FP32 values of dynamic shared memory and its static arrays (ssw, dots, rs_s) on top. The
+   sum passes the 48 KB default before the dynamic part alone does (R = 6, T = 1024: 48 KB + 4.8 KB), so the launch
+   sets the dynamic limit for every (R, T) once on each device (the attribute is kept per device). */
 SEVENTY_API int seventy_hc_down(float *rs, float *s, float *inject, const float *h, const float *norm,
                                 const void *first, int rows, int k, int hidden, int c_used, int rank, int hc, float eps,
                                 cudaStream_t stream) {
@@ -545,18 +553,22 @@ SEVENTY_API int seventy_hc_down(float *rs, float *s, float *inject, const float 
       k / hc_tile(hidden) > kHcMaxTiles || rank < 1 || c_used < rank || (c_used > rank && inject == nullptr) ||
       !aligned(h, 16) || !aligned(first, 16) || k % 8)
     return SEVENTY_ERR_INVALID_ARGUMENT;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kHcDevices) return SEVENTY_ERR_INVALID_ARGUMENT;
   int code = SEVENTY_OK;
   hc_tiles(hc_tile(hidden), [&](auto tile) {
     constexpr int T = decltype(tile)::value;
     hc_rows(rows, [&](auto r) {
       constexpr int R = decltype(r)::value;
       const int smem = 2 * R * T * static_cast<int>(sizeof(float));
-      static bool attr = false;
-      if (!attr && smem > 48 * 1024) {
+      static bool attr[kHcDevices] = {false};
+      if (!attr[dev]) {
         if (cudaFuncSetAttribute(hc_down_kernel<R, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) !=
-            cudaSuccess)
+            cudaSuccess) {
           code = SEVENTY_ERR_INVALID_ARGUMENT;
-        attr = true;
+          return;
+        }
+        attr[dev] = true;
       }
       hc_down_kernel<R, T><<<(c_used + 7) / 8, 256, smem, stream>>>(rs, s, inject, h, norm,
                                                                     static_cast<const half *>(first), k, hidden,
@@ -593,9 +605,14 @@ SEVENTY_API int seventy_hc_down_split(float *rs, float *s, float *inject, const 
     constexpr int T = decltype(tile)::value;
     hc_rows(rows, [&](auto r) {
       constexpr int R = decltype(r)::value;
-      hc_down_split_kernel<R, T><<<dim3(groups, slices), 128, 0, stream>>>(
-          rs, s, inject, h, norm, static_cast<const half *>(first), k, hidden, c_used, rank, hc, eps, dot_part,
-          ss_part, counters, static_cast<const half *>(y), wi, hout);
+      if (y != nullptr)
+        hc_down_split_kernel<R, T, true><<<dim3(groups, slices), 128, 0, stream>>>(
+            rs, s, inject, h, norm, static_cast<const half *>(first), k, hidden, c_used, rank, hc, eps, dot_part,
+            ss_part, counters, static_cast<const half *>(y), wi, hout);
+      else
+        hc_down_split_kernel<R, T, false><<<dim3(groups, slices), 128, 0, stream>>>(
+            rs, s, inject, h, norm, static_cast<const half *>(first), k, hidden, c_used, rank, hc, eps, dot_part,
+            ss_part, counters, nullptr, nullptr, nullptr);
     });
   });
   return launch_status();
