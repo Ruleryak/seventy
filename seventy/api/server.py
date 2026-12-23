@@ -9,6 +9,7 @@ import json
 import math
 import os
 import secrets
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -591,18 +592,25 @@ def create_app(config: ServerConfig) -> FastAPI:
                     out.append(ids)
         return tuple(out)
 
-    vocab_words: list[str] = []
+    vocab_words: list[list[str]] = []
+    vocab_lock = threading.Lock()
+
+    def token_texts() -> list[str]:
+        """The text of every token, read once (about a second for 250,000 tokens) under a lock into a new list that
+        is published only when it is whole: a second thread waits for it and never reads a part."""
+        with vocab_lock:
+            if not vocab_words:
+                n = tokenizer.get_vocab_size() if hasattr(tokenizer, "get_vocab_size") else vocab
+                vocab_words.append([tokenizer.decode([i], skip_special_tokens=False) for i in range(min(n, vocab))])
+            return vocab_words[0]
 
     @functools.lru_cache(maxsize=16)
     def dry_ids(words: tuple[str, ...]) -> tuple:
-        """The DRY sequence breakers of a request as token sequences (seventy.engine.chain.dry_breakers); the text
-        of every token is read once (about a second for 250,000 tokens): call it in a thread first."""
+        """The DRY sequence breakers of a request as token sequences (seventy.engine.chain.dry_breakers) over the
+        texts of the whole vocabulary (token_texts): call it in a thread first."""
         from ..engine.chain import dry_breakers
 
-        if not vocab_words:
-            n = tokenizer.get_vocab_size() if hasattr(tokenizer, "get_vocab_size") else vocab
-            vocab_words.extend(tokenizer.decode([i], skip_special_tokens=False) for i in range(min(n, vocab)))
-        return dry_breakers(list(words), vocab_words, lambda text: encode_text(tokenizer, text))
+        return dry_breakers(list(words), token_texts(), lambda text: encode_text(tokenizer, text))
 
     def breakers_of(body: dict) -> tuple[str, ...]:
         """llama.cpp's dry_sequence_breakers (default: line break, colon, quote, star); at most 64 distinct."""

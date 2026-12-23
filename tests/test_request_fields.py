@@ -721,3 +721,51 @@ def test_top_logprobs_needs_logprobs(app):
     assert client.post("/v1/chat/completions", json={**CHAT, "top_logprobs": 0}).status_code == 200
     r = client.post("/v1/chat/completions", json={**CHAT, "top_logprobs": 2, "logprobs": True}).json()
     assert len(r["choices"][0]["logprobs"]["content"][0]["top_logprobs"]) == 2
+
+
+def test_concurrent_first_dry_requests_get_the_breakers_of_the_whole_vocabulary(tmp_path, monkeypatch):
+    """The text of every token is read once (slow on a real vocabulary): two DRY requests at the same time right
+    after a start both get the breakers of the whole vocabulary, and so do later ones (no breaker table from half of
+    the texts is kept)."""
+    import threading
+    import time
+
+    import fields_app
+    from seventy.api.prefix_tokens import encode_text
+    from seventy.engine.chain import dry_breakers
+
+    real = fields_app.tokenizer
+
+    class SlowTexts:
+        """The stand-in tokenizer, with a token text read that takes 10 ms (the vocabulary read takes a while)."""
+
+        def __init__(self, tok):
+            self._tok = tok
+
+        def __getattr__(self, name):
+            return getattr(self._tok, name)
+
+        def decode(self, ids, **kw):
+            if len(ids) == 1:
+                time.sleep(0.01)
+            return self._tok.decode(ids, **kw)
+
+    monkeypatch.setattr(fields_app, "tokenizer", lambda bos=False: SlowTexts(real(bos)))
+    tok = real()
+    texts = [tok.decode([i], skip_special_tokens=False) for i in range(min(tok.get_vocab_size(), fields_app.VOCAB))]
+    want = dry_breakers(["\n", ":", '"', "*"], texts, lambda text: encode_text(tok, text))
+    assert (WORDS.index("\n"), ()) in want
+    client, engine = make_app(tmp_path, monkeypatch)
+    with client:
+        engine.reply = ids("c d") + [EOS]
+        body = {**CHAT, "dry_multiplier": 0.8}
+        codes = []
+        runs = [threading.Thread(target=lambda: codes.append(client.post("/v1/chat/completions", json=body)
+                                                             .status_code)) for _ in range(2)]
+        for t in runs:
+            t.start()
+        for t in runs:
+            t.join(60)
+        assert codes == [200, 200]
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert [p.dry_breakers for p in engine.params] == [want] * 3
