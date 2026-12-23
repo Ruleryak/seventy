@@ -91,6 +91,19 @@ __device__ __forceinline__ void grid_h2(uint32_t g, uint32_t s, uint32_t &a, uin
   b = hsub2_bits(__byte_perm(g, 0x64646464u, 0x5342), 0x64006400u) ^ ((s * 0x10002000u) & 0x80008000u);
 }
 
+/* grid_h2 with the sign bits 4 .. 7 of a sign byte s (s < 256): s * 0x04000800 puts bits 4 and 5 at bits 15 and 31,
+   s * 0x01000200 bits 6 and 7 (the two shifted copies of s do not overlap: no carries), as grid_h2 of s >> 4. */
+__device__ __forceinline__ void grid_h2_hi(uint32_t g, uint32_t s, uint32_t &a, uint32_t &b) {
+  a = hsub2_bits(__byte_perm(g, 0x64646464u, 0x5140), 0x64006400u) ^ ((s * 0x04000800u) & 0x80008000u);
+  b = hsub2_bits(__byte_perm(g, 0x64646464u, 0x5342), 0x64006400u) ^ ((s * 0x01000200u) & 0x80008000u);
+}
+
+/* The codebook word at byte offset off of a codebook in shared memory. */
+template <class T>
+__device__ __forceinline__ T grid_at(const uint32_t *grid, uint32_t off) {
+  return *reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(grid) + off);
+}
+
 /* The 8 sign bits of IQ3_XXS sign index v (7 bits; bit 7 makes the parity even), as ggml's ksigns table. */
 __device__ __forceinline__ uint32_t ksigns(uint32_t v) { return v | ((__popc(v) & 1u) << 7); }
 
@@ -714,7 +727,9 @@ struct GIQ4_XS {
 
 /* IQ2_S: 256 values in 82 bytes (d; 32 grid index bytes, 32 sign bytes; 8 bytes of the 2 high index bits; 8 bytes of
    4-bit scales, one per 16 values). Group l (8 values) of sub-block ib: grid kIq2sGrid[qs[4 ib + l] | high bits],
-   signs qs[32 + 4 ib + l]; value = d (2 sc + 1) / 8 * grid * sign. Unit p: sub-blocks 2 p + r. 2-byte aligned. */
+   signs qs[32 + 4 ib + l]; value = d (2 sc + 1) / 8 * grid * sign. Unit p: sub-blocks 2 p + r. 2-byte aligned.
+   decode spreads the 4 2-bit high parts to the 4 bytes of a word (two multiplications of the alternate fields, copies
+   without overlap) and joins two index bytes with their high parts in one byte permute. */
 struct GIQ2_S {
   static constexpr int kValues = 256, kBytes = 82, kSubs = 2;
   static constexpr bool kMin = false;
@@ -755,14 +770,15 @@ struct GIQ2_S {
   }
   static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
                                                 const uint32_t *grid) {
-    const uint32_t qh = (raw.qh >> (8 * r)) & 0xff;
+    const uint32_t qh = raw.qh >> (8 * r);
+    const uint32_t h = (((qh & 0x33u) * 0x00001001u) & 0x00030003u) | (((qh & 0xccu) * 0x00040040u) & 0x03000300u);
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
-      const uint32_t idx = ((raw.idx[r] >> (8 * g)) & 0xff) | (((qh >> (2 * g)) & 3) << 8);
-      const uint2 gv = *reinterpret_cast<const uint2 *>(grid + 2 * idx);
+      const uint32_t off = __byte_perm(raw.idx[r], h, (g & 2) ? 0x7362 : 0x5140) << 3;
+      const uint2 gv = grid_at<uint2>(grid, (g & 1) ? off >> 16 : off & 0xffff);
       const uint32_t sg = (raw.sg[r] >> (8 * g)) & 0xff;
       grid_h2(gv.x, sg, a[4 * g], a[4 * g + 1]);
-      grid_h2(gv.y, sg >> 4, a[4 * g + 2], a[4 * g + 3]);
+      grid_h2_hi(gv.y, sg, a[4 * g + 2], a[4 * g + 3]);
     }
   }
 };
@@ -811,13 +827,15 @@ struct GIQ3_XXS {
       const uint32_t word = raw.q[2 * r + (g >> 1)] >> (16 * (g & 1));
       const uint32_t i0 = word & 0xff, i1 = (word >> 8) & 0xff;
       grid_h2(grid[i0], sg, a[4 * g], a[4 * g + 1]);
-      grid_h2(grid[i1], sg >> 4, a[4 * g + 2], a[4 * g + 3]);
+      grid_h2_hi(grid[i1], sg, a[4 * g + 2], a[4 * g + 3]);
     }
   }
 };
 
 /* IQ3_S: 256 values in 110 bytes (d; 64 grid index bytes; 8 bytes of the ninth index bits; 32 sign bytes; 4 bytes of
-   4-bit scales, one per sub-block). value = d (2 sc + 1) * grid * sign. Unit p: sub-blocks 2 p + r. 2-byte aligned. */
+   4-bit scales, one per sub-block). value = d (2 sc + 1) * grid * sign. Unit p: sub-blocks 2 p + r. 2-byte aligned.
+   decode spreads 4 ninth bits to the 4 bytes of a word ((bits * 0x00204081) & 0x01010101: copies 7 bits apart, no
+   carries) and joins each index byte with its ninth bit in one byte permute: two 9-bit indices per word. */
 struct GIQ3_S {
   static constexpr int kValues = 256, kBytes = 110, kSubs = 1;
   static constexpr bool kMin = false;
@@ -856,15 +874,14 @@ struct GIQ3_S {
   }
   static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
                                                 const uint32_t *grid) {
-    const uint32_t qh = (raw.qh >> (8 * r)) & 0xff;
+    const uint32_t qh = raw.qh >> (8 * r);
+    const uint32_t h[2] = {((qh & 15u) * 0x00204081u) & 0x01010101u, (((qh >> 4) & 15u) * 0x00204081u) & 0x01010101u};
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
-      const uint32_t word = raw.q[2 * r + (g >> 1)] >> (16 * (g & 1));
-      const uint32_t i0 = (word & 0xff) | (((qh >> (2 * g)) & 1) << 8);
-      const uint32_t i1 = ((word >> 8) & 0xff) | (((qh >> (2 * g + 1)) & 1) << 8);
+      const uint32_t off = __byte_perm(raw.q[2 * r + (g >> 1)], h[g >> 1], (g & 1) ? 0x7362 : 0x5140) << 2;
       const uint32_t sg = (raw.sg[r] >> (8 * g)) & 0xff;
-      grid_h2(grid[i0], sg, a[4 * g], a[4 * g + 1]);
-      grid_h2(grid[i1], sg >> 4, a[4 * g + 2], a[4 * g + 3]);
+      grid_h2(grid_at<uint32_t>(grid, off & 0xffff), sg, a[4 * g], a[4 * g + 1]);
+      grid_h2_hi(grid_at<uint32_t>(grid, off >> 16), sg, a[4 * g + 2], a[4 * g + 3]);
     }
   }
 };
@@ -1020,7 +1037,7 @@ struct GIQ2_XXS {
       const uint2 gv = *reinterpret_cast<const uint2 *>(grid + 2 * idx);
       const uint32_t sg = ksigns((raw.q[2 * r + 1] >> (7 * g)) & 127);
       grid_h2(gv.x, sg, a[4 * g], a[4 * g + 1]);
-      grid_h2(gv.y, sg >> 4, a[4 * g + 2], a[4 * g + 3]);
+      grid_h2_hi(gv.y, sg, a[4 * g + 2], a[4 * g + 3]);
     }
   }
 };
@@ -1072,7 +1089,7 @@ struct GIQ2_XS {
       const uint2 gv = *reinterpret_cast<const uint2 *>(grid + 2 * (v & 511));
       const uint32_t sg = ksigns(v >> 9);
       grid_h2(gv.x, sg, a[4 * g], a[4 * g + 1]);
-      grid_h2(gv.y, sg >> 4, a[4 * g + 2], a[4 * g + 3]);
+      grid_h2_hi(gv.y, sg, a[4 * g + 2], a[4 * g + 3]);
     }
   }
 };
@@ -1089,7 +1106,9 @@ __device__ __forceinline__ void iq1_h2(uint32_t gw, uint32_t off, uint32_t *a) {
 
 /* IQ1_S: 256 values in 50 bytes (d; 32 grid index bytes; per 32 values a 16-bit word: the 3 high index bits of its 4
    groups, a 3-bit scale and the sign of the delta). value = d (2 sc + 1) (grid + delta), delta = +-1/8, taken as
-   d (2 sc + 1) / 8 times the exact integer 8 grid +- 1. Unit p: sub-blocks 2 p + r. 2-byte aligned. */
+   d (2 sc + 1) / 8 times the exact integer 8 grid +- 1. Unit p: sub-blocks 2 p + r. 2-byte aligned. decode spreads
+   the 4 3-bit high parts to the 4 bytes of a word (two multiplications of the alternate fields, copies without
+   overlap) and joins two index bytes with their high parts in one byte permute. */
 struct GIQ1_S {
   static constexpr int kValues = 256, kBytes = 50, kSubs = 1;
   static constexpr bool kMin = false;
@@ -1124,12 +1143,13 @@ struct GIQ1_S {
   }
   static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
                                                 const uint32_t *grid) {
-    const uint32_t qh = (raw.h[0] >> (16 * r)) & 0xffff;
+    const uint32_t qh = raw.h[0] >> (16 * r);
     const uint32_t off = (qh & 0x8000) ? 0x64096409u : 0x64076407u;
+    const uint32_t h = (((qh & 0x1c7u) * 0x00000401u) & 0x00070007u) | (((qh & 0xe38u) * 0x00008020u) & 0x07000700u);
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
-      const uint32_t idx = ((raw.q[r] >> (8 * g)) & 0xff) | (((qh >> (3 * g)) & 7) << 8);
-      iq1_h2(grid[idx], off, a + 4 * g);
+      const uint32_t at = __byte_perm(raw.q[r], h, (g & 2) ? 0x7362 : 0x5140) << 2;
+      iq1_h2(grid_at<uint32_t>(grid, (g & 1) ? at >> 16 : at & 0xffff), off, a + 4 * g);
     }
   }
 };
@@ -1137,7 +1157,8 @@ struct GIQ1_S {
 /* IQ1_M: 256 values in 56 bytes (32 grid index bytes; 16 bytes, per group of 8 values 3 high index bits and the sign
    of its delta; 8 bytes of 3-bit scales, one per 16 values, whose top 4 bits of each 16-bit word make d). value =
    d (2 sc + 1) (grid + delta), taken as d (2 sc + 1) / 8 times 8 grid +- 1. Unit p: sub-blocks 2 p + r. 8-byte
-   aligned. */
+   aligned. decode moves the 4 3-bit high parts to the 4 bytes of a word (a byte permute, a shift and two masks) and
+   joins two index bytes with their high parts in one byte permute. */
 struct GIQ1_M {
   static constexpr int kValues = 256, kBytes = 56, kSubs = 2;
   static constexpr bool kMin = false;
@@ -1178,12 +1199,13 @@ struct GIQ1_M {
   static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
                                                 const uint32_t *grid) {
     const uint32_t qs = r ? raw.q.y : raw.q.x, qh2 = raw.qh >> (16 * r);
+    const uint32_t hp = __byte_perm(qh2, 0, 0x4140);
+    const uint32_t h = (hp & 0x00070007u) | ((hp << 4) & 0x07000700u);
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
-      const uint32_t qh = (qh2 >> (8 * (g >> 1))) & 0xff;
-      const uint32_t idx = ((qs >> (8 * g)) & 0xff) | (((g & 1) ? qh << 4 : qh << 8) & 0x700);
-      const uint32_t off = (qh & ((g & 1) ? 0x80 : 0x08)) ? 0x64096409u : 0x64076407u;
-      iq1_h2(grid[idx], off, a + 4 * g);
+      const uint32_t at = __byte_perm(qs, h, (g & 2) ? 0x7362 : 0x5140) << 2;
+      const uint32_t off = (qh2 & (0x8u << (4 * g))) ? 0x64096409u : 0x64076407u;
+      iq1_h2(grid_at<uint32_t>(grid, (g & 1) ? at >> 16 : at & 0xffff), off, a + 4 * g);
     }
   }
 };
