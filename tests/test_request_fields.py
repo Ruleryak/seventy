@@ -90,3 +90,94 @@ def test_unknown_fields_are_reported_once(app, capsys):
 def test_the_body_must_be_an_object(app):
     client, _ = app
     assert client.post("/v1/chat/completions", json=[1, 2]).status_code == 400
+
+
+def _events(r) -> list:
+    """The JSON events of a server-sent event stream (without [DONE])."""
+    import json
+
+    out = []
+    for line in r.text.splitlines():
+        if line.startswith("data: ") and line != "data: [DONE]":
+            out.append(json.loads(line[6:]))
+    assert r.text.rstrip().endswith("data: [DONE]")
+    return out
+
+
+def test_completions_stream(app):
+    """A completion request with stream true gets server-sent events of text pieces (as vLLM and llama.cpp), the
+    finish reason in the last piece and the usage when stream_options asks for it."""
+    client, engine = app
+    engine.reply = ids("a b c d a b c") + [EOS]
+    whole = client.post("/v1/completions", json=CMPL).json()
+    r = client.post("/v1/completions", json={**CMPL, "stream": True, "stream_options": {"include_usage": True}})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    events = _events(r)
+    pieces = [e["choices"][0] for e in events if e["choices"]]
+    assert all(e["object"] == "text_completion" and e["id"] == events[0]["id"] for e in events)
+    assert "".join(p["text"] for p in pieces) == whole["choices"][0]["text"]
+    assert [p["finish_reason"] for p in pieces][-1] == "stop" and all(p["finish_reason"] is None for p in pieces[:-1])
+    assert events[-1]["choices"] == [] and events[-1]["usage"] == whole["usage"]
+
+
+def test_completions_stream_stop_string_echo_and_logprobs(app):
+    client, engine = app
+    engine.reply = ids("a b STOP c d") + [EOS]
+    body = {**CMPL, "stream": True, "stop": ["STOP"], "echo": True, "logprobs": 1}
+    pieces = [e["choices"][0] for e in _events(client.post("/v1/completions", json=body))]
+    text = "".join(p["text"] for p in pieces)
+    whole = client.post("/v1/completions", json={**body, "stream": False}).json()["choices"][0]
+    assert text == whole["text"] and text.startswith("a b") and "STOP" not in text[3:]
+    assert pieces[-1]["finish_reason"] == "stop"
+    tokens = [t for p in pieces for t in p["logprobs"]["tokens"]]
+    offsets = [o for p in pieces for o in p["logprobs"]["text_offset"]]
+    assert tokens[:2] == ["a", "b"] and offsets == whole["logprobs"]["text_offset"][: len(offsets)]
+    assert offsets[0] == len(pieces[0]["text"])
+    assert engine.aborted
+
+
+@pytest.mark.parametrize("path,body", [("/v1/chat/completions", CHAT), ("/v1/completions", CMPL)])
+def test_n_choices(app, path, body):
+    """n choices: n engine requests (a seed s gives s, s + 1, ...), one choice each with its index; the usage counts
+    the prompt once and the tokens of every choice."""
+    client, engine = app
+    one = client.post(path, json=body).json()
+    engine.params.clear()
+    r = client.post(path, json={**body, "n": 3, "seed": 7}).json()
+    assert [c["index"] for c in r["choices"]] == [0, 1, 2]
+    assert [p.seed for p in engine.params] == [7, 8, 9]
+    assert r["usage"]["prompt_tokens"] == one["usage"]["prompt_tokens"]
+    assert r["usage"]["completion_tokens"] == 3 * one["usage"]["completion_tokens"]
+    key = "message" if "messages" in body else "text"
+    assert all(c[key] == one["choices"][0][key] for c in r["choices"])
+    assert len(set(engine.rids[-3:])) == 3
+    s = _events(client.post(path, json={**body, "n": 2, "stream": True}))
+    ends = [c for e in s for c in e["choices"] if c["finish_reason"]]
+    assert sorted(c["index"] for c in ends) == [0, 1]
+
+
+@pytest.mark.parametrize("n", [0, 129, 1.5, True])
+def test_n_out_of_range(app, n):
+    client, _ = app
+    for path, body in (("/v1/chat/completions", CHAT), ("/v1/completions", CMPL)):
+        r = client.post(path, json={**body, "n": n})
+        assert r.status_code == 400 and "n must be" in r.json()["error"]["message"]
+
+
+def test_llama_cpp_names(app):
+    """n_predict, n_cmpl, repeat_penalty and n_probs are llama.cpp's names of max_tokens, n, repetition_penalty and
+    logprobs."""
+    client, engine = app
+    assert client.post("/v1/completions", json={**CMPL, "n_predict": 2, "repeat_penalty": 1.2,
+                                                "n_probs": 1}).status_code == 200
+    p = engine.params[-1]
+    assert p.max_tokens == 2 and p.repetition_penalty == 1.2 and p.logprobs == 1
+    r = client.post("/v1/chat/completions", json={**CHAT, "n_cmpl": 2, "n_probs": 2}).json()
+    assert len(r["choices"]) == 2 and len(r["choices"][0]["logprobs"]["content"][0]["top_logprobs"]) == 2
+    client.post("/v1/completions", json={**CMPL, "n_predict": -1})
+    assert engine.params[-1].max_tokens == 256 - 2
+    for bad in ({"n_predict": 0}, {"n_predict": 5, "max_tokens": 6}, {"repeat_penalty": 1.1,
+                                                                      "repetition_penalty": 1.2},
+                {"n_probs": -1}, {"n_probs": 2, "logprobs": 1}):
+        r = client.post("/v1/completions", json={**CMPL, **bad})
+        assert r.status_code == 400, bad

@@ -135,9 +135,7 @@ PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
     "stream_interval": (_one_of(1), ""),
     "thinking_token_budget": (_one_of(-1), ""),
     "include_reasoning": (_one_of(True), ""),
-    "n_predict": (_one_of(-1), ""),
     "n_indent": (_off, ""),
-    "n_cmpl": (_one_of(1), ""),
     "t_max_predict_ms": (_off, ""),
     "cache_prompt": (_one_of(True), ""),
     "return_tokens": (_off, ""),
@@ -149,7 +147,6 @@ PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
     "dynatemp_range": (_at_most(0), ""),
     "dynatemp_exponent": (_any, ""),
     "repeat_last_n": (_off, ""),
-    "repeat_penalty": (_one_of(1), ""),
     "dry_multiplier": (_off, ""),
     "dry_base": (_any, ""),
     "dry_allowed_length": (_any, ""),
@@ -160,7 +157,6 @@ PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
     "mirostat_eta": (_any, ""),
     "adaptive_target": (lambda v: v is None or (isinstance(v, (int, float)) and v < 0), ""),
     "adaptive_decay": (_any, ""),
-    "n_probs": (_off, ""),
     "min_keep": (_off, ""),
     "samplers": (_off, ""),
     "reasoning_format": (_one_of("auto", "deepseek"), ""),
@@ -179,9 +175,51 @@ STREAM_REFUSED = {"continuous_usage_stats": NOT_YET}
 """The stream_options fields of vLLM that the server refuses when they are on: name -> reason."""
 
 
+ALIASES = {"n_cmpl": "n", "n_predict": "max_tokens", "repeat_penalty": "repetition_penalty"}
+"""llama.cpp's names of fields that vLLM and the OpenAI API name otherwise: llama.cpp name -> name. repeat_penalty
+counts the tokens that repetition_penalty counts (the prompt and the output)."""
+N_MAX = 128
+"""Most choices (n) of one request."""
+
+
+def normalize(body: dict, endpoint: str) -> dict:
+    """The request with llama.cpp's names (ALIASES, n_probs) replaced by the names that the server reads. An alias
+    and its name with different values, n_predict 0 (llama.cpp: read the prompt only) and an n out of range are
+    refused (ValueError). n_predict -1 (llama.cpp: no limit) is the same as no max_tokens."""
+    out = dict(body)
+    for alias, name in ALIASES.items():
+        if alias not in out:
+            continue
+        value = out.pop(alias)
+        if value is None or (alias == "n_predict" and value == -1 and not isinstance(value, bool)):
+            continue
+        if alias == "n_predict" and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+            raise ValueError("n_predict must be -1 (no limit) or at least 1 (0, which reads the prompt only, is not "
+                             "supported)")
+        if out.get(name) is not None and out[name] != value:
+            raise ValueError(f"{alias} and {name} have different values: give one of them")
+        out[name] = value
+    probs = out.pop("n_probs", None)
+    if probs is not None:
+        if isinstance(probs, bool) or not isinstance(probs, int) or probs < 0:
+            raise ValueError("n_probs must be a number of at least 0")
+        if probs and endpoint == CHAT:
+            if out.get("logprobs") is False or out.get("top_logprobs") not in (None, probs):
+                raise ValueError("n_probs and logprobs / top_logprobs have different values: give one of them")
+            out["logprobs"], out["top_logprobs"] = True, probs
+        elif probs:
+            if out.get("logprobs") not in (None, probs):
+                raise ValueError("n_probs and logprobs have different values: give one of them")
+            out["logprobs"] = probs
+    n = out.get("n")
+    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= N_MAX):
+        raise ValueError(f"n must be 1 to {N_MAX}")
+    return out
+
+
 def taken(endpoint: str) -> set[str]:
     """The fields that an endpoint applies."""
-    return TAKEN_BOTH | (TAKEN_CHAT if endpoint == CHAT else TAKEN_COMPLETIONS)
+    return TAKEN_BOTH | set(ALIASES) | {"n_probs"} | (TAKEN_CHAT if endpoint == CHAT else TAKEN_COMPLETIONS)
 
 
 def refused(endpoint: str) -> dict[str, tuple[Callable[[object], bool], str]]:

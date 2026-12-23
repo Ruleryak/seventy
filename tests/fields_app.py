@@ -6,6 +6,7 @@ from __future__ import annotations
 import types
 
 from seventy.engine.engine import EngineConfig, RequestOutput
+from seventy.engine.sampling import TokenLogprobs
 
 WORDS = ["[UNK]", "<s>", "<eos>", "<think>", "</think>", "<tool_call>", "</tool_call>", "user", "assistant", "hi",
          "a", "b", "c", "d", "STOP", "x", "y", "z", "\n"]
@@ -33,7 +34,8 @@ def ids(text: str) -> list[int]:
 
 class Engine:
     """What the stand-in engine got (prompts, params, request ids, aborts) and the reply it sends (reply: token ids,
-    in steps of `step` tokens; finish: the last step's finish reason)."""
+    in steps of `step` tokens; finish: the last step's finish reason; logprobs: -0.5 for each token, -2.0 for
+    token 0)."""
 
     def __init__(self):
         self.prompts, self.params, self.rids, self.aborted = [], [], [], []
@@ -105,6 +107,9 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
                 last = done == len(reply)
                 reason = (engine.finish if len(reply) == len(engine.reply) else "length") if last else None
                 out = RequestOutput(rid, step, last, reason, prompt_tokens=len(prompt), output_tokens=done)
+                if params.logprobs is not None:
+                    out.new_logprobs = [TokenLogprobs(t, -0.5, 1, [(t, -0.5), (0, -2.0)][: params.logprobs])
+                                        for t in step]
                 if last:
                     out.prompt_logprobs = engine.prompt_logprobs
                 yield out
