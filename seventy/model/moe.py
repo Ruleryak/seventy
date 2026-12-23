@@ -50,8 +50,12 @@ MTP_EXPERTS = os.environ.get("SEVENTY_MTP_EXPERTS", "model")
 requantizes them to Q2_0 at load (requantize_q2_0): about a quarter of Q8_0's memory. The drafter only proposes
 tokens that the model verifies, so this changes how many drafts are accepted, never the output."""
 GGUF_TILE_EXPERTS = 16
-"""GGUF experts of the exact kernel that load as 32-row tiles (Q4_K, Q5_K: kernels.gguf_tile_k) are tiled in place,
-this many experts at a time (the size of the extra GPU memory while loading)."""
+"""GGUF experts of the exact kernel that load as tiles (kernels.GGUF_EXPERT_TILED: kernels.gguf_tile_k) are tiled in
+place, this many experts at a time (the size of the extra GPU memory while loading)."""
+GGUF_SWIGLU_ROWS = ("IQ2_XS",)
+"""i-quant types whose gate and up stay in GGUF rows when the fused gate, up and SwiGLU over their tiles would take
+the general kernel (not kernels.gguf_iq_swiglu_fused): there the tiles were slower than the rows at 2 tokens (IQ2_XS,
+n 640, k 2560 as Qwen3.8 Flash-Next: +0.4 % and +0.5 % in two runs) and faster at 1 and 4 to 64 tokens."""
 EXPERT_POOL = 8
 """GPU slots per layer and rank for copies of offloaded experts (ExpertCache), taken from the GPU share
 (memory.expert_pool)."""
@@ -553,8 +557,9 @@ class MoE:
     def _load_gguf(self, experts: dict, device) -> None:
         """Routed experts in GGUF blocks (gguf.GGUFCheckpoint.experts): this rank's experts e0 .. e1 - 1 of each of
         gate, up and down as uint8 [experts, rows, bytes per row] on the device, with their GGUF type and k. On the
-        exact kernel, the types of kernels.GGUF_TILED (Q4_K, Q5_K, Q6_K) load as 32-row tiles and the other
-        types of kernels.GGUF_PLANAR repacked into planes."""
+        exact kernel, the types of kernels.GGUF_TILED (Q4_K, Q5_K, Q6_K) load as 32-row tiles, the i-quants of
+        kernels.GGUF_IQ_TILED as 8-row tiles (not the gate and up of GGUF_SWIGLU_ROWS) and the other types of
+        kernels.GGUF_PLANAR repacked into planes."""
         import numpy as np
 
         self.gguf = {}
@@ -580,12 +585,16 @@ class MoE:
             kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf.values())
         self.gguf_ptrs = {}
         if self.gguf_exact:
+            keep_rows = (gkind == ukind and gkind in GGUF_SWIGLU_ROWS
+                         and not kernels.gguf_iq_swiglu_fused(gkind, self.gguf["gate"][2]))
             for name, (w, kind, k) in list(self.gguf.items()):
-                if kind in kernels.GGUF_TILED and w.shape[1] % 32 == 0 and kernels.gguf_gemv_fits(
-                        kernels.GGUF_TILED[kind], k):
+                if keep_rows and name in ("gate", "up"):
+                    continue
+                if kind in kernels.GGUF_EXPERT_TILED and w.shape[1] % 32 == 0 and kernels.gguf_gemv_fits(
+                        kernels.GGUF_EXPERT_TILED[kind], k):
                     for a in range(0, w.shape[0], GGUF_TILE_EXPERTS):
                         w[a : a + GGUF_TILE_EXPERTS] = kernels.gguf_tile_k(w[a : a + GGUF_TILE_EXPERTS], kind)
-                    self.gguf[name] = (w, kernels.GGUF_TILED[kind], k)
+                    self.gguf[name] = (w, kernels.GGUF_EXPERT_TILED[kind], k)
                 elif kind in kernels.GGUF_PLANAR:
                     self.gguf[name] = (kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind], k)
                     del w
@@ -1149,8 +1158,9 @@ class Inkling2MoE:
         """The rank's experts of a GGUF file (gguf_inkling2.Inkling2GGUFCheckpoint.experts), one projection at a time:
         NVFP4 blocks become the NVFP4 stack (gguf.nvfp4_blocks_to_modelopt, the .scale factor as alpha: exact); other
         block types stay in their blocks (self.gguf: (uint8 [experts, rows, bytes], type, k)): for the exact GGUF
-        kernels, K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes; the types that those kernels
-        do not take (Q4_0, Q4_1, Q5_1) as stored, for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the CPU). The .scale factor of each expert
+        kernels, K-quants as 32-row tiles, i-quants as 8-row tiles (kernels.GGUF_IQ_TILED) and the types of
+        kernels.GGUF_PLANAR in planes; the types that those kernels do not take (Q4_0, Q4_1, Q5_1) as stored, for
+        kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the CPU). The .scale factor of each expert
         applies to every block type, as llama.cpp applies it (unsloth's low-bit UD files store the IQ1_S, IQ2_XXS and
         Q2_0 experts of layers 0 to 19 with one; their values are about 10^4 times the model's): blocks keep it in
         gguf_scale (FP32, on the products of decode and prefill steps: _pair_scale), FP16 stacks are multiplied by it.
@@ -1189,11 +1199,11 @@ class Inkling2MoE:
                 w = to_device(torch.from_numpy(np.ascontiguousarray(rows)), device)
                 kind = t.type
                 exact = kernels.gguf_gemv_fits(kind, k)
-                if exact and kind in kernels.GGUF_TILED and n % 32 == 0 and kernels.gguf_gemv_fits(
-                        kernels.GGUF_TILED[kind], k):
+                if exact and kind in kernels.GGUF_EXPERT_TILED and n % 32 == 0 and kernels.gguf_gemv_fits(
+                        kernels.GGUF_EXPERT_TILED[kind], k):
                     for a in range(0, local, GGUF_TILE_EXPERTS):
                         w[a : a + GGUF_TILE_EXPERTS] = kernels.gguf_tile_k(w[a : a + GGUF_TILE_EXPERTS], kind)
-                    kind = kernels.GGUF_TILED[kind]
+                    kind = kernels.GGUF_EXPERT_TILED[kind]
                 elif exact and kind in kernels.GGUF_PLANAR:
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf[which] = (w, kind, k)
