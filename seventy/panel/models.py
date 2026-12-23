@@ -1122,7 +1122,7 @@ RECOMMENDED = (
     {"key": "nano", "tab": "nano", "model": "Mistral 5 Nano", "label": "Official (MXFP4 experts)",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "variant": None, "size": 63.3e9,
-     "needs": "3 or 4 GPUs of 32 GB; for text also 2 with --expert-offload 0.25 or 1 with --expert-offload 0.8",
+     "needs": "3 or 4 GPUs of 32 GB; for text also 2 with --expert-offload 0.25 or 1 with --expert-offload 0.75",
      "about": "Mistral's own checkpoint (experts MXFP4, the rest BF16), text and images (images tested on 3 and 4 "
               "GPUs), MTP layer, reasoning effort low, high or max"},
     {"key": "nano-mxfp4", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF MXFP4",
@@ -1142,7 +1142,7 @@ RECOMMENDED = (
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "IQ2_XXS", "size": 26.76e9,
      "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-     "needs": "2, 3 or 4 GPUs of 32 GB, or 1 with --expert-offload 0.25",
+     "needs": "2, 3 or 4 GPUs of 32 GB, 1 with --expert-offload 0.25, or 1 of 12 GB with 0.95 and no MTP",
      "about": "unsloth's smallest GGUF, UD-IQ2_XXS (experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0 and "
               "K-quants), text and images (with its vision projector file), with its MTP file"},
     {"key": "inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "Official (NVFP4)",
