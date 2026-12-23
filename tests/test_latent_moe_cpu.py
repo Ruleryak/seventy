@@ -146,3 +146,16 @@ def test_mistral_checkpoint_keeps_one_host_copy(monkeypatch):
         _close(cpu(r, f), gpu(r, f).float().cpu(), rel=2e-3)
     r, f = (x.cuda() for x in _inputs(150, 3))
     assert torch.equal(cpu(r, f), gpu(r, f))
+
+
+def test_cache_mode_rows_do_not_depend_on_the_step(monkeypatch):
+    """With the GPU expert cache (a GPU share of the experts at 0.5), each decode row gives the same bits alone and in
+    a step of more rows, whichever picks the cache or the CPU computes."""
+    _, _, _, cpu = _pair(("IQ2_XXS", "IQ1_S"), 0.5, monkeypatch)
+    assert cpu.pool is not None
+    r, f = (x.cuda() for x in _inputs(8, 17))
+    full = cpu(r, f).clone()
+    for i in range(8):
+        assert torch.equal(cpu(r[i : i + 1], f[i : i + 1]), full[i : i + 1]), f"row {i}"
+    for rows in (3, 5):
+        assert torch.equal(cpu(r[-rows:], f[-rows:]), full[-rows:]), f"{rows} rows"

@@ -279,3 +279,16 @@ def test_a_rank_of_several_gpus_computes_its_own_experts_on_the_cpu(rank, monkey
         ids = cpu._route_logits(cpu._logits(x)[0])[0]
         assert bool(((ids < cpu.e0) | (ids >= cpu.e1)).any()) and bool(((ids >= cpu.e0) & (ids < cpu.e1)).any())
         _close(cpu(x), gpu(x))
+
+
+@pytest.mark.parametrize("offload", [1.0, 0.5])
+def test_cpu_decode_rows_do_not_depend_on_the_step(offload, monkeypatch):
+    """Each row of a decode step with CPU experts (one row per pick, added by moe_finish in pick order) gives the same
+    bits alone and in a step of more rows: a plain step and a speculative verify step of the same tokens agree."""
+    _, cpu = _pair(("Q4_K", "Q4_K", "Q6_K"), offload, monkeypatch)
+    x = _inputs(8, 13)
+    full = cpu(x).clone()
+    for i in range(8):
+        assert torch.equal(cpu(x[i : i + 1]), full[i : i + 1]), f"row {i}"
+    for rows in (2, 5):
+        assert torch.equal(cpu(x[-rows:]), full[-rows:]), f"{rows} rows"
