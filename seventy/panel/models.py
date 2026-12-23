@@ -758,6 +758,11 @@ def _remote_headers(fs, paths: list[str], tell) -> dict[str, tuple[dict, list] |
     return out
 
 
+def gguf_drafter_files(files) -> list[str]:
+    """The GGUF drafter files (DSpark, DFlash) among the file names of a repository, by name alone (no file read)."""
+    return sorted(f for f in files if f.endswith(".gguf") and any(w in f.lower() for w in ("dspark", "dflash")))
+
+
 def gguf_twin(repo: str) -> str | None:
     """The repository of the same owner with the name of a GGUF repository less its GGUF ending (openbmb/MiniCPM5-2B
     for openbmb/MiniCPM5-2B-GGUF): the last base model that check_gguf_remote tries, for model cards that name
@@ -873,7 +878,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                 continue
     by_variant = gguf_variants(files, files)
     if not by_variant:
-        drafters = sorted(f for f in files if f.endswith(".gguf") and any(w in f.lower() for w in ("dspark", "dflash")))
+        drafters = gguf_drafter_files(files)
         if drafters:
             return _check_gguf_drafter_remote(repo, fs, f"{repo}{at}/{drafters[0]}", files[drafters[0]], tell)
     read = [f for name, shards in by_variant.items() if only is not None and name == only for f in shards]

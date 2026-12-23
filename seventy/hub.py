@@ -209,6 +209,8 @@ def resolve_gguf(repo: str, part: str | None, what: str = "model", draft_mtp: bo
     files = {s.rfilename: s.size or 0 for s in info.siblings or []}
     if not any(f.endswith(".gguf") for f in files):
         raise ModelNotFound(f"{repo} has no GGUF files: give the model ID {repo} without {part!r}")
+    if not pm.gguf_variants(files, files) and pm.gguf_drafter_files(files):
+        raise ModelNotFound(f"{repo} holds a GGUF drafter, not a model: give it as --draft-model {repo}")
     check = pm.check_gguf_remote(repo, info, files, None, None, None)
     if check.kind != "gguf":
         raise ModelNotFound(f"{repo} holds a GGUF drafter, not a model: give it as --draft-model {repo}")
