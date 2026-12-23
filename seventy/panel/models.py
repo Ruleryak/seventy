@@ -31,8 +31,8 @@ from ..expert_profiles import has_builtin_profile
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, UnreadableFile, _drafter_block, can_cpu_experts,
                       can_offload, catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp,
                       drafter_gpu_bytes, drafter_method, drafter_problems, drafter_quant_problem, expert_host_share,
-                      index_files, kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
-                      state_bytes_per_slot, unloaded_bytes, vision_bytes, weights_per_gpu)
+                      index_files, kv_bytes_per_block, kv_split, loop_pool_share, split_problems, state_bytes_per_slot,
+                      unloaded_bytes, vision_bytes, weights_per_gpu)
 
 
 def hub_cache() -> Path:
@@ -58,47 +58,71 @@ GPU_COUNTS = (1, 2, 3, 4, 8)
 
 def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, offload: float = 0.0,
                gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, dict[int, int]] | None = None,
-               mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None) -> dict[int, int]:
-    """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as NVML reports)
-    that the code splits over, with the weights (size bytes of all GPUs together, per GPU as the plan counts them:
-    memory.weights_per_gpu, with the head copy of tied embeddings and the parts that every GPU holds) and the default
-    settings: the memory model and the guesses of the panel's plan before a first start. With offload, that share of
-    the routed experts (routed bytes of size) stays in host memory, and each GPU keeps two prefill banks of the
-    largest layer's host experts (memory.catalog_bank_bytes of bank_arrays, the catalog fact; without it, of the
-    average layer) and the extra slots of layers that run more than once per token (memory.offload_split,
-    memory.loop_pool_share). gguf: a GGUF build (memory.activation_estimate). The default drafter counts as the plan
-    counts it: mtp, the GPU bytes of the model's MTP drafter on all GPUs together (they split over them) and its
-    attention layer in the KV cache; mtp_layer, an MTP layer whose bytes
-    size already holds (its attention layer in the KV cache); drafter, (shape, GPU bytes on one GPU for each GPU count:
-    memory.drafter_gpu_bytes) of a DFlash2 or DSpark drafter: its weights, its context ring in each state slot and the
-    captured features of the prompt step. The overhead is the plan's guess (planner.overhead_guess). 0: the weights
+               mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None, whole: int = 0,
+               split: dict[str, int] | None = None, padding: int = 0, rings: int = 0,
+               mtp_whole: bool = False) -> dict[int, int]:
+    """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as CUDA reports:
+    hardware.usable_memory) that the code splits over, with the default settings (supervisor.Settings) and the
+    planner's rules for a model whose files are not on this machine: its facts instead of its files. size: the bytes
+    of the weights on all GPUs together (as checkpoint_bytes counts them, without an MTP drafter in a file of its
+    own), per GPU as the plan counts them (memory.weights_per_gpu, with the head copy of tied embeddings and the parts
+    that every GPU holds; routed: the bytes of the routed experts of size, for the family's terms that depend on
+    their format). With offload, that share of the routed experts (padding: the bytes
+    that the GPU layout adds to their GGUF blocks) stays in host memory as memory.offload_terms moves them
+    (round(experts per GPU x share)), with the two prefill banks of the largest layer's host experts
+    (memory.catalog_bank_bytes of bank_arrays, the catalog fact, which a family with prefill banks needs) and the
+    extra slots of layers that run more than once per token (memory.loop_pool_share). gguf: a GGUF build. The default
+    drafter counts as the plan counts it: mtp, the GPU bytes of the model's MTP drafter on one GPU (a file of its
+    own, or the catalog fact mtp_size: measured on one GPU), which split over the GPUs except the parts that every
+    GPU keeps (Family.weight_growth with mtp: on n GPUs (mtp - growth on one) / n + growth on n; mtp_whole: every GPU
+    holds all of it), its attention layer in the KV cache and
+    its context per state slot (rings: families.Family.mtp_ring_bytes, which also makes the prompt steps capture
+    features); mtp_layer, an MTP layer whose bytes size already holds; drafter, (shape, GPU bytes on one GPU for each
+    GPU count: memory.drafter_gpu_bytes) of a DFlash2 or DSpark drafter. whole: bytes of size that every GPU keeps
+    whole and that the family counts from the files (the catalog fact whole_size:
+    families.nemochonk.NemoChonkFamily.whole_bytes). split: bytes that the first GPU keeps beyond its share for each
+    GPU count (the catalog fact split_bytes: NemoChonkFamily.gguf_split_bytes, GGUF weights whose column split loads
+    in FP16). The memory outside the weights is the most of the measured starts (planner.overhead_guess), the
+    reserve memory.activation_estimate and the KV cache planner.kv_plan, as the plan's first estimate. 0: the weights
     leave no room for a KV cache."""
-    from .planner import CUDA_HIDDEN, overhead_guess
-    from ..memory import activation_estimate, drafter_bytes_per_slot
+    from ..memory import activation_estimate, offload_terms
+    from .planner import kv_plan, overhead_guess
+    from .supervisor import Settings
 
+    s = Settings(model="", gpus=[])
     shape, drafter_bytes = drafter if drafter is not None else (None, {})
+    family = families.of(cfg)
+    if offload > 0 and routed and family.prefill_banks and not bank_arrays:
+        raise ValueError("an estimate with experts in host memory needs the bank_arrays fact of the build")
+    on_mtp = bool(mtp or mtp_layer)
+    max_len = s.max_model_len or cfg.text.max_context
+
+    def mtp_growth(n: int) -> int:
+        return (family.weight_growth(cfg, None, n, True, routed or None)
+                - family.weight_growth(cfg, None, n, False, routed or None))
+
+    def mtp_share(n: int) -> int:
+        if not mtp or mtp_whole:
+            return mtp
+        return (mtp - mtp_growth(1)) // n + mtp_growth(n)
+
     out = {}
     for n in GPU_COUNTS:
         if n > gpu_count or split_problems(cfg, n, shape):
             continue
         on_gpus = size
         if offload > 0 and routed:
-            host = int(routed * expert_host_share(cfg, n, offload))
-            banks = 0
-            if families.of(cfg).prefill_banks:
-                banks = (catalog_bank_bytes(bank_arrays, cfg, n, offload) if bank_arrays
-                         else 2 * host // max(1, cfg.text.num_layers))
-            on_gpus = size - int(routed * offload) + banks + int(routed * loop_pool_share(cfg, n, offload))
-        drafted = bool(mtp or mtp_layer or shape is not None)
-        used = (weights_per_gpu(cfg, on_gpus, n) + overhead_guess(cfg, n, drafted, cfg.text.max_context)
-                + mtp // n + drafter_bytes.get(n, 0))
-        reserve = activation_estimate(cfg, n, gguf=gguf, dflash2=shape is not None)
-        extra = 1 if mtp or mtp_layer else 0
-        floor = 64 * kv_bytes_per_block(cfg, 16, "int8", n, extra, kv_split(cfg, n, 16))
-        per_slot = state_bytes_per_slot(cfg, n) + (drafter_bytes_per_slot(shape, n) if shape is not None else 0)
-        slots = 8 + prefix_entries(8, True, 0, gpu_bytes - CUDA_HIDDEN - used - reserve, per_slot, True, floor)
-        p = plan(cfg, gpu_bytes - CUDA_HIDDEN, used, n, slots, 16, "int8", 1.0, reserve, shape, cfg.text.max_context,
-                 extra)
+            banks = catalog_bank_bytes(bank_arrays, cfg, n, offload) if family.prefill_banks else 0
+            on_gpus = offload_terms(cfg, n, offload, size, routed, padding, banks,
+                                    int(routed * loop_pool_share(cfg, n, offload)))[0]
+        draft = "mtp" if on_mtp else ("drafter" if shape is not None else None)
+        weights = (weights_per_gpu(cfg, on_gpus, n, mtp=mtp_layer, routed=routed or None) + whole - whole // n
+                   + int((split or {}).get(str(n), 0)) + mtp_share(n) + drafter_bytes.get(n, 0))
+        ring = rings if on_mtp else 0
+        reserve = activation_estimate(cfg, n, s.prefill_budget, s.max_image_pixels, s.vision,
+                                      dflash2=shape is not None or ring > 0, graphs=s.cuda_graphs, gguf=gguf)
+        p = kv_plan(s, cfg, n, gpu_bytes, weights + overhead_guess(cfg, n, draft, max_len).most, reserve, shape,
+                    ring, on_mtp)[0]
         out[n] = max(0, p.blocks * 16)
     return out
 
@@ -149,7 +173,8 @@ def reads_video(cfg) -> bool:
 
 def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: bool | None = None,
              generation: dict | None = None, gpu_bytes: int = 0, gpu_count: int = 0,
-             base: str | None = None, gpu_size: int | None = None, path: Path | None = None) -> ModelInfo:
+             base: str | None = None, gpu_size: int | None = None, path: Path | None = None,
+             drafter: dict | None = None) -> ModelInfo:
     """Whether seventy can serve a checkpoint, from its configuration and facts about its files: the size of its
     safetensors files, whether it has its tokenizer file, and whether it holds an MTP layer (None: not known). The
     same rules for a folder on this machine and for a repository on the Hub before its download. With gpu_bytes and
@@ -157,7 +182,8 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
     memory holds the weights (gpu_size bytes, default size: the weights that the engine loads). base: the base model
     of a drafter's model card (memory.drafter_base); details["exp"] tells whether the drafter is for a Qwen4-Exp model
     (None: not known). path: the checkpoint folder on this machine, for the details that a family reads from its
-    files (Family.panel_details)."""
+    files (Family.panel_details). drafter: the drafter that the estimate counts (remote_drafter; None or {}: none);
+    details["rows"] are the GPU columns of the estimate (count_rows) and details["drafter"] the drafter's name."""
     method = drafter_method(raw)
     if method is not None:
         try:
@@ -180,7 +206,18 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
     t = cfg.text
     on_gpus = size if gpu_size is None else gpu_size
     gguf = path is not None and is_gguf_folder(path)
-    tokens = fit_tokens(cfg, on_gpus, gpu_bytes, gpu_count, gguf=gguf) if gpu_bytes and on_gpus else None
+    tokens = (fit_tokens(cfg, on_gpus, gpu_bytes, gpu_count, gguf=gguf, **drafter_terms(drafter or {}))
+              if gpu_bytes and on_gpus else None)
+    rows = None
+    if tokens is not None:
+        rows = count_rows({str(n): k for n, k in tokens.items()}, [n for n in GPU_COUNTS if not split_problems(cfg, n)],
+                          t.max_context, reasons, gpu_count)
+        hint = ("; with a share of the experts in host memory it may fit: after Download the Installed tab plans it"
+                if t.is_moe and family.expert_offload else "")
+        for row in rows:
+            row["drafter"] = (drafter or {}).get("name")
+            if row["state"] == "no" and not reasons:
+                row["note"] += hint
     sampling = generation_sampling(generation) if generation is not None else dict(family.sampling_defaults)
     source = "generation_config.json" if generation is not None else "model card" if family.sampling_defaults else None
     return ModelInfo(where, name, "target", not reasons, size, reasons, {
@@ -197,6 +234,7 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)],
         "fits": [n for n, t in tokens.items() if t >= 1024] if tokens is not None else None,
         "fit_tokens": {str(n): t for n, t in tokens.items()} if tokens is not None else None,
+        "rows": rows, "drafter": (drafter or {}).get("name"),
         "sampling": sampling, "sampling_source": source,
         "builtin_profile": bool(t.is_moe) and has_builtin_profile(t),
     })
@@ -376,13 +414,17 @@ def check_expert_profile(path: str, model: str) -> dict:
 
 def check_remote(repo: str, revision: str | None = None, endpoint: str | None = None,
                  token: str | None = None, gpu_bytes: int = 0, gpu_count: int = 0, progress=None,
-                 only: str | None = None) -> ModelInfo:
+                 only: str | None = None, drafters=()) -> ModelInfo:
     """Whether seventy can serve a Hub repository, before its download: the file list, config.json (or params.json)
     and, for the MTP layer and the files that stay in host memory, model.safetensors.index.json. It reads no weight
     file (a range read of a large file makes a caching mirror fetch all of it): the bytes on the GPUs are the sizes
-    of the weight files less the files that hold only host tables (memory.HOST_TABLE). Nothing is written to the
-    Hugging Face cache. progress(step, done, total) is called as the check goes on; only: for a GGUF repository, the
-    one variant whose headers are read (check_gguf_remote)."""
+    of the weight files less the files that hold only host tables (memory.HOST_TABLE) and less a drafter in files of
+    its own (safetensors files that the index does not name, counted as its drafter). Nothing is written to the
+    Hugging Face cache. With gpu_bytes and gpu_count, details["rows"] are the GPU columns of the Models page
+    (count_rows): a recommended build's catalog_rows, else the estimate of fit_tokens with the drafter that the Start
+    page picks once the repository is on this machine (remote_drafter; drafters: the scan's drafters), the experts on
+    the GPUs. progress(step, done, total) is called as the check goes on; only: for a GGUF repository, the one
+    variant whose headers are read (check_gguf_remote)."""
     from huggingface_hub import HfApi, HfFileSystem
 
     repo = repo.strip()
@@ -401,6 +443,18 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     tell("Reading the configuration", 0, 0)
     fs = HfFileSystem(endpoint=endpoint or None, token=token or None)
     base = f"{repo}@{revision}" if revision else repo
+    mtp, own, names = None, 0, None
+    index = next((n for n in INDEX_FILES if n in files), None)
+    if index is not None:
+        names = json.loads(fs.read_text(f"{base}/{index}")).get("weight_map", {})
+        mtp = names_have_mtp(names)
+        host = {f for f in set(names.values()) if all(HOST_TABLE in n for n, g in names.items() if g == f)}
+        size -= sum(files.get(f, 0) for f in host)
+        named = set(names.values())
+        own = sum(v for k, v in files.items() if k.endswith(".safetensors") and "/" not in k and k not in named)
+    card = getattr(info, "card_data", None)
+    bases = getattr(card, "base_model", None) if card is not None else None
+    card_base = bases if isinstance(bases, str) else (list(bases)[0] if bases else None)
     with tempfile.TemporaryDirectory(prefix="seventy-check-") as tmp:
         skeleton = remote_skeleton(fs, base, files, Path(tmp))
         try:
@@ -415,23 +469,25 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
         family = families.for_raw(raw)
         own_mtp = family.folder_has_mtp(skeleton) if family is not None else None
         tokenizer = (family.tokenizer_file(skeleton) if family is not None else tokenizer_path(skeleton)).is_file()
-    mtp = None
-    index = next((n for n in INDEX_FILES if n in files), None)
-    if index is not None:
-        names = json.loads(fs.read_text(f"{base}/{index}")).get("weight_map", {})
-        mtp = names_have_mtp(names)
-        host = {f for f in set(names.values()) if all(HOST_TABLE in n for n, g in names.items() if g == f)}
-        size -= sum(files.get(f, 0) for f in host)
-    if own_mtp is not None:
-        mtp = own_mtp
-    card = getattr(info, "card_data", None)
-    bases = getattr(card, "base_model", None) if card is not None else None
-    base = bases if isinstance(bases, str) else (list(bases)[0] if bases else None)
-    out = classify(raw, repo, repo, size, tokenizer, mtp, gpu_bytes=gpu_bytes, gpu_count=gpu_count, base=base)
-    packed = packed_integer_reason(names) if index is not None else None
+        if own_mtp is not None:
+            mtp = own_mtp
+        chosen = {}
+        if gpu_bytes and gpu_count and family is not None and drafter_method(raw) is None:
+            try:
+                cfg = parse_config(raw)
+                chosen = remote_drafter(cfg, repo, False, mtp, own if own_mtp else 0, skeleton, drafters)
+            except (UnsupportedModel, OSError, ValueError, KeyError, TypeError):
+                chosen = {}
+    out = classify(raw, repo, repo, size, tokenizer, mtp, gpu_bytes=gpu_bytes, gpu_count=gpu_count, base=card_base,
+                   gpu_size=size - own, drafter=chosen)
+    packed = packed_integer_reason(names) if names is not None else None
     if packed is not None and not any(r.startswith("quantization") for r in out.reasons):
         out.ok = False
         out.reasons = list(out.reasons) + [packed]
+    entry = next((r for r in RECOMMENDED if r["repo"] == repo and not r["variant"]), None)
+    if entry is not None and out.ok and out.details.get("rows") is not None:
+        out.details["rows"] = catalog_rows(entry, gpu_bytes, gpu_count) or out.details["rows"]
+        out.details["drafter"] = out.details["rows"][0].get("drafter") if out.details["rows"] else None
     out.details["revision"] = getattr(info, "sha", None)
     return out
 
@@ -712,11 +768,11 @@ def _remote_header(fs, path: str) -> tuple[dict, list]:
 def _gguf_gpu_bytes(tensors: list, arch: str | None = None) -> tuple[int, int, list[str]]:
     """(bytes on the GPUs, bytes in host memory, block formats seventy does not read) of GGUF tensors of a GGUF
     architecture, as memory.gguf_gpu_bytes counts them."""
-    from ..memory import gguf_fp16_names, gguf_gpu_bytes, gguf_tables_on_gpu
+    from ..memory import gguf_float_layers_whole, gguf_fp16_names, gguf_gpu_bytes, gguf_tables_on_gpu
 
     unknown = sorted(name for name, _, kind in tensors if kind is None)
     gpu, host = gguf_gpu_bytes([t for t in tensors if t[2] is not None], gguf_tables_on_gpu(arch),
-                               gguf_fp16_names(arch))
+                               gguf_fp16_names(arch), gguf_float_layers_whole(arch))
     return gpu, host, unknown
 
 
@@ -831,8 +887,9 @@ def ggml_org_mtp(base: str, endpoint: str | None = None, token: str | None = Non
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
                       gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants with their files and
-    sizes (the Hub's GGUF facts give the architecture; the estimate of each variant takes its file size as the bytes
-    on the GPUs), and for the variant only (the one that the user downloads) the headers of its files
+    sizes (the Hub's GGUF facts give the architecture; the GPU columns of a variant, "rows", are its catalog_rows when
+    it is a recommended build, else "unknown": the bytes on the GPUs need the headers), and for the variant only (the
+    one that the user downloads) the headers of its files
     (architecture, block formats, MTP layer, bytes on the GPUs); the Hugging Face base model of its model card
     for the configuration and the tokenizer (when that model has no config.json, as a GGUF repository, its own base
     model, and so on; then the base of the repository's RECOMMENDED entry; last, the repository of the same name
@@ -947,11 +1004,17 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
         try:
             cfg = parse_config(raw)
             details.update(vision=bool(projector) and cfg.vision is not None, video=reads_video(cfg))
+            split_ok = [n for n in GPU_COUNTS if not split_problems(cfg, n)]
             for v in variants:
-                if not v["reasons"] and gpu_bytes and gpu_count:
-                    tokens = fit_tokens(cfg, v.get("gpu_bytes", v["size"]), gpu_bytes, gpu_count, gguf=True)
-                    v["fits"] = [n for n, t in tokens.items() if t >= 1024]
-                    v["fit_tokens"] = {str(n): t for n, t in tokens.items()}
+                if v["reasons"] or not gpu_bytes or not gpu_count:
+                    continue
+                entry = next((r for r in RECOMMENDED if r["repo"] == repo and r["variant"] == v["name"]), None)
+                v["rows"] = catalog_rows(entry, gpu_bytes, gpu_count) if entry is not None else None
+                if v["rows"] is None:
+                    v["rows"] = count_rows(None, split_ok, cfg.text.max_context, [], gpu_count, unknown=(
+                        f"the GPU bytes of this variant are not known before Download reads the headers of its files "
+                        f"(the files hold {v['size'] / 1e9:.1f} GB; the GPUs can need more or less than that); then "
+                        f"the Installed tab plans it with its drafter"))
         except UnsupportedModel as e:
             reasons += [r for r in e.reasons if r not in reasons]
     ok = not reasons and any(not v["reasons"] for v in variants)
@@ -1187,19 +1250,20 @@ def installed_adapter(repo: str) -> str | None:
 
 
 CATALOG_FACTS = Path(__file__).with_name("catalog_facts.json")
-"""Facts that ship with the recommended builds, made from local copies of the checkpoints: the configuration of
-each base model (configs) and, per entry (entries), its base and the bytes that its weights take on the GPUs
-(gpu_size; without it, the size of its files), for a build whose routed experts can stay in host memory the bytes
-of these experts (routed_size), for a build whose default drafter is its MTP layer (Mistral 5 Nano) the GPU bytes
-of that drafter on all GPUs together (mtp_size, measured in engine starts), the bytes of the n-gram tables that
-stay in host memory (host_table, Qwen4 builds), for a build with routed_size whose family keeps prefill banks the
-bytes of the largest layer of each bank array (bank_arrays: memory.bank_layer_bytes), for a GGUF build the bytes
-of its embedding table in host memory (host_embed: memory.gguf_host_embedding_bytes), and for a gpu_size that an
-engine start or a probe measured on one GPU the part of it that the family's loader adds on every GPU (size_growth:
-Family.weight_growth on one GPU), which the rows take out before they split the rest over the GPUs and add the
-growth of each GPU count (memory.weights_per_gpu). The Models page computes the GPU columns and the host-memory column
-of a build that is not on the machine from them, this machine's GPUs and its free host memory, with no request to
-the Hub."""
+"""Facts that ship with the recommended builds, made from local copies of the checkpoints: the configuration of each
+base model (configs) and, per entry (entries), its base and the bytes that its weights take on the GPUs (gpu_size;
+without it, the size of its files), for a build whose routed experts can stay in host memory the bytes of these
+experts (routed_size), for a build whose default drafter is its MTP layer (Mistral 5 Nano) the GPU bytes of that
+drafter on all GPUs together (mtp_size, measured in engine starts), the bytes of the n-gram tables that stay in host
+memory (host_table, Qwen4 builds), for a build with routed_size whose family keeps prefill banks the bytes of the
+largest layer of each bank array (bank_arrays: memory.bank_layer_bytes) and, when it is not 0, the bytes that the GPU
+layout adds to the GGUF blocks of those experts (routed_padding: memory.offload_terms; the GGUF builds of Inkling 2
+Mini), for a GGUF build the bytes of its embedding table in host memory (host_embed:
+memory.gguf_host_embedding_bytes), and for a gpu_size that an engine start or a probe measured on one GPU the part of
+it that the family's loader adds on every GPU (size_growth: Family.weight_growth on one GPU), which the rows take out
+before they split the rest over the GPUs and add the growth of each GPU count (memory.weights_per_gpu). The Models
+page computes the GPU columns and the host-memory column of a build that is not on the machine from them, this
+machine's GPUs and its free host memory, with no request to the Hub."""
 
 
 @functools.lru_cache(maxsize=1)
@@ -1221,8 +1285,9 @@ def catalog_drafter(entry: dict, cfg) -> dict:
     {"method", "name", "drafts" (memory.draft_tokens)} and for MTP "mtp" (bytes) and "mtp_layer", for a DFlash2 or
     DSpark drafter "shape" (memory.DrafterShape), "per_gpu" (its GPU bytes on one GPU for each count of GPU_COUNTS:
     memory.drafter_gpu_bytes from its config, with the FP8 copy of the build's head when the build keeps it in FP16:
-    every safetensors build, and the GGUF builds of a family that keeps its head in FP16) and "bytes" (per_gpu on one
-    GPU; the catalog fact gpu_size of the drafter is what engine starts measured on one GPU)."""
+    the catalog fact head_fp16, memory.head_in_fp16 of a local copy, else every safetensors build and the GGUF builds
+    of a family that keeps its head in FP16) and "bytes" (per_gpu on one GPU; the catalog fact gpu_size of the drafter
+    is what engine starts measured on one GPU)."""
     facts = catalog_facts()
     own = facts["entries"].get(entry["key"]) or {}
     drafters = []
@@ -1235,7 +1300,7 @@ def catalog_drafter(entry: dict, cfg) -> dict:
         if method is None:
             raise ValueError(f"the catalog facts of {d['repo']} name no drafter architecture (a packaging defect)")
         drafters.append((d, method, raw))
-    head = not entry.get("variant") or families.of(cfg).gguf_tables_on_gpu
+    head = own.get("head_fp16", not entry.get("variant") or families.of(cfg).gguf_tables_on_gpu)
 
     def chosen(d: dict, method: str, raw: dict) -> dict:
         per_gpu = {n: drafter_gpu_bytes(raw, cfg, n, head) for n in GPU_COUNTS}
@@ -1255,22 +1320,63 @@ def catalog_drafter(entry: dict, cfg) -> dict:
     return chosen(*drafters[0]) if drafters else {}
 
 
-def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int = 0) -> list[dict] | None:
-    """The rows of planner.count_plans for a recommended build that is not on this machine, from CATALOG_FACTS, this
-    machine's GPUs (the smallest GPU's memory and the GPU count) and its free host memory (ram_available; 0: unknown),
-    with no network request: the estimate of fit_tokens, with the default drafter of catalog_drafter (each row's
-    drafter names it). A count that does not hold a build with routed_size gets the state "ram" with the first share
-    of planner.OFFLOAD_TRIES that fits on the GPUs and in host memory, as count_plans gives it; so does a count whose
-    KV cache would be tiny (planner.TINY_KV_TOKENS) when a share gives at least that many tokens. Each count that runs
-    the build has host (bytes) and host_parts: its n-gram tables, its experts in host memory, the engine's buffers in
-    host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix cache in host memory
-    (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
-    from ..memory import host_memory, ngram_mode
-    from .planner import HOST_SPARE, OFFLOAD_TRIES, TINY_KV_TOKENS
+def remote_drafter(cfg, name: str, gguf: bool, mtp: bool | None, own: int = 0, folder: Path | None = None,
+                   drafters=()) -> dict:
+    """The drafter that the Start page picks for a Hub repository (name) once it is on this machine, as
+    default_drafter picks it: the first method of the family's DRAFTER_ORDER that the repository has (MTP: an MTP
+    layer in its weights, mtp; or a drafter in files of its own, own bytes of safetensors files that its index does
+    not name, with Family.own_drafter_growth and Family.mtp_ring_bytes of folder, the check's copy of its
+    configuration) or that a drafter of this machine fits (drafters: the scan's drafters; memory.drafter_problems and
+    default_with), else the first drafter that fits. {} without one, else catalog_drafter's keys (for a drafter of
+    this machine, name: its folder; per_gpu with the FP8 copy of the head of a safetensors build and of the GGUF builds
+    of a family that keeps its head in FP16) and for an MTP drafter in files of its own "rings" and "mtp_whole"."""
+    from ..memory import drafter_config
 
+    family = families.of(cfg)
+    fits = [d for d in drafters if d.kind == "drafter" and d.ok and not drafter_problems(cfg, d.path)]
+
+    def pairs(d) -> bool:
+        names = (d.details or {}).get("default_with")
+        return not names or name in names
+
+    def chosen(d) -> dict:
+        raw = drafter_config(d.path)
+        head = not gguf or family.gguf_tables_on_gpu
+        per_gpu = {n: drafter_gpu_bytes(raw, cfg, n, head) for n in GPU_COUNTS}
+        method = (d.details or {}).get("method", "DFlash2")
+        return {"method": method, "name": d.path, "shape": DrafterShape.from_config(raw), "per_gpu": per_gpu,
+                "bytes": per_gpu[1], "drafts": (d.details or {}).get("drafts")}
+
+    for method in DRAFTER_ORDER.get(cfg.text.family, DEFAULT_DRAFTER_ORDER):
+        if method == "MTP":
+            if own and folder is not None:
+                return {"method": "MTP", "name": "MTP", "mtp": own + family.own_drafter_growth(cfg, folder),
+                        "mtp_layer": False, "rings": family.mtp_ring_bytes(folder),
+                        "mtp_whole": family.own_drafter_whole, "drafts": mtp_tokens_default(cfg.architecture)}
+            if mtp:
+                return {"method": "MTP", "name": "MTP", "mtp": 0, "mtp_layer": True,
+                        "drafts": mtp_tokens_default(cfg.architecture)}
+            continue
+        hit = next((d for d in fits if pairs(d) and (d.details or {}).get("method", "DFlash2") == method), None)
+        if hit is not None:
+            return chosen(hit)
+    return chosen(fits[0]) if fits else {}
+
+
+def drafter_terms(chosen: dict) -> dict:
+    """The fit_tokens arguments of a drafter of catalog_drafter or remote_drafter."""
+    return {"mtp": int(chosen.get("mtp") or 0), "mtp_layer": bool(chosen.get("mtp_layer")),
+            "drafter": (chosen["shape"], chosen["per_gpu"]) if "shape" in chosen else None,
+            "rings": int(chosen.get("rings") or 0), "mtp_whole": bool(chosen.get("mtp_whole"))}
+
+
+def _catalog_parts(entry: dict):
+    """(facts, ModelConfig, catalog_drafter, tokens) of a recommended build from CATALOG_FACTS, or None without facts:
+    tokens(gpu_bytes, gpu_count, share) is fit_tokens of the build with its default drafter and share of the experts
+    in host memory (the catalog fact routed_size; 0 keeps them on the GPUs), by GPU count."""
     facts = catalog_facts()["entries"].get(entry["key"])
     raw = catalog_facts()["configs"].get(facts["config"]) if facts else None
-    if raw is None or not gpu_bytes or not gpu_count:
+    if raw is None:
         return None
     try:
         cfg = parse_config(raw)
@@ -1279,13 +1385,46 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     size = int(facts.get("gpu_size") or entry["size"]) - int(facts.get("size_growth") or 0)
     gguf = bool(entry.get("variant"))
     chosen = catalog_drafter(entry, cfg)
+    routed = int(facts.get("routed_size") or 0)
+
+    def tokens(gpu_bytes: int, gpu_count: int, share: float) -> dict[int, int]:
+        return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf,
+                          bank_arrays=facts.get("bank_arrays"), whole=int(facts.get("whole_size") or 0),
+                          split=facts.get("split_bytes"), padding=int(facts.get("routed_padding") or 0),
+                          **drafter_terms(chosen))
+
+    return facts, cfg, chosen, tokens
+
+
+def catalog_tokens(entry: dict, gpu_bytes: int, gpu_count: int, share: float = 0.0) -> dict[int, int]:
+    """The KV tokens per GPU count (1 to gpu_count) of the catalog estimate of a recommended build with its default
+    drafter and share of the experts in host memory, the estimate of catalog_rows; empty without facts."""
+    parts = _catalog_parts(entry)
+    return parts[3](gpu_bytes, gpu_count, share) if parts else {}
+
+
+def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int = 0) -> list[dict] | None:
+    """The rows of planner.count_plans for a recommended build that is not on this machine, from CATALOG_FACTS, this
+    machine's GPUs (the smallest GPU's memory and the GPU count) and its free host memory (ram_available; 0: unknown),
+    with no network request: the estimate of fit_tokens, with the default drafter of catalog_drafter (each row's
+    drafter names it). A count that does not hold a build with routed_size gets the state "ram" with the smallest
+    share of planner.OFFLOAD_SHARES that gives at least planner.TINY_KV_TOKENS on the GPUs (else the smallest that
+    gives a KV cache; planner.smallest_share), when the host memory holds it, as count_plans gives it; so does a count
+    whose KV cache would be tiny when a share gives at least that many tokens. Each count that runs
+    the build has host (bytes) and host_parts: its n-gram tables, its experts in host memory, the engine's buffers in
+    host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix cache in host memory
+    (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
+    from ..memory import host_memory, ngram_mode
+    from .planner import HOST_SPARE, TINY_KV_TOKENS, smallest_share
+
+    parts = _catalog_parts(entry)
+    if parts is None or not gpu_bytes or not gpu_count:
+        return None
+    facts, cfg, chosen, at = parts
     mtp, mtp_layer = int(chosen.get("mtp") or 0), bool(chosen.get("mtp_layer"))
-    drafter = (chosen["shape"], chosen["per_gpu"]) if "shape" in chosen else None
-    tokens = fit_tokens(cfg, size, gpu_bytes, gpu_count, gguf=gguf, mtp=mtp, drafter=drafter, mtp_layer=mtp_layer)
-    info = ModelInfo(entry["repo"], entry["repo"], "target", True, size, [], {
-        "fit_tokens": {str(n): t for n, t in tokens.items()}, "max_context": cfg.text.max_context,
-        "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)]})
-    rows = remote_counts(info, None, gpu_count)
+    tokens = at(gpu_bytes, gpu_count, 0.0)
+    rows = count_rows({str(n): t for n, t in tokens.items()}, [n for n in GPU_COUNTS if not split_problems(cfg, n)],
+                      cfg.text.max_context, [], gpu_count)
     routed = int(facts.get("routed_size") or 0)
     table = int(facts.get("host_table") or 0)
     in_ram = table if table and ngram_mode(None, table, ram_available or 2**62) == "preload" else 0
@@ -1295,20 +1434,25 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
         experts = 0
         plain = row.get("tokens") if row["state"] in ("yes", "tight") else None
         if routed and (row["state"] == "no" or (plain is not None and plain < TINY_KV_TOKENS)):
-            for share in OFFLOAD_TRIES:
-                got = fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf, mtp, drafter,
-                                 mtp_layer, facts.get("bank_arrays")).get(n, 0)
-                host = int(routed * expert_host_share(cfg, n, share))
-                if ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
-                    row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
-                                   f"{(in_ram + host + buffers) / 2**30:.0f} GiB of host memory, more than is free")
-                    break
-                if got >= (1024 if plain is None else TINY_KV_TOKENS):
-                    experts = host
-                    row.update(state="ram", tokens=got, offload=share,
-                               note=f"with {share:.0%} of the experts in host memory ({host / 2**30:.0f} GiB)" +
-                               (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
-                    break
+            got = {}
+
+            def tokens_at(share: float) -> int:
+                if share not in got:
+                    got[share] = at(gpu_bytes, gpu_count, share).get(n, 0)
+                return got[share]
+
+            share = smallest_share(lambda x: tokens_at(x) >= TINY_KV_TOKENS)
+            if share is None and plain is None:
+                share = smallest_share(lambda x: tokens_at(x) >= 1024)
+            host = int(routed * expert_host_share(cfg, n, share)) if share else 0
+            if share and ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
+                row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
+                               f"{(in_ram + host + buffers) / 2**30:.0f} GiB of host memory, more than is free")
+            elif share:
+                experts = host
+                row.update(state="ram", tokens=got[share], offload=share,
+                           note=f"with {share:.0%} of the experts in host memory ({host / 2**30:.0f} GiB)" +
+                           (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
         if row["state"] in ("yes", "tight", "ram"):
             row["host_parts"] = {"tables": table, "experts": experts, "buffers": buffers,
                                  "prefix_cache": host_tier_floor(cfg, n, mtp > 0 or mtp_layer)}
@@ -1320,13 +1464,13 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
 
 def recommended(found: list["ModelInfo"], gguf_dir: Path | None, gpu_bytes: int = 0,
                 gpu_count: int = 0, ram_available: int = 0) -> list[dict]:
-    """RECOMMENDED, RECOMMENDED_DRAFTERS and RECOMMENDED_ADAPTERS with what this machine has: installed (a folder of
-    the scan, found by its Hugging Face cache folder or, for a GGUF variant, the folder that Downloads makes in
-    gguf_dir or a folder of the scan whose GGUF_SOURCE names the variant; for an adapter, its file in the cache), its
-    path and whether seventy can serve it; for a build that is not installed, rows: its GPU columns from the shipped
-    facts (catalog_rows; None without facts) and host: its host-memory column (planner.host_fit of the rows against
-    ram_available). GGUF entries of an architecture that seventy does not read (gguf_arch
-    not in gguf.ARCHITECTURES) are left out."""
+    """RECOMMENDED, RECOMMENDED_DRAFTERS and RECOMMENDED_ADAPTERS with what this machine has: installed (a folder of the
+    scan, found by its Hugging Face cache folder or, for a GGUF variant, the folder that Downloads makes in gguf_dir or
+    a folder of the scan whose GGUF_SOURCE names the variant; for an adapter, its file in the cache), its path and
+    whether seventy can serve it; for a build that is not installed, rows: its GPU columns from the shipped facts
+    (catalog_rows; None without facts) and host: its host-memory column (planner.host_fit of the rows against
+    ram_available); for an installed build that seventy cannot serve, rows that say why (count_rows). GGUF entries of an
+    architecture that seventy does not read (gguf_arch not in gguf.ARCHITECTURES) are left out."""
     from ..gguf import ARCHITECTURES
     from .planner import host_fit
 
@@ -1345,8 +1489,12 @@ def recommended(found: list["ModelInfo"], gguf_dir: Path | None, gpu_bytes: int 
             hit = hit or next((m for m in found if gguf_source(Path(m.path)) == (r["repo"], r["variant"])), None)
         else:
             hit = next((m for m in found if f"models--{org}--{name}" in m.path), None)
-        rows = None if hit is not None or r in RECOMMENDED_DRAFTERS else catalog_rows(r, gpu_bytes, gpu_count,
-                                                                                         ram_available)
+        if r in RECOMMENDED_DRAFTERS or (hit is not None and hit.ok):
+            rows = None
+        elif hit is not None:
+            rows = count_rows(None, [], 0, hit.reasons or ["seventy cannot serve this model"], gpu_count)
+        else:
+            rows = catalog_rows(r, gpu_bytes, gpu_count, ram_available)
         out.append({**r, "drafter": r in RECOMMENDED_DRAFTERS, "adapter": False, "installed": hit is not None,
                     "path": hit.path if hit else None, "ok": bool(hit and hit.ok), "rows": rows,
                     "host": host_fit(rows, ram_available) if rows else None})
@@ -1430,27 +1578,25 @@ def default_drafter(target: ModelInfo, found: list[ModelInfo]) -> str | None:
     return drafters[0].path if drafters else None
 
 
-def remote_counts(info: ModelInfo, variant: str | None, gpu_count: int) -> list[dict]:
-    """The rows of planner.count_plans for a Hub repository before its download (its check, info; variant: the GGUF
-    variant), from the estimate of fit_tokens: the default settings, no drafter, the experts on the GPUs."""
-    d = info.details or {}
-    tokens, reasons = d.get("fit_tokens"), list(info.reasons)
-    if info.kind == "gguf":
-        v = next((x for x in d.get("variants") or () if x["name"] == variant), None)
-        if v is None:
-            reasons = [f"the repository has no variant {variant}"]
-        else:
-            tokens, reasons = v.get("fit_tokens"), reasons + v["reasons"]
-    split_ok = d.get("gpu_counts") or []
-    longest = d.get("max_context") or 0
+def count_rows(tokens: dict[str, int] | None, split_ok, longest: int, reasons: list[str], gpu_count: int,
+               unknown: str | None = None, source: str = "estimate") -> list[dict]:
+    """The rows of planner.count_plans for a build that is not on this machine, for 1 to gpu_count GPUs (at most 8),
+    from its KV cache tokens per GPU count (tokens, keys "1", "2" and so on): the one row rule of the Models page's
+    estimates (catalog_rows, the Hub check, remote_counts; the page shows the rows as the server gives them). Each
+    count is "no" with the first of reasons (why seventy cannot serve the build), "split" (not in split_ok, the GPU
+    counts that the code splits the model over), "unknown" with the reason unknown (the GPU bytes are not known
+    before Download reads the files' headers), "no" below 1024 tokens, "tight" below longest (one request at the
+    full context) or "yes"."""
     rows = []
     for n in range(1, min(8, gpu_count) + 1):
-        row = {"gpus": n, "tokens": None, "max_len": longest or None, "source": "estimate", "offload": 0.0}
+        row = {"gpus": n, "tokens": None, "max_len": longest or None, "source": source, "offload": 0.0}
         got = (tokens or {}).get(str(n))
-        if reasons or (not info.ok and info.kind != "gguf"):
-            row.update(state="no", note=(reasons or ["seventy cannot serve this repository"])[0])
+        if reasons:
+            row.update(state="no", note=reasons[0])
         elif split_ok and n not in split_ok:
             row.update(state="split", note=f"the model does not split over {n} GPUs")
+        elif unknown:
+            row.update(state="unknown", note=unknown)
         elif got is None or got < 1024:
             row.update(state="no", note="the weights leave no room for conversations")
         elif longest and got < longest:
@@ -1460,6 +1606,24 @@ def remote_counts(info: ModelInfo, variant: str | None, gpu_count: int) -> list[
             row.update(state="yes", tokens=got)
         rows.append(row)
     return rows
+
+
+def remote_counts(info: ModelInfo, variant: str | None, gpu_count: int) -> list[dict]:
+    """The rows of a Hub check (info; variant: the GGUF variant) by count_rows: its rows when the check gave them
+    (details["rows"], a variant's "rows"), else from its fit_tokens."""
+    d = info.details or {}
+    tokens, reasons, rows = d.get("fit_tokens"), list(info.reasons), d.get("rows")
+    if info.kind == "gguf":
+        v = next((x for x in d.get("variants") or () if x["name"] == variant), None)
+        if v is None:
+            reasons = [f"the repository has no variant {variant}"]
+        else:
+            tokens, reasons, rows = v.get("fit_tokens"), reasons + v["reasons"], v.get("rows")
+    elif not info.ok and not reasons:
+        reasons = ["seventy cannot serve this repository"]
+    if rows is not None and not reasons:
+        return [r for r in rows if r["gpus"] <= gpu_count]
+    return count_rows(tokens, d.get("gpu_counts") or [], d.get("max_context") or 0, reasons, gpu_count)
 
 
 SYSTEM_TREES = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/sbin", "/sys",
@@ -1509,13 +1673,17 @@ def checked_model_dirs(new: object, old: list[str]) -> list[str]:
     return out
 
 
-def check_folder(path: str, gpu_bytes: int = 0, gpu_count: int = 0, added: list[str] = ()) -> dict:
+def check_folder(path: str, gpu_bytes: int = 0, gpu_count: int = 0, added: list[str] = (), found=(),
+                 plans=None) -> dict:
     """What Add on the Models page would bring from a folder, before it is added: the folder itself when it holds a
     checkpoint, else its subfolders that do (one level, as scan reads them), each with its check. state: "ok" (at
     least one model or drafter that seventy can serve), "problems" (checkpoints, none that seventy can serve),
     "empty" (no checkpoint), "missing", "file" (a file, not a folder), "denied" (no permission to read), "system"
     (folder_refusal: a folder that cannot be added) or "added" (the folder or a folder above it is already in added,
-    or it is in the Hugging Face cache). reasons: why, in plain words."""
+    or it is in the Hugging Face cache). reasons: why, in plain words. Each model that seventy can serve has
+    details["default_drafter"] (default_drafter among the folder's drafters and found, the scan's models) and, with
+    plans (plans(path, draft_model): planner.count_plans with this machine's GPUs), details["rows"]: the GPU columns
+    that the Installed tab shows once the folder is added."""
     raw = str(path or "").strip()
     out = {"path": raw, "state": "missing", "models": [], "reasons": []}
     if not raw:
@@ -1570,6 +1738,15 @@ def check_folder(path: str, gpu_bytes: int = 0, gpu_count: int = 0, added: list[
     for c in checks:
         if c.kind == "drafter" and c.ok:
             c.details["targets"] = [t for t, cfg in configs.items() if not drafter_problems(cfg, c.path)]
+    others = [ModelInfo(d.path, d.name, d.kind, d.ok, d.size, d.reasons, {
+        **d.details, "targets": list(d.details.get("targets") or ()) + [
+            t for t, cfg in configs.items() if not drafter_problems(cfg, d.path)]})
+        for d in found if d.kind == "drafter" and d.ok and d.details]
+    for c in checks:
+        if c.path in configs:
+            c.details["default_drafter"] = default_drafter(c, checks + others)
+            if plans is not None:
+                c.details["rows"] = plans(c.path, c.details["default_drafter"])
     out["models"] = [vars(c) for c in checks]
     if out["state"] == "added":
         return out

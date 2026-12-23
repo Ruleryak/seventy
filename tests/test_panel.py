@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+import seventy
+
 from seventy import memory
 from seventy.config import load_config
 from seventy.panel import hardware, planner, telemetry
@@ -151,9 +153,14 @@ def test_ngram_table_mode_preloads_only_a_table_that_fits():
         memory.ngram_mode("ssd", gib, gib)
 
 
+RESERVED = {32 << 30: 287_178_752, 16 << 30: 251_527_168}
+"""NVML's reserved memory of a V100 by memory size (Gpu.memory_reserved)."""
+
+
 def fake_inventory(n=4, mem=32 << 30, cc=(7, 0)):
+    reserved = RESERVED.get(mem, 0)
     gpus = [hardware.Gpu(i, "Tesla V100-SXM2-32GB", f"u{i}", f"00000000:{i:02x}:00.0", mem, cc,
-                         {j: 2 for j in range(n) if j != i}) for i in range(n)]
+                         {j: 2 for j in range(n) if j != i}, memory_reserved=reserved) for i in range(n)]
     return hardware.Inventory("580", gpus, "cpu", 32, 128 << 30, 100 << 30, 1 << 40, "/")
 
 
@@ -191,7 +198,8 @@ def test_plan_for_the_mtp_drafter(model_path, tmp_path):
     assert p["weights"] - plain["weights"] == memory.mtp_layer_bytes(load_config(model_path), model_path) // 4
     t = load_config(model_path).text
     layers = len(t.attention_layers)
-    assert p["kv_tokens"] == pytest.approx(plain["kv_tokens"] * layers / (layers + 1), rel=0.01)
+    assert p["kv"] / p["kv_tokens"] == pytest.approx(plain["kv"] / plain["kv_tokens"] * (layers + 1) / layers,
+                                                     rel=0.001)
     assert planner.profile_key(s, 1) != planner.profile_key(Settings(model=str(model_path), gpus=[0, 1, 2, 3]), 1)
     assert '"mtp"' in planner.profile_key(s, 1)
     assert any("1 to 7" in e for e in planner.plan(Settings(model=str(model_path), gpus=[0, 1, 2, 3],
@@ -210,6 +218,7 @@ def mixed_inventory(sizes):
     inv = fake_inventory(len(sizes))
     for g, size in zip(inv.gpus, sizes):
         g.memory_total = size
+        g.memory_reserved = RESERVED.get(size, 0)
     return inv
 
 
@@ -842,7 +851,8 @@ def test_probes_run_in_the_background_and_feed_the_plan(model_path, tmp_path, mo
     calls = []
     from seventy import memory
 
-    result = {"version": memory.PROBE_VERSION, "tp": 4, "vision": 0, "base": 1 << 30, "mtp": 0, "layer": {"x": 1 << 28},
+    result = {"version": memory.PROBE_VERSION, "seventy": seventy.__version__, "tp": 4, "vision": 0, "base": 1 << 30,
+              "mtp": 0, "layer": {"x": 1 << 28},
               "experts": {"x": 0}, "experts_per_rank": 0, "count": {"x": 64}}
 
     def fake_run(cmd, env, **kw):
@@ -864,8 +874,10 @@ def test_probes_run_in_the_background_and_feed_the_plan(model_path, tmp_path, mo
     stored = json.loads((tmp_path / "probes.json").read_text())
     (tmp_path / "probes.json").write_text(json.dumps({k: {**v, "version": 1} for k, v in stored.items()}))
     assert probes.get(s.model, 4) is None and probes.status(s.model, 4) == "none"
+    from test_panel_families import OOM_IDLE
+
     monkeypatch.setattr(planner.subprocess, "run",
-                        lambda cmd, env, **kw: subprocess.CompletedProcess(cmd, 1, "", "CUDA out of memory\n"))
+                        lambda cmd, env, **kw: subprocess.CompletedProcess(cmd, 1, "", OOM_IDLE + "\n"))
     probes.run(s.model, 2, 0)
     for _ in range(100):
         if not probes.running:

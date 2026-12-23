@@ -94,6 +94,22 @@ def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs
     return sizes
 
 
+PROFILE_TOKEN = 1000
+"""The first token id of the profile prompts (a plain token of every family's vocabulary: the special tokens of the
+tokenizers that seventy reads come before it or near the end of the vocabulary)."""
+
+
+def profile_tokens(n: int, index: int, vocab: int, spread: bool) -> list[int]:
+    """The token ids of profile prompt index of n tokens: PROFILE_TOKEN repeated, or (spread) a fixed sequence of
+    plain tokens from PROFILE_TOKEN (a quarter of a smaller vocabulary) up to the lower half of the vocabulary (at
+    most 100,000), each prompt its own, whose rows a mixture of experts routes to many experts."""
+    if not spread:
+        return [min(PROFILE_TOKEN, vocab - 1)] * n
+    low = min(PROFILE_TOKEN, vocab // 4)
+    span = max(1, min(100_000, vocab // 2) - low)
+    return [low + (j * 40_503 + index * 7_919) % span for j in range(n)]
+
+
 def display_name(path: str | Path) -> str:
     """owner/name for a Hugging Face cache snapshot folder, else the folder name."""
     for part in Path(path).parts:
@@ -184,16 +200,17 @@ def _check_expert_profile(config: EngineConfig, cfg) -> None:
 
 
 def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
-    """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger than
-    the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take about
-    the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the
-    output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the rule
-    of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
-    With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
-    (memory.expert_host_share; no GPU slots in the layers that the CPU computes, memory.cpu_expert_layers), and each
-    GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory check counts these experts,
-    the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory, the rule
-    of the panel's figure). An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
+    """Stop before loading when the checkpoint files divided over the GPUs, with memory.start_minimum (the least memory
+    outside the weights of measured starts and the least activation reserve, or the reserve set by hand), are larger
+    than the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take
+    about the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of
+    the output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the rule
+    of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With offload,
+    host memory holds the offloaded experts and the ones that take turns in the GPU slots (memory.expert_host_share; no
+    GPU slots in the layers that the CPU computes, memory.cpu_expert_layers), and each GPU keeps two banks of its host
+    experts for prefill (moe.PrefillStage). The host-memory check counts these experts, the n-gram tables, a GGUF
+    embedding table and the logits buffer in page-locked memory (memory.host_memory, the rule of the panel's figure). An
+    MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -230,9 +247,11 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     drafter = drafter or mtp_file > 0
     per_gpu = memory.weights_per_gpu(cfg, need, len(devices), config.model, config.draft_model == "mtp") + own
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
-    if per_gpu + memory.START_MINIMUM > total:
+    reserve = getattr(config, "activation_reserve_gib", None)
+    reserve = None if reserve is None else int(reserve * 2**30)
+    if per_gpu + memory.start_minimum(reserve) > total:
         offloadable = offload < 1.0 and memory.can_offload(cfg, config.model)
-        raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable))
+        raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable, reserve))
 
 
 class Engine:
@@ -346,8 +365,13 @@ class Engine:
                                                     config.max_model_len, config.block_size, config.prefix_cache,
                                                     config.cache_entries, has_host)
         if auto:
-            _stage("cache", f"{config.max_num_seqs} streams: the most of {memory.AUTO_STREAMS} that leave a KV cache "
-                            f"of at least {min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens "
+            blocks, _ = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block, config.max_model_len,
+                                         config.block_size, config.prefix_cache, config.cache_entries, has_host)
+            whole = (blocks * config.block_size >= config.max_model_len
+                     and config.max_num_seqs >= memory.AUTO_FULL_STREAMS)
+            target = (f"hold one request at the full context ({config.max_model_len:,} tokens)" if whole else
+                      f"leave a KV cache of at least {min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens")
+            _stage("cache", f"{config.max_num_seqs} streams: the most of {memory.AUTO_STREAMS} that {target} "
                             f"(--max-num-seqs sets them)")
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
@@ -479,11 +503,14 @@ class Engine:
     def _measure_reserve(self) -> tuple[int, dict]:
         """The memory each GPU keeps free for activations and CUDA graphs, measured as vLLM does with a profile
         run: on a small cache, one prompt step of the whole prefill budget through the real step (prompt_logprobs
-        rows with logits for every token, the drafter), and the vision tower on two image sizes, extrapolated to the
-        largest image the server takes (its activations grow with the pixels). The CUDA graphs of the configured
-        buckets are captured once to measure them. Reserve = the larger of the vision peak and the image embeddings
-        plus the prompt step, plus the graphs, plus a margin of a tenth (at least 512 MiB) for the allocator: after
-        a few prompts, 400 MiB of free memory can be in pieces too small for one prompt step's tensors."""
+        rows with logits for every token, the drafter), twice: once with one token repeated (a mixture of experts
+        routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
+        with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
+        the larger peak counts; and the vision tower on the largest image the server takes (_vision_peak). The CUDA
+        graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak
+        and the image embeddings plus the prompt step, plus the graphs, plus a margin of a tenth (at least
+        memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
+        full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN)."""
         from .sampling import SamplingParams
         from .scheduler import PROMPT_LOGPROBS_CHUNK
 
@@ -496,51 +523,49 @@ class Engine:
         try:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
             vision, embeddings = self._vision_peak() if self.vision else (0, 0)
-            token = min(1000, self.model_config.text.vocab_size - 1)
-            self._peak_reset()
-            for i, n in enumerate(sizes):
-                self.add_request([token] * n, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
-                                                             prompt_logprobs=None if i else 1))
-            while self.has_work():
-                self.step()
+            peaks = []
+            for spread in (False, True):
+                self._peak_reset()
+                for i, n in enumerate(sizes):
+                    self.add_request(profile_tokens(n, i, self.model_config.text.vocab_size, spread),
+                                     SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
+                                                    prompt_logprobs=None if i else 1))
+                while self.has_work():
+                    self.step()
+                peaks.append(self._peak())
         except torch.OutOfMemoryError:
             offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
             raise RuntimeError(memory.activation_shortage(total - free, total, config.prefill_budget,
                                                           self.drafter is not None, offload, self.vision)) from None
-        prompt = self._peak()
+        prompt = max(peaks)
         self._teardown()
         activations = max(vision, embeddings + prompt)
-        margin = max(512 << 20, activations // 10)
+        margin = max(memory.RESERVE_MARGIN, activations // 10)
         reserve = activations + graphs + margin
         gib = lambda b: f"{b / 2**30:.2f}"
-        _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB, largest image "
-                         f"{gib(vision)} GiB, CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
+        _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB (one token "
+                         f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
+                         f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
                          "margin": margin}
 
     def _vision_peak(self) -> tuple[int, int]:
-        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), from the
-        family's probe images (Family.vision_probes). One image: its peak. Two (for Qwen, 48 and 64 merged patches a
-        side, about 2.4 and 4.2 megapixels: below that, the fixed memory of the tower's row chunks bends the line;
-        above, the peak grows with the pixels): the line through both, at the largest image. A limit below the
-        smaller image keeps its peak."""
+        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), measured
+        on the family's probe image (Family.vision_probes: the largest image, or one with a few pixels less, whose
+        figures scale to the largest image's pixels)."""
         images, largest = families.of(self.model_config).vision_probes(self.model_config, self.config.model,
                                                                          self.config.max_image_pixels)
-        points = []
+        peak = kept = 0
         for pixels in images:
             self._peak_reset()
             self.runner.encode("profile", pixels)
-            kept = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
-            points.append((pixels.shape[-3] * pixels.shape[-2], self._peak(), kept))
+            area = pixels.shape[-3] * pixels.shape[-2]
+            scale = max(1.0, largest / area)
+            size = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
+            peak, kept = max(peak, int(self._peak() * scale)), max(kept, int(size * scale))
             self.runner.release(["profile"])
-        if len(points) == 1:
-            return points[0][1], points[0][2]
-        (x1, y1, k1), (x2, y2, k2) = points
-        slope = max(0.0, (y2 - y1) / (x2 - x1))
-        peak = int(y1 + slope * max(0, largest - x1))
-        embeddings = int(max(k1, k2 * largest / x2))
-        return peak, embeddings
+        return peak, kept
 
     def _watch_workers(self) -> None:
         """A tensor-parallel worker that is gone without a recorded failure (killed, a crash of the process) leaves

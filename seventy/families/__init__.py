@@ -34,6 +34,22 @@ ACTIVATION = "act"
 """Data type name of a cache in the activation data type (FP16 on the GPU)."""
 WINDOW_SLACK = 64
 """Rows that a windowed KV cache keeps beyond its window: the most rows of a speculative verify step (64)."""
+VISION_CHUNK = 4096
+"""Rows per chunk of the row-wise work of the vision towers (model.vision.CHUNK)."""
+CUBLAS_WORKSPACE = 8_519_680
+"""Bytes of the cuBLAS workspace that PyTorch takes from its allocator at the first GEMM of a stream (2 x 4 MiB and
+8 x 16 KiB: the default of CUBLAS_WORKSPACE_CONFIG); the vision towers' peaks hold it."""
+CUBLASLT_WORKSPACE = 1 << 20
+"""Bytes of the cuBLASLt workspace that PyTorch takes from its allocator for a GEMM with a bias (1 MiB, the default
+of CUBLASLT_WORKSPACE_SIZE); Inkling's vision tower's peak holds it."""
+ALLOCATION_BLOCK = 512
+"""PyTorch's CUDA allocator gives each allocation a whole number of blocks of this many bytes (the memory that it
+counts as allocated)."""
+
+
+def allocation_bytes(nbytes: int) -> int:
+    """The bytes that PyTorch's CUDA allocator counts for a tensor of nbytes: whole blocks of ALLOCATION_BLOCK."""
+    return -(-nbytes // ALLOCATION_BLOCK) * ALLOCATION_BLOCK
 
 DTYPE_BYTES = {"act": 2, "float16": 2, "bfloat16": 2, "float32": 4, "int32": 4, "int64": 8, "int8": 1, "uint8": 1}
 
@@ -237,6 +253,9 @@ class Family:
     gguf_fp16_names: tuple[str, ...] = ()
     """Name parts of GGUF tensors that the family's model keeps in FP16 on the GPUs whatever their type
     (memory.gguf_gpu_bytes)."""
+    gguf_float_layers_whole: bool = False
+    """True when a MoE layer of a GGUF file with a routed-expert projection of a float type loads all its experts as
+    FP16 values, the block types dequantized (moe.MoE._load_gguf_float; memory.gguf_gpu_bytes counts them so)."""
     mtp_tokens = 4
     """Drafts per step of the family's MTP drafter when --mtp-tokens is not given."""
     sampling_defaults: dict = {}
@@ -341,6 +360,11 @@ class Family:
     """The KV cache formats (--kv-cache-dtype) that the family's attention kernels read."""
     own_drafter_whole: bool = False
     """True when every GPU holds the whole drafter of the model's own drafter file (it does not split over GPUs)."""
+
+    def own_drafter_growth(self, cfg, path) -> int:
+        """GPU bytes on each GPU that the drafter in the model's own drafter file (memory.own_drafter_bytes) makes
+        at load beyond the file's tensors; 0 by default."""
+        return 0
     expert_offload: bool = True
     """True when the family's mixture of experts can keep a share of its routed experts in host memory
     (--expert-offload; memory.can_offload checks the expert format)."""
@@ -402,18 +426,24 @@ class Family:
         return VisionTower(cfg.vision, ckpt, device, par=par, prefix="model.visual.")
 
     def vision_probes(self, cfg, model_path, max_image_pixels: int | None) -> tuple[list, int]:
-        """(the resized images that measure the vision tower's peak memory, the pixels of the largest image the
-        server takes). With one image, the engine takes its peak; with two, it extrapolates the peak linearly in the
-        pixels (Engine._vision_peak). Default: Qwen images of 48 and 64 merged patches a side, and the largest area
-        of the checkpoint's preprocessor_config.json or max_image_pixels."""
+        """([the resized image that measures the vision tower's peak memory], the pixels of the largest image the
+        server takes): the engine takes the image's peak (Engine._vision_peak), scaled to the largest image when the
+        probe has a few pixels less. Default: the Qwen image of the most merged patches (factor x factor pixels each)
+        that the largest area of the checkpoint's preprocessor_config.json or max_image_pixels holds, as rows x
+        columns of patches with the largest product (4,096 x 4,096 pixels: 128 x 128 patches of 32 pixels)."""
+        import math
+
         import numpy as np
 
         from .. import multimodal
 
         settings = multimodal.ImageSettings.from_model(model_path)
-        largest = max(max_image_pixels or settings.max_pixels, settings.factor ** 2)
         side = settings.factor
-        return [np.zeros((n * side, n * side, 3), dtype=np.uint8) for n in (48, 64)], largest
+        largest = max(max_image_pixels or settings.max_pixels, side ** 2)
+        patches = largest // side ** 2
+        rows = max(range(max(1, math.isqrt(patches) // 2), math.isqrt(patches) + 1),
+                   key=lambda r: (r * (patches // r), r))
+        return [np.zeros((rows * side, patches // rows * side, 3), dtype=np.uint8)], largest
 
     def drafter_layers(self, cfg) -> tuple[int, int]:
         """(the layer count that a DFlash2 or DSpark drafter for the model names in num_target_layers, the highest
@@ -441,11 +471,39 @@ class Family:
         the prompt steps capture features for a DFlash2 or DSpark drafter. graph_reserve by default."""
         return self.graph_reserve
 
-    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1) -> int:
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
+                         scaled: bool = False) -> int:
         """The memory of the largest layer of a prompt step of rows tokens on one GPU of tp, all of its tensors
         together, where the family models it: memory.activation_estimate keeps the larger of it and the shared
-        terms with Family.activation_bytes. 0 by default."""
+        terms with Family.activation_bytes. captures: the prompt step captures features for a drafter; gguf: a GGUF
+        checkpoint; scaled: its experts have .scale factors (gguf_scaled_experts). 0 by default."""
         return 0
+
+    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
+        """The vision tower's peak memory on the fullest of tp GPUs for the largest image that the server takes
+        (largest_image, with max_image_pixels), for memory.activation_estimate. Default, fitted to the Qwen towers:
+        about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
+        for smaller patches), with its q, k, v and attention output (about 55 %) split over the GPUs and its residual
+        stream not. It holds the measured peaks of Qwen4-35B-A3B's tower: 0.98 GiB on one GPU, 0.54 on four."""
+        v = cfg.vision
+        pixels = self.largest_image(cfg, max_image_pixels)[0]
+        per_mp = 0.062 * 2**30 * v.hidden_size / 1152 * (16 / v.patch_size) ** 2
+        return int(per_mp * pixels / 1e6 * (0.45 + 0.55 / tp))
+
+    def largest_image(self, cfg, max_image_pixels: int | None) -> tuple[int, int]:
+        """(pixels, image tokens) of the largest image that the server takes, for memory.activation_estimate:
+        max_image_pixels (16.8 MP by default), at most max_image_size squared (a Pixtral tower), one token per
+        (patch x merge) squared pixels."""
+        v = cfg.vision
+        pixels = max_image_pixels or 16777216
+        if v.max_image_size:
+            pixels = min(pixels, v.max_image_size ** 2)
+        return pixels, pixels // (v.patch_size * v.spatial_merge_size) ** 2
+
+    def gguf_scaled_experts(self, path) -> bool:
+        """Whether a GGUF folder's routed experts in GGUF blocks have a .scale factor per expert, which the family's
+        prefill keeps in FP32 (unsloth's low-bit files); False by default."""
+        return False
 
     def gguf_mtp_bytes(self, path) -> int:
         """GPU bytes on all GPUs together of the MTP drafter in a separate MTP file of a GGUF folder (llama.cpp's
@@ -474,11 +532,13 @@ class Family:
         default."""
         return 0
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """GPU bytes on each of tp GPUs that the family's loader keeps beyond its share of memory.checkpoint_bytes
         (the files' bytes over tp, with the format terms of memory.fp8_growth): copies that every GPU holds, second
         copies in another layout, and with mtp the MTP drafter's own copies. The plan adds them until a probe or a
-        start measures the weights; 0 by default."""
+        start measures the weights. routed: without a folder (path None, the catalog), the bytes of the routed
+        experts on all GPUs together (the catalog fact routed_size), for the parts that depend on their format;
+        0 by default."""
         return 0
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:

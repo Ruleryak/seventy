@@ -219,8 +219,9 @@ Mistral 5 Nano on four 16 GB GPUs:
   --expert-offload 0.5
 ```
 
-- Without `--max-num-seqs`, the engine takes the most streams, up to 8, whose states leave a KV cache of at least
-  32,768 tokens on each GPU, and prints the count. With `--max-num-seqs 8`, Inkling 2 Mini on two 16 GB GPUs keeps
+- Without `--max-num-seqs`, the engine takes the most streams, up to 8, whose states leave a KV cache that holds one
+  request at the full context (`--max-model-len`), when 2 or more streams do; else the most that leave at least
+  32,768 tokens on each GPU. It prints the count. With `--max-num-seqs 8`, Inkling 2 Mini on two 16 GB GPUs keeps
   only about 5,200 KV tokens (NVFP4), and the engine prints a warning that names `--max-num-seqs`.
 - A start that does not fit stops before it serves, with a message that names the options to change. For example:
   MiniCPM5 Q8_0 with DSpark on one GPU, BF16 with DSpark on two GPUs.
@@ -266,7 +267,7 @@ A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memo
 
 | Option | Default | Effect |
 |---|---|---|
-| `--max-num-seqs` | up to `8` | The requests that run at the same time (streams). Without it, the engine takes the most streams, up to 8, that leave a KV cache of at least 32,768 tokens on each GPU. Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
+| `--max-num-seqs` | up to `8` | The requests that run at the same time (streams). Without it, the engine takes the most streams, up to 8, that leave a KV cache for one request at the full context when 2 or more streams do, else the most that leave at least 32,768 tokens on each GPU. Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
 | `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
 | `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
@@ -693,8 +694,10 @@ F16 and BF16.
   `--model OWNER/NAME:VARIANT` make this folder.
 
 In the panel, open **Models** and then **Find and import**. Enter the repository under **Check a Hub repository**
-and select **Check**. The result lists the variants with their size on the GPUs and in host memory, and on how many of
-your GPUs each one fits. Select **Download** next to a variant. The panel downloads the variant, the configuration and
+and select **Check**. The result lists the variants with their file sizes. A variant that the **Recommended** tab
+lists shows on how many of your GPUs it fits, with its default drafter; for another variant this is not known before
+the download reads the headers of its files, and the **Installed** tab then shows it. Select **Download** next to a
+variant. The panel downloads the variant, the configuration and
 tokenizer files of the base model, an MTP file when the variant has no MTP layer, and the vision projector file when
 the repository has one. Then it makes the model folder. When the model card names no base model, the check uses the
 repository of the same owner and name without the GGUF ending (for example `openbmb/MiniCPM5-15B-A2.5B` for

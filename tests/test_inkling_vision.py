@@ -362,42 +362,25 @@ def test_tensor_parallel_tower_equals_one_rank(size):
         assert got.shape == want.shape and err < 2e-3, err
 
 
-@pytest.mark.gpu
-@pytest.mark.model
-def test_the_largest_image_stays_within_the_reserve_of_the_probe_images():
-    """The engine reserves the tower's peak memory for the largest image from the family's two probe images
-    (Engine._vision_peak: the line through their peaks, at the largest image's pixels). The fused blocks keep one
-    block's q, k and v at a time, so the peak of the largest image (4096 x 4096 pixels) stays within 5 % of that line;
-    with the next block's q, k and v made before the last ones were free, it was 0.76 GiB against a line at 0.60."""
-    from seventy.checkpoint import Checkpoint
+def test_the_reserve_measures_the_tower_on_the_largest_image():
+    """The engine measures the tower's peak memory on the largest image the server takes (Engine._vision_peak), not
+    on two smaller images whose line it extrapolated: Inkling 2's probe is one image of whole tiles with the most
+    tokens (103 x 103 tiles of 40 pixels for the 4,096-pixel limit; fewer with --max-image-pixels), and its area is
+    the largest image's."""
     from seventy.config import load_config
     from seventy.families import of
-    from seventy.parallel import SINGLE
 
-    path = checkpoint_path()
-    if path is None or not torch.cuda.is_available():
-        pytest.skip("needs the Inkling 2 Mini checkpoint and a GPU")
+    path = checkpoint_path(files=False)
+    if path is None:
+        pytest.skip("needs the Inkling 2 Mini configuration")
     cfg = load_config(path)
-    with Checkpoint(path) as ckpt:
-        tower = of(cfg).vision_tower(cfg, ckpt, "cuda", SINGLE)
-    probes, largest = of(cfg).vision_probes(cfg, path, None)
-    side = mm.InklingSettings().max_image_size
-
-    def peak(pixels: np.ndarray) -> int:
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        before = torch.cuda.memory_allocated()
-        torch.cuda.reset_peak_memory_stats()
-        out = tower.encode(torch.from_numpy(pixels))
-        torch.cuda.synchronize()
-        del out
-        return torch.cuda.max_memory_allocated() - before
-
-    assert len(probes) == 2 and side == 4096
-    (x1, y1), (x2, y2) = ((p.shape[0] * p.shape[1], peak(p)) for p in probes)
-    line = y1 + (y2 - y1) / (x2 - x1) * (largest - x1)
-    got = peak(np.zeros((side, side, 3), dtype=np.uint8))
-    assert got < 1.05 * line, (got / 2**30, line / 2**30)
+    for limit, tokens in ((None, 10_609), (4_000_000, 2_500)):
+        probes, largest = of(cfg).vision_probes(cfg, path, limit)
+        assert len(probes) == 1
+        height, width = probes[0].shape[:2]
+        settings = mm.InklingSettings(max_pixels=limit)
+        assert settings.max_tokens() == tokens <= settings.tokens(width, height) < tokens + 103
+        assert largest == width * height
 
 
 def test_the_ported_image_rules_credit_transformers():

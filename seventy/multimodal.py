@@ -283,12 +283,10 @@ class PixtralSettings:
         return self.patch_size * self.merge_size
 
     def max_tokens(self) -> int:
-        """The most tokens of one image."""
-        side = -(-self.max_image_size // self.unit)
-        limit = side * side
-        if self.max_pixels:
-            limit = min(limit, max(1, self.max_pixels // (self.unit * self.unit)))
-        return limit
+        """The most tokens of one image (families.nemochonk.pixtral_max_tokens)."""
+        from .families.nemochonk import pixtral_max_tokens
+
+        return pixtral_max_tokens(self.unit, self.max_image_size, self.max_pixels)
 
     def _scaled(self, width: int, height: int, ratio: float) -> tuple[int, int]:
         if ratio > 1:
@@ -316,11 +314,11 @@ class PixtralSettings:
 
     def largest(self) -> tuple[int, int]:
         """(columns, rows) of a nearly square grid of max_tokens() tokens or a few more, at most max_image_size per
-        side: the most tokens that an image of any aspect ratio gets (a probe of the tower's memory)."""
-        limit = self.max_tokens()
-        side = -(-self.max_image_size // self.unit)
-        cols = min(side, math.isqrt(limit))
-        return cols, min(side, -(-limit // cols))
+        side: the most tokens that an image of any aspect ratio gets (a probe of the tower's memory;
+        families.nemochonk.pixtral_largest)."""
+        from .families.nemochonk import pixtral_largest
+
+        return pixtral_largest(self.unit, self.max_image_size, self.max_pixels)
 
 
 def prepare_pixtral_image(pixels: np.ndarray, settings: PixtralSettings) -> ImageInput:
@@ -376,12 +374,11 @@ class InklingSettings:
     max_pixels: int | None = None
 
     def max_tokens(self) -> int:
-        """The most tokens of one image."""
-        side = -(-self.max_image_size // self.tile)
-        limit = side * side
-        if self.max_pixels:
-            limit = min(limit, max(1, self.max_pixels // (self.tile * self.tile)))
-        return limit
+        """The most tokens of one image (families.inkling2.image_token_limit, the rule that the panel's estimate
+        shares)."""
+        from .families.inkling2 import image_token_limit
+
+        return image_token_limit(self.tile, self.max_image_size, self.max_pixels)
 
     def tokens(self, width: int, height: int) -> int:
         """Tokens of an image of width x height pixels, without a resize."""
@@ -408,10 +405,10 @@ class InklingSettings:
 
     def largest(self) -> tuple[int, int]:
         """(width, height) in pixels of a nearly square image of whole tiles with max_tokens() tokens or a few more
-        (a probe of the tower's memory)."""
-        limit = self.max_tokens()
-        cols = math.isqrt(limit)
-        return cols * self.tile, -(-limit // cols) * self.tile
+        (a probe of the tower's memory; families.inkling2.largest_image_size)."""
+        from .families.inkling2 import largest_image_size
+
+        return largest_image_size(self.tile, self.max_image_size, self.max_pixels)
 
 
 def prepare_inkling_image(pixels: np.ndarray, settings: InklingSettings, merge: int = 2) -> ImageInput:

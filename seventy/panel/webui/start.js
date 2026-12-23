@@ -789,6 +789,7 @@ async function runPlan() {
   }
   if (seq !== START.planSeq) return;
   clearTimeout(START.planRetry);
+  if (p.probe && p.probe.startsWith("failed")) START.probeAsked = false;
   if (p.probe === "running" || p.probe === "waiting") START.planRetry = setTimeout(() => { if (seq === START.planSeq) runPlan(); }, p.probe === "running" ? 3000 : 15000);
   START.plan = p;
   START.plannedBody = key;
@@ -865,7 +866,7 @@ function wygView(s, p) {
 }
 function memBar(p) {
   const parts = [
-    [p.weights_source === "estimate" ? "Weights (estimate)" : "Weights", p.weights, "s1"], ["CUDA and buffers", p.overhead, "s2"],
+    [p.weights_source === "estimate" ? "Weights (estimate)" : "Weights", p.weights, "s1"], [p.measured ? "CUDA and buffers" : "CUDA and buffers (estimate)", p.overhead, "s2"],
     [p.reserve_measured ? "Activation reserve (measured)" : "Activation reserve", p.reserve, "s3"], ["Request state", p.state, "s4"],
     ["KV cache (conversations)", p.kv, "s5"],
   ].filter(([, v]) => v > 0);
@@ -890,6 +891,7 @@ function sideFacts(s, p) {
   if (c.allFull) out.push(`All ${c.streams} can reach the full ${fmt.int(c.ctx)} tokens at the same time.`);
   else if (c.fullAtOnce >= 1) out.push(`With all ${c.streams} long at once, each gets ${fmt.int(c.each)} tokens. ${c.fullAtOnce === 1 ? "Only one" : `Up to ${c.fullAtOnce}`} can reach the full ${fmt.int(c.ctx)} at the same time; after that, new requests wait.`);
   else out.push(`Memory holds ${fmt.int(c.total)} tokens, so one conversation stops at ${fmt.int(c.total)} tokens, before the limit of ${fmt.int(c.ctx)}.`);
+  if (!p.measured && p.kv_tokens_high) out.push(`Estimate before a first start: ${fmt.int(p.kv_tokens)} to ${fmt.int(p.kv_tokens_high)} KV tokens per GPU. Measured starts left ${fmt.gib(p.overhead_least)} to ${fmt.gib(p.overhead)} for CUDA and buffers (${p.overhead_basis}); this plan counts the most. The first start measures it.`);
   const d = details();
   if (s.draft_model) {
     const dr = drafters().find((x) => x.path === s.draft_model);
@@ -938,6 +940,8 @@ function renderSide() {
       el("div", {}, el("div", { class: "xsmall muted mem-title", title: planSource(p) }, `Memory of one GPU (${fmt.gib(p.gpu_bytes)})`), memBar(p)),
       p.weights_source === "estimate" && p.probe === "none" ? el("div", { class: "row small ink2" }, "The weights are an estimate from the file sizes.",
         el("button", { class: "btn small", type: "button", disabled: START.probeAsked || null, onclick: measureWeights }, "Measure them on a free GPU (about a minute)")) : "",
+      p.weights_source === "estimate" && p.probe && p.probe.startsWith("failed") && !p.probe.startsWith("failed: does not fit") ? el("div", { class: "row small ink2" }, `The measurement of the weights ${p.probe}.`,
+        el("button", { class: "btn small", type: "button", disabled: START.probeAsked || null, onclick: measureWeights }, "Measure again on a free GPU (about a minute)")) : "",
       startBar(true));
   }
   const meta = m ? `${m.name.split("/").pop()} on ${s.gpus.length} GPU${s.gpus.length > 1 ? "s" : ""}` : "";

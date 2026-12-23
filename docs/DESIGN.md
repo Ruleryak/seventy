@@ -99,7 +99,7 @@ the memory model, the API process, the panel and the GGUF reader ask the family 
 | `cache_layout(...)`, `bind_cache(cache)` | The cache of each layer (below) and optional aliases on the engine cache. |
 | `names_have_mtp`, `mtp_drafter`, `mtp_tokens` | The MTP layer for `--draft-model mtp`. |
 | `chat(model_path, cfg)` | The API process's `ChatSetup`: tokenizer, prompt renderer, reply parser (reasoning, content, tool calls), thinking-budget closing tokens, and `images` for a model whose image tokens depend on the image size (Mistral 5 Nano). |
-| `vision_prefixes`, `vision_tower(cfg, ckpt, device, par)`, `vision_probes(cfg, model_path, max_image_pixels)` | The names of the vision tower's tensors (memory model, `--no-vision`); the tower on one rank; the images that measure the tower's peak memory at start. |
+| `vision_prefixes`, `vision_tower(cfg, ckpt, device, par)`, `vision_probes(cfg, model_path, max_image_pixels)`, `largest_image(cfg, max_image_pixels)`, `vision_peak_bytes(cfg, max_image_pixels, tp)` | The names of the vision tower's tensors (memory model, `--no-vision`); the tower on one rank; the images that measure the tower's peak memory at start; the largest image and the tower's peak on it before a first start (`memory.activation_estimate`). |
 | `expert_offload`, `cpu_experts`, `own_drafter_whole`, `kv_dtypes`, `max_gpus` | Whether the routed experts can stay in host memory (`memory.can_offload` also checks their format); whether decoding steps can compute them on the CPU (`--expert-compute cpu`, `memory.can_cpu_experts`); whether every GPU holds the whole own drafter; the KV formats of the attention kernels; the most GPUs of the model code. |
 | `panel_details(cfg)`, `tokenizer_file(path)` | The panel's model details and tokenizer check. |
 | `gguf_architectures`, `gguf_checkpoint(path)` | The GGUF `general.architecture` values of the family and their reader (`seventy/gguf.py`, or a subclass with its own name map, as `seventy/gguf_minicpm5.py`). |
@@ -272,9 +272,14 @@ engine is stopped.
 - Check of a repository: the panel reads `config.json` (or `params.json`), the file list and, for the MTP layer, the
   safetensors index, and no weight file (a caching mirror turns a range read of a large file into a full download).
   It applies the checks of a local folder (`seventy.config`, the kernel head sizes, the split over 1, 2, 3, 4 and 8
-  GPUs) and estimates the GPU counts of the machine whose memory holds the weights with the memory model of the plan.
-  A GGUF repository lists its variants from the file names and sizes (and the Hub's GGUF facts for the
-  architecture); Download reads the header of the chosen variant only. Its base model comes from the model card,
+  GPUs) and gives the GPU columns with the rules of the plan (`models.fit_tokens` on `planner.kv_plan`) and the
+  drafter that Start picks once the repository is on the machine (`models.remote_drafter`: its MTP layer or MTP
+  file, else a drafter of the machine that fits it); a recommended build gives its catalog rows. A GGUF repository
+  lists its variants from the file names and sizes (and the Hub's GGUF facts for the architecture); the GPU columns
+  of a variant that is not a recommended build are "unknown" (its GPU bytes need the headers of its files), and
+  Download reads the header of the chosen variant only. The check of a folder before Add gives the rows of
+  `planner.count_plans` with the folder's default drafter, as the Installed tab shows them after Add. The server
+  gives every row (`models.count_rows`); the page only shows them. Its base model comes from the model card,
   else from its catalog entry (`base`), else from the repository of the same owner and name without the GGUF ending
   (`models.gguf_twin`). A download of a checkpoint that fails the checks starts only on request (**Download
   anyway**). Compatible means that the checkpoint passes the checks; the README lists the tested models.
@@ -458,10 +463,10 @@ the masks before the step and in the step message, 1.52 s with the call grammar 
   Inkling image (16,385 rows, 16 heads of 64) 21.0 ms (SDPA: 37.1 ms). Against the FP32 references of the towers,
   the relative error is 0.57 % for Nano and 0.16 % for Inkling (SDPA: 0.62 % and 0.17 %). Test:
   `test_dense_attention.py`.
-- `Family.vision_probes` gives the images that measure the tower's peak memory when the engine starts, and the engine
-  keeps that much free (`Engine._vision_peak`). Qwen: two sizes, extrapolated to the largest image. Mistral 5 Nano:
-  the largest image (1540 x 1540 pixels, 12,100 patches): 0.48 GiB above the weights on one GPU, 0.27 GiB per GPU on
-  3 GPUs.
+- `Family.vision_probes` gives the image that measures the tower's peak memory when the engine starts, and the engine
+  keeps that much free (`Engine._vision_peak`): the largest image that the server takes. Qwen: 4,096 x 4,096 pixels
+  (128 x 128 patches of 32 pixels). Mistral 5 Nano: 1540 x 1540 pixels (12,100 patches): 0.48 GiB on one GPU, 0.35 /
+  0.30 / 0.27 GiB per GPU on 2 / 3 / 4 GPUs.
 - Videos (Qwen; `video_url` parts, one per request by default): OpenCV decodes the frames, which are sampled at 2 per
   second (4 to 768) and resized together (`video_preprocessor_config.json`). Each pair of frames is one group: a
   "<t seconds>" timestamp, then its own vision block in the prompt; the vision tower encodes a group like an image
@@ -555,8 +560,15 @@ The planner and the engine use one memory model. Per GPU:
   a drafter's speculative graphs add more (Mistral 5 Nano on 4 GPUs: 1.00 GB outside the allocator with MTP, 0.81 GB
   without; on 2 GPUs it grows from 0.57 to 0.82 GB in the first graph capture). Mistral 5 Nano keeps its
   sparse-attention selection workspace (0.32 GB at a context of 1,048,576 tokens). Before a first start, the plan
-  guesses the overhead (`planner.overhead_guess`: 0.67 GB on one GPU, 1.07 GB with a drafter, 1.34 GB on more GPUs)
-  and adds the family's buffers (`Family.workspace_bytes`). Nothing of it grows with the KV cache.
+  takes the most overhead that measured starts of the family on as many GPUs with the same drafter class left
+  (`seventy/start_overheads.json`, `memory.start_overhead`: the least and the most of each family, GPU count and
+  drafter class, less the family's buffers and the memory that other programs held), adds the family's buffers
+  (`Family.workspace_bytes`) and shows the KV cache with the least overhead as the other end of its estimate. A key
+  with no start takes the family's other GPU counts, else the other families on as many GPUs, else all starts (8
+  GPUs). Nothing of it grows with the KV cache. The engine refuses a start before loading when the weights leave less
+  than `memory.start_minimum`: the least overhead of all starts and the reserve's least margin (512 MiB).
+- GPU memory: the plan takes the memory that CUDA reports, NVML's total less the driver's reserved memory
+  (`nvmlMemory_v2`; 274 MiB of a V100-SXM2-32GB and 240 MiB of a V100-PCIE-16GB with driver 580).
 - Activations: the profile run at start (`engine.profile_prompts`) fills the largest prompt step that the scheduler
   can make: the prefill budget, or `--max-num-seqs` prompts of `--max-model-len` - 1 tokens when those take less.
   Each profile prompt fits the context. The vision tower runs on the family's probe images. The peak is the
@@ -564,10 +576,19 @@ The planner and the engine use one memory model. Per GPU:
   terms, the family's buffers (`Family.activation_bytes`, for example the tiled GGUF expert kernel's pair buffers,
   `memory.moe_gguf_pair_bytes`), or the family's model of its largest layer when that is more
   (`Family.layer_peak_bytes`: Qwen4-Exp on one GPU peaks in a Gated DeltaNet layer, on more GPUs in the n-gram
-  embedding layer, which runs all rows of the step in FP32 while the streams are split by rows), and the family's
-  CUDA graphs (`Family.graph_bytes`: a quarter GiB by default; Qwen less without a DFlash2 or DSpark drafter and on
-  more GPUs, Inkling 2 Mini 192 MiB). Qwen4-35B-A3B NVFP4 with its DFlash2 drafter: 2.25 / 2.38 / 2.06 GiB estimated,
-  2.22 to 2.24 / 2.36 / 2.05 GiB measured on 1 / 2 / 4 GPUs.
+  embedding layer, which runs all rows of the step in FP32 while the streams are split by rows; Inkling 2 in the
+  loop core on 2 to 4 GPUs and in the MoE layer on one, whose gate and up values are FP32 for GGUF experts with
+  .scale factors, `Family.gguf_scaled_experts`; MiniCPM5 per expert format and for its dense models; the expert
+  buffers hold one row per pair of the GPU, without rows for the slots of 64 pairs), and the family's CUDA graphs
+  (`Family.graph_bytes`: a quarter GiB by default; Qwen, Inkling 2 and MiniCPM5 by GPU count and drafter). The image
+  term takes the tower's peak on the family's largest image (`Family.vision_peak_bytes`, `Family.largest_image`: the
+  engine's probe image): a fit to the Qwen towers by default; for Mistral 5 Nano and Inkling 2 the tensors of the
+  tower at its peak (Nano: the down projection of a block's MLP; Inkling 2: the GELU of a block's MLP beside the next
+  block's q, k and v), in whole allocation blocks of 512 bytes (the engine measured exactly these counts on 1 to 4
+  GPUs). The tests compare
+  the estimate with every measured start of Inkling 2 Mini and MiniCPM5 (never below) and with the catalog starts.
+  Qwen4-35B-A3B NVFP4 with its DFlash2 drafter: 2.25 / 2.38 / 2.06 GiB estimated, 2.22 to 2.24 / 2.36 / 2.05 GiB
+  measured on 1 / 2 / 4 GPUs.
 - Prefix-cache entries (`memory.prefix_entries`): by default 3 states per stream. With the host tier, the default
   goes down to 1 per stream when 3 per stream would take more than a tenth of the memory for the KV cache and the
   states. Without it, the default stays 3 per stream when they leave room for the smallest KV cache (1,024 tokens, or

@@ -27,6 +27,7 @@ class QwenFamily(Family):
     """The qwen family (module docstring)."""
 
     name = "qwen"
+    gguf_float_layers_whole = True
     title = "Qwen"
     gguf_architectures = {"qwen35": "Qwen3_5ForConditionalGeneration",
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
@@ -307,7 +308,7 @@ class QwenFamily(Family):
         one = self.graph_reserve if captures else self.graph_reserve // 2
         return one // 2 + one // (2 * tp)
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth, the parts that every GPU holds in full: each MoE layer's router and its FP16 copy with
         the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the query and
         gate rows of all query heads of the GPU's KV heads with fewer KV heads than GPUs (split.max_head_split); and for
@@ -342,7 +343,8 @@ class QwenFamily(Family):
             out += ple - ple // tp
         return out
 
-    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1) -> int:
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
+                         scaled: bool = False) -> int:
         """A Qwen4-Exp model on one GPU: a Gated DeltaNet layer of the prompt step holds the old and the new residual
         streams (FP32, hc_count of them), the embeddings (FP32) and the layer's input (FP16), the in_proj and the
         convolution outputs (FP16), and the chunked gated delta rule's buffers (ops.gdn_prefill, FP16, per value

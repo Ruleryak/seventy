@@ -23,6 +23,40 @@ from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
 
 
+class AllocatorCounters:
+    """The PyTorch allocator counters of one GPU for the engine's stats: allocations that the allocator retried after
+    it gave its cached free memory back to CUDA (memory too full or in pieces too small), allocations that failed
+    (out of memory), and the most memory allocated beyond what was allocated when the engine was ready (the steps'
+    activations, which the activation reserve's measured activations hold). The engine builds its stats after every
+    step; torch.cuda.memory_stats, which reads all of the allocator's statistics, runs at most once per `period`
+    seconds."""
+
+    def __init__(self, device, period: float = 1.0):
+        self.device, self.period = device, period
+        self.at, self.values = None, {"alloc_retries": 0, "alloc_ooms": 0, "activation_peak": 0}
+        self.ready = None
+
+    def mark_ready(self) -> None:
+        """The engine is ready: the activation peak counts from the memory allocated now."""
+        import torch
+
+        torch.cuda.synchronize(self.device)
+        self.ready = torch.cuda.memory_allocated(self.device)
+        torch.cuda.reset_peak_memory_stats(self.device)
+
+    def read(self, now: float) -> dict:
+        """The counters, read again when `period` seconds passed since the last read (now: time.monotonic())."""
+        if self.at is None or now - self.at >= self.period:
+            import torch
+
+            s = torch.cuda.memory_stats(self.device)
+            self.at = now
+            peak = s.get("allocated_bytes.all.peak", 0) - self.ready if self.ready is not None else 0
+            self.values = {"alloc_retries": int(s.get("num_alloc_retries", 0)), "alloc_ooms": int(s.get("num_ooms", 0)),
+                           "activation_peak": max(0, int(peak))}
+        return self.values
+
+
 def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> None:
     """The engine process. It ignores SIGINT: the API process stops it with a "shutdown" message, so the
     tensor-parallel ranks tear down together. It also stops when the API process is gone."""
@@ -73,10 +107,13 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
             return False
         return True
 
+    allocator = AllocatorCounters(engine.device)
+    allocator.mark_ready()
+
     def snapshot() -> dict:
         s = engine.scheduler
         return {
-            **counters, **engine.stats,
+            **counters, **engine.stats, **allocator.read(time.monotonic()),
             "running": len(s.running), "waiting": len(s.waiting),
             "kv_blocks_total": s.blocks.total, "kv_blocks_free": len(s.blocks.free),
             "block_size": engine.cache.block_size, "step_ms": step_ms, "uptime_s": time.time() - started,

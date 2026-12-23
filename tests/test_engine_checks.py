@@ -396,9 +396,11 @@ def test_kv_shortage_names_the_numbers_and_the_options():
 
 
 def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monkeypatch):
-    """Weights that fit the GPU's memory but leave less than memory.START_MINIMUM (a 16 GB V100 with MiniCPM5 GGUF
-    Q8_0 and its DSpark drafter: 15.7 GiB of 15.8 GiB) stop the start with the options that apply, instead of a CUDA
-    out-of-memory error while the drafter loads."""
+    """Weights that fit the GPU's memory but leave less than memory.start_minimum (a 16 GB V100 with MiniCPM5 GGUF Q8_0
+    and its DSpark drafter: 15.7 GiB of 15.8 GiB) stop the start with the options that apply, instead of a CUDA
+    out-of-memory error while the drafter loads. The minimum is the least memory outside the weights of the measured
+    starts (459,169,280 bytes: MiniCPM5-1B Q4 on one V100 without a drafter) and the reserve's least margin (512 MiB),
+    or a reserve set by hand."""
     from seventy.engine import engine
 
     sizes = {"m": int(14.9 * 2**30), "d": int(0.8 * 2**30)}
@@ -409,10 +411,17 @@ def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monke
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda i: SimpleNamespace(total_memory=int(15.77 * 2**30)))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
+    assert memory.start_minimum() == 459_169_280 + memory.RESERVE_MARGIN
+    assert memory.start_minimum(256 << 20) == 459_169_280 + (256 << 20)
     plain = SimpleNamespace(model="m", draft_model=None)
+    with pytest.raises(RuntimeError, match=r"it needs about 14\.9 GiB per GPU, and a start needs about 0\.9 GiB more"):
+        engine._check_weights_fit(plain, [0], tiny_config(False))
+    engine._check_weights_fit(SimpleNamespace(model="m", draft_model=None, activation_reserve_gib=0.25), [0],
+                              tiny_config(False))
+    sizes["m"] = int(14.7 * 2**30)
     engine._check_weights_fit(plain, [0], tiny_config(False))
-    with pytest.raises(RuntimeError, match=r"the model and the drafter do not fit on 1 GPU: they need about 15\.7 GiB "
-                                           r"per GPU, and a start needs about 0\.8 GiB more") as e:
+    with pytest.raises(RuntimeError, match=r"the model and the drafter do not fit on 1 GPU: they need about 15\.5 GiB "
+                                           r"per GPU, and a start needs about 0\.9 GiB more") as e:
         engine._check_weights_fit(SimpleNamespace(model="m", draft_model="d"), [0], tiny_config(False))
     assert "--gpus" in str(e.value) and "--expert-offload" in str(e.value) and "no drafter" in str(e.value)
     sizes["m"] = int(15.2 * 2**30)
@@ -512,3 +521,39 @@ def test_an_unreadable_checkpoint_file_stops_the_byte_counts(tmp_path):
         "model.layers.0.mlp.weight": good.name, "model.layers.1.mlp.weight": "model-00002-of-00002.safetensors"}}))
     with pytest.raises(memory.UnreadableFile, match="model-00002-of-00002.safetensors cannot be read"):
         memory._tensor_bytes(tmp_path, lambda name: True)
+
+
+def test_the_profile_runs_one_repeated_token_and_tokens_that_spread_over_the_experts():
+    """The reserve's profile step runs twice (Engine._measure_reserve): once with one token repeated, once with
+    engine.profile_tokens spread, plain tokens of the lower half of the vocabulary (at most 100,000), each profile
+    prompt with tokens of its own, so that a mixture of experts routes the rows to many experts; the larger peak
+    counts. A small vocabulary keeps the tokens in its lower half too."""
+    from seventy.engine.engine import PROFILE_TOKEN, profile_tokens
+
+    assert profile_tokens(5, 0, 151_936, False) == [PROFILE_TOKEN] * 5
+    first, second = profile_tokens(8192, 0, 248_320, True), profile_tokens(8192, 1, 248_320, True)
+    assert min(first) >= PROFILE_TOKEN and max(first) < 100_000 and len(set(first)) == 8192 and first != second
+    small = profile_tokens(4096, 0, 32_000, True)
+    assert min(small) >= PROFILE_TOKEN and max(small) < 16_000
+    tiny = profile_tokens(64, 0, 256, True)
+    assert min(tiny) >= 64 and max(tiny) < 128
+
+
+def test_the_qwen_vision_probe_is_the_largest_image(tmp_path):
+    """Family.vision_probes (the Qwen towers): one image with the most merged patches that the largest area holds,
+    whose peak the engine scales to that area (Engine._vision_peak): 4,096 x 4,096 pixels (128 x 128 patches of 32
+    pixels) for 16,777,216 pixels; 2,800 x 2,800 for 7,840,000 pixels of 28-pixel patches."""
+    import json
+
+    from seventy import families
+
+    qwen = families.named("qwen")
+    probes, largest = qwen.vision_probes(None, tmp_path, None)
+    assert largest == 16_777_216 and [p.shape for p in probes] == [(4096, 4096, 3)]
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps({"patch_size": 14, "merge_size": 2,
+                                                                  "max_pixels": 7_840_000}))
+    probes, largest = qwen.vision_probes(None, tmp_path, None)
+    assert largest == 7_840_000 and [p.shape for p in probes] == [(2800, 2800, 3)]
+    probes, largest = qwen.vision_probes(None, tmp_path, 1_000_000)
+    rows, cols = probes[0].shape[0] // 28, probes[0].shape[1] // 28
+    assert largest == 1_000_000 and rows * cols == 1_000_000 // 784
