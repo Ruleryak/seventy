@@ -430,11 +430,28 @@ class Family:
         the prompt steps capture features for a DFlash2 or DSpark drafter. graph_reserve by default."""
         return self.graph_reserve
 
-    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1) -> int:
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
+                         scaled: bool = False) -> int:
         """The memory of the largest layer of a prompt step of rows tokens on one GPU of tp, all of its tensors
         together, where the family models it: memory.activation_estimate keeps the larger of it and the shared
-        terms with Family.activation_bytes. 0 by default."""
+        terms with Family.activation_bytes. captures: the prompt step captures features for a drafter; gguf: a GGUF
+        checkpoint; scaled: its experts have .scale factors (gguf_scaled_experts). 0 by default."""
         return 0
+
+    def largest_image(self, cfg, max_image_pixels: int | None) -> tuple[int, int]:
+        """(pixels, image tokens) of the largest image that the server takes, for memory.activation_estimate:
+        max_image_pixels (16.8 MP by default), at most max_image_size squared (a Pixtral tower), one token per
+        (patch x merge) squared pixels."""
+        v = cfg.vision
+        pixels = max_image_pixels or 16777216
+        if v.max_image_size:
+            pixels = min(pixels, v.max_image_size ** 2)
+        return pixels, pixels // (v.patch_size * v.spatial_merge_size) ** 2
+
+    def gguf_scaled_experts(self, path) -> bool:
+        """Whether a GGUF folder's routed experts in GGUF blocks have a .scale factor per expert, which the family's
+        prefill keeps in FP32 (unsloth's low-bit files); False by default."""
+        return False
 
     def gguf_mtp_bytes(self, path) -> int:
         """GPU bytes on all GPUs together of the MTP drafter in a separate MTP file of a GGUF folder (llama.cpp's

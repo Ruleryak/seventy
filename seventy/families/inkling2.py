@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -301,6 +302,43 @@ def vision_config(raw: dict):
         norm_eps=float(v.get("layer_norm_eps", 1e-5)), max_image_size=MAX_IMAGE_SIDE)
 
 
+GRAPHS_PLAIN = 52 << 20
+"""Inkling2Family.graph_bytes without a drafter: the most of the measured starts (28 to 52 MiB on 1 to 4 GPUs)."""
+GRAPHS_DRAFT = 96 << 20
+GRAPHS_DRAFT_SPLIT = 116 << 20
+"""Inkling2Family.graph_bytes with a DFlash2 drafter: GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT / GPUs holds the measured
+212 (UD-IQ2_XXS), 152, 130 and 124 MiB on 1 to 4 GPUs."""
+LOOP_CORE_THIRDS = 355
+"""Bytes per hidden value of each row of a prompt step in the loop core, times 3 (118 1/3): two mixes of 20 and 24
+bytes, the message gates (24, 24, 6 and 1/3), the block's stream and its FP32 sums (20 and 4) and the short
+convolutions (20), as the allocations at the peak showed (2,233 MB at 8192 rows)."""
+STEP_ROW_BYTES = 48
+"""The step's own buffers per row (positions, slots, the attention's log scales: 41 bytes per row at the peaks)."""
+MOE_ROW_VALUE = 70
+MOE_ROW_BYTES = 1040
+"""The tensors of each row at the MoE layer's peak besides the pair buffers, as the allocations at the peak showed:
+per hidden value 70 bytes (the block's stream and sums 20 and 4, the mix 20, the short convolutions 16, the message
+gates 8, the MoE output 2) and the attention buffer (8 / 3 bytes), and 1040 bytes per row (the layer's products)."""
+
+
+def image_token_limit(tile: int, max_image_size: int, max_pixels: int | None) -> int:
+    """The most tokens of one Inkling 2 image (multimodal.InklingSettings.max_tokens): a token per tile x tile pixels,
+    sides up to max_image_size, the padded area up to max_pixels."""
+    side = -(-max_image_size // tile)
+    limit = side * side
+    if max_pixels:
+        limit = min(limit, max(1, max_pixels // (tile * tile)))
+    return limit
+
+
+def largest_image_size(tile: int, max_image_size: int, max_pixels: int | None) -> tuple[int, int]:
+    """(width, height) in pixels of a nearly square image of whole tiles with image_token_limit tokens or a few more
+    (multimodal.InklingSettings.largest: the engine's probe of the tower's memory)."""
+    limit = image_token_limit(tile, max_image_size, max_pixels)
+    cols = math.isqrt(limit)
+    return cols * tile, -(-limit // cols) * tile
+
+
 class Inkling2Family(Family):
     """The inkling2 family (module docstring)."""
 
@@ -321,9 +359,12 @@ class Inkling2Family(Family):
     GPU, decode at 1 / 4 / 8 streams with --expert-offload 0.5 went from 37 / 39 / 48 tok/s to 41 / 58 / 70 (two
     rounds), at 0.9 from 15 / 13 / 15 to 20 / 17 / 20, with the same tokens. The loop core's extra slots take
     0.4 GiB (0.9) to 0.8 GiB (0.5) more GPU memory on 1 GPU (memory.loop_pool_bytes)."""
-    graph_reserve = 192 << 20
-    """Family.graph_reserve: Inkling 2 Mini's CUDA graphs took 0.145 to 0.174 GiB in starts on 1 and 2 GPUs with and
-    without the DFlash2 drafter."""
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+        """Family.graph_bytes: the most that Inkling 2 Mini's CUDA graphs took in starts with 8 streams of the
+        official build and 21 GGUF builds: without a drafter 28 to 52 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DFlash2
+        (its blocks of verify rows and their logits, which split over the GPUs) up to 212, 152, 130 and 124 MiB on
+        1, 2, 3 and 4 GPUs: GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over the GPU count."""
+        return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp if captures else GRAPHS_PLAIN
     mtp_tokens = 2
     """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, 1 stream,
     temperature 1: 2 drafts 85.4 tokens per second, 7 drafts 66.0, no drafter 71.4 (the later drafts are seldom
@@ -457,11 +498,47 @@ class Inkling2Family(Family):
         except (OSError, ValueError, KeyError, TypeError):
             return 0
 
-    def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
-        """112 bytes per hidden value of each row: the FP32 block sums, the stream and the short convolutions of a
-        prompt step. Fitted to a start of Inkling-2-Mini on one GPU (prompt step of 8192 rows: 2.27 GiB, of which the
-        shared terms of memory.activation_estimate are 0.31 GiB)."""
-        return rows * cfg.text.hidden_size * 112
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
+                         scaled: bool = False) -> int:
+        """Family.layer_peak_bytes: the larger of the two peaks of a prompt step, from the tensors that the engine's
+        allocations showed alive there (rank 0, 8192 rows), plus the captured features of 5 layers for a drafter (FP16;
+        DFlash2 on Inkling reads 4: 144 MiB measured, 180 counted). The loop core (message gates, mixes, short
+        convolutions and the block's streams: LOOP_CORE_THIRDS / 3 bytes per hidden value of each row; 2130 MiB measured
+        on 2 to 4 GPUs) does not depend on the GPU count. The MoE layer holds, besides the block's tensors of each row
+        (MOE_ROW_VALUE and 8 / 3 bytes per hidden value and MOE_ROW_BYTES), for each (token, expert) pair of the rank's
+        experts in slots of 64 (moe.Inkling2MoE._large) the FP32 output of the down projection, the gate and up values
+        (FP16, or FP32 when the experts have .scale factors: scaled) and their SwiGLU product (FP16): 2325 MiB measured
+        on one GPU with 65,536 pairs (2611 with .scale factors), the peak there. The pairs of a GPU are its share of the
+        step's pairs plus the padding of its experts' slots (63 pairs each at most), which the profile with spread
+        tokens (Engine._measure_reserve) can fill."""
+        t, fc = cfg.text, cfg.text.family_config
+        h, inter = t.hidden_size, fc.moe_intermediate_size
+        core = rows * h * LOOP_CORE_THIRDS // 3 + rows * STEP_ROW_BYTES
+        experts = -(-fc.num_experts // tp)
+        pairs = -(-rows * fc.experts_per_token // tp) + experts * 63
+        pair = 4 * h + (8 if scaled else 4) * inter + 2 * inter
+        moe = rows * (h * MOE_ROW_VALUE + h * 8 // 3 + MOE_ROW_BYTES + STEP_ROW_BYTES) + pairs * pair
+        return max(core, moe) + (rows * h * 10 if captures else 0)
+
+    def largest_image(self, cfg, max_image_pixels: int | None) -> tuple[int, int]:
+        """Family.largest_image: the engine's probe image (largest_image_size: 4120 x 4120 pixels, 10,609 tokens by
+        default)."""
+        v = cfg.vision
+        tile = v.patch_size * v.spatial_merge_size
+        width, height = largest_image_size(tile, v.max_image_size, max_image_pixels)
+        return width * height, (width // tile) * (height // tile)
+
+    def gguf_scaled_experts(self, path) -> bool:
+        """Family.gguf_scaled_experts: a layer's gate and up experts in GGUF blocks (not NVFP4, which takes its .scale
+        as its alpha) with a .scale tensor, as moe.Inkling2MoE._load_gguf keeps them (gguf_scale)."""
+        from ..config import is_gguf_folder
+        from ..gguf import header, model_files
+
+        if path is None or not is_gguf_folder(path):
+            return False
+        tensors = {name: kind for f in model_files(path)[0] for name, _, kind, _ in header(f).tensors}
+        return any(name.endswith("ffn_gate_up_exps.weight") and kind != "NVFP4" and gguf_expert_offloads(kind)
+                   and name[: -len("weight")] + "scale" in tensors for name, kind in tensors.items())
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
         """Family.weight_growth, on every GPU: the message gates of the loop core (model.inkling2.MessageGate: four

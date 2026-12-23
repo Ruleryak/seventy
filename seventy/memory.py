@@ -709,7 +709,8 @@ def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...
 
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
-                        vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False) -> int:
+                        vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False,
+                        scaled: bool = False) -> int:
     """An estimate, before a first start, of the memory the engine keeps free on each GPU (the engine measures it
     when it starts: Engine._measure_reserve). Fitted to measured starts with a margin: the prompt step holds the
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
@@ -717,9 +718,11 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     step (12 bytes a value; Qwen4-Exp models also their hc_count residual streams in FP32, 3 copies) and, with
     DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
     buffers (Family.activation_bytes; gguf: a GGUF checkpoint), or the family's model of its largest layer when that
-    is more (Family.layer_peak_bytes); the vision tower holds
+    is more (Family.layer_peak_bytes; scaled: GGUF experts with .scale factors, Family.gguf_scaled_experts); the
+    vision tower holds
     about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
-    for smaller patches; a Pixtral tower's largest image is max_image_size squared), and its q, k, v and attention
+    for smaller patches) of the largest image (Family.largest_image), with the embeddings of its tokens beside the
+    prompt step, and its q, k, v and attention
     output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take the family's
     Family.graph_bytes (up to a quarter GiB); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
@@ -734,16 +737,14 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     from . import families
 
     prompt += families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
-    prompt = max(prompt, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp))
+    prompt = max(prompt, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled))
     image = 0
     if vision and cfg.vision is not None:
         v = cfg.vision
-        pixels = max_image_pixels or 16777216
-        if v.max_image_size:
-            pixels = min(pixels, v.max_image_size ** 2)
+        pixels, tokens = families.of(cfg).largest_image(cfg, max_image_pixels)
         per_mp = 0.062 * 2**30 * v.hidden_size / 1152 * (16 / v.patch_size) ** 2
         image = int(per_mp * pixels / 1e6 * (0.45 + 0.55 / tp))
-        image = max(image, prompt + pixels // (v.patch_size * v.spatial_merge_size) ** 2 * 2 * t.hidden_size)
+        image = max(image, prompt + tokens * 2 * t.hidden_size)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2) if graphs else 0
     return activations + graph + max(RESERVE_MARGIN, activations // 10)

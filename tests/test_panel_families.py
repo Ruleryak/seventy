@@ -910,12 +910,64 @@ def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypa
         planner.profile_key(Settings(model=cpm, gpus=[0]), 1)
 
 
-def test_the_inkling_estimate_keeps_its_measured_prompt_step():
-    """Before a first start, Inkling's activation reserve holds the prompt step that the engine measured (2.27 GiB at
-    8192 rows) with the CUDA graphs and the margin."""
-    cfg = load_config(snapshot(INKLING))
-    reserve = memory.activation_estimate(cfg, 1, 8192)
-    assert 2.82 * 2**30 <= reserve <= 3.3 * 2**30
+INKLING_RESERVES = [
+    (1, "none", False, False, 3_068_089_856), (1, "none", True, False, 3_068_089_856),
+    (1, "dflash2", False, False, 3_361_691_136), (1, "dflash2", True, False, 3_367_983_104),
+    (1, "dflash2", True, True, 3_691_206_656), (1, "mtp", False, False, 3_166_656_000),
+    (1, "mtp", True, False, 3_309_262_848),
+    (2, "none", False, False, 2_871_991_296), (2, "none", True, False, 2_871_991_296),
+    (2, "dflash2", False, False, 3_129_940_992), (2, "dflash2", True, False, 3_121_552_896),
+    (3, "none", False, False, 2_874_088_448), (3, "dflash2", False, False, 3_106_872_320),
+    (3, "dflash2", True, False, 3_096_387_072), (4, "none", False, False, 2_871_991_296),
+    (4, "dflash2", False, False, 3_100_580_864), (4, "dflash2", True, False, 3_096_387_072)]
+"""The largest reserve that engine starts of Inkling 2 Mini measured with the default settings (8 streams, 8192
+prompt tokens per step, the vision tower), by (GPUs, drafter, GGUF, experts with .scale factors): 2026-12-22 starts
+of the official build and of 21 GGUF builds on V100-SXM2 32 GB (the GGUF builds with .scale factors: unsloth's
+UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL and UD-Q3_K_XL)."""
+
+
+@pytest.mark.parametrize("tp, drafter, gguf, scaled, measured", INKLING_RESERVES)
+def test_the_inkling_estimate_holds_every_measured_reserve(tp, drafter, gguf, scaled, measured):
+    """Before a first start, Inkling's activation reserve (memory.activation_estimate with Inkling2Family's peaks and
+    graphs) holds what every start measured: never less, and at most 0.07 GiB more on 2 to 4 GPUs, where the loop
+    core is the peak. On one GPU, where the MoE layer is the peak, it counts the padding of every expert's slots
+    (the profile with spread tokens can fill them: 0.12 GiB), five captured layers for the four that DFlash2 reads
+    (0.04 GiB) and the largest CUDA graphs of the 21 builds (up to 0.08 GiB more than a build's own): at most 0.3 GiB
+    more; with its own DSpark drafter (MTP) the graphs of DFlash2 (0.21 GiB), while the official build's start with it
+    captured none: at most 0.4 GiB more. Before, the estimate was the same on every GPU count (0.27 to 0.36 GiB more on
+    2 to 4 GPUs) and 0.17 to 0.25 GiB below the starts of the builds with .scale factors on one GPU."""
+    facts = models.catalog_facts()
+    cfg = models.parse_config(facts["configs"]["thinkingmachines/Inkling-2-Mini"])
+    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf, scaled=scaled)
+    slack = 0.4 if drafter == "mtp" else 0.3 if tp == 1 else 0.07
+    assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
+
+
+def test_inkling_gguf_experts_with_scale_factors_are_found(tmp_path):
+    """Inkling2Family.gguf_scaled_experts: a GGUF folder whose gate and up experts in GGUF blocks have a .scale tensor
+    (unsloth's low-bit files) is scaled; NVFP4 experts take their .scale as alpha and are not; a safetensors folder
+    is not."""
+    from test_gguf import write_gguf
+
+    from seventy import gguf
+
+    family = families.of(models.parse_config(models.catalog_facts()["configs"]["thinkingmachines/Inkling-2-Mini"]))
+
+    def folder(name: str, kind: str, scale: bool) -> Path:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "config.json").write_text("{}")
+        values, size = gguf.BLOCKS[kind]
+        tensors = [("blk.0.ffn_gate_up_exps.weight", (256, 4, 2), kind, bytes(8 * 256 // values * size))]
+        if scale:
+            tensors.append(("blk.0.ffn_gate_up_exps.scale", (2,), "F32", bytes(8)))
+        write_gguf(d / "m.gguf", {"general.architecture": "inkling2_loop"}, tensors)
+        return d
+
+    assert family.gguf_scaled_experts(folder("iq2", "IQ2_XXS", True))
+    assert not family.gguf_scaled_experts(folder("q4", "Q4_K", False))
+    assert not family.gguf_scaled_experts(folder("nv", "NVFP4", True))
+    assert not family.gguf_scaled_experts(tmp_path)
 
 
 @pytest.mark.parametrize("tp, gguf, measured", [

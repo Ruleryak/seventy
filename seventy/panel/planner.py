@@ -269,9 +269,16 @@ def reserve_for(s: Settings, cfg, tp: int, drafter, measured: dict | None) -> in
         return int(s.activation_reserve * 2**30)
     if measured and measured.get("reserve") and measured.get("reserve_for") == reserve_settings(s):
         return int(measured["reserve"])
+    return estimated_reserve(s, cfg, tp, drafter)
+
+
+def estimated_reserve(s: Settings, cfg, tp: int, drafter) -> int:
+    """memory.activation_estimate of settings s: a GGUF folder's experts with .scale factors
+    (Family.gguf_scaled_experts) count their FP32 prefill buffers."""
+    gguf = is_gguf_folder(s.model)
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
-                                      dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs,
-                                      gguf=is_gguf_folder(s.model))
+                                      dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
+                                      scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model))
 
 
 def captures(s: Settings, cfg, drafter) -> bool:
@@ -483,9 +490,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         warnings.append("no GPU memory is left for saved prompt states, so the prefix cache is off; use fewer streams "
                         "or more GPUs to keep it")
     if s.activation_reserve is not None:
-        need = memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
-                                          dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs,
-                                          gguf=is_gguf_folder(s.model))
+        need = estimated_reserve(s, cfg, tp, drafter)
         if reserve < need:
             warnings.append(f"the activation reserve set by hand ({reserve / 2**30:.2f} GiB) is less than the "
                             f"{need / 2**30:.2f} GiB that these settings need by estimate; a full prompt step or "

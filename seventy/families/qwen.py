@@ -338,7 +338,8 @@ class QwenFamily(Family):
             out += ple - ple // tp
         return out
 
-    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1) -> int:
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
+                         scaled: bool = False) -> int:
         """A Qwen4-Exp model on one GPU: a Gated DeltaNet layer of the prompt step holds the old and the new residual
         streams (FP32, hc_count of them), the embeddings (FP32) and the layer's input (FP16), the in_proj and the
         convolution outputs (FP16), and the chunked gated delta rule's buffers (ops.gdn_prefill, FP16, per value
