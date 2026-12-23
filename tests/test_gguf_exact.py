@@ -439,15 +439,17 @@ def test_iq_swiglu_keeps_the_bits_of_the_general_kernel(k):
             assert torch.equal(hp, want), (kind, wk)
 
 
-def test_iq_decode_blocks_that_take_several_slots():
+@pytest.mark.parametrize("k", [512, 2048])
+def test_iq_decode_blocks_that_take_several_slots(k):
     """A plan with more live slots than the grid has block rows (4096 rows: 32 or 64 block rows; 96 experts of about
-    7 pairs: each block of gguf_iq_kernel takes several slots, and loads the next slot during the last step of the
-    current one): every pair bit for bit the general kernel's product for its activation row alone, with pair weights
-    (FP32), and FP16 rows for the fused SwiGLU."""
+    7 pairs: each block of gguf_iq_kernel takes several slots, and with the first step loaded early loads the first
+    step of its next slot at the end of the current one; k 2048: the fused SwiGLU of 8 steps on gguf_iq_kernel): every
+    pair bit for bit the general kernel's product for its activation row alone, with pair weights (FP32), and FP16
+    rows for the fused SwiGLU."""
     from seventy.ops import kernels
 
     for kind in IQ:
-        experts, n, k, top, tokens = 96, 4096, 512, 4, 160
+        experts, n, top, tokens = 96, 4096, 4, 160
         w = torch.from_numpy(random_blocks(kind, experts * n * k // 256, 31 + len(kind)).reshape(experts, n, -1))
         w = w.cuda()
         tw, tk = kernels.gguf_tile_k(w, kind), kernels.GGUF_IQ_TILED[kind]
