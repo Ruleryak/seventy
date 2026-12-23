@@ -153,8 +153,9 @@ The 27B model does not fit on one 16 GB GPU. Two 16 GB GPUs run it with the defa
   --gpus 0,1
 ```
 
-With the DFlash2 drafter on two 16 GB GPUs, use 2 streams. With 8 streams there is no memory left for the KV cache,
-and the engine stops with a message that names the options to change:
+With the DFlash2 drafter on two 16 GB GPUs, 8 streams leave no memory for the KV cache. Without `--max-num-seqs` the
+engine takes fewer streams by itself; `--max-num-seqs 8` stops with a message that names the options to change. With
+2 streams:
 
 ```bash
 ~/seventy-env/bin/seventy engine \
@@ -218,8 +219,9 @@ Mistral 5 Nano on four 16 GB GPUs:
   --expert-offload 0.5
 ```
 
-- With 8 streams (the default), Inkling 2 Mini on two 16 GB GPUs keeps only about 5,500 KV tokens (NVFP4). The engine
-  prints a warning that names `--max-num-seqs`.
+- Without `--max-num-seqs`, the engine takes the most streams, up to 8, whose states leave a KV cache of at least
+  32,768 tokens on each GPU, and prints the count. With `--max-num-seqs 8`, Inkling 2 Mini on two 16 GB GPUs keeps
+  only about 5,200 KV tokens (NVFP4), and the engine prints a warning that names `--max-num-seqs`.
 - A start that does not fit stops before it serves, with a message that names the options to change. For example:
   MiniCPM5 Q8_0 with DSpark on one GPU, BF16 with DSpark on two GPUs.
 - Without NVLink, each all-reduce crosses PCIe, so more GPUs can decode slower. MiniCPM5 Q4_K_M with DSpark and 4
@@ -264,7 +266,7 @@ A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memo
 
 | Option | Default | Effect |
 |---|---|---|
-| `--max-num-seqs` | `8` | The requests that run at the same time (streams). Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
+| `--max-num-seqs` | up to `8` | The requests that run at the same time (streams). Without it, the engine takes the most streams, up to 8, that leave a KV cache of at least 32,768 tokens on each GPU. Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
 | `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
 | `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |

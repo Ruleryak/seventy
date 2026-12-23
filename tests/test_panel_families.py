@@ -1289,6 +1289,33 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
     assert p["errors"] == [f"--expert-compute cpu {why}; turn off CPU computes the host experts"]
 
 
+def test_without_max_num_seqs_a_start_takes_the_streams_that_leave_a_usable_kv_cache(cache, monkeypatch):
+    """memory.kv_blocks sizes the KV cache of a measured budget as the engine does: Inkling 2 Mini on two 16 GB V100s
+    (seventy 2.0.2 starts) kept 326 blocks (5,216 tokens) with 8 streams and 3,492 (55,872 tokens) with 2 streams, each
+    from its own budget. Without --max-num-seqs the engine takes memory.auto_streams of its budget: the most streams
+    up to 8 that leave at least 32,768 KV tokens, here 3 (37,616 tokens) instead of the 8 that left 5,216. The command
+    line passes that choice to the engine; --max-num-seqs still sets the streams."""
+    from seventy import __main__ as cli
+    from seventy.api import server
+
+    inkling = skeleton(INKLING, cache)
+    cfg = load_config(inkling)
+    per_slot = memory.state_bytes_per_slot(cfg, 2)
+    per_block = memory.kv_bytes_per_block(cfg, 16, "int8", 2, 0, memory.kv_split(cfg, 2, 16))
+    size = dict(max_model_len=1_048_576, block_size=16, prefix_cache=True, host=True)
+    assert memory.kv_blocks(865_395_712, 8, per_slot, per_block, **size)[0] * 16 == 5_216
+    assert memory.kv_blocks(928_310_272, 2, per_slot, per_block, **size)[0] * 16 == 55_872
+    assert memory.auto_streams(865_395_712, per_slot, per_block, **size) == 3
+    assert memory.kv_blocks(865_395_712, 3, per_slot, per_block, **size)[0] * 16 == 37_616
+    assert memory.auto_streams(40 << 30, per_slot, per_block, **size) == memory.AUTO_STREAMS == 8
+    seen = []
+    monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
+    monkeypatch.setattr(server, "run", lambda config, host, port: seen.append(config.engine))
+    assert cli.main(["engine", "--model", str(inkling), "--gpus", "0,1"]) in (0, None)
+    assert cli.main(["engine", "--model", str(inkling), "--gpus", "0,1", "--max-num-seqs", "4"]) in (0, None)
+    assert [(c.max_num_seqs, c.streams_auto) for c in seen] == [(8, True), (4, False)]
+
+
 def test_plans_name_the_files_they_cannot_read(cache, monkeypatch):
     """A weight file whose header cannot be read is the plan's error, with the file named (the plan counted 0 bytes for
     it before); the Models page rows of a model whose default drafter cannot be read carry that error and are

@@ -37,6 +37,9 @@ class EngineConfig:
     model: str
     device: str = "cuda"
     max_num_seqs: int = 8
+    streams_auto: bool = False
+    """True when the user did not set --max-num-seqs: the engine takes memory.auto_streams of the measured budget,
+    at most max_num_seqs."""
     max_model_len: int = 262144
     block_size: int = 16
     gpu_memory_utilization: float = 1.0
@@ -305,7 +308,6 @@ class Engine:
             conn.send(("budget", reserve))
             budgets.append(tuple(_expect(conn, "budget", proc)))
         budget_min, tightest_total = min(budgets)
-        slots = config.max_num_seqs
         mtp = config.draft_model == "mtp"
         split = memory.kv_split(self.model_config, tp, config.block_size)
         per_block = memory.kv_bytes_per_block(self.model_config, config.block_size, config.kv_dtype, tp,
@@ -314,6 +316,14 @@ class Engine:
         per_slot = memory.state_bytes_per_slot(self.model_config, tp, extra_layers=int(mtp),
                                                kv_dtype=config.kv_dtype) + ring
         has_host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot, 1)[1] > 0
+        if getattr(config, "streams_auto", False):
+            streams = min(config.max_num_seqs, memory.auto_streams(
+                budget_min, per_slot, per_block, config.max_model_len, config.block_size, config.prefix_cache,
+                config.cache_entries, has_host))
+            _stage("cache", f"{streams} streams: the most of {config.max_num_seqs} that leave a KV cache of at least "
+                            f"{min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens (--max-num-seqs sets them)")
+            config.max_num_seqs = streams
+        slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
         entries = memory.prefix_entries(config.max_num_seqs, config.prefix_cache, config.cache_entries, budget_min,
                                         per_slot, has_host, min(need, 64) * per_block)

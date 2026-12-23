@@ -249,7 +249,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy: {e}", file=sys.stderr)
         return 1
     engine = EngineConfig(
-        model=model, max_num_seqs=args.max_num_seqs,
+        model=model, max_num_seqs=args.max_num_seqs or memory.AUTO_STREAMS, streams_auto=args.max_num_seqs is None,
         max_model_len=min(args.max_model_len or cfg.text.max_context, cfg.text.max_context),
         gpu_memory_utilization=args.gpu_memory_utilization, prefill_budget=args.prefill_budget,
         activation_reserve_gib=args.activation_reserve,
@@ -325,7 +325,9 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--loop-passes", type=int,
                      help="passes of the core layers with --loop-adapter (default: the adapter's own, 3 for "
                           "Looped-Qwen3.8-27B and 2 for Looped-Qwen3.8-Flash-Next; 1: the model as it is)")
-    eng.add_argument("--max-num-seqs", type=int, default=8)
+    eng.add_argument("--max-num-seqs", type=int, default=None,
+                     help="requests that run at once (default: up to 8, the most whose state leaves a KV cache of at "
+                          "least 32,768 tokens per GPU, as the engine measures it at start)")
     eng.add_argument("--expert-offload", type=float, default=0.0,
                      help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models with NVFP4, MXFP4 or "
                           "GGUF experts; not with --gguf-int8) kept in pinned host memory: frees GPU memory for the KV "
