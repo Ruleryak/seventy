@@ -108,7 +108,8 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
     float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache, const int8_t *v_cache,
     const float *k_scale, const float *v_scale, const int *block_tables, int table_width, const int *query_start,
     const int *context_lens, int block_shift, int hq, int hkv, int group, unsigned group_magic, int max_splits,
-    float scale, int row_groups, int canon) {
+    float scale, int row_groups, VerifyCanon canon_option, VerifyShortBelow short_option) {
+  const int canon = canon_option.value, short_below = short_option.value;
   extern __shared__ __align__(16) unsigned char vf_smem[];
   VfSmem &s = *reinterpret_cast<VfSmem *>(vf_smem);
   const int split = blockIdx.x, b = blockIdx.y;
@@ -120,6 +121,7 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
   const int rows = min(kVfRows, group * tokens - r0);
   if (rows <= 0) return;
   const int ctx = context_lens[b];
+  if (ctx < short_below) return;
   const int total = ctx + tokens;
   const int ntiles = (total + kVfKeys - 1) / kVfKeys;
   auto token_of = [&](int r) {
@@ -749,7 +751,8 @@ int hd_canon_blocks(int pairs, int canon) {
 int verify_i8_hd_launch(float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache,
                         const int8_t *v_cache, const float *k_scale, const float *v_scale, const int *block_tables,
                         int table_width, const int *query_start, const int *context_lens, int num_seqs, int rows,
-                        int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream, int canon) {
+                        int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream,
+                        VerifyCanon canon, VerifyShortBelow short_below) {
   constexpr int smem = static_cast<int>(sizeof(VfSmem));
   static const cudaError_t attr =
       cudaFuncSetAttribute(verify_i8_hd_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -757,11 +760,11 @@ int verify_i8_hd_launch(float *partial_o, float *partial_ml, const half *q, cons
   const int group = hq / hkv;
   const unsigned magic = group > 1 ? static_cast<unsigned>((0x100000000ull + group - 1) / group) : 0u;
   const int row_groups = (rows + kVfRows - 1) / kVfRows;
-  const int grid = canon > 0 ? 2 * hd_canon_blocks(num_seqs * hkv * row_groups, canon) : splits;
+  const int grid = canon.value > 0 ? 2 * hd_canon_blocks(num_seqs * hkv * row_groups, canon.value) : splits;
   verify_i8_hd_kernel<<<dim3(grid, num_seqs, hkv * row_groups), kVfThreads, smem,
                         stream>>>(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables,
                                   table_width, query_start, context_lens, block_shift, hq, hkv, group, magic, splits,
-                                  scale, row_groups, canon);
+                                  scale, row_groups, canon, short_below);
   return SEVENTY_OK;
 }
 

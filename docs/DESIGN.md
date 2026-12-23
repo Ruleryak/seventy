@@ -950,10 +950,15 @@ The planner and the engine use one memory model. Per GPU:
   - INT8 caches with blocks of a power of 2 tokens, 8 or more, up to 16 rows (the decode steps of MiniCPM5: 16 query
     heads per KV head): `decode_i8w_hd` (`csrc/attention_hd_warp.cu`). One block of 8 warps per split; each warp
     takes its own 32-key chunks with its own online softmax, and the block merges its 8 warps at the end.
-  - The same caches, more than 32 rows (DSpark verify of 3 or more tokens, short chunks): `verify_i8_hd`
-    (`csrc/attention_hd_verify.cu`): 8 warps per group of 128 rows, 64-key tiles.
-  - These two kernels take about one block per SM over all sequences, KV heads and row groups
-    (`attention_hd.decode_splits`), and their combine kernel (`combine_w_kernel`) loads all splits at once.
+  - The same caches, more than 16 rows (DSpark verify): the kernel is chosen per sequence on the GPU, so that one CUDA
+    graph serves all context lengths. Sequences with fewer context keys than `attention_hd.VERIFY_FROM[new tokens]`
+    run on `decode_i8w_hd` blocks per 16 rows (per-token blocks: one MiniCPM5 token, the keys up to that token,
+    about one block per SM over the step). The other sequences run on `verify_i8_hd` (`csrc/attention_hd_verify.cu`:
+    8 warps per group of 128 rows, 64-key tiles). Token counts without an entry run all sequences on `verify_i8_hd`
+    above 32 rows.
+  - These kernels take about one block per SM over all sequences, KV heads and row groups
+    (`attention_hd.decode_splits`), and their combine kernel (`combine_w_kernel`) loads all used splits of a row at
+    once (per-token rows: their own split count).
   - The same caches with 17 to 32 rows, and INT8 caches with blocks of 1, 2 or 4 tokens: `decode_i8_hd_kernel` runs
     the INT8 methods of `csrc/verify_int8.cu` (8 warps, 128-key tiles, K and V converted to exact FP16 integers while
     their fragments load, the scales applied to the scores and to P), in groups of 16, 32 or 64 query rows per block.

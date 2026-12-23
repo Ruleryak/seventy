@@ -68,28 +68,40 @@ def prep(qkv: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor, slo
 def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
            block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor, max_query_len: int,
            max_blocks: int, scale: float, k_scale: torch.Tensor | None = None,
-           v_scale: torch.Tensor | None = None, gated: bool = True, splits: int | None = None) -> torch.Tensor:
+           v_scale: torch.Tensor | None = None, gated: bool = True, *, splits: int | None = None,
+           verify_from: int | None = None, token_splits: int | None = None) -> torch.Tensor:
     """Attention FP16 [T, hq * D] (times sigmoid(gate) when gated) of steps with up to DECODE_ROWS query rows per
     sequence and KV head, over the context splits of decode_splits (a sequence uses one split per 128 keys at most
     on INT8 caches with blocks of a power of 2 tokens, else one split per 64 keys). splits: this split count
-    instead (max_blocks then does not change it)."""
+    instead (max_blocks then does not change it). On INT8 caches with blocks of a power of 2 tokens (8 or more), in
+    steps of more than 16 rows per KV head the sequences with fewer context keys than verify_from (default:
+    VERIFY_FROM for max_query_len tokens) run on per-token decode blocks with token_splits splits each (default: about
+    one block per SM over the step). splits, verify_from and token_splits are keyword-only: each caller names them."""
     t, hq, d = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
+    num_seqs = context_lens.numel()
+    rows = (hq // hkv) * max_query_len
     if splits is not None:
         max_blocks = 0
     else:
-        splits = decode_splits(context_lens.numel(), hkv, (hq // hkv) * max_query_len, k_cache)
+        splits = decode_splits(num_seqs, hkv, rows, k_cache)
     if max_blocks:
         splits = max(1, min(splits, max_blocks // 2))
     need = lib().seventy_decode_attention_hd_workspace(t, hq, d, splits)
     ws = torch.empty(need // 4 + 1, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * d, dtype=torch.float16, device=q.device)
     ks, vs, kind = kernels._kv_args(k_cache, v_cache, k_scale, v_scale)
+    split_cap, vfrom = splits, 0
+    if rows > 16 and _warp_cache(k_cache):
+        vfrom = verify_tokens_from(max_query_len) if verify_from is None else verify_from
+        if token_splits is None:
+            token_splits = round(kernels._sm_count(q.device) / (num_seqs * hkv * -(-rows // 16)))
+        split_cap = max(1, min(splits, token_splits))
     check("decode_attention_hd", lib().seventy_decode_attention_hd(
         out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), ks, vs, kind, qkv.data_ptr(),
         qkv.shape[1], block_tables.data_ptr(), block_tables.shape[1], query_start.data_ptr(), context_lens.data_ptr(),
-        context_lens.numel(), t, max_query_len, block_size, hq, hkv, d, splits, scale, int(gated), ws.data_ptr(),
-        ws.numel() * 4, kernels._stream(q)))
+        num_seqs, t, max_query_len, block_size, hq, hkv, d, splits, split_cap, min(vfrom, INT_MAX), scale,
+        int(gated), ws.data_ptr(), ws.numel() * 4, kernels._stream(q)))
     return out
 
 
@@ -162,6 +174,40 @@ def decode_canon(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_ca
         context_lens.data_ptr(), context_lens.numel(), t, max_query_len, block_size, hq, hkv, canon, scale,
         int(gated), ws.data_ptr(), ws.numel() * 4, kernels._stream(q)))
     return out
+
+
+INT_MAX = 2 ** 31 - 1
+"""verify_from value for per-token decode blocks at every context length."""
+
+
+def _parse_verify_from(text: str | None) -> dict[int, int] | None:
+    """SEVENTY_HD_VERIFY_FROM="T:keys,..." ("inf": per-token blocks at every context) as {T: keys}."""
+    if not text:
+        return None
+    table = {}
+    for item in text.split(","):
+        n, _, keys = item.partition(":")
+        table[int(n)] = INT_MAX if keys.strip() == "inf" else int(keys)
+    return table
+
+
+VERIFY_FROM: dict[int, int] = _parse_verify_from(os.environ.get("SEVENTY_HD_VERIFY_FROM")) or {}
+"""Per number of new tokens of a step with more than 16 query rows per KV head (DSpark verify): the context keys from
+which a sequence takes verify_i8_hd; shorter contexts take per-token decode blocks (decode_i8w_hd per 16 rows).
+Token counts not listed: verify_i8_hd for all (decode_i8_hd_kernel up to 32 rows). SEVENTY_HD_VERIFY_FROM="T:keys,..."
+replaces the table ("inf": every context)."""
+
+
+def verify_tokens_from(tokens: int) -> int:
+    """The context from which a sequence of a verify step of `tokens` new tokens takes verify_i8_hd (VERIFY_FROM)."""
+    return VERIFY_FROM.get(tokens, 0)
+
+
+def _warp_cache(k_cache: torch.Tensor) -> bool:
+    """INT8 caches with blocks of a power of 2 tokens, 8 or more: the warp decode kernel (per-token verify blocks)."""
+    block_size = k_cache.shape[1]
+    return (k_cache.dtype == torch.int8 and block_size >= 8 and block_size & (block_size - 1) == 0
+            and os.environ.get("SEVENTY_HD_DECODE") != "block")
 
 
 def prefill(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,

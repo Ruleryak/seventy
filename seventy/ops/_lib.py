@@ -81,7 +81,7 @@ SIGNATURES = {
                                     _I32, _I32, _P]),
     "seventy_decode_attention_hd_workspace": (_I64, [_I32, _I32, _I32, _I32]),
     "seventy_decode_attention_hd": (_I32, [_P, _P, _P, _P, _P, _P, _I32, _P, _I32, _P, _I32, _P, _P, _I32, _I32,
-                                           _I32, _I32, _I32, _I32, _I32, _I32, _F32, _I32, _P, _I64, _P]),
+                                           _I32, _I32, _I32, _I32, _I32, _I32, _I32, _I32, _F32, _I32, _P, _I64, _P]),
     "seventy_prefill_attention_hd": (_I32, [_P, _P, _P, _P, _P, _P, _I32, _P, _I32, _P, _I32, _P, _I32, _P, _P,
                                             _I32, _I32, _I32, _I32, _F32, _I32, _P]),
     "seventy_topk_workspace": (_I64, [_I32, _I32, _I32]),
