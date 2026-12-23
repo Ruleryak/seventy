@@ -350,9 +350,10 @@
    "gpus": 1,
    "drafter": "mtp",
    "least": 874066944,
-   "most": 1021775360,
-   "starts": 2,
+   "most": 1166405120,
+   "starts": 3,
    "builds": [
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
    ],
    "gpu": [

@@ -453,9 +453,10 @@ class Engine:
         routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
         the larger peak counts; and the vision tower on the largest image the server takes (_vision_peak). The CUDA
-        graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak and the image embeddings
-        plus the prompt step, plus the graphs, plus a margin of a tenth (at least 512 MiB) for the allocator: after
-        a few prompts, 400 MiB of free memory can be in pieces too small for one prompt step's tensors."""
+        graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak
+        and the image embeddings plus the prompt step, plus the graphs, plus a margin of a tenth (at least 512 MiB)
+        for the allocator: after a few prompts, 400 MiB of free memory can be in pieces too small for one prompt
+        step's tensors."""
         from .sampling import SamplingParams
         from .scheduler import PROMPT_LOGPROBS_CHUNK
 
