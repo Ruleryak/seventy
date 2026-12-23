@@ -85,11 +85,15 @@ class HyperConnection:
             pad = -first.shape[0] % 8
             if pad:
                 first = torch.cat((first, first.new_zeros(pad, first.shape[1])))
-            self.packed = (first.half().contiguous(), self.up.dense.half().contiguous())
+            from ..ops import kernels
+
+            up = self.up.dense.half().contiguous()
+            self.lanes = self.rank in kernels.HC_LANE_RANKS
+            self.order = kernels.hc_up_order(self.rank).to(up.device) if self.lanes else None
+            self.packed = (first.half().contiguous(), kernels.hc_up_lanes(up) if self.lanes else up)
+            del up
             self.work = None
             if HC_SPLIT:
-                from ..ops import kernels
-
                 self.work = kernels.hc_split_work(device, self.used, first.shape[1])
             self.down.dense = self.up.dense = None
             if self.inject is not None:
@@ -100,7 +104,8 @@ class HyperConnection:
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
         streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (HC_SPLIT;
         else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split or seventy_hc_down,
-        seventy_hc_up_combine); else seventy_hc_norm,
+        seventy_hc_up_combine, the up weight in lane order at ranks 256 and 320: kernels.hc_up_lanes, taken back
+        in rank order for cuBLAS); else seventy_hc_norm,
         then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine.
         The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS
         takes its aligned kernels."""
@@ -110,11 +115,13 @@ class HyperConnection:
             first, up = self.packed
             s, inject, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps,
                                             work=self.work)
-            return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc), inject
+            return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc, lanes=self.lanes), inject
         if self.packed is not None:
             from ..ops import kernels
 
             first, up = self.packed
+            if self.lanes:
+                up = up[:, self.order]
             n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
             d = torch.mm(n, first.T, out_dtype=torch.float32)
             s, inject = kernels.hc_act(d, self.rank, self.hc, self.inject is not None)

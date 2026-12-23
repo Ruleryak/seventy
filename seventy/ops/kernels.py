@@ -2156,10 +2156,11 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
 
 
 def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torch.Tensor, rs: torch.Tensor,
-                  hc: int) -> torch.Tensor:
+                  hc: int, lanes: bool = False) -> torch.Tensor:
     """The second product and the combine step of a hyper-connection in one launch (seventy_hc_up_combine): the mean
     over streams of sigmoid(up s) times the normalized streams (h rs norm, FP32), FP16 [rows, hidden], for s FP32
-    [rows, rank], up FP16 [hc * hidden, rank] (row-major) and rs from hc_down."""
+    [rows, rank], up FP16 [hc * hidden, rank] (row-major; with lanes, each row in the lane order of hc_up_lanes) and
+    rs from hc_down."""
     _expect(s, "s", torch.float32)
     _expect(up, "up", torch.float16)
     rows, rank = s.shape
@@ -2167,8 +2168,28 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
     x = torch.empty(rows, hidden, dtype=torch.float16, device=s.device)
     check("hc_up_combine", lib().seventy_hc_up_combine(x.data_ptr(), s.contiguous().data_ptr(), up.data_ptr(),
                                                        h.contiguous().data_ptr(), norm.data_ptr(), rs.data_ptr(), rows,
-                                                       rank, hc, hidden, _stream(s)))
+                                                       rank, hc, hidden, int(lanes), _stream(s)))
     return x
+
+
+HC_LANE_RANKS = (256, 320)
+"""Ranks whose up weight hc_up_combine reads in lane order (hc_up_lanes)."""
+
+
+def hc_up_lanes(up: torch.Tensor) -> torch.Tensor:
+    """The rows of up [rows, rank] (rank 256 or 320) in the lane order of seventy_hc_up_combine: lane l's pairs of
+    ranks 2 l + 64 i, 2 l + 64 i + 1 for i < 4 at 8 l .. 8 l + 7, then (rank 320) ranks 256 + 2 l, + 1 at 256 + 2 l."""
+    rows, rank = up.shape
+    head = up[:, :256].reshape(rows, 4, 32, 2).transpose(1, 2).reshape(rows, 256)
+    return torch.cat((head, up[:, 256:]), dim=1).contiguous()
+
+
+def hc_up_order(rank: int) -> torch.Tensor:
+    """For hc_up_lanes' layout: the lane-order column of each rank (up = lanes[:, hc_up_order(rank)])."""
+    r = torch.arange(rank)
+    i, rem = r // 64, r % 64
+    lane, e = rem // 2, rem % 2
+    return torch.where(r < 256, lane * 8 + i * 2 + e, r)
 
 
 def hc_inject(h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, hc: int) -> torch.Tensor:

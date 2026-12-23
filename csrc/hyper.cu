@@ -364,7 +364,13 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
 
 constexpr int kUpStreams = 4;
 
-template <int R>
+/*
+ * hc_up_combine_kernel: lane l of the warp of hidden column j holds ranks 2 l + 64 i, 2 l + 64 i + 1 (i < 5) of the 4
+ * up rows of j. With kLanes (rank 256 or 320) the rows of up are in lane order (kernels.hc_up_lanes: per row the
+ * pairs of lane l for i < 4 at 8 l, then i = 4 at 256 + 2 l), so a lane reads one 16-byte word per row (and one 4-byte
+ * word at rank 320) instead of 4 or 5 words of 4 bytes; the same values in the same sums.
+ */
+template <int R, bool kLanes>
 __global__ void __launch_bounds__(128) hc_up_combine_kernel(half *x, const float *s, const half *up, const float *h,
                                                             const float *norm, const float *rs, int rank, int hc,
                                                             int hidden) {
@@ -385,15 +391,29 @@ __global__ void __launch_bounds__(128) hc_up_combine_kernel(half *x, const float
   const bool own = (lane & 3) == 0 && tt < R;
   float out = 0.0f;
   __half2 wq[kUpStreams][kPairs];
+  if constexpr (kLanes) {
 #pragma unroll
-  for (int g = 0; g < kUpStreams; ++g)
-#pragma unroll
-    for (int i = 0; i < kPairs; ++i) {
-      const int r = 2 * lane + 64 * i;
-      wq[g][i] = g < hc && r < rank
-                     ? __ldg(reinterpret_cast<const __half2 *>(up + static_cast<int64_t>(g * hidden + j) * rank + r))
-                     : __float2half2_rn(0.0f);
+    for (int g = 0; g < kUpStreams; ++g) {
+      const half *row = up + static_cast<int64_t>(g < hc ? g * hidden + j : j) * rank;
+      const uint4 head = g < hc ? __ldg(reinterpret_cast<const uint4 *>(row) + lane) : make_uint4(0, 0, 0, 0);
+      wq[g][0] = *reinterpret_cast<const __half2 *>(&head.x);
+      wq[g][1] = *reinterpret_cast<const __half2 *>(&head.y);
+      wq[g][2] = *reinterpret_cast<const __half2 *>(&head.z);
+      wq[g][3] = *reinterpret_cast<const __half2 *>(&head.w);
+      wq[g][4] = g < hc && rank > 256 ? __ldg(reinterpret_cast<const __half2 *>(row + 256) + lane)
+                                      : __float2half2_rn(0.0f);
     }
+  } else {
+#pragma unroll
+    for (int g = 0; g < kUpStreams; ++g)
+#pragma unroll
+      for (int i = 0; i < kPairs; ++i) {
+        const int r = 2 * lane + 64 * i;
+        wq[g][i] = g < hc && r < rank
+                       ? __ldg(reinterpret_cast<const __half2 *>(up + static_cast<int64_t>(g * hidden + j) * rank + r))
+                       : __float2half2_rn(0.0f);
+      }
+  }
 #pragma unroll
   for (int g = 0; g < kUpStreams; ++g) {
     if (g >= hc) break;
@@ -563,16 +583,23 @@ SEVENTY_API int seventy_hc_down_split(float *rs, float *s, float *inject, const 
 }
 
 SEVENTY_API int seventy_hc_up_combine(void *x, const float *s, const void *up, const float *h, const float *norm,
-                                      const float *rs, int rows, int rank, int hc, int hidden, cudaStream_t stream) {
+                                      const float *rs, int rows, int rank, int hc, int hidden, int lanes,
+                                      cudaStream_t stream) {
   using namespace seventy;
   if (x == nullptr || s == nullptr || up == nullptr || h == nullptr || norm == nullptr || rs == nullptr || rows < 1 ||
-      rows > kHcMaxRows || rank % 64 || rank > 320 || hc < 1 || hc > kUpStreams || hidden < 1 || (hc * hidden) % 32)
+      rows > kHcMaxRows || rank % 64 || rank > 320 || hc < 1 || hc > kUpStreams || hidden < 1 || (hc * hidden) % 32 ||
+      (lanes && rank != 256 && rank != 320) || (lanes && !aligned(up, 16)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   hc_rows(rows, [&](auto r) {
     constexpr int R = decltype(r)::value;
-    hc_up_combine_kernel<R><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
-                                                                  static_cast<const half *>(up), h, norm, rs, rank,
-                                                                  hc, hidden);
+    if (lanes)
+      hc_up_combine_kernel<R, true><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
+                                                                          static_cast<const half *>(up), h, norm, rs,
+                                                                          rank, hc, hidden);
+    else
+      hc_up_combine_kernel<R, false><<<(hidden + 3) / 4, 128, 0, stream>>>(static_cast<half *>(x), s,
+                                                                           static_cast<const half *>(up), h, norm, rs,
+                                                                           rank, hc, hidden);
   });
   return launch_status();
 }

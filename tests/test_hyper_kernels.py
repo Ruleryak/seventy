@@ -76,3 +76,22 @@ def test_fused_hyper_connection_matches_fp64(rows, split, hidden, rank):
     torch.testing.assert_close(s.double().cpu(), want_s, rtol=1e-4, atol=1e-4 * float(want_s.abs().max()))
     torch.testing.assert_close(inj.double().cpu(), 2 * torch.sigmoid(dd[:, rank : rank + HC]), rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(x.double().cpu(), want_x, rtol=2e-3, atol=2e-3 * float(want_x.abs().max()))
+
+
+@pytest.mark.parametrize("hidden,rank", [(HIDDEN, RANK), (2048, 256)])
+def test_up_combine_in_lane_order_keeps_every_bit(hidden, rank):
+    """hc_up_combine with the up weight in lane order (one 16-byte read per lane and row) gives the bits of the rank
+    order at 1 to 8 rows."""
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(rank)
+    d = HC * hidden
+    first = (torch.randn(rank + HC + 4, d, generator=g) * 0.01).half().cuda()
+    up = (torch.randn(d, rank, generator=g) * 0.02).half().cuda()
+    lanes = kernels.hc_up_lanes(up)
+    norm = (1 + torch.randn(d, generator=g) * 0.1).cuda()
+    for rows in range(1, 9):
+        h = (torch.randn(rows, d, generator=g) * 3).cuda()
+        s, _, rs = kernels.hc_down(h, norm, first, rank + HC, rank, HC, 1e-6)
+        want = kernels.hc_up_combine(s, up, h, norm, rs, HC)
+        assert torch.equal(kernels.hc_up_combine(s, lanes, h, norm, rs, HC, lanes=True), want), rows
