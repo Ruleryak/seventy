@@ -137,7 +137,9 @@ def profile_entry(s: Settings, info: dict, inv: Inventory) -> dict | None:
     when info has no memory figures. overhead: the memory in use after loading less the weights and the drafter, on
     the GPU with the smallest KV budget; workspace: the part of it that the family's buffers take for the start's
     context length (Family.workspace_bytes; a plan for another context length replaces it); held: the memory that
-    other programs held on the GPUs then (gpu_held)."""
+    other programs held on the GPUs then (gpu_held). A negative overhead (the start's figures do not add up: the
+    engine's memory model and its report disagree) is not stored: the entry has overhead_error, its reason, and the
+    plans of these settings stay estimates and show it (plan)."""
     mem = info.get("memory") or {}
     if not mem.get("gpu_total") or "budget_min" not in mem:
         return None
@@ -145,11 +147,18 @@ def profile_entry(s: Settings, info: dict, inv: Inventory) -> dict | None:
                 - int(mem["weights"]) - int(mem.get("drafter", 0)))
     max_len = int(info.get("max_model_len") or s.max_model_len or 0)
     cfg = load_config(s.model)
-    return {"gpu_total": mem["gpu_total"], "weights": mem["weights"], "drafter": mem.get("drafter", 0),
-            "graphs": mem.get("graphs", 0), "overhead": max(0, overhead),
-            "workspace": families.of(cfg).workspace_bytes(cfg, max_len or cfg.text.max_context, len(s.gpus)),
-            "max_model_len": max_len, "held": gpu_held(inv, s.gpus), "reserve": int(mem["reserve"]),
-            "reserve_for": reserve_settings(s)}
+    entry = {"gpu_total": mem["gpu_total"], "weights": mem["weights"], "drafter": mem.get("drafter", 0),
+             "graphs": mem.get("graphs", 0), "overhead": overhead,
+             "workspace": families.of(cfg).workspace_bytes(cfg, max_len or cfg.text.max_context, len(s.gpus)),
+             "max_model_len": max_len, "held": gpu_held(inv, s.gpus), "reserve": int(mem["reserve"]),
+             "reserve_for": reserve_settings(s)}
+    if overhead < 0:
+        del entry["overhead"], entry["workspace"]
+        entry["overhead_error"] = (
+            f"the last start of these settings reported {-overhead / 2**20:.0f} MiB more for its weights, drafter, KV "
+            f"cache and activation reserve than its GPU's budget holds; its figures do not add up (a fault of the "
+            f"engine's memory figures), so this plan stays an estimate")
+    return entry
 
 
 class Probes:
@@ -378,6 +387,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     nvml_bytes = gpu_memory(inv, s.gpus)
     held = gpu_held(inv, s.gpus)
     measured = profiles.get(s, nvml_bytes) if profiles else None
+    if measured and measured.get("overhead_error"):
+        warnings.append(measured["overhead_error"])
     reserve = reserve_for(s, cfg, tp, drafter, measured)
     guess = None
     if measured and "overhead" in measured:

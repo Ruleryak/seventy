@@ -1634,6 +1634,26 @@ def test_a_measured_start_is_used_only_for_its_mtp_settings_and_scales_nanos_wor
     assert not q2["measured"]
 
 
+def test_a_start_whose_figures_do_not_add_up_is_reported_not_stored_as_zero(cache, tmp_path):
+    """A start whose memory figures leave a negative overhead (weights, drafter, KV budget and reserve above the
+    GPU's budget: the engine's figures and its memory model disagree) is not stored as an overhead of 0: the profile
+    keeps the reason (overhead_error) and no overhead, and the plan of these settings stays an estimate with the
+    reason in its warnings. Before, the plan took the overhead 0 as measured and promised that memory."""
+    nano = str(skeleton(NANO, cache))
+    base = Settings(model=nano, gpus=[0, 1, 2, 3], draft_model="mtp")
+    inv = fake_inventory()
+    info = {"max_model_len": 1_048_576, "memory": {
+        "gpu_total": 34072559616, "weights": 14_705 << 20, "drafter": 565 << 20, "graphs": 200 << 20,
+        "budget_min": 15_000 << 20, "reserve": 2_308 << 20}}
+    entry = planner.profile_entry(base, info, inv)
+    short = (2_308 + 15_000 + 14_705 + 565 << 20) - 34072559616
+    assert "overhead" not in entry and f"{short / 2**20:.0f} MiB more" in entry["overhead_error"]
+    profiles = planner.Profiles(tmp_path)
+    profiles.put(base, V100, entry)
+    p = planner.plan(base, inv, profiles)
+    assert not p["measured"] and entry["overhead_error"] in p["warnings"] and p["overhead"] > 0
+
+
 def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cache, monkeypatch):
     """The check gives the Start page the engine's own rules. YaRN: the family's reason when the engine refuses it
     (Mistral 5 Nano, Inkling 2), else None. Experts of the MTP layer in 2 bits: only GGUF mixture-of-experts models of
