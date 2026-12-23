@@ -67,7 +67,7 @@ Object.assign(TIPS, {
     "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, the activations are rounded to 8 bits first, as llama.cpp does: faster on some shapes, with slightly different answers.",
     "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
   yarn: ["Longer context with YaRN",
-    "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens). At the left end of the slider it is off.",
+    "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens); for a configuration that has YaRN, it replaces the configuration's factor over its original length. At the left end of the slider it is off.",
     "Use it only when you need contexts beyond the model's limit: the model's answers at short contexts can change a little, and a longer context needs a bigger KV cache. A model whose configuration already has YaRN does not need it."],
   reserve: ["Activation reserve",
     "The GPU memory the engine keeps free for its working data: the largest prompt step, the largest image and the CUDA graphs. By default the engine measures it when it starts, which is the safe choice.",
@@ -177,6 +177,17 @@ TIPS.cpuexperts = ["CPU computes the host experts",
   "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
   "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream, all experts in host memory (100 %, --expert-offload 1): Mistral 5 Nano UD-IQ2_XXS 30 to 31 tok/s with the switch on, 15 with it off; UD-Q3_K_XL 24 to 25 on. With a smaller share, the experts on the GPU of a Nano GGUF build are a cache of the experts that the last tokens used. Other programs that use the CPU make decoding slower. GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, and NVFP4 checkpoints of the Qwen and Inkling 2 models. On several GPUs the engine of each GPU computes its own experts on its own share of the CPU cores.",
   "The CPU takes a layer only when the CPU kernels have its expert types and the GPU reads them as stored. Layers with other types stay on the GPU path; the note under the switch names the types of the selected build. A build with no such layer cannot use the switch."];
+TIP_MAKERS.maxlen = () => {
+  const m = curModel(), d = (m && m.details) || {};
+  const [title, what, memory] = TIPS.maxlen;
+  if (!m) return TIPS.maxlen;
+  const own = d.max_context || 262144, p = START.plan;
+  const where = d.max_context_yarn ? "with the YaRN of its configuration" : "natively";
+  const limit = own >= MILLION_CONTEXT ? `This model reads ${fmt.int(own)} tokens ${where} (Model limit).`
+    : `This model reads ${fmt.int(own)} tokens ${where} (Model limit). 1M with YaRN sets YaRN to ${+(MILLION_CONTEXT / own).toFixed(2)} times, for ${fmt.int(MILLION_CONTEXT)} tokens.`;
+  const kv = p && p.kv_tokens ? ` With these settings the KV cache holds ${fmt.int(p.kv_tokens)} tokens: one request at the full context needs ${fmt.int(p.max_model_len)}.` : "";
+  return [title, what, limit + kv, memory];
+};
 TIP_MAKERS.offload = () => {
   const m = curModel(), d = (m && m.details) || {};
   if (!d.offload) return ["Experts in host memory", d.moe
@@ -252,6 +263,48 @@ function mtpExpertsBlock(s, d) {
   if (!d.mtp) return "This model has no MTP layer.";
   if (s.draft_model !== "mtp") return "On with the MTP layer as drafter (above).";
   return null;
+}
+
+const MILLION_CONTEXT = 1048576;
+/* A context length as the charts write it: "1M" and "256K" for whole binary millions and thousands, else fmt.short. */
+function contextLabel(n) {
+  if (n % MILLION_CONTEXT === 0) return `${n / MILLION_CONTEXT}M`;
+  if (n % 1024 === 0) return `${n / 1024}K`;
+  return fmt.short(n);
+}
+/* The longest context that the engine allows with the YaRN factor f (none or 1: off) for the model with details d.
+   The engine's factor multiplies an original length: of a configuration that has YaRN, its original length
+   (yarn_original; the engine's factor replaces the configuration's factor, and the result is at least max_positions),
+   else the model's own limit. */
+function yarnTop(d, f) {
+  const own = d.max_context || 262144;
+  if (!(f > 1)) return own;
+  if (d.max_context_yarn && d.yarn_original) return Math.max(d.max_positions || 0, Math.round(d.yarn_original * f));
+  return Math.round(own * f);
+}
+/* The pills of Maximum context per request for settings s of the model with details d: the model's own limit
+   (YaRN off); 1M with YaRN (the factor that takes the model's own limit to 1,048,576), blocked when the model reads
+   1M with its own limit, when YaRN does not apply, when the model's configuration has YaRN (the engine's factor then
+   multiplies the configuration's original length) or when the factor is not a slider step (0.25 up to 8); Set by
+   hand. Each pill: [value, text, why it is blocked or null, tooltip]. Also the selected pill (hand: a length set by
+   hand, or a YaRN factor of the YaRN slider), the longest context of s (top) and the factor of the 1M pill. */
+function contextChoice(s, d) {
+  const own = d.max_context || 262144;
+  const factor = MILLION_CONTEXT / own;
+  const yarn = !d.yarn_problem && s.yarn_factor > 1 ? s.yarn_factor : null;
+  const top = yarnTop(d, yarn);
+  let why = null;
+  if (own >= MILLION_CONTEXT) why = `The model reads ${fmt.int(own)} tokens with Model limit.`;
+  else if (d.yarn_problem) why = cap(d.yarn_problem) + ".";
+  else if (d.max_context_yarn) why = "The model's configuration has YaRN already: set its factor in Longer context with YaRN.";
+  else if (factor > 8 || factor * 4 !== Math.round(factor * 4)) why = `YaRN goes up to 8 times the model's ${fmt.int(own)} tokens, in steps of 0.25; 1M needs ${+factor.toFixed(2)} times.`;
+  const value = s.max_model_len ? "hand" : !yarn ? "limit" : !why && yarn === factor ? "1m" : "hand";
+  const pills = [
+    ["limit", `Model limit (${contextLabel(own)})`, null, `${fmt.int(own)} tokens, ${d.max_context_yarn ? "with the YaRN of the model's configuration" : "the model's native context, without YaRN"}.`],
+    ["1m", "1M with YaRN", why, `${fmt.int(MILLION_CONTEXT)} tokens: YaRN ${factor} times the model's ${fmt.int(own)}. Answers at short contexts can change a little.`],
+    ["hand", "Set by hand", null, `From 4,096 tokens up to ${fmt.int(top)}, in steps of 4,096.`],
+  ];
+  return { pills, value, top, factor };
 }
 
 /* ---------- the model and its facts ---------- */
@@ -604,15 +657,22 @@ const FIELDS = [
     return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: notes }];
   } },
   { id: "max_model_len", g: "conv", label: "Maximum context per request", tip: "maxlen", render(s, d, set) {
-    const top = Math.round((d.max_context || 262144) * Math.max(1, (!d.yarn_problem && s.yarn_factor) || 1));
-    return [sliderEl({ key: "maxlen", label: "Maximum context per request", min: 4096, max: top, step: 4096, value: s.max_model_len, ends: { max: "Model limit" }, format: fmtInt,
-      onInput: (v, live) => set("max_model_len", v, live) }), `The model's limit: ${fmt.int(top)} tokens.`];
+    const c = contextChoice(s, d);
+    const pick = (v) => {
+      setValues(v === "limit" ? { max_model_len: null, yarn_factor: null } : v === "1m" ? { max_model_len: null, yarn_factor: c.factor } : { max_model_len: s.max_model_len || c.top });
+      renderStart();
+    };
+    const ctl = pillsEl(c.pills.map(([v, t, b]) => [v, t, b]), c.value, pick, "Maximum context per request", { "data-key": "max_model_len" });
+    c.pills.forEach(([, , blocked, tip], i) => { if (!blocked) ctl.children[i].title = tip; });
+    const extra = sliderEl({ key: "maxlen", label: "Maximum context per request in tokens", min: 4096, max: c.top, step: 4096, value: s.max_model_len, ends: { max: "Model limit" }, format: fmtInt, disabled: c.value !== "hand",
+      onInput: (v, live) => set("max_model_len", v, live) });
+    return [el("div", { class: "stack tight" }, ctl, extra), `The model's limit: ${fmt.int(c.top)} tokens.`];
   } },
   { id: "yarn_factor", g: "conv", label: "Longer context with YaRN", tip: "yarn", render(s, d, set) {
     const why = d.yarn_problem ? cap(d.yarn_problem) + "." : null;
     return [sliderEl({ key: "yarn", label: "YaRN factor", min: 1, max: 8, step: 0.25, value: why ? null : s.yarn_factor, ends: { min: "Off" }, format: (v) => `${(+v).toFixed(2).replace(/\.?0+$/, "")} ×`, disabled: !!why,
       onInput: (v, live) => { set("yarn_factor", v, live); if (!live) renderStart(); } }),
-    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(Math.round((d.max_context || 262144) * s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(Math.round((d.max_context || 262144) * 8))} tokens.`] }];
+    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(yarnTop(d, s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(yarnTop(d, 8))} tokens.`] }];
   } },
   { id: "max_num_seqs", g: "conv", label: "Concurrent streams", tip: "seqs", render(s, d, set) {
     const hand = s.max_num_seqs !== null && s.max_num_seqs !== undefined;

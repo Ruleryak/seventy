@@ -716,7 +716,7 @@ class ExpAttention:
         else:
             iq16 = index()
         top = e.indexer_budget // e.indexer_compress
-        ld = cache.num_blocks * cache.block_size // e.indexer_compress
+        ld = select_blocks(cache, step, e.indexer_compress)
         parts = []
         if t > PREFILL_ROWS and step.query_start and len(step.query_start) == len(step.context_lens) + 1:
             for b in range(len(step.context_lens)):
@@ -724,10 +724,13 @@ class ExpAttention:
                 if q1 == q0:
                     continue
                 keys = self._pooled_keys(cache, layer, step, b, (step.context_lens[b] + q1 - q0) // e.indexer_compress)
+                rows = select_prefill_rows(keys.shape[0])
                 for r0 in range(q0, q1, SELECT_ROWS):
                     r1 = min(q1, r0 + SELECT_ROWS)
-                    sel = kernels.qsa_select_prefill(iq16[r0:r1], keys, step.query_start_t, step.context_lens_t,
-                                                     e.indexer_compress, top, r0)
+                    sels = [kernels.qsa_select_prefill(iq16[s0:min(r1, s0 + rows)], keys, step.query_start_t,
+                                                       step.context_lens_t, e.indexer_compress, top, s0)
+                            for s0 in range(r0, r1, rows)]
+                    sel = sels[0] if len(sels) == 1 else torch.cat(sels)
                     parts.append(kernels.qsa_attention(q[r0:r1], qkv[r0:r1], cache.k[layer], cache.v[layer], ks, vs,
                                                        sel, step.block_tables, step.query_start_t, a.scale, row0=r0,
                                                        kv_split=g, kv_part=part, merge=merge))
@@ -815,10 +818,33 @@ SP_ROWS = int(os.environ.get("SEVENTY_SP_ROWS", "256"))
 off (SEVENTY_SP_ROWS)."""
 QUERY_CHUNK = 64
 SELECT_ROWS = 256
+SELECT_SCORE_BYTES = 64 << 20
+"""The most bytes of block scores that one prefill selection call holds (select_prefill_rows). Up to 262,144 tokens
+of context, SELECT_ROWS rows fit; at 1,048,576 tokens, 64 rows (64 MiB instead of 256 MiB for 256 rows). The engine's
+profile reads short prompts, so this buffer of a long context is not in its measured prompt step."""
 PREFILL_ROWS = 64
 INDEXER_SIDE = os.environ.get("SEVENTY_INDEXER_SIDE", "1") == "1"
 """Steps of up to PREFILL_ROWS rows run each attention layer's indexer (its queries and pooled keys) on a side stream
 of the device, beside the QKV product (SEVENTY_INDEXER_SIDE)."""
+
+
+def select_blocks(cache: ModelCache, step: StepInput, compress: int) -> int:
+    """The row length (pooled key blocks) of the score matrix of kernels.qsa_select: the most blocks that a row of the
+    step can see, which is the width of the step's block tables (in a CUDA graph, the captured width for the longest
+    context) times the tokens per cache block, never more than the whole cache. A row scores only the blocks it
+    sees, so a longer row only takes memory (FP32 per row and block) and thread blocks that end at once: with a cache
+    of millions of tokens, the whole cache as the row length took hundreds of MiB per step and tens of thousands of
+    empty thread blocks per row."""
+    return max(1, min(cache.num_blocks, step.block_tables.shape[1]) * cache.block_size // compress)
+
+
+def select_prefill_rows(blocks: int) -> int:
+    """Rows per kernels.qsa_select_prefill call for a sequence with this many pooled key blocks: SELECT_ROWS, or
+    fewer (whole tiles of 32 rows of the score kernel, at least one) so that the FP32 scores of one call (rows x
+    blocks x 4 bytes) stay within SELECT_SCORE_BYTES. Each row selects from its own scores, so the parts give the same
+    positions as one call over all rows."""
+    fit = SELECT_SCORE_BYTES // (4 * max(1, blocks))
+    return max(32, min(SELECT_ROWS, fit // 32 * 32))
 
 
 def _read_cache(c: torch.Tensor, scale: torch.Tensor | None, flat: torch.Tensor) -> torch.Tensor:
