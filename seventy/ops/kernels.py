@@ -186,10 +186,12 @@ def gdn_recurrent(
     commit_lens: torch.Tensor | None = None,
     sigmoid_gate: bool = False,
     tiled: int = 0,
+    split: int = 0,
 ) -> torch.Tensor | None:
     """Fused Gated DeltaNet decode/verify step; see seventy_gdn_recurrent in csrc/seventy.h. With commit_lens, the
     commit pass of speculative decoding: no outputs, the state takes the first commit_lens[b] rows. tiled > 0: value
-    head h goes out at (h % tiled) * (hv / tiled) + h / tiled (a GGUF output projection kept in its blocks)."""
+    head h goes out at (h % tiled) * (hv / tiled) + h / tiled (a GGUF output projection kept in its blocks). split:
+    value columns of a head in 1, 2 or 4 blocks (the same bits; 0: the kernel library chooses)."""
     _expect(y, "y", torch.float16)
     _expect(conv_state, "conv_state", torch.float16)
     _expect(state, "state", torch.float32)
@@ -207,7 +209,8 @@ def gdn_recurrent(
         y.shape[1], conv_weight.data_ptr(), a_log.data_ptr(), dt_bias.data_ptr(), norm_weight.data_ptr(),
         query_start.data_ptr(), context_lens.data_ptr(), state_slots.data_ptr(),
         commit_lens.data_ptr() if commit_lens is not None else None, 1 if (commit or commit_lens is not None) else 0,
-        context_lens.numel(), hk, hv, dk, dv, conv_weight.shape[1], eps, int(sigmoid_gate), tiled, _stream(y),
+        context_lens.numel(), hk, hv, dk, dv, conv_weight.shape[1], eps, int(sigmoid_gate), tiled, y.shape[0],
+        split, _stream(y),
     )
     check("gdn_recurrent", code)
     return out
@@ -228,11 +231,12 @@ def gdn_commit_layers(
     hk: int,
     hv: int,
     eps: float,
+    split: int = 0,
 ) -> None:
     """The commit pass of gdn_recurrent for the first y_all.shape[0] Gated DeltaNet layers in one launch; see
     seventy_gdn_commit_layers in csrc/seventy.h. y_all: [layers, T, ld]; conv_all, state_all: the caches of all
     layers; the parameters stacked per layer: conv weights [layers, conv_dim, taps], a_log and dt_bias
-    [layers, hv], norm [layers, dv]."""
+    [layers, hv], norm [layers, dv]. split as in gdn_recurrent."""
     _expect(y_all, "y_all", torch.float16)
     _expect(conv_all, "conv_all", torch.float16)
     _expect(state_all, "state_all", torch.float32)
@@ -251,7 +255,7 @@ def gdn_commit_layers(
         conv_all.data_ptr(), state_all.data_ptr(), y_all.data_ptr(), ld, tokens * ld, conv_all.stride(0),
         state_all.stride(0), conv_weight_all.data_ptr(), a_log_all.data_ptr(), dt_bias_all.data_ptr(),
         norm_all.data_ptr(), query_start.data_ptr(), context_lens.data_ptr(), state_slots.data_ptr(),
-        commit_lens.data_ptr(), context_lens.numel(), layers, hk, hv, dk, dv, conv_weight_all.shape[2], eps,
+        commit_lens.data_ptr(), context_lens.numel(), layers, hk, hv, dk, dv, conv_weight_all.shape[2], eps, split,
         _stream(y_all),
     )
     check("gdn_commit_layers", code)

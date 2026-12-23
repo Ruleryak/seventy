@@ -183,3 +183,59 @@ def test_commit_with_more_blocks_than_the_gpu_holds():
                           i32(starts), i32(ctx), i32(slots), hk, hv, eps, commit_lens=i32(accepted))
     assert torch.equal(cs.cpu(), ref_conv)
     torch.testing.assert_close(st.cpu(), ref_state, rtol=2e-3, atol=2e-4)
+
+
+@pytest.mark.parametrize("taps", [4, 3, 2])
+@pytest.mark.parametrize("sigmoid_gate, tiled", [(False, 0), (True, 3)])
+def test_column_split_keeps_every_bit(taps, sigmoid_gate, tiled):
+    """split 2 and 4 (the value columns of a head in 2 or 4 blocks, gdn_cols_kernel + gdn_out_norm_kernel) give the
+    bits of split 1 (gdn_recurrent_kernel): verify outputs (rows past the sequences untouched), the state and history
+    after a commit of the first rows, fresh and running sequences, runs longer than a chunk; and the multi-layer
+    commit."""
+    torch.manual_seed(taps)
+    hk, hv, d, eps = 2, 6, 128, 1e-6
+    conv_dim = 2 * hk * d + hv * d
+    width = conv_dim + hv * d + 2 * hv
+    dev = "cuda"
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device=dev)
+    lengths, ctx, slots = [1, 20, 5, 9], [5, 0, 3, 0], [2, 0, 4, 1]
+    starts = [0]
+    for n in lengths:
+        starts.append(starts[-1] + n)
+    y = (torch.randn(starts[-1] + 3, width, device=dev) * 0.5).half()
+    conv_w = torch.randn(conv_dim, taps, device=dev) * 0.3
+    a_log, dt_bias = torch.randn(hv, device=dev) * 0.5, torch.randn(hv, device=dev) * 0.5
+    norm_w = 1.0 + torch.randn(d, device=dev) * 0.1
+    conv0 = (torch.randn(5, conv_dim, taps - 1, device=dev) * 0.5).half()
+    state0 = torch.randn(5, hv, d, d, device=dev) * 0.05
+    commit = i32([1, 13, 2, 9])
+    got = []
+    for split in (1, 2, 4):
+        conv, state = conv0.clone(), state0.clone()
+        out = torch.zeros(y.shape[0], hv * d, dtype=torch.float16, device=dev)
+        kernels.gdn_recurrent(y, conv_w, conv, state, a_log, dt_bias, norm_w, i32(starts), i32(ctx), i32(slots), hk,
+                              hv, eps, out=out, commit=False, sigmoid_gate=sigmoid_gate, tiled=tiled, split=split)
+        kernels.gdn_recurrent(y, conv_w, conv, state, a_log, dt_bias, norm_w, i32(starts), i32(ctx), i32(slots), hk,
+                              hv, eps, commit_lens=commit, split=split)
+        got.append((out, conv, state))
+    assert not got[0][0][starts[-1]:].any()
+    for out, conv, state in got[1:]:
+        assert torch.equal(out, got[0][0])
+        assert torch.equal(conv, got[0][1])
+        assert torch.equal(state, got[0][2])
+    layers = 3
+    y_all = (torch.randn(layers, starts[-1], width, device=dev) * 0.5).half()
+    conv_all0 = (torch.randn(layers, 5, conv_dim, taps - 1, device=dev) * 0.5).half()
+    state_all0 = torch.randn(layers, 5, hv, d, d, device=dev) * 0.05
+    w_all = torch.randn(layers, conv_dim, taps, device=dev) * 0.3
+    al, db = torch.randn(layers, hv, device=dev) * 0.5, torch.randn(layers, hv, device=dev) * 0.5
+    nw = 1.0 + torch.randn(layers, d, device=dev) * 0.1
+    res = []
+    for split in (1, 2, 4):
+        conv_all, state_all = conv_all0.clone(), state_all0.clone()
+        kernels.gdn_commit_layers(y_all, conv_all, state_all, w_all, al, db, nw, i32(starts), i32(ctx), i32(slots),
+                                  commit, hk, hv, eps, split=split)
+        res.append((conv_all, state_all))
+    for conv_all, state_all in res[1:]:
+        assert torch.equal(conv_all, res[0][0])
+        assert torch.equal(state_all, res[0][1])
