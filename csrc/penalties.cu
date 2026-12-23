@@ -28,7 +28,15 @@
  * Grammar masks (mask_row, may be null; constrained decoding, seventy/engine/constrain.py): row r takes the mask
  * mask_bits[mask_row[r], :] (bit t % 32 of word t / 32 allows token t of the whole vocabulary) when mask_row[r] >= 0:
  * the logits of the tokens that it refuses become -inf, after the penalties. A row with mask_row -1 costs one read.
- * A forced row takes its forced token and no mask (the grammars allow the closing tokens of the reasoning).
+ * A forced row takes its forced token and no mask (the grammars allow the closing tokens of the reasoning). Each
+ * block reads the mask words of its chunk once, side by side, into shared memory (stage_mask_words): the words can
+ * be in mapped host memory (the mask board of the speculative graphs), where one read of a word per thread would be
+ * one bus transaction per word.
+ *
+ * Waits for host values (seventy_wait_host_value): the speculative graphs start before the host has computed the
+ * grammar masks of the step; one thread waits until the host writes the step's number, then the penalties read the
+ * masks. A wait that passes its time limit writes 1 to the abort word (mapped host memory) and lets the step go on;
+ * the host reads that word after the step and drops the step.
  */
 
 namespace seventy {
@@ -37,6 +45,24 @@ namespace {
 constexpr int kPenaltyMaxRows = 64;
 constexpr int kPenaltyThreads = 256;
 constexpr int kPenaltyChunk = 8192;
+constexpr int kMaskWords = kPenaltyChunk / 32 + 1;
+
+/*
+ * The mask words of tokens [lo + v0, lo + v1) of a mask row into dst (shared memory), side by side and with
+ * cache-volatile loads (mapped host memory that the host writes again for the next step): word t / 32 of the row is
+ * dst[t / 32 - w0]. Returns w0. Every thread of the block must call it.
+ */
+__device__ __forceinline__ int64_t stage_mask_words(int *dst, const int *bits, int64_t lo, int v0, int v1) {
+  const int64_t w0 = (lo + v0) >> 5;
+  const int n = v1 > v0 ? static_cast<int>(((lo + v1 - 1) >> 5) - w0 + 1) : 0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = __ldcv(bits + w0 + i);
+  __syncthreads();
+  return w0;
+}
+
+__device__ __forceinline__ bool mask_allows(const int *words, int64_t w0, int64_t t) {
+  return (words[(t >> 5) - w0] >> (t & 31)) & 1;
+}
 
 __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, const int *counts,
                                        const uint8_t *prompt, int64_t counts_ld, const int *slots,
@@ -68,13 +94,13 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
   }
   const float pres = presence[b], freq = frequency[b], rep = repetition[b];
   const int m = mask_row != nullptr ? mask_row[row] : -1;
-  const int *bits = m >= 0 ? mask_bits + static_cast<int64_t>(m) * mask_ld : nullptr;
+  __shared__ int words[kMaskWords];
+  const int64_t w0 = m >= 0 ? stage_mask_words(words, mask_bits + static_cast<int64_t>(m) * mask_ld, vocab_lo, v0, v1)
+                            : 0;
   if (pres == 0.0f && freq == 0.0f && rep == 1.0f) {
-    if (bits == nullptr) return;
-    for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x) {
-      const int64_t t = vocab_lo + v;
-      if (!((bits[t >> 5] >> (t & 31)) & 1)) x_row[v] = -INFINITY;
-    }
+    if (m < 0) return;
+    for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x)
+      if (!mask_allows(words, w0, vocab_lo + v)) x_row[v] = -INFINITY;
     return;
   }
   __shared__ int64_t drafts[kPenaltyMaxRows];
@@ -97,7 +123,7 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
     if (rep != 1.0f && (c > 0 || p_row[v])) x = x > 0.0f ? x / rep : x * rep;
     x -= freq * static_cast<float>(c);
     if (c > 0) x -= pres;
-    if (bits != nullptr && !((bits[(vocab_lo + v) >> 5] >> ((vocab_lo + v) & 31)) & 1)) x = -INFINITY;
+    if (m >= 0 && !mask_allows(words, w0, vocab_lo + v)) x = -INFINITY;
     x_row[v] = x;
   }
 }
@@ -105,13 +131,41 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
 __global__ void apply_token_mask_kernel(float *logits, int64_t ld, int width, const int *bits, int64_t bits_ld,
                                         const int *mask_row) {
   const int row = blockIdx.y;
-  const int m = mask_row[row];
+  const int m = __ldcv(mask_row + row);
   if (m < 0) return;
   float *x_row = logits + static_cast<int64_t>(row) * ld;
-  const int *b_row = bits + static_cast<int64_t>(m) * bits_ld;
-  const int v1 = min(width, static_cast<int>(blockIdx.x + 1) * kPenaltyChunk);
-  for (int v = blockIdx.x * kPenaltyChunk + threadIdx.x; v < v1; v += blockDim.x)
-    if (!((b_row[v >> 5] >> (v & 31)) & 1)) x_row[v] = -INFINITY;
+  const int v0 = blockIdx.x * kPenaltyChunk;
+  const int v1 = min(width, v0 + kPenaltyChunk);
+  __shared__ int words[kMaskWords];
+  const int64_t w0 = stage_mask_words(words, bits + static_cast<int64_t>(m) * bits_ld, 0, v0, v1);
+  for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x)
+    if (!mask_allows(words, w0, v)) x_row[v] = -INFINITY;
+}
+
+__device__ __forceinline__ uint64_t globaltimer_ns() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
+__global__ void wait_host_value_kernel(const int64_t *value, int *abort, const int64_t *want, int64_t timeout_ns) {
+  const long long w = *want;
+  if (w <= 0) return;
+  const long long *at = reinterpret_cast<const long long *>(value);
+  uint64_t start = 0;
+  for (uint32_t polls = 1; __ldcv(at) < w; ++polls) {
+    if ((polls & 255u) == 0) {
+      const uint64_t now = globaltimer_ns();
+      if (start == 0) {
+        start = now;
+      } else if (now - start > static_cast<uint64_t>(timeout_ns)) {
+        *reinterpret_cast<volatile int *>(abort) = 1;
+        __threadfence_system();
+        return;
+      }
+    }
+    __nanosleep(256);
+  }
 }
 
 }  // namespace
@@ -126,6 +180,14 @@ SEVENTY_API int seventy_apply_token_mask(float *logits, int64_t ld, int rows, in
   if (rows == 0) return SEVENTY_OK;
   const dim3 grid((width + kPenaltyChunk - 1) / kPenaltyChunk, rows);
   apply_token_mask_kernel<<<grid, kPenaltyThreads, 0, stream>>>(logits, ld, width, bits, bits_ld, mask_row);
+  return launch_status();
+}
+
+SEVENTY_API int seventy_wait_host_value(const int64_t *value, int *abort, const int64_t *want, int64_t timeout_ns,
+                                        cudaStream_t stream) {
+  using namespace seventy;
+  if (value == nullptr || abort == nullptr || want == nullptr || timeout_ns <= 0) return SEVENTY_ERR_INVALID_ARGUMENT;
+  wait_host_value_kernel<<<1, 1, 0, stream>>>(value, abort, want, timeout_ns);
   return launch_status();
 }
 

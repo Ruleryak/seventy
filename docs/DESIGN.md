@@ -360,11 +360,24 @@ Where the masks go:
   waits for that event before it writes the buffer again; PyTorch for other rows. The forward passes give inference
   tensors, so the write runs in `torch.inference_mode`. The logprobs come from the logits before the masks.
 - Speculative graphs: the penalties kernel (`csrc/penalties.cu`) takes a mask row index per logits row (`mask_row` in
-  the packed inputs, -1: none) and the mask words of the step (one static buffer of the largest graph's rows); it sets
-  the refused tokens of each rank's vocabulary shard to -inf after the penalties, before the top-k and the
-  whole-vocabulary statistics, so every rank's acceptance sees the same masked logits. The host copies only the rows
-  that have a mask and sends them to the other ranks with the step's inputs. A forced closing token of a thinking
-  budget takes no mask (the grammars allow the reasoning's end tag).
+  the packed inputs, -1: none) and sets the refused tokens of each rank's vocabulary shard to -inf after the
+  penalties, before the top-k and the whole-vocabulary statistics, so every rank's acceptance sees the same masked
+  logits. The mask words are on the mask board (`constrain.MaskBoard`): page-locked host memory that every rank's GPU
+  reads directly, with tensor-parallel ranks one shared file in /dev/shm that each rank maps and registers (removed
+  once all have mapped it). The graph of a step starts before its masks exist: rank 0 packs the step (sequence i's
+  rows take board rows from `mask_base`), starts it on every rank, and then computes the masks into the board while
+  the GPUs run the forward pass; it writes the step's number last (`mask_step`, a graph input; 0: a step without
+  masks). In each rank's graph one thread waits for that number just before the penalties
+  (`seventy_wait_host_value`), and each block of the penalties kernel reads the mask words of its 8192 tokens once,
+  side by side, into shared memory (cache-volatile loads: the host writes the same rows again for later steps). So
+  the masks travel to no rank as a message or a copy, and the host's mask time hides behind the forward pass; a step
+  waits only when the masks take longer than its forward pass. The host writes the rows of the next step only after
+  the step has ended on rank 0's GPU: every rank's penalties come before the all-gather of the top tokens, so every
+  rank has read its masks by then. The host's stores reach memory in program order (x86), so the rows are there
+  before the number. A matcher that is still compiling gets its masks before the step starts (the GPUs would wait for
+  the compilation). A wait of more than 30 s writes an abort word on the board; the engine stops after that step with
+  the reason and returns none of its tokens. A forced closing token of a thinking budget takes no mask (the grammars
+  allow the reasoning's end tag).
 
 Cost (Qwen3.8 tokenizer, 248,320 logits, one CPU thread per request; `bench/bench_constrained.py`): requests without
 a constraint add two attribute checks per row per step (0.03 µs for 1 row, 2.1 µs for 64 rows); the speculative

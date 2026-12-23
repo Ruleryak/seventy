@@ -804,9 +804,11 @@ class Engine:
         limit = min(p.max_tokens - len(r.output), self.config.max_model_len - r.length)
         return stop, max(1, limit)
 
-    def _spec_rows(self, work: list[Work]) -> tuple[list[dict], int] | None:
-        """The packed rows of a speculative graph step and its option (SpecGraphs.choose: the verify rows per
-        sequence, or PLAIN for a step without drafts), or None when the work needs the step outside the graphs."""
+    def _spec_rows(self, work: list[Work]) -> tuple[list[dict], int, list] | None:
+        """The packed rows of a speculative graph step, its option (SpecGraphs.choose: the verify rows per sequence,
+        or PLAIN for a step without drafts) and the grammar jobs of the step (Grammars.fill: (matcher, drafts, first
+        board row) of each constrained sequence, whose row j takes board row first + j: mask_base), or None when the
+        work needs the step outside the graphs. The masks themselves come later (_post_masks)."""
         from .spec import STOP_SLOTS
         from .spec_graphs import PLAIN, eligible, step_rows
 
@@ -847,13 +849,28 @@ class Engine:
                 row["u_residual"] = torch.rand(k + 1, generator=gen)
                 row["u_gumbel"] = torch.rand(g.block - 1, g.top, generator=gen)
             rows.append(row)
-        if masked:
-            out = self._grammars.stage.take(len(masked) * (k + 1))
-            jobs = [(c, d, i * (k + 1)) for i, (c, d, _) in enumerate(masked)]
-            for (_, _, row), (_, _, first), has in zip(masked, jobs, self._grammars.fill(jobs, out)):
-                if any(has):
-                    row["mask"] = (out[first : first + k + 1], has)
-        return rows, verify
+        jobs = []
+        for i, (c, d, row) in enumerate(masked):
+            row["mask_base"] = i * (k + 1)
+            jobs.append((c, d, i * (k + 1)))
+        return rows, verify, jobs
+
+    def _post_masks(self, board, jobs: list, step: int) -> None:
+        """The grammar masks of a speculative graph step into the mask board (constrain.MaskBoard), then the step's
+        number, which lets the graphs of every rank go on. Rows that take no mask (after a refused draft, before a
+        trigger) allow every token. The number is written also when the masks fail (rows allow every token, the
+        error goes on), so that no GPU waits for it."""
+        out = board.rows[: sum(len(d) + 1 for _, d, _ in jobs)]
+        try:
+            for (_, d, first), has in zip(jobs, self._grammars.fill(jobs, out)):
+                for j, taken in enumerate(has):
+                    if not taken:
+                        out[first + j] = -1
+        except BaseException:
+            out[:] = -1
+            raise
+        finally:
+            board.post(step)
 
     def _spec_decode(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
         from .spec import accept, cut_host
@@ -861,10 +878,26 @@ class Engine:
 
         spec = self._spec_rows(work)
         if spec is not None:
-            rows, verify = spec
-            started = time.perf_counter()
+            rows, verify, jobs = spec
             g = self.runner.spec_graphs
-            out = g.to_host(self.runner.spec_step(rows, verify))
+            step = g.board.next() if jobs else 0
+            overlap = bool(jobs) and all(c.compiled for c, _, _ in jobs)
+            if jobs and not overlap:
+                self._post_masks(g.board, jobs, step)
+            started = time.perf_counter()
+            try:
+                launched = self.runner.spec_step(rows, verify, step)
+            except BaseException:
+                if overlap:
+                    g.board.rows[: sum(len(d) + 1 for _, d, _ in jobs)] = -1
+                    g.board.post(step)
+                raise
+            if overlap:
+                self._post_masks(g.board, jobs, step)
+            out = g.to_host(launched)
+            problem = g.board.failure() if jobs else None
+            if problem:
+                raise RuntimeError(f"constrained decoding: {problem}; the step's tokens are not returned")
             ns, news = out["n"].tolist(), out["new"].tolist()
             g.observe(len(work), verify, time.perf_counter() - started, sum(ns) + len(ns))
             plain = verify == PLAIN

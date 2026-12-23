@@ -177,6 +177,7 @@
 "seventy_vit_rope_qkv": "void *, void *, void *, const void *, int64_t, const float *, const float *, int64_t, int, int, int, int64_t, int64_t, cudaStream_t",
 "seventy_vocab_chunk_sums": "float *, const float *, int64_t, int, int, int, const float *, const float *, const float *, cudaStream_t",
 "seventy_vocab_radix_hist": "float *, const float *, int64_t, int, int, const float *, const float *, const int64_t *, int, const uint8_t *, cudaStream_t",
-"seventy_vocab_row_stats": "float *, const float *, int, const float *, int64_t, int, int, int64_t, const int64_t *, const float *, const float *, const float *, cudaStream_t"
+"seventy_vocab_row_stats": "float *, const float *, int, const float *, int64_t, int, int, int64_t, const int64_t *, const float *, const float *, const float *, cudaStream_t",
+"seventy_wait_host_value": "const int64_t *, int *, const int64_t *, int64_t, cudaStream_t"
 }
 }

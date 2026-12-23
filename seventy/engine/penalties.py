@@ -159,12 +159,15 @@ class SlotPenalties:
     def context(self, slots: torch.Tensor, tokens: torch.Tensor | None, rows_per_seq: int, presence: torch.Tensor,
                 frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
                 force: tuple[torch.Tensor, ...] | None = None,
-                mask: tuple[torch.Tensor, torch.Tensor] | None = None) -> dict:
+                mask: tuple[torch.Tensor, torch.Tensor] | None = None, wait=None) -> dict:
         """What Qwen35TextModel.penalize takes, for the rows of a step (static tensors of a graph). leaving: the
         tokens that leave each sequence's window before each row; force: (force_off, close, close_len, think_end);
-        mask: (mask words, mask row of each logits row) of the grammars (seventy.engine.constrain)."""
+        mask: (mask words, mask row of each logits row) of the grammars (seventy.engine.constrain); wait: (MaskBoard,
+        the step's number int64 [1] on the GPU) or None: the penalties first wait until the host has written the
+        masks of the step (MaskBoard.wait)."""
         return {"state": self, "slots": slots, "tokens": tokens, "rows_per_seq": rows_per_seq, "presence": presence,
-                "frequency": frequency, "repetition": repetition, "leaving": leaving, "force": force, "mask": mask}
+                "frequency": frequency, "repetition": repetition, "leaving": leaving, "force": force, "mask": mask,
+                "wait": wait}
 
 
 def apply(logits: torch.Tensor, ctx: dict) -> None:
@@ -172,6 +175,9 @@ def apply(logits: torch.Tensor, ctx: dict) -> None:
     from ..ops import kernels
 
     s = ctx["state"]
+    if ctx.get("wait") is not None:
+        board, want = ctx["wait"]
+        board.wait(want)
     kernels.apply_penalties(logits, s.counts, s.prompt, ctx["slots"].int(), ctx["tokens"], ctx["rows_per_seq"],
                             s.lo, ctx["presence"], ctx["frequency"], ctx["repetition"], ctx.get("leaving"),
                             ctx.get("force"), ctx.get("mask"))

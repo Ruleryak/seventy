@@ -578,6 +578,19 @@ def apply_token_mask_staged(logits: torch.Tensor, host: torch.Tensor, dev: torch
     check("apply_token_mask_staged", code)
 
 
+def wait_host_value(value: torch.Tensor, abort: torch.Tensor, want: torch.Tensor, timeout_ns: int) -> None:
+    """Wait on want's current stream until value[0] is at least want[0]; want[0] <= 0 does not wait. value int64 and
+    abort int32: CPU tensors in mapped host memory (registered page-locked memory, seventy.engine.constrain.MaskBoard);
+    want int64 on the GPU (a graph input). After timeout_ns, 1 goes to abort[0] and the stream goes on."""
+    if (value.dtype != torch.long or abort.dtype != torch.int32 or want.dtype != torch.long or not want.is_cuda
+            or value.is_cuda or abort.is_cuda or timeout_ns <= 0):
+        raise ValueError("wait_host_value takes an int64 host value, an int32 host abort word, an int64 GPU target "
+                         "and a positive time limit")
+    code = lib().seventy_wait_host_value(value.data_ptr(), abort.data_ptr(), want.data_ptr(), int(timeout_ns),
+                                         _stream(want))
+    check("wait_host_value", code)
+
+
 def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, drafts: torch.Tensor, q: torch.Tensor,
                 cand: torch.Tensor, temp: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor, min_p: torch.Tensor,
                 u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor

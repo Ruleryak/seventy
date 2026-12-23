@@ -457,10 +457,21 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
 /*
  * Grammar masks on whole FP32 logits rows [rows, width] (row stride ld), in place (csrc/penalties.cu): row r takes
  * the mask bits[mask_row[r], :] (int32 words of row stride bits_ld; bit t % 32 of word t / 32 allows token t) and its
- * refused tokens get -inf; mask_row -1: the row stays (constrained decoding outside the speculative graphs).
+ * refused tokens get -inf; mask_row -1: the row stays (constrained decoding outside the speculative graphs). bits and
+ * mask_row may be in mapped host memory (page-locked; the kernel reads each word once).
  */
 SEVENTY_API int seventy_apply_token_mask(float *logits, int64_t ld, int rows, int width, const int *bits,
                                          int64_t bits_ld, const int *mask_row, cudaStream_t stream);
+
+/*
+ * Wait on the stream until the host value *value (int64, mapped host memory) is at least *want (int64 on the device,
+ * a graph input); *want <= 0: no wait (csrc/penalties.cu). One thread reads the value about every 0.3 us. After
+ * timeout_ns it writes 1 to *abort (int32, mapped host memory) and the stream goes on; the host reads abort after
+ * the step. The speculative graphs wait so for the grammar masks of their step, which the host computes while the
+ * GPUs run the forward pass.
+ */
+SEVENTY_API int seventy_wait_host_value(const int64_t *value, int *abort, const int64_t *want, int64_t timeout_ns,
+                                        cudaStream_t stream);
 
 /*
  * seventy_apply_token_mask with its inputs in one host buffer (pinned memory): host holds mask_rows rows of mask

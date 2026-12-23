@@ -17,8 +17,11 @@ with triggers (tool_choice "auto"), only the part from the first trigger token o
 lazy grammars of llama.cpp): the tokens before it are free. With `after`, the triggers count only after one of those
 tokens (the end of the reasoning). Free tokens take no mask and cost nothing.
 
+The speculative graphs take their masks from a MaskBoard: the host computes them while the GPUs run the step's
+forward pass, and every rank reads them from mapped host memory.
+
 Requests without a constraint take none of this: the engine asks nothing of them, and the speculative graphs read one
-row index (-1) per row (seventy.engine.penalties).
+row index (-1) per row and one step number (0: no wait) per step (seventy.engine.penalties).
 """
 
 from __future__ import annotations
@@ -335,6 +338,11 @@ class Constrained:
         return keys
 
     @property
+    def compiled(self) -> bool:
+        """Whether the matcher is there without a wait (compiled, or failed)."""
+        return not hasattr(self._m, "result") or self._m.done()
+
+    @property
     def m(self):
         """The matcher (waits for its compilation). A grammar that cannot be compiled stops the masks of the request
         (failed); the reply check of the API reports the reply then."""
@@ -501,6 +509,85 @@ def _cached_rows(c: "Constrained", drafts: list[int], keys: list, out: np.ndarra
         if j == len(drafts) or drafts[j] in c.eos or not allowed(mask, drafts[j]):
             return None
     return None
+
+
+BOARD_HEADER = 128
+"""Bytes before the mask rows of a MaskBoard: the step number (int64 at 0) and the abort word (int32 at 8)."""
+BOARD_TIMEOUT_NS = 30 * 10**9
+"""How long a speculative graph waits for the masks of its step before it gives up (MaskBoard.failure)."""
+
+
+class MaskBoard:
+    """The grammar masks of the speculative graph steps, in page-locked host memory that every rank's GPU reads
+    directly (mapped, no copies): rows int32 [rows, words] and a step number. The graph of a step starts before its
+    masks exist. Rank 0 computes them while the GPUs run the forward pass, writes them into rows and then the step's
+    number (post); in the graph, the penalties of every rank wait for that number (wait, a graph input of the step;
+    0: a step without masks, no wait) and then read their vocabulary shard's words of the rows. The masks so cost
+    neither a message to the other ranks nor a copy, and the host computes them during the forward pass.
+
+    With tensor-parallel ranks (par.size > 1) the memory is a shared file that every rank maps (allreduce.SharedPage,
+    made by all ranks at the same time); else anonymous memory. Rank 0 writes the rows of the next step only after
+    the step before has ended on its GPU: every rank's penalties come before the all-gather of the top tokens in each
+    graph, so every rank has read its masks by then. Rows that no logits row reads may hold anything.
+
+    A wait that passes BOARD_TIMEOUT_NS writes the abort word and lets the step go on (with the rows as they are):
+    the engine reads failure() after each step with masks and stops. register: page-lock and map the memory for the
+    GPUs (CUDA); False keeps plain host memory (CPU tests)."""
+
+    def __init__(self, rows: int, words: int, par=None, register: bool = True):
+        import ctypes
+        import mmap
+        import weakref
+
+        size = BOARD_HEADER + rows * words * 4
+        if par is not None and par.size > 1:
+            from . import distributed
+            from .allreduce import SharedPage
+
+            page = SharedPage(distributed.store(), distributed.store_key("seventy/masks"), par.rank, par.size, size,
+                              prefix="seventy-masks-")
+            self.map = page.map
+        else:
+            self.map = mmap.mmap(-1, -(-size // mmap.PAGESIZE) * mmap.PAGESIZE)
+        self.size = len(self.map)
+        self._view = ctypes.c_char.from_buffer(self.map)
+        self.address = ctypes.addressof(self._view)
+        if register:
+            rt = torch.cuda.cudart()
+            err = rt.cudaHostRegister(self.address, self.size, 0)
+            if int(err) != 0:
+                raise RuntimeError(f"cudaHostRegister of the grammar masks' {self.size / 2**20:.1f} MiB of host "
+                                   f"memory failed ({err}): a limit on locked memory (ulimit -l)?")
+            weakref.finalize(self, rt.cudaHostUnregister, self.address, self.map, self._view)
+        self.value = torch.from_numpy(np.frombuffer(self.map, dtype=np.int64, count=1, offset=0))
+        self.abort = torch.from_numpy(np.frombuffer(self.map, dtype=np.int32, count=1, offset=8))
+        self.rows = np.frombuffer(self.map, dtype=np.int32, count=rows * words, offset=BOARD_HEADER).reshape(rows,
+                                                                                                         words)
+        self.bits = torch.from_numpy(self.rows)
+        self.count = 0
+
+    def next(self) -> int:
+        """The number of the next step with masks (rank 0)."""
+        self.count += 1
+        return self.count
+
+    def post(self, step: int) -> None:
+        """The masks of step are in rows: the graphs that wait for it go on (rank 0, after it wrote the rows; x86
+        keeps the order of the stores)."""
+        self.value.numpy()[0] = step
+
+    def wait(self, want: torch.Tensor) -> None:
+        """In the graph of a step: wait until the step number reaches want (int64 [1] on the GPU; <= 0: no wait)."""
+        from ..ops import kernels
+
+        kernels.wait_host_value(self.value, self.abort, want, BOARD_TIMEOUT_NS)
+
+    def failure(self) -> str | None:
+        """Why a graph gave up waiting for its masks (the step that did is wrong), or None."""
+        if int(self.abort.numpy()[0]) == 0:
+            return None
+        return (f"a speculative step waited more than {BOARD_TIMEOUT_NS // 10**9} s for the grammar masks of its step "
+                f"(the host had written step {int(self.value.numpy()[0])})")
 
 
 class MaskStage:

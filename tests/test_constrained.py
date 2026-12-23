@@ -581,14 +581,217 @@ def test_a_step_computes_the_masks_of_its_requests_together(setup, monkeypatch):
     counter.calls.clear()
     reqs, refs = requests()
     work = [Work(r, r.length - 1, 4, "all", [r.last_token] + r.draft) for r in reqs]
-    rows, verify = eng._spec_rows(work)
-    assert verify != PLAIN and counter.calls == [("drafts", computed)]
+    rows, verify, jobs = eng._spec_rows(work)
+    assert verify != PLAIN and counter.calls == [] and [row["mask_base"] for row in rows] == [0, 4, 8, 12]
+    board = constrain.MaskBoard(len(reqs) * 4, setup.grammars.words, register=False)
+    board.rows[:] = 0
+    eng._post_masks(board, jobs, 9)
+    assert counter.calls == [("drafts", computed)] and int(board.value[0]) == 9
     for row, r, ref in zip(rows, reqs, refs):
         bits = np.zeros((4, setup.grammars.words), np.int32)
         has = serial_masks(ref, r.draft, bits)
         assert any(has)
-        got, got_has = row["mask"]
-        assert got_has == has and all(np.array_equal(got[j], bits[j]) for j in range(4) if has[j])
+        got = board.rows[row["mask_base"] : row["mask_base"] + 4]
+        assert all(np.array_equal(got[j], bits[j] if has[j] else np.full_like(bits[j], -1)) for j in range(4))
+
+
+class GraphStand:
+    """The speculative graphs of a stand-in engine step (Engine._spec_decode with spec_graphs): a MaskBoard in plain
+    memory; spec_step and to_host check where the host is with the masks of the step when the step starts and when it
+    ends (launches: the board's step number at each start; check: called at the end with the board)."""
+
+    def __init__(self, rows: int, words: int, check):
+        self.board = constrain.MaskBoard(rows, words, register=False)
+        self.block, self.top = 4, 2
+        self.launches, self.check, self.out = [], check, None
+
+    def bucket(self, n):
+        return n
+
+    def choose(self, n, conf, most):
+        return 4
+
+    def observe(self, *args):
+        pass
+
+    def spec_step(self, rows, verify, mask_step):
+        self.launches.append((int(self.board.value[0]), mask_step, [r.get("mask_base") for r in rows]))
+        return "launched"
+
+    def to_host(self, launched):
+        assert launched == "launched"
+        self.check(self.board)
+        return self.out
+
+
+def graph_step(setup, monkeypatch, reqs, check):
+    """One speculative graph step of reqs (3 drafts each) in a stand-in engine with GraphStand; every request keeps
+    its first draft (a token of its path). Returns the GraphStand."""
+    eng = stand_in(setup, Adversary(setup.tok, setup.eos, 5))
+    g = GraphStand(len(reqs) * 4, setup.grammars.words, check)
+    g.out = {"n": torch.zeros(len(reqs), dtype=torch.long),
+             "new": torch.tensor([[r.draft[0], 0, 0, 0] for r in reqs]),
+             "drafts": torch.tensor([r.draft for r in reqs]), "probs": torch.zeros(len(reqs), 3, 2),
+             "cand": torch.zeros(len(reqs), 3, 2, dtype=torch.long)}
+    eng.runner.spec_graphs = g
+    monkeypatch.setattr(eng.runner, "spec_step", g.spec_step, raising=False)
+    work = [Work(r, r.length - 1, 4, "all", [r.last_token] + r.draft) for r in reqs]
+    eng._spec_decode(work, {})
+    return g
+
+
+def step_requests(setup, at_most: int = 12):
+    """One request per case of step_cases at a point of its path with 3 drafts of the path, and its reference masks
+    (serial_masks) [4, words] and rows."""
+    reqs, want = [], []
+    for i, (cons, path, lead) in enumerate(step_cases(setup)):
+        at = lead - 2 if cons.triggers else min(len(path) - 4, at_most)
+        params = SamplingParams(temperature=0.0, max_tokens=400, constraint=cons)
+        c = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+        assert c.m is not None
+        r = Request(f"r{i}", [5, 6, 7], params, generator=torch.Generator(), grammar=c)
+        r.output = list(path[:at])
+        c.advance(path[:at])
+        r.draft = path[at : at + 3]
+        r.status, r.slot, r.computed = Status.RUNNING, i, r.length - 1
+        ref = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+        ref.advance(path[:at])
+        bits = np.zeros((4, setup.grammars.words), np.int32)
+        has = serial_masks(ref, r.draft, bits)
+        bits[[j for j in range(4) if not has[j]]] = -1
+        reqs.append(r)
+        want.append(bits)
+    return reqs, want
+
+
+def test_graph_steps_compute_their_masks_while_the_step_runs(setup, monkeypatch):
+    """A speculative graph step starts before its masks exist (board step number below the step's); the host then
+    computes them into the board and writes the step's number before it waits for the step's end; every request's
+    rows hold its masks (rows without a mask allow every token)."""
+    reqs, want = step_requests(setup)
+    assert all(r.grammar.compiled for r in reqs)
+    kept = [r.draft[0] for r in reqs]
+    seen = []
+
+    def check(board):
+        seen.append(int(board.value[0]))
+        for i, bits in enumerate(want):
+            assert np.array_equal(board.rows[i * 4 : i * 4 + 4], bits)
+
+    g = graph_step(setup, monkeypatch, reqs, check)
+    assert g.launches == [(0, 1, [0, 4, 8, 12])] and seen == [1]
+    assert [r.output[-1] for r in reqs] == kept and all(r.grammar.failed is None for r in reqs)
+
+
+def test_a_graph_step_of_a_matcher_still_compiling_gets_its_masks_before_it_starts(setup, monkeypatch):
+    """When a matcher is still compiling, the host computes the masks before the step starts (the GPUs would wait for
+    the compilation in the step)."""
+    import threading
+    from concurrent.futures import Future
+
+    reqs, want = step_requests(setup)
+    late = Future()
+    ready = reqs[0].grammar.m
+    reqs[0].grammar._m = late
+    threading.Timer(0.2, late.set_result, (ready,)).start()
+    assert not reqs[0].grammar.compiled
+
+    def check(board):
+        for i, bits in enumerate(want):
+            assert np.array_equal(board.rows[i * 4 : i * 4 + 4], bits)
+
+    g = graph_step(setup, monkeypatch, reqs, check)
+    assert g.launches == [(1, 1, [0, 4, 8, 12])]
+
+
+def test_a_failed_mask_computation_still_releases_the_step(setup, monkeypatch):
+    """When the masks of a started step fail, the host still writes the step's number (rows that allow every token),
+    so that no GPU waits; the error goes on to the engine."""
+    reqs, _ = step_requests(setup)
+
+    def fail(jobs, out):
+        out[:] = 0
+        raise RuntimeError("mask failure")
+
+    eng = stand_in(setup, Adversary(setup.tok, setup.eos, 5))
+    g = GraphStand(len(reqs) * 4, setup.grammars.words, lambda board: None)
+    eng.runner.spec_graphs = g
+    monkeypatch.setattr(eng.runner, "spec_step", g.spec_step, raising=False)
+    monkeypatch.setattr(eng._grammars, "fill", fail)
+    work = [Work(r, r.length - 1, 4, "all", [r.last_token] + r.draft) for r in reqs]
+    with pytest.raises(RuntimeError, match="mask failure"):
+        eng._spec_decode(work, {})
+    assert g.launches == [(0, 1, [0, 4, 8, 12])] and int(g.board.value[0]) == 1
+    assert bool((g.board.rows[:16] == -1).all())
+
+
+def test_a_step_whose_graph_gave_up_on_its_masks_is_dropped(setup, monkeypatch):
+    """A graph that waited past the time limit for its masks marks the board's abort word: the engine stops with the
+    reason and returns none of the step's tokens."""
+    reqs, _ = step_requests(setup)
+    before = [list(r.output) for r in reqs]
+
+    def gave_up(board):
+        board.abort.numpy()[0] = 1
+
+    with pytest.raises(RuntimeError, match="waited more than"):
+        graph_step(setup, monkeypatch, reqs, gave_up)
+    assert [r.output for r in reqs] == before
+
+
+def test_ranks_share_the_mask_board(tmp_path, monkeypatch):
+    """With tensor-parallel ranks the board is one shared file that every rank maps (made by all ranks at once over
+    the process group's store) and that rank 0 removes once all have mapped it: what rank 0 writes and posts, rank 1
+    reads."""
+    import itertools
+    import multiprocessing as mp
+
+    from torch.distributed import TCPStore
+
+    from seventy.engine import distributed
+    from seventy.parallel import Parallel
+
+    store = TCPStore("127.0.0.1", 0, 2, is_master=True, wait_for_workers=False)
+    monkeypatch.setattr(distributed, "_store", store)
+    monkeypatch.setattr(distributed, "_keys", itertools.count())
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    p = ctx.Process(target=_rank1_board, args=(store.port, child))
+    p.start()
+    try:
+        board = constrain.MaskBoard(3, 40, Parallel(rank=0, size=2), register=False)
+        path = store.get("seventy/masks/0/page").decode()
+        import os
+
+        assert not os.path.exists(path)
+        rows = np.random.default_rng(3).integers(-2**31, 2**31 - 1, (3, 40)).astype(np.int32)
+        board.rows[:] = rows
+        board.post(1)
+        assert parent.poll(60)
+        got = parent.recv()
+        assert np.array_equal(got, rows)
+    finally:
+        p.join(60)
+    assert p.exitcode == 0
+
+
+def _rank1_board(port, conn):
+    """Rank 1 of test_ranks_share_the_mask_board: maps the board, waits for step 1, sends its rows back."""
+    import itertools
+    import time
+
+    from torch.distributed import TCPStore
+
+    from seventy.engine import distributed
+    from seventy.parallel import Parallel
+
+    distributed._store = TCPStore("127.0.0.1", port, 2, is_master=False)
+    distributed._keys = itertools.count()
+    board = constrain.MaskBoard(3, 40, Parallel(rank=1, size=2), register=False)
+    end = time.time() + 60
+    while int(board.value[0]) < 1 and time.time() < end:
+        time.sleep(0.01)
+    conn.send(board.rows.copy())
 
 
 def test_requests_without_a_grammar_take_no_grammar_work(setup, monkeypatch):
@@ -740,3 +943,166 @@ def test_the_token_mask_kernel_matches_the_torch_masks():
         constrain.apply_masks(refs[-1], picked, bits)
     for (_, got), ref in zip(steps, refs):
         assert torch.equal(got.cpu(), ref)
+
+
+def _board_penalties(board, logits, mask_row, lo, want):
+    """The masked penalties of a speculative graph on logits (no penalty values): wait for the board's step want, then
+    the masks of board rows mask_row (the graph body of the board tests)."""
+    from seventy.ops import kernels
+
+    rows, width = logits.shape
+    dev = logits.device
+    counts = torch.zeros(1, width + 1, dtype=torch.int32, device=dev)
+    prompt = torch.zeros(1, width + 1, dtype=torch.uint8, device=dev)
+    zeros = torch.zeros(rows, device=dev)
+    slots = torch.zeros(rows, dtype=torch.int32, device=dev)
+    graph = torch.cuda.CUDAGraph()
+
+    def body():
+        board.wait(want)
+        kernels.apply_penalties(logits, counts, prompt, slots, None, 1, lo, zeros, zeros, zeros + 1, None, None,
+                                (board.bits, mask_row))
+
+    side = torch.cuda.Stream(dev)
+    side.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(side):
+        body()
+    torch.cuda.current_stream(dev).wait_stream(side)
+    with torch.cuda.graph(graph):
+        body()
+    return graph
+
+
+def _masked_reference(base, bits, mask_row, lo):
+    from seventy.engine.penalties import reference_penalties
+
+    rows, width = base.shape
+    return reference_penalties(base, torch.zeros(1, width + 1, dtype=torch.int32),
+                               torch.zeros(1, width + 1, dtype=torch.uint8), torch.zeros(rows, dtype=torch.int32),
+                               None, 1, lo, torch.zeros(rows), torch.zeros(rows), torch.ones(rows), None, None,
+                               (torch.from_numpy(bits), mask_row.cpu()))
+
+
+@pytest.mark.gpu
+def test_a_graph_waits_for_the_masks_of_its_step():
+    """The penalties of a captured graph wait for the board's step number: a replay that starts before the host has
+    written its masks does not end until the host posts the step, and it applies the masks written after its start
+    (at the next step too: no stale reads of the board's mapped host memory). Step 0 does not wait."""
+    import time
+
+    from seventy.ops import kernels_available
+
+    if not torch.cuda.is_available() or not kernels_available():
+        pytest.skip("needs a CUDA GPU and the kernel library")
+    dev = torch.device("cuda")
+    g = torch.Generator().manual_seed(6)
+    rows, width, lo = 4, 20000, 4160
+    words = (lo + width + 31) // 32
+    board = constrain.MaskBoard(3, words)
+    base = torch.randn(rows, width, generator=g)
+    logits = base.to(dev)
+    mask_row = torch.tensor([0, -1, 2, 1], dtype=torch.int32, device=dev)
+    want = torch.zeros(1, dtype=torch.long, device=dev)
+    graph = _board_penalties(board, logits, mask_row, lo, want)
+    for step in (1, 2):
+        logits.copy_(base)
+        want.fill_(step)
+        graph.replay()
+        done = torch.cuda.Event()
+        done.record()
+        time.sleep(0.3)
+        assert not done.query()
+        bits = torch.randint(-2**31, 2**31 - 1, (3, words), generator=g, dtype=torch.int64).int().numpy()
+        board.rows[:] = bits
+        board.post(step)
+        done.synchronize()
+        assert torch.equal(logits.cpu(), _masked_reference(base, bits, mask_row, lo))
+    logits.copy_(base)
+    want.fill_(0)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(logits.cpu(), _masked_reference(base, bits, mask_row, lo)) and board.failure() is None
+
+
+@pytest.mark.gpu
+def test_a_graph_that_waits_too_long_for_its_masks_marks_the_board():
+    """A wait past its time limit writes the abort word and lets the stream go on; failure() gives the reason."""
+    from seventy.ops import kernels, kernels_available
+
+    if not torch.cuda.is_available() or not kernels_available():
+        pytest.skip("needs a CUDA GPU and the kernel library")
+    board = constrain.MaskBoard(1, 8)
+    board.post(4)
+    kernels.wait_host_value(board.value, board.abort, torch.tensor([5], device="cuda"), 50_000_000)
+    torch.cuda.synchronize()
+    assert "waited more than" in board.failure()
+
+
+@pytest.mark.gpu
+def test_every_rank_reads_the_masks_that_rank_0_posts(monkeypatch):
+    """Two ranks (processes; the second GPU when there is one): rank 1's graph starts and waits; rank 0 then writes
+    the masks into the shared board and posts the step; rank 1 applies exactly those masks to its vocabulary shard."""
+    import itertools
+    import multiprocessing as mp
+    import time
+
+    from torch.distributed import TCPStore
+
+    from seventy.engine import distributed
+    from seventy.ops import kernels_available
+    from seventy.parallel import Parallel
+
+    if not torch.cuda.is_available() or not kernels_available():
+        pytest.skip("needs a CUDA GPU and the kernel library")
+    rows, width, lo = 4, 20000, 4160
+    words = (lo + width + 31) // 32
+    g = torch.Generator().manual_seed(8)
+    base = torch.randn(rows, width, generator=g)
+    mask_row = torch.tensor([1, 0, -1, 2], dtype=torch.int32)
+    store = TCPStore("127.0.0.1", 0, 2, is_master=True, wait_for_workers=False)
+    monkeypatch.setattr(distributed, "_store", store)
+    monkeypatch.setattr(distributed, "_keys", itertools.count())
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    p = ctx.Process(target=_rank1_masks, args=(store.port, torch.cuda.device_count() - 1, child, base, mask_row, lo,
+                                               words))
+    p.start()
+    try:
+        board = constrain.MaskBoard(3, words, Parallel(rank=0, size=2))
+        assert parent.poll(120) and parent.recv() == "started"
+        time.sleep(0.3)
+        assert parent.poll(0) is False
+        bits = torch.randint(-2**31, 2**31 - 1, (3, words), generator=g, dtype=torch.int64).int().numpy()
+        board.rows[:] = bits
+        board.post(1)
+        assert parent.poll(120)
+        got = parent.recv()
+        assert torch.equal(got, _masked_reference(base, bits, mask_row, lo))
+    finally:
+        p.join(120)
+    assert p.exitcode == 0
+
+
+def _rank1_masks(port, device, conn, base, mask_row, lo, words):
+    """Rank 1 of test_every_rank_reads_the_masks_that_rank_0_posts."""
+    import itertools
+
+    from torch.distributed import TCPStore
+
+    from seventy.engine import distributed
+    from seventy.parallel import Parallel
+
+    torch.cuda.set_device(device)
+    dev = torch.device("cuda", device)
+    distributed._store = TCPStore("127.0.0.1", port, 2, is_master=False)
+    distributed._keys = itertools.count()
+    board = constrain.MaskBoard(3, words, Parallel(rank=1, size=2))
+    logits = base.to(dev)
+    want = torch.zeros(1, dtype=torch.long, device=dev)
+    graph = _board_penalties(board, logits, mask_row.to(dev), lo, want)
+    logits.copy_(base)
+    want.fill_(1)
+    graph.replay()
+    conn.send("started")
+    torch.cuda.synchronize(dev)
+    conn.send(logits.cpu())

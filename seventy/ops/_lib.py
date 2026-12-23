@@ -97,6 +97,7 @@ SIGNATURES = {
                                      _P, _P, _I32, _P, _P, _P, _I64, _P, _P]),
     "seventy_apply_token_mask": (_I32, [_P, _I64, _I32, _I32, _P, _I64, _P, _P]),
     "seventy_apply_token_mask_staged": (_I32, [_P, _I64, _I32, _I32, _P, _P, _I32, _I64, _P, _P]),
+    "seventy_wait_host_value": (_I32, [_P, _P, _P, _I64, _P]),
     "seventy_ar_buffer_bytes": (_I64, [_I32, _I64]),
     "seventy_ar_alloc": (_I32, [_I32, _I64, ctypes.POINTER(ctypes.c_void_p), _P]),
     "seventy_ar_open": (_I32, [_P, ctypes.POINTER(ctypes.c_void_p)]),
