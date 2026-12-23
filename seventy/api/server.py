@@ -439,7 +439,6 @@ def create_app(config: ServerConfig) -> FastAPI:
 
     close, think_end = chat_setup.closing
     eos_ids = set(getattr(model_cfg.text, "eos_token_ids", ()) or ())
-    bos = getattr(tokenizer, "bos_id", None)
     special_before, special_after = special_tokens(tokenizer, model_path)
 
     def text_prompt(text: str, add_special_tokens: bool = True) -> list[int]:
