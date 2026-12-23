@@ -207,7 +207,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     if not getattr(config, "vision", True):
         need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
     elif getattr(config, "vision_precision", "fp16") == "fp32":
-        need += memory.vision_fp32_growth(config.model, families.of(cfg).vision_prefixes)
+        fam = families.of(cfg)
+        need += memory.vision_fp32_growth(config.model, fam.vision_prefixes, len(devices), fam.vision_whole)
     if offload > 0:
         table = memory.host_table_bytes(config.model)
         streams = getattr(config, "max_num_seqs", None) or memory.AUTO_STREAMS

@@ -382,6 +382,9 @@ class Family:
     vision_precisions: tuple[str, ...] = ("fp16",)
     """The precisions of the family's vision tower (--vision-precision): fp16 (FP16 GEMM inputs, FP32 sums), and fp32
     for a tower with an FP32 path (vision_fp32_activation and memory.vision_fp32_growth count its memory)."""
+    vision_whole: tuple[str, ...] = ()
+    """The name starts of the vision tower's tensors that every GPU holds whole (not split over the GPUs), in the
+    family's checkpoints and in its GGUF projector files (memory.vision_fp32_growth)."""
 
     def vision_fp32_activation(self, cfg, pixels: int, tp: int = 1) -> int:
         """The activation memory that the FP32 vision tower adds to the FP16 tower's peak for an image of pixels, on

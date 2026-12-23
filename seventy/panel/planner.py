@@ -366,7 +366,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
                                                 memory.head_in_fp16(cfg, s.model, s.dense_q8))
         if vision_fp32(s) and cfg.vision is not None:
-            weights += memory.vision_fp32_growth(s.model, families.of(cfg).vision_prefixes) // tp
+            fam = families.of(cfg)
+            weights += memory.vision_fp32_growth(s.model, fam.vision_prefixes, tp, fam.vision_whole) // tp
         weights += memory.loop_adapter_bytes(cfg)
         overhead = overhead_guess(cfg, tp, bool(s.draft_model), max_len) + held
         graphs = None
