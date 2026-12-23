@@ -146,6 +146,112 @@ def test_kernel_window_and_forced_tokens_match_the_reference(rows_per_seq):
         assert not torch.isinf(got[5 * rows_per_seq + 1]).any()
 
 
+def _bias_ban_case(rows_per_seq: int, lo: int, width: int, seed: int):
+    """Sequences of a verify block on a vocabulary shard [lo, lo + width): penalties with a logit bias (inside and
+    outside the shard, -inf, a token twice) and min_tokens; no penalties with a bias; a forced token that min_tokens
+    bans; no bias and no min_tokens. Returns (inputs of reference_penalties, host rows per sequence) where a host row
+    is (SamplingParams, prompt, output before row j for each j)."""
+    g = torch.Generator().manual_seed(seed)
+    eos = lo + 3
+    params = [
+        SamplingParams(presence_penalty=1.5, frequency_penalty=0.3, repetition_penalty=1.2, min_tokens=7,
+                       logit_bias=((lo + 20, 2.5), (lo - 4, 1.0), (lo + 30, float("-inf")), (lo + 20, 0.75),
+                                   (lo + width - 1, -3.0)), stop_token_ids=(lo + 40, lo + width + 2)),
+        SamplingParams(logit_bias=((lo + width // 2, 3.0), (lo + 1, float("-inf")))),
+        SamplingParams(thinking_budget=4, thinking_close=(eos, lo + 50), think_end=lo + 99, min_tokens=6),
+        SamplingParams(presence_penalty=0.5),
+    ]
+    outputs = [[lo + 5, lo + 20, lo + 7, lo + 5, lo + 9], [lo + 2], [lo + 11, lo + 12, lo + 13], [lo + 8, lo + 8]]
+    prompts = [[lo + 20, lo + 60], [lo + 2], [lo + 61], [lo + 9]]
+    seqs = len(params)
+    tokens = torch.randint(lo + 100, lo + width, (seqs, rows_per_seq), generator=g)
+    for b in range(seqs):
+        tokens[b, 0] = outputs[b][-1]
+    slots_n = seqs + 1
+    counts = torch.zeros(slots_n, width + 1, dtype=torch.int32)
+    prompt = torch.zeros(slots_n, width + 1, dtype=torch.uint8)
+    slots = torch.tensor([3, 0, 4, 1], dtype=torch.int32)
+    for b in range(seqs):
+        for t in outputs[b]:
+            if 0 <= t - lo < width:
+                counts[slots[b], t - lo] += 1
+        for t in prompts[b]:
+            if 0 <= t - lo < width:
+                prompt[slots[b], t - lo] = 1
+    presence = torch.tensor([p.presence_penalty for p in params])
+    frequency = torch.tensor([p.frequency_penalty for p in params])
+    repetition = torch.tensor([p.repetition_penalty for p in params])
+    off = torch.full((seqs,), NO_FORCE, dtype=torch.int32)
+    close = torch.full((seqs, 32), -1, dtype=torch.long)
+    close_len = torch.zeros(seqs, dtype=torch.int32)
+    think_end = torch.full((seqs,), -1, dtype=torch.long)
+    off[2], close_len[2], think_end[2] = 1, 2, lo + 99
+    close[2, :2] = torch.tensor([eos, lo + 50])
+    bias_tok = torch.full((seqs, 32), -1, dtype=torch.long)
+    bias_val = torch.zeros(seqs, 32)
+    ban = torch.full((seqs, 32), -1, dtype=torch.long)
+    ban_rows = torch.zeros(seqs, dtype=torch.int32)
+    for b, p in enumerate(params):
+        for i, (t, v) in enumerate(p.logit_bias):
+            bias_tok[b, i], bias_val[b, i] = t, v
+        early = max(0, p.min_tokens - len(outputs[b]))
+        stops = [eos, *p.stop_token_ids]
+        ban[b, : len(stops)] = torch.tensor(stops)
+        ban_rows[b] = min(early, rows_per_seq)
+    hosts = [(params[b], prompts[b], [outputs[b] + tokens[b, 1 : j + 1].tolist() for j in range(rows_per_seq)])
+             for b in range(seqs)]
+    args = (counts, prompt, slots, tokens, rows_per_seq, lo, presence, frequency, repetition, None,
+            (off, close, close_len, think_end))
+    return args, (bias_tok, bias_val), (ban, ban_rows), hosts, eos
+
+
+@pytest.mark.parametrize("rows_per_seq", [1, 4])
+def test_reference_bias_and_min_tokens_match_the_host_path(rows_per_seq):
+    """The logit bias (slot order, -inf, a token twice, tokens of other shards) goes before the penalties, a forced
+    token takes no bias, and min_tokens bans the end and stop tokens after everything else on the rows whose output is
+    still short: the reference gives the host path's logits (sampling._apply_penalties, then ban_early_stops) on the
+    shard, row by row."""
+    from seventy.engine.sampling import ban_early_stops
+
+    lo, width, vocab = 100, 300, 500
+    args, bias, ban, hosts, eos = _bias_ban_case(rows_per_seq, lo, width, 3)
+    logits = torch.randn(len(hosts) * rows_per_seq, vocab, generator=torch.Generator().manual_seed(4)) * 4
+    ref = reference_penalties(logits[:, lo : lo + width], *args, bias=bias, ban=ban)
+    for b, (params, prompt, outputs) in enumerate(hosts):
+        for j, output in enumerate(outputs):
+            row = RowState(params, prompt, output, None)
+            host = ban_early_stops(_apply_penalties(logits[b * rows_per_seq + j].clone(), row), row, (eos,))
+            torch.testing.assert_close(ref[b * rows_per_seq + j], host[lo : lo + width], rtol=0, atol=1e-6)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("rows_per_seq", [1, 4, 16])
+def test_kernel_bias_and_min_tokens_match_the_reference(rows_per_seq):
+    """The kernel's bias slots and min_tokens bans on a shard of three chunks (csrc/penalties.cu), with penalties,
+    without them (the kernel's short path), with a forced token and with a grammar mask."""
+    from seventy.engine.constrain import unpack  # noqa: F401
+    from seventy.ops import kernels
+
+    dev = torch.device("cuda")
+    lo, width = 37000, 20000
+    args, bias, ban, hosts, _ = _bias_ban_case(rows_per_seq, lo, width, 5 + rows_per_seq)
+    rows = len(hosts) * rows_per_seq
+    logits = torch.randn(rows, width, generator=torch.Generator().manual_seed(6)) * 5
+    words = (lo + width + 31) // 32
+    bits = torch.randint(-2**31, 2**31 - 1, (2, words), dtype=torch.int32, generator=torch.Generator().manual_seed(7))
+    mask_row = torch.full((rows,), -1, dtype=torch.int32)
+    mask_row[rows_per_seq : 2 * rows_per_seq] = 1
+    mask_row[0] = 0
+    ref = reference_penalties(logits, *args, mask=(bits, mask_row), bias=bias, ban=ban)
+    got = logits.to(dev)
+    counts, prompt, slots, tokens, per, vlo, presence, frequency, repetition, leaving, force = args
+    kernels.apply_penalties(got, counts.to(dev), prompt.to(dev), slots.to(dev), tokens.to(dev), per, vlo,
+                            presence.to(dev), frequency.to(dev), repetition.to(dev), None,
+                            tuple(t.to(dev) for t in force), (bits.to(dev), mask_row.to(dev)),
+                            tuple(t.to(dev) for t in bias), tuple(t.to(dev) for t in ban))
+    torch.testing.assert_close(got.cpu(), ref, rtol=1e-6, atol=1e-5)
+
+
 @pytest.mark.gpu
 def test_slot_counts_drop_the_tokens_that_leave_the_window():
     dev = torch.device("cuda")

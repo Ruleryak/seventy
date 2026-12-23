@@ -78,7 +78,7 @@ import torch
 from ..model.mtp import STEP_ROWS_KERNEL
 from .cache import ModelCache
 from .noise import draft_noise
-from .penalties import CLOSE_MAX, NO_FORCE
+from .penalties import BAN_SLOTS, BIAS_SLOTS, CLOSE_MAX, NO_FORCE
 from .sampling import host_only
 from .spec import (FULL_VOCAB, KMAX, STOP_SLOTS, FullVocab, cut_at_stops, device_accept_top, full_vocab_row,
                    full_vocab_step, graph_logprobs)
@@ -238,6 +238,8 @@ class SpecGraphs:
             ("mask_row", (b * v,), torch.int32, -1), ("mask_step", (1,), torch.long, 0),
             ("keys", (b, 3), torch.long, 0),
             ("logprobs", (b,), torch.int32, 0),
+            ("bias_tok", (b, BIAS_SLOTS), torch.long, -1), ("bias_val", (b, BIAS_SLOTS), torch.float32, 0.0),
+            ("ban", (b, BAN_SLOTS), torch.long, -1), ("ban_rows", (b,), torch.int32, 0),
         ]
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
@@ -294,7 +296,7 @@ class SpecGraphs:
         self.model.penalty_ctx = self.penalties.context(
             x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],
             (x["force_off"], x["close"], x["close_len"], x["think_end"]), (self.board.bits, x["mask_row"]),
-            (self.board, x["mask_step"]))
+            (self.board, x["mask_step"]), (x["bias_tok"], x["bias_val"]), (x["ban"], x["ban_rows"]))
         full = None
         if wide:
             keys = x["keys"]
@@ -534,10 +536,11 @@ class SpecGraphs:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
         top_k, top_p, min_p, q, cand, u_accept, u_residual, u_gumbel (the uniform draws of the drafter's Gumbel noise,
         which the graph transforms), keys ((1, key, position of the next token) for keyed rows, seventy.engine.noise;
-        then no uniform draws), stop (up to STOP_SLOTS ids), limit (most new
-        tokens), presence, frequency, repetition, leaving (the tokens that leave the penalty window, one per row),
-        force_off, close, think_end (forced tokens of the thinking budget), logprobs (true: the step gives the
-        sequence's logprobs)} (host values), table_key (sequence id, blocks epoch) to send only appended blocks,
+        then no uniform draws), stop (up to STOP_SLOTS ids), limit (most new tokens), presence, frequency, repetition,
+        leaving (the tokens that leave the penalty window, one per row), force_off, close, think_end (forced tokens of
+        the thinking budget), logprobs (true: the step gives the sequence's logprobs), bias (logit bias (token, value)
+        pairs, up to BIAS_SLOTS), ban and ban_rows (min_tokens: the end and stop tokens, up to BAN_SLOTS, and the rows
+        that may not take them)} (host values), table_key (sequence id, blocks epoch) to send only appended blocks,
         rebuild ((prompt or None, output) to set the slot's penalty counts before the step), and mask_base (the board
         row of the sequence's first row: its row j takes the grammar mask of board row mask_base + j;
         seventy.engine.constrain.MaskBoard).
@@ -591,6 +594,13 @@ class SpecGraphs:
                     views[key][i] = val[: views[key].shape[1]]
             if r.get("mask_base") is not None:
                 views["mask_row"][i * v : (i + 1) * v] = np.arange(r["mask_base"], r["mask_base"] + v)
+            bias = r.get("bias")
+            if bias:
+                views["bias_tok"][i, : len(bias)] = [t for t, _ in bias]
+                views["bias_val"][i, : len(bias)] = [val for _, val in bias]
+            if r.get("ban_rows"):
+                views["ban"][i, : len(r["ban"])] = r["ban"]
+                views["ban_rows"][i] = min(r["ban_rows"], v)
         views["mask_step"][0] = mask_step
         rebuilds = [(r["slot"], *r["rebuild"]) for r in rows if r.get("rebuild") is not None]
         return (b, option), len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
@@ -695,14 +705,14 @@ def eligible(params, top_k_max: int = KMAX) -> bool:
 
 def not_eligible(params, top_k_max: int = KMAX) -> str | None:
     """Why a request's sampling does not fit the graph's device acceptance ("host_only": a request whose sampling
-    takes the host path in every step, sampling.host_only; "logprobs" with SEVENTY_SPEC_FULL_VOCAB=0, "logit_bias" or
-    "sampling": a top_k above top_k_max, or top_k 0 with SEVENTY_SPEC_FULL_VOCAB=0), or None when it fits (eligible).
-    Prompt logprobs come from the prompt steps and do not concern the decode steps."""
+    takes the host path in every step, sampling.host_only; "logprobs" with SEVENTY_SPEC_FULL_VOCAB=0, "logit_bias":
+    more than BIAS_SLOTS entries, or "sampling": a top_k above top_k_max, or top_k 0 with SEVENTY_SPEC_FULL_VOCAB=0),
+    or None when it fits (eligible). Prompt logprobs come from the prompt steps and do not concern the decode steps."""
     if host_only(params):
         return "host_only"
     if params.logprobs is not None and not FULL_VOCAB:
         return "logprobs"
-    if params.logit_bias:
+    if len(params.logit_bias) > BIAS_SLOTS:
         return "logit_bias"
     if params.temperature == 0:
         return None

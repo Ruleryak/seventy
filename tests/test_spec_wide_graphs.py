@@ -286,6 +286,30 @@ def test_graph_logprobs_over_vocabulary_shards_equal_the_whole_vocabulary(size):
             assert torch.allclose(out["lp_top"][i], torch.tensor([v for _, v in h.top]), atol=1e-5), (r, i)
 
 
+@pytest.mark.parametrize("option", [PLAIN, BLOCK])
+def test_bias_and_min_tokens_reach_the_penalties_of_the_step(monkeypatch, option):
+    """pack puts each sequence's logit bias pairs (also -inf), the min_tokens ban list and the rows that may not take
+    those tokens into the step inputs (padding -1 and 0; the rows at most the step's rows), and the step gives them to
+    the penalties (penalties.context: bias, then ban)."""
+    g = _graphs(monkeypatch, 0)
+    seen = {}
+
+    class Capture(Penalties):
+        def context(self, *args, **kwargs):
+            seen["args"] = args
+            return None
+
+    g.penalties = Capture()
+    rows = _rows(0, (20, 1), (0.8, 0.0))
+    rows[0]["bias"] = ((5, 2.5), (9, float("-inf")), (5, 0.5))
+    rows[1]["ban"], rows[1]["ban_rows"] = [2, 40], 7
+    g.run_packed(*g.pack(rows, option))
+    (bias_tok, bias_val), (ban, ban_rows) = seen["args"][-2:]
+    assert bias_tok[0, :4].tolist() == [5, 9, 5, -1] and bias_val[0, :3].tolist() == [2.5, float("-inf"), 0.5]
+    assert (bias_tok[1] == -1).all() and (ban[0] == -1).all() and ban[1, :3].tolist() == [2, 40, -1]
+    assert ban_rows.tolist() == [0, 1 if option == PLAIN else BLOCK]
+
+
 def test_one_gpu_keeps_one_graph_per_key(monkeypatch):
     """capture makes both graphs of each (bucket, option) on tensor parallel ranks, only the whole-vocabulary one on
     one GPU (the graph without the work was not faster there and cost driver memory), and only the one without the
