@@ -385,18 +385,24 @@ class Family:
         return VisionTower(cfg.vision, ckpt, device, par=par, prefix="model.visual.")
 
     def vision_probes(self, cfg, model_path, max_image_pixels: int | None) -> tuple[list, int]:
-        """(the resized images that measure the vision tower's peak memory, the pixels of the largest image the
-        server takes). With one image, the engine takes its peak; with two, it extrapolates the peak linearly in the
-        pixels (Engine._vision_peak). Default: Qwen images of 48 and 64 merged patches a side, and the largest area
-        of the checkpoint's preprocessor_config.json or max_image_pixels."""
+        """([the resized image that measures the vision tower's peak memory], the pixels of the largest image the
+        server takes): the engine takes the image's peak (Engine._vision_peak), scaled to the largest image when the
+        probe has a few pixels less. Default: the Qwen image of the most merged patches (factor x factor pixels each)
+        that the largest area of the checkpoint's preprocessor_config.json or max_image_pixels holds, as rows x
+        columns of patches with the largest product (4,096 x 4,096 pixels: 128 x 128 patches of 32 pixels)."""
+        import math
+
         import numpy as np
 
         from .. import multimodal
 
         settings = multimodal.ImageSettings.from_model(model_path)
-        largest = max(max_image_pixels or settings.max_pixels, settings.factor ** 2)
         side = settings.factor
-        return [np.zeros((n * side, n * side, 3), dtype=np.uint8) for n in (48, 64)], largest
+        largest = max(max_image_pixels or settings.max_pixels, side ** 2)
+        patches = largest // side ** 2
+        rows = max(range(max(1, math.isqrt(patches) // 2), math.isqrt(patches) + 1),
+                   key=lambda r: (r * (patches // r), r))
+        return [np.zeros((rows * side, patches // rows * side, 3), dtype=np.uint8)], largest
 
     def drafter_layers(self, cfg) -> tuple[int, int]:
         """(the layer count that a DFlash2 or DSpark drafter for the model names in num_target_layers, the highest

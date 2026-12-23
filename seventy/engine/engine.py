@@ -89,6 +89,22 @@ def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs
     return sizes
 
 
+PROFILE_TOKEN = 1000
+"""The first token id of the profile prompts (a plain token of every family's vocabulary: the special tokens of the
+tokenizers that seventy reads come before it or near the end of the vocabulary)."""
+
+
+def profile_tokens(n: int, index: int, vocab: int, spread: bool) -> list[int]:
+    """The token ids of profile prompt index of n tokens: PROFILE_TOKEN repeated, or (spread) a fixed sequence of
+    plain tokens from PROFILE_TOKEN (a quarter of a smaller vocabulary) up to the lower half of the vocabulary (at
+    most 100,000), each prompt its own, whose rows a mixture of experts routes to many experts."""
+    if not spread:
+        return [min(PROFILE_TOKEN, vocab - 1)] * n
+    low = min(PROFILE_TOKEN, vocab // 4)
+    span = max(1, min(100_000, vocab // 2) - low)
+    return [low + (j * 40_503 + index * 7_919) % span for j in range(n)]
+
+
 def display_name(path: str | Path) -> str:
     """owner/name for a Hugging Face cache snapshot folder, else the folder name."""
     for part in Path(path).parts:
@@ -433,9 +449,11 @@ class Engine:
     def _measure_reserve(self) -> tuple[int, dict]:
         """The memory each GPU keeps free for activations and CUDA graphs, measured as vLLM does with a profile
         run: on a small cache, one prompt step of the whole prefill budget through the real step (prompt_logprobs
-        rows with logits for every token, the drafter), and the vision tower on two image sizes, extrapolated to the
-        largest image the server takes (its activations grow with the pixels). The CUDA graphs of the configured
-        buckets are captured once to measure them. Reserve = the larger of the vision peak and the image embeddings
+        rows with logits for every token, the drafter), twice: once with one token repeated (a mixture of experts
+        routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
+        with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
+        the larger peak counts; and the vision tower on the largest image the server takes (_vision_peak). The CUDA
+        graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak and the image embeddings
         plus the prompt step, plus the graphs, plus a margin of a tenth (at least 512 MiB) for the allocator: after
         a few prompts, 400 MiB of free memory can be in pieces too small for one prompt step's tensors."""
         from .sampling import SamplingParams
@@ -450,51 +468,49 @@ class Engine:
         try:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
             vision, embeddings = self._vision_peak() if self.vision else (0, 0)
-            token = min(1000, self.model_config.text.vocab_size - 1)
-            self._peak_reset()
-            for i, n in enumerate(sizes):
-                self.add_request([token] * n, SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
-                                                             prompt_logprobs=None if i else 1))
-            while self.has_work():
-                self.step()
+            peaks = []
+            for spread in (False, True):
+                self._peak_reset()
+                for i, n in enumerate(sizes):
+                    self.add_request(profile_tokens(n, i, self.model_config.text.vocab_size, spread),
+                                     SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True,
+                                                    prompt_logprobs=None if i else 1))
+                while self.has_work():
+                    self.step()
+                peaks.append(self._peak())
         except torch.OutOfMemoryError:
             offload = getattr(config, "expert_offload", 0.0) < 0.95 and memory.can_offload(self.model_config,
                                                                                          config.model)
             raise RuntimeError(memory.activation_shortage(total - free, total, config.prefill_budget,
                                                           self.drafter is not None, offload, self.vision)) from None
-        prompt = self._peak()
+        prompt = max(peaks)
         self._teardown()
         activations = max(vision, embeddings + prompt)
-        margin = max(512 << 20, activations // 10)
+        margin = max(memory.RESERVE_MARGIN, activations // 10)
         reserve = activations + graphs + margin
         gib = lambda b: f"{b / 2**30:.2f}"
-        _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB, largest image "
-                         f"{gib(vision)} GiB, CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
+        _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB (one token "
+                         f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
+                         f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
                          "margin": margin}
 
     def _vision_peak(self) -> tuple[int, int]:
-        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), from the
-        family's probe images (Family.vision_probes). One image: its peak. Two (for Qwen, 48 and 64 merged patches a
-        side, about 2.4 and 4.2 megapixels: below that, the fixed memory of the tower's row chunks bends the line;
-        above, the peak grows with the pixels): the line through both, at the largest image. A limit below the
-        smaller image keeps its peak."""
+        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), measured
+        on the family's probe image (Family.vision_probes: the largest image, or one with a few pixels less, whose
+        figures scale to the largest image's pixels)."""
         images, largest = families.of(self.model_config).vision_probes(self.model_config, self.config.model,
                                                                          self.config.max_image_pixels)
-        points = []
+        peak = kept = 0
         for pixels in images:
             self._peak_reset()
             self.runner.encode("profile", pixels)
-            kept = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
-            points.append((pixels.shape[-3] * pixels.shape[-2], self._peak(), kept))
+            area = pixels.shape[-3] * pixels.shape[-2]
+            scale = max(1.0, largest / area)
+            size = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
+            peak, kept = max(peak, int(self._peak() * scale)), max(kept, int(size * scale))
             self.runner.release(["profile"])
-        if len(points) == 1:
-            return points[0][1], points[0][2]
-        (x1, y1, k1), (x2, y2, k2) = points
-        slope = max(0.0, (y2 - y1) / (x2 - x1))
-        peak = int(y1 + slope * max(0, largest - x1))
-        embeddings = int(max(k1, k2 * largest / x2))
-        return peak, embeddings
+        return peak, kept
 
     def _watch_workers(self) -> None:
         """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever: end the process instead,

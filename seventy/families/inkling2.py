@@ -601,9 +601,9 @@ class Inkling2Family(Family):
         return InklingVisionTower(cfg.vision, ckpt, device, par=par, prefix=PREFIX)
 
     def vision_probes(self, cfg, model_path, max_image_pixels):
-        """Square images of 48 and 64 tokens a side (1920 and 2560 pixels; the tower's memory grows linearly with
-        the pixels above them), or the largest image alone when it is smaller; and the padded area of the largest
-        image the server takes (seventy.multimodal.InklingSettings: 4096 pixels a side, or max_image_pixels)."""
+        """The largest image the server takes (seventy.multimodal.InklingSettings.largest: whole tiles with the most
+        tokens or a few more, 4,096 pixels a side or max_image_pixels), whose peak the engine takes as is, and its
+        padded area."""
         import numpy as np
 
         from .. import multimodal
@@ -611,12 +611,8 @@ class Inkling2Family(Family):
         v = cfg.vision
         tile = v.patch_size * v.spatial_merge_size
         settings = multimodal.InklingSettings(tile, v.max_image_size, max_image_pixels)
-        largest = settings.max_tokens() * tile * tile
-        sides = [n * tile for n in (48, 64)]
-        if largest <= sides[0] ** 2:
-            width, height = settings.largest()
-            return [np.zeros((height, width, 3), dtype=np.uint8)], largest
-        return [np.zeros((s, s, 3), dtype=np.uint8) for s in sides], largest
+        width, height = settings.largest()
+        return [np.zeros((height, width, 3), dtype=np.uint8)], width * height
 
     def panel_details(self, cfg) -> dict:
         """The loop core, the attention window, the DSpark drafter and the reasoning efforts of the chat

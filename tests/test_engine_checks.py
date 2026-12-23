@@ -501,3 +501,39 @@ def test_out_of_memory_while_loading_says_does_not_fit(monkeypatch):
     assert str(e.value) == ("the model and the drafter do not fit on 1 GPU: loading the drafter ran out of GPU memory "
                             "with 30.1 GiB of the GPU's 31.7 GiB in use; use more GPUs (--gpus), a part of the experts "
                             "in host memory (--expert-offload) or no drafter")
+
+
+def test_the_profile_runs_one_repeated_token_and_tokens_that_spread_over_the_experts():
+    """The reserve's profile step runs twice (Engine._measure_reserve): once with one token repeated, once with
+    engine.profile_tokens spread, plain tokens of the lower half of the vocabulary (at most 100,000), each profile
+    prompt with tokens of its own, so that a mixture of experts routes the rows to many experts; the larger peak
+    counts. A small vocabulary keeps the tokens in its lower half too."""
+    from seventy.engine.engine import PROFILE_TOKEN, profile_tokens
+
+    assert profile_tokens(5, 0, 151_936, False) == [PROFILE_TOKEN] * 5
+    first, second = profile_tokens(8192, 0, 248_320, True), profile_tokens(8192, 1, 248_320, True)
+    assert min(first) >= PROFILE_TOKEN and max(first) < 100_000 and len(set(first)) == 8192 and first != second
+    small = profile_tokens(4096, 0, 32_000, True)
+    assert min(small) >= PROFILE_TOKEN and max(small) < 16_000
+    tiny = profile_tokens(64, 0, 256, True)
+    assert min(tiny) >= 64 and max(tiny) < 128
+
+
+def test_the_qwen_vision_probe_is_the_largest_image(tmp_path):
+    """Family.vision_probes (the Qwen towers): one image with the most merged patches that the largest area holds,
+    whose peak the engine scales to that area (Engine._vision_peak): 4,096 x 4,096 pixels (128 x 128 patches of 32
+    pixels) for 16,777,216 pixels; 2,800 x 2,800 for 7,840,000 pixels of 28-pixel patches."""
+    import json
+
+    from seventy import families
+
+    qwen = families.named("qwen")
+    probes, largest = qwen.vision_probes(None, tmp_path, None)
+    assert largest == 16_777_216 and [p.shape for p in probes] == [(4096, 4096, 3)]
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps({"patch_size": 14, "merge_size": 2,
+                                                                  "max_pixels": 7_840_000}))
+    probes, largest = qwen.vision_probes(None, tmp_path, None)
+    assert largest == 7_840_000 and [p.shape for p in probes] == [(2800, 2800, 3)]
+    probes, largest = qwen.vision_probes(None, tmp_path, 1_000_000)
+    rows, cols = probes[0].shape[0] // 28, probes[0].shape[1] // 28
+    assert largest == 1_000_000 and rows * cols == 1_000_000 // 784
