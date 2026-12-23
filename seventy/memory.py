@@ -1186,7 +1186,8 @@ class CpuExpertLayers(NamedTuple):
     """The GGUF expert types (sorted) of the blocks that stay on the GPU path."""
     pool: frozenset[int] = frozenset()
     """The blocks of cpu with a GPU expert pool (families.Family.cpu_expert_pool, CPU_POOL_TYPES, CPU_EXPERT_POOL not
-    "off"; with the model's config only)."""
+    "off" or 0; with the model's config only). A layer whose GPU share is empty (--expert-offload 1) has no pool
+    slots either way."""
 
 
 CPU_POOL_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "MXFP4", "Q2_K", "Q3_K",
@@ -1243,7 +1244,7 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
     cpu = frozenset(b for b, k in kinds.items() if cpu_expert_types_ok(*k))
     refused = sorted({k for b, ks in kinds.items() if b not in cpu for k in ks if k not in CPU_EXPERT_TYPES})
     pool = frozenset()
-    if cfg is not None and CPU_EXPERT_POOL != "off":
+    if cfg is not None and cpu_expert_pool(1):
         from . import families
 
         if families.of(cfg).cpu_expert_pool:

@@ -247,8 +247,9 @@ your settings.
 ```
 
 A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memory and the CPU computing them
-(`--expert-offload 1 --expert-compute cpu`; 7.4 GB of the GPU in use with `--gpu-memory-utilization 0.3`). See
-[docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory).
+(`--expert-offload 1 --expert-compute cpu`; 7.4 GB of the GPU in use with `--gpu-memory-utilization 0.3`). The CPU
+also computes the experts in host memory of the other mixture-of-experts models that the option lists, on one or
+more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory).
 
 ## Tune the engine
 
@@ -261,7 +262,7 @@ A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memo
 | `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
 | `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
-| `--expert-compute` | `gpu` | With `--expert-offload` above 0: `cpu` makes the CPU compute the experts in host memory in decoding steps; the GPU does not copy them over PCIe. Only GGUF builds of Mistral 5 Nano on one GPU, and a CPU with AVX2, FMA, F16C and BMI2. Mistral 5 Nano UD-IQ2_XXS with all experts in host memory on one V100: 30.3 to 31.3 tokens per second instead of 15.2 to 15.4. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory). |
+| `--expert-compute` | `gpu` | With `--expert-offload` above 0: `cpu` makes the CPU compute the experts in host memory in decoding steps; the GPU does not copy them over PCIe. GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 Mini, NVFP4 checkpoints of the Qwen models and of Inkling 2 Mini, and Mistral's checkpoint of Mistral 5 Nano, on one or more GPUs, and a CPU with AVX2, FMA, F16C and BMI2. With part of Nano's GGUF experts on the GPU, they are a cache of the experts that the last tokens used (`SEVENTY_CPU_EXPERT_POOL`). Mistral 5 Nano UD-IQ2_XXS with all experts in host memory on one V100: 30.3 to 31.3 tokens per second instead of 15.2 to 15.4. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory). |
 | `--expert-profile` | the model's built-in profile | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
 | `--activation-reserve` | measured at start | GPU memory (GiB) kept free for activations and CUDA graphs. The log shows the measured value (`keeping ... GiB free on each GPU`). A smaller `--prefill-budget` or `--max-image-pixels`, or `--no-vision`, makes it smaller. |

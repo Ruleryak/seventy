@@ -188,11 +188,12 @@ engine is stopped.
   With `--dense-q8`, the probe measures the weights in a run of its own (a measured start's numbers stay apart), so the
   plan shows the smaller weights and the larger KV cache. The switch CPU computes the host experts
   (`expert_compute`, `--expert-compute cpu`) follows Experts in host memory and is always shown. It is enabled only
-  when the model check gives `cpu_experts` (`memory.can_cpu_experts`: a GGUF build or NVFP4 checkpoint of a model
-  with `Family.cpu_experts_model`), the inventory gives
-  `cpu_experts` (the CPU has `memory.CPU_EXPERT_FLAGS`), one GPU is selected and a share of the experts is in host
-  memory; else it is disabled with the reason and the page sends `gpu`. The plan refuses the other cases
-  (`planner.cpu_experts_problems`), counts no host copies for GPU slots and keeps a measured profile of its own. The
+  when the model check gives `cpu_experts` (`memory.can_cpu_experts`: a GGUF build, NVFP4 or MXFP4 checkpoint of a
+  model with `Family.cpu_experts_model`), the inventory gives `cpu_experts` (the CPU has `memory.CPU_EXPERT_FLAGS`)
+  and a share of the experts is in host memory, with any number of GPUs; else it is disabled with the reason and the
+  page sends `gpu`. The plan refuses the other cases (`planner.cpu_experts_problems`), counts no host copies for GPU
+  slots (but all experts of the layers with a GPU expert pool, `CpuExpertLayers.pool`) and keeps a measured profile
+  of its own. The
   plan also gives `cache_entries`, the prefix-cache entries that the engine will use (`memory.prefix_entries`), and
   warns when none fit.
 - Model scan: the scan reads every folder whose configuration a family reads (`config.json`, or Mistral's
@@ -522,10 +523,11 @@ The planner and the engine use one memory model. Per GPU:
   node. The experts are page-locked with `cudaHostRegister` on ordinary memory (`seventy/pinned.py`), because
   PyTorch's pinned allocator rounds each allocation up to a power of two. The built-in profiles (Flash-Next, the
   Flash-Next Coder, Inkling 2 Mini) are in `seventy/profiles/`.
-- CPU experts (`--expert-compute cpu`, one GPU; `seventy/ops/cpu_experts.py`, `csrc/cpu/`): the experts in host
+- CPU experts (`--expert-compute cpu`; `seventy/ops/cpu_experts.py`, `csrc/cpu/`): the experts in host
   memory are in one page-locked store, in the form that the exact GPU kernels read: GGUF rows, the GPU's 32-row tiles
   (Q4_K, Q5_K, Q6_K) and planes (Q8_0, IQ4_NL, Q2_0), and NVFP4 GEMM tiles (codes, E4M3 scales, and the row factors
-  alpha / 2^7 in the library). The GPU's pointer tables lead into the store and `PrefillStage` copies from it, so
+  alpha / 2^7 in the library; `NVFP4G32`: one scale per 32 values, the repacked MXFP4 of Mistral's Nano checkpoint,
+  whose scales repeat in pairs). The GPU's pointer tables lead into the store and `PrefillStage` copies from it, so
   prefill steps read the same copy (no GPU slots: `pool` 0). Each expert's rows are split in two halves, one per NUMA
   node (loader threads bind to their node with `MPOL_BIND`, so the kernel frees page cache there; then a both-node
   policy). Decoding steps of up to 64 rows (`MoE._gguf_cpu_step`, `MoE._nvfp4_cpu_step`, `Inkling2MoE._cpu_small`;
@@ -557,10 +559,16 @@ The planner and the engine use one memory model. Per GPU:
   `memory.cpu_expert_types_ok` (`CPU_EXPERT_TYPES`: every type of the exact GPU kernels, and NVFP4; `GPU_FORM_TYPES`
   maps the GPU forms to them); `memory.cpu_expert_layers` applies it to the GGUF headers for the plan, the engine's
   host memory check and the CLI. Models: `Family.cpu_experts_model` (Mistral 5 Nano, Qwen3.6-35B-A3B and the Qwen4
-  MoE models, not Flash-Next; MiniCPM5; Inkling 2), as GGUF builds or NVFP4 checkpoints (one host copy), not
-  Mistral's MXFP4 checkpoint of Nano (it would be twice in host memory). Tests: `test_cpu_experts.py` (row kernels,
+  MoE models, not Flash-Next; MiniCPM5; Inkling 2), as GGUF builds or NVFP4 and MXFP4 checkpoints
+  (`memory.cpu_expert_quant`; one host copy: `moe.MoE._nvfp4_to_cpu` moves the stacks' host tiles into the store and
+  the stacks' host arrays become views of it). Several GPUs: each rank's process keeps its own experts (`e0 .. e1`)
+  in its own store; the hooks give the CPU local ids and leave out the picks of other ranks' experts
+  (`MoE._host_picks`); each rank's workers take its part of each node group's cores (`cpu_experts.worker_plan` by
+  the process group's rank), and the latent MoE's partial sums for the all-reduce come from the CPU path
+  (`LatentMoE.routed_sums`). Tests: `test_cpu_experts.py` (row kernels,
   GPU forms, NVFP4 tiles and layers against FP64), `test_moe_cpu.py`, `test_inkling2_cpu.py` and
-  `test_latent_moe_cpu.py` (each layer's CPU path against its GPU path, prefill bitwise, CUDA graphs).
+  `test_latent_moe_cpu.py` (each layer's CPU path against its GPU path, prefill bitwise, CUDA graphs, a rank of two
+  GPUs, Mistral's checkpoint with one host copy).
 - Tests: `test_moe_reference.py` and `test_flash_next_reference.py` (first layers against transformers, FP32 on the
   CPU), `test_flash_next_verify.py` (verify and commit equal one-by-one decoding), `test_moe_kernels.py` (MoE kernels
   and expert slots), `test_qsa_kernels.py`, `test_rope.py`, `test_checkpoint_formats.py`, `test_fp8_linear.py` (kernels,
@@ -643,7 +651,9 @@ The planner and the engine use one memory model. Per GPU:
   `probe_weights` for the pool layers, `CpuExpertLayers.pool`). Only Nano's layers whose experts are in a form that
   the pool kernels read have a pool (`expert_pool.POOL_TYPES`: GGUF rows and the Q4_K and Q5_K tiles, which covers
   the published Nano builds; `memory.CPU_POOL_TYPES` for the plan); in the others the CPU computes every host pick
-  (with a note). Decoding steps (`LatentMoE._pool_normed`): `pool_classify` (one block)
+  (with a note); a layer without a GPU share (`--expert-offload 1`) has no slots and keeps the CPU step. With
+  several GPUs, `pool_classify` gives the CPU local ids (the rank's experts start at `e0`) and the partial sums
+  (`moe_latent_sum` of the rows) go to the all-reduce. Decoding steps (`LatentMoE._pool_normed`): `pool_classify` (one block)
   sorts the picks into resident ones, pool hits (a valid slot) and misses, writes the misses to the pinned pick
   buffer of the CPU step, writes the plan of the pool hits, stamps the hit slots and requests up to
   `SEVENTY_CPU_EXPERT_FILLS` fills per call (`SEVENTY_CPU_EXPERT_FILL_EVERY`: in every n-th call): each takes the

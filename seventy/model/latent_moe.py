@@ -450,9 +450,10 @@ class LatentMoE(moe.MoE):
         (rows1, kind1, _), (rows2, kind2, _) = self.gguf["w1"], self.gguf["w2"]
         row_bytes = (rows1.shape[-1], rows2.shape[-1])
         pooled = expert_pool.enabled() and expert_pool.has_types(kind1, kind2)
-        if expert_pool.enabled() and not pooled:
+        if expert_pool.enabled() and not pooled and hosted < local:
             expert_pool.note_no_pool((kind1, kind2))
         slots = expert_pool.slots_for(local - hosted) if pooled else 0
+        pooled = slots > 0
         resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
         off = [e for e in range(local) if e not in keep]
