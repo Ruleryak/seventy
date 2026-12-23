@@ -146,8 +146,9 @@ N_MAX = 128
 
 def normalize(body: dict, endpoint: str) -> dict:
     """The request with llama.cpp's names (ALIASES, n_probs) replaced by the names that the server reads. An alias
-    and its name with different values, n_predict 0 (llama.cpp: read the prompt only) and an n out of range are
-    refused (ValueError). n_predict -1 (llama.cpp: no limit) is the same as no max_tokens."""
+    and its name with different values, n_predict 0 (llama.cpp: read the prompt only), an n out of range and a chat
+    top_logprobs without logprobs true are refused (ValueError). n_predict -1 (llama.cpp: no limit) is the same as no
+    max_tokens."""
     out = dict(body)
     for alias, name in ALIASES.items():
         if alias not in out:
@@ -176,6 +177,9 @@ def normalize(body: dict, endpoint: str) -> dict:
     n = out.get("n")
     if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= N_MAX):
         raise ValueError(f"n must be 1 to {N_MAX}")
+    top = out.get("top_logprobs")
+    if endpoint == CHAT and top not in (None, 0) and out.get("logprobs") is not True:
+        raise ValueError("top_logprobs needs logprobs true (as vLLM and llama.cpp)")
     return out
 
 

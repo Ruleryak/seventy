@@ -705,3 +705,12 @@ def test_echo_with_logprobs_as_vllm(app):
     first = s[0]["choices"][0]
     assert first["text"] == r["text"][: len(first["text"])] and first["logprobs"]["tokens"] == ["a", "b"]
     assert [t for e in s for t in e["choices"][0]["logprobs"]["tokens"]] == lp["tokens"]
+
+
+def test_top_logprobs_needs_logprobs(app):
+    """A chat top_logprobs without logprobs true is refused (vLLM and llama.cpp); before, it had no effect."""
+    client, _ = app
+    assert client.post("/v1/chat/completions", json={**CHAT, "top_logprobs": 2}).status_code == 400
+    assert client.post("/v1/chat/completions", json={**CHAT, "top_logprobs": 0}).status_code == 200
+    r = client.post("/v1/chat/completions", json={**CHAT, "top_logprobs": 2, "logprobs": True}).json()
+    assert len(r["choices"][0]["logprobs"]["content"][0]["top_logprobs"]) == 2
