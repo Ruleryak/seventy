@@ -86,3 +86,45 @@ def test_prefill_scores_stay_within_the_bound(monkeypatch, context, want_rows):
     assert [rows for rows, _, _ in calls] == want_rows
     assert [r0 for _, _, r0 in calls] == [sum(want_rows[:i]) for i in range(len(want_rows))]
     assert max(rows * nb * 4 for rows, nb, _ in calls) <= qwen4_exp.SELECT_SCORE_BYTES
+
+
+def _gpu():
+    from seventy.ops import kernels_available
+
+    if not (torch.cuda.is_available() and kernels_available()):
+        pytest.skip("needs a CUDA GPU and the kernel library")
+
+
+@pytest.mark.gpu
+def test_long_context_parts_select_what_one_call_selects():
+    """On the GPU, at 1,048,576 tokens of context: the prefill selection of 256 rows in parts of
+    select_prefill_rows rows (64) gives the same positions as one call over the 256 rows, and the decode-path
+    selection (kernels.qsa_select) gives the same positions with the row length of the block tables as with the
+    row length of a cache four times larger."""
+    _gpu()
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(7)
+    dev = "cuda"
+    heads, dim, c, top, bs = 4, 128, 4, 512, 16
+    ctx, new = 1_048_576 - 256, 256
+    nb = (ctx + new) // c
+    keys = torch.randn(nb, dim, generator=g).half().to(dev)
+    q = torch.randn(new, heads, dim, generator=g).half().to(dev)
+    qs = torch.tensor([0, new], dtype=torch.int32, device=dev)
+    ctx_t = torch.tensor([ctx], dtype=torch.int32, device=dev)
+    whole = kernels.qsa_select_prefill(q, keys, qs, ctx_t, c, top, 0)
+    rows = qwen4_exp.select_prefill_rows(nb)
+    assert rows == 64
+    parts = torch.cat([kernels.qsa_select_prefill(q[r:r + rows], keys, qs, ctx_t, c, top, r)
+                       for r in range(0, new, rows)])
+    assert torch.equal(parts, whole)
+    blocks = -(-(ctx + new) // bs)
+    table = torch.arange(blocks, dtype=torch.int32, device=dev)[None]
+    pooled = keys.view(blocks, bs // c, dim)
+    tail = q[-8:]
+    qs8 = torch.tensor([0, 8], dtype=torch.int32, device=dev)
+    ctx8 = torch.tensor([ctx + new - 8], dtype=torch.int32, device=dev)
+    bounded = kernels.qsa_select(tail, pooled, table, qs8, ctx8, c, top, blocks * bs // c, bs)
+    wide = kernels.qsa_select(tail, pooled, table, qs8, ctx8, c, top, 4 * blocks * bs // c, bs)
+    assert torch.equal(bounded, wide)
