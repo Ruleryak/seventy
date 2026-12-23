@@ -13,6 +13,7 @@ from .. import nvfp4, ops
 from ..checkpoint import Checkpoint
 from ..nvfp4 import GemmWeight, Nvfp4Weight
 from ..ops import kernels
+from ..ops import latent_moe as block_ops
 from ..upload import to_device
 
 SMALL_BATCH = 64
@@ -38,7 +39,12 @@ DENSE_Q8 = os.environ.get("SEVENTY_DENSE_Q8", "0") == "1"
 blocks when they load (one FP16 scale per 32 values, as GGUF's Q8_0), in the tiles of the Q8_0 kernel: half the
 memory and half the bytes that decoding reads; lossy (about as exact as a GGUF Q8_0 checkpoint)."""
 FP8_LINEAR = os.environ.get("SEVENTY_FP8_LINEAR", "1") != "0"
-MXFP8_ROWS = os.environ.get("SEVENTY_MXFP8_ROWS", "1") != "0"
+MXFP8_ROWS = os.environ.get("SEVENTY_MXFP8_ROWS", "0") == "1"
+"""MXFP8 modules (E4M3 values with a power-of-two scale per 32 inputs: Flash-Next's attention, Gated DeltaNet and
+shared experts) keep their block scales for the FP8 block GEMM (latent_moe.Fp8BlockWeight: exact). With
+SEVENTY_MXFP8_ROWS=1 they become FP8 with one scale per row for the per-row FP8 GEMM (Checkpoint.mxfp8_rows: lossy,
+each block's values move by its exponent below the row's largest, which rounds the smallest values to E4M3
+subnormals)."""
 
 
 PARALLEL_PARTS = os.environ.get("SEVENTY_PARALLEL_PARTS", "1") == "1"
@@ -102,7 +108,7 @@ class Linear:
         quantized = [ckpt.is_nvfp4(s.module) for s in sources]
         if any(quantized) and not all(quantized):
             raise ValueError(f"cannot fuse quantized and dense modules: {[s.module for s in sources]}")
-        self.fp8 = self.fp8_tail = None
+        self.fp8 = self.fp8_tail = self.block = None
         self.gguf: list[tuple[torch.Tensor, str, int]] | None = None
         self.gguf_native = False
         on_gpu = torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense and not quantize
@@ -110,7 +116,8 @@ class Linear:
             self.out_features = sum(w.n if isinstance(w, kernels.DenseWeight) else w.shape[0] for w, _, _ in self.gguf)
             return
         if (not quantized[0] and on_gpu and FP8_LINEAR and self._fp8(ckpt, sources, device, cols)):
-            self.out_features = self.fp8.n + (self.fp8_tail.n if self.fp8_tail is not None else 0)
+            head = self.fp8.n if self.fp8 is not None else self.block.n
+            self.out_features = head + (self.fp8_tail.n if self.fp8_tail is not None else 0)
             return
         pieces = []
         for s in sources:
@@ -254,7 +261,7 @@ class Linear:
         lin = cls.__new__(cls)
         lin.dtype, lin.parts, lin.dense, lin.packed, lin.gemm = torch.float16, [], None, None, None
         lin.cols, lin.row_map = None, []
-        lin.fp8 = lin.fp8_tail = None
+        lin.fp8 = lin.fp8_tail = lin.block = None
         lin.gguf, lin.gguf_native = [(w, kind, k)], True
         lin.gguf_exact = [not GGUF_INT8 and w.is_cuda and kernels.gguf_exact(kind, k, "dense weights", INT8_PATH)]
         lin.out_features = w.shape[0]
@@ -267,7 +274,7 @@ class Linear:
         lin = cls.__new__(cls)
         lin.dtype, lin.parts, lin.dense, lin.packed, lin.gemm = torch.float16, [], None, None, None
         lin.cols, lin.row_map = None, []
-        lin.fp8 = lin.fp8_tail = None
+        lin.fp8 = lin.fp8_tail = lin.block = None
         lin.gguf, lin.gguf_native = None, False
         return lin if lin._q8(w) else None
 
@@ -295,28 +302,46 @@ class Linear:
         return y
 
     def _fp8(self, ckpt: Checkpoint, sources: list[Source], device, cols) -> bool:
-        """Keep FP8 modules (one scale per tensor or per row; MXFP8 modules with one scale per row, see
-        Checkpoint.mxfp8_rows) as FP8 for the FP8 GEMM: the leading sources that are FP8 form one weight, and dense
-        sources after them a small FP16 tail (in the Gated DeltaNet projection, the gate rows b and a). False, and
-        nothing kept, when no leading source is FP8 or k is not a multiple of 64."""
-        fp8 = ("fp8", "mxfp8") if MXFP8_ROWS else ("fp8",)
-        kinds = [ckpt.kind(s.module) for s in sources]
+        """Keep FP8 modules as FP8 for an FP8 GEMM: the leading sources that store FP8 values form one weight, and
+        dense sources after them a small FP16 tail (in the Gated DeltaNet projection, the gate rows b and a). FP8
+        modules with one scale per tensor or per row take the per-row FP8 GEMM as stored (kernels.DenseWeightFP8);
+        MXFP8 modules keep their block scales for the block GEMM (block_ops.Fp8BlockWeight, exact), or with
+        SEVENTY_MXFP8_ROWS=1 one scale per row (MXFP8_ROWS: lossy). False, and nothing kept, when no leading source is
+        FP8, the leading sources mix the two kinds, k is not a multiple of 64, or a row's block exponents span more than
+        the block GEMM takes: the weight is then FP16 (exact). Modules with 16-bit master weights
+        (Checkpoint.has_masters) count as dense: their FP8 form would round the masters."""
+        masters = getattr(ckpt, "has_masters", lambda module: False)
+        kinds = ["dense" if masters(s.module) else ckpt.kind(s.module) for s in sources]
+        fp8 = ("fp8", "mxfp8")
         lead = 0
         while lead < len(kinds) and kinds[lead] in fp8:
             lead += 1
         if not lead or any(k in fp8 for k in kinds[lead:]):
             return False
+        lead_kinds = set(kinds[:lead])
+        blocks = lead_kinds == {"mxfp8"} and not MXFP8_ROWS
+        if len(lead_kinds) > 1 and not MXFP8_ROWS:
+            return False
         values, scales = [], []
         for s, kind in zip(sources[:lead], kinds):
             n = ckpt.out_rows(s.module)
             for r in s.rows or ((0, n),):
-                part = ckpt.fp8_part if kind == "fp8" else ckpt.mxfp8_rows
+                part = ckpt.mxfp8_blocks if blocks else ckpt.fp8_part if kind == "fp8" else ckpt.mxfp8_rows
                 v, sc = part(s.module, rows=r, cols=cols)
                 values.append(v)
                 scales.append(sc)
         if values[0].shape[1] % 64:
             return False
-        self.fp8 = kernels.DenseWeightFP8.from_fp8(to_device(torch.cat(values), device), torch.cat(scales))
+        if blocks:
+            try:
+                self.block = block_ops.Fp8BlockWeight.from_fp8(
+                    to_device(torch.cat(values), device), to_device(torch.cat(scales).to(torch.int32) - 127, device))
+            except ValueError:
+                print(f"seventy: {sources[0].module}: the MXFP8 block scales of a row span more than the FP8 block "
+                      f"GEMM takes; the module loads in FP16 (exact, twice the memory)", flush=True)
+                return False
+        else:
+            self.fp8 = kernels.DenseWeightFP8.from_fp8(to_device(torch.cat(values), device), torch.cat(scales))
         tail = []
         for s in sources[lead:]:
             n = ckpt.out_rows(s.module)
@@ -339,8 +364,8 @@ class Linear:
                               else kernels.gguf_dequant(w, kind, k) for w, kind, k in self.gguf])
         if self.packed is not None:
             return kernels.dense_unpack(self.packed)
-        if self.fp8 is not None:
-            w = self.fp8.dequantize().to(torch.float16)
+        if self.fp8 is not None or self.block is not None:
+            w = (self.fp8 if self.fp8 is not None else self.block).dequantize().to(torch.float16)
             if self.fp8_tail is not None:
                 w = torch.cat((w, kernels.dense_unpack(self.fp8_tail)))
             return w
@@ -374,11 +399,25 @@ class Linear:
                      for r in range(0, x.shape[0], SMALL_BATCH)]
             y = parts[0] if len(parts) == 1 else torch.cat(parts)
             return y if out is None else out.copy_(y)
+        if self.block is not None:
+            x = x.contiguous()
+            y = block_ops.fp8_block_linear(x, self.block)
+            if self.fp8_tail is not None:
+                tail = (kernels.dense_gemm(x, self.fp8_tail, out_fp32=False) if 0 < x.shape[0] <= SMALL_BATCH
+                        else F.linear(x, kernels.dense_unpack(self.fp8_tail)))
+                y = torch.cat((y, tail), dim=1)
+            return y if out is None else out.copy_(y)
         if self.fp8 is not None and 0 < x.shape[0] <= SMALL_BATCH:
             x = x.contiguous()
             y = kernels.dense_gemm(x, self.fp8, out_fp32=False)
             if self.fp8_tail is not None:
                 y = torch.cat((y, kernels.dense_gemm(x, self.fp8_tail, out_fp32=False)), dim=1)
+            return y if out is None else out.copy_(y)
+        if self.fp8 is not None and x.is_cuda:
+            y = torch.mm(x.contiguous(), self.fp8.scaled_fp16().T, out_dtype=torch.float32)
+            y = (y * self.fp8.col_scale[: self.fp8.n]).to(x.dtype)
+            if self.fp8_tail is not None:
+                y = torch.cat((y, F.linear(x, kernels.dense_unpack(self.fp8_tail))), dim=1)
             return y if out is None else out.copy_(y)
         y = F.linear(x, self.weight())
         return y if out is None else out.copy_(y)

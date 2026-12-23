@@ -13,11 +13,12 @@ read after the mixer):
 
 The routed experts are MXFP4 (seventy.mxfp4), repacked without rounding for the tensor-core expert products of
 seventy/model/moe.py (expert offload and expert profiles included). GGUF files with other expert types (K-quants,
-i-quants: unsloth's UD files and the other requantized builds) keep their blocks as stored, on the exact GGUF kernels of
-the Qwen GGUF experts (kernels.gguf_gemv for decode, kernels.gguf_moe_gemm for prefill, csrc/gguf_gemv.cu), with
+i-quants: unsloth's UD files and the other requantized builds) keep their blocks as stored, on the exact GGUF kernels
+of the Qwen GGUF experts (kernels.gguf_gemv for decode, kernels.gguf_moe_gemm for prefill, csrc/gguf_gemv.cu), with
 relu2_clamp between the two products; rows that the exact kernel does not take run on the FP32 GGUF kernel (gguf_moe,
-reported: kernels.gguf_exact). The shared expert keeps the FP8 block-32 weights of Mistral's serving (Fp8BlockWeight),
-or FP16 (fp8_shared=False). The router, the latent projections and the norm stay FP16 and FP32.
+reported: kernels.gguf_exact). The shared expert keeps the checkpoint's master weights in FP16, or with fp8_shared
+their FP8 block-32 form of Mistral's serving (Fp8BlockWeight: lossy). The router, the latent projections and the norm
+stay FP16 and FP32.
 
 Expert and tensor parallel: each rank keeps the experts [e0, e1) (split.balanced), and computes the router and l for
 all tokens. The latent norm needs the whole y: routed_sums gives this rank's FP32 part for an all-reduce, normalize
@@ -78,9 +79,10 @@ and the latent input (up to 64 tokens, kernels.dense_gemm_group), the sparse att
 FUSED_ADD = os.environ.get("SEVENTY_NANO_FUSED_ADD", "1") != "0"
 """Steps of up to 64 tokens add the routed output to the shared expert's FP8 down projection in its own launch
 (latent_moe.fp8_block_gemm addend, the same bits as the FP16 sum); SEVENTY_NANO_FUSED_ADD=0: a separate add."""
-FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
-"""The shared expert in FP8 with block-32 scales, as Mistral's reference serves it (SEVENTY_NANO_FP8=1), or the
-checkpoint's BF16 master weights in FP16 (0: twice the memory and the bytes per step)."""
+FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
+"""The shared expert's 16-bit master weights in FP16 (exact; default), or with SEVENTY_NANO_FP8=1 (engine option
+--nano-fp8) rounded to FP8 with block-32 scales as Mistral's reference serves them (lossy, half the memory and the
+bytes per step; seventy.model.nemochonk.FP8_MASTERS)."""
 MXFP4_GGUF = os.environ.get("SEVENTY_NANO_MXFP4_GGUF", "0") == "1"
 """A GGUF file's MXFP4 experts stay GGUF blocks on the exact GGUF kernel (SEVENTY_NANO_MXFP4_GGUF=1; always with the
 CPU experts, which then keep one copy in host memory) instead of NVFP4 stacks: the GPU path with the CPU path's
@@ -167,7 +169,7 @@ class DenseFP16:
 
 class BlockLinear:
     """A linear layer of an FP8 block-32 weight (latent_moe.Fp8BlockWeight) or an FP16 one (DenseFP16), with an
-    optional clamped squared ReLU on the output."""
+    optional clamped squared ReLU on the output (FP32 math and one rounding to FP16 in both forms)."""
 
     def __init__(self, weight):
         self.weight = weight
@@ -184,7 +186,9 @@ class BlockLinear:
             y = latent_moe.fp8_block_linear(x, self.weight, out_fp32=out_fp32, act=act, clamp=clamp)
             return y if addend is None else y + addend
         y = self.weight(x, out_fp32=act == 1 or out_fp32)
-        if act == 1:
+        if act == 1 and not out_fp32 and y.is_cuda:
+            y = latent_moe.scale_act_f16(y, None, act=1, clamp=clamp)
+        elif act == 1:
             y = latent_moe.relu2_clamp_reference(y, clamp)
         y = y if out_fp32 else y.half()
         return y if addend is None else y + addend
@@ -214,11 +218,14 @@ def gguf_q8_weight(ckpt, parts: list[tuple[str, tuple[int, int] | None]], cols: 
 
 def block_linear(ckpt, module: str, device, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None,
                  fp8: bool = True) -> BlockLinear:
-    """The BlockLinear of a checkpoint module ([rows) x [cols) of its weight): FP8 block-32 when the module has
-    block scales (ckpt.mxfp8_blocks) and fp8, the Q8_0 blocks of a GGUF weight (gguf_q8_weight), the blocks of a GGUF
-    weight of another type (gguf_shared_linear), else FP16."""
+    """The BlockLinear of a checkpoint module ([rows) x [cols) of its weight): FP8 block-32 when the module stores
+    FP8 values with block scales (ckpt.mxfp8_blocks), or holds 16-bit masters (ckpt.has_masters) and fp8 (their FP8
+    serving form: lossy); the Q8_0 blocks of a GGUF weight (gguf_q8_weight), the blocks of a GGUF weight of another
+    type (gguf_shared_linear); else FP16 (the masters as stored). FP8 rows that the block GEMM refuses load in FP16
+    and are reported (MXFP8_IN_FP16)."""
     refused = ""
-    if fp8 and hasattr(ckpt, "mxfp8_blocks") and ckpt.kind(module) == "mxfp8":
+    masters = getattr(ckpt, "has_masters", lambda m: False)(module)
+    if (fp8 or not masters) and hasattr(ckpt, "mxfp8_blocks") and ckpt.kind(module) == "mxfp8":
         codes, exps = ckpt.mxfp8_blocks(module, rows=rows, cols=cols)
         try:
             return BlockLinear(latent_moe.Fp8BlockWeight.from_fp8(to_device(codes, device),
@@ -226,7 +233,7 @@ def block_linear(ckpt, module: str, device, rows: tuple[int, int] | None = None,
         except ValueError:
             refused = module
             fallbacks.report(MXFP8_IN_FP16, module)
-    if fp8 and torch.device(device).type == "cuda":
+    if torch.device(device).type == "cuda":
         q8 = gguf_q8_weight(ckpt, [(module, rows)], cols, device)
         if q8 is not None:
             return BlockLinear(q8)
@@ -954,12 +961,13 @@ class LatentMoE(moe.MoE):
 
 
 def reference(spec: LatentMoESpec, tensors, r: torch.Tensor, f: torch.Tensor,
-              shared_fp8: bool = True, expert_weight=None) -> torch.Tensor:
+              shared_fp8: bool | None = None, expert_weight=None) -> torch.Tensor:
     """The FP32 reference of the whole layer (one rank holding everything): tensors(name) gives a checkpoint tensor
     of the layer by its name after the prefix ("gate.weight", "experts.7.w1.weight", ...). The experts are the
     exact MXFP4 values, or expert_weight(e, "w1" or "w2") (FP32, for example dequantized GGUF blocks); the shared
-    expert the FP8 block-32 values (shared_fp8, Mistral's serving) or the BF16 master weights. r, f: [T, H] (any
-    float dtype)."""
+    expert the FP8 block-32 values (shared_fp8 true: Mistral's serving) or the BF16 master weights (false); None
+    follows the layer's default (FP8_SHARED). r, f: [T, H] (any float dtype)."""
+    shared_fp8 = FP8_SHARED if shared_fp8 is None else shared_fp8
     rf, ff = r.float(), f.float()
     logits = rf @ tensors("gate.weight").float().T
     bias = tensors("router_biases").float() if spec.router_bias else None

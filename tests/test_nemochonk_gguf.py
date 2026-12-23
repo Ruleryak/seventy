@@ -506,7 +506,7 @@ def test_antirez_mistral5_file_against_the_checkpoint():
 
     from seventy.checkpoint import Checkpoint
     from seventy.gguf import header, model_files
-    from seventy.gguf_nemochonk import m5_params
+    from seventy.gguf_nemochonk import m5_params, vocabulary_size
 
     folder = Path(os.environ.get("SEVENTY_TEST_NANO_M5_DIR", "/nonexistent"))
     if not folder.is_dir():
@@ -530,7 +530,8 @@ def test_antirez_mistral5_file_against_the_checkpoint():
             a, b = g.tensor(name).numpy(), ck.tensor(name).float().numpy()
             assert a.shape == b.shape and np.abs(a - b).max() < 0.01 * np.abs(b).max(), name
     assert len(g.experts_map) == 2 * (g.pattern.count("E") + 1)
-    got = m5_params(header(model_files(folder)[0][0]).metadata)
+    files = model_files(folder)[0]
+    got = m5_params(header(files[0]).metadata, vocabulary_size(files, None))
     want = json.loads((ck_dir / "params.json").read_text())
     for key in ("dim", "n_layers", "head_dim", "hidden_dim", "n_heads", "n_kv_heads", "norm_eps", "vocab_size",
                 "max_position_embeddings", "hybrid_layer_pattern", "squared_relu_tanh_clamp_scale"):

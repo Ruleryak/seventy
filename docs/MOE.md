@@ -34,7 +34,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF with the MTP layer in the file |
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | GGUF with the MTP layer in the file; 21.7 GB |
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill` | BF16, 3 or more 32 GB GPUs |
-| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: routed experts MXFP4; attention, indexer, shared experts and dense FFN layers BF16 with one scale per 32 values for FP8 E4M3 (FP8 on the GPUs); the rest BF16; 63 GB, with its MTP layer and its vision encoder; 3 or 4 GPUs of 32 GB |
+| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: routed experts MXFP4; attention, indexer, shared experts and dense FFN layers BF16 with one scale per 32 values for FP8 E4M3 (FP16 on the GPUs, FP8 with `--nano-fp8`); the rest BF16; 63 GB, with its MTP layer and its vision encoder; 3 or 4 GPUs of 32 GB |
 | Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: routed experts MXFP4, the rest Q8_0 (53.4 GB), the MTP layer in a separate file (3.5 GB), the vision projector Q8_0 (1.8 GB); 3 or 4 GPUs of 32 GB |
 | Mistral 5 Nano | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (UD-Q3_K_XL, UD-IQ2_XXS) | GGUF: routed experts MXFP4, K-quants or i-quants by layer, the rest Q8_0, K-quants and BF16 (UD-Q3_K_XL 49.9 GB, UD-IQ2_XXS 26.8 GB), the MTP layer in a separate file (Q8_0, 3.5 GB), the vision projector BF16 (3.4 GB); UD-Q3_K_XL: tested on 3 GPUs of 32 GB, and on 2 with `--expert-offload 0.3`; UD-IQ2_XXS: tested on 2, 3 and 4 |
 | Mistral 5 Nano | `AtomicChat/NemoChonk-Nano-95B-A7B-GGUF` (Q3_K_M) | GGUF: experts Q3_K and Q4_K, the rest K-quants (47.6 GB), no MTP layer (the panel adds ggml-org's MTP file), the vision projector BF16 (3.4 GB); tested on 3 GPUs of 32 GB |
@@ -782,5 +782,5 @@ Limits:
   | MiniCPM5-15B-A2.5B | 9,842 (6), of which openbmb's AWQ (`-GPTQ`) 9,052 | 867,474, of which openbmb's 358,249 | openbmb Q4_K_M, 9.1 GB (openbmb's AWQ: 8.6 GB) |
   | MiniCPM5-2B | 939 (7) | 1,116,676 | openbmb Q4_K_M, 1.6 GB, or Q8_0, 2.7 GB (AWQ: 2.1 GB) |
   | MiniCPM5-1B | 63 (4) | 316,448 | openbmb Q8_0, 1.2 GB (AWQ: 1.2 GB) |
-- MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
-  which rounds a few of the smallest values. `SEVENTY_MXFP8_ROWS=0` keeps them in FP16 (exact, twice the memory).
+- MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with their scale per 32
+  values (exact). `--mxfp8-rows` keeps them as FP8 with one scale per row, which rounds a few of the smallest values.

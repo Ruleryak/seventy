@@ -160,7 +160,11 @@ class Tekken:
     def decode(self, ids, skip_special_tokens: bool = True, marks: bool = False) -> str:
         """The text of token ids. A run of text tokens decodes as one byte string (an incomplete UTF-8 sequence at
         its end shows as U+FFFD); control tokens show as their text, or only TEXT_TAGS with skip_special_tokens
-        (with marks: as their TAG_MARKS character). Ids at or above the vocabulary size are dropped."""
+        (with marks: as their TAG_MARKS character). An id at or above the vocabulary size raises ValueError (no text
+        of the reply is dropped)."""
+        outside = [t for t in ids if t >= self.vocab_size]
+        if outside:
+            raise ValueError(f"token id {outside[0]} is outside the vocabulary of {self.vocab_size} tokens")
         out = []
         for special, run in groupby(ids, lambda t: t < self.num_special):
             run = list(run)

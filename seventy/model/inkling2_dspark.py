@@ -89,22 +89,34 @@ class Inkling2DraftConfig:
         m = raw.get("mtp_config")
         if not m:
             raise ValueError(f"{path} has no mtp_config")
-        if m.get("markov_head_type", "rnn_hidden") != "rnn_hidden":
-            raise ValueError(f"{path}: only the rnn_hidden Markov head is supported, not {m['markov_head_type']}")
+        from ..config import RequiredKeys
+
+        need = RequiredKeys(m, f"{path}: config.json mtp_config")
+        head = m.get("markov_head_type")
+        if head is None:
+            need.missing.append("markov_head_type")
+        elif head != "rnn_hidden":
+            raise ValueError(f"{path}: only the rnn_hidden Markov head is supported, not {head}")
         text = raw.get("text_config", raw)
-        block = int(m.get("block_size", 8))
-        ring = -(-(max(GLOBAL_WINDOW, int(m.get("sliding_window_size", 1024))) + block) // 16) * 16
-        return Inkling2DraftConfig(
-            hidden=int(m["hidden_size"]), heads=int(m["num_attention_heads"]), kv_heads=int(m["num_key_value_heads"]),
-            head_dim=int(m.get("head_dim", 128)), intermediate=int(m["intermediate_size"]),
-            layers=int(m["num_hidden_layers"]), eps=float(m.get("rms_norm_eps", 1e-6)),
-            rope_theta=float(m.get("rope_theta", 1e6)), local_layers=tuple(int(i) for i in m.get("local_layer_ids", ())),
-            local_window=int(m.get("sliding_window_size", 1024)), pass_rows=block,
-            markov_rank=int(m["markov_rank"]),
-            target_layers=tuple(int(i) for i in m["target_layer_ids"]),
-            softcap=float(text.get("final_logit_softcapping", 0.0) or 0.0),
-            top_k=int(os.environ.get("SEVENTY_DSPARK_TOP_K", TOP_K)), ring=ring,
+        if "final_logit_softcapping" not in text:
+            need.missing.append("final_logit_softcapping (text_config)")
+        block = need("block_size")
+        window = need("sliding_window_size")
+        cfg = Inkling2DraftConfig(
+            hidden=need("hidden_size"), heads=need("num_attention_heads"), kv_heads=need("num_key_value_heads"),
+            head_dim=need("head_dim"), intermediate=need("intermediate_size"),
+            layers=need("num_hidden_layers"), eps=need("rms_norm_eps", kind=float),
+            rope_theta=need("rope_theta", kind=float),
+            local_layers=need("local_layer_ids", kind=lambda v: tuple(int(i) for i in v)),
+            local_window=window, pass_rows=block,
+            markov_rank=need("markov_rank"),
+            target_layers=need("target_layer_ids", kind=lambda v: tuple(int(i) for i in v)),
+            softcap=float(text.get("final_logit_softcapping") or 0.0),
+            top_k=int(os.environ.get("SEVENTY_DSPARK_TOP_K", TOP_K)),
+            ring=-(-(max(GLOBAL_WINDOW, window) + block) // 16) * 16,
             drafts=max(0, min(int(drafts), block - 1)))
+        need.check()
+        return cfg
 
     @property
     def block(self) -> int:

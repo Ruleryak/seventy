@@ -35,8 +35,8 @@
      --extra-index-url https://download.pytorch.org/whl/cu129
    ```
 
-   The tests that compare seventy with Hugging Face Transformers also need the `reference` extra. Without it, they
-   skip:
+   The tests that compare seventy with Hugging Face Transformers or mistral_common also need the `reference` extra.
+   Without it, they skip:
 
    ```
    CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv pip install -e ".[test,reference]"
@@ -252,6 +252,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_INKLING_PREFILL` | `group` | Inkling 2 global layers in prefill steps attend in groups of 21 tokens (not on the head-128 prefill kernel) |
 | `SEVENTY_VISION_ATTN` | `sdpa` | The vision towers of Mistral 5 Nano and Inkling 2 attend with PyTorch's SDPA (not the kernel of `csrc/dense_attention.cu`) |
 | `SEVENTY_VISION_FUSED` | `0` | The Inkling 2 vision tower runs its residual adds, LayerNorms and rotary embeddings as separate PyTorch operations (not on the kernels of `csrc/vit_fused.cu`) |
+| `SEVENTY_VISION_FP32` | `1` | The Mistral 5 Nano vision tower computes in FP32 (weights as stored): within 0.02 % of the FP32 reference, against 1.7 to 3.2 % with the default FP16 GEMM inputs. One GPU: 4.5 to 5.3 times the tower time (a 1540 x 1540 image: 7.2 s instead of 1.4 s) and up to 0.37 GiB more peak memory |
 | `SEVENTY_AR` | `home` | All-reduce and norm where the home rank of a row also takes the norm |
 | `SEVENTY_AR` | `flags` | All-reduce on the flag protocol |
 | `SEVENTY_CUSTOM_ALLREDUCE` | `0` | NCCL for all all-reduces (the engine does this itself when the GPUs have no peer-to-peer access, or when its start check finds that peer writes do not arrive). The start check still runs: when it fails, NCCL also runs without peer-to-peer transfers |
@@ -278,7 +279,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_MOE_ROWS` | `4` or `8` | Pairs per slot of the grouped MoE GEMM (default 2) |
 | `SEVENTY_MOE_COLS` | `4` or `8` | Output columns per warp of the grouped MoE GEMM (default 2) |
 | `SEVENTY_FP8_LINEAR` | `0` | FP8 and MXFP8 modules load as FP16 (not kept for the FP8 GEMM) |
-| `SEVENTY_MXFP8_ROWS` | `0` | MXFP8 modules load as FP16 (exact), not as FP8 with one scale per row |
+| `SEVENTY_MXFP8_ROWS` | `1` | MXFP8 modules load as FP8 with one scale per row (lossy), not with their scale per 32 values (the engine option `--mxfp8-rows`) |
 | `SEVENTY_SPEC_ROW_BUDGET` | a number of rows | Rows of a speculative step before each sequence verifies fewer drafts (default 32; `0`: every sequence verifies the whole drafter block) |
 | `SEVENTY_HC_SPLIT` | `0` | Hyper-connections without the sliced first product |
 | `SEVENTY_DENSE_WK_SPLIT` | `0` | Narrow FP16 GEMMs (fewer than 3200 columns, at most 64 rows) without the k split over blocks |
@@ -290,7 +291,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_SP_ROWS` | a number of rows | Prefill steps of Qwen4-Exp models (Flash-Next, Qwen4-35B-A3B) on several GPUs split the streams by rows from this many rows (default 256; `0`: off) |
 | `SEVENTY_NANO_GDP` | `0` | Mistral 5 Nano: the Gated DeltaProduct layers in PyTorch (not the kernels of `csrc/gdp.cu`) |
 | `SEVENTY_NANO_DSA` | `0` | Mistral 5 Nano: the sparse attention in PyTorch (not the kernels of `csrc/dsa.cu`) |
-| `SEVENTY_NANO_FP8` | `0` | Mistral 5 Nano: the FP8 block-32 projections and shared experts as FP16 dense weights (twice the memory) |
+| `SEVENTY_NANO_FP8` | `1` | Mistral 5 Nano: the BF16 masters of the FP8 projections and shared experts rounded to FP8 with block-32 scales, as Mistral's reference serves them (lossy, half the memory of these layers; the engine option `--nano-fp8`) |
 | `SEVENTY_NANO_SELECT_SPLIT` | `0` or a number of keys | Mistral 5 Nano on several GPUs: every GPU selects the sparse-attention keys of all prefill rows (default: from 4096 keys, each GPU selects for its share of the rows and an all-gather joins them) |
 | `SEVENTY_NANO_MOE_OVERLAP` | `0` | Mistral 5 Nano: the routed experts after the mixer (not on a side stream beside it) |
 | `SEVENTY_NANO_MOE_OVERLAP_PREFILL` | `0` | Mistral 5 Nano: in prefill steps, the routed experts after the mixer (not on a side stream beside it) |

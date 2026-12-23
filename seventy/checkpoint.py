@@ -151,6 +151,12 @@ class Checkpoint:
     def is_nvfp4(self, module: str) -> bool:
         return self.kind(module) in ("nvfp4", "modelopt-nvfp4")
 
+    def has_masters(self, module: str) -> bool:
+        """Whether an "mxfp8" module holds 16-bit master weights with a power-of-two FP8 scale per 32 columns
+        (qscale_weight, Mistral's format), not FP8 values: linear_part gives the masters (exact), mxfp8_blocks the FP8
+        values that Mistral's reference serves (rounded from the masters: lossy)."""
+        return f"{module}.qscale_weight" in self._files and f"{module}.weight_scale" not in self._files
+
     def out_rows(self, module: str) -> int:
         """Rows (output features) of a linear module's weight, in any format."""
         name = f"{module}.weight_packed" if f"{module}.weight_packed" in self._files else f"{module}.weight"
@@ -248,12 +254,13 @@ class Checkpoint:
     def linear_part(self, module: str, rows: tuple[int, int] | None = None,
                     cols: tuple[int, int] | None = None) -> torch.Tensor:
         """Rows and columns [start, stop) of a linear module's weight that is not NVFP4: dense as stored, or FP8,
-        block-scaled FP8 and MXFP8 dequantized to FP32 (exact: E4M3 values times their scales)."""
+        block-scaled FP8 and MXFP8 dequantized to FP32 (exact: E4M3 values times their scales). A module with master
+        weights (has_masters) gives the masters as stored (not their FP8 serving form)."""
         kind = self.kind(module)
-        if kind == "mxfp8":
+        if kind == "mxfp8" and not self.has_masters(module):
             return self._mxfp8_values(module, rows, cols)
         weight = self.dense_part(f"{module}.weight", rows=rows, cols=cols)
-        if kind == "dense":
+        if kind == "dense" or kind == "mxfp8":
             return weight
         values = weight.float()
         if kind == "fp8-block":

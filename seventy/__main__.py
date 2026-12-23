@@ -167,6 +167,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
         return 1
     if args.dense_q8:
         os.environ["SEVENTY_DENSE_Q8"] = "1"
+    if args.nano_fp8:
+        os.environ["SEVENTY_NANO_FP8"] = "1"
+    if args.mxfp8_rows:
+        os.environ["SEVENTY_MXFP8_ROWS"] = "1"
     os.environ["SEVENTY_NGRAM_TABLE"] = args.ngram_table
     if args.mtp_experts != "model":
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
@@ -336,6 +340,13 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--dense-q8", action="store_true",
                      help="keep the dense BF16 and FP16 weights in 8-bit blocks (Q8_0, as GGUF Q8_0 files): half "
                           "their memory and faster decoding, slightly less exact")
+    eng.add_argument("--nano-fp8", action="store_true",
+                     help="Mistral 5 Nano from Mistral's checkpoint: round the 16-bit master weights of its FP8 layers "
+                          "to FP8 at load, as Mistral's reference server does: half the memory of these layers and "
+                          "faster decoding, less exact; by default they stay 16-bit (exact)")
+    eng.add_argument("--mxfp8-rows", action="store_true",
+                     help="MXFP8 weights (Flash-Next): FP8 with one scale per row instead of a scale per 32 values, "
+                          "which rounds the smallest values; by default the products are exact")
     eng.add_argument("--ngram-table", choices=["auto", "preload", "mapped", "stream"], default="auto",
                      help="Qwen4-Exp models: how the GPUs reach the n-gram table: preload (a copy in pinned host "
                           "memory, fastest), mapped (rows read from the model file as used; the page cache keeps "

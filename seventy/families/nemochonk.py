@@ -286,13 +286,16 @@ TEKKEN_TAIL = 1 << 16
 
 def tekken_settings(path: str | Path) -> dict:
     """The model settings of a folder's tekken.json (its model_settings_builder: reasoning_effort, json_schema), from
-    the end of the file; {} without them."""
+    the end of the file; {} without the file or without the settings. A tekken.json that cannot be read raises
+    ValueError with the reason (its settings are not dropped without a message)."""
     file = Path(path) / "tekken.json"
+    if not file.is_file():
+        return {}
     try:
         st = file.stat()
-    except OSError:
-        return {}
-    return _tekken_settings(str(file), st.st_size, st.st_mtime_ns)
+        return _tekken_settings(str(file), st.st_size, st.st_mtime_ns)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{file} cannot be read: {e}") from None
 
 
 @functools.lru_cache(maxsize=16)
@@ -313,10 +316,7 @@ def _tekken_settings(file: str, size: int, mtime: int) -> dict:
             return value if isinstance(value, dict) else {}
         except ValueError:
             pass
-    try:
-        value = json.loads(Path(file).read_text()).get("model_settings_builder")
-    except (OSError, ValueError):
-        return {}
+    value = json.loads(Path(file).read_text()).get("model_settings_builder")
     return value if isinstance(value, dict) else {}
 
 
@@ -374,9 +374,13 @@ class NemoChonkFamily(Family):
             from ..config import is_gguf_folder
 
             if is_gguf_folder(path):
+                from ..config import UnsupportedModel
                 from ..gguf_nemochonk import params_from_gguf
 
-                params = params_from_gguf(path)
+                try:
+                    params = params_from_gguf(path)
+                except ValueError as e:
+                    raise UnsupportedModel([str(e)]) from None
         return None if params is None else {"architectures": [ARCHITECTURE], "params": params}
 
     def gguf_checkpoint(self, path: Path):
@@ -402,7 +406,7 @@ class NemoChonkFamily(Family):
             from ..config import is_gguf_folder
             from ..gguf_nemochonk import vision_params
 
-            if is_gguf_folder(path) and vision_params(path, []) is None:
+            if is_gguf_folder(path) and vision_params(path, None) is None:
                 vision = None
         text = TextConfig(
             hidden_size=int(params["dim"]),
@@ -518,8 +522,8 @@ class NemoChonkFamily(Family):
         return PixtralTower(cfg.vision, ckpt, device, par=par, break_row=row.cpu())
 
     def vision_probes(self, cfg, model_path, max_image_pixels):
-        """The largest image the server takes (a square at max_image_size, or within max_image_pixels): one image,
-        whose peak the engine takes as is."""
+        """The largest image the server takes (PixtralSettings.largest: the most tokens of one image, a square at
+        max_image_size without max_image_pixels): one image, whose peak the engine takes as is."""
         import numpy as np
 
         from .. import multimodal
@@ -556,8 +560,9 @@ class NemoChonkFamily(Family):
         (10 bytes per value); the fit holds the MoE layer's pair buffers (the FP16 expert_hidden and FP32 latent
         values of each of the experts_per_token pairs of a row), so the dense layer adds what it holds beyond them.
         UD-IQ2_XXS on one GPU (--expert-offload 0.25, 8192 rows): the prompt step peaks in a dense layer at
-        1.46 GiB (two FP32 temporaries of 384 MiB), and the official checkpoint's fused FP8 kernel has no such
-        temporaries (1.35 GiB on one GPU too)."""
+        1.46 GiB (two FP32 temporaries of 384 MiB). The official checkpoint has no such temporaries: with the 16-bit
+        masters (the default) and with --nano-fp8, the GEMM gives an FP32 product to latent_moe.scale_act_f16 (one
+        launch, one rounding to FP16); one GPU, --expert-offload 0.8, MTP: 1.35 GiB measured with each."""
         fc = cfg.text.family_config
         dense = rows * (-(-fc.dense_hidden // tp)) * 10 if gguf else 0
         pairs = rows * fc.experts_per_token * (2 * fc.expert_hidden + 4 * fc.latent_dim)

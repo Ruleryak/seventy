@@ -16,7 +16,7 @@ import json
 import re
 from pathlib import Path
 
-from .parsing import OutputParser, ToolCall, _convert
+from .parsing import OutputParser, ToolCall, convert
 
 THINK_OPEN = "<think>\n"
 """The end of a prompt whose reply starts with reasoning (thinking on)."""
@@ -52,7 +52,7 @@ class MiniCPM5OutputParser(OutputParser):
             return None
         name = m.group(1).strip()
         props = self.schemas.get(name, {})
-        args, pos = {}, m.end()
+        args, pos, problems = {}, m.end(), []
         while True:
             p = _PARAM_OPEN.search(block, pos)
             if not p:
@@ -66,14 +66,16 @@ class MiniCPM5OutputParser(OutputParser):
                 end = block.find("</param>", close + len(CDATA_CLOSE))
                 if end < 0:
                     return None
-                args[key] = _convert(value, props.get(key))
             else:
                 end = block.find("</param>", start)
                 if end < 0:
                     return None
-                args[key] = _convert(block[start:end], props.get(key))
+                value = block[start:end]
+            args[key], problem = convert(value, props.get(key))
+            if problem:
+                problems.append(f"parameter {key}: {problem}")
             pos = end + len("</param>")
-        return ToolCall(name=name, arguments=json.dumps(args, ensure_ascii=False))
+        return ToolCall(name=name, arguments=json.dumps(args, ensure_ascii=False), error="; ".join(problems))
 
 
 TEXT_TAGS = ("<function", "</function>", "<param", "</param>", "<think>", "</think>")
@@ -94,26 +96,37 @@ def decoding_tokenizer(tokenizer_file: Path):
 
 def bos_text(model_path: Path, tokenizer, needed: bool = True) -> str:
     """The bos_token of the checkpoint's tokenizer_config.json (its text), else the token of config.json's
-    bos_token_id. A file that is there but cannot be read raises its error. Without either, "" when the chat template
-    does not use bos_token (needed False), else ValueError: the prompts would start without the model's BOS token."""
+    bos_token_id. A file that is there but cannot be read raises ValueError with the reason. Without either, "" when
+    the chat template does not use bos_token (needed False), else ValueError: the prompts would start without the
+    model's BOS token."""
     path = Path(model_path)
     bos = None
-    if (path / "tokenizer_config.json").is_file():
-        bos = json.loads((path / "tokenizer_config.json").read_text()).get("bos_token")
+    tok_config = path / "tokenizer_config.json"
+    if tok_config.is_file():
+        try:
+            bos = json.loads(tok_config.read_text()).get("bos_token")
+        except (OSError, ValueError) as e:
+            raise ValueError(f"{tok_config} cannot be read: {e}") from None
     if isinstance(bos, dict):
         bos = bos.get("content")
     if isinstance(bos, str) and bos:
         return bos
-    token = None
-    if (path / "config.json").is_file():
-        bos_id = json.loads((path / "config.json").read_text()).get("bos_token_id")
+    token = bos_id = None
+    config = path / "config.json"
+    if config.is_file():
+        try:
+            bos_id = json.loads(config.read_text()).get("bos_token_id")
+        except (OSError, ValueError) as e:
+            raise ValueError(f"{config} cannot be read: {e}") from None
         if isinstance(bos_id, int) and not isinstance(bos_id, bool):
             token = tokenizer.id_to_token(bos_id)
     if token:
         return token
     if needed:
-        raise ValueError(f"{path} names no BOS token (tokenizer_config.json bos_token, config.json bos_token_id) "
-                         f"and its chat template starts the prompt with bos_token")
+        found = (f"config.json's bos_token_id {bos_id!r} is not a token of tokenizer.json" if bos_id is not None
+                 else "no tokenizer_config.json bos_token and no config.json bos_token_id")
+        raise ValueError(f"{path} names no BOS token ({found}) and its chat template starts the prompt with "
+                         f"bos_token")
     return ""
 
 

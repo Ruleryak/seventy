@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .mistral_parsing import argument_problems, tool_properties
 from .parsing import Delta, ToolCall
 
 MESSAGE_MODEL = "<|message_model|>"
@@ -93,11 +94,13 @@ class Inkling2Parser:
         self.kind = ""
         self.header = ""
         self.calls: list[ToolCall] = []
+        self.properties = tool_properties(tools)
 
     def _end_message(self, d: Delta, body: str) -> None:
         if self.kind == "tool":
             call = parse_call(self.header, body)
             if call is not None:
+                call.error = argument_problems(call.arguments, self.properties.get(call.name, {}))
                 d.tool_calls.append(call)
                 self.calls.append(call)
                 return

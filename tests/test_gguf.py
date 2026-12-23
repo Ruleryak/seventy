@@ -23,11 +23,21 @@ def _string(s: str) -> bytes:
     return struct.pack("<Q", len(b)) + b
 
 
+def _value(v) -> bytes:
+    """A metadata value: a string, a list of strings (a tokenizer vocabulary) or a uint32."""
+    if isinstance(v, str):
+        return struct.pack("<I", 8) + _string(v)
+    if isinstance(v, list):
+        return struct.pack("<IIQ", 9, 8, len(v)) + b"".join(_string(s) for s in v)
+    return struct.pack("<II", 4, v)
+
+
 def write_gguf(path, metadata: dict, tensors: list[tuple[str, tuple[int, ...], str, bytes]]):
-    """A GGUF v3 file: string and uint32 metadata, tensors (name, dims fastest first, type, raw bytes)."""
+    """A GGUF v3 file: string, string-list and uint32 metadata, tensors (name, dims fastest first, type, raw
+    bytes)."""
     head = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(metadata))
     for k, v in metadata.items():
-        head += _string(k) + (struct.pack("<I", 8) + _string(v) if isinstance(v, str) else struct.pack("<II", 4, v))
+        head += _string(k) + _value(v)
     offset = 0
     for name, dims, kind, raw in tensors:
         head += _string(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)

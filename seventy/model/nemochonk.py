@@ -63,9 +63,13 @@ DSA_KERNELS = os.environ.get("SEVENTY_NANO_DSA", "1") != "0"
 """GPU steps run the DSA kernels (seventy.ops.dsa) when the library has them (SEVENTY_NANO_DSA=1), else PyTorch."""
 GDP_KERNELS = os.environ.get("SEVENTY_NANO_GDP", "1") != "0"
 """GPU steps run the GDP kernels (seventy.ops.gdp) when the library has them (SEVENTY_NANO_GDP=1), else PyTorch."""
-FP8_BLOCKS = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
-"""The FP8 projections (DSA, indexer queries, dense FFN, MTP input) keep the FP8 block-32 values of Mistral's
-serving for the block GEMM (SEVENTY_NANO_FP8=1), or become FP16 dense weights (0)."""
+FP8_MASTERS = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
+"""Mistral's checkpoint stores its FP8 projections (DSA, indexer queries, dense FFN, MTP input) and shared experts
+as 16-bit master weights with a power-of-two FP8 scale per 32 inputs (Checkpoint.has_masters). By default they stay
+16-bit (FP16 copies of the masters: exact, as every BF16 weight of the engine). With SEVENTY_NANO_FP8=1 (engine
+option --nano-fp8) they are rounded to FP8 E4M3 at load as Mistral's reference server does, for the FP8 block GEMM:
+half the memory and the bytes per step of these layers, lossy (94 % of the values move, about 2.8 % of each weight's
+norm). Modules that store FP8 values, and GGUF Q8_0 weights, always keep their blocks (exact)."""
 
 E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
@@ -135,7 +139,8 @@ class Projection:
     BlockLinear) when every source is an MXFP8 module, else an FP16 weight for the dense GEMM kernel up to 64 rows
     and cuBLAS above (latent_moe.DenseFP16). GGUF Q8_0 weights keep their blocks on the same block kernel
     (latent_moe.gguf_q8_weight). Elsewhere (and for other GGUF types) a Linear. act: the clamped squared
-    ReLU on the output (fused into the FP8 block GEMM)."""
+    ReLU on the output (fused into the FP8 block GEMM; on FP16 weights the FP32 product goes through the same
+    FP32 activation and one rounding to FP16, latent_moe.scale_act_f16, with no other temporaries)."""
 
     def __init__(self, ckpt: Checkpoint, sources: list[Source], dtype, device, cols: tuple[int, int] | None = None,
                  keep_dense: bool = False, clamp: float = 0.0):
@@ -144,7 +149,8 @@ class Projection:
         self.clamp = clamp
         refused = ""
         cuda = torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense
-        if cuda and FP8_BLOCKS and all(ckpt.kind(s.module) == "mxfp8" for s in sources):
+        masters = any(getattr(ckpt, "has_masters", lambda m: False)(s.module) for s in sources)
+        if cuda and (FP8_MASTERS or not masters) and all(ckpt.kind(s.module) == "mxfp8" for s in sources):
             from ..ops.latent_moe import Fp8BlockWeight
             from .latent_moe import BlockLinear
 
@@ -164,7 +170,7 @@ class Projection:
 
                 refused = "+".join(src.module for src in sources)
                 fallbacks.report(MXFP8_IN_FP16, refused)
-        if cuda and FP8_BLOCKS and hasattr(ckpt, "gguf_part"):
+        if cuda and hasattr(ckpt, "gguf_part"):
             from .latent_moe import BlockLinear, gguf_q8_weight
 
             weight = gguf_q8_weight(ckpt, [(s.module, r) for s in sources
@@ -194,6 +200,10 @@ class Projection:
             y = self.block(x.contiguous(), act=int(act), clamp=self.clamp)
         elif self.dense is not None and out is not None and not act:
             return self.dense(x.contiguous(), out=out)
+        elif self.dense is not None and act and x.is_cuda:
+            from ..ops.latent_moe import scale_act_f16
+
+            y = scale_act_f16(self.dense(x.contiguous(), out_fp32=True), None, act=1, clamp=self.clamp)
         elif self.dense is not None:
             y = self.dense(x.contiguous())
             if act:

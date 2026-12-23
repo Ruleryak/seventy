@@ -212,6 +212,31 @@ def header(path: str | Path) -> Header:
     return _header(str(path), st.st_size, st.st_mtime_ns)
 
 
+def token_ids(path: str | Path, names: tuple[str, ...]) -> dict[str, int]:
+    """The ids of the tokens names in the vocabulary of a GGUF file (tokenizer.ggml.tokens; the first id of a token
+    that is there twice), for the names that it holds. Header leaves the vocabulary out; this reads it once per version
+    of the file and names."""
+    st = Path(path).stat()
+    return dict(_token_ids(str(path), st.st_size, st.st_mtime_ns, tuple(names)))
+
+
+@functools.lru_cache(maxsize=16)
+def _token_ids(path: str, size: int, mtime: int, names: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
+    want, found = set(names), {}
+    for i, token in enumerate(GGUFFile(path).metadata.get("tokenizer.ggml.tokens") or ()):
+        if token in want and token not in found:
+            found[token] = i
+    return tuple(found.items())
+
+
+def embedding_rows(h: Header, name: str = "token_embd.weight") -> int | None:
+    """The rows (vocabulary size) of the token embedding tensor of a GGUF header, or None without one."""
+    for tensor, dims, _, _ in h.tensors:
+        if tensor == name:
+            return int(dims[1]) if len(dims) > 1 else None
+    return None
+
+
 @functools.lru_cache(maxsize=64)
 def _header(path: str, size: int, mtime: int) -> Header:
     g = GGUFFile(path)
@@ -262,23 +287,19 @@ def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
 
 
 def model_architecture(path: str | Path) -> str | None:
-    """The general.architecture of the first model file of a GGUF folder (model_files), or None without one."""
-    try:
-        main, _ = model_files(path)
-        return header(main[0]).metadata.get("general.architecture") if main else None
-    except (OSError, ValueError):
-        return None
+    """The general.architecture of the first model file of a GGUF folder (model_files), or None without one. A
+    file that cannot be read raises (OSError, ValueError)."""
+    main, _ = model_files(path)
+    return header(main[0]).metadata.get("general.architecture") if main else None
 
 
 def config_overrides(path: str | Path) -> dict:
     """The text config values that a GGUF model's metadata sets over the config.json of its Hugging Face model: the
     count of routed experts and of experts per token (an expert-pruned model, such as ISTA-DASLab's Coder release of
-    Flash-Next with 256 of each layer's 512 experts, keeps the original model's config.json)."""
-    try:
-        main, _ = model_files(path)
-        m = header(main[0]).metadata if main else {}
-    except (OSError, ValueError):
-        return {}
+    Flash-Next with 256 of each layer's 512 experts, keeps the original model's config.json). A file that cannot be
+    read raises (OSError, ValueError): the counts of the base config.json would then be wrong for a pruned model."""
+    main, _ = model_files(path)
+    m = header(main[0]).metadata if main else {}
     arch = m.get("general.architecture", "")
     out = {}
     for key, name in (("expert_count", "num_experts"), ("expert_used_count", "num_experts_per_tok")):

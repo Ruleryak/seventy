@@ -1,5 +1,6 @@
-"""Mistral 5 Nano images: the token grid and the resize against mistral_common's rules (tests/nano_vision_reference.py),
-the prompt spans of the chat encoding, and seventy's Pixtral tower on the GPU against the FP32 CPU reference."""
+"""Mistral 5 Nano images: the token grid, the resize and the transparency rule against mistral_common itself (the
+reference extra pins it) and against tests/nano_vision_reference.py, the prompt spans of the chat encoding, and
+seventy's Pixtral tower on the GPU against the FP32 CPU reference."""
 
 import json
 import os
@@ -15,6 +16,22 @@ from seventy import multimodal as mm
 
 IMAGE = os.environ.get("SEVENTY_TEST_IMAGE")
 """An image file for the GPU test (a synthetic image without it)."""
+
+
+MISTRAL_COMMON = "2.0.0rc1"
+"""The mistral_common release whose image rules seventy and tests/nano_vision_reference.py port (the reference
+extra pins it)."""
+
+
+def mistral_common_image():
+    """mistral_common's image module. Skips without mistral_common; fails with another release than MISTRAL_COMMON
+    (its rules can differ)."""
+    mc = pytest.importorskip("mistral_common", reason=f"needs the reference extra (mistral_common {MISTRAL_COMMON})")
+    if mc.__version__ != MISTRAL_COMMON:
+        pytest.fail(f"mistral_common {mc.__version__} is installed; the reference extra pins {MISTRAL_COMMON}")
+    from mistral_common.tokens.tokenizers import image
+
+    return image
 
 
 def synthetic_image(h: int, w: int, seed: int = 0) -> np.ndarray:
@@ -46,30 +63,84 @@ def test_the_checkpoint_comes_from_the_variable_of_the_other_nano_tests(tmp_path
 @pytest.mark.parametrize("w, h", [(640, 488), (1, 1), (28, 28), (29, 57), (1540, 1540), (1541, 300), (5969, 2955),
                                   (100, 9000), (2082, 1481)])
 def test_grid_matches_mistral_common(w, h):
-    assert mm.PixtralSettings().grid(w, h) == ref.token_grid(w, h, ref.VisionArgs())
+    """The token grid of seventy and of the reference port equal mistral_common's ImageEncoder."""
+    from PIL import Image
+
+    image = mistral_common_image()
+    encoder = image.ImageEncoder(image.ImageConfig(image_patch_size=14, max_image_size=1540, spatial_merge_size=2),
+                                 image.SpecialImageIDs(img=10, img_break=12, img_end=13))
+    want = encoder._image_to_num_tokens(Image.new("RGB", (w, h)))
+    assert mm.PixtralSettings().grid(w, h) == want
+    assert ref.token_grid(w, h, ref.VisionArgs()) == want
 
 
-def test_pixel_limit_and_largest_grid():
-    s = mm.PixtralSettings()
-    assert s.largest() == (55, 55)
-    capped = mm.PixtralSettings(max_pixels=1_000_000)
-    cols, rows = capped.grid(2000, 1000)
-    assert cols * 28 * rows * 28 <= 1_000_000 * 1.1 and cols == 51
-    assert capped.largest() == (36, 36)
+SIZES = [(2000, 1000), (1000, 1000), (1008, 1008), (1001, 999), (640, 488), (5969, 2955), (100, 9000), (9000, 100),
+         (1540, 1540), (3000, 7), (28, 28), (1, 1)]
+
+
+@pytest.mark.parametrize("max_pixels", [None, 1_000_000, 4_194_304, 500_000, 100_000, 784, 100])
+def test_pixel_limit_and_largest_grid(max_pixels):
+    """The token grid of an image, rounded up to whole 28 x 28 tokens, has at most max_pixels pixels (one token at
+    least), and largest() has at least the tokens of any image's grid (the memory probe). Without the limit, the
+    grid is mistral_common's and the largest is 55 x 55 tokens."""
+    s = mm.PixtralSettings(max_pixels=max_pixels)
+    most = s.largest()[0] * s.largest()[1]
+    for w, h in SIZES:
+        cols, rows = s.grid(w, h)
+        assert cols * rows <= most and max(cols, rows) <= 55, (w, h)
+        if max_pixels is None:
+            assert (cols, rows) == ref.token_grid(w, h, ref.VisionArgs())
+        else:
+            assert cols * rows * 28 * 28 <= max(max_pixels, 28 * 28), (w, h, cols, rows)
+            if (cols, rows) != ref.token_grid(w, h, ref.VisionArgs()):
+                c2, r2 = ref.token_grid(w, h, ref.VisionArgs())
+                assert c2 * r2 * 28 * 28 > max_pixels, (w, h)
+    if max_pixels is None:
+        assert s.largest() == (55, 55)
+    else:
+        assert most >= s.max_tokens() == max(1, min(55 * 55, max_pixels // 784))
+    assert mm.PixtralSettings(max_pixels=1_000_000).grid(2000, 1000) == (50, 25)
 
 
 @pytest.mark.parametrize("h, w", [(233, 901), (488, 640), (1600, 1700)])
 def test_resize_matches_mistral_common(h, w):
+    """seventy's resized image, normalized as the tower does, and the reference port's image equal mistral_common's
+    transform_image bit for bit (the same OpenCV area resize and float32 steps)."""
+    from PIL import Image
+
+    image = mistral_common_image()
     img = synthetic_image(h, w)
     args = ref.VisionArgs()
-    ours = mm.prepare_pixtral_image(img, mm.PixtralSettings())
-    want = ref.preprocess(img, args)
     cols, rows = ref.token_grid(w, h, args)
+    want = image.transform_image(Image.fromarray(img), (cols * 28, rows * 28))
+    ours = mm.prepare_pixtral_image(img, mm.PixtralSettings())
     assert ours.grid == (1, rows * 2, cols * 2)
     assert ours.pixels.dtype == np.float32 and ours.pixels.shape == (rows * 28, cols * 28, 3)
-    normalized = (ours.pixels / np.float32(255.0) - np.asarray(ref.DATASET_MEAN, np.float32)) / np.asarray(
-        ref.DATASET_STD, np.float32)
-    assert np.abs(normalized.transpose(2, 0, 1) - want).max() < 1e-5
+    normalized = np.divide(ours.pixels, np.float32(255.0), dtype=np.float32)
+    normalized -= np.asarray(ref.DATASET_MEAN, np.float32)
+    normalized /= np.asarray(ref.DATASET_STD, np.float32)
+    assert np.array_equal(normalized.transpose(2, 0, 1), want)
+    assert np.array_equal(ref.preprocess(img, args), want)
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P", "L"])
+def test_transparency_matches_mistral_common(mode):
+    """An image with transparency (or another mode) decodes to the RGB pixels of mistral_common's _convert_to_rgb
+    (transparency over white), in the server (multimodal.decode_image) and in the reference port (load_rgb)."""
+    import io
+
+    from PIL import Image
+
+    image = mistral_common_image()
+    rgba = np.random.default_rng(1).integers(0, 256, (48, 72, 4), dtype=np.uint8)
+    made = {"RGBA": lambda: Image.fromarray(rgba, "RGBA"), "LA": lambda: Image.fromarray(rgba[..., 2:], "LA"),
+            "P": lambda: Image.fromarray(rgba, "RGBA").convert("P"), "L": lambda: Image.fromarray(rgba[..., 0], "L")}
+    im = made[mode]()
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    want = np.asarray(image._convert_to_rgb(Image.open(io.BytesIO(buf.getvalue()))), dtype=np.uint8)
+    assert np.array_equal(mm.decode_image(buf.getvalue()), want)
+    assert np.array_equal(ref.load_rgb(io.BytesIO(buf.getvalue())), want)
 
 
 def test_spans_follow_the_chat_encoding():
@@ -107,9 +178,9 @@ def test_config_has_the_vision_tower():
     assert (v.break_token_id, v.end_token_id, v.out_hidden_size) == (12, 13, 3072)
 
 
-def _tower_and_reference(depth: int | None):
-    """(seventy's tower embeddings, the FP32 reference's, columns, rows) of the test image, with the first depth
-    encoder blocks (None: all)."""
+def _tower_and_reference(depth: int | None, fp32: bool = False, device: str = "cuda", rgb: np.ndarray | None = None):
+    """(seventy's tower embeddings, the FP32 reference's, columns, rows) of the test image (or rgb), with the first
+    depth encoder blocks (None: all); fp32: the tower's FP32 path (PixtralTower fp32)."""
     import dataclasses
 
     from seventy.checkpoint import Checkpoint
@@ -118,13 +189,14 @@ def _tower_and_reference(depth: int | None):
     from seventy.parallel import SINGLE
 
     path = checkpoint_path()
-    if path is None or not torch.cuda.is_available():
-        pytest.skip("needs the Nano checkpoint and a GPU")
+    if path is None or (device == "cuda" and not torch.cuda.is_available()):
+        pytest.skip("needs the Nano checkpoint" + (" and a GPU" if device == "cuda" else ""))
     torch.set_num_threads(16)
     weights = ref.VisionWeights.load(path)
     if depth is not None:
         weights.args = dataclasses.replace(weights.args, num_hidden_layers=depth)
-    rgb = ref.load_rgb(IMAGE) if IMAGE else synthetic_image(488, 640)
+    if rgb is None:
+        rgb = ref.load_rgb(IMAGE) if IMAGE else synthetic_image(488, 640)
     cols, rows = ref.token_grid(rgb.shape[1], rgb.shape[0], weights.args)
     want = ref.with_breaks(ref.encode(weights, ref.preprocess(rgb, weights.args)), rows, cols, weights.break_row)
     del weights
@@ -132,7 +204,11 @@ def _tower_and_reference(depth: int | None):
     if depth is not None:
         cfg = dataclasses.replace(cfg, vision=dataclasses.replace(cfg.vision, depth=depth))
     with Checkpoint(path) as ckpt:
-        tower = of(cfg).vision_tower(cfg, ckpt, "cuda", SINGLE)
+        tower = of(cfg).vision_tower(cfg, ckpt, device, SINGLE)
+        if fp32:
+            from seventy.model.pixtral import PixtralTower
+
+            tower = PixtralTower(cfg.vision, ckpt, device, SINGLE, tower.break_row.cpu(), fp32=True)
     img = mm.prepare_pixtral_image(rgb, mm.PixtralSettings())
     got = tower.encode(torch.from_numpy(img.pixels)).float().cpu()
     assert got.shape == want.shape == (rows * (cols + 1) - 1, 3072)
@@ -161,21 +237,44 @@ def test_first_blocks_match_reference():
 @pytest.mark.model
 @pytest.mark.slow
 def test_tower_matches_reference():
-    """All 30 blocks: FP16 rounding grows through the last blocks (their attention logits reach about 280), so a few
-    rows drift. Within 5 % of the FP32 reference, 99 % of the rows above cosine 0.98. The reference server's BF16 path
-    is further away (on the newspaper photo of llama.cpp's tools/mtmd/test-1.jpeg: 17.6 % and a 1st percentile
-    cosine of 0.74; this tower: 3.1 % and 0.989)."""
+    """All 30 blocks with FP16 GEMM inputs (the default): the last two blocks (attention logits of 119 to 526)
+    multiply the rounding of their input by 3 to 11, so a few rows drift. Within 5 % of the FP32 reference, 99 % of
+    the rows above cosine 0.98. The reference server's BF16 path is further away (on the newspaper photo of
+    llama.cpp's tools/mtmd/test-1.jpeg: 17.6 % and a 1st percentile cosine of 0.74; this tower: 3.1 % and 0.989).
+    The FP32 path (SEVENTY_VISION_FP32=1) has no such drift: test_fp32_tower_matches_reference."""
     got, want, _, _ = _tower_and_reference(None)
     err, cos = _compare(got, want)
     assert err < 5e-2 and cos.quantile(0.01).item() > 0.98, (err, cos.quantile(0.01).item())
+
+
+@pytest.mark.model
+def test_fp32_tower_matches_reference_on_the_cpu():
+    """The tower's FP32 path (SEVENTY_VISION_FP32=1) with all 30 blocks on the CPU, a 112 x 84 image: within 0.1 % of
+    the FP32 reference, cosine above 0.99999 in every row (the output is FP16)."""
+    got, want, _, _ = _tower_and_reference(None, fp32=True, device="cpu", rgb=synthetic_image(84, 112, 3))
+    err, cos = _compare(got, want)
+    assert err < 1e-3 and cos.min().item() > 0.99999, (err, cos.min().item())
+
+
+@pytest.mark.gpu
+@pytest.mark.model
+@pytest.mark.slow
+def test_fp32_tower_matches_reference():
+    """The tower's FP32 path with all 30 blocks on the GPU: within 0.1 % of the FP32 reference, cosine above 0.99999
+    in every row."""
+    got, want, _, _ = _tower_and_reference(None, fp32=True)
+    err, cos = _compare(got, want)
+    assert err < 1e-3 and cos.min().item() > 0.99999, (err, cos.min().item())
 
 
 @pytest.mark.gpu
 @pytest.mark.model
 def test_gguf_projector_follows_the_checkpoint(tmp_path):
     """ggml-org's Q8_0 projector file (mmproj-*.gguf) in a Nano GGUF folder: the vision_encoder settings of its metadata
-    equal params.json's, every tower tensor is there under the checkpoint's name, within Q8_0 rounding of the
-    checkpoint's, and the [IMG_BREAK] row is the checkpoint's embedding row."""
+    equal params.json's, every tower tensor is there under the checkpoint's name, each within Q8_0 rounding of the
+    checkpoint's (half a step of 1/127 of its block's largest value, plus the FP16 rounding of the step: at most
+    4.4e-3 of the tensor's largest value; 6e-3 is checked), and the [IMG_BREAK] row is the checkpoint's embedding
+    row."""
     from test_nemochonk_gguf import gguf_dir
 
     from seventy.checkpoint import Checkpoint
@@ -189,13 +288,13 @@ def test_gguf_projector_follows_the_checkpoint(tmp_path):
     for f in files:
         (tmp_path / f.name).symlink_to(f)
     params = json.loads((path / "params.json").read_text())
-    ours = vision_params(tmp_path, [])
+    ours = vision_params(tmp_path, sorted(f for f in files if not f.name.startswith("mmproj"))[0])
     for key, value in params["vision_encoder"].items():
         assert ours.get(key, value) == value, key
     with NemoChonkGGUF(tmp_path) as g, Checkpoint(path) as ckpt:
         want = sorted(n for n in ckpt.names() if n.startswith(ref.PREFIXES))
         assert sorted(n for p in ref.PREFIXES for n in g.names(p) if n != IMG_BREAK_ROW) == want
-        for name in want[:3] + want[-6:]:
+        for name in want:
             a, b = g.tensor(name).float(), ckpt.tensor(name).float()
             assert a.shape == b.shape, name
             assert float((a - b).abs().max() / b.abs().max()) <= 6e-3, name
