@@ -1081,6 +1081,24 @@ def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
     return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
 
 
+def can_prefetch(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether --expert-prefetch works for a checkpoint: experts that can stay in host memory (can_offload) in MoE
+    layers of a family with the decode prefetch (families.Family.expert_prefetch)."""
+    from . import families
+
+    return can_offload(cfg, path) and families.of(cfg).expert_prefetch
+
+
+def can_rebalance(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether --expert-rebalance works for a checkpoint: NVFP4 routed experts (not GGUF) of a mixture-of-experts
+    model of a family with rebalanced prompt steps (families.Family.expert_rebalance)."""
+    from . import families
+    from .config import is_gguf_folder
+
+    return (cfg.text.is_moe and families.of(cfg).expert_rebalance and not is_gguf_folder(path)
+            and cfg.quant.method in ("nvfp4", "modelopt"))
+
+
 CPU_EXPERT_FLAGS = ("avx2", "bmi2", "fma", "f16c")
 """The x86 features that the CPU expert kernels need (--expert-compute cpu: libseventy_cpu_avx2.so)."""
 

@@ -229,6 +229,14 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print("seventy: --expert-rebalance moves expert products between GPUs: give several GPUs (--gpus)",
               file=sys.stderr)
         return 1
+    if args.expert_rebalance and not memory.can_rebalance(cfg, model):
+        print("seventy: --expert-rebalance needs a mixture-of-experts model of the Qwen family with NVFP4 experts",
+              file=sys.stderr)
+        return 1
+    if args.expert_prefetch and not memory.can_prefetch(cfg, model):
+        print("seventy: --expert-prefetch needs a mixture-of-experts model of the Qwen family whose experts can stay "
+              "in host memory (NVFP4 or GGUF experts)", file=sys.stderr)
+        return 1
     if args.expert_compute == "cpu":
         problem = _cpu_experts_problem(args, tp, cfg, model)
         if problem:

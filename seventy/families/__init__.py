@@ -337,6 +337,12 @@ class Family:
     (moe.link_prefill_stage), which the memory model counts with --expert-offload."""
     cpu_experts: bool = False
     """True when decode steps can compute the experts in host memory on the CPU (--expert-compute cpu)."""
+    expert_prefetch: bool = False
+    """True when the family's MoE layers (moe.MoE decode steps with the hooks of moe.link_prefetch) can copy predicted
+    host experts ahead of their step (--expert-prefetch; memory.can_prefetch)."""
+    expert_rebalance: bool = False
+    """True when the family's MoE prompt steps (moe.MoE._large) can move expert products between GPUs
+    (--expert-rebalance; memory.can_rebalance checks the NVFP4 experts)."""
     expert_pool: int = 8
     """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
     --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""

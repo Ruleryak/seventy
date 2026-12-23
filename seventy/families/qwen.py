@@ -38,6 +38,8 @@ class QwenFamily(Family):
     tok/s, unsloth's UD-Q4_K_XL 38.6 / 37.3 / 44.0 -> 43.2 / 40.9 / 46.1; Qwen3.6-35B-A3B UD-Q4_K_XL (unsloth) 41.1 /
     42.9 / 50.5 -> 48.1 / 50.7 / 56.7 (two rounds each); the same tokens and log probabilities. The slots
     come out of the experts that stay on the GPU: the same GPU memory."""
+    expert_prefetch = True
+    expert_rebalance = True
     gguf_fp16_names = ("hc_",)
     """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16
     (unsloth's Qwen4-35B-A3B UD-Q4_K_XL stores 356 M of their values in Q8_0 and Q5_K: 0.32 GB more on the GPU)."""
