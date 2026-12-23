@@ -454,10 +454,15 @@ The planner and the engine use one memory model. Per GPU:
   terms, the family's buffers (`Family.activation_bytes`, for example the tiled GGUF expert kernel's pair buffers,
   `memory.moe_gguf_pair_bytes`), or the family's model of its largest layer when that is more
   (`Family.layer_peak_bytes`: Qwen4-Exp on one GPU peaks in a Gated DeltaNet layer, on more GPUs in the n-gram
-  embedding layer, which runs all rows of the step in FP32 while the streams are split by rows), and the family's
-  CUDA graphs (`Family.graph_bytes`: a quarter GiB by default; Qwen less without a DFlash2 or DSpark drafter and on
-  more GPUs, Inkling 2 Mini 192 MiB). Qwen4-35B-A3B NVFP4 with its DFlash2 drafter: 2.25 / 2.38 / 2.06 GiB estimated,
-  2.22 to 2.24 / 2.36 / 2.05 GiB measured on 1 / 2 / 4 GPUs.
+  embedding layer, which runs all rows of the step in FP32 while the streams are split by rows; Inkling 2 in the
+  loop core on 2 to 4 GPUs and in the MoE layer on one, whose gate and up values are FP32 for GGUF experts with
+  .scale factors, `Family.gguf_scaled_experts`; MiniCPM5 per expert format and for its dense models; the pairs of a
+  GPU include the padding of its experts' slots that the profile with spread tokens can fill), and the family's CUDA
+  graphs (`Family.graph_bytes`: a quarter GiB by default; Qwen, Inkling 2 and MiniCPM5 by GPU count and drafter). The
+  image term takes the family's largest image (`Family.largest_image`: the engine's probe image). The tests compare
+  the estimate with every measured start of Inkling 2 Mini and MiniCPM5 (never below) and with the catalog starts.
+  Qwen4-35B-A3B NVFP4 with its DFlash2 drafter: 2.25 / 2.38 / 2.06 GiB estimated, 2.22 to 2.24 / 2.36 / 2.05 GiB
+  measured on 1 / 2 / 4 GPUs.
 - Prefix-cache entries (`memory.prefix_entries`): by default 3 states per stream. With the host tier, the default
   goes down to 1 per stream when 3 per stream would take more than a tenth of the memory for the KV cache and the
   states. Without it, the default stays 3 per stream when they leave room for the smallest KV cache (1,024 tokens, or
