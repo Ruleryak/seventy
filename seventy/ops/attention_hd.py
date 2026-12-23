@@ -106,7 +106,7 @@ def token_layout(block_tables: torch.Tensor, query_start: torch.Tensor, context_
     if n == 1:
         return block_tables, query_start, context_lens
     seqs, width, dev = context_lens.numel(), block_tables.shape[1], context_lens.device
-    tables = block_tables.unsqueeze(1).expand(seqs, n, width).reshape(seqs * n, width)
+    tables = block_tables.unsqueeze(1).expand(seqs, n, width).reshape(seqs * n, width).contiguous()
     lens = (context_lens.view(seqs, 1) + torch.arange(n, dtype=torch.int32, device=dev)).view(-1)
     return tables, torch.arange(seqs * n + 1, dtype=torch.int32, device=dev), lens
 

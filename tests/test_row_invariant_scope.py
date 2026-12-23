@@ -55,6 +55,8 @@ def test_token_layout_makes_each_token_a_sequence_of_its_own():
     assert t.tolist() == [[3, 1, 4]] * 3 + [[5, 9, 2]] * 3
     assert s.tolist() == list(range(7))
     assert c.tolist() == [20, 21, 22, 7, 8, 9]
+    single = attention_hd.token_layout(tables[:1], starts[:2], lens[:1], 4)
+    assert single[0].is_contiguous() and single[0].tolist() == [[3, 1, 4]] * 4
     plain = starts[:3]
     one = attention_hd.token_layout(tables, plain, lens, 1)
     assert all(a is b for a, b in zip(one, (tables, plain, lens)))
