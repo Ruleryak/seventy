@@ -562,6 +562,22 @@ def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.T
     check("apply_token_mask", code)
 
 
+def apply_token_mask_staged(logits: torch.Tensor, host: torch.Tensor, dev: torch.Tensor, mask_rows: int, words: int,
+                            done: torch.cuda.Event | None = None) -> None:
+    """apply_token_mask with its inputs in one pinned host buffer: host (int32) holds mask_rows rows of `words` mask
+    words and then the mask row of each logits row; one copy of them to dev (int32 on the logits' GPU, as large) and
+    the kernel; done (a recorded torch.cuda.Event) is recorded after them (seventy.engine.constrain.MaskStage)."""
+    rows, width = logits.shape
+    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or host.dtype != torch.int32 or dev.dtype != torch.int32
+            or min(host.numel(), dev.numel()) < mask_rows * words + rows):
+        raise ValueError("apply_token_mask_staged takes FP32 logits and int32 host and GPU words with room for the "
+                         "masks and one mask row per logits row")
+    code = lib().seventy_apply_token_mask_staged(logits.data_ptr(), logits.stride(0), rows, width, host.data_ptr(),
+                                                 dev.data_ptr(), mask_rows, words,
+                                                 done.cuda_event if done is not None else None, _stream(logits))
+    check("apply_token_mask_staged", code)
+
+
 def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, drafts: torch.Tensor, q: torch.Tensor,
                 cand: torch.Tensor, temp: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor, min_p: torch.Tensor,
                 u_accept: torch.Tensor, u_residual: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor

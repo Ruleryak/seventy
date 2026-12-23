@@ -86,10 +86,11 @@ def host_unconstrained(rows: int, reps: int = 20000) -> float:
     return (loops - (time.perf_counter() - t0)) / reps
 
 
-def matcher_costs(grammars, cons, ids: list[int], block: int) -> tuple[list[float], list[float]]:
+def matcher_costs(grammars, cons, ids: list[int], block: int, cache: bool = False) -> tuple[list[float], list[float]]:
     """(seconds of one row's mask at each token of the reply, seconds of a verify block of `block` rows whose drafts
-    are the next tokens of the reply)."""
-    c = constrain.Constrained(cons, grammars.compile(cons.grammar), grammars.eos)
+    are the next tokens of the reply). cache: with the mask cache of free-text XML values (the engine's way)."""
+    c = constrain.Constrained(cons, grammars.compile(cons.grammar), grammars.eos,
+                              grammars.token_bytes if cache else None)
     one = np.empty((1, grammars.words), dtype=np.int32)
     many = np.empty((block, grammars.words), dtype=np.int32)
     c.masks([], one)
@@ -151,20 +152,21 @@ def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
     for rows in rows_list:
         logits = torch.randn(rows, width, device=dev)
         host = bits[:rows].numpy()
-        times = []
-        for _ in range(200):
+        host_times, times = [], []
+        for _ in range(300):
             torch.cuda.synchronize()
+            stage.take(rows, rows)[:] = host
             t0 = time.perf_counter()
-            out = stage.take(rows, rows)
-            t1 = time.perf_counter()
-            out[:] = host
-            t2 = time.perf_counter()
+            stage.take(rows, rows)
             index = np.full(rows, -1, dtype=np.int32)
             index[:] = np.arange(rows, dtype=np.int32)
             stage.apply(logits, rows, index)
+            t1 = time.perf_counter()
             torch.cuda.synchronize()
-            times.append(time.perf_counter() - t2 + t1 - t0)
-        print(f"  masks of the steps outside the graphs (MaskStage take + index + apply), {rows} rows: {us(times)}")
+            host_times.append(t1 - t0)
+            times.append(time.perf_counter() - t0)
+        print(f"  masks of the steps outside the graphs (MaskStage take + index + apply), {rows} rows: host "
+              f"{us(host_times)}; until the GPU is done {us(times)}")
         dst = torch.empty(rows, words, dtype=torch.int32, device=dev)
         times = []
         for _ in range(200):
@@ -247,6 +249,12 @@ def main() -> None:
             slow = sum(t > 1e-3 for t in singles[think:])
             print(f"    {name}: masks of the {len(ids) - think} tokens after the reasoning: "
                   f"{sum(singles[think:]) * 1e3:.1f} ms in all, {slow} rows over 1 ms")
+            if cons.texts:
+                singles, blocks = matcher_costs(grammars, cons, ids, block, cache=True)
+                slow = sum(t > 1e-3 for t in singles[think:])
+                print(f"    {name}, with the mask cache of free-text values: 1 row: {us(singles[think:])}; "
+                      f"{block}-row verify block: {us(blocks[think:])}; {sum(singles[think:]) * 1e3:.1f} ms in all, "
+                      f"{slow} rows over 1 ms")
     cons, parts = cases["forced tool call"]
     ids = tokens(tok, parts)
     think = len(tokens(tok, reply["think"]))

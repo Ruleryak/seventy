@@ -184,15 +184,15 @@ class TextValues:
     end tag up to the first VALUE_CLOSE; the parser does not move until the lexeme ends. So the llguidance mask of a
     row in the value is a function of the lexeme's automaton state: (c, t, pend), the longest suffix of the value's
     bytes that is a prefix of VALUE_CLOSE and of VALUE_TAG, and the bytes of an incomplete UTF-8 character at its end
-    (the text is UTF-8: a lead byte allows only continuation bytes). The key (value number, c, t, pend) names the mask; the rows of one
-    value come back to a few keys (a line break, the token after it), and llguidance takes 4 to 10 ms for each of them
-    (a walk of the vocabulary trie that it does not keep). The masks of a value then come from Constrained's cache.
+    (the text is UTF-8: a lead byte allows only continuation bytes). The key (value number, c, t, pend) names the
+    mask; the rows of one value come back to a few keys, and llguidance takes about 3 ms for most rows of a value (a
+    walk of the vocabulary trie that it does not keep). The masks of a value then come from Constrained's cache.
 
-    A state is a tuple (mode, function, line, c, t, value, pend): mode OUT (no call), CALL (the structure of a call), TEXT
-    (a free-text value: its lexeme starts right after the parameter head "<parameter=NAME>", the line break after the
-    head included), PARAM (another parameter value: JSON or enum strings, which hold no VALUE_CLOSE); line: the bytes
-    of the call's current line up to the ">" of a head. texts: Constraint.texts; token_bytes(token): its bytes
-    (special tokens: None)."""
+    A state is a tuple (mode, function, line, c, t, value, pend): mode OUT (no call), CALL (the structure of a call),
+    TEXT (a free-text value: its lexeme starts right after the parameter head "<parameter=NAME>", the line break
+    after the head included), PARAM (another parameter value: JSON or enum strings, which hold no VALUE_CLOSE); line:
+    the bytes of the call's current line up to the ">" of a head. texts: Constraint.texts; token_bytes(token): its
+    bytes (special tokens: None)."""
 
     def __init__(self, texts: tuple, token_bytes):
         self.call, self.end, funcs = texts
@@ -503,9 +503,9 @@ def _cached_rows(c: "Constrained", drafts: list[int], keys: list, out: np.ndarra
 
 class MaskStage:
     """The host rows of the masks of a step and their way to the GPU (the steps outside the speculative graphs): one
-    buffer (pinned memory with CUDA) that the matchers fill (take) and that goes to the GPU with one copy, together
-    with the mask row of each logits row; then one kernel (seventy.ops.kernels.apply_token_mask). A step waits for
-    the copy of the step before it before it writes the buffer again."""
+    buffer (pinned memory with CUDA) that the matchers fill (take), with the mask row of each logits row after the
+    masks; one library call copies it to the GPU, runs the kernel and records an event
+    (seventy.ops.kernels.apply_token_mask_staged). A step waits for that event before it writes the buffer again."""
 
     def __init__(self, words: int):
         self.words = words
@@ -529,9 +529,9 @@ class MaskStage:
     @torch.inference_mode()
     def apply(self, logits: torch.Tensor, rows: int, index: np.ndarray) -> None:
         """Set the logits of the tokens that the masks refuse to -inf, in place: logits row r takes mask row
-        index[r] of the rows of take (rows of them), -1 none. FP32 rows on the GPU: one copy and one kernel; other
-        rows PyTorch. The forward passes give inference tensors (torch.inference_mode), and torch refuses in-place
-        writes to them outside that mode: the writes run in it."""
+        index[r] of the rows of take (rows of them), -1 none. FP32 rows on the GPU: one library call (copy, kernel,
+        event); other rows PyTorch. The forward passes give inference tensors (torch.inference_mode), and torch
+        refuses in-place writes to them outside that mode: the writes run in it."""
         if len(index) != logits.shape[0]:
             raise ValueError(f"{len(index)} mask rows for {logits.shape[0]} logits rows")
         n = rows * self.words
@@ -543,15 +543,14 @@ class MaskStage:
                 if self.host is None or self.host.numel() < total:
                     raise ValueError("take() gave no room for the mask row of each logits row")
                 self.view[n:total] = index
-                dev = self.device.get(logits.device)
-                if dev is None or dev.numel() < total:
-                    dev = self.device[logits.device] = torch.empty(self.host.numel(), dtype=torch.int32,
-                                                                   device=logits.device)
-                dev[:total].copy_(self.host[:total], non_blocking=True)
-                kernels.apply_token_mask(logits, dev[:n].view(rows, self.words), dev[n:total])
-                if self.event is None:
-                    self.event = torch.cuda.Event()
-                self.event.record(torch.cuda.current_stream(logits.device))
+                dev, done = self.device.get(logits.device, (None, None))
+                if dev is None or dev.numel() < self.host.numel():
+                    done = torch.cuda.Event()
+                    done.record(torch.cuda.current_stream(logits.device))
+                    dev = torch.empty(self.host.numel(), dtype=torch.int32, device=logits.device)
+                    self.device[logits.device] = dev, done
+                kernels.apply_token_mask_staged(logits, self.host, dev, rows, self.words, done)
+                self.event = done
                 return
         picked = np.flatnonzero(index >= 0)
         if not len(picked):
