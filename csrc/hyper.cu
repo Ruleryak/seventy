@@ -257,8 +257,8 @@ __global__ void __launch_bounds__(256) hc_down_kernel(float *rs_out, float *s, f
  * [groups][slices][8]). The last block of each row group (counters[g], back to 0 after) adds them up in slice order:
  * rs = rsqrt(sum of squares of the stream / hidden + eps), d = sum over streams of rs times the dots of its slices,
  * and writes s, inject and (group 0) rs as hc_down does. With y (FP16 [R, hidden]) the streams are first h + y w
- * (wi FP32 [R, hc]: the injection of the previous block, as seventy_hc_inject adds it), and the blocks of group 0
- * write them to hout (FP32 [R, k], not h).
+ * (wi FP32 [R, hc]: the injection of the previous block, as seventy_hc_inject adds it), and warp 0 of the blocks
+ * of group 0 writes them to hout (FP32 [R, k], not h).
  */
 template <int R, int T>
 __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float *s, float *inject, const float *h,
@@ -314,7 +314,7 @@ __global__ void __launch_bounds__(128) hc_down_split_kernel(float *rs_out, float
         const float2 y3 = __half22float2(*reinterpret_cast<const half2 *>(&yv.w));
         r0 = make_float4(r0.x + y0.x * wv, r0.y + y0.y * wv, r0.z + y1.x * wv, r0.w + y1.y * wv);
         r1 = make_float4(r1.x + y2.x * wv, r1.y + y2.y * wv, r1.z + y3.x * wv, r1.w + y3.y * wv);
-        if (grp == 0) {
+        if (grp == 0 && warp == 0) {
           float4 *ho = reinterpret_cast<float4 *>(hout + static_cast<int64_t>(t) * k + k0);
           ho[2 * j] = r0;
           ho[2 * j + 1] = r1;
