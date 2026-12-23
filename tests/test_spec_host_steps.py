@@ -5,9 +5,11 @@ seventy:spec_host_steps_total)."""
 
 import types
 
+import pytest
 import torch
 
-from seventy.engine.engine import Engine
+from seventy.engine import spec_graphs
+from seventy.engine.engine import Engine, _graph_logprobs
 from seventy.engine.sampling import SamplingParams
 from seventy.engine.scheduler import Request, Work
 from seventy.engine.spec import STOP_SLOTS, cut_at_stops, cut_host
@@ -72,9 +74,9 @@ def test_the_graph_cuts_new_tokens_at_any_of_32_stops_as_the_host_does():
         assert got == cut_host(int(n[0]), new[0].tolist(), set(stops.tolist()), int(limit[0])), trial
 
 
-def test_host_steps_are_counted_by_reason():
+def test_host_steps_are_counted_by_reason(monkeypatch):
+    monkeypatch.setattr(spec_graphs, "FULL_VOCAB", False)
     cases = [(SamplingParams(temperature=0.0, logprobs=2), (), "logprobs"),
-             (SamplingParams(temperature=0.0, prompt_logprobs=0), (), "logprobs"),
              (SamplingParams(temperature=0.7, top_k=20, logit_bias=((5, 1.0),)), (), "logit_bias"),
              (SamplingParams(temperature=0.7, top_k=200), (), "sampling"),
              (SamplingParams(temperature=0.0, min_tokens=4), (7,), "min_tokens")]
@@ -86,7 +88,7 @@ def test_host_steps_are_counted_by_reason():
     assert _engine(None)._spec_rows([_work(SamplingParams(temperature=0.0))]) is None
     big = _engine(Graphs((1,)))
     assert big._spec_rows([_work(SamplingParams(temperature=0.0))] * 2) is None
-    assert eng.stats["host_steps"] == {"logprobs": 2, "logit_bias": 1, "sampling": 1, "min_tokens": 1, "drafts": 1}
+    assert eng.stats["host_steps"] == {"logprobs": 1, "logit_bias": 1, "sampling": 1, "min_tokens": 1, "drafts": 1}
     assert big.stats["host_steps"] == {"no_graph": 1}
     assert eng._spec_rows([_work(SamplingParams(temperature=0.0, min_tokens=1), (7,))]) is not None
     assert not_eligible(SamplingParams(temperature=0.7, top_k=0)) is None
@@ -142,3 +144,33 @@ def test_the_host_verify_path_draws_on_the_device_except_for_seeded_requests(mon
     for trial in range(40):
         n, new = accept(logits, drafts, q, cand, RowState(free, [1, 2], [], torch.Generator().manual_seed(trial)), ())
         assert 0 <= n <= k and len(new) == n + 1 and all(0 <= t < v for t in new)
+
+
+def test_requests_with_logprobs_take_the_graph_steps(monkeypatch):
+    """With the whole-vocabulary graphs (the default), a request with logprobs or prompt logprobs takes the graph
+    step; the packed row asks for the logprobs only when the request does."""
+    monkeypatch.setattr(spec_graphs, "FULL_VOCAB", True)
+    eng = _engine()
+    for params, want in ((SamplingParams(temperature=0.0, logprobs=2), True),
+                         (SamplingParams(temperature=0.7, top_k=0, logprobs=0), True),
+                         (SamplingParams(temperature=0.0, prompt_logprobs=1), False)):
+        rows, verify = eng._spec_rows([_work(params)])
+        assert verify == 4 and rows[0]["logprobs"] is want
+    assert "host_steps" not in eng.stats
+
+
+def test_graph_logprobs_become_the_token_logprobs_of_each_row():
+    """_graph_logprobs: the TokenLogprobs of every row of the sequences that asked for logprobs (their new tokens,
+    the top n alternatives of each), None for the others."""
+    out = {"lp": torch.tensor([[-0.5, -1.0], [-2.0, -3.0]]), "lp_rank": torch.tensor([[1, 2], [3, 4]]),
+           "lp_top": torch.tensor([[[-0.5, -1.0, -2.0]] * 2, [[-0.1, -2.0, -3.0]] * 2]),
+           "lp_ids": torch.tensor([[[5, 6, 7]] * 2, [[8, 9, 10]] * 2])}
+    got = _graph_logprobs(out, [[5, 6], [9, 11]], [2, None])
+    assert got[1] is None
+    assert [(x.token, x.logprob, x.rank, x.top) for x in got[0]] == [(5, -0.5, 1, [(5, -0.5), (6, -1.0)]),
+                                                                    (6, -1.0, 2, [(5, -0.5), (6, -1.0)])]
+    assert _graph_logprobs({}, [[1]], [None]) == [None]
+    zero = _graph_logprobs(out, [[5, 6], [9, 11]], [None, 0])
+    assert zero[0] is None and [x.top for x in zero[1]] == [[], []] and zero[1][1].token == 11
+    with pytest.raises(RuntimeError, match="gave no logprobs"):
+        _graph_logprobs({}, [[1]], [1])

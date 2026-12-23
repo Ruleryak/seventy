@@ -1,16 +1,20 @@
 """The two graphs of each speculative bucket and option (seventy.engine.spec_graphs): one without the whole-vocabulary
-work (FullVocab) for steps whose rows are greedy or top-k, one with it for steps with a sampled row of top_k 0. Both
-give the same tokens for steps without such rows, and a step replays the graph without the work exactly when no row
-needs it. The steps run eagerly on the CPU with a small stand-in target (its logits are a fixed table of the input
-token) and drafter."""
+work (FullVocab) for steps whose rows are greedy or top-k, one with it for steps with a sampled row of top_k 0 or a
+sequence that asks for logprobs (then the logprob graph runs after it). Both give the same tokens for steps without
+such rows, and a step replays the graph without the work exactly when no row needs it. The logprobs of the graphs
+are those of sampling.logprobs_of on the raw logits (before the penalties). The steps run eagerly on the CPU with a
+small stand-in target (its logits are a fixed table of the input token) and drafter."""
 
+import threading
 import types
 
 import pytest
 import torch
 
 from seventy.engine import spec, spec_graphs
-from seventy.engine.spec_graphs import PLAIN, SpecGraphs
+from seventy.engine.sampling import SamplingParams, logprobs_of
+from seventy.engine.spec import LP_TOP, graph_logprobs
+from seventy.engine.spec_graphs import PLAIN, SpecGraphs, not_eligible
 from seventy.model.qwen3_5 import Qwen35TextModel
 from seventy.parallel import SINGLE
 
@@ -34,9 +38,11 @@ class Target:
         self.measured = 0
 
     def local_logits(self, x: torch.Tensor) -> torch.Tensor:
-        return x
+        return x.clone()
 
     def penalize(self, local: torch.Tensor) -> torch.Tensor:
+        """A stand-in penalty that changes the logits in place as the penalties kernel does: column 7 less 6."""
+        local[:, 7] -= 6.0
         return local
 
     def forward(self, step, cache, capture=(), stash=None, top=0):
@@ -104,6 +110,8 @@ def _graphs(monkeypatch, seed: int) -> SpecGraphs:
         for wide, graphs in ((False, g.graphs), (True, g.wide_graphs)):
             out: dict = {}
             graphs[key] = (Eager(lambda key=key, x=x, wide=wide: g._body(key, x, wide), out), x, out)
+        lp: dict = {}
+        g.lp_graphs[key] = (Eager(lambda out=g.wide_graphs[key][2]: g._lp_body(out), lp), lp)
     return g
 
 
@@ -135,7 +143,7 @@ def test_steps_without_whole_vocabulary_rows_skip_the_work_and_keep_the_tokens(m
     g.wide_graphs[key][0].replay()
     assert g.model.measured == 1
     wide = g.wide_graphs[key][2]
-    assert set(wide) == set(got)
+    assert set(wide) == set(got) | {"hidden"}
     for name, value in got.items():
         assert torch.equal(value, wide[name][: value.shape[0]]), name
 
@@ -163,3 +171,114 @@ def test_without_full_vocab_each_option_has_one_graph(monkeypatch):
     packed = g.pack(_rows(0, (20, 0), (0.8, 0.7)), BLOCK)
     g.run_packed(*packed)
     assert g.graphs[packed[0]][0].replays == 1 and g.model.measured == 0
+
+
+def _raw_logits(g: SpecGraphs, packed) -> torch.Tensor:
+    """The stand-in target's logits of the verify rows of a packed step, before the penalties: [sequences, rows, V]."""
+    key = packed[0]
+    tokens = g.packed[key][2]["tokens"][: packed[1]]
+    return g.model.table[torch.as_tensor(tokens)]
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("option", [PLAIN, 1, BLOCK])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_logprobs_in_the_graphs_equal_the_host_logprobs(monkeypatch, seed, option, sampled):
+    """A step with a sequence that asks for logprobs replays the whole-vocabulary graph and the logprob graph; the
+    log probability, rank and top LP_TOP of each row's new token equal sampling.logprobs_of on the raw logits (the
+    stand-in penalty changes column 7 before the top k and must not change the logprobs). The tokens are those of
+    the graph without the logprobs."""
+    g = _graphs(monkeypatch, seed)
+    rows = _rows(seed, (20, 0 if sampled else 1), (0.8, 0.7 if sampled else 0.0))
+    plain = g.pack(rows, option)
+    want = g.run_packed(*plain)
+    want = {k: v.clone() for k, v in want.items()}
+    rows[1]["logprobs"] = True
+    packed = g.pack(rows, option)
+    got = g.run_packed(*packed)
+    key = packed[0]
+    assert g.lp_graphs[key][0].replays == 1 and g.wide_graphs[key][0].replays == 1 + int(sampled)
+    for name in ("n", "new"):
+        assert torch.equal(got[name], want[name]), name
+    raw = _raw_logits(g, packed)
+    v = raw.shape[1]
+    assert got["lp"].shape == (2, v) and got["lp_top"].shape == (2, v, LP_TOP)
+    for i in range(2):
+        host = logprobs_of(raw[i], got["new"][i], LP_TOP)
+        for j, h in enumerate(host):
+            assert abs(float(got["lp"][i, j]) - h.logprob) <= 1e-5, (i, j)
+            assert int(got["lp_rank"][i, j]) == h.rank, (i, j)
+            assert got["lp_ids"][i, j].tolist() == [t for t, _ in h.top], (i, j)
+            assert torch.allclose(got["lp_top"][i, j], torch.tensor([x for _, x in h.top]), atol=1e-5), (i, j)
+
+
+def test_steps_without_logprobs_do_not_run_the_logprob_graph(monkeypatch):
+    """A step of greedy rows without logprobs replays the graph without the whole-vocabulary work and no logprob
+    graph, and gives no logprob outputs; the whole-vocabulary graph of a sampled row of top_k 0 gives none either."""
+    g = _graphs(monkeypatch, 1)
+    packed = g.pack(_rows(1, (20, 1), (0.8, 0.0)), BLOCK)
+    got = g.run_packed(*packed)
+    key = packed[0]
+    assert g.lp_graphs[key][0].replays == 0 and "lp" not in got and "hidden" not in got
+    packed = g.pack(_rows(1, (20, 0), (0.8, 0.7)), BLOCK)
+    got = g.run_packed(*packed)
+    assert g.wide_graphs[key][0].replays == 1 and g.lp_graphs[key][0].replays == 0 and "lp" not in got
+
+
+def test_logprob_requests_stay_in_the_graphs(monkeypatch):
+    """Requests with logprobs or prompt logprobs fit the speculative graphs; without the whole-vocabulary graphs
+    (SEVENTY_SPEC_FULL_VOCAB=0) a request with logprobs takes the host path."""
+    assert not_eligible(SamplingParams(temperature=0.0, logprobs=3)) is None
+    assert not_eligible(SamplingParams(temperature=0.7, top_k=20, logprobs=0)) is None
+    assert not_eligible(SamplingParams(temperature=0.0, prompt_logprobs=1)) is None
+    monkeypatch.setattr(spec_graphs, "FULL_VOCAB", False)
+    assert not_eligible(SamplingParams(temperature=0.0, logprobs=3)) == "logprobs"
+    assert not_eligible(SamplingParams(temperature=0.0, prompt_logprobs=1)) is None
+
+
+class _Ranks:
+    """A stand-in Parallel of size ranks for one rank: all_gather exchanges the tensors of the ranks' threads."""
+
+    def __init__(self, rank: int, size: int, board: dict, barrier: threading.Barrier):
+        self.rank, self.size, self.board, self.barrier = rank, size, board, barrier
+
+    def all_gather(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        self.board[self.rank] = x.clone()
+        self.barrier.wait()
+        out = tuple(self.board[r] for r in range(self.size))
+        self.barrier.wait()
+        return out
+
+
+@pytest.mark.parametrize("size", [2, 3])
+def test_graph_logprobs_over_vocabulary_shards_equal_the_whole_vocabulary(size):
+    """graph_logprobs on size ranks, each with its own vocabulary shard (spans of different widths), gives on every
+    rank the logprobs of sampling.logprobs_of over the whole vocabulary."""
+    g = torch.Generator().manual_seed(size)
+    rows, hidden = 12, 16
+    weight = torch.randn(VOCAB, hidden, generator=g)
+    x = torch.randn(rows, hidden, generator=g) * 2.0
+    tokens = torch.randint(0, VOCAB, (rows,), generator=g)
+    tokens[:4] = (x @ weight.T).argmax(-1)[:4]
+    cuts = [0, 70, 190, VOCAB] if size == 3 else [0, 140, VOCAB]
+    board, barrier, results = {}, threading.Barrier(size), {}
+
+    def rank(r: int) -> None:
+        lo, hi = cuts[r], cuts[r + 1]
+        model = types.SimpleNamespace(vocab_span=(lo, hi), par=_Ranks(r, size, board, barrier),
+                                      local_logits=lambda h: h @ weight[lo:hi].T)
+        results[r] = graph_logprobs(model, x, tokens)
+
+    threads = [threading.Thread(target=rank, args=(r,)) for r in range(size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    host = logprobs_of(x @ weight.T, tokens, LP_TOP)
+    for r in range(size):
+        out = results[r]
+        for i, h in enumerate(host):
+            assert abs(float(out["lp"][i]) - h.logprob) <= 1e-5, (r, i)
+            assert int(out["lp_rank"][i]) == h.rank, (r, i)
+            assert out["lp_ids"][i].tolist() == [t for t, _ in h.top], (r, i)
+            assert torch.allclose(out["lp_top"][i], torch.tensor([v for _, v in h.top]), atol=1e-5), (r, i)

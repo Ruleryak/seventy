@@ -153,7 +153,7 @@ class ModelRunner:
         payload, rebuilds, self.penalized = [], [], []
         for w in work:
             r, p = w.request, w.request.params
-            on = penalties.in_graph(p) and p.logprobs is None and p.prompt_logprobs is None and not p.logit_bias
+            on = penalties.in_graph(p) and p.logprobs is None and not p.logit_bias
             counted = on and penalties.has_penalty(p)
             if counted and (r.pen_slot != r.slot or r.pen_len != len(r.output) - 1):
                 rebuilds.append((r.slot, penalties.prompt_ids(r),

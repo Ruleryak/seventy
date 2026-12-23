@@ -773,7 +773,8 @@ class Engine:
             row = {"tokens": [r.last_token] + r.draft, "start": w.start, "delta": r.rope_delta, "slot": r.slot,
                    "table": r.blocks, "table_key": (r.id, r.blocks_epoch),
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
-                   "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit}
+                   "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit,
+                   "logprobs": p.logprobs is not None}
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):
@@ -824,6 +825,7 @@ class Engine:
                 conf = out["conf"].numpy().copy() if "conf" in out else [None] * len(work)
             if verify > 1:
                 self.stats["verify_steps"] += len(work)
+            lps = _graph_logprobs(out, news, [w.request.params.logprobs for w in work])
             for i, w in enumerate(work):
                 r, n = w.request, ns[i]
                 if verify > 1:
@@ -835,6 +837,9 @@ class Engine:
                 for j, t in enumerate(news[i][: n + 1]):
                     r.output.append(t)
                     o.new_tokens.append(t)
+                    if lps[i] is not None:
+                        r.logprobs.append(lps[i][j])
+                        o.new_logprobs.append(lps[i][j])
                     reason = self._stop_reason(r, t)
                     if reason:
                         if j < n:
@@ -950,6 +955,27 @@ class Engine:
             for out in self.step():
                 done[out.id] += out.new_tokens
         return [done[i] for i in ids]
+
+
+def _graph_logprobs(out: dict, news: list[list[int]], wanted: list[int | None]) -> list[list[TokenLogprobs] | None]:
+    """Each sequence's TokenLogprobs of the new token news[i][j] of every row j of a speculative graph step
+    (spec.graph_logprobs outputs in out, host tensors [sequences, rows, ...]), with the top wanted[i] alternatives;
+    None for the sequences that did not ask for logprobs (wanted None)."""
+    if all(n is None for n in wanted):
+        return [None] * len(wanted)
+    if "lp" not in out:
+        raise RuntimeError("a speculative graph step of a request with logprobs gave no logprobs")
+    lp, rank = out["lp"].tolist(), out["lp_rank"].tolist()
+    top, ids = out["lp_top"], out["lp_ids"]
+    result = []
+    for i, n in enumerate(wanted):
+        if n is None:
+            result.append(None)
+            continue
+        vals, toks = top[i, :, :n].tolist(), ids[i, :, :n].tolist()
+        result.append([TokenLogprobs(news[i][j], lp[i][j], rank[i][j], list(zip(toks[j], vals[j])))
+                       for j in range(len(lp[i]))])
+    return result
 
 
 def _confidences(d, n: int) -> list:

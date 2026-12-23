@@ -46,9 +46,9 @@ assume one architecture.
   (`seventy/engine/spec_graphs.py`). `SEVENTY_SPEC_PLAIN=0` turns plain steps off. Batches larger than the speculative
   buckets replay a plain graph of the next decode bucket (`plain_buckets`), up to `--max-num-seqs`. For sampled rows,
   the graph makes the drafter's Gumbel noise from uniform draws (`u_gumbel`); the host draws only the uniforms, so a
-  speculative step does little CPU work. Requests that the graphs do not take (`logprobs`, `prompt_logprobs`,
-  `logit_bias`, `min_tokens` not reached, more than 32 stop tokens) and `--no-cuda-graphs` verify outside the graphs
-  (`seventy:spec_host_steps_total` counts these steps by reason).
+  speculative step does little CPU work. Requests that the graphs do not take (`logit_bias`, `min_tokens` not
+  reached, more than 32 stop tokens; `logprobs` with `SEVENTY_SPEC_FULL_VOCAB=0`) and `--no-cuda-graphs` verify
+  outside the graphs (`seventy:spec_host_steps_total` counts these steps by reason).
 - PyTorch provides tensors, the caching allocator, cuBLAS (dense FP16 GEMMs), NCCL (`torch.distributed`), and
   CUDA graphs.
 
@@ -311,8 +311,12 @@ the sum over every kept token, so the step keeps the target's distribution exact
 passes over order-preserving keys of the logits (`csrc/nucleus.cu`; one kernel launch on one GPU, histograms summed
 over the ranks on more). The min_p path then samples the nucleus exactly. Each speculative graph has a second graph
 on the same inputs without this work: a step replays it when no row samples from the whole vocabulary, so batches of
-greedy and top-k rows do not pay for the sums and their all-gathers. `SEVENTY_SPEC_FULL_VOCAB=0` sends every row of
-top_k 0 to the host verify path.
+greedy and top-k rows do not pay for the sums and their all-gathers. A step with a sequence that asks for logprobs
+also replays the graph with this work, which keeps the LM head's input, and then the logprob graph of its option
+(`graph_logprobs` in `seventy/engine/spec.py`): it computes the raw logits again with the same product and gives the
+log probability, rank and top 20 of each row's new token as `sampling.logprobs_of` does on the host (the values can
+differ in the last bits: other orders of the sums; on several GPUs two all-gathers). `SEVENTY_SPEC_FULL_VOCAB=0` sends
+every row of top_k 0 and every request with logprobs to the host verify path.
 
 On several GPUs with the peer-to-peer all-reduce, the small all-gathers of these steps (the vocabulary shards'
 statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one launch over the peer buffers
