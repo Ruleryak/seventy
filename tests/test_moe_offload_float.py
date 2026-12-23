@@ -1,0 +1,140 @@
+"""Expert offload (--expert-offload) of the 16-bit expert stacks of the MoE layer of the Qwen and MiniCPM5 families
+(moe.MoE._place_dense: BF16 and FP16 checkpoints, per expert or fused, and GGUF float experts): the most used experts
+stay in a GPU bank, the others go to pinned host memory, GPU slots take turns for them in decode steps
+(moe.ExpertCache) and prompt steps read them from the banks of a moe.PrefillStage. The decode kernel reads every
+expert through a pointer table (seventy_moe_gemm_ptrs) and the prompt steps multiply the same FP16 values on cuBLAS,
+so each step must give the bits of the same layer with every expert on the GPU: decode steps of 1 to 64 tokens in a
+row (the slots change owners), prompt steps through a stage of two layers, several shares and ranks."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from seventy.model import moe
+from seventy.parallel import Parallel
+
+pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")]
+
+HIDDEN, WIDTH, SHARED, EXPERTS, TOP_K = 256, 128, 128, 16, 4
+CFG = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, shared_expert_intermediate_size=SHARED,
+                      moe_intermediate_size=WIDTH, norm_topk_prob=True, hidden_size=HIDDEN, exp=None, family="qwen",
+                      num_layers=2)
+
+
+class _Checkpoint:
+    """MoE layers of random BF16 weights: the router, the shared expert and its gate, and the routed experts per
+    expert (experts.E.gate_proj, ...) or fused as Qwen's BF16 checkpoints store them (experts.gate_up_proj
+    [E, 2 x width, hidden], experts.down_proj [E, hidden, width])."""
+
+    def __init__(self, prefixes: list[str], seed: int, fused: bool):
+        g = torch.Generator().manual_seed(seed)
+        self.t = {}
+        self.fused = fused
+        for p in prefixes:
+            sp = f"{p}.shared_expert"
+            self.t.update({
+                f"{p}.gate.weight": (torch.randn(EXPERTS, HIDDEN, generator=g) * 0.05).bfloat16(),
+                f"{p}.shared_expert_gate.weight": (torch.randn(1, HIDDEN, generator=g) * 0.05).bfloat16(),
+                f"{sp}.gate_proj.weight": (torch.randn(SHARED, HIDDEN, generator=g) * 0.03).bfloat16(),
+                f"{sp}.up_proj.weight": (torch.randn(SHARED, HIDDEN, generator=g) * 0.03).bfloat16(),
+                f"{sp}.down_proj.weight": (torch.randn(HIDDEN, SHARED, generator=g) * 0.03).bfloat16()})
+            gate_up = (torch.randn(EXPERTS, 2 * WIDTH, HIDDEN, generator=g) * 0.04).bfloat16()
+            down = (torch.randn(EXPERTS, HIDDEN, WIDTH, generator=g) * 0.04).bfloat16()
+            if fused:
+                self.t[f"{p}.experts.gate_up_proj"] = gate_up
+                self.t[f"{p}.experts.down_proj"] = down
+            else:
+                for e in range(EXPERTS):
+                    self.t[f"{p}.experts.{e}.gate_proj.weight"] = gate_up[e, :WIDTH]
+                    self.t[f"{p}.experts.{e}.up_proj.weight"] = gate_up[e, WIDTH:]
+                    self.t[f"{p}.experts.{e}.down_proj.weight"] = down[e]
+
+    def __contains__(self, name):
+        return name in self.t
+
+    def tensor(self, name):
+        return self.t[name]
+
+    def _slice(self, name):
+        return self.t[name]
+
+    def out_rows(self, module):
+        return self.t[f"{module}.weight"].shape[0]
+
+    def kind(self, module):
+        return "dense"
+
+    def is_nvfp4(self, module):
+        return False
+
+    def linear_part(self, module, rows=None, cols=None):
+        w = self.t[f"{module}.weight"]
+        r0, r1 = rows or (0, w.shape[0])
+        c0, c1 = cols or (0, w.shape[1])
+        return w[r0:r1, c0:c1]
+
+
+PREFIXES = ["layers.0.mlp", "layers.1.mlp"]
+
+
+def _layers(ckpt, par: Parallel, offload: float, pool: int, monkeypatch) -> list:
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", offload)
+    monkeypatch.setattr(moe, "EXPERT_POOL", pool)
+    layers = [moe.MoE(CFG, ckpt, p, par, torch.float16, "cuda", False) for p in PREFIXES]
+    if offload:
+        moe.link_prefill_stage(layers)
+    return layers
+
+
+def _run(layers: list, x: torch.Tensor) -> list[torch.Tensor]:
+    """The outputs of the two layers, each on the input: the stage copies the second layer's experts while the
+    first computes."""
+    return [m(x) for m in layers]
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("offload,pool", [(0.25, 4), (0.5, 2), (0.9, 0), (0.5, 0)])
+@pytest.mark.parametrize("rank,size", [(0, 1), (1, 3)])
+def test_offloaded_16_bit_experts_give_the_bits_of_the_gpu_layer(fused, offload, pool, rank, size, monkeypatch):
+    ckpt = _Checkpoint(PREFIXES, 11, fused)
+    par = Parallel(rank=rank, size=size)
+    want = _layers(ckpt, par, 0.0, pool, monkeypatch)
+    got = _layers(ckpt, par, offload, pool, monkeypatch)
+    local = got[0].e1 - got[0].e0
+    hosted = int(round(local * offload))
+    assert got[0].offloadable and got[0].gate_up.weight is None and got[0].gate_up.bank is not None
+    assert got[0].gate_up.on_gpu == local - hosted - max(0, min(pool, local - hosted - 1))
+    assert got[0].stage is not None and (got[0].cache is not None) == bool(got[0].gate_up.pool)
+    g = torch.Generator().manual_seed(7)
+    for step, tokens in enumerate((1, 3, 8, 1, 64, 2, 5, 150, 1, 33, 300, 4)):
+        x = (torch.randn(tokens, HIDDEN, generator=g) * 0.05).half().cuda()
+        for a, b in zip(_run(want, x), _run(got, x)):
+            assert torch.isfinite(b).all() and torch.equal(a, b), (step, tokens)
+
+
+def test_a_layer_without_offload_keeps_its_stacks(monkeypatch):
+    """No offload: the stacks stay as they were (FP16 [experts, n, k] on the GPU), without a cache."""
+    layer = _layers(_Checkpoint(PREFIXES, 3, True), Parallel(), 0.0, 8, monkeypatch)[0]
+    assert layer.gate_up.weight is not None and layer.gate_up.bank is None and layer.cache is None
+    assert layer.gate_up.weight.shape == (EXPERTS, 2 * WIDTH, HIDDEN) and layer.offloadable
+
+
+def test_the_mtp_layer_keeps_its_experts_on_the_gpu(monkeypatch):
+    ckpt = _Checkpoint(["mtp.layers.0.mlp"], 5, True)
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    layer = moe.MoE(CFG, ckpt, "mtp.layers.0.mlp", Parallel(), torch.float16, "cuda", False)
+    assert layer.gate_up.weight is not None and layer.gate_up.bank is None
+
+
+def test_the_slots_hold_the_most_used_experts_first(monkeypatch):
+    """With a profile, the most used experts stay in the bank and the next ones fill the slots first."""
+    ckpt = _Checkpoint(PREFIXES, 9, False)
+    ranking = [5, 2, 9, 0, 1, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15]
+    monkeypatch.setattr(moe, "EXPERT_PROFILE", {PREFIXES[0]: ranking})
+    layer = _layers(ckpt, Parallel(), 0.5, 2, monkeypatch)[0]
+    assert sorted(layer.gate_up.bank_index) == sorted(ranking[:6])
+    assert layer.cache.residents() == ranking[6:8]
+    for e in range(EXPERTS):
+        want = ckpt.t[f"{PREFIXES[0]}.experts.{e}.down_proj.weight"].half().cuda()
+        assert torch.equal(layer.down.bank_weight(e), want)
