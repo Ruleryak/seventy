@@ -1048,13 +1048,18 @@ void moe_mma_launch(void *out, const half *xh, int row_div, const uint4 *wp, con
 
 namespace seventy {
 namespace {
-/* The row-invariant launch of MT m-tiles: 8 ranges of k, `share` column tiles per block (1, 2 or 4). */
+/*
+ * The row-invariant launch of MT m-tiles: 8 ranges of k, `share` column tiles per block (1, 2 or 4), the largest one
+ * up to share whose shared memory fits in 96 KB (share 4 up to 3 m-tiles, share 2 up to 5; the same bits for each).
+ */
 template <int MT>
 void launch_rows(half *out, const half *x, const uint4 *wpk, const uint32_t *wsc, const float *alpha, int m, int n,
                  int k, int n_tiles, int share, cudaStream_t stream) {
-  if constexpr (MT >= 2) {
-    if (share == 2) return launch_wkc_w<MT, 16, 2>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+  if constexpr (MT >= 2 && MT <= 3) {
     if (share == 4) return launch_wkc_w<MT, 32, 4>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
+  }
+  if constexpr (MT >= 2 && MT <= 5) {
+    if (share >= 2) return launch_wkc_w<MT, 16, 2>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
   }
   launch_wk_w<MT, 8>(out, x, wpk, wsc, alpha, m, n, k, n_tiles, stream);
 }
@@ -1064,9 +1069,9 @@ void launch_rows(half *out, const half *x, const uint4 *wpk, const uint32_t *wsc
 /*
  * seventy_nvfp4_gemm in the row-invariant mode: 8 contiguous ranges of k, added in range order, for every batch of up
  * to 64 rows and every k: nvfp4_gemm_wk with 8 warps (share 1), or nvfp4_gemm_wkc with 8 k-groups of share warps that
- * take share adjacent column tiles (share 2 or 4, from 9 rows on). The m-tiles of 8 rows do not share sums and the
- * kernels add the same products in the same order, so a row gets the same bits in a call of any number of rows (the
- * default launches take other warps, k-groups or kernels by batch).
+ * take share adjacent column tiles (share 2 or 4 from 9 rows on, where the shared memory allows: launch_rows). The
+ * m-tiles of 8 rows do not share sums and the kernels add the same products in the same order, so a row gets the same
+ * bits in a call of any number of rows (the default launches take other warps, k-groups or kernels by batch).
  */
 SEVENTY_API int seventy_nvfp4_gemm_rows(void *out, const void *x, const void *wpk, const void *wsc, const float *alpha,
                                         int m, int n, int n_padded, int k, int share, cudaStream_t stream) {

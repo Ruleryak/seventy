@@ -468,8 +468,9 @@ class Family:
         return self.title or self.name
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """Why SEVENTY_ROW_INVARIANT=1 (seventy.ops.kernels.ROW_INVARIANT) does not cover a model of the family with this
-        KV cache format, or None when every decode and verify step of up to 64 rows gives each row the same bits."""
+        """Why SEVENTY_ROW_INVARIANT=1 (seventy.ops.kernels.ROW_INVARIANT) does not cover a model of the family with
+        this KV cache format, or None when every decode and verify step of up to 64 rows gives each row the same
+        bits."""
         return f"{self.display_name} models have no row-invariant kernels"
 
 
