@@ -184,7 +184,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         raise RuntimeError(f"--expert-disk {problem}")
     if offload > 0:
         table = memory.host_table_bytes(config.model)
-        ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk)
+        ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk, host=host)
         pinned = memory.host_memory(config.model, cfg, ram, getattr(config, "max_num_seqs", 8),
                                     memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None)))
         free = memory.available_host_memory()
@@ -646,9 +646,13 @@ class Engine:
                 self._draft_after_prefill(plan.prefill)
         self._check_collectives()
         if self.config.expert_disk:
-            from ..model.moe import check_disk_tiers
+            from ..model.moe import DISK_TIERS, check_disk_tiers
 
             check_disk_tiers()
+            for tier in DISK_TIERS.values():
+                d = tier.stats()
+                self.stats.update(expert_disk_hits=d["hits"], expert_disk_reads=d["misses"],
+                                  expert_disk_read_bytes=d["bytes"], expert_disk_read_s=round(d["read_s"], 3))
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
         self.stats["cache_hit_tokens"] = self.scheduler.cache.hit_tokens

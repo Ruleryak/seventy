@@ -370,7 +370,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
     disk_experts = staging = 0
     if disk:
-        host_experts, staging, disk_experts = memory.expert_disk_split(s.model, cfg, tp, offload, disk, pool)
+        host_experts, staging, disk_experts = memory.expert_disk_split(s.model, cfg, tp, offload, disk, pool,
+                                                                       host=host_experts)
     pinned = memory.host_memory(s.model, cfg, host_experts, s.max_num_seqs,
                                 memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens))
     host_cache = 0

@@ -1112,14 +1112,16 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
 
 
 def expert_disk_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, share: float,
-                      pool: int | None = None) -> tuple[int, int, int]:
+                      pool: int | None = None, host: int | None = None) -> tuple[int, int, int]:
     """(host memory, of it the pinned staging bank, bytes left in the model files) of the offloaded experts of all
     ranks together with --expert-offload offload and --expert-disk share (model/expert_disk.py): each rank and layer
     keeps off - round(off x share) of its off offloaded experts (expert_host_share) in its host cache, and one staging
     bank per rank holds one layer's offloaded experts (the largest of each array over the layers, as
     prefill_bank_bytes counts a bank), plus a read buffer per read thread. The rest stays in the model files: it takes
-    no more disk space. share 0: (offload_split's host bytes, 0, 0)."""
-    _, host = offload_split(path, cfg, tp, offload, pool)
+    no more disk space. host: the bytes of all offloaded experts when the caller has them (default offload_split's).
+    share 0: (host, 0, 0)."""
+    if host is None:
+        _, host = offload_split(path, cfg, tp, offload, pool)
     if share <= 0 or not host:
         return host, 0, 0
     hshare = expert_host_share(cfg, tp, offload, pool)

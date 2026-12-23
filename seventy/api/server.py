@@ -511,6 +511,15 @@ def create_app(config: ServerConfig) -> FastAPI:
                           "# TYPE seventy:spec_accepted_tokens_per_pos_total counter"]
                          + [f'seventy:spec_accepted_tokens_per_pos_total{{position="{j}"}} {v}'
                             for j, v in enumerate(at)])
+        if "expert_disk_reads" in s:
+            m("expert_disk_hits_total", "counter", s["expert_disk_hits"],
+              "Offloaded experts that a step needed and the host cache of the expert disk tier had (first GPU).")
+            m("expert_disk_reads_total", "counter", s["expert_disk_reads"],
+              "Offloaded experts read from the model files by the expert disk tier (first GPU).")
+            m("expert_disk_read_bytes_total", "counter", s["expert_disk_read_bytes"],
+              "Bytes read from the model files by the expert disk tier (first GPU).")
+            m("expert_disk_read_seconds_total", "counter", s["expert_disk_read_s"],
+              "Seconds spent in those reads, summed over the read threads (first GPU).")
         m("vision_encodes_total", "counter", s.get("images", 0), "Images and video frame pairs encoded.")
         m("uptime_seconds", "gauge", round(s.get("uptime_s", 0.0), 1), "Seconds since the engine started.")
         lines.extend(client.ttft.lines("seventy:time_to_first_token_seconds",

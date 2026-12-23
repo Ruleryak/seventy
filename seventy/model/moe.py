@@ -608,7 +608,7 @@ class MoE:
         import numpy as np
 
         self.gguf = {}
-        self._gguf_raw = experts
+        self._gguf_raw = experts if EXPERT_DISK > 0 else None
         for name, t in experts.items():
             k, n, total = t.dims
             rows = t.data.reshape(total, n, -1)[self.e0 : self.e1]
@@ -735,6 +735,7 @@ class MoE:
         self.disk_tier = tier
         self.disk_pending = (names, ptrs, cached, pool)
         self.disk_layer = tier.add_layer(self, hi, descs, shapes, initial)
+        self._gguf_raw = None
 
     def _disk_finish(self) -> None:
         """After the tier's finish(): the host banks are views of the staging bank, the pointer tables of the
