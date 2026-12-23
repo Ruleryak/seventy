@@ -5,7 +5,9 @@ The reply format:
 
     [THINK]reasoning[/THINK]content[TOOL_CALLS]name[ARGS]{"arg": 1}[TOOL_CALLS]name2[ARGS]{...}</s>
 
-The reply text holds the four tags as text (seventy.api.tekken.TEXT_TAGS). The rules are those of the reference's
+The reply text holds the four tags as text (seventy.api.tekken.TEXT_TAGS), or, with marks, as the characters of
+seventy.api.tekken.TAG_MARKS: then the parser finds the tags by token, and a tag that the model writes with ordinary
+tokens is text, as in the reference, which matches the tags by token id. The rules are those of the reference's
 reasoning and tool-call parser (`--reasoning-parser mistral`, `--tool-call-parser mistral`: vllm/parser/mistral.py and
 the parser engine of Mistral's vLLM fork, Apache-2.0, Copyright the vLLM project):
 
@@ -31,6 +33,7 @@ import string
 from dataclasses import dataclass, field
 
 from .parsing import Delta, ToolCall
+from .tekken import TAG_MARKS
 
 THINK, THINK_END, CALLS, ARGS = "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"
 TAGS = (THINK, THINK_END, CALLS, ARGS)
@@ -252,7 +255,8 @@ class MistralParser:
     held back until more text shows whether it is inside the text (then it is sent) or at its end (then the
     reasoning drops it, and the content drops it when a tool call follows)."""
 
-    def __init__(self, reasoning: bool = True, tools: list[dict] | None = None):
+    def __init__(self, reasoning: bool = True, tools: list[dict] | None = None, marks: bool = False):
+        self.tags = {TAG_MARKS[t]: t for t in TAGS} if marks else {t: t for t in TAGS}
         self.tools_enabled = bool(tools)
         self.properties = tool_properties(tools)
         self.state = "content"
@@ -262,12 +266,11 @@ class MistralParser:
         self.call: _Call | None = None
         self.calls: list[ToolCall] = []
 
-    @staticmethod
-    def _hold(text: str) -> int:
+    def _hold(self, text: str) -> int:
         """Length of the end of `text` that could be the start of a tag (held back until it is known)."""
-        for n in range(min(max(len(t) for t in TAGS) - 1, len(text)), 0, -1):
+        for n in range(min(max(len(t) for t in self.tags) - 1, len(text)), 0, -1):
             tail = text[-n:]
-            if any(t.startswith(tail) for t in TAGS):
+            if any(t.startswith(tail) for t in self.tags):
                 return n
         return 0
 
@@ -331,12 +334,12 @@ class MistralParser:
         out = Delta()
         self.buffer += text
         while self.buffer:
-            found = min(((self.buffer.find(t), t) for t in TAGS if t in self.buffer), default=None)
+            found = min(((self.buffer.find(t), t) for t in self.tags if t in self.buffer), default=None)
             if found is not None:
                 i, tag = found
                 self._text(self.buffer[:i], out)
                 self.buffer = self.buffer[i + len(tag):]
-                self._tag(tag, out)
+                self._tag(self.tags[tag], out)
                 continue
             keep = 0 if final else self._hold(self.buffer)
             self._text(self.buffer[: len(self.buffer) - keep], out)

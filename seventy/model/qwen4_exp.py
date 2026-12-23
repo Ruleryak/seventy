@@ -347,7 +347,10 @@ class PLE:
         for segs in planes:
             spans = [(first, a.shape[0], a.ctypes.data, *_file_span(a)) for first, a in segs]
             row_bytes = segs[0][1].shape[1] * segs[0][1].itemsize
-            stagers.append((kernels.PleStager(mode, spans, row_bytes), row_bytes))
+            stager = kernels.PleStager(mode, spans, row_bytes)
+            if self.par.rank != 0:
+                stager.exit_on_failure()
+            stagers.append((stager, row_bytes))
         self.gpu = dict(common, **extra, stage=stagers, bufs=None, old=[])
         self.key_proj = self.value_proj = None
         torch.cuda.empty_cache()
@@ -364,11 +367,28 @@ class PLE:
             if b is not None:
                 g["old"].append(b)
             b = g["bufs"] = self._stage_buffers(g, max(t, 256), ids.shape[1], ids.device)
-        if not torch.cuda.is_current_stream_capturing() and any(s.failed() for s, _ in g["stage"]):
-            print("seventy: reading rows of the n-gram table from its files failed; zeros were used", flush=True)
+        if not torch.cuda.is_current_stream_capturing():
+            problem = PLE._stage_error(g)
+            if problem:
+                raise RuntimeError(f"the n-gram table could not be read: {problem}. The step that read it computed "
+                                   "with zeros")
         for i, (stager, _) in enumerate(g["stage"]):
             stager.stage(ids, b["ids_host"], g["h0"], g["h1"], b["staging"][i], copy_ids=i == 0)
         return b["sids"][:t], b["staging"]
+
+    @staticmethod
+    def _stage_error(g: dict | None) -> str | None:
+        """The reason of the first failed read of the stagers since the last call (a row outside the table, a failed
+        read or the end of a truncated file), or None."""
+        problem = None
+        for stager, _ in (g or {}).get("stage", ()):
+            problem = stager.error() or problem
+        return problem
+
+    def read_error(self) -> str | None:
+        """The reason of a failed read of the n-gram table rows from its files since the last call, or None (the table
+        in host memory cannot fail). Call after the step synchronized: the step that read the rows used zeros."""
+        return PLE._stage_error(self.gpu) if getattr(self, "gpu", None) else None
 
     @staticmethod
     def _stage_buffers(g: dict, cap: int, heads: int, device) -> dict:
@@ -860,6 +880,15 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             self.lm_head_packed = q8 if q8 is not None else DenseWeight(self.lm_head)
             self.lm_head = None
             torch.cuda.empty_cache()
+
+    def read_error(self) -> str | None:
+        """The reason of a failed read of weight rows that stay in their files (the n-gram table, --ngram-table mapped
+        or stream) since the last call, or None. Call after the step synchronized."""
+        problem = None
+        for layer in self.layers:
+            if layer.ple is not None:
+                problem = layer.ple.read_error() or problem
+        return problem
 
     def _inject(self, h: torch.Tensor, y: torch.Tensor, inject: torch.Tensor) -> torch.Tensor:
         """h + the block output y added to every stream with its injection weight."""

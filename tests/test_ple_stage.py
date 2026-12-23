@@ -78,7 +78,7 @@ def test_staged_rows_match_the_table_eagerly_and_in_a_graph(tmp_path, mode):
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(out, kernels.gguf_gather(static, h0, h1, pinned_table, 0, 32, "Q8_0"))
-    assert not stager.failed()
+    assert stager.error() is None
 
 
 @pytest.mark.parametrize("mode", ["mapped", "stream"])

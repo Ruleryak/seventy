@@ -177,8 +177,11 @@ def test_chat_setup(tekken, tmp_path):
     assert thinking and '"reasoning_effort": "low"' in setup.tokenizer.decode(ids, skip_special_tokens=False)
     close, end = setup.closing
     assert close[-1] == end == 35 and len(close) <= 32
-    parser = setup.parser(True, None)
-    assert parser.feed("[THINK]a[/THINK]b", final=True).content == "b"
+    tok = setup.tokenizer
+    ids = [tok.special("[THINK]")] + tok.ids("a") + [tok.special("[/THINK]")] + tok.ids("b")
+    d = setup.parser(True, None).feed(setup.reply_tokenizer.decode(ids), final=True)
+    assert (d.reasoning, d.content) == ("a", "b")
+    assert setup.parser(True, None).feed("[THINK]a[/THINK]b", final=True).content == "[THINK]a[/THINK]b"
 
 
 def tekken_path_of(tekken):

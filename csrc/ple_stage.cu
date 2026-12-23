@@ -4,6 +4,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -27,10 +29,15 @@
  *
  * seventy_ple_stage enqueues on the stream: a copy of the step's row ids (int64 [tokens, ids_ld] on the GPU) to
  * ids_host (pinned) when copy_ids, then a host function that writes the row ids[t, h] of head h (h0 <= h < h1) of
- * token t to staging row t * (h1 - h0) + h - h0 (pinned, row_bytes each). A row outside the table gives zeros and
- * counts as a failure (seventy_ple_stager_failed), as does a failed read. The host function makes no CUDA calls, so
+ * token t to staging row t * (h1 - h0) + h - h0 (pinned, row_bytes each). The host function makes no CUDA calls, so
  * the stage can be captured in a CUDA graph: each distinct set of arguments gets one job that lives as long as the
  * stager.
+ *
+ * A row outside the table or a read that fails (an error of the file system, or the end of a truncated file) is a
+ * failure: seventy_ple_stager_error gives its reason (the first failure since the last call), and the caller must
+ * discard the step, because the staging row holds zeros. A stager with seventy_ple_stager_exit_on_failure set writes
+ * the reason to stderr and ends the process with code 70 at the failure, before a kernel reads the staging rows (for
+ * tensor-parallel workers, which have no other way to stop the step on all ranks).
  */
 
 namespace seventy {
@@ -60,8 +67,29 @@ struct PleStager {
   std::vector<PleSegment> segs;
   std::vector<std::unique_ptr<PleJob>> jobs;
   std::map<PleJobKey, PleJob *> index;
-  volatile int failed = 0;
+  std::vector<std::string> paths;
+  std::atomic<int> failed{0};
+  int exit_on_failure = 0;
+  char reason[512] = {0};
 };
+
+void ple_fail(PleStager &s, const char *what, int64_t row, int seg, int err) {
+  if (s.failed.load(std::memory_order_acquire) == 0) {
+    const std::string path = seg >= 0 && seg < static_cast<int>(s.paths.size()) ? s.paths[seg] : std::string();
+    if (seg < 0)
+      std::snprintf(s.reason, sizeof(s.reason), "row %lld of the n-gram table: %s", static_cast<long long>(row), what);
+    else
+      std::snprintf(s.reason, sizeof(s.reason), "row %lld of the n-gram table in %s: %s%s%s",
+                    static_cast<long long>(row), path.empty() ? "its mapping" : path.c_str(), what,
+                    err != 0 ? ": " : "", err != 0 ? std::strerror(err) : "");
+    s.failed.store(1, std::memory_order_release);
+  }
+  if (s.exit_on_failure) {
+    std::fprintf(stderr, "seventy: the n-gram table could not be read: %s; stopping\n", s.reason);
+    std::fflush(stderr);
+    _exit(70);
+  }
+}
 
 const PleSegment *ple_segment(const PleStager &s, int64_t row) {
   size_t lo = 0, hi = s.segs.size();
@@ -107,7 +135,7 @@ void ple_job_run(void *data) {
     const PleSegment *g = ple_segment(s, row);
     if (g == nullptr) {
       std::memset(dst, 0, s.row_bytes);
-      s.failed = 1;
+      ple_fail(s, "outside the table", row, -1, 0);
       continue;
     }
     const int64_t local = row - g->first;
@@ -116,14 +144,20 @@ void ple_job_run(void *data) {
       continue;
     }
     int64_t done = 0;
+    int err = 0;
     while (done < s.row_bytes) {
       const ssize_t got = pread(g->fd, dst + done, s.row_bytes - done, g->offset + local * s.row_bytes + done);
-      if (got <= 0) break;
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) {
+        err = got < 0 ? errno : 0;
+        break;
+      }
       done += got;
     }
     if (done < s.row_bytes) {
       std::memset(dst + done, 0, s.row_bytes - done);
-      s.failed = 1;
+      ple_fail(s, err != 0 ? "the read failed" : "the file ends before the row", row,
+               static_cast<int>(g - s.segs.data()), err);
     }
   }
   if (s.mode == 2) {
@@ -165,6 +199,7 @@ SEVENTY_API void *seventy_ple_stager_new(int mode, int nseg, const int64_t *firs
       }
       posix_fadvise(g.fd, 0, 0, POSIX_FADV_RANDOM);
     }
+    s->paths.emplace_back(path != nullptr ? path : "");
     if (path != nullptr) path += std::strlen(path) + 1;
     s->segs.push_back(g);
   }
@@ -204,12 +239,17 @@ SEVENTY_API int seventy_ple_stage(void *stager, const int64_t *ids, int64_t *ids
   return static_cast<int>(cudaLaunchHostFunc(stream, ple_job_run, job));
 }
 
-SEVENTY_API int seventy_ple_stager_failed(void *stager) {
+SEVENTY_API int seventy_ple_stager_error(void *stager, char *reason, int len) {
   auto *s = static_cast<seventy::PleStager *>(stager);
-  if (s == nullptr) return 0;
-  const int f = s->failed;
-  s->failed = 0;
-  return f;
+  if (s == nullptr || s->failed.load(std::memory_order_acquire) == 0) return 0;
+  if (reason != nullptr && len > 0) std::snprintf(reason, static_cast<size_t>(len), "%s", s->reason);
+  s->failed.store(0, std::memory_order_release);
+  return 1;
+}
+
+SEVENTY_API void seventy_ple_stager_exit_on_failure(void *stager, int on) {
+  auto *s = static_cast<seventy::PleStager *>(stager);
+  if (s != nullptr) s->exit_on_failure = on;
 }
 
 SEVENTY_API void seventy_ple_stager_free(void *stager) {
