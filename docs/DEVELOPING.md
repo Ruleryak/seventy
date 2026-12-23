@@ -252,6 +252,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_INKLING_PREFILL` | `group` | Inkling 2 global layers in prefill steps attend in groups of 21 tokens (not on the head-128 prefill kernel) |
 | `SEVENTY_VISION_ATTN` | `sdpa` | The vision towers of Mistral 5 Nano and Inkling 2 attend with PyTorch's SDPA (not the kernel of `csrc/dense_attention.cu`) |
 | `SEVENTY_VISION_FUSED` | `0` | The Inkling 2 vision tower runs its residual adds, LayerNorms and rotary embeddings as separate PyTorch operations (not on the kernels of `csrc/vit_fused.cu`) |
+| `SEVENTY_VISION_FP32` | `1` | The Mistral 5 Nano vision tower computes in FP32 (weights as stored): within 0.02 % of the FP32 reference, against 1.7 to 3.2 % with the default FP16 GEMM inputs. One GPU: 4.5 to 5.3 times the tower time (a 1540 x 1540 image: 7.2 s instead of 1.4 s) and up to 0.37 GiB more peak memory |
 | `SEVENTY_AR` | `home` | All-reduce and norm where the home rank of a row also takes the norm |
 | `SEVENTY_AR` | `flags` | All-reduce on the flag protocol |
 | `SEVENTY_CUSTOM_ALLREDUCE` | `0` | NCCL for all all-reduces (the engine does this itself when the GPUs have no peer-to-peer access, or when its start check finds that peer writes do not arrive) |

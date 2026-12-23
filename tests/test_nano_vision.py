@@ -236,10 +236,11 @@ def test_first_blocks_match_reference():
 @pytest.mark.model
 @pytest.mark.slow
 def test_tower_matches_reference():
-    """All 30 blocks: FP16 rounding grows through the last blocks (their attention logits reach about 280), so a few
-    rows drift. Within 5 % of the FP32 reference, 99 % of the rows above cosine 0.98. The reference server's BF16 path
-    is further away (on the newspaper photo of llama.cpp's tools/mtmd/test-1.jpeg: 17.6 % and a 1st percentile
-    cosine of 0.74; this tower: 3.1 % and 0.989)."""
+    """All 30 blocks with FP16 GEMM inputs (the default): the last two blocks (attention logits of 119 to 526)
+    multiply the rounding of their input by 3 to 11, so a few rows drift. Within 5 % of the FP32 reference, 99 % of
+    the rows above cosine 0.98. The reference server's BF16 path is further away (on the newspaper photo of
+    llama.cpp's tools/mtmd/test-1.jpeg: 17.6 % and a 1st percentile cosine of 0.74; this tower: 3.1 % and 0.989).
+    The FP32 path (SEVENTY_VISION_FP32=1) has no such drift: test_fp32_tower_matches_reference."""
     got, want, _, _ = _tower_and_reference(None)
     err, cos = _compare(got, want)
     assert err < 5e-2 and cos.quantile(0.01).item() > 0.98, (err, cos.quantile(0.01).item())
