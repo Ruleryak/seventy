@@ -117,7 +117,6 @@ SIGNATURES = {
                                          _P]),
     "seventy_dense_gemm_fp8": (_I32, [_P, _I32, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _I32, _P, _I64, _P, _P]),
     "seventy_dense_gemm": (_I32, [_P, _I32, _P, _P, _I32, _I32, _I32, _I32, _I32, _I32, _P, _I64, _P, _I32, _P]),
-    "seventy_dense_gemm_rows": (_I32, [_P, _I32, _P, _P, _I32, _I32, _I32, _I32, _P, _I32, _P]),
     "seventy_dense_gemm_wk_workspace": (_I64, [_I32, _I32, _I32]),
     "seventy_dense_gemm_wk": (_I32, [_P, _I32, _P, _P, _I32, _I32, _I32, _I32, _I32, _I32, _P, _I64, _P, _P, _I32,
                                      _P]),

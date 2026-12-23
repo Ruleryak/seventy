@@ -1055,14 +1055,15 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
 ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
 """Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step (at most 64 rows) gets the same
 bits in a step of any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes)
-give the same tokens. dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one
-k split for every batch (seventy_nvfp4_gemm_rows), the FP8 block GEMM the configuration of 8 rows
-(latent_moe.fp8_block_config), the GDP decode kernel a fixed split count (gdp.ROW_INVARIANT_SPLITS); the attention
-of Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
-(attention_hd.decode_canon) takes key ranges from each row's own position; the Inkling 2 message gates take the fused
-kernels up to 64 tokens; a prefill step holds the prompt of one request (Scheduler single_prefill). The drafters run
-the default shapes (row_variant): their bits change only which drafts they propose. Off by default: it costs speed
-at some shapes."""
+give the same tokens. dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one k
+split for every batch (seventy_nvfp4_gemm_rows), the FP8 block GEMM the configuration of 8 rows
+(latent_moe.fp8_block_config), the GDP decode kernel a fixed split count (gdp.ROW_INVARIANT_SPLITS); the attention of
+Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
+(attention_hd.decode_canon) takes key ranges from each row's own position (heads of 128 with
+SEVENTY_HD_ROW_INVARIANT=tokens: each token as a plain step, attention_hd.decode_tokens); the Inkling 2 message gates
+take the fused kernels up to 64 tokens; a prefill step holds the prompt of one request (Scheduler single_prefill). The
+drafters run the default shapes (row_variant): their bits change only which drafts they propose. Off by default: it
+costs speed at some shapes."""
 
 
 @contextlib.contextmanager
@@ -1215,12 +1216,6 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
                                             w.col_scale.data_ptr(), m, w.n, w.n_padded, k, splits, warps, wsp, need,
                                             rs, _stream(x))
         check("dense_gemm_fp8", code)
-        return out
-    if (ROW_INVARIANT and 16 < m <= 64 and not strided and splits == 1 and warps == 8 and k // 64 >= 8
-            and not isinstance(w, DenseWeightFP8)):
-        check("dense_gemm_rows", lib().seventy_dense_gemm_rows(
-            out.data_ptr(), 1 if out_fp32 else 0, x.data_ptr(), w.wpk.data_ptr(), m, w.n, w.n_padded, k, rs,
-            out.stride(0), _stream(x)))
         return out
     if strided:
         code = lib().seventy_dense_gemm_x(out.data_ptr(), 1 if out_fp32 else 0, x.data_ptr(), x_ld, w.wpk.data_ptr(), m,

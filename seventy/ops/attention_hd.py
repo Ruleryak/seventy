@@ -68,13 +68,17 @@ def prep(qkv: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor, slo
 def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
            block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor, max_query_len: int,
            max_blocks: int, scale: float, k_scale: torch.Tensor | None = None,
-           v_scale: torch.Tensor | None = None, gated: bool = True) -> torch.Tensor:
+           v_scale: torch.Tensor | None = None, gated: bool = True, splits: int | None = None) -> torch.Tensor:
     """Attention FP16 [T, hq * D] (times sigmoid(gate) when gated) of steps with up to DECODE_ROWS query rows per
     sequence and KV head, over the context splits of decode_splits (a sequence uses one split per 128 keys at most
-    on INT8 caches with blocks of a power of 2 tokens, else one split per 64 keys)."""
+    on INT8 caches with blocks of a power of 2 tokens, else one split per 64 keys). splits: this split count
+    instead (max_blocks then does not change it)."""
     t, hq, d = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
-    splits = decode_splits(context_lens.numel(), hkv, (hq // hkv) * max_query_len, k_cache)
+    if splits is not None:
+        max_blocks = 0
+    else:
+        splits = decode_splits(context_lens.numel(), hkv, (hq // hkv) * max_query_len, k_cache)
     if max_blocks:
         splits = max(1, min(splits, max_blocks // 2))
     need = lib().seventy_decode_attention_hd_workspace(t, hq, d, splits)
@@ -87,6 +91,52 @@ def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
         context_lens.numel(), t, max_query_len, block_size, hq, hkv, d, splits, scale, int(gated), ws.data_ptr(),
         ws.numel() * 4, kernels._stream(q)))
     return out
+
+
+ROW_INVARIANT_ATTENTION = os.environ.get("SEVENTY_HD_ROW_INVARIANT", "ranges")
+"""The attention of the row-invariant mode (kernels.ROW_INVARIANT): "ranges" (decode_canon: key ranges from each
+row's own position, in plain and verify steps) or "tokens" (decode_tokens: each token as a plain step of its own)."""
+
+
+def token_layout(block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor,
+                 n: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(block tables, query starts, context lengths) of a step of n new tokens per sequence in which each token is
+    a sequence of its own: token j of sequence b becomes sequence b * n + j with the table of b and the context
+    context_lens[b] + j (the keys before it). n = 1: the arguments."""
+    if n == 1:
+        return block_tables, query_start, context_lens
+    seqs, width, dev = context_lens.numel(), block_tables.shape[1], context_lens.device
+    tables = block_tables.unsqueeze(1).expand(seqs, n, width).reshape(seqs * n, width)
+    lens = (context_lens.view(seqs, 1) + torch.arange(n, dtype=torch.int32, device=dev)).view(-1)
+    return tables, torch.arange(seqs * n + 1, dtype=torch.int32, device=dev), lens
+
+
+def decode_tokens(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+                  block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor,
+                  max_query_len: int, scale: float, k_scale: torch.Tensor | None = None,
+                  v_scale: torch.Tensor | None = None, gated: bool = True,
+                  layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+    """decode in the row-invariant mode with ROW_INVARIANT_ATTENTION "tokens": each token of a step of
+    max_query_len new tokens per sequence (the same number for each sequence) runs as a plain step of one token
+    (token_layout) with the split count of one sequence (decode_splits of 1 sequence and 1 token), so a row gets
+    the bits of a plain step at its position in a step of any number of rows and sequences. layout: token_layout
+    of these arguments (computed when None)."""
+    hq, hkv = q.shape[1], k_cache.shape[2]
+    tables, starts, lens = layout or token_layout(block_tables, query_start, context_lens, max_query_len)
+    splits = decode_splits(1, hkv, hq // hkv, k_cache)
+    return decode(q, qkv, k_cache, v_cache, tables, starts, lens, 1, 0, scale, k_scale, v_scale, gated, splits)
+
+
+def _step_token_layout(step) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """token_layout of a step, made once per step for all its layers (again inside a CUDA graph capture, so the
+    graph holds the copies)."""
+    capturing = step.context_lens_t.is_cuda and torch.cuda.is_current_stream_capturing()
+    key = (step.max_query_len, capturing)
+    memo = getattr(step, "_hd_token_layout", None)
+    if memo is None or memo[0] != key:
+        memo = (key, token_layout(step.block_tables, step.query_start_t, step.context_lens_t, step.max_query_len))
+        step._hd_token_layout = memo
+    return memo[1]
 
 
 def canon_fits(k_cache: torch.Tensor, k_scale: torch.Tensor | None) -> bool:
@@ -221,6 +271,10 @@ def attend(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     if (q.shape[1] // k_cache.shape[2]) * step.max_query_len <= DECODE_ROWS:
         if (kernels.ROW_INVARIANT and canon_fits(k_cache, k_scale) and step.query_start
                 and step.query_start[-1] == step.max_query_len * (len(step.query_start) - 1)):
+            if ROW_INVARIANT_ATTENTION == "tokens":
+                return decode_tokens(q, qkv, k_cache, v_cache, step.block_tables, step.query_start_t,
+                                     step.context_lens_t, step.max_query_len, scale, k_scale, v_scale, gated,
+                                     _step_token_layout(step))
             return decode_canon(q, qkv, k_cache, v_cache, step.block_tables, step.query_start_t, step.context_lens_t,
                                 step.max_query_len, scale, k_scale, v_scale, gated)
         return decode(q, qkv, k_cache, v_cache, step.block_tables, step.query_start_t, step.context_lens_t,
