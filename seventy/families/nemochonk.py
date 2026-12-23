@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import ACTIVATION, CacheLayout, Family, KVSpec, LayerCache, StateSpec
+from . import ACTIVATION, CUBLAS_WORKSPACE, VISION_CHUNK, CacheLayout, Family, KVSpec, LayerCache, StateSpec
 
 NAME = "nemochonk"
 ARCHITECTURE = "NemoChonkForCausalLM"
@@ -530,6 +531,43 @@ class NemoChonkFamily(Family):
         cols, rows = settings.largest()
         u = settings.unit
         return [np.zeros((rows * u, cols * u, 3), dtype=np.float32)], rows * u * cols * u
+
+    def largest_image(self, cfg, max_image_pixels: int | None) -> tuple[int, int]:
+        """Family.largest_image: the engine's probe (vision_probes), a square of whole image tokens at max_image_size
+        or within max_image_pixels (multimodal.PixtralSettings.largest), and its tokens with an [IMG_BREAK] token
+        after each row but the last."""
+        v = cfg.vision
+        unit = v.patch_size * v.spatial_merge_size
+        side = v.max_image_size
+        if max_image_pixels:
+            side = min(side, max(unit, math.isqrt(max_image_pixels)))
+        blocks = (side - 1) // unit + 1
+        return (blocks * unit) ** 2, blocks * blocks + blocks - 1
+
+    def vision_peak_bytes(self, cfg, pixels: int, tp: int = 1) -> int:
+        """Family.vision_peak_bytes: the tensors of the Pixtral tower (model.pixtral.PixtralTower) alive at its peak,
+        in the down projection of a block's MLP on its first chunk of VISION_CHUNK rows, on rank 0 (the most heads and
+        MLP columns). For each patch: the FP32 residual stream, the rotary cos and sin (FP32, head size) and the
+        attention output of the rank's heads (FP16). The q, k, v projection of the last chunk (FP16, the rank's
+        heads), which stays referenced until the block ends. For each row of the chunk: its attention output (FP16),
+        the gate and up values (FP16), their SwiGLU product (FP32), the FP32 down projection output and the larger of
+        the product's FP16 copy and the output scaled back (FP32), and three FP32 row scales. cuBLAS's workspace
+        (CUBLAS_WORKSPACE). On more than one GPU, the image's FP32 pixels, which rank 0 broadcasts. The engine's
+        allocations at the peak of a 1540 x 1540 image (12,100 patches) hold exactly these tensors: 519,655,424 bytes
+        on one GPU and 373,493,952 on two (UD-IQ2_XXS)."""
+        from ..split import balanced
+
+        v = cfg.vision
+        d, inter, head = v.hidden_size, v.intermediate_size, v.hidden_size // v.num_heads
+        patches = pixels // v.patch_size ** 2
+        rows = min(patches, VISION_CHUNK)
+        last = patches - (patches - 1) // VISION_CHUNK * VISION_CHUNK
+        h0, h1 = balanced(v.num_heads, tp, 0)
+        i0, i1 = balanced(inter, tp, 0, 8 if inter % 8 == 0 else 1)
+        width, columns = (h1 - h0) * head, i1 - i0
+        whole = patches * (d * 4 + 2 * head * 4 + width * 2) + last * 3 * width * 2
+        chunk = rows * (width * 2 + columns * 4 + columns * 4 + d * 4 + max(columns * 2, d * 4) + 12)
+        return whole + chunk + CUBLAS_WORKSPACE + (pixels * 3 * 4 if tp > 1 else 0)
 
     def tokenizer_file(self, path: Path) -> Path:
         """tekken.json."""

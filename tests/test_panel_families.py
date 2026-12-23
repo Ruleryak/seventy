@@ -1071,6 +1071,55 @@ def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memor
     assert reserve - 0.05 * 2**30 <= estimate <= reserve + 0.2 * 2**30
 
 
+NANO_TOWER_PEAKS = [(1, 519_655_424, 0), (2, 373_493_952, 0), (3, 0.30 * 2**30, 0.005 * 2**30),
+                    (4, 0.27 * 2**30, 0.005 * 2**30)]
+"""Peaks of Mistral 5 Nano's FP16 vision tower on its largest image (1540 x 1540 pixels, 12,100 patches) by GPU count,
+engine starts with `seventy engine` (expandable segments): on one GPU (UD-IQ2_XXS) and two (official checkpoint), the
+allocations of rank 0 alive at the peak (the allocator's history); on three and four (official checkpoint), the
+engine's stage line, rounded to 0.01 GiB. (GPUs, bytes, rounding)."""
+
+
+@pytest.mark.parametrize("tp, measured, rounding", NANO_TOWER_PEAKS)
+def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured, rounding):
+    """Before a first start, the image term of Nano's reserve counts the tensors of the Pixtral tower at its peak
+    (NemoChonkFamily.vision_peak_bytes): exactly the allocations of the measured starts on one and two GPUs, within
+    the rounding of the stage line on three and four. Before, the estimate took the Qwen towers' fit: 0.341 GiB for
+    0.484 measured on one GPU, 0.216 for 0.30 on three."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
+    family = families.of(cfg)
+    pixels, tokens = family.largest_image(cfg, None)
+    assert (pixels, tokens) == (1540 * 1540, 55 * 55 + 54)
+    count = family.vision_peak_bytes(cfg, pixels, tp)
+    assert measured - rounding <= count <= measured + rounding
+
+
+def test_the_nano_image_term_binds_at_a_small_prefill_budget():
+    """With a small prefill budget, the largest image is the reserve's largest activation: the estimate keeps the
+    tower's peak on one GPU (519,655,424 bytes measured), its CUDA graphs and the least margin."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
+    graphs = families.of(cfg).graph_bytes(cfg, 1, False)
+    assert memory.activation_estimate(cfg, 1, 1024) == 519_655_424 + graphs + memory.RESERVE_MARGIN
+
+
+@pytest.mark.parametrize("limit", [None, 4_000_000, 1_000_000, 250_000, 500])
+def test_the_nano_largest_image_is_the_engine_probe(limit):
+    """NemoChonkFamily.largest_image gives the pixels of the engine's probe image (vision_probes: the largest token
+    grid of multimodal.PixtralSettings, in whole tokens of 28 x 28 pixels) and its tokens with the [IMG_BREAK] token
+    after each row but the last (model.pixtral.PixtralTower.span_tokens)."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
+    family = families.of(cfg)
+    probes, largest = family.vision_probes(cfg, None, limit)
+    rows, cols = probes[0].shape[0] // 28, probes[0].shape[1] // 28
+    assert family.largest_image(cfg, limit) == (largest, rows * cols + rows - 1)
+
+
+def test_the_vision_chunk_of_the_estimates_is_the_towers():
+    """families.VISION_CHUNK, which the estimates count, is the rows per chunk of the vision towers."""
+    from seventy.model.vision import CHUNK
+
+    assert families.VISION_CHUNK == CHUNK
+
+
 def test_nano_vision_tensors_count_in_the_estimate(cache):
     """Nano's vision tower (3 GiB) is loaded: the GPU estimate keeps it; --no-vision leaves its bytes out."""
     nano = skeleton(NANO, cache)
