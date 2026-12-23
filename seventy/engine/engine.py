@@ -250,7 +250,7 @@ class Engine:
                                 args=(rank, tp, port, "nccl", f"cuda:{rank}", str(path), "float16",
                                       config.gpu_memory_utilization, child, None, self._draft_spec(config),
                                       config.yarn_factor, config.expert_offload, config.expert_profile,
-                                      config.vision, loop))
+                                      config.vision, loop, getattr(config, "expert_compute", None)))
                 p.start()
                 child.close()
                 self.workers.append(p)

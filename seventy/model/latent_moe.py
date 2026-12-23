@@ -351,7 +351,7 @@ class LatentMoE(moe.MoE):
         share = moe.EXPERT_OFFLOAD if offload is None else offload
         self.cpu = None
         self.pool = None
-        self.cpu_mode = cuda and cpu_experts.enabled() and share > 0 and not p.startswith("mtp") and par.size == 1
+        self.cpu_mode = cuda and cpu_experts.enabled() and share > 0 and not p.startswith("mtp")
         if gguf_expert_kinds(ckpt, p) is not None:
             self._load_gguf_experts(ckpt, device, share)
             return
@@ -497,7 +497,7 @@ class LatentMoE(moe.MoE):
         self.gpu_resident = bool(resident)
         if pooled:
             self.pool = expert_pool.ExpertPool(self.cpu, off, slots, (kind1, kind2), row_bytes, self.spec.clamp,
-                                               self.device, [e for e in prefer if e not in keep])
+                                               self.device, [e for e in prefer if e not in keep], e0=self.e0)
         if moe.EXPERT_COUNT:
             self.cache = moe.ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=True)
 
@@ -569,11 +569,17 @@ class LatentMoE(moe.MoE):
         self.gpu_any = len(hosted) - int(mask.sum()) + (local - len(hosted)) > 0
 
     def _pool_normed(self, r: torch.Tensor) -> torch.Tensor:
-        """routed_normed of a decode step with the GPU expert pool (expert_pool.ExpertPool): the pool sorts the picks
-        into resident ones (the GPU's own kernels), ones in a valid slot (the pool kernels, the CPU's numerics) and
-        misses (the CPU, on side stream 5, at the same time; the pool requests fills for some of them); the weighted
-        output of every pick goes into one row of y, and moe_latent_norm adds them in pick order (as the GPU path). The
-        same bits with any pool (SEVENTY_CPU_EXPERT_POOL=0: the CPU computes every host pick)."""
+        """routed_normed of a decode step with the GPU expert pool on one GPU (_pool_rows): moe_latent_norm adds the
+        rows of the picks in pick order (as the GPU path) and applies the norm."""
+        y, flat = self._pool_rows(r)
+        return latent_moe.moe_latent_norm(y, flat, self.top_k, self.e0, self.e1, self.norm, self.spec.eps)
+
+    def _pool_rows(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(y FP32 [T * k, latent]: the weighted output of each pick of this rank's experts, ids int32 [T * k]) of a
+        decode step with the GPU expert pool (expert_pool.ExpertPool): the pool sorts the picks into resident ones
+        (the GPU's own kernels), ones in a valid slot (the pool kernels, the CPU's numerics) and misses (the CPU, on
+        side stream 5, at the same time; the pool requests fills for some of them). The same bits with any pool
+        (SEVENTY_CPU_EXPERT_POOL=0: the CPU computes every host pick). Rows of other ranks' picks are not written."""
         t, k, s = r.shape[0], self.top_k, self.spec
         ids, weights = self.route(r)
         lat = self.latent(r)
@@ -604,7 +610,7 @@ class LatentMoE(moe.MoE):
         self.pool.rows(False, h, pplan, y, row_div=1, pair_weight=gw, tokens=t)
         cur.wait_stream(side)
         self.pool.merge(y, y_cpu, cpu_ids)
-        return latent_moe.moe_latent_norm(y, flat, k, self.e0, self.e1, self.norm, s.eps)
+        return y, flat
 
     def _cpu_sums(self, r: torch.Tensor) -> torch.Tensor:
         """The FP32 latent sums [T, latent] of a decode step with experts on the CPU: the picks of cpu_mask run on the
@@ -618,8 +624,7 @@ class LatentMoE(moe.MoE):
             local = ids.reshape(-1).long() - self.e0
             inside = (local >= 0) & (local < self.cache.uses.numel())
             self.cache.uses.index_add_(0, local.clamp(0, self.cache.uses.numel() - 1), inside.int())
-        host = self.cpu_mask[ids.long()]
-        cpu_ids = torch.where(host, ids, -1).int()
+        host, cpu_ids = self._host_picks(ids)
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 5)
         side.wait_stream(cur)
@@ -825,8 +830,13 @@ class LatentMoE(moe.MoE):
         """This rank's FP32 part [T, latent] of y (the sum over the token's picks of its local experts), for an
         all-reduce over the ranks (reduce_sums) before normalize. On the GPU, for up to SMALL_TOKENS tokens, the sums
         are a view of the device's sums buffer, which reduce_sums sends without a copy."""
-        y, ids, rows = self._expert_pairs(r)
         out = _sums_view(r.shape[0], self.spec.latent, r.device) if r.is_cuda else None
+        if r.is_cuda and r.shape[0] <= SMALL_TOKENS and self.pool is not None:
+            y, ids = self._pool_rows(r)
+            return latent_moe.moe_latent_sum(y, ids, self.top_k, self.e0, self.e1, out=out)
+        if r.is_cuda and r.shape[0] <= SMALL_TOKENS and self.cpu is not None:
+            return self._cpu_sums(r)
+        y, ids, rows = self._expert_pairs(r)
         return latent_moe.moe_latent_sum(y, ids, self.top_k, self.e0, self.e1, rows=rows, out=out)
 
     def reduce_sums(self, sums: torch.Tensor, par: Parallel | None = None) -> torch.Tensor:

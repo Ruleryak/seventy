@@ -727,9 +727,10 @@ struct PoolDev {
 namespace {
 
 /*
- * pool_classify_kernel (one block): each pair p of ids (global expert ids) goes to exactly one of
- * gids (a local expert outside the host store: the GPU's resident experts), pool_ids (a host expert with a valid
- * slot) and cpu_ids (a host expert without one); the others get -1. The plan of the pool picks (order, slot_expert,
+ * pool_classify_kernel (one block): each pair p of ids (global expert ids; this rank's are e0 .. e1 - 1) goes to
+ * exactly one of gids (a local expert outside the host store: the GPU's resident experts), pool_ids (a host expert
+ * with a valid slot; both global ids) and cpu_ids (a host expert without one: its local id e - e0, the id of the CPU
+ * store); the others get -1. The plan of the pool picks (order, slot_expert,
  * slot_start, slot_count, num_slots: the pool picks of each expert in pick order, in slots of up to kPoolTokens, the
  * experts in the order of their first pool pick) goes to the pool kernels. Then, in every `every`-th call, up to
  * max_fills misses of the call (in pick order, one per expert) take the least recently used slot that the call does
@@ -770,7 +771,7 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
           pd.ptr_down[e] = pd.down_base + static_cast<int64_t>(s) * pd.down_bytes;
           atomicAdd(&n_hit, 1);
         } else {
-          c = id;
+          c = e;
           if (s < 0) misses[atomicAdd(&n_miss, 1)] = p;
         }
       }

@@ -134,13 +134,13 @@ _TABLES: dict = {}
 class ExpertPool:
     """The pool of one MoE layer: `slots` GPU slots for the experts of cpu (a CpuExpertLayer of up_kind / down_kind
     rows), whose host experts are hosted (local ids); host_mask marks them among the layer's experts. warm: experts
-    to put in the slots first (in order)."""
+    to put in the slots first (in order). e0: the global id of the rank's first expert (several GPUs)."""
 
     def __init__(self, cpu: cpu_experts.CpuExpertLayer, hosted: list[int], slots: int, kinds: tuple[str, str],
-                 row_bytes: tuple[int, int], clamp: float, device: torch.device, warm: list[int]):
+                 row_bytes: tuple[int, int], clamp: float, device: torch.device, warm: list[int], e0: int = 0):
         from ._lib import lib
 
-        self.cpu, self.device = cpu, torch.device(device)
+        self.cpu, self.device, self.e0 = cpu, torch.device(device), e0
         self.kinds, self.row_bytes = kinds, row_bytes
         self.experts, self.latent, self.hidden = cpu.experts, cpu.latent, cpu.hidden
         self.slots = slots
@@ -207,10 +207,11 @@ class ExpertPool:
 
     def classify(self, ids: torch.Tensor, cpu_ids: torch.Tensor,
                  max_fills: int | None = None) -> tuple[torch.Tensor, torch.Tensor, tuple]:
-        """Sort the picks ids (int32 [pairs], global ids of this layer's experts) into (gids, pool_ids) on the GPU
-        and cpu_ids (int32 [pairs], may be host memory): the GPU's resident experts, the host experts in a valid slot,
-        the host experts without one (-1 elsewhere); the third result is the plan of the pool picks for rows (the form
-        of kernels.moe_plan). Requests up to max_fills (FILLS) fills."""
+        """Sort the picks ids (int32 [pairs], global expert ids; this rank's are e0 .. e0 + experts - 1) into
+        (gids, pool_ids) on the GPU and cpu_ids (int32 [pairs], may be host memory): the GPU's resident experts and
+        the host experts in a valid slot (global ids), the host experts without one (local ids, those of the CPU
+        store; -1 elsewhere); the third result is the plan of the pool picks for rows (the form of kernels.moe_plan).
+        Requests up to max_fills (FILLS) fills."""
         from ._lib import lib
         from .kernels import _stream, check
 
@@ -222,7 +223,8 @@ class ExpertPool:
         slots = torch.empty(3, max(pairs, 1), dtype=torch.int32, device=dev)
         num = torch.empty(1, dtype=torch.int32, device=dev)
         check("expert_pool_classify", lib().seventy_expert_pool_classify(
-            ids.data_ptr(), pairs, 0, self.experts, self.host_mask.data_ptr(), ctypes.addressof(self._dev),
+            ids.data_ptr(), pairs, self.e0, self.e0 + self.experts, self.host_mask.data_ptr(),
+            ctypes.addressof(self._dev),
             gids.data_ptr(), pool_ids.data_ptr(), cpu_ids.data_ptr(), FILLS if max_fills is None else max_fills,
             EVERY if max_fills is None else 1, order.data_ptr(), slots[0].data_ptr(), slots[1].data_ptr(),
             slots[2].data_ptr(), num.data_ptr(), _stream(ids)))

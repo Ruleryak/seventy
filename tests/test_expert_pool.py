@@ -114,7 +114,7 @@ def test_pool_rows_read_the_gpu_tiles(kind):
         assert torch.equal(got.view(torch.int32), want.view(torch.int32)), f"{kind} tokens={tokens}"
 
 
-def make_layer(up_kind, down_kind, experts, hosted, slots, warm, top_k, seed=0):
+def make_layer(up_kind, down_kind, experts, hosted, slots, warm, top_k, seed=0, e0=0):
     from seventy.ops import expert_pool
 
     dev = torch.device("cuda")
@@ -125,7 +125,7 @@ def make_layer(up_kind, down_kind, experts, hosted, slots, warm, top_k, seed=0):
     cpu.load(hosted, up[hosted], down[hosted])
     cpu.pin()
     pool = expert_pool.ExpertPool(cpu, hosted, slots, (up_kind, down_kind), (up.shape[2], down.shape[2]), 16.0, dev,
-                                  warm)
+                                  warm, e0=e0)
     return cpu, pool
 
 
@@ -231,3 +231,30 @@ def test_prefill_pointers_lead_to_valid_slots():
     base_up, base_down = pool.up_bank.data_ptr(), pool.down_bank.data_ptr()
     assert up.tolist() == [100, base_up + pool.up_bytes, 102, 103, base_up, 105]
     assert down.tolist() == [1100, base_down + pool.down_bytes, 1102, 1103, base_down, 1105]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_rank_of_several_gpus_pools_its_own_experts():
+    """Rank 1 of 2 (global experts 10 .. 19 of 20): classify takes global ids, gives the CPU local ids (those of its
+    store) and leaves the picks of the other rank's experts to no one; the rows of this rank's picks are the bits of
+    the CPU computing all of them with local ids."""
+    experts, k, e0 = 10, 4, 10
+    hosted = list(range(experts))
+    dev = torch.device("cuda")
+    cpu, pool = make_layer("IQ2_XXS", "IQ2_S", experts, hosted, 4, [1, 3, 5, 7], top_k=k, seed=3, e0=e0)
+    gen = torch.Generator().manual_seed(6)
+    tokens = 5
+    lat = (torch.randn(tokens, LATENT, generator=gen) * 4.0).half()
+    ids = torch.stack([torch.randperm(2 * experts, generator=gen)[:k] for _ in range(tokens)]).int()
+    weights = torch.rand(tokens, k, generator=gen)
+    mine = (ids >= e0) & (ids < e0 + experts)
+    assert bool(mine.any()) and bool((~mine).any())
+    want = cpu.run(lat, torch.where(mine, ids - e0, -1).int(), weights)
+    got, pool_ids = pool_step(cpu, pool, lat.to(dev), ids.to(dev), weights.to(dev))
+    torch.cuda.synchronize()
+    cpu_ids = cpu.pick_ids(tokens, k).cpu().view(tokens, k)
+    assert torch.equal(cpu_ids >= 0, mine & ~torch.isin(ids - e0, torch.tensor([1, 3, 5, 7])))
+    assert torch.equal(cpu_ids[cpu_ids >= 0], (ids - e0)[cpu_ids >= 0])
+    rows = mine.reshape(-1)
+    assert same_bits(got.cpu()[rows], want[rows]) and int((pool_ids >= 0).sum()) > 0

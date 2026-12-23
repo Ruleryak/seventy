@@ -157,7 +157,7 @@ TIP_MAKERS.vision = () => {
 };
 TIPS.cpuexperts = ["CPU computes the host experts",
   "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
-  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream. Mistral 5 Nano UD-IQ2_XXS at 95 % in host memory: 31 tok/s with the switch on, 24 to 28 with it off; at 50 %: 46 to 53 on, 41 to 47 off. UD-Q3_K_XL at 55 %: 36 to 37 on, 26 to 32 off. Other programs that use the CPU make decoding slower. One GPU, GGUF builds of Mistral 5 Nano only.",
+  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream. Mistral 5 Nano UD-IQ2_XXS at 95 % in host memory: 31 tok/s with the switch on, 24 to 28 with it off; at 50 %: 46 to 53 on, 41 to 47 off. UD-Q3_K_XL at 55 %: 36 to 37 on, 26 to 32 off. Other programs that use the CPU make decoding slower. GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, and NVFP4 checkpoints of the Qwen and Inkling 2 models. On several GPUs the engine of each GPU computes its own experts on its own share of the CPU cores.",
   "The CPU takes a layer only when the CPU kernels have its expert types and the GPU reads them as stored. Layers with other types stay on the GPU path; the note under the switch names the types of the selected build. A build with no such layer cannot use the switch."];
 TIP_MAKERS.offload = () => {
   const m = curModel(), d = (m && m.details) || {};
@@ -177,7 +177,6 @@ function cpuExpertsBlock(s, d) {
   const layers = d.cpu_expert_layers;
   if (layers && !layers.cpu) return `The experts of this build are ${listJoin(layers.refused)}: the CPU kernels do not take them, so they stay on the GPU path.`;
   if (!(START.inv && START.inv.cpu_experts)) return "This CPU does not have AVX2, FMA, F16C and BMI2.";
-  if ((s.gpus || []).length !== 1) return "On one GPU only.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
   return null;
 }
@@ -470,7 +469,7 @@ const FIELDS = [
     const why = cpuExpertsBlock(s, d), layers = d.cpu_expert_layers;
     const part = layers && layers.cpu < layers.moe ? ` It takes ${layers.cpu} of the ${layers.moe} expert layers of this build: the ${listJoin(layers.refused)} experts of the others stay on the GPU path.` : "";
     const ok = "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over PCIe." + part;
-    const alts = [ok, ...[[0], [0, 1]].flatMap((g) => [0, 0.5].map((x) => cpuExpertsBlock({ ...s, gpus: g, expert_offload: x }, d)))];
+    const alts = [ok, ...[0, 0.5].map((x) => cpuExpertsBlock({ ...s, expert_offload: x }, d))];
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
       (v) => set("expert_compute", v ? "cpu" : "gpu")), why || ok, { na: !!why, alts }];
   } },

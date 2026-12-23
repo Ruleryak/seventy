@@ -1122,9 +1122,9 @@ def cpu_has_expert_kernels() -> bool:
 
 def can_cpu_experts(cfg: ModelConfig, path: str | Path) -> bool:
     """Whether the CPU can compute the experts in host memory of a checkpoint in decode steps (--expert-compute cpu,
-    with --expert-offload above 0, on one GPU and a CPU with CPU_EXPERT_FLAGS): a model of a family that has it
-    (families.Family.cpu_experts_model) as a GGUF build, or as an NVFP4 checkpoint (the CPU reads the GPU's GEMM
-    tiles: one host copy). With Mistral's MXFP4 checkpoint the experts would be twice in host memory."""
+    with --expert-offload above 0, on any number of GPUs and a CPU with CPU_EXPERT_FLAGS): a model of a family that
+    has it (families.Family.cpu_experts_model) as a GGUF build, or as an NVFP4 checkpoint (the CPU reads the GPU's
+    GEMM tiles: one host copy). With Mistral's MXFP4 checkpoint the experts would be twice in host memory."""
     from . import families
 
     return can_offload(cfg, path) and families.of(cfg).cpu_experts_model(cfg) and cpu_expert_format(cfg, path)

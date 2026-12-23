@@ -258,3 +258,24 @@ def test_nvfp4_cpu_prefill_and_graph(monkeypatch):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_rank_of_several_gpus_computes_its_own_experts_on_the_cpu(rank, monkeypatch):
+    """With several GPUs each rank holds the experts e0 .. e1 - 1 and gets the picks of all experts: its CPU store
+    takes local ids, the picks of other ranks' experts are left out, and the rank's partial output matches its GPU
+    path (rank 1: e0 = 8, the CPU's ids differ from the global ones)."""
+    kinds = dict(zip(("gate", "up", "down"), ("Q4_K", "Q4_K", "Q6_K")))
+    ckpt = _Checkpoint(kinds, 5)
+    par = Parallel(rank=rank, size=2)
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    gpu = moe.MoE(CFG, ckpt, PREFIX, par, torch.float16, "cuda", False)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    cpu = moe.MoE(CFG, ckpt, PREFIX, par, torch.float16, "cuda", False)
+    assert cpu.cpu is not None and (cpu.e0, cpu.e1) == (8 * rank, 8 * rank + 8) and cpu.cpu.experts == 8
+    for tokens in (1, 5):
+        x = _inputs(tokens, 40 + tokens)
+        ids = cpu._route_logits(cpu._logits(x)[0])[0]
+        assert bool(((ids < cpu.e0) | (ids >= cpu.e1)).any()) and bool(((ids >= cpu.e0) & (ids < cpu.e1)).any())
+        _close(cpu(x), gpu(x))

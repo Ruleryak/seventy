@@ -618,18 +618,18 @@ class MoE:
 
     def _cpu_nvfp4(self) -> bool:
         """Whether the CPU computes this layer's repacked NVFP4 experts in host memory in decode steps
-        (--expert-compute cpu, one GPU; not the MTP layer)."""
+        (--expert-compute cpu; not the MTP layer)."""
         from ..ops import cpu_experts
 
-        return cpu_experts.enabled() and self.par.size == 1 and not self.prefix.startswith("mtp.")
+        return cpu_experts.enabled() and not self.prefix.startswith("mtp.")
 
     def _cpu_layout(self) -> bool:
-        """Whether the CPU computes this layer's experts in host memory in decode steps (--expert-compute cpu, one
-        GPU): the CPU kernels have each projection's type in the form that the exact GPU kernels read. Else a note
-        (once per set of types) says that the experts stay on the GPU path."""
+        """Whether the CPU computes this layer's experts in host memory in decode steps (--expert-compute cpu): the
+        CPU kernels have each projection's type in the form that the exact GPU kernels read. Else a note (once per set
+        of types) says that the experts stay on the GPU path."""
         from ..ops import cpu_experts
 
-        if not cpu_experts.enabled() or self.par.size != 1 or self.prefix.startswith("mtp."):
+        if not cpu_experts.enabled() or self.prefix.startswith("mtp."):
             return False
         kinds = tuple(self.gguf[m][1] for m in ("gate", "up", "down"))
         if memory.cpu_expert_types_ok(*kinds) and all(cpu_experts.has_type(kind) for kind in kinds):
@@ -764,16 +764,25 @@ class MoE:
         inside = (local >= 0) & (local < self.cache.uses.numel())
         self.cache.uses.index_add_(0, local.clamp(0, self.cache.uses.numel() - 1), inside.int())
 
+    def _host_picks(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(host bool: the picks of this rank's experts of cpu_mask, cpu_ids int32: their local expert ids, the ids
+        of the CPU store, and -1 for the others) of the global expert ids of a step."""
+        local = ids.long() - self.e0
+        n = self.cpu_mask.numel()
+        host = (local >= 0) & (local < n) & self.cpu_mask[local.clamp(0, n - 1)]
+        return host, torch.where(host, local, -1).int()
+
     def _cpu_side(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
                   scales: torch.Tensor | None = None) -> tuple:
         """(host [t, k]: the picks of cpu_mask, y_cpu, current stream, side stream): the CPU computes the host picks
-        of a step (cpu_experts step, one row per pick) on side stream 5 while the current stream goes on."""
-        host = self.cpu_mask[(ids.long() - self.e0).clamp(0, self.cpu_mask.numel() - 1)]
+        of a step (cpu_experts step, one row per pick, local expert ids: _host_picks) on side stream 5 while the
+        current stream goes on."""
+        host, cpu_ids = MoE._host_picks(self, ids)
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 5)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            y_cpu = self.cpu.step(x, torch.where(host, ids, -1).int(), weights, scales)
+            y_cpu = self.cpu.step(x, cpu_ids, weights, scales)
         return host, y_cpu, cur, side
 
     @staticmethod
@@ -1370,12 +1379,12 @@ class Inkling2MoE:
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=EXPERT_COUNT)
 
     def _cpu_layout(self) -> bool:
-        """Whether the CPU computes this layer's experts in host memory in decode steps (--expert-compute cpu, one
-        GPU): both projections are GGUF blocks on the exact GPU kernels, in a form that the CPU kernels have. NVFP4
-        stacks stay on the GPU path (with a note)."""
+        """Whether the CPU computes this layer's experts in host memory in decode steps (--expert-compute cpu):
+        both projections are GGUF blocks on the exact GPU kernels, in a form that the CPU kernels have. NVFP4 stacks
+        stay on the GPU path (with a note)."""
         from ..ops import cpu_experts
 
-        if not cpu_experts.enabled() or self.tp != 1:
+        if not cpu_experts.enabled():
             return False
         kinds = tuple(self.gguf[w][1] if w in self.gguf else "NVFP4" for w in ("gate_up", "down"))
         if all(w in self.gguf and self._exact(w) for w in ("gate_up", "down")) and memory.cpu_expert_types_ok(
@@ -1387,11 +1396,11 @@ class Inkling2MoE:
         return False
 
     def _cpu_nvfp4(self) -> bool:
-        """Whether the CPU computes this layer's NVFP4 experts in host memory in decode steps (--expert-compute cpu,
-        one GPU): both projections NVFP4 stacks (MoE._nvfp4_to_cpu after to_gemm)."""
+        """Whether the CPU computes this layer's NVFP4 experts in host memory in decode steps (--expert-compute
+        cpu): both projections NVFP4 stacks (MoE._nvfp4_to_cpu after to_gemm)."""
         from ..ops import cpu_experts
 
-        return (cpu_experts.enabled() and self.tp == 1 and not self.gguf
+        return (cpu_experts.enabled() and not self.gguf
                 and all(stack.packed is not None for stack in (self.gate_up, self.down)))
 
     def _host_gguf_cpu(self, hosted: int) -> None:

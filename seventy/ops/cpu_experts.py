@@ -182,11 +182,13 @@ def threads_per_node() -> int | None:
     return int(THREADS)
 
 
-def worker_plan() -> tuple[tuple[list[int], int], tuple[list[int], int]]:
-    """The two node groups of the CPU workers, each (CPUs, NUMA node or -1): the first two NUMA nodes that have CPUs
-    (SYSFS node/nodeN/cpulist; nodes with memory only are left out), each with the first thread of its cores. With
-    one such node (or no NUMA information: the CPUs of this process), its cores split into two halves without a NUMA
-    node. threads_per_node() limits each group."""
+def worker_plan(rank: int = 0, ranks: int = 1) -> tuple[tuple[list[int], int], tuple[list[int], int]]:
+    """The two node groups of the CPU workers of tensor-parallel rank `rank` of `ranks`, each (CPUs, NUMA node or
+    -1): the first two NUMA nodes that have CPUs (SYSFS node/nodeN/cpulist; nodes with memory only are left out),
+    each with the first thread of its cores. With one such node (or no NUMA information: the CPUs of this process),
+    its cores split into two halves without a NUMA node. threads_per_node() limits each group. With several ranks
+    (one process per GPU, each with its own experts) each group's CPUs split into `ranks` parts in rank order, so
+    that the ranks' workers never share a core; a group with fewer cores than ranks gives each rank one core of it."""
     nodes = []
     for d in sorted(SYSFS.glob("node/node[0-9]*"), key=lambda p: int(p.name[4:])):
         cpus = cpu_list((d / "cpulist").read_text()) if (d / "cpulist").is_file() else []
@@ -198,22 +200,40 @@ def worker_plan() -> tuple[tuple[list[int], int], tuple[list[int], int]]:
         cores = nodes[0][0] if nodes else _cores(sorted(os.sched_getaffinity(0)))
         half = len(cores) // 2
         groups = [(cores[:half], -1), (cores[half:], -1)]
+    if ranks > 1:
+        groups = [(_rank_part(cpus, rank, ranks), numa) for cpus, numa in groups]
     limit = threads_per_node()
     if limit is not None:
         groups = [(cpus[:limit], numa) for cpus, numa in groups]
     return groups[0], groups[1]
 
 
+def _rank_part(cpus: list[int], rank: int, ranks: int) -> list[int]:
+    """Rank `rank`'s part of cpus split into `ranks` parts in order (with fewer CPUs than ranks: one CPU, the ranks
+    spread evenly over the CPUs)."""
+    part = cpus[rank * len(cpus) // ranks : (rank + 1) * len(cpus) // ranks]
+    return part or ([cpus[rank * len(cpus) // ranks]] if cpus else [])
+
+
+def tensor_rank() -> tuple[int, int]:
+    """(rank, ranks) of this process in the tensor-parallel group (torch.distributed), or (0, 1)."""
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank(), dist.get_world_size()
+    return 0, 1
+
+
 _started = False
 
 
 def start() -> None:
-    """Start the CPU workers (once) on the node groups of worker_plan."""
+    """Start the CPU workers (once) on the node groups of worker_plan for this process's tensor-parallel rank."""
     global _started
     if _started:
         return
     lib = _library()
-    (cpus0, numa0), (cpus1, numa1) = worker_plan()
+    (cpus0, numa0), (cpus1, numa1) = worker_plan(*tensor_rank())
     arrays = [(ctypes.c_int * len(c))(*c) for c in (cpus0, cpus1)]
     if lib.seventy_cpu_experts_init(arrays[0], len(cpus0), numa0, arrays[1], len(cpus1), numa1):
         raise RuntimeError(f"the CPU expert kernels cannot start workers on CPUs {cpus0} (NUMA node {numa0}) and "

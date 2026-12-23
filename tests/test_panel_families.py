@@ -444,9 +444,8 @@ def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_nvfp4_checkpoints_
                             lambda path, cfg=None: memory.CpuExpertLayers(cpu, moe, ("Q4_K",)))
         assert planner.plan(one, inv)["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu
                                                              + on_cpu * hosted / per_gpu)
-    two = planner.plan(Settings(model=str(nano), gpus=[0, 1], expert_offload=0.5, expert_compute="cpu"), inv)
-    assert two["errors"] == ["the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes "
-                             "the host experts"]
+    two = Settings(model=str(nano), gpus=[0, 1], expert_offload=0.5, expert_compute="cpu")
+    assert planner.plan(two, inv)["errors"] == [] and "--expert-compute cpu" in " ".join(two.command())
     inv.cpu_experts = False
     assert planner.plan(one, inv)["errors"][0].startswith("this CPU does not have avx2, bmi2, fma, f16c")
     none = Settings(model=str(nano), gpus=[0, 1, 2], expert_compute="cpu")

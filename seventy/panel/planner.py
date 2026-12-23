@@ -77,9 +77,6 @@ def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
         types = memory.cpu_experts_type_problem(model)
         if types:
             out.append(f"--expert-compute cpu {types}; turn off CPU computes the host experts")
-    if tp > 1:
-        out.append("the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes the host "
-                   "experts")
     if not inv.cpu_experts:
         out.append(f"this CPU does not have {', '.join(memory.CPU_EXPERT_FLAGS)}, which the CPU expert kernels need; "
                    "turn off CPU computes the host experts")

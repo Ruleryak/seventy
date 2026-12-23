@@ -101,3 +101,26 @@ def test_tiled_and_planar_types_run_on_the_cpu(kinds, monkeypatch):
         got = cpu(r, f)
         _close(got, _reference(t, ckpt, r.cpu(), f.cpu()))
         _close(got, gpu(r, f).float().cpu(), rel=2e-3)
+
+
+@pytest.mark.parametrize("pool", ["all", "off"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_rank_of_several_gpus_sums_its_own_experts(pool, rank, monkeypatch):
+    """With several GPUs (rank 1 of 2: experts e0 .. e1 - 1 with e0 > 0) the CPU path's partial latent sums of a
+    decode step (routed_sums, before the all-reduce) match the GPU path's, with the GPU expert pool and without it."""
+    from seventy import memory
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", pool)
+    t, ckpt = _layer({"w1": "IQ2_XXS", "w2": "IQ1_S"}, 23)
+    par = Parallel(rank=rank, size=2)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    gpu = lm.LatentMoE(SPEC, ckpt, "layers.0", par, "cuda", offload=0.5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    cpu = lm.LatentMoE(SPEC, ckpt, "layers.0", par, "cuda", offload=0.5)
+    assert cpu.cpu is not None and (cpu.pool is not None) == (pool == "all") and cpu.e0 == rank * (cpu.e1 - cpu.e0)
+    for tokens in (1, 6):
+        r, _ = (x.cuda() for x in _inputs(tokens, tokens + 50))
+        want = gpu.routed_sums(r).clone()
+        got = cpu.routed_sums(r)
+        assert float(want.abs().max()) > 0
+        _close(got, want.float().cpu(), rel=2e-3)

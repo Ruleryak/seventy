@@ -471,7 +471,7 @@ def test_engine_option_checks(tmp_path, monkeypatch):
         f"(the CPU computes the expert types {', '.join(memory.CPU_EXPERT_TYPES)}); leave out --expert-compute cpu")
     assert "GGUF build" in cli._cpu_experts_problem(args, 1, nano, tmp_path / "st")
     assert cli._cpu_experts_problem(args, 1, nvfp4, tmp_path / "st") is None
-    assert "one GPU" in cli._cpu_experts_problem(args, 2, nano, tmp_path / "gguf")
+    assert cli._cpu_experts_problem(args, 2, nano, tmp_path / "gguf") is None
     assert "--expert-offload" in cli._cpu_experts_problem(argparse.Namespace(expert_offload=0.0), 1, nano,
                                                           tmp_path / "gguf")
     other = SimpleNamespace(cpu_experts=False, title="Qwen", cpu_experts_model=lambda cfg: False,
@@ -514,3 +514,22 @@ def test_worker_plan_uses_the_numa_nodes_that_have_cpus(tmp_path, monkeypatch):
         assert "SEVENTY_CPU_EXPERT_THREADS" in cpu_experts.load_problem()
     none = (ctypes.c_int * 1)()
     assert cpu_experts._library().seventy_cpu_experts_init(none, 0, -1, none, 0, -1) == -1
+
+
+def test_tensor_parallel_ranks_take_their_own_cores(tmp_path, monkeypatch):
+    """With several GPUs (one engine process per GPU, each with its own experts) each rank's workers take its part
+    of each node group's cores in rank order: the ranks never share a core and together use every core; a group with
+    fewer cores than ranks gives each rank one of them. Without a process group a process is rank 0 of 1."""
+    siblings = {c: f"{c % 16},{c % 16 + 16}" for c in range(32)}
+    nodes = _sysfs(tmp_path / "two", {0: "0-7,16-23", 1: "8-15,24-31"}, siblings)
+    monkeypatch.setattr(cpu_experts, "SYSFS", nodes)
+    for ranks in (2, 3, 4):
+        plans = [cpu_experts.worker_plan(r, ranks) for r in range(ranks)]
+        for g, numa in ((0, 0), (1, 1)):
+            parts = [plan[g][0] for plan in plans]
+            assert all(plan[g][1] == numa and plan[g][0] for plan in plans)
+            assert sorted(c for part in parts for c in part) == list(range(8 * g, 8 * g + 8))
+    assert cpu_experts.worker_plan(1, 2) == (([4, 5, 6, 7], 0), ([12, 13, 14, 15], 1))
+    assert [cpu_experts._rank_part([3, 5], r, 4) for r in range(4)] == [[3], [3], [5], [5]]
+    assert [cpu_experts._rank_part([3, 5], r, 3) for r in range(3)] == [[3], [3], [5]]
+    assert cpu_experts.tensor_rank() == (0, 1)

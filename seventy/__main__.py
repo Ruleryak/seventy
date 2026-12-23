@@ -121,8 +121,6 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
 
     if not args.expert_offload:
         return "computes the experts that --expert-offload keeps in host memory: give --expert-offload (0 to 1)"
-    if tp > 1:
-        return "runs on one GPU: give one GPU (--gpus N)"
     if not families.of(cfg).cpu_experts_model(cfg):
         from .memory import CPU_EXPERT_MODELS
 
@@ -332,7 +330,9 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "
-                          "with the GPU's numerics; one GPU, a GGUF build of Mistral 5 Nano, a CPU with "
+                          "with the GPU's numerics; a GGUF build of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, "
+                          "MiniCPM5 or Inkling 2, or an NVFP4 checkpoint of the Qwen and Inkling 2 models, on one or "
+                          "more GPUs, a CPU with "
                           f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
                           f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
