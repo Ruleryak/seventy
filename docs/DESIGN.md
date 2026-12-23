@@ -353,7 +353,13 @@ step of 1 to 64 rows and any number of sequences, as a graph step or as a host s
   computes itself from token 0: a snapshot at a grid point, or the prompt snapshot of a prompt of the same length
   (`Scheduler.exact_entry`). Branch snapshots go to grid points, and a prompt keeps one more snapshot at its last grid
   point, so that the next turn of a conversation starts there. The last prompt token is a decode row also after a
-  cache hit.
+  cache hit. A request with prompt_logprobs prefills in steps of 512 rows and leaves no entry; its reply can differ
+  from the same request without prompt_logprobs.
+- A preempted request goes on from its own kept entry, or computes its prompt again on the grid and its output
+  positions again as decode rows without a new token (`Plan.replay`), never as prefill rows.
+- A step holds at most 64 rows: a host decode step gives the sequences beyond it no drafts in that step
+  (`Scheduler.max_step_rows`), and the engine refuses `--max-num-seqs` above 64 and a drafter block beyond the
+  rows that the family's attention covers (`Family.row_invariant_tokens`).
 - Drafters keep the default shapes (`kernels.row_variant`).
 The engine refuses the mode for models it does not cover (`Family.row_invariant_gap`).
 
