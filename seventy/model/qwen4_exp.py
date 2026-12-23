@@ -56,6 +56,14 @@ def kernels_hc_rows() -> int:
     return kernels.HC_ROWS
 
 
+def _row_invariant() -> bool:
+    """kernels.ROW_INVARIANT: hyper-connections of 9 to 64 rows then run the fused kernels on groups of their rows,
+    whose results do not depend on the other rows of a launch (cuBLAS sums depend on the number of rows)."""
+    from ..ops import kernels
+
+    return kernels.ROW_INVARIANT
+
+
 def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: float) -> torch.Tensor:
     """RMS norm of each group of `group` values of x [T, n], times weight [n] (already 1 + w), in FP32."""
     f = x.float().view(x.shape[0], -1, group)
@@ -104,7 +112,12 @@ class HyperConnection:
         then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine.
         The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS
         takes its aligned kernels."""
-        if self.packed is not None and 0 < h.shape[0] <= (8 if self.work is not None else kernels_hc_rows()):
+        fused = 8 if self.work is not None else kernels_hc_rows()
+        if self.packed is not None and fused < h.shape[0] <= 64 and _row_invariant():
+            parts = [self(h[r : r + fused]) for r in range(0, h.shape[0], fused)]
+            inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])
+            return torch.cat([p[0] for p in parts]), inject
+        if self.packed is not None and 0 < h.shape[0] <= fused:
             from ..ops import kernels
 
             first, up = self.packed
