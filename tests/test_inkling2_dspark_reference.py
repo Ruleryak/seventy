@@ -7,11 +7,14 @@ The reference: the context keys and values of drafter layer l come from RMSNorm(
 the block is [normed embedding of the anchor, mask_embed x 7] at positions P .. P + 7; the local layers see the
 sliding_window_size positions before the block and the block, the global layer the whole context and the block (no
 causal mask in the block); the final norm and the unembedding give the base logits U_i; the recurrent Markov head
-gives the bias B_i; draft i is the argmax of softcap(U_i + B_i) over the whole vocabulary (greedy).
+gives the bias B_i; draft i is the argmax of softcap(U_i + B_i) over the whole vocabulary (greedy). The vocabulary is
+the tokenizer's (unpadded_vocab_size, 200,058 tokens for Inkling 2 Mini): the padding rows of the unembedding (up to
+vocab_size, 201,024) belong to no token, and the fork's logits leave them out.
 
-seventy's drafter differs from the reference in two documented rules, which the reference here takes as options: its
-global layer sees the last GLOBAL_WINDOW positions (SEVENTY_INKLING_DRAFT_WINDOW), and only the top TOP_K tokens of U_i
-get the bias B_i (SEVENTY_DSPARK_TOP_K)."""
+seventy's drafter differs from the reference in documented rules, which the reference here takes as options: its
+global layer sees the last GLOBAL_WINDOW positions (SEVENTY_INKLING_DRAFT_WINDOW); with SEVENTY_DSPARK_CANDIDATES=base,
+only the top TOP_K tokens of U_i get the bias B_i (SEVENTY_DSPARK_TOP_K). The default candidates (markov) are the
+top_k tokens of softcap(U_i + B_i) over the whole vocabulary: their argmax is the reference's greedy draft."""
 
 import json
 import math
@@ -64,7 +67,7 @@ class DSparkReference:
         self.local = set(m["local_layer_ids"])
         self.taps = len(m["target_layer_ids"])
         self.softcap = float(text["final_logit_softcapping"])
-        self.vocab = int(text["vocab_size"])
+        self.vocab = int(text.get("unpadded_vocab_size", text["vocab_size"]))
         index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
         with safe_open(str(path / index["model.llm.embed.weight"]), "pt") as f:
             self.embed = f.get_tensor("model.llm.embed.weight").float()
@@ -187,28 +190,39 @@ def _until_tie(drafts: list[int], gaps: list[float], margin: float) -> list[int]
     return drafts[:n]
 
 
-def test_drafter_matches_the_reference_with_its_rules_on_the_cpu(dspark_case):
-    """FP32 on the CPU, the reference under seventy's two rules: the block hidden states within 1e-3 of the
-    reference's largest value (RoPE angles in FP32 at positions near CONTEXT) and the reference's greedy drafts up to
-    the first near tie (two logits less than 0.01 apart)."""
+def _rule_top_k(monkeypatch, candidates: str, cfg) -> int | None:
+    """Sets the drafter's candidate rule; the reference's top_k for it (None: the whole vocabulary)."""
+    from seventy.model import inkling2_dspark
+
+    monkeypatch.setattr(inkling2_dspark, "CANDIDATES", candidates)
+    return None if candidates == "markov" else cfg.top_k
+
+
+@pytest.mark.parametrize("candidates", ["markov", "base"])
+def test_drafter_matches_the_reference_with_its_rules_on_the_cpu(dspark_case, monkeypatch, candidates):
+    """FP32 on the CPU, the reference under seventy's rules (global window; candidates: markov, the default, or
+    base): the block hidden states within 1e-3 of the reference's largest value (RoPE angles in FP32 at positions near
+    CONTEXT) and the reference's greedy drafts up to the first near tie (two logits less than 0.01 apart)."""
     from seventy.model.inkling2_dspark import Inkling2Drafter
 
     path, ref, target = dspark_case
     drafter = Inkling2Drafter(path, target, "cpu", torch.float32, num_slots=1)
     cfg = drafter.cfg
+    top_k = _rule_top_k(monkeypatch, candidates, cfg)
     for features, anchor in _cases(ref):
         drafts, hidden = _seventy(drafter, features, anchor, "cpu")
-        want, want_hidden, gaps = ref.draft(features, anchor, global_window=cfg.window, top_k=cfg.top_k)
+        want, want_hidden, gaps = ref.draft(features, anchor, global_window=cfg.window, top_k=top_k)
         assert _rel(hidden, want_hidden) < 1e-3
         keep = _until_tie(want, gaps, 0.01)
         assert drafts[: len(keep)] == keep
 
 
 @pytest.mark.gpu
-def test_drafter_matches_the_reference_with_its_rules_on_the_gpu(dspark_case):
-    """FP16 on the GPU (the drafter kernels: drafter_qk, drafter_attention), the reference under seventy's two rules:
-    the block hidden states within 2e-2 of the reference's largest value and the reference's greedy drafts up to the
-    first near tie (two logits less than 0.5 apart)."""
+@pytest.mark.parametrize("candidates", ["markov", "base"])
+def test_drafter_matches_the_reference_with_its_rules_on_the_gpu(dspark_case, monkeypatch, candidates):
+    """FP16 on the GPU (the drafter kernels: drafter_qk, drafter_attention), the reference under seventy's rules
+    (global window; candidates: markov, the default, or base): the block hidden states within 2e-2 of the reference's
+    largest value and the reference's greedy drafts up to the first near tie (two logits less than 0.5 apart)."""
     from seventy.model.inkling2_dspark import Inkling2Drafter
 
     path, ref, target = dspark_case
@@ -217,9 +231,10 @@ def test_drafter_matches_the_reference_with_its_rules_on_the_gpu(dspark_case):
     gpu_target.embed_tokens = lambda ids: ref.rms(ref.embed[ids.cpu()], ref.embed_norm).cuda()
     drafter = Inkling2Drafter(path, gpu_target, "cuda", torch.float16, num_slots=1)
     cfg = drafter.cfg
+    top_k = _rule_top_k(monkeypatch, candidates, cfg)
     for features, anchor in _cases(ref):
         drafts, hidden = _seventy(drafter, features, anchor, "cuda")
-        want, want_hidden, gaps = ref.draft(features, anchor, global_window=cfg.window, top_k=cfg.top_k)
+        want, want_hidden, gaps = ref.draft(features, anchor, global_window=cfg.window, top_k=top_k)
         assert _rel(hidden, want_hidden) < 2e-2
         keep = _until_tie(want, gaps, 0.5)
         assert drafts[: len(keep)] == keep
@@ -242,18 +257,3 @@ def test_markov_context_after_a_long_write(dspark_case):
     for p in range(n - F_RING, n):
         want = ref.mix(features[p : p + 1], ref.layers, ref.w["markov_head.dflare_norm.weight"])[0]
         assert _rel(drafter.f_rnn[0, p % F_RING], want) < 1e-5, p
-
-
-def test_markov_candidates_match_the_reference_on_the_cpu(dspark_case, monkeypatch):
-    """SEVENTY_DSPARK_CANDIDATES=markov (the top_k tokens of softcap(U_i + B_i) over the whole vocabulary): the
-    greedy drafts of the reference's whole-vocabulary rule up to the first near tie, with the global window rule."""
-    from seventy.model import inkling2_dspark
-
-    monkeypatch.setattr(inkling2_dspark, "CANDIDATES", "markov")
-    path, ref, target = dspark_case
-    drafter = inkling2_dspark.Inkling2Drafter(path, target, "cpu", torch.float32, num_slots=1)
-    for features, anchor in _cases(ref):
-        drafts, _ = _seventy(drafter, features, anchor, "cpu")
-        want, _, gaps = ref.draft(features, anchor, global_window=drafter.cfg.window)
-        keep = _until_tie(want, gaps, 0.01)
-        assert drafts[: len(keep)] == keep

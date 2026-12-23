@@ -23,8 +23,9 @@ i = 1 .. block - 1, which predict the tokens at their own positions.
 Markov head (rnn_hidden, rank r): with the state s (zero at the start) and x_0 the anchor, step i computes
 raw = rnn_proj [s; W1[x_{i-1}]; h_i; f_rnn] + b, s = sigmoid(raw_g) s + (1 - sigmoid(raw_g)) tanh(raw_c) and the bias
 B_i = head(hidden_out(tanh(raw_o))). Draft i is drawn from softmax(softcap(U_i + B_i) / T). Here the draw is over the
-top_k tokens of U_i (the restricted softmax is the draft probability q of rejection sampling, so the output
-distribution is unchanged); the bias of a candidate is its row of head x hidden_out (folded at load) times the latent.
+top_k tokens of softcap(U_i + B_i) over the whole vocabulary (CANDIDATES markov; the restricted softmax is the draft
+probability q of rejection sampling, so the output distribution is unchanged); the bias of a token is its row of head x
+hidden_out (folded at load) times the latent.
 
 Rings: one per drafter layer, of `ring` positions per slot (position p at row p % ring); the local layers read the
 last `window` positions, the global layer 1 the last ring - block positions (lossless: a shorter context can only
@@ -56,11 +57,13 @@ from .layers import _to_dtype
 MTP_FILE = "mtp.safetensors"
 TOP_K = 32
 GLOBAL_WINDOW = int(os.environ.get("SEVENTY_INKLING_DRAFT_WINDOW", "4096"))
-CANDIDATES = os.environ.get("SEVENTY_DSPARK_CANDIDATES", "base")
-"""The draft candidates of each Markov step: base, the top_k tokens of the base logits U_i (each gets its bias B_i);
-markov, the top_k tokens of softcap(U_i + B_i) over the whole vocabulary (the reference's draft distribution, cut to
-its top_k)."""
 """Context positions that the drafter's global layer reads (its ring)."""
+CANDIDATES = os.environ.get("SEVENTY_DSPARK_CANDIDATES", "markov")
+"""The draft candidates of each Markov step: markov (default), the top_k tokens of softcap(U_i + B_i) over the whole
+vocabulary (the reference's draft distribution, cut to its top_k); base, the top_k tokens of the base logits U_i (each
+gets its bias B_i: a token that B_i lifts from outside them is never drafted). One GPU, Inkling 2 Mini, 7 drafts, every
+step verifies, 20 GSM8K problems at temperature 1 (the drafter card's method): 3.51 tokens per verify step
+with markov (card: 3.52), 2.92 with base."""
 F_RING = 128
 """Positions of the Markov head context f_rnn kept per state slot (row p % F_RING): more than the rows of a verify
 step, so that the newest accepted position is there when the drafts start."""
