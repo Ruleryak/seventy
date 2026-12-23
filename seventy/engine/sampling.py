@@ -65,6 +65,8 @@ class SamplingParams:
     adaptive_decay: float = 0.9
     samplers: tuple[str, ...] = ()
     repetition_detection: tuple[int, int, int] = ()
+    cache_prompt: bool = True
+    cache_salt: str = ""
 
     def check(self) -> None:
         if self.max_tokens < 1:

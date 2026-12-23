@@ -540,8 +540,8 @@ def create_app(config: ServerConfig) -> FastAPI:
 
     def engine_fields(body: dict) -> dict:
         """The SamplingParams fields of vLLM's token fields (allowed_token_ids, bad_words, logprob_token_ids,
-        repetition_detection) and llama.cpp's sampler fields (seventy.engine.chain); values out of range are refused
-        (ValueError)."""
+        repetition_detection), llama.cpp's sampler fields (seventy.engine.chain) and the prefix-cache fields
+        (cache_salt, cache_prompt); values out of range are refused (ValueError)."""
         from ..engine.chain import sampler_order
 
         def number(name, default, low=None, high=None, whole=False):
@@ -573,6 +573,13 @@ def create_app(config: ServerConfig) -> FastAPI:
                "adaptive_target": float(number("adaptive_target", -1.0, None, 1.0)),
                "adaptive_decay": float(number("adaptive_decay", 0.9, 0.0, 0.99)),
                "samplers": sampler_order(body["samplers"]) if body.get("samplers") is not None else ()}
+        salt = body.get("cache_salt")
+        if salt is not None and (not isinstance(salt, str) or not 1 <= len(salt) <= 1024):
+            raise ValueError("cache_salt must be a text of 1 to 1024 characters")
+        cache = body.get("cache_prompt")
+        if cache is not None and not isinstance(cache, bool):
+            raise ValueError("cache_prompt must be true or false")
+        out["cache_salt"], out["cache_prompt"] = salt or "", cache is not False
         if out["dry_base"] < 1.0:
             out["dry_base"] = 1.75
         if out["dry_multiplier"] > 0 and out["dry_penalty_last_n"] != 0:

@@ -47,7 +47,7 @@ TAKEN_BOTH = {
     "logprob_token_ids", "repetition_detection", "repeat_last_n", "typical_p", "top_n_sigma", "xtc_probability",
     "xtc_threshold", "dynatemp_range", "dynatemp_exponent", "min_keep", "dry_multiplier", "dry_base",
     "dry_allowed_length", "dry_penalty_last_n", "dry_sequence_breakers", "mirostat", "mirostat_tau", "mirostat_eta",
-    "adaptive_target", "adaptive_decay", "samplers",
+    "adaptive_target", "adaptive_decay", "samplers", "cache_salt", "cache_prompt",
 }
 """Fields that both endpoints apply. user, session_id: ids for the client's own records, which vLLM takes without
 effect on the reply. return_tokens: llama.cpp's field, which gives the ids as vLLM's return_token_ids."""
@@ -121,8 +121,6 @@ PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
     "add_generation_prompt": (_one_of(True), ""),
     "continue_final_message": (_off, ""),
     "documents": (_off, ""),
-    "cache_salt": (_off, ""),
-    "cache_prompt": (_one_of(True), ""),
     "echo": (_off, ""),
 }
 """Fields of the reference servers that this branch does not apply yet: refused when not neutral, with the reason

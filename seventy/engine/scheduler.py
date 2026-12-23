@@ -57,6 +57,14 @@ class Status(enum.Enum):
     FINISHED = "finished"
 
 
+def salt_tag(salt: str, token: int) -> int:
+    """A negative number from a prefix-cache salt and the first token of a prompt: below every token id and every
+    image tag of multimodal.PromptImages.cache_key, within int64."""
+    import hashlib
+
+    return -(1 << 62) - int(hashlib.sha256(f"{salt}\0{token}".encode()).hexdigest()[:15], 16)
+
+
 @dataclass
 class Request:
     id: str
@@ -120,7 +128,14 @@ class Request:
 
     @property
     def key_tokens(self) -> list[int]:
-        return self.tokens if self.cache_key is None else self.cache_key + self.output
+        """The prefix-cache key of the request's tokens: images by their content (cache_key); with a cache_salt, the
+        first token replaced by a negative number from the salt and that token (salt_tag), so that only requests of
+        the same salt share entries."""
+        key = self.tokens if self.cache_key is None else self.cache_key + self.output
+        salt = self.params.cache_salt
+        if salt and key:
+            key = [salt_tag(salt, key[0]), *key[1:]]
+        return key
 
     @property
     def rope_delta(self) -> int:
@@ -598,7 +613,7 @@ class Scheduler:
         while self.waiting and budget > 0 and len(self.running) < self.max_running:
             r = self.waiting[0]
             key = (r.key_tokens if r.computed == 0 and self.cache.max_entries and r.params.prompt_logprobs is None
-                   else None)
+                   and r.params.cache_prompt else None)
             entry = self.cache.lookup(key) if key is not None else None
             self.cache.pinned = entry
             if entry is not None and entry.on_host:

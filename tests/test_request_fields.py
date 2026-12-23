@@ -534,3 +534,14 @@ def test_repetition_finish_reason_passes(app):
     r = client.post("/v1/completions", json={**CMPL, "repetition_detection": {"max_pattern_size": 2,
                                                                              "min_count": 3}}).json()
     assert r["choices"][0]["finish_reason"] == "repetition"
+
+
+def test_cache_fields(app):
+    client, engine = app
+    client.post("/v1/chat/completions", json={**CHAT, "cache_salt": "k" * 43, "cache_prompt": False})
+    p = engine.params[-1]
+    assert p.cache_salt == "k" * 43 and p.cache_prompt is False
+    client.post("/v1/completions", json=CMPL)
+    assert engine.params[-1].cache_salt == "" and engine.params[-1].cache_prompt is True
+    for bad in ({"cache_salt": ""}, {"cache_salt": "x" * 1025}, {"cache_salt": 5}, {"cache_prompt": "no"}):
+        assert client.post("/v1/completions", json={**CMPL, **bad}).status_code == 400, bad

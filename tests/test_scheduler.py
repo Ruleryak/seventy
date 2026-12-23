@@ -362,3 +362,30 @@ def test_agent_turns_that_diverge_inside_the_output_keep_their_prompt_snapshots(
                     else:
                         del active[c]
         assert misses == 0, (seed, misses)
+
+
+def test_cache_salt_and_cache_prompt():
+    """vLLM's cache_salt: a request reuses only the prefix-cache entries of requests with the same salt. llama.cpp's
+    cache_prompt false: the request does not start from the cache (its own entry is still stored)."""
+    s = Scheduler(num_blocks=128, block_size=16, num_slots=4, max_model_len=4096, max_running=2, cache_entries=8)
+    a = Request("a", list(range(40)), SamplingParams(max_tokens=3, cache_salt="u1"))
+    s.add(a)
+    finish_all(s)
+    turn2 = a.tokens + [900, 901]
+    for rid, salt, hit in (("b", "", False), ("c", "u2", False), ("d", "u1", True)):
+        r = Request(rid, list(turn2), SamplingParams(max_tokens=2, cache_salt=salt))
+        s.add(r)
+        s.schedule()
+        assert (r.computed > 0) == hit, rid
+        finish_all(s)
+    turn3 = turn2 + [7, 7, 902]
+    r = Request("e", list(turn3), SamplingParams(max_tokens=2, cache_prompt=False))
+    s.add(r)
+    s.schedule()
+    assert r.computed == 0
+    finish_all(s)
+    assert any(list(e.tokens[: len(turn3)]) == turn3 for e in s.cache.entries)
+    r = Request("f", list(turn3) + [903], SamplingParams(max_tokens=2))
+    s.add(r)
+    s.schedule()
+    assert r.computed > len(turn2)
