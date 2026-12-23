@@ -775,6 +775,18 @@ SEVENTY_API int seventy_lora_add(void *y, int64_t y_ld, const void *u, int64_t u
                                  cudaStream_t stream);
 
 /*
+ * seventy_lora_add with each b[i] in lane order (kernels.LoraParts): KS = seventy_lora_slices(rs, parts) (16, 4 or 1)
+ * slices of L = rs[i] / KS ranks; b[i] uint4 [groups][L / 4][32], groups of 32 / KS column pairs (the last one padded
+ * with zeros), lane l = KS c + s of group g holding ranks s L + 4 q .. + 3 of column pair (32 / KS) g + c at
+ * (g L / 4 + q) 32 + l, each rank a pair of FP16 values. u 16-byte aligned, u_ld and r0s[i] multiples of 8. The same
+ * sums as seventy_lora_add, bit for bit.
+ */
+SEVENTY_API int seventy_lora_slices(const int *rs, int parts);
+SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int64_t u_ld, const void *const *b,
+                                       const int *cols, const int *ns, const int *r0s, const int *rs, int parts,
+                                       int rows, cudaStream_t stream);
+
+/*
  * Routed experts in GGUF block formats (csrc/gguf.cu; type: the GGML type id: Q4_0 2, Q4_1 3, Q5_0 6, Q5_1 7,
  * Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ1_S 19, IQ4_NL 20,
  * IQ3_S 21, IQ2_S 22, IQ4_XS 23, IQ1_M 29, Q2_0 42).

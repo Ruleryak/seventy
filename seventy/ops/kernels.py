@@ -1301,8 +1301,9 @@ LORA_RANK = 256
 
 class LoraParts:
     """The parts of one lora_add launch, up to LORA_PARTS: (first output column, first column of u, b) each, b FP16
-    [r, n] contiguous on the GPU with r a multiple of 16 up to LORA_RANK and n and the column even. Holds the host
-    arrays of seventy_lora_add (made once) and keeps the b tensors alive."""
+    [r, n] contiguous on the GPU with r a multiple of 16 up to LORA_RANK and n and the column even. Keeps b in lane
+    order (lora_pack, for seventy_lora_add_lanes; the caller may drop its own b) and the host arrays of the launch
+    (made once)."""
 
     def __init__(self, parts: list[tuple[int, int, torch.Tensor]]):
         if not 1 <= len(parts) <= LORA_PARTS:
@@ -1314,28 +1315,79 @@ class LoraParts:
                 raise ValueError(f"lora_add: ranks must be multiples of 16 up to {LORA_RANK}, columns and widths "
                                  "even")
         n = len(parts)
-        self.b = [b for _, _, b in parts]
+        rs = (ctypes.c_int * n)(*[b.shape[0] for _, _, b in parts])
+        self.slices = lora_slices([b.shape[0] for _, _, b in parts])
+        self.shapes = [tuple(b.shape) for _, _, b in parts]
+        self.b = [lora_pack(b, self.slices) for _, _, b in parts]
         self.ptrs = (ctypes.c_void_p * n)(*[b.data_ptr() for b in self.b])
         self.cols = (ctypes.c_int * n)(*[col for col, _, _ in parts])
-        self.ns = (ctypes.c_int * n)(*[b.shape[1] for b in self.b])
+        self.ns = (ctypes.c_int * n)(*[b.shape[1] for _, _, b in parts])
         self.r0s = (ctypes.c_int * n)(*[r0 for _, r0, _ in parts])
-        self.rs = (ctypes.c_int * n)(*[b.shape[0] for b in self.b])
+        self.rs = rs
         self.count = n
         self.width = max(col + b.shape[1] for col, _, b in parts)
         self.rank = max(r0 + b.shape[0] for _, r0, b in parts)
+
+    def dense(self, i: int) -> torch.Tensor:
+        """b of part i as FP16 [r, n] (a new tensor, lora_unpack)."""
+        return lora_unpack(self.b[i], self.slices, *self.shapes[i])
+
+    def addmm(self, y: torch.Tensor, u: torch.Tensor) -> None:
+        """y[:, col : col + n] += u[:, r0 : r0 + r] b with cuBLAS for each part in order (any number of rows)."""
+        for i in range(self.count):
+            col, r0, r = self.cols[i], self.r0s[i], self.rs[i]
+            y[:, col : col + self.ns[i]].addmm_(u[:, r0 : r0 + r], self.dense(i))
+
+
+def lora_slices(ranks: list[int]) -> int:
+    """KS of a lora_add launch with these ranks (seventy_lora_slices): 16 when all are multiples of 256, 4 when all
+    are multiples of 64, else 1."""
+    n = len(ranks)
+    return lib().seventy_lora_slices((ctypes.c_int * n)(*ranks), n)
+
+
+def lora_pack(b: torch.Tensor, slices: int) -> torch.Tensor:
+    """b FP16 [r, n] in the lane order of seventy_lora_add_lanes for KS = slices: FP16 [groups, r / (4 KS), 32 / KS,
+    KS, 4, 2] (rank s L + 4 q + i of column pair (32 / KS) g + c at [g, q, c, s, i]), the last group padded with
+    zeros."""
+    r, n = b.shape
+    per = 32 // slices
+    groups = -(-(n // 2) // per)
+    v = b.view(r, n // 2, 2)
+    if groups * per != n // 2:
+        v = torch.cat((v, v.new_zeros(r, groups * per - n // 2, 2)), dim=1)
+    v = v.view(slices, r // (4 * slices), 4, groups, per, 2)
+    return v.permute(3, 1, 4, 0, 2, 5).contiguous()
+
+
+def lora_unpack(packed: torch.Tensor, slices: int, r: int, n: int) -> torch.Tensor:
+    """FP16 [r, n] from lora_pack's lane order."""
+    v = packed.permute(3, 1, 4, 0, 2, 5)
+    return v.reshape(r, -1)[:, :n].contiguous()
 
 
 def lora_add(y: torch.Tensor, u: torch.Tensor, parts: LoraParts) -> None:
     """y[:, col : col + n] += u[:, r0 : r0 + r] b in place for each part (col, r0, b) in one launch: FP16 y [rows, >=
     parts.width] and u [rows, >= parts.rank] (rows may be strided, as the columns of a wider tensor), up to LORA_ROWS
-    rows (seventy_lora_add)."""
+    rows (seventy_lora_add_lanes; seventy_lora_add with b in rank order when u is not 16-byte aligned or the rows or
+    first ranks are not multiples of 8 values). Bit for bit the same sums either way."""
     for t, name in ((y, "y"), (u, "u")):
         if not t.is_cuda or t.dtype != torch.float16 or t.dim() != 2 or t.stride(1) != 1:
             raise ValueError(f"lora_add: {name} must be an FP16 CUDA matrix with contiguous rows")
     if y.shape[0] != u.shape[0] or y.shape[1] < parts.width or u.shape[1] < parts.rank:
         raise ValueError("lora_add: y or u is smaller than the parts")
+    lanes = u.data_ptr() % 16 == 0 and u.stride(0) % 8 == 0 and all(r0 % 8 == 0 for r0 in parts.r0s)
+    if lanes:
+        check("lora_add", lib().seventy_lora_add_lanes(y.data_ptr(), y.stride(0), u.data_ptr(), u.stride(0),
+                                                       ctypes.addressof(parts.ptrs), ctypes.addressof(parts.cols),
+                                                       ctypes.addressof(parts.ns), ctypes.addressof(parts.r0s),
+                                                       ctypes.addressof(parts.rs), parts.count, y.shape[0],
+                                                       _stream(y)))
+        return
+    dense = [parts.dense(i) for i in range(parts.count)]
+    ptrs = (ctypes.c_void_p * parts.count)(*[b.data_ptr() for b in dense])
     check("lora_add", lib().seventy_lora_add(y.data_ptr(), y.stride(0), u.data_ptr(), u.stride(0),
-                                             ctypes.addressof(parts.ptrs), ctypes.addressof(parts.cols),
+                                             ctypes.addressof(ptrs), ctypes.addressof(parts.cols),
                                              ctypes.addressof(parts.ns), ctypes.addressof(parts.r0s),
                                              ctypes.addressof(parts.rs), parts.count, y.shape[0], _stream(y)))
 
