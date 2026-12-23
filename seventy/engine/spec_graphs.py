@@ -334,9 +334,10 @@ class SpecGraphs:
 
     def capture(self) -> None:
         """The graphs of every bucket, in one memory pool, and with FULL_VOCAB the whole-vocabulary graph of each on
-        the same inputs (wide_graphs) and the logprob graph on its outputs (lp_graphs). The warm-up runs before each capture use one side stream, and the allocator's
-        cache is emptied at the end: the caching allocator reuses a freed block only on the stream that allocated it,
-        so warm-ups on many streams would keep their blocks reserved."""
+        the same inputs (wide_graphs) and the logprob graph on its outputs (lp_graphs). The warm-up runs before each
+        capture use one side stream, and the allocator's cache is emptied at the end: the caching allocator reuses a
+        freed block only on the stream that allocated it, so warm-ups on many streams would keep their blocks
+        reserved."""
         pool = torch.cuda.graph_pool_handle()
         side = torch.cuda.Stream(self.device)
         for key in sorted(self.keys(), reverse=True):
