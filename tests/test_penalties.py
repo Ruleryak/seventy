@@ -229,7 +229,6 @@ def test_reference_bias_and_min_tokens_match_the_host_path(rows_per_seq):
 def test_kernel_bias_and_min_tokens_match_the_reference(rows_per_seq):
     """The kernel's bias slots and min_tokens bans on a shard of three chunks (csrc/penalties.cu), with penalties,
     without them (the kernel's short path), with a forced token and with a grammar mask."""
-    from seventy.engine.constrain import unpack  # noqa: F401
     from seventy.ops import kernels
 
     dev = torch.device("cuda")
