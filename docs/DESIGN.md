@@ -934,12 +934,25 @@ The planner and the engine use one memory model. Per GPU:
 - GGUF files (`seventy/gguf_nemochonk.py`): projections stay in their GGUF blocks (Q8_0 on the FP8 block kernel,
   the other types on the exact GGUF kernel of `csrc/gguf_gemv.cu`), and so does the output head (the MTP drafts
   use an NVFP4 copy of it). Routed experts of other types than MXFP4 (unsloth's UD files mix MXFP4, K-quants and
-  i-quants by layer and projection) stay as stored and run on the exact GGUF kernel: `gguf_gemv` for steps of up to
-  64 rows (plan slots of 8 pairs), `gguf_moe_gemm` for prefill (slots of 64 pairs), with `relu2_clamp` between the
-  two products. The exact kernel turns each run of 32 values into exact FP16 integers for the tensor cores and
-  applies the scales in FP32; IQ1_S and IQ1_M go in as 8 grid +- 1 with the scale d (2 sc + 1) / 8. Q2_K and Q3_K
-  dense products of more than 16 rows (verify steps of 5 to 8 sequences) run in launches of 16 rows: the kernel
-  variants for 17 to 32 rows of these types spill registers (`kernels.GGUF_SPLIT_ROWS`; the same bits).
+  i-quants by layer and projection) stay in their blocks and run on the exact GGUF kernel: `gguf_gemv` for steps of
+  up to 64 rows (plan slots of 8 pairs), `gguf_moe_gemm` for prefill (slots of 64 pairs), with `relu2_clamp` between
+  the two products. The exact kernel turns each run of 32 values into exact FP16 integers for the tensor cores and
+  applies the scales in FP32; IQ1_S and IQ1_M go in as 8 grid +- 1 with the scale d (2 sc + 1) / 8. The i-quant
+  experts (IQ1_S to IQ4_XS) load as 8-row tiles (`kernels.GGUF_IQ_TILED`, a byte permutation per 8 rows and block,
+  `kernels.GGUF_IQ_PLANES`): each plane holds the bytes that the 32 lanes of the decode warp read, in lane order,
+  so a warp reads 8 rows with one coalesced load per plane instead of 4-byte loads at 2-byte offsets (the prefill
+  GEMM and the other kernels read the same tiles). Their decode products run on `gguf_iq_kernel`: the sums of
+  `gguf_gemv_kernel` (the same W per type and k, so the same bits), and each warp loads its next weight step while it
+  computes the current one. The fused gate, up and SwiGLU of the Qwen-family experts runs there for IQ1_S, IQ2_XXS,
+  IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S when all steps fit in shared memory (`kernels.gguf_iq_swiglu_fused`: 6 or 8
+  steps); otherwise the general kernel reads the tiles, but IQ2_XS gate and up stay in GGUF rows (on its tiles the
+  general kernel was slower at 2 tokens). A global load completes
+  after the loads issued before it, so the products read their activation rows from shared memory (staged per
+  slot: all steps of products of 1 to 4 steps, with 8 row groups per block; chunks of 2 steps for longer products)
+  or, for IQ4_XS (its value table takes 4 registers per lane), from global memory before the weight prefetch. Layers
+  whose experts the CPU computes keep the GGUF rows (the CPU store is the copy that the GPU reads in prefill steps).
+  Q2_K and Q3_K dense products of more than 16 rows (verify steps of 5 to 8 sequences) run in launches of 16 rows: the
+  kernel variants for 17 to 32 rows of these types spill registers (`kernels.GGUF_SPLIT_ROWS`; the same bits).
 - CPU experts (`--expert-compute cpu`; the store, the step and the numerics are in Mixture-of-experts models):
   `LatentMoE._cpu_sums` posts the latent rows; the CPU applies the clamped squared ReLU (the up product rounded to
   FP16 before it where the GGUF kernel rounds it) and returns the sums per token, which add to the GPU's before the

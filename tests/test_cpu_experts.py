@@ -634,3 +634,24 @@ def test_experts_left_to_the_gpu_path_are_a_reported_fallback(capsys):
     moe.note_gpu_layout(("Q4_0", "Q4_1"))
     assert capsys.readouterr().out.count("Q4_0/Q4_1 experts stay on the GPU path") == 1
     assert any("Q4_0/Q4_1 experts stay on the GPU path" in r for r in fallbacks.taken())
+
+
+def test_layers_that_the_cpu_computes_keep_their_i_quants_in_rows(monkeypatch):
+    """The GPU keeps i-quant experts as 8-row tiles (kernels.GGUF_IQ_TILED), which the CPU kernels do not read. A
+    layer whose host experts the CPU computes (--expert-compute cpu with experts in host memory, types that the CPU
+    takes) keeps them in GGUF rows (moe.cpu_reads_rows); the MTP layer, a run without experts in host memory or
+    without the CPU path, and a layer of a type that the CPU does not take keep the tiles."""
+    from seventy.model import moe
+
+    monkeypatch.setattr(cpu_experts, "has_type", lambda kind: True)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    kinds = ("IQ2_XXS", "IQ2_XXS", "IQ3_S")
+    assert moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
+    assert not moe.cpu_reads_rows(kinds, "mtp.layers.0.mlp")
+    assert not moe.cpu_reads_rows(("Q4_0", "Q4_0", "Q4_1"), "model.layers.3.mlp")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    assert not moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    assert not moe.cpu_reads_rows(kinds, "model.layers.3.mlp")

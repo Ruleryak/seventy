@@ -63,6 +63,27 @@ def test_each_use_and_priority_sets_its_settings(cache):
     assert one["max_model_len"] < d["max_context"]
 
 
+def test_speed_takes_the_8bit_gguf_products_only_for_the_families_where_they_are_faster(monkeypatch):
+    """GGUF models: "speed" turns on --gguf-int8 only for the families of guided.GGUF_INT8_FAMILIES (where the 8-bit
+    products measured faster than the exact ones). For the other families "speed" would set what "balanced" sets, so
+    it is not offered, with the reason. Plans of a model that fits (planner stubs)."""
+    monkeypatch.setattr(guided, "plan", lambda *a, **k: {"ok": True, "errors": [], "kv_tokens": 1 << 20,
+                                                         "max_model_len": 262144})
+    monkeypatch.setattr(guided, "offload_share", lambda *a, **k: (0.0, {}))
+    d = {"weights": "gguf", "family": "nemochonk", "family_name": "Mistral 5 Nano", "max_context": 262144,
+         "kv_dtypes": ["int8", "fp16"], "gpu_counts": [1, 2, 4]}
+    inv = fake_inventory()
+    for families, on in (((), False), (("qwen",), False), (("nemochonk",), True)):
+        monkeypatch.setattr(guided, "GGUF_INT8_FAMILIES", families)
+        assert guided.derive(profile("m", priority="fast"), d, inv)["gguf_int8"] is on, families
+        fast = next(r for r in guided.choices(profile("m"), d, inv)["slots"]["priority"] if r["key"] == "fast")
+        assert (fast["derived"]["gguf_int8"] is True and not fast["blocked"] if on
+                else "not faster" in fast["blocked"] and "Mistral 5 Nano" in fast["blocked"]), families
+    monkeypatch.setattr(guided, "GGUF_INT8_FAMILIES", ())
+    dense = guided.derive(profile("m", priority="fast"), {**d, "weights": "nvfp4"}, inv)
+    assert dense["dense_q8"] and not dense["gguf_int8"]
+
+
 def test_choices_say_why_a_choice_is_not_offered(cache, monkeypatch):
     """A model that does not split over 3 GPUs (here Inkling 2 with a family rule that refuses 3) has the count
     blocked; a model that takes only the INT8 KV cache has no exact choice; every offered choice has its settings and

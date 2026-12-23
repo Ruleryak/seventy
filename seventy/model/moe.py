@@ -45,8 +45,9 @@ EXPERT_OFFLOAD = 0.0
 GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
 """GGUF experts of a decode step: by default on the exact tensor-core kernel (csrc/gguf_gemv.cu); with
 SEVENTY_GGUF_INT8=1 (engine option --gguf-int8) on llama.cpp's int8 products (csrc/gguf_mmvq.cu: gate, up, SwiGLU
-and the Q8_1 blocks of its output in one launch, then down); rows that neither takes on the FP32 kernel of
-csrc/gguf.cu (reported: EXPERT_PATH)."""
+and the Q8_1 blocks of its output in one launch, then down; the latent MoE of Mistral 5 Nano and Inkling2MoE: each
+projection on gguf_int8_products); rows that neither takes on the FP32 kernel of csrc/gguf.cu (reported:
+EXPERT_PATH)."""
 EXPERT_PATH = ("decode steps use the slower FP32 kernel and prompt steps one expert at a time with the weights in "
                "FP16")
 """The path of GGUF experts that the exact kernel does not take (kernels.gguf_exact)."""
@@ -55,8 +56,12 @@ MTP_EXPERTS = os.environ.get("SEVENTY_MTP_EXPERTS", "model")
 requantizes them to Q2_0 at load (requantize_q2_0): about a quarter of Q8_0's memory. The drafter only proposes
 tokens that the model verifies, so this changes how many drafts are accepted, never the output."""
 GGUF_TILE_EXPERTS = 16
-"""GGUF experts of the exact kernel that load as 32-row tiles (Q4_K, Q5_K: kernels.gguf_tile_k) are tiled in place,
-this many experts at a time (the size of the extra GPU memory while loading)."""
+"""GGUF experts of the exact kernel that load as tiles (kernels.GGUF_EXPERT_TILED: kernels.gguf_tile_k) are tiled in
+place, this many experts at a time (the size of the extra GPU memory while loading)."""
+GGUF_SWIGLU_ROWS = ("IQ2_XS",)
+"""i-quant types whose gate and up stay in GGUF rows when the fused gate, up and SwiGLU over their tiles would take
+the general kernel (not kernels.gguf_iq_swiglu_fused): there the tiles were slower than the rows at 2 tokens (IQ2_XS,
+n 640, k 2560 as Qwen3.8 Flash-Next: +0.4 % and +0.5 % in two runs) and faster at 1 and 4 to 64 tokens."""
 TILE_ALIGN = 64
 """Bytes: the address of every expert's GGUF blocks in a pointer table is a multiple of this (expert_table). The tiled
 K-quant kernels (csrc/gguf_gemv.cu, GQ6_KT) keep the lane of a row in the low 6 bits of the row's address."""
@@ -767,6 +772,38 @@ def note_gpu_layout(kinds: tuple) -> None:
                      "from host memory over PCIe)")
 
 
+def cpu_reads_rows(kinds: tuple, prefix: str) -> bool:
+    """Whether --expert-compute cpu computes the experts in host memory of a layer (prefix) whose GGUF projections
+    are of the types kinds as stored (the rule of the layers' _cpu_layout, with experts in host memory: EXPERT_OFFLOAD
+    above 0). The load then keeps the layer's i-quants in GGUF rows: the CPU kernels read rows, not the i-quant tiles
+    of the GPU (kernels.GGUF_IQ_TILED)."""
+    from ..ops import cpu_experts
+
+    if not cpu_experts.enabled() or EXPERT_OFFLOAD <= 0 or prefix.startswith("mtp."):
+        return False
+    return memory.cpu_expert_types_ok(*kinds) and all(cpu_experts.has_type(kind) for kind in kinds)
+
+
+def gguf_int8_takes(kind: str, k: int) -> bool:
+    """Whether the int8 products of GGUF_INT8 (csrc/gguf_mmvq.cu) take experts of GGUF type kind with rows of k
+    values (whole blocks; the Q8_1 activation blocks hold 32 values)."""
+    from ..ops import kernels
+
+    return kind in kernels.GGUF_MMVQ_TYPE_IDS and k % gguf.BLOCKS[kind][0] == 0 and k % 32 == 0
+
+
+def gguf_int8_products(x: torch.Tensor, w: torch.Tensor, kind: str, k: int, out: torch.Tensor, plan: tuple,
+                       row_div: int = 1, pair_weight: torch.Tensor | None = None, compact: int = 0,
+                       ptrs: torch.Tensor | None = None) -> None:
+    """The plan's pairs (slots of up to 8) of GGUF experts w (rows as stored, or the pointer table ptrs) times FP16 x
+    on the int8 products of GGUF_INT8: x rounded to Q8_1 blocks (kernels.gguf_q8_1), then kernels.gguf_mmvq_rows
+    (whole warps per weight row). Output as kernels.gguf_gemv: FP16 rows, or FP32 times pair_weight."""
+    from ..ops import kernels
+
+    kernels.gguf_mmvq_rows(kernels.gguf_q8_1(x), w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight,
+                           compact=compact, ptrs=ptrs)
+
+
 def requantize_q2_0(w: torch.Tensor, kind: str, k: int, chunk: int = 32) -> torch.Tensor:
     """GGUF expert blocks w (uint8 [experts, rows, bytes per row] on the GPU, type kind, rows of k values) as Q2_0
     blocks (uint8 [experts, rows, k / 64 * 18]): each block of 64 values gets the FP16 scale d with the least squared
@@ -1019,8 +1056,9 @@ class MoE:
     def _load_gguf(self, experts: dict, device) -> None:
         """Routed experts in GGUF blocks (gguf.GGUFCheckpoint.experts): this rank's experts e0 .. e1 - 1 of each of
         gate, up and down as uint8 [experts, rows, bytes per row] on the device, with their GGUF type and k. On the
-        exact kernel, the types of kernels.GGUF_TILED (Q4_K, Q5_K, Q6_K) load as 32-row tiles and the other
-        types of kernels.GGUF_PLANAR repacked into planes."""
+        exact kernel, the types of kernels.GGUF_TILED (Q4_K, Q5_K, Q6_K) load as 32-row tiles, the i-quants of
+        kernels.GGUF_IQ_TILED as 8-row tiles (not the gate and up of GGUF_SWIGLU_ROWS, and not in a layer whose host
+        experts the CPU computes: cpu_reads_rows) and the other types of kernels.GGUF_PLANAR repacked into planes."""
         import numpy as np
 
         self.gguf = {}
@@ -1041,18 +1079,22 @@ class MoE:
 
         (_, gkind, _), (_, ukind, _) = self.gguf["gate"], self.gguf["up"]
         self.gguf_int8 = GGUF_INT8 and gkind == ukind and all(
-            kind in kernels.GGUF_MMVQ_TYPE_IDS and k % (256 if gguf.BLOCKS[kind][0] == 256 else 32) == 0
-            for _, kind, k in self.gguf.values())
+            gguf_int8_takes(kind, k) for _, kind, k in self.gguf.values())
         self.gguf_exact = not self.gguf_int8 and torch.device(device).type == "cuda" and all([
             kernels.gguf_exact(kind, k, "routed experts", EXPERT_PATH) for _, kind, k in self.gguf.values()])
         self.gguf_ptrs = {}
         if self.gguf_exact:
+            keep_rows = (gkind == ukind and gkind in GGUF_SWIGLU_ROWS
+                         and not kernels.gguf_iq_swiglu_fused(gkind, self.gguf["gate"][2]))
+            cpu_rows = cpu_reads_rows(tuple(self.gguf[m][1] for m in ("gate", "up", "down")), self.prefix)
             for name, (w, kind, k) in list(self.gguf.items()):
-                if kind in kernels.GGUF_TILED and w.shape[1] % 32 == 0 and kernels.gguf_gemv_fits(
-                        kernels.GGUF_TILED[kind], k):
+                if (keep_rows and name in ("gate", "up")) or (cpu_rows and kind in kernels.GGUF_IQ_TILED):
+                    continue
+                if kind in kernels.GGUF_EXPERT_TILED and w.shape[1] % 32 == 0 and kernels.gguf_gemv_fits(
+                        kernels.GGUF_EXPERT_TILED[kind], k):
                     for a in range(0, w.shape[0], GGUF_TILE_EXPERTS):
                         w[a : a + GGUF_TILE_EXPERTS] = kernels.gguf_tile_k(w[a : a + GGUF_TILE_EXPERTS], kind)
-                    self.gguf[name] = (w, kernels.GGUF_TILED[kind], k)
+                    self.gguf[name] = (w, kernels.GGUF_EXPERT_TILED[kind], k)
                 elif kind in kernels.GGUF_PLANAR:
                     self.gguf[name] = (kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind], k)
                     del w
@@ -2028,6 +2070,7 @@ class Inkling2MoE:
         self.gguf = {}
         self.gguf_ptrs = {}
         self.exact_kernel: dict[str, bool] = {}
+        self.gguf_int8: dict[str, bool] = {}
         self.gguf_scale: dict[str, torch.Tensor] = {}
         self.interleaved = False
         fast = self.device.type == "cuda" and dtype == torch.float16 and not keep_dense
@@ -2237,13 +2280,15 @@ class Inkling2MoE:
         """The rank's experts of a GGUF file (gguf_inkling2.Inkling2GGUFCheckpoint.experts), one projection at a time:
         NVFP4 blocks become the NVFP4 stack (gguf.nvfp4_blocks_to_modelopt, the .scale factor as alpha: exact); other
         block types stay in their blocks (self.gguf: (uint8 [experts, rows, bytes], type, k)): for the exact GGUF
-        kernels, K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes; rows that those kernels do
-        not take (kernels.gguf_exact) as stored, for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the
-        CPU). The .scale factor of each expert applies to every block type, as llama.cpp applies it (unsloth's low-bit
-        UD files store the IQ1_S, IQ2_XXS and Q2_0 experts of layers 0 to 19 with one; their values are about 10^4
-        times the model's): blocks keep it in
-        gguf_scale (FP32, on the products of decode and prefill steps: _pair_scale), FP16 stacks are multiplied by it.
-        Returns [gate_up, down] (an empty stack for a projection in self.gguf)."""
+        kernels, K-quants as 32-row tiles, i-quants as 8-row tiles (kernels.GGUF_IQ_TILED) and the types of
+        kernels.GGUF_PLANAR in planes; rows that those kernels do not take (kernels.gguf_exact) as stored, for
+        kernels.gguf_moe (_exact). With GGUF_INT8 the types of gguf_int8_takes stay as stored (gguf_int8): decode
+        steps on the int8 products (gguf_int8_products), prefill steps on the exact kernel (GGUF rows). Float
+        tensors become FP16 (FP32 on the CPU). The .scale factor of each expert applies to every block type, as
+        llama.cpp applies it (unsloth's low-bit UD files store the IQ1_S, IQ2_XXS and Q2_0 experts of layers 0 to 19
+        with one; their values are about 10^4 times the model's): blocks keep it in gguf_scale (FP32, on the
+        products of decode and prefill steps: _pair_scale), FP16 stacks are multiplied by it. Returns [gate_up,
+        down] (an empty stack for a projection in self.gguf)."""
         import numpy as np
 
         from .. import gguf
@@ -2253,6 +2298,7 @@ class Inkling2MoE:
         cuda = self.device.type == "cuda" and dtype == torch.float16
         local = self.e1 - self.e0
         out = []
+        cpu_rows = cuda and cpu_reads_rows(tuple(experts[w].type for w in ("gate_up", "down")), self.prefix)
         for which in ("gate_up", "down"):
             t = experts[which]
             k, n, total = t.dims
@@ -2277,13 +2323,14 @@ class Inkling2MoE:
             elif cuda and not keep_dense and gguf_expert_offloads(t.type):
                 w = to_device(torch.from_numpy(np.ascontiguousarray(rows)), device)
                 kind = t.type
-                exact = kernels.gguf_gemv_fits(kind, k)
-                if exact and kind in kernels.GGUF_TILED and n % 32 == 0 and kernels.gguf_gemv_fits(
-                        kernels.GGUF_TILED[kind], k):
+                self.gguf_int8[which] = GGUF_INT8 and gguf_int8_takes(kind, k)
+                relayout = kernels.gguf_gemv_fits(kind, k) and not self.gguf_int8[which]
+                if (relayout and kind in kernels.GGUF_EXPERT_TILED and not (cpu_rows and kind in kernels.GGUF_IQ_TILED)
+                        and n % 32 == 0 and kernels.gguf_gemv_fits(kernels.GGUF_EXPERT_TILED[kind], k)):
                     for a in range(0, local, GGUF_TILE_EXPERTS):
                         w[a : a + GGUF_TILE_EXPERTS] = kernels.gguf_tile_k(w[a : a + GGUF_TILE_EXPERTS], kind)
-                    kind = kernels.GGUF_TILED[kind]
-                elif exact and kind in kernels.GGUF_PLANAR:
+                    kind = kernels.GGUF_EXPERT_TILED[kind]
+                elif relayout and kind in kernels.GGUF_PLANAR:
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf[which] = (w, kind, k)
                 self.exact_kernel[which] = kernels.gguf_exact(kind, k, "routed experts", EXPERT_PATH)
@@ -2372,15 +2419,19 @@ class Inkling2MoE:
     def _project(self, which: str, x: torch.Tensor, row_div: int, plan: tuple, per: int, out: torch.Tensor,
                  pair_weight: torch.Tensor | None = None, compact: int = 0, ptrs=None) -> None:
         """One projection of the plan's pairs into out: the exact GGUF kernels (gguf_gemv, or gguf_moe_gemm for the
-        prefill plan of slots of 64), kernels.gguf_moe for the GGUF rows that they do not take (slots of up to 8
-        pairs; larger steps take _loop), else MoE._experts (seventy_moe_mma for NVFP4, seventy_moe_gemm for FP16).
+        prefill plan of slots of 64; with gguf_int8, gguf_int8_products for slots of up to 8 pairs),
+        kernels.gguf_moe for the GGUF rows that they do not take (slots of up to 8 pairs; larger steps take _loop),
+        else MoE._experts (seventy_moe_mma for NVFP4, seventy_moe_gemm for FP16).
         ptrs: the pointer tables of a PrefillStage bank (offloaded experts)."""
         from ..ops import kernels
 
         if which in self.gguf:
             w, kind, k = self.gguf[which]
             table = ptrs[0] if ptrs is not None else self.gguf_ptrs.get(which)
-            if not self._exact(which):
+            if per <= 8 and self.gguf_int8.get(which, False):
+                gguf_int8_products(x, w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight,
+                                   compact=compact, ptrs=table)
+            elif not self._exact(which):
                 kernels.gguf_moe(x, row_div, w, kind, k, plan, out, pair_weight=pair_weight, compact=compact,
                                  ptrs=table)
             elif per > 8:

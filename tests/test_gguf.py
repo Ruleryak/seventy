@@ -173,6 +173,21 @@ def test_grouped_expert_product_matches_dense(kind, tokens):
     torch.testing.assert_close(y, want * pw[:, None], rtol=2e-2, atol=2e-2 * float(want.abs().max()))
 
 
+def test_the_loader_rule_of_the_fused_iq_swiglu_kernel():
+    """kernels.gguf_iq_swiglu_fused, the loader's copy of the rule of iq_decode in csrc/gguf_gemv.cu: the fused gate,
+    up and SwiGLU over 8-row tiles runs on gguf_iq_kernel for the six grid types of iq_dual_type when the steps are
+    more than 4 and even and the staged rows, codebook and partial sums fit 48 KiB: k 1536 and 2048 (6 and 8 steps);
+    not k 1024 (4 steps), 2304 (9 steps) or 2560 (10 steps: 46,336 bytes of rows, over the limit with any codebook
+    of 1,024 bytes or more), and never for IQ1_M or IQ4_XS."""
+    from seventy.ops import kernels
+
+    grid = ("IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S")
+    assert set(kernels.GGUF_IQ_SWIGLU_GRID) == set(grid)
+    for kind in (*grid, "IQ1_M", "IQ4_XS", "Q4_K"):
+        got = {k: kernels.gguf_iq_swiglu_fused(kind, k) for k in (1024, 1536, 2048, 2304, 2560, 4096)}
+        assert got == {1024: False, 1536: kind in grid, 2048: kind in grid, 2304: False, 2560: False, 4096: False}, kind
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
 @pytest.mark.parametrize("kind", [k for k in KINDS if k not in ("F32", "F16", "BF16")])
