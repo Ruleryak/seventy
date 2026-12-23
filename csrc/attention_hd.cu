@@ -1309,10 +1309,15 @@ SEVENTY_API int seventy_decode_attention_hd_canon(void *out, const void *q, cons
   auto *pml = po + static_cast<int64_t>(tokens) * hq * canon * 128;
   int shift = 0;
   while ((1 << shift) < block_size) ++shift;
-  const int code = verify_i8_hd_launch(po, pml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
-                                       static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables,
-                                       table_width, query_start, context_lens, num_seqs, rows, shift, hq, hkv, canon,
-                                       scale, stream, canon);
+  const int code =
+      rows <= kHdWarpMaxRows
+          ? canon_plain_i8_hd_launch(po, pml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
+                                     static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables,
+                                     table_width, query_start, context_lens, num_seqs, shift, hq, hkv, scale, canon,
+                                     stream)
+          : verify_i8_hd_launch(po, pml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
+                                static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables, table_width,
+                                query_start, context_lens, num_seqs, rows, shift, hq, hkv, canon, scale, stream, canon);
   if (code != SEVENTY_OK) return code;
   combine_hd_canon_kernel<<<dim3(tokens, hq), 128, 0, stream>>>(static_cast<half *>(out), po, pml,
                                                                  static_cast<const half *>(qkv), ld, hq, gated,

@@ -173,10 +173,12 @@ HD_CANON_CASES = [
     (32, 2, 16, [5116, 1], 8),
     (32, 2, 8, [10230, 300, 2047], 3),
     (8, 2, 16, [2556, 9], 6),
+    (8, 2, 16, [5117, 10236], 6),
     (32, 2, 16, [81911], 1),
 ]
 """Steps of the row-invariant tests: MiniCPM5's 32/2 heads (128 rows per KV head at 8 tokens), a head group that does
-not fill 16 rows per token, rows that cross a step of the range ladder (5,120 and 10,240 keys), a plain step."""
+not fill 16 rows per token, rows that cross a step of the range ladder (5,120 and 10,240 keys), also inside a step of
+16 rows per KV head (the plain-step kernel), a plain step."""
 
 
 def _hd_canon_case(hq, hkv, block_size, ctx, n, seed):
@@ -221,8 +223,9 @@ def test_decode_canon_matches_reference(hq, hkv, block_size, ctx, n):
 
 @pytest.mark.parametrize("hq, hkv, block_size, ctx, n", HD_CANON_CASES)
 def test_decode_canon_rows_do_not_depend_on_the_step(hq, hkv, block_size, ctx, n):
-    """Each row of a verify step (n tokens per sequence) gets the bits of a plain step at its position and of a step
-    of its sequence alone in the row-invariant mode."""
+    """Each row of a verify step (n tokens per sequence) gets the bits of a plain step at its position, of a step of
+    the first tokens only, and of a step of its sequence alone in the row-invariant mode. Steps of up to 16 rows per KV
+    head take the plain-step kernel, larger steps the verify kernel."""
     needs_gpu()
     dev = torch.device("cuda")
     q, qkv, k_cache, v_cache, tables, ks, vs = _hd_canon_case(hq, hkv, block_size, ctx, n, 22)
@@ -235,6 +238,12 @@ def test_decode_canon_rows_do_not_depend_on_the_step(hq, hkv, block_size, ctx, n
         plain = attention_hd.decode_canon(q[rows], qkv[rows], k_cache, v_cache, tables, i32(list(range(seqs + 1))),
                                           i32([c + j for c in ctx]), 1, D ** -0.5, ks, vs)
         assert torch.equal(plain, full[rows]), f"token {j}"
+    for k in range(2, n):
+        rows = torch.tensor([b * n + j for b in range(seqs) for j in range(k)], device=dev)
+        starts = i32([b * k for b in range(seqs + 1)])
+        first = attention_hd.decode_canon(q[rows], qkv[rows], k_cache, v_cache, tables, starts, i32(ctx), k,
+                                          D ** -0.5, ks, vs)
+        assert torch.equal(first, full[rows]), f"first {k} tokens"
     for b, c in enumerate(ctx):
         part = slice(b * n, (b + 1) * n)
         alone = attention_hd.decode_canon(q[part], qkv[part], k_cache, v_cache, tables[b : b + 1], i32([0, n]),

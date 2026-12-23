@@ -30,7 +30,9 @@
  * canon_tiles(n) 64-key tiles, n the row's own tile count, so at most canon ranges. Grid x: canon blocks of class 0
  * (the ranges of the sequence's last row) and canon of class 1 (those of its first row, when they differ: the rows of
  * a step cross a step of the ladder). A block writes the partial of its range for the rows of its class only, at index
- * (range) of canon entries per row; seventy_verify_attention_canon's combine reads the row's own ranges in order. Each
+ * (range) of canon entries per row; with fewer blocks than ranges (about one block per SM over the sequences and KV
+ * heads), block j of a class takes the ranges j, j + blocks, ... in turn. seventy_verify_attention_canon's combine
+ * reads the row's own ranges in order. Each
  * row's arithmetic (scores, softmax, P V) does not depend on the other rows of its 16-row tile, and tiles past a row's
  * keys leave its state unchanged, so a row gets the same bits in a step of any number of rows and sequences.
  *
@@ -143,20 +145,22 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int total = ctx + tokens;
   const int total_tiles = (total + kBN - 1) / kBN;
   int tile0, ntiles, slot = split, stride = splits, cls = 0, level0 = 0;
+  int nb = 0, level = 0, last_tiles = 0;
   if (canon > 0) {
     stride = canon;
-    cls = split >= canon ? 1 : 0;
-    slot = split - cls * canon;
+    nb = gridDim.x / 2;
+    cls = split >= nb ? 1 : 0;
+    slot = split - cls * nb;
     level0 = verify_canon_tiles(total_tiles, canon);
     const int level1 = verify_canon_tiles((ctx + 1 + kBN - 1) / kBN, canon);
     if (cls == 1 && level1 == level0) return;
-    int last_tiles = total_tiles;
+    last_tiles = total_tiles;
     if (cls == 1)
       for (int j = 0; j < tokens; ++j) {
         const int tj = (ctx + j + 1 + kBN - 1) / kBN;
         if (verify_canon_tiles(tj, canon) == level1) last_tiles = tj;
       }
-    const int level = cls ? level1 : level0;
+    level = cls ? level1 : level0;
     if (slot * level >= last_tiles) return;
     tile0 = slot * level;
     ntiles = min(level, last_tiles - tile0);
@@ -267,8 +271,6 @@ __global__ void __launch_bounds__(kThreads, 1)
   };
 
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[kMTiles];
-#pragma unroll
-  for (int i = 0; i < kMTiles; ++i) wmma::fill_fragment(o[i], 0.f);
 
   const int ar = (lane & 1) + ((lane >> 2) & 1) * 8 + ((lane >> 4) & 1) * 4;
   const int ac = ((lane >> 1) & 1) * 2 + ((lane >> 3) & 1) * 8;
@@ -286,6 +288,9 @@ __global__ void __launch_bounds__(kThreads, 1)
   __syncthreads();
   load_tile(tile0);
 
+  for (;;) {
+#pragma unroll
+  for (int i = 0; i < kMTiles; ++i) wmma::fill_fragment(o[i], 0.f);
   for (int it = 0; it < ntiles; ++it) {
     const int t = tile0 + it;
     store_tile();
@@ -421,6 +426,13 @@ __global__ void __launch_bounds__(kThreads, 1)
     __syncthreads();
   }
 
+  const bool more = canon > 0 && (slot + nb) * level < last_tiles;
+  if (more) {
+    tile0 = (slot + nb) * level;
+    ntiles = min(level, last_tiles - tile0);
+    lookup(tile0);
+    load_tile(tile0);
+  }
   constexpr float kInv256 = 1.f / 256.f;
 #pragma unroll
   for (int m = 0; m < kMTiles; ++m) {
@@ -437,6 +449,14 @@ __global__ void __launch_bounds__(kThreads, 1)
     const float sm = s.row_sum[tid];
     partial_ml[pidx(tid) * 2] = sm > 0.f ? s.row_max[tid] : -FLT_MAX;
     partial_ml[pidx(tid) * 2 + 1] = sm;
+  }
+  if (!more) return;
+  slot += nb;
+  if (tid < kRows) {
+    s.row_max[tid] = -INFINITY;
+    s.row_sum[tid] = 0.f;
+  }
+  __syncthreads();
   }
 }
 
@@ -458,7 +478,21 @@ int launch_verify_int8(float *partial_o, float *partial_ml, const half *q, const
   if (e != cudaSuccess) return static_cast<int>(e);
   int shift = 0;
   while ((1 << shift) < block_size) ++shift;
-  verify_int8_kernel<<<dim3(canon > 0 ? 2 * canon : splits, num_seqs, hkv), kThreads, sizeof(Smem), stream>>>(
+  int grid = splits;
+  if (canon > 0) {
+    constexpr int kDevices = 64;
+    static int sms[kDevices] = {0};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int n = 80;
+    if (dev >= 0 && dev < kDevices) {
+      if (!sms[dev]) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+      n = sms[dev];
+    }
+    const int pairs = max(1, num_seqs * hkv);
+    grid = 2 * max(1, min(canon, (n + pairs - 1) / pairs));
+  }
+  verify_int8_kernel<<<dim3(grid, num_seqs, hkv), kThreads, sizeof(Smem), stream>>>(
       partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables, table_width, table_rows,
       query_start, context_lens, shift, hq, hkv, splits, max(1, min_split_keys), scale, max_context, canon);
   return launch_status();
