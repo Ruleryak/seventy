@@ -124,3 +124,19 @@ def test_the_panel_cap_takes_each_gpu_as_a_smaller_gpu(monkeypatch, tmp_path):
         assert [g["memory_total"] for g in c.get("/api/inventory").json()["gpus"]] == [v100] * 2
         assert c.post("/api/start", json={"model": "/m", "gpus": [0]}).status_code == 200
     assert "--gpu-memory" not in starts[-1]
+
+
+def test_the_first_share_that_fits_is_found_by_bisection():
+    """planner._first_fit: the smallest share whose plan fits, with at most 4 plans for 5 shares; None (after one plan)
+    when the largest share does not fit."""
+    shares = (0.0,) + planner.OFFLOAD_TRIES
+    for need in shares:
+        asked = []
+
+        def attempt(share):
+            asked.append(share)
+            return {"share": share} if share >= need else None
+
+        assert planner._first_fit(shares, attempt) == (need, {"share": need}) and len(asked) <= 4, (need, asked)
+    asked = []
+    assert planner._first_fit(shares, lambda share: asked.append(share)) is None and asked == [0.95]

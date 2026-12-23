@@ -470,16 +470,42 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
             return 0.0, p
     if not memory.can_offload(cfg, s.model):
         return 0.0, p
-    for share in OFFLOAD_TRIES:
-        tried = plan(dataclasses.replace(s, expert_offload=share), inv, profiles, probes)
-        if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS):
-            return share, tried
+    def attempt(share: float, **changes) -> dict | None:
+        tried = plan(dataclasses.replace(s, expert_offload=share, **changes), inv, profiles, probes)
+        return tried if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS) else None
+
+    found = _first_fit(OFFLOAD_TRIES, attempt)
+    if found is not None:
+        return found
     if s.draft_model:
-        for share in (0.0,) + OFFLOAD_TRIES:
-            tried = plan(dataclasses.replace(s, expert_offload=share, draft_model=None), inv, profiles, probes)
-            if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS):
-                return share, {**tried, "drafter_left_out": True}
+        found = _first_fit((0.0,) + OFFLOAD_TRIES, lambda share: attempt(share, draft_model=None))
+        if found is not None:
+            return found[0], {**found[1], "drafter_left_out": True}
     return 0.0, p
+
+
+def _first_fit(shares: tuple[float, ...], attempt) -> tuple[float, dict] | None:
+    """(share, plan) of the smallest of shares (in rising order) for which attempt(share) gives a plan (None: it does
+    not fit), found by bisection: a larger share needs less GPU memory (the experts that move take more than the
+    prefill banks that grow with them), so the plans that fit are the shares from one on. None when the largest share
+    does not fit."""
+    plans: dict[int, dict | None] = {}
+
+    def fits(i: int) -> bool:
+        if i not in plans:
+            plans[i] = attempt(shares[i])
+        return plans[i] is not None
+
+    lo, hi = 0, len(shares) - 1
+    if not fits(hi):
+        return None
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if fits(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return shares[hi], plans[hi]
 
 
 def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: Profiles | None = None,
