@@ -336,7 +336,8 @@ def test_memory_that_the_driver_or_other_programs_hold_is_not_planned(cache, tmp
     memory without the processes of the panel's engine, which a new start replaces) as memory the engine does not get:
     the engine sizes its KV cache from the free memory after loading. A V100 whose driver keeps 0.12 GiB gave 2 to 3 %
     fewer KV tokens than the plan of an idle one. With a measured start, only what is held beyond what was held then
-    counts."""
+    counts. When NVML cannot tell (an NVML error, or the engine's process listed without its memory), held_memory
+    gives the reason (Gpu.memory_held_unknown) and the plan warns, instead of counting nothing held."""
     from types import SimpleNamespace
 
     gib = 2**30
@@ -348,8 +349,18 @@ def test_memory_that_the_driver_or_other_programs_hold_is_not_planned(cache, tmp
     assert hardware.held_memory(fake, None, mine) == gib + (126 << 20)
     assert hardware.held_memory(fake, None, None) == 6 * gib + (126 << 20)
     procs[0].usedGpuMemory = None
-    assert hardware.held_memory(fake, None, mine) == 0
-    assert hardware.held_memory(SimpleNamespace(), None, mine) == 0
+    with pytest.raises(ValueError, match="NVML lists the engine's process without its memory"):
+        hardware.held_memory(fake, None, mine)
+
+    class NVMLError(Exception):
+        """pynvml.NVMLError."""
+
+    def fail(h, version=1):
+        raise NVMLError("Not Supported")
+
+    broken = SimpleNamespace(NVMLError=NVMLError, nvmlMemory_v2=2, nvmlDeviceGetMemoryInfo=fail)
+    with pytest.raises(ValueError, match=r"NVML cannot read the used memory \(Not Supported\)"):
+        hardware.held_memory(broken, None, mine)
     inkling = skeleton(INKLING, cache)
     s = Settings(model=str(inkling), gpus=[0])
     idle, driver = fake_inventory(), fake_inventory()
@@ -363,6 +374,10 @@ def test_memory_that_the_driver_or_other_programs_hold_is_not_planned(cache, tmp
                                                     "overhead": gib, "reserve": 3 * gib, "held": 4 << 20})
     assert planner.plan(s, driver, profiles)["overhead"] == gib + (122 << 20)
     assert planner.plan(s, idle, profiles)["overhead"] == gib
+    unknown = fake_inventory()
+    unknown.gpus[0].memory_held_unknown = "NVML cannot read the used memory (Not Supported)"
+    assert planner.plan(s, unknown)["warnings"][-1].startswith(
+        "GPU 0: NVML cannot read the used memory (Not Supported), so this plan cannot count the memory that other")
 
 
 def test_inkling_weights_count_the_copies_that_every_gpu_holds(cache, tmp_path, monkeypatch):

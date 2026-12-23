@@ -478,6 +478,10 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             warnings.append(f"the activation reserve set by hand ({reserve / 2**30:.2f} GiB) is less than the "
                             f"{need / 2**30:.2f} GiB that these settings need by estimate; a full prompt step or "
                             f"the largest image can run out of GPU memory and stop the engine")
+    for i in s.gpus:
+        if known[i].memory_held_unknown:
+            warnings.append(f"GPU {i}: {known[i].memory_held_unknown}, so this plan cannot count the memory that other "
+                            f"programs hold on it; the engine measures its free memory at start")
     sizes = sorted({known[i].memory_total for i in s.gpus})
     if len(sizes) > 1:
         listed = " and ".join(f"{b / 2**30:.0f} GiB" for b in sizes)

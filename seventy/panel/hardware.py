@@ -44,6 +44,8 @@ class Gpu:
     links: dict[int, int] = field(default_factory=dict)
     memory_held: int = 0
     """Memory that an engine of the panel cannot get (held_memory): other programs' and the driver's."""
+    memory_held_unknown: str = ""
+    """Why NVML cannot tell the memory that other programs hold (held_memory), else "": memory_held is then 0."""
     memory_reserved: int = 0
     """Memory that the driver reserves for itself (NVML's reserved memory, nvmlMemory_v2): CUDA reports memory_total
     less this as the GPU's memory (274 MiB on a V100-SXM2-32GB and 240 MiB on a V100-PCIE-16GB with driver 580)."""
@@ -106,20 +108,20 @@ def held_memory(nv, h, engine_session: int | None = None) -> int:
     without the driver's reserved memory, Gpu.memory_reserved) less that of the processes of the panel's engine
     (engine_session: its process session, which a new start replaces). That is other programs' memory and the memory
     that no process accounts for (0 to 4 MiB on an idle V100; a program in another process namespace, which NVML does
-    not list, shows here too), which the engine then does not get either. 0 when NVML cannot tell (also when it lists
-    the engine without its memory)."""
+    not list, shows here too), which the engine then does not get either. Raises ValueError with the reason when NVML
+    cannot tell (an NVML error, or the engine's process listed without its memory): Gpu.memory_held_unknown."""
     try:
         used = int(nv.nvmlDeviceGetMemoryInfo(h, version=nv.nvmlMemory_v2).used)
-        own = 0
-        if engine_session:
-            for proc in nv.nvmlDeviceGetComputeRunningProcesses(h):
-                if _session(proc.pid) == engine_session:
-                    if proc.usedGpuMemory is None:
-                        return 0
-                    own += int(proc.usedGpuMemory)
-        return max(0, used - own)
-    except Exception:
-        return 0
+        procs = nv.nvmlDeviceGetComputeRunningProcesses(h) if engine_session else []
+    except nv.NVMLError as e:
+        raise ValueError(f"NVML cannot read the used memory ({e})") from None
+    own = 0
+    for proc in procs:
+        if _session(proc.pid) == engine_session:
+            if proc.usedGpuMemory is None:
+                raise ValueError("NVML lists the engine's process without its memory")
+            own += int(proc.usedGpuMemory)
+    return max(0, used - own)
 
 
 def gpus(engine_session: int | None = None) -> list[Gpu]:
@@ -145,10 +147,13 @@ def gpus(engine_session: int | None = None) -> list[Gpu]:
             j = bus_to_id.get(remote)
             if j is not None:
                 links[j] = links.get(j, 0) + 1
+        try:
+            held, unknown = held_memory(nv, h, engine_session), ""
+        except ValueError as e:
+            held, unknown = 0, str(e)
         out.append(Gpu(i, _text(nv.nvmlDeviceGetName(h)), _text(nv.nvmlDeviceGetUUID(h)), bus,
                        int(nv.nvmlDeviceGetMemoryInfo(h).total), tuple(nv.nvmlDeviceGetCudaComputeCapability(h)),
-                       links, held_memory(nv, h, engine_session),
-                       int(nv.nvmlDeviceGetMemoryInfo(h, version=nv.nvmlMemory_v2).reserved)))
+                       links, held, unknown, int(nv.nvmlDeviceGetMemoryInfo(h, version=nv.nvmlMemory_v2).reserved)))
     return out
 
 
