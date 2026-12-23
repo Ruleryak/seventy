@@ -422,7 +422,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                                 memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens))
     host_cache = 0
     if s.prefix_cache and s.host_cache_gib is None and inv.ram_available:
-        host_cache = int(max(0, inv.ram_available - table - pinned.total) * memory.HOST_CACHE_SHARE)
+        host_cache = memory.default_host_cache(inv.ram_available, table + pinned.total)
     elif s.prefix_cache and s.host_cache_gib:
         host_cache = int(s.host_cache_gib * 2**30)
     mode = memory.ngram_mode(s.ngram_table, table, inv.ram_available or None) if table else None

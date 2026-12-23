@@ -1375,3 +1375,23 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
     inv.cpu_experts = True
     p = planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=0.9, expert_compute="cpu"), inv)
     assert p["errors"] == [f"--expert-compute cpu {why}; turn off CPU computes the host experts"]
+
+
+def test_the_plan_and_the_engine_size_the_default_host_tier_by_one_rule(cache, monkeypatch):
+    """The default host tier of the prefix cache is HOST_CACHE_SHARE of the host memory left once the engine keeps
+    its tables and page-locked buffers (memory.default_host_cache): the engine reads the available memory after
+    loading, the panel's plan before the start and takes the tables and buffers off; both give the same bytes."""
+    gib = 2**30
+    assert memory.default_host_cache(100 * gib, 20 * gib) == int(80 * gib * memory.HOST_CACHE_SHARE)
+    assert memory.default_host_cache(10 * gib, 20 * gib) == 0
+    monkeypatch.setattr(memory, "available_host_bytes", lambda: 80 * gib)
+    per_block, per_slot = 1 << 20, 64 << 20
+    blocks, slots = memory.host_tier(None, True, 1, per_block, per_slot, 1 << 30)
+    total = memory.default_host_cache(80 * gib)
+    assert slots == int(total * memory.HOST_SLOT_SHARE) // per_slot
+    assert blocks == (total - slots * per_slot) // per_block
+    cpm = skeleton(MINICPM5, cache)
+    inv = fake_inventory()
+    p = planner.plan(Settings(model=str(cpm), gpus=[0]), inv)
+    assert p["host_cache"] == memory.default_host_cache(inv.ram_available, p["host_table"] + p["host_buffers"]
+                                                        + p["host_experts"])

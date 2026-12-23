@@ -255,6 +255,13 @@ def available_host_bytes(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/pr
     return 0 if avail is None else avail
 
 
+def default_host_cache(available: int, kept: int = 0) -> int:
+    """The default host tier of the prefix cache for all ranks together: HOST_CACHE_SHARE of the host memory that is
+    available once the engine keeps its tables and page-locked buffers (kept: their bytes, when available was read
+    before the engine took them; the engine reads it after loading, the panel's plan before the start)."""
+    return int(max(0, available - kept) * HOST_CACHE_SHARE)
+
+
 def host_tier(host_cache_gib: float | None, prefix_cache: bool, tp: int, per_block: int, per_slot: int,
               max_blocks: int) -> tuple[int, int]:
     """(host blocks, host slots) of each rank for the host tier of the prefix cache: host_cache_gib GiB of host
@@ -265,7 +272,7 @@ def host_tier(host_cache_gib: float | None, prefix_cache: bool, tp: int, per_blo
     if host_cache_gib is not None:
         total = int(host_cache_gib * 2**30)
     else:
-        total = int(available_host_bytes() * HOST_CACHE_SHARE)
+        total = default_host_cache(available_host_bytes())
     per_rank = total // max(1, tp)
     slots = int(per_rank * HOST_SLOT_SHARE) // max(1, per_slot)
     if slots < 2:
