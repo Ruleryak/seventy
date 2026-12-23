@@ -157,6 +157,49 @@ def test_gguf_experts_of_any_type_stay_in_their_blocks(gate_up, down, scaled):
         torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("gate_up,down", [("IQ2_XXS", "IQ1_S"), ("Q4_K", "Q5_0"), ("Q4_0", "Q8_0")])
+def test_int8_products_take_the_decode_steps(monkeypatch, gate_up, down, scaled):
+    """--gguf-int8 (moe.GGUF_INT8) on the Inkling 2 MoE: the experts stay in their GGUF rows (the int8 products read
+    the blocks as stored). Decode steps run on the int8 products: within 3e-2 of the largest value of the MoE of the
+    dequantized weights (the bound of the int8 kernel tests in test_gguf.py) and not the exact output (the Q8_1
+    rounding shows). Prefill steps keep the exact products (tiles and rows give the same bits). scaled: the .scale
+    factor of unsloth's UD files (FP32 products times the factor, as the exact path)."""
+    from seventy.model import moe as moe_module
+
+    rng = np.random.default_rng(6)
+    hidden, width = 256, 256
+    cfg = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, route_scale=8.0, gate_softcap=4.0,
+                          up_softcap=25.0, moe_intermediate_size=width)
+    router = torch.from_numpy(rng.standard_normal((EXPERTS, hidden)).astype(np.float32)) * 0.1
+    bias = torch.from_numpy(rng.standard_normal(EXPERTS).astype(np.float32)) * 0.01
+    d = 20.0 if scaled else 0.01
+    experts = {which: gguf.Tensor(name=which, dims=(k, n, EXPERTS), type=kind,
+                                  data=_blocks(rng, kind, EXPERTS * n, k, d))
+               for which, kind, (k, n) in (("gate_up", gate_up, (hidden, 2 * width)), ("down", down, (width, hidden)))}
+    if scaled:
+        for which in ("gate_up", "down"):
+            factor = rng.uniform(2.5e-4, 7.5e-4, EXPERTS).astype(np.float32)
+            experts[f"{which}_scale"] = gguf.Tensor(name=f"{which}.scale", dims=(EXPERTS,), type="F32",
+                                                    data=factor.view(np.uint8).reshape(EXPERTS, 4))
+    exact = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
+    monkeypatch.setattr(moe_module, "GGUF_INT8", True)
+    moe = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
+    ref = Inkling2MoE(cfg, _Checkpoint(_dense(experts), router, bias), PREFIX, torch.float32, "cpu", False)
+    assert moe.gguf_int8 == {"gate_up": True, "down": True} and not any(exact.gguf_int8.values())
+    assert {which: kind for which, (_, kind, _) in moe.gguf.items()} == {"gate_up": gate_up, "down": down}
+    for t in (3, 80):
+        x = torch.from_numpy(rng.standard_normal((t, hidden)).astype(np.float32))
+        got = moe(x.cuda().half())
+        if t <= moe_module.SMALL_TOKENS:
+            want = ref(x)
+            torch.testing.assert_close(got.float().cpu(), want, rtol=3e-2, atol=3e-2 * want.abs().max().item())
+            assert not torch.equal(got, exact(x.cuda().half()))
+        else:
+            assert torch.equal(got, exact(x.cuda().half()))
+
+
 def test_the_offload_rule_takes_the_types_of_the_gguf_kernels():
     """Every GGUF type that families.inkling2.gguf_expert_offloads moves to host memory, other than NVFP4 (an NVFP4
     stack), is a type of the GGUF kernels (kernels.GGUF_TYPE_IDS): the loader keeps those experts in their blocks.
