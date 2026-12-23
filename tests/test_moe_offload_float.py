@@ -228,3 +228,21 @@ def test_offloaded_block_experts_of_a_nano_float_layer_are_read_through_the_tabl
     monkeypatch.setattr(kernels, "gguf_moe", lambda *args, **kwargs: calls.append(kwargs.get("ptrs")))
     m._gguf_moe("w2", torch.zeros(2, rows).half(), 1, None, 2, torch.zeros(2, k))
     assert len(calls) == 1 and calls[0] is m.gguf_ptrs["w2"]
+
+
+def test_staged_gguf_blocks_of_an_empty_bank():
+    """--gguf-int8 with --expert-offload 1: every expert is in host memory and the GPU bank has no row
+    ([0, rows, bytes]). A prompt step takes each expert's blocks from the PrefillStage bank (MoE._gguf_blocks with
+    its arrays, experts in host order); the size of an expert comes from the bank's shape, not from a bank row."""
+    rows, size, experts = 4, 18, 3
+    blocks = torch.randint(0, 256, (experts, rows, size), dtype=torch.uint8)
+    m = moe.MoE.__new__(moe.MoE)
+    m.gguf = {name: (torch.empty(0, rows, size, dtype=torch.uint8), "Q4_0", 32) for name in ("gate", "up", "down")}
+    m.gguf_ptrs = {name: torch.zeros(experts, dtype=torch.int64) for name in m.gguf}
+    host_index = {e: e for e in range(experts)}
+    m.gate_up = SimpleNamespace(bank_index={}, host_index=host_index)
+    m.down = SimpleNamespace(bank_index={}, host_index=host_index)
+    arrays = [(blocks + a).reshape(-1) for a in range(3)] + [torch.zeros(16, dtype=torch.uint8)]
+    for e in range(experts):
+        for a, name in enumerate(("gate", "up", "down")):
+            assert torch.equal(m._gguf_blocks(name, e, arrays), blocks[e] + a), (name, e)

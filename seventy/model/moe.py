@@ -1072,7 +1072,7 @@ class MoE:
             return w[stack.bank_index[e]]
         i = stack.host_index[e]
         if arrays is not None:
-            per = w[0].numel()
+            per = math.prod(w.shape[1:])
             a = {"gate": 0, "up": 1, "down": 2}[name]
             return arrays[a][i * per : (i + 1) * per].view(w.shape[1:])
         host = stack.host[0 if name in ("gate", "down") else 1]
