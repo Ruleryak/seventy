@@ -26,8 +26,8 @@ from ..engine.sampling import SamplingParams
 class AllocatorCounters:
     """The PyTorch allocator counters of one GPU for the engine's stats: allocations that the allocator retried after
     it gave its cached free memory back to CUDA (memory too full or in pieces too small), and allocations that failed
-    (out of memory). torch.cuda.memory_stats takes about as long as a small kernel launch, so the counters are read at
-    most once per `period` seconds."""
+    (out of memory). The engine builds its stats after every step; torch.cuda.memory_stats, which reads all of the
+    allocator's statistics, runs at most once per `period` seconds."""
 
     def __init__(self, device, period: float = 1.0):
         self.device, self.period = device, period
