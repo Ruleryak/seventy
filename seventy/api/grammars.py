@@ -135,14 +135,17 @@ class Builder:
 
     def string_value(self, schema, lead: str, close: str) -> str:
         """A rule of the text of a string parameter of an XML call, close included: lead and one of its enum or const
-        strings, else any text up to the first close (lead included)."""
+        strings, else any text up to the first close (lead included). The reply parser ends the value at the first
+        end tag (close without its line breaks), also where no line break comes before it: the text holds no other
+        end tag."""
         values = schema.get("enum") if isinstance(schema, dict) else None
         if isinstance(schema, dict) and "const" in schema:
             values = [schema["const"]]
         if isinstance(values, list) and values and all(isinstance(v, str) for v in values):
             return self.rule(f"{lit(lead)} ({' | '.join(lit(v) for v in values)}) {lit(close)}", "e")
         name = f"s{next(self.count)}"
-        self.rules.append(f"{name}[lazy]: /(?s:.*){_regex(close)}/")
+        tag = _regex(close.strip("\n"))
+        self.rules.append(f"{name}[lazy]: /(?s:.*){_regex(close)}/ & ~/(?s:.*){tag}(?s:.*){tag}(?s:.*)/")
         return name
 
 

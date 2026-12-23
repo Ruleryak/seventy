@@ -259,6 +259,30 @@ def test_drafts_past_the_end_token_leave_the_matcher_where_it_was(setup):
     assert c.failed is None and c.m.is_stopped()
 
 
+def test_a_string_argument_ends_at_its_first_end_tag(setup):
+    """The Qwen reply parser ends a parameter value at its first </parameter> (seventy.api.parsing): the grammar of a
+    free-text string argument refuses </parameter> inside the value (else the parser would read another call than
+    the one the grammar let through), and takes text with other tags, "<" and parts of the end tag."""
+    cons = constraint(setup.fmt, forced=True, single=True, json_schema=None, tools=TOOLS[1:], thinking=False)
+    ids = lambda t: setup.tok.encode(t).ids
+    call, end = setup.fmt.ids["call"], setup.fmt.ids["call_end"]
+
+    def takes(value: str) -> bool:
+        c = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+        c.advance([call] + ids(f"\n<function=search>\n<parameter=q>\n{value}\n</parameter>\n</function>\n") +
+                  [end, setup.eos[0]])
+        return c.failed is None
+
+    for value in ("a <b> c", "x\n</param", "</parameter", "", "if a < b:\n    c </ d"):
+        assert takes(value), value
+        parsed = OutputParser(reasoning=False, tools=TOOLS[1:]).feed(
+            f"<tool_call>\n<function=search>\n<parameter=q>\n{value}\n</parameter>\n</function>\n</tool_call>",
+            final=True)
+        assert json.loads(parsed.tool_calls[0].arguments) == {"q": value}, value
+    for value in ("a</parameter>b", "</parameter>", "x\n</parameter> y", "a\n</parameter>x"):
+        assert not takes(value), value
+
+
 def test_tool_calls_of_auto_take_a_mask_only_after_the_trigger(setup):
     """tool_choice auto: no mask before the end of the reasoning and the call tag (the matcher is not even asked),
     the call grammar after it."""
