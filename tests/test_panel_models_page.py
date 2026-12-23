@@ -186,8 +186,9 @@ def test_the_default_drafter_follows_the_family_order_and_the_paired_models():
 
 def test_the_plan_of_each_gpu_count(cache, tmp_path):
     """MiniCPM5 BF16: one GPU holds less than one full request, two hold several; Inkling splits over 1 to 4 GPUs
-    (on 3 its 8 KV heads split 3, 3 and 2), with more KV tokens on more GPUs; Nano does not fit one GPU; the rows go
-    up to the machine's GPU count."""
+    (on 3 its 8 KV heads split 3, 3 and 2), with more KV tokens on more GPUs; Nano fits one 32 GB GPU only with most
+    of its experts in host memory (3/4 or more: the engine ran Mistral's checkpoint on one GPU with 0.8) and does not
+    fit one 8 GB GPU at all; the rows go up to the machine's GPU count."""
     cpm, inkling, nano = skeleton(MINICPM5, cache), skeleton(INKLING, cache), skeleton(NANO, cache)
     inv = fake_inventory()
     rows = planner.count_plans(str(cpm), None, inv)
@@ -198,8 +199,10 @@ def test_the_plan_of_each_gpu_count(cache, tmp_path):
     split = planner.count_plans(str(inkling), None, inv)
     assert [r["state"] for r in split][1:] == ["yes"] * 3
     assert split[1]["tokens"] < split[2]["tokens"] < split[3]["tokens"]
-    no = planner.count_plans(str(nano), "mtp", fake_inventory(2))
-    assert len(no) == 2 and no[0]["state"] == "no" and "no room" in no[0]["note"]
+    one = planner.count_plans(str(nano), "mtp", fake_inventory(2))
+    assert len(one) == 2 and one[0]["state"] == "ram" and one[0]["offload"] >= 0.75
+    no = planner.count_plans(str(nano), "mtp", fake_inventory(2, 8 << 30))
+    assert no[0]["state"] == "no" and "no room" in no[0]["note"]
     assert planner.count_plans(str(tmp_path / "none"), None, inv)[0]["state"] == "no"
     assert "host" not in no[0] and all(r["host"] == sum(r["host_parts"].values()) > 0 for r in split[1:])
     assert all(r["host_parts"]["experts"] == 0 and r["host_parts"]["tables"] == 0 for r in split[1:])
@@ -395,19 +398,24 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     of 1.25 GiB). On this machine (4 x 32 GB, NVLink) the catalog is within 10 % below to 5 % above the engine starts
     (ENGINE_STARTS); a tight row (one GPU nearly full) within 25 % below and 6 % above, about 0.5 GB of a 32 GB GPU
     (Inkling 2 Mini's official build with DFlash2: 19 % below; Qwen4 NVFP4 with DFlash2: 5.5 % above, its reserve is
-    0.23 GB more than the estimate). A build without routed_size stays "no"."""
+    0.23 GB more than the estimate). A build without routed_size stays "no". Fewer 16 GB GPUs take the larger shares
+    (planner.OFFLOAD_TRIES: 0.75 and 0.95), and the MTP drafter stays out when no share fits with it (GGUF MXFP4 on
+    one GPU: its MTP layer holds experts of its own on the GPU)."""
     gpu16, gpu32 = 17179869184, 34359738368
     nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
-    assert [r["state"] for r in rows] == ["no", "no", "no", "ram"]
+    assert [r["state"] for r in rows] == ["no", "ram", "ram", "ram"]
+    assert [r["offload"] for r in rows[1:3]] == [0.95, 0.75] and rows[1]["drafter"] == "MTP"
     assert rows[3]["offload"] == planner.OFFLOAD_TRIES[1] and 400_000 < rows[3]["tokens"] < 520_000
     assert "50% of the experts in host memory" in rows[3]["note"] and rows[3]["source"] == "catalog"
     gguf = next(r for r in models.RECOMMENDED if r["repo"] == NANO + "-GGUF" or r.get("key") == "nano-mxfp4")
     small = models.catalog_rows(gguf, gpu16, 4)
-    assert [r["state"] for r in small] == ["no", "no", "ram", "ram"]
+    assert [r["state"] for r in small] == ["ram", "ram", "ram", "ram"]
+    assert small[0]["offload"] == 0.95 and small[0]["drafter"] is None and small[0]["drafter_left_out"]
+    assert planner.NO_DRAFTER_NOTE in small[0]["note"] and small[1]["drafter"] == "MTP"
     assert small[3]["offload"] == planner.OFFLOAD_TRIES[0] and 100_000 < small[3]["tokens"] < 160_000
     big = models.catalog_rows(nano, gpu32, 4)
-    assert [r["state"] for r in big] == ["no", "ram", "yes", "yes"]
+    assert [r["state"] for r in big] == ["ram", "ram", "yes", "yes"] and big[0]["offload"] == 0.75
     for (key, n, offload), tokens in ENGINE_STARTS.items():
         row = models.catalog_rows(next(r for r in models.RECOMMENDED if r.get("key") == key), gpu32, 4)[n - 1]
         states = ("ram",) if offload else ("yes", "tight")
@@ -556,7 +564,8 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
         assert not q4["installed"] and [r["state"] for r in q4["rows"]] == ["yes"] * 4
         assert q4["rows"][0]["source"] == "catalog" and q4["rows"][0]["tokens"] > 1_000_000
         nano = by_key["nano"]
-        assert nano["rows"][0]["state"] == "no" and nano["rows"][3]["state"] == "yes"
+        assert nano["rows"][0]["state"] == "ram" and nano["rows"][0]["offload"] >= 0.75
+        assert nano["rows"][3]["state"] == "yes"
         assert by_key["35b-a3b"]["rows"][0]["source"] == "catalog"
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         plans = c.post("/api/models/plans", json={"paths": [path, "/elsewhere"]}).json()

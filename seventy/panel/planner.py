@@ -428,13 +428,19 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     return out
 
 
-OFFLOAD_TRIES = (0.25, 0.5)
+OFFLOAD_TRIES = (0.25, 0.5, 0.75, 0.95)
 """The shares of experts in host memory that count_plans tries for a GPU count whose memory does not hold a model
-whose experts can stay in host memory, or holds it with a tiny KV cache (TINY_KV_TOKENS)."""
+whose experts can stay in host memory, or holds it with a tiny KV cache (TINY_KV_TOKENS). 0.95 is the largest share
+of the panel: GPUs that hold little more than the layers outside the experts (Mistral 5 Nano on one 12 or 16 GB GPU,
+as llama.cpp's --fit keeps all experts in host memory when the model does not fit) need it."""
 TINY_KV_TOKENS = 65536
 """A KV cache of fewer tokens than this (less than one long agent conversation) counts as tiny: count_plans and the
 catalog rows then show the first share of OFFLOAD_TRIES that gives at least this many tokens, when there is one (the
 engine refuses some of these starts, for example Mistral 5 Nano GGUF with MTP on four 16 GB GPUs)."""
+
+
+NO_DRAFTER_NOTE = "without the drafter, which does not fit next to the experts"
+"""The note of a row whose start leaves the default drafter out (offload_share)."""
 
 
 def count_gpus(inv: Inventory, n: int) -> list[int]:
@@ -449,8 +455,10 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
     (count_plans) and of Guided (guided.derive): 0 and the plan of s when that plan fits with at least TINY_KV_TOKENS,
     when s already keeps experts in host memory or when the model's experts cannot stay there (memory.can_offload);
     else the first share of OFFLOAD_TRIES whose plan fits with at least TINY_KV_TOKENS (with any KV cache when the
-    plan of s does not fit at all), or 0 when none does. cfg: the model's ModelConfig, first: the plan of s, when
-    known."""
+    plan of s does not fit at all), or 0 when none does. When no share fits with the drafter of s, the shares (0 first)
+    without it: the plan then has drafter_left_out (the drafter's GPU memory goes to the experts and the KV cache; with
+    most experts in host memory, drafts are not faster: the verify steps read the experts of every drafted token).
+    cfg: the model's ModelConfig, first: the plan of s, when known."""
     p = first if first is not None else plan(s, inv, profiles, probes)
     plain = p.get("kv_tokens") if _fits(p) else None
     if (plain is not None and plain >= TINY_KV_TOKENS) or s.expert_offload:
@@ -466,6 +474,11 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
         tried = plan(dataclasses.replace(s, expert_offload=share), inv, profiles, probes)
         if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS):
             return share, tried
+    if s.draft_model:
+        for share in (0.0,) + OFFLOAD_TRIES:
+            tried = plan(dataclasses.replace(s, expert_offload=share, draft_model=None), inv, profiles, probes)
+            if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS):
+                return share, {**tried, "drafter_left_out": True}
     return 0.0, p
 
 
@@ -501,8 +514,9 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
                "source": p.get("weights_source"), "offload": 0.0}
         plain = p.get("kv_tokens") if _fits(p) else None
         share, p = offload_share(s, inv, profiles, probes, cfg=cfg, first=p)
-        if share:
-            row.update(tokens=p.get("kv_tokens"), offload=share, source=p.get("weights_source"))
+        if share or p.get("drafter_left_out"):
+            row.update(tokens=p.get("kv_tokens"), offload=share, source=p.get("weights_source"),
+                       drafter_left_out=bool(p.get("drafter_left_out")))
         if not _fits(p):
             errors = p.get("errors") or []
             room = any("no room left" in e or "does not fit on" in e for e in errors)
@@ -511,7 +525,10 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
         elif row["offload"]:
             row.update(state="ram", note=f"with {row['offload']:.0%} of the experts in host memory "
                                          f"({p.get('host_experts', 0) / 2**30:.0f} GiB)" +
-                       (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
+                       (f"; without them the KV cache holds {plain:,} tokens" if plain else "") +
+                       (f"; {NO_DRAFTER_NOTE}" if p.get("drafter_left_out") else ""))
+        elif p.get("drafter_left_out"):
+            row.update(state="yes" if p["kv_tokens"] >= p["max_model_len"] else "tight", note=NO_DRAFTER_NOTE)
         elif p["kv_tokens"] < p["max_model_len"]:
             row.update(state="tight", note=f"less than one request at the full context ({p['max_model_len']:,} "
                                            f"tokens)")

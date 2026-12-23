@@ -1,0 +1,91 @@
+"""The panel's plans for GPUs of 12 GB (a TITAN V has compute capability 7.0 and 12 GB): the memory size comes from
+the GPU's own report, and Mistral 5 Nano starts on one such GPU with the panel's defaults by keeping 95 % of its
+experts in host memory and no drafter. SEVENTY_TEST_NANO_SMALL_GGUF: a folder of unsloth's UD-IQ2_XXS build of
+Mistral 5 Nano (model file, MTP file, vision projector file and Mistral's tekken.json, params.json)."""
+
+import os
+
+import pytest
+
+from seventy.panel import guided, hardware, models, planner
+from seventy.panel.supervisor import Settings
+
+GIB = 2**30
+TWELVE = 12 * GIB
+"""The memory of a 12 GB GPU as NVML reports it (12,288 MiB)."""
+
+
+def inventory(memory: int = TWELVE, cc=(7, 0), name: str = "NVIDIA TITAN V") -> hardware.Inventory:
+    gpu = hardware.Gpu(0, name, "u0", "00000000:01:00.0", memory, cc)
+    return hardware.Inventory("580", [gpu], "cpu", 16, 64 * GIB, 60 * GIB, 1 << 40, "/", None, True)
+
+
+def test_catalog_rows_of_one_12_gb_gpu():
+    """Of the Mistral 5 Nano builds, the small UD-IQ2_XXS build starts on one 12 GB GPU: 95 % of its experts in host
+    memory (about 21 GiB), without the MTP drafter (its layer and experts take 2.3 GB of the GPU), with a KV cache of
+    more than planner.TINY_KV_TOKENS tokens. The builds with MXFP4 experts do not start."""
+    by_key = {e["key"]: e for e in models.RECOMMENDED}
+    small = models.catalog_rows(by_key["nano-ud-iq2"], TWELVE, 1, 60 * GIB)[0]
+    assert small["state"] == "ram" and small["offload"] == 0.95 and small["drafter"] is None
+    assert small["tokens"] > planner.TINY_KV_TOKENS and planner.NO_DRAFTER_NOTE in small["note"]
+    assert 20 * GIB < small["host_parts"]["experts"] < 22 * GIB
+    for key in ("nano", "nano-mxfp4", "nano-ud-q3"):
+        assert models.catalog_rows(by_key[key], TWELVE, 1, 60 * GIB)[0]["state"] == "no", key
+
+
+def test_the_start_leaves_the_drafter_out_when_only_that_fits(monkeypatch, tmp_path):
+    """A model that fits one GPU only with 95 % of its experts in host memory and without its drafter: the Models
+    page row is "ram" with 95 % and says that the drafter stays out, and Guided starts it with that share and no
+    drafter. A start that fits with the drafter keeps it."""
+    real = planner.plan
+
+    def plan(s, *a, **k):
+        fits = s.expert_offload >= 0.95 and not s.draft_model
+        return {"ok": fits, "errors": [] if fits else ["the GPUs have no room left for a KV cache"],
+                "kv_tokens": 200_000 if fits else 0, "max_model_len": 1_048_576, "host_experts": 21 * GIB,
+                "weights_source": "estimate"}
+
+    monkeypatch.setattr(planner, "plan", plan)
+    monkeypatch.setattr(guided, "plan", plan)
+    monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: True)
+    monkeypatch.setattr(planner, "load_config", lambda path, **k: object())
+    s = Settings(model=str(tmp_path), gpus=[0], draft_model="mtp")
+    share, p = planner.offload_share(s, inventory())
+    assert share == 0.95 and p["drafter_left_out"]
+    details = {"default_drafter": "mtp", "max_context": 1_048_576}
+    derived = guided.derive({"model": str(tmp_path), "gpus": 1, "use": "chat", "priority": "balanced",
+                             "think": "normal"}, details, inventory())
+    assert derived["expert_offload"] == 0.95 and derived["draft_model"] is None
+    monkeypatch.setattr(planner, "plan", lambda s, *a, **k: {**plan(s), "ok": s.expert_offload >= 0.5,
+                                                              "errors": [], "kv_tokens": 200_000})
+    share, p = planner.offload_share(s, inventory())
+    assert share == 0.5 and not p.get("drafter_left_out")
+    monkeypatch.setattr(planner, "plan", real)
+
+
+def test_the_gpu_checks_take_the_detected_gpu():
+    """The plan sizes the start with the memory that the GPU reports (here 12 GiB, less the part that CUDA does not
+    show: planner.CUDA_HIDDEN), and the GPU check takes a compute capability 7.0 GPU of any memory size (TITAN V)
+    and refuses other GPUs with the reason (the engine's kernels are sm_70 code)."""
+    assert hardware.gpu_set_problems(inventory(), [0]) == []
+    assert hardware.usable_memory(inventory().gpus) == TWELVE
+    assert planner.gpu_memory(inventory(), [0]) == TWELVE
+    refused = hardware.gpu_set_problems(inventory(cc=(8, 6), name="NVIDIA GeForce RTX 3060"), [0])
+    assert refused == ["GPU 0 (NVIDIA GeForce RTX 3060) is not a V100 (sm_70)"]
+
+
+@pytest.mark.skipif(not os.environ.get("SEVENTY_TEST_NANO_SMALL_GGUF"),
+                    reason="SEVENTY_TEST_NANO_SMALL_GGUF is not set")
+def test_guided_starts_nano_ud_iq2_xxs_on_one_12_gb_gpu():
+    """With the model folder: Guided's start on one 12 GB GPU fits by the plan, with 95 % of the experts in host
+    memory, no drafter and a KV cache of more than planner.TINY_KV_TOKENS tokens."""
+    folder = os.environ["SEVENTY_TEST_NANO_SMALL_GGUF"]
+    info = models.check(folder)
+    details = {**info.details, "default_drafter": models.default_drafter(info, [info])}
+    assert details["default_drafter"] == "mtp"
+    profile = guided.normalize({"model": folder, "gpus": 1}, details, 1)
+    derived = guided.derive(profile, details, inventory())
+    assert derived["expert_offload"] == 0.95 and derived["draft_model"] is None
+    p = planner.plan(Settings(model=folder, **{k: v for k, v in derived.items() if k != "model"}), inventory())
+    assert p["ok"] and not p["errors"] and p["kv_tokens"] > planner.TINY_KV_TOKENS
+    assert p["gpu_bytes"] == TWELVE - planner.CUDA_HIDDEN

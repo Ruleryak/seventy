@@ -1175,13 +1175,14 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     machine's GPUs (the smallest GPU's memory and the GPU count) and its free host memory (ram_available; 0: unknown),
     with no network request: the estimate of fit_tokens, with the default drafter of catalog_drafter (each row's
     drafter names it). A count that does not hold a build with routed_size gets the state "ram" with the first share
-    of planner.OFFLOAD_TRIES that fits on the GPUs and in host memory, as count_plans gives it; so does a count whose
-    KV cache would be tiny (planner.TINY_KV_TOKENS) when a share gives at least that many tokens. Each count that runs
+    of planner.OFFLOAD_TRIES that fits on the GPUs and in host memory, as count_plans gives it (without the drafter
+    when no share fits with it: drafter_left_out); so does a count whose KV cache would be tiny
+    (planner.TINY_KV_TOKENS) when a share gives at least that many tokens. Each count that runs
     the build has host (bytes) and host_parts: its n-gram tables, its experts in host memory, the engine's buffers in
     host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix cache in host memory
     (planner.host_fit). None when the entry has no facts (the page then offers Check)."""
     from ..memory import host_memory, ngram_mode
-    from .planner import HOST_SPARE, OFFLOAD_TRIES, TINY_KV_TOKENS
+    from .planner import HOST_SPARE, NO_DRAFTER_NOTE, OFFLOAD_TRIES, TINY_KV_TOKENS
 
     facts = catalog_facts()["entries"].get(entry["key"])
     raw = catalog_facts()["configs"].get(facts["config"]) if facts else None
@@ -1210,9 +1211,13 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
         experts = 0
         plain = row.get("tokens") if row["state"] in ("yes", "tight") else None
         if routed and (row["state"] == "no" or (plain is not None and plain < TINY_KV_TOKENS)):
-            for share in OFFLOAD_TRIES:
-                got = fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf, mtp, drafter,
-                                 mtp_layer, facts.get("bank_arrays")).get(n, 0)
+            drafted = bool(mtp or mtp_layer or drafter)
+            tries = [(share, True) for share in OFFLOAD_TRIES] + [(share, False) for share in OFFLOAD_TRIES
+                                                                  if drafted]
+            for share, with_drafter in tries:
+                got = fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf,
+                                 mtp if with_drafter else 0, drafter if with_drafter else None,
+                                 mtp_layer and with_drafter, facts.get("bank_arrays")).get(n, 0)
                 host = int(routed * expert_host_share(cfg, n, share))
                 if ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
                     row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
@@ -1222,14 +1227,17 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
                     experts = host
                     row.update(state="ram", tokens=got, offload=share,
                                note=f"with {share:.0%} of the experts in host memory ({host / 2**30:.0f} GiB)" +
-                               (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
+                               (f"; without them the KV cache holds {plain:,} tokens" if plain else "") +
+                               ("" if with_drafter else f"; {NO_DRAFTER_NOTE}"))
+                    if not with_drafter:
+                        row["drafter_left_out"] = True
                     break
         if row["state"] in ("yes", "tight", "ram"):
             row["host_parts"] = {"tables": table, "experts": experts, "buffers": buffers,
                                  "prefix_cache": host_tier_floor(cfg, n, mtp > 0 or mtp_layer)}
             row["host"] = sum(row["host_parts"].values())
         row["source"] = "catalog"
-        row["drafter"] = chosen.get("name")
+        row["drafter"] = None if row.get("drafter_left_out") else chosen.get("name")
     return rows
 
 
