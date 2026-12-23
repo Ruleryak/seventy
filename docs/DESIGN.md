@@ -68,7 +68,7 @@ assume one architecture.
 | `seventy/model/` | Model definitions: the text models (`qwen3_5.py`, `qwen4_exp.py`, `nemochonk.py`, `inkling2.py`, `minicpm5.py`), the mixture-of-experts MLPs (`moe.py`, `latent_moe.py`), the vision towers (`vision.py` for Qwen, `pixtral.py` for Mistral 5 Nano, `inkling_vision.py`), the DFlash2 and DSpark drafters (`dflash2.py`, `dspark.py`, `inkling2_dspark.py`), the MTP drafters (`mtp.py`, `mtp_exp.py`, `nemochonk_mtp.py`). |
 | `seventy/multimodal.py` | The image and video rules of each family: fetch, decode, resize, token grid, prompt spans and positions. |
 | `seventy/engine/` | Scheduler, KV and state cache, model runner, sampler, speculative decoding, workers. |
-| `seventy/api/` | HTTP server, chat encodings (the checkpoint's chat template, Qwen4's encoder, the Mistral encoding with its Tekken tokenizer, the Inkling 2 and MiniCPM5 templates), tool-call and reasoning parsers. |
+| `seventy/api/` | HTTP server, request fields (`fields.py`), chat encodings (the checkpoint's chat template, Qwen4's encoder, the Mistral encoding with its Tekken tokenizer, the Inkling 2 and MiniCPM5 templates), tool-call and reasoning parsers. |
 | `seventy/panel/` | Control panel server and web UI ([Control panel](#control-panel)). |
 | `tests/` | Unit tests (CPU), kernel tests (GPU, small memory), model tests (slow). |
 | `bench/` | Speed sweeps and charts, kernel benchmarks, a logprob comparison against a server. |
@@ -309,6 +309,21 @@ the sum over every kept token, so the step keeps the target's distribution exact
 passes over order-preserving keys of the logits (`csrc/nucleus.cu`; one kernel launch on one GPU, histograms summed
 over the ranks on more). The min_p path then samples the nucleus exactly. `SEVENTY_SPEC_FULL_VOCAB=0` sends every row
 of top_k 0 to the host verify path.
+
+Host-path requests (`seventy.engine.sampling.host_only`): llama.cpp's samplers, `repeat_last_n`,
+`allowed_token_ids`, `bad_words` and `logprob_token_ids` never use the graph penalties, the device sampler or the
+speculative graphs; their rows take the host sampler and the host verify path in every step. llama.cpp's chain is in
+`seventy/engine/chain.py`, a port of `src/llama-sampler.cpp` on a whole-vocabulary logits vector with a mask of the
+candidates (a candidate can have the logit -inf, as in llama.cpp). Each sampler returns the same candidates as
+llama.cpp; the test reference is a list-based version of the C++ code. mirostat's mu and adaptive_p's moving average
+live in `Request.sampler_state`; the host verify path updates them with each token it takes (accepted drafts too), so
+the rejection sampling keeps the chain's distribution at every position. The API process turns the DRY sequence
+breakers into head and tail tokens from the text of each vocabulary token (read once, in a thread).
+
+Request fields: `seventy/api/fields.py` lists the fields that each endpoint takes and those it refuses, with the
+neutral value that passes and the reason; `normalize` maps llama.cpp's other names. The prefix cache separates
+`cache_salt` groups by the first key element (`scheduler.salt_tag`: a negative number from the salt and the first
+token, below every image tag).
 
 On several GPUs with the peer-to-peer all-reduce, the small all-gathers of these steps (the vocabulary shards'
 statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one launch over the peer buffers
