@@ -48,22 +48,104 @@ def sampling_settings(model_path: Path, given: dict, source: str = "auto") -> di
     return {**found, **{k: v for k, v in given.items() if v is not None}}
 
 
-def logit_bias(raw, vocab: int) -> tuple[tuple[int, float], ...]:
-    """The OpenAI logit_bias field (token id, as a string or a number, to a value from -100 to 100) as pairs."""
+def logit_bias(raw, vocab: int, encode=None) -> tuple[tuple[int, float], ...]:
+    """The logit_bias field as (token id, value) pairs. The OpenAI form: an object of token ids (as text or numbers)
+    and values from -100 to 100. llama.cpp's forms too (encode: text -> token ids): a list of [token, value] pairs, a
+    text in place of a token id (each token of the text takes the value), and false in place of the value (the token
+    never comes: -inf)."""
     if not raw:
         return ()
-    if not isinstance(raw, dict):
-        raise ValueError("logit_bias must be an object of token ids and values")
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, list) and all(isinstance(x, list) and len(x) == 2 for x in raw):
+        items = [tuple(x) for x in raw]
+    else:
+        raise ValueError("logit_bias must be an object of token ids and values, or a list of [token, value] pairs")
     out = []
-    for k, v in raw.items():
-        try:
-            t, b = int(k), float(v)
-        except (TypeError, ValueError):
-            raise ValueError(f"logit_bias: {k!r}: {v!r} is not a token id and a number") from None
-        if not 0 <= t < vocab:
-            raise ValueError(f"logit_bias: token id {t} is not in the vocabulary (0 to {vocab - 1})")
-        out.append((t, b))
+    for k, v in items:
+        if v is False:
+            b = float("-inf")
+        elif isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"logit_bias: {k!r}: {v!r} is not a number or false")
+        else:
+            b = float(v)
+        if isinstance(k, int) and not isinstance(k, bool):
+            tokens = [k]
+        elif isinstance(k, str) and k.strip().lstrip("-").isdigit():
+            tokens = [int(k)]
+        elif isinstance(k, str) and k and encode is not None:
+            tokens = encode(k)
+        else:
+            raise ValueError(f"logit_bias: {k!r} is not a token id")
+        for t in tokens:
+            if not 0 <= t < vocab:
+                raise ValueError(f"logit_bias: token id {t} is not in the vocabulary (0 to {vocab - 1})")
+            out.append((t, b))
     return tuple(out)
+
+
+class IndentLimit:
+    """llama.cpp's n_indent: each line after the first line of the text must start with at least n spaces or tabs.
+    The text stops before the first other character of the first line that has fewer (an empty line too); text that
+    could still be such a line start is held back."""
+
+    def __init__(self, n: int):
+        self.n = n
+        self.check = False
+        self.held = ""
+        self.hit = False
+
+    def feed(self, text: str, final: bool = False) -> str:
+        if self.hit:
+            return ""
+        if self.n <= 0:
+            return text
+        out, self.held = "", self.held + text
+        while self.held:
+            if not self.check:
+                i = self.held.find("\n")
+                if i < 0:
+                    out, self.held = out + self.held, ""
+                    break
+                out, self.held, self.check = out + self.held[: i + 1], self.held[i + 1 :], True
+                continue
+            j = len(self.held) - len(self.held.lstrip(" \t"))
+            if j == len(self.held):
+                break
+            if j < self.n:
+                out, self.held, self.hit = out + self.held[:j], "", True
+                return out
+            self.check = False
+        if final:
+            out, self.held = out + self.held, ""
+        return out
+
+
+def special_tokens(tokenizer, model_path: Path | None = None) -> tuple[list[int], list[int]]:
+    """(the special tokens before, after) a text that the tokenizer adds with add_special_tokens: the start token of
+    a tokenizer with bos_id (tekken), else those of the tokenizer's post-processor (encode with and without them),
+    without the start (end) tokens when the folder's tokenizer_config.json sets add_bos_token (add_eos_token) false,
+    as llama.cpp's converter reads it (MiniCPM5 sets add_bos_token false)."""
+    bos = getattr(tokenizer, "bos_id", None)
+    if bos is not None:
+        return [bos], []
+    try:
+        plain = tokenizer.encode("a", add_special_tokens=False).ids
+        full = tokenizer.encode("a", add_special_tokens=True).ids
+    except (AttributeError, TypeError):
+        return [], []
+    flags = {}
+    if model_path is not None and (Path(model_path) / "tokenizer_config.json").is_file():
+        try:
+            flags = json.loads((Path(model_path) / "tokenizer_config.json").read_text())
+        except ValueError:
+            flags = {}
+    for i in range(len(full) - len(plain) + 1):
+        if full[i : i + len(plain)] == plain:
+            before, after = full[:i], full[i + len(plain) :]
+            return ([] if flags.get("add_bos_token") is False else before,
+                    [] if flags.get("add_eos_token") is False else after)
+    return [], []
 
 
 def request_sampling(settings: dict, body: dict) -> dict:
@@ -155,6 +237,67 @@ async def merge(gens: list):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@dataclass
+class Limits:
+    """The stream and stop settings of a request: stream_interval (vLLM: tokens per streamed piece), sse_ping_interval
+    (llama.cpp: seconds between SSE pings, 0 none), t_max_predict_ms (llama.cpp: after this many milliseconds from the
+    first token, the reply stops at its next line break; 0 none) and n_indent (llama.cpp: IndentLimit)."""
+
+    interval: int = 1
+    ping: float = 0.0
+    time_ms: float = 0.0
+    indent: int = 0
+
+    @staticmethod
+    def of(body: dict) -> Limits:
+        """The settings of a request; values out of range are refused (ValueError)."""
+        def number(name, low, default, whole=False):
+            v = body.get(name)
+            if v is None:
+                return default
+            if isinstance(v, bool) or not isinstance(v, int if whole else (int, float)) or v < low:
+                raise ValueError(f"{name} must be a number of at least {low}")
+            return v
+
+        ping = number("sse_ping_interval", -1, 0)
+        return Limits(interval=number("stream_interval", 1, 1, True), ping=float(max(ping, 0)),
+                      time_ms=float(number("t_max_predict_ms", 0, 0)), indent=number("n_indent", 0, 0, True))
+
+    def clock(self) -> TimeLimit:
+        return TimeLimit(self.time_ms)
+
+
+class TimeLimit:
+    """llama.cpp's t_max_predict_ms: over(text) is true when text has a line break and more than limit_ms passed since
+    the first call."""
+
+    def __init__(self, limit_ms: float):
+        self.limit = limit_ms / 1000.0
+        self.start = None
+
+    def over(self, text: str) -> bool:
+        if self.limit <= 0:
+            return False
+        now = time.monotonic()
+        if self.start is None:
+            self.start = now
+        return "\n" in text and now - self.start > self.limit
+
+
+async def batched(gen, interval: int, join, done_at: int, count_at: int):
+    """The items of gen with those of each interval of tokens joined (join(a, b)); item[done_at]: the last item,
+    item[count_at]: the output tokens so far. The first and the last items go at once (vLLM's stream_interval)."""
+    held, sent = None, None
+    async for item in gen:
+        held = item if held is None else join(held, item)
+        if sent is None or held[done_at] or held[count_at] - sent >= interval:
+            sent = held[count_at]
+            out, held = held, None
+            yield out
+    if held is not None:
+        yield held
+
+
 def _stop_list(stop) -> list[str]:
     if stop is None:
         return []
@@ -234,10 +377,22 @@ def create_app(config: ServerConfig) -> FastAPI:
         for rid in rids:
             await client.abort(rid)
 
-    async def guarded(request: Request, events, rids: list[str]):
-        """A stream's events until the client goes away; then the engine requests of the stream end."""
+    async def guarded(request: Request, events, rids: list[str], ping: float = 0.0):
+        """A stream's events until the client goes away; then the engine requests of the stream end. ping > 0: an
+        SSE comment (":") after each `ping` seconds without an event (llama.cpp's sse_ping_interval)."""
+        it, nxt = events.__aiter__(), None
         try:
-            async for e in events:
+            while True:
+                if nxt is None:
+                    nxt = asyncio.ensure_future(it.__anext__())
+                if ping > 0 and not (await asyncio.wait({nxt}, timeout=ping))[0]:
+                    yield ":\n\n"
+                    continue
+                try:
+                    e = await nxt
+                except StopAsyncIteration:
+                    return
+                nxt = None
                 if await request.is_disconnected():
                     await abort_all(rids)
                     return
@@ -245,16 +400,45 @@ def create_app(config: ServerConfig) -> FastAPI:
         except asyncio.CancelledError:
             await abort_all(rids)
             raise
+        finally:
+            if nxt is not None and not nxt.done():
+                nxt.cancel()
 
     close, think_end = chat_setup.closing
     eos_ids = set(getattr(model_cfg.text, "eos_token_ids", ()) or ())
     bos = getattr(tokenizer, "bos_id", None)
+    special_before, special_after = special_tokens(tokenizer, model_path)
 
-    def text_prompt(text: str) -> list[int]:
-        """The token ids of a plain-text prompt: with the tokenizer's start token first when it has one (Mistral's
-        <s>, which vLLM adds too)."""
+    def text_prompt(text: str, add_special_tokens: bool = True) -> list[int]:
+        """The token ids of a plain-text prompt; with add_special_tokens (vLLM's default for completions), the special
+        tokens that the tokenizer puts around a text (Mistral's <s>, MiniCPM5's <s>, which vLLM adds too)."""
         ids = encode_text(tokenizer, text)
-        return [bos, *ids] if bos is not None else ids
+        return [*special_before, *ids, *special_after] if add_special_tokens else ids
+
+    def truncated(prompt: list[int], body: dict, images=None) -> list[int]:
+        """The prompt after vLLM's truncate_prompt_tokens (keep k tokens; -1: the context length less one) from
+        truncation_side ("left", the default, cuts the start; "right" cuts the end). The special tokens that the
+        tokenizer puts around a text stay when the prompt has them and k is larger. A cut through images or videos is
+        refused (ValueError)."""
+        k, side = body.get("truncate_prompt_tokens"), body.get("truncation_side") or "left"
+        if side not in ("left", "right"):
+            raise ValueError("truncation_side must be left or right")
+        if k is None:
+            return prompt
+        if isinstance(k, bool) or not isinstance(k, int) or not (k == -1 or k >= 1):
+            raise ValueError("truncate_prompt_tokens must be -1 or at least 1")
+        k = max_len - 1 if k == -1 else k
+        if len(prompt) <= k:
+            return prompt
+        if images is not None:
+            raise ValueError("truncate_prompt_tokens: the prompt has images or videos, which a cut would break")
+        lead = len(special_before) if prompt[: len(special_before)] == special_before else 0
+        tail = len(special_after) if special_after and prompt[-len(special_after):] == special_after else 0
+        if lead + tail >= k:
+            lead = tail = 0
+        if side == "left":
+            return prompt[:lead] + prompt[len(prompt) - (k - lead):]
+        return prompt[: k - tail] + prompt[len(prompt) - tail:]
 
     def sampling(body: dict, prompt_len: int, thinking: bool = False) -> SamplingParams:
         """thinking: the prompt ends in an open thinking block (a chat request with thinking on), so a thinking budget
@@ -277,7 +461,8 @@ def create_app(config: ServerConfig) -> FastAPI:
             presence_penalty=float(g.get("presence_penalty") or 0.0),
             frequency_penalty=float(g.get("frequency_penalty") or 0.0),
             repetition_penalty=float(g.get("repetition_penalty") or 1.0), min_tokens=int(body.get("min_tokens") or 0),
-            logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size),
+            logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size,
+                                  lambda text: encode_text(tokenizer, text)),
             penalty_window=int(g.get("penalty_window") or 0),
         )
         budget = int(defaults.get("thinking_budget") or 0)
@@ -438,6 +623,12 @@ def create_app(config: ServerConfig) -> FastAPI:
             if form not in fields.REASONING_FORMATS:
                 raise ValueError(f"reasoning_format must be one of {', '.join(fields.REASONING_FORMATS)}")
             prompt, thinking, tools, images = await asyncio.to_thread(chat_prompt, body)
+            if body.get("add_special_tokens"):
+                if images is not None and (special_before or special_after):
+                    raise ValueError("add_special_tokens: the prompt has images or videos")
+                prompt = [*special_before, *prompt, *special_after]
+            prompt = truncated(prompt, body, images)
+            limits = Limits.of(body)
             open_thinking = thinking
             if thinking and fields.thinking_budget(body)[1]:
                 prompt, open_thinking = prompt + list(closing(body)[0]), False
@@ -474,6 +665,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             stops = StopFilter(stop_list, keep_stop)
             dec = IncrementalDecoder(tokenizer, skip_special_tokens=skip_special)
             parser = chat_setup.parser(open_thinking and not raw_reply, tools)
+            indent, clock = IndentLimit(limits.indent), limits.clock()
             out_tokens = 0
             async for out in client.generate(prompt, choice_params(params, i), sub, images=images, arrival=arrival):
                 out_tokens = out.output_tokens
@@ -481,18 +673,26 @@ def create_app(config: ServerConfig) -> FastAPI:
                 if out.finished:
                     text += dec.flush()
                 d = parser.feed(text, final=out.finished)
-                content = stops.feed(d.content, final=out.finished)
+                content = indent.feed(stops.feed(d.content, final=out.finished), final=out.finished)
                 reason = out.finish_reason
                 if stops.hit and not out.finished:
                     await client.abort(sub)
                     reason, out.finished = "stop", True
+                elif (indent.hit or clock.over(text)) and not out.finished:
+                    await client.abort(sub)
+                    reason, out.finished = "length", True
                 yield (i, d.reasoning if reasoning_on else "", content, d.tool_calls, out.new_logprobs,
                        out.finished, reason, out.prompt_tokens, out_tokens, out.new_tokens,
                        out.prompt_logprobs if out.finished else None)
                 if out.finished:
                     return
 
+        def join(a, b):
+            return (a[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4], *b[5:9], a[9] + b[9], b[10] or a[10])
+
         def runs():
+            if body.get("stream") and limits.interval > 1:
+                return merge([batched(run(i), limits.interval, join, 5, 8) for i in range(n)])
             return merge([run(i) for i in range(n)])
 
         if not body.get("stream"):
@@ -587,7 +787,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                                              "usage": usage(ptok, sum(ctok))}) + "\n\n"
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(guarded(request, events(), rids), media_type="text/event-stream")
+        return StreamingResponse(guarded(request, events(), rids, limits.ping), media_type="text/event-stream")
 
     @app.post("/v1/completions")
     async def completions(request: Request):
@@ -601,15 +801,18 @@ def create_app(config: ServerConfig) -> FastAPI:
         except ValueError as e:
             return error(400, str(e))
         raw = body.get("prompt", "")
+        special = body.get("add_special_tokens") is not False
         if isinstance(raw, list) and raw and isinstance(raw[0], int):
             prompt = list(raw)
         elif isinstance(raw, list):
             if len(raw) != 1:
                 return error(400, "only one prompt per request is supported")
-            prompt = await asyncio.to_thread(text_prompt, raw[0])
+            prompt = await asyncio.to_thread(text_prompt, raw[0], special)
         else:
-            prompt = await asyncio.to_thread(text_prompt, raw)
+            prompt = await asyncio.to_thread(text_prompt, raw, special)
         try:
+            prompt = truncated(prompt, body)
+            limits = Limits.of(body)
             params = sampling(body, len(prompt))
         except ValueError as e:
             return error(400, str(e))
@@ -628,14 +831,18 @@ def create_app(config: ServerConfig) -> FastAPI:
             sub = rids[i]
             stops = StopFilter(stop_list, keep_stop)
             dec = IncrementalDecoder(tokenizer, skip_special_tokens=skip_special)
+            indent, clock = IndentLimit(limits.indent), limits.clock()
             async for out in client.generate(prompt, choice_params(params, i), sub, arrival=arrival):
                 tokens = output_tokens(out, keep_stop, stop_ids)
                 piece = dec.push(tokens) + (dec.flush() if out.finished else "")
-                text = stops.feed(piece, final=out.finished)
+                text = indent.feed(stops.feed(piece, final=out.finished), final=out.finished)
                 reason, done = out.finish_reason, out.finished
                 if stops.hit and not done:
                     await client.abort(sub)
                     reason, done = "stop", True
+                elif (indent.hit or clock.over(piece)) and not done:
+                    await client.abort(sub)
+                    reason, done = "length", True
                 yield (i, text, out.new_logprobs, done, reason, out.output_tokens,
                        out.prompt_logprobs if out.finished else None, out.new_tokens)
                 if done:
@@ -652,7 +859,12 @@ def create_app(config: ServerConfig) -> FastAPI:
                     "top_logprobs": [{token_text(t, as_ids): v for t, v in x.top} for x in lps],
                     "text_offset": offsets}, offset
 
+        def join(a, b):
+            return (a[0], a[1] + b[1], a[2] + b[2], *b[3:6], b[6] or a[6], a[7] + b[7])
+
         def runs():
+            if body.get("stream") and limits.interval > 1:
+                return merge([batched(run(i), limits.interval, join, 3, 5) for i in range(n)])
             return merge([run(i) for i in range(n)])
 
         if not body.get("stream"):
@@ -723,7 +935,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                                              "usage": usage(len(prompt), sum(ctok))}) + "\n\n"
             yield "data: [DONE]\n\n"
 
-        return StreamingResponse(guarded(request, events(), rids), media_type="text/event-stream")
+        return StreamingResponse(guarded(request, events(), rids, limits.ping), media_type="text/event-stream")
 
     @app.get("/metrics")
     async def metrics():

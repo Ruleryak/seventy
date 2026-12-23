@@ -4,7 +4,7 @@ reply; neutral values pass; unknown fields are reported once."""
 
 import pytest
 
-from fields_app import EOS, ids, make_app
+from fields_app import EOS, WORDS, ids, make_app
 from seventy.api import fields
 
 CHAT = {"messages": [{"role": "user", "content": "hi"}]}
@@ -356,3 +356,123 @@ def test_reasoning_format(thinking_app):
     assert text.startswith("<think>") and text.index("</think>") < text.index("c")
     assert text.replace("<think>", " ").replace("</think>", " ").split() == ["a", "b", "c", "d"]
     assert client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "x"}).status_code == 400
+
+
+def test_logit_bias_forms(app):
+    """The OpenAI object of token ids; llama.cpp's list of pairs, texts in place of ids and false (never)."""
+    client, engine = app
+    a, b = ids("a b")
+    cases = [({str(a): 2}, ((a, 2.0),)), ([[a, -1.5]], ((a, -1.5),)), ({"a b": 3}, ((a, 3.0), (b, 3.0))),
+             ([[a, False]], ((a, float("-inf")),)), ([["b", 1]], ((b, 1.0),))]
+    for bias, want in cases:
+        assert client.post("/v1/completions", json={**CMPL, "logit_bias": bias}).status_code == 200, bias
+        assert engine.params[-1].logit_bias == want
+    for bad in ({str(a): True}, [[a]], {"9999": 1}, {str(a): 101}, "x"):
+        assert client.post("/v1/completions", json={**CMPL, "logit_bias": bad}).status_code == 400, bad
+
+
+def test_truncate_prompt_tokens(tmp_path, monkeypatch):
+    client, engine = make_app(tmp_path, monkeypatch, bos=True, max_model_len=8)
+    with client:
+        engine.reply = ids("c")
+        body = {"prompt": "a b c d"}
+        bos = 1
+        client.post("/v1/completions", json={**body, "truncate_prompt_tokens": 3})
+        assert engine.prompts[-1] == [bos, *ids("c d")]
+        client.post("/v1/completions", json={**body, "truncate_prompt_tokens": 3, "truncation_side": "right"})
+        assert engine.prompts[-1] == [bos, *ids("a b")]
+        client.post("/v1/completions", json={**body, "truncate_prompt_tokens": 3, "add_special_tokens": False})
+        assert engine.prompts[-1] == ids("b c d")
+        client.post("/v1/completions", json={"prompt": "a b c d a b c d", "truncate_prompt_tokens": -1})
+        assert len(engine.prompts[-1]) == 7 and engine.prompts[-1][0] == bos
+        client.post("/v1/chat/completions", json={**CHAT, "truncate_prompt_tokens": 2})
+        assert engine.prompts[-1] == ids("hi assistant")
+        for bad in ({"truncate_prompt_tokens": 0}, {"truncate_prompt_tokens": -2}, {"truncation_side": "middle"}):
+            assert client.post("/v1/completions", json={**body, **bad}).status_code == 400, bad
+
+
+def test_add_special_tokens(tmp_path, monkeypatch):
+    """Completions put the tokenizer's special tokens around a text prompt unless add_special_tokens is false; chat
+    requests only with add_special_tokens true (vLLM's defaults)."""
+    client, engine = make_app(tmp_path, monkeypatch, bos=True)
+    with client:
+        engine.reply = ids("c")
+        client.post("/v1/completions", json=CMPL)
+        assert engine.prompts[-1] == [1, *ids("a b")]
+        client.post("/v1/completions", json={**CMPL, "add_special_tokens": False})
+        assert engine.prompts[-1] == ids("a b")
+        client.post("/v1/completions", json={"prompt": ids("a b")})
+        assert engine.prompts[-1] == ids("a b")
+        client.post("/v1/chat/completions", json=CHAT)
+        assert engine.prompts[-1] == ids("user hi assistant")
+        client.post("/v1/chat/completions", json={**CHAT, "add_special_tokens": True})
+        assert engine.prompts[-1] == [1, *ids("user hi assistant")]
+
+
+def test_stream_interval(app):
+    client, engine = app
+    engine.reply, engine.step = ids("a b c d a b c d a") + [EOS], 1
+
+    def pieces(extra):
+        s = _events(client.post("/v1/completions", json={**CMPL, "stream": True, "return_token_ids": True, **extra}))
+        return [c["token_ids"] for e in s for c in e["choices"]]
+
+    assert [len(p) for p in pieces({})] == [1] * 10
+    got = pieces({"stream_interval": 4})
+    assert [len(p) for p in got] == [1, 4, 4, 1] and sum(got, []) == engine.reply
+    s = _events(client.post("/v1/chat/completions", json={**CHAT, "stream": True, "stream_interval": 4}))
+    text = [c["delta"]["content"] for e in s for c in e["choices"] if c["delta"].get("content")]
+    assert len(text) == 3 and "".join(text).split() == "a b c d a b c d a".split()
+    assert client.post("/v1/completions", json={**CMPL, "stream_interval": 0}).status_code == 400
+
+
+def test_sse_pings(app):
+    client, engine = app
+    engine.reply, engine.step, engine.delay = ids("a b") + [EOS], 1, 0.15
+    r = client.post("/v1/completions", json={**CMPL, "stream": True, "sse_ping_interval": 0.05})
+    assert sum(e == ":" for e in r.text.split("\n\n")) >= 3
+    assert "".join(e["choices"][0]["text"] for e in _events(r)).split() == ["a", "b"]
+    r = client.post("/v1/completions", json={**CMPL, "stream": True, "sse_ping_interval": -1})
+    assert sum(e == ":" for e in r.text.split("\n\n")) == 0
+
+
+def test_time_limit_stops_at_a_line_break(app):
+    client, engine = app
+    nl = WORDS.index("\n")
+    engine.reply, engine.step, engine.delay = [*ids("a"), nl, *ids("b c"), nl, *ids("d"), nl, *ids("x")], 1, 0.05
+    r = client.post("/v1/completions", json={**CMPL, "t_max_predict_ms": 120}).json()["choices"][0]
+    assert r["finish_reason"] == "length" and r["text"].split() == ["a", "b", "c"]
+    assert r["text"].endswith("\n") and engine.aborted
+    r = client.post("/v1/completions", json={**CMPL, "t_max_predict_ms": 0}).json()["choices"][0]
+    assert r["finish_reason"] == "stop" and r["text"].split() == ["a", "b", "c", "d", "x"]
+
+
+def test_indentation_limit(app):
+    """llama.cpp's n_indent: the reply stops before the first line (after the first) with less indentation."""
+    from seventy.api.server import IndentLimit
+
+    lim = IndentLimit(2)
+    assert lim.feed("def f():\n  a\n ") == "def f():\n  a\n" and lim.feed(" b\n") == "  b\n"
+    assert lim.feed("  ") == "" and lim.feed("c") == "  c" and not lim.hit
+    assert lim.feed("\nx") == "\n" and lim.hit and lim.feed("y") == ""
+    lim = IndentLimit(2)
+    assert lim.feed("x\n\ny") == "x\n" and lim.hit
+    client, engine = app
+    engine.reply = [*ids("a"), WORDS.index("\n"), *ids("b c")]
+    r = client.post("/v1/completions", json={**CMPL, "n_indent": 2}).json()["choices"][0]
+    assert r["text"] == "a \n " and r["finish_reason"] == "length"
+    r = client.post("/v1/completions", json={**CMPL, "n_indent": 1}).json()["choices"][0]
+    assert r["text"].split() == ["a", "b", "c"]
+
+
+def test_special_tokens_follow_the_tokenizer_config(tmp_path):
+    """add_bos_token false in tokenizer_config.json leaves the post-processor's start token out (MiniCPM5)."""
+    import json
+
+    from fields_app import tokenizer
+    from seventy.api.server import special_tokens
+
+    assert special_tokens(tokenizer(True), tmp_path) == ([1], [])
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"add_bos_token": False}))
+    assert special_tokens(tokenizer(True), tmp_path) == ([], [])
+    assert special_tokens(tokenizer(False), None) == ([], [])

@@ -58,8 +58,8 @@ class SamplingParams:
         for name in ("presence_penalty", "frequency_penalty"):
             if not -2.0 <= getattr(self, name) <= 2.0:
                 raise ValueError(f"{name} must be in [-2, 2]")
-        if any(not -100.0 <= b <= 100.0 for _, b in self.logit_bias):
-            raise ValueError("logit_bias values must be in [-100, 100]")
+        if any(not (-100.0 <= b <= 100.0 or b == float("-inf")) for _, b in self.logit_bias):
+            raise ValueError("logit_bias values must be in [-100, 100] (or -inf: the token never comes)")
         if self.penalty_window < 0:
             raise ValueError("penalty_window must not be negative")
         if self.thinking_budget < 0:

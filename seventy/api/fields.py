@@ -54,7 +54,8 @@ TAKEN_BOTH = {
     "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stop_token_ids", "ignore_eos",
     "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "user",
     "session_id", "request_id", "include_stop_str_in_output", "skip_special_tokens", "return_token_ids",
-    "return_tokens", "return_tokens_as_token_ids",
+    "return_tokens", "return_tokens_as_token_ids", "truncate_prompt_tokens", "truncation_side", "add_special_tokens",
+    "stream_interval", "sse_ping_interval", "t_max_predict_ms", "n_indent",
 }
 """Fields that both endpoints apply. user, session_id: ids for the client's own records, which vLLM takes without
 effect on the reply. return_tokens: llama.cpp's field, which gives the ids as vLLM's return_token_ids."""
@@ -125,22 +126,15 @@ REFUSED_COMPLETIONS = {
 }
 
 PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
-    "truncate_prompt_tokens": (_one_of(-1), ""),
-    "truncation_side": (_off, ""),
     "logprob_token_ids": (_off, ""),
     "allowed_token_ids": (_off, ""),
     "bad_words": (_off, ""),
     "add_generation_prompt": (_one_of(True), ""),
     "continue_final_message": (_off, ""),
-    "add_special_tokens": (_one_of(False), ""),
     "documents": (_off, ""),
     "cache_salt": (_off, ""),
     "repetition_detection": (_off, ""),
-    "stream_interval": (_one_of(1), ""),
-    "n_indent": (_off, ""),
-    "t_max_predict_ms": (_off, ""),
     "cache_prompt": (_one_of(True), ""),
-    "sse_ping_interval": (_one_of(-1, 0), ""),
     "top_n_sigma": (_at_most(0), ""),
     "xtc_probability": (_off, ""),
     "xtc_threshold": (_any, ""),

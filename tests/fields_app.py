@@ -3,6 +3,7 @@ tokenizer, a plain chat prompt and a stand-in engine that sends a set reply. No 
 
 from __future__ import annotations
 
+import asyncio
 import types
 
 from seventy.engine.engine import EngineConfig, RequestOutput
@@ -15,15 +16,18 @@ EOS = WORDS.index("<eos>")
 VOCAB = 64
 
 
-def tokenizer():
-    """A word-level tokenizer of WORDS (ids in list order) that splits at spaces; <s> and <eos> are special."""
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+def tokenizer(bos: bool = False):
+    """A word-level tokenizer of WORDS (ids in list order) that splits at spaces; <s> and <eos> are special. bos: its
+    post-processor puts <s> before a text (as MiniCPM5's)."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors
 
     tok = Tokenizer(models.WordLevel({w: i for i, w in enumerate(WORDS)}, unk_token="[UNK]"))
     tok.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     tok.decoder = decoders.WordPiece(prefix="##", cleanup=False)
     tok.add_special_tokens(SPECIAL)
     tok.add_tokens(["<think>", "</think>", "<tool_call>", "</tool_call>"])
+    if bos:
+        tok.post_processor = processors.TemplateProcessing(single="<s> $A", special_tokens=[("<s>", 1)])
     return tok
 
 
@@ -34,29 +38,31 @@ def ids(text: str) -> list[int]:
 
 class Engine:
     """What the stand-in engine got (prompts, params, request ids, aborts) and the reply it sends (reply: token ids,
-    in steps of `step` tokens; finish: the last step's finish reason; logprobs: -0.5 for each token, -2.0 for
-    token 0)."""
+    in steps of `step` tokens, `delay` seconds apart; finish: the last step's finish reason; logprobs: -0.5 for each
+    token, -2.0 for token 0)."""
 
     def __init__(self):
         self.prompts, self.params, self.rids, self.aborted = [], [], [], []
         self.reply: list[int] = []
         self.step = 3
+        self.delay = 0.0
         self.finish = "stop"
         self.prompt_logprobs = None
 
 
 def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int = 256, closing: bool = True,
-             close_with: bool = True, **server_options):
+             close_with: bool = True, bos: bool = False, **server_options):
     """(TestClient context manager, Engine) of a server over the stand-in model; thinking: the chat prompt ends with
     an open thinking block; closing: the model has an end of thinking (</think>, closing tokens "z </think>");
-    close_with: a thinking budget can close with another text (ChatSetup.close_with)."""
+    close_with: a thinking budget can close with another text (ChatSetup.close_with); bos: the tokenizer puts <s>
+    before a text."""
     from fastapi.testclient import TestClient
 
     from seventy.api import server
     from seventy.api.parsing import OutputParser
     from seventy.families import ChatSetup
 
-    tok = tokenizer()
+    tok = tokenizer(bos)
     engine = Engine()
 
     def prompt(messages, tools, kwargs, has_media):
@@ -107,6 +113,8 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
                 yield RequestOutput(rid, [], True, engine.finish, prompt_tokens=len(prompt), output_tokens=0)
                 return
             for i in range(0, len(reply), engine.step):
+                if engine.delay:
+                    await asyncio.sleep(engine.delay)
                 step = reply[i : i + engine.step]
                 done += len(step)
                 last = done == len(reply)
