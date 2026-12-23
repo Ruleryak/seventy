@@ -311,7 +311,11 @@ the sum over every kept token, so the step keeps the target's distribution exact
 passes over order-preserving keys of the logits (`csrc/nucleus.cu`; one kernel launch on one GPU, histograms summed
 over the ranks on more). The min_p path then samples the nucleus exactly. Each speculative graph has a second graph
 on the same inputs without this work: a step replays it when no row samples from the whole vocabulary, so batches of
-greedy and top-k rows do not pay for the sums and their all-gathers. A step with a sequence that asks for logprobs
+greedy and top-k rows do not pay for the sums and their all-gathers. The second graph of each key costs GPU memory
+outside the PyTorch allocator (the driver's memory for an instantiated graph, which the "CUDA graphs" figure of the
+reserve does not show): Inkling 2 Mini with DFlash2 on one GPU at 4 streams used 122 MiB for its 12 graphs and
+214 MiB for 24. The profile run's capture takes it before the KV budget is measured and the start's capture uses
+it again, so the KV budget counts it. A step with a sequence that asks for logprobs
 also replays the graph with this work, which keeps the LM head's input, and then the logprob graph of its option
 (`graph_logprobs` in `seventy/engine/spec.py`): it computes the raw logits again with the same product and gives the
 log probability, rank and top 20 of each row's new token as `sampling.logprobs_of` does on the host (the values can
