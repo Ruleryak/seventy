@@ -82,6 +82,7 @@ class Request:
     cache_key: list[int] | None = None
     snapshot_done: bool = False
     branch: int | None = None
+    grid_point: int | None = None
     pen_slot: int | None = None
     pen_len: int = -1
     blocks_epoch: int = 0
@@ -326,13 +327,15 @@ class PrefixCache:
     def _all(self) -> list[CacheEntry]:
         return self.entries + self.host.entries if self.host is not None else self.entries
 
-    def lookup(self, tokens: list[int]) -> CacheEntry | None:
+    def lookup(self, tokens: list[int], accept=None) -> CacheEntry | None:
         """The entry with the longest token prefix of `tokens` (leaving at least one token to compute), on the GPU
-        or in the host tier; the GPU entry when both have the same tokens."""
+        or in the host tier; the GPU entry when both have the same tokens. accept: only entries for which it gives
+        True."""
         best = None
         for e in self._all():
             n = len(e.tokens)
-            if n < len(tokens) and (best is None or n > len(best.tokens)) and tokens[:n] == e.tokens:
+            if (n < len(tokens) and (best is None or n > len(best.tokens)) and (accept is None or accept(e))
+                    and tokens[:n] == e.tokens):
                 best = e
         if best is not None:
             best.used = next(self.clock)
@@ -438,11 +441,21 @@ class Plan:
 class Scheduler:
     def __init__(self, num_blocks: int, block_size: int, num_slots: int, max_model_len: int,
                  prefill_budget: int = 4096, max_running: int | None = None, cache_entries: int = 0,
-                 host_blocks: int = 0, host_slots: int = 0, single_prefill: bool = False):
+                 host_blocks: int = 0, host_slots: int = 0, single_prefill: bool = False,
+                 exact_reuse: bool = False):
         """single_prefill: a prefill step takes the prompt chunk of one request only (the row-invariant mode,
-        kernels.ROW_INVARIANT): the bits of a prompt's prefill then do not depend on the other requests."""
+        kernels.ROW_INVARIANT): the bits of a prompt's prefill then do not depend on the other requests.
+
+        exact_reuse (the row-invariant mode, with single_prefill): the bits of a prompt row depend on the prefill step
+        that computes it (its first row and its number of rows), so a request reuses only cache entries that hold
+        the rows it computes itself from token 0, whatever the cache holds. Its prefill steps start at multiples of
+        prefill_budget (the grid) or at its prompt snapshot; it reuses snapshots at grid points and the prompt
+        snapshot of a prompt of the same length (exact_entry); its branch snapshots go to grid points, and a prompt
+        keeps one more snapshot at its last grid point (the next turn of a conversation starts there); the last
+        token of the prompt is a decode row also after a cache hit."""
         self.blocks = BlockAllocator(num_blocks)
         self.single_prefill = single_prefill
+        self.exact_reuse = exact_reuse
         self.slots = SlotAllocator(num_slots)
         self.block_size = block_size
         self.max_model_len = max_model_len
@@ -605,7 +618,8 @@ class Scheduler:
             r = self.waiting[0]
             key = (r.key_tokens if r.computed == 0 and self.cache.max_entries and r.params.prompt_logprobs is None
                    else None)
-            entry = self.cache.lookup(key) if key is not None else None
+            accept = (lambda e, r=r: self.exact_entry(e, r)) if self.exact_reuse else None
+            entry = self.cache.lookup(key, accept) if key is not None else None
             self.cache.pinned = entry
             if entry is not None and entry.on_host:
                 self.cache.host.busy.add(id(entry))
@@ -624,21 +638,44 @@ class Scheduler:
             self.waiting.popleft()
             r.status = Status.RUNNING
             self.running.append(r)
-            r.branch = None
+            r.branch, r.grid_point = None, None
             if key is not None and r.cacheable and len(r.prompt) >= SNAPSHOT_MIN:
                 r.branch = self.cache.branch_point(key, r.computed, len(r.prompt) - 1)
+                if self.exact_reuse:
+                    r.branch, r.grid_point = self._on_grid(r, r.branch), self._on_grid(r, len(r.prompt) - 1)
+                    if r.grid_point == len(r.prompt) - 1 or r.grid_point == r.branch:
+                        r.grid_point = None
+            if self.exact_reuse and r.computed == r.length - 1:
+                continue
             budget = self._plan_prefill(plan, r, budget)
         if self.cache.host is not None:
             plan.copies = self.cache.host.take_spills() + plan.copies
         return plan
 
+    def exact_entry(self, e: CacheEntry, r: Request) -> bool:
+        """With exact_reuse: whether entry e holds the rows that r computes itself from token 0 (a snapshot at a
+        grid point, or the prompt snapshot of a prompt as long as r's)."""
+        n = len(e.tokens)
+        return e.snapshot and (n % self.prefill_budget == 0 or (not e.branch and n == len(r.prompt) - 1))
+
+    def _on_grid(self, r: Request, point: int | None) -> int | None:
+        """point rounded down to a multiple of prefill_budget, when that is past r's computed tokens and at least
+        SNAPSHOT_MIN; else None."""
+        if point is None:
+            return None
+        g = point // self.prefill_budget * self.prefill_budget
+        return g if g > r.computed and g >= SNAPSHOT_MIN else None
+
     def _snapshot_point(self, r: Request) -> int | None:
         """Where this request's next snapshot goes, if it gets one: its branch point (Request.branch) until it is
-        there, then one token before the end of the prompt."""
+        there, then its grid point (Request.grid_point, exact_reuse), then one token before the end of the
+        prompt."""
         if not self.cache.max_entries or not r.cacheable:
             return None
         if r.branch is not None and r.computed <= r.branch:
             return r.branch
+        if r.grid_point is not None and r.computed <= r.grid_point:
+            return r.grid_point
         if r.snapshot_done or len(r.prompt) < SNAPSHOT_MIN:
             return None
         return len(r.prompt) - 1
@@ -647,7 +684,9 @@ class Scheduler:
         branch = r.branch is not None and r.computed == r.branch
         if branch:
             r.branch = None
-        else:
+        if r.grid_point is not None and r.computed == r.grid_point:
+            r.grid_point, branch = None, True
+        elif not branch:
             r.snapshot_done = True
         key = r.key_tokens[: r.computed]
         same = self.cache.find(key)

@@ -396,7 +396,7 @@ class Engine:
         self.scheduler = Scheduler(num_blocks, config.block_size, total_slots, config.max_model_len,
                                    prefill_budget=config.prefill_budget, max_running=min(slots, total_slots),
                                    cache_entries=entries, host_blocks=host[0], host_slots=host[1],
-                                   single_prefill=kernels.ROW_INVARIANT)
+                                   single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT)
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
