@@ -414,8 +414,9 @@ changes.
 To add another model, open **Models** and then **Find and import**:
 
 - **Check a Hub repository**: enter the Hugging Face repository and select **Check**. The panel tells you if seventy
-  can serve the model and on how many of your GPUs it fits. For a GGUF repository, it lists the variants. Then select
-  **Download**.
+  can serve the model and on how many of your GPUs it fits with the drafter that Start picks. For a GGUF repository,
+  it lists the variants; for a variant that **Recommended** does not list, the fit shows on **Installed** after the
+  download. Then select **Download**.
 - **Search the Hub**: enter words of the model name and select **Search**. Select **Check** next to a result.
 - **Import a folder**: enter a model folder, or a folder of model folders, that is already on the machine. Select
   **Check**, then **Add folder**. The panel does not copy the files.
