@@ -1,9 +1,11 @@
 import gc
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from seventy import memory, probe
+from seventy.config import load_config
 
 FLASH_NEXT_TP4 = {"tp": 4, "vision": 237581656, "base": 658495984, "mtp": 570987520, "layer": {"linear_attention":
                  405586696, "linear_attention+ple": 471377363, "full_attention": 418518741}, "experts":
@@ -18,7 +20,8 @@ FLASH_NEXT_TP4 (the default is now QwenFamily.expert_pool)."""
 
 def test_probe_weights_match_what_the_engine_measured_for_flash_next():
     """The probe of Flash-Next on 4 GPUs (seventy.probe, rank 0) scaled to the model: the engine measured 19.19 GiB of
-    weights without offload and 10.06 GiB with 60 % of the experts in host memory, and the MTP layer 0.53 GiB."""
+    weights without offload and 10.06 GiB with 60 % of the experts in host memory, and the MTP layer 0.53 GiB. Pool:
+    the 8 expert slots per layer of those starts (FLASH_NEXT_POOL)."""
     gib = 2**30
 
     def weights(*args, **kwargs):
@@ -41,6 +44,19 @@ def test_probe_weights_match_what_the_engine_measured_for_flash_next():
     assert full - weights(FLASH_NEXT_TP4, vision=False)[0] == FLASH_NEXT_TP4["vision"]
 
 
+def test_the_expert_slots_are_always_the_models():
+    """memory.expert_pool, memory.extra_pool_slots and memory.probe_weights have no default of 8 expert slots per
+    layer: the families give 16 to Mistral 5 Nano, Inkling 2 Mini, MiniCPM5 and the Qwen mixture-of-experts models
+    (Family.model_expert_pool), and a caller that took the default counted 8 slots per MoE layer fewer than the
+    engine keeps with --expert-offload."""
+    with pytest.raises(TypeError):
+        memory.expert_pool()
+    with pytest.raises(TypeError):
+        memory.extra_pool_slots(128, 0.5, 3)
+    with pytest.raises(TypeError):
+        memory.probe_weights(FLASH_NEXT_TP4, 0.6)
+
+
 def test_probe_banks_hold_the_largest_layer_of_each_host_array():
     """moe.PrefillStage sizes each bank array by the largest layer's array: with layers of NVFP4 experts (values and
     scales) and layers of Q8_0 experts (larger blocks, a 16-byte placeholder), as in unsloth's Inkling 2 UD-Q4_K_XL,
@@ -59,15 +75,33 @@ def test_probe_banks_hold_the_largest_layer_of_each_host_array():
     assert arrays - plain == 2 * int(((17 << 20) + (1 << 20) + 16 * 8) * 2 / 8)
 
 
+def test_gpu_path_layers_beside_cpu_layers_keep_their_slots_on_the_gpu():
+    """--expert-compute cpu at share 1: a layer that stays on the GPU path keeps expert_pool slots
+    (memory.gpu_path_slots) in GPU memory of its own, and host memory keeps each of its experts once; the CPU layers
+    keep no slots. probe_weights (the plan with a probe) and offload_terms (the engine's memory check and the plan
+    without one) count the same slot bytes."""
+    probe_dict = {"tp": 1, "vision": 0, "base": 0, "mtp": 0, "layer": {"x": 64 << 20}, "experts": {"x": 64 << 20},
+                  "experts_per_rank": 64, "count": {"x": 2}, "kinds": ["x", "x"]}
+    per = 1 << 20
+    gpu, host = memory.probe_weights(probe_dict, 1.0, banks=False, pool=16, cpu_layers=frozenset({0}))
+    assert (gpu, host) == (16 * per, 128 * per)
+    gpu_only, host_only = memory.probe_weights(probe_dict, 1.0, banks=False, pool=16)
+    assert (gpu_only, host_only) == (0, 128 * per)
+    cfg = SimpleNamespace(text=SimpleNamespace(num_experts=64, is_moe=True))
+    total, routed = 128 * per, 128 * per
+    keep, held = memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16, on_cpu=64 * per)
+    assert (keep, held) == (16 * per, 128 * per)
+    assert memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16) == (0, 128 * per)
+    assert memory.extra_pool_slots(64, 1.0, 3, 16) == 0 and memory.extra_pool_slots(64, 1.0, 3, 16, True) == 32
+
+
+@pytest.mark.gpu
 @pytest.mark.model
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_probe_scales_to_the_whole_shard(flash_next_path):
     """The probe (the first layers up to one of each kind) scaled by memory.probe_weights gives what the whole shard
-    of rank 0 of 4 takes on the GPU to 1%, without experts in host memory and with half of them there (slots and
-    banks). How the allocator packs tensors of 1 to 10 MiB into its 20 MiB segments changes with the experts in host
-    memory, which a probe without them cannot see."""
-    from seventy.config import load_config
-
+    of rank 0 of 4 takes on the GPU to 0.5 %, without experts in host memory and with half of them there (slots and
+    banks)."""
     moe_model_path = flash_next_path
     cfg = load_config(moe_model_path)
     measured = probe.probe(str(moe_model_path), 4)
@@ -76,7 +110,7 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
     for offload in (0.0, 0.5):
         model, used = probe.build_rank0(str(moe_model_path), 4, None, True, offload)
         est, _ = memory.probe_weights(measured, offload, pool=memory.expert_pool(cfg))
-        assert abs(est - used) < 0.01 * used, (offload, est, used)
+        assert abs(est - used) < 0.005 * used, (offload, est, used)
         del model
         gc.collect()
         torch.cuda.empty_cache()
@@ -88,11 +122,10 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
 def test_probe_of_inkling_moves_only_the_nvfp4_experts():
     """Inkling 2 Mini on 2 GPUs (rank 0): the probe counts the experts of the NVFP4 layers as experts that can leave
     the GPU and the FP16 experts of the MXFP8 layers 20 to 23 as layer weights, so its scaled estimate gives what the
-    whole shard takes to 1 %, without offload and with half of the NVFP4 experts in host memory (with the extra
+    whole shard takes to 0.5 %, without offload and with half of the NVFP4 experts in host memory (with the extra
     expert slots of the loop core, Family.expert_visits)."""
     from test_inkling2_offload import checkpoint_path
 
-    from seventy.config import load_config
     from seventy.families import of
 
     path = checkpoint_path()
@@ -108,7 +141,7 @@ def test_probe_of_inkling_moves_only_the_nvfp4_experts():
         cfg = load_config(path)
         est, _ = memory.probe_weights(measured, offload, visits=of(cfg).expert_visits(cfg),
                                       pool=memory.expert_pool(cfg))
-        assert abs(est - used) < 0.01 * used, (offload, est, used)
+        assert abs(est - used) < 0.005 * used, (offload, est, used)
         del model
         gc.collect()
         torch.cuda.empty_cache()

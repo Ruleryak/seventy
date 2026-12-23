@@ -96,11 +96,17 @@ def test_gguf_experts_match_their_dequantized_weights(gate_up, down):
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5 * want.abs().max().item())
 
 
+TWO_SCALES = ("Q4_1", "Q5_1", "Q4_K", "Q5_K")
+"""GGUF types whose blocks start with two FP16 scales (d, then the minimum m or dmin)."""
+
+
 def _blocks(rng, kind: str, rows: int, k: int, d: float = 0.01) -> np.ndarray:
-    """Random GGUF blocks of kind [rows, row bytes] whose FP16 super-block scale (the first two bytes) is d."""
+    """Random GGUF blocks of kind [rows, row bytes] whose FP16 super-block scale (the first two bytes) is d; the
+    second FP16 scale of the TWO_SCALES types is d too (random bytes there give infinite or NaN scales)."""
     per, size = gguf.BLOCKS[kind]
     data = rng.integers(0, 256, (rows, k // per, size), dtype=np.uint8)
-    data[:, :, :2] = np.frombuffer(np.float16(d).tobytes(), np.uint8)
+    scales = 4 if kind in TWO_SCALES else 2
+    data[:, :, :scales] = np.tile(np.frombuffer(np.float16(d).tobytes(), np.uint8), scales // 2)
     return data.reshape(rows, -1)
 
 
@@ -157,10 +163,53 @@ def test_gguf_experts_of_any_type_stay_in_their_blocks(gate_up, down, scaled):
         torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("gate_up,down", [("IQ2_XXS", "IQ1_S"), ("Q4_K", "Q5_0"), ("Q4_0", "Q8_0")])
+def test_int8_products_take_the_decode_steps(monkeypatch, gate_up, down, scaled):
+    """--gguf-int8 (moe.GGUF_INT8) on the Inkling 2 MoE: the experts stay in their GGUF rows (the int8 products read
+    the blocks as stored). Decode steps run on the int8 products: within 3e-2 of the largest value of the MoE of the
+    dequantized weights (the bound of the int8 kernel tests in test_gguf.py) and not the exact output (the Q8_1
+    rounding shows). Prefill steps keep the exact products (tiles and rows give the same bits). scaled: the .scale
+    factor of unsloth's UD files (FP32 products times the factor, as the exact path)."""
+    from seventy.model import moe as moe_module
+
+    rng = np.random.default_rng(6)
+    hidden, width = 256, 256
+    cfg = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, route_scale=8.0, gate_softcap=4.0,
+                          up_softcap=25.0, moe_intermediate_size=width)
+    router = torch.from_numpy(rng.standard_normal((EXPERTS, hidden)).astype(np.float32)) * 0.1
+    bias = torch.from_numpy(rng.standard_normal(EXPERTS).astype(np.float32)) * 0.01
+    d = 20.0 if scaled else 0.01
+    experts = {which: gguf.Tensor(name=which, dims=(k, n, EXPERTS), type=kind,
+                                  data=_blocks(rng, kind, EXPERTS * n, k, d))
+               for which, kind, (k, n) in (("gate_up", gate_up, (hidden, 2 * width)), ("down", down, (width, hidden)))}
+    if scaled:
+        for which in ("gate_up", "down"):
+            factor = rng.uniform(2.5e-4, 7.5e-4, EXPERTS).astype(np.float32)
+            experts[f"{which}_scale"] = gguf.Tensor(name=f"{which}.scale", dims=(EXPERTS,), type="F32",
+                                                    data=factor.view(np.uint8).reshape(EXPERTS, 4))
+    exact = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
+    monkeypatch.setattr(moe_module, "GGUF_INT8", True)
+    moe = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
+    ref = Inkling2MoE(cfg, _Checkpoint(_dense(experts), router, bias), PREFIX, torch.float32, "cpu", False)
+    assert moe.gguf_int8 == {"gate_up": True, "down": True} and not any(exact.gguf_int8.values())
+    assert {which: kind for which, (_, kind, _) in moe.gguf.items()} == {"gate_up": gate_up, "down": down}
+    for t in (3, 80):
+        x = torch.from_numpy(rng.standard_normal((t, hidden)).astype(np.float32))
+        got = moe(x.cuda().half())
+        if t <= moe_module.SMALL_TOKENS:
+            want = ref(x)
+            torch.testing.assert_close(got.float().cpu(), want, rtol=3e-2, atol=3e-2 * want.abs().max().item())
+            assert not torch.equal(got, exact(x.cuda().half()))
+        else:
+            assert torch.equal(got, exact(x.cuda().half()))
+
+
 def test_the_offload_rule_takes_the_types_of_the_gguf_kernels():
-    """Every GGUF type that families.inkling2.gguf_expert_offloads moves to host memory, other than NVFP4 (an NVFP4
-    stack), is a type of the GGUF kernels (kernels.GGUF_TYPE_IDS): the loader keeps those experts in their blocks.
-    Float types stay on the GPU."""
+    """Every GGUF type that families.inkling2.gguf_expert_offloads keeps in blocks, other than NVFP4 (an NVFP4 stack),
+    is a type of the GGUF kernels (kernels.GGUF_TYPE_IDS): the loader keeps those experts in their blocks. Float types
+    load as FP16 stacks."""
     from seventy.families.inkling2 import gguf_expert_offloads
     from seventy.ops import kernels
 
@@ -173,9 +222,9 @@ def test_the_offload_rule_takes_the_types_of_the_gguf_kernels():
 @pytest.mark.parametrize("kind", sorted(gguf.BLOCKS))
 def test_the_loader_offloads_what_the_estimate_offloads(kind):
     """For each GGUF type that seventy reads, an Inkling 2 MoE layer on the GPU can keep its experts in host memory
-    (Inkling2MoE.offloadable) exactly when the memory estimate before a start moves them
-    (families.inkling2.gguf_expert_offloads, gguf_gpu_expert_layers): the engine's check before the load and the
-    load agree."""
+    (Inkling2MoE.offloadable), as the memory estimate before a start moves them (no layer stays:
+    Family.gpu_expert_layers): blocks for the GGUF kernels (families.inkling2.gguf_expert_offloads) or FP16 stacks
+    (float types)."""
     from seventy.families.inkling2 import gguf_expert_offloads
 
     rng = np.random.default_rng(6)
@@ -198,7 +247,8 @@ def test_the_loader_offloads_what_the_estimate_offloads(kind):
             data = _blocks(rng, kind, rows, k)
         experts[which] = gguf.Tensor(name=which, dims=(k, n, EXPERTS), type=kind, data=data)
     moe = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
-    assert moe.offloadable == gguf_expert_offloads(kind)
+    assert moe.offloadable
+    assert (moe.gate_up.weight is not None) == (not gguf_expert_offloads(kind) and kind != "NVFP4")
 
 
 def test_the_memory_model_pads_the_rows_that_the_loader_pads():

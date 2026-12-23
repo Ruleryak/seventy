@@ -135,16 +135,31 @@ def test_gguf_experts_in_host_memory(kind):
         moe.EXPERT_POOL = saved
 
 
-def test_float_experts_stay_on_the_gpu_with_experts_in_host_memory():
-    """--expert-offload keeps a layer with float experts on the GPU (LatentMoE.offloadable; the memory estimate keeps
-    the layer too: memory.gguf_float_expert_layers)."""
-    t, ckpt = _layer({"w1": "BF16", "w2": "F16"}, 17)
-    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
-    assert not layer.offloadable and layer.cache is None and not layer.gguf_ptrs
-    assert all(w.dtype == torch.float16 and w.shape[0] == SPEC.experts for w, _, _ in layer.gguf.values())
-    for tokens in (9, 150):
-        r, f = _inputs(tokens, 7)
-        _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
+@pytest.mark.parametrize("kinds", [("BF16", "F16"), ("F16", "Q8_0"), ("Q4_K", "F16")])
+@pytest.mark.parametrize("pool", [4, 0])
+def test_float_experts_move_to_host_memory_with_the_bits_of_the_gpu_layer(pool, kinds):
+    """--expert-offload moves float experts (FP16 values on the GPU) as it moves blocks (moe.MoE._offload_gguf): the
+    GPU bank holds FP16 values, decode steps read the experts through the pointer tables (seventy_moe_gemm_ptrs, with
+    the expert cache when there are slots) and prompt steps read the experts in host memory there (Nano links no
+    prefill stage); every step gives the bits of the layer with all experts on the GPU. In a layer with one float
+    and one block projection the blocks move too: decode steps read them through their table (seventy_gguf_moe) and
+    prompt steps dequantize each expert from the bank or from host memory."""
+    t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 17)
+    want = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.0)
+    saved = moe.EXPERT_POOL
+    try:
+        moe.EXPERT_POOL = pool
+        layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    finally:
+        moe.EXPERT_POOL = saved
+    assert layer.offloadable and set(layer.gguf_ptrs) == {"w1", "w2"} and (layer.cache is not None) == bool(pool)
+    assert all(w.dtype == (torch.float16 if kind in FLOAT else torch.uint8) and w.shape[0] == SPEC.experts // 2
+               for w, kind, _ in layer.gguf.values())
+    for tokens in (9, 150, 1, 3, 150, 8):
+        r, f = (x.cuda() for x in _inputs(tokens, 7 + tokens))
+        got = layer(r, f)
+        assert torch.equal(got, want(r, f)), tokens
+        _close(got, _reference(t, ckpt, r.cpu(), f.cpu()))
 
 
 def test_host_memory_needs_the_exact_kernel():
@@ -157,6 +172,41 @@ def test_host_memory_needs_the_exact_kernel():
 def test_gguf_decode_runs_in_a_cuda_graph(kinds):
     _, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 16)
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
+    r, f = (x.cuda() for x in _inputs(8, 8))
+    eager = layer(r, f)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        layer(r, f)
+    torch.cuda.current_stream().wait_stream(s)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = layer(r, f)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager)
+
+
+@pytest.mark.parametrize("kinds", [("IQ2_XXS", "IQ3_S"), ("Q4_K", "Q6_K"), ("IQ4_XS", "Q8_0"), ("Q4_0", "Q4_0")])
+def test_int8_products_take_the_decode_steps(monkeypatch, kinds):
+    """--gguf-int8 (moe.GGUF_INT8) on the latent MoE: both projections stay in their GGUF rows (the int8 products read
+    the blocks as stored). Decode steps run on the int8 products: within 3e-2 of the reference's largest value (the
+    bound of the int8 kernel tests in test_gguf.py) and not the exact output (the Q8_1 rounding of the activations
+    shows). Prefill steps keep the exact products (tiles and rows give the same bits). Also in a CUDA graph."""
+    t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 18)
+    exact = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
+    monkeypatch.setattr(moe, "GGUF_INT8", True)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
+    assert layer.gguf_int8 and not exact.gguf_int8
+    assert [kind for _, kind, _ in layer.gguf.values()] == list(kinds)
+    for tokens in (1, 7, 100):
+        r, f = (x.cuda() for x in _inputs(tokens, 9))
+        got = layer(r, f)
+        if tokens <= lm.SMALL_TOKENS:
+            _close(got, _reference(t, ckpt, r.cpu(), f.cpu()), rel=3e-2)
+            assert not torch.equal(got, exact(r, f))
+        else:
+            assert torch.equal(got, exact(r, f))
     r, f = (x.cuda() for x in _inputs(8, 8))
     eager = layer(r, f)
     s = torch.cuda.Stream()

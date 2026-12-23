@@ -40,7 +40,7 @@ from ..upload import to_device
 from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from ..split import balanced, head_split, kv_groups
 from .loop import loop_cd
-from .moe import MoE, link_prefill_stage
+from .moe import MoE, join_prefetch, link_prefetch, link_prefill_stage
 from .qwen3_5 import (FINAL, GDN_COMMIT_LAYERS, AttentionLayer, GatedDeltaNetLayer, Qwen35TextModel,
                       gguf_head, load_embedding)
 
@@ -54,6 +54,14 @@ def kernels_hc_rows() -> int:
     from ..ops import kernels
 
     return kernels.HC_ROWS
+
+
+def _row_invariant() -> bool:
+    """kernels.ROW_INVARIANT: hyper-connections of 9 to 64 rows then run the fused kernels on groups of their rows,
+    whose results do not depend on the other rows of a launch (cuBLAS sums depend on the number of rows)."""
+    from ..ops import kernels
+
+    return kernels.ROW_INVARIANT
 
 
 def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: float) -> torch.Tensor:
@@ -79,17 +87,22 @@ class HyperConnection:
                        if combine else None)
         self.rank = self.down.dense.shape[0]
         self.packed = None
+        self.work = None
+        self.lanes, self.order = False, None
         if torch.device(device).type == "cuda" and dtype == torch.float16:
             first = torch.cat([self.down.dense] + ([self.inject.dense] if combine else []))
             self.used = first.shape[0]
             pad = -first.shape[0] % 8
             if pad:
                 first = torch.cat((first, first.new_zeros(pad, first.shape[1])))
-            self.packed = (first.half().contiguous(), self.up.dense.half().contiguous())
-            self.work = None
-            if HC_SPLIT:
-                from ..ops import kernels
+            from ..ops import kernels
 
+            up = self.up.dense.half().contiguous()
+            self.lanes = self.rank in kernels.HC_LANE_RANKS
+            self.order = kernels.hc_up_order(self.rank).to(up.device) if self.lanes else None
+            self.packed = (first.half().contiguous(), kernels.hc_up_lanes(up) if self.lanes else up)
+            del up
+            if HC_SPLIT:
                 self.work = kernels.hc_split_work(device, self.used, first.shape[1])
             self.down.dense = self.up.dense = None
             if self.inject is not None:
@@ -100,21 +113,29 @@ class HyperConnection:
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
         streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (HC_SPLIT;
         else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split or seventy_hc_down,
-        seventy_hc_up_combine); else seventy_hc_norm,
+        seventy_hc_up_combine, the up weight in lane order at ranks 256 and 320: kernels.hc_up_lanes, taken back
+        in rank order for cuBLAS); else seventy_hc_norm,
         then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine.
         The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS
         takes its aligned kernels."""
-        if self.packed is not None and 0 < h.shape[0] <= (8 if self.work is not None else kernels_hc_rows()):
+        fused = 8 if self.work is not None else kernels_hc_rows()
+        if self.packed is not None and fused < h.shape[0] <= 64 and _row_invariant():
+            parts = [self(h[r : r + fused]) for r in range(0, h.shape[0], fused)]
+            inject = None if parts[0][1] is None else torch.cat([p[1] for p in parts])
+            return torch.cat([p[0] for p in parts]), inject
+        if self.packed is not None and 0 < h.shape[0] <= fused:
             from ..ops import kernels
 
             first, up = self.packed
             s, inject, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps,
                                             work=self.work)
-            return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc), inject
+            return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc, lanes=self.lanes), inject
         if self.packed is not None:
             from ..ops import kernels
 
             first, up = self.packed
+            if self.lanes:
+                up = up[:, self.order]
             n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
             d = torch.mm(n, first.T, out_dtype=torch.float32)
             s, inject = kernels.hc_act(d, self.rank, self.hc, self.inject is not None)
@@ -126,6 +147,25 @@ class HyperConnection:
         if self.inject is None:
             return x, None
         return x, 2.0 * torch.sigmoid(F.linear(n, self.inject.dense) / self.hc)
+
+    def after_injection(self, h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, inject) -> tuple:
+        """(block input, injection weights or None, new streams) of the streams h + y w (the previous block's output y
+        FP16 [T, hidden] added to every stream with its weights w [T, hc]): on the sliced fused kernels
+        (1 to 8 rows) the injection runs inside seventy_hc_down_split (one launch less, the same sums as
+        seventy_hc_inject), which writes the new streams to a new tensor; else inject(h, y, w) and then this
+        hyper-connection."""
+        if (self.packed is not None and self.work is not None and 0 < h.shape[0] <= 8 and h.is_cuda
+                and y.dtype == torch.float16):
+            from ..ops import kernels
+
+            first, up = self.packed
+            out = torch.empty_like(h)
+            s, inj, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps,
+                                         work=self.work, injection=(y, w, out))
+            return kernels.hc_up_combine(s, up, out, self.norm, rs, self.hc, lanes=self.lanes), inj, out
+        h = inject(h, y, w)
+        x, inj = self(h)
+        return x, inj, h
 
 
 class NGramTable:
@@ -347,7 +387,10 @@ class PLE:
         for segs in planes:
             spans = [(first, a.shape[0], a.ctypes.data, *_file_span(a)) for first, a in segs]
             row_bytes = segs[0][1].shape[1] * segs[0][1].itemsize
-            stagers.append((kernels.PleStager(mode, spans, row_bytes), row_bytes))
+            stager = kernels.PleStager(mode, spans, row_bytes)
+            if self.par.rank != 0:
+                stager.exit_on_failure()
+            stagers.append((stager, row_bytes))
         self.gpu = dict(common, **extra, stage=stagers, bufs=None, old=[])
         self.key_proj = self.value_proj = None
         torch.cuda.empty_cache()
@@ -364,11 +407,28 @@ class PLE:
             if b is not None:
                 g["old"].append(b)
             b = g["bufs"] = self._stage_buffers(g, max(t, 256), ids.shape[1], ids.device)
-        if not torch.cuda.is_current_stream_capturing() and any(s.failed() for s, _ in g["stage"]):
-            print("seventy: reading rows of the n-gram table from its files failed; zeros were used", flush=True)
+        if not torch.cuda.is_current_stream_capturing():
+            problem = PLE._stage_error(g)
+            if problem:
+                raise RuntimeError(f"the n-gram table could not be read: {problem}. The step that read it computed "
+                                   "with zeros")
         for i, (stager, _) in enumerate(g["stage"]):
             stager.stage(ids, b["ids_host"], g["h0"], g["h1"], b["staging"][i], copy_ids=i == 0)
         return b["sids"][:t], b["staging"]
+
+    @staticmethod
+    def _stage_error(g: dict | None) -> str | None:
+        """The reason of the first failed read of the stagers since the last call (a row outside the table, a failed
+        read or the end of a truncated file), or None."""
+        problem = None
+        for stager, _ in (g or {}).get("stage", ()):
+            problem = stager.error() or problem
+        return problem
+
+    def read_error(self) -> str | None:
+        """The reason of a failed read of the n-gram table rows from its files since the last call, or None (the table
+        in host memory cannot fail). Call after the step synchronized: the step that read the rows used zeros."""
+        return PLE._stage_error(self.gpu) if getattr(self, "gpu", None) else None
 
     @staticmethod
     def _stage_buffers(g: dict, cap: int, heads: int, device) -> dict:
@@ -683,7 +743,7 @@ class ExpAttention:
         else:
             iq16 = index()
         top = e.indexer_budget // e.indexer_compress
-        ld = cache.num_blocks * cache.block_size // e.indexer_compress
+        ld = select_blocks(cache, step, e.indexer_compress)
         parts = []
         if t > PREFILL_ROWS and step.query_start and len(step.query_start) == len(step.context_lens) + 1:
             for b in range(len(step.context_lens)):
@@ -691,10 +751,13 @@ class ExpAttention:
                 if q1 == q0:
                     continue
                 keys = self._pooled_keys(cache, layer, step, b, (step.context_lens[b] + q1 - q0) // e.indexer_compress)
+                rows = select_prefill_rows(keys.shape[0])
                 for r0 in range(q0, q1, SELECT_ROWS):
                     r1 = min(q1, r0 + SELECT_ROWS)
-                    sel = kernels.qsa_select_prefill(iq16[r0:r1], keys, step.query_start_t, step.context_lens_t,
-                                                     e.indexer_compress, top, r0)
+                    sels = [kernels.qsa_select_prefill(iq16[s0:min(r1, s0 + rows)], keys, step.query_start_t,
+                                                       step.context_lens_t, e.indexer_compress, top, s0)
+                            for s0 in range(r0, r1, rows)]
+                    sel = sels[0] if len(sels) == 1 else torch.cat(sels)
                     parts.append(kernels.qsa_attention(q[r0:r1], qkv[r0:r1], cache.k[layer], cache.v[layer], ks, vs,
                                                        sel, step.block_tables, step.query_start_t, a.scale, row0=r0,
                                                        kv_split=g, kv_part=part, merge=merge))
@@ -782,10 +845,33 @@ SP_ROWS = int(os.environ.get("SEVENTY_SP_ROWS", "256"))
 off (SEVENTY_SP_ROWS)."""
 QUERY_CHUNK = 64
 SELECT_ROWS = 256
+SELECT_SCORE_BYTES = 64 << 20
+"""The most bytes of block scores that one prefill selection call holds (select_prefill_rows). Up to 262,144 tokens
+of context, SELECT_ROWS rows fit; at 1,048,576 tokens, 64 rows (64 MiB instead of 256 MiB for 256 rows). The engine's
+profile reads short prompts, so this buffer of a long context is not in its measured prompt step."""
 PREFILL_ROWS = 64
 INDEXER_SIDE = os.environ.get("SEVENTY_INDEXER_SIDE", "1") == "1"
 """Steps of up to PREFILL_ROWS rows run each attention layer's indexer (its queries and pooled keys) on a side stream
 of the device, beside the QKV product (SEVENTY_INDEXER_SIDE)."""
+
+
+def select_blocks(cache: ModelCache, step: StepInput, compress: int) -> int:
+    """The row length (pooled key blocks) of the score matrix of kernels.qsa_select: the most blocks that a row of the
+    step can see, which is the width of the step's block tables (in a CUDA graph, the captured width for the longest
+    context) times the tokens per cache block, never more than the whole cache. A row scores only the blocks it
+    sees, so a longer row only takes memory (FP32 per row and block) and thread blocks that end at once: with a cache
+    of millions of tokens, the whole cache as the row length took hundreds of MiB per step and tens of thousands of
+    empty thread blocks per row."""
+    return max(1, min(cache.num_blocks, step.block_tables.shape[1]) * cache.block_size // compress)
+
+
+def select_prefill_rows(blocks: int) -> int:
+    """Rows per kernels.qsa_select_prefill call for a sequence with this many pooled key blocks: SELECT_ROWS, or
+    fewer (whole tiles of 32 rows of the score kernel, at least one) so that the FP32 scores of one call (rows x
+    blocks x 4 bytes) stay within SELECT_SCORE_BYTES. Each row selects from its own scores, so the parts give the same
+    positions as one call over all rows."""
+    fit = SELECT_SCORE_BYTES // (4 * max(1, blocks))
+    return max(32, min(SELECT_ROWS, fit // 32 * 32))
 
 
 def _read_cache(c: torch.Tensor, scale: torch.Tensor | None, flat: torch.Tensor) -> torch.Tensor:
@@ -829,6 +915,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         count = t.num_layers if layers is None else layers
         self.layers = [ExpLayer(t, ckpt, i, par, dtype, device, keep_dense, eos) for i in range(count)]
         self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers])
+        link_prefetch([layer.mlp for layer in self.layers])
         half = t.rotary_dim // 2
         inv_freq, self.rope_scale = frequencies(t)
         self.inv_freq = inv_freq.to(device)
@@ -860,6 +947,15 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             self.lm_head_packed = q8 if q8 is not None else DenseWeight(self.lm_head)
             self.lm_head = None
             torch.cuda.empty_cache()
+
+    def read_error(self) -> str | None:
+        """The reason of a failed read of weight rows that stay in their files (the n-gram table, --ngram-table mapped
+        or stream) since the last call, or None. Call after the step synchronized."""
+        problem = None
+        for layer in self.layers:
+            if layer.ple is not None:
+                problem = layer.ple.read_error() or problem
+        return problem
 
     def _inject(self, h: torch.Tensor, y: torch.Tensor, inject: torch.Tensor) -> torch.Tensor:
         """h + the block output y added to every stream with its injection weight."""
@@ -927,6 +1023,8 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             self._tap_layers = ()
         else:
             h = self._looped(h, run, capture, captured)
+        if h.is_cuda:
+            join_prefetch(h.device)
         if ple_stash:
             stash["ple"] = ple_stash
         if STREAMS in capture:
@@ -972,8 +1070,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             y = layer.mixer(xin, step, cache, ci, rope, slots, stash, self.gdn_slot[ci])
         else:
             y = layer.mixer(xin, step, cache, ci, rope, slots)
-        h = self._inject(h, self.par.all_reduce(y), inject)
-        x, inject = layer.mlp_hc(h)
+        x, inject, h = layer.mlp_hc.after_injection(h, self.par.all_reduce(y), inject, self._inject)
         return self._inject(h, self.par.all_reduce(layer.mlp(x.to(self.dtype))), inject)
 
     def _looped(self, h: torch.Tensor, run: tuple, capture: tuple[int, ...], captured: dict) -> torch.Tensor:
@@ -1067,8 +1164,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
                 y = layer.mixer(xin, step, cache, i, rope, slots, self)
             else:
                 y = layer.mixer(xin, step, cache, i, rope, slots)
-            h = self._inject(h, scatter(y), inject)
-            x, inject = layer.mlp_hc(h)
+            x, inject, h = layer.mlp_hc.after_injection(h, scatter(y), inject, self._inject)
             h = self._inject(h, scatter(layer.mlp(gather(x.to(self.dtype)))), inject)
             if i in capture and i not in taps:
                 captured[i] = gather(h)

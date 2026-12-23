@@ -2,6 +2,7 @@
 the low-rank terms on the rows and input columns of seventy's fused projections, and the entry, mixer and LoopCD
 math against their formulas."""
 
+import ctypes
 import json
 import types
 
@@ -154,6 +155,7 @@ def test_lora_group_on_the_gpu_matches_the_products(rows):
     torch.testing.assert_close(y.float(), want, rtol=2e-3, atol=2e-3)
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("rows", [3, 17])
 def test_lora_group_splits_its_parts_into_launches_of_eight(rows):
     """Ten parts (ranks 16 and 32, or 256 and 64) take two lora_add launches; a rank that is not a multiple of 16
@@ -183,12 +185,80 @@ def test_lora_group_splits_its_parts_into_launches_of_eight(rows):
         torch.testing.assert_close(y.float(), want, rtol=2e-3, atol=2e-3)
 
 
-@pytest.mark.parametrize("rows", [3, 70])
-def test_mixer_pass_matches_the_mixers_and_the_norm(rows):
-    """MixerPass (all deltas of a pass from one product, then mix with the layer's input norm) against each Mixer and
-    an RMS norm, on the CPU and (with the kernel library) on the GPU; 70 rows take the per-mixer product."""
-    from seventy.ops import kernels_available
+@pytest.mark.parametrize("slices,r,n", [(16, 256, 12), (4, 64, 40), (4, 192, 16), (1, 48, 70), (1, 16, 64)])
+def test_lora_lane_order_puts_each_rank_where_the_kernel_reads_it(slices, r, n):
+    """kernels.lora_pack: rank s L + 4 q + i of column pair (32 / KS) g + c at [g, q, c, s, i] (L = r / KS), zeros past
+    the last column pair, and lora_unpack gives b back."""
+    from seventy.ops import kernels
 
+    b = torch.arange(r * n, dtype=torch.float32).view(r, n).half()
+    packed = kernels.lora_pack(b, slices)
+    per, length = 32 // slices, r // slices
+    groups = -(-(n // 2) // per)
+    assert packed.shape == (groups, length // 4, per, slices, 4, 2)
+    for g in range(groups):
+        for q in range(length // 4):
+            for c in range(per):
+                for s in range(slices):
+                    for i in range(4):
+                        pair, j = per * g + c, s * length + 4 * q + i
+                        want = b[j, 2 * pair : 2 * pair + 2] if pair < n // 2 else torch.zeros(2).half()
+                        assert torch.equal(packed[g, q, c, s, i], want), (g, q, c, s, i)
+    assert torch.equal(kernels.lora_unpack(packed, slices, r, n), b)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("ranks,widths", [((256, 256, 256, 256), (8192, 4096, 32, 32)), ((64, 64), (512, 2048)),
+                                          ((256, 64), (40, 96)), ((128, 192), (64, 1000)), ((16, 48, 32), (40, 6, 70))])
+def test_lora_lanes_keep_the_bits_of_the_rank_order_kernel(ranks, widths):
+    """seventy_lora_add_lanes (b in lane order) gives the bits of seventy_lora_add (b in rank order) for KS 16, 4 and 1
+    at 1 to 64 rows; a u that is not 16-byte aligned takes seventy_lora_add; the cuBLAS path of LoraParts.addmm gives
+    the bits of addmm on b."""
+    from seventy.ops import kernels, kernels_available
+
+    if not (torch.cuda.is_available() and kernels_available()):
+        pytest.skip("needs a CUDA GPU and the kernel library")
+    g = torch.Generator(device="cuda").manual_seed(sum(ranks))
+    bs = [(torch.randn(r, n, device="cuda", generator=g) * 0.05).half() for r, n in zip(ranks, widths)]
+    cols, col = [], 2
+    for n in widths:
+        cols.append(col)
+        col += n + 4
+    width, rank = col, sum(ranks)
+    r0s = [sum(ranks[:i]) for i in range(len(ranks))]
+    parts = kernels.LoraParts([(c, r0, b) for c, r0, b in zip(cols, r0s, bs)])
+    assert parts.slices == (16 if all(r % 256 == 0 for r in ranks) else 4 if all(r % 64 == 0 for r in ranks) else 1)
+    ptrs = (ctypes.c_void_p * len(bs))(*[b.data_ptr() for b in bs])
+    for rows in (1, 2, 5, 8, 9, 17, 32, 40, 64):
+        y0 = torch.randn(rows, width, device="cuda", generator=g).half()
+        u = torch.randn(rows, rank, device="cuda", generator=g).half()
+        want = y0.clone()
+        kernels.check("lora_add", kernels.lib().seventy_lora_add(
+            want.data_ptr(), want.stride(0), u.data_ptr(), u.stride(0), ctypes.addressof(ptrs),
+            ctypes.addressof(parts.cols), ctypes.addressof(parts.ns), ctypes.addressof(parts.r0s),
+            ctypes.addressof(parts.rs), parts.count, rows, kernels._stream(u)))
+        got = y0.clone()
+        kernels.lora_add(got, u, parts)
+        assert torch.equal(got, want), rows
+        wide = torch.zeros(rows, rank + 1, dtype=torch.float16, device="cuda")
+        wide[:, 1:] = u
+        odd = y0.clone()
+        kernels.lora_add(odd, wide[:, 1:], parts)
+        assert torch.equal(odd, want), rows
+    u = torch.randn(70, rank, device="cuda", generator=g).half()
+    y0 = torch.randn(70, width, device="cuda", generator=g).half()
+    want, got = y0.clone(), y0.clone()
+    for c, r0, b in zip(cols, r0s, bs):
+        want[:, c : c + b.shape[1]].addmm_(u[:, r0 : r0 + b.shape[0]], b)
+    parts.addmm(got, u)
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("rows", [3, 70])
+def test_mixer_pass_matches_the_mixers_and_the_norm(rows, device):
+    """MixerPass (all deltas of a pass from one product, then mix with the layer's input norm) against each Mixer and
+    an RMS norm, on the CPU and on the GPU; 70 rows take the per-mixer product."""
     torch.manual_seed(rows)
     dim, rank, layers = 64, 8, 3
     t = {}
@@ -199,22 +269,20 @@ def test_mixer_pass_matches_the_mixers_and_the_norm(rows):
         t[p + "dkappa_pass"], t[p + "dkappa_rem"] = torch.randn(3, dim) * 0.1, torch.randn(3, dim) * 0.1
         t[p + "norm.weight"] = 1 + torch.randn(dim) * 0.1
         t[p + "mix_a"], t[p + "mix_b"] = torch.randn(rank, dim) * 0.1, torch.randn(dim, rank) * 0.1
-    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() and kernels_available() else [])
-    for device in devices:
-        mixers = [loop.Mixer(t, i, 1, 0, device, {}) for i in range(layers)]
-        mp = loop.MixerPass(mixers, {})
-        m = torch.randn(rows, dim, device=device).half()
-        x = torch.randn(rows, dim, device=device).half()
-        state = mp.prepare(m)
-        assert state.dim() == (3 if rows <= loop.MIX_ROWS else 2)
-        weight = (1 + torch.randn(dim) * 0.1).to(device)
-        for j in range(layers):
-            normed, s = mp.mix(j, x, state, weight, 1e-6)
-            want_s = mixers[j](x, m)
-            torch.testing.assert_close(s.float(), want_s.float(), rtol=2e-3, atol=2e-3)
-            sf = want_s.float()
-            want = sf * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * weight
-            torch.testing.assert_close(normed.float(), want, rtol=4e-3, atol=4e-3)
+    mixers = [loop.Mixer(t, i, 1, 0, device, {}) for i in range(layers)]
+    mp = loop.MixerPass(mixers, {})
+    m = torch.randn(rows, dim, device=device).half()
+    x = torch.randn(rows, dim, device=device).half()
+    state = mp.prepare(m)
+    assert state.dim() == (3 if rows <= loop.MIX_ROWS else 2)
+    weight = (1 + torch.randn(dim) * 0.1).to(device)
+    for j in range(layers):
+        normed, s = mp.mix(j, x, state, weight, 1e-6)
+        want_s = mixers[j](x, m)
+        torch.testing.assert_close(s.float(), want_s.float(), rtol=2e-3, atol=2e-3)
+        sf = want_s.float()
+        want = sf * torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * weight
+        torch.testing.assert_close(normed.float(), want, rtol=4e-3, atol=4e-3)
 
 
 def test_prompt_steps_run_the_loop_math_in_pieces(monkeypatch):

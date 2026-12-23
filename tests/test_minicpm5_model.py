@@ -1,6 +1,6 @@
 """The MiniCPM5 MoE text model with the first SEVENTY_TEST_MINICPM5_LAYERS layers (default 3: the dense layer and two
 MoE layers) of the real checkpoint (openbmb/MiniCPM5-15B-A2.5B in the Hugging Face cache, or the folder in
-SEVENTY_TEST_MINICPM5_MODEL) against transformers' MiniCPM5 (a transformers with models/minicpm5_moe, after 5.24),
+SEVENTY_TEST_MINICPM5_MODEL) against transformers' MiniCPM5 (transformers 5.25.0, the reference extra),
 both in FP32 on the CPU with the same BF16 weights. Needs about 20 GiB of free host memory."""
 
 import json
@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
-from conftest import available_memory
+from conftest import available_memory, minicpm5_reference_module
 from seventy.checkpoint import Checkpoint
 from seventy.config import load_config
 from seventy.engine.cache import ModelCache
@@ -39,7 +40,7 @@ def minicpm5_model_path():
 
     try:
         path = Path(snapshot_download("openbmb/MiniCPM5-15B-A2.5B", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("openbmb/MiniCPM5-15B-A2.5B is not in the Hugging Face cache")
     if not (path / "model.safetensors.index.json").is_file():
         pytest.skip("the MiniCPM5 checkpoint is not complete")
@@ -48,7 +49,7 @@ def minicpm5_model_path():
 
 def hf_reference(path: Path, layers: int):
     """transformers' MiniCPM5 with the first `layers` layers of the checkpoint, FP32."""
-    mod = pytest.importorskip("transformers.models.minicpm5_moe.modeling_minicpm5_moe")
+    mod = minicpm5_reference_module()
     from transformers.models.minicpm5_moe.configuration_minicpm5_moe import MiniCPM5MoeConfig
 
     raw = json.loads((path / "config.json").read_text())

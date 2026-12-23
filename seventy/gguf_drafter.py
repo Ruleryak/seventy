@@ -37,31 +37,34 @@ LAYER = {"self_attn.q_proj.weight": "attn_q.weight", "self_attn.k_proj.weight": 
 _LAYER_NAME = re.compile(r"layers\.(\d+)\.(.+)")
 
 
+def readable_header(f: Path):
+    """gguf.header of a file; a header that cannot be read (a damaged or partly written file) raises ValueError that
+    names the file, so that a folder scan does not take it as a file of another kind."""
+    try:
+        return header(f)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"the GGUF file {f} cannot be read: {e}") from None
+
+
 def drafter_file(path: str | Path) -> Path | None:
     """The drafter GGUF file (DRAFTER_ARCHITECTURES) of a folder, the first in name order, or the path itself when it
-    is one; None without one."""
+    is one; None without one. A GGUF file whose header cannot be read raises ValueError (readable_header)."""
     p = Path(path)
     files = sorted(p.glob("*.gguf")) if p.is_dir() else [p] if p.suffix == ".gguf" else []
     for f in files:
-        try:
-            if header(f).metadata.get("general.architecture") in DRAFTER_ARCHITECTURES:
-                return f
-        except (OSError, ValueError):
-            continue
+        if readable_header(f).metadata.get("general.architecture") in DRAFTER_ARCHITECTURES:
+            return f
     return None
 
 
 def drafters_only(path: str | Path) -> bool:
     """Whether a folder holds GGUF files and each of them, other than vision projector files (mmproj-*.gguf), is a
     drafter file (DRAFTER_ARCHITECTURES): the folder of a GGUF drafter, not of a GGUF model with its drafter beside
-    it. A file whose header cannot be read counts as a model file."""
+    it. A file whose header cannot be read raises ValueError (readable_header)."""
     p = Path(path)
     files = [f for f in sorted(p.glob("*.gguf")) if not f.name.startswith("mmproj")] if p.is_dir() else []
     for f in files:
-        try:
-            if header(f).metadata.get("general.architecture") not in DRAFTER_ARCHITECTURES:
-                return False
-        except (OSError, ValueError):
+        if readable_header(f).metadata.get("general.architecture") not in DRAFTER_ARCHITECTURES:
             return False
     return bool(files)
 
@@ -224,13 +227,10 @@ UNSLOTH_MARK = "dspark_fuse.weight"
 def markov_context_file(path: str | Path) -> Path | None:
     """The GGUF file of an Inkling 2 DSpark drafter in a folder (architecture dflash with has_markov_context, or
     unsloth's layout with UNSLOTH_MARK; for example unsloth's dspark-Inkling-2-Mini-Q8_0.gguf beside the model file),
-    the first in name order, or None."""
+    the first in name order, or None. A GGUF file whose header cannot be read raises ValueError (readable_header)."""
     p = Path(path)
     for f in sorted(p.glob("*.gguf")) if p.is_dir() else []:
-        try:
-            h = header(f)
-        except (OSError, ValueError):
-            continue
+        h = readable_header(f)
         m = h.metadata
         if m.get("general.architecture") not in DRAFTER_ARCHITECTURES:
             continue

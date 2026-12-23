@@ -152,9 +152,10 @@ M5_MTP = {"mtp.enorm.weight": "mtp_norm_e.weight", "mtp.hnorm.weight": "mtp_norm
 """The MTP layer's own tensors of a mistral5 model by their checkpoint names."""
 
 
-def m5_params(meta: dict) -> dict:
-    """A params.json from the metadata of a mistral5 GGUF file (as params_from_gguf for nemochonk). A decay lower bound
-    of 0 is no bound (the decay factor is never below 0): params.json has none."""
+def m5_params(meta: dict, vocab: int) -> dict:
+    """A params.json from the metadata of a mistral5 GGUF file (as params_from_gguf for nemochonk; vocab: the rows of
+    its token embedding). A decay lower bound of 0 is no bound (the decay factor is never below 0): params.json has
+    none."""
     a = M5_ARCH + "."
     pattern = str(meta[a + "hybrid_layer_pattern"]).strip()
     dsa = {"topk": int(meta[a + "dsa.top_k"]), "n_heads": int(meta[a + "dsa.head_count"]),
@@ -168,7 +169,7 @@ def m5_params(meta: dict) -> dict:
         "hidden_dim": int(meta[a + "feed_forward_length"]), "n_heads": int(meta[a + "attention.head_count"]),
         "n_kv_heads": int(meta[a + "attention.head_count_kv"]), "rope_theta": 10000.0,
         "norm_eps": decimal(meta[a + "attention.layer_norm_rms_epsilon"]),
-        "vocab_size": len(meta.get("tokenizer.ggml.tokens") or []) or 262144, "tied_embeddings": False,
+        "vocab_size": vocab, "tied_embeddings": False,
         "max_position_embeddings": int(meta[a + "context_length"]), "nope": "nope", "dsa": dsa,
         "hybrid_layer_pattern": pattern, "layer_naming_convention": "megatron", "ffn_type": "squared_relu",
         "squared_relu_tanh_clamp_scale": decimal(meta.get(a + "squared_relu_tanh_clamp_scale", CLAMP)),
@@ -217,25 +218,27 @@ def decimal(value) -> float:
 
 def params_from_gguf(path: str | Path) -> dict | None:
     """A params.json of a nemochonk GGUF folder (or file), from the metadata of its model file, or None when it holds
-    no nemochonk model. The values that GGUF files do not hold are the Preview's, which llama.cpp keeps fixed too
-    (HOUSEHOLDER, CLAMP, MAX_FORGET, MTP_DEPTH); every attention block runs its own indexer; the projections have no
-    FP8 quantization section."""
+    no nemochonk model (ValueError when its model file cannot be read). The values that GGUF files do not hold are the
+    Preview's, which llama.cpp keeps fixed too (HOUSEHOLDER, CLAMP, MAX_FORGET, MTP_DEPTH); every attention block runs
+    its own indexer; the projections have no FP8 quantization section."""
     from .gguf import header
 
     try:
         main, mtp = model_files(path)
-        meta = header(main[0]).metadata if main else None
-    except (OSError, ValueError):
-        return None
+        head = header(main[0]) if main else None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"the GGUF model file of {path} cannot be read: {e}") from None
+    meta = head.metadata if head else None
     if meta and meta.get("general.architecture") == M5_ARCH:
-        params = m5_params(meta)
-        vision = vision_params(path, meta.get("tokenizer.ggml.tokens") or [])
+        params = m5_params(meta, vocabulary_size(main, meta.get(M5_ARCH + ".vocab_size")))
+        vision = vision_params(path, main[0])
         if vision is not None:
             params["vision_encoder"] = vision
         return params
     if not meta or meta.get("general.architecture") != ARCH:
         return None
     a = ARCH + "."
+    vocab = vocabulary_size(main, meta.get(a + "vocab_size"))
 
     def per_block(key: str) -> list[int]:
         value = meta.get(a + key, 0)
@@ -255,7 +258,7 @@ def params_from_gguf(path: str | Path) -> dict | None:
         "n_heads": int(meta[a + "attention.head_count"]), "n_kv_heads": kv[0] if kv else 1,
         "rope_theta": decimal(meta.get(a + "rope.freq_base", 10000.0)),
         "norm_eps": decimal(meta[a + "attention.layer_norm_rms_epsilon"]),
-        "vocab_size": int(meta.get(a + "vocab_size") or len(meta.get("tokenizer.ggml.tokens", []))),
+        "vocab_size": vocab,
         "tied_embeddings": False, "max_position_embeddings": int(meta[a + "context_length"]), "nope": "nope",
         "dsa": dsa, "hybrid_layer_pattern": pattern, "layer_naming_convention": "megatron",
         "ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": CLAMP, "unemb_logits_in_fp32": True,
@@ -280,17 +283,38 @@ def params_from_gguf(path: str | Path) -> dict | None:
         "mtp": {"n_layers": 1, "depth": MTP_DEPTH, "norm_strategy": "megatron", "is_moe": True, "shortcut_moe": True,
                 "nope": "nope", "dspark": None, "dsa": {**dsa, "fp8_kv_cache": False}} if has_mtp else None,
     }
-    vision = vision_params(path, meta.get("tokenizer.ggml.tokens") or [])
+    vision = vision_params(path, main[0])
     if vision is not None:
         params["vision_encoder"] = vision
     return params
 
 
-def vision_params(path: str | Path, tokens) -> dict | None:
+IMAGE_TOKENS = ("[IMG]", "[IMG_BREAK]", "[IMG_END]")
+"""The tokens of an image's span, by the vision_encoder keys image_token_id, image_break_token_id and
+image_end_token_id."""
+
+
+def vocabulary_size(files: list[Path], stated) -> int:
+    """The vocabulary of a nemochonk or mistral5 GGUF model (its files, split parts in order): the rows of its token
+    embedding. A vocab_size key (stated) of another count, or a model without the embedding, raises ValueError."""
+    from .gguf import embedding_rows, header
+
+    for f in files:
+        rows = embedding_rows(header(f))
+        if rows is None:
+            continue
+        if stated is not None and int(stated) != rows:
+            raise ValueError(f"{f}: vocab_size {int(stated)} differs from the {rows} rows of token_embd.weight")
+        return rows
+    raise ValueError(f"{files[0]} has no token_embd.weight, so its vocabulary size is unknown")
+
+
+def vision_params(path: str | Path, model_file: str | Path | None) -> dict | None:
     """The vision_encoder section of params.json from the folder's Pixtral projector file (mmproj-*.gguf), or None
-    without one. The image token ids come from the model's vocabulary (tokens); the GELU tanh approximation of the
-    adapter is the Preview's (llama.cpp's GELU is the tanh form too)."""
-    from .gguf import GGUFFile, header, vision_file
+    without one. The image token ids come from the vocabulary of model_file (ValueError when it has no [IMG],
+    [IMG_BREAK] or [IMG_END] token); model_file None leaves them out (to check that a projector is there). The GELU
+    tanh approximation of the adapter is the Preview's (llama.cpp's GELU is the tanh form too)."""
+    from .gguf import GGUFFile, header, token_ids, vision_file
 
     f = vision_file(path)
     if f is None:
@@ -299,9 +323,8 @@ def vision_params(path: str | Path, tokens) -> dict | None:
     if m.get("clip.projector_type") != "pixtral":
         return None
     names = set(GGUFFile(f).tensors)
-    ids = {t: i for i, t in enumerate(tokens) if t in ("[IMG]", "[IMG_BREAK]", "[IMG_END]")}
     c = "clip.vision."
-    return {"hidden_size": int(m[c + "embedding_length"]), "intermediate_size": int(m[c + "feed_forward_length"]),
+    out = {"hidden_size": int(m[c + "embedding_length"]), "intermediate_size": int(m[c + "feed_forward_length"]),
             "num_hidden_layers": int(m[c + "block_count"]), "num_attention_heads": int(m[c + "attention.head_count"]),
             "num_channels": 3, "patch_size": int(m[c + "patch_size"]), "image_size": int(m[c + "image_size"]),
             "max_image_size": int(m.get(c + "preproc_image_size") or m[c + "image_size"]),
@@ -309,8 +332,17 @@ def vision_params(path: str | Path, tokens) -> dict | None:
             "rope_theta": decimal(m.get("clip.rope.freq_base", 10000.0)),
             "mm_projector_id": "patch_merge" if "mm.patch_merger.weight" in names else "",
             "add_pre_mm_projector_layer_norm": "mm.input_norm.weight" in names, "adapter_bias": "mm.1.bias" in names,
-            "projector_gelu_tanh_approximate": True, "image_token_id": ids.get("[IMG]", 10),
-            "image_break_token_id": ids.get("[IMG_BREAK]", 12), "image_end_token_id": ids.get("[IMG_END]", 13)}
+            "projector_gelu_tanh_approximate": True}
+    if model_file is None:
+        return out
+    ids = token_ids(model_file, IMAGE_TOKENS)
+    missing = [t for t in IMAGE_TOKENS if t not in ids]
+    if missing:
+        raise ValueError(f"{model_file}: the vocabulary has no {', '.join(missing)} token, which the image projector "
+                         f"{f.name} needs")
+    out.update(image_token_id=ids["[IMG]"], image_break_token_id=ids["[IMG_BREAK]"],
+               image_end_token_id=ids["[IMG_END]"])
+    return out
 
 
 def logit(x: np.ndarray) -> np.ndarray:

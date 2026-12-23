@@ -9,16 +9,30 @@ from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.ops import kernels_available
 
 MODEL_REPO = "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    gpu_ok = torch.cuda.is_available() and kernels_available()
-    for item in items:
-        if "gpu" in item.keywords and not gpu_ok:
+    """GPU tests skip on a machine without a CUDA GPU. With a GPU, a kernel library that does not load stops the run
+    with its error when GPU tests are selected (they would all skip, and the run would look green)."""
+    gpu = [item for item in items if "gpu" in item.keywords]
+    if not gpu:
+        return
+    if torch.cuda.is_available() and not kernels_available():
+        from seventy.ops import _lib
+
+        try:
+            _lib.lib()
+        except (_lib.KernelError, OSError) as e:
+            raise pytest.UsageError(f"{len(gpu)} GPU tests are selected and CUDA GPUs are visible, but the kernel "
+                                    f"library does not load: {e}") from e
+    if not torch.cuda.is_available():
+        for item in gpu:
             item.add_marker(pytest.mark.skip(reason="needs a CUDA GPU and the kernel library"))
 
 
@@ -99,6 +113,20 @@ def from_ranks(queue, procs, timeout: float):
                 raise
 
 
+def start_check_outcome(checks: dict, world: int, peer: bool) -> None:
+    """The result of a start check that failed (checks: rank -> "check: reason"): it fails on every rank or on none;
+    a skip only where these GPUs have no peer access (the kernels cannot run there; the engine uses NCCL); on GPUs
+    that report peer access (NVLink, or PCIe peer-to-peer) the failed check fails the test with its reason."""
+    if not checks:
+        return
+    assert len(checks) == world, checks
+    reason = checks[0][len("check: "):]
+    if not peer:
+        pytest.skip(f"these {world} GPUs have no peer access ({reason}); the engine uses NCCL here")
+    pytest.fail(f"the start check of the peer-to-peer all-reduce failed on every rank of {world} GPUs that report "
+                f"peer access: {reason}")
+
+
 def available_memory() -> int:
     """Bytes of host memory that the tests can still use: MemAvailable, or less under a cgroup memory limit (as in a
     container)."""
@@ -126,7 +154,7 @@ def _find_model() -> Path | None:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(MODEL_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
 
 
@@ -145,7 +173,7 @@ def moe_model_path() -> Path:
             from huggingface_hub import snapshot_download
 
             path = Path(snapshot_download(MOE_REPO, local_files_only=True))
-        except Exception:
+        except LocalEntryNotFoundError:
             path = None
     if path is None or not (path / "config.json").is_file():
         pytest.skip(f"MoE checkpoint not found (set SEVENTY_TEST_MOE_MODEL or download {MOE_REPO})")
@@ -167,7 +195,7 @@ def flash_next_path() -> Path:
             from huggingface_hub import snapshot_download
 
             path = Path(snapshot_download(FLASH_NEXT_REPO, local_files_only=True))
-        except Exception:
+        except LocalEntryNotFoundError:
             path = None
     if path is None or not (path / "config.json").is_file():
         pytest.skip(f"Flash-Next checkpoint not found (set SEVENTY_TEST_FLASH_NEXT or download {FLASH_NEXT_REPO})")
@@ -210,6 +238,22 @@ def loop_adapter_path() -> Path:
 
 
 MOE_LOOP_REPO = "SV212/Qwen3.6-35B-A3B-Looped"
+MOE_LOOP_MODEL_REPO = "nvidia/Qwen3.6-35B-A3B-NVFP4"
+
+
+@pytest.fixture(scope="session")
+def moe_loop_model_path() -> Path:
+    """The model of the 35B-A3B's loop adapter (Qwen3.6-35B-A3B): SEVENTY_TEST_MOE_LOOP_MODEL, else
+    MOE_LOOP_MODEL_REPO in the Hugging Face cache (complete)."""
+    path = os.environ.get("SEVENTY_TEST_MOE_LOOP_MODEL")
+    if path:
+        return Path(path)
+    try:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(MOE_LOOP_MODEL_REPO, local_files_only=True))
+    except LocalEntryNotFoundError:
+        pytest.skip(f"Qwen3.6-35B-A3B not found (set SEVENTY_TEST_MOE_LOOP_MODEL or download {MOE_LOOP_MODEL_REPO})")
 
 
 QWEN4_REPOS = ("Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B")
@@ -256,5 +300,18 @@ def drafter_path() -> Path:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(DRAFTER_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"drafter checkpoint not found (set SEVENTY_TEST_DRAFTER or download {DRAFTER_REPO})")
+
+
+def minicpm5_reference_module():
+    """transformers' MiniCPM5 modeling module. Fails (no skip) when transformers has none: the reference extra pins
+    transformers 5.25.0, the first release with it; an older transformers would skip every MiniCPM5 reference test."""
+    transformers = pytest.importorskip("transformers")
+    try:
+        import transformers.models.minicpm5_moe.modeling_minicpm5_moe as mod
+    except ImportError:
+        pytest.fail(f"transformers {transformers.__version__} has no MiniCPM5 model; install the reference extra "
+                    "(transformers 5.25.0)")
+    return mod
+

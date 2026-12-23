@@ -45,6 +45,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from .. import fallbacks
 from ..checkpoint import Checkpoint
 from ..ops import reference as R
 from ..parallel import MLP_ALIGN, SINGLE, Parallel
@@ -94,6 +95,28 @@ class DrafterConfig:
         return -(-(self.window + self.block) // 16) * 16
 
 
+
+WALK_CANDIDATES = 32
+"""Most candidates per draft position that the drafter walk kernels take (kernels.drafter_walk, dspark_walk)."""
+
+
+def walk_on_kernel(name: str, candidates: int, dtype, rank: int, step: int, most: int) -> bool:
+    """Whether a drafter's walk on a GPU takes its kernel: at most WALK_CANDIDATES candidates per position, FP16
+    factors of a rank that is a multiple of step up to most, and SEVENTY_DRAFTER_WALK not "torch". Else the walk takes
+    PyTorch operations, reported with the reason (seventy.fallbacks)."""
+    if os.environ.get("SEVENTY_DRAFTER_WALK") == "torch":
+        why = "SEVENTY_DRAFTER_WALK=torch"
+    elif candidates > WALK_CANDIDATES:
+        why = f"{candidates} candidates per draft position (the kernel takes up to {WALK_CANDIDATES})"
+    elif dtype != torch.float16:
+        why = f"factors in {dtype} (the kernel takes FP16)"
+    elif rank % step or rank > most:
+        why = f"factors of rank {rank} (the kernel takes multiples of {step} up to {most})"
+    else:
+        return True
+    fallbacks.report(f"the {name} drafter's walk with {why} uses PyTorch operations, which are slower")
+    return False
+
 @dataclass
 class Draft:
     """tokens [B, n]; probs, candidates [B, n, C] (the draft distribution over each draft's candidates); confidence
@@ -134,6 +157,9 @@ class DraftLayer:
 
 
 class Drafter:
+    method = "DFlash2"
+    """The drafter method that /info reports (draft_method)."""
+
     def __init__(self, path: str | Path, target, device, dtype=torch.float16, par: Parallel = SINGLE,
                  num_slots: int = 1):
         self.cfg = cfg = DrafterConfig.load(path)
@@ -416,8 +442,7 @@ class Drafter:
         """The selector walk for a batch, on the device. gumbel: [B, positions, top_k] noise (or None: greedy)."""
         b, n, kk = ids.shape
         hid = self._mm(h, self.sel_hidden).view(b, n, -1)
-        if (ids.is_cuda and kk <= 32 and self.pred.dtype == torch.float16 and self.pred.shape[1] % 32 == 0
-                and self.pred.shape[1] <= 1024 and os.environ.get("SEVENTY_DRAFTER_WALK") != "torch"):
+        if ids.is_cuda and walk_on_kernel("DFlash2", kk, self.pred.dtype, self.pred.shape[1], 32, 1024):
             from ..ops import kernels
 
             tokens, probs = kernels.drafter_walk(anchors.view(b), values, ids, hid, self.pred, self.succ, temps,
@@ -445,11 +470,14 @@ class Drafter:
     def propose(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temps: torch.Tensor,
                 gumbel: torch.Tensor | None) -> Draft:
         """block - 1 drafts of each sequence on the device (CUDA-graph safe): the block pass from the anchor at
-        position start, the candidates and the selector walk. gumbel: [B, block - 1, top_k] noise (or None)."""
+        position start, the candidates and the selector walk. gumbel: [B, block - 1, top_k] noise, a function of the
+        candidate ids [B, block - 1, top_k] that gives it (seventy.engine.noise.draft_noise), or None."""
         b, db = anchors.numel(), self.cfg.block
         h = self.hidden(anchors, starts, slots).view(b, db, -1)[:, 1:].reshape(b * (db - 1), -1)
         values, ids = self._candidates(h)
-        return self.walk(anchors, values.view(b, db - 1, -1), ids.view(b, db - 1, -1), h, temps, gumbel)
+        ids = ids.view(b, db - 1, -1)
+        noise = gumbel(ids) if callable(gumbel) else gumbel
+        return self.walk(anchors, values.view(b, db - 1, -1), ids, h, temps, noise)
 
     def draft(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temperatures: list[float],
               generators: list) -> Draft:

@@ -35,8 +35,8 @@
      --extra-index-url https://download.pytorch.org/whl/cu129
    ```
 
-   The tests that compare seventy with Hugging Face Transformers also need the `reference` extra. Without it, they
-   skip:
+   The tests that compare seventy with Hugging Face Transformers or mistral_common also need the `reference` extra.
+   Without it, they skip:
 
    ```
    CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv pip install -e ".[test,reference]"
@@ -152,11 +152,11 @@ These steps test a release wheel on a machine. The wheel and the tests must come
    the Python code of the source folder, not the code of the wheel.
 
 On 4 V100 GPUs with peer-to-peer access, no test fails. A test skips when its checkpoint is not in the Hugging Face
-cache (step 4 downloads only the 27B model). The MiniCPM5 reference tests skip with transformers 5.24.0, which has
-no MiniCPM5 model. Without peer-to-peer access between the GPUs, `tests/test_allreduce.py` and
-`tests/test_ar_nano_streams.py` skip: the engine does not use the custom all-reduce on these GPUs, and
-`tests/test_tensor_parallel_gpu.py` tests the NCCL all-reduce that it uses. With fewer than 2 GPUs, the tests
-for 2 or more GPUs skip.
+cache (step 4 downloads only the 27B model). The MiniCPM5 reference tests need transformers 5.25.0 (the
+`reference` extra), the first release with the MiniCPM5 model. Without peer-to-peer access between the GPUs,
+`tests/test_allreduce.py` and `tests/test_ar_nano_streams.py` skip: the engine does not use the custom all-reduce
+on these GPUs, and `tests/test_tensor_parallel_gpu.py` tests the NCCL all-reduce that it uses. With fewer than 2
+GPUs, the tests for 2 or more GPUs skip.
 
 Some tests need much free host memory, and skip with less: `tests/test_flash_next_reference.py` 70 GiB,
 `tests/test_model_reference.py` 50 GiB, `tests/test_moe_reference.py` 40 GiB, `tests/test_inkling2_reference.py`
@@ -226,6 +226,10 @@ and `libseventy_cpu_avx2.so`.
   `*_workspace` and `*_bytes` functions return a size in bytes.
 - Python loads the library with `ctypes` (`seventy/ops/_lib.py`). To test another build of the library, set
   `SEVENTY_KERNELS_LIB` to its path.
+- The loader refuses a library of another kernel ABI version. When the parameters of a C function change, raise
+  `SEVENTY_ABI_VERSION` (`csrc/seventy.h`) and `ABI_VERSION` (`seventy/ops/_lib.py`), then write the record of
+  `tests/test_kernel_abi.py` again: `python tests/test_kernel_abi.py`. The test fails on a changed function while
+  the version stays. New functions need no new version.
 - Each kernel has a test in `tests/` that compares it with a PyTorch reference: most references are in
   `seventy/ops/reference.py`, the others in the tests or in the modules (for example `seventy/engine/penalties.py`).
 - For profiling, build with line information: add `--config-settings=cmake.define.SEVENTY_LINEINFO=ON` to the
@@ -248,13 +252,14 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_VERIFY_SPLITD_CONTEXT` | a number of tokens | Verify attention on the split-D kernel from this many cached keys, whatever the rows per KV head |
 | `SEVENTY_VERIFY_ATTN` | `wmma` | Verify attention on the WMMA kernel |
 | `SEVENTY_HD_DECODE` | `block` | Attention for heads of 128 (MiniCPM5, dense Llama models) on INT8 caches: decode and verify steps on `decode_i8_hd_kernel` (not on the warp kernel up to 16 rows per KV head, or on the verify kernel above 32 rows) |
+| `SEVENTY_HD_VERIFY_FROM` | `T:keys,...` | Verify steps of T new tokens on heads of 128 (MiniCPM5) on INT8 caches: sequences with fewer cached keys than `keys` on per-token decode blocks, the others on the verify kernel (`inf`: per-token blocks at every context); replaces `attention_hd.VERIFY_FROM` |
 | `SEVENTY_HD_PREFILL` | `wmma` | Prefill attention for heads of 128 (MiniCPM5, dense Llama models) on the earlier WMMA kernel (64-token tiles, one block per tile and head) |
 | `SEVENTY_INKLING_PREFILL` | `group` | Inkling 2 global layers in prefill steps attend in groups of 21 tokens (not on the head-128 prefill kernel) |
 | `SEVENTY_VISION_ATTN` | `sdpa` | The vision towers of Mistral 5 Nano and Inkling 2 attend with PyTorch's SDPA (not the kernel of `csrc/dense_attention.cu`) |
 | `SEVENTY_VISION_FUSED` | `0` | The Inkling 2 vision tower runs its residual adds, LayerNorms and rotary embeddings as separate PyTorch operations (not on the kernels of `csrc/vit_fused.cu`) |
 | `SEVENTY_AR` | `home` | All-reduce and norm where the home rank of a row also takes the norm |
 | `SEVENTY_AR` | `flags` | All-reduce on the flag protocol |
-| `SEVENTY_CUSTOM_ALLREDUCE` | `0` | NCCL for all all-reduces (the engine does this itself when the GPUs have no peer-to-peer access, or when its start check finds that peer writes do not arrive) |
+| `SEVENTY_CUSTOM_ALLREDUCE` | `0` | NCCL for all all-reduces (the engine does this itself when the GPUs have no peer-to-peer access, or when its start check finds that peer writes do not arrive). The start check still runs: when it fails, NCCL also runs without peer-to-peer transfers |
 | `SEVENTY_GEMM_WK` | `0` | NVFP4 GEMM without the warp split over k |
 | `SEVENTY_MOE_WIDE` | `0` | NVFP4 and MXFP4 expert products of prefill plans (slots of 64 rows) on the kernel with one 32-column tile per warp (not two) |
 | `SEVENTY_GDN_SCAN` | `single` | Gated DeltaNet prefill state scan in one kernel |
@@ -272,13 +277,19 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_TOP_MERGE` | `0` | On several GPUs, the shards' top candidates of the output head merge in PyTorch steps and a second top-k (not one launch of `csrc/top_merge.cu`) |
 | `SEVENTY_AR_GATHER` | `0` | Small all-gathers on several GPUs (sampling statistics, top candidates) on NCCL (not the peer-to-peer all-gather of `csrc/allreduce.cu`) |
 | `SEVENTY_HEAD_ARGMAX` | `0` | The draft argmax of an NVFP4 draft head by an FP32 copy of its logits and top-k (not one launch of `csrc/argmax_rows.cu` on the FP16 logits) |
+| `SEVENTY_EXPERT_DISK_AHEAD` | `1` | With `--expert-disk`: decode steps also read the next layer's predicted experts (its router on this layer's input) into its host cache, in the same batch of reads (the same replies) |
+| `SEVENTY_EXPERT_DISK_DIRECT` | `0` | With `--expert-disk`: buffered reads that drop their pages after each read (not `O_DIRECT`) |
+| `SEVENTY_EXPERT_DISK_THREADS` | a number | With `--expert-disk`: reads in flight per GPU (default 8) |
 | `SEVENTY_EMBED_KERNEL` | `0` | Embedding rows of token ids by PyTorch indexing and mask steps (not one launch of `csrc/embed_rows.cu`) |
 | `SEVENTY_SPEC_BUCKETS` | `pow2` | Graphs of speculative steps only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 5 to 7 sequences replays the graph of 8) |
 | `SEVENTY_DECODE_BUCKETS` | `pow2` | Graphs of decode steps without a drafter only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 3 replays the graph of 4) |
 | `SEVENTY_MOE_ROWS` | `4` or `8` | Pairs per slot of the grouped MoE GEMM (default 2) |
 | `SEVENTY_MOE_COLS` | `4` or `8` | Output columns per warp of the grouped MoE GEMM (default 2) |
 | `SEVENTY_FP8_LINEAR` | `0` | FP8 and MXFP8 modules load as FP16 (not kept for the FP8 GEMM) |
-| `SEVENTY_MXFP8_ROWS` | `0` | MXFP8 modules load as FP16 (exact), not as FP8 with one scale per row |
+| `SEVENTY_MXFP8_ROWS` | `1` | MXFP8 modules load as FP8 with one scale per row (lossy), not with their scale per 32 values (the engine option `--mxfp8-rows`) |
+| `SEVENTY_FP8_EXPERTS` | `0` | FP8 routed experts (block FP8, FP8 with a scale per row) load as FP16 copies, not as FP8 for the FP8 expert kernel |
+| `SEVENTY_FP8_PREFILL` | `dequant` | Prompt steps of FP8 routed experts dequantize each picked expert to FP16 and multiply on cuBLAS (the bits of the FP16 copies), not on the FP8 expert kernel |
+| `SEVENTY_FP8_PREFILL_ROWS` | `32` | Prompt steps of FP8 routed experts on the FP8 expert kernel in slots of 32 pairs (default 16) |
 | `SEVENTY_SPEC_ROW_BUDGET` | a number of rows | Rows of a speculative step before each sequence verifies fewer drafts (default 32; `0`: every sequence verifies the whole drafter block) |
 | `SEVENTY_HC_SPLIT` | `0` | Hyper-connections without the sliced first product |
 | `SEVENTY_DENSE_WK_SPLIT` | `0` | Narrow FP16 GEMMs (fewer than 3200 columns, at most 64 rows) without the k split over blocks |
@@ -290,7 +301,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_SP_ROWS` | a number of rows | Prefill steps of Qwen4-Exp models (Flash-Next, Qwen4-35B-A3B) on several GPUs split the streams by rows from this many rows (default 256; `0`: off) |
 | `SEVENTY_NANO_GDP` | `0` | Mistral 5 Nano: the Gated DeltaProduct layers in PyTorch (not the kernels of `csrc/gdp.cu`) |
 | `SEVENTY_NANO_DSA` | `0` | Mistral 5 Nano: the sparse attention in PyTorch (not the kernels of `csrc/dsa.cu`) |
-| `SEVENTY_NANO_FP8` | `0` | Mistral 5 Nano: the FP8 block-32 projections and shared experts as FP16 dense weights (twice the memory) |
+| `SEVENTY_NANO_FP8` | `1` | Mistral 5 Nano: the BF16 masters of the FP8 projections and shared experts rounded to FP8 with block-32 scales, as Mistral's reference serves them (lossy, half the memory of these layers; the engine option `--nano-fp8`) |
 | `SEVENTY_NANO_SELECT_SPLIT` | `0` or a number of keys | Mistral 5 Nano on several GPUs: every GPU selects the sparse-attention keys of all prefill rows (default: from 4096 keys, each GPU selects for its share of the rows and an all-gather joins them) |
 | `SEVENTY_NANO_MOE_OVERLAP` | `0` | Mistral 5 Nano: the routed experts after the mixer (not on a side stream beside it) |
 | `SEVENTY_NANO_MOE_OVERLAP_PREFILL` | `0` | Mistral 5 Nano: in prefill steps, the routed experts after the mixer (not on a side stream beside it) |
@@ -311,9 +322,11 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_INKLING_DRAFT_WINDOW` | a number of tokens | Inkling 2: the positions that the global layer of the DSpark drafter reads (default 4096) |
 | `SEVENTY_MINICPM5_PACK_DENSE` | `0` | MiniCPM5: the dense FP16 weights of BF16 checkpoints on cuBLAS (not on the dense GEMM kernel) |
 | `SEVENTY_DSPARK_HEAD` | `fp16`, `fp8` or `nvfp4` | DSpark drafters: the copy of the output head that picks the candidates (default `fp8` with an FP8 drafter, else `fp16`) |
-| `SEVENTY_DSPARK_TOP_K` | a number | DSpark drafters: the target logits that feed the Markov head (default 32) |
+| `SEVENTY_DSPARK_TOP_K` | a number | DSpark drafters: the candidates of each draft (default 32): MiniCPM5, the target logits that feed the Markov head; Inkling 2, the top tokens of its draft distribution |
+| `SEVENTY_DSPARK_CANDIDATES` | `base` | Inkling 2: the DSpark drafter picks its candidates from the top tokens of the target logits before the Markov bias (not from the whole vocabulary after it, as Mistral's vLLM fork) |
 | `SEVENTY_SPEC_ADAPTIVE` | `0` | Drafters with confidences: every step verifies all rows |
 | `SEVENTY_SPEC_PLAIN` | `0` | Speculative decoding without plain steps: every step verifies drafts |
+| `SEVENTY_ROW_INVARIANT` | `1` | Plain steps, verify steps and other batches give the same tokens (`ROW_INVARIANT` in `seventy/ops/kernels.py`); slower |
 | `SEVENTY_SPEC_FULL_VOCAB` | `0` | Sampled rows of top_k 0 and requests with logprobs take the host verify path (not the whole-vocabulary graphs) |
 | `SEVENTY_SPEC_FULL_VOCAB_KERNELS` | `0` | Whole-vocabulary sampling in PyTorch steps (not the kernels of `csrc/vocab_sample.cu`) |
 
@@ -333,7 +346,8 @@ its first sweep. The docstring of `bench/report.py` gives the format.
 
 To measure a running server and write a results file (2K, 32K and 100K tokens of context with 1, 4 and 8 streams;
 four runs of each cell, with the four tasks and the fixed sampling seeds of the sweep, 1,024 tokens per request and the
-model's own sampling settings; about an hour on 4 GPUs):
+model's own sampling settings; about an hour on 4 GPUs). The sweep counts the tokens of each stream from the usage
+counts that the server sends in every stream chunk, and stops when a reply cannot be counted:
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.1 --key 27b \
@@ -341,8 +355,10 @@ model's own sampling settings; about an hour on 4 GPUs):
 ```
 
 To measure longer contexts too, give the context lengths. The sweep does not measure a cell whose streams do not fit
-in the KV cache, or a context length that does not fit in the server's context length. The results file lists them
-under `omitted`. The charts extend the context axis past 256K when a context is longer:
+in the KV cache or exceed the server's `--max-num-seqs`, or a context length that does not fit in the server's context
+length. The results file lists them under `omitted` with the reason, together with runs that have no total (streams
+that did not all run at the same time); the charts name them under the axis and the README tables show "not
+measured". The sweep then exits with code 3. The charts extend the context axis past 256K when a context is longer:
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --contexts 2000,32000,100000,128000,192000,256000 \
@@ -366,4 +382,11 @@ To make a page that shows each release over the release before it:
 
 ```
 python bench/report.py --html speed-sheet.html
+```
+
+To compare two sweeps of the same cells run by run (the speed ratio of each run, and whether the run made the same
+text; a run with other text also had other drafts accepted):
+
+```
+python bench/report.py --repeat bench/results/A.json bench/results/B.json
 ```

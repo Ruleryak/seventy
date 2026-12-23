@@ -125,11 +125,12 @@ def _read_cgroup_stat(stat_path: Path, key: str) -> int:
     return 0
 
 
-def _walk_cgroup_v2_memory(root: Path, rel: str) -> int | None:
+def _walk_cgroup_v2_memory(root: Path, rel: str, notes: list[str] | None = None) -> int | None:
     """Return the tightest remaining cgroup v2 memory headroom along rel..root, or None when unlimited.
 
     Subtracts memory.stat inactive_file from memory.current via limit - max(0, current - inactive_file) because
-    the kernel counts reclaimable file pages in memory.current and reclaims them before an OOM kill.
+    the kernel counts reclaimable file pages in memory.current and reclaims them before an OOM kill. A finite limit
+    whose memory.current cannot be read counts as wholly free (the limit stays an upper bound), with a line in notes.
     """
     best: int | None = None
     cur = root / rel if rel else root
@@ -140,8 +141,9 @@ def _walk_cgroup_v2_memory(root: Path, rel: str) -> int | None:
                 limit = int(raw_max)
                 try:
                     used = int((cur / "memory.current").read_text().strip())
-                except (OSError, ValueError):
+                except (OSError, ValueError) as e:
                     used = 0
+                    _note(notes, cur / "memory.current", e)
                 reclaimable = _read_cgroup_stat(cur / "memory.stat", "inactive_file")
                 avail = max(0, limit - max(0, used - reclaimable))
                 best = avail if best is None else min(best, avail)
@@ -153,11 +155,12 @@ def _walk_cgroup_v2_memory(root: Path, rel: str) -> int | None:
     return best
 
 
-def _walk_cgroup_v1_memory(mem_root: Path, rel: str) -> int | None:
+def _walk_cgroup_v1_memory(mem_root: Path, rel: str, notes: list[str] | None = None) -> int | None:
     """Return the tightest remaining cgroup v1 memory headroom along rel..mem_root, or None when unlimited.
 
     Subtracts memory.stat total_inactive_file from memory.usage_in_bytes via
     limit - max(0, current - total_inactive_file) to match kernel working-set / reclaimable page-cache semantics.
+    A finite limit whose usage cannot be read counts as wholly free, with a line in notes (as the v2 walk).
     """
     best: int | None = None
     cur = mem_root / rel if rel else mem_root
@@ -167,8 +170,9 @@ def _walk_cgroup_v1_memory(mem_root: Path, rel: str) -> int | None:
             if 0 <= limit < (1 << 60):
                 try:
                     used = int((cur / "memory.usage_in_bytes").read_text().strip())
-                except (OSError, ValueError):
+                except (OSError, ValueError) as e:
                     used = 0
+                    _note(notes, cur / "memory.usage_in_bytes", e)
                 reclaimable = _read_cgroup_stat(cur / "memory.stat", "total_inactive_file")
                 avail = max(0, limit - max(0, used - reclaimable))
                 best = avail if best is None else min(best, avail)
@@ -180,11 +184,18 @@ def _walk_cgroup_v1_memory(mem_root: Path, rel: str) -> int | None:
     return best
 
 
+def _note(notes: list[str] | None, f: Path, e: Exception) -> None:
+    """Add to notes that the memory in use of a cgroup with a limit (file f) cannot be read."""
+    if notes is not None:
+        notes.append(f"the memory in use of a cgroup with a memory limit cannot be read ({f}: {e}); the plan counts "
+                     f"that whole limit as free")
+
+
 def _cgroup_memory_available(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup",
-                             mountinfo: str | None = None) -> int | None:
+                             mountinfo: str | None = None, notes: list[str] | None = None) -> int | None:
     """Remaining host memory (bytes) allowed by this process's cgroup v2 or v1 memory limit, or None when unlimited.
     Resolves subtree mounts via mountinfo when present; if a finite limit is readable but current usage cannot be read,
-    usage defaults to 0 so the finite limit itself still acts as an upper bound."""
+    usage defaults to 0 so the finite limit itself still acts as an upper bound, and notes gets the reason."""
     root = Path(cgroup)
     v2_rel = ""
     v1_rel = ""
@@ -208,38 +219,42 @@ def _cgroup_memory_available(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = 
         for mpoint, mroot in v2_mounts:
             vis = _strip_mount_root(v2_rel, mroot)
             if vis is not None:
-                cand = _walk_cgroup_v2_memory(mpoint, vis)
+                cand = _walk_cgroup_v2_memory(mpoint, vis, notes)
                 if cand is not None:
                     best = cand if best is None else min(best, cand)
     else:
-        best = _walk_cgroup_v2_memory(root, v2_rel)
+        best = _walk_cgroup_v2_memory(root, v2_rel, notes)
     if best is not None:
         return best
     if v1_mounts:
         for mpoint, mroot in v1_mounts:
             vis = _strip_mount_root(v1_rel, mroot)
             if vis is not None:
-                cand = _walk_cgroup_v1_memory(mpoint, vis)
+                cand = _walk_cgroup_v1_memory(mpoint, vis, notes)
                 if cand is not None:
                     best = cand if best is None else min(best, cand)
         return best
-    return _walk_cgroup_v1_memory(root / "memory", v1_rel)
+    return _walk_cgroup_v1_memory(root / "memory", v1_rel, notes)
 
 
 def available_host_memory(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup",
                           meminfo: str = "/proc/meminfo",
-                          mountinfo: str | None = None) -> int | None:
+                          mountinfo: str | None = None, notes: list[str] | None = None) -> int | None:
     """Host memory available to this process in bytes: MemAvailable of /proc/meminfo, capped by any cgroup v2 or v1
     memory limit (as distributed.usable_cpus caps CPU threads to a cgroup quota). Returns None only when neither
-    /proc/meminfo nor a cgroup limit can be read; a measured zero returns 0."""
+    /proc/meminfo nor a cgroup limit can be read; a measured zero returns 0. notes: gets a line for each figure that
+    cannot be read (the plan shows them as warnings)."""
     host: int | None = None
     try:
         raw_meminfo = Path(meminfo).read_text(encoding="utf-8", errors="surrogateescape")
         fields = dict(row.split(":", 1) for row in raw_meminfo.splitlines() if ":" in row)
         host = max(0, int(fields["MemAvailable"].split()[0]) * 1024)
-    except (OSError, KeyError, ValueError):
-        pass
-    cg = _cgroup_memory_available(cgroup, proc_cgroup, mountinfo)
+    except (OSError, KeyError, ValueError) as e:
+        if notes is not None:
+            notes.append(f"MemAvailable of {meminfo} cannot be read ({type(e).__name__}: {e})")
+    cg = _cgroup_memory_available(cgroup, proc_cgroup, mountinfo, notes)
+    if host is None and cg is None and notes is not None:
+        notes.append("the free host memory is not known; the plan does not check host memory")
     if host is None:
         return cg
     if cg is None:
@@ -249,10 +264,18 @@ def available_host_memory(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/p
 
 def available_host_bytes(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup",
                          meminfo: str = "/proc/meminfo",
-                         mountinfo: str | None = None) -> int:
-    """Host memory available to this process in bytes (0 when unknown or exhausted)."""
-    avail = available_host_memory(cgroup, proc_cgroup, meminfo, mountinfo)
+                         mountinfo: str | None = None, notes: list[str] | None = None) -> int:
+    """Host memory available to this process in bytes (0 when unknown or exhausted; notes as for
+    available_host_memory)."""
+    avail = available_host_memory(cgroup, proc_cgroup, meminfo, mountinfo, notes)
     return 0 if avail is None else avail
+
+
+def default_host_cache(available: int, kept: int = 0) -> int:
+    """The default host tier of the prefix cache for all ranks together: HOST_CACHE_SHARE of the host memory that is
+    available once the engine keeps its tables and page-locked buffers (kept: their bytes, when available was read
+    before the engine took them; the engine reads it after loading, the panel's plan before the start)."""
+    return int(max(0, available - kept) * HOST_CACHE_SHARE)
 
 
 def host_tier(host_cache_gib: float | None, prefix_cache: bool, tp: int, per_block: int, per_slot: int,
@@ -265,7 +288,7 @@ def host_tier(host_cache_gib: float | None, prefix_cache: bool, tp: int, per_blo
     if host_cache_gib is not None:
         total = int(host_cache_gib * 2**30)
     else:
-        total = int(available_host_bytes() * HOST_CACHE_SHARE)
+        total = default_host_cache(available_host_bytes())
     per_rank = total // max(1, tp)
     slots = int(per_rank * HOST_SLOT_SHARE) // max(1, per_slot)
     if slots < 2:
@@ -408,11 +431,15 @@ EXP_BASES = ("qwen4", "flash-next")
 
 
 def drafter_base(path: str | Path) -> str | None:
-    """The first base_model of a drafter's model card (the front matter of its README.md), or None."""
+    """The first base_model of a drafter's model card (the front matter of its README.md), or None when it has no
+    card or the card names none. UnreadableFile when the card is there but cannot be read."""
+    card = Path(path) / "README.md"
     try:
-        lines = (Path(path) / "README.md").read_text(errors="replace").splitlines()
-    except OSError:
+        lines = card.read_text(errors="replace").splitlines()
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise UnreadableFile(f"{card} cannot be read ({e})") from e
     if not lines or lines[0].strip() != "---":
         return None
     for k, line in enumerate(lines[1:], 1):
@@ -458,9 +485,10 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
     if hidden is not None and int(hidden) != t.hidden_size:
         out.append(f"the drafter is for a model of hidden size {hidden}; this model's is {t.hidden_size}")
     try:
-        layers = _drafter_block(raw)[2]
+        _drafter_block(raw)
     except (KeyError, TypeError, ValueError):
-        return out + ["the drafter's config.json has no block size"]
+        out.append("the drafter's config.json has no block size")
+    layers = [int(i) for i in (raw.get("dflash_config") or raw).get("target_layer_ids") or []]
     from . import families
 
     own, top = families.of(cfg).drafter_layers(cfg)
@@ -599,7 +627,7 @@ def head_in_fp16(cfg: ModelConfig, path: str | Path, dense_q8: bool = False) -> 
 
         main = model_files(path)[0]
         if not main:
-            return True
+            raise UnreadableFile(f"{path} has no GGUF model file")
         h = header(main[0])
         if gguf_tables_on_gpu(h.metadata.get("general.architecture")):
             return True
@@ -667,6 +695,23 @@ def _gguf_tensors(path: Path) -> list[tuple[str, int, int]]:
     return out
 
 
+class UnreadableFile(ValueError):
+    """A model, drafter or adapter file that cannot be read: the plan, the folder check and the engine's checks name
+    the file instead of counting 0 bytes for it."""
+
+
+def shard_header(f: Path, reader=None):
+    """reader(path, size, mtime) of the safetensors file f (default _shard_sizes); UnreadableFile with the file and the
+    reason when the file is missing or its header cannot be read."""
+    import struct
+
+    try:
+        st = f.stat()
+        return (reader or _shard_sizes)(str(f), st.st_size, st.st_mtime_ns)
+    except (OSError, ValueError, KeyError, TypeError, struct.error) as e:
+        raise UnreadableFile(f"{f} cannot be read ({type(e).__name__}: {e})") from e
+
+
 def _tensor_bytes(path: str | Path, keep) -> int:
     """Bytes of the tensors whose names keep(name) accepts, from the headers of the checkpoint's files (GGUF files:
     _gguf_tensors)."""
@@ -674,12 +719,7 @@ def _tensor_bytes(path: str | Path, keep) -> int:
         return sum(size for name, _, size in _gguf_tensors(Path(path)) if keep(name))
     total = 0
     for f in _shard_files(Path(path)):
-        try:
-            st = f.stat()
-            sizes = _shard_sizes(str(f), st.st_size, st.st_mtime_ns)
-        except (OSError, ValueError):
-            continue
-        total += sum(b for name, b in sizes if keep(name))
+        total += sum(b for name, b in shard_header(f) if keep(name))
     return total
 
 
@@ -691,6 +731,8 @@ def _shard_meta(path: str, size: int, mtime: int) -> tuple[tuple[str, str, tuple
 
     with open(path, "rb") as fh:
         n = struct.unpack("<Q", fh.read(8))[0]
+        if n > size - 8:
+            raise ValueError(f"the header length {n} is beyond the end of the file ({size} bytes)")
         header = json.loads(fh.read(n))
     return tuple((name, m["dtype"], tuple(m["shape"]), m["data_offsets"][1] - m["data_offsets"][0])
                  for name, m in header.items() if name != "__metadata__")
@@ -702,7 +744,8 @@ def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...
 
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
-                        vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False) -> int:
+                        vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False,
+                        scaled: bool = False, vision_fp32: bool = False) -> int:
     """An estimate, before a first start, of the memory the engine keeps free on each GPU (the engine measures it
     when it starts: Engine._measure_reserve). Fitted to measured starts with a margin: the prompt step holds the
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
@@ -710,10 +753,10 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     step (12 bytes a value; Qwen4-Exp models also their hc_count residual streams in FP32, 3 copies) and, with
     DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
     buffers (Family.activation_bytes; gguf: a GGUF checkpoint), or the family's model of its largest layer when that
-    is more (Family.layer_peak_bytes); the vision tower holds
-    about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
-    for smaller patches; a Pixtral tower's largest image is max_image_size squared), and its q, k, v and attention
-    output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take the family's
+    is more (Family.layer_peak_bytes; scaled: GGUF experts with .scale factors, Family.gguf_scaled_experts); the
+    vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image; vision_fp32:
+    the FP32 tower of --vision-precision fp32, which adds Family.vision_fp32_activation), or the prompt step with
+    the embeddings of the image's tokens beside it when that is more; the CUDA graphs take the family's
     Family.graph_bytes (up to a quarter GiB); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
@@ -727,19 +770,17 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     from . import families
 
     prompt += families.of(cfg).activation_bytes(cfg, prefill_budget, tp, gguf)
-    prompt = max(prompt, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp))
+    prompt = max(prompt, families.of(cfg).layer_peak_bytes(cfg, prefill_budget, tp, dflash2, gguf, scaled))
     image = 0
     if vision and cfg.vision is not None:
-        v = cfg.vision
-        pixels = max_image_pixels or 16777216
-        if v.max_image_size:
-            pixels = min(pixels, v.max_image_size ** 2)
-        per_mp = 0.062 * 2**30 * v.hidden_size / 1152 * (16 / v.patch_size) ** 2
-        image = int(per_mp * pixels / 1e6 * (0.45 + 0.55 / tp))
-        image = max(image, prompt + pixels // (v.patch_size * v.spatial_merge_size) ** 2 * 2 * t.hidden_size)
+        pixels, tokens = families.of(cfg).largest_image(cfg, max_image_pixels)
+        image = families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp)
+        if vision_fp32:
+            image += families.of(cfg).vision_fp32_activation(cfg, pixels, tp)
+        image = max(image, prompt + tokens * 2 * t.hidden_size)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2) if graphs else 0
-    return activations + graph + max(512 << 20, activations // 10)
+    return activations + graph + max(RESERVE_MARGIN, activations // 10)
 
 
 def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
@@ -767,6 +808,35 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
     if is_gguf_folder(path):
         prefixes = ("model.visual.",)
     return _tensor_bytes(path, lambda name: name.startswith(prefixes))
+
+
+def vision_fp32_growth(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",), tp: int = 1,
+                       whole: tuple[str, ...] = ()) -> int:
+    """GPU bytes that the FP32 vision tower (--vision-precision fp32) holds beyond the count of checkpoint_bytes and
+    vision_bytes, for all tp GPUs together: it keeps 16-bit values as they are and the values of other types in FP32.
+    The tensors whose names start with one of whole (the family's vision_whole) are on every GPU, so they count tp
+    times; the others split over the GPUs. A GGUF projector file (counted at 2 bytes a value): 2 bytes more for each
+    value of another type (F32, Q8_0); 3.3 GB for ggml-org's Q8_0 projector of Mistral 5 Nano on one GPU.
+    Safetensors files (counted at their size): 4 bytes less the stored size for each value of a type below 4 bytes
+    that is not 16-bit; 0 for Mistral's BF16 checkpoint."""
+    from .config import is_gguf_folder
+
+    times = lambda name: tp if whole and name.startswith(whole) else 1
+    if is_gguf_folder(path):
+        from .gguf import header, vision_file
+
+        vision = vision_file(path)
+        if vision is None:
+            return 0
+        return sum(2 * math.prod(dims) * times(name) for name, dims, kind, _ in header(vision).tensors
+                   if kind not in ("F16", "BF16"))
+    total = 0
+    for f in _shard_files(Path(path)):
+        st = f.stat()
+        for name, dtype, shape, nbytes in _shard_meta(str(f), st.st_size, st.st_mtime_ns):
+            if name.startswith(prefixes) and dtype not in ("F16", "BF16", "F32"):
+                total += max(0, 4 * math.prod(shape) - nbytes) * times(name)
+    return total
 
 
 def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:
@@ -824,11 +894,7 @@ def loop_activation_bytes(cfg: ModelConfig, rows: int) -> int:
     from .model.loop import CHUNK_ROWS
 
     hidden = cfg.text.hidden_size
-    try:
-        st = Path(lp.adapter).stat()
-        sizes = _shard_sizes(str(lp.adapter), st.st_size, st.st_mtime_ns)
-    except (OSError, ValueError):
-        sizes = ()
+    sizes = shard_header(Path(lp.adapter))
     mixer_row = sum(b for name, b in sizes if name.endswith(".mixer.mix_a")) // hidden
     return rows * (hidden * 2 * 4 + mixer_row) + min(rows, CHUNK_ROWS) * hidden * 4 * 8
 
@@ -841,11 +907,7 @@ def loop_adapter_bytes(cfg: ModelConfig) -> int:
     lp = cfg.text.loop
     if lp is None:
         return 0
-    try:
-        st = Path(lp.adapter).stat()
-        sizes = _shard_sizes(str(lp.adapter), st.st_size, st.st_mtime_ns)
-    except (OSError, ValueError):
-        return 0
+    sizes = shard_header(Path(lp.adapter))
     if Path(lp.adapter).name == "adapter_model.safetensors":
         return sum(b for _, b in sizes) // 2
     total = 0
@@ -907,7 +969,7 @@ def host_logits_bytes(cfg: ModelConfig, max_num_seqs: int = 8, drafts: int = 0) 
 def draft_tokens(cfg: ModelConfig, draft_model: str | None, mtp_tokens: int | None = None) -> int:
     """Most drafts per stream of a verify step: for the MTP drafter (draft_model "mtp") mtp_tokens or the model's
     default (config.mtp_tokens_default); for a DFlash2 drafter its block less one, for a DSpark drafter its block
-    (drafter_config); 0 without a drafter or when its config cannot be read."""
+    (drafter_config); 0 without a drafter. UnreadableFile when its config cannot be read."""
     if not draft_model:
         return 0
     if draft_model == "mtp":
@@ -917,8 +979,8 @@ def draft_tokens(cfg: ModelConfig, draft_model: str | None, mtp_tokens: int | No
     try:
         raw = drafter_config(draft_model)
         _, block, _ = _drafter_block(raw)
-    except (OSError, ValueError, KeyError, TypeError):
-        return 0
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise UnreadableFile(f"the drafter {draft_model} cannot be read ({type(e).__name__}: {e})") from e
     return block - 1 if drafter_method(raw) == "DFlash2" else block
 
 
@@ -992,30 +1054,105 @@ def host_memory(path: str | Path | None, cfg: ModelConfig, experts: int, max_num
 
 
 def fp8_growth_of(sizes: dict[str, int]) -> int:
-    """fp8_growth from the bytes of each tensor (name: bytes)."""
+    """fp8_growth of the block-scaled FP8 weights that are not routed experts, from the bytes of each tensor (name:
+    bytes): FP16 copies, two bytes a value, without their scales (routed experts: fp8_expert_growth_of)."""
     suffix = "_scale_inv"
-    return sum(sizes.get(name[: -len(suffix)], 0) - b for name, b in sizes.items() if name.endswith(suffix))
+    return sum(sizes.get(name[: -len(suffix)], 0) - b for name, b in sizes.items()
+               if name.endswith(suffix) and not ROUTED_EXPERT.search(name))
 
 
-def mxfp8_stack_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
-    """Bytes that the GPUs hold beyond the files for stacked MXFP8 experts, from (dtype, shape, bytes) of each tensor
-    (name: tuple): an F8_E4M3 tensor of three dimensions with a U8 <name>_scale and no <name>_amax (the MXFP8 expert
-    layers of Inkling 2 Mini). The engine keeps these experts in FP16, at two bytes a value, and not their scales
-    (moe.Inkling2MoE)."""
-    out = 0
+def fp8_experts_stay() -> bool:
+    """Whether the loader keeps FP8 routed experts in FP8 (moe.FP8_EXPERTS: SEVENTY_FP8_EXPERTS is not 0)."""
+    return os.environ.get("SEVENTY_FP8_EXPERTS", "1") != "0"
+
+
+def fp8_expert_scale_bytes(shape: tuple[int, ...], scale_shape: tuple[int, ...], block: bool) -> int | None:
+    """GPU bytes of the scales of one FP8 routed expert module (weight [n, k]) as moe.Fp8Experts keeps them: block
+    FP8 (block: weight_scale_inv [n / bn, k / bk]) one FP32 scale per (32-row tile, 64-k step); FP8 with a scale per
+    row one FP32 factor per row of the 32-row tiles. None when the loader cannot keep the module in FP8
+    (moe.fp8_experts: k or the k blocks not a multiple of 64, row blocks not a multiple of 32)."""
+    n, k = shape
+    tiles = -(-n // 32)
+    if k % 64:
+        return None
+    if not block:
+        return tiles * 32 * 4
+    bn, bk = -(-n // scale_shape[0]), -(-k // scale_shape[1])
+    if bk % 64 or bn % 32:
+        return None
+    return tiles * (k // 64) * 4
+
+
+def fp8_expert_arrays_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> dict[str, int]:
+    """Bytes that the GPUs hold beyond the files for each FP8 routed expert tensor (name: growth), from (dtype, shape,
+    bytes) of each tensor: with fp8_experts_stay, the values as stored and the scales as moe.Fp8Experts keeps them
+    (fp8_expert_scale_bytes, less the stored scale); else, and for a module that cannot stay FP8, an FP16 copy (two
+    bytes a value) without the scale. The FP8 weights are the E4M3 tensors of two dimensions with a weight_scale_inv
+    (block FP8) or an F32 weight_scale (one per row or tensor)."""
+    stay = fp8_experts_stay()
+    out: dict[str, int] = {}
     for name, (dtype, shape, nbytes) in meta.items():
-        scale = meta.get(f"{name}_scale")
-        if dtype == "F8_E4M3" and len(shape) == 3 and scale and scale[0] == "U8" and f"{name}_amax" not in meta:
-            out += nbytes - scale[2]
+        if dtype != "F8_E4M3" or len(shape) != 2 or not name.endswith(".weight") or not ROUTED_EXPERT.search(name):
+            continue
+        base = name[: -len(".weight")]
+        block = meta.get(f"{base}.weight_scale_inv")
+        row = meta.get(f"{base}.weight_scale")
+        scale_name = f"{base}.weight_scale_inv" if block is not None else f"{base}.weight_scale"
+        scale = block if block is not None else row
+        if scale is None or (block is None and scale[0] != "F32"):
+            continue
+        gpu = fp8_expert_scale_bytes(shape, scale[1], block is not None) if stay else None
+        if gpu is None:
+            out[name] = nbytes
+            out[scale_name] = -scale[2]
+        else:
+            out[scale_name] = gpu - scale[2]
     return out
 
 
-def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+def fp8_expert_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """fp8_growth of the FP8 routed experts (fp8_expert_arrays_of summed)."""
+    return sum(fp8_expert_arrays_of(meta).values())
+
+
+def mxfp8_stack_arrays_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> dict[str, int]:
+    """Bytes that the GPUs hold beyond the files for each tensor of stacked MXFP8 experts (name: growth), from (dtype,
+    shape, bytes) of each tensor (name: tuple): an F8_E4M3 tensor of three dimensions with a U8 <name>_scale and no
+    <name>_amax (the MXFP8 expert layers of Inkling 2 Mini). The engine keeps these experts in FP16, at two bytes a
+    value, and not their scales (moe.Inkling2MoE)."""
+    out: dict[str, int] = {}
+    for name, (dtype, shape, nbytes) in meta.items():
+        scale = meta.get(f"{name}_scale")
+        if dtype == "F8_E4M3" and len(shape) == 3 and scale and scale[0] == "U8" and f"{name}_amax" not in meta:
+            out[name] = nbytes
+            out[f"{name}_scale"] = -scale[2]
+    return out
+
+
+def mxfp8_stack_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """mxfp8_stack_arrays_of summed."""
+    return sum(mxfp8_stack_arrays_of(meta).values())
+
+
+def routed_growth(path: str | Path) -> dict[str, int]:
+    """Bytes that the GPUs hold beyond the files for each routed expert tensor of a safetensors checkpoint (name:
+    growth; fp8_expert_arrays_of and mxfp8_stack_arrays_of): the part of fp8_growth that moves with the experts under
+    --expert-offload. Empty for a GGUF folder."""
+    meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
+    for f in _shard_files(Path(path)):
+        meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes in shard_header(f, _shard_meta)})
+    return {**fp8_expert_arrays_of(meta), **mxfp8_stack_arrays_of(meta)}
+
+
+def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]], fp8: bool | None = None) -> int:
     """Bytes that the GPUs hold beyond the files (negative: less) for the BF16 weights of Mistral's format that have an
     FP8 scale tensor (<name>.qscale_weight, FP32 per 32 values; Mistral 5 Nano's attention, indexer, shared experts,
     dense FFN layers and MTP projections), from (dtype, shape, bytes) of each tensor (name: tuple): the engine keeps
-    them in FP8 E4M3 with an exponent byte per 32 values and an FP32 factor per output row (latent_moe block_linear),
-    not in BF16 with the FP32 scales."""
+    the masters in FP16 (two bytes a value, as stored) without the FP32 scales; with fp8 (default: SEVENTY_NANO_FP8=1,
+    the option --nano-fp8) in FP8 E4M3 with an exponent byte per 32 values and an FP32 factor per output row
+    (latent_moe block_linear)."""
+    if fp8 is None:
+        fp8 = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
     out = 0
     suffix = ".qscale_weight"
     for name, (_, _, nbytes) in meta.items():
@@ -1025,7 +1162,7 @@ def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
         if weight is None or weight[0] != "BF16" or len(weight[1]) != 2:
             continue
         values = weight[2] // 2
-        out += values + values // 32 + 4 * weight[1][0] - weight[2] - nbytes
+        out += (values + values // 32 + 4 * weight[1][0] - weight[2] - nbytes) if fp8 else -nbytes
     return out
 
 
@@ -1046,7 +1183,8 @@ def expert_factor_bytes_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) ->
 def expert_pool(cfg: ModelConfig) -> int:
     """GPU slots per MoE layer and GPU for offloaded experts (the expert cache, seventy/model/moe.py), out of the GPU
     share of --expert-offload: SEVENTY_EXPERT_POOL, else the model's count in its family
-    (families.Family.model_expert_pool), the number that the engine's workers set (moe.EXPERT_POOL)."""
+    (families.Family.model_expert_pool: 16 for Mistral 5 Nano, Inkling 2, MiniCPM5 and the Qwen mixture-of-experts
+    models, else 8), the number that the engine's workers set (moe.EXPERT_POOL)."""
     if os.environ.get("SEVENTY_EXPERT_POOL"):
         return int(os.environ["SEVENTY_EXPERT_POOL"])
     from . import families
@@ -1054,29 +1192,150 @@ def expert_pool(cfg: ModelConfig) -> int:
     return families.of(cfg).model_expert_pool(cfg)
 
 
-def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | None = None) -> float:
+CPU_EXPERT_POOL = os.environ.get("SEVENTY_CPU_EXPERT_POOL", "all")
+"""GPU expert pool slots per MoE layer with --expert-compute cpu (SEVENTY_CPU_EXPERT_POOL; seventy/ops/expert_pool.py):
+"all" (the default: the whole GPU share of the experts), a number (taken from that share; the rest stay resident on
+the GPU with its own kernels), or "off" (no pool: the step of seventy 2.0.2)."""
+
+
+def cpu_expert_pool(gpu_share: int) -> int:
+    """The pool slots (CPU_EXPERT_POOL) of a MoE layer whose GPU share with --expert-compute cpu is gpu_share
+    experts. The CPU store holds the offloaded experts and those of the slots."""
+    if CPU_EXPERT_POOL == "off":
+        return 0
+    if CPU_EXPERT_POOL == "all":
+        return max(0, gpu_share)
+    return max(0, min(int(CPU_EXPERT_POOL), gpu_share))
+
+
+def gpu_path_slots(experts: int, hosted: int, pool: int, beside_cpu: bool = False) -> int:
+    """The GPU slots of the expert cache of a MoE layer on the GPU path (moe.MoE) with `hosted` of its `experts` (on
+    one GPU) in host memory and the model's expert_pool slots `pool`: taken from the experts that stay on the GPU, at
+    least one of them resident. beside_cpu: a layer that stays on the GPU path with --expert-compute cpu (its types are
+    not CPU_EXPERT_TYPES) keeps `pool` slots at any share, also with all its experts in host memory: the slots that its
+    GPU share does not hold take GPU memory of their own (gpu_path_growth). No slots without experts in host memory."""
+    if not hosted:
+        return 0
+    return max(0, min(pool, experts - 1 if beside_cpu else experts - hosted - 1))
+
+
+def gpu_path_growth(experts: int, hosted: int, pool: int, beside_cpu: bool = False) -> int:
+    """The experts' worth of GPU memory beyond the GPU share (experts - hosted) of a layer on the GPU path: the slots
+    of gpu_path_slots that the share does not hold (only beside_cpu)."""
+    return max(0, gpu_path_slots(experts, hosted, pool, beside_cpu) - (experts - hosted))
+
+
+def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | None = None,
+                      cpu: bool = False, beside_cpu: bool = False) -> float:
     """The share of a MoE model's routed experts in host memory with --expert-offload offload: the offloaded ones
-    and those that take turns in the GPU slots of the expert cache (pool slots, default expert_pool; 0 with
-    --expert-compute cpu, which has no slots)."""
+    and those that take turns in the GPU slots of the expert cache (pool slots, default expert_pool; beside_cpu: of a
+    layer on the GPU path with --expert-compute cpu, gpu_path_slots), or with --expert-compute cpu (cpu) those of the
+    GPU expert pool (cpu_expert_pool)."""
     t = cfg.text
     per_gpu = max(1, t.num_experts // tp) if t.is_moe else 1
     hosted = round(per_gpu * offload)
     if hosted == 0:
         return 0.0
-    pool = max(0, min(expert_pool(cfg) if pool is None else pool, per_gpu - hosted - 1))
-    return (hosted + pool) / per_gpu
+    if cpu:
+        return (hosted + cpu_expert_pool(per_gpu - hosted)) / per_gpu
+    pool = gpu_path_slots(per_gpu, hosted, expert_pool(cfg) if pool is None else pool, beside_cpu)
+    return min(per_gpu, hosted + pool) / per_gpu
 
 
 def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
-    """Whether --expert-offload works for a checkpoint: the NVFP4, MXFP4 (Mistral 5 Nano: repacked to NVFP4 on load)
-    or GGUF routed experts of a mixture-of-experts model of a family whose experts can stay in host memory
-    (families.Family.expert_offload; GGUF: with the exact products, not --gguf-int8)."""
+    """Whether --expert-offload works for a checkpoint: a mixture-of-experts model of a family whose experts can stay
+    in host memory (families.Family.expert_offload), with routed experts in any format that the loaders read: NVFP4,
+    MXFP4 (repacked to NVFP4), FP8 (kept FP8), BF16 and FP16, MXFP8 (FP16 on the GPU), and GGUF blocks for the exact
+    products or the int8 products (--gguf-int8), GGUF float types as FP16. path: the checkpoint (not read)."""
+    from . import families
+
+    return bool(cfg.text.is_moe and families.of(cfg).expert_offload)
+
+
+EXPERT_DISK_THREADS = int(os.environ.get("SEVENTY_EXPERT_DISK_THREADS", "8"))
+"""Reads in parallel of the expert disk tier per rank (model/expert_disk.py; a disk reads faster with several
+requests in flight), each with a read buffer of one expert array."""
+
+
+def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: float, compute: str | None = None
+                 ) -> str | None:
+    """Why --expert-disk share cannot run with this model and options (the end of a sentence after "--expert-disk"),
+    or None: a share from 0 to 1 of the experts that --expert-offload moves to host memory, of a GGUF build of a
+    family with the disk tier (families.Family.expert_disk), without --expert-compute cpu."""
     from . import families
     from .config import is_gguf_folder
 
-    if not cfg.text.is_moe or not families.of(cfg).expert_offload:
-        return False
-    return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
+    if share == 0:
+        return None
+    if not 0 < share <= 1:
+        return f"is a share of the offloaded experts from 0 to 1, not {share:g}"
+    if offload <= 0:
+        return "keeps in the model files a share of the experts that --expert-offload moves off the GPUs: give " \
+               "--expert-offload too"
+    family = families.of(cfg)
+    if not cfg.text.is_moe or not family.expert_disk:
+        return f"is not available for {family.title} models (Qwen and MiniCPM5 GGUF builds have it)"
+    if not is_gguf_folder(path):
+        return "reads the experts from GGUF files: give a GGUF build of the model"
+    if compute == "cpu":
+        return "does not work with --expert-compute cpu (the CPU computes the experts in host memory where they are)"
+    return None
+
+
+def expert_disk_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, share: float,
+                      pool: int | None = None, host: int | None = None) -> tuple[int, int, int]:
+    """(host memory, of it the pinned staging bank, bytes left in the model files) of the offloaded experts of all
+    ranks together with --expert-offload offload and --expert-disk share (model/expert_disk.py): each rank and layer
+    keeps off - round(off x share) of its off offloaded experts (expert_host_share) in its host cache, and one staging
+    bank per rank holds one layer's offloaded experts (the largest of each array over the layers, as
+    prefill_bank_bytes counts a bank), plus a read buffer per read thread. The rest stays in the model files: it takes
+    no more disk space. host: the bytes of all offloaded experts when the caller has them (default offload_split's).
+    share 0: (host, 0, 0)."""
+    if host is None:
+        _, host = offload_split(path, cfg, tp, offload, pool)
+    if share <= 0 or not host:
+        return host, 0, 0
+    hshare = expert_host_share(cfg, tp, offload, pool)
+    per_gpu = max(1, cfg.text.num_experts // tp)
+    off = round(per_gpu * hshare)
+    kept = (off - round(off * share)) / off if off else 0.0
+    largest: dict[str, int] = {}
+    for (_, array), nbytes in _bank_arrays(path, cfg).items():
+        largest[array] = max(largest.get(array, 0), nbytes)
+    staging = int(sum(largest.values()) * hshare)
+    reads = tp * EXPERT_DISK_THREADS * (max(largest.values(), default=0) // max(1, cfg.text.num_experts) + 8192)
+    cached = int(host * kept)
+    return cached + staging + reads, staging, host - cached
+
+
+def can_prefetch(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether --expert-prefetch works for a checkpoint: experts that can stay in host memory (can_offload) in MoE
+    layers of a family with the decode prefetch (families.Family.expert_prefetch)."""
+    from . import families
+
+    return can_offload(cfg, path) and families.of(cfg).expert_prefetch
+
+
+def can_rebalance(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether --expert-rebalance works for a checkpoint: NVFP4 routed experts (not GGUF) of a mixture-of-experts
+    model of a family with rebalanced prompt steps (families.Family.expert_rebalance)."""
+    from . import families
+    from .config import is_gguf_folder
+
+    return (cfg.text.is_moe and families.of(cfg).expert_rebalance and not is_gguf_folder(path)
+            and cfg.quant.method in ("nvfp4", "modelopt"))
+
+
+def replica_bytes(cfg: ModelConfig, tp: int, per_gpu: int) -> int:
+    """GPU bytes per GPU of the gate and up copies of --expert-rebalance per_gpu: per_gpu experts of each other GPU in
+    every layer, repacked NVFP4 (one byte per two values, one E4M3 scale per 16 values, one FP32 alpha per row of
+    the 32-row padded tiles)."""
+    t = cfg.text
+    if tp < 2 or not per_gpu or not t.is_moe:
+        return 0
+    rows, k = 2 * t.moe_intermediate_size, t.hidden_size
+    expert = rows * k // 2 + rows * k // 16 + 4 * (-(-rows // 32) * 32)
+    return per_gpu * (tp - 1) * expert * t.num_layers
 
 
 CPU_EXPERT_FLAGS = ("avx2", "bmi2", "fma", "f16c")
@@ -1101,12 +1360,32 @@ def cpu_has_expert_kernels() -> bool:
 
 def can_cpu_experts(cfg: ModelConfig, path: str | Path) -> bool:
     """Whether the CPU can compute the experts in host memory of a checkpoint in decode steps (--expert-compute cpu,
-    with --expert-offload above 0, on one GPU and a CPU with CPU_EXPERT_FLAGS): a GGUF build of a family that has it
-    (families.Family.cpu_experts). With a safetensors checkpoint the experts would be twice in host memory."""
+    with --expert-offload above 0, on any number of GPUs and a CPU with CPU_EXPERT_FLAGS): a model of a family that
+    has it (families.Family.cpu_experts_model) as a GGUF build, or as an NVFP4 or MXFP4 checkpoint (cpu_expert_quant:
+    the CPU reads the GPU's NVFP4 GEMM tiles, one host copy)."""
     from . import families
+
+    return can_offload(cfg, path) and families.of(cfg).cpu_experts_model(cfg) and cpu_expert_format(cfg, path)
+
+
+def cpu_expert_format(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether the experts of a checkpoint are in a format whose host copy the CPU reads (--expert-compute cpu): a
+    GGUF build, or a checkpoint of cpu_expert_quant."""
     from .config import is_gguf_folder
 
-    return can_offload(cfg, path) and families.of(cfg).cpu_experts and is_gguf_folder(path)
+    return is_gguf_folder(path) or cpu_expert_quant(cfg)
+
+
+def cpu_expert_quant(cfg: ModelConfig) -> bool:
+    """Whether the CPU computes the experts of a safetensors checkpoint with this quantization from the GPU's own
+    host copy: NVFP4 (compressed-tensors or ModelOpt), and MXFP4 (Mistral's checkpoint of Mistral 5 Nano), which the
+    loader repacks to NVFP4 GEMM tiles (with one scale per 32 values: cpu_experts NVFP4G32)."""
+    return cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
+
+
+CPU_EXPERT_MODELS = ("GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 "
+                     "checkpoints of the Qwen and Inkling 2 models, and Mistral's checkpoint of Mistral 5 Nano")
+"""The models whose experts in host memory the CPU computes (--expert-compute cpu; can_cpu_experts), for messages."""
 
 
 def cpu_expert_families() -> list[str]:
@@ -1116,19 +1395,22 @@ def cpu_expert_families() -> list[str]:
     return [f.display_name for f in families.families() if f.cpu_experts]
 
 
-CPU_EXPERT_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "MXFP4", "Q2_K",
-                    "Q3_K")
-"""The GGUF types of routed experts that --expert-compute cpu computes on the CPU: the types of the CPU expert kernels
-(csrc/cpu/cpu_experts.cpp) that the exact GPU kernels read as stored, so that prefill steps on the GPU read the CPU's
-copy in host memory. The GPU kernels read Q4_K, Q5_K and Q6_K as 32-row tiles and Q8_0, IQ4_NL and Q2_0 as planes
-(ops.kernels.GGUF_TILED, GGUF_PLANAR): a MoE layer with experts of these types stays on the GPU path."""
+CPU_EXPERT_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_NL", "IQ4_XS", "MXFP4",
+                    "NVFP4", "Q2_0", "Q2_K", "Q3_K", "Q4_K", "Q5_0", "Q5_K", "Q6_K", "Q8_0")
+"""The GGUF types of routed experts that --expert-compute cpu computes on the CPU: every type of the exact GPU kernels
+and NVFP4 (csrc/cpu/cpu_experts.cpp). The CPU reads the experts in the form that the GPU kernels read (Q4_K, Q5_K and
+Q6_K as 32-row tiles, Q8_0, IQ4_NL and Q2_0 as planes: ops.kernels.GGUF_TILED, GGUF_PLANAR; NVFP4 as GEMM tiles), so
+that prefill steps on the GPU read the CPU's copy in host memory."""
+GPU_FORM_TYPES = {"Q4_KT": "Q4_K", "Q5_KT": "Q5_K", "Q6_KT": "Q6_K", "Q8_0P": "Q8_0", "Q6_KP": "Q6_K",
+                  "IQ4_NLP": "IQ4_NL", "Q2_0P": "Q2_0", "NVFP4G": "NVFP4", "NVFP4G32": "NVFP4"}
+"""The GGUF type of each form in which the GPU kernels keep experts (tiles, planes, NVFP4 GEMM tiles)."""
 
 
 def cpu_expert_types_ok(*kinds: str) -> bool:
     """Whether --expert-compute cpu computes on the CPU a MoE layer whose routed experts have these GGUF types (for
-    example up and down): all of them in CPU_EXPERT_TYPES. The engine keeps the other layers on the GPU path, with
-    their expert_pool GPU slots."""
-    return bool(kinds) and all(k in CPU_EXPERT_TYPES for k in kinds)
+    example up and down; a GPU form of GPU_FORM_TYPES counts as its GGUF type): all of them in CPU_EXPERT_TYPES. The
+    engine keeps the other layers on the GPU path, with their expert_pool GPU slots."""
+    return bool(kinds) and all(GPU_FORM_TYPES.get(k, k) in CPU_EXPERT_TYPES for k in kinds)
 
 
 class CpuExpertLayers(NamedTuple):
@@ -1140,15 +1422,48 @@ class CpuExpertLayers(NamedTuple):
     """All GGUF block numbers with routed experts, without the MTP layer."""
     refused: tuple[str, ...]
     """The GGUF expert types (sorted) of the blocks that stay on the GPU path."""
+    pool: frozenset[int] = frozenset()
+    """The blocks of cpu with a GPU expert pool (families.Family.cpu_expert_pool, CPU_POOL_TYPES, CPU_EXPERT_POOL not
+    "off" or 0; with the model's config only). A layer whose GPU share is empty (--expert-offload 1) has no pool
+    slots either way."""
 
 
-def cpu_expert_layers(path: str | Path) -> CpuExpertLayers:
-    """The MoE layers of a GGUF folder whose routed experts the CPU computes with --expert-compute cpu, from the
-    headers of its model files (gguf.model_files): blk.N.*_exps tensors, without the MTP layer (blocks from block_count
-    less nextn_predict_layers, or MTP files). Empty for a folder without GGUF files."""
+CPU_POOL_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "MXFP4", "Q2_K", "Q3_K",
+                  "Q4_K", "Q5_K")
+"""The GGUF expert types whose form on the GPU the GPU expert pool reads (ops.expert_pool.POOL_TYPES: GGUF rows, and
+Q4_K and Q5_K as 32-row tiles; not the planes of ops.kernels.GGUF_PLANAR or the Q6_K tiles)."""
+
+
+def _routed_layers(path: str | Path) -> frozenset[int]:
+    """The layer numbers of a safetensors checkpoint's routed expert tensors (ROUTED_EXPERT, without the MTP
+    layer's), from the headers of its files."""
+    layers: set[int] = set()
+
+    def note(name: str) -> bool:
+        layer = LAYER_NUMBER.search(name)
+        if layer is not None and ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp."):
+            layers.add(int(layer.group(1)))
+        return False
+
+    _tensor_bytes(path, note)
+    return frozenset(layers)
+
+
+def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuExpertLayers:
+    """The MoE layers of a checkpoint whose routed experts the CPU computes with --expert-compute cpu. A GGUF folder:
+    from the headers of its model files (gguf.model_files), blk.N.*_exps weights, without the MTP layer (blocks from
+    block_count less nextn_predict_layers, or MTP files). An NVFP4 checkpoint (cfg's quantization nvfp4 or modelopt):
+    every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles) less the layers whose experts are in
+    another form (families.Family.gpu_path_expert_layers: Inkling 2 Mini's MXFP8 layers), and so for an MXFP4
+    checkpoint (cpu_expert_quant). Empty for other checkpoints."""
     from .config import is_gguf_folder
 
     if not is_gguf_folder(path):
+        if cfg is not None and cpu_expert_quant(cfg):
+            from . import families
+
+            layers = _routed_layers(path)
+            return CpuExpertLayers(layers - families.of(cfg).gpu_path_expert_layers(path), layers, ())
         return CpuExpertLayers(frozenset(), frozenset(), ())
     from .gguf import header, model_files
 
@@ -1163,13 +1478,19 @@ def cpu_expert_layers(path: str | Path) -> CpuExpertLayers:
     for f in files:
         for name, _, kind, _ in header(f).tensors:
             parts = name.split(".")
-            if parts[0] != "blk" or not parts[1].isdigit() or "_exps" not in parts[2]:
+            if parts[0] != "blk" or not parts[1].isdigit() or "_exps" not in parts[2] or parts[-1] != "weight":
                 continue
             if last is None or int(parts[1]) < last:
                 kinds.setdefault(int(parts[1]), set()).add(kind)
     cpu = frozenset(b for b, k in kinds.items() if cpu_expert_types_ok(*k))
     refused = sorted({k for b, ks in kinds.items() if b not in cpu for k in ks if k not in CPU_EXPERT_TYPES})
-    return CpuExpertLayers(cpu, frozenset(kinds), tuple(refused))
+    pool = frozenset()
+    if cfg is not None and cpu_expert_pool(1):
+        from . import families
+
+        if families.of(cfg).cpu_expert_pool:
+            pool = frozenset(b for b in cpu if all(k in CPU_POOL_TYPES for k in kinds[b]))
+    return CpuExpertLayers(cpu, frozenset(kinds), tuple(refused), pool)
 
 
 def cpu_experts_type_problem(path: str | Path) -> str | None:
@@ -1183,31 +1504,56 @@ def cpu_experts_type_problem(path: str | Path) -> str | None:
 
 
 def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, pool: int | None = None,
-                  cpu_layers: frozenset[int] = frozenset()) -> tuple[int, int]:
+                  cpu_layers: frozenset[int] = frozenset(),
+                  pool_layers: frozenset[int] = frozenset()) -> tuple[int, int]:
     """(bytes on the GPUs of all ranks together, bytes of experts in host memory) with --expert-offload offload: the
     GPUs keep the checkpoint less the offloaded share of the routed experts (round(experts per GPU x offload) of them,
     as moe.MoE and latent_moe.LatentMoE count them; GGUF rows padded as checkpoint_bytes counts them), plus the two
     prefill banks (prefill_bank_bytes) and the extra slots of layers that run more than once per token
     (loop_pool_bytes); host memory keeps the offloaded experts and copies of those that take turns in the GPU slots
     (expert_host_share with pool), with the rows of GGUF_PLANES padded as the GPU keeps them. cpu_layers: the layers
-    whose experts the CPU computes (--expert-compute cpu, cpu_expert_layers), which have no GPU slots. The routed
-    experts of the layers that keep them on the GPUs (families.Family.gpu_expert_layers) do not move. Tables that
-    always stay in host memory (host_table_bytes) are not counted."""
+    whose experts the CPU computes (--expert-compute cpu, cpu_expert_layers), which have no GPU slots; pool_layers:
+    those of them with a GPU expert pool (CpuExpertLayers.pool), whose host memory holds the experts of the pool too
+    (cpu_expert_pool). The routed experts of the layers that keep them on the GPUs (families.Family.gpu_expert_layers)
+    do not move. Tables that always stay in host memory (host_table_bytes) are not counted."""
     total = checkpoint_bytes(path)
     if offload <= 0 or not cfg.text.is_moe:
         return total, 0
     from . import families
 
     family = families.of(cfg)
-    routed = routed_expert_bytes(path, family.gpu_expert_layers(path))
-    on_cpu = routed_expert_bytes(path, family.gpu_expert_layers(path), cpu_layers) if cpu_layers else 0
-    grown = routed + sum(_bank_arrays(path, cfg, padding=True).values())
-    host = int((grown - on_cpu) * expert_host_share(cfg, tp, offload, pool)
-               + on_cpu * expert_host_share(cfg, tp, offload, 0))
+    kept = family.gpu_expert_layers(path)
+    routed = routed_expert_bytes(path, kept)
+    on_cpu = routed_expert_bytes(path, kept, cpu_layers) if cpu_layers else 0
+    on_pool = routed_expert_bytes(path, kept, pool_layers & cpu_layers) if pool_layers else 0
+    padding = sum(_bank_arrays(path, cfg, padding=True).values())
     banks = prefill_bank_bytes(path, cfg, tp, offload, pool, cpu_layers) if family.prefill_banks else 0
+    return offload_terms(cfg, tp, offload, total, routed, padding, banks,
+                         loop_pool_bytes(path, cfg, tp, offload, cpu_layers), pool, on_cpu, on_pool)
+
+
+def offload_terms(cfg: ModelConfig, tp: int, offload: float, total: int, routed: int, padding: int, banks: int,
+                  loop_pool: int, pool: int | None = None, on_cpu: int = 0, on_pool: int = 0) -> tuple[int, int]:
+    """offload_split from the sizes: total (checkpoint_bytes), routed (routed_expert_bytes of the experts that can
+    move), padding (the bytes that the GPU layout adds to their GGUF blocks: _bank_arrays with padding), banks
+    (prefill_bank_bytes, 0 for a family without prefill banks), loop_pool (loop_pool_bytes), on_cpu (the routed
+    bytes of the layers whose experts the CPU computes) and on_pool (those of them with a GPU expert pool, whose
+    host memory holds the experts of the pool too: cpu_expert_pool). The GPUs keep total less round(experts per GPU
+    x offload) of the experts of each GPU, and with CPU layers (on_cpu) the slots of the other layers that their GPU
+    share does not hold (gpu_path_growth); host memory keeps the share of expert_host_share. The rule of
+    offload_split and of the catalog rows (models.fit_tokens, with the catalog facts)."""
+    grown = routed + padding
+    beside = on_cpu > 0
+    host = int((grown - on_cpu) * expert_host_share(cfg, tp, offload, pool, beside_cpu=beside)
+               + (on_cpu - on_pool) * expert_host_share(cfg, tp, offload, 0)
+               + on_pool * expert_host_share(cfg, tp, offload, cpu=True))
     per_gpu = max(1, cfg.text.num_experts // tp)
-    moved = int(grown * round(per_gpu * offload) / per_gpu)
-    return total - moved + banks + loop_pool_bytes(path, cfg, tp, offload), host
+    hosted = round(per_gpu * offload)
+    moved = int(grown * hosted / per_gpu)
+    growth = gpu_path_growth(per_gpu, hosted, expert_pool(cfg) if pool is None else pool, beside)
+    if growth:
+        moved -= int((grown - on_cpu) * growth / per_gpu)
+    return total - moved + banks + loop_pool, host
 
 
 BANK_PLACEHOLDER = 16
@@ -1240,10 +1586,11 @@ def gguf_stack_bytes(kind: str, dims: tuple[int, ...]) -> int:
 def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> dict[tuple[int, str], int]:
     """{(layer, array): bytes} of the routed experts of the layers whose experts can move to host memory, as the host
     arrays of moe.PrefillStage hold them for all experts: an NVFP4 projection has its 4-bit values (32 of 36 bytes of
-    a GGUF NVFP4 block) and its scales, another GGUF projection its blocks as the GPU keeps them (gguf_stack_bytes)
+    a GGUF NVFP4 block) and its scales, another GGUF projection its blocks as the GPU keeps them (gguf_gpu_stack_bytes)
     and BANK_PLACEHOLDER bytes per expert. The names of a safetensors checkpoint give the arrays (experts.E. of
-    per-expert tensors summed). Not the MTP layer, not the layers of families.Family.gpu_expert_layers. padding: only
-    the bytes that the GPU layout adds to the stored GGUF blocks (gguf_stack_bytes less the stored size)."""
+    per-expert tensors summed), with the bytes that the GPU keeps (routed_growth: FP8 scales as the FP8 kernel reads
+    them, MXFP8 stacks in FP16). Not the MTP layer, not the layers of families.Family.gpu_expert_layers. padding: only
+    the bytes that the GPU layout adds to the stored ones (negative: fewer)."""
     from . import families
     from .config import is_gguf_folder
 
@@ -1260,20 +1607,14 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
 
         tensors = [t for f in model_files(path)[0] for t in header(f).tensors]
         return gguf_bank_arrays(tensors, cfg, kept, padding)
-    if padding:
-        return out
+    growth = routed_growth(path)
     for f in _shard_files(Path(path)):
-        try:
-            st = f.stat()
-            sizes = _shard_sizes(str(f), st.st_size, st.st_mtime_ns)
-        except (OSError, ValueError):
-            continue
-        for name, nbytes in sizes:
+        for name, nbytes in shard_header(f):
             layer = LAYER_NUMBER.search(name)
             if layer is None or name.startswith("mtp.") or ROUTED_EXPERT.search(name) is None:
                 continue
             array = EXPERT_INDEX.sub(r"\1experts.", name[layer.end():])
-            add(int(layer.group(1)), array, nbytes)
+            add(int(layer.group(1)), array, growth.get(name, 0) + (0 if padding else nbytes))
     return out
 
 
@@ -1293,14 +1634,22 @@ def gguf_bank_arrays(tensors, cfg: ModelConfig, kept: frozenset[int] = frozenset
             continue
         layer = int(parts[1])
         if padding:
-            add(layer, parts[2], gguf_stack_bytes(kind, dims) - nbytes if kind != "NVFP4" else 0)
+            add(layer, parts[2], gguf_gpu_stack_bytes(kind, dims) - nbytes if kind != "NVFP4" else 0)
         elif kind == "NVFP4":
             add(layer, parts[2], nbytes * 32 // 36)
             add(layer, parts[2] + ".scales", nbytes - nbytes * 32 // 36)
         else:
-            add(layer, parts[2], gguf_stack_bytes(kind, dims))
+            add(layer, parts[2], gguf_gpu_stack_bytes(kind, dims))
             add(layer, parts[2] + ".placeholder", BANK_PLACEHOLDER * cfg.text.num_experts)
     return out
+
+
+def gguf_gpu_stack_bytes(kind: str, dims: tuple[int, ...]) -> int:
+    """Bytes on the GPU of a GGUF tensor of routed experts (gguf_stack_bytes), with a float type (gguf.FLOAT_TYPES) at
+    two bytes a value: the loaders keep float experts as FP16 values."""
+    from .gguf import FLOAT_TYPES
+
+    return 2 * math.prod(dims) if kind in FLOAT_TYPES else gguf_stack_bytes(kind, dims)
 
 
 def bank_arrays(path: str | Path, cfg: ModelConfig) -> dict[str, dict[str, int]]:
@@ -1316,9 +1665,11 @@ def prefill_bank_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: flo
     """Bytes on the GPUs of all ranks together of the two banks of moe.PrefillStage with --expert-offload offload:
     each bank has an array for each host array of a layer, as large as the largest of that array over the layers
     whose experts move (_bank_arrays), each layer with its share of experts in host memory (expert_host_share with
-    pool slots; none in cpu_layers, the layers whose experts the CPU computes). Each of those layers also has four
-    pointer tables per bank (8 bytes per expert of the rank). The allocator gives each array blocks of 512 bytes."""
-    shares = {False: expert_host_share(cfg, tp, offload, pool), True: expert_host_share(cfg, tp, offload, 0)}
+    pool slots, gpu_path_slots beside cpu_layers; none in cpu_layers, the layers whose experts the CPU computes).
+    Each of those layers also has four pointer tables per bank (8 bytes per expert of the rank). The allocator gives
+    each array blocks of 512 bytes."""
+    shares = {False: expert_host_share(cfg, tp, offload, pool, beside_cpu=bool(cpu_layers)),
+              True: expert_host_share(cfg, tp, offload, 0)}
     largest: dict[str, float] = {}
     layers = set()
     for (layer, array), nbytes in _bank_arrays(path, cfg).items():
@@ -1358,15 +1709,16 @@ def catalog_bank_bytes(arrays: dict[str, int], cfg: ModelConfig, tp: int, offloa
     return _banks_of({a: b * share for a, b in arrays.items()}, cfg.text.num_layers, cfg, tp)
 
 
-def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int) -> int:
+def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int, beside_cpu: bool = False) -> int:
     """GPU slots beyond expert_pool of a MoE layer that runs `visits` times per token, on one GPU with
     experts_per_gpu experts (moe.Inkling2MoE: expert_pool slots for each run, at most half of the offloaded experts,
     so that the layer keeps at least half of the GPU memory that its offload frees). pool: the model's expert_pool
-    slots (no default: a default would differ from the engine's number for some families)."""
+    slots (no default: a default would differ from the engine's number for some families); beside_cpu: a layer on
+    the GPU path with --expert-compute cpu (gpu_path_slots)."""
     hosted = round(experts_per_gpu * offload)
     if hosted == 0 or visits < 2:
         return 0
-    pool = max(0, min(pool, experts_per_gpu - hosted - 1))
+    pool = gpu_path_slots(experts_per_gpu, hosted, pool, beside_cpu)
     return min(pool * (visits - 1), hosted // 2)
 
 
@@ -1383,10 +1735,12 @@ def loop_pool_share(cfg: ModelConfig, tp: int, offload: float) -> float:
     return slots * tp / (cfg.text.num_experts * max(1, cfg.text.num_layers))
 
 
-def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -> int:
+def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
+                    cpu_layers: frozenset[int] = frozenset()) -> int:
     """Bytes on the GPUs of all ranks together of the extra expert slots (extra_pool_slots) of the MoE layers that run
     more than once per token (Family.expert_visits), from the size of their routed experts in the checkpoint. Layers
-    whose experts stay on the GPUs (Family.gpu_expert_layers) have no slots."""
+    whose experts stay on the GPUs (Family.gpu_expert_layers) have no slots. cpu_layers: the layers whose experts the
+    CPU computes (--expert-compute cpu); the others then have the slots of gpu_path_slots (beside_cpu)."""
     from . import families
 
     family = families.of(cfg)
@@ -1396,9 +1750,10 @@ def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float)
     kept = family.gpu_expert_layers(path)
     per_gpu = max(1, cfg.text.num_experts // tp)
     total = 0
-    for runs in sorted(set(visits.values())):
-        layers = {i for i, v in visits.items() if v == runs and i not in kept}
-        slots = extra_pool_slots(per_gpu, offload, runs, expert_pool(cfg))
+    beside = {i: bool(cpu_layers) and i not in cpu_layers for i in visits}
+    for runs, gpu_path in sorted({(v, beside[i]) for i, v in visits.items()}):
+        layers = {i for i, v in visits.items() if v == runs and beside[i] == gpu_path and i not in kept}
+        slots = extra_pool_slots(per_gpu, offload, runs, expert_pool(cfg), gpu_path)
         if not slots:
             continue
 
@@ -1411,14 +1766,16 @@ def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float)
     return total
 
 
-PROBE_VERSION = 2
-"""The format of seventy.probe's measurement; the panel measures again when its stored one has another version."""
+PROBE_VERSION = 3
+"""The format of seventy.probe's measurement; the panel measures again when its stored one has another version (3:
+FP8 routed experts measured in FP8, and the experts of every format counted as movable)."""
 
 
 def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: bool = False,
-                  mtp_experts: str = "model", banks: bool = True, *, pool: int,
-                  visits: dict[int, int] | None = None,
-                  cpu_layers: frozenset[int] = frozenset()) -> tuple[int, int]:
+                  mtp_experts: str = "model", banks: bool = True,
+                  visits: dict[int, int] | None = None, *, pool: int,
+                  cpu_layers: frozenset[int] = frozenset(),
+                  pool_layers: frozenset[int] = frozenset()) -> tuple[int, int]:
     """(bytes of the weights on the GPU of rank 0, bytes of experts in host memory on all ranks) from a measurement
     of seventy.probe, with --expert-offload offload: each MoE layer keeps on the GPU the experts that are not
     offloaded (resident ones and expert_pool slots, moe.MoE), the FP32 row factors of all its experts (alpha), and
@@ -1431,11 +1788,17 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     its kind. banks: the family keeps the prefill banks (families.Family.prefill_banks). visits: the layers that run
     more than once per token and their runs (Family.expert_visits), with their extra expert slots on the GPU
     (extra_pool_slots). pool: the model's expert_pool slots (memory.expert_pool(cfg); no default). cpu_layers: the
-    layers whose experts the CPU computes (--expert-compute cpu, cpu_expert_layers), which have no slots."""
+    layers whose experts the CPU computes (--expert-compute cpu, cpu_expert_layers), without slots, beside which the
+    other layers have the slots of gpu_path_slots (beside_cpu: also those beyond their GPU share, on the GPU);
+    pool_layers: those of them with a GPU expert pool (CpuExpertLayers.pool), with its slots (cpu_expert_pool) in host
+    memory too."""
     n = probe.get("experts_per_rank") or 0
     hosted = round(n * offload) if n else 0
     pool_slots = pool
-    pool = max(0, min(pool_slots, n - hosted - 1)) if hosted else 0
+    beside = bool(cpu_layers)
+    pool = gpu_path_slots(n, hosted, pool_slots, beside)
+    growth = gpu_path_growth(n, hosted, pool_slots, beside)
+    cpu_pool = cpu_expert_pool(n - hosted) if hosted else 0
     drafter = (probe.get("mtp_q2_0") or probe["mtp"]) if mtp_experts == "q2_0" else probe["mtp"]
     gpu = probe["base"] + (probe["vision"] if vision else 0) + (drafter if mtp else 0)
     bank = host = 0
@@ -1445,15 +1808,18 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
         e = probe["expert_scale"][i] if "expert_scale" in probe else 1.0
         o = probe["other_scale"][i] if "other_scale" in probe else 1.0
         per = (stack - alpha) * e / n if n else 0.0
-        extra = extra_pool_slots(n, offload, (visits or {}).get(i, 1), pool_slots) if n else 0
-        gpu += int((probe["layer"][kind] - stack) * o + stack * e - per * (hosted - extra))
-        slots = 0 if i in cpu_layers else pool
-        host += int(per * (hosted + slots))
-        bank = max(bank, int(per * (hosted + slots)))
+        on_path = i not in cpu_layers
+        extra = extra_pool_slots(n, offload, (visits or {}).get(i, 1), pool_slots, beside and on_path) if n else 0
+        gpu += int((probe["layer"][kind] - stack) * o + stack * e
+                   - per * (hosted - extra - (growth if on_path else 0)))
+        slots = cpu_pool if i in pool_layers else 0 if i in cpu_layers else pool
+        host += int(per * min(n, hosted + slots))
+        bank = max(bank, int(per * min(n, hosted + slots)))
     if probe.get("bank_arrays") and hosted:
         largest: dict[str, float] = {}
         for layer, arrays in probe["bank_arrays"].items():
-            off = hosted + (0 if int(layer) in cpu_layers else pool)
+            off = min(n, hosted + (cpu_pool if int(layer) in pool_layers else 0 if int(layer) in cpu_layers
+                                   else pool))
             for array, nbytes in arrays.items():
                 largest[array] = max(largest.get(array, 0.0), nbytes * off / (n * probe["tp"]))
         bank = max(bank, int(sum(largest.values())))
@@ -1465,22 +1831,6 @@ LAYER_NUMBER = re.compile(r"(?:^|\.)(?:layers|blk)\.(\d+)\.")
 ROUTED_EXPERT = re.compile(r"\.mlp\.experts\.|(^|\.)experts\.\d+\.")
 """The names of routed expert tensors: *.mlp.experts.* (Hugging Face checkpoints, GGUF folders), and
 layers.N.experts.E.* (Mistral's format; not shared_experts)."""
-
-
-def gguf_float_expert_layers(path: str | Path) -> frozenset[int]:
-    """The layers (GGUF block numbers) of a GGUF folder's model files with a routed expert tensor
-    (blk.N.*_exps.weight) of a float type (gguf.FLOAT_TYPES), from the file headers. The loaders keep these experts
-    as FP16 values on the GPUs, also with --expert-offload (moe.MoE, latent_moe.LatentMoE, moe.Inkling2MoE)."""
-    from .gguf import FLOAT_TYPES, header, model_files
-
-    out = set()
-    for f in model_files(path)[0]:
-        for name, _, kind, _ in header(f).tensors:
-            parts = name.split(".")
-            if (len(parts) == 4 and parts[0] == "blk" and parts[1].isdigit() and parts[2].endswith("_exps")
-                    and parts[3] == "weight" and kind in FLOAT_TYPES):
-                out.add(int(parts[1]))
-    return frozenset(out)
 
 
 def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset(),
@@ -1512,6 +1862,14 @@ def gguf_tables_on_gpu(arch: str | None) -> bool:
     return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
 
 
+def gguf_float_layers_whole(arch: str | None) -> bool:
+    """Whether the family of a GGUF architecture loads a MoE layer with a float-type expert tensor all in FP16
+    (families.Family.gguf_float_layers_whole)."""
+    from . import families
+
+    return any(arch in f.gguf_architectures and f.gguf_float_layers_whole for f in families.families())
+
+
 def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
     """The name parts of GGUF tensors that the family of a GGUF architecture keeps in FP16 on the GPUs whatever their
     type (families.Family.gguf_fp16_names)."""
@@ -1520,15 +1878,14 @@ def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
     return next((f.gguf_fp16_names for f in families.families() if arch in f.gguf_architectures), ())
 
 
-MXFP4_GPU_GROWTH = 1.0223
-"""GPU bytes of GGUF MXFP4 routed experts per stored byte (the engine's MXFP4 expert layout, latent_moe): the 1-GPU
-probes of Mistral 5 Nano's ggml-org MXFP4 build measured 53.70 GB for the model without its vision tower, where the
-file's blocks with the latent projections in FP16 (Family.gguf_fp16_names) and the routers' second copy
-(Family.weight_growth) are 52.63 GB, of which 47.92 GB experts. The rest (1.07 GB) holds the experts' FP32 row factors
-(0.28 GB in the official checkpoint's layout)."""
+MXFP4_ROW_FACTOR = 4
+"""GPU bytes per expert row of GGUF MXFP4 routed experts beyond the stored blocks: the engine repacks the blocks to
+NVFP4 stacks of the same size (4-bit codes, one E4M3 scale byte per 32 values: latent_moe.SCALE_GROUP) and keeps an FP32
+factor per row (latent_moe.load_mxfp4_experts: alpha), for every expert, also with --expert-offload."""
 
 
-def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = ()) -> tuple[int, int]:
+def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = (),
+                   float_layers_whole: bool = False) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts in their
     blocks with the rows of GGUF_PLANES padded (gguf_stack_bytes), or in FP16 when their type is a float type
     (gguf.FLOAT_TYPES: the loaders keep them as FP16 values), the output head and the block-quantized
@@ -1536,12 +1893,16 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
     1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
-    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs."""
+    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs.
+    float_layers_whole (gguf_float_layers_whole): all routed experts of a layer with a float-type expert tensor are
+    FP16, also those of a block type."""
     from .gguf import BLOCKS, FLOAT_TYPES
 
     gpu = host = 0
     names = set()
     tables = ("token_embd.weight", "output.weight")
+    layer = lambda name: name.split(".")[1] if name.startswith("blk.") else None
+    whole = {layer(n) for n, _, k in tensors if "_exps" in n and k in FLOAT_TYPES} if float_layers_whole else set()
     for name, dims, kind in tensors:
         names.add(name)
         values = 1
@@ -1552,12 +1913,13 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
             rank -= 1
         per, size = BLOCKS.get(kind, (1, 2))
         stored = values // per * size
-        if (fp16_tables and name in tables) or any(part in name for part in fp16_names):
+        if (fp16_tables and name in tables) or any(part in name for part in fp16_names) or (
+                "_exps" in name and layer(name) in whole):
             gpu += 2 * values
         elif name.startswith("per_layer_token_embd") or _host_embedding(name, dims, kind):
             host += stored
         elif "_exps" in name and kind == "MXFP4":
-            gpu += int(stored * MXFP4_GPU_GROWTH)
+            gpu += stored + MXFP4_ROW_FACTOR * math.prod(dims[1:rank])
         elif name.endswith("_exps.weight") and kind in FLOAT_TYPES:
             gpu += 2 * values
         elif "_exps" in name:
@@ -1576,20 +1938,18 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
 
 def fp8_growth(path: str | Path, keep=None) -> int:
     """Bytes that the GPUs hold beyond the files for the formats that the engine keeps in another size: the
-    block-scaled FP8 weights of a checkpoint (the weights with a weight_scale_inv tensor) and its stacked MXFP8 experts
-    (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their scales; the BF16 weights with
-    FP8 scales of Mistral's format, which it keeps in FP8 (qscale_growth_of, negative); and the FP32 row factors of
-    NVFP4 and MXFP4 routed experts (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
+    block-scaled FP8 weights of a checkpoint other than routed experts (the weights with a weight_scale_inv tensor)
+    and its stacked MXFP8 experts (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their
+    scales; FP8 routed experts with their scales as the FP8 kernel reads them (fp8_expert_growth_of); the BF16 weights
+    with FP8 scales of Mistral's format, which it keeps in FP16 without the scales, or in FP8 with --nano-fp8
+    (qscale_growth_of, negative); and the FP32 row factors of NVFP4 and MXFP4 routed experts
+    (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
     meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for f in _shard_files(Path(path)):
-        try:
-            st = f.stat()
-            meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes
-                         in _shard_meta(str(f), st.st_size, st.st_mtime_ns) if keep is None or keep(name)})
-        except (OSError, ValueError, KeyError):
-            continue
-    return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
-            + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
+        meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes in shard_header(f, _shard_meta)
+                     if keep is None or keep(name)})
+    return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + fp8_expert_growth_of(meta)
+            + mxfp8_stack_growth_of(meta) + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
 
 
 def _gguf_values(path: Path) -> int:
@@ -1624,9 +1984,29 @@ def checkpoint_bytes(path: str | Path) -> int:
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
         arch = header(main[0]).metadata.get("general.architecture") if main else None
         tower = sum(2 * math.prod(dims) for _, dims, _, _ in header(vision).tensors) if vision else 0
-        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch))[0] + tower
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch),
+                              gguf_float_layers_whole(arch))[0] + tower
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
+
+
+def counted_bytes(path: str | Path, keep) -> int:
+    """The bytes that checkpoint_bytes counts for the tensors whose names keep(name) accepts (safetensors names;
+    GGUF names, of the model files and of the vision projector file): the files' bytes with their format terms
+    (fp8_growth), or gguf_gpu_bytes of a GGUF folder (a vision projector at two bytes a value). Used for the tensors
+    that a family's loader keeps whole on every GPU (Family.weight_growth)."""
+    files = _shard_files(Path(path))
+    if not files and any(Path(path).glob("*.gguf")):
+        from .gguf import header, model_files, vision_file
+
+        main, _ = model_files(path)
+        vision = vision_file(path)
+        tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors if keep(n)]
+        arch = header(main[0]).metadata.get("general.architecture") if main else None
+        tower = sum(2 * math.prod(dims) for n, dims, _, _ in header(vision).tensors if keep(n)) if vision else 0
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch),
+                              gguf_float_layers_whole(arch))[0] + tower
+    return _tensor_bytes(path, keep) + fp8_growth(path, keep)
 
 
 def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
@@ -1640,28 +2020,103 @@ def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
     return (v1 - v0) * t.hidden_size * 2
 
 
-def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | None = None, mtp: bool = False) -> int:
+def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | None = None, mtp: bool = False,
+                    routed: int | None = None) -> int:
     """GPU bytes of the weights on each of tp GPUs: total (the bytes of all GPUs together that the files give, as
     checkpoint_bytes and offload_split count them) split over the GPUs, the head copy of tied embeddings
     (tied_head_bytes) and what the family's loader keeps beyond that on every GPU (Family.weight_growth: second
     copies, parts that every GPU holds in full; path: the model folder, None for the catalog; mtp: with the MTP
-    drafter). The rule of the engine's weights check, of the panel's first plan and of its catalog rows."""
+    drafter; routed: without path, the bytes of the routed experts, Family.weight_growth). The rule of the engine's
+    weights check, of the panel's first plan and of its catalog rows."""
     from . import families
 
-    return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp)
+    return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp, routed)
 
 
-START_MINIMUM = 800 << 20
-"""GPU memory that every start needs besides the weights and the drafter: the CUDA context and libraries (about
-0.3 GiB on a V100) and the smallest margin of the activation reserve (512 MiB). A GPU that cannot hold the weights
-with this much more cannot start the model."""
+CAP_NOTE = " that the memory cap allows (--gpu-memory, --gpu-memory-utilization)"
+"""The words that a shortage message adds to the GPU's memory when a cap sets it."""
+
+START_OVERHEADS = Path(__file__).with_name("start_overheads.json")
+"""The memory outside the weights, the drafter, the KV cache and the activation reserve that engine starts measured
+on the tightest GPU (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's
+workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of each family,
+GPU count and drafter class (start_overhead). Each entry names the builds, GPUs and code of its starts."""
 
 
-def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
+@functools.lru_cache(maxsize=1)
+def _start_overheads() -> dict[tuple[str, int, str], dict]:
+    return {(e["family"], e["gpus"], e["drafter"]): e for e in json.loads(START_OVERHEADS.read_text())["entries"]}
+
+
+def drafter_class(draft_model: str | None) -> str:
+    """The drafter class of start_overhead: "none", "mtp" (the model's MTP layer) or "draft" (a DFlash2 or DSpark
+    checkpoint)."""
+    return "none" if not draft_model else ("mtp" if draft_model == "mtp" else "draft")
+
+
+class StartOverhead(NamedTuple):
+    least: int
+    most: int
+    basis: str
+    """Which starts the figures come from, in plain words."""
+
+
+def start_overhead(family: str, tp: int, drafter: str) -> StartOverhead:
+    """The least and the most memory outside the weights of measured starts (START_OVERHEADS) for a model of family
+    on tp GPUs with a drafter of class drafter (drafter_class). Without starts of that key: the starts of the family
+    and drafter class on the other GPU counts (the most of them) when tp is within the counts measured for the
+    family, else those of all families with tp GPUs and the drafter class, else those of all families and GPU counts
+    with the drafter class (8 GPUs: no start measured); basis says which."""
+    table = _start_overheads()
+    got = table.get((family, tp, drafter))
+    if got is not None:
+        return StartOverhead(got["least"], got["most"], f"{got['starts']} measured starts of this family on {tp} "
+                                                        f"GPU{'s' if tp > 1 else ''} with this drafter class")
+    counts = [n for (f, n, d) in table if f == family and d == drafter]
+    within = bool(counts) and tp < max(counts)
+    rules = ((lambda f, n: within and f == family, f"no measured start of this family on {tp} "
+                                                   f"GPU{'s' if tp > 1 else ''}; the starts of this family on other "
+                                                   f"GPU counts"),
+             (lambda f, n: n == tp, f"no measured start of this family; the starts of the other families on {tp} "
+                                    f"GPU{'s' if tp > 1 else ''}"),
+             (lambda f, n: True, f"no measured start on {tp} GPU{'s' if tp > 1 else ''}; the starts of all families "
+                                 f"and GPU counts"))
+    for keep, basis in rules:
+        near = [e for (f, n, d), e in table.items() if d == drafter and keep(f, n)]
+        if near:
+            return StartOverhead(min(e["least"] for e in near), max(e["most"] for e in near), basis)
+    raise ValueError(f"start_overheads.json has no start with the drafter class {drafter}")
+
+
+RESERVE_MARGIN = 512 << 20
+"""The least margin of the activation reserve for the allocator (Engine._measure_reserve, activation_estimate: a
+tenth of the activations, at least this). With expandable segments, PyTorch's allocator keeps the blocks that steps
+free and maps more pages while the GPU has free memory; when it has none, it gives the cached blocks back and tries
+again (seventy:gpu_alloc_retries_total). Cached memory that shares pages with live tensors stays. Measured under
+the long mixed load of tests/test_reserve_margin.py on CLI starts (2026-12-23): Inkling 2 Mini with DFlash2 on one
+GPU failed a 36 MiB allocation with 485 MiB of such cached memory while each prompt step also held the drafter
+features of the step before (288 MiB; ModelRunner._release_features drops them now). After that fix, the steps of
+Inkling 2 Mini with DFlash2, Qwen4-35B-A3B UD-Q4_K_XL with MTP and Mistral 5 Nano UD-IQ2_XXS with MTP (one GPU
+each) and of Qwen4-35B-A3B NVFP4 with DFlash2 (four GPUs) allocated at most their measured activations (sampled
+every 20 ms), no allocation failed, and the allocator gave back its cached blocks 144, 0, 254 and 0 times."""
+
+
+def start_minimum(reserve: int | None = None) -> int:
+    """GPU memory that every start needs besides the weights and the drafter: the least memory outside the weights
+    of all measured starts (START_OVERHEADS; MiniCPM5-1B on one V100 without a drafter: 438 MiB) and the least
+    activation reserve (RESERVE_MARGIN, or reserve: a reserve set by hand). A GPU that cannot hold the weights with
+    this much more cannot start the model."""
+    least = min(e["least"] for e in _start_overheads().values())
+    return least + (RESERVE_MARGIN if reserve is None else reserve)
+
+
+def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool,
+                     reserve: int | None = None, capped: bool = False) -> str:
     """Why the engine cannot start, beginning with "does not fit on N GPUs": the weights (with the drafter: drafter)
-    take per_gpu bytes on each of gpus GPUs, and with START_MINIMUM they need more than total, the memory of the
-    smallest GPU. offload: the model has routed experts that can stay in host memory (can_offload). The message names
-    the options that free GPU memory."""
+    take per_gpu bytes on each of gpus GPUs, and with start_minimum(reserve) they need more than total, the memory
+    of the smallest GPU (reserve: an activation reserve set by hand; capped: the memory that --gpu-memory or
+    --gpu-memory-utilization allows). offload: the model has routed experts that can stay in host memory
+    (can_offload). The message names the options that free GPU memory."""
     gib = 2**30
     what = "the model and the drafter do" if drafter else "the model does"
     need = "they need" if drafter else "it needs"
@@ -1671,16 +2126,18 @@ def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload
     if drafter:
         options.append("no drafter")
     return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: {need} about {per_gpu / gib:.1f} GiB per GPU, "
-            f"and a start needs about "
-            f"{START_MINIMUM / gib:.1f} GiB more (the CUDA context and the activation memory), but the smallest GPU "
-            f"has {total / gib:.1f} GiB; use {_listed(options)}")
+            f"and a start needs about {start_minimum(reserve) / gib:.1f} GiB more (the CUDA context and the activation "
+            f"memory), but the smallest GPU has {total / gib:.1f} GiB{CAP_NOTE if capped else ''}; use "
+            f"{_listed(options)}")
 
 
-def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
+def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, offload: bool,
+                  capped: bool = False) -> str:
     """Why the engine cannot start, beginning with "does not fit on N GPUs": loading part ("the model" or "the
-    drafter") ran out of GPU memory with used bytes in use of total, the memory of the GPU. drafter: a drafter is part
-    of the start; offload: the model has routed experts that can stay in host memory (can_offload). The message names
-    the options that free GPU memory."""
+    drafter") ran out of GPU memory with used bytes in use of total, the memory of the GPU (capped: the memory that
+    --gpu-memory or --gpu-memory-utilization allows). drafter: a drafter is part of the start; offload: the model has
+    routed experts that can stay in host memory (can_offload). The message names the options that free GPU
+    memory."""
     gib = 2**30
     what = "the model and the drafter do" if drafter else "the model does"
     options = ["more GPUs (--gpus)"]
@@ -1689,15 +2146,17 @@ def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, of
     if drafter:
         options.append("no drafter")
     return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: loading {part} ran out of GPU memory with "
-            f"{used / gib:.1f} GiB of the GPU's {total / gib:.1f} GiB in use; use {_listed(options)}")
+            f"{used / gib:.1f} GiB of the GPU's {total / gib:.1f} GiB{CAP_NOTE if capped else ''} in use; use "
+            f"{_listed(options)}")
 
 
 def activation_shortage(used: int, total: int, prefill_budget: int, drafter: bool, offload: bool,
-                        vision: bool) -> str:
+                        vision: bool, capped: bool = False) -> str:
     """Why the engine cannot start: the profile run of one prompt step of prefill_budget tokens (and of the largest
-    image, with vision) ran out of GPU memory on a GPU of total bytes, of which the weights, the drafter and the CUDA
-    context took used. offload: the model has routed experts that can stay in host memory. The message names the
-    options that free GPU memory or make the prompt step smaller."""
+    image, with vision) ran out of GPU memory on a GPU of total bytes (capped: the memory that --gpu-memory or
+    --gpu-memory-utilization allows), of which the weights, the drafter and the CUDA context took used. offload: the
+    model has routed experts that can stay in host memory. The message names the options that free GPU memory or make
+    the prompt step smaller."""
     gib = 2**30
     options = [f"a smaller prompt step (--prefill-budget, for example {max(512, prefill_budget // 2)})",
                "more GPUs (--gpus)"]
@@ -1709,7 +2168,8 @@ def activation_shortage(used: int, total: int, prefill_budget: int, drafter: boo
         options.append("no drafter")
     loaded = "the weights and the drafter" if drafter else "the weights"
     return (f"not enough GPU memory for the activations: {loaded} take {used / gib:.1f} GiB of the "
-            f"{total / gib:.1f} GiB of the GPU, and one prompt step of {prefill_budget:,} tokens"
+            f"{total / gib:.1f} GiB of the GPU{CAP_NOTE if capped else ''}, and one prompt step of "
+            f"{prefill_budget:,} tokens"
             f"{' or the largest image' if vision else ''} needs more than the {max(0, total - used) / gib:.1f} GiB "
             f"that is left. Use {_listed(options)}")
 
@@ -1722,6 +2182,52 @@ def _listed(options: list[str]) -> str:
 SMALL_KV_TOKENS = 32768
 """A KV cache of fewer tokens per GPU than this (or than the longest context, when that is shorter) gets a warning at
 start: one long request does not fit it."""
+
+
+def kv_blocks(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
+              prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> tuple[int, int]:
+    """(KV blocks, prefix-cache entries) of one GPU whose KV budget is budget bytes with streams state slots, as the
+    engine sizes them (Engine.__init__): the entries of prefix_entries, one scratch slot, and at most the blocks that
+    all slots at the full context take."""
+    need = -(-max_model_len // block_size)
+    entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host, min(need, 64) * per_block)
+    total = streams + entries
+    blocks = (budget - (total + 1) * per_slot) // per_block
+    return max(0, min(blocks, need * total)), entries
+
+
+AUTO_STREAMS = 8
+"""The most streams of a start without --max-num-seqs (auto_streams)."""
+AUTO_FULL_STREAMS = 2
+"""The fewest streams that auto_streams takes to keep one request at the full context in the KV cache."""
+
+
+def auto_streams(budget: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
+                 prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> int:
+    """The streams of a start without --max-num-seqs: the most, up to AUTO_STREAMS, whose state slots leave a KV
+    cache of one request at max_model_len, when at least AUTO_FULL_STREAMS streams do; else the most that leave at
+    least SMALL_KV_TOKENS tokens per GPU (or max_model_len, when that is shorter: small_kv_warning), else the most that
+    leave the engine's smallest KV cache (64 blocks, or max_model_len), else 1 (the engine then refuses with
+    kv_shortage). On two 16 GB V100s, Inkling 2 Mini NVFP4 gets 3 streams (37,616 KV tokens) instead of 8 (5,216)."""
+    need = -(-max_model_len // block_size)
+    targets = ((max_model_len, AUTO_FULL_STREAMS), (min(SMALL_KV_TOKENS, max_model_len), 1),
+               (min(need, 64) * block_size, 1))
+    for least, fewest in targets:
+        for streams in range(AUTO_STREAMS, fewest - 1, -1):
+            blocks, _ = kv_blocks(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache,
+                                  cache_entries, host)
+            if blocks * block_size >= least:
+                return streams
+    return 1
+
+
+def engine_streams(max_num_seqs: int | None, budget: int, per_slot: int, per_block: int, max_model_len: int,
+                   block_size: int, prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> int:
+    """The streams of a start (EngineConfig.max_num_seqs): a given count exactly (--max-num-seqs N, never fewer:
+    a start that it does not fit is refused, kv_shortage), None: auto_streams of the measured budget."""
+    if max_num_seqs is not None:
+        return max_num_seqs
+    return auto_streams(budget, per_slot, per_block, max_model_len, block_size, prefix_cache, cache_entries, host)
 
 
 def small_kv_warning(tokens: int, max_model_len: int, streams: int, per_slot: int) -> str | None:
@@ -1745,7 +2251,7 @@ def kv_shortage(free: int, state: int, streams: int, entries: int, offload: bool
     gib = 2**30
     if free <= 0:
         why = (f"the weights and the activation reserve take {-free / gib:.1f} GiB more than the budget of the "
-               f"smallest GPU (--gpu-memory-utilization)")
+               f"smallest GPU (--gpu-memory, --gpu-memory-utilization)")
     else:
         why = (f"{free / gib:.1f} GiB is left after the weights and the activation reserve, and the state of "
                f"{streams} streams and {entries} prefix-cache entries takes {state / gib:.1f} GiB of it")

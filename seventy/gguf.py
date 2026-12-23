@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import mmap
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,8 +46,8 @@ BLOCKS = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q8_0"
 """(values, bytes) of one block of each type."""
 
 FLOAT_TYPES = ("F32", "F16", "BF16")
-"""The types that hold values, not blocks. Routed experts of these types load as FP16 values and stay on the GPUs
-with --expert-offload (expert_values, memory.gguf_float_expert_layers)."""
+"""The types that hold values, not blocks. Routed experts of these types load as FP16 values (expert_values), which
+--expert-offload moves as the experts of a BF16 checkpoint (memory.gguf_gpu_stack_bytes)."""
 
 _VALUE_TYPES = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
@@ -213,6 +214,31 @@ def header(path: str | Path) -> Header:
     return _header(str(path), st.st_size, st.st_mtime_ns)
 
 
+def token_ids(path: str | Path, names: tuple[str, ...]) -> dict[str, int]:
+    """The ids of the tokens names in the vocabulary of a GGUF file (tokenizer.ggml.tokens; the first id of a token
+    that is there twice), for the names that it holds. Header leaves the vocabulary out; this reads it once per version
+    of the file and names."""
+    st = Path(path).stat()
+    return dict(_token_ids(str(path), st.st_size, st.st_mtime_ns, tuple(names)))
+
+
+@functools.lru_cache(maxsize=16)
+def _token_ids(path: str, size: int, mtime: int, names: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
+    want, found = set(names), {}
+    for i, token in enumerate(GGUFFile(path).metadata.get("tokenizer.ggml.tokens") or ()):
+        if token in want and token not in found:
+            found[token] = i
+    return tuple(found.items())
+
+
+def embedding_rows(h: Header, name: str = "token_embd.weight") -> int | None:
+    """The rows (vocabulary size) of the token embedding tensor of a GGUF header, or None without one."""
+    for tensor, dims, _, _ in h.tensors:
+        if tensor == name:
+            return int(dims[1]) if len(dims) > 1 else None
+    return None
+
+
 @functools.lru_cache(maxsize=64)
 def _header(path: str, size: int, mtime: int) -> Header:
     g = GGUFFile(path)
@@ -246,7 +272,9 @@ model file, as llama.cpp's repositories keep it."""
 def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
     """(the model's GGUF files, the MTP files) in a GGUF folder (or a single GGUF file), the first file of a split
     model first (folder_files). An MTP file is a single file with llama.cpp's nextn layer and few tensors. Vision
-    projector files (vision_file) and drafter files (DRAFTER_ARCHITECTURES) are neither."""
+    projector files (vision_file) and drafter files (DRAFTER_ARCHITECTURES) are neither. A folder with the files of
+    more than one model (names that differ beyond the split suffix -0000k-of-0000n) raises ValueError with their names:
+    seventy reads one model per folder and never picks one of them."""
     files = ([f for f in folder_files(path) if not f.name.startswith("mmproj")]
              if Path(path).is_dir() else [Path(path)])
     heads = {f: header(f) for f in files}
@@ -258,28 +286,28 @@ def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
                                                               ".nextn_predict_layers", 0) or 0) > 0
            and int(g.metadata.get("split.count", 1)) == 1 and len(g.tensors) < 100]
     main = [f for f in files if f not in mtp]
+    models = sorted({re.sub(r"-\d{5}-of-\d{5}$", "", f.stem) for f in main})
+    if len(models) > 1:
+        raise ValueError(f"{path} holds {len(models)} GGUF models ({', '.join(models)}); seventy reads one model per "
+                         f"folder: put each model in a folder of its own")
     first = [f for f in main if "-00001-of-" in f.name] or main[:1]
     return first + [f for f in main if f not in first], mtp
 
 
 def model_architecture(path: str | Path) -> str | None:
-    """The general.architecture of the first model file of a GGUF folder (model_files), or None without one."""
-    try:
-        main, _ = model_files(path)
-        return header(main[0]).metadata.get("general.architecture") if main else None
-    except (OSError, ValueError):
-        return None
+    """The general.architecture of the first model file of a GGUF folder (model_files), or None without one. A
+    file that cannot be read raises (OSError, ValueError)."""
+    main, _ = model_files(path)
+    return header(main[0]).metadata.get("general.architecture") if main else None
 
 
 def config_overrides(path: str | Path) -> dict:
     """The text config values that a GGUF model's metadata sets over the config.json of its Hugging Face model: the
     count of routed experts and of experts per token (an expert-pruned model, such as ISTA-DASLab's Coder release of
-    Flash-Next with 256 of each layer's 512 experts, keeps the original model's config.json)."""
-    try:
-        main, _ = model_files(path)
-        m = header(main[0]).metadata if main else {}
-    except (OSError, ValueError):
-        return {}
+    Flash-Next with 256 of each layer's 512 experts, keeps the original model's config.json). A file that cannot be
+    read raises (OSError, ValueError): the counts of the base config.json would then be wrong for a pruned model."""
+    main, _ = model_files(path)
+    m = header(main[0]).metadata if main else {}
     arch = m.get("general.architecture", "")
     out = {}
     for key, name in (("expert_count", "num_experts"), ("expert_used_count", "num_experts_per_tok")):
@@ -340,6 +368,8 @@ def _ue4m3_half_table() -> np.ndarray:
 
 
 _UE4M3_HALF = _ue4m3_half_table()
+_IQ1S_DELTA = np.float32(tables.IQ1S_DELTA)
+_HALF, _QUARTER = np.float32(0.5), np.float32(0.25)
 _BITS8 = np.array(tables.KMASK_IQ2XS, dtype=np.uint8)
 
 
@@ -370,14 +400,14 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         return _f16(b[:, 0:2])[:, None] * v
     if kind in ("Q4_1", "Q5_0", "Q5_1"):
         d = _f16(b[:, 0:2])
-        m = _f16(b[:, 2:4]) if kind != "Q5_0" else np.zeros_like(d)
+        m = _f16(b[:, 2:4]) if kind != "Q5_0" else None
         q = b[:, -16:]
         v = np.concatenate((q & 0xF, q >> 4), axis=1).astype(np.int32)
         if kind != "Q4_1":
             qh = _u32(b[:, (2 if kind == "Q5_0" else 4) : (6 if kind == "Q5_0" else 8)])
             v |= (((qh >> np.arange(32, dtype=np.uint32)) & 1) << 4).astype(np.int32)
         if kind == "Q5_0":
-            v -= 16
+            return d[:, None] * (v - 16).astype(np.float32)
         return d[:, None] * v.astype(np.float32) + m[:, None]
     if kind == "Q2_K":
         sc = b[:, 0:16].astype(np.int32)
@@ -385,8 +415,9 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         d, dmin = _f16(b[:, 80:82]), _f16(b[:, 82:84])
         codes = (q[:, :, None, :, :] >> (2 * np.arange(4, dtype=np.uint8))[None, None, :, None, None]) & 3
         s = sc.reshape(len(b), 2, 4, 2)
-        dd, mm = d[:, None, None, None, None], dmin[:, None, None, None, None]
-        return (dd * (s & 0xF)[..., None] * codes - mm * (s >> 4)[..., None]).reshape(len(b), 256)
+        dl = d[:, None, None, None, None] * (s & 0xF)[..., None].astype(np.float32)
+        ml = dmin[:, None, None, None, None] * (s >> 4)[..., None].astype(np.float32)
+        return (dl * codes.astype(np.float32) - ml).reshape(len(b), 256)
     if kind == "Q3_K":
         hm = b[:, 0:32].reshape(len(b), 2, 16)
         q = b[:, 32:96].reshape(len(b), 2, 2, 16)
@@ -399,14 +430,15 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         h = np.arange(2, dtype=np.uint8)[None, :, None, None, None]
         codes = ((q[:, :, None, :, :] >> (2 * j)) & 3).astype(np.int32)
         high = (hm[:, None, None, :, :] >> (4 * h + j)) & 1
-        v = codes - np.where(high != 0, 0, 4)
-        return (d[:, None, None, None, None] * sc.reshape(len(b), 2, 4, 2)[..., None] * v).reshape(len(b), 256)
+        v = (codes - np.where(high != 0, 0, 4)).astype(np.float32)
+        dl = d[:, None] * sc.astype(np.float32)
+        return (dl.reshape(len(b), 2, 4, 2)[..., None] * v).reshape(len(b), 256)
     if kind == "IQ1_S":
         d = _f16(b[:, 0:2])
         qs = b[:, 2:34].reshape(len(b), 8, 4).astype(np.int32)
         qh = b[:, 34:50].copy().view("<u2").astype(np.int32)
-        dl = d[:, None] * (2 * ((qh >> 12) & 7) + 1)
-        delta = np.where(qh & 0x8000, -tables.IQ1S_DELTA, tables.IQ1S_DELTA)
+        dl = d[:, None] * (2 * ((qh >> 12) & 7) + 1).astype(np.float32)
+        delta = np.where(qh & 0x8000, -_IQ1S_DELTA, _IQ1S_DELTA)
         idx = qs | (((qh[:, :, None] >> (3 * np.arange(4))) & 7) << 8)
         return (dl[:, :, None, None] * (_IQ1S[idx] + delta[:, :, None, None])).reshape(len(b), 256)
     if kind == "IQ1_M":
@@ -417,11 +449,11 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         d = packed.astype(np.uint16).view(np.float16).astype(np.float32)
         ib = np.arange(8)
         s = sc[:, ib // 2] >> (6 * (ib % 2))
-        dl = np.stack((2 * (s & 7) + 1, 2 * ((s >> 3) & 7) + 1), axis=2) * d[:, None, None]
+        dl = d[:, None, None] * np.stack((2 * (s & 7) + 1, 2 * ((s >> 3) & 7) + 1), axis=2).astype(np.float32)
         idx = np.stack((qs[:, :, 0] | ((qh[:, :, 0] << 8) & 0x700), qs[:, :, 1] | ((qh[:, :, 0] << 4) & 0x700),
                         qs[:, :, 2] | ((qh[:, :, 1] << 8) & 0x700), qs[:, :, 3] | ((qh[:, :, 1] << 4) & 0x700)), axis=2)
         bits = np.stack((qh[:, :, 0] & 0x08, qh[:, :, 0] & 0x80, qh[:, :, 1] & 0x08, qh[:, :, 1] & 0x80), axis=2)
-        delta = np.where(bits != 0, -tables.IQ1S_DELTA, tables.IQ1S_DELTA)
+        delta = np.where(bits != 0, -_IQ1S_DELTA, _IQ1S_DELTA)
         scale = np.repeat(dl, 2, axis=2)
         return (scale[..., None] * (_IQ1S[idx] + delta[..., None])).reshape(len(b), 256)
     if kind == "Q2_0":
@@ -447,7 +479,8 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         ls = ((sl[:, ib // 2] >> (4 * (ib % 2))) & 0xF) | (((sh[:, None] >> (2 * ib)) & 3) << 4)
         q = b[:, 8:].reshape(len(b), 8, 16)
         v = _KVALUES[np.concatenate((q & 0xF, q >> 4), axis=2)]
-        return (d[:, None, None] * (ls - 32)[:, :, None] * v).reshape(len(b), 256)
+        dl = d[:, None] * (ls - 32).astype(np.float32)
+        return (dl[:, :, None] * v).reshape(len(b), 256)
     if kind == "Q4_K":
         d, dmin = _f16(b[:, 0:2]), _f16(b[:, 2:4])
         sc, mn = _scale_min_k4(b[:, 4:16])
@@ -488,8 +521,8 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
     if kind == "IQ2_XS":
         d = _f16(b[:, 0:2])
         q = b[:, 2:66].copy().view("<u2").reshape(len(b), 8, 4).astype(np.int32)
-        s = b[:, 66:74].astype(np.float32)
-        db = d[:, None, None] * (0.5 + np.stack((s.astype(np.int32) & 0xF, s.astype(np.int32) >> 4), axis=2)) * 0.25
+        s = b[:, 66:74].astype(np.int32)
+        db = d[:, None, None] * (_HALF + np.stack((s & 0xF, s >> 4), axis=2).astype(np.float32)) * _QUARTER
         v = _IQ2XS[q & 511] * _signs(_KSIGNS[q >> 9])
         return (np.repeat(db, 2, axis=2)[:, :, :, None] * v).reshape(len(b), 256)
     if kind == "IQ2_S":
@@ -499,7 +532,7 @@ def _blocks(kind: str, b: np.ndarray) -> np.ndarray:
         qh = b[:, 66:74].astype(np.int32)
         s = b[:, 74:82].astype(np.int32)
         idx = qs | (((qh[:, :, None] >> (2 * np.arange(4))) & 3) << 8)
-        db = d[:, None, None] * (0.5 + np.stack((s & 0xF, s >> 4), axis=2)) * 0.25
+        db = d[:, None, None] * (_HALF + np.stack((s & 0xF, s >> 4), axis=2).astype(np.float32)) * _QUARTER
         v = _IQ2S[idx] * _signs(sg)
         return (np.repeat(db, 2, axis=2)[:, :, :, None] * v).reshape(len(b), 256)
     if kind == "IQ3_XXS":

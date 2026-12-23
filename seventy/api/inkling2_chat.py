@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .mistral_parsing import argument_problems, tool_properties
 from .parsing import Delta, ToolCall
 
 MESSAGE_MODEL = "<|message_model|>"
@@ -93,11 +94,13 @@ class Inkling2Parser:
         self.kind = ""
         self.header = ""
         self.calls: list[ToolCall] = []
+        self.properties = tool_properties(tools)
 
     def _end_message(self, d: Delta, body: str) -> None:
         if self.kind == "tool":
             call = parse_call(self.header, body)
             if call is not None:
+                call.error = argument_problems(call.arguments, self.properties.get(call.name, {}))
                 d.tool_calls.append(call)
                 self.calls.append(call)
                 return
@@ -172,7 +175,7 @@ def prompt_encoder(model_path: Path, vision=None, image_token: int | None = None
     from tokenizers import Tokenizer
 
     from .. import multimodal
-    from .chat import ChatTemplate
+    from .chat import ChatTemplate, take_prompt_options
     from .prefix_tokens import PrefixTokenizer
 
     tokenizer_file = Path(model_path) / "tokenizer.json"
@@ -183,7 +186,9 @@ def prompt_encoder(model_path: Path, vision=None, image_token: int | None = None
     def prompt(messages, tools, kwargs, has_media):
         if has_media:
             raise ValueError("this model does not take images")
-        text = template.render(messages, tools=tools, add_generation_prompt=True, **template_options(kwargs))
+        gen, cont = take_prompt_options(kwargs)
+        text = template.render(messages, tools=tools, add_generation_prompt=gen, continue_final_message=cont,
+                               **template_options(kwargs))
         return prompt_tokens.encode(text), True
 
     def images(messages, tools, kwargs, urls, max_pixels):
@@ -191,7 +196,9 @@ def prompt_encoder(model_path: Path, vision=None, image_token: int | None = None
         settings = multimodal.InklingSettings(vision.patch_size * merge, vision.max_image_size, max_pixels)
         loaded = [multimodal.prepare_inkling_image(multimodal.decode_image(multimodal.fetch(url), "checkerboard"),
                                                    settings, merge) for url in urls]
-        text = template.render(messages, tools=tools, add_generation_prompt=True, **template_options(kwargs))
+        gen, cont = take_prompt_options(kwargs)
+        text = template.render(messages, tools=tools, add_generation_prompt=gen, continue_final_message=cont,
+                               **template_options(kwargs))
         ids, info = multimodal.expand_plain(prompt_tokens.encode(text), loaded, image_token, merge)
         return ids, True, info
 

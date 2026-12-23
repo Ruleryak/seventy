@@ -85,22 +85,69 @@ def test_thinking_budget_and_penalty_window_reach_chat_requests(tmp_path):
     assert g["thinking_budget"] == 4096 and g["penalty_window"] == 64
 
 
-def test_engine_command_takes_a_thinking_budget_and_a_window(tmp_path, monkeypatch):
-    """`seventy engine --thinking-budget N --penalty-window M` starts (the server sets the closing tokens of each
-    chat request later) and passes both on as sampling settings; a negative budget stops it."""
-    import seventy.__main__ as cli
-    from seventy.api import server
+def _model_folder(path, words: int = 2) -> None:
+    """A Qwen model folder for the API process: config, a word tokenizer with the thinking end tag, a template."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
     from test_panel import hub_config
 
-    (tmp_path / "config.json").write_text(json.dumps(hub_config()))
+    (path / "config.json").write_text(json.dumps(hub_config()))
+    vocab = {"[UNK]": 0, "</think>": 1, "\n": 2, **{f"w{i}": 3 + i for i in range(words)}}
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.add_special_tokens(["</think>"])
+    tok.save(str(path / "tokenizer.json"))
+    (path / "chat_template.jinja").write_text("{{ messages[0]['content'] }}")
+
+
+def test_engine_command_checks_a_thinking_budget_with_the_closing_tokens(tmp_path, monkeypatch, capsys):
+    """`seventy engine --thinking-budget N --penalty-window M` starts and passes both on as sampling settings. The
+    start check has the closing tokens of the model, as each chat request with thinking on: a negative budget, and a
+    budget whose closing text has more tokens than the engine can force, stop the command before the engine starts."""
+    import uvicorn
+
+    import seventy.__main__ as cli
+    from seventy.api import server
+    from seventy.engine.penalties import CLOSE_MAX
+
+    _model_folder(tmp_path, words=CLOSE_MAX + 8)
     monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
     got = {}
-    monkeypatch.setattr(server, "run", lambda cfg, host, port: got.setdefault("cfg", cfg))
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: got.setdefault("app", app))
+    monkeypatch.setattr(server.closing_tokens, "__defaults__", ("w0 w1",))
     args = ["engine", "--model", str(tmp_path), "--generation-config", "vllm"]
     assert cli.main(args + ["--thinking-budget", "16384", "--penalty-window", "64"]) == 0
-    assert got["cfg"].sampling == {"thinking_budget": 16384, "penalty_window": 64}
+    assert got["app"] is not None
     assert cli.main(args + ["--thinking-budget", "-1"]) == 1
+    assert "thinking_budget must not be negative" in capsys.readouterr().err
     assert cli.main(args + ["--penalty-window", "-5"]) == 1
+    assert "penalty_window must not be negative" in capsys.readouterr().err
+    long_close = " ".join(f"w{i}" for i in range(CLOSE_MAX + 4))
+    monkeypatch.setattr(server.closing_tokens, "__defaults__", (long_close,))
+    assert cli.main(args + ["--penalty-window", "64"]) == 0
+    assert cli.main(args + ["--thinking-budget", "16384"]) == 1
+    assert f"a thinking budget needs 1 to {CLOSE_MAX} closing tokens" in capsys.readouterr().err
+
+
+def test_start_check_and_requests_build_the_same_settings():
+    """check_settings checks what a chat request with thinking on gets (settings_params): the model's closing tokens
+    with a budget; a model without a thinking end token has no thinking to end, so its budget stays off; the values
+    of a generation_config.json are checked at start too."""
+    from seventy.api.server import SettingsError, check_settings, settings_params
+
+    closing = ((5, 6, 9), 9)
+    p = settings_params({"thinking_budget": 100, "top_k": 20}, closing, True, max_tokens=7)
+    assert (p.thinking_budget, p.thinking_close, p.think_end, p.top_k, p.max_tokens) == (100, (5, 6, 9), 9, 20, 7)
+    assert settings_params({"thinking_budget": 100}, closing, False).thinking_budget == 0
+    assert settings_params({"thinking_budget": 100}, ((), -1), True).thinking_budget == 0
+    check_settings({"thinking_budget": 100, "presence_penalty": 1.5}, closing)
+    check_settings({"thinking_budget": 100}, ((), -1))
+    with pytest.raises(SettingsError, match="closing tokens that end with think_end"):
+        check_settings({"thinking_budget": 100}, ((5, 6), 9))
+    with pytest.raises(SettingsError, match="top_p"):
+        check_settings({"top_p": 0.0}, closing)
+    with pytest.raises(SettingsError, match="negative"):
+        check_settings({"thinking_budget": -1}, ((), -1))
 
 
 def test_engine_command_refuses_mtp_tokens_out_of_range(tmp_path, monkeypatch, capsys):

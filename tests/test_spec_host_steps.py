@@ -50,7 +50,7 @@ def _work(params: SamplingParams, output=(), draft=(5, 6, 7)) -> Work:
 def test_a_request_with_up_to_32_stop_tokens_stays_in_the_graphs():
     many = tuple(range(100, 100 + STOP_SLOTS - 1))
     eng = _engine()
-    rows, verify = eng._spec_rows([_work(SamplingParams(temperature=0.0, stop_token_ids=many))])
+    rows, verify, _ = eng._spec_rows([_work(SamplingParams(temperature=0.0, stop_token_ids=many))])
     assert STOP_SLOTS == 32 and verify == 4 and len(rows[0]["stop"]) == STOP_SLOTS and "host_steps" not in eng.stats
     more = tuple(range(100, 100 + STOP_SLOTS))
     assert eng._spec_rows([_work(SamplingParams(temperature=0.0, stop_token_ids=more))]) is None
@@ -94,34 +94,24 @@ def test_host_steps_are_counted_by_reason(monkeypatch):
     assert not_eligible(SamplingParams(temperature=0.7, top_k=0)) is None
 
 
-def _old_accept_draws(logits, drafts, q, cand, params, seed):
-    """The tokens of spec.accept with every draw through torch.multinomial on the host (2.0.2)."""
+def _keyed_accept(logits, drafts, params):
+    """The tokens of spec.accept for a seeded sampled row: the keyed token of each row (spec.keyed_token, the token of
+    a plain step at that position) while it equals the draft."""
     from seventy.engine.sampling import RowState
-    from seventy.engine.spec import _target_probs
+    from seventy.engine.spec import keyed_token
 
-    gen = torch.Generator().manual_seed(seed)
-    k, out = len(drafts), []
-    for i in range(k + 1):
-        p = _target_probs(logits[i], RowState(params, [1, 2], out, gen), ())
-        if i == k:
-            return k, out + [int(torch.multinomial(p.cpu(), 1, generator=gen))]
-        d = drafts[i]
-        hit = (cand[i] == d).nonzero()
-        qd = float(q[i, hit[0, 0]]) if hit.numel() else 0.0
-        u = float(torch.rand((), generator=gen))
-        if qd > 0 and u * qd <= float(p[d]):
-            out.append(d)
-            continue
-        qfull = torch.zeros_like(p).scatter_add_(0, cand[i], q[i])
-        residual = (p - qfull).clamp(min=0)
-        total = float(residual.sum())
-        return i, out + [int(torch.multinomial((residual / total if total > 0 else p).cpu(), 1, generator=gen))]
+    out = []
+    for i in range(len(drafts) + 1):
+        out.append(keyed_token(logits[i], RowState(params, [1, 2], list(out), None), ()))
+        if i == len(drafts) or drafts[i] != out[-1]:
+            return i, out
 
 
 def test_the_host_verify_path_draws_on_the_device_except_for_seeded_requests(monkeypatch):
-    """spec.accept (the steps outside the graphs): a request with a seed keeps the tokens of torch.multinomial on the
-    host (the same as 2.0.2 for every seed); a request without one draws by the inverse distribution on the logits'
-    device and never calls torch.multinomial (the same distribution: test_full_vocab_spec checks it)."""
+    """spec.accept (the steps outside the graphs): a request with a seed takes the keyed tokens (keyed sampling,
+    seventy.engine.noise: the tokens of a plain step, drafter-invariant) and draws nothing from its generator; a
+    request without one draws by the inverse distribution on the logits' device and never calls torch.multinomial
+    (the same distribution: test_full_vocab_spec checks it)."""
     from seventy.engine.sampling import RowState
     from seventy.engine.spec import accept
 
@@ -133,8 +123,10 @@ def test_the_host_verify_path_draws_on_the_device_except_for_seeded_requests(mon
         drafts = cand[:, 0].tolist()
         q = torch.softmax(torch.randn(k, 4, generator=g), -1)
         seeded = SamplingParams(temperature=0.9, seed=trial)
-        got = accept(logits, drafts, q, cand, RowState(seeded, [1, 2], [], torch.Generator().manual_seed(trial)), ())
-        assert got == _old_accept_draws(logits, drafts, q, cand, seeded, trial)
+        gen = torch.Generator().manual_seed(trial)
+        got = accept(logits, drafts, q, cand, RowState(seeded, [1, 2], [], gen), ())
+        assert got == _keyed_accept(logits, drafts, seeded)
+        assert torch.equal(torch.rand(1, generator=gen), torch.rand(1, generator=torch.Generator().manual_seed(trial)))
 
     def refuse(*args, **kwargs):
         raise AssertionError("a request without a seed drew on the host")
@@ -154,7 +146,7 @@ def test_requests_with_logprobs_take_the_graph_steps(monkeypatch):
     for params, want in ((SamplingParams(temperature=0.0, logprobs=2), True),
                          (SamplingParams(temperature=0.7, top_k=0, logprobs=0), True),
                          (SamplingParams(temperature=0.0, prompt_logprobs=1), False)):
-        rows, verify = eng._spec_rows([_work(params)])
+        rows, verify, _ = eng._spec_rows([_work(params)])
         assert verify == 4 and rows[0]["logprobs"] is want
     assert "host_steps" not in eng.stats
 

@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from seventy.engine import spec, spec_graphs
+from seventy.engine.constrain import MaskBoard
 from seventy.engine.sampling import SamplingParams, logprobs_of
 from seventy.engine.spec import LP_TOP, graph_logprobs
 from seventy.engine.spec_graphs import PLAIN, SpecGraphs, not_eligible
@@ -105,6 +106,7 @@ def _graphs(monkeypatch, seed: int) -> SpecGraphs:
     monkeypatch.delenv("SEVENTY_SPEC_PLAIN", raising=False)
     cache = types.SimpleNamespace(penalties=lambda span: Penalties(), block_size=16, scratch_block=0, scratch_slot=7)
     g = SpecGraphs(Target(seed), Drafter(), cache, torch.device("cpu"), 4, (2,))
+    g.board = MaskBoard(g.mask_rows(), g.words, register=False)
     for key in g.keys():
         x = g._inputs(key)
         for wide, graphs in ((False, g.graphs), (True, g.wide_graphs)):

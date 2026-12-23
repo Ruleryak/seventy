@@ -2,7 +2,9 @@
 seventy/ops/cpu_experts.py) against the same layer on the GPU path (the GPU reads the host experts over PCIe): decode
 steps with and without GPU-resident experts and with a share of the host experts read by the GPU, decode rows that
 do not depend on the step, prefill steps (the same GPU kernels on the same host copy), MXFP4 layers on the GGUF
-kernels, and decode in a CUDA graph."""
+kernels, the GPU's tiled and planar forms, and decode in a CUDA graph."""
+
+import gc
 
 import pytest
 import torch
@@ -70,6 +72,7 @@ def test_cpu_decode_runs_in_a_cuda_graph(monkeypatch):
     with torch.cuda.stream(s):
         cpu(r, f)
     torch.cuda.current_stream().wait_stream(s)
+    gc.collect()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = cpu(r, f)
@@ -89,15 +92,70 @@ def test_cpu_decode_counts_every_pick(monkeypatch):
     assert int(cpu.cache.uses.sum()) == 5 * SPEC.top_k
 
 
-@pytest.mark.parametrize("kinds", [("Q4_K", "Q6_K"), ("Q3_K", "Q4_K"), ("IQ4_NL", "Q8_0")])
-def test_tiled_types_stay_on_the_gpu_path(kinds, monkeypatch, capsys):
-    """Layers with an expert type outside memory.CPU_EXPERT_TYPES (tiles, planes) stay on the GPU path, with its
-    expert_pool slots, as the plan counts them."""
-    t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 22)
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q6_K"), ("Q5_K", "Q8_0"), ("Q6_K", "IQ4_NL")])
+def test_tiled_and_planar_types_run_on_the_cpu(kinds, monkeypatch):
+    t, ckpt, gpu, cpu = _pair(kinds, 0.5, monkeypatch)
+    assert cpu.cpu is not None and gpu.gguf["w1"][1].endswith(("T", "P"))
+    for tokens in (1, 6):
+        r, f = (x.cuda() for x in _inputs(tokens, tokens + 30))
+        got = cpu(r, f)
+        _close(got, _reference(t, ckpt, r.cpu(), f.cpu()))
+        _close(got, gpu(r, f).float().cpu(), rel=2e-3)
+
+
+@pytest.mark.parametrize("pool", ["all", "off"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_rank_of_several_gpus_sums_its_own_experts(pool, rank, monkeypatch):
+    """With several GPUs (rank 1 of 2: experts e0 .. e1 - 1 with e0 > 0) the CPU path's partial latent sums of a
+    decode step (routed_sums, before the all-reduce) match the GPU path's, with the GPU expert pool and without it."""
+    from seventy import memory
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", pool)
+    t, ckpt = _layer({"w1": "IQ2_XXS", "w2": "IQ1_S"}, 23)
+    par = Parallel(rank=rank, size=2)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    gpu = lm.LatentMoE(SPEC, ckpt, "layers.0", par, "cuda", offload=0.5)
     monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
-    monkeypatch.setattr(lm, "_NOTED_KINDS", set())
-    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
-    assert layer.cpu is None and f"{kinds[0]}/{kinds[1]} experts stay on the GPU path" in capsys.readouterr().out
-    assert layer.gate_up.pool > 0
-    r, f = (x.cuda() for x in _inputs(3, 7))
-    _close(layer(r, f), _reference(t, ckpt, r.cpu(), f.cpu()))
+    cpu = lm.LatentMoE(SPEC, ckpt, "layers.0", par, "cuda", offload=0.5)
+    assert cpu.cpu is not None and (cpu.pool is not None) == (pool == "all") and cpu.e0 == rank * (cpu.e1 - cpu.e0)
+    for tokens in (1, 6):
+        r, _ = (x.cuda() for x in _inputs(tokens, tokens + 50))
+        want = gpu.routed_sums(r).clone()
+        got = cpu.routed_sums(r)
+        assert float(want.abs().max()) > 0
+        _close(got, want.float().cpu(), rel=2e-3)
+
+
+def test_mistral_checkpoint_keeps_one_host_copy(monkeypatch):
+    """Mistral's MXFP4 checkpoint of Nano (repacked to NVFP4 GEMM tiles with one scale per 32 values): with the CPU
+    experts the stacks' host arrays are views of the CPU store (one host copy, which the prefill steps read), the
+    decode steps match the GPU path and the prefill steps give its bits."""
+    from test_latent_moe_layer import DictCheckpoint, random_layer
+
+    ckpt = DictCheckpoint(random_layer(SPEC, 31))
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    gpu = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    cpu = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    assert cpu.cpu is not None and cpu.gguf is None and cpu.gate_up.scale_group == 32
+    for stack, region in ((cpu.gate_up, 0), (cpu.down, 1)):
+        address, size = cpu.cpu.region(region)
+        assert stack.host[0].data_ptr() == address and stack.host[0].numel() == size
+    for tokens in (1, 5):
+        r, f = (x.cuda() for x in _inputs(tokens, tokens + 70))
+        _close(cpu(r, f), gpu(r, f).float().cpu(), rel=2e-3)
+    r, f = (x.cuda() for x in _inputs(150, 3))
+    assert torch.equal(cpu(r, f), gpu(r, f))
+
+
+def test_cache_mode_rows_do_not_depend_on_the_step(monkeypatch):
+    """With the GPU expert cache (a GPU share of the experts at 0.5), each decode row gives the same bits alone and in
+    a step of more rows, whichever picks the cache or the CPU computes."""
+    _, _, _, cpu = _pair(("IQ2_XXS", "IQ1_S"), 0.5, monkeypatch)
+    assert cpu.pool is not None
+    r, f = (x.cuda() for x in _inputs(8, 17))
+    full = cpu(r, f).clone()
+    for i in range(8):
+        assert torch.equal(cpu(r[i : i + 1], f[i : i + 1]), full[i : i + 1]), f"row {i}"
+    for rows in (3, 5):
+        assert torch.equal(cpu(r[-rows:], f[-rows:]), full[-rows:]), f"{rows} rows"
