@@ -16,7 +16,8 @@ from test_moe_host_tiles import CFG, HIDDEN, PREFIX, TOP_K, _Checkpoint
 
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")]
 
-KINDS = [("Q4_K", "Q4_K", "Q6_K"), ("Q5_K", "Q5_K", "Q4_K"), ("Q8_0", "Q8_0", "Q6_K"), ("IQ4_NL", "IQ4_NL", "Q8_0")]
+KINDS = [("Q4_K", "Q4_K", "Q6_K"), ("Q5_K", "Q5_K", "Q4_K"), ("Q8_0", "Q8_0", "Q6_K"), ("IQ4_NL", "IQ4_NL", "Q8_0"),
+         ("IQ3_S", "IQ3_S", "IQ2_XS")]
 
 
 class _FileCheckpoint(_Checkpoint):
