@@ -101,7 +101,12 @@ def _watch_parent() -> None:
 def worker_main(rank: int, size: int, port: int, backend: str, device_name: str, model_path: str, dtype_name: str,
                 utilization: float, conn, layers=None, draft_path: str | None = None,
                 yarn_factor: float | None = None, expert_offload: float = 0.0,
-                expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None) -> None:
+                expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None,
+                memory_limit: int | None = None) -> None:
+    """A tensor-parallel worker: rank of size, on device_name. utilization and memory_limit
+    (--gpu-memory-utilization, --gpu-memory) set the memory cap of its GPU (distributed.memory_cap), which it holds
+    from the start (distributed.hold_cap) and again before the KV cache and after the CUDA graphs (the "budget" and
+    "cap" messages)."""
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
@@ -113,6 +118,9 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             torch.cuda.set_device(device)
             distributed.bind_numa(device, size)
         distributed.init(rank, size, port, backend)
+        cap = distributed.memory_cap(device, utilization, memory_limit) if device.type == "cuda" else 0
+        if device.type == "cuda":
+            distributed.hold_cap(device, cap)
         dtype = getattr(torch, dtype_name)
         cfg, model = load_shard(model_path, rank, size, device, dtype, layers, yarn_factor=yarn_factor,
                                 expert_offload=expert_offload, expert_profile=expert_profile, vision=vision, loop=loop)
@@ -129,8 +137,15 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         while True:
             msg = pickle.loads(conn.recv_bytes())
             if msg[0] == "budget":
-                conn.send(("budget", distributed.memory_budget(device, utilization, msg[1]) if device.type == "cuda"
-                           else (1 << 40, 1 << 40)))
+                if device.type == "cuda":
+                    distributed.hold_cap(device, cap)
+                conn.send(("budget", distributed.memory_budget(device, utilization, msg[1], memory_limit)
+                           if device.type == "cuda" else (1 << 40, 1 << 40)))
+                continue
+            if msg[0] == "cap":
+                if device.type == "cuda":
+                    distributed.hold_cap(device, cap)
+                conn.send(("cap", distributed.memory_in_use(device) if device.type == "cuda" else 0))
                 continue
             if msg[0] in ("init", "free"):
                 graphs = None

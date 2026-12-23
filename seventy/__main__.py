@@ -167,6 +167,12 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy: the MTP drafter drafts 1 to 7 tokens per step, not {args.mtp_tokens} (--mtp-tokens)",
               file=sys.stderr)
         return 1
+    if not 0 < args.gpu_memory_utilization <= 1:
+        print("seventy: --gpu-memory-utilization is a share from 0 to 1", file=sys.stderr)
+        return 1
+    if args.gpu_memory is not None and args.gpu_memory <= 0:
+        print("seventy: --gpu-memory is a memory size in GiB above 0", file=sys.stderr)
+        return 1
     if args.dense_q8:
         os.environ["SEVENTY_DENSE_Q8"] = "1"
     os.environ["SEVENTY_NGRAM_TABLE"] = args.ngram_table
@@ -250,6 +256,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         model=model, max_num_seqs=args.max_num_seqs,
         max_model_len=min(args.max_model_len or cfg.text.max_context, cfg.text.max_context),
         gpu_memory_utilization=args.gpu_memory_utilization, prefill_budget=args.prefill_budget,
+        gpu_memory_limit=int(args.gpu_memory * 2**30) if args.gpu_memory else None,
         activation_reserve_gib=args.activation_reserve,
         kv_dtype=args.kv_cache_dtype, tensor_parallel=tp, cuda_graphs=not args.no_cuda_graphs,
         draft_model=draft_model, mtp_tokens=args.mtp_tokens, prefix_cache=not args.no_prefix_cache,
@@ -349,9 +356,14 @@ def main(argv: list[str] | None = None) -> int:
                           "memory); auto (default): preload when the table takes at most half of the free host "
                           "memory, else mapped")
     eng.add_argument("--gpu-memory-utilization", type=float, default=1.0,
-                     help="share of each GPU's memory that seventy may use (default 1.0: all of it; the engine keeps "
-                          "the activation memory it measured at start free). Lower it only to leave memory to other "
-                          "programs on the same GPUs")
+                     help="share of each GPU's memory (of --gpu-memory, when given) that seventy may use (default "
+                          "1.0: all of it; the engine keeps the activation memory it measured at start free). Lower "
+                          "it only to leave memory to other programs on the same GPUs")
+    eng.add_argument("--gpu-memory", type=float, default=None, metavar="GIB",
+                     help="the most memory in use on each GPU, in GiB (default: all of the GPU's memory): the engine "
+                          "runs as on GPUs of this size. The weights check, the activation reserve and the KV cache "
+                          "use it, and PyTorch's allocator refuses more (the CUDA graphs too); the memory outside "
+                          "PyTorch (the CUDA context, NCCL and library buffers, other programs) counts against it")
     eng.add_argument("--prefill-budget", type=int, default=8192, help="prompt tokens per engine step")
     eng.add_argument("--activation-reserve", type=float, default=None,
                      help="GiB of each GPU kept free for activations and CUDA graphs (default: measured at start with "
