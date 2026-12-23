@@ -146,6 +146,28 @@ def parse_minicpm5(raw: dict, path, generation: dict | None, yarn_factor: float 
                        video_token_id=None, vision_start_token_id=None, vision_end_token_id=None)
 
 
+GRAPHS_PLAIN = 36 << 20
+"""MiniCPM5Family.graph_bytes without a drafter: the most of the measured starts (0 to 34 MiB)."""
+GRAPHS_DRAFT = 92 << 20
+GRAPHS_DRAFT_SPLIT = 116 << 20
+"""MiniCPM5Family.graph_bytes with DSpark: GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT / GPUs holds the measured 208 (Q8_0),
+150, 106 and 104 MiB on 1 to 4 GPUs."""
+GGUF_ROW_VALUE = 10
+GGUF_ROW_BYTES = 6080
+"""MiniCPM5Family.layer_peak_bytes of GGUF experts: per row 10 bytes per hidden value (two FP32 RMS norm buffers and
+the FP16 gathered rows) and 6080 bytes (the layer's products 5136, the FP32 router logits 640, the route, the plan and
+the step's own buffers 304), as the allocations at the MoE layer's peak showed (Q8_0, one GPU)."""
+GGUF_PAIR_SHARE = (0.3, 0.75)
+"""The share of a prompt step's (token, expert) pairs on the fullest of tp GPUs with the engine's profile prompt (one
+token repeated: its 16 experts are where the router puts them): 0.3 + 0.75 / tp, which holds the 0.637 (Q4_K_M) and
+0.666 (Q8_0) that starts on two GPUs measured; all of them on one GPU."""
+BF16_MOE_VALUE = 26
+DENSE_QUARTERS = 115
+"""MiniCPM5Family.layer_peak_bytes: bytes per hidden value of each prompt row, without the drafter's features: 26 for
+BF16 experts (MiniCPM5-15B-A2.5B: 412 to 413 MiB measured on 1 to 4 GPUs at 8192 rows, 25.8 bytes) and 115 / 4 for
+the dense models (MiniCPM5-2B: 456 MiB, 28.5 bytes; MiniCPM5-1B: 344 MiB, 28.67 bytes)."""
+
+
 class MiniCPM5Family(Family):
     """The minicpm5 family (module docstring)."""
 
@@ -213,6 +235,38 @@ class MiniCPM5Family(Family):
         """The layer's MLP for the probe: dense (the first layers) or moe; the attention is the same in every
         layer."""
         return "dense" if index in cfg.text.family_config.dense_layers else "moe"
+
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+        """Family.graph_bytes: the most that MiniCPM5's CUDA graphs took in starts with 8 streams (the 15B, 2B and 1B
+        models, BF16 and GGUF builds): without a drafter 0 to 34 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DSpark (its
+        blocks of verify rows and their logits, which split over the GPUs) up to 208, 150, 106 and 104 MiB on 1, 2, 3
+        and 4 GPUs: GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over the GPU count."""
+        return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp if captures else GRAPHS_PLAIN
+
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
+                         scaled: bool = False) -> int:
+        """Family.layer_peak_bytes: the prompt step of rows tokens on one GPU of tp, all of its tensors together,
+        plus the captured features of 5 layers for a drafter (FP16). A mixture of experts with GGUF experts peaks in
+        the MoE layer (moe.MoE._gguf_call, as the allocations at the peak showed: 1,693,915,648 bytes on one GPU with
+        8192 rows): per row GGUF_ROW_VALUE bytes per hidden value (the normed rows, the residual and the gathered
+        rows) and GGUF_ROW_BYTES, and per (token, expert) pair of the GPU's experts the FP32 down output, the FP16 gate
+        and up values and their SwiGLU product (memory.moe_gguf_pair_bytes' 4 and 6 bytes); the pairs of the GPU are
+        its share of the step's pairs (GGUF_PAIR_SHARE) plus the padding of its experts' slots of 64, which the
+        profile with spread tokens can fill. BF16 experts take a dense product per expert (moe.MoE._loop) and the
+        dense models (MiniCPM5-2B, MiniCPM5-1B) peak in their MLP: BF16_MOE_VALUE and DENSE_VALUE bytes per hidden
+        value of each row, the most that starts measured on 1 to 4 GPUs (413 MiB for MiniCPM5-15B-A2.5B, 456 and 344
+        MiB for the 2B and the 1B at 8192 rows without the drafter's features)."""
+        t = cfg.text
+        h = t.hidden_size
+        if not t.is_moe:
+            peak = rows * h * DENSE_QUARTERS // 4
+        elif not gguf:
+            peak = rows * h * BF16_MOE_VALUE
+        else:
+            share = 1.0 if tp == 1 else min(1.0, GGUF_PAIR_SHARE[0] + GGUF_PAIR_SHARE[1] / tp)
+            pairs = int(rows * t.experts_per_token * share) + -(-t.num_experts // tp) * 63
+            peak = rows * (h * GGUF_ROW_VALUE + GGUF_ROW_BYTES) + pairs * (4 * h + 6 * t.moe_intermediate_size)
+        return peak + (rows * h * 10 if captures else 0)
 
     def panel_details(self, cfg) -> dict:
         """The dense layers; thinking on or off (enable_thinking), no preserve_thinking option in the template."""

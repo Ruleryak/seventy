@@ -970,6 +970,38 @@ def test_inkling_gguf_experts_with_scale_factors_are_found(tmp_path):
     assert not family.gguf_scaled_experts(tmp_path)
 
 
+MINICPM5_RESERVES = [
+    ("openbmb/MiniCPM5-15B-A2.5B", 1, "dspark", False, 1_336_323_072),
+    ("openbmb/MiniCPM5-15B-A2.5B", 2, "dspark", False, 1_286_319_104),
+    ("openbmb/MiniCPM5-15B-A2.5B", 3, "dspark", False, 1_247_652_864),
+    ("openbmb/MiniCPM5-15B-A2.5B", 4, "dspark", False, 1_245_787_136),
+    ("openbmb/MiniCPM5-15B-A2.5B", 2, "none", False, 1_005_530_112),
+    ("openbmb/MiniCPM5-15B-A2.5B", 3, "none", False, 1_005_100_032),
+    ("openbmb/MiniCPM5-15B-A2.5B", 4, "none", False, 1_002_524_672),
+    ("openbmb/MiniCPM5-15B-A2.5B", 1, "dspark", True, 2_616_662_528),
+    ("openbmb/MiniCPM5-15B-A2.5B", 1, "none", True, 2_266_438_144),
+    ("openbmb/MiniCPM5-15B-A2.5B", 2, "dspark", True, 2_060_915_712),
+    ("openbmb/MiniCPM5-2B", 1, "dspark", False, 1_288_088_576), ("openbmb/MiniCPM5-2B", 1, "dspark", True, 1_332_128_256),
+    ("openbmb/MiniCPM5-1B", 1, "none", False, 923_184_128), ("openbmb/MiniCPM5-1B", 1, "none", True, 923_184_128)]
+"""The largest reserve that engine starts of MiniCPM5 measured with the default settings (8 streams, 8192 prompt
+tokens per step), by (model, GPUs, drafter, GGUF): 2026-12-22 starts of the BF16 checkpoints and of 14 GGUF builds
+(Q4_K_M, Q8_0, IQ2_S and others) on V100-SXM2 32 GB and 16 GB."""
+
+
+@pytest.mark.parametrize("config, tp, drafter, gguf, measured", MINICPM5_RESERVES)
+def test_the_minicpm5_estimate_holds_every_measured_reserve(config, tp, drafter, gguf, measured):
+    """Before a first start, MiniCPM5's activation reserve (MiniCPM5Family's peaks and graphs) holds what every start
+    measured: never less, and at most 0.04 GiB more for BF16 experts and the 1B model; the 2B model's graphs are
+    smaller than the 15B model's (up to 0.11 GiB more); GGUF experts count the padding of every expert's slots (the
+    profile with spread tokens can fill them: 0.11 GiB on one GPU) and the measured share of the pairs on the
+    fullest of two GPUs (up to 0.11 GiB more). Before, the BF16 15B model was 0.09 GiB below on one GPU and 0.04 on
+    two, the 2B model up to 0.09 below, and the estimate's CUDA graphs were 256 MiB for each."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][config])
+    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf)
+    slack = 0.04 if config.endswith("1B") or (cfg.text.is_moe and not gguf) else 0.11
+    assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
+
+
 @pytest.mark.parametrize("tp, gguf, measured", [
     (1, True, 2.42), (2, True, 1.92), (3, True, 1.62), (4, True, 1.57),
     (1, False, 1.24), (2, False, 1.13), (3, False, 1.18), (4, False, 1.20)])
