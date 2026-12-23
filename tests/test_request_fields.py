@@ -346,6 +346,11 @@ def test_reasoning_format(thinking_app):
     m = client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "none"}).json()["choices"][0]
     assert m["message"]["content"].split() == ["a", "b", "</think>", "c", "d"]
     assert "reasoning_content" not in m["message"]
+    engine.reply = ids("<think> a </think> <tool_call> x </tool_call>") + [EOS]
+    m = client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "none"}).json()["choices"][0]
+    assert m["message"]["content"].split() == ["<think>", "a", "</think>", "<tool_call>", "x", "</tool_call>"]
+    assert "tool_calls" not in m["message"]
+    engine.reply = ids("a b </think> c d") + [EOS]
     whole = client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "deepseek-legacy"}).json()
     assert whole["choices"][0]["message"]["reasoning_content"].split() == ["a", "b"]
     s = _events(client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "deepseek-legacy",

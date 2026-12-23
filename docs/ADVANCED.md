@@ -333,7 +333,7 @@ value changes the reply; its default value passes. The server prints each unknow
 | `repeat_last_n` (llama.cpp: `repeat_penalty` is `repetition_penalty`) | The penalties count the last N tokens of the prompt and the reply; 0 turns them off. |
 | `typical_p`, `top_n_sigma`, `xtc_probability`, `xtc_threshold`, `dynatemp_range`, `dynatemp_exponent`, `min_keep`, `dry_*`, `mirostat*`, `adaptive_target`, `adaptive_decay`, `samplers` | llama.cpp's samplers (below). |
 | `thinking_token_budget` (vLLM), `reasoning_budget_tokens` (llama.cpp), `reasoning_budget_message` | The thinking budget of the request; 0 closes the thinking at once. Chat requests only. |
-| `include_reasoning`, `reasoning_format` (`none`, `deepseek-legacy`) | Leave the reasoning out; leave the reply text as it is; stream the reasoning in the content. |
+| `include_reasoning`, `reasoning_format` (`none`, `deepseek-legacy`) | Leave the reasoning out; give the reply text as it is in the content (no reasoning or tool calls taken out); stream the reasoning in the content between thinking tags. |
 | `truncate_prompt_tokens`, `truncation_side`, `add_special_tokens` | As vLLM. |
 | `add_generation_prompt`, `continue_final_message`, `documents`, `echo` | Chat prompt options of the models with a chat template (Qwen4's own encoding: `add_generation_prompt` only; Mistral 5 Nano: none). |
 | `cache_salt`, `cache_prompt` | Share prefix-cache entries only with the same salt; `false`: do not start from the prefix cache. |

@@ -25,7 +25,7 @@ from . import fields, qwen4_chat
 from .chat import PROMPT_OPTIONS, TemplateError
 from .core import EngineClient
 from .detok import IncrementalDecoder
-from .parsing import THINK_END, THINK_START
+from .parsing import THINK_END, THINK_START, Delta
 from .prefix_tokens import encode_text
 
 
@@ -821,7 +821,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             sub = rids[i]
             stops = StopFilter(stop_list, keep_stop)
             dec = IncrementalDecoder(tokenizer, skip_special_tokens=skip_special)
-            parser = chat_setup.parser(open_thinking and not raw_reply, tools)
+            parser = chat_setup.parser(open_thinking, tools)
             indent, clock = IndentLimit(limits.indent), limits.clock()
             out_tokens = 0
             async for out in client.generate(prompt, choice_params(params, i), sub, images=images, arrival=arrival):
@@ -829,7 +829,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 text = dec.push(output_tokens(out, keep_stop, stop_ids))
                 if out.finished:
                     text += dec.flush()
-                d = parser.feed(text, final=out.finished)
+                d = Delta(content=text) if raw_reply else parser.feed(text, final=out.finished)
                 content = indent.feed(stops.feed(d.content, final=out.finished), final=out.finished)
                 reason = out.finish_reason
                 if stops.hit and not out.finished:

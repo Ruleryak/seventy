@@ -184,7 +184,8 @@ BUDGET_FIELDS = ("thinking_token_budget", "reasoning_budget_tokens", "thinking_b
 name thinking_budget_tokens)."""
 REASONING_FORMATS = ("auto", "deepseek", "deepseek-legacy", "none")
 """llama.cpp's reasoning_format values: auto and deepseek give the reasoning in reasoning_content; deepseek-legacy
-streams it in the content between the thinking tags; none leaves the reply's text as it is, in the content."""
+streams it in the content between the thinking tags; none gives the reply's text as it is in the content (no
+reasoning and no tool calls taken out of it: llama.cpp's "raw generated text")."""
 
 
 def thinking_budget(body: dict) -> tuple[int | None, bool]:
