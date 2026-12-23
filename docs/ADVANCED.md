@@ -345,7 +345,8 @@ other requests sample as vLLM: temperature first, then top_k, top_p and min_p. `
 in `samplers`, as in llama.cpp.
 
 Limits: requests with llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words` or
-`logprob_token_ids` sample on the host in every step, which is slower. Refused (HTTP 400): beam search,
+`logprob_token_ids` sample on the host in every step, which is slower. DRY scans its window at each step: about
+0.6 ms per 1,000 tokens of `dry_penalty_last_n` (default 64; -1: the whole context). Refused (HTTP 400): beam search,
 `best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, llama.cpp's `grammar` and `json_schema`
 (use `response_format`), slots and context shift fields, vLLM's disaggregated-serving and render-endpoint fields,
 `response_format` in completion requests.
