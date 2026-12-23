@@ -1863,7 +1863,8 @@
     "ffn_gate_up_exps.scales": 42467328,
     "ffn_down_exps.placeholder": 2048,
     "ffn_gate_up_exps.placeholder": 2048
-   }
+   },
+   "routed_padding": 9437184
   },
   "inkling-2-mini-q4": {
    "config": "thinkingmachines/Inkling-2-Mini",
@@ -1878,7 +1879,8 @@
     "ffn_gate_up_exps.scales": 42467328,
     "ffn_down_exps.placeholder": 2048,
     "ffn_gate_up_exps.placeholder": 2048
-   }
+   },
+   "routed_padding": 9437184
   },
   "inkling-2-mini-q4km": {
    "config": "thinkingmachines/Inkling-2-Mini",
@@ -1891,7 +1893,8 @@
     "ffn_down_exps.placeholder": 2048,
     "ffn_gate_up_exps": 382205952,
     "ffn_gate_up_exps.placeholder": 2048
-   }
+   },
+   "routed_padding": 28311552
   },
   "minicpm5-15b": {
    "config": "openbmb/MiniCPM5-15B-A2.5B",

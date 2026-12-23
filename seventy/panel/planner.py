@@ -280,6 +280,25 @@ def captures(s: Settings, cfg, drafter) -> bool:
     return drafter is not None or (s.draft_model == "mtp" and families.of(cfg).mtp_ring_bytes(s.model) > 0)
 
 
+def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, drafter, rings: int,
+            mtp: bool) -> tuple[memory.Plan, int, int, int]:
+    """(memory.plan of the KV cache, prefix cache entries, bytes per state slot, bytes per KV block) of settings s on
+    tp GPUs of gpu_bytes (as CUDA reports) whose memory before the KV cache holds used bytes (weights, drafter and the
+    memory outside them) and keeps reserve free: drafter, the memory.DrafterShape of a DFlash2 or DSpark drafter;
+    rings, the context of an MTP drafter in a file of its own per state slot; mtp, the MTP drafter (its attention
+    layer in the KV cache). The rule of plan, which the Models page's estimates share (models.fit_tokens)."""
+    max_len = s.max_model_len or cfg.text.max_context
+    per_slot = memory.state_bytes_per_slot(cfg, tp, kv_dtype=s.kv_cache_dtype) + \
+        (memory.drafter_bytes_per_slot(drafter, tp) if drafter else 0) + rings
+    room = int(gpu_bytes * s.gpu_memory_utilization) - used - reserve
+    per_block = memory.kv_bytes_per_block(cfg, 16, s.kv_cache_dtype, tp, int(mtp), memory.kv_split(cfg, tp, 16))
+    entries = memory.prefix_entries(s.max_num_seqs, s.prefix_cache, s.cache_entries, room, per_slot,
+                                    s.host_cache_gib != 0, -(-min(max_len, 1024) // 16) * per_block)
+    p = memory.plan(cfg, gpu_bytes, used, tp, s.max_num_seqs + entries, 16, s.kv_cache_dtype,
+                    s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
+    return p, entries, per_slot, per_block
+
+
 def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None) -> dict:
     errors, warnings = list(gpu_set_problems(inv, s.gpus)), []
     tp = max(1, len(s.gpus))
@@ -389,15 +408,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         overhead = guess.most + held
         graphs = None
     rings = families.of(cfg).mtp_ring_bytes(s.model, tp) if mtp else 0
-    per_slot = memory.state_bytes_per_slot(cfg, tp, kv_dtype=s.kv_cache_dtype) + \
-        (memory.drafter_bytes_per_slot(drafter, tp) if drafter else 0) + rings
-    room = int(gpu_bytes * s.gpu_memory_utilization) - weights - overhead - reserve
-    per_block = memory.kv_bytes_per_block(cfg, 16, s.kv_cache_dtype, tp, int(mtp), memory.kv_split(cfg, tp, 16))
-    entries = memory.prefix_entries(s.max_num_seqs, s.prefix_cache, s.cache_entries, room, per_slot,
-                                    s.host_cache_gib != 0, -(-min(max_len, 1024) // 16) * per_block)
+    p, entries, per_slot, per_block = kv_plan(s, cfg, tp, gpu_bytes, weights + overhead, reserve, drafter, rings, mtp)
     slots = s.max_num_seqs + entries
-    p = memory.plan(cfg, gpu_bytes, weights + overhead, tp, slots, 16, s.kv_cache_dtype, s.gpu_memory_utilization,
-                    reserve, drafter, max_len, int(mtp), rings)
     if guess is not None:
         high = memory.plan(cfg, gpu_bytes, weights + guess.least + held, tp, slots, 16, s.kv_cache_dtype,
                            s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)

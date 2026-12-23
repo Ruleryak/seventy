@@ -298,6 +298,32 @@ def smallest_share_of(build: dict, gpu_bytes: int, gpus: int, row: dict) -> None
     assert share == planner.OFFLOAD_SHARES[0] or at(round(share - 0.05, 2)) < planner.TINY_KV_TOKENS, row
 
 
+def test_the_catalog_estimate_takes_the_planner_rules_with_the_facts():
+    """models.fit_tokens takes the rules of the plan (planner.kv_plan, memory.offload_terms), not copies of them: the
+    experts in host memory move in whole experts per GPU (round(experts per GPU x share), as moe.MoE counts them),
+    so two shares that give the same count on 2 GPUs (Mistral 5 Nano UD-Q3_K_XL: 512 experts, 256 per GPU; 0.300 and
+    0.301 both move 77) give the same tokens and 0.32 (82) more; an MTP drafter in a file of its own counts its
+    context rings per state slot and its captured features (rings), and a drafter that every GPU holds whole
+    (mtp_whole) its bytes on each GPU; a family with prefill banks needs the bank_arrays fact for an estimate with
+    experts in host memory (no average layer)."""
+    facts = models.catalog_facts()
+    nano = facts["entries"]["nano-ud-q3"]
+    cfg = models.parse_config(facts["configs"][nano["config"]])
+    at = lambda share: models.fit_tokens(cfg, nano["gpu_size"], V100_CUDA, 2, nano["routed_size"], share, True)[2]
+    assert at(0.300) == at(0.301) < at(0.32)
+    ink = facts["entries"]["inkling-2-mini-q4km"]
+    icfg = models.parse_config(facts["configs"][ink["config"]])
+    base = dict(gguf=True, mtp=500 << 20)
+    plain = models.fit_tokens(icfg, ink["gpu_size"], V100_CUDA, 2, **base)
+    ringed = models.fit_tokens(icfg, ink["gpu_size"], V100_CUDA, 2, **base, rings=4 << 20)
+    whole = models.fit_tokens(icfg, ink["gpu_size"], V100_CUDA, 2, **base, mtp_whole=True)
+    assert ringed[1] < plain[1] and ringed[2] < plain[2] and whole[2] < plain[2] and whole[1] == plain[1]
+    with pytest.raises(ValueError, match="bank_arrays"):
+        models.fit_tokens(icfg, ink["gpu_size"], V100_CUDA, 2, ink["routed_size"], 0.5, True)
+    assert models.fit_tokens(icfg, ink["gpu_size"], V100_CUDA, 2, ink["routed_size"], 0.5, True,
+                             bank_arrays=ink["bank_arrays"])[2] > plain[2]
+
+
 def test_the_rows_find_the_share_of_experts_in_host_memory_that_the_needs_texts_name():
     """The rows search the shares of experts in host memory from 5 % to 95 % in steps of 5 %, as the Start page's
     slider: Mistral 5 Nano's checkpoint on one 32 GB GPU (its needs text: 1 GPU with --expert-offload 0.8) and

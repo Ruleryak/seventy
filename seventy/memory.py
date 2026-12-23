@@ -1212,13 +1212,26 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, p
     family = families.of(cfg)
     routed = routed_expert_bytes(path, family.gpu_expert_layers(path))
     on_cpu = routed_expert_bytes(path, family.gpu_expert_layers(path), cpu_layers) if cpu_layers else 0
-    grown = routed + sum(_bank_arrays(path, cfg, padding=True).values())
+    padding = sum(_bank_arrays(path, cfg, padding=True).values())
+    banks = prefill_bank_bytes(path, cfg, tp, offload, pool, cpu_layers) if family.prefill_banks else 0
+    return offload_terms(cfg, tp, offload, total, routed, padding, banks, loop_pool_bytes(path, cfg, tp, offload),
+                         pool, on_cpu)
+
+
+def offload_terms(cfg: ModelConfig, tp: int, offload: float, total: int, routed: int, padding: int, banks: int,
+                  loop_pool: int, pool: int | None = None, on_cpu: int = 0) -> tuple[int, int]:
+    """offload_split from the sizes: total (checkpoint_bytes), routed (routed_expert_bytes of the experts that can
+    move), padding (the bytes that the GPU layout adds to their GGUF blocks: _bank_arrays with padding), banks
+    (prefill_bank_bytes, 0 for a family without prefill banks), loop_pool (loop_pool_bytes) and on_cpu (the routed
+    bytes of the layers whose experts the CPU computes). The GPUs keep total less round(experts per GPU x offload) of
+    the experts of each GPU; host memory keeps the share of expert_host_share. The rule of offload_split and of the
+    catalog rows (models.fit_tokens, with the catalog facts)."""
+    grown = routed + padding
     host = int((grown - on_cpu) * expert_host_share(cfg, tp, offload, pool)
                + on_cpu * expert_host_share(cfg, tp, offload, 0))
-    banks = prefill_bank_bytes(path, cfg, tp, offload, pool, cpu_layers) if family.prefill_banks else 0
     per_gpu = max(1, cfg.text.num_experts // tp)
     moved = int(grown * round(per_gpu * offload) / per_gpu)
-    return total - moved + banks + loop_pool_bytes(path, cfg, tp, offload), host
+    return total - moved + banks + loop_pool, host
 
 
 BANK_PLACEHOLDER = 16

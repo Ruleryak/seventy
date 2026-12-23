@@ -28,8 +28,8 @@ from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_fo
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_cpu_experts, can_offload,
                       catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp, drafter_gpu_bytes,
                       drafter_method, drafter_problems, drafter_quant_problem, expert_host_share, index_files,
-                      kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
-                      state_bytes_per_slot, unloaded_bytes, vision_bytes, weights_per_gpu)
+                      kv_bytes_per_block, kv_split, loop_pool_share, split_problems, state_bytes_per_slot,
+                      unloaded_bytes, vision_bytes, weights_per_gpu)
 
 
 def hub_cache() -> Path:
@@ -56,52 +56,57 @@ GPU_COUNTS = (1, 2, 3, 4, 8)
 def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, offload: float = 0.0,
                gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, dict[int, int]] | None = None,
                mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None, whole: int = 0,
-               split: dict[str, int] | None = None) -> dict[int, int]:
+               split: dict[str, int] | None = None, padding: int = 0, rings: int = 0,
+               mtp_whole: bool = False) -> dict[int, int]:
     """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as CUDA reports:
-    hardware.usable_memory)
-    that the code splits over, with the weights (size bytes of all GPUs together, per GPU as the plan counts them:
-    memory.weights_per_gpu, with the head copy of tied embeddings and the parts that every GPU holds) and the default
-    settings: the memory model and the guesses of the panel's plan before a first start. With offload, that share of
-    the routed experts (routed bytes of size) stays in host memory, and each GPU keeps two prefill banks of the
-    largest layer's host experts (memory.catalog_bank_bytes of bank_arrays, the catalog fact; without it, of the
-    average layer) and the extra slots of layers that run more than once per token (memory.offload_split,
-    memory.loop_pool_share). gguf: a GGUF build (memory.activation_estimate). The default drafter counts as the plan
-    counts it: mtp, the GPU bytes of the model's MTP drafter on all GPUs together (they split over them) and its
-    attention layer in the KV cache; mtp_layer, an MTP layer whose bytes
-    size already holds (its attention layer in the KV cache); drafter, (shape, GPU bytes on one GPU for each GPU count:
-    memory.drafter_gpu_bytes) of a DFlash2 or DSpark drafter: its weights, its context ring in each state slot and the
-    captured features of the prompt step. whole: bytes of size that every GPU keeps whole and that the family
-    counts from the files (the catalog fact whole_size: families.nemochonk.NemoChonkFamily.whole_bytes). split: bytes
-    that the first GPU keeps beyond its share for each GPU count (the catalog fact split_bytes:
-    NemoChonkFamily.gguf_split_bytes, GGUF weights whose column split loads in FP16). The memory
-    outside the weights is the most of the measured starts, as the
-    plan's (planner.overhead_guess). 0: the weights leave no room for a KV cache."""
-    from .planner import overhead_guess
-    from ..memory import activation_estimate, drafter_bytes_per_slot
+    hardware.usable_memory) that the code splits over, with the default settings (supervisor.Settings) and the
+    planner's rules for a model whose files are not on this machine: its facts instead of its files. size: the bytes
+    of the weights on all GPUs together (as checkpoint_bytes counts them, without an MTP drafter in a file of its
+    own), per GPU as the plan counts them (memory.weights_per_gpu, with the head copy of tied embeddings and the parts
+    that every GPU holds). With offload, that share of the routed experts (routed bytes of size; padding: the bytes
+    that the GPU layout adds to their GGUF blocks) stays in host memory as memory.offload_terms moves them
+    (round(experts per GPU x share)), with the two prefill banks of the largest layer's host experts
+    (memory.catalog_bank_bytes of bank_arrays, the catalog fact, which a family with prefill banks needs) and the
+    extra slots of layers that run more than once per token (memory.loop_pool_share). gguf: a GGUF build. The default
+    drafter counts as the plan counts it: mtp, the GPU bytes of the model's MTP drafter in a file of its own on all
+    GPUs together (they split over them; mtp_whole: every GPU holds it whole), its attention layer in the KV cache and
+    its context per state slot (rings: families.Family.mtp_ring_bytes, which also makes the prompt steps capture
+    features); mtp_layer, an MTP layer whose bytes size already holds; drafter, (shape, GPU bytes on one GPU for each
+    GPU count: memory.drafter_gpu_bytes) of a DFlash2 or DSpark drafter. whole: bytes of size that every GPU keeps
+    whole and that the family counts from the files (the catalog fact whole_size:
+    families.nemochonk.NemoChonkFamily.whole_bytes). split: bytes that the first GPU keeps beyond its share for each
+    GPU count (the catalog fact split_bytes: NemoChonkFamily.gguf_split_bytes, GGUF weights whose column split loads
+    in FP16). The memory outside the weights is the most of the measured starts (planner.overhead_guess), the
+    reserve memory.activation_estimate and the KV cache planner.kv_plan, as the plan's first estimate. 0: the weights
+    leave no room for a KV cache."""
+    from ..memory import activation_estimate, offload_terms
+    from .planner import kv_plan, overhead_guess
+    from .supervisor import Settings
 
+    s = Settings(model="", gpus=[])
     shape, drafter_bytes = drafter if drafter is not None else (None, {})
+    family = families.of(cfg)
+    if offload > 0 and routed and family.prefill_banks and not bank_arrays:
+        raise ValueError("an estimate with experts in host memory needs the bank_arrays fact of the build")
+    on_mtp = bool(mtp or mtp_layer)
+    max_len = s.max_model_len or cfg.text.max_context
     out = {}
     for n in GPU_COUNTS:
         if n > gpu_count or split_problems(cfg, n, shape):
             continue
         on_gpus = size
         if offload > 0 and routed:
-            host = int(routed * expert_host_share(cfg, n, offload))
-            banks = 0
-            if families.of(cfg).prefill_banks:
-                banks = (catalog_bank_bytes(bank_arrays, cfg, n, offload) if bank_arrays
-                         else 2 * host // max(1, cfg.text.num_layers))
-            on_gpus = size - int(routed * offload) + banks + int(routed * loop_pool_share(cfg, n, offload))
-        draft = "mtp" if mtp or mtp_layer else ("drafter" if shape is not None else None)
-        used = (weights_per_gpu(cfg, on_gpus, n) + whole - whole // n + int((split or {}).get(str(n), 0))
-                + overhead_guess(cfg, n, draft, cfg.text.max_context).most + mtp // n + drafter_bytes.get(n, 0))
-        reserve = activation_estimate(cfg, n, gguf=gguf, dflash2=shape is not None)
-        extra = 1 if mtp or mtp_layer else 0
-        floor = 64 * kv_bytes_per_block(cfg, 16, "int8", n, extra, kv_split(cfg, n, 16))
-        per_slot = state_bytes_per_slot(cfg, n) + (drafter_bytes_per_slot(shape, n) if shape is not None else 0)
-        slots = 8 + prefix_entries(8, True, 0, gpu_bytes - used - reserve, per_slot, True, floor)
-        p = plan(cfg, gpu_bytes, used, n, slots, 16, "int8", 1.0, reserve, shape, cfg.text.max_context,
-                 extra)
+            banks = catalog_bank_bytes(bank_arrays, cfg, n, offload) if family.prefill_banks else 0
+            on_gpus = offload_terms(cfg, n, offload, size, routed, padding, banks,
+                                    int(routed * loop_pool_share(cfg, n, offload)))[0]
+        draft = "mtp" if on_mtp else ("drafter" if shape is not None else None)
+        weights = (weights_per_gpu(cfg, on_gpus, n) + whole - whole // n + int((split or {}).get(str(n), 0))
+                   + mtp // (1 if mtp_whole else n) + drafter_bytes.get(n, 0))
+        ring = rings if on_mtp else 0
+        reserve = activation_estimate(cfg, n, s.prefill_budget, s.max_image_pixels, s.vision,
+                                      dflash2=shape is not None or ring > 0, graphs=s.cuda_graphs, gguf=gguf)
+        p = kv_plan(s, cfg, n, gpu_bytes, weights + overhead_guess(cfg, n, draft, max_len).most, reserve, shape,
+                    ring, on_mtp)[0]
         out[n] = max(0, p.blocks * 16)
     return out
 
@@ -1112,19 +1117,20 @@ def installed_adapter(repo: str) -> str | None:
 
 
 CATALOG_FACTS = Path(__file__).with_name("catalog_facts.json")
-"""Facts that ship with the recommended builds, made from local copies of the checkpoints: the configuration of
-each base model (configs) and, per entry (entries), its base and the bytes that its weights take on the GPUs
-(gpu_size; without it, the size of its files), for a build whose routed experts can stay in host memory the bytes
-of these experts (routed_size), for a build whose default drafter is its MTP layer (Mistral 5 Nano) the GPU bytes
-of that drafter on all GPUs together (mtp_size, measured in engine starts), the bytes of the n-gram tables that
-stay in host memory (host_table, Qwen4 builds), for a build with routed_size whose family keeps prefill banks the
-bytes of the largest layer of each bank array (bank_arrays: memory.bank_layer_bytes), for a GGUF build the bytes
-of its embedding table in host memory (host_embed: memory.gguf_host_embedding_bytes), and for a gpu_size that an
-engine start or a probe measured on one GPU the part of it that the family's loader adds on every GPU (size_growth:
-Family.weight_growth on one GPU), which the rows take out before they split the rest over the GPUs and add the
-growth of each GPU count (memory.weights_per_gpu). The Models page computes the GPU columns and the host-memory column
-of a build that is not on the machine from them, this machine's GPUs and its free host memory, with no request to
-the Hub."""
+"""Facts that ship with the recommended builds, made from local copies of the checkpoints: the configuration of each
+base model (configs) and, per entry (entries), its base and the bytes that its weights take on the GPUs (gpu_size;
+without it, the size of its files), for a build whose routed experts can stay in host memory the bytes of these
+experts (routed_size), for a build whose default drafter is its MTP layer (Mistral 5 Nano) the GPU bytes of that
+drafter on all GPUs together (mtp_size, measured in engine starts), the bytes of the n-gram tables that stay in host
+memory (host_table, Qwen4 builds), for a build with routed_size whose family keeps prefill banks the bytes of the
+largest layer of each bank array (bank_arrays: memory.bank_layer_bytes) and, when it is not 0, the bytes that the GPU
+layout adds to the GGUF blocks of those experts (routed_padding: memory.offload_terms; the GGUF builds of Inkling 2
+Mini), for a GGUF build the bytes of its embedding table in host memory (host_embed:
+memory.gguf_host_embedding_bytes), and for a gpu_size that an engine start or a probe measured on one GPU the part of
+it that the family's loader adds on every GPU (size_growth: Family.weight_growth on one GPU), which the rows take out
+before they split the rest over the GPUs and add the growth of each GPU count (memory.weights_per_gpu). The Models
+page computes the GPU columns and the host-memory column of a build that is not on the machine from them, this
+machine's GPUs and its free host memory, with no request to the Hub."""
 
 
 @functools.lru_cache(maxsize=1)
@@ -1200,11 +1206,8 @@ def _catalog_parts(entry: dict):
     split = facts.get("split_bytes")
 
     def tokens(gpu_bytes: int, gpu_count: int, share: float) -> dict[int, int]:
-        if not share:
-            return fit_tokens(cfg, size, gpu_bytes, gpu_count, gguf=gguf, mtp=mtp, drafter=drafter,
-                              mtp_layer=mtp_layer, whole=whole, split=split)
-        return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf, mtp, drafter, mtp_layer,
-                          facts.get("bank_arrays"), whole, split)
+        return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed if share else 0, share, gguf, mtp, drafter,
+                          mtp_layer, facts.get("bank_arrays"), whole, split, int(facts.get("routed_padding") or 0))
 
     return facts, cfg, chosen, tokens
 
