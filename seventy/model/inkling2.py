@@ -479,7 +479,12 @@ class Inkling2TextModel(Qwen35TextModel):
             torch.cuda.empty_cache()
 
     def embed_tokens(self, ids: torch.Tensor) -> torch.Tensor:
-        """The normed embeddings, FP32 [T, H]."""
+        """The normed embeddings, FP32 [T, H]. The GPU path norms each row on its own (ops.inkling_model.rms), so
+        that a row gets the same bits in a step of any number of rows."""
+        if self.fast:
+            from ..ops import inkling_model as ik
+
+            return ik.rms(self.embed[ids].float(), f32=(self.ic.rms_norm_eps, self.embed_norm))[0]
         return rms(self.embed[ids], self.ic.rms_norm_eps, self.embed_norm)
 
     def step_inputs(self, step: StepInput) -> torch.Tensor:
@@ -582,8 +587,11 @@ class Inkling2TextModel(Qwen35TextModel):
         the inputs' norm weights; steps of up to FUSED_GATE_TOKENS tokens in two launches with BF16 weights."""
         from ..ops import inkling_model as ik
 
+        from ..ops import kernels
+
         eps = self.ic.rms_norm_eps
-        if x.shape[1] <= ik.FUSED_GATE_TOKENS:
+        fused = ik.ROW_INVARIANT_GATE_TOKENS if kernels.ROW_INVARIANT else ik.FUSED_GATE_TOKENS
+        if x.shape[1] <= fused:
             return ik.gates_fused(x, msg, layer.gate_down16[which], layer.gate_fg16[which], layer.gate_norms[which],
                                   eps)
         return ik.message_gates(x, msg, layer.gate_down[which], layer.gate_fg[which], layer.gate_norms[which], eps)
@@ -675,9 +683,7 @@ class Inkling2TextModel(Qwen35TextModel):
         states = blocks[:n] if n else None
         push = blocks[n] if layer.boundary else None
         if layer.attn_query is None:
-            if push is not None:
-                push.copy_(rms(cur, MIX_EPS))
-            x16 = rms(cur, eps, layer.in_norms[0]).to(self.dtype)
+            x16 = ik.rms(cur, (MIX_EPS, None) if push is not None else None, (eps, layer.in_norms[0]), out=push)[1]
             inputs = [x16] * 3
         elif msg is None:
             x16 = ik.mix(states, cur, layer.attn_query, layer.attn_norms, mixed=False, cur_normed=push,

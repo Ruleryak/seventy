@@ -394,7 +394,11 @@ SEVENTY_API int seventy_prefill_attention(void *out, const void *q, const void *
  * num_seqs * hkv, zero, may be null): the last split of each sequence and KV head merges the splits and sets its
  * counter to zero again; without counters a second kernel merges them. splits is at most 128. heads_per_block: KV
  * heads per block, a divisor of hkv (0 or more than the kernel takes: the largest it takes; 8 up to 8 rows, else 2,
- * 1 above 32 rows). No host synchronization.
+ * 1 above 32 rows). No host synchronization. canon > 0 (row-invariant mode; at most 32 rows per sequence and KV head,
+ * heads_per_block 1, counters, not with chunk caches): each row's keys split into aligned ranges of its own (at most
+ * canon ranges, see csrc/inkling.cu), so that a row gets the same bits in a step of any rows and sequences; splits
+ * (at least 2 * (canon + 2), even) is then the number of partial outputs per row and query head that the workspace
+ * holds.
  *
  * seventy_inkling_short_conv: out [T, channels] (FP32 with out_fp32, else FP16; row stride out_ld) =
  * (sum_j weight[c, j] x[t - j] + x[t]) / divisor (+ add, of the out type, may be null or alias out) for FP16 x (row
@@ -421,7 +425,7 @@ SEVENTY_API int seventy_inkling_attention(
     const int *block_tables, int table_width, const int *table_rows, int block_size, const int *ring_slots,
     int ring_rows, const int *chunk_start, const int *chunk_row, const int *query_start, const int *context_lens,
     int num_seqs, int tokens, int max_query_len, int hq, int hkv, int window, float scale, int splits,
-    int min_split_keys, int heads_per_block, int *counters, void *workspace, int64_t workspace_bytes,
+    int min_split_keys, int heads_per_block, int canon, int *counters, void *workspace, int64_t workspace_bytes,
     cudaStream_t stream);
 SEVENTY_API int seventy_inkling_short_conv(void *out, int out_ld, int out_fp32, const void *add, int add_ld,
                                            const void *x, int x_ld, const float *weight, void *state,
@@ -1063,6 +1067,10 @@ SEVENTY_API int seventy_prefill_attention_hd(void *out, const void *q, const voi
  * weight), row stride normed_ld, query q at q * normed_q_ld. cur_normed (may be null): the normed cur, FP32
  * [tokens, dim].
  *
+ * seventy_inkling_rms: RMS norms of FP32 rows x [tokens, dim] (row stride x_ld): out32 (FP32, may be null)
+ * x * rsqrt(mean(x^2) + eps32) times w32 (may be null), out16 (FP16, may be null) the same with eps16 and w16. A row
+ * gets the same bits in a launch of any number of rows.
+ *
  * seventy_inkling_situ: FP16 [rows, inter] = gate_cap tanh(g / gate_cap) sigmoid(g) * up_cap tanh(u / up_cap) of
  * FP16 [rows, 2 * inter] = [g | u], in FP32.
  *
@@ -1078,6 +1086,9 @@ SEVENTY_API int seventy_inkling_mix(float *mixed, int64_t mixed_ld, int64_t mixe
                                     const float *cur, const float *query, int num_queries, const float *weight,
                                     int weight_ld, int tokens, int dim, float mix_eps, float norm_eps,
                                     cudaStream_t stream);
+SEVENTY_API int seventy_inkling_rms(float *out32, void *out16, const float *x, int64_t x_ld, const float *w32,
+                                    const float *w16, int tokens, int dim, float eps32, float eps16,
+                                    cudaStream_t stream);
 SEVENTY_API int seventy_inkling_situ(void *out, const void *gate_up, int64_t rows, int inter, float gate_cap,
                                      float up_cap, cudaStream_t stream);
 SEVENTY_API int seventy_inkling_gate_prep(float *z, const float *x, int64_t x_ld, int64_t x_gate_ld, const float *m,
@@ -1090,7 +1101,8 @@ SEVENTY_API int seventy_inkling_gate_out(void *out, int64_t out_ld, int64_t out_
 
 /*
  * seventy_inkling_gates_fused: the message gates of seventy_inkling_gate_prep / _gate_out for steps of at most 16
- * tokens, in two launches and with BF16 weights: down (BF16 bits [gates, rank, 2 dim]) and fg (BF16 bits
+ * tokens (with dim a multiple of 8 up to 2304 and 16-byte aligned rows: up to 256 / gates), in two launches and with
+ * BF16 weights: down (BF16 bits [gates, rank, 2 dim]) and fg (BF16 bits
  * [gates, 2, dim, rank]: the forget rows, then the gain rows; 16-byte aligned, rank a multiple of 8). u (FP32
  * [gates, tokens, rank]), y (FP32 [gates, tokens, dim]) and ssq (FP32 [2, gates, tokens]) are workspace. out as
  * seventy_inkling_gate_out.

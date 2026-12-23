@@ -88,7 +88,7 @@ def nvfp4_gemm_config(w: GemmWeight, m: int, device: torch.device) -> tuple[int,
     about 1100 warps in flight up to 16 rows, about 900 above, and at least 4 (up to 16 rows) or 8 k steps per split."""
     tiles = w.n_padded // 32
     ksteps = w.k // 64
-    small = m <= 16
+    small = m <= 16 or (ROW_INVARIANT and m <= 64)
     warps = 8 if small else 4
     splits = round((1088 if small else 900) / tiles)
     return max(1, min(splits, max(1, ksteps // (4 if small else 8)))), warps
@@ -985,6 +985,12 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
     return c
 
 
+ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
+"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step gets the same bits in a step of
+any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes) give the same
+tokens. dense_gemm and dense_gemm_seg take the launch shape of 16 rows for every step of up to 64 rows; the Inkling 2
+attention takes its row-invariant key ranges (seventy.ops.inkling.CANON_RANGES) and its message gates the fused
+kernels up to 64 tokens. Off by default: it costs speed at some shapes."""
 DENSE_WK_SPLIT = os.environ.get("SEVENTY_DENSE_WK_SPLIT", "1") == "1"
 """FP16 weights of fewer than 100 column tiles (3200 columns) with at most 64 rows take seventy_dense_gemm_wk: 4 warps
 per 32-column tile and k split over about 80 / tiles blocks (at most k / 256), the last block of a tile adding the
@@ -1070,6 +1076,7 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
     tiles = w.n_padded // 32
     counters = getattr(w, "counters", None)
     splits = dense_wk_splits(m, w)
+    mc = 16 if ROW_INVARIANT and m <= 64 else m
     if strided and (splits is not None or isinstance(w, DenseWeightFP8)):
         x, strided = x.contiguous(), False
     if splits is not None and counters.device == x.device:
@@ -1085,14 +1092,14 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
             ws.data_ptr() if ws is not None else None, need, counters.data_ptr(),
             row_scale.data_ptr() if row_scale is not None else None, out.stride(0), _stream(x)))
         return out
-    small = m <= 16
+    small = mc <= 16
     warps = 8 if small else 4
     splits = max(1, min(round((1088 if small else 900) / tiles), max(1, (k // 64) // (4 if small else 8))))
     if not isinstance(w, DenseWeightFP8) and tiles >= 100 and k // 64 >= 8:
         splits = 1
         if tiles >= 1000:
             warps = 8 if small else 2
-        elif m > 32 and tiles >= 200:
+        elif mc > 32 and tiles >= 200:
             splits = max(1, min(round(900 / tiles), max(1, (k // 64) // 8)))
         else:
             warps = 2 if small or tiles >= 200 else 4
@@ -1102,7 +1109,7 @@ def dense_gemm(x: torch.Tensor, w: "DenseWeight | DenseWeightFP8", out_fp32: boo
     out = out if out is not None else torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16,
                                                   device=x.device)
     rs = row_scale.data_ptr() if row_scale is not None else None
-    wk = fp8_config or (fp8_wk_config(m, tiles, k // 64) if isinstance(w, DenseWeightFP8) and FP8_WK else None)
+    wk = fp8_config or (fp8_wk_config(mc, tiles, k // 64) if isinstance(w, DenseWeightFP8) and FP8_WK else None)
     if isinstance(w, DenseWeightFP8) and wk is not None:
         warps, splits = wk
         need = lib().seventy_dense_gemm_fp8_wk_workspace(m, w.n_padded, splits)
@@ -1579,11 +1586,12 @@ def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp3
     if m > 64 or k != w.k or any(tuple(x.shape) != (m, k) for x in xs):
         raise ValueError("dense_gemm_seg: inputs of the same shape [m <= 64, k of the weight] are needed")
     tiles, ksteps = w.n_padded // 32, k // 64
+    mc = 16 if ROW_INVARIANT else m
     if tiles < 100 and ksteps >= 4:
         splits, warps = max(1, min(round(80 / tiles), ksteps // 4)), 4
     else:
         splits = 1
-        warps = (8 if m <= 16 else 2) if tiles >= 1000 else 2 if m <= 16 or tiles >= 200 else 4
+        warps = (8 if mc <= 16 else 2) if tiles >= 1000 else 2 if mc <= 16 or tiles >= 200 else 4
     while warps > 2 and splits * warps > ksteps:
         warps //= 2
     out = torch.empty(m, w.n, dtype=torch.float32 if out_fp32 else torch.float16, device=xs[0].device)

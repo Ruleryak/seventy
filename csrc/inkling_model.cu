@@ -127,6 +127,50 @@ __global__ void __launch_bounds__(kMixThreads) mix_kernel(float *mixed, int64_t 
 }
 
 /*
+ * RMS norms of FP32 rows (row t at x + t * x_ld): out32 (FP32 [tokens, dim]) x * rsqrt(mean(x^2) + eps32), times
+ * w32 when given; out16 (FP16 [tokens, dim]) x * rsqrt(mean(x^2) + eps16), times w16 when given. One block per row
+ * with a fixed shape, so a row's sum of squares adds in the same order in a launch of any number of rows.
+ */
+template <int EPT>
+__global__ void __launch_bounds__(kMixThreads) rms_kernel(float *out32, half *out16, const float *x, int64_t x_ld,
+                                                          const float *w32, const float *w16, int dim, float eps32,
+                                                          float eps16) {
+  __shared__ float partial[kMixWarps];
+  const int64_t t = blockIdx.x;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  float v[EPT];
+  float ss = 0.0f;
+#pragma unroll
+  for (int e = 0; e < EPT; ++e) {
+    const int c = threadIdx.x + e * kMixThreads;
+    v[e] = c < dim ? x[t * x_ld + c] : 0.0f;
+    ss += v[e] * v[e];
+  }
+  ss = warp_sum(ss);
+  if (lane == 0) partial[warp] = ss;
+  __syncthreads();
+  float total = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kMixWarps; ++i) total += partial[i];
+  const float mean = total / dim;
+  const float r32 = rsqrtf(mean + eps32), r16 = rsqrtf(mean + eps16);
+#pragma unroll
+  for (int e = 0; e < EPT; ++e) {
+    const int c = threadIdx.x + e * kMixThreads;
+    if (c >= dim) continue;
+    if (out32 != nullptr) {
+      const float y = v[e] * r32;
+      out32[t * dim + c] = w32 != nullptr ? y * w32[c] : y;
+    }
+    if (out16 != nullptr) {
+      const float y = v[e] * r16;
+      out16[t * dim + c] = __float2half_rn(w16 != nullptr ? y * w16[c] : y);
+    }
+  }
+}
+
+/*
  * SiTU-GLU of FP16 [rows, 2 * inter] = [gate | up]: gate_cap tanh(g / gate_cap) sigmoid(g) * up_cap tanh(u / up_cap)
  * in FP32, FP16 [rows, inter].
  */
@@ -420,6 +464,33 @@ SEVENTY_API int seventy_inkling_mix(float *mixed, int64_t mixed_ld, int64_t mixe
   return launch_status();
 }
 
+SEVENTY_API int seventy_inkling_rms(float *out32, void *out16, const float *x, int64_t x_ld, const float *w32,
+                                    const float *w16, int tokens, int dim, float eps32, float eps16,
+                                    cudaStream_t stream) {
+  using namespace seventy;
+  if (x == nullptr || tokens < 0 || dim <= 0 || x_ld < dim || (out32 == nullptr && out16 == nullptr))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (tokens == 0) return SEVENTY_OK;
+  const int ept = (dim + kMixThreads - 1) / kMixThreads;
+  half *o16 = static_cast<half *>(out16);
+#define SEVENTY_RMS(E)                                                                                    \
+  case E:                                                                                                 \
+    rms_kernel<E><<<static_cast<unsigned>(tokens), kMixThreads, 0, stream>>>(out32, o16, x, x_ld, w32, w16, dim, \
+                                                                            eps32, eps16);                \
+    break;
+  switch (ept <= 4 ? 4 : ept <= 8 ? 8 : ept <= 9 ? 9 : ept <= 12 ? 12 : ept <= 16 ? 16 : 0) {
+    SEVENTY_RMS(4)
+    SEVENTY_RMS(8)
+    SEVENTY_RMS(9)
+    SEVENTY_RMS(12)
+    SEVENTY_RMS(16)
+    default:
+      return SEVENTY_ERR_INVALID_ARGUMENT;
+  }
+#undef SEVENTY_RMS
+  return launch_status();
+}
+
 SEVENTY_API int seventy_inkling_situ(void *out, const void *gate_up, int64_t rows, int inter, float gate_cap,
                                      float up_cap, cudaStream_t stream) {
   using namespace seventy;
@@ -467,13 +538,14 @@ SEVENTY_API int seventy_inkling_gates_fused(void *out, int64_t out_ld, int64_t o
                                             int tokens, int dim, int rank, float eps, cudaStream_t stream) {
   using namespace seventy;
   if (out == nullptr || u == nullptr || y == nullptr || ssq == nullptr || down == nullptr || fg == nullptr ||
-      x == nullptr || m == nullptr || weight == nullptr || gates <= 0 || tokens < 0 || tokens > kGateTokens ||
-      gates * tokens > 256 || dim <= 0 || rank <= 0 || rank % 8 || rank > 1024)
+      x == nullptr || m == nullptr || weight == nullptr || gates <= 0 || tokens < 0 || gates * tokens > 256 ||
+      dim <= 0 || rank <= 0 || rank % 8 || rank > 1024)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (!aligned(fg, 16)) return SEVENTY_ERR_MISALIGNED;
   if (tokens == 0) return SEVENTY_OK;
   const bool rows = dim % 8 == 0 && dim <= 256 * 9 && aligned(down, 16) && aligned(x, 16) && aligned(m, 16) &&
                     x_ld % 4 == 0 && x_gate_ld % 4 == 0 && m_ld % 4 == 0 && m_gate_ld % 4 == 0;
+  if (!rows && tokens > kGateTokens) return SEVENTY_ERR_INVALID_ARGUMENT;
   if (rows) {
     gate_down_rows_kernel<9><<<dim3(gates, (rank + 7) / 8), 256, 0, stream>>>(
         u, ssq, down, x, x_ld, x_gate_ld, m, m_ld, m_gate_ld, tokens, dim, rank, eps);

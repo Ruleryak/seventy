@@ -203,3 +203,26 @@ def test_unsplit_dense_gemm_spread_over_small_blocks(m):
     for fp32 in (False, True):
         assert torch.equal(kernels.dense_gemm(x, narrow, out_fp32=fp32),
                            kernels.dense_gemm(x, full, out_fp32=fp32)[:, :3072])
+
+
+@pytest.mark.parametrize("m", [2, 17, 24, 40, 64])
+@pytest.mark.parametrize("n,k", [(201024, 2304), (8576, 2304), (2304, 3072), (128, 2304)])
+def test_dense_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
+    """With kernels.ROW_INVARIANT, each row of dense_gemm and dense_gemm_seg gets the same bits alone and in a call of
+    up to 64 rows (the shapes of the Inkling 2 Mini head, fused q/k/v, o_proj and router); without it, 17 or more rows
+    take other warps or splits than one row for some weights."""
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(m * 7 + n)
+    w = kernels.DenseWeight((torch.randn(n, k, device="cuda", generator=gen) * 0.02).half())
+    x = torch.randn(m, k, device="cuda", generator=gen).half()
+    full = kernels.dense_gemm(x, w)
+    for j in range(m):
+        assert torch.equal(kernels.dense_gemm(x[j : j + 1], w), full[j : j + 1]), f"row {j}"
+    if n % 32 == 0 and n // 32 >= 3:
+        ends = (n // 96, 2 * (n // 96))
+        seg = kernels.dense_gemm_seg((x, x, x), w, ends)
+        for j in range(m):
+            one = kernels.dense_gemm_seg((x[j : j + 1],) * 3, w, ends)
+            assert torch.equal(one, seg[j : j + 1]), f"seg row {j}"
