@@ -53,18 +53,22 @@ TAKEN_BOTH = {
     "model", "stream", "stream_options", "max_tokens", "n", "temperature", "top_p", "top_k", "min_p",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stop_token_ids", "ignore_eos",
     "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "thinking_budget", "user",
+    "session_id", "request_id", "include_stop_str_in_output", "skip_special_tokens", "return_token_ids",
+    "return_tokens", "return_tokens_as_token_ids",
 }
-"""Fields that both endpoints apply. user: an end-user id for the client's own records, which the OpenAI API and
-vLLM take without effect on the reply."""
+"""Fields that both endpoints apply. user, session_id: ids for the client's own records, which vLLM takes without
+effect on the reply. return_tokens: llama.cpp's field, which gives the ids as vLLM's return_token_ids."""
 TAKEN_CHAT = {
     "messages", "max_completion_tokens", "top_logprobs", "tools", "tool_choice", "parallel_tool_calls",
-    "response_format", "reasoning_effort", "chat_template_kwargs",
+    "response_format", "reasoning_effort", "chat_template_kwargs", "include_reasoning", "return_prompt_text",
 }
 TAKEN_COMPLETIONS = {"prompt", "echo"}
 
 REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
     # vLLM, both endpoints
     "use_beam_search": (_off, "seventy has no beam search"),
+    "spaces_between_special_tokens": (_one_of(True), "the tokenizers of seventy decode special tokens without added "
+                                                     "spaces (as vLLM's fast tokenizers do)"),
     "length_penalty": (_one_of(1, 1.0), "length_penalty applies to beam search, which seventy does not have"),
     "watermarking": (_off, "seventy has no watermark"),
     "kv_transfer_params": (_off, "seventy has no disaggregated serving (KV transfer between servers)"),
@@ -113,9 +117,6 @@ REFUSED_COMPLETIONS = {
 }
 
 PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
-    "include_stop_str_in_output": (_off, ""),
-    "skip_special_tokens": (_one_of(True), ""),
-    "spaces_between_special_tokens": (_one_of(True), ""),
     "truncate_prompt_tokens": (_one_of(-1), ""),
     "truncation_side": (_off, ""),
     "logprob_token_ids": (_off, ""),
@@ -125,20 +126,13 @@ PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
     "continue_final_message": (_off, ""),
     "add_special_tokens": (_one_of(False), ""),
     "documents": (_off, ""),
-    "request_id": (_off, ""),
-    "session_id": (_off, ""),
-    "return_tokens_as_token_ids": (_off, ""),
-    "return_token_ids": (_off, ""),
-    "return_prompt_text": (_off, ""),
     "cache_salt": (_off, ""),
     "repetition_detection": (_off, ""),
     "stream_interval": (_one_of(1), ""),
     "thinking_token_budget": (_one_of(-1), ""),
-    "include_reasoning": (_one_of(True), ""),
     "n_indent": (_off, ""),
     "t_max_predict_ms": (_off, ""),
     "cache_prompt": (_one_of(True), ""),
-    "return_tokens": (_off, ""),
     "sse_ping_interval": (_one_of(-1, 0), ""),
     "top_n_sigma": (_at_most(0), ""),
     "xtc_probability": (_off, ""),

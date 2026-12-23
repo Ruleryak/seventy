@@ -73,8 +73,9 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
                          closing=((WORDS.index("z"), WORDS.index("</think>")), WORDS.index("</think>")))
 
     family = types.SimpleNamespace(chat=chat, sampling_defaults={})
+    text = types.SimpleNamespace(vocab_size=VOCAB, eos_token_ids=(EOS,))
     cfg = types.SimpleNamespace(image_token_id=None, video_token_id=None, vision_start_token_id=None,
-                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=VOCAB))
+                                vision_end_token_id=None, text=text)
     monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
     monkeypatch.setattr(server.families, "of", lambda c: family)
     monkeypatch.setattr(server, "model_sampling", lambda path: {})

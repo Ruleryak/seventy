@@ -181,3 +181,98 @@ def test_llama_cpp_names(app):
                 {"n_probs": -1}, {"n_probs": 2, "logprobs": 1}):
         r = client.post("/v1/completions", json={**CMPL, **bad})
         assert r.status_code == 400, bad
+
+
+def test_stop_strings_and_stop_tokens_in_the_text(app):
+    """The text ends before a stop string and before a stop token (vLLM); include_stop_str_in_output keeps both."""
+    client, engine = app
+    engine.reply = ids("a b STOP c")
+    r = client.post("/v1/completions", json={**CMPL, "stop": "STOP"}).json()["choices"][0]
+    keep = client.post("/v1/completions", json={**CMPL, "stop": "STOP",
+                                                "include_stop_str_in_output": True}).json()["choices"][0]
+    assert r["text"].split() == ["a", "b"] and keep["text"].split() == ["a", "b", "STOP"]
+    engine.reply = ids("a b x")
+    stop = ids("x")[0]
+    r = client.post("/v1/completions", json={**CMPL, "stop_token_ids": [stop]}).json()["choices"][0]
+    keep = client.post("/v1/completions", json={**CMPL, "stop_token_ids": [stop],
+                                                "include_stop_str_in_output": True}).json()["choices"][0]
+    assert r["text"].split() == ["a", "b"] and keep["text"].split() == ["a", "b", "x"]
+    for stream in (False, True):
+        body = {**CHAT, "stop_token_ids": [stop], "stream": stream}
+        if stream:
+            text = "".join(c["delta"].get("content", "") for e in _events(client.post("/v1/chat/completions",
+                                                                                     json=body))
+                           for c in e["choices"])
+        else:
+            text = client.post("/v1/chat/completions", json=body).json()["choices"][0]["message"]["content"]
+        assert text.split() == ["a", "b"]
+
+
+def test_special_tokens(app):
+    """skip_special_tokens false gives the text of special tokens; the end token that stops the reply stays out
+    unless include_stop_str_in_output (vLLM). spaces_between_special_tokens false is refused."""
+    client, engine = app
+    engine.reply = ids("a <s> b") + [EOS]
+    plain = client.post("/v1/completions", json=CMPL).json()["choices"][0]["text"]
+    raw = client.post("/v1/completions", json={**CMPL, "skip_special_tokens": False}).json()["choices"][0]["text"]
+    both = client.post("/v1/completions", json={**CMPL, "skip_special_tokens": False,
+                                                "include_stop_str_in_output": True}).json()["choices"][0]["text"]
+    assert "<s>" not in plain and "<s>" in raw and "<eos>" not in raw and both.endswith("<eos>")
+    r = client.post("/v1/completions", json={**CMPL, "spaces_between_special_tokens": False})
+    assert r.status_code == 400 and "special tokens" in r.json()["error"]["message"]
+
+
+def test_token_ids_prompt_text_and_ids_in_logprobs(app):
+    client, engine = app
+    reply = ids("c d") + [EOS]
+    engine.reply = reply
+    r = client.post("/v1/chat/completions", json={**CHAT, "return_token_ids": True, "return_prompt_text": True,
+                                                  "logprobs": True, "return_tokens_as_token_ids": True}).json()
+    assert r["prompt_token_ids"] == engine.prompts[-1] and r["choices"][0]["token_ids"] == reply
+    assert r["prompt_text"].split() == ["user", "hi", "assistant"]
+    assert r["choices"][0]["logprobs"]["content"][0]["token"] == f"token_id:{reply[0]}"
+    s = _events(client.post("/v1/chat/completions", json={**CHAT, "return_token_ids": True, "stream": True}))
+    assert s[0]["prompt_token_ids"] == engine.prompts[-1]
+    assert [t for e in s for c in e["choices"] for t in c.get("token_ids", [])] == reply
+    r = client.post("/v1/completions", json={**CMPL, "return_tokens": True, "logprobs": 1,
+                                             "return_tokens_as_token_ids": True}).json()["choices"][0]
+    assert r["prompt_token_ids"] == ids("a b") and r["token_ids"] == reply
+    assert r["logprobs"]["tokens"][0] == f"token_id:{reply[0]}"
+    assert list(r["logprobs"]["top_logprobs"][0]) == [f"token_id:{reply[0]}"]
+    s = _events(client.post("/v1/completions", json={**CMPL, "return_token_ids": True, "stream": True}))
+    assert s[0]["choices"][0]["prompt_token_ids"] == ids("a b")
+    assert [t for e in s for t in e["choices"][0]["token_ids"]] == reply
+
+
+def test_prompt_logprobs_of_chat_requests(app):
+    from seventy.engine.sampling import TokenLogprobs
+
+    client, engine = app
+    engine.prompt_logprobs = [None, TokenLogprobs(9, -1.0, 2, [(10, -0.5)]), TokenLogprobs(8, -0.1, 1, [(8, -0.1)])]
+    r = client.post("/v1/chat/completions", json={**CHAT, "prompt_logprobs": 1}).json()
+    assert r["prompt_logprobs"][0] is None and r["prompt_logprobs"][1]["9"]["rank"] == 2
+    assert r["prompt_logprobs"][1]["10"]["logprob"] == -0.5 and list(r["prompt_logprobs"][2]) == ["8"]
+    s = _events(client.post("/v1/chat/completions", json={**CHAT, "prompt_logprobs": 1, "stream": True}))
+    assert [e["prompt_logprobs"] for e in s if "prompt_logprobs" in e] == [r["prompt_logprobs"]]
+
+
+def test_request_id(app):
+    client, engine = app
+    r = client.post("/v1/chat/completions", json={**CHAT, "request_id": "abc", "session_id": "s1"}).json()
+    assert r["id"] == "chatcmpl-abc" and engine.rids[-1] == "chatcmpl-abc"
+    r = client.post("/v1/completions", json={**CMPL, "n": 2}, headers={"X-Request-Id": "h1"}).json()
+    assert r["id"] == "cmpl-h1" and engine.rids[-2:] == ["cmpl-h1-0", "cmpl-h1-1"]
+    assert client.post("/v1/completions", json={**CMPL, "request_id": 5}).status_code == 400
+
+
+def test_include_reasoning(tmp_path, monkeypatch):
+    client, engine = make_app(tmp_path, monkeypatch, thinking=True)
+    with client:
+        engine.reply = ids("a b </think> c d") + [EOS]
+        m = client.post("/v1/chat/completions", json=CHAT).json()["choices"][0]["message"]
+        assert m["reasoning_content"].split() == ["a", "b"] and m["content"].split() == ["c", "d"]
+        m = client.post("/v1/chat/completions", json={**CHAT, "include_reasoning": False}).json()
+        m = m["choices"][0]["message"]
+        assert "reasoning_content" not in m and "reasoning" not in m and m["content"].split() == ["c", "d"]
+        s = _events(client.post("/v1/chat/completions", json={**CHAT, "include_reasoning": False, "stream": True}))
+        assert not any("reasoning" in c["delta"] for e in s for c in e["choices"])

@@ -163,10 +163,12 @@ def _stop_list(stop) -> list[str]:
 
 
 class StopFilter:
-    """Holds back text that could be the start of a stop string; reports when a stop string appears."""
+    """Holds back text that could be the start of a stop string; reports when a stop string appears. keep: the text
+    keeps the stop string (vLLM's include_stop_str_in_output)."""
 
-    def __init__(self, stops: list[str]):
+    def __init__(self, stops: list[str], keep: bool = False):
         self.stops = stops
+        self.keep = keep
         self.held = ""
         self.hit = False
 
@@ -177,7 +179,7 @@ class StopFilter:
         for s in self.stops:
             i = self.held.find(s)
             if i >= 0:
-                out, self.held, self.hit = self.held[:i], "", True
+                out, self.held, self.hit = self.held[: i + len(s) if self.keep else i], "", True
                 return out
         keep = 0 if final else max(len(s) - 1 for s in self.stops)
         keep = min(keep, len(self.held))
@@ -246,6 +248,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             raise
 
     close, think_end = chat_setup.closing
+    eos_ids = set(getattr(model_cfg.text, "eos_token_ids", ()) or ())
     bos = getattr(tokenizer, "bos_id", None)
 
     def text_prompt(text: str) -> list[int]:
@@ -323,13 +326,6 @@ def create_app(config: ServerConfig) -> FastAPI:
     def usage(prompt: int, completion: int) -> dict:
         return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
 
-    def logprob_entry(lp) -> dict:
-        tok = tokenizer.decode([lp.token], skip_special_tokens=False)
-        return {"token": tok, "logprob": lp.logprob, "bytes": list(tok.encode()),
-                "top_logprobs": [{"token": tokenizer.decode([t], skip_special_tokens=False), "logprob": v,
-                                  "bytes": list(tokenizer.decode([t], skip_special_tokens=False).encode())}
-                                 for t, v in lp.top]}
-
     @app.get("/health")
     async def health():
         if client.dead:
@@ -361,6 +357,55 @@ def create_app(config: ServerConfig) -> FastAPI:
         body = await request.json()
         return {"prompt": tokenizer.decode(body.get("tokens", []), skip_special_tokens=False)}
 
+    def request_ids(request: Request, body: dict, kind: str, n: int) -> tuple[str, list[str]]:
+        """(the response id, the engine request id of each choice). vLLM's request_id field, else the X-Request-Id
+        header, gives the id after the kind ("chatcmpl-", "cmpl-"); a random id otherwise. An id in use is refused
+        (ValueError)."""
+        own = request.headers.get("x-request-id") or body.get("request_id")
+        if own is not None and (not isinstance(own, str) or not own or len(own) > 256):
+            raise ValueError("request_id must be a text of 1 to 256 characters")
+        rid = f"{kind}-{own or uuid.uuid4().hex}"
+        rids = choice_ids(rid, n)
+        if own and any(r in getattr(client, "queues", {}) for r in rids):
+            raise ValueError(f"the request id {own!r} is in use")
+        return rid, rids
+
+    def output_tokens(out, keep_stop: bool, stop_ids: set[int]) -> list[int]:
+        """The new tokens of an engine output that give text: without the last token when it ended the reply as a
+        stop token (eos or stop_token_ids) and the request does not keep it (include_stop_str_in_output), as vLLM."""
+        tokens = out.new_tokens
+        if (out.finished and out.finish_reason == "stop" and tokens and tokens[-1] in stop_ids
+                and not keep_stop):
+            return tokens[:-1]
+        return tokens
+
+    def stop_ids_of(params: SamplingParams) -> set[int]:
+        return set(params.stop_token_ids) | (set() if params.ignore_eos else eos_ids)
+
+    def token_text(token: int, as_ids: bool) -> str:
+        """The text of a token in logprobs: "token_id:N" with return_tokens_as_token_ids (vLLM)."""
+        return f"token_id:{token}" if as_ids else tokenizer.decode([token], skip_special_tokens=False)
+
+    def prompt_entries(prompt_lps: list) -> list:
+        """vLLM's prompt_logprobs: None for the first token, then {token id: logprob, rank, decoded_token} of each
+        prompt token and its top tokens."""
+        entries = [None]
+        for x in prompt_lps[1:]:
+            if x is None:
+                entries.append(None)
+                continue
+            e = {str(x.token): {"logprob": x.logprob, "rank": x.rank,
+                                "decoded_token": tokenizer.decode([x.token], skip_special_tokens=False)}}
+            for r, (t, v) in enumerate(x.top, start=1):
+                e.setdefault(str(t), {"logprob": v, "rank": r,
+                                      "decoded_token": tokenizer.decode([t], skip_special_tokens=False)})
+            entries.append(e)
+        return entries
+
+    def want_tokens(body: dict) -> bool:
+        """vLLM's return_token_ids, or llama.cpp's return_tokens."""
+        return bool(body.get("return_token_ids") or body.get("return_tokens"))
+
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
         arrival = time.time()
@@ -368,28 +413,44 @@ def create_app(config: ServerConfig) -> FastAPI:
         body = await request.json()
         try:
             body = check_fields(body, fields.CHAT)
+            n = int(body.get("n") or 1)
+            rid, rids = request_ids(request, body, "chatcmpl", n)
             prompt, thinking, tools, images = await asyncio.to_thread(chat_prompt, body)
             params = sampling(body, len(prompt), thinking)
         except (ValueError, TemplateError) as e:
             return error(400, str(e))
         if len(prompt) >= max_len:
             return error(400, f"the prompt has {len(prompt)} tokens; the limit is {max_len - 1}")
-        rid = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
-        n = int(body.get("n") or 1)
-        rids = choice_ids(rid, n)
         stop_list = _stop_list(body.get("stop"))
         want_lp = params.logprobs is not None
+        keep_stop = bool(body.get("include_stop_str_in_output"))
+        skip_special = body.get("skip_special_tokens") is not False
+        stop_ids = stop_ids_of(params)
+        reasoning_on = body.get("include_reasoning") is not False
+        as_ids = bool(body.get("return_tokens_as_token_ids"))
+        ids_on = want_tokens(body)
+        extra = {}
+        if ids_on:
+            extra["prompt_token_ids"] = prompt
+        if body.get("return_prompt_text"):
+            extra["prompt_text"] = tokenizer.decode(prompt, skip_special_tokens=False)
+
+        def logprob_entry(lp) -> dict:
+            tok = token_text(lp.token, as_ids)
+            return {"token": tok, "logprob": lp.logprob, "bytes": list(tok.encode()),
+                    "top_logprobs": [{"token": token_text(t, as_ids), "logprob": v,
+                                      "bytes": list(token_text(t, as_ids).encode())} for t, v in lp.top]}
 
         async def run(i: int):
             sub = rids[i]
-            stops = StopFilter(stop_list)
-            dec = IncrementalDecoder(tokenizer)
+            stops = StopFilter(stop_list, keep_stop)
+            dec = IncrementalDecoder(tokenizer, skip_special_tokens=skip_special)
             parser = chat_setup.parser(thinking, tools)
             out_tokens = 0
             async for out in client.generate(prompt, choice_params(params, i), sub, images=images, arrival=arrival):
                 out_tokens = out.output_tokens
-                text = dec.push(out.new_tokens)
+                text = dec.push(output_tokens(out, keep_stop, stop_ids))
                 if out.finished:
                     text += dec.flush()
                 d = parser.feed(text, final=out.finished)
@@ -398,8 +459,9 @@ def create_app(config: ServerConfig) -> FastAPI:
                 if stops.hit and not out.finished:
                     await client.abort(sub)
                     reason, out.finished = "stop", True
-                yield (i, d.reasoning, content, d.tool_calls, out.new_logprobs, out.finished, reason,
-                       out.prompt_tokens, out_tokens)
+                yield (i, d.reasoning if reasoning_on else "", content, d.tool_calls, out.new_logprobs,
+                       out.finished, reason, out.prompt_tokens, out_tokens, out.new_tokens,
+                       out.prompt_logprobs if out.finished else None)
                 if out.finished:
                     return
 
@@ -407,17 +469,19 @@ def create_app(config: ServerConfig) -> FastAPI:
             return merge([run(i) for i in range(n)])
 
         if not body.get("stream"):
-            got = [{"reasoning": "", "content": "", "calls": [], "lps": [], "reason": None, "tokens": 0}
+            got = [{"reasoning": "", "content": "", "calls": [], "lps": [], "reason": None, "tokens": 0, "ids": []}
                    for _ in range(n)]
-            ptok = len(prompt)
+            ptok, prompt_lps = len(prompt), None
             try:
-                async for i, r, c, tc, lp, done, why, pt, ct in runs():
+                async for i, r, c, tc, lp, done, why, pt, ct, toks, plp in runs():
                     g = got[i]
                     g["reasoning"] += r
                     g["content"] += c
                     g["calls"] += tc
                     g["lps"] += lp
+                    g["ids"] += toks
                     g["reason"], g["tokens"], ptok = why, ct, pt or ptok
+                    prompt_lps = plp or prompt_lps
             except ValueError as e:
                 await abort_all(rids)
                 return error(400, str(e))
@@ -427,47 +491,60 @@ def create_app(config: ServerConfig) -> FastAPI:
                 if calls and reason == "stop":
                     reason = "tool_calls"
                 message = {"role": "assistant", "content": g["content"] if (g["content"] or not calls) else None}
-                if thinking or g["reasoning"]:
+                if reasoning_on and (thinking or g["reasoning"]):
                     message["reasoning_content"] = message["reasoning"] = g["reasoning"]
                 if calls:
                     message["tool_calls"] = [{"id": c.id, "type": "function",
                                               "function": {"name": c.name, "arguments": c.arguments}} for c in calls]
-                choices.append({"index": i, "message": message, "finish_reason": reason,
-                                "logprobs": {"content": [logprob_entry(x) for x in g["lps"]]} if want_lp else None})
-            return {"id": rid, "object": "chat.completion", "created": created, "model": config.served_model_name,
-                    "choices": choices, "usage": usage(ptok, sum(g["tokens"] for g in got))}
+                choice = {"index": i, "message": message, "finish_reason": reason,
+                          "logprobs": {"content": [logprob_entry(x) for x in g["lps"]]} if want_lp else None}
+                if ids_on:
+                    choice["token_ids"] = g["ids"]
+                choices.append(choice)
+            result = {"id": rid, "object": "chat.completion", "created": created, "model": config.served_model_name,
+                      "choices": choices, "usage": usage(ptok, sum(g["tokens"] for g in got)), **extra}
+            if params.prompt_logprobs is not None and prompt_lps:
+                result["prompt_logprobs"] = prompt_entries(prompt_lps)
+            return result
 
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
         async def events():
-            def chunk(i: int, delta: dict, reason=None, lp=None):
+            def chunk(i: int, delta: dict, reason=None, lp=None, toks=None, top: dict | None = None):
                 ch = {"index": i, "delta": delta, "finish_reason": reason}
                 if want_lp:
                     ch["logprobs"] = {"content": [logprob_entry(x) for x in (lp or [])]}
+                if ids_on:
+                    ch["token_ids"] = toks or []
                 return "data: " + json.dumps({"id": rid, "object": "chat.completion.chunk", "created": created,
-                                              "model": config.served_model_name, "choices": [ch]},
+                                              "model": config.served_model_name, "choices": [ch], **(top or {})},
                                              ensure_ascii=False) + "\n\n"
 
             for i in range(n):
-                yield chunk(i, {"role": "assistant", "content": ""})
+                yield chunk(i, {"role": "assistant", "content": ""}, top=extra if i == 0 else None)
             n_calls, ptok, ctok = [0] * n, len(prompt), [0] * n
             try:
-                async for i, r, c, tc, lp, done, why, pt, ct in runs():
+                async for i, r, c, tc, lp, done, why, pt, ct, toks, plp in runs():
                     ptok, ctok[i] = pt or ptok, ct
                     if r:
-                        yield chunk(i, {"reasoning_content": r, "reasoning": r}, lp=lp)
-                        lp = None
+                        yield chunk(i, {"reasoning_content": r, "reasoning": r}, lp=lp, toks=toks)
+                        lp = toks = None
                     if c:
-                        yield chunk(i, {"content": c}, lp=lp)
-                        lp = None
+                        yield chunk(i, {"content": c}, lp=lp, toks=toks)
+                        lp = toks = None
                     for call in tc:
                         yield chunk(i, {"tool_calls": [{"index": n_calls[i], "id": call.id, "type": "function",
                                                         "function": {"name": call.name,
-                                                                     "arguments": call.arguments}}]})
+                                                                     "arguments": call.arguments}}]}, toks=toks)
+                        toks = None
                         n_calls[i] += 1
                     if done:
                         reason = "tool_calls" if (n_calls[i] and why == "stop") else why
-                        yield chunk(i, {}, reason=reason)
+                        top = {"prompt_logprobs": prompt_entries(plp)} \
+                            if params.prompt_logprobs is not None and plp else None
+                        yield chunk(i, {}, reason=reason, lp=lp, toks=toks, top=top)
+                    elif (want_lp and lp) or (ids_on and toks):
+                        yield chunk(i, {}, lp=lp, toks=toks)
             except (ValueError, RuntimeError) as e:
                 await abort_all(rids)
                 yield "data: " + json.dumps({"error": {"message": str(e), "type": "server_error"}}) + "\n\n"
@@ -486,6 +563,8 @@ def create_app(config: ServerConfig) -> FastAPI:
         body = await request.json()
         try:
             body = check_fields(body, fields.COMPLETIONS)
+            n = int(body.get("n") or 1)
+            rid, rids = request_ids(request, body, "cmpl", n)
         except ValueError as e:
             return error(400, str(e))
         raw = body.get("prompt", "")
@@ -503,66 +582,55 @@ def create_app(config: ServerConfig) -> FastAPI:
             return error(400, str(e))
         if not prompt or len(prompt) >= max_len:
             return error(400, f"the prompt must have 1 to {max_len - 1} tokens")
-        rid = f"cmpl-{uuid.uuid4().hex}"
         created = int(time.time())
-        n = int(body.get("n") or 1)
-        rids = choice_ids(rid, n)
         stop_list = _stop_list(body.get("stop"))
         echo = tokenizer.decode(prompt, skip_special_tokens=False) if body.get("echo") else ""
+        keep_stop = bool(body.get("include_stop_str_in_output"))
+        skip_special = body.get("skip_special_tokens") is not False
+        stop_ids = stop_ids_of(params)
+        as_ids = bool(body.get("return_tokens_as_token_ids"))
+        ids_on = want_tokens(body)
 
         async def run(i: int):
             sub = rids[i]
-            stops = StopFilter(stop_list)
-            dec = IncrementalDecoder(tokenizer)
+            stops = StopFilter(stop_list, keep_stop)
+            dec = IncrementalDecoder(tokenizer, skip_special_tokens=skip_special)
             async for out in client.generate(prompt, choice_params(params, i), sub, arrival=arrival):
-                piece = dec.push(out.new_tokens) + (dec.flush() if out.finished else "")
+                tokens = output_tokens(out, keep_stop, stop_ids)
+                piece = dec.push(tokens) + (dec.flush() if out.finished else "")
                 text = stops.feed(piece, final=out.finished)
                 reason, done = out.finish_reason, out.finished
                 if stops.hit and not done:
                     await client.abort(sub)
                     reason, done = "stop", True
                 yield (i, text, out.new_logprobs, done, reason, out.output_tokens,
-                       out.prompt_logprobs if out.finished else None)
+                       out.prompt_logprobs if out.finished else None, out.new_tokens)
                 if done:
                     return
 
         def token_logprobs(lps: list, offset: int) -> tuple[dict, int]:
             """The OpenAI completion logprobs of lps, with text offsets from offset; and the offset after them."""
-            toks = [tokenizer.decode([x.token], skip_special_tokens=False) for x in lps]
+            toks = [token_text(x.token, as_ids) for x in lps]
             offsets = []
             for t in toks:
                 offsets.append(offset)
                 offset += len(t)
             return {"tokens": toks, "token_logprobs": [x.logprob for x in lps],
-                    "top_logprobs": [{tokenizer.decode([t], skip_special_tokens=False): v for t, v in x.top}
-                                     for x in lps], "text_offset": offsets}, offset
-
-        def prompt_entries(prompt_lps: list) -> list:
-            """vLLM's prompt_logprobs of a choice: None for the first token, then {token id: logprob, rank,
-            decoded_token} of each prompt token and its top tokens."""
-            entries = [None]
-            for x in prompt_lps[1:]:
-                if x is None:
-                    entries.append(None)
-                    continue
-                e = {str(x.token): {"logprob": x.logprob, "rank": x.rank,
-                                    "decoded_token": tokenizer.decode([x.token], skip_special_tokens=False)}}
-                for r, (t, v) in enumerate(x.top, start=1):
-                    e.setdefault(str(t), {"logprob": v, "rank": r,
-                                          "decoded_token": tokenizer.decode([t], skip_special_tokens=False)})
-                entries.append(e)
-            return entries
+                    "top_logprobs": [{token_text(t, as_ids): v for t, v in x.top} for x in lps],
+                    "text_offset": offsets}, offset
 
         def runs():
             return merge([run(i) for i in range(n)])
 
         if not body.get("stream"):
-            got = [{"text": echo, "lps": [], "reason": None, "tokens": 0, "prompt": None} for _ in range(n)]
+            got = [{"text": echo, "lps": [], "reason": None, "tokens": 0, "prompt": None, "ids": []}
+                   for _ in range(n)]
             try:
-                async for i, text, lp, done, why, ct, plp in runs():
+                async for i, text, lp, done, why, ct, plp, toks in runs():
                     g = got[i]
                     g["text"] += text
                     g["lps"] += lp
+                    g["ids"] += toks
                     g["reason"], g["tokens"] = why, ct
                     if plp:
                         g["prompt"] = plp
@@ -576,6 +644,8 @@ def create_app(config: ServerConfig) -> FastAPI:
                     choice["logprobs"] = token_logprobs(g["lps"], len(echo))[0]
                 if params.prompt_logprobs is not None and g["prompt"]:
                     choice["prompt_logprobs"] = prompt_entries(g["prompt"])
+                if ids_on:
+                    choice["prompt_token_ids"], choice["token_ids"] = prompt, g["ids"]
                 choices.append(choice)
             return {"id": rid, "object": "text_completion", "created": created,
                     "model": config.served_model_name, "choices": choices,
@@ -584,28 +654,33 @@ def create_app(config: ServerConfig) -> FastAPI:
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
         async def events():
-            def chunk(i: int, text: str, reason=None, lp=None, plp=None):
+            def chunk(i: int, text: str, reason=None, lp=None, plp=None, toks=None):
                 ch = {"index": i, "text": text, "logprobs": lp, "finish_reason": reason}
                 if plp is not None:
                     ch["prompt_logprobs"] = plp
+                if ids_on:
+                    if not started[i]:
+                        ch["prompt_token_ids"] = prompt
+                    ch["token_ids"] = toks or []
+                started[i] = True
                 return "data: " + json.dumps({"id": rid, "object": "text_completion", "created": created,
                                               "model": config.served_model_name, "choices": [ch]},
                                              ensure_ascii=False) + "\n\n"
 
-            offsets, ctok = [len(echo)] * n, [0] * n
+            offsets, ctok, started = [len(echo)] * n, [0] * n, [False] * n
             if echo:
                 for i in range(n):
                     yield chunk(i, echo, lp={"tokens": [], "token_logprobs": [], "top_logprobs": [],
                                               "text_offset": []} if params.logprobs is not None else None)
             try:
-                async for i, text, lp, done, why, ct, plp in runs():
+                async for i, text, lp, done, why, ct, plp, toks in runs():
                     ctok[i] = ct
                     block = None
                     if params.logprobs is not None:
                         block, offsets[i] = token_logprobs(lp, offsets[i])
                     prompt_lp = prompt_entries(plp) if params.prompt_logprobs is not None and plp else None
-                    if text or done or lp:
-                        yield chunk(i, text, why if done else None, block, prompt_lp)
+                    if text or done or lp or (ids_on and toks):
+                        yield chunk(i, text, why if done else None, block, prompt_lp, toks)
             except (ValueError, RuntimeError) as e:
                 await abort_all(rids)
                 yield "data: " + json.dumps({"error": {"message": str(e), "type": "server_error"}}) + "\n\n"
