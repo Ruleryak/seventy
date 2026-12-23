@@ -211,7 +211,25 @@ class Engine:
             return f"mtp:{config.mtp_tokens or mtp_tokens_default(self.model_config.architecture)}"
         return config.draft_model
 
+    START_GRACE = 20.0
+    """Seconds that rank 0 gets to stop a failed start itself after a tensor-parallel worker exits (it raises the
+    worker's error where it waits for a worker message) before the worker watch ends the process."""
+
     def __init__(self, config: EngineConfig):
+        self._closing, self._starting, self.workers = False, True, []
+        try:
+            self._start(config)
+        except BaseException:
+            self._closing = True
+            for p in self.workers:
+                if p.is_alive():
+                    p.terminate()
+                p.join(timeout=10)
+            raise
+        self._starting = False
+
+    def _start(self, config: EngineConfig) -> None:
+        """Load the model on every rank, size the caches and build the runners (the body of __init__)."""
         self.config = config
         faulthandler.register(signal.SIGUSR1, all_threads=True)
         tp = config.tensor_parallel
@@ -247,7 +265,7 @@ class Engine:
             ctx = mp.get_context("spawn")
             for rank in range(1, tp):
                 parent, child = ctx.Pipe()
-                p = ctx.Process(target=_worker_entry, daemon=True,
+                p = ctx.Process(target=_worker_entry, daemon=True, name=f"rank {rank}",
                                 args=(rank, tp, port, "nccl", f"cuda:{rank}", str(path), "float16",
                                       config.gpu_memory_utilization, child, None, self._draft_spec(config),
                                       config.yarn_factor, config.expert_offload, config.expert_profile,
@@ -256,6 +274,7 @@ class Engine:
                 child.close()
                 self.workers.append(p)
                 peers.append(parent)
+            self._watch_start()
             distributed.init(0, tp, port, "nccl", self._store)
         compute = getattr(config, "expert_compute", None)
         if self.device.type == "cuda" and (compute or cpu_experts.COMPUTE) != "cpu":
@@ -333,10 +352,6 @@ class Engine:
         self.memory = {"gpu_total": tightest_total, "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
                        "graphs": graphs, "budget_min": budget_min, "reserve": reserve, **measured}
-        if self.workers:
-            import threading
-
-            threading.Thread(target=self._watch_workers, daemon=True, name="worker-watch").start()
 
     def _build(self, num_blocks: int, total_slots: int, entries: int, graphs: bool,
                host: tuple[int, int] = (0, 0)) -> int:
@@ -488,18 +503,33 @@ class Engine:
         embeddings = int(max(k1, k2 * largest / x2))
         return peak, embeddings
 
-    def _watch_workers(self) -> None:
-        """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever: end the process instead,
-        so whoever runs it (the API process, the panel) sees the failure."""
-        import time
+    def _watch_start(self) -> None:
+        """Start the worker watch (_watch_workers) in a daemon thread."""
+        import threading
 
-        while not getattr(self, "_closing", False):
-            for p in self.workers:
-                if not p.is_alive() and not getattr(self, "_closing", False):
-                    print(f"seventy: tensor-parallel worker {p.name} exited with code {p.exitcode}; stopping",
-                          flush=True)
-                    os._exit(70)
-            time.sleep(1.0)
+        threading.Thread(target=self._watch_workers, daemon=True, name="worker-watch").start()
+
+    def _watch_workers(self) -> None:
+        """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever, also during the start (the
+        weight loading ends with NCCL collectives that wait for every rank): end the process instead, with the reason,
+        so whoever runs it (the API process, the panel, a script) sees the failure. During the start, rank 0 first
+        gets START_GRACE seconds to raise the error itself (__init__ then stops the watch)."""
+        while not self._closing:
+            dead = next((p for p in self.workers if not p.is_alive()), None)
+            if dead is None:
+                time.sleep(1.0)
+                continue
+            starting = self._starting
+            end = time.monotonic() + (self.START_GRACE if starting else 0.0)
+            while not self._closing and time.monotonic() < end:
+                time.sleep(0.2)
+            if self._closing:
+                return
+            code = dead.exitcode
+            how = f"was killed by signal {-code}" if code is not None and code < 0 else f"exited with code {code}"
+            print(f"seventy: tensor-parallel worker {dead.name} {how}{' while the engine started' if starting else ''}"
+                  "; stopping (the worker's own error, if it printed one, is above)", flush=True)
+            os._exit(70)
 
     @property
     def kv_capacity_tokens(self) -> int:
