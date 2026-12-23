@@ -19,6 +19,8 @@ def gpu(monkeypatch):
     """A 32 GB V100 with used bytes in use (state["used"]), of which PyTorch's pool holds state["reserved"]; the
     memory fractions set (state["fractions"])."""
     state = {"used": 2 * GIB, "reserved": int(1.5 * GIB), "fractions": []}
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda d: SimpleNamespace(total_memory=TOTAL))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda d=None: (TOTAL - state["used"], TOTAL))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d=None: state["reserved"])
@@ -60,6 +62,20 @@ def test_hold_cap_limits_the_allocator_to_the_cap_less_the_memory_outside_it(gpu
     gpu["used"], gpu["reserved"] = 13 * GIB, 0
     with pytest.raises(RuntimeError, match=r"13\.00 GiB of the GPU is already in use outside seventy's tensors"):
         distributed.hold_cap(dev, 12 * GIB)
+
+
+def test_with_expandable_segments_the_pool_limit_leaves_room_for_whole_pages(gpu, monkeypatch):
+    """With expandable segments, PyTorch maps whole pages of 20 MiB but checks the memory fraction against an
+    allocation's size, a multiple of 2 MiB: one allocation can pass the fraction by 18 MiB. hold_cap sets the pool's
+    limit that much lower, so that the memory in use stays at the cap or less; without expandable segments the pool
+    may hold the cap less the memory outside it."""
+    dev = torch.device("cuda", 0)
+    assert distributed.EXPANDABLE_PASS == 18 * 2**20
+    distributed.hold_cap(dev, 12 * GIB)
+    assert gpu["fractions"] == [(12 * GIB - GIB // 2) / TOTAL]
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    distributed.hold_cap(dev, 12 * GIB)
+    assert gpu["fractions"][-1] == (12 * GIB - GIB // 2 - distributed.EXPANDABLE_PASS) / TOTAL
 
 
 def test_the_weights_check_uses_the_cap(gpu, monkeypatch):
