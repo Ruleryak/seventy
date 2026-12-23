@@ -188,6 +188,53 @@ struct Q5_0 {
     }
 };
 
+/* Q4_0: 32 values in 18 bytes (d, 16 bytes of 4-bit q: value j low nibble, j + 16 high). q is the 4-bit value minus
+   8. */
+struct Q4_0 {
+    static constexpr bool kOneScale = true;
+    static constexpr int kValues = 32, kBytes = 18;
+    static inline void decode(const uint8_t *b, int, Run &out) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + 2));
+        const __m128i lo = _mm_and_si128(raw, _mm_set1_epi8(0x0f));
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0f));
+        out.q = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), _mm256_set1_epi8(8));
+        const float d = f16(b);
+        set_scales(out, d, d);
+    }
+};
+
+/* Q4_1: 32 values in 20 bytes (d, m, 16 bytes of 4-bit q: value j low nibble, j + 16 high). The weight is q d + m:
+   s = d and the run's min is -m. */
+struct Q4_1 {
+    static constexpr bool kOneScale = false;
+    static constexpr int kValues = 32, kBytes = 20;
+    static inline void decode(const uint8_t *b, int, Run &out) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + 4));
+        const __m128i lo = _mm_and_si128(raw, _mm_set1_epi8(0x0f));
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0f));
+        out.q = _mm256_set_m128i(hi, lo);
+        const float d = f16(b), m = -f16(b + 2);
+        out.s[0] = out.s[1] = d;
+        out.m[0] = out.m[1] = m;
+    }
+};
+
+/* Q5_1: 32 values in 24 bytes (d, m, 32 fifth bits, 16 bytes of 4-bit q as Q4_1). The weight is q d + m. */
+struct Q5_1 {
+    static constexpr bool kOneScale = false;
+    static constexpr int kValues = 32, kBytes = 24;
+    static inline void decode(const uint8_t *b, int, Run &out) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + 8));
+        const __m128i lo = _mm_and_si128(raw, _mm_set1_epi8(0x0f));
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0f));
+        const __m256i fifth = _mm256_and_si256(byte_mask(u32(b + 4)), _mm256_set1_epi8(16));
+        out.q = _mm256_or_si256(_mm256_set_m128i(hi, lo), fifth);
+        const float d = f16(b), m = -f16(b + 2);
+        out.s[0] = out.s[1] = d;
+        out.m[0] = out.m[1] = m;
+    }
+};
+
 /* Q2_0: 64 values in 18 bytes (d, 16 bytes of 2-bit codes: value 4 i + j in bits 2 j of byte i). q is the code
    minus 1. */
 struct Q2_0 {

@@ -230,10 +230,11 @@ constexpr TypeInfo repacked(int id, int layout, UnpackFn unpack, int scale_value
 }
 
 const TypeInfo kTypes[] = {
-    info32<Q5_0>(6),   info32<Q8_0>(8),   info32<Q2_K>(10),  info32<Q3_K>(11), info32<Q4_K>(12),
-    info32<Q5_K>(13),  info32<Q6_K>(14),  info<IQ2_XXS>(16), info<IQ2_XS>(17), info<IQ3_XXS>(18),
-    info<IQ1_S>(19),   info32<IQ4_NL>(20), info<IQ3_S>(21),  info<IQ2_S>(22),  info32<IQ4_XS>(23),
-    info<IQ1_M>(29),   info<MXFP4>(39),   info32<Q2_0>(42),
+    info32<Q4_0>(2),   info32<Q4_1>(3),   info32<Q5_0>(6),   info32<Q5_1>(7),   info32<Q8_0>(8),
+    info32<Q2_K>(10),  info32<Q3_K>(11),  info32<Q4_K>(12),  info32<Q5_K>(13),  info32<Q6_K>(14),
+    info<IQ2_XXS>(16), info<IQ2_XS>(17),  info<IQ3_XXS>(18), info<IQ1_S>(19),   info32<IQ4_NL>(20),
+    info<IQ3_S>(21),   info<IQ2_S>(22),   info32<IQ4_XS>(23), info<IQ1_M>(29),  info<MXFP4>(39),
+    info32<Q2_0>(42),
     repacked<Q8_0, gather_planar_head2<32>>(108, kLayoutPlanar, &planar_rows<unplanar_head2<32>>),
     repacked<Q2_0, gather_planar_head2<16>>(142, kLayoutPlanar, &planar_rows<unplanar_head2<16>>),
     repacked<Q6_K, gather_planar_q6_k>(114, kLayoutPlanar, &planar_rows<unplanar_q6_k>),

@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(not cpu_experts.cpu_supported(), reason="needs a
 
 LATENT, HIDDEN = 768, 4096
 KINDS = ["Q8_0", "MXFP4", "IQ4_NL", "IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M",
-         "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q5_0", "Q2_0"]
+         "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q5_0", "Q2_0", "Q4_0", "Q4_1", "Q5_1"]
 FORMS = {"Q8_0P": "Q8_0", "IQ4_NLP": "IQ4_NL", "Q2_0P": "Q2_0", "Q6_KP": "Q6_K", "Q4_KT": "Q4_K", "Q5_KT": "Q5_K",
          "Q6_KT": "Q6_K"}
 
@@ -144,7 +144,8 @@ def test_gpu_forms_unpack_to_the_gguf_rows(form, k):
     assert np.array_equal(cpu_experts.unpack(form, gpu_form(rows, form), k), rows)
 
 
-@pytest.mark.parametrize("kind", ["Q8_0", "Q5_0", "Q2_0", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"])
+@pytest.mark.parametrize("kind", ["Q8_0", "Q5_0", "Q2_0", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+                                  "Q4_0", "Q4_1", "Q5_1"])
 @pytest.mark.parametrize("tokens", [1, 3, 6])
 def test_32_row_products_have_the_bits_of_the_row_kernel(kind, tokens):
     """The 32-row block products (GGUF rows, and the GPU forms of the type) give each row's sums in the order of the
@@ -473,7 +474,7 @@ def test_cpu_expert_types_are_the_cpu_kernel_types():
     exact = {k for k in kernels.GGUF_TYPE_IDS if k in gguf.TYPE_NAMES.values() and kernels.gguf_gemv_fits(k, 256)}
     assert exact <= set(memory.CPU_EXPERT_TYPES)
     assert memory.cpu_expert_types_ok("IQ2_XXS", "IQ1_S") and memory.cpu_expert_types_ok("Q3_K", "Q4_K")
-    assert memory.cpu_expert_types_ok("Q4_KT", "Q8_0P", "NVFP4G") and not memory.cpu_expert_types_ok("Q4_0", "Q8_0")
+    assert memory.cpu_expert_types_ok("Q4_KT", "Q8_0P", "NVFP4G") and not memory.cpu_expert_types_ok("F16", "Q8_0")
 
 
 def _nano_gguf(path, layers: dict[int, tuple[str, str]]) -> None:
@@ -509,10 +510,10 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     monkeypatch.setattr(families, "of", lambda cfg: cfg)
     for name in ("gguf", "q3_k_m", "st"):
         (tmp_path / name).mkdir()
-    _nano_gguf(tmp_path / "gguf" / "m.gguf", {1: ("Q4_0", "Q4_K"), 2: ("IQ3_S", "Q6_K"), 3: ("MXFP4", "IQ1_S")})
-    _nano_gguf(tmp_path / "q3_k_m" / "m.gguf", {1: ("Q4_0", "Q4_K"), 2: ("Q4_1", "Q4_K")})
+    _nano_gguf(tmp_path / "gguf" / "m.gguf", {1: ("F16", "Q4_K"), 2: ("IQ3_S", "Q6_K"), 3: ("MXFP4", "IQ1_S")})
+    _nano_gguf(tmp_path / "q3_k_m" / "m.gguf", {1: ("F16", "Q4_K"), 2: ("BF16", "Q4_K")})
     (tmp_path / "st" / "consolidated-00001.safetensors").write_bytes(b"")
-    assert memory.cpu_expert_layers(tmp_path / "gguf")[:3] == (frozenset({2, 3}), frozenset({1, 2, 3}), ("Q4_0",))
+    assert memory.cpu_expert_layers(tmp_path / "gguf")[:3] == (frozenset({2, 3}), frozenset({1, 2, 3}), ("F16",))
     assert memory.cpu_expert_layers(tmp_path / "st")[:3] == (frozenset(), frozenset(), ())
     assert memory.cpu_expert_layers(tmp_path / "gguf").pool == frozenset()
     assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset({3})
@@ -522,7 +523,7 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     args = argparse.Namespace(expert_offload=0.5)
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "gguf") is None
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "q3_k_m") == (
-        "computes no layer of this build: every MoE layer has experts of Q4_0, Q4_1, which stay on the GPU path "
+        "computes no layer of this build: every MoE layer has experts of BF16, F16, which stay on the GPU path "
         f"(the CPU computes the expert types {', '.join(memory.CPU_EXPERT_TYPES)}); leave out --expert-compute cpu")
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "st") is None
     bf16 = SimpleNamespace(cpu_experts=True, title="Qwen", cpu_experts_model=lambda cfg: True,
@@ -649,7 +650,7 @@ def test_layers_that_the_cpu_computes_keep_their_i_quants_in_rows(monkeypatch):
     kinds = ("IQ2_XXS", "IQ2_XXS", "IQ3_S")
     assert moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
     assert not moe.cpu_reads_rows(kinds, "mtp.layers.0.mlp")
-    assert not moe.cpu_reads_rows(("Q4_0", "Q4_0", "Q4_1"), "model.layers.3.mlp")
+    assert not moe.cpu_reads_rows(("F16", "F16", "BF16"), "model.layers.3.mlp")
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
     assert not moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
