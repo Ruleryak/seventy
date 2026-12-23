@@ -66,6 +66,7 @@ class Settings:
     expert_offload: float = 0.0
     expert_profile: str | None = None
     expert_compute: str = "gpu"
+    expert_disk: float = 0.0
     yarn_factor: float | None = None
     activation_reserve: float | None = None
     cache_entries: int = 0
@@ -171,6 +172,8 @@ class Settings:
             cmd += ["--expert-profile", self.expert_profile]
         if self.expert_offload > 0 and self.expert_compute == "cpu":
             cmd += ["--expert-compute", "cpu"]
+        if self.expert_offload > 0 and self.expert_disk > 0:
+            cmd += ["--expert-disk", f"{self.expert_disk:g}"]
         return cmd
 
     def environment(self) -> dict[str, str]:

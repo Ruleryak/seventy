@@ -193,6 +193,22 @@ function cpuExpertsBlock(s, d) {
   return null;
 }
 
+/* Why Experts on disk does not apply to settings s of the model with details d (--expert-disk), or null. */
+function diskBlock(s, d) {
+  if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen and MiniCPM5 have this option.";
+  if (!d.expert_disk) return "Only the GGUF builds of this model have this option.";
+  if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  if (s.expert_compute === "cpu") return "Off while the CPU computes the host experts (above).";
+  return null;
+}
+TIP_MAKERS.disk = () => {
+  const p = START.plan || {}, s = S();
+  const now = s.expert_disk > 0 && p.disk_experts ? ` With these settings: ${fmt.gib(p.host_experts)} of experts in RAM (${fmt.gib(p.host_staging)} of it the buffer of one layer), ${fmt.gib(p.disk_experts)} read from the model files.` : "";
+  return ["Experts on disk",
+    "For models larger than the computer's RAM. Of the experts in host memory (above), this share stays in the model files: the RAM keeps the rest, the most used first, and a buffer of one layer. When a token needs an expert that is not in RAM, seventy reads it from the disk, without the page cache and without writing to the disk. The replies are the same as with all of these experts in RAM." + now,
+    "Decoding is as fast as the disk reads the experts: an NVMe SSD reads several GB/s, a SATA SSD about 0.5 GB/s (two SATA SSDs in RAID 1 read 0.70 to 0.78 GB/s with several reads in flight, measured). Prompt steps read every expert of a layer that is not in RAM. Use the smallest share that fits the RAM; keep the model on a local SSD, not on a network share."];
+};
+
 /* Why GGUF products with 8-bit activations do not apply to settings s of the model with details d, or null. */
 function int8Block(s, d) {
   if (d.weights !== "gguf") return "Only GGUF models have this option.";
@@ -278,7 +294,7 @@ function modelDefaults(m) {
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
-    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", yarn_factor: null,
+    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_disk: 0, yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
@@ -506,6 +522,15 @@ const FIELDS = [
     const alts = [ok, ...[0, 0.5].map((x) => cpuExpertsBlock({ ...s, expert_offload: x }, d))];
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
       (v) => set("expert_compute", v ? "cpu" : "gpu")), why || ok, { na: !!why, alts }];
+  } },
+  { id: "expert_disk", g: "gpus", label: "Experts on disk", tip: "disk", render(s, d, set) {
+    const why = diskBlock(s, d), v = why ? 0 : s.expert_disk || 0;
+    const opts = [[0, "Off"], [0.25, "25 %", why], [0.5, "50 %", why], [0.75, "75 %", why], [1, "All", why]];
+    const ok = v > 0 ? "This share of the experts in host memory stays in the model files and is read from the disk as used."
+      : "All experts in host memory stay in RAM.";
+    const alts = ["This share of the experts in host memory stays in the model files and is read from the disk as used.", "All experts in host memory stay in RAM.",
+      ...[{ ...s, expert_offload: 0 }, { ...s, expert_offload: 0.5, expert_compute: "cpu" }].map((x) => diskBlock(x, d))];
+    return [pillsEl(opts, v, (x) => set("expert_disk", x), "Experts on disk", { "data-key": "expert_disk" }), why || ok, { na: !!why, alts }];
   } },
   { id: "expert_profile", g: "gpus", label: "Expert profile", tip: "profile", render(s, d) {
     const why = !d.offload ? "Only models whose experts can stay in host memory have a profile." : !(s.expert_offload > 0) ? "On with experts in host memory (above)." : null;
@@ -759,6 +784,7 @@ function body() {
   if (!(out.expert_offload > 0)) out.expert_profile = null;
   const d = details();
   if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";
+  if (out.expert_disk > 0 && diskBlock(out, d)) out.expert_disk = 0;
   if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";

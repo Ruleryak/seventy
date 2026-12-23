@@ -28,7 +28,8 @@ from .runner import ModelRunner
 
 def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None, yarn_factor: float | None = None,
                expert_offload: float = 0.0, expert_profile: str | None = None, vision: bool = True,
-               loop: tuple[str, int] | None = None, expert_compute: str | None = None, vision_precision: str = "fp16"):
+               loop: tuple[str, int] | None = None, expert_compute: str | None = None, vision_precision: str = "fp16",
+               expert_disk: float = 0.0):
     """This rank's shard of the model, with the peer-to-peer all-reduce when the start check passes on every rank
     (peer_check, before the model loads).
     expert_offload: the share of each rank's routed experts kept in pinned host memory (moe.EXPERT_OFFLOAD),
@@ -37,13 +38,16 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     its memory goes to the KV cache); vision_precision: the tower's (Family.vision_precisions). loop: (loop adapter,
     passes) for recurrent depth (config.loop_spec).
     expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
-    (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE).
+    (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE). expert_disk: the share of the offloaded experts
+    that stays in the model files (moe.EXPERT_DISK, the expert disk tier).
     With tensor parallel, it ends with a first NCCL all-reduce and all_to_all (parallel.ordered_all_reduce): NCCL
     then makes its communicator and its peer connections (and their buffers in GPU memory) before the caller measures
     the memory that is left for the KV cache. Ranks that may split a KV
     head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
+    moe.EXPERT_DISK = expert_disk
+    moe.DISK_TIERS = {}
     if expert_compute is not None:
         cpu_experts.COMPUTE = expert_compute
     moe.EXPERT_POOL = memory.expert_pool(cfg)
@@ -117,8 +121,8 @@ def _watch_parent() -> None:
 def worker_main(rank: int, size: int, port: int, backend: str, device_name: str, model_path: str, dtype_name: str,
                 utilization: float, conn, layers=None, draft_path: str | None = None,
                 yarn_factor: float | None = None, expert_offload: float = 0.0,
-                expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None,
-                vision_precision: str = "fp16", expert_compute: str | None = None) -> None:
+                expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None, *,
+                vision_precision: str = "fp16", expert_compute: str | None = None, expert_disk: float = 0.0) -> None:
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
@@ -138,7 +142,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         dtype = getattr(torch, dtype_name)
         cfg, model = load_shard(model_path, rank, size, device, dtype, layers, yarn_factor=yarn_factor,
                                 expert_offload=expert_offload, expert_profile=expert_profile, vision=vision, loop=loop,
-                                vision_precision=vision_precision, expert_compute=expert_compute)
+                                vision_precision=vision_precision, expert_compute=expert_compute,
+                                expert_disk=expert_disk)
         drafter = None
         if draft_path:
             from .engine import make_drafter

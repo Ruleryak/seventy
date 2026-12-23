@@ -1306,6 +1306,15 @@ def create_app(config: ServerConfig) -> FastAPI:
                           "whole batch on the host path), by the reason of the first sequence that needs it.",
                           "# TYPE seventy:spec_host_steps_total counter"]
                          + [f'seventy:spec_host_steps_total{{reason="{k}"}} {v}' for k, v in sorted(host.items())])
+        if "expert_disk_reads" in s:
+            m("expert_disk_hits_total", "counter", s["expert_disk_hits"],
+              "Offloaded experts that a step needed and the host cache of the expert disk tier had (first GPU).")
+            m("expert_disk_reads_total", "counter", s["expert_disk_reads"],
+              "Offloaded experts read from the model files by the expert disk tier (first GPU).")
+            m("expert_disk_read_bytes_total", "counter", s["expert_disk_read_bytes"],
+              "Bytes read from the model files by the expert disk tier (first GPU).")
+            m("expert_disk_read_seconds_total", "counter", s["expert_disk_read_s"],
+              "Seconds spent in those reads, summed over the read threads (first GPU).")
         m("vision_encodes_total", "counter", s.get("images", 0), "Images and video frame pairs encoded.")
         m("gpu_alloc_retries_total", "counter", s.get("alloc_retries", 0),
           "Allocations on the first GPU that the PyTorch allocator retried after it freed its cached memory (memory "

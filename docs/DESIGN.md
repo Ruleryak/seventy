@@ -935,6 +935,28 @@ The planner and the engine use one memory model. Per GPU:
   read the GPU's 32-row tiles of Q4_K and Q5_K (a half-warp stages its row's block in GGUF order). Tests:
   `test_expert_pool.py` (16 types and both row lengths bit for bit against the CPU row kernel, tiles, any split of a
   step between pool and CPU, fills in a CUDA graph, prefill pointers, the two CPU libraries).
+- Expert disk tier (`--expert-disk`, GGUF experts of `moe.MoE` layers; `seventy/model/expert_disk.py`,
+  `csrc/expert_disk.cu`): of each layer's offloaded experts (the share of `--expert-offload` and the `pool` slot
+  experts) `round(off x share)` stay in the GGUF files. Each layer keeps the others in a host cache (plain memory,
+  least recently used out, filled at load with the most used by the expert profile). All disk layers of a rank share
+  ONE pinned staging bank of one layer's offloaded experts per host array: it is their host banks, with the
+  host-memory path's `host_index` rows, pointer tables and `ExpertCache` struct. Before the plan of a decode step
+  (`MoE._stage_disk`; such a layer routes and plans in two launches, the documented same result as one) and before the
+  bank copy of a prompt step (`PrefillStage.acquire` with the step's ids, on the current stream, no prefetch of disk
+  layers), the ids (and the cache's `slot_of`) go to pinned memory and a CUDA host function (`cudaLaunchHostFunc`,
+  captured in the graphs, one job per argument set as `csrc/ple_stage.cu`) writes the rows of the experts that the
+  step needs: decode steps the used experts in no GPU slot, prompt steps every used offloaded expert. A row comes from
+  the host cache or from the file: an `O_DIRECT` read of the aligned span into a per-thread buffer (8 reads in flight,
+  `SEVENTY_EXPERT_DISK_THREADS`; a disk reads faster with several requests in flight), then the conversion to the
+  host-bank layout (as stored, Q4_KT/Q5_KT/Q6_KT tiles, Q6_K/Q8_0/IQ4_NL planes: the bytes of `kernels.gguf_tile_k`
+  and `gguf_planar`). The kernels then read the same bytes through the same pointers as with every offloaded expert
+  in host memory, so the replies are the same bit for bit. Nothing is written to the disk; the page cache is not used
+  (`SEVENTY_EXPERT_DISK_DIRECT=0`: buffered reads that drop their pages). A failed read stops the engine with the
+  reason before it uses the step (rank 0: `Engine.step`; worker ranks end their process from the host function).
+  `memory.expert_disk_split` (host memory: the cached share, the staging bank, the read buffers) is the rule of the
+  start check and the plan; `memory.disk_problem` the rule of the CLI, the engine and the panel. Tests:
+  `test_expert_disk.py` (conversions against the load-time repack, the tier's rules, descriptors of a GGUF file),
+  `test_expert_disk_plan.py`, `test_expert_disk_gpu.py` (a disk layer against the host-memory layer, bit for bit).
 - Tensor parallel: the Gated DeltaProduct heads, the query heads of the KV head (the KV head and the indexer are on
   every GPU), the shared expert, the dense FFN and the vocabulary are split; the routed experts are expert parallel
   (512 / N per GPU). A block costs one all-reduce, two with an FFN. In steps of up to 64 rows on the peer-to-peer
