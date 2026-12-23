@@ -582,7 +582,8 @@ class NemoChonkFamily(Family):
         layers = sum(1 for b in n.blocks if b.ffn == "E") + (n.mtp_layers if mtp else 0)
         down = sum(1 for b in n.blocks if b.ffn == "E") * n.latent_dim * t.hidden_size * 2
         whole = down + (self.whole_bytes(cfg, path) if path is not None else 0)
-        out = layers * (2 * router - router // tp) + whole - whole // tp + self.uneven_bytes(cfg, path, tp)
+        out = (layers * (2 * router - router // tp) + whole - whole // tp + self.uneven_bytes(cfg, path, tp)
+               + self.gguf_split_bytes(cfg, path, tp))
         if mtp:
             v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
             values = (v1 - v0) * t.hidden_size
@@ -604,6 +605,50 @@ class NemoChonkFamily(Family):
                           rf"idx_wq_b|idx_wk|idx_weights)\.|^patch_merger\.|^vision_language_adapter\.|"
                           rf"^mm\.(patch_merger|1|2)\.)")
         return counted_bytes(path, lambda name: keep.search(name) is not None) if dsa else 0
+
+    def gguf_split_bytes(self, cfg, path, tp: int) -> int:
+        """What the first GPU of tp keeps beyond its share of a GGUF folder's weights that split by columns (the
+        output projections of the sparse-attention and GDP mixers, the shared experts' and the dense FFNs' down
+        projections): a column range that does not start and end on the blocks of the weight's type loads in FP16
+        (gguf.GGUFCheckpoint.gguf_part gives None; latent_moe.block_linear and layers.Linear then take the FP16
+        values), two bytes a value instead of the blocks. 0 without a GGUF folder or on one GPU. unsloth's UD-Q3_K_XL on
+        3 GPUs: the shared experts' 1,408 of 4,096 columns are not on the 256-value blocks of its K-quants."""
+        from ..config import is_gguf_folder
+
+        if tp == 1 or path is None or not is_gguf_folder(path):
+            return 0
+        import math
+
+        from ..gguf import BLOCKS, header, model_files
+        from ..split import MLP_ALIGN, balanced, head_split
+
+        t, n = cfg.text, cfg.text.family_config
+        o0, o1 = head_split(t.num_heads, t.num_kv_heads, 0, tp).narrow().own
+        g0, g1 = balanced(n.gdp_heads, tp, 0)
+        cols = {"ffn_down_shexp": balanced(n.expert_hidden * n.shared_experts, tp, 0, MLP_ALIGN),
+                "ffn_down": balanced(n.dense_hidden, tp, 0, MLP_ALIGN)}
+        out = 0
+        for f in model_files(path)[0]:
+            for name, dims, kind, _ in header(f).tensors:
+                parts = name.split(".")
+                if len(parts) != 4 or parts[0] != "blk" or kind not in BLOCKS or kind in ("F32", "F16", "BF16"):
+                    continue
+                if not parts[1].isdigit() or int(parts[1]) >= len(n.blocks):
+                    continue
+                block = n.blocks[int(parts[1])]
+                if parts[2] == "attn_output":
+                    c0, c1 = ((o0 * t.head_dim, o1 * t.head_dim) if block.mixer == "*"
+                              else (g0 * n.gdp_v_dim, g1 * n.gdp_v_dim))
+                elif parts[2] in cols:
+                    c0, c1 = cols[parts[2]]
+                else:
+                    continue
+                per, size = BLOCKS[kind]
+                if c0 % per == 0 and c1 % per == 0:
+                    continue
+                rows = math.prod(dims[1:])
+                out += 2 * rows * (c1 - c0) - rows * dims[0] // per * size // tp
+        return out
 
     def uneven_bytes(self, cfg, path, tp: int) -> int:
         """What the fullest of tp GPUs keeps beyond an equal share when the split is not even (3 GPUs): its routed

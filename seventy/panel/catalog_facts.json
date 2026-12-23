@@ -1960,7 +1960,12 @@
    "mtp_size": 2272997888,
    "routed_size": 23303553024,
    "size_growth": 88080384,
-   "whole_size": 92241920
+   "whole_size": 92241920,
+   "split_bytes": {
+    "3": 161480704,
+    "4": 44688384,
+    "8": 22344192
+   }
   },
   "nano-ud-q3": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
@@ -1969,7 +1974,12 @@
    "mtp_size": 2271949312,
    "routed_size": 45487226880,
    "size_growth": 88080384,
-   "whole_size": 96763904
+   "whole_size": 96763904,
+   "split_bytes": {
+    "3": 140673024,
+    "4": 1391616,
+    "8": 695808
+   }
   },
   "qwen4-35b-a3b": {
    "config": "Qwen/Qwen4-35B-A3B",

@@ -428,20 +428,29 @@ GGUF_WEIGHT_STARTS = [
     ("SEVENTY_TEST_NANO_MXFP4_GGUF", "mtp", 2, 0.25, 23_497_712_640),
     ("SEVENTY_TEST_NANO_MXFP4_GGUF", "mtp", 3, 0.0, 19_898_152_960),
     ("SEVENTY_TEST_NANO_MXFP4_GGUF", "mtp", 4, 0.0, 14_966_339_584),
+    ("SEVENTY_TEST_NANO_UD_Q3_GGUF", "mtp", 3, 0.0, 18_893_733_376),
+    ("SEVENTY_TEST_NANO_UD_Q3_GGUF", "mtp", 4, 0.0, 14_114_873_344),
+    ("SEVENTY_TEST_NANO_UD_IQ2_GGUF", "mtp", 2, 0.0, 16_231_474_176),
+    ("SEVENTY_TEST_NANO_UD_IQ2_GGUF", "mtp", 3, 0.0, 11_197_822_976),
+    ("SEVENTY_TEST_NANO_UD_IQ2_GGUF", "mtp", 4, 0.0, 8_381_319_168),
 ]
-"""Weights and MTP drafter on the first GPU (GET /info) of engine starts of seventy 2.0.2 on V100s with ggml-org's
-MXFP4 build of Mistral 5 Nano (a folder with NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf, its mtp- and mmproj- files and
-tekken.json): on 2 GPUs with a quarter of the experts in host memory, on 3 and on 4 GPUs."""
+"""Weights and MTP drafter on the first GPU (GET /info) of engine starts of seventy 2.0.2 on V100s with GGUF builds of
+Mistral 5 Nano (each a folder with the model file, its mtp- and mmproj- files and tekken.json): ggml-org's MXFP4 build on
+2 GPUs with a quarter of the experts in host memory, on 3 and on 4 GPUs; unsloth's UD-Q3_K_XL on 3 and 4 GPUs and
+UD-IQ2_XXS on 2 to 4 GPUs (with mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf and mmproj-BF16.gguf)."""
 
 
 @pytest.mark.parametrize("env, drafter, gpus, offload, measured", GGUF_WEIGHT_STARTS)
-def test_the_mxfp4_weights_count_one_factor_per_expert_row(env, drafter, gpus, offload, measured, tmp_path):
+def test_the_nano_gguf_weights_follow_the_loader(env, drafter, gpus, offload, measured, tmp_path):
     """The engine repacks GGUF MXFP4 experts to NVFP4 stacks of the stored size and keeps an FP32 factor per row of
-    every expert (memory.MXFP4_ROW_FACTOR), and the MTP file's nextn block takes the GGUF rules of the model's tensors
-    (NemoChonkFamily.gguf_mtp_bytes: Q8_0 weights in their blocks; the file's head and embedding table do not load).
-    The plan's weights and drafter on the first GPU are within 0.2 % of the starts (at most 29 MiB low). With a growth
-    factor fitted on one 1-GPU probe (1.0223 of the stored experts) and the MTP file's bytes times 1.215, the
-    estimate was 160 to 355 MiB high."""
+    every expert (memory.MXFP4_ROW_FACTOR); the MTP file's nextn block takes the GGUF rules of the model's tensors
+    (NemoChonkFamily.gguf_mtp_bytes: Q8_0 weights in their blocks; the file's head and embedding table do not load);
+    a weight split by columns whose range on the first GPU is not on its type's blocks loads in FP16
+    (NemoChonkFamily.gguf_split_bytes: the K-quant and IQ shared-expert and output projections of unsloth's builds on
+    3 and 4 GPUs). The plan's weights and drafter on the first GPU are within 0.2 % of the starts (at most 29 MiB
+    off). With a growth factor fitted on one 1-GPU probe (1.0223 of the stored experts) and the MTP file's bytes times
+    1.215, the MXFP4 estimate was 160 to 355 MiB high; without the FP16 column parts, unsloth's builds were 57 to 168
+    MiB low on 3 and 4 GPUs."""
     model = folder(env)
     p = planner.plan(Settings(model=str(model), gpus=list(range(gpus)), draft_model=drafter, expert_offload=offload),
                      fake_inventory(), planner.Profiles(tmp_path), planner.Probes(tmp_path))
@@ -468,6 +477,31 @@ def test_an_mxfp4_expert_tensor_and_the_nano_mtp_file_by_the_loader_rules(tmp_pa
                  ("blk.40.attn_q.weight", (3072, 4096, 1, 1), "Q8_0")])
     q8 = 3072 * 4096 // gguf.BLOCKS["Q8_0"][0] * gguf.BLOCKS["Q8_0"][1]
     assert families.named("nemochonk").gguf_mtp_bytes(nano) == stored + 4 * n * e + q8
+
+
+def test_a_column_split_off_the_blocks_counts_in_fp16(tmp_path):
+    """NemoChonkFamily.gguf_split_bytes: on 3 GPUs the first GPU's columns of a shared expert's down projection
+    (split.balanced of 4,096 in units of 64: 1,408) are not on the 256-value blocks of Q4_K, so they load in FP16; on 2
+    and 4 GPUs (2,048 and 1,024 columns) and for Q8_0 (32-value blocks) they stay blocks."""
+    from seventy import gguf
+    from seventy.split import MLP_ALIGN, balanced
+
+    cfg = models.parse_config(models.catalog_facts()["configs"]["mistralai/NemoChonk-Nano-95B-A7B-Preview"])
+    n = cfg.text.family_config
+    moe = next(i for i, b in enumerate(n.blocks) if b.ffn == "E")
+    width = n.expert_hidden * n.shared_experts
+    fam = families.of(cfg)
+    for kind, fp16 in (("Q4_K", True), ("Q8_0", False)):
+        folder = tmp_path / kind
+        folder.mkdir()
+        sparse_gguf(folder / "model.gguf", {"general.architecture": "nemochonk"},
+                    [(f"blk.{moe}.ffn_down_shexp.weight", (width, cfg.text.hidden_size), kind)])
+        c0, c1 = balanced(width, 3, 0, MLP_ALIGN)
+        per, size = gguf.BLOCKS[kind]
+        stored = cfg.text.hidden_size * width // per * size
+        want = 2 * cfg.text.hidden_size * (c1 - c0) - stored // 3 if fp16 else 0
+        assert (c1 - c0) % 256 != 0 and fam.gguf_split_bytes(cfg, folder, 3) == want
+        assert fam.gguf_split_bytes(cfg, folder, 2) == fam.gguf_split_bytes(cfg, folder, 4) == 0
 
 
 @pytest.mark.parametrize("repo, drafter, gpus, offload, measured", WEIGHT_STARTS)
