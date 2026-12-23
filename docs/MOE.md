@@ -748,8 +748,9 @@ cache, the CPU the others at the same time, and a copy in the background brings 
 cache in place of the least recently used ones. Host memory then holds all experts of these layers.
 `SEVENTY_CPU_EXPERT_POOL` sets the cache: `all` (the default: the whole GPU share), a number of slots per layer (the
 rest of the GPU share keeps fixed experts), or `off` (no cache: the GPU share keeps fixed experts, and host memory
-holds only the experts in host memory). The cache computes with the CPU's numbers, so the replies are the same with
-any cache.
+holds only the experts in host memory). The cache computes with the CPU's numbers, so at one setting the replies do
+not depend on which experts the cache holds. Another setting can give other replies: fixed experts on the GPU and
+`off` compute with other numerics.
 
 Speed of Mistral 5 Nano GGUF builds on one V100 32 GB with two Xeon Gold 6244 (8 cores each, one memory channel each:
 28 GB/s read together), no MTP, no images, one stream: four short prompts and one prompt of 3,947 tokens (`--max-num-seqs 4 --no-vision

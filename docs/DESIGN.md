@@ -670,9 +670,13 @@ The planner and the engine use one memory model. Per GPU:
   expert with the CPU kernels' numerics: the same integers, scales and mins per run of 32 values, the CPU's per-lane
   FMA order (4 threads per row; thread q keeps the CPU's lanes 4 q .. 4 q + 3, values l and l + 16 of each run), its
   horizontal sum (lanes i + 8, i + 4, i + 2, i + 1), the CPU's own table of the clamped squared ReLU for every FP16
-  value (`seventy_cpu_experts_hidden_table`) and the product with the pick's weight. So the output does not depend
-  on which picks the GPU computes (pool size, history, fill timing), and with the default pool (no resident
-  experts) not on `--expert-offload`. The AVX2 and AVX-512 CPU libraries give the same bits. The pool kernels also
+  value (`seventy_cpu_experts_hidden_table`) and the product with the pick's weight. So at one pool setting the
+  output does not depend on which picks the pool computes (history, fill timing), and with the default pool (no
+  resident experts) not on an `--expert-offload` share below 1 in the layers that have a pool. Other settings can
+  give other bits: with a number of slots below the GPU share, the rest of the share computes with the GPU's own
+  kernels; `off`, a layer without slots (`--expert-offload 1`) and a layer of types without pool kernels add the
+  GPU's and the CPU's sums of a token (`LatentMoE._cpu_sums`, another FP32 order). The AVX2 and AVX-512 CPU
+  libraries give the same bits. The pool kernels also
   read the GPU's 32-row tiles of Q4_K and Q5_K (a half-warp stages its row's block in GGUF order). Tests:
   `test_expert_pool.py` (16 types and both row lengths bit for bit against the CPU row kernel, tiles, any split of a
   step between pool and CPU, fills in a CUDA graph, prefill pointers, the two CPU libraries).

@@ -569,8 +569,9 @@ class LatentMoE(moe.MoE):
         """(y FP32 [T * k, latent]: the weighted output of each pick of this rank's experts, ids int32 [T * k]) of a
         decode step with the GPU expert pool (expert_pool.ExpertPool): the pool sorts the picks into resident ones
         (the GPU's own kernels), ones in a valid slot (the pool kernels, the CPU's numerics) and misses (the CPU, on
-        side stream 5, at the same time; the pool requests fills for some of them). The same bits with any pool
-        (SEVENTY_CPU_EXPERT_POOL=0: the CPU computes every host pick). Rows of other ranks' picks are not written."""
+        side stream 5, at the same time; the pool requests fills for some of them). At one pool setting the same bits
+        whatever the pool holds (not across settings: resident experts compute with the GPU's own kernels, and a
+        layer without a pool takes _cpu_sums). Rows of other ranks' picks are not written."""
         t, k, s = r.shape[0], self.top_k, self.spec
         ids, weights = self.route(r)
         lat = self.latent(r)

@@ -4,9 +4,11 @@ of the experts in a valid slot, the CPU those of the others (the misses) at once
 copies some of the misses into slots in the background (the least recently used slots), for later steps.
 
 The pool kernels compute an expert with the numerics of the CPU kernels, bit for bit, and both sides give the
-weighted output of each pick, which the GPU path's own sum (latent_moe.moe_latent_norm) adds up in pick order. So the
-output of a step does not depend on the pool: a run gives the same bits with any pool size, and as with the CPU
-computing every host expert (SEVENTY_CPU_EXPERT_POOL=0).
+weighted output of each pick, which the GPU path's own sum (latent_moe.moe_latent_norm) adds up in pick order. So at
+one setting of SEVENTY_CPU_EXPERT_POOL the output of a step does not depend on which experts the pool holds or when a
+fill completes: a run gives the same bits whatever the pool's history. Another setting can give other bits: with a
+number of slots below the GPU share the rest of the share stays resident and computes with the GPU's own kernels, and
+"off" (no pool) adds the GPU's sum and the CPU's sum of a token's picks (LatentMoE._cpu_sums: another FP32 order).
 
 Prefill steps read every expert with the GPU kernels, from its slot when it has a valid one, else from the CPU store
 over PCIe (the same bits either way).

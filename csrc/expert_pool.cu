@@ -23,9 +23,10 @@
  * multiply-adds; the 16 lanes add up as the CPU's horizontal sum (lanes i and i + 8, then i + 4, i + 2, i + 1); the
  * hidden values go through the CPU's own table of the clamped squared ReLU (seventy_cpu_experts_hidden_table); the
  * output of a pick is its sum times the pick's weight, as the CPU's per-pick rows. pool_merge puts the CPU's rows
- * among the GPU's, and the GPU path's own sum (moe_latent_norm) adds all picks of a token in pick order. So the output
- * of a step does not depend on which picks the GPU computes: not on the pool size, the history or the time a fill
- * takes.
+ * among the GPU's, and the GPU path's own sum (moe_latent_norm) adds all picks of a token in pick order. So at one
+ * pool setting the output of a step does not depend on which picks the pool computes: not on the history or the time
+ * a fill takes. (Another setting can give other bits: resident experts compute with the GPU's own kernels, and a
+ * layer without a pool adds the GPU's and the CPU's sums in another order.)
  *
  * Fills: pool_classify (one block, in the decode step) takes up to max_fills misses of the call, gives each the least
  * recently used slot that is not in use by the step and not being filled, marks the slot "filling" and writes a
