@@ -174,21 +174,22 @@ def test_linear_rows_past_one_launch_match_single_rows():
             close(y.float(), x.double().cpu() @ dense[0].T, rtol=2e-3)
 
 
-@pytest.mark.parametrize("n,k", [(96, 320), (64, 64), (2048, 512), (256, 8192)])
+@pytest.mark.parametrize("n,k", [(96, 320), (64, 64), (2048, 512), (256, 8192), (5120, 512), (6144, 1024)])
 def test_q8_0_tiles_match_fp64_in_any_rows(n, k):
-    """Dense Q8_0 in tiles (Q8_0T): the FP64 product of the dequantized weight for 32 rows, and each row bit for bit
-    the same alone and in 2 to 31 rows (the staged kernel up to 6 rows, the other above; k 8192 does not fit the
-    staged kernel); an FP16 output is the FP32 output rounded."""
+    """Dense Q8_0 in tiles (Q8_0T): the FP64 product of the dequantized weight for 64 rows, and each row bit for bit
+    the same alone and in 2 to 63 rows (the staged kernel up to 6 rows; from 9 rows the kernel of one warp per 8
+    rows on weights of 160 tiles or more, else the 32-row kernel, two launches above 32 rows; k 8192 does not fit
+    the staged kernel); an FP16 output is the FP32 output rounded."""
     from seventy.ops import kernels
 
     w, _, dense = weights("Q8_0", False, 1, n, k, n + k)
     t = kernels.gguf_tile(w[0], k)
     g = torch.Generator().manual_seed(k)
-    x = (torch.randn(32, k, generator=g) * 0.3).half().cuda()
-    full = torch.zeros(32, n, dtype=torch.float32, device="cuda")
+    x = (torch.randn(64, k, generator=g) * 0.3).half().cuda()
+    full = torch.zeros(64, n, dtype=torch.float32, device="cuda")
     kernels.gguf_gemv(x, t, "Q8_0T", k, full)
     close(full, x.double().cpu() @ dense[0].T)
-    for rows in (1, 2, 5, 6, 7, 8, 9, 16, 17, 31):
+    for rows in (1, 2, 5, 6, 7, 8, 9, 16, 17, 31, 32, 33, 40, 63):
         part = torch.zeros(rows, n, dtype=torch.float32, device="cuda")
         kernels.gguf_gemv(x[:rows], t, "Q8_0T", k, part)
         assert torch.equal(part, full[:rows]), rows
