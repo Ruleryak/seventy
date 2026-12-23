@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "disk_workers.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -171,69 +172,6 @@ bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
       return false;
   }
 }
-
-class Workers {
- public:
-  explicit Workers(int n) {
-    for (int i = 1; i < n; ++i) threads_.emplace_back([this, i] { loop(i); });
-  }
-  ~Workers() {
-    {
-      std::lock_guard<std::mutex> g(m_);
-      stop_ = true;
-    }
-    cv_.notify_all();
-    for (auto &t : threads_) t.join();
-  }
-  int size() const { return static_cast<int>(threads_.size()) + 1; }
-  void run(int tasks, const std::function<void(int, int)> &fn) {
-    if (tasks <= 0) return;
-    {
-      std::lock_guard<std::mutex> g(m_);
-      fn_ = &fn;
-      next_ = 0;
-      total_ = tasks;
-      done_ = 0;
-      ++gen_;
-    }
-    cv_.notify_all();
-    work(0);
-    std::unique_lock<std::mutex> g(m_);
-    done_cv_.wait(g, [this] { return done_ == total_; });
-    fn_ = nullptr;
-  }
-
- private:
-  void work(int worker) {
-    for (;;) {
-      const int t = next_.fetch_add(1);
-      if (t >= total_) return;
-      (*fn_)(worker, t);
-      std::lock_guard<std::mutex> g(m_);
-      if (++done_ == total_) done_cv_.notify_all();
-    }
-  }
-  void loop(int worker) {
-    uint64_t seen = 0;
-    for (;;) {
-      {
-        std::unique_lock<std::mutex> g(m_);
-        cv_.wait(g, [&] { return stop_ || gen_ != seen; });
-        if (stop_) return;
-        seen = gen_;
-      }
-      work(worker);
-    }
-  }
-  std::vector<std::thread> threads_;
-  std::mutex m_;
-  std::condition_variable cv_, done_cv_;
-  const std::function<void(int, int)> *fn_ = nullptr;
-  std::atomic<int> next_{0};
-  int total_ = 0, done_ = 0;
-  uint64_t gen_ = 0;
-  bool stop_ = false;
-};
 
 struct DiskLayer {
   int experts = 0;
