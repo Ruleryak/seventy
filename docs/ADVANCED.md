@@ -76,7 +76,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--mtp-experts` | `model` | GGUF MoE models: `q2_0` keeps the MTP layer's experts in 2 bits (~a quarter of the memory). |
 | `--expert-offload` | `0` | MoE models: the share of routed experts in host memory ([MOE.md](MOE.md#experts-in-host-memory)). |
 | `--expert-compute` | `gpu` | `cpu`: the CPU computes the experts in host memory in decode steps. |
-| `--expert-disk` | `0` | GGUF Qwen4 and MiniCPM5 MoE models: the share of the host-memory experts that stays in the files. |
+| `--expert-disk` | `0` | GGUF Qwen and MiniCPM5 MoE models: the share of the host-memory experts that stays in the files. |
 | `--expert-profile` | built-in, else expert order | A file of expert use counts: the most used experts stay on the GPU. |
 | `--ngram-table` | `auto` | Qwen4 and Flash-Next: how the GPUs read the n-gram table ([MOE.md](MOE.md#the-n-gram-table)). |
 | `--dense-q8` | off | Dense BF16 and FP16 weights in Q8_0: half their memory goes to the KV cache. The output can change a little. |
