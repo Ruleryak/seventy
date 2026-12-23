@@ -682,6 +682,42 @@ on the GPUs.
     --expert-offload 0.25 --expert-profile ~/fn-experts.json
   ```
 
+### Experts on disk
+
+`--expert-disk S` keeps the share S of the experts in host memory (`--expert-offload`) in the model files. Use it for a
+model that is larger than the GPUs and the host memory together. Host memory keeps the other experts (the most used
+first, then the most recently used) and a buffer of one layer. When a step needs an expert that is not in host
+memory, the engine reads it from the GGUF file. It reads with several requests in flight, without the page cache, and
+it writes nothing to the disk. On the panel: **Experts on disk** under **Experts in host memory** (**Start**,
+**Advanced**, **GPUs and memory**; off by default). The plan shows the host memory and the bytes that stay in the
+files.
+
+1. Keep the GGUF files on a local SSD (an NVMe SSD reads several GB/s; a network share is much slower).
+2. Start the engine. Do one of these:
+
+   - Half of the experts in host memory stay in the file:
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./model-gguf --gpus 0 --expert-offload 0.5 --expert-disk 0.5
+     ```
+
+   - All of them stay in the file (the least host memory):
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./model-gguf --gpus 0 --expert-offload 0.5 --expert-disk 1
+     ```
+
+Limits:
+
+- GGUF builds of the Qwen and MiniCPM5 mixture-of-experts models. Not Mistral 5 Nano, not Inkling 2 Mini, not NVFP4
+  or MXFP4 checkpoints, not with `--expert-compute cpu`: the engine stops before it loads the model, with the reason.
+- The replies are the same as with all of these experts in host memory, at the same GPU count.
+- Decoding is as fast as the disk reads the experts that the GPU slots and the host memory do not hold. Prompt steps
+  read every expert of a layer that is not in host memory. Two SATA SSDs in RAID 1 read 0.70 to 0.78 GB/s with 4 to
+  16 reads in flight (0.26 to 0.64 GB/s with one). The engine's `/metrics` give the reads
+  (`seventy:expert_disk_reads_total`, `seventy:expert_disk_read_bytes_total`).
+- A read that fails stops the engine with the reason.
+
 ### The CPU computes the experts in host memory
 
 With a GGUF build of Mistral 5 Nano on one GPU, the CPU can compute the experts in host memory in decoding steps
