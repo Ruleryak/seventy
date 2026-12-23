@@ -183,7 +183,9 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
     return ModelInfo(where, name, "target", not reasons, size, reasons, {
         "architecture": cfg.architecture, "layers": t.num_layers, "hidden": t.hidden_size,
         "weights": cfg.quant.method, "vision": cfg.vision is not None, "video": reads_video(cfg),
-        "max_context": t.max_context, "max_context_yarn": t.rope_type == "yarn", "kv_heads": t.num_kv_heads, "mtp": mtp,
+        "max_context": t.max_context, "max_context_yarn": t.rope_type == "yarn",
+        "yarn_original": t.rope_original_max if t.rope_type == "yarn" else None,
+        "max_positions": t.max_position_embeddings, "kv_heads": t.num_kv_heads, "mtp": mtp,
         "moe": t.is_moe,
         "experts": t.num_experts if t.is_moe else 0, "experts_per_token": t.experts_per_token if t.is_moe else 0,
         "mtp_tokens": mtp_tokens_default(cfg.architecture),

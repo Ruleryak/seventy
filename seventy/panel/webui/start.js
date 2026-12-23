@@ -66,7 +66,7 @@ Object.assign(TIPS, {
     "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, the activations are rounded to 8 bits first, as llama.cpp does: faster on some shapes, with slightly different answers.",
     "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
   yarn: ["Longer context with YaRN",
-    "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens). At the left end of the slider it is off.",
+    "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens); for a configuration that has YaRN, it replaces the configuration's factor over its original length. At the left end of the slider it is off.",
     "Use it only when you need contexts beyond the model's limit: the model's answers at short contexts can change a little, and a longer context needs a bigger KV cache. A model whose configuration already has YaRN does not need it."],
   reserve: ["Activation reserve",
     "The GPU memory the engine keeps free for its working data: the largest prompt step, the largest image and the CUDA graphs. By default the engine measures it when it starts, which is the safe choice.",
@@ -223,6 +223,16 @@ function contextLabel(n) {
   if (n % 1024 === 0) return `${n / 1024}K`;
   return fmt.short(n);
 }
+/* The longest context that the engine allows with the YaRN factor f (none or 1: off) for the model with details d.
+   The engine's factor multiplies an original length: of a configuration that has YaRN, its original length
+   (yarn_original; the engine's factor replaces the configuration's factor, and the result is at least max_positions),
+   else the model's own limit. */
+function yarnTop(d, f) {
+  const own = d.max_context || 262144;
+  if (!(f > 1)) return own;
+  if (d.max_context_yarn && d.yarn_original) return Math.max(d.max_positions || 0, Math.round(d.yarn_original * f));
+  return Math.round(own * f);
+}
 /* The pills of Maximum context per request for settings s of the model with details d: the model's own limit
    (YaRN off); 1M with YaRN (the factor that takes the model's own limit to 1,048,576), blocked when the model reads
    1M with its own limit, when YaRN does not apply, when the model's configuration has YaRN (the engine's factor then
@@ -233,7 +243,7 @@ function contextChoice(s, d) {
   const own = d.max_context || 262144;
   const factor = MILLION_CONTEXT / own;
   const yarn = !d.yarn_problem && s.yarn_factor > 1 ? s.yarn_factor : null;
-  const top = Math.round(own * (yarn || 1));
+  const top = yarnTop(d, yarn);
   let why = null;
   if (own >= MILLION_CONTEXT) why = `The model reads ${fmt.int(own)} tokens with Model limit.`;
   else if (d.yarn_problem) why = cap(d.yarn_problem) + ".";
@@ -562,7 +572,7 @@ const FIELDS = [
     const why = d.yarn_problem ? cap(d.yarn_problem) + "." : null;
     return [sliderEl({ key: "yarn", label: "YaRN factor", min: 1, max: 8, step: 0.25, value: why ? null : s.yarn_factor, ends: { min: "Off" }, format: (v) => `${(+v).toFixed(2).replace(/\.?0+$/, "")} ×`, disabled: !!why,
       onInput: (v, live) => { set("yarn_factor", v, live); if (!live) renderStart(); } }),
-    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(Math.round((d.max_context || 262144) * s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(Math.round((d.max_context || 262144) * 8))} tokens.`] }];
+    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(yarnTop(d, s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(yarnTop(d, 8))} tokens.`] }];
   } },
   { id: "max_num_seqs", g: "conv", label: "Concurrent streams", tip: "seqs", render(s, d, set) {
     return [sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: s.max_num_seqs, onInput: (v, live) => set("max_num_seqs", v, live) })];

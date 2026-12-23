@@ -81,7 +81,9 @@ def test_the_context_field_keeps_its_pills_and_slider_in_place():
     assert "TIP_MAKERS.maxlen = () =>" in js
 
 
-def test_model_details_say_whether_the_configuration_has_yarn():
+def _configs() -> tuple[dict, dict]:
+    """A small qwen3_5 text configuration of 262,144 positions without YaRN, and the same with YaRN factor 2 over
+    262,144 tokens."""
     base = {"architectures": ["Qwen3_5ForCausalLM"], "model_type": "qwen3_5_text", "num_hidden_layers": 4,
             "layer_types": ["linear_attention"] * 3 + ["full_attention"], "hidden_size": 2560,
             "intermediate_size": 9216, "vocab_size": 1000, "rms_norm_eps": 1e-6, "num_attention_heads": 24,
@@ -92,7 +94,29 @@ def test_model_details_say_whether_the_configuration_has_yarn():
                                 "mrope_section": [11, 11, 10], "mrope_interleaved": True}}
     yarn = json.loads(json.dumps(base))
     yarn["rope_parameters"].update(rope_type="yarn", factor=2.0, original_max_position_embeddings=262144)
+    return base, yarn
+
+
+def test_model_details_say_whether_the_configuration_has_yarn():
+    base, yarn = _configs()
     plain = models.classify(base, "local", "plain", 1, True)
     stretched = models.classify(yarn, "local", "yarn", 1, True)
     assert (plain.details["max_context"], plain.details["max_context_yarn"]) == (262144, False)
     assert (stretched.details["max_context"], stretched.details["max_context_yarn"]) == (524288, True)
+    assert (stretched.details["yarn_original"], stretched.details["max_positions"]) == (262144, 262144)
+
+
+def test_set_by_hand_stops_at_the_context_that_the_engine_allows_with_the_yarn_factor():
+    """Set by hand goes up to the longest context of the engine's configuration at the YaRN slider's factor
+    (config.parse_config with yarn_factor): the factor multiplies the own limit of a configuration without YaRN, and
+    replaces the factor of a configuration that has YaRN (2 over 262,144 tokens: 1,048,576 at factor 4, not
+    2,097,152)."""
+    from seventy.config import parse_config
+
+    for raw in _configs():
+        d = models.classify(raw, "local", "m", 1, True).details
+        factors = (None, 1.5, 2, 4, 8)
+        for f, c in zip(factors, _rule(*(({"yarn_factor": f} if f else {}, d) for f in factors))):
+            want = parse_config(raw, yarn_factor=f).text.max_context
+            assert c["top"] == want, (raw["rope_parameters"]["rope_type"], f, c["top"], want)
+            assert f"up to {want:,}" in c["pills"][2][3], (f, c["pills"][2][3])
