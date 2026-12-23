@@ -1,24 +1,26 @@
 """Measure the decode and prefill speed of a running seventy server and write a results file for bench/report.py.
 
-For each context length, the sweep makes one prompt per stream of the largest cell from Python source code (the standard
-library of the Python that runs this script). It sends each prompt once with max_tokens 1: this is the cold prefill (the
-time to the chunk whose usage count shows the one output token), and the prompt is then in the prefix cache. Then, for
-each number of streams N and each run, it sends the first N prompts again with max_tokens 1 (so that all N are in the
-prefix cache), then all N at the same time, and times the output tokens of each request (ignore_eos, thinking on, and
-the model's own sampling settings: the request sets none, so the server takes those of the model's
-generation_config.json, which /info reports). Run r of each cell asks for the task TASKS[r] on the same code and samples
-with the fixed seed SAMPLE_SEEDS[r] (plus the stream's number): with sampling, the text of a run sets how many drafts
-the drafter gets accepted, so runs of different text differ by several percent, and the fixed seeds make a sweep run
-again (and the sweep of the next release, where the code did not change) sample the same text.
+First the sweep sends one request that it does not count (WARMUP_TOKENS), so that the work that a server does once, at
+its first request, is in no measurement. For each context length, the sweep makes one prompt per stream of the largest
+cell from Python source code (the standard library of the Python that runs this script). It sends each prompt once with
+max_tokens 1: this is the cold prefill (the time to the chunk whose usage count shows the one output token), and the
+prompt is then in the prefix cache. Then, for each number of streams N and each run, it sends the first N prompts again
+with max_tokens 1 (so that all N are in the prefix cache), then all N at the same time, and times the output tokens of
+each request (ignore_eos, thinking on, and the model's own sampling settings: the request sets none, so the server takes
+those of the model's generation_config.json, which /info reports). Run r of each cell asks for the task TASKS[r] on the
+same code and samples with the fixed seed SAMPLE_SEEDS[r] (plus the stream's number): with sampling, the text of a run
+sets how many drafts the drafter gets accepted, so runs of different text differ by several percent, and the fixed seeds
+make a sweep run again (and the sweep of the next release, where the code did not change) sample the same text.
 Each run records a hash of the text of its streams (texts) and the server's step counters during the run (steps: decode
 rows without drafts, verify rows, draft tokens proposed and accepted, preemptions), so that two sweeps can be compared
 run by run (bench/report.py --repeat).
-Per stream is the output rate of one request from its first to its last token; total is the output rate of all
-requests together while all of them run. A run whose streams do not all run at the same time has no total; the sweep
-says so. The sweep counts tokens exactly: each request asks for usage counts in every stream chunk (stream_options
-include_usage and continuous_usage_stats, as in vLLM), and the tokens of a stream between two times are the difference
-of its counts. A request that ends with an error, sends chunks without usage counts or gives another number of tokens
-than it asked for stops the sweep (method 4; method 3 estimated the tokens from each stream's share of the text).
+Per stream is the output rate of one request from its first to its last token; total is the output rate of all requests
+together while all of them run. A run whose streams do not all run at the same time has no total (null in its place in
+the list, so that each list has one entry per run); the sweep says so. The sweep counts tokens exactly: each request
+asks for usage counts in every stream chunk (stream_options include_usage and continuous_usage_stats, as in vLLM), and
+the tokens of a stream between two times are the difference of its counts. A request that ends with an error, sends
+chunks without usage counts or gives another number of tokens than it asked for stops the sweep (method 4; method 3
+estimated the tokens from each stream's share of the text).
 
     python bench/sweep.py --url http://127.0.0.1:8000 --release 1.1.0 --out bench/results/1.1.0.json
 
@@ -109,6 +111,12 @@ EXIT_OMITTED = 3
 """The exit code of a sweep that wrote its results file but did not measure every cell that it was asked for."""
 
 TOKEN_COUNT = "exact: the server's usage counts in every stream chunk (stream_options continuous_usage_stats)"
+
+WARMUP_TOKENS = 1000
+"""The prompt tokens of the request that the sweep sends before its first measured request and does not count: the
+first request that a server gets also pays for work done once (the 27B model's first cold prefill sample was 3,652
+tok/s against 3,999 and more after it, Qwen4's 6,425 against 8,592 and more). Its prompt is not one that the sweep
+measures."""
 
 SAMPLE_SEEDS = (1009, 2027, 3049, 4073)
 """The sampling seed of each run of a cell (methods 3 and 4: four runs of 1,024 tokens, four tasks, the model's own
@@ -403,7 +411,9 @@ def main() -> None:
             continue
         bodies = [prompts.body(ctx, 100_000 * args.seed + 7919 * i + ctx) for i in range(max(cells))]
         msgs = [messages(b, i, args.seed) for i, b in enumerate(bodies)]
-        started = started or time.time()
+        if started is None:
+            request(url, key, model, messages(prompts.body(WARMUP_TOKENS, -1 - args.seed), -1, args.seed), 1, think)
+            started = time.time()
         for m in msgs:
             warm = request(url, key, model, m, 1, think)
             prefill.setdefault(ctx, []).append(round(warm["prompt"] / (warm["first"] - warm["t0"])))
@@ -428,8 +438,7 @@ def main() -> None:
                 cell["texts"].append(run_text(res))
                 cell["steps"].append({k: after[k] - before[k] for k in STEP_COUNTERS})
                 cell["per_stream"].append(round(statistics.mean(r["rate"] for r in res), 1))
-                if total is not None:
-                    cell["total"].append(round(total, 1))
+                cell["total"].append(round(total, 1) if total is not None else None)
                 cell["ttft_cached"].append(round(statistics.mean(r["ttft"] for r in res), 3))
                 total_text = (f"{total:6.1f} in total" if total is not None else
                               "no total (the streams did not all run together)")
@@ -438,7 +447,7 @@ def main() -> None:
                       f"first token {cell['ttft_cached'][-1]:.2f} s, text {cell['texts'][-1]}, "
                       f"steps {cell['steps'][-1]}", flush=True)
                 save()
-            short = args.repeats - len(decode[(ctx, streams)]["total"])
+            short = sum(t is None for t in decode[(ctx, streams)]["total"])
             if short:
                 omit(omission(ctx, streams, ["total"],
                               f"{streams} streams at {ctx:,} tokens of context: in {short} of {args.repeats} runs the "
