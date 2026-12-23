@@ -1037,17 +1037,20 @@ def test_the_minicpm5_estimate_holds_every_measured_reserve(config, tp, drafter,
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
 
 
-@pytest.mark.parametrize("tp, gguf, measured", [
-    (1, True, 2.42), (2, True, 1.92), (3, True, 1.62), (4, True, 1.57),
-    (1, False, 1.24), (2, False, 1.13), (3, False, 1.18), (4, False, 1.20)])
-def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
-    """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter holds what the engine
-    measured: GGUF Q4_K_M and Q8_0 on 16 GB V100s (the tiled GGUF expert kernel keeps a buffer per token and expert),
-    BF16 on 16 GB and 32 GB V100s (engine logs), within 0.1 GiB below and 0.3 GiB
-    above."""
-    cfg = load_config(snapshot(MINICPM5))
-    reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf) / 2**30
-    assert measured - 0.1 <= reserve <= measured + 0.3
+@pytest.mark.parametrize("tp, gguf, measured, pinned", [
+    (1, True, 2.42 * 2**30, 2_616_721_408), (2, True, 1.92 * 2**30, 2_076_068_864),
+    (3, True, 1.62 * 2**30, 1_871_247_018), (4, True, 1.57 * 2**30, 1_768_836_096),
+    (1, False, 1_336_323_072, 1_358_954_496), (2, False, 1_286_319_104, 1_298_137_088),
+    (3, False, 1_247_652_864, 1_277_864_618), (4, False, 1_245_787_136, 1_267_728_384)])
+def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured, pinned):
+    """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter is the pinned value (the
+    planner's estimate, in bytes) and holds what the engine measured, at most 0.3 GiB more: GGUF Q4_K_M and Q8_0 on
+    16 GB V100s (engine logs; the tiled GGUF expert kernel keeps a buffer per token and expert), BF16 on V100-SXM2 32
+    GB (the largest reserve of the 2026-12-22 starts with DSpark on each GPU count, 16 GB starts included)."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][MINICPM5])
+    reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf)
+    assert reserve == pinned
+    assert measured <= pinned <= measured + 0.3 * 2**30
 
 
 @pytest.mark.parametrize("key, dflash2, gguf, tp, prompt, reserve", [
