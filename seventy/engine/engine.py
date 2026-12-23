@@ -966,7 +966,7 @@ class Engine:
                 d = tier.stats()
                 self.stats.update(expert_disk_hits=d["hits"], expert_disk_reads=d["misses"],
                                   expert_disk_read_bytes=d["bytes"], expert_disk_read_s=round(d["read_s"], 3))
-        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS:
+        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS and hasattr(self, "memory"):
             self._recheck_cap()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
