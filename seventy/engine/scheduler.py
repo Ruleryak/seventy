@@ -36,6 +36,13 @@ conversation's earlier turn; a snapshot only when a newer snapshot extends it: a
 snapshot of its own prompt, which the next turn needs when it diverges inside the output), or when it diverged: a
 request matched a shorter entry with the same tokens at the start and went on differently (agent clients send the
 next turn without the model's earlier thinking, so the final entries of their turns never match again).
+
+Priority: waiting requests start in the order of their tier (SamplingParams.tier: priority, normal, flex), then their
+priority (lower first), then their arrival. The order applies only to requests that have not started. A running
+stream is never preempted for a request of a higher priority, and it decodes in every step as before. When KV blocks
+run out, the newest running stream is preempted (whatever its tier), and it resumes before every request that has not
+started, in arrival order. So the oldest stream is never preempted, and every stream that starts also finishes.
+Requests with the default tier and priority start in arrival order, as in a FIFO queue.
 """
 
 from __future__ import annotations
@@ -860,7 +867,28 @@ class Scheduler:
         if need > self.blocks.total:
             raise ValueError("the prompt does not fit in the KV cache")
         request.arrival = next(self._arrivals)
-        self.waiting.append(request)
+        self._queue(request)
+
+    @staticmethod
+    def _order(r: Request) -> tuple:
+        """The key of r in the waiting queue: preempted requests first by arrival, then the others by tier, priority
+        and arrival (see the module docstring, Priority)."""
+        return (0, 0, 0, r.arrival) if r.preemptions else (1, r.params.tier, r.params.priority, r.arrival)
+
+    def _queue(self, r: Request) -> None:
+        """Put r into the waiting queue after every request with a key that is not larger (_order). The search
+        starts at the end for a new request and at the front for a preempted one, so that a FIFO queue (default
+        fields) needs one comparison."""
+        key, w = self._order(r), self.waiting
+        if r.preemptions:
+            i = 0
+            while i < len(w) and self._order(w[i]) <= key:
+                i += 1
+        else:
+            i = len(w)
+            while i and self._order(w[i - 1]) > key:
+                i -= 1
+        w.insert(i, r)
 
     def abort(self, request_id: str) -> Request | None:
         for r in list(self.running):
@@ -965,7 +993,7 @@ class Scheduler:
         r.status = Status.WAITING
         r.preemptions += 1
         self.preempted += 1
-        self.waiting.appendleft(r)
+        self._queue(r)
 
     def schedule(self) -> Plan:
         plan = Plan()

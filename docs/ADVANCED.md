@@ -409,6 +409,7 @@ value changes the reply; its default value passes. The server prints each unknow
 | `truncate_prompt_tokens`, `truncation_side`, `add_special_tokens` | As vLLM. |
 | `add_generation_prompt`, `continue_final_message`, `documents`, `echo` | Chat prompt options of the models with a chat template (Qwen4's own encoding: `add_generation_prompt` only; Mistral 5 Nano: `continue_final_message` only). |
 | `cache_salt`, `cache_prompt` | Share prefix-cache entries only with the same salt; `false`: do not start from the prefix cache. |
+| `service_tier`, `priority` | Start order of waiting requests: `service_tier` (`priority`, then `auto`/`default`, then `flex`), then `priority` (lower first), then arrival. Running streams do not stop. The reply gives `service_tier` when the request has it. |
 
 llama.cpp's samplers: a request that gives `typical_p`, `top_n_sigma`, `xtc_probability`, `dynatemp_range`,
 `min_keep`, `dry_multiplier`, `mirostat` or `samplers` samples with llama.cpp's sampler chain and its order
@@ -419,7 +420,7 @@ in `samplers`, as in llama.cpp.
 Limits: requests with llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words` or
 `logprob_token_ids` sample on the host in every step, which is slower. DRY scans its window at each step: about
 0.6 ms per 1,000 tokens of `dry_penalty_last_n` (default 64; -1: the whole context). Refused (HTTP 400): beam search,
-`best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, llama.cpp's lazy grammars, slots and
+`best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, llama.cpp's lazy grammars, slots and
 context shift fields, vLLM's disaggregated-serving and render-endpoint fields, the format fields (`response_format`,
 `json_schema`, `grammar`, `structured_outputs`) in completion requests, `stream_options.continuous_usage_stats` in
 completion streams, `reasoning_format` `none` with a format field, tool_choice `required` or a named function, or
