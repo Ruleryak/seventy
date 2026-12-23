@@ -109,6 +109,28 @@ def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
     return x
 
 
+def ordered_reduce_scatter(out: torch.Tensor, x: torch.Tensor, group=None) -> torch.Tensor:
+    """This rank's part of the sum of x over the ranks of group (default: all ranks) into out: x [world * n, ...]
+    holds this rank's partial sums of all rows, out [n, ...] gets the sums of rows rank * n .. (rank + 1) * n - 1.
+    The arithmetic is that of ordered_all_reduce (and of the peer-to-peer all-reduce): each value is the sum of the
+    ranks' values in rank order in FP32 (FP64 for FP64 tensors), rounded once to the dtype of x. One all_to_all moves
+    the same bytes as NCCL's reduce-scatter, whose FP16 sums round at each step of the ring. Integer tensors take
+    NCCL's reduce-scatter. Returns out."""
+    world = torch.distributed.get_world_size(group)
+    x = x.contiguous()
+    if world == 1:
+        out.copy_(x)
+        return out
+    if not x.is_floating_point():
+        torch.distributed.reduce_scatter_tensor(out, x, group=group)
+        return out
+    parts = torch.empty_like(x)
+    torch.distributed.all_to_all_single(parts, x, group=group)
+    wide = torch.float64 if x.dtype == torch.float64 else torch.float32
+    out.copy_(rank_order_sum(parts.view(world, *out.shape), wide))
+    return out
+
+
 def rank_order_sum(parts: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """parts[0] + parts[1] + ... in this order, in dtype: one addition per part, so no reduction kernel chooses the
     order."""
