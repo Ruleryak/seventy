@@ -78,6 +78,21 @@ The BF16 checkpoint on 4 GPUs with the MTP drafter:
 ~/seventy-env/bin/seventy engine --model Qwen/Qwen4-35B-A3B --gpus 0,1,2,3 --draft-model mtp
 ```
 
+### The MTP layer of 2026-12-07
+
+Qwen replaced the MTP layer of Qwen4-35B-A3B on 2026-12-07. `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8`,
+`RadixArk/Qwen4-35B-A3B-NVFP4` and `unsloth/Qwen4-35B-A3B-GGUF` have the new layer since that day. The main model
+did not change. With the first layer, the later drafts of a step are seldom accepted: drafts accepted per position on
+a code prompt (NVFP4, 1 GPU, 4 drafts, greedy) 0.93 / 0.65 / 0.19 / 0.09 with the first layer, 0.90 / 0.81 / 0.66 /
+0.57 with the new layer. When a checkpoint has the first layer, the engine writes a notice when it starts.
+
+To get the new layer:
+
+- A model ID on the command line (`--model Qwen/Qwen4-35B-A3B-FP8`): the engine downloads the changed files when it
+  starts.
+- A folder made with `hf download`: run the same `hf download` command again. It downloads only the changed files.
+- Panel: remove the model on the Models page, then download it again (all its files).
+
 ### The n-gram table
 
 The GPUs never hold the n-gram table. `--ngram-table` (panel: **N-gram table** in **Advanced**) sets how they read it:

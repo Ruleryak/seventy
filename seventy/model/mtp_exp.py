@@ -40,8 +40,7 @@ QWEN4_FIRST_MTP = "27ca066f3e11de6300695f95b65ffb86dc227d2f4e2d0b15920e50d5a5dc5
 on 2026-12-07 (Qwen/Qwen4-35B-A3B revision e45bb95; the FP8, NVFP4 and GGUF repositories the same day)."""
 FIRST_MTP_NOTICE = ("this checkpoint has the first MTP layer of Qwen4-35B-A3B (2026-12-03). Qwen replaced it on "
                     "2026-12-07: with the new layer, more of the later drafts are accepted. Download the checkpoint "
-                    "again (only the files with the MTP layer changed; for unsloth GGUF files, MTP/graft_mtp.py of "
-                    "their repository updates the layer in place)")
+                    "again: only the files with the MTP layer changed (docs/MOE.md, \"The MTP layer of 2026-12-07\")")
 
 
 def first_qwen4_mtp(ckpt) -> bool:
