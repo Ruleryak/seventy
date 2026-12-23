@@ -2939,6 +2939,15 @@ constexpr bool iq_kernel_type() {
           std::is_base_of<GIQ1_M, F>::value || std::is_base_of<GIQ4_XS, F>::value);
 }
 
+/* The i-quant tiles whose fused gate, up and SwiGLU run on gguf_iq_kernel (all steps staged): the types measured
+   faster there than on the general kernel at every token count (IQ2_S, IQ1_M and IQ4_XS are not). */
+template <class F>
+constexpr bool iq_dual_type() {
+  return std::is_base_of<GIQ2_XXS, F>::value || std::is_base_of<GIQ2_XS, F>::value ||
+         std::is_base_of<GIQ3_XXS, F>::value || std::is_base_of<GIQ3_S, F>::value ||
+         std::is_base_of<GIQ1_S, F>::value;
+}
+
 /* The most shared memory of a block that stages the activation rows of all steps of a slot (with its codebook and
    partial sums; the limit without an opt-in). */
 constexpr int kIqWholeBytes = 48 * 1024;
@@ -2964,8 +2973,8 @@ void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, 
  * general kernels so that the sums are the same, in the layout measured fastest for each case: 1 to 4 steps on one
  * warp per row group, 8 row groups per block, all steps staged (IQ4_XS: 4 row groups, x read directly); more steps
  * on 2 warps in chunks (the kMid types) or on 4 warps with x read directly (IQ4_XS), when W divides the steps. dual:
- * the fused gate, up and SwiGLU (wptrs2 / wbase2: up) of more than 4 steps on 2 warps, staged whole when the block
- * fits kIqWholeBytes, else in chunks. Returns false when the general kernel takes the products.
+ * the fused gate, up and SwiGLU (wptrs2 / wbase2: up) of the types of iq_dual_type, more than 4 steps on 2 warps, all
+ * steps staged (when the block fits kIqWholeBytes). Returns false when the general kernel takes the products.
  */
 template <class F>
 bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int k, int n,
@@ -2981,14 +2990,12 @@ bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int
                                        compact, stream)
   constexpr bool kTable = F::kGrid == 0;
   if (dual) {
-    if constexpr (kTable) {
-      return false;
+    if constexpr (iq_dual_type<F>()) {
+      if (steps <= 4 || steps % 2 || 8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 8 * 16 * 4 > kIqWholeBytes)
+        return false;
+      SEVENTY_IQ(2, 4, 2, kXWhole, false, true);
     } else {
-      if (steps <= 4 || steps % 2) return false;
-      if (8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 8 * 16 * 4 <= kIqWholeBytes)
-        SEVENTY_IQ(2, 4, 2, kXWhole, false, true);
-      else
-        SEVENTY_IQ(2, 4, 2, kXChunks, false, true);
+      return false;
     }
   } else if (steps <= 4) {
     if constexpr (kTable)
@@ -3298,7 +3305,7 @@ SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, i
       gguf_gemv_kernel<F, 1, 2, false, F::kValues < 256, 2, false, 2, true><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
           num_slots, nullptr, compact, up, ub);
-    else if (planned && F::kPlanar)
+    else if (planned && F::kPlanar && !iq_kernel_type<F>())
       gguf_gemv_kernel<F, 1, 2, false, false, 2, true, 2, true><<<grid, 128, 0, stream>>>(
           out, out_ld, xh, row_div, k, n, cols, gp, gb, w_stride, order, slot_expert, slot_start, slot_count,
           num_slots, nullptr, compact, up, ub);
