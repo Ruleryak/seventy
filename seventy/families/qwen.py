@@ -237,7 +237,8 @@ class QwenFamily(Family):
 
         return ChatSetup(tokenizer=tokenizer, prompt=prompt,
                          parser=lambda reasoning, tools: OutputParser(reasoning=reasoning, tools=tools),
-                         closing=closing_tokens(encoder, tokenizer))
+                         closing=closing_tokens(encoder, tokenizer),
+                         close_with=lambda text: closing_tokens(encoder, tokenizer, text))
 
     def panel_details(self, cfg) -> dict:
         """The residual streams of a Qwen4-Exp model (hyper-connections); thinking on or off and the thinking of

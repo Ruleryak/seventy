@@ -132,4 +132,5 @@ def chat_setup(model_path: Path):
     parser = MiniCPM5OutputParser if '<function name="' in template.source else OutputParser
     return ChatSetup(tokenizer=tokenizer, prompt=prompt,
                      parser=lambda reasoning, tools: parser(reasoning=reasoning, tools=tools),
-                     closing=closing_tokens(None, tokenizer))
+                     closing=closing_tokens(None, tokenizer),
+                     close_with=lambda text: closing_tokens(None, tokenizer, text))

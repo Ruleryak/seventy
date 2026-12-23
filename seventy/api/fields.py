@@ -52,7 +52,7 @@ def _any(value) -> bool:
 TAKEN_BOTH = {
     "model", "stream", "stream_options", "max_tokens", "n", "temperature", "top_p", "top_k", "min_p",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stop_token_ids", "ignore_eos",
-    "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "thinking_budget", "user",
+    "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "user",
     "session_id", "request_id", "include_stop_str_in_output", "skip_special_tokens", "return_token_ids",
     "return_tokens", "return_tokens_as_token_ids",
 }
@@ -61,6 +61,8 @@ effect on the reply. return_tokens: llama.cpp's field, which gives the ids as vL
 TAKEN_CHAT = {
     "messages", "max_completion_tokens", "top_logprobs", "tools", "tool_choice", "parallel_tool_calls",
     "response_format", "reasoning_effort", "chat_template_kwargs", "include_reasoning", "return_prompt_text",
+    "thinking_budget", "thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens",
+    "reasoning_budget_message", "reasoning_format",
 }
 TAKEN_COMPLETIONS = {"prompt", "echo"}
 
@@ -112,8 +114,14 @@ REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
 """Fields that do not apply to this engine: name -> (neutral value test, reason)."""
 
 REFUSED_CHAT: dict[str, tuple[Callable[[object], bool], str]] = {}
+THINKING_CHAT_ONLY = "a thinking budget applies to chat requests (the chat prompt tells where the thinking starts)"
 REFUSED_COMPLETIONS = {
     "response_format": (_off, "constrained decoding applies to chat requests"),
+    "thinking_budget": (_off, THINKING_CHAT_ONLY),
+    "thinking_token_budget": (_one_of(-1), THINKING_CHAT_ONLY),
+    "reasoning_budget_tokens": (_one_of(-1), THINKING_CHAT_ONLY),
+    "thinking_budget_tokens": (_one_of(-1), THINKING_CHAT_ONLY),
+    "reasoning_budget_message": (_off, THINKING_CHAT_ONLY),
 }
 
 PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
@@ -129,7 +137,6 @@ PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
     "cache_salt": (_off, ""),
     "repetition_detection": (_off, ""),
     "stream_interval": (_one_of(1), ""),
-    "thinking_token_budget": (_one_of(-1), ""),
     "n_indent": (_off, ""),
     "t_max_predict_ms": (_off, ""),
     "cache_prompt": (_one_of(True), ""),
@@ -153,10 +160,6 @@ PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
     "adaptive_decay": (_any, ""),
     "min_keep": (_off, ""),
     "samplers": (_off, ""),
-    "reasoning_format": (_one_of("auto", "deepseek"), ""),
-    "reasoning_budget_tokens": (_one_of(-1), ""),
-    "thinking_budget_tokens": (_one_of(-1), ""),
-    "reasoning_budget_message": (_off, ""),
     "echo": (_off, ""),
 }
 """Fields of the reference servers that this branch does not apply yet: refused when not neutral, with the reason
@@ -209,6 +212,41 @@ def normalize(body: dict, endpoint: str) -> dict:
     if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= N_MAX):
         raise ValueError(f"n must be 1 to {N_MAX}")
     return out
+
+
+BUDGET_FIELDS = ("thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens")
+"""The thinking budget fields of vLLM (thinking_token_budget) and llama.cpp (reasoning_budget_tokens, and its other
+name thinking_budget_tokens)."""
+REASONING_FORMATS = ("auto", "deepseek", "deepseek-legacy", "none")
+"""llama.cpp's reasoning_format values: auto and deepseek give the reasoning in reasoning_content; deepseek-legacy
+streams it in the content between the thinking tags; none leaves the reply's text as it is, in the content."""
+
+
+def thinking_budget(body: dict) -> tuple[int | None, bool]:
+    """(the thinking budget that a chat request's own fields give, None when they give none; whether the thinking
+    closes at once). seventy's thinking_budget: N tokens, 0 none. vLLM's thinking_token_budget: N tokens, 0 close at
+    once, -1 none. llama.cpp's reasoning_budget_tokens: N tokens, 0 close at once, -1 the server's budget. Fields
+    with different values are refused (ValueError)."""
+    got = set()
+    own = body.get("thinking_budget")
+    if own is not None:
+        if isinstance(own, bool) or not isinstance(own, int) or own < 0:
+            raise ValueError("thinking_budget must be a number of at least 0")
+        got.add((own, False))
+    for name in BUDGET_FIELDS:
+        value = body.get(name)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < -1:
+            raise ValueError(f"{name} must be -1 or a number of at least 0")
+        if value == -1:
+            if name == "thinking_token_budget":
+                got.add((0, False))
+            continue
+        got.add((value, False) if value else (0, True))
+    if len(got) > 1:
+        raise ValueError("the thinking budget fields of the request have different values: give one of them")
+    return got.pop() if got else (None, False)
 
 
 def taken(endpoint: str) -> set[str]:

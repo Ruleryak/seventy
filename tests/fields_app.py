@@ -45,9 +45,11 @@ class Engine:
         self.prompt_logprobs = None
 
 
-def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int = 256, **server_options):
+def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int = 256, closing: bool = True,
+             close_with: bool = True, **server_options):
     """(TestClient context manager, Engine) of a server over the stand-in model; thinking: the chat prompt ends with
-    an open thinking block."""
+    an open thinking block; closing: the model has an end of thinking (</think>, closing tokens "z </think>");
+    close_with: a thinking budget can close with another text (ChatSetup.close_with)."""
     from fastapi.testclient import TestClient
 
     from seventy.api import server
@@ -68,9 +70,11 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
         return [WORDS.index(w) for w in words], on
 
     def chat(model_path, cfg):
+        end = WORDS.index("</think>")
         return ChatSetup(tokenizer=tok, prompt=prompt,
                          parser=lambda reasoning, tools: OutputParser(reasoning=reasoning, tools=tools),
-                         closing=((WORDS.index("z"), WORDS.index("</think>")), WORDS.index("</think>")))
+                         closing=((WORDS.index("z"), end), end) if closing else ((), -1),
+                         close_with=(lambda text: (tuple(ids(text)) + (end,), end)) if close_with else None)
 
     family = types.SimpleNamespace(chat=chat, sampling_defaults={})
     text = types.SimpleNamespace(vocab_size=VOCAB, eos_token_ids=(EOS,))

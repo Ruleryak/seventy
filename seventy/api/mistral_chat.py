@@ -510,6 +510,9 @@ def chat_setup(model_path, cfg=None):
         return ids, True, multimodal.pixtral_spans(ids, loaded, encoder.img, encoder.img_break,
                                                    vision.spatial_merge_size)
 
-    closing = (tuple(tok.ids(THINKING_CLOSE)) + (encoder.think_end,), encoder.think_end)
+    def close_with(text: str) -> tuple[tuple[int, ...], int]:
+        return tuple(tok.ids(text)) + (encoder.think_end,), encoder.think_end
+
     return ChatSetup(tokenizer=tok, prompt=prompt, parser=lambda reasoning, tools: MistralParser(reasoning, tools),
-                     closing=closing, images=images if vision is not None and encoder.patch else None)
+                     closing=close_with(THINKING_CLOSE), close_with=close_with,
+                     images=images if vision is not None and encoder.patch else None)

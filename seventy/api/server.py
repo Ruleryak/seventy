@@ -23,6 +23,7 @@ from . import fields, qwen4_chat
 from .chat import TemplateError
 from .core import EngineClient
 from .detok import IncrementalDecoder
+from .parsing import THINK_END, THINK_START
 from .prefix_tokens import encode_text
 
 
@@ -81,8 +82,6 @@ def closing_tokens(encoder, tokenizer, text: str = THINKING_CLOSE) -> tuple[tupl
     """(the tokens that close a reply's thinking: text and the end tag, the end tag's token), or ((), -1) when the
     tokenizer has no end tag token. Qwen4 models end their thinking right after the text (<think>...</think>);
     Qwen3.x models put a line break before the tag."""
-    from .parsing import THINK_END
-
     if encoder is not None:
         end = encoder.tok.token_to_id(THINK_END)
         if end is None:
@@ -281,13 +280,33 @@ def create_app(config: ServerConfig) -> FastAPI:
             logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size),
             penalty_window=int(g.get("penalty_window") or 0),
         )
-        budget = int(g.get("thinking_budget") or 0)
+        budget = int(defaults.get("thinking_budget") or 0)
         if budget < 0:
             raise ValueError("thinking_budget must not be negative")
-        if budget and thinking and close:
-            p.thinking_budget, p.thinking_close, p.think_end = budget, close, think_end
+        own, _ = fields.thinking_budget(body)
+        budget = budget if own is None else own
+        ending, end = closing(body)
+        if budget and thinking and ending:
+            p.thinking_budget, p.thinking_close, p.think_end = budget, ending, end
         p.check()
         return p
+
+    def closing(body: dict) -> tuple[tuple[int, ...], int]:
+        """The closing tokens of a chat request's thinking budget and the end token: the model's, or those of the
+        request's reasoning_budget_message (llama.cpp). A budget for a model without an end of thinking, and a
+        message for a model whose budget closes with its end token only, are refused (ValueError)."""
+        own, now = fields.thinking_budget(body)
+        if (own or now) and not close:
+            raise ValueError("this model has no end of thinking: a thinking budget does not apply")
+        message = body.get("reasoning_budget_message")
+        if message is None:
+            return close, think_end
+        if not isinstance(message, str):
+            raise ValueError("reasoning_budget_message must be a text")
+        if chat_setup.close_with is None:
+            raise ValueError("reasoning_budget_message: the thinking budget of this model closes with its end token "
+                             "only")
+        return chat_setup.close_with(message)
 
     def chat_prompt(body: dict) -> tuple[list[int], bool, list | None, multimodal.PromptImages | None]:
         """Token ids of a chat request (image tokens expanded), whether thinking is on, the tools, the images.
@@ -415,19 +434,27 @@ def create_app(config: ServerConfig) -> FastAPI:
             body = check_fields(body, fields.CHAT)
             n = int(body.get("n") or 1)
             rid, rids = request_ids(request, body, "chatcmpl", n)
+            form = body.get("reasoning_format") or "auto"
+            if form not in fields.REASONING_FORMATS:
+                raise ValueError(f"reasoning_format must be one of {', '.join(fields.REASONING_FORMATS)}")
             prompt, thinking, tools, images = await asyncio.to_thread(chat_prompt, body)
-            params = sampling(body, len(prompt), thinking)
+            open_thinking = thinking
+            if thinking and fields.thinking_budget(body)[1]:
+                prompt, open_thinking = prompt + list(closing(body)[0]), False
+            params = sampling(body, len(prompt), open_thinking)
         except (ValueError, TemplateError) as e:
             return error(400, str(e))
         if len(prompt) >= max_len:
             return error(400, f"the prompt has {len(prompt)} tokens; the limit is {max_len - 1}")
         created = int(time.time())
+        raw_reply = form == "none"
+        inline = form == "deepseek-legacy"
         stop_list = _stop_list(body.get("stop"))
         want_lp = params.logprobs is not None
         keep_stop = bool(body.get("include_stop_str_in_output"))
         skip_special = body.get("skip_special_tokens") is not False
         stop_ids = stop_ids_of(params)
-        reasoning_on = body.get("include_reasoning") is not False
+        reasoning_on = body.get("include_reasoning") is not False and not raw_reply
         as_ids = bool(body.get("return_tokens_as_token_ids"))
         ids_on = want_tokens(body)
         extra = {}
@@ -446,7 +473,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             sub = rids[i]
             stops = StopFilter(stop_list, keep_stop)
             dec = IncrementalDecoder(tokenizer, skip_special_tokens=skip_special)
-            parser = chat_setup.parser(thinking, tools)
+            parser = chat_setup.parser(open_thinking and not raw_reply, tools)
             out_tokens = 0
             async for out in client.generate(prompt, choice_params(params, i), sub, images=images, arrival=arrival):
                 out_tokens = out.output_tokens
@@ -522,10 +549,16 @@ def create_app(config: ServerConfig) -> FastAPI:
 
             for i in range(n):
                 yield chunk(i, {"role": "assistant", "content": ""}, top=extra if i == 0 else None)
-            n_calls, ptok, ctok = [0] * n, len(prompt), [0] * n
+            n_calls, ptok, ctok, in_think = [0] * n, len(prompt), [0] * n, [False] * n
             try:
                 async for i, r, c, tc, lp, done, why, pt, ct, toks, plp in runs():
                     ptok, ctok[i] = pt or ptok, ct
+                    if inline:
+                        if r:
+                            r, in_think[i] = ("" if in_think[i] else THINK_START) + r, True
+                        if in_think[i] and (c or tc or done):
+                            r, in_think[i] = r + THINK_END, False
+                        c, r = r + c, ""
                     if r:
                         yield chunk(i, {"reasoning_content": r, "reasoning": r}, lp=lp, toks=toks)
                         lp = toks = None

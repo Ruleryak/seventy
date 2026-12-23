@@ -276,3 +276,83 @@ def test_include_reasoning(tmp_path, monkeypatch):
         assert "reasoning_content" not in m and "reasoning" not in m and m["content"].split() == ["c", "d"]
         s = _events(client.post("/v1/chat/completions", json={**CHAT, "include_reasoning": False, "stream": True}))
         assert not any("reasoning" in c["delta"] for e in s for c in e["choices"])
+
+
+THINK = {"messages": [{"role": "user", "content": "hi"}]}
+
+
+@pytest.fixture
+def thinking_app(tmp_path, monkeypatch):
+    client, engine = make_app(tmp_path, monkeypatch, thinking=True, sampling={"thinking_budget": 100})
+    with client:
+        engine.reply = ids("a b </think> c d") + [EOS]
+        yield client, engine
+
+
+def test_thinking_budget_fields(thinking_app):
+    """vLLM's thinking_token_budget (-1: none) and llama.cpp's reasoning_budget_tokens / thinking_budget_tokens
+    (-1: the server's budget) give the budget of the request; 0 closes the thinking at once (the closing tokens end
+    the prompt and the reply is content)."""
+    client, engine = thinking_app
+    end, z = ids("</think>")[0], ids("z")[0]
+    cases = [({}, 100), ({"thinking_token_budget": 7}, 7), ({"thinking_token_budget": -1}, 0),
+             ({"reasoning_budget_tokens": -1}, 100), ({"thinking_budget_tokens": 9}, 9),
+             ({"reasoning_budget_tokens": 9, "thinking_budget": 9}, 9), ({"thinking_budget": 0}, 0)]
+    for extra, budget in cases:
+        assert client.post("/v1/chat/completions", json={**THINK, **extra}).status_code == 200, extra
+        assert engine.params[-1].thinking_budget == budget, extra
+        assert engine.prompts[-1][-1] == ids("<think>")[0]
+    assert engine.params[-1].thinking_close == () and engine.params[-2].thinking_close == (z, end)
+    engine.reply = ids("c d") + [EOS]
+    for name in ("thinking_token_budget", "reasoning_budget_tokens"):
+        m = client.post("/v1/chat/completions", json={**THINK, name: 0}).json()["choices"][0]["message"]
+        assert engine.prompts[-1][-3:] == [ids("<think>")[0], z, end] and engine.params[-1].thinking_budget == 0
+        assert m["content"].split() == ["c", "d"] and m["reasoning_content"] == ""
+    for bad in ({"thinking_token_budget": 5, "reasoning_budget_tokens": 6}, {"thinking_token_budget": -2},
+                {"thinking_budget": 3, "thinking_token_budget": 4}, {"reasoning_budget_tokens": 1.5}):
+        assert client.post("/v1/chat/completions", json={**THINK, **bad}).status_code == 400, bad
+
+
+def test_reasoning_budget_message(thinking_app):
+    client, engine = thinking_app
+    end = ids("</think>")[0]
+    client.post("/v1/chat/completions", json={**THINK, "reasoning_budget_message": "x y"})
+    assert engine.params[-1].thinking_close == (*ids("x y"), end) and engine.params[-1].thinking_budget == 100
+    client.post("/v1/chat/completions", json={**THINK, "reasoning_budget_message": "x", "thinking_token_budget": 0})
+    assert engine.prompts[-1][-2:] == [*ids("x"), end]
+
+
+def test_thinking_budget_refusals(tmp_path, monkeypatch):
+    """A budget for a model without an end of thinking, a message for a model whose budget closes with its end token
+    only, and a budget in a completion request are refused."""
+    client, _ = make_app(tmp_path, monkeypatch, thinking=True, closing=False)
+    with client:
+        r = client.post("/v1/chat/completions", json={**THINK, "thinking_token_budget": 5})
+        assert r.status_code == 400 and "no end of thinking" in r.json()["error"]["message"]
+        assert client.post("/v1/chat/completions", json=THINK).status_code == 200
+    client, _ = make_app(tmp_path, monkeypatch, thinking=True, close_with=False)
+    with client:
+        r = client.post("/v1/chat/completions", json={**THINK, "reasoning_budget_message": "x"})
+        assert r.status_code == 400 and "end token only" in r.json()["error"]["message"]
+        for name, value in (("thinking_budget", 5), ("thinking_token_budget", 0), ("reasoning_budget_message", "x")):
+            r = client.post("/v1/completions", json={**CMPL, name: value})
+            assert r.status_code == 400 and "chat requests" in r.json()["error"]["message"]
+        assert client.post("/v1/completions", json={**CMPL, "thinking_token_budget": -1}).status_code == 200
+
+
+def test_reasoning_format(thinking_app):
+    """llama.cpp's reasoning_format: none leaves the reply's text in the content; deepseek-legacy streams the
+    reasoning in the content between thinking tags and gives reasoning_content in a whole response."""
+    client, engine = thinking_app
+    m = client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "none"}).json()["choices"][0]
+    assert m["message"]["content"].split() == ["a", "b", "</think>", "c", "d"]
+    assert "reasoning_content" not in m["message"]
+    whole = client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "deepseek-legacy"}).json()
+    assert whole["choices"][0]["message"]["reasoning_content"].split() == ["a", "b"]
+    s = _events(client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "deepseek-legacy",
+                                                          "stream": True}))
+    text = "".join(c["delta"].get("content", "") for e in s for c in e["choices"])
+    assert not any("reasoning_content" in c["delta"] for e in s for c in e["choices"])
+    assert text.startswith("<think>") and text.index("</think>") < text.index("c")
+    assert text.replace("<think>", " ").replace("</think>", " ").split() == ["a", "b", "c", "d"]
+    assert client.post("/v1/chat/completions", json={**THINK, "reasoning_format": "x"}).status_code == 400
