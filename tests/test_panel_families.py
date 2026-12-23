@@ -1071,26 +1071,23 @@ def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memor
     assert reserve - 0.05 * 2**30 <= estimate <= reserve + 0.2 * 2**30
 
 
-NANO_TOWER_PEAKS = [(1, 519_655_424, 0), (2, 373_493_952, 0), (3, 0.30 * 2**30, 0.005 * 2**30),
-                    (4, 0.27 * 2**30, 0.005 * 2**30)]
-"""Peaks of Mistral 5 Nano's FP16 vision tower on its largest image (1540 x 1540 pixels, 12,100 patches) by GPU count,
-engine starts with `seventy engine` (expandable segments): on one GPU (UD-IQ2_XXS) and two (official checkpoint), the
-allocations of rank 0 alive at the peak (the allocator's history); on three and four (official checkpoint), the
-engine's stage line, rounded to 0.01 GiB. (GPUs, bytes, rounding)."""
+NANO_TOWER_PEAKS = [(1, 519_655_424), (2, 373_494_272), (3, 325_644_800), (4, 294_572_544)]
+"""The largest-image peak (Engine._vision_peak: 1540 x 1540 pixels, 12,100 patches) of Mistral 5 Nano's FP16 vision
+tower that engine starts measured, by GPU count: `seventy engine` starts of 2026-12-22, the same for every build,
+drafter and expert share (one GPU: 1 start of UD-IQ2_XXS; two: 4 starts of 4 builds; three: 12 starts of 10 builds;
+four: 8 starts of 4 builds)."""
 
 
-@pytest.mark.parametrize("tp, measured, rounding", NANO_TOWER_PEAKS)
-def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured, rounding):
-    """Before a first start, the image term of Nano's reserve counts the tensors of the Pixtral tower at its peak
-    (NemoChonkFamily.vision_peak_bytes): exactly the allocations of the measured starts on one and two GPUs, within
-    the rounding of the stage line on three and four. Before, the estimate took the Qwen towers' fit: 0.341 GiB for
-    0.484 measured on one GPU, 0.216 for 0.30 on three."""
+@pytest.mark.parametrize("tp, measured", NANO_TOWER_PEAKS)
+def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured):
+    """Before a first start, the image term of Nano's reserve counts the tensors of the Pixtral tower at its peak in
+    whole allocation blocks (NemoChonkFamily.vision_peak_bytes): the engine's measured peak to the byte. Before, the
+    estimate took the Qwen towers' fit: 0.341 GiB for 0.484 measured on one GPU, 0.216 for 0.303 on three."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     family = families.of(cfg)
     pixels, tokens = family.largest_image(cfg, None)
     assert (pixels, tokens) == (1540 * 1540, 55 * 55 + 54)
-    count = family.vision_peak_bytes(cfg, pixels, tp)
-    assert measured - rounding <= count <= measured + rounding
+    assert family.vision_peak_bytes(cfg, pixels, tp) == measured
 
 
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():

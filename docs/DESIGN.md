@@ -461,8 +461,8 @@ The planner and the engine use one memory model. Per GPU:
   graphs (`Family.graph_bytes`: a quarter GiB by default; Qwen, Inkling 2 and MiniCPM5 by GPU count and drafter). The
   image term takes the tower's peak (`Family.vision_peak_bytes`) on the family's largest image (`Family.largest_image`:
   the engine's probe image): a fit to the Qwen towers by default; for Mistral 5 Nano the tensors of the Pixtral tower
-  at its peak, the down projection of a block's MLP (the counted bytes are the engine's allocations there: 519,655,424
-  on one GPU, 373,493,952 on two). The tests compare
+  at its peak, the down projection of a block's MLP, in whole allocation blocks of 512 bytes (the engine measured
+  exactly this count on 1 to 4 GPUs). The tests compare
   the estimate with every measured start of Inkling 2 Mini and MiniCPM5 (never below) and with the catalog starts.
   Qwen4-35B-A3B NVFP4 with its DFlash2 drafter: 2.25 / 2.38 / 2.06 GiB estimated, 2.22 to 2.24 / 2.36 / 2.05 GiB
   measured on 1 / 2 / 4 GPUs.

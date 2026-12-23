@@ -39,6 +39,14 @@ VISION_CHUNK = 4096
 CUBLAS_WORKSPACE = 8_519_680
 """Bytes of the cuBLAS workspace that PyTorch takes from its allocator at the first GEMM of a stream (2 x 4 MiB and
 8 x 16 KiB: the default of CUBLAS_WORKSPACE_CONFIG); the vision towers' peaks hold it."""
+ALLOCATION_BLOCK = 512
+"""PyTorch's CUDA allocator gives each allocation a whole number of blocks of this many bytes (the memory that it
+counts as allocated)."""
+
+
+def allocation_bytes(nbytes: int) -> int:
+    """The bytes that PyTorch's CUDA allocator counts for a tensor of nbytes: whole blocks of ALLOCATION_BLOCK."""
+    return -(-nbytes // ALLOCATION_BLOCK) * ALLOCATION_BLOCK
 
 DTYPE_BYTES = {"act": 2, "float16": 2, "bfloat16": 2, "float32": 4, "int32": 4, "int64": 8, "int8": 1, "uint8": 1}
 
