@@ -127,16 +127,74 @@ def test_the_panel_cap_takes_each_gpu_as_a_smaller_gpu(monkeypatch, tmp_path):
 
 
 def test_the_first_share_that_fits_is_found_by_bisection():
-    """planner._first_fit: the smallest share whose plan fits, with at most 4 plans for 5 shares; None (after one plan)
-    when the largest share does not fit."""
+    """planner._first_fit: the smallest share whose plan fits, with at most 4 plans for 5 shares, also when the larger
+    shares fail in host memory (a larger share needs more of it); None when the first share that fits on the GPUs
+    fails in host memory, and None (after one plan) when the largest share does not fit on the GPUs."""
     shares = (0.0,) + planner.OFFLOAD_TRIES
     for need in shares:
-        asked = []
+        for limit in shares + (1.0,):
+            asked = []
 
-        def attempt(share):
-            asked.append(share)
-            return {"share": share} if share >= need else None
+            def attempt(share):
+                asked.append(share)
+                return {"share": share, "gpu": share >= need, "host_short": share >= limit}
 
-        assert planner._first_fit(shares, attempt) == (need, {"share": need}) and len(asked) <= 4, (need, asked)
+            got = planner._first_fit(shares, attempt, lambda p: p["gpu"] and not p["host_short"])
+            want = (need, {"share": need, "gpu": True, "host_short": False}) if need < limit else None
+            assert got == want and len(asked) <= 4, (need, limit, asked)
     asked = []
-    assert planner._first_fit(shares, lambda share: asked.append(share)) is None and asked == [0.95]
+    assert planner._first_fit(shares, lambda share: asked.append(share) or {}, lambda p: False) is None
+    assert asked == [0.95]
+
+
+def test_a_share_too_large_for_host_memory_leaves_the_smaller_shares_in_the_search(monkeypatch, tmp_path):
+    """A larger share of the experts in host memory needs less GPU memory and more host memory. A model that fits on
+    the GPU from 50 % of its experts in host memory (75 % with its drafter), where 75 % and 95 % need more host memory
+    than is free: offload_share gives 50 %, without the drafter when only that fits. It does not give 0 because the
+    largest share fails in host memory."""
+
+    def plan(s, *a, **k):
+        gpu = s.expert_offload >= (0.75 if s.draft_model else 0.5)
+        short = s.expert_offload >= 0.75
+        errors = (["host memory: the experts in host memory need more than is free"] if short else []) + (
+            [] if gpu else ["the GPUs have no room left for a KV cache with these settings"])
+        return {"ok": gpu, "errors": errors, "kv_tokens": 200_000 if gpu else 0, "max_model_len": 262_144,
+                "host_experts": int(40 * GIB * s.expert_offload), "host_short": short, "weights_source": "estimate"}
+
+    monkeypatch.setattr(planner, "plan", plan)
+    monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: True)
+    monkeypatch.setattr(planner, "load_config", lambda path, **k: object())
+    share, p = planner.offload_share(Settings(model=str(tmp_path), gpus=[0]), inventory())
+    assert share == 0.5 and not p["errors"] and not p.get("drafter_left_out")
+    share, p = planner.offload_share(Settings(model=str(tmp_path), gpus=[0], draft_model="mtp"), inventory())
+    assert share == 0.5 and not p["errors"] and p["drafter_left_out"]
+
+
+def test_the_plan_marks_a_host_memory_shortage(monkeypatch, tmp_path):
+    """The plan's host_short is true when the experts in host memory and the engine's buffers need more host memory
+    than is free (less planner.HOST_SPARE): MiniCPM5 on one GPU with 22 GiB free fits in host memory with 50 % of its
+    experts there (about 15 GiB) and not with 75 % (about 22 GiB); the Models page row of a GPU that holds it only
+    from 50 % gives 50 %."""
+    import dataclasses
+
+    from test_panel_families import MINICPM5, fake_inventory, skeleton
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: True)
+    cpm = str(skeleton(MINICPM5, tmp_path))
+    inv = dataclasses.replace(fake_inventory(1), ram_available=22 * GIB)
+    real = planner.plan
+
+    def plan(s, *a, **k):
+        p = real(s, *a, **k)
+        if s.expert_offload < 0.5:
+            p = {**p, "ok": False, "errors": ["the GPUs have no room left for a KV cache with these settings"]}
+        return p
+
+    monkeypatch.setattr(planner, "plan", plan)
+    row = planner.count_plans(cpm, None, inv)[0]
+    assert row["state"] == "ram" and row["offload"] == 0.5, row
+    half = real(Settings(model=cpm, gpus=[0], expert_offload=0.5), inv)
+    more = real(Settings(model=cpm, gpus=[0], expert_offload=0.75), inv)
+    assert not half["host_short"] and not half["errors"]
+    assert more["host_short"] and more["errors"][0].startswith("host memory:")

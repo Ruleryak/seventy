@@ -377,12 +377,14 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     tier_min = memory.host_tier_minimum(per_slot, per_block, tp) if s.prefix_cache and s.host_cache_gib != 0 else 0
     out.update({"host_table": table, "host_experts": host_experts, "host_buffers": pinned.buffers,
                 "host_cache": host_cache, "host_tier_min": tier_min, "ram_available": inv.ram_available,
-                "ngram_mode": mode})
+                "ngram_mode": mode, "host_short": False})
     if inv.ram_available and table + pinned.total > inv.ram_available - (4 << 30):
+        out["host_short"] = True
         errors.append(f"host memory: the n-gram tables, the experts in host memory and the engine's buffers need "
                       f"{(table + pinned.total) / 2**30:.1f} GiB, but {inv.ram_available / 2**30:.1f} GiB is free; "
                       f"keep fewer experts in host memory, or read the n-gram table from its file")
     elif inv.ram_available and table + pinned.total + host_cache > inv.ram_available - (4 << 30):
+        out["host_short"] = True
         errors.append(f"host memory: the prefix cache in host memory ({host_cache / 2**30:.1f} GiB) and the rest "
                       f"need more than the {inv.ram_available / 2**30:.1f} GiB that is free; give it less")
     budget = int(gpu_bytes * s.gpu_memory_utilization)
@@ -470,42 +472,46 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
             return 0.0, p
     if not memory.can_offload(cfg, s.model):
         return 0.0, p
-    def attempt(share: float, **changes) -> dict | None:
-        tried = plan(dataclasses.replace(s, expert_offload=share, **changes), inv, profiles, probes)
-        return tried if _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS) else None
+    def attempt(share: float, **changes) -> dict:
+        return plan(dataclasses.replace(s, expert_offload=share, **changes), inv, profiles, probes)
 
-    found = _first_fit(OFFLOAD_TRIES, attempt)
+    def enough(tried: dict) -> bool:
+        return _fits(tried) and (plain is None or tried["kv_tokens"] >= TINY_KV_TOKENS)
+
+    found = _first_fit(OFFLOAD_TRIES, attempt, enough)
     if found is not None:
         return found
     if s.draft_model:
-        found = _first_fit((0.0,) + OFFLOAD_TRIES, lambda share: attempt(share, draft_model=None))
+        found = _first_fit((0.0,) + OFFLOAD_TRIES, lambda share: attempt(share, draft_model=None), enough)
         if found is not None:
             return found[0], {**found[1], "drafter_left_out": True}
     return 0.0, p
 
 
-def _first_fit(shares: tuple[float, ...], attempt) -> tuple[float, dict] | None:
-    """(share, plan) of the smallest of shares (in rising order) for which attempt(share) gives a plan (None: it does
-    not fit), found by bisection: a larger share needs less GPU memory (the experts that move take more than the
-    prefill banks that grow with them), so the plans that fit are the shares from one on. None when the largest share
-    does not fit."""
-    plans: dict[int, dict | None] = {}
+def _first_fit(shares: tuple[float, ...], attempt, enough) -> tuple[float, dict] | None:
+    """(share, plan) of the smallest of shares (in rising order) whose plan, attempt(share), enough(plan) accepts (it
+    starts, with a KV cache large enough); None when no share gives one. A larger share needs less GPU memory (the
+    experts that move take more than the prefill banks that grow with them) and more host memory (the plan's
+    host_short: its host-memory check fails). So the plans that fail on the GPUs come first, and the plans that fail
+    in host memory come last: a bisection finds the first plan that does not fail on the GPUs, and that plan is the
+    answer when enough accepts it. When it fails in host memory, every larger share fails there too."""
+    plans: dict[int, dict] = {}
 
-    def fits(i: int) -> bool:
+    def past_gpu_limit(i: int) -> bool:
         if i not in plans:
             plans[i] = attempt(shares[i])
-        return plans[i] is not None
+        return enough(plans[i]) or bool(plans[i].get("host_short"))
 
     lo, hi = 0, len(shares) - 1
-    if not fits(hi):
+    if not past_gpu_limit(hi):
         return None
     while lo < hi:
         mid = (lo + hi) // 2
-        if fits(mid):
+        if past_gpu_limit(mid):
             hi = mid
         else:
             lo = mid + 1
-    return shares[hi], plans[hi]
+    return (shares[hi], plans[hi]) if enough(plans[hi]) else None
 
 
 def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: Profiles | None = None,
