@@ -17,6 +17,14 @@ def needs_gpu():
         pytest.skip("needs a GPU and the kernel library")
 
 
+def poison_memory() -> None:
+    """Fill the CUDA caching allocator's free memory with NaN (one large block and many small ones, then freed), so
+    that a path that leaves output or workspace values unwritten cannot pass with the values of an earlier run."""
+    big = torch.full((64 << 20,), float("nan"), device="cuda")
+    small = [torch.full((16 << 10,), float("nan"), device="cuda") for _ in range(64)]
+    del big, small
+
+
 def make_step(new: list[int], ctx: list[int], block_size: int = 16, blocks_per_seq: int = 40):
     """Query starts, context lengths, block tables (shuffled blocks) and the slot of every new token."""
     gen = torch.Generator().manual_seed(len(new) * 7 + sum(ctx))
@@ -238,14 +246,17 @@ def test_decode_canon_rows_do_not_depend_on_the_step(hq, hkv, block_size, ctx, n
     i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device=dev)  # noqa: E731
     seqs = len(ctx)
     fn = getattr(attention_hd, variant)
+    poison_memory()
     full = fn(q, qkv, k_cache, v_cache, tables, i32([b * n for b in range(seqs + 1)]), i32(ctx), n, D ** -0.5, ks, vs)
     for j in range(n):
         rows = torch.tensor([b * n + j for b in range(seqs)], device=dev)
+        poison_memory()
         plain = fn(q[rows], qkv[rows], k_cache, v_cache, tables, i32(list(range(seqs + 1))), i32([c + j for c in ctx]),
                    1, D ** -0.5, ks, vs)
         assert torch.equal(plain, full[rows]), f"token {j}"
         if variant == "decode_tokens":
             for b, c in enumerate(ctx):
+                poison_memory()
                 one = attention_hd.decode(q[b * n + j : b * n + j + 1], qkv[b * n + j : b * n + j + 1], k_cache,
                                           v_cache, tables[b : b + 1], i32([0, 1]), i32([c + j]), 1, 0, D ** -0.5,
                                           ks, vs)
@@ -253,10 +264,12 @@ def test_decode_canon_rows_do_not_depend_on_the_step(hq, hkv, block_size, ctx, n
     for k in range(2, n):
         rows = torch.tensor([b * n + j for b in range(seqs) for j in range(k)], device=dev)
         starts = i32([b * k for b in range(seqs + 1)])
+        poison_memory()
         first = fn(q[rows], qkv[rows], k_cache, v_cache, tables, starts, i32(ctx), k, D ** -0.5, ks, vs)
         assert torch.equal(first, full[rows]), f"first {k} tokens"
     for b, c in enumerate(ctx):
         part = slice(b * n, (b + 1) * n)
+        poison_memory()
         alone = fn(q[part], qkv[part], k_cache, v_cache, tables[b : b + 1], i32([0, n]), i32([c]), n, D ** -0.5, ks,
                    vs)
         assert torch.equal(alone, full[part]), f"sequence {b}"
@@ -279,12 +292,14 @@ def test_steps_with_other_token_counts_per_sequence_keep_the_rows_of_plain_steps
         starts.append(starts[-1] + n)
     i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device=dev)  # noqa: E731
     fn = getattr(attention_hd, variant)
+    poison_memory()
     got = kernels.by_token_count(
         lambda q_, qkv_, t_, s_, c_, n: fn(q_, qkv_, k_cache, v_cache, t_, s_, c_, n, D ** -0.5, ks, vs),
         q, qkv, tables, starts, i32(ctx), q.shape[1] * q.shape[2])
     for b, n in enumerate(counts):
         for j in range(n):
             r = starts[b] + j
+            poison_memory()
             plain = fn(q[r : r + 1], qkv[r : r + 1], k_cache, v_cache, tables[b : b + 1], i32([0, 1]),
                        i32([ctx[b] + j]), 1, D ** -0.5, ks, vs)
             assert torch.equal(plain, got[r : r + 1]), (b, j)

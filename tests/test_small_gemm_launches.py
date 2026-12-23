@@ -272,6 +272,14 @@ def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k
     torch.testing.assert_close(full.float(), want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
 
 
+def poison_memory() -> None:
+    """Fill the CUDA caching allocator's free memory with NaN (one large block and many small ones, then freed), so
+    that a path that leaves output or workspace values unwritten cannot pass with the values of an earlier run."""
+    big = torch.full((64 << 20,), float("nan"), device="cuda")
+    small = [torch.full((16 << 10,), float("nan"), device="cuda") for _ in range(64)]
+    del big, small
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("n,k", [(12288, 2048), (256, 2048), (2048, 4096)])
 def test_cublas_products_of_padded_rows_do_not_depend_on_the_step_in_row_invariant_mode(n, k, dtype, monkeypatch):
@@ -284,7 +292,12 @@ def test_cublas_products_of_padded_rows_do_not_depend_on_the_step_in_row_invaria
     gen = torch.Generator(device="cuda").manual_seed(n + k)
     w = (torch.randn(n, k, device="cuda", generator=gen) * 0.02).to(dtype)
     x = torch.randn(64, k, device="cuda", generator=gen).to(dtype)
-    alone = torch.cat([torch.nn.functional.linear(kernels.pad_rows(x[j : j + 1]), w)[:1] for j in range(64)])
+    alone = []
+    for j in range(64):
+        poison_memory()
+        alone.append(torch.nn.functional.linear(kernels.pad_rows(x[j : j + 1]), w)[:1])
+    alone = torch.cat(alone)
     for m in (1, 2, 3, 4, 8, 17, 33, 64):
+        poison_memory()
         got = torch.nn.functional.linear(kernels.pad_rows(x[:m]), w)[:m]
         assert torch.equal(got, alone[:m]), m
