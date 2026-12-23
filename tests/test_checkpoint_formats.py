@@ -104,3 +104,56 @@ def test_stacked_mxfp8_experts_count_at_two_bytes_a_value(tmp_path):
     assert memory.fp8_growth(tmp_path) == 4 * 64 * 128 - 4 * 64 * 4 + factors
     size = (tmp_path / "model.safetensors").stat().st_size
     assert memory.checkpoint_bytes(tmp_path) == size + 4 * 64 * 128 - 4 * 64 * 4 + factors
+
+
+def test_compressed_tensors_mixed_precision_modules(tmp_path):
+    """A compressed-tensors mixed-precision tensor set as Unsloth's NVFP4 builds of Qwen3.8 have it: FP8 projections
+    with one BF16 scale per output channel ([rows, 1]), the Gated DeltaNet gates b and a in BF16 (ignore), NVFP4 MLP
+    weights (weight_packed, weight_scale, weight_global_scale, input_global_scale), the KV scales of its FP8 KV scheme
+    and an FP8 lm_head. Each module reads as its own format; a fused projection of FP8 modules with a BF16 tail gives
+    the dequantized products; memory.fp8_growth counts the lm_head, which the engine keeps in FP16 (two bytes a
+    value, without its scale), and no other module."""
+    from seventy import memory
+    from seventy.model.layers import Linear, Source
+
+    g = torch.Generator().manual_seed(3)
+
+    def fp8_channel(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
+        w = torch.randn(rows, cols, generator=g) * 0.05
+        scale = (w.abs().amax(dim=1, keepdim=True) / 448.0).to(torch.bfloat16)
+        return (w / scale.float()).to(torch.float8_e4m3fn), scale
+
+    p = "model.language_model.layers.0."
+    tensors, want = {}, {}
+    for name, rows in (("self_attn.q_proj", 64), ("self_attn.k_proj", 32), ("linear_attn.in_proj_qkv", 96),
+                       ("linear_attn.in_proj_z", 64)):
+        values, scale = fp8_channel(rows, 128)
+        tensors[f"{p}{name}.weight"], tensors[f"{p}{name}.weight_scale"] = values, scale
+        want[name] = values.float() * scale.float()
+    for name in ("linear_attn.in_proj_b", "linear_attn.in_proj_a"):
+        tensors[f"{p}{name}.weight"] = (torch.randn(8, 128, generator=g) * 0.05).to(torch.bfloat16)
+        want[name] = tensors[f"{p}{name}.weight"].float()
+    q = nvfp4.quantize(torch.randn(64, 128, generator=g) * 0.05)
+    tensors.update({f"{p}mlp.gate_proj.weight_packed": q.packed,
+                    f"{p}mlp.gate_proj.weight_scale": q.scales.view(torch.float8_e4m3fn),
+                    f"{p}mlp.gate_proj.weight_global_scale": torch.tensor([q.global_scale]),
+                    f"{p}mlp.gate_proj.input_global_scale": torch.tensor([1.0]),
+                    f"{p}self_attn.k_scale": torch.tensor(0.1), f"{p}self_attn.v_scale": torch.tensor(0.1)})
+    head, head_scale = fp8_channel(256, 128)
+    tensors["lm_head.weight"], tensors["lm_head.weight_scale"] = head, head_scale
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    x = torch.randn(5, 128, generator=g)
+    with Checkpoint(tmp_path) as ckpt:
+        kinds = [ckpt.kind(f"{p}{m}") for m in ("self_attn.q_proj", "linear_attn.in_proj_b", "mlp.gate_proj")]
+        assert kinds + [ckpt.kind("lm_head")] == ["fp8", "dense", "nvfp4", "fp8"]
+        attn = Linear(ckpt, [Source(f"{p}self_attn.q_proj"), Source(f"{p}self_attn.k_proj", ((8, 24),))],
+                      torch.float32, "cpu")
+        torch.testing.assert_close(attn(x), x @ torch.cat((want["self_attn.q_proj"],
+                                                           want["self_attn.k_proj"][8:24])).T)
+        gdn = ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b", "linear_attn.in_proj_a"]
+        proj = Linear(ckpt, [Source(f"{p}{m}") for m in gdn], torch.float32, "cpu")
+        torch.testing.assert_close(proj(x), x @ torch.cat([want[m] for m in gdn]).T)
+        mlp = Linear(ckpt, [Source(f"{p}mlp.gate_proj")], torch.float32, "cpu")
+        torch.testing.assert_close(mlp(x), x @ nvfp4.dequantize(q, torch.float32).T)
+        torch.testing.assert_close(ckpt.linear_part("lm_head"), head.float() * head_scale.float())
+    assert memory.fp8_growth(tmp_path) == 256 * 128 - 256 * 2

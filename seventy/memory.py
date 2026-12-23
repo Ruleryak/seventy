@@ -1053,6 +1053,17 @@ def host_memory(path: str | Path | None, cfg: ModelConfig, experts: int, max_num
     return HostMemory(experts, embedding, host_logits_bytes(cfg, max_num_seqs, drafts))
 
 
+def fp8_head_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """The growth of an FP8 lm_head (E4M3 lm_head.weight with lm_head.weight_scale, as the FP8 groups of
+    compressed-tensors mixed-precision checkpoints have it), from the dtype, shape and bytes of each tensor (name:
+    tuple): the Qwen models keep the lm_head in FP16 (Checkpoint.linear_part), two bytes a value, without its
+    scale."""
+    weight, scale = meta.get("lm_head.weight"), meta.get("lm_head.weight_scale")
+    if weight is None or scale is None or weight[0] != "F8_E4M3":
+        return 0
+    return weight[2] - scale[2]
+
+
 def fp8_growth_of(sizes: dict[str, int]) -> int:
     """fp8_growth of the block-scaled FP8 weights that are not routed experts, from the bytes of each tensor (name:
     bytes): FP16 copies, two bytes a value, without their scales (routed experts: fp8_expert_growth_of)."""
@@ -1942,14 +1953,16 @@ def fp8_growth(path: str | Path, keep=None) -> int:
     and its stacked MXFP8 experts (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their
     scales; FP8 routed experts with their scales as the FP8 kernel reads them (fp8_expert_growth_of); the BF16 weights
     with FP8 scales of Mistral's format, which it keeps in FP16 without the scales, or in FP8 with --nano-fp8
-    (qscale_growth_of, negative); and the FP32 row factors of NVFP4 and MXFP4 routed experts
-    (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
+    (qscale_growth_of, negative); the FP32 row factors of NVFP4 and MXFP4 routed experts
+    (expert_factor_bytes_of); and an FP8 lm_head, which the Qwen models keep in FP16 (fp8_head_growth_of).
+    keep(name): the tensors to count (default all)."""
     meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for f in _shard_files(Path(path)):
         meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes in shard_header(f, _shard_meta)
                      if keep is None or keep(name)})
     return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + fp8_expert_growth_of(meta)
-            + mxfp8_stack_growth_of(meta) + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
+            + mxfp8_stack_growth_of(meta) + qscale_growth_of(meta) + expert_factor_bytes_of(meta)
+            + fp8_head_growth_of(meta))
 
 
 def _gguf_values(path: Path) -> int:

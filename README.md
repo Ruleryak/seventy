@@ -33,7 +33,8 @@ seventy serves these architectures:
   - `LlamaForCausalLM` with heads of 128 values: the dense MiniCPM5-2B and MiniCPM5-1B (text; tested with their
     GGUF Q8_0 files).
 
-It reads NVFP4 weights (compressed-tensors and ModelOpt), FP8 weights (ModelOpt, and the block-scaled FP8 of
+It reads NVFP4 weights (compressed-tensors, also mixed with FP8 per channel, and ModelOpt), FP8 weights (ModelOpt,
+and the block-scaled FP8 of
 Hugging Face checkpoints: routed experts stay FP8 on the GPUs, other weights FP16), BF16 and FP16 weights, Mistral's checkpoint format (MXFP4
 experts), and llama.cpp GGUF files in 22 block formats ([GGUF checkpoints](docs/ADVANCED.md#gguf-checkpoints)). A
 DFlash2 drafter, a DSpark drafter or the model's MTP layer makes decoding faster (speculative decoding).
