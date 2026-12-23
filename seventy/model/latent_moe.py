@@ -310,14 +310,27 @@ def raw_mxfp4_experts(ckpt, prefix: str, proj: str, e0: int, e1: int,
 
 
 def load_mxfp4_experts(ckpt, prefix: str, proj: str, e0: int, e1: int, device,
-                       raw: tuple[torch.Tensor, torch.Tensor] | None = None) -> moe.ExpertStack:
+                       raw: tuple[torch.Tensor, torch.Tensor] | None = None) -> moe.ExpertStack | None:
     """Experts e0 .. e1 - 1 of one projection as an NVFP4 ExpertStack (packed codes, E4M3 scales, alpha per row:
-    mxfp4.nvfp4_scales, exact but for flushed groups), on device, from raw (raw_mxfp4_experts, read when None)."""
+    mxfp4.nvfp4_scales, every value as stored), on device, from raw (raw_mxfp4_experts, read when None). None when
+    a row has no NVFP4 form (mxfp4.fits_nvfp4): the experts then stay MXFP4 blocks (mxfp4_block_experts)."""
     packed, scales = raw if raw is not None else raw_mxfp4_experts(ckpt, prefix, proj, e0, e1, device=device)
-    dev_scales = to_device(scales, device)
-    e4m3, alpha = mxfp4.nvfp4_scales(dev_scales)
+    dev_scales, dev_packed = to_device(scales, device), to_device(packed, device)
+    if not mxfp4.fits_nvfp4(dev_scales, dev_packed):
+        return None
+    e4m3, alpha = mxfp4.nvfp4_scales(dev_scales, dev_packed)
     del dev_scales
-    return moe.ExpertStack(packed=to_device(packed, device), scales=e4m3, alpha=alpha)
+    return moe.ExpertStack(packed=dev_packed, scales=e4m3, alpha=alpha)
+
+
+def mxfp4_block_experts(ckpt, prefix: str, proj: str, e0: int, e1: int) -> tuple[np.ndarray, str, int]:
+    """Experts e0 .. e1 - 1 of an MXFP4 projection as ggml block_mxfp4 rows, every code and scale byte as stored:
+    (uint8 [experts, rows, k / 32 * 17], "MXFP4", k), the form of ckpt.gguf_experts. A GGUF file gives its blocks;
+    Mistral's packed experts convert without a change of value (cpu_experts.mxfp4_to_ggml)."""
+    if hasattr(ckpt, "gguf_experts"):
+        return ckpt.gguf_experts(prefix, proj, e0, e1)
+    packed, scales = raw_mxfp4_experts(ckpt, prefix, proj, e0, e1)
+    return cpu_experts.mxfp4_to_ggml(packed, scales), "MXFP4", 2 * packed.shape[-1]
 
 
 class LatentMoE(moe.MoE):
@@ -333,6 +346,7 @@ class LatentMoE(moe.MoE):
         self.cache = None
         self.gguf = None
         self.gguf_float = False
+        self.mxfp4_blocks = False
         self.e0, self.e1 = balanced(spec.experts, par.size, par.rank)
         self.c0, self.c1 = par.span(spec.latent, MLP_ALIGN)
         router = ckpt.tensor(f"{p}.gate.weight").float()
@@ -369,7 +383,14 @@ class LatentMoE(moe.MoE):
         raw_up = raw_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1) if self.cpu_mode else None
         raw_down = raw_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1) if self.cpu_mode else None
         self.gate_up = load_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1, device, raw=raw_up)
-        self.down = load_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1, device, raw=raw_down)
+        self.down = (load_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1, device, raw=raw_down)
+                     if self.gate_up is not None else None)
+        if self.down is None:
+            del raw_up, raw_down
+            self.gate_up = None
+            self.mxfp4_blocks = True
+            self._load_gguf_experts(ckpt, device, share)
+            return
         if cuda:
             self._to_gemm(share)
             if self.cpu_mode:
@@ -502,7 +523,11 @@ class LatentMoE(moe.MoE):
             self.cache = moe.ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=True)
 
     def ckpt_experts(self, ckpt, proj: str) -> tuple:
-        """(uint8 [experts, rows, bytes per row], type, values per row) of this rank's experts of proj."""
+        """(uint8 [experts, rows, bytes per row], type, values per row) of this rank's experts of proj: the GGUF
+        blocks as stored, or the MXFP4 blocks of a layer with a row that has no NVFP4 form (mxfp4_blocks,
+        mxfp4_block_experts)."""
+        if self.mxfp4_blocks:
+            return mxfp4_block_experts(ckpt, self.prefix, proj, self.e0, self.e1)
         return ckpt.gguf_experts(self.prefix, proj, self.e0, self.e1)
 
     def _set_router(self, router: torch.Tensor) -> None:
@@ -540,7 +565,7 @@ class LatentMoE(moe.MoE):
 
     def _to_cpu(self, raw_up: tuple[torch.Tensor, torch.Tensor], raw_down: tuple[torch.Tensor, torch.Tensor]) -> None:
         """Put the experts in host memory (the stacks' host_index) into the CPU store (cpu_experts.CpuExpertLayer),
-        as ggml block_mxfp4 rows with the NVFP4 form's flushed groups, for the decode steps (_cpu_sums). The stacks
+        as ggml block_mxfp4 rows (the values of the NVFP4 form), for the decode steps (_cpu_sums). The stacks
         keep their host arrays for the prefill stage, so these experts are twice in host memory."""
         hosted = sorted(self.gate_up.host_index) if self.gate_up.host_index else []
         if not hosted:
@@ -551,8 +576,8 @@ class LatentMoE(moe.MoE):
                                               self.spec.clamp, mode=cpu_experts.MODE_NVFP4, device=self.device,
                                               top_k=self.top_k, slots=len(hosted))
         for e in hosted:
-            up = cpu_experts.mxfp4_to_ggml(raw_up[0][e], raw_up[1][e], flush=True)
-            down = cpu_experts.mxfp4_to_ggml(raw_down[0][e], raw_down[1][e], flush=True)
+            up = cpu_experts.mxfp4_to_ggml(raw_up[0][e], raw_up[1][e])
+            down = cpu_experts.mxfp4_to_ggml(raw_down[0][e], raw_down[1][e])
             self.cpu.load([e], up, down)
         prefer = [e for e in self._preference(self.prefix) if e in set(hosted)]
         self._set_cpu_mask(hosted, prefer)
