@@ -243,6 +243,7 @@ class Engine:
                   "all-reduce uses NCCL, which is slower", flush=True)
         torch.cuda.set_device(self.device)
         self._cap = distributed.memory_cap(self.device, config.gpu_memory_utilization, config.gpu_memory_limit)
+        self._pool_peak = 0
         kv_dtype = torch.int8 if config.kv_dtype == "int8" else torch.float16
         self.workers, peers = [], []
         self._store = distributed.master_store(tp) if tp > 1 else None
@@ -340,7 +341,8 @@ class Engine:
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
         graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host)
         in_use = self._hold_cap()
-        self.memory = {"gpu_total": tightest_total, "cap": self._cap, "in_use": in_use, "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
+        self.memory = {"gpu_total": tightest_total, "cap": self._cap, "in_use": in_use,
+                       "start_peak": getattr(self, "_start_peak", 0), "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
                        "graphs": graphs, "budget_min": budget_min, "reserve": reserve, **measured}
         if self.workers:
@@ -404,23 +406,26 @@ class Engine:
         """Hold the memory cap again on every rank once the KV cache and the CUDA graphs are in place (the memory
         outside PyTorch's pool can grow during the start: distributed.hold_cap) and return the memory in use on the
         fullest GPU. With a cap below the GPU's memory, a GPU whose memory in use is above the cap stops the start:
-        the cap holds for every allocation, also those outside PyTorch (the CUDA context, NCCL, the libraries)."""
+        the cap holds for every allocation, also those outside PyTorch (the CUDA context, NCCL, the libraries), also
+        for the peak of the start (distributed.start_peak: NCCL makes its buffers in the profile run, after the limit
+        of that stage was set)."""
         if self.device.type != "cuda":
             return 0
         distributed.hold_cap(self.device, self._cap)
-        used = [distributed.memory_in_use(self.device)]
+        used = [(distributed.memory_in_use(self.device), distributed.start_peak(self.device, self._pool_peak))]
         for conn in self._peers:
             conn.send_bytes(pickle.dumps(("cap",)))
         for conn, proc in zip(self._peers, self.workers):
-            used.append(_expect(conn, "cap", proc))
-        top = max(used)
+            used.append(tuple(_expect(conn, "cap", proc)))
+        top, peak = max(u for u, _ in used), max(p for _, p in used)
+        self._start_peak = peak
         if self._cap < torch.cuda.get_device_properties(self.device).total_memory:
             gib = lambda b: f"{b / 2**30:.2f}"
-            if top > self._cap:
-                raise RuntimeError(f"GPU memory cap of {gib(self._cap)} GiB: {gib(top)} GiB is in use on a GPU after "
-                                   f"the start")
-            _stage("memory", f"{gib(top)} GiB of the {gib(self._cap)} GiB cap in use on the fullest GPU; the rest is "
-                             f"kept for the activations")
+            if top > self._cap or peak > self._cap:
+                raise RuntimeError(f"GPU memory cap of {gib(self._cap)} GiB: a GPU had up to {gib(peak)} GiB in use "
+                                   f"during the start and has {gib(top)} GiB in use after it")
+            _stage("memory", f"{gib(top)} GiB of the {gib(self._cap)} GiB cap in use on the fullest GPU (at most "
+                             f"{gib(peak)} GiB during the start); the rest is kept for the activations")
         return top
 
     def _teardown(self) -> None:
@@ -442,6 +447,7 @@ class Engine:
         for conn in self._peers:
             conn.send_bytes(pickle.dumps(("peak_reset",)))
         torch.cuda.synchronize(self.device)
+        self._pool_peak = max(getattr(self, "_pool_peak", 0), torch.cuda.max_memory_reserved(self.device))
         torch.cuda.reset_peak_memory_stats(self.device)
         self._peak_base = torch.cuda.memory_allocated(self.device)
 

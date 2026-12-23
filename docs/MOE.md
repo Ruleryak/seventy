@@ -409,6 +409,57 @@ reads the first model file of the folder. Without the vision projector file, the
 1.8 million tokens on 3 GPUs with ggml-org's build (with MTP). From a network disk, the GGUF model on 3 GPUs took
 610 s to start.
 
+### One GPU of 12 GB
+
+unsloth's UD-IQ2_XXS build of Mistral 5 Nano runs on one GPU of 12 GB of compute capability 7.0 (for example a
+TITAN V) with 95 % of its experts in host memory (21 GiB, page-locked) and no drafter.
+
+On the panel: on **Models**, select **Download** next to **GGUF UD-IQ2_XXS**. On **Start** (**Guided**), select the
+model and 1 GPU. The plan keeps 95 % of the experts in host memory, leaves the MTP drafter out (its layer and experts
+do not fit next to the experts; with most experts in host memory, drafts are not faster), runs 4 streams and sets the
+context to what the KV cache holds.
+
+Without the panel:
+
+1. Make the model folder with the UD-IQ2_XXS files, as in
+   [The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel).
+2. Start the engine. Do one of these:
+
+   - The panel's start (the GPU copies the experts that a step needs from host memory):
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 --expert-offload 0.95 \
+       --max-num-seqs 4 --max-model-len 204800
+     ```
+
+   - The same with the CPU computing the experts in host memory in decoding steps
+     ([The CPU computes the experts in host memory](#the-cpu-computes-the-experts-in-host-memory)):
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 --expert-offload 0.95 \
+       --max-num-seqs 4 --max-model-len 204800 --expert-compute cpu
+     ```
+
+The options of llama.cpp for this case and the options of seventy that do the same:
+
+| llama.cpp | seventy |
+|---|---|
+| `-cmoe`, `-ncmoe N`, `-ot exps=CPU` (experts in host memory) | `--expert-offload` (the panel: up to 0.95) |
+| `--load-mode none` (experts in locked memory) | always: the experts in host memory are page-locked |
+| The CPU computes the host experts for small batches | `--expert-compute cpu` (decoding steps) |
+| `--moe-cache-mib`, `--moe-cache-fit` (a GPU cache of host experts) | 16 GPU slots per layer and the expert profile, without a setting |
+| `-ctk q8_0 -ctv q8_0` | the INT8 KV cache (default) |
+| `-c`, `-np`, `-ub` | `--max-model-len`, `--max-num-seqs`, `--prefill-budget` |
+| `--no-mmproj` | `--no-vision` (3.3 GB more for the KV cache) |
+| `--fit` (options from the free memory) | the panel's plan and Guided |
+
+Limits:
+
+- The panel's estimate gives no start with the default settings on one 12 GB GPU for the builds with MXFP4 or
+  UD-Q3_K_XL experts.
+- seventy runs only on GPUs of compute capability 7.0. A GPU of 12 GB of another kind (for example an RTX 3060) is
+  refused, by the panel and by the engine.
+
 ## Inkling 2 Mini
 
 Inkling 2 Mini runs on 1 to 4 GPUs of 32 GB. The start and request commands are in

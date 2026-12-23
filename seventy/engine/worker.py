@@ -133,7 +133,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         upload.release()
         conn.send(("loaded", None))
         cache = runner = graphs = None
-        base = 0
+        base = pool_peak = 0
         while True:
             msg = pickle.loads(conn.recv_bytes())
             if msg[0] == "budget":
@@ -145,7 +145,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             if msg[0] == "cap":
                 if device.type == "cuda":
                     distributed.hold_cap(device, cap)
-                conn.send(("cap", distributed.memory_in_use(device) if device.type == "cuda" else 0))
+                conn.send(("cap", (distributed.memory_in_use(device), distributed.start_peak(device, pool_peak))
+                           if device.type == "cuda" else (0, 0)))
                 continue
             if msg[0] in ("init", "free"):
                 graphs = None
@@ -175,6 +176,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 continue
             if msg[0] == "peak_reset":
                 torch.cuda.synchronize(device)
+                pool_peak = max(pool_peak, torch.cuda.max_memory_reserved(device))
                 torch.cuda.reset_peak_memory_stats(device)
                 base = torch.cuda.memory_allocated(device)
                 continue

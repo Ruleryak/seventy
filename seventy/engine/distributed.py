@@ -201,6 +201,15 @@ def memory_in_use(device: torch.device) -> int:
     return total - free
 
 
+def start_peak(device: torch.device, pool_peak: int) -> int:
+    """An upper bound of the memory in use on device at any time of the start so far: the memory in use now outside
+    PyTorch's pool (it only grows during a start) plus the largest that the pool held (pool_peak: the peaks before
+    the last resets of the peak statistics, and max_memory_reserved since)."""
+    free, total = torch.cuda.mem_get_info(device)
+    outside = total - free - torch.cuda.memory_reserved(device)
+    return outside + max(pool_peak, torch.cuda.max_memory_reserved(device))
+
+
 def memory_budget(device: torch.device, utilization: float, reserve_bytes: int,
                   limit: int | None = None) -> tuple[int, int]:
     """(bytes this GPU can still give to the KV cache and state slots, the memory size the engine plans with:

@@ -95,3 +95,12 @@ def test_the_engine_refuses_a_cap_that_is_not_a_size(monkeypatch, capsys):
     assert "--gpu-memory is a memory size in GiB above 0" in capsys.readouterr().err
     assert main(["engine", "--model", "m", "--gpu-memory-utilization", "1.5"]) == 1
     assert "--gpu-memory-utilization is a share from 0 to 1" in capsys.readouterr().err
+
+
+def test_the_start_peak_bounds_the_memory_in_use_of_the_whole_start(gpu, monkeypatch):
+    """distributed.start_peak: the memory outside PyTorch's pool now (it only grows during a start) plus the largest
+    pool of the start, also from before the last reset of the peak statistics."""
+    dev = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda d=None: 5 * GIB)
+    assert distributed.start_peak(dev, 0) == GIB // 2 + 5 * GIB
+    assert distributed.start_peak(dev, 9 * GIB) == GIB // 2 + 9 * GIB

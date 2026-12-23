@@ -454,6 +454,21 @@ The planner and the engine use one memory model. Per GPU:
 - Host memory: the host tier of the prefix cache (`--host-cache-gib`, by default a quarter of the free RAM) is
   page-locked when the engine starts. Each rank keeps its own share of the KV blocks and states, in the layout of
   its GPU cache, so moving an entry is one copy per kind of data on each GPU.
+- Memory cap (`--gpu-memory`, `--gpu-memory-utilization`; `distributed.memory_cap`): the cap is the GPU's memory, at
+  most `--gpu-memory`, times the share. The weights check, the KV budget and the shortage messages use the cap in
+  place of the GPU's memory, and the engine reports the capped size as `gpu_total`, so the panel's profiles compare
+  with plans of that size. The cap holds for every allocation: `distributed.hold_cap` sets PyTorch's allocator limit
+  (`set_per_process_memory_fraction`) to the cap less the memory in use outside its pool (cudaMemGetInfo less
+  `memory_reserved`: the CUDA context, NCCL and library buffers, the custom all-reduce buffers, other programs). The
+  pool holds the weights, the KV cache, the activations and the CUDA graph pools, also with expandable segments. The
+  memory outside the pool grows during the start (NCCL makes its communicator and connections at the first
+  collectives of the profile run; library workspaces), so every rank sets the limit again before the load, before
+  the profile run, before the KV budget and after the CUDA graphs. After the graphs, each rank also bounds the peak of
+  its whole start (`distributed.start_peak`: the memory outside the pool then, plus the largest pool of the start),
+  and the engine stops a start whose memory in use or start peak is above the cap on any GPU: a real GPU of that size
+  would have run out of memory. The KV budget counts the memory of other programs on the GPU too. The panel's
+  `--gpu-memory` is a GPU size as NVML reports it: the inventory takes each GPU as a GPU of that size, and the engine
+  gets the size less `planner.CUDA_HIDDEN`, the plan's own rule for the memory that CUDA does not show.
 
 ## Mixture-of-experts models
 
