@@ -94,6 +94,27 @@ def nvfp4_gemm_config(w: GemmWeight, m: int, device: torch.device) -> tuple[int,
     return max(1, min(splits, max(1, ksteps // (4 if small else 8)))), warps
 
 
+NVFP4_ROWS_SHARE = 2
+"""Column tiles per block of the row-invariant NVFP4 GEMM (nvfp4_gemm_rows) from 9 rows on for weights of at least 200
+column tiles (1, 2 or 4; the same bits for each)."""
+
+
+def nvfp4_gemm_rows(x: torch.Tensor, w: GemmWeight, out: torch.Tensor | None = None, share: int | None = None
+                    ) -> torch.Tensor:
+    """nvfp4_gemm in the row-invariant mode (seventy_nvfp4_gemm_rows): FP16 x [m <= 64, k] times the weight, each row
+    with the bits it gets alone. share: column tiles per block (default NVFP4_ROWS_SHARE from 9 rows on for weights of
+    at least 200 column tiles, else 1)."""
+    _expect(x, "x", torch.float16)
+    m, k = x.shape
+    if share is None:
+        share = NVFP4_ROWS_SHARE if m > 8 and w.n_padded // 32 >= 200 else 1
+    out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
+    check("nvfp4_gemm_rows", lib().seventy_nvfp4_gemm_rows(
+        out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded, k,
+        share, _stream(x)))
+    return out
+
+
 def nvfp4_gemm(x: torch.Tensor, w: GemmWeight, splits: int | None = None, warps: int | None = None,
                out: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
     _expect(x, "x", torch.float16)
@@ -101,11 +122,7 @@ def nvfp4_gemm(x: torch.Tensor, w: GemmWeight, splits: int | None = None, warps:
     if k != w.k:
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
     if ROW_INVARIANT and 0 < m <= 64 and splits is None and warps is None:
-        out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
-        check("nvfp4_gemm_rows", lib().seventy_nvfp4_gemm_rows(
-            out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded,
-            k, _stream(x)))
-        return out
+        return nvfp4_gemm_rows(x, w, out)
     auto_splits, auto_warps = nvfp4_gemm_config(w, m, x.device)
     splits = auto_splits if splits is None else splits
     warps = auto_warps if warps is None else warps

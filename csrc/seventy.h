@@ -72,10 +72,11 @@ SEVENTY_API int seventy_nvfp4_gemm(void *out, const void *x, const void *wpk, co
 
 /*
  * seventy_nvfp4_gemm in the row-invariant mode (at most 64 rows, no workspace): the same k ranges and order for every
- * batch, so a row gets the same bits in a call of any number of rows.
+ * batch, so a row gets the same bits in a call of any number of rows; share (1, 2 or 4) column tiles per block, the
+ * same bits for each.
  */
 SEVENTY_API int seventy_nvfp4_gemm_rows(void *out, const void *x, const void *wpk, const void *wsc, const float *alpha,
-                                        int m, int n, int n_padded, int k, cudaStream_t stream);
+                                        int m, int n, int n_padded, int k, int share, cudaStream_t stream);
 
 /*
  * The dense FP16 weight [n, k] of a weight repacked for seventy_nvfp4_gemm: e2m1 * e4m3 * alpha / 2^7, rounded once.

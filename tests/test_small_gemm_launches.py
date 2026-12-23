@@ -232,7 +232,8 @@ def test_dense_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k
 @pytest.mark.parametrize("n,k", [(12288, 5120), (5120, 17408), (34816, 5120)])
 def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
     """With kernels.ROW_INVARIANT, each row of nvfp4_gemm gets the same bits alone and in a call of up to 64 rows (the
-    shapes of the Qwen3.8-27B projections); without it, 17 or more rows take other warps and splits."""
+    shapes of the Qwen3.8-27B projections), with 1, 2 or 4 column tiles per block, and the product of the dequantized
+    weight; without it, 9 or more rows take other warps, k-groups or kernels."""
     from seventy import nvfp4
     from seventy.ops import kernels
 
@@ -243,3 +244,7 @@ def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k
     full = kernels.nvfp4_gemm(x, w)
     for j in range(m):
         assert torch.equal(kernels.nvfp4_gemm(x[j : j + 1].contiguous(), w), full[j : j + 1]), f"row {j}"
+    for share in (1, 2, 4):
+        assert torch.equal(kernels.nvfp4_gemm_rows(x, w, share=share), full), f"share {share}"
+    want = x.float() @ kernels.nvfp4_gemm_dequantize(w).float()[: w.n].T
+    torch.testing.assert_close(full.float(), want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
