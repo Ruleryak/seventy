@@ -459,7 +459,8 @@ class Engine:
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
         the larger peak counts; and the vision tower on the largest image the server takes (_vision_peak). The CUDA
         graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak
-        and the image embeddings plus the prompt step, plus the graphs, plus a margin of a tenth (at least
+        with the image embeddings that can wait meanwhile and the prompt step with the image embeddings that it can
+        hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
         memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
         full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN)."""
         from .sampling import SamplingParams
@@ -473,7 +474,7 @@ class Engine:
         free, total = torch.cuda.mem_get_info(self.device)
         try:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
-            vision, embeddings = self._vision_peak() if self.vision else (0, 0)
+            vision, embeddings, rows = self._vision_peak() if self.vision else (0, 0, 1)
             peaks = []
             for spread in (False, True):
                 self._peak_reset()
@@ -491,7 +492,9 @@ class Engine:
                                                           self.drafter is not None, offload, self.vision)) from None
         prompt = max(peaks)
         self._teardown()
-        activations = max(vision, embeddings + prompt)
+        held, waiting = memory.pending_image_bytes(embeddings // max(1, rows), rows, config.prefill_budget) \
+            if self.vision else (0, 0)
+        activations = max(vision + waiting, held + prompt)
         margin = max(memory.RESERVE_MARGIN, activations // 10)
         reserve = activations + graphs + margin
         gib = lambda b: f"{b / 2**30:.2f}"
@@ -501,13 +504,13 @@ class Engine:
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
                          "margin": margin}
 
-    def _vision_peak(self) -> tuple[int, int]:
-        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), measured
-        on the family's probe image (Family.vision_probes: the largest image, or one with a few pixels less, whose
-        figures scale to the largest image's pixels)."""
+    def _vision_peak(self) -> tuple[int, int, int]:
+        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings, its
+        embedding rows), measured on the family's probe image (Family.vision_probes: the largest image, or one with
+        a few pixels less, whose figures scale to the largest image's pixels)."""
         images, largest = families.of(self.model_config).vision_probes(self.model_config, self.config.model,
                                                                          self.config.max_image_pixels)
-        peak = kept = 0
+        peak = kept = rows = 0
         for pixels in images:
             self._peak_reset()
             self.runner.encode("profile", pixels)
@@ -515,8 +518,9 @@ class Engine:
             scale = max(1.0, largest / area)
             size = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
             peak, kept = max(peak, int(self._peak() * scale)), max(kept, int(size * scale))
+            rows = max(rows, int(self.runner.images["profile"].shape[0] * scale))
             self.runner.release(["profile"])
-        return peak, kept
+        return peak, kept, rows
 
     def _watch_workers(self) -> None:
         """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever: end the process instead,

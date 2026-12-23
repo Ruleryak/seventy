@@ -719,8 +719,9 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
     buffers (Family.activation_bytes; gguf: a GGUF checkpoint), or the family's model of its largest layer when that
     is more (Family.layer_peak_bytes; scaled: GGUF experts with .scale factors, Family.gguf_scaled_experts); the
-    vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image), or the
-    prompt step with the embeddings of the image's tokens beside it when that is more; the CUDA graphs take the
+    vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image) beside the
+    embeddings that wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes),
+    when that is more; the CUDA graphs take the
     family's Family.graph_bytes (up to a quarter GiB); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
@@ -738,11 +739,21 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     image = 0
     if vision and cfg.vision is not None:
         pixels, tokens = families.of(cfg).largest_image(cfg, max_image_pixels)
-        image = families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp)
-        image = max(image, prompt + tokens * 2 * t.hidden_size)
+        held, waiting = pending_image_bytes(2 * t.hidden_size, tokens, prefill_budget)
+        image = max(families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp) + waiting, prompt + held)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2) if graphs else 0
     return activations + graph + max(RESERVE_MARGIN, activations // 10)
+
+
+def pending_image_bytes(row_bytes: int, image_rows: int, prefill_budget: int) -> tuple[int, int]:
+    """(embeddings that a prompt step can hold, embeddings that can wait while an image is encoded) in bytes, for
+    images of at most image_rows tokens of row_bytes each: the engine encodes an image whole when a prompt step
+    first reaches its rows and keeps it until the request has passed it (Engine._encode_images, _release_images).
+    The scheduler cuts at most one prompt per step, so the images that overlap a step of prefill_budget rows are the
+    ones inside it, one that began in the step before and one that goes on in the next: at most prefill_budget + 2 x
+    image_rows rows; while one of them is encoded, the others: at most prefill_budget + image_rows rows."""
+    return row_bytes * (prefill_budget + 2 * image_rows), row_bytes * (prefill_budget + image_rows)
 
 
 def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
