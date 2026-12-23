@@ -38,7 +38,7 @@ def _one_of(*values) -> Callable[[object], bool]:
 
 
 TAKEN_BOTH = {
-    "model", "stream", "stream_options", "max_tokens", "n", "temperature", "top_p", "top_k", "min_p",
+    "model", "stream", "stream_options", "max_tokens", "max_completion_tokens", "n", "temperature", "top_p", "top_k", "min_p",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stop_token_ids", "ignore_eos",
     "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "user",
     "session_id", "request_id", "include_stop_str_in_output", "skip_special_tokens", "return_token_ids",
@@ -52,7 +52,7 @@ TAKEN_BOTH = {
 """Fields that both endpoints apply. user, session_id: ids for the client's own records, which vLLM takes without
 effect on the reply. return_tokens: llama.cpp's field, which gives the ids as vLLM's return_token_ids."""
 TAKEN_CHAT = {
-    "messages", "max_completion_tokens", "top_logprobs", "tools", "tool_choice", "parallel_tool_calls",
+    "messages", "top_logprobs", "tools", "tool_choice", "parallel_tool_calls",
     "response_format", "reasoning_effort", "chat_template_kwargs", "include_reasoning", "return_prompt_text",
     "thinking_budget", "thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens",
     "reasoning_budget_message", "reasoning_format", "add_generation_prompt", "continue_final_message", "documents",
@@ -104,6 +104,15 @@ REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
     "verbose": (_off, "the responses of seventy have the OpenAI form"),
     "prompt_hints": (_off, "seventy does not change the messages of a request"),
     "reasoning_control": (_off, "seventy has no endpoint that ends the thinking of a running request"),
+    "reasoning_budget_start_tag": (_off, "the thinking tags of a budget come from the model's chat encoding"),
+    "reasoning_budget_end_tags": (_off, "the thinking tags of a budget come from the model's chat encoding"),
+    "reasoning_budget_end_tag": (_off, "the thinking tags of a budget come from the model's chat encoding"),
+    # OpenAI API fields that change the reply
+    "functions": (_off, "use tools (the functions field of the OpenAI API is replaced by tools)"),
+    "function_call": (_off, "use tool_choice (the function_call field of the OpenAI API is replaced by tool_choice)"),
+    "modalities": (lambda v: v is None or v == ["text"], "seventy replies with text only"),
+    "audio": (_off, "seventy replies with text only"),
+    "web_search_options": (_off, "seventy has no web search"),
 }
 """Fields that do not apply to this engine: name -> (neutral value test, reason)."""
 
@@ -116,6 +125,8 @@ REFUSED_COMPLETIONS = {
     "reasoning_budget_tokens": (_one_of(-1), THINKING_CHAT_ONLY),
     "thinking_budget_tokens": (_one_of(-1), THINKING_CHAT_ONLY),
     "reasoning_budget_message": (_off, THINKING_CHAT_ONLY),
+    "continue_final_message": (_off, "continue_final_message applies to chat requests"),
+    "reasoning_format": (_one_of("none", "auto"), "a completion reply is plain text (no reasoning field)"),
 }
 
 NOT_YET = "seventy does not apply this field yet"

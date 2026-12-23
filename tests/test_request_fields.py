@@ -607,3 +607,60 @@ def test_continued_text_as_transformers():
     assert continued("<a>x</a>", [{"role": "assistant", "content": [{"type": "text", "text": "x"}]}]) == "<a>x"
     with pytest.raises(TemplateError):
         continued("<a>other</a>", msgs)
+
+
+VLLM_CHAT = """messages model frequency_penalty logit_bias logprobs top_logprobs max_tokens max_completion_tokens n
+presence_penalty response_format seed stop stream stream_options temperature top_p tools tool_choice reasoning_effort
+thinking_token_budget include_reasoning parallel_tool_calls user use_beam_search top_k min_p repetition_penalty
+watermarking length_penalty stop_token_ids include_stop_str_in_output ignore_eos min_tokens skip_special_tokens
+spaces_between_special_tokens truncate_prompt_tokens truncation_side prompt_logprobs logprob_token_ids
+allowed_token_ids bad_words echo add_generation_prompt continue_final_message add_special_tokens documents
+chat_template chat_template_kwargs media_io_kwargs mm_processor_kwargs structured_outputs priority request_id
+session_id return_tokens_as_token_ids return_token_ids return_weight_versions routed_experts_prompt_start
+return_token_offsets return_prompt_text mm_payload return_mm_kwargs cache_salt kv_transfer_params ec_transfer_params
+vllm_xargs repetition_detection stream_interval""".split()
+"""vLLM's ChatCompletionRequest fields (vllm/entrypoints/openai/chat_completion/protocol.py, upstream 12-23)."""
+VLLM_COMPLETIONS = """model prompt echo frequency_penalty logit_bias logprobs max_tokens n presence_penalty seed stop stream
+stream_options suffix temperature top_p user use_beam_search top_k min_p repetition_penalty watermarking
+length_penalty stop_token_ids include_stop_str_in_output ignore_eos min_tokens skip_special_tokens
+spaces_between_special_tokens truncate_prompt_tokens truncation_side allowed_token_ids prompt_logprobs
+logprob_token_ids bad_words prompt_embeds add_special_tokens response_format structured_outputs priority request_id
+session_id return_tokens_as_token_ids return_token_ids return_weight_versions routed_experts_prompt_start
+return_token_offsets mm_payload return_mm_kwargs cache_salt kv_transfer_params ec_transfer_params vllm_xargs
+repetition_detection thinking_token_budget stream_interval""".split()
+"""vLLM's CompletionRequest fields (vllm/entrypoints/openai/completion/protocol.py, upstream 12-23)."""
+LLAMA = """adaptive_decay adaptive_target backend_sampling cache_prompt continue_final_message dry_allowed_length
+dry_base dry_multiplier dry_penalty_last_n dry_sequence_breakers dynatemp_exponent dynatemp_range echo
+frequency_penalty grammar_lazy grammar_triggers ignore_eos json_schema logit_bias lora min_keep min_p mirostat
+mirostat_eta mirostat_tau n_cache_reuse n_cmpl n_discard n_indent n_keep n_predict n_probs post_sampling_probs
+presence_penalty preserved_tokens reasoning_budget_end_tags reasoning_budget_message reasoning_budget_start_tag
+reasoning_budget_tokens reasoning_control reasoning_format repeat_last_n repeat_penalty response_fields
+return_progress return_tokens samplers seed sse_ping_interval stop stream stream_options t_max_predict_ms
+temperature timings_per_token top_k top_n_sigma top_p typical_p verbose xtc_probability xtc_threshold grammar
+logprobs max_completion_tokens max_tokens n reasoning_budget_end_tag repetition_penalty id_slot""".split()
+"""llama.cpp's completion fields and their other names (tools/server/server-schema.cpp, upstream 12-23)."""
+LLAMA_CHAT = """add_generation_prompt chat_template_kwargs continue_final_message echo grammar json_schema logprobs
+messages parallel_tool_calls prompt_hints reasoning_budget_message reasoning_budget_tokens reasoning_control
+reasoning_effort reasoning_format response_format stop stream thinking_budget_tokens tool_choice tools
+top_logprobs""".split()
+"""The fields that llama.cpp's /v1/chat/completions reads itself (tools/server/server-common.cpp)."""
+
+
+@pytest.mark.parametrize("endpoint,names", [
+    (fields.CHAT, VLLM_CHAT), (fields.CHAT, LLAMA), (fields.CHAT, LLAMA_CHAT),
+    (fields.COMPLETIONS, VLLM_COMPLETIONS), (fields.COMPLETIONS, LLAMA),
+])
+def test_every_reference_field_is_taken_or_refused(endpoint, names):
+    known = fields.taken(endpoint) | set(fields.refused(endpoint))
+    assert sorted(set(names) - known) == []
+
+
+@pytest.mark.parametrize("name,value", [("functions", [{"name": "f"}]), ("function_call", "auto"),
+                                        ("modalities", ["text", "audio"]), ("audio", {"voice": "x"}),
+                                        ("web_search_options", {}), ("reasoning_budget_start_tag", "<think>")])
+def test_openai_fields_that_change_the_reply(app, name, value):
+    client, _ = app
+    if value == {}:
+        value = {"search_context_size": "low"}
+    assert client.post("/v1/chat/completions", json={**CHAT, name: value}).status_code == 400
+    assert client.post("/v1/chat/completions", json={**CHAT, "modalities": ["text"]}).status_code == 200
