@@ -32,6 +32,10 @@ class QwenFamily(Family):
     cpu_experts = True
     """--expert-compute cpu: the GGUF and NVFP4 experts of Qwen3.6-35B-A3B and the Qwen4 MoE models
     (cpu_experts_model)."""
+    cpu_expert_pool = True
+    """With --expert-compute cpu the GPU share of the gated experts is a GPU expert pool (ops.expert_pool), for GGUF
+    builds and NVFP4 checkpoints."""
+    cpu_expert_pool_nvfp4 = True
 
     gguf_architectures = {"qwen35": "Qwen3_5ForConditionalGeneration",
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",

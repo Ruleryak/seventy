@@ -1428,10 +1428,9 @@ class CpuExpertLayers(NamedTuple):
     slots either way."""
 
 
-CPU_POOL_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "MXFP4", "Q2_K", "Q3_K",
-                  "Q4_K", "Q5_K")
-"""The GGUF expert types whose form on the GPU the GPU expert pool reads (ops.expert_pool.POOL_TYPES: GGUF rows, and
-Q4_K and Q5_K as 32-row tiles; not the planes of ops.kernels.GGUF_PLANAR or the Q6_K tiles)."""
+CPU_POOL_TYPES = CPU_EXPERT_TYPES
+"""The GGUF expert types whose form on the GPU the GPU expert pool reads (ops.expert_pool.POOL_TYPES: every form of
+the CPU store)."""
 
 
 def _routed_layers(path: str | Path) -> frozenset[int]:
@@ -1455,7 +1454,8 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
     block_count less nextn_predict_layers, or MTP files). An NVFP4 checkpoint (cfg's quantization nvfp4 or modelopt):
     every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles) less the layers whose experts are in
     another form (families.Family.gpu_path_expert_layers: Inkling 2 Mini's MXFP8 layers), and so for an MXFP4
-    checkpoint (cpu_expert_quant). Empty for other checkpoints."""
+    checkpoint (cpu_expert_quant); with a GPU expert pool for an NVFP4 checkpoint of a family with
+    Family.cpu_expert_pool_nvfp4. Empty for other checkpoints."""
     from .config import is_gguf_folder
 
     if not is_gguf_folder(path):
@@ -1463,7 +1463,10 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
             from . import families
 
             layers = _routed_layers(path)
-            return CpuExpertLayers(layers - families.of(cfg).gpu_path_expert_layers(path), layers, ())
+            family = families.of(cfg)
+            cpu = layers - family.gpu_path_expert_layers(path)
+            pooled = family.cpu_expert_pool_nvfp4 and cfg.quant.method in ("nvfp4", "modelopt") and cpu_expert_pool(1)
+            return CpuExpertLayers(cpu, layers, (), cpu if pooled else frozenset())
         return CpuExpertLayers(frozenset(), frozenset(), ())
     from .gguf import header, model_files
 

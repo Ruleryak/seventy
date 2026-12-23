@@ -854,6 +854,10 @@ class MoE:
     gguf = None
     cpu = None
     """The CPU store of the experts in host memory (cpu_experts.CpuExpertLayer) with --expert-compute cpu, else None."""
+    cpu_pool = None
+    """The GPU expert pool (expert_pool.ExpertPool) of the CPU store with --expert-compute cpu, else None."""
+    gpu_resident = False
+    """Whether some experts stay resident on the GPU beside the GPU expert pool (cpu_pool)."""
     disk_tier = None
     disk_layer = None
     disk_pending = None
@@ -918,12 +922,13 @@ class MoE:
             if hosted:
                 cpu = self._cpu_nvfp4()
                 pool = 0 if cpu else gpu_path_slots(n, hosted)
+                slots = self._cpu_pool_slots(n, hosted, (self._nvfp4_form(),)) if cpu else 0
                 prefer = self._preference(p)
-                resident = prefer[: max(0, n - hosted - pool)]
+                resident = prefer[: max(0, n - hosted - pool - slots)]
                 for stack in (self.gate_up, self.down):
                     stack.to_gemm(resident, pool)
                 if cpu:
-                    self._nvfp4_to_cpu(prefer)
+                    self._nvfp4_to_cpu(prefer, slots=slots)
                 if pool or EXPERT_COUNT:
                     self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
                                              count=EXPERT_COUNT, stage=EXPERT_PREFETCH)
@@ -1250,14 +1255,17 @@ class MoE:
 
         from ..ops import cpu_experts
 
+        from ..ops import expert_pool
+
         local = self.e1 - self.e0
         prefer = self._preference(self.prefix)
-        resident = sorted(prefer[: local - hosted])
+        (gw, gkind, dim), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
+        slots = self._cpu_pool_slots(local, hosted, (gkind, ukind, dkind))
+        resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
-        (gw, gkind, dim), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
         self.cpu = cpu_experts.CpuExpertLayer(ukind, dkind, local, dim, width, 0.0, device=self.device,
                                               top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SWIGLU,
                                               gate_type=gkind, pairs=True)
@@ -1295,8 +1303,55 @@ class MoE:
         self.gate_up, self.down = stack("gate", "up"), stack("down", "pad")
         self.gguf_ptrs = {name: ptrs[name] for name in regions}
         self._set_cpu_mask(off, [e for e in prefer if e not in keep])
+        self.gpu_resident = bool(resident)
+        if slots:
+            self.cpu_pool = expert_pool.ExpertPool(
+                self.cpu, off, slots, (ukind, dkind), (0, 0), 0.0, self.device, [e for e in prefer if e not in keep],
+                e0=self.e0, gated=expert_pool.Gated(cpu_experts.ACT_SWIGLU, cpu_experts.MODE_GGUF, 0, (1.0, 1.0),
+                                                    {0: gkind, 2: ukind, 1: dkind}))
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
+
+    def _cpu_pool_slots(self, local: int, hosted: int, kinds: tuple) -> int:
+        """The GPU expert pool slots (expert_pool.slots_for of the GPU share local - hosted) of a layer whose experts
+        the CPU computes, for the stored forms kinds that the pool kernels read (expert_pool.has_types; else a note
+        once and 0)."""
+        from ..ops import expert_pool
+
+        pooled = expert_pool.enabled() and expert_pool.has_types(*kinds)
+        if expert_pool.enabled() and not pooled and hosted < local:
+            expert_pool.note_no_pool(tuple(kinds))
+        return expert_pool.slots_for(local - hosted) if pooled and not self.prefix.startswith("mtp.") else 0
+
+    def _pool_step(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, gpu_rows,
+                   pair_weight: torch.Tensor | None = None, scales: torch.Tensor | None = None) -> torch.Tensor:
+        """The weighted output row of each pick (FP32 [t * k, dim]) of a decode step with the GPU expert pool
+        (cpu_pool, --expert-compute cpu): the pool's classify sorts the picks into the GPU's resident experts
+        (gpu_rows(plan, y): the layer's own GPU kernels write their rows), those in a valid slot (the pool kernels with
+        the CPU's numerics) and the misses (the CPU, on side stream 5, at the same time; the pool requests fills for
+        some of them). ids int [t, k]; pair_weight: FP32 [t * k] of the down product (default weights); scales: each
+        pick's factor on its gate and up sums (FP32 [t * k]) or None. At one pool setting the rows do not depend on
+        which experts the pool holds. The rows of other ranks' picks are not written."""
+        from ..ops import kernels
+
+        t, k = ids.shape
+        flat = ids.reshape(-1).int().contiguous()
+        pw = (weights.reshape(-1).float() if pair_weight is None else pair_weight.reshape(-1).float()).contiguous()
+        sc = scales.reshape(-1).float().contiguous() if scales is not None else None
+        cpu_ids = self.cpu.pick_ids(t, k)
+        gids, pool_ids, plan = self.cpu_pool.classify(flat, cpu_ids)
+        cur = torch.cuda.current_stream(x.device)
+        side = side_stream(x.device, 5)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            y_cpu = self.cpu.step_picks(x, pw.view(t, k), sc.view(t, k) if sc is not None else None)
+        y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
+        if self.gpu_resident:
+            gpu_rows(kernels.moe_plan(gids, self.e0, self.e1, 8), y)
+        self.cpu_pool.gated_rows(x, plan, pool_ids, y, k, pw, sc, tokens=t)
+        cur.wait_stream(side)
+        self.cpu_pool.merge(y, y_cpu, cpu_ids)
+        return y
 
     def _set_cpu_mask(self, hosted: list[int], prefer: list[int]) -> None:
         """cpu_mask (bool [local experts] on the GPU): the host experts that the CPU computes in decode steps, all
@@ -1365,12 +1420,9 @@ class MoE:
         ids, weights = self._route_logits(logits)
         ids = ids.reshape(t, k)
         self._count_picks(ids)
-        host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
-        y = None
-        if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+
+        def gpu_rows(plan, y):
             gp = self.gguf_ptrs
-            y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
             if gkind == ukind:
                 a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device)
                 kernels.gguf_gemv_swiglu(x, gw, uw, gkind, hidden, a, plan, row_div=k, gate_ptrs=gp["gate"],
@@ -1381,6 +1433,16 @@ class MoE:
                 kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp["up"])
                 a = ops.silu_mul(h)
             kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp["down"])
+
+        if self.cpu_pool is not None:
+            y = self._pool_step(x, ids, weights, gpu_rows)
+            return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, join(shared), gate, norm=norm)
+        host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
+        y = None
+        if self.gpu_any:
+            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
+            gpu_rows(plan, y)
         y = self._cpu_join(y, host, y_cpu, cur, side)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, join(shared), gate, norm=norm)
 
@@ -1395,19 +1457,31 @@ class MoE:
         ids = ids.reshape(t, k)
         self._count_picks(ids)
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
+
+        def gpu_rows(plan, y):
+            h = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=x.device)
+            self._experts(x, k, self.gate_up, plan, 8, h)
+            self._experts(ops.silu_mul(h), 1, self.down, plan, 8, y, pair_weight=weights.reshape(-1))
+
+        if self.cpu_pool is not None:
+            y = self._pool_step(x, ids, weights, gpu_rows)
+            return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
         host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
         y = None
         if self.gpu_any:
             plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
-            h = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=x.device)
-            self._experts(x, k, self.gate_up, plan, 8, h)
             y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
-            self._experts(ops.silu_mul(h), 1, self.down, plan, 8, y, pair_weight=weights.reshape(-1))
+            gpu_rows(plan, y)
         y = self._cpu_join(y, host, y_cpu, cur, side)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
 
+    def _nvfp4_form(self) -> str:
+        """The CPU store's form of the repacked NVFP4 experts: NVFP4G32 for one scale per 32 values
+        (ExpertStack.scale_group), else NVFP4G."""
+        return "NVFP4G32" if getattr(self.gate_up, "scale_group", 16) == 32 else "NVFP4G"
+
     def _nvfp4_to_cpu(self, prefer: list[int], interleaved: bool = False, act: int | None = None,
-                      clamp: float = 0.0) -> None:
+                      clamp: float = 0.0, slots: int = 0) -> None:
         """Move the host experts of the repacked NVFP4 stacks (ExpertStack.to_gemm without GPU slots) into the CPU
         store (cpu_experts.CpuExpertLayer, NVFP4 GEMM tiles: codes and scales as the GPU kernels read them, one scale
         per 16 values or per 32 (ExpertStack.scale_group: NVFP4G32), the row factors alpha / 2^7): the stacks' host
@@ -1415,8 +1489,9 @@ class MoE:
         lead there. gate_up holds the gate rows, then the up rows (SwiGLU), or alternating rows (interleaved: SiTU-GLU
         of Inkling 2, as its kernel's epilogue, without FP16 rounding of the gate and up products), or the up rows of
         the clamped squared ReLU (act ACT_RELU2 with clamp: the latent MoE of Nano, applied to the FP32 product as
-        seventy_moe_mma_act does, and the sums per token)."""
-        from ..ops import cpu_experts
+        seventy_moe_mma_act does, and the sums per token). slots: the GPU expert pool slots (cpu_pool, gated forms
+        only; the store holds their experts too)."""
+        from ..ops import cpu_experts, expert_pool
 
         gu, dn = self.gate_up, self.down
         hosted = sorted(gu.host_index, key=gu.host_index.get)
@@ -1424,7 +1499,7 @@ class MoE:
         dim, width = gu.gemm.k, dn.gemm.k
         if act is None:
             act = cpu_experts.ACT_SWIGLU
-        kind = "NVFP4G32" if getattr(gu, "scale_group", 16) == 32 else "NVFP4G"
+        kind = MoE._nvfp4_form(self)
         relu2 = act == cpu_experts.ACT_RELU2
         self.cpu = cpu_experts.CpuExpertLayer(
             kind, kind, local, dim, width, clamp, device=self.device, top_k=self.top_k, slots=len(hosted),
@@ -1452,6 +1527,16 @@ class MoE:
                     tables[half][e] = where[e]
             stack.gemm_ptrs = tuple(t.to(self.device) for t in tables)
         MoE._set_cpu_mask(self, hosted, [e for e in prefer if e in set(hosted)])
+        if slots and not relu2:
+            self.gpu_resident = len(hosted) < local
+            alpha = {r: (stack.gemm.alpha.view(local, -1)[:, : stack.gemm.n] / shift).float().contiguous()
+                     for r, stack in ((0, gu), (1, dn))}
+            fused = cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS
+            mode = cpu_experts.MODE_NVFP4 if interleaved else cpu_experts.MODE_GGUF
+            self.cpu_pool = expert_pool.ExpertPool(
+                self.cpu, hosted, slots, (kind, kind), (0, 0), 0.0, self.device,
+                [e for e in prefer if e in set(hosted)], e0=self.e0,
+                gated=expert_pool.Gated(act, mode, fused, getattr(self, "caps", (1.0, 1.0)), {0: kind, 1: kind}, alpha))
 
     def _disk_register(self, names: list[str], host_index: dict, banks: dict, ptrs: dict, arrays: dict,
                        cached: list[int], pool: int) -> None:
@@ -2057,6 +2142,10 @@ class Inkling2MoE:
     stage_ptrs = None
     cpu = None
     """The CPU store of the experts in host memory (cpu_experts.CpuExpertLayer) with --expert-compute cpu, else None."""
+    cpu_pool = None
+    """The GPU expert pool (expert_pool.ExpertPool) of the CPU store with --expert-compute cpu, else None."""
+    gpu_resident = False
+    """Whether some experts stay resident on the GPU beside the GPU expert pool (cpu_pool)."""
 
     def __init__(self, cfg, ckpt: Checkpoint, p: str, dtype, device, keep_dense: bool, par: Parallel | None = None,
                  visits: int = 1):
@@ -2151,8 +2240,9 @@ class Inkling2MoE:
             return
         cpu = self._cpu_nvfp4()
         pool = 0 if cpu else gpu_path_slots(local, hosted)
+        slots = MoE._cpu_pool_slots(self, local, hosted, (MoE._nvfp4_form(self),)) if cpu else 0
         prefer = MoE._preference(self, self.prefix)
-        resident = sorted(prefer[: max(0, local - hosted - pool)])
+        resident = sorted(prefer[: max(0, local - hosted - pool - slots)])
         pool += min(pool * (self.visits - 1), hosted // 2)
         stacks = []
         for which, stack in (("gate_up", self.gate_up), ("down", self.down)):
@@ -2168,7 +2258,7 @@ class Inkling2MoE:
         if cpu:
             from ..ops import cpu_experts
 
-            MoE._nvfp4_to_cpu(self, prefer, interleaved=self.interleaved, act=cpu_experts.ACT_SITU)
+            MoE._nvfp4_to_cpu(self, prefer, interleaved=self.interleaved, act=cpu_experts.ACT_SITU, slots=slots)
         if pool or EXPERT_COUNT:
             keep = set(resident)
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=EXPERT_COUNT)
@@ -2207,16 +2297,17 @@ class Inkling2MoE:
         the experts in host memory as there (PrefillStage)."""
         from types import SimpleNamespace
 
-        from ..ops import cpu_experts
+        from ..ops import cpu_experts, expert_pool
 
         local = self.e1 - self.e0
         prefer = MoE._preference(self, self.prefix)
-        resident = sorted(prefer[: local - hosted])
+        (w1, kind1, dim), (w2, kind2, width) = self.gguf["gate_up"], self.gguf["down"]
+        slots = MoE._cpu_pool_slots(self, local, hosted, (kind1, kind2))
+        resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
-        (w1, kind1, dim), (w2, kind2, width) = self.gguf["gate_up"], self.gguf["down"]
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, dim, width, 0.0, device=self.device,
                                               top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SITU,
                                               gate_type=kind1, fused=cpu_experts.FUSED_ROWS, caps=self.caps, pairs=True,
@@ -2251,6 +2342,12 @@ class Inkling2MoE:
         torch.cuda.empty_cache()
         self.gate_up, self.down = stacks
         MoE._set_cpu_mask(self, off, [e for e in prefer if e not in keep])
+        self.gpu_resident = bool(resident)
+        if slots:
+            self.cpu_pool = expert_pool.ExpertPool(
+                self.cpu, off, slots, (kind1, kind2), (0, 0), 0.0, self.device, [e for e in prefer if e not in keep],
+                e0=self.e0, gated=expert_pool.Gated(cpu_experts.ACT_SITU, cpu_experts.MODE_GGUF,
+                                                    cpu_experts.FUSED_ROWS, self.caps, {0: kind1, 1: kind2}))
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 
@@ -2504,11 +2601,8 @@ class Inkling2MoE:
         if "down" in self.gguf_scale:
             pair_weight = pair_weight * self._pair_scale("down", ids)
         up_scale = self._pair_scale("gate_up", ids) if "gate_up" in self.gguf_scale else None
-        host, y_cpu, cur, side = MoE._cpu_side(self, x, ids, pair_weight.view(t, k),
-                                               up_scale.view(t, k) if up_scale is not None else None)
-        y = None
-        if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+
+        def gpu_rows(plan, y):
             if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
                 a = torch.empty(t * k, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
                 kernels.moe_mma_situ(x, k, self.gate_up, plan, a, 8, *self.caps)
@@ -2520,8 +2614,18 @@ class Inkling2MoE:
                 h = torch.empty(t * k, self._rows("gate_up"), dtype=torch.float16, device=x.device)
                 self._project("gate_up", x, k, plan, 8, h)
                 a = self.activation(h)
-            y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
             self._project("down", a, 1, plan, 8, y, pair_weight=pair_weight)
+
+        if self.cpu_pool is not None:
+            y = MoE._pool_step(self, x, ids, weights, gpu_rows, pair_weight=pair_weight, scales=up_scale)
+            return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
+        host, y_cpu, cur, side = MoE._cpu_side(self, x, ids, pair_weight.view(t, k),
+                                               up_scale.view(t, k) if up_scale is not None else None)
+        y = None
+        if self.gpu_any:
+            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
+            gpu_rows(plan, y)
         y = MoE._cpu_join(y, host, y_cpu, cur, side)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
 

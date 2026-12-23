@@ -258,3 +258,198 @@ def test_a_rank_of_several_gpus_pools_its_own_experts():
     assert torch.equal(cpu_ids[cpu_ids >= 0], (ids - e0)[cpu_ids >= 0])
     rows = mine.reshape(-1)
     assert same_bits(got.cpu()[rows], want[rows]) and int((pool_ids >= 0).sum()) > 0
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("act,caps", [(cpu_experts.ACT_SWIGLU, (1.0, 1.0)), (cpu_experts.ACT_SITU, (4.0, 6.0))])
+@pytest.mark.parametrize("mode", [cpu_experts.MODE_GGUF, cpu_experts.MODE_NVFP4])
+def test_pool_gated_kernel_gives_the_cpu_hidden_values(act, caps, mode):
+    """The pool's hidden values of the gated forms (seventy_expert_pool_gated: the exp and tanh of csrc/cpu/act_math.h
+    on the GPU) are the CPU's (seventy_cpu_experts_gated_values), bit for bit: every finite FP16 gate value (mode 0)
+    or random FP32 sums (mode 1), with a scale factor per pick."""
+    import act_reference
+    from test_cpu_experts import cpu_gated_values
+
+    from seventy.ops._lib import lib
+    from seventy.ops.kernels import _stream, check
+
+    g, u, scale = act_reference.gated_inputs(mode, seed=act * 2 + mode)
+    width = 512
+    pairs = -(-g.size // width)
+    pad = np.zeros(pairs * width - g.size, dtype=np.float32)
+    g, u = np.concatenate((g, pad)), np.concatenate((u, pad))
+    per_pick = np.ascontiguousarray(np.resize(scale, pairs * width)[::width], dtype=np.float32)
+    want = cpu_gated_values(act, mode, caps, g, u, np.repeat(per_pick, width))
+    dev = torch.device("cuda")
+    gd, ud, sd = (torch.from_numpy(v).to(dev) for v in (g, u, per_pick))
+    h = torch.full((pairs, width), float("nan"), dtype=torch.float16, device=dev)
+    ids = torch.zeros(pairs, dtype=torch.int32, device=dev)
+    check("expert_pool_gated", lib().seventy_expert_pool_gated(
+        h.data_ptr(), gd.data_ptr(), ud.data_ptr(), width, width, 0, sd.data_ptr(), ids.data_ptr(), pairs, act, mode,
+        caps[0], caps[1], _stream(gd)))
+    got = h.cpu().numpy().view(np.uint16).reshape(-1)
+    bad = np.flatnonzero(got != want)
+    assert bad.size == 0, f"{bad.size} of {got.size} differ, first g={g[bad[0]]!r} u={u[bad[0]]!r}"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("kind,form", [("Q4_0", None), ("Q4_1", None), ("Q5_0", None), ("Q5_1", None), ("Q2_0", None),
+                                       ("Q8_0", "Q8_0P"), ("Q6_K", "Q6_KP"), ("IQ4_NL", "IQ4_NLP"), ("Q2_0", "Q2_0P"),
+                                       ("Q6_K", "Q6_KT")])
+def test_pool_rows_read_every_form_of_the_cpu_store(kind, form):
+    """The pool's down kernel on rows of every other form that the CPU store holds (GGUF rows of the types the pool
+    lacked, the GPU's planar rows and the Q6_K tiles: test_cpu_experts.gpu_form) gives the CPU row kernel's bits of
+    the GGUF rows, for 1, 3, 8 and 11 activation rows."""
+    from types import SimpleNamespace
+
+    from test_cpu_experts import gpu_form
+
+    from seventy.ops import expert_pool, kernels
+
+    dev = torch.device("cuda")
+    n, k = 64, 512
+    rows = random_rows(kind, n, k, seed=len(kind) + 17)
+    stored = np.ascontiguousarray(gpu_form(rows, form) if form else rows)
+    w = torch.from_numpy(stored).to(dev)
+    f = form or kind
+    for tokens in (1, 3, 8, 11):
+        x = (torch.randn(tokens, k, generator=torch.Generator().manual_seed(tokens)) * 2.0).half()
+        want = cpu_experts.dot(kind, rows, x.float())
+        plan = kernels.moe_plan(torch.zeros(tokens, dtype=torch.int32, device=dev), 0, 1, 8)
+        pool = SimpleNamespace(kinds=(f, f), row_bytes=(stored.shape[1], stored.shape[1]), latent=n, hidden=k,
+                               ptr_down=torch.tensor([w.data_ptr()], dtype=torch.int64, device=dev),
+                               ptr_up=None, table=torch.zeros(1, dtype=torch.int16, device=dev))
+        out = torch.full((tokens, n), float("nan"), dtype=torch.float32, device=dev)
+        expert_pool.ExpertPool.rows(pool, False, x.to(dev), plan, out, row_div=1, tokens=tokens)
+        got = out.cpu().T.contiguous()
+        assert same_bits(got, want), f"{f} tokens={tokens}: {int((got != want).sum())} of {got.numel()} differ"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("group", [16, 32])
+def test_pool_rows_read_nvfp4_gemm_tiles(group):
+    """The pool's down kernel on NVFP4 GEMM tiles (codes, then their scales; one scale per 16 or 32 values) with row
+    factors and pick weights gives the CPU's bits: the 32-row products (cpu_experts.dot32) times the factor, times the
+    weight."""
+    from test_cpu_experts import nvfp4_gemm, nvfp4_gemm32
+
+    from seventy.ops import expert_pool, kernels
+
+    dev = torch.device("cuda")
+    n, k = 64, 512
+    gemm, _, _ = (nvfp4_gemm if group == 16 else nvfp4_gemm32)(n, k, seed=7, scale=0.05)
+    form = "NVFP4G" if group == 16 else "NVFP4G32"
+    codes, scales = gemm.wpk.reshape(-1), gemm.wsc.reshape(-1)
+    buf = torch.cat((codes, scales)).to(dev)
+    ptrs = torch.tensor([buf.data_ptr()], dtype=torch.int64, device=dev)
+    alpha = torch.rand(1, n, generator=torch.Generator().manual_seed(2)) * 0.01
+    for tokens in (1, 5):
+        x = (torch.randn(tokens, k, generator=torch.Generator().manual_seed(tokens)) * 0.5).half()
+        weight = torch.rand(tokens, generator=torch.Generator().manual_seed(3))
+        sums = torch.cat([cpu_experts.dot32(form, gemm.wpk[t].numpy(), x.float(), gemm.wsc[t].numpy())
+                          for t in range(n // 32)])
+        want = (sums * alpha.T) * weight[None, :]
+        plan = kernels.moe_plan(torch.zeros(tokens, dtype=torch.int32, device=dev), 0, 1, 8)
+        out = torch.full((tokens, n), float("nan"), dtype=torch.float32, device=dev)
+        expert_pool._rows(False, x.to(dev), plan, out, 1, k, n, form, k // 2, ptrs, 0, codes.numel(), k // group,
+                          None, alpha.to(dev), weight.to(dev), tokens)
+        got = out.cpu().T.contiguous()
+        assert same_bits(got, want), f"{form} tokens={tokens}: {int((got != want).sum())} of {got.numel()} differ"
+
+
+DIM, WIDTH = 512, 1024
+GATED_CASES = {
+    "swiglu-tiles": (cpu_experts.ACT_SWIGLU, 0, ("Q4_K", "Q4_K", "Q6_K"), ("Q4_KT", "Q4_KT", "Q6_KT"), False),
+    "swiglu-planes": (cpu_experts.ACT_SWIGLU, 0, ("IQ2_XXS", "IQ2_XXS", "Q6_K"), ("IQ2_XXS", "IQ2_XXS", "Q6_KP"),
+                      False),
+    "swiglu-rows": (cpu_experts.ACT_SWIGLU, 0, ("Q8_0", "Q8_0", "Q5_1"), ("Q8_0P", "Q8_0P", "Q5_1"), False),
+    "situ-fused-scaled": (cpu_experts.ACT_SITU, cpu_experts.FUSED_ROWS, ("Q4_K", "Q4_K", "Q5_0"),
+                          ("Q4_KT", "Q4_KT", "Q5_0"), True),
+    "swiglu-nvfp4": (cpu_experts.ACT_SWIGLU, cpu_experts.FUSED_ROWS, None, None, False),
+    "situ-nvfp4-interleaved": (cpu_experts.ACT_SITU, cpu_experts.INTERLEAVED, None, None, False),
+}
+
+
+def gated_layer(case: str, experts: int, slots: int, warm: list[int], top_k: int):
+    """(CpuExpertLayer, ExpertPool) of a gated layer of GATED_CASES (all experts in the CPU store) on the GPU."""
+    from test_cpu_experts import gpu_form, nvfp4_gemm
+
+    from seventy.ops import expert_pool
+
+    act, fused, kinds, forms, scaled = GATED_CASES[case]
+    dev = torch.device("cuda")
+    caps = (4.0, 6.0) if act == cpu_experts.ACT_SITU else (1.0, 1.0)
+    hosted = list(range(experts))
+    if kinds is None:
+        mode = cpu_experts.MODE_NVFP4 if fused == cpu_experts.INTERLEAVED else cpu_experts.MODE_GGUF
+        cpu = cpu_experts.CpuExpertLayer("NVFP4G", "NVFP4G", experts, DIM, WIDTH, 0.0, device=dev, top_k=top_k,
+                                         act=act, gate_type="NVFP4G", fused=fused, caps=caps, pairs=True, mode=mode)
+        alpha = {0: torch.empty(experts, 2 * WIDTH), 1: torch.empty(experts, DIM)}
+        for e in hosted:
+            w1, _, a1 = nvfp4_gemm(2 * WIDTH, DIM, seed=10 + e, scale=0.05)
+            w2, _, a2 = nvfp4_gemm(DIM, WIDTH, seed=20 + e, scale=0.05)
+            cpu.load([e], w1.wpk.numpy()[None], w2.wpk.numpy()[None], None, w1.wsc.numpy()[None],
+                     w2.wsc.numpy()[None])
+            r1 = (torch.rand(1, 2 * WIDTH, generator=torch.Generator().manual_seed(e)) + 0.5) * a1
+            r2 = (torch.rand(1, DIM, generator=torch.Generator().manual_seed(50 + e)) + 0.5) * a2
+            cpu.set_alpha(0, [e], r1.numpy())
+            cpu.set_alpha(1, [e], r2.numpy())
+            alpha[0][e], alpha[1][e] = r1[0], r2[0]
+        cpu.pin()
+        gated = expert_pool.Gated(act, mode, fused, caps, {0: "NVFP4G", 1: "NVFP4G"},
+                                  {r: a.to(dev) for r, a in alpha.items()})
+        return cpu, expert_pool.ExpertPool(cpu, hosted, slots, ("NVFP4G", "NVFP4G"), (0, 0), 0.0, dev, warm,
+                                           gated=gated)
+    cpu = cpu_experts.CpuExpertLayer(forms[1], forms[2], experts, DIM, WIDTH, 0.0, device=dev, top_k=top_k, act=act,
+                                     gate_type=forms[0], fused=fused, caps=caps, pairs=True, scaled=scaled)
+    for e in hosted:
+        g = gpu_form(random_rows(kinds[0], WIDTH, DIM, 3 * e), forms[0])
+        u = gpu_form(random_rows(kinds[1], WIDTH, DIM, 3 * e + 1), forms[1])
+        d = gpu_form(random_rows(kinds[2], DIM, WIDTH, 3 * e + 2), forms[2])
+        if fused:
+            cpu.load([e], np.concatenate((g, u)), d)
+        else:
+            cpu.load([e], g, d, u)
+    cpu.pin()
+    regions = {0: forms[0], 1: forms[2]} if fused else {0: forms[0], 2: forms[1], 1: forms[2]}
+    gated = expert_pool.Gated(act, cpu_experts.MODE_GGUF, fused, caps, regions)
+    return cpu, expert_pool.ExpertPool(cpu, hosted, slots, (forms[1], forms[2]), (0, 0), 0.0, dev, warm, gated=gated)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("case", list(GATED_CASES))
+def test_any_split_of_a_gated_layer_gives_the_cpu_bits(case):
+    """The weighted output rows of a gated layer's step (SwiGLU and SiTU-GLU; GGUF rows, planes, tiles and NVFP4 GEMM
+    tiles with row factors; gate and up rows in two regions, one after the other, or alternating; scale factors per
+    pick) whose picks the GPU pool computes in part are the bits of the CPU computing all of them (CpuExpertLayer.run):
+    one token, 5 tokens that share experts, and 20. Output and hidden buffers start as NaN."""
+    act, fused, kinds, forms, scaled = GATED_CASES[case]
+    experts, k = 8, 4
+    dev = torch.device("cuda")
+    for slots, warm in ((0, []), (3, [1, 4, 6]), (8, list(range(experts)))):
+        cpu, pool = gated_layer(case, experts, slots, warm, k)
+        for tokens in (1, 5, 20):
+            gen = torch.Generator().manual_seed(tokens + slots)
+            x = (torch.randn(tokens, DIM, generator=gen) * 0.5).half()
+            ids = torch.stack([torch.randperm(experts, generator=gen)[:k] for _ in range(tokens)]).int()
+            weights = torch.rand(tokens, k, generator=gen)
+            scales = torch.rand(tokens, k, generator=gen) * 2.0 + 0.25 if scaled else None
+            want = cpu.run(x, ids, weights, scales)
+            t = tokens
+            cpu_ids = cpu.pick_ids(t, k)
+            gids, pool_ids, plan = pool.classify(ids.reshape(-1).to(dev).contiguous(), cpu_ids, max_fills=0)
+            sd = scales.to(dev) if scales is not None else None
+            y_cpu = cpu.step_picks(x.to(dev), weights.to(dev), sd)
+            y = torch.full((t * k, DIM), float("nan"), dtype=torch.float32, device=dev)
+            pool.gated_rows(x.to(dev), plan, pool_ids, y, k, weights.reshape(-1).to(dev).contiguous(),
+                            sd.reshape(-1).contiguous() if sd is not None else None, tokens=t)
+            pool.merge(y, y_cpu, cpu_ids)
+            torch.cuda.synchronize()
+            on_gpu = int((pool_ids >= 0).sum())
+            assert on_gpu == (0 if slots == 0 else int(sum(int(e) in warm for e in ids.reshape(-1))))
+            assert same_bits(y.cpu(), want), \
+                f"{case} slots {slots} tokens {tokens}: {int((y.cpu() != want).sum())} of {want.numel()} differ"

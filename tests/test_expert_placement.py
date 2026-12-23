@@ -197,6 +197,18 @@ def test_cpu_layers_and_their_gpu_expert_pool():
         "host 2 IQ3_S 16/16 slots 0")
 
 
+def test_gated_cpu_layers_name_their_gpu_expert_pool():
+    """The GPU expert pool of a gated layer (moe.MoE, moe.Inkling2MoE: cpu_pool) is named as the latent MoE's."""
+    s = SimpleNamespace(gemm=SimpleNamespace(), host_index={e: e for e in range(12)}, pool=0, nvfp4=False)
+    gated = _moe(experts=16, gguf={"gate": (None, "Q4_K", 256), "up": (None, "Q4_K", 256),
+                                   "down": (None, "Q6_K", 256)}, gate_up=s, down=s, cpu=object(),
+                 cpu_pool=SimpleNamespace(slots=8))
+    inkling = _moe(moe.Inkling2MoE, experts=16, gguf={"gate_up": (None, "Q4_K", 256), "down": (None, "Q5_0", 256)},
+                   gate_up=s, down=s, cpu=object(), cpu_pool=SimpleNamespace(slots=8))
+    assert placement.placement_line(placement.expert_places(_model(gated, inkling))) == (
+        "seventy: expert placement: cpu 0 Q4_K+Q6_K 12/16 slots 0 pool 8 | cpu 1 Q4_K+Q5_0 12/16 slots 0 pool 8")
+
+
 def test_groups_follow_the_first_layer_and_the_grammar():
     p = placement.LayerPlace
     places = [p(3, "host", ("IQ3_S", "Q4_K"), 128, 128, 0), p(4, "host", ("IQ3_S", "Q4_K"), 128, 128, 0)] + [

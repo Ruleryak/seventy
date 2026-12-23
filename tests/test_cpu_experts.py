@@ -516,7 +516,7 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     assert memory.cpu_expert_layers(tmp_path / "gguf")[:3] == (frozenset({2, 3}), frozenset({1, 2, 3}), ("F16",))
     assert memory.cpu_expert_layers(tmp_path / "st")[:3] == (frozenset(), frozenset(), ())
     assert memory.cpu_expert_layers(tmp_path / "gguf").pool == frozenset()
-    assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset({3})
+    assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset({2, 3})
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")
     assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset()
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")

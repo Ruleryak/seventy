@@ -96,14 +96,16 @@ def layer_formats(mlp) -> tuple[str, ...]:
 def layer_place(layer: int, mlp) -> LayerPlace | None:
     """Where the routed experts of model.layers[layer].mlp are, or None when it is not a MoE layer with expert stacks
     (moe.MoE and its subclasses, moe.Inkling2MoE). The experts in host memory are those of the stacks' host_index;
-    the CPU computes them when the layer has a CPU store (mlp.cpu)."""
+    the CPU computes them when the layer has a CPU store (mlp.cpu), with a GPU expert pool (mlp.pool of the latent
+    MoE, mlp.cpu_pool of the others)."""
     if mlp is None or getattr(mlp, "e1", None) is None or getattr(mlp, "gate_up", None) is None:
         return None
     stacks = [getattr(mlp, which, None) for which in ("gate_up", "down")]
     hosted = max(len(getattr(s, "host_index", None) or {}) for s in stacks)
     slots = max(int(getattr(s, "pool", 0) or 0) for s in stacks) if hosted else 0
     where = "gpu" if not hosted else "cpu" if getattr(mlp, "cpu", None) is not None else "host"
-    pool = int(getattr(getattr(mlp, "pool", None), "slots", 0) or 0) if where == "cpu" else 0
+    store_pool = getattr(mlp, "pool", None) or getattr(mlp, "cpu_pool", None)
+    pool = int(getattr(store_pool, "slots", 0) or 0) if where == "cpu" else 0
     return LayerPlace(layer, where, layer_formats(mlp), mlp.e1 - mlp.e0, hosted, slots, pool)
 
 
