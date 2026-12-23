@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import functools
 import json
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from .. import __version__, families, multimodal
 from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, load_config, model_sampling
@@ -466,6 +468,31 @@ def create_app(config: ServerConfig) -> FastAPI:
         unknown_fields.report(fields.check(body, endpoint), endpoint)
         return fields.normalize(body, endpoint)
 
+    ids_in_use: set[str] = set()
+    held_ids: contextvars.ContextVar[list[str]] = contextvars.ContextVar("held_ids")
+
+    def owning_ids(handler):
+        """An endpoint that reserves engine request ids (request_ids): they stay reserved while it runs, and for a
+        stream until the stream has ended (also when the client goes away); then they are free again."""
+        @functools.wraps(handler)
+        async def run(request: Request):
+            mine: list[str] = []
+            token = held_ids.set(mine)
+            try:
+                out = await handler(request)
+            except BaseException:
+                ids_in_use.difference_update(mine)
+                raise
+            finally:
+                held_ids.reset(token)
+            if isinstance(out, StreamingResponse):
+                out.background = BackgroundTask(ids_in_use.difference_update, mine)
+            else:
+                ids_in_use.difference_update(mine)
+            return out
+
+        return run
+
     async def abort_all(rids: list[str]) -> None:
         for rid in rids:
             await client.abort(rid)
@@ -777,14 +804,17 @@ def create_app(config: ServerConfig) -> FastAPI:
     def request_ids(request: Request, body: dict, kind: str, n: int) -> tuple[str, list[str]]:
         """(the response id, the engine request id of each choice). vLLM's request_id field, else the X-Request-Id
         header, gives the id after the kind ("chatcmpl-", "cmpl-"); a random id otherwise. An id in use is refused
-        (ValueError)."""
+        (ValueError). The ids are reserved at once, before the handler awaits anything (owning_ids releases them), so
+        that a second request with an id in use is refused before it can start or abort anything."""
         own = request.headers.get("x-request-id") or body.get("request_id")
         if own is not None and (not isinstance(own, str) or not own or len(own) > 256):
             raise ValueError("request_id must be a text of 1 to 256 characters")
         rid = f"{kind}-{own or uuid.uuid4().hex}"
         rids = choice_ids(rid, n)
-        if own and any(r in getattr(client, "queues", {}) for r in rids):
-            raise ValueError(f"the request id {own!r} is in use")
+        if any(r in ids_in_use or r in getattr(client, "queues", {}) for r in rids):
+            raise ValueError(f"the request id {own or rid!r} is in use")
+        ids_in_use.update(rids)
+        held_ids.get().extend(rids)
         return rid, rids
 
     def output_tokens(out, keep_stop: bool, stop_ids: set[int]) -> list[int]:
@@ -824,6 +854,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         return bool(body.get("return_token_ids") or body.get("return_tokens"))
 
     @app.post("/v1/chat/completions")
+    @owning_ids
     async def chat(request: Request):
         arrival = time.time()
         check_key(request)
@@ -1038,6 +1069,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         return StreamingResponse(guarded(request, events(), rids, limits.ping), media_type="text/event-stream")
 
     @app.post("/v1/completions")
+    @owning_ids
     async def completions(request: Request):
         arrival = time.time()
         check_key(request)

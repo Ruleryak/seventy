@@ -769,3 +769,32 @@ def test_concurrent_first_dry_requests_get_the_breakers_of_the_whole_vocabulary(
         assert codes == [200, 200]
         assert client.post("/v1/chat/completions", json=body).status_code == 200
     assert [p.dry_breakers for p in engine.params] == [want] * 3
+
+
+def test_a_second_request_with_an_id_in_use_is_refused_and_the_first_goes_on(app):
+    """Two requests with one X-Request-Id at the same time, the first still building its prompt: the second is
+    refused (HTTP 400, "in use") and the first one's reply comes in full; no engine request is aborted."""
+    import threading
+    import time
+
+    client, engine = app
+    engine.prompt_delays = {"x": 0.5}
+    got = {}
+
+    def first():
+        got["first"] = client.post("/v1/chat/completions", headers={"X-Request-Id": "dup"},
+                                   json={"messages": [{"role": "user", "content": "x"}]})
+
+    t = threading.Thread(target=first)
+    t.start()
+    time.sleep(0.15)
+    second = client.post("/v1/chat/completions", headers={"X-Request-Id": "dup"}, json=CHAT)
+    t.join(30)
+    assert second.status_code == 400 and "in use" in second.json()["error"]["message"]
+    assert got["first"].status_code == 200 and got["first"].json()["choices"][0]["message"]["content"] == "c d"
+    assert engine.aborted == []
+    again = client.post("/v1/chat/completions", headers={"X-Request-Id": "dup"}, json=CHAT)
+    assert again.status_code == 200
+    for _ in range(2):
+        streamed = client.post("/v1/chat/completions", headers={"X-Request-Id": "dup"}, json={**CHAT, "stream": True})
+        assert streamed.status_code == 200 and streamed.text.endswith("data: [DONE]\n\n")

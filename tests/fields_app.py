@@ -39,7 +39,8 @@ def ids(text: str) -> list[int]:
 class Engine:
     """What the stand-in engine got (prompts, params, request ids, aborts) and the reply it sends (reply: token ids,
     in steps of `step` tokens, `delay` seconds apart; finish: the last step's finish reason; logprobs: -0.5 for each
-    token, -2.0 for token 0)."""
+    token, -2.0 for token 0). prompt_delays: seconds that the chat prompt of a last message (by its text) takes;
+    running: the request ids whose replies run (a second one with the same id is refused, as by the engine client)."""
 
     def __init__(self):
         self.prompts, self.params, self.rids, self.aborted = [], [], [], []
@@ -48,6 +49,8 @@ class Engine:
         self.delay = 0.0
         self.finish = "stop"
         self.prompt_logprobs = None
+        self.prompt_delays: dict[str, float] = {}
+        self.running: set[str] = set()
 
 
 def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int = 256, closing: bool = True,
@@ -66,6 +69,9 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
     engine = Engine()
 
     def prompt(messages, tools, kwargs, has_media):
+        import time
+
+        time.sleep(engine.prompt_delays.get(str(messages[-1].get("content")), 0.0))
         words = []
         for m in messages:
             words += [m["role"], *str(m.get("content") or "").split()]
@@ -117,6 +123,16 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
             engine.aborted.append(rid)
 
         async def generate(self, prompt, params, rid, images=None, arrival=None):
+            if rid in engine.running:
+                raise ValueError(f"the request id {rid!r} is in use")
+            engine.running.add(rid)
+            try:
+                async for out in self._generate(prompt, params, rid):
+                    yield out
+            finally:
+                engine.running.discard(rid)
+
+        async def _generate(self, prompt, params, rid):
             engine.prompts.append(list(prompt))
             engine.params.append(params)
             engine.rids.append(rid)
