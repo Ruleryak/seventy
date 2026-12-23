@@ -1300,6 +1300,12 @@ def create_app(config: ServerConfig) -> FastAPI:
                           "# TYPE seventy:spec_accepted_tokens_per_pos_total counter"]
                          + [f'seventy:spec_accepted_tokens_per_pos_total{{position="{j}"}} {v}'
                             for j, v in enumerate(at)])
+        host = s.get("host_steps") or {}
+        if host:
+            lines.extend(["# HELP seventy:spec_host_steps_total Speculative decode steps outside the CUDA graphs (the "
+                          "whole batch on the host path), by the reason of the first sequence that needs it.",
+                          "# TYPE seventy:spec_host_steps_total counter"]
+                         + [f'seventy:spec_host_steps_total{{reason="{k}"}} {v}' for k, v in sorted(host.items())])
         m("vision_encodes_total", "counter", s.get("images", 0), "Images and video frame pairs encoded.")
         m("gpu_alloc_retries_total", "counter", s.get("alloc_retries", 0),
           "Allocations on the first GPU that the PyTorch allocator retried after it freed its cached memory (memory "

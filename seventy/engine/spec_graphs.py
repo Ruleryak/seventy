@@ -46,6 +46,18 @@ A step of one row per sequence (PLAIN, and 1: no drafts to verify) keeps that ro
 step: the recurrent and convolution states take the row directly (no stash, no commit), on the kernels of the decode
 graphs.
 
+Whole-vocabulary rows (spec.full_vocab_row: sampled rows of top_k 0) need the work of spec.FullVocab in the step:
+sums over the whole vocabulary, and on tensor parallel ranks several all-gathers. With SEVENTY_SPEC_FULL_VOCAB on
+(the default), each (bucket, option) has two graphs on the same inputs: one without that work, which steps replay
+when no row samples from the whole vocabulary, and one with it (wide_graphs). The rows of a step get the same tokens
+from both graphs: the whole-vocabulary work changes only the rows of wide_temp > 0.
+
+Logprobs: a step with a sequence that asks for logprobs replays the whole-vocabulary graph, which keeps the LM head's
+input of the step (FullVocab.hidden), and then the key's logprob graph (lp_graphs): spec.graph_logprobs computes the
+raw logits of every row again and gives the log probability, rank and top LP_TOP alternatives of each row's new token,
+as sampling.logprobs_of does on the host path. The tokens do not change; the values can differ from the host path's
+in the last bits (another order of the sums). Without SEVENTY_SPEC_FULL_VOCAB such requests take the host path.
+
 Inputs: all but the block tables live in one device buffer per graph (the graph reads views of it). Rank 0 fills the
 matching pinned host buffer through numpy views and sends its bytes to the other ranks; every rank copies them with
 one transfer. The block tables are copied up to the widest row when they changed since the graph's last step (new
@@ -66,7 +78,7 @@ from .noise import draft_noise
 from .penalties import CLOSE_MAX, NO_FORCE
 from .sampling import host_only
 from .spec import (FULL_VOCAB, KMAX, STOP_SLOTS, FullVocab, cut_at_stops, device_accept_top, full_vocab_row,
-                   full_vocab_step)
+                   full_vocab_step, graph_logprobs)
 from .step import StepInput
 
 
@@ -176,6 +188,8 @@ class SpecGraphs:
         self.steps: dict[int, int] = {}
         self.seen: dict[tuple[int, int], int] = {}
         self.graphs: dict[tuple[int, int], tuple] = {}
+        self.wide_graphs: dict[tuple[int, int], tuple] = {}
+        self.lp_graphs: dict[tuple[int, int], tuple] = {}
         self.packed: dict[tuple[int, int], tuple] = {}
         self.host_out: dict[tuple, torch.Tensor] = {}
         self.sent: dict[int, tuple] = {}
@@ -220,6 +234,7 @@ class SpecGraphs:
             ("probe", (b * v,), torch.long, -1), ("full_top_p", (b * v,), torch.float32, 1.0),
             ("mask_row", (b * v,), torch.int32, -1), ("mask_step", (1,), torch.long, 0),
             ("keys", (b, 3), torch.long, 0),
+            ("logprobs", (b,), torch.int32, 0),
         ]
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
@@ -243,7 +258,8 @@ class SpecGraphs:
         dev_buf.copy_(torch.from_numpy(defaults))
         return x
 
-    def _body(self, key: tuple[int, int], x: dict[str, torch.Tensor]):
+    def _body(self, key: tuple[int, int], x: dict[str, torch.Tensor], wide: bool = False):
+        """The step of the graph of key on the inputs x; wide: with the whole-vocabulary rows (FullVocab)."""
         (b, option), bs, dev = key, self.cache.block_size, self.device
         blk = step_rows(option)
         if STEP_ROWS_KERNEL:
@@ -277,7 +293,7 @@ class SpecGraphs:
             (x["force_off"], x["close"], x["close_len"], x["think_end"]), (self.board.bits, x["mask_row"]),
             (self.board, x["mask_step"]))
         full = None
-        if FULL_VOCAB:
+        if wide:
             keys = x["keys"]
             row_keys = torch.stack((keys[:, 0].repeat_interleave(blk), keys[:, 1].repeat_interleave(blk),
                                     (keys[:, 2:3] + torch.arange(blk, device=dev)).reshape(-1)), dim=-1)
@@ -310,10 +326,11 @@ class SpecGraphs:
         from ..ops import kernels
 
         with kernels.row_variant():
-            return self._draft(option, b, blk, x, step, cap, pos, n, new)
+            return self._draft(option, b, blk, x, step, cap, pos, n, new, full)
 
-    def _draft(self, option, b, blk, x, step, cap, pos, n, new):
-        """The drafter part of _body (default launch shapes: kernels.row_variant)."""
+    def _draft(self, option, b, blk, x, step, cap, pos, n, new, full):
+        """The drafter part of _body (default launch shapes: kernels.row_variant); full: the step's FullVocab or None
+        (_outputs)."""
         dev = self.device
         if option == PLAIN:
             if self.mtp:
@@ -321,11 +338,12 @@ class SpecGraphs:
             else:
                 feats = torch.cat([cap[i] for i in self.layers], dim=-1)
                 self.drafter.write_context(feats, pos.reshape(-1), x["slots"])
-            return {"n": n, "new": new}
+            return self._outputs({"n": n, "new": new}, full)
         if self.mtp:
             d = self.drafter.after_verify(step, cap[self.layers[0]], new, n, x["starts"], x["tables"], x["delta"],
                                           x["slots"], self.cache)
-            return {"n": n, "new": new, "drafts": d.tokens, "probs": d.probs, "cand": d.candidates}
+            return self._outputs({"n": n, "new": new, "drafts": d.tokens, "probs": d.probs, "cand": d.candidates},
+                                 full)
         feats = torch.cat([cap[i] for i in self.layers], dim=-1)
         self.drafter.write_context(feats, pos.reshape(-1), x["slots"].repeat_interleave(blk))
         anchors = new[torch.arange(b, device=dev), n]
@@ -334,12 +352,25 @@ class SpecGraphs:
         out = {"n": n, "new": new, "drafts": d.tokens, "probs": d.probs, "cand": d.candidates}
         if d.confidence is not None:
             out["conf"] = d.confidence
+        return self._outputs(out, full)
+
+    @staticmethod
+    def _outputs(out: dict[str, torch.Tensor], full: FullVocab | None) -> dict[str, torch.Tensor]:
+        """out, and in a whole-vocabulary graph the LM head's input of the step as "hidden" (for graph_logprobs)."""
+        if full is not None:
+            out["hidden"] = full.hidden
         return out
 
+    def _lp_body(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """graph_logprobs of every row of a whole-vocabulary graph's step from its outputs out (hidden, new)."""
+        return graph_logprobs(self.model, out["hidden"], out["new"].reshape(-1))
+
     def capture(self) -> None:
-        """The graphs of every bucket, in one memory pool. The warm-up runs before each capture use one side stream,
-        and the allocator's cache is emptied at the end: the caching allocator reuses a freed block only on the
-        stream that allocated it, so warm-ups on many streams would keep their blocks reserved."""
+        """The graphs of every bucket, in one memory pool, and with FULL_VOCAB the whole-vocabulary graph of each on
+        the same inputs (wide_graphs) and the logprob graph on its outputs (lp_graphs). The warm-up runs before each
+        capture use one side stream, and the allocator's cache is emptied at the end: the caching allocator reuses a
+        freed block only on the stream that allocated it, so warm-ups on many streams would keep their blocks
+        reserved."""
         pool = torch.cuda.graph_pool_handle()
         side = torch.cuda.Stream(self.device)
         from .constrain import MaskBoard
@@ -347,15 +378,26 @@ class SpecGraphs:
         self.board = MaskBoard(self.mask_rows(), self.words, getattr(self.model, "par", None))
         for key in sorted(self.keys(), reverse=True):
             x = self._inputs(key)
-            side.wait_stream(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(side):
-                for _ in range(2):
-                    self._body(key, x)
-            torch.cuda.current_stream(self.device).wait_stream(side)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool):
-                out = self._body(key, x)
-            self.graphs[key] = (graph, x, out)
+            for wide in (False, True) if FULL_VOCAB else (False,):
+                side.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(side):
+                    for _ in range(2):
+                        self._body(key, x, wide)
+                torch.cuda.current_stream(self.device).wait_stream(side)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool):
+                    out = self._body(key, x, wide)
+                (self.wide_graphs if wide else self.graphs)[key] = (graph, x, out)
+                if wide:
+                    side.wait_stream(torch.cuda.current_stream(self.device))
+                    with torch.cuda.stream(side):
+                        for _ in range(2):
+                            self._lp_body(out)
+                    torch.cuda.current_stream(self.device).wait_stream(side)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, pool=pool):
+                        lp = self._lp_body(out)
+                    self.lp_graphs[key] = (graph, lp)
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if any(len(opts) > 1 for opts in self.options.values()):
@@ -477,10 +519,11 @@ class SpecGraphs:
         which the graph transforms), keys ((1, key, position of the next token) for keyed rows, seventy.engine.noise;
         then no uniform draws), stop (up to STOP_SLOTS ids), limit (most new
         tokens), presence, frequency, repetition, leaving (the tokens that leave the penalty window, one per row),
-        force_off, close, think_end (forced tokens of the thinking budget)} (host values), table_key (sequence id, blocks epoch) to send only
-        appended blocks, rebuild ((prompt or None, output) to set the slot's penalty counts before the step), and
-        mask_base (the board row of the sequence's first row: its row j takes the grammar mask of board row
-        mask_base + j; seventy.engine.constrain.MaskBoard).
+        force_off, close, think_end (forced tokens of the thinking budget), logprobs (true: the step gives the
+        sequence's logprobs)} (host values), table_key (sequence id, blocks epoch) to send only appended blocks,
+        rebuild ((prompt or None, output) to set the slot's penalty counts before the step), and mask_base (the board
+        row of the sequence's first row: its row j takes the grammar mask of board row mask_base + j;
+        seventy.engine.constrain.MaskBoard).
         verify: the option of the step (one of options[b]: the verify rows of each sequence, or PLAIN; default
         rows[b]). mask_step: the number of the step's masks on the board, which the graph waits for (0: none).
         Returns what run_packed takes (and what rank 0 sends to the other ranks): the block tables travel as updates
@@ -501,6 +544,8 @@ class SpecGraphs:
             views["top_k"][i] = r["top_k"]
             views["top_p"][i] = r["top_p"]
             views["min_p"][i] = r["min_p"]
+            if r.get("logprobs"):
+                views["logprobs"][i] = 1
             if full_vocab_row(r["temp"], r["top_k"], r["top_p"]):
                 views["top_k"][i] = KMAX
                 views["wide_temp"][i] = r["temp"]
@@ -567,10 +612,10 @@ class SpecGraphs:
 
     def run_packed(self, key: tuple[int, int], n: int, data: bytes, updates: list,
                    rebuilds: list = ()) -> dict[str, torch.Tensor]:
-        graph, x, out = self.graphs[key]
         dev_buf, host_buf, views, _ = self.packed[key]
         b = key[0]
         host_buf.numpy()[:] = np.frombuffer(data, dtype=np.uint8)
+        graph, x, out = self.graph_of(key, views, n)
         dev_buf.copy_(host_buf, non_blocking=True)
         self._apply_tables(updates)
         for slot, prompt, output in rebuilds:
@@ -585,7 +630,21 @@ class SpecGraphs:
             x["tables"][:, :width].copy_(torch.from_numpy(table), non_blocking=True)
             self.tables_sent[key] = sent
         graph.replay()
-        return {k: v[:n] for k, v in out.items()}
+        result = {k: v[:n] for k, v in out.items() if k != "hidden"}
+        if key in self.lp_graphs and bool(views["logprobs"][:n].any()):
+            lp_graph, lp = self.lp_graphs[key]
+            lp_graph.replay()
+            v = step_rows(key[1])
+            result.update({k: t.view(b, v, *t.shape[1:])[:n] for k, t in lp.items()})
+        return result
+
+    def graph_of(self, key: tuple[int, int], views: dict, n: int) -> tuple:
+        """(graph, inputs, outputs) that a step of key replays: the whole-vocabulary graph when one of its n rows
+        samples from the whole vocabulary (wide_temp > 0 in the packed views) or asks for logprobs, else the graph
+        without that work. Every rank reads the same packed bytes, so all ranks replay the same graph."""
+        if key in self.wide_graphs and bool((views["wide_temp"][:n] > 0).any() or views["logprobs"][:n].any()):
+            return self.wide_graphs[key]
+        return self.graphs[key]
 
     def to_host(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """The outputs of a step in pinned host memory: one asynchronous copy for each and one wait for all (not one
@@ -614,10 +673,22 @@ def eligible(params, top_k_max: int = KMAX) -> bool:
     """Whether a request's sampling fits the graph's device acceptance (penalties included): greedy, a top_k of 1 ..
     top_k_max, or top_k 0 with any top_p (the whole vocabulary, spec.full_vocab_row); not a request whose sampling
     takes the host path (sampling.host_only)."""
-    if params.logprobs is not None or params.prompt_logprobs is not None or params.logit_bias:
-        return False
+    return not_eligible(params, top_k_max) is None
+
+
+def not_eligible(params, top_k_max: int = KMAX) -> str | None:
+    """Why a request's sampling does not fit the graph's device acceptance ("host_only": a request whose sampling
+    takes the host path in every step, sampling.host_only; "logprobs" with SEVENTY_SPEC_FULL_VOCAB=0, "logit_bias" or
+    "sampling": a top_k above top_k_max, or top_k 0 with SEVENTY_SPEC_FULL_VOCAB=0), or None when it fits (eligible).
+    Prompt logprobs come from the prompt steps and do not concern the decode steps."""
     if host_only(params):
-        return False
+        return "host_only"
+    if params.logprobs is not None and not FULL_VOCAB:
+        return "logprobs"
+    if params.logit_bias:
+        return "logit_bias"
     if params.temperature == 0:
-        return True
-    return 1 <= params.top_k <= top_k_max or full_vocab_row(params.temperature, params.top_k, params.top_p)
+        return None
+    if 1 <= params.top_k <= top_k_max or full_vocab_row(params.temperature, params.top_k, params.top_p):
+        return None
+    return "sampling"

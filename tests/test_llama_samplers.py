@@ -373,7 +373,7 @@ def test_spec_accept_takes_the_chain():
 
 
 def test_host_path_fields_leave_the_graphs():
-    from seventy.engine.spec_graphs import eligible
+    from seventy.engine.spec_graphs import eligible, not_eligible
 
     for kw in (dict(typical_p=0.9), dict(mirostat=2), dict(dry_multiplier=0.5), dict(samplers=("top_k",)),
                dict(penalty_last_n=64), dict(allowed_token_ids=(1, 2)), dict(bad_words=((3,),)),
@@ -382,7 +382,7 @@ def test_host_path_fields_leave_the_graphs():
         p = SamplingParams(temperature=0.0, **kw)
         assert host_only(p) is not None, kw
         assert not on_device(RowState(p, [], [], None)), kw
-        assert not eligible(p), kw
+        assert not eligible(p) and not_eligible(p) == "host_only", kw
     assert host_only(SamplingParams(temperature=0.7, top_k=20, adaptive_target=0.5)) is None
 
 

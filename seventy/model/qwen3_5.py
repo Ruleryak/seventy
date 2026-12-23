@@ -471,15 +471,18 @@ class Qwen35TextModel:
         """(argmax, top k logits, their token ids) of final hidden states x, from each rank's vocabulary shard: only
         the shards' top k values and ids (one all-gather) cross the ranks, not the full logits. weight: as head.
         With the target's head and a full_vocab context (seventy.engine.spec.FullVocab, set by a speculative graph),
-        the context also measures this rank's logits for the rows that sample from the whole vocabulary."""
+        the context also keeps x (FullVocab.hidden, for spec.graph_logprobs) and measures this rank's logits for the
+        rows that sample from the whole vocabulary."""
         if weight is not None and k == 1:
             mine = self._draft_argmax(x, weight)
             if mine is not None:
                 return self._merge_shards(mine, 1, True)
+        full = getattr(self, "full_vocab", None) if weight is None else None
+        if full is not None:
+            full.hidden = x
         local = self.penalize(self.local_logits(x)) if weight is None else self.head(x, weight)
         out = self._top_of_shards(local, k)
-        full = getattr(self, "full_vocab", None)
-        if full is not None and weight is None:
+        if full is not None:
             full.measure(local, self.vocab_span, out[1][:, 0], self.par, vals=out[1])
         return out
 

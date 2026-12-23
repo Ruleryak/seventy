@@ -108,10 +108,24 @@ def _target_probs(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...])
     return torch.softmax(_filter(x / p.temperature, p), dim=-1)
 
 
+def _draw(p: torch.Tensor, row: RowState) -> int:
+    """A token drawn from the probabilities p (one row, on its device). A request with a seed draws with
+    torch.multinomial on the host from its generator (its tokens repeat for its seed); the others draw by the inverse
+    of the cumulative distribution at one uniform number of their generator, on p's device: the same distribution,
+    without the copy of the vocabulary to the host and the host draw (torch.multinomial over 248,320 tokens took
+    6.6 ms on the host CPU, the inverse distribution 0.5 ms there)."""
+    if row.params.seed is not None:
+        return int(torch.multinomial(p.cpu(), 1, generator=row.generator))
+    cdf = torch.cumsum(p.float(), dim=-1)
+    u = float(torch.rand((), generator=row.generator))
+    target = torch.full((1,), u, dtype=cdf.dtype, device=cdf.device) * cdf[-1:]
+    return int(torch.searchsorted(cdf, target, right=True).clamp(max=cdf.numel() - 1))
+
+
 def accept(logits: torch.Tensor, drafts: list[int], q: torch.Tensor | None, candidates: torch.Tensor | None,
            row: RowState, eos_ids: tuple[int, ...]) -> tuple[int, list[int]]:
     """logits: FP32 [k + 1, vocab] for one sequence; drafts: k tokens; q, candidates: [k, top_k].
-    Returns (accepted drafts, new tokens): the accepted drafts plus one token from the target."""
+    Returns (accepted drafts, new tokens): the accepted drafts plus one token from the target (_draw)."""
     k = len(drafts)
     if _plain(row):
         pred = logits.argmax(-1).tolist()
@@ -133,7 +147,7 @@ def accept(logits: torch.Tensor, drafts: list[int], q: torch.Tensor | None, cand
         t = _target(logits[i], state, eos_ids)
         p = t.probs
         if i == k:
-            out.append(int(torch.multinomial(p.cpu(), 1, generator=gen)))
+            out.append(_draw(p, row))
             t.take(out[-1])
             return k, out
         d = drafts[i]
@@ -148,7 +162,7 @@ def accept(logits: torch.Tensor, drafts: list[int], q: torch.Tensor | None, cand
         qfull.scatter_add_(0, candidates[i], q[i])
         residual = (p - qfull).clamp(min=0)
         total = float(residual.sum())
-        out.append(int(torch.multinomial((residual / total if total > 0 else p).cpu(), 1, generator=gen)))
+        out.append(_draw(residual / total if total > 0 else p, row))
         t.take(out[-1])
         return i, out
     return k, out
@@ -241,7 +255,10 @@ def device_accept_top(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor,
     return n, new
 
 
-STOP_SLOTS = 8
+STOP_SLOTS = 32
+"""Most stop tokens (end of sequence and stop_token_ids) of a request in a speculative graph step (the stop inputs are
+this wide); a request with more takes the step outside the graphs (engine.host_steps "stop_tokens"). The kernels
+compare each new token with every slot, so a wider input costs a few compares per token."""
 
 
 def cut_at_stops(n: torch.Tensor, new: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor) -> torch.Tensor:
@@ -376,11 +393,14 @@ class FullVocab:
     temp: FP32 [rows], the temperature of the rows that take the whole vocabulary and 0 for the others; min_p: FP32
     [rows]; probe: int64 [rows], the draft token that each row's distribution tests (-1 for the last row of a block);
     top_p: FP32 [rows] or None (all 1): measure() raises the min_p of the rows with a top_p below 1 to their
-    nucleus_floor; keys: int64 [rows, 3] (keyed flag, key, position of the row's token) or None (keyed_vocab_best)."""
+    nucleus_floor; keys: int64 [rows, 3] (keyed flag, key, position of the row's token) or None (keyed_vocab_best).
+    hidden: the LM head's input of the step (head_top sets it), from which graph_logprobs computes the raw logits
+    again."""
 
     temp: torch.Tensor
     min_p: torch.Tensor
     probe: torch.Tensor
+    hidden: torch.Tensor | None = None
     local: torch.Tensor | None = None
     span: tuple[int, int] = (0, 0)
     par: object = None
@@ -432,6 +452,62 @@ class FullVocab:
             part = torch.stack(par.all_gather(part)).sum(0)
         self.stats = part
         self.total, self.probe_e = part[:, 0], part[:, 1]
+
+
+LP_TOP = 20
+"""Alternatives per row that graph_logprobs gives (the most that SamplingParams.logprobs takes)."""
+
+
+def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[str, torch.Tensor]:
+    """The raw log probabilities (before penalties, temperature and filters, as sampling.logprobs_of) of a speculative
+    step's rows, in a CUDA graph: hidden [rows, H] the LM head's input of the step (FullVocab.hidden), tokens int64
+    [rows] the token of each row. Computes this rank's logits again from hidden (model.local_logits, the product of
+    the step), and the log-softmax terms as torch.log_softmax does: each value less the row's largest logit, less the
+    log of the sum of the exponentials. On tensor parallel ranks, two all-gathers: the largest logit, the sum, the
+    token's logit and the top LP_TOP of each rank's shard, then the counts of larger values.
+
+    Returns {"lp": FP32 [rows] the log probability of the token, "lp_rank": int64 [rows] 1 + the count of tokens with
+    a larger log probability, "lp_top": FP32 [rows, LP_TOP] the largest log probabilities (descending, equal values
+    by id ascending), "lp_ids": int64 [rows, LP_TOP] their token ids}."""
+    from ..ops import kernels_available
+
+    raw = model.local_logits(hidden)
+    lo, width = model.vocab_span[0], raw.shape[1]
+    par = model.par
+    size = par.size if par is not None else 1
+    k = min(LP_TOP, width)
+    on_kernels = raw.is_cuda and kernels_available()
+    if on_kernels:
+        from ..ops import kernels
+
+        top, ids = kernels.topk(raw, k, id_offset=lo)
+    else:
+        top, ids = torch.topk(raw, k, dim=-1)
+        ids = (ids + lo).int()
+    big = raw.amax(-1)
+    total = (raw - big[:, None]).exp_().sum(-1)
+    col = tokens - lo
+    own = (col >= 0) & (col < width)
+    value = torch.where(own, raw.gather(1, col.clamp(0, width - 1)[:, None])[:, 0], torch.zeros_like(big))
+    if size > 1:
+        mine = torch.cat((big[:, None], total[:, None], value[:, None], top, ids.view(torch.float32)), dim=-1)
+        every = torch.stack(par.all_gather(mine))
+        big = every[..., 0].amax(0)
+        total = (every[..., 1] * torch.exp(every[..., 0] - big[None])).sum(0)
+        value = every[..., 2].sum(0)
+        vals = every[..., 3 : 3 + k].permute(1, 0, 2).reshape(raw.shape[0], size * k)
+        cand = every[..., 3 + k :].contiguous().view(torch.int32).permute(1, 0, 2).reshape(raw.shape[0], size * k)
+        if on_kernels:
+            top, ids = kernels.topk(vals.contiguous(), k, ids=cand.contiguous())
+        else:
+            _, top, ids = merge_top([vals], [cand], k)
+    log_total = torch.log(total)
+    lp = (value - big) - log_total
+    larger = (raw - big[:, None]).sub_(log_total[:, None]).gt_(lp[:, None]).sum(-1).long()
+    if size > 1:
+        larger = torch.stack(par.all_gather(larger)).sum(0)
+    return {"lp": lp, "lp_rank": larger + 1, "lp_top": (top - big[:, None]) - log_total[:, None],
+            "lp_ids": ids.long()}
 
 
 def _last_positive(w: torch.Tensor) -> torch.Tensor:

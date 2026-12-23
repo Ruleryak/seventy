@@ -12,6 +12,9 @@ FLASH_NEXT_TP4 = {"tp": 4, "vision": 237581656, "base": 658495984, "mtp": 570987
                  "alpha": {"linear_attention": 1966080, "linear_attention+ple": 1966080, "full_attention": 1966080},
                  "experts_per_rank": 128, "count": {"linear_attention": 35, "linear_attention+ple": 1,
                  "full_attention": 12}}
+FLASH_NEXT_POOL = 8
+"""The expert cache slots of Flash-Next (memory.expert_pool: families.qwen keeps 8 for its top 10 of 512 experts),
+which the engine had when it measured the numbers of FLASH_NEXT_TP4."""
 
 
 def test_probe_weights_match_what_the_engine_measured_for_flash_next():
@@ -19,21 +22,25 @@ def test_probe_weights_match_what_the_engine_measured_for_flash_next():
     weights without offload and 10.06 GiB with 60 % of the experts in host memory, and the MTP layer 0.53 GiB. Pool:
     Flash-Next's 8 expert slots per layer (QwenFamily.model_expert_pool for top 10 of 512 experts)."""
     gib = 2**30
-    full, host0 = memory.probe_weights(FLASH_NEXT_TP4, pool=8)
-    off, host = memory.probe_weights(FLASH_NEXT_TP4, 0.6, pool=8)
+
+    def weights(*args, **kwargs):
+        return memory.probe_weights(*args, pool=FLASH_NEXT_POOL, **kwargs)
+
+    full, host0 = weights(FLASH_NEXT_TP4)
+    off, host = weights(FLASH_NEXT_TP4, 0.6)
     assert abs(full / gib - 19.19) < 0.03 and host0 == 0
     assert abs(off / gib - 10.06) < 0.05 and 40 * gib < host < 44 * gib
-    assert memory.probe_weights(FLASH_NEXT_TP4, mtp=True, pool=8)[0] - full == FLASH_NEXT_TP4["mtp"]
+    assert weights(FLASH_NEXT_TP4, mtp=True)[0] - full == FLASH_NEXT_TP4["mtp"]
     small = {**FLASH_NEXT_TP4, "mtp_q2_0": FLASH_NEXT_TP4["mtp"] // 4}
     kinds = [k for k, c in FLASH_NEXT_TP4["count"].items() for _ in range(c)]
     ones = {**FLASH_NEXT_TP4, "kinds": kinds, "other_scale": [1.0] * len(kinds), "expert_scale": [1.0] * len(kinds)}
-    assert memory.probe_weights(ones, 0.6, pool=8) == (off, host)
+    assert weights(ones, 0.6) == (off, host)
     half = {**ones, "expert_scale": [0.5] * len(kinds)}
     stacks = sum(c * FLASH_NEXT_TP4["experts"][k] for k, c in FLASH_NEXT_TP4["count"].items())
-    assert abs(full - memory.probe_weights(half, pool=8)[0] - stacks // 2) <= len(kinds)
-    assert memory.probe_weights(small, mtp=True, mtp_experts="q2_0", pool=8)[0] - full == FLASH_NEXT_TP4["mtp"] // 4
-    assert memory.probe_weights(FLASH_NEXT_TP4, mtp=True, mtp_experts="q2_0", pool=8)[0] - full == FLASH_NEXT_TP4["mtp"]
-    assert full - memory.probe_weights(FLASH_NEXT_TP4, vision=False, pool=8)[0] == FLASH_NEXT_TP4["vision"]
+    assert abs(full - weights(half)[0] - stacks // 2) <= len(kinds)
+    assert weights(small, mtp=True, mtp_experts="q2_0")[0] - full == FLASH_NEXT_TP4["mtp"] // 4
+    assert weights(FLASH_NEXT_TP4, mtp=True, mtp_experts="q2_0")[0] - full == FLASH_NEXT_TP4["mtp"]
+    assert full - weights(FLASH_NEXT_TP4, vision=False)[0] == FLASH_NEXT_TP4["vision"]
 
 
 def test_the_expert_slots_are_always_the_models():
@@ -75,12 +82,13 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
     of rank 0 of 4 takes on the GPU to 0.5 %, without experts in host memory and with half of them there (slots and
     banks)."""
     moe_model_path = flash_next_path
+    cfg = load_config(moe_model_path)
     measured = probe.probe(str(moe_model_path), 4)
     gc.collect()
     torch.cuda.empty_cache()
     for offload in (0.0, 0.5):
         model, used = probe.build_rank0(str(moe_model_path), 4, None, True, offload)
-        est, _ = memory.probe_weights(measured, offload, pool=memory.expert_pool(load_config(moe_model_path)))
+        est, _ = memory.probe_weights(measured, offload, pool=memory.expert_pool(cfg))
         assert abs(est - used) < 0.005 * used, (offload, est, used)
         del model
         gc.collect()
@@ -134,3 +142,16 @@ def test_the_probe_runs_collectives_of_rank_0_alone():
         assert len(pieces) == 4 and all(torch.equal(p, x) for p in pieces)
         assert Parallel(0, 2).all_reduce(x) is x
     assert Parallel.all_gather is kept
+
+
+def test_the_expert_slots_have_no_default_other_than_the_engines():
+    """The plan takes the model's expert cache slots (memory.expert_pool(cfg): SEVENTY_EXPERT_POOL or the family's
+    count, the number that the engine's workers set) as an argument. A default of 8 gave other numbers than the
+    engine for the families with 16 slots (Inkling 2, MiniCPM5, Mistral 5 Nano, the 256-expert Qwen models)."""
+    with pytest.raises(TypeError):
+        memory.expert_pool()
+    with pytest.raises(TypeError):
+        memory.extra_pool_slots(128, 0.5, 3)
+    with pytest.raises(TypeError):
+        memory.probe_weights(FLASH_NEXT_TP4, 0.6)
+    assert memory.extra_pool_slots(128, 0.5, 3, 16) == 32 and memory.extra_pool_slots(128, 0.5, 3, 8) == 16

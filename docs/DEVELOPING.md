@@ -319,7 +319,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_SPEC_ADAPTIVE` | `0` | Drafters with confidences: every step verifies all rows |
 | `SEVENTY_SPEC_PLAIN` | `0` | Speculative decoding without plain steps: every step verifies drafts |
 | `SEVENTY_ROW_INVARIANT` | `1` | Plain steps, verify steps and other batches give the same tokens (`ROW_INVARIANT` in `seventy/ops/kernels.py`); slower |
-| `SEVENTY_SPEC_FULL_VOCAB` | `0` | Sampled rows of top_k 0 take the host verify path (not the whole-vocabulary sampling of the speculative graphs) |
+| `SEVENTY_SPEC_FULL_VOCAB` | `0` | Sampled rows of top_k 0 and requests with logprobs take the host verify path (not the whole-vocabulary graphs) |
 | `SEVENTY_SPEC_FULL_VOCAB_KERNELS` | `0` | Whole-vocabulary sampling in PyTorch steps (not the kernels of `csrc/vocab_sample.cu`) |
 
 For example, to run the engine with the earlier prefill attention:

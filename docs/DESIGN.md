@@ -46,8 +46,9 @@ assume one architecture.
   (`seventy/engine/spec_graphs.py`). `SEVENTY_SPEC_PLAIN=0` turns plain steps off. Batches larger than the speculative
   buckets replay a plain graph of the next decode bucket (`plain_buckets`), up to `--max-num-seqs`. For sampled rows,
   the graph makes the drafter's Gumbel noise from uniform draws (`u_gumbel`); the host draws only the uniforms, so a
-  speculative step does little CPU work. Requests that the graphs do not take (`logprobs`, `prompt_logprobs`,
-  `logit_bias`, `min_tokens` not reached, more than 8 stop tokens) and `--no-cuda-graphs` verify outside the graphs.
+  speculative step does little CPU work. Requests that the graphs do not take (`logit_bias`, `min_tokens` not
+  reached, more than 32 stop tokens; `logprobs` with `SEVENTY_SPEC_FULL_VOCAB=0`) and `--no-cuda-graphs` verify
+  outside the graphs (`seventy:spec_host_steps_total` counts these steps by reason).
 - PyTorch provides tensors, the caching allocator, cuBLAS (dense FP16 GEMMs), NCCL (`torch.distributed`), and
   CUDA graphs.
 
@@ -64,6 +65,7 @@ assume one architecture.
 | `seventy/nvfp4.py` | The NVFP4 format: unpack, dequantize, and the layout our GEMM kernels read. |
 | `seventy/mxfp4.py` | The MXFP4 format of Mistral 5 Nano's routed experts (checkpoint and GGUF). |
 | `seventy/gguf.py` | GGUF files: the header, the tensors as memory-mapped blocks, dequantization. The families whose GGUF names or layouts differ have their own readers: `gguf_nemochonk.py`, `gguf_inkling2.py`, `gguf_minicpm5.py`. |
+| `seventy/mapped.py` | Parallel reads of the memory-mapped GGUF files: slices of 8 MiB or more come in 4 MiB preads, 8 at once (page faults keep one 128 KiB request in flight on NFS), into the copy that the loader makes or the pinned upload buffers. |
 | `seventy/ops/` | One Python function per operation, with a kernel path. Most have a PyTorch reference in `reference.py`; the others are checked against PyTorch definitions in their tests. CPU tensors always use the reference. |
 | `seventy/model/` | Model definitions: the text models (`qwen3_5.py`, `qwen4_exp.py`, `nemochonk.py`, `inkling2.py`, `minicpm5.py`), the mixture-of-experts MLPs (`moe.py`, `latent_moe.py`), the vision towers (`vision.py` for Qwen, `pixtral.py` for Mistral 5 Nano, `inkling_vision.py`), the DFlash2 and DSpark drafters (`dflash2.py`, `dspark.py`, `inkling2_dspark.py`), the MTP drafters (`mtp.py`, `mtp_exp.py`, `nemochonk_mtp.py`). |
 | `seventy/multimodal.py` | The image and video rules of each family: fetch, decode, resize, token grid, prompt spans and positions. |
@@ -329,8 +331,18 @@ the sum over every kept token, so the step keeps the target's distribution exact
 `FullVocab.measure` raises the row's min_p to the weight of the last token of its nucleus
 (`seventy.engine.spec.nucleus_floor`): from the merged top 64 logits when they hold the nucleus, else four radix
 passes over order-preserving keys of the logits (`csrc/nucleus.cu`; one kernel launch on one GPU, histograms summed
-over the ranks on more). The min_p path then samples the nucleus exactly. `SEVENTY_SPEC_FULL_VOCAB=0` sends every row
-of top_k 0 to the host verify path.
+over the ranks on more). The min_p path then samples the nucleus exactly. Each speculative graph has a second graph
+on the same inputs without this work: a step replays it when no row samples from the whole vocabulary, so batches of
+greedy and top-k rows do not pay for the sums and their all-gathers. The second graph of each key costs GPU memory
+outside the PyTorch allocator (the driver's memory for an instantiated graph, which the "CUDA graphs" figure of the
+reserve does not show): Inkling 2 Mini with DFlash2 on one GPU at 4 streams used 122 MiB for its 12 graphs and
+214 MiB for 24. The profile run's capture takes it before the KV budget is measured and the start's capture uses
+it again, so the KV budget counts it. A step with a sequence that asks for logprobs
+also replays the graph with this work, which keeps the LM head's input, and then the logprob graph of its option
+(`graph_logprobs` in `seventy/engine/spec.py`): it computes the raw logits again with the same product and gives the
+log probability, rank and top 20 of each row's new token as `sampling.logprobs_of` does on the host (the values can
+differ in the last bits: other orders of the sums; on several GPUs two all-gathers). `SEVENTY_SPEC_FULL_VOCAB=0` sends
+every row of top_k 0 and every request with logprobs to the host verify path.
 
 Host-path requests (`seventy.engine.sampling.host_only`): llama.cpp's samplers, `repeat_last_n`,
 `allowed_token_ids`, `bad_words` and `logprob_token_ids` never use the graph penalties, the device sampler or the
@@ -645,6 +657,11 @@ The planner and the engine use one memory model. Per GPU:
 - Host memory: the host tier of the prefix cache (`--host-cache-gib`, by default a quarter of the free RAM) is
   page-locked when the engine starts. Each rank keeps its own share of the KV blocks and states, in the layout of
   its GPU cache, so moving an entry is one copy per kind of data on each GPU.
+- Prefix-cache lookup (`PrefixCache` and `PrefixIndex` in `seventy/engine/scheduler.py`): a call scans the entries
+  of the GPU and of the host tier while that compares few tokens. When the scans would read more than 8 times the
+  request's tokens, the call takes a radix tree of each list (edges are spans of the entries' own token lists, exact
+  comparisons), so the matches of a request cost about its own length, not the sum of the entries' lengths. The
+  first such call makes the trees; new entries go in when a call next needs them; a removal compares no tokens.
 
 ## Mixture-of-experts models
 
