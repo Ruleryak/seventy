@@ -104,8 +104,11 @@ seventy update-model Qwen/Qwen4-35B-A3B
 seventy update-model Qwen/Qwen4-35B-A3B --fetch
 ```
 
-`--fetch` removes the old files from the cache, so stop an engine that serves the model first. A model in the cache
-moves to the folder of the new revision; the command prints it, and the panel's saved start settings use it.
+`--fetch` downloads into a staging folder and checks the hash of each file; the model changes only when every file
+passes, and then the old files leave the cache. A failed update leaves the model as it was, so you can run it again.
+`--fetch` refuses a model that an engine uses, and an engine does not start with a model while its update runs. A
+model in the cache moves to the folder of the new revision; the command prints it, and the panel's saved start
+settings use it.
 
 ## Speed
 
@@ -437,8 +440,9 @@ them. You cannot remove a model while the engine, the saved start settings or a 
 **Check for updates** compares the files of a model in the Hugging Face cache, or of a GGUF build that the panel
 downloaded, with the newest revision on the Hub. It reads no model file: the cache names each file by its hash. When
 files changed, select **Update** to download only these files. The old files leave the cache, and the saved start
-settings use the updated model. You cannot update a model while the engine uses it. The tooltip of the button lists
-the files and their sizes. The panel does not know the Hub repository of a folder that you added, so it cannot check
+settings use the updated model. You cannot update a model while an engine uses it, and you cannot start the engine
+with a model while its update runs. A failed update leaves the model as it was. The tooltip of the button lists the
+files and their sizes. The panel does not know the Hub repository of a folder that you added, so it cannot check
 it.
 
 The panel connects to the Hugging Face Hub only when you select **Check**, **Search**, **Download**, **Check for

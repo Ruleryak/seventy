@@ -143,6 +143,10 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
     return cpu_experts.load_problem()
 
 
+_HELD: list[int] = []
+"""The in-use locks that the engine holds for its life (seventy.inuse.hold_engine)."""
+
+
 def cmd_engine(args: argparse.Namespace) -> int:
     """Start the engine and its API server. The PyTorch allocator uses expandable segments (less fragmentation, so the
     measured activation reserve holds), and NCCL does not register the buffers of collectives in CUDA graphs
@@ -193,6 +197,17 @@ def cmd_engine(args: argparse.Namespace) -> int:
     except ModelNotFound as e:
         print(f"seventy: {e}", file=sys.stderr)
         return 1
+    from .inuse import InUse, hold_engine
+
+    try:
+        _HELD.extend(hold_engine([model, draft_model, loop_adapter]))
+    except InUse as e:
+        print(f"seventy: {e}", file=sys.stderr)
+        return 1
+    for name, path in (("model", model), ("drafter", draft_model), ("loop adapter", loop_adapter)):
+        if path and path != "mtp" and not Path(path).exists():
+            print(f"seventy: the {name} {path} is gone (an update moved it?); start the engine again", file=sys.stderr)
+            return 1
     passes = args.loop_passes or (loop_default_passes(loop_adapter) if loop_adapter else 1)
     loop = (loop_adapter, passes) if loop_adapter and passes > 1 else None
     try:
@@ -276,18 +291,18 @@ def cmd_update_model(args: argparse.Namespace) -> int:
     for files that changed on the Hub (seventy.panel.updates.check); with --fetch, download only these files."""
     from pathlib import Path
 
-    from .hub import is_model_id
+    from .hub import hub_cache, is_model_id
+    from .inuse import InUse
     from .panel import updates
-    from .panel.models import hub_cache
+    from .panel.models import cache_snapshot
 
     path = Path(args.model).expanduser()
     if not path.is_dir() and is_model_id(args.model):
-        snaps = hub_cache() / ("models--" + args.model.replace("/", "--")) / "snapshots"
-        found = sorted(snaps.iterdir(), key=lambda s: s.stat().st_mtime, reverse=True) if snaps.is_dir() else []
-        if not found:
+        found = cache_snapshot(hub_cache() / ("models--" + args.model.replace("/", "--")))
+        if found is None:
             print(f"the Hugging Face cache has no snapshot of {args.model}")
             return 1
-        path = found[0]
+        path = found
     try:
         result = updates.check(path, args.endpoint)
     except updates.NoSource as e:
@@ -305,6 +320,12 @@ def cmd_update_model(args: argparse.Namespace) -> int:
             print(f"    {'changed' if f in r['changed'] else 'new':8s}{size(f['bytes']):>10s}  {f['file']}")
         for name in r["gone"]:
             print(f"    gone (kept)         {name}")
+        if r["note"]:
+            print(f"    note: {r['note']}")
+    if result["state"] == "incomplete":
+        print(f"incomplete: the folder lacks {len(result['missing'])} files that it names, for example "
+              f"{result['missing'][0]}; download the model again")
+        return 1
     if result["state"] == "current":
         print("up to date")
         return 0
@@ -318,7 +339,14 @@ def cmd_update_model(args: argparse.Namespace) -> int:
     home = Path(args.home) if args.home else default_home()
     prefs = Prefs(home)
     dirs = prefs.load()["model_dirs"] + [str(home / "models")]
-    out = updates.fetch(path, result, args.endpoint, None, dirs)
+    try:
+        out = updates.fetch(path, result, args.endpoint, None, dirs)
+    except InUse as e:
+        print(f"the update cannot run now: {e}")
+        return 1
+    except Exception as e:
+        print(f"the update failed, the model stays as it was: {type(e).__name__}: {e}")
+        return 1
     print(f"fetched {len(out['fetched'])} files; {len(out['removed'])} old files left the cache")
     if out["kept"]:
         print(f"the old revision stays: {out['kept']}")
@@ -464,8 +492,9 @@ def main(argv: list[str] | None = None) -> int:
     upd.add_argument("model", help="a snapshot folder of the Hugging Face cache, a model ID in it, or a GGUF folder "
                      "that the panel made")
     upd.add_argument("--fetch", action="store_true",
-                     help="download the changed files; the old files leave the cache (stop an engine that serves the "
-                          "model first). The panel's saved start settings follow a model to its new folder")
+                     help="download the changed files; the old files leave the cache. It refuses a model that an "
+                          "engine uses, and engines refuse the model while it runs. The panel's saved start settings "
+                          "follow a model to its new folder")
     upd.add_argument("--endpoint", help="the Hub or a mirror (default: HF_ENDPOINT, else the public Hub)")
     upd.add_argument("--home", help="the panel's folder, for its settings and its model folders (default: as panel)")
     upd.set_defaults(fn=cmd_update_model)

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from seventy.panel import updates
+from seventy.panel import models, updates
 from seventy.panel.models import GGUF_SOURCE
 
 LOCAL = "http://127.0.0.1:8270"
@@ -29,10 +29,13 @@ def digest(data: bytes) -> str:
 
 
 class Hub:
-    """A stand-in Hub: {repo: {revision: {path: bytes}}}, the newest revision of each repository, and every call."""
+    """A stand-in Hub: {repo: {revision: {path: bytes}}}, the newest revision of each repository, and every call.
+    fail: file names whose download raises OSError; serve: {file name: bytes} that a download gives instead of the
+    listed file (a source that gives a wrong file); lost: revisions whose file list the Hub no longer gives."""
 
     def __init__(self, repos: dict, main: dict):
         self.repos, self.main, self.calls = repos, main, []
+        self.fail, self.serve, self.lost = set(), {}, set()
 
     def files(self, repo, revision=None):
         return self.repos[repo][revision or self.main[repo]]
@@ -55,14 +58,21 @@ def stand_in(monkeypatch, hub: Hub, cache: Path) -> None:
 
         def model_info(self, repo, revision=None, files_metadata=False):
             hub.calls.append(("model_info", repo, revision, self.endpoint))
+            if revision in hub.lost:
+                raise OSError(f"404: revision {revision} not found")
             files = hub.files(repo, revision)
             return type("I", (), {"sha": revision or hub.main[repo],
                                   "siblings": [Sibling(n, d) for n, d in sorted(files.items())]})()
 
-    def download(repo, filename, revision=None, endpoint=None, token=None):
+    def download(repo, filename, revision=None, endpoint=None, token=None, cache_dir=None):
         hub.calls.append(("download", repo, filename, revision, endpoint))
-        data = hub.files(repo, revision)[filename]
-        root = cache / ("models--" + repo.replace("/", "--"))
+        hub.seen = [*getattr(hub, "seen", []), sorted(str(x.relative_to(cache)) for x in cache.glob("*/snapshots/*"))]
+        if getattr(hub, "during", None):
+            hub.during(filename)
+        if filename in hub.fail:
+            raise OSError(f"the connection broke while {filename} downloaded")
+        data = hub.serve.get(filename, hub.files(repo, revision)[filename])
+        root = Path(cache_dir or cache) / ("models--" + repo.replace("/", "--"))
         blob = root / "blobs" / digest(data)
         blob.parent.mkdir(parents=True, exist_ok=True)
         blob.write_bytes(data)
@@ -165,8 +175,10 @@ def test_a_part_of_a_repository_gets_no_added_files(cache, monkeypatch):
     assert not r["whole"] and r["added"] == [] and [f["file"] for f in r["changed"]] == ["model-2.safetensors"]
 
 
-def test_a_file_that_the_newest_revision_does_not_have_is_gone(cache, monkeypatch):
-    """A file of the snapshot that the newest revision deleted is "gone": not fetched, not in the new snapshot."""
+def test_a_file_that_the_newest_revision_does_not_have_is_gone_and_kept(cache, monkeypatch):
+    """A file of the snapshot that the newest revision deleted is "gone": not fetched, and kept, as the check, the
+    panel and the command say: the new snapshot holds it with its old blob, which stays in the cache when the old
+    revision goes."""
     snap = put(cache, REPO, OLD, OLD_FILES)
     newest = {k: v for k, v in NEW_FILES.items() if k != "model-1.safetensors"}
     hub = Hub({REPO: {OLD: OLD_FILES, NEW: newest}}, {REPO: NEW})
@@ -174,7 +186,140 @@ def test_a_file_that_the_newest_revision_does_not_have_is_gone(cache, monkeypatc
     result = updates.check(snap)
     assert result["repos"][0]["gone"] == ["model-1.safetensors"]
     out = updates.fetch(snap, result, cache=cache)
-    assert not (Path(out["path"]) / "model-1.safetensors").exists()
+    assert "model-1.safetensors" not in [c[2] for c in hub.calls if c[0] == "download"]
+    assert (Path(out["path"]) / "model-1.safetensors").read_bytes() == OLD_FILES["model-1.safetensors"]
+    assert not snap.exists()
+
+
+def resharded(cache):
+    """A whole snapshot of one weight file at OLD; the newest revision NEW splits it into two shards with an
+    index: the file is gone, the index and the shards are added."""
+    one = {"config.json": CONFIG, "model.safetensors": b"w" * 40}
+    index = json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors",
+                                       "b": "model-00002-of-00002.safetensors"}}).encode()
+    two = {"config.json": CONFIG, "model.safetensors.index.json": index,
+           "model-00001-of-00002.safetensors": b"w" * 20, "model-00002-of-00002.safetensors": b"W" * 20}
+    return put(cache, REPO, OLD, one), one, two
+
+
+def test_without_the_old_file_list_the_files_of_the_folder_and_the_new_list_count(cache, monkeypatch):
+    """The download source no longer gives the file list of the snapshot's revision (a force push removed it): the
+    files of the folder stand for that list, so the shards of a new layout are added and fetched, the check says
+    so, and the gone single file stays. The folder that results lacks no file."""
+    snap, one, two = resharded(cache)
+    hub = Hub({REPO: {OLD: one, NEW: two}}, {REPO: NEW})
+    hub.lost.add(OLD)
+    stand_in(monkeypatch, hub, cache)
+    result = updates.check(snap)
+    r = result["repos"][0]
+    assert r["whole"] and "does not give the file list of revision" in r["note"]
+    assert [f["file"] for f in r["added"]] == sorted(n for n in two if n != "config.json")
+    assert r["gone"] == ["model.safetensors"] and result["state"] == "update"
+    out = updates.fetch(snap, result, cache=cache)
+    new = Path(out["path"])
+    assert {n: (new / n).read_bytes() for n in two} == two
+    assert (new / "model.safetensors").read_bytes() == one["model.safetensors"]
+    assert models.incomplete_files(new) == []
+
+
+def test_an_update_fetches_the_files_that_the_new_index_names(cache, monkeypatch):
+    """A snapshot of chosen files (so no added files): when the newest revision's changed index names a shard that
+    the folder does not have, the update fetches it before the new snapshot shows, so that it never makes a folder
+    that lacks files."""
+    index = lambda *names: json.dumps({"weight_map": {n[0]: n for n in names}}).encode()
+    old = {"config.json": CONFIG, "model.safetensors.index.json": index("a.safetensors", "b.safetensors"),
+           "a.safetensors": b"a" * 20, "b.safetensors": b"b" * 20}
+    new = {**old, "model.safetensors.index.json": index("a.safetensors", "b.safetensors", "c.safetensors"),
+           "c.safetensors": b"c" * 20, "README.md": b"card"}
+    snap = put(cache, REPO, OLD, old)
+    hub = Hub({REPO: {OLD: {**old, "README.md": b"old card"}, NEW: new}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    result = updates.check(snap)
+    r = result["repos"][0]
+    assert not r["whole"] and r["added"] == [] and [f["file"] for f in r["changed"]] == ["model.safetensors.index.json"]
+    out = updates.fetch(snap, result, cache=cache)
+    folder = Path(out["path"])
+    assert (folder / "c.safetensors").read_bytes() == b"c" * 20
+    assert sorted(out["fetched"]) == ["c.safetensors", "model.safetensors.index.json"]
+    assert models.incomplete_files(folder) == []
+
+
+def test_a_failed_update_leaves_the_old_snapshot_listed_and_can_run_again(cache, monkeypatch, capsys):
+    """A download that fails after the first file: no snapshot of the new revision shows at any time (each file
+    goes to the staging folder), refs/main and the old snapshot stay, the staging folder goes, the Models page and
+    `seventy update-model` still find the old snapshot, and the same update then runs."""
+    from seventy.__main__ import main
+
+    files = {**OLD_FILES, "model-3.safetensors": b"three" * 4}
+    snap = put(cache, REPO, OLD, files)
+    newest = {**files, "model-2.safetensors": b"TWO" * 10, "model-3.safetensors": b"THREE" * 4, "README.md": b"x"}
+    hub = Hub({REPO: {OLD: files, NEW: newest}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    root = cache / "models--owner--model"
+    result = updates.check(snap)
+    hub.fail.add("model-3.safetensors")
+    with pytest.raises(OSError):
+        updates.fetch(snap, result, cache=cache)
+    assert sorted(x.name for x in (root / "snapshots").iterdir()) == [OLD]
+    assert all(seen == [f"models--owner--model/snapshots/{OLD}"] for seen in hub.seen)
+    assert (root / "refs" / "main").read_text() == OLD and not (root / updates.STAGING).exists()
+    assert {n: (snap / n).read_bytes() for n in files} == files
+    assert models.cache_snapshot(root) == snap
+    assert main(["update-model", REPO]) == 0
+    assert str(snap) in capsys.readouterr().out and updates.check(snap)["state"] == "update"
+    hub.fail.clear()
+    out = updates.fetch(snap, updates.check(snap), cache=cache)
+    new = Path(out["path"])
+    assert new == root / "snapshots" / NEW and {n: (new / n).read_bytes() for n in newest} == newest
+
+
+def test_an_update_checks_each_file_before_the_folder_changes(cache, monkeypatch):
+    """A download source that gives another file than the one it lists (a stale mirror): the hash check refuses
+    it, and nothing of the new revision shows."""
+    snap = put(cache, REPO, OLD, OLD_FILES)
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: NEW_FILES}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    result = updates.check(snap)
+    hub.serve["model-2.safetensors"] = b"stale" * 6
+    with pytest.raises(ValueError, match="hash"):
+        updates.fetch(snap, result, cache=cache)
+    root = cache / "models--owner--model"
+    assert sorted(x.name for x in (root / "snapshots").iterdir()) == [OLD]
+    assert not (root / updates.STAGING).exists()
+
+
+def test_a_folder_that_an_interrupted_download_left_is_incomplete_and_hides_nothing(cache, monkeypatch, capsys):
+    """A newer snapshot folder that lacks shards (an interrupted download of the newest revision): the Models page
+    and `seventy update-model OWNER/NAME` take the older whole snapshot; a check of the partial folder says
+    "incomplete" (never "up to date") and an update of it refuses. The update of the whole one replaces the partial
+    folder in one step."""
+    from seventy.__main__ import main
+
+    files = {**OLD_FILES, "model-00001-of-00002.safetensors": b"s1" * 5, "model-00002-of-00002.safetensors": b"s2" * 5}
+    snap = put(cache, REPO, OLD, files)
+    newest = {**files, "model-00002-of-00002.safetensors": b"S2" * 5}
+    part = put(cache, REPO, NEW, {"README.md": b"x", "config.json": CONFIG,
+                                  "model-00002-of-00002.safetensors": newest["model-00002-of-00002.safetensors"]},
+               main=False)
+    os.utime(part, (time.time() + 60, time.time() + 60))
+    hub = Hub({REPO: {OLD: files, NEW: {**newest, "README.md": b"x"}}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    root = cache / "models--owner--model"
+    assert models.cache_snapshot(root) == snap
+    assert models.incomplete_files(part) == ["model-00001-of-00002.safetensors"]
+    check = updates.check(part)
+    assert check["state"] == "incomplete" and check["missing"] == ["model-00001-of-00002.safetensors"]
+    with pytest.raises(ValueError, match="lacks files"):
+        updates.fetch(part, check, cache=cache)
+    assert main(["update-model", str(part)]) == 1
+    assert "incomplete" in capsys.readouterr().out
+    assert main(["update-model", REPO]) == 0
+    text = capsys.readouterr().out
+    assert str(snap) in text and "up to date" not in text
+    out = updates.fetch(snap, updates.check(snap), cache=cache)
+    new = Path(out["path"])
+    assert new == part and models.incomplete_files(new) == [] and (new / "README.md").read_bytes() == b"x"
+    assert {n: (new / n).read_bytes() for n in newest} == newest
 
 
 def gguf_folder(tmp_path: Path, cache: Path, name: str, links: dict) -> Path:
@@ -322,3 +467,91 @@ def test_the_update_model_command_checks_and_fetches(cache, tmp_path, monkeypatc
     assert main(["update-model", REPO, "--home", str(home)]) == 0
     assert "up to date" in capsys.readouterr().out
     assert main(["update-model", str(tmp_path), "--home", str(home)]) == 1
+
+
+def test_an_update_refuses_a_model_that_an_engine_uses(cache, tmp_path, monkeypatch, capsys):
+    """The in-use guard: while an engine holds the model (seventy engine holds it for its life), the update of
+    `seventy update-model --fetch` refuses it before a file changes, and runs once the engine has stopped."""
+    from seventy import inuse
+    from seventy.__main__ import main
+
+    snap = put(cache, REPO, OLD, OLD_FILES)
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: NEW_FILES}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    home = tmp_path / "home"
+    home.mkdir()
+    held = inuse.hold_engine([str(snap)])
+    try:
+        assert inuse.update_refusal([REPO]) == f"an engine uses files of {REPO}; stop the engine first"
+        assert main(["update-model", str(snap), "--fetch", "--home", str(home)]) == 1
+        assert "an engine uses files of owner/model" in capsys.readouterr().out
+        with pytest.raises(inuse.InUse):
+            updates.fetch(snap, updates.check(snap), cache=cache)
+        assert not [c for c in hub.calls if c[0] == "download"]
+        assert sorted(x.name for x in (cache / "models--owner--model" / "snapshots").iterdir()) == [OLD]
+    finally:
+        inuse.release(held)
+    assert main(["update-model", str(snap), "--fetch", "--home", str(home)]) == 0
+    assert not snap.exists()
+
+
+def test_an_engine_and_the_start_page_refuse_a_model_while_its_update_runs(cache, tmp_path, monkeypatch, capsys):
+    """While an update downloads: Start and Restart of the panel refuse the model (409), seventy engine refuses it,
+    and an engine that the panel starts with it anyway (an automatic start) makes the update fail before the folder
+    changes; the old snapshot stays."""
+    import threading
+
+    from fastapi.testclient import TestClient
+    from test_panel_families import fake_inventory
+
+    import seventy.__main__ as cli
+    from seventy import inuse
+    from seventy.panel import app as panel
+    from seventy.panel import hardware
+    from seventy.panel.supervisor import Settings
+
+    snap = put(cache, REPO, OLD, OLD_FILES)
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: NEW_FILES}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
+    gate, inside = threading.Event(), threading.Event()
+
+    def during(name):
+        if not inside.is_set():
+            inside.set()
+            gate.wait(20)
+
+    hub.during = during
+    app = panel.create_app("127.0.0.1", tmp_path / "home")
+    sup = app.state.supervisor
+    started = []
+    monkeypatch.setattr(sup, "start", lambda s: started.append(s))
+    with TestClient(app, base_url=LOCAL) as c:
+        assert [m["path"] for m in c.get("/api/models").json()] == [str(snap)]
+        r = c.post("/api/models/update", json={"path": str(snap)}).json()
+        assert r["state"] == "started" and inside.wait(20)
+        start = c.post("/api/start", json={"model": str(snap), "gpus": [0]})
+        assert start.status_code == 409 and "an update of owner/model runs" in start.json()["detail"]
+        sup.settings = Settings(model=str(snap), gpus=[0])
+        restart = c.post("/api/restart")
+        assert restart.status_code == 409 and "update" in restart.json()["detail"] and started == []
+        assert inuse.update_runs([str(snap)]) == "an update of owner/model runs; start the engine after it ends"
+        with pytest.raises(inuse.InUse):
+            inuse.hold_engine([str(snap)])
+        capsys.readouterr()
+        assert cli.main(["engine", "--model", str(snap)]) == 1
+        assert "seventy: an update of owner/model runs" in capsys.readouterr().err
+        sup.status.state = "starting"
+        gate.set()
+        for _ in range(200):
+            d = next(x for x in c.get("/api/downloads").json() if x["id"] == r["download"]["id"])
+            if d["state"] in ("done", "failed"):
+                break
+            time.sleep(0.05)
+        assert d["state"] == "failed" and "the engine that runs now uses this model" in d["error"], d
+        assert sorted(x.name for x in (cache / "models--owner--model" / "snapshots").iterdir()) == [OLD]
+        assert (cache / "models--owner--model" / "refs" / "main").read_text() == OLD
+        sup.status.state = "cold"
+    assert inuse.update_runs([str(snap)]) is None

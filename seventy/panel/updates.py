@@ -16,27 +16,47 @@ its files: one model_info call for each repository, and one more for the revisio
 the snapshot holds every file of that revision. It reads no model file. Each file of the folder is "same" (the same
 hash), "changed" (another hash) or "gone" (not in the newest revision). A file is "added" when the newest revision
 has it, the snapshot's revision did not, and the snapshot holds every file of its revision (a download of the whole
-repository); a GGUF folder holds one variant, so it gets no added files.
+repository); a GGUF folder holds one variant, so it gets no added files. When the download source does not give the
+file list of the snapshot's revision (a revision that a force push removed, a mirror without revision lookups), the
+files of the folder stand for that list, so every file of the newest revision that the folder lacks is added; the
+check then says so in the repository's note. A folder that lacks files that it names (models.incomplete_files: an
+interrupted download) is "incomplete", never "current", and gets no update.
 
-fetch downloads the changed and added files and nothing else:
+fetch downloads the changed and added files and nothing else, into the staging folder of each repository
+(models--OWNER--NAME/STAGING, beside blobs and snapshots, so that a rename moves its files). It checks the size and
+the hash of each file against the check. Only when every file of every repository passes does the folder change:
 
-- a snapshot: the newest revision becomes a snapshot of the cache whose other files are links to the blobs that the
-  cache already has. The old revision then leaves the cache with the blobs that only it uses (huggingface_hub's
-  delete strategy), unless a model folder of the Models page links to one of these blobs: then the old revision
-  stays;
-- a panel GGUF folder: each link of a changed file points to the new file. An old blob that no model folder of the
-  Models page links to and that no snapshot that the Models page lists (models.is_checkpoint) uses leaves the
-  cache, with the entries of old revisions that point to it.
+- a snapshot: the new snapshot folder is made in the staging folder (links to the blobs that the cache has and to
+  the new blobs; a gone file keeps its old blob) and must lack no file (models.incomplete_files: a file that its new
+  index names and the folder does not have is fetched too, from the newest revision). One rename then makes it the
+  snapshot of the newest revision (snapshots/REVISION). The old revision then leaves the cache with the blobs that
+  only it uses (huggingface_hub's delete strategy), unless a model folder of the Models page links to one of these
+  blobs: then the old revision stays;
+- a panel GGUF folder: each link of a changed file points to the new file (each link changes in one step). An old
+  blob that no model folder of the Models page links to and that no snapshot that the Models page lists
+  (models.is_checkpoint) uses leaves the cache, with the entries of old revisions that point to it.
 
-A gone file stays as it is.
+A failed fetch removes the staging folder and changes nothing else: the old folder stays on the Models page, and the
+update can run again. A gone file stays as it is.
+
+fetch holds the in-use guard (seventy.inuse.hold_update) of the repositories that it changes from its start to its
+end: it refuses a model that an engine uses, and an engine refuses the model while the update runs.
 """
 
 from __future__ import annotations
 
+import ctypes
+import errno
+import hashlib
 import os
 from pathlib import Path
 
-from .models import GGUF_SOURCE, gguf_source, hub_cache, is_checkpoint
+from .. import inuse
+from .models import GGUF_SOURCE, gguf_source, hub_cache, hub_error, incomplete_files, is_checkpoint
+
+STAGING = ".seventy-update"
+"""The folder of a cache repository where an update downloads its files and makes its new snapshot folder; it exists
+only while an update of the repository runs."""
 
 
 class NoSource(ValueError):
@@ -147,18 +167,26 @@ def _hub_files(info) -> dict[str, tuple[str | None, int]]:
     return out
 
 
+def _item(name: str, hub: dict) -> dict:
+    """A file to fetch: {"file", "bytes", "hash"} from the newest revision's file metadata hub (_hub_files)."""
+    return {"file": name, "bytes": hub[name][1], "hash": hub[name][0]}
+
+
 def check(path: str | Path, endpoint: str | None = None, token: str | None = None,
           cache: Path | None = None) -> dict:
     """Compare a model folder with the newest revision of its repositories (see the module text). Raises NoSource
-    when the panel does not know the folder's source. Returns {"path", "kind", "state": "current" or "update",
-    "repos": [{"repo", "local": [revisions], "hub": revision, "whole", "same", "changed": [{"file", "bytes"}],
-    "added": [...], "gone": [file names]}], "files": changed and added files, "bytes": their bytes, "unknown"}."""
+    when the panel does not know the folder's source. Returns {"path", "kind", "state": "current", "update" or
+    "incomplete", "repos": [{"repo", "local": [revisions], "hub": revision, "whole", "same", "changed": [{"file",
+    "bytes", "hash"}], "added": [...], "gone": [file names], "note": why the files of the folder stand for the file
+    list of its revision, or None}], "files": changed and added files, "bytes": their bytes, "missing": the files
+    that the folder names and does not have, "unknown"}."""
     from huggingface_hub import HfApi
 
     src = source(path, cache)
     if src is None or not src["repos"]:
         raise NoSource("the panel does not know the Hub repository of this folder: it checks folders of the Hugging "
                        "Face cache and GGUF folders that it made")
+    missing = incomplete_files(Path(path))
     api = HfApi(endpoint=endpoint or None, token=token or None)
     out = []
     for repo, local in src["repos"].items():
@@ -170,33 +198,65 @@ def check(path: str | Path, endpoint: str | None = None, token: str | None = Non
             if name not in hub:
                 gone.append(name)
             elif hub[name][0] != blob:
-                changed.append({"file": name, "bytes": hub[name][1]})
+                changed.append(_item(name, hub))
             else:
                 same += 1
-        whole = False
-        added = []
+        whole, added, note = False, [], None
         if src["kind"] == "snapshot" and sha not in local["revisions"]:
+            rev = local["revisions"][0]
             try:
-                old = {s.rfilename for s in api.model_info(repo, revision=local["revisions"][0]).siblings or []}
-            except Exception:
-                old = None
-            whole = old is not None and old == set(local["files"])
+                old = {s.rfilename for s in api.model_info(repo, revision=rev).siblings or []}
+            except Exception as e:
+                old = set(local["files"])
+                note = (f"the download source does not give the file list of revision {rev[:7]} ({hub_error(e)}), so "
+                        f"the files of this folder stand for it: every file of the newest revision that the folder "
+                        f"does not have is added")
+            whole = old == set(local["files"])
             if whole:
-                added = [{"file": n, "bytes": hub[n][1]} for n in sorted(hub) if n not in old]
+                added = [_item(n, hub) for n in sorted(hub) if n not in old]
         out.append({"repo": repo, "local": list(local["revisions"]), "hub": sha, "whole": whole, "same": same,
-                    "changed": changed, "added": added, "gone": gone})
+                    "changed": changed, "added": added, "gone": gone, "note": note})
     files = sum(len(r["changed"]) + len(r["added"]) for r in out)
-    return {"path": str(path), "kind": src["kind"], "state": "update" if files else "current", "repos": out,
-            "files": files, "bytes": sum(f["bytes"] for r in out for f in r["changed"] + r["added"]),
+    state = "incomplete" if missing else "update" if files else "current"
+    return {"path": str(path), "kind": src["kind"], "state": state, "repos": out, "files": files,
+            "bytes": sum(f["bytes"] for r in out for f in r["changed"] + r["added"]), "missing": missing,
             "unknown": src["unknown"]}
 
 
-def _link(pointer: Path, blob: Path) -> None:
-    """A relative link from a snapshot entry to its blob, as huggingface_hub makes it."""
+def file_hash(path: Path, like: str) -> str:
+    """The hash of a file in the form of the hash like: the sha256 (64 hex digits: a file in Git LFS) or the Git
+    blob id (40 hex digits: the sha1 of "blob SIZE\\0" and the content)."""
+    if len(like) == 40:
+        h = hashlib.sha1(b"blob %d\0" % path.stat().st_size)
+    else:
+        h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 24), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify(got: Path, f: dict, repo: str) -> None:
+    """Raise ValueError unless the downloaded file got has the size and the hash of f (an item of the check)."""
+    if not f.get("hash"):
+        raise ValueError(f"the download source gives no hash of {repo}/{f['file']}, so the update cannot check it")
+    size = got.stat().st_size
+    if f.get("bytes") and size != f["bytes"]:
+        raise ValueError(f"{repo}/{f['file']}: the download has {size} bytes, the download source lists {f['bytes']}")
+    if file_hash(got, f["hash"]) != f["hash"]:
+        raise ValueError(f"{repo}/{f['file']}: the hash of the download is not the hash that the download source "
+                         f"lists ({f['hash'][:12]})")
+
+
+def _link(pointer: Path, blob: Path, relative: bool = True) -> None:
+    """A link from pointer to blob (relative, as huggingface_hub makes snapshot entries, or absolute, as the panel
+    makes the links of a GGUF folder). An existing pointer changes in one step (a rename over it)."""
     pointer.parent.mkdir(parents=True, exist_ok=True)
-    if pointer.is_symlink() or pointer.exists():
-        pointer.unlink()
-    pointer.symlink_to(os.path.relpath(blob, pointer.parent))
+    tmp = pointer.with_name(f".{pointer.name}.{os.getpid()}.new")
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    tmp.symlink_to(os.path.relpath(blob, pointer.parent) if relative else os.path.realpath(blob))
+    os.replace(tmp, pointer)
 
 
 def _folder_links(dirs) -> set[Path]:
@@ -216,52 +276,182 @@ def _folder_links(dirs) -> set[Path]:
     return out
 
 
-def fetch(path: str | Path, result: dict, endpoint: str | None = None, token: str | None = None,
-          link_dirs=(), cache: Path | None = None) -> dict:
-    """Download the changed and added files of result (a check of path) and bring the folder to the new revision
-    (see the module text). link_dirs: the folders whose model folders' links keep old blobs in the cache (the
-    panel's own model folder and the added folders). Returns {"path": the model folder after the update (a new
-    snapshot folder for a snapshot), "fetched": the repository paths, "removed": the old blobs that left the cache,
-    "kept": why the old revision stays, or None}."""
+def stage_dir(cache: Path, repo: str) -> Path:
+    """The staging folder of an update of repository OWNER/NAME (STAGING)."""
+    return _repo_dir(cache, repo) / STAGING
+
+
+def _clear(folder: Path) -> None:
+    """Remove a staging folder (STAGING) of the cache and everything in it."""
+    if folder.name != STAGING or not folder.is_dir() or folder.is_symlink():
+        return
+    for root, dirs, files in os.walk(folder, topdown=False):
+        for name in files:
+            os.unlink(os.path.join(root, name))
+        for name in dirs:
+            d = os.path.join(root, name)
+            os.unlink(d) if os.path.islink(d) else os.rmdir(d)
+    folder.rmdir()
+
+
+def _download(cache: Path, r: dict, items: list[dict], endpoint, token) -> dict[str, Path]:
+    """Download items (of the check r) at the newest revision into the staging folder of r's repository, check each
+    one (_verify) and move it into the cache's blobs as huggingface_hub names it (by its hash). Returns {repository
+    path: blob}. A blob that the cache already has stays as it is."""
     from huggingface_hub import hf_hub_download
 
+    repo, sha = r["repo"], r["hub"]
+    blobs = _repo_dir(cache, repo) / "blobs"
+    got = {}
+    for f in items:
+        staged = Path(os.path.realpath(hf_hub_download(repo, f["file"], revision=sha,
+                                                       cache_dir=stage_dir(cache, repo) / "cache",
+                                                       endpoint=endpoint or None, token=token or None)))
+        _verify(staged, f, repo)
+        blob = blobs / f["hash"]
+        if not blob.is_file():
+            blobs.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, blob)
+        got[f["file"]] = blob
+    return got
+
+
+def _renameat2_exchange(a: Path, b: Path) -> bool:
+    """Swap the folders a and b in one step (Linux renameat2 with RENAME_EXCHANGE); False where the system or the
+    file system does not have it."""
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        return False
+    at_cwd, exchange = -100, 2
+    if fn(at_cwd, os.fsencode(a), at_cwd, os.fsencode(b), exchange) == 0:
+        return True
+    code = ctypes.get_errno()
+    if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        return False
+    raise OSError(code, os.strerror(code), str(b))
+
+
+def _publish(staged: Path, target: Path) -> None:
+    """Make the staged snapshot folder the snapshot folder target in one step: a rename. When target exists (a
+    folder of an interrupted download of that revision), the entries of target that staged does not have move into
+    staged first, the two folders swap in one step (two renames where the system cannot swap), and the old folder
+    goes."""
+    if not target.exists():
+        os.rename(staged, target)
+        return
+    for f in sorted(target.rglob("*")):
+        rel = f.relative_to(target)
+        if (f.is_symlink() or f.is_file()) and not ((staged / rel).is_symlink() or (staged / rel).exists()):
+            if f.is_symlink() and f.exists():
+                _link(staged / rel, Path(os.path.realpath(f)))
+            elif not f.is_symlink():
+                (staged / rel).parent.mkdir(parents=True, exist_ok=True)
+                os.rename(f, staged / rel)
+    if not _renameat2_exchange(staged, target):
+        aside = staged.with_name(staged.name + ".old")
+        os.rename(target, aside)
+        os.rename(staged, target)
+        staged = aside
+    for root, dirs, files in os.walk(staged, topdown=False):
+        for name in files:
+            os.unlink(os.path.join(root, name))
+        for name in dirs:
+            d = os.path.join(root, name)
+            os.unlink(d) if os.path.islink(d) else os.rmdir(d)
+    staged.rmdir()
+
+
+def _snapshot(cache: Path, r: dict, local: dict, got: dict, endpoint, token) -> Path:
+    """Make the new snapshot folder of the check r in the staging folder: the files of the old folder (same and gone
+    files with their blobs) and the fetched files got. A file that the new folder names and does not have
+    (models.incomplete_files) is fetched from the newest revision too; raises ValueError when the newest revision
+    does not have it. Returns the folder."""
+    from huggingface_hub import HfApi
+
+    repo_dir = _repo_dir(cache, r["repo"])
+    staged = stage_dir(cache, r["repo"]) / r["hub"]
+    entries = {name: repo_dir / "blobs" / blob for name, blob in local["files"].items()}
+    entries.update(got)
+    for name, blob in entries.items():
+        _link(staged / name, blob)
+    lacking = incomplete_files(staged)
+    if lacking:
+        hub = _hub_files(HfApi(endpoint=endpoint or None, token=token or None).model_info(
+            r["repo"], revision=r["hub"], files_metadata=True))
+        absent = [n for n in lacking if n not in hub]
+        if absent:
+            raise ValueError(f"the new revision {r['hub'][:7]} of {r['repo']} names files that it does not have: "
+                             f"{', '.join(absent[:5])}")
+        for name, blob in _download(cache, r, [_item(n, hub) for n in lacking], endpoint, token).items():
+            _link(staged / name, blob)
+            got[name] = blob
+        lacking = incomplete_files(staged)
+        if lacking:
+            raise ValueError(f"the new snapshot of {r['repo']} lacks {', '.join(lacking[:5])}")
+    return staged
+
+
+def fetch(path: str | Path, result: dict, endpoint: str | None = None, token: str | None = None,
+          link_dirs=(), cache: Path | None = None, blocked=None) -> dict:
+    """Download the changed and added files of result (a check of path) and bring the folder to the new revision
+    (see the module text). link_dirs: the folders whose model folders' links keep old blobs in the cache (the
+    panel's own model folder and the added folders). blocked: a function that gives why the folder must not change
+    now (the panel's engine that starts), or None; it runs once the guard is held and again before the folder
+    changes. Raises inuse.InUse when the guard refuses. Returns {"path": the model folder after the update (a new
+    snapshot folder for a snapshot), "fetched": the repository paths, "removed": the old blobs that left the cache,
+    "kept": why the old revision stays, or None}."""
     cache = cache or hub_cache()
     p = Path(path)
+    if result.get("missing"):
+        raise ValueError(f"the folder lacks files that it names ({', '.join(result['missing'][:3])}): download the "
+                         f"model again")
     src = source(p, cache)
     if src is None:
         raise NoSource("the panel does not know the Hub repository of this folder")
+    work = [r for r in result["repos"] if r["changed"] or r["added"]]
+    for r in work:
+        if not r["hub"]:
+            raise ValueError(f"the download source does not give the revision of {r['repo']}")
     fetched, removed, kept = [], [], None
     new_path = p
-    for r in result["repos"]:
-        repo, sha = r["repo"], r["hub"]
-        todo = [f["file"] for f in r["changed"] + r["added"]]
-        if not todo:
-            continue
-        if not sha:
-            raise ValueError(f"the download source does not give the revision of {repo}")
-        repo_dir = _repo_dir(cache, repo)
-        local = src["repos"][repo]
-        got = {}
-        for name in todo:
-            got[name] = Path(os.path.realpath(hf_hub_download(repo, name, revision=sha, endpoint=endpoint or None,
-                                                              token=token or None)))
-            fetched.append(name)
-        if src["kind"] == "snapshot":
-            snap = repo_dir / "snapshots" / sha
-            for name, blob in local["files"].items():
-                if name not in got and name not in r["gone"]:
-                    _link(snap / name, repo_dir / "blobs" / blob)
-            _write_ref(repo_dir, local["revisions"], sha)
-            new_path = snap
-            kept, gone_blobs = _drop_revision(cache, repo_dir, local["revisions"][0], link_dirs)
-            removed += gone_blobs
-        else:
-            old = {name: repo_dir / "blobs" / local["files"][name] for name in got}
-            for name, blob in got.items():
-                for rel in local["links"].get(name, []):
-                    _link(p / rel, blob)
-            _write_ref(repo_dir, local["revisions"], sha)
-            removed += _drop_blobs(cache, repo_dir, set(old.values()) - set(got.values()), link_dirs)
+    with inuse.hold_update([r["repo"] for r in work], cache):
+        why = blocked() if blocked else None
+        if why:
+            raise inuse.InUse(why)
+        try:
+            got, staged = {}, {}
+            for r in work:
+                _clear(stage_dir(cache, r["repo"]))
+                got[r["repo"]] = _download(cache, r, r["changed"] + r["added"], endpoint, token)
+                if src["kind"] == "snapshot":
+                    staged[r["repo"]] = _snapshot(cache, r, src["repos"][r["repo"]], got[r["repo"]], endpoint, token)
+            why = blocked() if blocked else None
+            if why:
+                raise inuse.InUse(why)
+            for r in work:
+                repo, sha = r["repo"], r["hub"]
+                repo_dir = _repo_dir(cache, repo)
+                local = src["repos"][repo]
+                fetched += list(got[repo])
+                if src["kind"] == "snapshot":
+                    new_path = repo_dir / "snapshots" / sha
+                    new_path.parent.mkdir(parents=True, exist_ok=True)
+                    _publish(staged[repo], new_path)
+                    _write_ref(repo_dir, local["revisions"], sha)
+                    kept, gone_blobs = _drop_revision(cache, repo_dir, local["revisions"][0], link_dirs)
+                    removed += gone_blobs
+                else:
+                    old = {repo_dir / "blobs" / local["files"][name] for name in got[repo] if name in local["files"]}
+                    for name, blob in got[repo].items():
+                        _link(repo_dir / "snapshots" / sha / name, blob)
+                        for rel in local["links"].get(name, []):
+                            _link(p / rel, blob, relative=False)
+                    _write_ref(repo_dir, local["revisions"], sha)
+                    removed += _drop_blobs(cache, repo_dir, old - set(got[repo].values()), link_dirs)
+        finally:
+            for r in work:
+                _clear(stage_dir(cache, r["repo"]))
     return {"path": str(new_path), "fetched": fetched, "removed": [str(b) for b in removed], "kept": kept}
 
 

@@ -37,7 +37,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
-from .. import __version__
+from .. import __version__, inuse
 from . import guided, hardware, models, planner, removal, updates
 from .supervisor import Settings, Supervisor
 from .telemetry import Telemetry
@@ -471,6 +471,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         last_scan.clear()
 
     downloads.moved = moved
+    downloads.blocked = lambda path: removal.in_use(path, engine_users())
 
     def listed_model(path: str) -> models.ModelInfo:
         """The model or drafter of the last scan at path; HTTPException 404 for another path."""
@@ -480,8 +481,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return found
 
     def update_blocked(path: str, result: dict | None = None) -> str | None:
-        """Why an update of the model at path cannot run now: the engine that runs uses it, or a download of one
-        of its repositories runs."""
+        """Why an update of the model at path cannot run now: the engine that runs uses it, a download of one of its
+        repositories runs, or the in-use guard refuses (inuse.update_refusal: an engine of another process uses
+        files of a repository that the update changes, or another update of it runs)."""
         why = removal.in_use(path, engine_users())
         if why:
             return why
@@ -490,7 +492,18 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             mine = (d.get("update") or {}).get("path") == path
             if d["state"] in ("queued", "running") and (d["repo"] in repos or mine):
                 return f"a download of {d['repo']} runs"
-        return None
+        return inuse.update_refusal([r["repo"] for r in (result or {}).get("repos", []) if r["changed"] or r["added"]])
+
+    def start_blocked(s: Settings) -> str | None:
+        """Why the engine cannot start with the settings s now: an update of its model, drafter or loop adapter
+        waits in the queue or runs (in this panel, or in another process: inuse.update_runs)."""
+        paths = [s.model, s.draft_model, s.loop_adapter]
+        for d in downloads.list():
+            u = d.get("update")
+            if u and d["state"] in ("queued", "running") and removal.in_use(u["path"], [(x, "same") for x in paths]):
+                return (f"an update of {d['repo']} {'waits in the queue' if d['state'] == 'queued' else 'runs'}; "
+                        f"start the engine after it ends")
+        return inuse.update_runs(paths)
 
     async def update_check(body: dict) -> dict:
         """updates.check of body["path"] through the download source; HTTPException for a folder of no known
@@ -518,6 +531,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         result = await update_check(body)
         if result["state"] == "current":
             return {"state": "current", "check": result}
+        if result["state"] == "incomplete":
+            raise HTTPException(409, f"the folder lacks files that it names ({', '.join(result['missing'][:3])}); "
+                                     f"download the model again")
         if result["blocked"]:
             raise HTTPException(409, result["blocked"])
         endpoint, hf_token = hub_access(body)
@@ -699,6 +715,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.post("/api/start")
     async def start(body: dict):
         s = settings_from(body)
+        why = await asyncio.to_thread(start_blocked, s)
+        if why:
+            raise HTTPException(409, why)
         inv = await asyncio.to_thread(machine)
         for _ in range(1200):
             if not probes.running:
@@ -726,6 +745,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         s = sup.settings or sup.last_good()
         if s is None:
             raise HTTPException(400, "nothing to restart")
+        why = await asyncio.to_thread(start_blocked, s)
+        if why:
+            raise HTTPException(409, why)
         await asyncio.to_thread(sup.stop)
         await asyncio.to_thread(sup.start, s)
         return {"ok": True}

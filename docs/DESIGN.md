@@ -241,14 +241,23 @@ engine is stopped.
     of each file is the name of its blob (sha256 for Git LFS files, else the Git blob id): the check reads no model
     file. One `model_info(files_metadata=True)` per repository gives the newest revision and its hashes; a second
     call at the snapshot's revision tells whether the snapshot holds every file of it (then files that the new
-    revision adds are fetched too). The update downloads the changed and added files with `hf_hub_download` at the
-    checked revision. A snapshot becomes a snapshot of the new revision whose other entries link to the blobs that
-    the cache has (no request for them); `refs/main` moves; the old revision leaves through `delete_revisions` unless
-    a model folder of the page links to a blob that it would delete. A GGUF folder points its changed links to the
-    new blobs; an old blob that no listed folder links to and no listed snapshot uses goes with its snapshot
-    entries. The saved start settings and `last_good.json` follow a model to its new snapshot folder
-    (`app.move_saved_model`). Refused while the running engine uses the model or a download of its repository runs.
-    The update runs as a download (`Downloads.start_update`), so the page shows its progress.
+    revision adds are fetched too; when the source does not give the old file list, the folder's files stand for
+    it). The update downloads the changed and added files with `hf_hub_download` at the checked revision into the
+    repository's staging folder (`models--OWNER--NAME/.seventy-update`) and checks the size and hash of each file.
+    Only then: a snapshot's new folder is made in the staging folder (the other entries link to the blobs that the
+    cache has, gone files keep their blobs, files that the new index names are fetched too) and one rename makes it
+    `snapshots/REVISION`; `refs/main` moves; the old revision leaves through `delete_revisions` unless a model folder
+    of the page links to a blob that it would delete. A GGUF folder points its changed links to the new blobs; an
+    old blob that no listed folder links to and no listed snapshot uses goes with its snapshot entries. A failure
+    removes the staging folder and changes nothing else. The page lists the newest snapshot that lacks no file
+    (`models.cache_snapshot`); a folder that lacks files is "incomplete" and gets no update. The saved start settings,
+    `last_good.json` and the last start's settings follow a model to its new snapshot folder
+    (`app.move_saved_model`). The in-use guard (`seventy/inuse.py`: flock locks in the cache's `.locks` folder) is
+    one for Start, Update, a queued update, `seventy update-model --fetch` and `seventy engine`: an engine holds a
+    shared lock on the repositories of its model, drafter and loop adapter for its life; an update holds an
+    exclusive one on the repositories that it changes from its start to its end. Update is also refused while a
+    download of its repository runs. The update runs as a download (`Downloads.start_update`), so the page shows its
+    progress.
 - Hub requests: the panel makes no request to the Hub (or to the download endpoint) on its own. Page loads,
   Recommended, Installed, plans and Guided use local data only. Check, Search, Download, Check for updates and Update
   are the only Hub requests; at most 2 run at a time (`HUB_REQUESTS`).

@@ -322,7 +322,8 @@ function updateTitle(r) {
   for (const x of r.repos) {
     const fetch = [...x.changed.map((f) => `${f.file} (${fmt.gb(f.bytes)}, changed)`), ...x.added.map((f) => `${f.file} (${fmt.gb(f.bytes)}, new)`)];
     lines.push(`${x.repo}: Hub revision ${shortRev(x.hub)}, this machine ${x.local.map(shortRev).join(", ")}; ${x.same} file${x.same === 1 ? "" : "s"} the same`
-      + (fetch.length ? `; to fetch: ${fetch.join(", ")}` : "") + (x.gone.length ? `; no longer on the Hub (kept): ${x.gone.join(", ")}` : ""));
+      + (fetch.length ? `; to fetch: ${fetch.join(", ")}` : "") + (x.gone.length ? `; no longer on the Hub (kept): ${x.gone.join(", ")}` : "")
+      + (x.note ? `; ${x.note}` : ""));
   }
   return lines.join(". ") + ".";
 }
@@ -343,6 +344,10 @@ function updateControl(m) {
   }
   if (u.busy) return el("button", { ...base, disabled: true }, "Checking…");
   if (u.error) return el("button", { ...base, title: `The check failed: ${sentence(u.error)} Click to check again.`, onclick: check }, "Check again");
+  if (u.result && u.result.state === "incomplete") {
+    const miss = u.result.missing;
+    return el("button", { ...base, disabled: true, title: `The folder lacks ${miss.length} file${miss.length === 1 ? "" : "s"} that it names (for example ${miss[0]}), so it gets no update. Download the model again.` }, "Incomplete");
+  }
   if (u.result && u.result.state === "update") {
     const r = u.result;
     const why = r.blocked ? ` The update cannot start now: ${r.blocked}.` : " Click to fetch these files.";
