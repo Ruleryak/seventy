@@ -38,6 +38,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from .. import __version__
+from ..hub import default_home
 from . import guided, hardware, models, planner, removal, store
 from .supervisor import Settings, Supervisor
 from .telemetry import Telemetry
@@ -143,13 +144,6 @@ def normal_address(address: str) -> str:
     example 198.51.100.7:8080), which the Settings page then refused at every save; such an address gets http://."""
     a = str(address or "").strip()
     return a if not a or "://" in a else "http://" + a
-
-
-def default_home() -> Path:
-    if os.environ.get("SEVENTY_HOME"):
-        return Path(os.environ["SEVENTY_HOME"])
-    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(state) / "seventy"
 
 
 class Prefs:

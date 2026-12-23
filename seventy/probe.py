@@ -241,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     from .hub import resolve
 
-    print(json.dumps(probe(resolve(a.model), a.tp, not a.no_vision, a.mtp)))
+    print(json.dumps(probe(resolve(a.model, draft_mtp=a.mtp, vision=not a.no_vision), a.tp, not a.no_vision, a.mtp)))
     return 0
 
 

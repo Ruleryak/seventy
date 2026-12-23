@@ -454,8 +454,9 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     path = Path(path)
     raw = families.folder_config(path)
     if raw is None:
-        hint = (" (a GGUF folder also needs the base model's config.json and tokenizer.json)"
-                if is_gguf_folder(path) else "")
+        hint = (" (a GGUF folder also needs the base model's config.json and tokenizer.json: --model "
+                "OWNER/NAME:VARIANT, or Download on the panel's Models page, makes the folder of a GGUF model on the "
+                "Hugging Face Hub with them)" if is_gguf_folder(path) else "")
         raise UnsupportedModel([f"no config.json in {path}{hint}"])
     if is_gguf_folder(path):
         from .gguf import config_overrides, model_architecture, vision_file
