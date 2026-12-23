@@ -33,8 +33,13 @@ class _Prompts:
         return "x"
 
 
-def _stub(sweep, monkeypatch, info: dict, apart: set):
-    """apart: the context lengths at which the streams of a run start one after another (no common window)."""
+def _stub(sweep, monkeypatch, info: dict, apart: set, apart_runs: set = frozenset(), first: float = 0.1,
+          sent: list | None = None):
+    """apart: the context lengths at which the streams of a run start one after another (no common window);
+    apart_runs: the runs (0 = the first) in which they do so at every context length. first: the time to the first
+    token of the first request that the server gets (later ones: 0.1 s). sent: a list for (stream, context, max
+    tokens) of each request."""
+    calls = []
 
     def get(url, path, key):
         return {"data": [{"id": "stub"}]} if path == "/v1/models" else dict(info)
@@ -42,9 +47,14 @@ def _stub(sweep, monkeypatch, info: dict, apart: set):
     def request(url, key, model, messages, max_tokens, think, seed=None):
         ctx = int(messages[0]["content"].split("ctx=")[1].split(" ")[0])
         stream = int(messages[0]["content"].split("[stream ")[1].split(",")[0])
-        t = 10.0 * (seed - stream if seed else 0) + (3.0 * stream if ctx in apart else 0.0)
-        return {"t0": t, "first": t + 0.1, "last": t + 1.1, "out": max_tokens, "prompt": ctx, "ttft": 0.1,
-                "events": [(t + 0.1, 1), (t + 1.1, max_tokens)], "text": "t",
+        run = sweep.SAMPLE_SEEDS.index(seed - stream) if seed else None
+        t = 10.0 * (seed - stream if seed else 0) + (3.0 * stream if ctx in apart or run in apart_runs else 0.0)
+        ttft = first if not calls else 0.1
+        calls.append((stream, ctx, max_tokens))
+        if sent is not None:
+            sent.append((stream, ctx, max_tokens))
+        return {"t0": t, "first": t + ttft, "last": t + ttft + 1.0, "out": max_tokens, "prompt": ctx, "ttft": ttft,
+                "events": [(t + ttft, 1), (t + ttft + 1.0, max_tokens)], "text": "t",
                 "rate": (max_tokens - 1) / 1.0 if max_tokens > 1 else None}
 
     class Prompts(_Prompts):
@@ -146,3 +156,38 @@ def test_a_chart_names_the_build_that_was_measured():
     assert "seventy 9.9.9 measured with 9.9.8" in report.chart("total", swept, None, "light", 880, 380, True)
     same = dict(RUN, setup=dict(RUN["setup"], server_version="9.9.9"))
     assert "measured with" not in report.chart("total", same, None, "light", 880, 380, True)
+
+
+def test_a_run_without_a_total_keeps_its_place_in_the_list(tmp_path, monkeypatch):
+    """A run whose streams did not all run together has null in its place in the cell's total list (one entry per
+    run), so that a run-by-run comparison pairs the same runs; the means and charts use the runs that have a total."""
+    sweep, report = _load("sweep"), _load("report")
+    info = {"kv_tokens": 10_000_000, "max_model_len": 300_000, "max_num_seqs": 8, "model_name": "stub"}
+    _stub(sweep, monkeypatch, info, apart=set(), apart_runs={0})
+    out = tmp_path / "r.json"
+    _argv(monkeypatch, out, "2000", "4")
+    with pytest.raises(SystemExit):
+        sweep.main()
+    r = json.loads(out.read_text())
+    cell = r["decode"][0]
+    assert len(cell["per_stream"]) == 2 and cell["total"][0] is None and cell["total"][1] is not None
+    assert "in 1 of 2 runs" in r["omitted"][0]["why"] and r["omitted"][0]["partial"]
+    assert report.mean(cell["total"]) == cell["total"][1]
+    assert report.series(r, "total") == {4: [(2000, cell["total"][1], cell["total"][1], cell["total"][1], 1)]}
+    assert f"| 2,000 | 4 | {cell['per_stream'][1]:,.0f} | {cell['total'][1]:,.0f} |" in report.markdown(r)
+
+
+def test_the_first_request_of_the_server_is_not_a_prefill_sample(tmp_path, monkeypatch):
+    """The first request that a server gets pays for work done once; the sweep sends one request first that it does
+    not count (WARMUP_TOKENS, a prompt that it does not measure), so the first cold prefill sample is like the
+    others."""
+    sweep = _load("sweep")
+    info = {"kv_tokens": 10_000_000, "max_model_len": 300_000, "max_num_seqs": 8, "model_name": "stub"}
+    sent = []
+    _stub(sweep, monkeypatch, info, apart=set(), first=0.5, sent=sent)
+    out = tmp_path / "r.json"
+    _argv(monkeypatch, out, "2000,32000", "1")
+    sweep.main()
+    r = json.loads(out.read_text())
+    assert {c["context"]: c["tokens_per_s"] for c in r["prefill"]} == {2000: [20000], 32000: [320000]}
+    assert sent[0] == (-1, sweep.WARMUP_TOKENS, 1) and all(s[0] >= 0 for s in sent[1:])

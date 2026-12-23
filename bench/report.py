@@ -15,7 +15,9 @@ Each file in bench/results/ (or the folder that --results gives) holds the speed
 
 decode: requests of `context` prompt tokens that are already in the prefix cache, `streams` of them at the same time.
 per_stream is the output tokens/s of one request (first to last token), total the output tokens/s of all requests
-together while all of them run; each list has one value per run. prefill: prompt tokens/s of one cold prompt.
+together while all of them run; each list has one value per run, and total has null for a run whose streams did not
+all run at the same time (results files before method 4 leave such runs out, so their total lists can be shorter).
+prefill: prompt tokens/s of one cold prompt.
 method: how the numbers were measured. 4 is bench/sweep.py with exact token counts (the server's usage counts in every
 stream chunk; token_count says so); 3 is bench/sweep.py from 1.9.3 to 2.0.2, the same runs with the tokens of each
 stream inside the window of the total estimated from its share of the output text (four runs with four tasks and
@@ -263,9 +265,24 @@ def short_tokens(tokens: int) -> str:
     return f"{round(tokens / 1e6, 1):g}M" if tokens >= 1_000_000 else f"{round(tokens / 1000):g}K"
 
 
+def measured(values: list | None) -> list:
+    """The values of the runs of a cell that have one (a run with no total has null)."""
+    return [v for v in values or () if v is not None]
+
+
 def mean(values: list) -> float | None:
-    """The mean of the runs of a cell, or None when the cell has no value (for example no total)."""
+    """The mean of the runs of a cell that have a value, or None when no run has one (for example no total)."""
+    values = measured(values)
     return statistics.mean(values) if values else None
+
+
+def run_value(c: dict, key: str, i: int) -> float | None:
+    """The value of run i of a decode cell, or None: the run has none, or the cell's list is not one entry per run (a
+    results file before method 4 leaves out the runs without a total, so an index there is not a run)."""
+    values = c.get(key) or []
+    if len(values) != len(c.get("per_stream") or []) or i >= len(values):
+        return None
+    return values[i]
 
 
 def figure(value: float | None, digits: int = 0) -> str:
@@ -285,7 +302,7 @@ def series(run: dict, kind: str) -> dict:
     else:
         key = "total" if kind == "total" else "per_stream"
         for c in run.get("decode", []):
-            v = c.get(key)
+            v = measured(c.get(key))
             if v:
                 out.setdefault(c["streams"], []).append((c["context"], statistics.mean(v), min(v), max(v), len(v)))
     return {s: sorted(p) for s, p in sorted(out.items())}
@@ -638,7 +655,7 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
     b_total, b_stream, b_prefill = (best_points(pool, k) for k in ("total", "stream", "prefill"))
     dec = run.get("decode", [])
     ctxs = sorted({c["context"] for c in dec})
-    totals = [(mean(c.get("total")), c) for c in dec if c.get("total")]
+    totals = [(mean(c.get("total")), c) for c in dec if measured(c.get("total"))]
     best, best_cell = max(totals, key=lambda t: t[0]) if totals else (0, None)
     lo_ctx, hi_ctx = (ctxs[0], ctxs[-1]) if ctxs else (0, 0)
     one_short, one_long = cell(run, lo_ctx, 1, "per_stream"), cell(run, hi_ctx, 1, "per_stream")
@@ -846,7 +863,8 @@ def repeat(a: dict, b: dict) -> list[str]:
     """Two sweeps of the same cells compared run by run (for example the same build measured twice): the ratio of
     each run's per-stream and total speed, and whether the run made the same text (results files of method 4 record a
     hash of each run's text and its step counters). A run with the same text measures only the timing; a run with
-    other text also measures other drafts."""
+    other text also measures other drafts. Totals are compared run by run where both runs have one (run_value: a
+    results file before method 4 has no place for a run without a total, so its totals are not compared)."""
     lines, spread = [], {"same text": [], "other text": [], "text not recorded": []}
     other = {(c["context"], c["streams"]): c for c in b.get("decode", [])}
     for c in a.get("decode", []):
@@ -856,9 +874,9 @@ def repeat(a: dict, b: dict) -> list[str]:
         for i, (p, q) in enumerate(zip(c.get("per_stream", []), d.get("per_stream", []))):
             ta, tb = (c.get("texts") or [])[i:i + 1], (d.get("texts") or [])[i:i + 1]
             kind = "text not recorded" if not (ta and tb) else ("same text" if ta == tb else "other text")
-            tot = ""
-            if i < len(c.get("total", [])) and i < len(d.get("total", [])):
-                tot = f", total {c['total'][i]:,.1f} / {d['total'][i]:,.1f} = {c['total'][i] / d['total'][i]:.3f}"
+            tot, s, t = "", run_value(c, "total", i), run_value(d, "total", i)
+            if s is not None and t is not None:
+                tot = f", total {s:,.1f} / {t:,.1f} = {s / t:.3f}"
             steps = ""
             if i < len(c.get("steps", [])) and i < len(d.get("steps", [])):
                 steps = f", steps {c['steps'][i]} / {d['steps'][i]}"

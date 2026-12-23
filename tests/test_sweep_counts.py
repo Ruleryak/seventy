@@ -189,3 +189,20 @@ def test_repeat_tells_runs_of_the_same_text_from_runs_of_other_text():
     assert "run 2" in lines[1] and "other text" in lines[1] and "{'plain': 5} / {'plain': 40}" in lines[1]
     assert lines[-2] == "same text: 1 runs, per-stream speed differs by at most 1.0 %"
     assert lines[-1] == "other text: 1 runs, per-stream speed differs by at most 9.9 %"
+
+
+def test_repeat_pairs_the_totals_of_the_same_runs():
+    """A run without a total (null) is not compared, and the totals of the later runs pair with their own runs; a
+    results file whose total list leaves runs out (before method 4) gets no total comparison."""
+    spec = importlib.util.spec_from_file_location("report_pairs_under_test", ROOT / "bench" / "report.py")
+    report = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(report)
+    a = {"decode": [{"context": 256000, "streams": 8, "per_stream": [10.0, 11.0, 12.0, 13.0],
+                     "total": [80.0, None, 96.0, 104.0]}]}
+    b = {"decode": [{"context": 256000, "streams": 8, "per_stream": [10.0, 11.0, 12.0, 13.0],
+                     "total": [80.0, 88.0, 96.0, 104.0]}]}
+    lines = report.repeat(a, b)
+    assert "run 2" in lines[1] and "total" not in lines[1]
+    assert "total 96.0 / 96.0 = 1.000" in lines[2] and "total 104.0 / 104.0 = 1.000" in lines[3]
+    old = {"decode": [{**a["decode"][0], "total": [80.0, 96.0, 104.0]}]}
+    assert not any("total" in line for line in report.repeat(old, b)[:4])
