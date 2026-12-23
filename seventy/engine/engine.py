@@ -64,6 +64,7 @@ class EngineConfig:
     expert_compute: str | None = None
     vision: bool = True
     max_image_pixels: int | None = None
+    vision_precision: str = "fp16"
 
 
 @dataclass
@@ -204,6 +205,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     need, host = memory.offload_split(config.model, cfg, len(devices), offload, cpu_layers=on_cpu)
     if not getattr(config, "vision", True):
         need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
+    elif getattr(config, "vision_precision", "fp16") == "fp32":
+        need += memory.vision_fp32_growth(config.model, families.of(cfg).vision_prefixes)
     if offload > 0:
         table = memory.host_table_bytes(config.model)
         streams = getattr(config, "max_num_seqs", None) or memory.AUTO_STREAMS
@@ -257,6 +260,9 @@ class Engine:
             raise ValueError(f"{family.display_name} models take only the KV cache format "
                              f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")
         _check_expert_profile(config, self.model_config)
+        if config.vision_precision not in family.vision_precisions:
+            raise ValueError(f"the vision tower of {family.display_name} models runs in "
+                             f"{' or '.join(family.vision_precisions)}, not {config.vision_precision}")
         if self.device.type == "cuda":
             devices = [self.device.index] if tp == 1 else list(range(tp))
             _check_gpus(devices)
@@ -278,7 +284,7 @@ class Engine:
                                 args=(rank, tp, port, "nccl", f"cuda:{rank}", str(path), "float16",
                                       config.gpu_memory_utilization, child, None, self._draft_spec(config),
                                       config.yarn_factor, config.expert_offload, config.expert_profile,
-                                      config.vision, loop))
+                                      config.vision, loop, config.vision_precision))
                 p.start()
                 child.close()
                 self.workers.append(p)
@@ -295,7 +301,8 @@ class Engine:
         with _plain_load_shortage("the model", config, tp, self.model_config, self.device):
             _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
                                        expert_offload=config.expert_offload, expert_profile=config.expert_profile,
-                                       vision=config.vision, loop=loop, expert_compute=compute)
+                                       vision=config.vision, loop=loop, expert_compute=compute,
+                                       vision_precision=config.vision_precision)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
         if (compute or cpu_experts.COMPUTE) == "cpu":

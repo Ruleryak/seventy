@@ -143,6 +143,23 @@ def test_transparency_matches_mistral_common(mode):
     assert np.array_equal(ref.load_rgb(io.BytesIO(buf.getvalue())), want)
 
 
+def test_images_turn_upright_by_their_exif_orientation():
+    """The server turns an image upright by its EXIF orientation tag before the resize (multimodal.decode_image, for
+    every model); Mistral's reference processor (mistral_common) does not (docs/ADVANCED.md, Images)."""
+    import io
+
+    from PIL import Image
+
+    rgb = synthetic_image(20, 40)
+    plain, tagged = io.BytesIO(), io.BytesIO()
+    Image.fromarray(rgb).save(plain, "PNG")
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    Image.fromarray(rgb).save(tagged, "PNG", exif=exif.tobytes())
+    assert np.array_equal(mm.decode_image(plain.getvalue()), rgb)
+    assert np.array_equal(mm.decode_image(tagged.getvalue()), np.rot90(rgb, -1))
+
+
 def test_spans_follow_the_chat_encoding():
     path = checkpoint_path()
     if path is None:
@@ -180,7 +197,8 @@ def test_config_has_the_vision_tower():
 
 def _tower_and_reference(depth: int | None, fp32: bool = False, device: str = "cuda", rgb: np.ndarray | None = None):
     """(seventy's tower embeddings, the FP32 reference's, columns, rows) of the test image (or rgb), with the first
-    depth encoder blocks (None: all); fp32: the tower's FP32 path (PixtralTower fp32)."""
+    depth encoder blocks (None: all); fp32: the tower's FP32 path (the family's tower with precision fp32, as
+    --vision-precision fp32 loads it)."""
     import dataclasses
 
     from seventy.checkpoint import Checkpoint
@@ -204,11 +222,8 @@ def _tower_and_reference(depth: int | None, fp32: bool = False, device: str = "c
     if depth is not None:
         cfg = dataclasses.replace(cfg, vision=dataclasses.replace(cfg.vision, depth=depth))
     with Checkpoint(path) as ckpt:
-        tower = of(cfg).vision_tower(cfg, ckpt, device, SINGLE)
-        if fp32:
-            from seventy.model.pixtral import PixtralTower
-
-            tower = PixtralTower(cfg.vision, ckpt, device, SINGLE, tower.break_row.cpu(), fp32=True)
+        tower = of(cfg).vision_tower(cfg, ckpt, device, SINGLE, "fp32" if fp32 else "fp16")
+    assert tower.fp32 == fp32
     img = mm.prepare_pixtral_image(rgb, mm.PixtralSettings())
     got = tower.encode(torch.from_numpy(img.pixels)).float().cpu()
     assert got.shape == want.shape == (rows * (cols + 1) - 1, 3072)
@@ -241,7 +256,7 @@ def test_tower_matches_reference():
     multiply the rounding of their input by 3 to 11, so a few rows drift. Within 5 % of the FP32 reference, 99 % of
     the rows above cosine 0.98. The reference server's BF16 path is further away (on the newspaper photo of
     llama.cpp's tools/mtmd/test-1.jpeg: 17.6 % and a 1st percentile cosine of 0.74; this tower: 3.1 % and 0.989).
-    The FP32 path (SEVENTY_VISION_FP32=1) has no such drift: test_fp32_tower_matches_reference."""
+    The FP32 path (--vision-precision fp32) has no such drift: test_fp32_tower_matches_reference."""
     got, want, _, _ = _tower_and_reference(None)
     err, cos = _compare(got, want)
     assert err < 5e-2 and cos.quantile(0.01).item() > 0.98, (err, cos.quantile(0.01).item())
@@ -249,7 +264,7 @@ def test_tower_matches_reference():
 
 @pytest.mark.model
 def test_fp32_tower_matches_reference_on_the_cpu():
-    """The tower's FP32 path (SEVENTY_VISION_FP32=1) with all 30 blocks on the CPU, a 112 x 84 image: within 0.1 % of
+    """The tower's FP32 path (--vision-precision fp32) with all 30 blocks on the CPU, a 112 x 84 image: within 0.1 % of
     the FP32 reference, cosine above 0.99999 in every row (the output is FP16)."""
     got, want, _, _ = _tower_and_reference(None, fp32=True, device="cpu", rgb=synthetic_image(84, 112, 3))
     err, cos = _compare(got, want)

@@ -156,6 +156,17 @@ TIP_MAKERS.vision = () => {
   return ["Vision tower", `The part of the model that reads images${d.video === false ? "" : " and videos"}. Turn it off to run the model as text only: the memory of its weights goes to the KV cache instead.` + size,
     "This helps most on a single GPU, where every gigabyte counts. Requests with images or videos are then refused."];
 };
+TIPS.visionprec = ["Vision tower precision",
+  "How the vision tower computes. FP16 (the default) multiplies in FP16 and adds in FP32: Mistral 5 Nano's image embeddings are 1.7 to 3.2 % off an exact FP32 tower on photos and charts, closer than Mistral's own BF16 numerics (7.2 to 8.1 % off). FP32 does all of it in FP32: 0.02 % off, and the output on 1 to 4 GPUs is within 0.02 % of each other (FP16: 0.6 to 2.4 % apart). A reply can still change with the GPU count where two tokens are almost tied, as with text prompts: the model's own sums run in another order.",
+  "FP32 takes 4.5 to 5.3 times as long to read an image (one V100: 0.54 s instead of 0.12 s for a 0.3-megapixel photo, 7.2 s instead of 1.4 s for the largest image, 1540 × 1540) and up to 0.4 GiB more memory per GPU while it reads one (0.08 GiB on 4 GPUs). A Q8_0 vision projector file (ggml-org's) takes twice the memory in FP32: 6.6 GB instead of 3.3 GB, divided over the GPUs. Mistral 5 Nano only."];
+/* Why the vision tower precision FP32 does not apply to settings s of the model with details d (--vision-precision
+   fp32: the families of details.vision_precisions), or null. */
+function visionPrecisionBlock(s, d) {
+  if (!d.vision) return "This model reads text only.";
+  if (!(d.vision_precisions || []).includes("fp32")) return "Only Mistral 5 Nano's vision tower has an FP32 path.";
+  if (!s.vision) return "On with the vision tower (above).";
+  return null;
+}
 TIPS.cpuexperts = ["CPU computes the host experts",
   "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
   "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream. Mistral 5 Nano UD-IQ2_XXS at 100 % in host memory: 30 to 31 tok/s with the switch on, 15 with it off; at 95 %: 31 on, 24 to 28 off; at 50 %: 46 to 53 on, 41 to 47 off. UD-Q3_K_XL at 55 %: 36 to 37 on, 26 to 32 off. Other programs that use the CPU make decoding slower. One GPU, GGUF builds of Mistral 5 Nano only.",
@@ -269,7 +280,7 @@ function modelDefaults(m) {
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
-    cuda_graphs: true, prefix_cache: true, vision: true, expert_offload: 0, expert_profile: null, expert_compute: "gpu", yarn_factor: null,
+    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
@@ -653,6 +664,13 @@ const FIELDS = [
       has ? (s.vision ? `Reads images${d.video === false ? "" : " and video"}.` : "Text only: the vision weights' memory goes to conversations.") : "This model reads text only.",
       { na: !has, alts: has ? [`Reads images${d.video === false ? "" : " and video"}.`, "Text only: the vision weights' memory goes to conversations."] : null }];
   } },
+  { id: "vision_precision", g: "vision", label: "Vision tower precision", tip: "visionprec", render(s, d, set) {
+    const why = visionPrecisionBlock(s, d);
+    const notes = ["FP16 products, FP32 sums: about 3 % off the exact embeddings.", "All in FP32: 0.02 % off; an image takes about 5 times as long."];
+    return [pillsEl([["fp16", "FP16"], ["fp32", "FP32", why]], why ? "fp16" : s.vision_precision, (v) => set("vision_precision", v), "Vision tower precision", { "data-key": "vision_precision" }),
+      why || (s.vision_precision === "fp32" ? notes[1] : notes[0]),
+      { na: !!why, alts: [visionPrecisionBlock({ ...s, vision: false }, d), ...notes] }];
+  } },
   { id: "max_images_per_request", g: "vision", label: "Images per request", tip: "images", render(s, d, set) {
     const on = !!d.vision && s.vision;
     return [sliderEl({ key: "images", label: "Images per request", min: 0, max: 64, value: s.max_images_per_request, disabled: !on, onInput: (v, live) => set("max_images_per_request", v ?? 0, live) }), "", { na: !on }];
@@ -746,6 +764,7 @@ function body() {
   if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
+  if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";
   if (d.yarn_problem) out.yarn_factor = null;
   if ((d.streams || 1) <= 1) out.ngram_table = "auto";
   out.guided = guidedState();

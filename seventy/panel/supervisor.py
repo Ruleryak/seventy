@@ -62,6 +62,7 @@ class Settings:
     cuda_graphs: bool = True
     prefix_cache: bool = True
     vision: bool = True
+    vision_precision: str = "fp16"
     expert_offload: float = 0.0
     expert_profile: str | None = None
     expert_compute: str = "gpu"
@@ -162,6 +163,8 @@ class Settings:
             cmd.append("--no-prefix-cache")
         if not self.vision:
             cmd.append("--no-vision")
+        elif self.vision_precision != "fp16":
+            cmd += ["--vision-precision", self.vision_precision]
         if self.expert_offload > 0:
             cmd += ["--expert-offload", f"{self.expert_offload:g}"]
         if self.expert_profile:

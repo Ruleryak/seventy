@@ -293,7 +293,7 @@ engine is stopped.
 | Gated DeltaNet and Gated DeltaProduct states | FP32 |
 | KV cache (attention layers) | INT8 with one FP32 scale per token and head (default), or FP16. Inkling 2: the local layers keep FP16 rings on CUDA; the global layers use this format |
 | Indexer keys (Mistral 5 Nano) | FP8 E4M3 with one FP32 power-of-two scale per token |
-| Vision towers | FP16 weights and GEMM inputs, FP32 residual stream (Qwen: an outlier channel reaches about 7600; Mistral 5 Nano: about 3e5; Inkling 2: below 50). Mistral 5 Nano: the SwiGLU product of the last blocks reaches 5.8e4, so rows above 2^14 are divided by a power of two before the FP16 down projection and multiplied back in FP32. Its last two blocks multiply the rounding of their input by 3 to 11: 1.7 to 3.2 % off the FP32 reference after 30 blocks. `SEVENTY_VISION_FP32=1` computes the Nano tower in FP32 (within 0.02 %; 4.5 to 5.3 times the tower time on one GPU) |
+| Vision towers | FP16 weights and GEMM inputs, FP32 residual stream (Qwen: an outlier channel reaches about 7600; Mistral 5 Nano: about 3e5; Inkling 2: below 50). Mistral 5 Nano: the SwiGLU product of the last blocks reaches 5.8e4, so rows above 2^14 are divided by a power of two before the FP16 down projection and multiplied back in FP32. Its last two blocks multiply the rounding of their input by 3 to 11: 1.7 to 3.2 % off the FP32 reference after 30 blocks. `--vision-precision fp32` computes the Nano tower in FP32 (within 0.02 %; 4.5 to 5.3 times the tower time on one GPU) |
 
 ## Sampling in the graphs
 
@@ -914,6 +914,6 @@ The planner and the engine use one memory model. Per GPU:
   0.5 (at most 0.50). Experts in host memory do not change the output: 3 GPUs give the same replies to 3 text
   requests (128 tokens each) with and without `--expert-offload 0.25`. The FP16 vision tower of Mistral 5 Nano
   gives outputs 0.6 to 2.4 % apart on 1 to 4 GPUs, so replies to images move more than text (mean gap move 0.074
-  to 0.075 against 0.048 to 0.066). With `SEVENTY_VISION_FP32=1` (outputs within 1.3e-4 on 1 to 4 GPUs) images
+  to 0.075 against 0.048 to 0.066). With `--vision-precision fp32` (outputs within 1.3e-4 on 1 to 4 GPUs) images
   move as text does (0.050 to 0.052), and 4 GPUs give the same reply as 3 GPUs for 6 of the 14 requests.
 - Speed claims come from step timings in the real server, never from microbenchmarks alone.

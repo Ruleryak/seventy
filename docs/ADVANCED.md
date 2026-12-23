@@ -288,6 +288,7 @@ A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memo
 | `--prefill-budget` | `8192` | The prompt tokens in one engine step. A smaller value needs less activation memory and reads long prompts more slowly. |
 | `--no-cuda-graphs` | CUDA graphs are on | Runs without CUDA graphs. Decoding is slower. Use it only to find a problem. |
 | `--no-vision` | the vision tower is on | Does not load the vision tower. The engine reads text only and refuses images and videos. The vision weights' memory goes to the KV cache (divided over the GPUs: about 0.9 GiB for the 27B model, 3.3 GB for Mistral 5 Nano and 0.64 GB for Inkling 2 Mini). |
+| `--vision-precision` | `fp16` | Mistral 5 Nano: `fp32` computes the vision tower in FP32. The image embeddings are then 0.02 % off the exact values instead of 1.7 to 3.2 % (Mistral's own BF16 numerics: 7.2 to 8.1 %), and within 0.02 % of each other on 1 to 4 GPUs (FP16: 0.6 to 2.4 % apart). Reading an image takes 4.5 to 5.3 times as long (one V100: 7.2 s instead of 1.4 s for 1540 x 1540 pixels), and the largest image needs up to 0.4 GiB more memory per GPU. A Q8_0 vision projector file (ggml-org's) takes 6.6 GB instead of 3.3 GB. With other models, the engine stops. |
 | `--default-chat-template-kwargs` | none | Chat template settings for all requests, for example `'{"enable_thinking": false}'` or `'{"preserve_thinking": true}'`. A request's own `chat_template_kwargs` replace the same keys. `preserve_thinking` keeps the thinking of earlier replies in the prompt, so each agent request reads the earlier text from the prefix cache. The panel sends `{"preserve_thinking": true}` unless **Keep the thinking of earlier turns** is off. |
 | `--max-tokens-default` | the remaining context | The maximum output tokens for a request that does not set `max_tokens`. |
 | `--generation-config` | `auto` | Where the sampling values come from, as in vLLM: `auto`, the model's `generation_config.json`; `vllm`, none (the values that change nothing); or a folder with a `generation_config.json`. |
@@ -452,6 +453,8 @@ with a `data:` URL (base64) or an `http(s):` URL. The engine fetches `http(s):` 
   Inkling 2 Mini gives an image at most N / 1,600 tokens.
 - `--max-images-per-request` (default 20) sets the maximum number of images in one request.
 - Transparent pixels become white. Inkling 2 Mini puts them on a grey checkerboard, as its reference processor does.
+- The engine turns each image upright by its EXIF orientation tag. Mistral's processor for Mistral 5 Nano
+  (`mistral_common`) does not.
 - Each image adds time before the first token, compared with a text prompt of the same length. Mistral 5 Nano on
   3 GPUs: about 0.15 s for a 640 x 488 photo and 1.1 s for 1540 x 1540 pixels. Inkling 2 Mini on one GPU: about
   0.1 s for 640 x 640 pixels, 1.4 s for 2560 x 2560 pixels and 6.4 s for 4096 x 4096 pixels.

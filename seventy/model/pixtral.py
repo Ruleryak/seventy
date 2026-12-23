@@ -27,8 +27,9 @@ library, the rotary embedding of q and k and the move of q, k, v to head-major r
 The last two blocks amplify any rounding of their input (attention logits up to about 500), so the FP16 tower is
 1.7 to 3.2 % off the FP32 reference on photos and charts, while it is within 0.3 % after 28 blocks; no single
 rounding point or block causes it, and an unlimited FP16 exponent range does not reduce it (precision, not range).
-With SEVENTY_VISION_FP32=1 the tower keeps the weights as stored (16-bit) and computes every product, norm and the
-attention (PyTorch SDPA) in FP32: within 0.02 % of the reference (the FP16 output rounding).
+With fp32 (the engine option --vision-precision fp32) the tower keeps the weights as stored (16-bit values as they
+are, other types such as a GGUF projector's Q8_0 as FP32 values) and computes every product, norm and the attention
+(PyTorch SDPA) in FP32: within 0.02 % of the reference (the FP16 output rounding).
 
 Memory: the FP32 residual stream, q, k, v and the attention output cover the whole image; the row-wise work runs on
 CHUNK rows at a time (seventy.model.vision.CHUNK).
@@ -43,8 +44,6 @@ precompute_freqs_cis_2d, PatchMerger, VisionLanguageAdapter) and vllm/models/mis
 """
 
 from __future__ import annotations
-
-import os
 
 import torch
 import torch.nn.functional as F
@@ -63,9 +62,6 @@ PREFIXES = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "visio
 """The name starts of the tower's tensors in the consolidated checkpoint."""
 SWIGLU_LIMIT = 2.0 ** 14
 """Rows of the SwiGLU product with values above this are scaled down by a power of two before the FP16 GEMM."""
-VISION_FP32 = os.environ.get("SEVENTY_VISION_FP32", "0") == "1"
-"""The tower in FP32 (SEVENTY_VISION_FP32=1): the weights as stored (16-bit) and every product, norm and the
-attention in FP32; else FP16 GEMM inputs (module notes)."""
 
 
 def pair_order(head_dim: int) -> torch.Tensor:
@@ -110,14 +106,15 @@ class PixtralBlock:
 
 class PixtralTower:
     """Mistral 5 Nano's vision tower on one rank (module notes). break_row: the [IMG_BREAK] token's embedding
-    [hidden] (None: the output holds the image rows only)."""
+    [hidden] (None: the output holds the image rows only). fp32: the FP32 tower (module notes), else FP16 GEMM
+    inputs."""
 
     def __init__(self, cfg: VisionConfig, ckpt: Checkpoint, device: torch.device | str, par: Parallel = SINGLE,
-                 break_row: torch.Tensor | None = None, fp32: bool | None = None):
+                 break_row: torch.Tensor | None = None, fp32: bool = False):
         if cfg.hidden_size % cfg.num_heads or (cfg.hidden_size // cfg.num_heads) % 4:
             raise ValueError("vision head size must be a multiple of 4")
         self.cfg, self.par, self.device = cfg, par, torch.device(device)
-        self.fp32 = VISION_FP32 if fp32 is None else fp32
+        self.fp32 = fp32
         dev = self.device
         self.eps = cfg.norm_eps
         self.blocks = [PixtralBlock(ckpt, f"vision_encoder.transformer.layers.{i}", cfg, par, dev, self.fp32)

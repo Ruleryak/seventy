@@ -196,6 +196,8 @@ commands are in [Run Mistral 5 Nano](../README.md#run-mistral-5-nano).
 - Images are tested on 3 and 4 GPUs, with the checkpoint and with the GGUF build.
 - The vision tower takes 3.3 GB, divided over the GPUs (about 1.1 GB per GPU on 3 GPUs). `--no-vision` gives this
   memory to the KV cache. Image sizes and limits: [Images](ADVANCED.md#images).
+- `--vision-precision fp32` computes the vision tower in FP32: 0.02 % off the exact image embeddings instead of about
+  3 %, at 4.5 to 5.3 times the time per image ([Tune the engine](ADVANCED.md#tune-the-engine)).
 
 `--dense-q8` keeps the FP16 weights in Q8_0 blocks: the Gated DeltaProduct and latent projections and the output
 head (the router stays FP16). This uses 0.9 GiB less memory per GPU on 3 GPUs, which goes to the KV cache. On

@@ -373,9 +373,19 @@ class Family:
     """The name starts of the MTP layer's tensors in the family's safetensors checkpoints, which only the MTP drafter
     loads (memory.mtp_layer_bytes)."""
 
-    def vision_tower(self, cfg, ckpt, device, par):
+    vision_precisions: tuple[str, ...] = ("fp16",)
+    """The precisions of the family's vision tower (--vision-precision): fp16 (FP16 GEMM inputs, FP32 sums), and fp32
+    for a tower with an FP32 path (vision_fp32_activation and memory.vision_fp32_growth count its memory)."""
+
+    def vision_fp32_activation(self, cfg, pixels: int, tp: int = 1) -> int:
+        """The activation memory that the FP32 vision tower adds to the FP16 tower's peak for an image of pixels, on
+        each of tp GPUs (memory.activation_estimate): 0 for a family without an FP32 tower."""
+        return 0
+
+    def vision_tower(self, cfg, ckpt, device, par, precision: str = "fp16"):
         """The vision tower of the model on one rank (encode(pixels): the FP16 embeddings of an image's token span),
-        or None when the checkpoint has no vision tensors: seventy.model.vision.VisionTower by default."""
+        or None when the checkpoint has no vision tensors: seventy.model.vision.VisionTower by default. precision:
+        one of vision_precisions."""
         if not ckpt.names("model.visual."):
             return None
         from ..model.vision import VisionTower

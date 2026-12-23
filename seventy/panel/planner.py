@@ -104,6 +104,8 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
     key = [str(Path(s.model).resolve()), draft or None, len(s.gpus), s.kv_cache_dtype, gpu_bytes]
     if not s.vision:
         key.append("no vision")
+    elif s.vision_precision != "fp16":
+        key += ["vision", s.vision_precision]
     if s.expert_offload > 0:
         key += ["expert offload", round(s.expert_offload, 3)]
         if s.expert_compute == "cpu":
@@ -230,7 +232,12 @@ def reserve_for(s: Settings, cfg, tp: int, drafter, measured: dict | None) -> in
         return int(measured["reserve"])
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
                                       dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs,
-                                      gguf=is_gguf_folder(s.model))
+                                      gguf=is_gguf_folder(s.model), vision_fp32=vision_fp32(s))
+
+
+def vision_fp32(s: Settings) -> bool:
+    """Whether the settings load the FP32 vision tower (--vision-precision fp32; the panel's pills FP16 / FP32)."""
+    return s.vision and s.vision_precision == "fp32"
 
 
 def captures(s: Settings, cfg, drafter) -> bool:
@@ -300,6 +307,11 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                       f"{', '.join(families.of(cfg).kv_dtypes)}")
     if s.ngram_table not in memory.NGRAM_MODES:
         errors.append(f"the n-gram table mode must be one of {', '.join(memory.NGRAM_MODES)}")
+    if s.vision_precision not in ("fp16", "fp32"):
+        errors.append("the vision tower precision is FP16 or FP32")
+    elif vision_fp32(s) and "fp32" not in families.of(cfg).vision_precisions:
+        errors.append(f"the vision tower of {families.of(cfg).display_name} models has no FP32 path (Mistral 5 "
+                      f"Nano's has it); choose FP16")
     max_len = s.max_model_len or t.max_context
     if max_len > t.max_context:
         errors.append(f"the model allows at most {t.max_context} tokens of context")
@@ -353,6 +365,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         if s.draft_model and not mtp:
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
                                                 memory.head_in_fp16(cfg, s.model, s.dense_q8))
+        if vision_fp32(s) and cfg.vision is not None:
+            weights += memory.vision_fp32_growth(s.model, families.of(cfg).vision_prefixes) // tp
         weights += memory.loop_adapter_bytes(cfg)
         overhead = overhead_guess(cfg, tp, bool(s.draft_model), max_len) + held
         graphs = None
@@ -443,7 +457,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if s.activation_reserve is not None:
         need = memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
                                           dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs,
-                                          gguf=is_gguf_folder(s.model))
+                                          gguf=is_gguf_folder(s.model), vision_fp32=vision_fp32(s))
         if reserve < need:
             warnings.append(f"the activation reserve set by hand ({reserve / 2**30:.2f} GiB) is less than the "
                             f"{need / 2**30:.2f} GiB that these settings need by estimate; a full prompt step or "
