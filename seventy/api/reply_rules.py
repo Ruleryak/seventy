@@ -15,7 +15,8 @@ The engine enforces these fields while it samples (constrained decoding: seventy
 seventy.engine.constrain), so a reply matches them by construction; the check of the finished reply stays as the last
 guard. For a model without a reply format (ChatSetup.reply_format None) the check is the only one: the server then
 holds the content back until the reply ends; the reasoning streams as usual. A reply cut at max_tokens (finish reason
-"length") is returned as it is, as the OpenAI API does.
+"length"), by repetition_detection or by the request's own stop strings or stop tokens is returned as it is, as the
+OpenAI API and vLLM do.
 """
 from __future__ import annotations
 
@@ -230,10 +231,11 @@ class ReplyRules:
         self.calls += len(kept)
         return kept, self.calls >= 1
 
-    def check(self, content: str, calls: list, reason: str | None) -> None:
-        """Raise ReplyError when the finished reply breaks tool_choice or response_format (not for a reply cut at
-        max_tokens)."""
-        if reason == "length":
+    def check(self, content: str, calls: list, reason: str | None, cut: bool = False) -> None:
+        """Raise ReplyError when the finished reply breaks tool_choice or response_format. A reply that did not end by
+        itself is returned as it is, as vLLM does: cut at max_tokens (finish reason "length"), by repetition_detection
+        ("repetition"), or by the request's own stop strings or stop tokens (cut)."""
+        if reason in ("length", "repetition") or cut:
             return
         if self.forced is not None:
             if not calls:

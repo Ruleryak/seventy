@@ -903,7 +903,9 @@ def create_app(config: ServerConfig) -> FastAPI:
                 if own_rules.hold:
                     content = held if out.finished else ""
                 if out.finished:
-                    own_rules.check(held, made, reason)
+                    cut = stops.hit or (reason == "stop" and bool(out.new_tokens)
+                                        and out.new_tokens[-1] in params.stop_token_ids)
+                    own_rules.check(held, made, reason, cut)
                 yield (i, d.reasoning if reasoning_on else "", content, calls, out.new_logprobs,
                        out.finished, reason, out.prompt_tokens, out_tokens, out.new_tokens, out.prompt_logprobs)
                 if out.finished:

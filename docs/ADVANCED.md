@@ -337,7 +337,9 @@ of the reply, as vLLM and llama.cpp do), so the reply has the format.
   follows the format of the model and the tool's schema. This applies also without a `response_format`.
 - `parallel_tool_calls: false`: the reply has at most one call.
 - The server also checks the finished reply (the last guard): a reply that does not match gets an error (HTTP 500,
-  or an error event in a stream). A reply cut at `max_tokens` (finish reason `length`) is returned without the check.
+  or an error event in a stream). A reply cut at `max_tokens` (finish reason `length`), by `repetition_detection`
+  (finish reason `repetition`) or by the request's own `stop` strings or `stop_token_ids` is returned as it is,
+  without the check.
 - A schema keyword that the check or the grammar cannot apply (for example `if`, `patternProperties`, a remote
   `$ref`) gets HTTP 400.
 

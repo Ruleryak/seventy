@@ -35,7 +35,7 @@ def app_and_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
     monkeypatch.setattr(server.families, "of", lambda c: family)
     monkeypatch.setattr(server, "model_sampling", lambda path: dict(family.sampling_defaults))
-    engine = types.SimpleNamespace(prompts=[], params=[], reply=[])
+    engine = types.SimpleNamespace(prompts=[], params=[], reply=[], finish="stop")
 
     class StandIn:
         def __init__(self, config):
@@ -59,7 +59,7 @@ def app_and_engine(tmp_path, monkeypatch):
                 step = engine.reply[i : i + 3]
                 done += len(step)
                 last = done == len(engine.reply)
-                yield RequestOutput(rid, step, last, "stop" if last else None, prompt_tokens=len(prompt),
+                yield RequestOutput(rid, step, last, engine.finish if last else None, prompt_tokens=len(prompt),
                                    output_tokens=done)
 
     monkeypatch.setattr(server, "EngineClient", StandIn)
@@ -350,3 +350,26 @@ def test_each_choice_keeps_its_own_call_with_parallel_tool_calls_false(app_and_e
     assert sorted(calls) == [0, 1]
     for kept in calls.values():
         assert len(kept) == 1 and json.loads(kept[0]["function"]["arguments"]) == {"city": "Paris"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_json_reply_that_the_request_cut_is_returned_as_it_is(app_and_engine, stream):
+    """response_format JSON: a reply that the request's own stop string or stop token, or repetition_detection,
+    ended is returned cut, with its finish reason (as vLLM does); a reply that the model itself ended must still be
+    the whole JSON (HTTP 500 or a stream error)."""
+    client, engine, enc = app_and_engine
+    body = {"model": "nano", "messages": [{"role": "user", "content": "City?"}],
+            "response_format": {"type": "json_object"}}
+    engine.reply = _reply(enc, '{"city": "Paris", "days": 3}')
+    status, got, reason = _chat(client, {**body, "stop": [","]}, stream)
+    assert status == 200 and got["content"] == '{"city": "Paris"' and reason == "stop"
+    close = enc.tok.ids("}")[-1]
+    engine.reply = enc.tok.ids('{"city": "Paris"') + [close]
+    status, got, reason = _chat(client, {**body, "stop_token_ids": [close]}, stream)
+    assert status == 200 and got["content"] == '{"city": "Paris"' and reason == "stop"
+    engine.reply, engine.finish = _reply(enc, '{"city": "Paris", "city": "Paris", "city"'), "repetition"
+    status, got, reason = _chat(client, body, stream)
+    assert status == 200 and got["content"].startswith('{"city": "Paris"') and reason == "repetition"
+    engine.reply, engine.finish = _reply(enc, '{"city": "Paris"'), "stop"
+    status, got, _ = _chat(client, body, stream)
+    assert status == 500 and "not valid JSON" in got
