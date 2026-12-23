@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from seventy import memory, probe
+from seventy.config import load_config
 
 FLASH_NEXT_TP4 = {"tp": 4, "vision": 237581656, "base": 658495984, "mtp": 570987520, "layer": {"linear_attention":
                  405586696, "linear_attention+ple": 471377363, "full_attention": 418518741}, "experts":
@@ -15,23 +16,37 @@ FLASH_NEXT_TP4 = {"tp": 4, "vision": 237581656, "base": 658495984, "mtp": 570987
 
 def test_probe_weights_match_what_the_engine_measured_for_flash_next():
     """The probe of Flash-Next on 4 GPUs (seventy.probe, rank 0) scaled to the model: the engine measured 19.19 GiB of
-    weights without offload and 10.06 GiB with 60 % of the experts in host memory, and the MTP layer 0.53 GiB."""
+    weights without offload and 10.06 GiB with 60 % of the experts in host memory, and the MTP layer 0.53 GiB. Pool:
+    Flash-Next's 8 expert slots per layer (QwenFamily.model_expert_pool for top 10 of 512 experts)."""
     gib = 2**30
-    full, host0 = memory.probe_weights(FLASH_NEXT_TP4)
-    off, host = memory.probe_weights(FLASH_NEXT_TP4, 0.6)
+    full, host0 = memory.probe_weights(FLASH_NEXT_TP4, pool=8)
+    off, host = memory.probe_weights(FLASH_NEXT_TP4, 0.6, pool=8)
     assert abs(full / gib - 19.19) < 0.03 and host0 == 0
     assert abs(off / gib - 10.06) < 0.05 and 40 * gib < host < 44 * gib
-    assert memory.probe_weights(FLASH_NEXT_TP4, mtp=True)[0] - full == FLASH_NEXT_TP4["mtp"]
+    assert memory.probe_weights(FLASH_NEXT_TP4, mtp=True, pool=8)[0] - full == FLASH_NEXT_TP4["mtp"]
     small = {**FLASH_NEXT_TP4, "mtp_q2_0": FLASH_NEXT_TP4["mtp"] // 4}
     kinds = [k for k, c in FLASH_NEXT_TP4["count"].items() for _ in range(c)]
     ones = {**FLASH_NEXT_TP4, "kinds": kinds, "other_scale": [1.0] * len(kinds), "expert_scale": [1.0] * len(kinds)}
-    assert memory.probe_weights(ones, 0.6) == (off, host)
+    assert memory.probe_weights(ones, 0.6, pool=8) == (off, host)
     half = {**ones, "expert_scale": [0.5] * len(kinds)}
     stacks = sum(c * FLASH_NEXT_TP4["experts"][k] for k, c in FLASH_NEXT_TP4["count"].items())
-    assert abs(full - memory.probe_weights(half)[0] - stacks // 2) <= len(kinds)
-    assert memory.probe_weights(small, mtp=True, mtp_experts="q2_0")[0] - full == FLASH_NEXT_TP4["mtp"] // 4
-    assert memory.probe_weights(FLASH_NEXT_TP4, mtp=True, mtp_experts="q2_0")[0] - full == FLASH_NEXT_TP4["mtp"]
-    assert full - memory.probe_weights(FLASH_NEXT_TP4, vision=False)[0] == FLASH_NEXT_TP4["vision"]
+    assert abs(full - memory.probe_weights(half, pool=8)[0] - stacks // 2) <= len(kinds)
+    assert memory.probe_weights(small, mtp=True, mtp_experts="q2_0", pool=8)[0] - full == FLASH_NEXT_TP4["mtp"] // 4
+    assert memory.probe_weights(FLASH_NEXT_TP4, mtp=True, mtp_experts="q2_0", pool=8)[0] - full == FLASH_NEXT_TP4["mtp"]
+    assert full - memory.probe_weights(FLASH_NEXT_TP4, vision=False, pool=8)[0] == FLASH_NEXT_TP4["vision"]
+
+
+def test_the_expert_slots_are_always_the_models():
+    """memory.expert_pool, memory.extra_pool_slots and memory.probe_weights have no default of 8 expert slots per
+    layer: the families give 16 to Mistral 5 Nano, Inkling 2 Mini, MiniCPM5 and the Qwen models of 256 experts and top
+    8 (Family.model_expert_pool), and a caller that took the default counted 8 slots per MoE layer fewer than the
+    engine keeps with --expert-offload."""
+    with pytest.raises(TypeError):
+        memory.expert_pool()
+    with pytest.raises(TypeError):
+        memory.extra_pool_slots(128, 0.5, 3)
+    with pytest.raises(TypeError):
+        memory.probe_weights(FLASH_NEXT_TP4, 0.6)
 
 
 def test_probe_banks_hold_the_largest_layer_of_each_host_array():
@@ -65,7 +80,7 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
     torch.cuda.empty_cache()
     for offload in (0.0, 0.5):
         model, used = probe.build_rank0(str(moe_model_path), 4, None, True, offload)
-        est, _ = memory.probe_weights(measured, offload)
+        est, _ = memory.probe_weights(measured, offload, pool=memory.expert_pool(load_config(moe_model_path)))
         assert abs(est - used) < 0.01 * used, (offload, est, used)
         del model
         gc.collect()
@@ -82,7 +97,6 @@ def test_probe_of_inkling_moves_only_the_nvfp4_experts():
     expert slots of the loop core, Family.expert_visits)."""
     from test_inkling2_offload import checkpoint_path
 
-    from seventy.config import load_config
     from seventy.families import of
 
     path = checkpoint_path()
@@ -96,7 +110,8 @@ def test_probe_of_inkling_moves_only_the_nvfp4_experts():
     for offload in (0.0, 0.5):
         model, used = probe.build_rank0(str(path), 2, None, True, offload)
         cfg = load_config(path)
-        est, _ = memory.probe_weights(measured, offload, visits=of(cfg).expert_visits(cfg))
+        est, _ = memory.probe_weights(measured, offload, visits=of(cfg).expert_visits(cfg),
+                                      pool=memory.expert_pool(cfg))
         assert abs(est - used) < 0.01 * used, (offload, est, used)
         del model
         gc.collect()

@@ -1043,14 +1043,13 @@ def expert_factor_bytes_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) ->
     return out
 
 
-def expert_pool(cfg: ModelConfig | None = None) -> int:
+def expert_pool(cfg: ModelConfig) -> int:
     """GPU slots per MoE layer and GPU for offloaded experts (the expert cache, seventy/model/moe.py), out of the GPU
     share of --expert-offload: SEVENTY_EXPERT_POOL, else the model's count in its family
-    (families.Family.model_expert_pool; 8 without cfg)."""
+    (families.Family.model_expert_pool: 16 for Mistral 5 Nano, Inkling 2, MiniCPM5 and the Qwen models of 256 experts
+    and top 8, else 8)."""
     if os.environ.get("SEVENTY_EXPERT_POOL"):
         return int(os.environ["SEVENTY_EXPERT_POOL"])
-    if cfg is None:
-        return 8
     from . import families
 
     return families.of(cfg).model_expert_pool(cfg)
@@ -1363,15 +1362,15 @@ def catalog_bank_bytes(arrays: dict[str, int], cfg: ModelConfig, tp: int, offloa
     return _banks_of({a: b * share for a, b in arrays.items()}, cfg.text.num_layers, cfg, tp)
 
 
-def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int | None = None) -> int:
+def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int) -> int:
     """GPU slots beyond expert_pool of a MoE layer that runs `visits` times per token, on one GPU with
     experts_per_gpu experts (moe.Inkling2MoE: expert_pool slots for each run, at most half of the offloaded experts,
-    so that the layer keeps at least half of the GPU memory that its offload frees). pool: expert_pool slots (default
-    expert_pool())."""
+    so that the layer keeps at least half of the GPU memory that its offload frees). pool: the model's expert_pool
+    slots."""
     hosted = round(experts_per_gpu * offload)
     if hosted == 0 or visits < 2:
         return 0
-    pool = max(0, min(expert_pool() if pool is None else pool, experts_per_gpu - hosted - 1))
+    pool = max(0, min(pool, experts_per_gpu - hosted - 1))
     return min(pool * (visits - 1), hosted // 2)
 
 
@@ -1422,7 +1421,7 @@ PROBE_VERSION = 2
 
 def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: bool = False,
                   mtp_experts: str = "model", banks: bool = True,
-                  visits: dict[int, int] | None = None, pool: int | None = None,
+                  visits: dict[int, int] | None = None, *, pool: int,
                   cpu_layers: frozenset[int] = frozenset()) -> tuple[int, int]:
     """(bytes of the weights on the GPU of rank 0, bytes of experts in host memory on all ranks) from a measurement
     of seventy.probe, with --expert-offload offload: each MoE layer keeps on the GPU the experts that are not
@@ -1435,11 +1434,11 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     probe's per-layer scales (GGUF models), each layer's other tensors and experts scale from the measured layer of
     its kind. banks: the family keeps the prefill banks (families.Family.prefill_banks). visits: the layers that run
     more than once per token and their runs (Family.expert_visits), with their extra expert slots on the GPU
-    (extra_pool_slots). pool: the expert_pool slots of the model (default expert_pool()). cpu_layers: the layers whose
+    (extra_pool_slots). pool: the expert_pool slots of the model (expert_pool). cpu_layers: the layers whose
     experts the CPU computes (--expert-compute cpu, cpu_expert_layers), which have no slots."""
     n = probe.get("experts_per_rank") or 0
     hosted = round(n * offload) if n else 0
-    pool_slots = expert_pool() if pool is None else pool
+    pool_slots = pool
     pool = max(0, min(pool_slots, n - hosted - 1)) if hosted else 0
     drafter = (probe.get("mtp_q2_0") or probe["mtp"]) if mtp_experts == "q2_0" else probe["mtp"]
     gpu = probe["base"] + (probe["vision"] if vision else 0) + (drafter if mtp else 0)
