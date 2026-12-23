@@ -34,7 +34,7 @@ seventy serves these architectures:
     GGUF Q8_0 files).
 
 It reads NVFP4 weights (compressed-tensors and ModelOpt), FP8 weights (ModelOpt, and the block-scaled FP8 of
-Hugging Face checkpoints, kept in FP16 on the GPUs), BF16 and FP16 weights, Mistral's checkpoint format (MXFP4
+Hugging Face checkpoints: routed experts stay FP8 on the GPUs, other weights FP16), BF16 and FP16 weights, Mistral's checkpoint format (MXFP4
 experts), and llama.cpp GGUF files in 22 block formats ([GGUF checkpoints](docs/ADVANCED.md#gguf-checkpoints)). A
 DFlash2 drafter, a DSpark drafter or the model's MTP layer makes decoding faster (speculative decoding).
 [docs/MOE.md](docs/MOE.md) covers the mixture-of-experts models and expert offload to host memory. A loop adapter
@@ -60,7 +60,7 @@ GPUs: the number of 32 GB GPUs, unless the row names another size.
 | Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF, with the vision projector | 1 | the MTP layer in the file |
 | Qwen3.6-35B-A3B, distilled from Qwen3.8 | `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | GGUF | 1 to 4 | the MTP layer in the file |
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` | BF16; text, images, videos | 3 or 4 | the MTP layer |
-| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | block-scaled FP8 experts (FP16 on the GPUs) | 3 or 4 | the MTP layer |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | block-scaled FP8 experts (FP8 on the GPUs) | 3 or 4 | the MTP layer |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | NVFP4 experts (ModelOpt) | 1 to 4 (on 1 GPU, `--dense-q8` gives more KV cache) | `RadixArk/Qwen4-35B-A3B-Dflash2`, or the MTP layer |
 | Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF, with the vision projector | 1 to 4 | the MTP layer in the file, or `RadixArk/Qwen4-35B-A3B-Dflash2` |
 | Qwen3.8 Flash-Next | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | NVFP4; text, images, videos | 4, or 3 with `--expert-offload 0.25` | the MTP layer |

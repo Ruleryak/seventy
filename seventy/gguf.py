@@ -46,8 +46,8 @@ BLOCKS = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q8_0"
 """(values, bytes) of one block of each type."""
 
 FLOAT_TYPES = ("F32", "F16", "BF16")
-"""The types that hold values, not blocks. Routed experts of these types load as FP16 values and stay on the GPUs
-with --expert-offload (expert_values, memory.gguf_float_expert_layers)."""
+"""The types that hold values, not blocks. Routed experts of these types load as FP16 values (expert_values), which
+--expert-offload moves as the experts of a BF16 checkpoint (memory.gguf_gpu_stack_bytes)."""
 
 _VALUE_TYPES = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 

@@ -624,9 +624,9 @@ The planner and the engine use one memory model. Per GPU:
   expert slots, and the two prefill banks of `moe.PrefillStage`. Each bank array is as large as that array of the
   largest layer (`memory.prefill_bank_bytes`), not of the average layer. Host memory keeps the moved experts:
   `round(experts per GPU x share)` of them; the MTP layer's experts and the row factors stay on the GPUs. The
-  estimate and the loader use one rule for the experts that move: GGUF experts of a float type (F32, F16, BF16)
-  load as FP16 values and their layers stay (`memory.gguf_float_expert_layers`, `Family.gpu_expert_layers`); in
-  Inkling 2 GGUF builds, NVFP4 and all block types move (`families.inkling2.gguf_expert_offloads`).
+  experts of every format move, in the form that the GPU keeps them: NVFP4 and GGUF blocks as stored or as tiles and
+  planes, FP8 experts with their scales per tile and step (`memory.routed_growth`), MXFP8 stacks and GGUF float
+  experts as FP16 values (two bytes a value, `memory.gguf_gpu_stack_bytes`).
 - Drafter: a DFlash2 or DSpark drafter takes `memory.drafter_gpu_bytes` on each GPU, not its file size: its
   projections in FP8 (the key and value projections twice), its codebooks or Markov head in FP16, its first context
   rings, and an FP8 copy of the target's head rows when the target keeps its head in FP16 (Inkling 2 Mini's DFlash2:
@@ -710,10 +710,26 @@ The planner and the engine use one memory model. Per GPU:
   is not unrolled, so that the loop body fits the instruction cache. The epilogue stores through shared memory
   (coalesced). The outputs are bitwise equal to those of the `seventy_moe_mma` kernel, which `SEVENTY_MOE_WIDE=0`
   selects (test: `test_moe_wide.py`).
+- FP8 routed experts (`moe.Fp8Experts`, `csrc/moe_fp8.cu`; block FP8 with `weight_scale_inv`, as Qwen4-35B-A3B-FP8,
+  and FP8 with a scale per row): the experts stay FP8 on the GPUs, one byte per value. Each expert is packed as
+  `seventy_dense_gemm_fp8` packs a weight. The scales become one FP32 value per (32-row tile, 64-k step), the block
+  scale times 2^8 (rows with their own scale: one FP32 factor per row). `seventy_moe_fp8` (decode and verify slots
+  of 8 or 16 pairs) has the structure of `moe_mma_wk_kernel`: it decodes E4M3 to FP16 times 2^-8 without rounding,
+  sums each 64-k step on the tensor cores in FP32 and adds it times the step's scale. A row's sums do not depend on
+  the other rows. Prompt steps dequantize each picked expert to FP16(FP32(e4m3) x scale), the values of the former
+  FP16 copy, and multiply on cuBLAS, so prompt steps keep their bits. `SEVENTY_FP8_EXPERTS=0` keeps FP16 copies.
+- Expert offload of every expert format: the GPU bank, the pinned host copies and the pointer tables of
+  `moe.bank_split` hold any two arrays per projection (values and scales; a 16-byte placeholder when there is one
+  array), so the expert cache and the prefill stage move NVFP4, FP8, FP16 stacks and GGUF blocks alike
+  (`moe.cache_banks`). The decode kernels read every expert through its pointer: `seventy_moe_gemm_ptrs` (FP16
+  stacks), `seventy_moe_fp8`, the exact GGUF kernels and the int8 GGUF kernels of `--gguf-int8`. Prompt steps of FP16
+  and FP8 stacks and of the int8 GGUF path take the experts in host memory from the layer's prefill bank. The
+  kernels read the same values in the same order as without offload, so the replies are the same bits.
 - Checkpoint formats (`seventy/checkpoint.py`): ModelOpt NVFP4 (CSF-coded block scales), FP8 with one scale per
   tensor or row (kept for the FP8 GEMM), MXFP8 (kept as FP8 with its E8M0 scale per 32 inputs for the FP8 block GEMM,
   `Fp8BlockWeight`: exact; with `--mxfp8-rows` one scale per row, `Checkpoint.mxfp8_rows`),
-  block-scaled FP8 (`weight_scale_inv`, 128 x 128 blocks, FP16 on the GPUs), the fused experts of BF16 checkpoints,
+  block-scaled FP8 (`weight_scale_inv`, 128 x 128 blocks, FP16 on the GPUs; routed experts stay FP8, see below), the
+  fused experts of BF16 checkpoints,
   and GGUF.
 - With 2 KV heads on 3 or 4 GPUs, the GPUs share each KV head (`seventy/split.py`). KV split (Flash-Next on 4 GPUs):
   the two GPUs of a KV head keep its even and odd cache slots. Each attends over its half of every query's selected
@@ -984,9 +1000,9 @@ The planner and the engine use one memory model. Per GPU:
   The q, k and v projections of a visit are one GEMM launch (`seventy_dense_gemm_wk_seg`) over one packed weight.
 - MoE (`Inkling2MoE` in `seventy/model/moe.py`): sigmoid router plus bias, top 8 of 128, the picked scores
   renormalized and times 8 (`moe_route_sigmoid_plan`: route and plan in one launch); SiTU-GLU experts on
-  `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 stay in FP16 on the GPUs (exact).
-  `--expert-offload` moves a share of the experts of the layers whose projections are NVFP4 stacks or GGUF blocks
-  on the exact kernels (`Inkling2MoE.offloadable`) to host memory, as `moe.MoE` does: the expert cache in decode
+  `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 are FP16 on the GPUs (exact).
+  `--expert-offload` moves a share of the experts of every layer (`Inkling2MoE.offloadable`: NVFP4 stacks, GGUF
+  blocks, FP16 stacks) to host memory, as `moe.MoE` does: the expert cache in decode
   and verify steps, the prefill stage in prefill steps. Each layer of the core gets 16 slots for each of its 3 passes
   (`Family.expert_visits`; the extra slots take at most half of the GPU memory that the layer's offload frees), so
   that the picks of all passes of a token stay in the slots for the next token. The resident experts come from the

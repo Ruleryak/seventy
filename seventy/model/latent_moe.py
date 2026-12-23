@@ -416,8 +416,8 @@ class LatentMoE(moe.MoE):
         the experts that moe.MoE._offload_gguf does not keep in the GPU bank go to pinned host memory. On the CPU the
         blocks stay in host memory for the reference. A projection of a float type (gguf.FLOAT_TYPES) holds FP16
         values [experts, rows, values per row] on the GPU instead (gguf_float: kernels.moe_gemm in decode steps,
-        cuBLAS in prefill steps, as moe.MoE computes the experts of BF16 checkpoints), and a layer with one keeps all
-        its experts on the GPU (offloadable; memory.gguf_float_expert_layers, the rule of the memory estimate)."""
+        cuBLAS in prefill steps, as moe.MoE computes the experts of BF16 checkpoints); with offload their bytes move as
+        the blocks do (moe.MoE._offload_gguf), and the GPU keeps the bank as FP16 values."""
         from .. import gguf
         from ..ops import kernels
 
@@ -448,10 +448,17 @@ class LatentMoE(moe.MoE):
                     self.gguf[proj] = (kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind], k)
                     del w
         n = self.e1 - self.e0
-        hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") and not self.gguf_float else 0
+        hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
         if self.gguf_float:
             self.cpu_mode = False
-        if hosted:
+        if hosted and self.gguf_float:
+            for proj, (w, kind, k) in list(self.gguf.items()):
+                self.gguf[proj] = (w.view(torch.uint8) if w.dtype == torch.float16 else w, kind, k)
+            self._offload_gguf(hosted, (("w1", "pad"), ("w2", "pad")))
+            for proj, (w, kind, k) in list(self.gguf.items()):
+                if kind in gguf.FLOAT_TYPES:
+                    self.gguf[proj] = (w.view(torch.float16), kind, k)
+        elif hosted:
             if not self.gguf_exact:
                 kinds = ", ".join(sorted({kind for _, kind, _ in self.gguf.values()}))
                 raise ValueError(f"{self.prefix}: experts of GGUF type {kinds} cannot stay in host memory "
@@ -469,9 +476,9 @@ class LatentMoE(moe.MoE):
 
     @property
     def offloadable(self) -> bool:
-        """Whether --expert-offload can keep a share of this layer's experts in host memory: not with float GGUF
-        experts (gguf_float)."""
-        return not self.gguf_float
+        """Whether --expert-offload can keep a share of this layer's experts in host memory: on the GPU, NVFP4
+        experts, GGUF blocks of the exact kernel and float GGUF experts (gguf_float)."""
+        return self.device.type == "cuda" and (self.gguf is None or self.gguf_exact or self.gguf_float)
 
     def _cpu_layout(self) -> bool:
         """Whether the CPU computes this layer's experts (memory.cpu_expert_types_ok of their types, the rule that the
@@ -833,39 +840,60 @@ class LatentMoE(moe.MoE):
                   pair_weight: torch.Tensor | None = None) -> None:
         """One projection of the plan's pairs (slots of up to per pairs) into out, for experts that the exact GGUF
         kernel does not take: FP16 values of float experts on kernels.moe_gemm, other GGUF blocks on
-        kernels.gguf_moe."""
+        kernels.gguf_moe; both read offloaded experts through the projection's pointer table (gguf_ptrs)."""
         w, kind, k = self.gguf[proj]
         if w.dtype == torch.float16:
-            kernels.moe_gemm(x, row_div, w, None, None, plan, out.shape[0], pair_weight=pair_weight, out=out, rows=per)
+            kernels.moe_gemm(x, row_div, w, None, None, plan, out.shape[0], pair_weight=pair_weight, out=out, rows=per,
+                             ptrs=self.gguf_ptrs.get(proj))
         else:
-            kernels.gguf_moe(x, row_div, w, kind, k, plan, out, pair_weight=pair_weight)
+            kernels.gguf_moe(x, row_div, w, kind, k, plan, out, pair_weight=pair_weight, ptrs=self.gguf_ptrs.get(proj))
 
-    def _expert_fp16(self, proj: str, e: int) -> torch.Tensor:
+    def _expert_fp16(self, proj: str, e: int, arrays: list | None = None) -> torch.Tensor:
         """FP16 weight [rows, values per row] of local expert e of a projection that the exact GGUF kernel does not
-        take: the FP16 values of float experts, else its blocks dequantized (kernels.gguf_dequant)."""
+        take: the FP16 values of float experts, else its blocks dequantized (kernels.gguf_dequant). Offloaded experts
+        (moe.MoE._offload_gguf; in a layer with a float projection the other projection's blocks move too): the bank
+        row, or for an expert in host memory its copy in arrays (the four arrays of the layer's PrefillStage bank: w1,
+        a placeholder, w2, a placeholder) when given, else in host memory; blocks are then dequantized as above."""
         w, kind, k = self.gguf[proj]
+        if proj in self.gguf_ptrs:
+            stack = self.gate_up if proj == "w1" else self.down
+            if e in stack.bank_index:
+                raw = w[stack.bank_index[e]]
+            else:
+                i = stack.host_index[e]
+                if arrays is not None:
+                    per = math.prod(w.shape[1:]) * w.element_size()
+                    a = arrays[0 if proj == "w1" else 2]
+                    raw = a[i * per : (i + 1) * per].view(w.dtype).view(w.shape[1:])
+                else:
+                    raw = stack.host[0][i].view(w.dtype).view(w.shape[1:]).to(w.device)
+            return raw if w.dtype == torch.float16 else kernels.gguf_dequant(raw, kind, k)
         return w[e] if w.dtype == torch.float16 else kernels.gguf_dequant(w[e], kind, k)
 
     def _gguf_pairs_dequantized(self, lat: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """y FP32 [pairs, latent] (row = pair) of GGUF experts of types without the exact kernel: each local
         expert's weights in FP16 (_expert_fp16), its pairs on cuBLAS."""
         k, s = self.top_k, self.spec
-        w1 = self.gguf["w1"][0]
+        experts = self.e1 - self.e0
         y = torch.zeros(ids.numel(), s.latent, dtype=torch.float32, device=lat.device)
         local = ids.long() - self.e0
-        mine = torch.nonzero((local >= 0) & (local < w1.shape[0])).reshape(-1)
+        mine = torch.nonzero((local >= 0) & (local < experts)).reshape(-1)
         order = mine[torch.argsort(local[mine], stable=True)]
-        counts = torch.bincount(local[order], minlength=w1.shape[0]).tolist()
+        counts = torch.bincount(local[order], minlength=experts).tolist()
+        bank = self.stage.acquire(self) if self.stage is not None else None
+        arrays = self.stage.banks[bank] if bank is not None else None
         start = 0
         for e, c in enumerate(counts):
             if not c:
                 continue
             pairs = order[start : start + c]
             start += c
-            h = mm_fp16(lat[pairs // k], self._expert_fp16("w1", e))
+            h = mm_fp16(lat[pairs // k], self._expert_fp16("w1", e, arrays))
             h = latent_moe.relu2_clamp(h.contiguous(), s.clamp)
-            out = torch.mm(h, self._expert_fp16("w2", e).T, out_dtype=torch.float32)
+            out = torch.mm(h, self._expert_fp16("w2", e, arrays).T, out_dtype=torch.float32)
             y[pairs] = out * weights[pairs, None]
+        if bank is not None:
+            self.stage.release(self, bank)
         return y
 
     def routed_sums(self, r: torch.Tensor) -> torch.Tensor:

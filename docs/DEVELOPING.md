@@ -284,6 +284,9 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_MOE_COLS` | `4` or `8` | Output columns per warp of the grouped MoE GEMM (default 2) |
 | `SEVENTY_FP8_LINEAR` | `0` | FP8 and MXFP8 modules load as FP16 (not kept for the FP8 GEMM) |
 | `SEVENTY_MXFP8_ROWS` | `1` | MXFP8 modules load as FP8 with one scale per row (lossy), not with their scale per 32 values (the engine option `--mxfp8-rows`) |
+| `SEVENTY_FP8_EXPERTS` | `0` | FP8 routed experts (block FP8, FP8 with a scale per row) load as FP16 copies, not as FP8 for the FP8 expert kernel |
+| `SEVENTY_FP8_PREFILL` | `dequant` | Prompt steps of FP8 routed experts dequantize each picked expert to FP16 and multiply on cuBLAS (the bits of the FP16 copies), not on the FP8 expert kernel |
+| `SEVENTY_FP8_PREFILL_ROWS` | `32` | Prompt steps of FP8 routed experts on the FP8 expert kernel in slots of 32 pairs (default 16) |
 | `SEVENTY_SPEC_ROW_BUDGET` | a number of rows | Rows of a speculative step before each sequence verifies fewer drafts (default 32; `0`: every sequence verifies the whole drafter block) |
 | `SEVENTY_HC_SPLIT` | `0` | Hyper-connections without the sliced first product |
 | `SEVENTY_DENSE_WK_SPLIT` | `0` | Narrow FP16 GEMMs (fewer than 3200 columns, at most 64 rows) without the k split over blocks |

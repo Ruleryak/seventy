@@ -246,9 +246,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
     if offload > 0 and not memory.can_offload(cfg, config.model):
-        raise RuntimeError("--expert-offload keeps only the NVFP4, MXFP4 or GGUF routed experts of a "
-                           "mixture-of-experts model in host memory, and this model has none that can stay there; "
-                           "leave it out")
+        raise RuntimeError("--expert-offload keeps routed experts of a mixture-of-experts model in host memory, and "
+                           "this model has none that can stay there; leave it out")
     layers = (memory.cpu_expert_layers(config.model, cfg)
               if (getattr(config, "expert_compute", None) or cpu_experts.COMPUTE) == "cpu" else None)
     need, host = memory.offload_split(config.model, cfg, len(devices), offload,

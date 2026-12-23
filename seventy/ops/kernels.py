@@ -1722,12 +1722,15 @@ def moe_plan(ids: torch.Tensor, e0: int, e1: int, per: int | None = None, cache=
 
 def moe_gemm(x: torch.Tensor, row_div: int, weight: torch.Tensor, scales: torch.Tensor | None,
              alpha: torch.Tensor | None, plan: tuple, pairs: int, pair_weight: torch.Tensor | None = None,
-             out: torch.Tensor | None = None, rows: int | None = None, compact: int = 0) -> torch.Tensor:
+             out: torch.Tensor | None = None, rows: int | None = None, compact: int = 0,
+             ptrs: torch.Tensor | None = None) -> torch.Tensor:
     """For every pair of the plan: x[pair / row_div] times its expert's weight (NVFP4 packed [E, n, k / 2] with
     scales [E, n, k / 16] and alpha [E, n], or FP16 [E, n, k]). FP16 [pairs, n], or FP32 [pairs, n] scaled by
     pair_weight. Rows of pairs outside the plan are left as they are in out (zeros when out is new). rows: pairs
     per slot of the plan (default MOE_ROWS_PER_SLOT). compact: bit 0, x rows in plan order; bit 1, out rows in plan
-    order (then out needs only the plan's pairs, [plan pairs, n])."""
+    order (then out needs only the plan's pairs, [plan pairs, n]). ptrs (FP16 weights only): the pointer table
+    (int64 [E], each expert's [n, k] weight in GPU or mapped host memory) to read the experts through; weight then
+    gives only n and k (seventy_moe_gemm_ptrs)."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     nvfp4 = weight.dtype == torch.uint8
@@ -1736,6 +1739,18 @@ def moe_gemm(x: torch.Tensor, row_div: int, weight: torch.Tensor, scales: torch.
     if out is None:
         out = torch.zeros(pairs, n, dtype=torch.float32 if pair_weight is not None else torch.float16, device=x.device)
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
+    if ptrs is not None:
+        if nvfp4 or ptrs.dtype != torch.int64:
+            raise ValueError("moe_gemm reads FP16 experts through an int64 pointer table only")
+        code = lib().seventy_moe_gemm_ptrs(out.data_ptr(), x.data_ptr(), row_div,
+                                           weight.data_ptr() if weight.numel() else None, None, None, 0, n, k,
+                                           order.data_ptr(), slot_expert.data_ptr(), slot_start.data_ptr(),
+                                           slot_count.data_ptr(), num.data_ptr(), max_slots,
+                                           rows or MOE_ROWS_PER_SLOT,
+                                           pair_weight.data_ptr() if pair_weight is not None else None, compact,
+                                           ptrs.data_ptr(), _stream(x))
+        check("moe_gemm_ptrs", code)
+        return out
     code = lib().seventy_moe_gemm(out.data_ptr(), x.data_ptr(), row_div, weight.data_ptr(),
                                   scales.data_ptr() if nvfp4 else None, alpha.data_ptr() if nvfp4 else None,
                                   int(nvfp4), n, k, order.data_ptr(), slot_expert.data_ptr(), slot_start.data_ptr(),
@@ -1765,6 +1780,55 @@ def moe_mma(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor
         stack.gemm_strides[0], stack.gemm_strides[1], g.n, n_padded, g.k, order.data_ptr(), slot_expert.data_ptr(),
         slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, rows, warps,
         pair_weight.data_ptr() if pair_weight is not None else None, compact, _stream(x)))
+    return out
+
+
+def fp8_expert_pack(values: torch.Tensor) -> torch.Tensor:
+    """E4M3 bytes of experts (uint8 or float8_e4m3fn [experts, n, k], k a multiple of 64) in the layout of
+    seventy_moe_fp8: per expert [n_padded / 32, k / 64, 32 lanes, 64 bytes] as seventy_dense_gemm_fp8 packs a weight
+    (DenseWeightFP8; rows past n are zero), flattened: uint8 [experts, n_padded * k]."""
+    values = values.view(torch.uint8)
+    experts, n, k = values.shape
+    if k % 64:
+        raise ValueError("FP8 expert weights need k a multiple of 64")
+    n_padded = -(-n // 32) * 32
+    if n_padded != n:
+        values = torch.cat((values, values.new_zeros(experts, n_padded - n, k)), dim=1)
+    lanes = torch.tensor(_LANES, device=values.device)
+    tiles = values.view(experts, n_padded // 32, 32, k // 64, 64)[:, :, lanes]
+    return tiles.permute(0, 1, 3, 2, 4).reshape(experts, n_padded * k).contiguous()
+
+
+def moe_fp8(x: torch.Tensor, row_div: int, experts, plan: tuple, out: torch.Tensor, rows: int,
+            pair_weight: torch.Tensor | None = None, compact: int = 0, ptrs=None) -> torch.Tensor:
+    """The grouped product of FP8 experts (seventy_moe_fp8; experts: moe.Fp8Experts) for the plan's slots of up to
+    rows pairs (8, 16 or 32), into out (FP16 [rows of out, n], or FP32 times pair_weight); compact as in moe_gemm. ptrs:
+    the (values, scales) pointer tables to read the experts through (default: the stacked arrays of experts, or its
+    own tables when its experts are offloaded)."""
+    _expect(x, "x", torch.float16)
+    x = x.contiguous()
+    order, slot_expert, slot_start, slot_count, num, max_slots = plan
+    ptrs = ptrs if ptrs is not None else experts.ptrs
+    w_all, s_all = experts.values, experts.scales
+    check("moe_fp8", lib().seventy_moe_fp8(
+        out.data_ptr(), x.data_ptr(), row_div,
+        w_all.data_ptr() if ptrs is None else None, s_all.data_ptr() if ptrs is None else None,
+        ptrs[0].data_ptr() if ptrs is not None else None, ptrs[1].data_ptr() if ptrs is not None else None,
+        w_all.shape[1], s_all.shape[1] if s_all.dtype == torch.float32 else s_all.shape[1] // 4, experts.n,
+        experts.n_padded, experts.k, experts.scale_kind, order.data_ptr(), slot_expert.data_ptr(),
+        slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, rows,
+        pair_weight.data_ptr() if pair_weight is not None else None, compact, _stream(x)))
+    return out
+
+
+def moe_fp8_dequant(values: torch.Tensor, scales: torch.Tensor, n: int, n_padded: int, k: int,
+                    scale_kind: int) -> torch.Tensor:
+    """One FP8 expert's FP16 weight [n, k] (seventy_moe_fp8_dequant) from its packed values (uint8, fp8_expert_pack)
+    and its scales (FP32, or their bytes): FP16(FP32(e4m3) * scale), the values of the FP16 copy of the weight."""
+    scales = scales.view(torch.float32) if scales.dtype == torch.uint8 else scales
+    out = torch.empty(n, k, dtype=torch.float16, device=values.device)
+    check("moe_fp8_dequant", lib().seventy_moe_fp8_dequant(out.data_ptr(), values.data_ptr(), scales.data_ptr(), n,
+                                                           n_padded, k, scale_kind, _stream(values)))
     return out
 
 

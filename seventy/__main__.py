@@ -180,10 +180,6 @@ def cmd_engine(args: argparse.Namespace) -> int:
     os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if args.gguf_int8:
-        if args.expert_offload:
-            print("seventy: --expert-offload works with the exact GGUF products only; leave out --gguf-int8",
-                  file=sys.stderr)
-            return 1
         os.environ["SEVENTY_GGUF_INT8"] = "1"
     if args.mtp_tokens is not None and not 1 <= args.mtp_tokens <= 7:
         print(f"seventy: the MTP drafter drafts 1 to 7 tokens per step, not {args.mtp_tokens} (--mtp-tokens)",
@@ -437,8 +433,8 @@ def main(argv: list[str] | None = None) -> int:
                      help="requests that run at once (default: up to 8, the most whose state leaves a KV cache of at "
                           "least 32,768 tokens per GPU, as the engine measures it at start)")
     eng.add_argument("--expert-offload", type=float, default=0.0,
-                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models with NVFP4, MXFP4 or "
-                          "GGUF experts; not with --gguf-int8) kept in pinned host memory: frees GPU memory for the KV "
+                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models; NVFP4, MXFP4, "
+                          "FP8, BF16, FP16 or GGUF experts) kept in pinned host memory: frees GPU memory for the KV "
                           "cache or for a model that does not fit. The most used experts stay on the GPU, and a few "
                           "GPU slots per layer take turns holding the others; decoding is slower when the router picks "
                           "experts that are in host memory")

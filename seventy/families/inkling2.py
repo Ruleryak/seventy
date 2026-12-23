@@ -53,31 +53,16 @@ def _mxfp8_expert_layers(index: str, size: int, mtime: int) -> frozenset[int]:
 
 
 GGUF_FLOAT_TYPES = ("F32", "F16", "BF16")
-"""GGUF float types. Inkling2MoE loads float experts as FP16 stacks, and they stay on the GPUs with --expert-offload."""
+"""GGUF float types. Inkling2MoE loads float experts as FP16 stacks (moved by --expert-offload as 16-bit stacks)."""
 
 
 def gguf_expert_offloads(kind: str) -> bool:
-    """Whether --expert-offload can move Inkling 2 GGUF experts of a type to host memory: NVFP4 (an NVFP4 stack) and
-    every other block type that seventy.gguf reads (Inkling2MoE keeps them in their blocks for the GGUF kernels). The
-    loader (Inkling2MoE._load_gguf) and the memory estimate (gguf_gpu_expert_layers) use this one rule."""
+    """Whether Inkling2MoE keeps Inkling 2 GGUF experts of a type in their blocks for the GGUF kernels, which
+    --expert-offload moves as blocks: NVFP4 (an NVFP4 stack) and every other block type that seventy.gguf reads; float
+    types load as FP16 stacks instead (Inkling2MoE._load_gguf)."""
     from ..gguf import BLOCKS
 
     return kind in BLOCKS and kind not in GGUF_FLOAT_TYPES
-
-
-def gguf_gpu_expert_layers(path: str | Path) -> frozenset[int]:
-    """The layers of a GGUF folder with a routed expert tensor (blk.N.ffn_*_exps.weight) of a type that
-    gguf_expert_offloads refuses, from the file headers: their experts stay on the GPUs."""
-    from .. import gguf
-
-    out = set()
-    for f in gguf.model_files(path)[0]:
-        for name, _, kind, _ in gguf.header(f).tensors:
-            parts = name.split(".")
-            if (len(parts) == 4 and parts[0] == "blk" and parts[2].endswith("_exps") and parts[3] == "weight"
-                    and not gguf_expert_offloads(kind)):
-                out.add(int(parts[1]))
-    return frozenset(out)
 
 
 def gguf_nvfp4_factor_bytes(path: str | Path | None) -> int:
@@ -384,8 +369,8 @@ class Inkling2Family(Family):
     """The DSpark drafter of mtp.safetensors runs whole on every GPU (seventy/model/inkling2_dspark.py)."""
     expert_offload = True
     """--expert-offload keeps a share of the experts of Inkling2MoE (seventy/model/moe.py) in host memory: NVFP4
-    experts and GGUF experts in blocks (gguf_expert_offloads). The MXFP8 experts of the checkpoint and GGUF float
-    experts (FP16 on the GPUs) stay (gpu_expert_layers)."""
+    experts, GGUF experts in blocks (gguf_expert_offloads), and as FP16 values the MXFP8 experts of the checkpoint
+    and GGUF float experts."""
     expert_pool = 16
     """16 expert cache slots per layer and run (8 elsewhere): top 8 of 128 experts with 3 runs of the loop core; on 1
     GPU, decode at 1 / 4 / 8 streams with --expert-offload 0.5 went from 37 / 39 / 48 tok/s to 41 / 58 / 70 (two
@@ -507,16 +492,6 @@ class Inkling2Family(Family):
         if path is None:
             return frozenset()
         return mxfp8_expert_layers(path)
-
-    def gpu_expert_layers(self, path) -> frozenset[int]:
-        """The layers whose experts stay on the GPUs with --expert-offload: in a checkpoint the MXFP8 layers
-        (mxfp8_expert_layers, FP16 on the GPUs); in a GGUF folder the layers with an expert projection in a float
-        type (gguf_gpu_expert_layers)."""
-        if path is None:
-            return frozenset()
-        from ..config import is_gguf_folder
-
-        return gguf_gpu_expert_layers(path) if is_gguf_folder(path) else mxfp8_expert_layers(path)
 
     def expert_visits(self, cfg) -> dict[int, int]:
         """The layers of the loop core, each with loop_passes runs per token."""

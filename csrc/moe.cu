@@ -33,6 +33,10 @@
  * [E, n, k / 2], scales [E, n, k / 16] (E4M3 bytes) and alpha [E, n] (1 / global scale of the row's module);
  * W = e2m1 * e4m3 * alpha. FP16 weights: [E, n, k], alpha ignored. Output: FP16 out[p, n], or with pair_weight FP32
  * out[p, n] * pair_weight[p].
+ *
+ * seventy_moe_gemm_ptrs: seventy_moe_gemm of FP16 weights with a pointer table wptrs (int64 [E], the address of each
+ * expert's [n, k] weight), which may point into mapped host memory for experts kept off the GPU (expert offload). The
+ * products read the same values in the same order as from the stacked weight, so the results are the same bits.
  */
 
 namespace seventy {
@@ -483,7 +487,7 @@ template <bool kNvfp4, int kRows, int kCols>
 __global__ void __launch_bounds__(kMoeThreads) moe_gemm_kernel(
     void *out, const half *x, int row_div, const uint8_t *weight, const uint8_t *scales, const float *alpha, int n,
     int k, const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
-    const int32_t *num_slots, const float *pair_weight, int compact) {
+    const int32_t *num_slots, const float *pair_weight, int compact, const int64_t *wptrs) {
   extern __shared__ __align__(16) half xs[];
   __shared__ int pair_of[kRows];
   const int s = blockIdx.y;
@@ -509,6 +513,8 @@ __global__ void __launch_bounds__(kMoeThreads) moe_gemm_kernel(
 #pragma unroll
     for (int c = 0; c < kCols; ++c) acc[r][c] = 0.0f;
   const int64_t row0 = static_cast<int64_t>(e) * n + col0;
+  const half *wexp = wptrs != nullptr ? reinterpret_cast<const half *>(wptrs[e])
+                                      : reinterpret_cast<const half *>(weight) + static_cast<int64_t>(e) * n * k;
   for (int g = lane; g < groups; g += 32) {
     if (kNvfp4) {
       uint2 codes[kCols];
@@ -549,8 +555,7 @@ __global__ void __launch_bounds__(kMoeThreads) moe_gemm_kernel(
       for (int c = 0; c < kCols; ++c) {
         a[c] = b[c] = make_uint4(0, 0, 0, 0);
         if (col0 + c < n) {
-          const uint4 *src =
-              reinterpret_cast<const uint4 *>(reinterpret_cast<const half *>(weight) + (row0 + c) * k) + 2 * g;
+          const uint4 *src = reinterpret_cast<const uint4 *>(wexp + static_cast<int64_t>(col0 + c) * k) + 2 * g;
           a[c] = src[0];
           b[c] = src[1];
         }
@@ -807,15 +812,17 @@ SEVENTY_API int seventy_moe_route_sigmoid_plan(const float *logits, int64_t ld, 
   return launch_status();
 }
 
-SEVENTY_API int seventy_moe_gemm(void *out, const void *x, int row_div, const void *weight, const void *scales,
-                                 const float *alpha, int nvfp4, int n, int k, const int32_t *order,
-                                 const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
-                                 const int32_t *num_slots, int max_slots, int rows, const float *pair_weight,
-                                 int compact, cudaStream_t stream) {
+SEVENTY_API int seventy_moe_gemm_ptrs(void *out, const void *x, int row_div, const void *weight, const void *scales,
+                                      const float *alpha, int nvfp4, int n, int k, const int32_t *order,
+                                      const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
+                                      const int32_t *num_slots, int max_slots, int rows, const float *pair_weight,
+                                      int compact, const void *wptrs, cudaStream_t stream) {
   using namespace seventy;
-  if (out == nullptr || x == nullptr || weight == nullptr || order == nullptr || n <= 0 || k <= 0 || k % 16 ||
-      row_div < 1 || max_slots < 1 || (nvfp4 && (scales == nullptr || alpha == nullptr)))
+  if (out == nullptr || x == nullptr || (weight == nullptr && wptrs == nullptr) || order == nullptr || n <= 0 ||
+      k <= 0 || k % 16 || row_div < 1 || max_slots < 1 || (nvfp4 && (scales == nullptr || alpha == nullptr)) ||
+      (nvfp4 && wptrs != nullptr))
     return SEVENTY_ERR_INVALID_ARGUMENT;
+  const auto *wp = static_cast<const int64_t *>(wptrs);
   if (!aligned(x, 16) || !aligned(weight, 16)) return SEVENTY_ERR_MISALIGNED;
   const size_t smem = static_cast<size_t>(rows) * k * sizeof(half);
   if (smem > 48 * 1024) return SEVENTY_ERR_INVALID_ARGUMENT;
@@ -829,7 +836,7 @@ SEVENTY_API int seventy_moe_gemm(void *out, const void *x, int row_div, const vo
 #define SEVENTY_MOE_LAUNCH(NV, R, C)                                                                              \
   moe_gemm_kernel<NV, R, C><<<grid, kMoeThreads, smem, stream>>>(out, xh, row_div, w, sc, alpha, n, k, order,      \
                                                                    slot_expert, slot_start, slot_count, num_slots, \
-                                                                   pair_weight, compact)
+                                                                   pair_weight, compact, wp)
   if (rows != 2 && rows != 4 && rows != 8) return SEVENTY_ERR_INVALID_ARGUMENT;
   if (cols != 2 && cols != 4 && cols != 8) return SEVENTY_ERR_INVALID_ARGUMENT;
 #define SEVENTY_MOE_COLS(NV, R)                 \
@@ -848,6 +855,15 @@ SEVENTY_API int seventy_moe_gemm(void *out, const void *x, int row_div, const vo
 #undef SEVENTY_MOE_COLS
 #undef SEVENTY_MOE_LAUNCH
   return launch_status();
+}
+
+SEVENTY_API int seventy_moe_gemm(void *out, const void *x, int row_div, const void *weight, const void *scales,
+                                 const float *alpha, int nvfp4, int n, int k, const int32_t *order,
+                                 const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
+                                 const int32_t *num_slots, int max_slots, int rows, const float *pair_weight,
+                                 int compact, cudaStream_t stream) {
+  return seventy_moe_gemm_ptrs(out, x, row_div, weight, scales, alpha, nvfp4, n, k, order, slot_expert, slot_start,
+                               slot_count, num_slots, max_slots, rows, pair_weight, compact, nullptr, stream);
 }
 
 SEVENTY_API int seventy_moe_route(const float *logits, int64_t ld, int tokens, int experts, int k, int renorm,

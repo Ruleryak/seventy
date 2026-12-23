@@ -26,7 +26,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen3.8 Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (IQ3_XXS) | GGUF, all 512 experts |
 | Qwen3.8 Flash-Next Coder | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` (IQ1_M) | GGUF, 256 of the 512 experts of each layer |
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` | BF16; the n-gram table (41 GB) in host memory; 3 or 4 GPUs of 32 GB |
-| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | routed experts in block-scaled FP8, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; the GPUs keep the experts in FP16, so it needs the GPU memory of the BF16 checkpoint |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | routed experts in block-scaled FP8 (kept in FP8 on the GPUs), the n-gram table FP8 in host memory (20.5 GB), the rest BF16 |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | ModelOpt: routed experts NVFP4, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; 26.4 GB on the GPUs: one 32 GB GPU (455,000 KV tokens without a drafter, 606,000 with `--dense-q8`), or 2 or more |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-Dflash2` | DFlash2 drafter (BF16, 0.8 GB) for the Qwen4-35B-A3B checkpoints |
 | Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF with the MTP layer in the model file; 37.2 GB with the vision projector file, of which the n-gram table (11.5 GB) is in host memory; one 32 GB GPU, or 2 or more |
@@ -512,18 +512,18 @@ You can run each command again: the engine does not download again the files tha
 
 ## Experts in host memory
 
-`--expert-offload F` keeps the share F of each GPU's routed experts (NVFP4, MXFP4 or GGUF) in host memory. This frees
-GPU memory for the KV cache, or runs a model on GPUs that cannot hold all of its experts. The MTP layer's experts stay
-on the GPUs.
+`--expert-offload F` keeps the share F of each GPU's routed experts in host memory. This frees GPU memory for the KV
+cache, or runs a model on GPUs that cannot hold all of its experts. The MTP layer's experts stay on the GPUs.
 
-- It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
-  GGUF experts in F32, F16 or BF16 stay on the GPUs.
-- Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs). Layers 6
-  to 17 run 3 times for each token, and each pass can pick other experts. These layers get 16 GPU slots for each pass
-  (48), so the experts of all three passes stay on the GPU for the next token. The extra slots take at most half of the
-  GPU memory that the share frees in a layer: on one GPU 1.6 GiB at `--expert-offload 0.5`, 1.2 GiB at 0.9. The replies
-  are the same as without offload. Tokens per second on one GPU (engine step times, 4 chat prompts, temperature 1, 256
-  tokens per request; GPU memory from the memory model):
+- It works for experts in every format: NVFP4, MXFP4, FP8, BF16, FP16, MXFP8 (Inkling 2 Mini) and GGUF, also with
+  `--gguf-int8`. The experts move in the form that the GPU keeps them: FP8 experts in FP8, BF16, MXFP8 and GGUF float
+  experts in FP16. The replies are the same as with all experts on the GPUs.
+- Inkling 2 Mini: layers 6 to 17 run 3 times
+  for each token, and each pass can pick other experts. These layers get 16 GPU slots for each pass (48), so the
+  experts of all three passes stay on the GPU for the next token. The extra slots take at most half of the GPU memory
+  that the share frees in a layer: on one GPU 1.6 GiB at `--expert-offload 0.5`, 1.2 GiB at 0.9. The replies are the
+  same as without offload. Tokens per second on one GPU (engine step times, 4 chat prompts, temperature 1, 256 tokens
+  per request; GPU memory from the memory model):
 
   | `--expert-offload` | GPU memory | 1 stream | 4 streams | 8 streams |
   |---|---|---:|---:|---:|

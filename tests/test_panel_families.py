@@ -614,7 +614,6 @@ def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_fp4_checkpoints(ca
                                                                V100)
 
 
-
 def test_all_experts_in_host_memory_as_the_docs_start_them(cache, monkeypatch):
     """The panel plans the documented start with every expert in host memory (--expert-offload 1, with and without
     --expert-compute cpu), as the engine accepts it (0 to 1); a share above 1 is refused. With every expert in host
@@ -638,11 +637,13 @@ def test_all_experts_in_host_memory_as_the_docs_start_them(cache, monkeypatch):
     assert planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=1.05), inv)["errors"] == [
         "Experts in host memory is a share from 0 to 100 %"]
 
-def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
-    """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
-    estimate moves the offloaded share of those experts off the GPUs (less the extra slots of the loop core) and
-    leaves the MXFP8 experts of layers 20 to 23 (FP16 on the GPUs) out of it, the plan takes it, and the engine's check
-    before loading passes (on a 32 GB GPU)."""
+
+def test_inkling_checkpoint_experts_can_stay_in_host_memory(cache, monkeypatch):
+    """Inkling's routed experts can stay in host memory: the NVFP4 experts of layers 0 to 19 and the MXFP8 experts of
+    layers 20 to 23, which move as the FP16 values that the GPU keeps (two bytes a value, without their scales:
+    memory.routed_growth). The model check offers it, the estimate moves the offloaded share of all experts off the
+    GPUs (less the extra slots of the loop core), the plan takes it, and the engine's check before loading passes (on
+    a 32 GB GPU)."""
     from types import SimpleNamespace
 
     import torch
@@ -655,15 +656,18 @@ def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
     inkling = skeleton(INKLING, cache)
     cfg = load_config(inkling)
     assert models.check(inkling).details["offload"] is True
-    assert of(cfg).gpu_expert_layers(inkling) == frozenset(range(20, 24))
+    assert of(cfg).gpu_expert_layers(inkling) == frozenset()
     every = memory.routed_expert_bytes(inkling)
     nvfp4 = memory.routed_expert_bytes(inkling, frozenset(range(20, 24)))
     assert 11e9 < nvfp4 < 12e9 and 4e9 < every - nvfp4 < 4.5e9
+    growth = memory.routed_growth(inkling)
+    mxfp8 = every - nvfp4 + sum(growth.values())
+    assert growth and all(".layers.2" in name for name in growth) and 7.5e9 < mxfp8 < 8.5e9
     total, host = memory.offload_split(inkling, cfg, 1, 0.5)
     pool = memory.expert_pool(cfg)
     assert pool == of(cfg).expert_pool == 16
-    assert memory.checkpoint_bytes(inkling) - total > 0.25 * nvfp4
-    assert abs(host - nvfp4 * (64 + pool) / 128) < 1e6
+    assert memory.checkpoint_bytes(inkling) - total > 0.25 * (nvfp4 + mxfp8)
+    assert abs(host - (nvfp4 + mxfp8) * (64 + pool) / 128) < 1e6
     p = planner.plan(Settings(model=str(inkling), gpus=[0], expert_offload=0.5), fake_inventory())
     assert p["errors"] == []
     config = SimpleNamespace(model=str(inkling), draft_model=None, expert_offload=0.5, vision=True)
@@ -764,8 +768,8 @@ def test_inkling_gguf_experts_in_blocks_leave_the_gpu_and_fit_a_16_gb_gpu(cache,
     the check of host memory sees the experts there (Q8_0 rows padded to 16 bytes, as the loader pins them; the GPU
     keeps them so too, and the moved bytes are the padded ones). The two prefill banks are as large as the largest
     layer's host arrays (moe.PrefillStage; Q8_0 rows padded to 16 bytes, as the GPU keeps them), not the average
-    layer's, with the pointer tables of each layer (under a MiB). A layer with float experts (FP16 on the GPU) keeps
-    them, with no prefill bank and no extra loop slots."""
+    layer's, with the pointer tables of each layer (under a MiB). Float experts (FP16 on the GPU) move as well, at two
+    bytes a value, and their layer's extra loop slots count them."""
     from types import SimpleNamespace
 
     import torch
@@ -806,14 +810,14 @@ def test_inkling_gguf_experts_in_blocks_leave_the_gpu_and_fit_a_16_gb_gpu(cache,
     mixed = tmp_path / "f16"
     sizes = inkling_gguf(cache, mixed, {7: "F16", 23: "F16", 0: "Q8_0"})
     cfg = load_config(mixed)
-    assert of(cfg).gpu_expert_layers(mixed) == frozenset({7, 23})
-    assert memory.routed_expert_bytes(mixed, frozenset({7, 23})) == (22 * sizes["gate_up"] + sizes["Q8_0"]
-                                                                     + 21 * sizes["Q5_0"])
+    assert of(cfg).gpu_expert_layers(mixed) == frozenset()
+    assert memory.routed_expert_bytes(mixed) == (24 * sizes["gate_up"] + sizes["Q8_0"] + 2 * sizes["F16"]
+                                                 + 21 * sizes["Q5_0"])
     share = memory.expert_host_share(cfg, 1, 0.5)
     assert 0 <= (memory.prefill_bank_bytes(mixed, cfg, 1, 0.5)
-                 - 2 * share * (sizes["gate_up"] + q8_rows + 2 * memory.BANK_PLACEHOLDER * 128)) < 1 << 20
+                 - 2 * share * (sizes["gate_up"] + sizes["F16"] + 2 * memory.BANK_PLACEHOLDER * 128)) < 1 << 20
     slots = memory.extra_pool_slots(128, 0.5, 3, memory.expert_pool(cfg))
-    loop = 11 * (sizes["gate_up"] + sizes["Q5_0"]) * slots // 128
+    loop = (12 * sizes["gate_up"] + 11 * sizes["Q5_0"] + sizes["F16"]) * slots // 128
     assert abs(memory.loop_pool_bytes(mixed, cfg, 1, 0.5) - loop) < 1e6
 
 
@@ -844,11 +848,11 @@ def test_minicpm5_counts_its_prefill_banks(cache, tmp_path):
     assert total == memory.checkpoint_bytes(folder) - int(memory.routed_expert_bytes(folder) * 0.5) + banks
 
 
-def test_float_gguf_experts_stay_on_the_gpus_in_the_estimate(tmp_path):
-    """GGUF experts of a float type (openbmb's BF16 GGUF of MiniCPM5-15B-A2.5B) load as FP16 values and stay on the
-    GPUs with --expert-offload (moe.MoE._load_gguf_float): the estimate counts them at two bytes a value, F32 too,
-    and moves no expert of their layers (Family.gpu_expert_layers, memory.gguf_float_expert_layers). In a folder
-    with float experts in one layer, the experts of the other layers move."""
+def test_float_gguf_experts_move_at_two_bytes_a_value(tmp_path):
+    """GGUF experts of a float type (openbmb's BF16 GGUF of MiniCPM5-15B-A2.5B) load as FP16 values, which
+    --expert-offload moves as the experts of a BF16 checkpoint (moe.MoE._load_gguf_float): the estimate counts them
+    at two bytes a value, F32 too (memory.gguf_gpu_stack_bytes), on the GPUs and in host memory. In a folder with
+    float experts in one layer, the experts of every layer move."""
     from seventy import gguf
 
     hidden, width, experts = 2048, 768, 160
@@ -868,14 +872,19 @@ def test_float_gguf_experts_stay_on_the_gpus_in_the_estimate(tmp_path):
     assert memory.gguf_gpu_bytes([("blk.1.ffn_up_exps.weight", (hidden, width, experts), "F32")]) == (2 * values, 0)
     bf16 = folder("bf16", {i: "F32" if i == 3 else "BF16" for i in range(1, 12)})
     cfg = load_config(bf16)
-    assert families.of(cfg).gpu_expert_layers(bf16) == frozenset(range(1, 12))
-    assert memory.routed_expert_bytes(bf16, families.of(cfg).gpu_expert_layers(bf16)) == 0
-    assert memory.offload_split(bf16, cfg, 1, 0.5) == (memory.checkpoint_bytes(bf16), 0)
+    assert families.of(cfg).gpu_expert_layers(bf16) == frozenset()
+    assert memory.routed_expert_bytes(bf16) == 10 * 3 * 2 * values + 3 * 4 * values
+    gpu = 11 * 3 * 2 * values
+    share = memory.expert_host_share(cfg, 1, 0.5)
+    total, host = memory.offload_split(bf16, cfg, 1, 0.5)
+    banks = memory.prefill_bank_bytes(bf16, cfg, 1, 0.5)
+    assert host == int(gpu * share) and total == memory.checkpoint_bytes(bf16) - gpu // 2 + banks
+    assert 0 <= banks - 2 * share * (3 * 2 * values + 3 * memory.BANK_PLACEHOLDER * experts) < 1 << 20
     mixed = folder("mixed", {i: "BF16" if i == 3 else "Q4_K" for i in range(1, 12)})
-    assert families.of(cfg).gpu_expert_layers(mixed) == frozenset({3})
+    assert families.of(cfg).gpu_expert_layers(mixed) == frozenset()
     q4 = values // gguf.BLOCKS["Q4_K"][0] * gguf.BLOCKS["Q4_K"][1]
-    assert memory.routed_expert_bytes(mixed, frozenset({3})) == 10 * 3 * q4
-    assert memory.offload_split(mixed, cfg, 1, 0.5)[1] > 0
+    assert memory.routed_expert_bytes(mixed) == 10 * 3 * q4 + 3 * 2 * values
+    assert memory.offload_split(mixed, cfg, 1, 0.5)[1] == int((10 * 3 * q4 + 3 * 2 * values) * share)
 
 
 def test_a_layer_with_one_float_expert_projection_counts_all_its_experts_in_fp16(tmp_path):
@@ -1395,9 +1404,19 @@ def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_o
 
 
 DATA = Path(__file__).parent / "data"
-INKLING_PROBE_1 = json.loads((DATA / "probe_inkling_2_mini_1gpu.json").read_text())
+
+
+def _probe_data(name: str) -> dict:
+    """A probe of tests/data (seventy.probe of 2026-12-22, probe version 2) with the current memory.PROBE_VERSION:
+    version 3 changed only the experts of the FP8 and MXFP8 layers, which it counts as movable. These probes have no
+    FP8 layers; Inkling's MXFP8 layers count no movable experts here, which plans without experts in host memory do
+    not read."""
+    return {**json.loads((DATA / name).read_text()), "version": memory.PROBE_VERSION}
+
+
+INKLING_PROBE_1 = _probe_data("probe_inkling_2_mini_1gpu.json")
 """seventy.probe of Inkling-2-Mini on one GPU with the MTP drafter (2026-12-22: the loader with the vision tower)."""
-NANO_PROBE_3 = json.loads((DATA / "probe_nano_3gpu.json").read_text())
+NANO_PROBE_3 = _probe_data("probe_nano_3gpu.json")
 """seventy.probe of Mistral 5 Nano for 3 GPUs with the MTP drafter (2026-12-22)."""
 
 

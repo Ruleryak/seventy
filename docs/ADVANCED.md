@@ -271,7 +271,7 @@ more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory)
 | `--max-num-seqs` | up to `8` | The requests that run at the same time (streams). Without it, the engine takes the most streams, up to 8, that leave a KV cache for one request at the full context when 2 or more streams do, else the most that leave at least 32,768 tokens on each GPU. Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
 | `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
-| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
+| `--expert-offload` | `0` | Mixture-of-experts models (NVFP4, MXFP4, FP8, BF16, FP16, MXFP8 or GGUF experts, also with `--gguf-int8`): the share (0 to 1) of each GPU's routed experts that stays in host memory. With a dense model, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
 | `--expert-compute` | `gpu` | With `--expert-offload` above 0: `cpu` makes the CPU compute the experts in host memory in decoding steps; the GPU does not copy them over PCIe. GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 Mini, NVFP4 checkpoints of the Qwen models and of Inkling 2 Mini, and Mistral's checkpoint of Mistral 5 Nano, on one or more GPUs, and a CPU with AVX2, FMA, F16C and BMI2. With part of Nano's GGUF experts on the GPU, they are a cache of the experts that the last tokens used (`SEVENTY_CPU_EXPERT_POOL`). Mistral 5 Nano UD-IQ2_XXS with all experts in host memory on one V100: 30.3 to 31.3 tokens per second instead of 15.2 to 15.4. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory). |
 | `--expert-profile` | the model's built-in profile (Inkling 2 Mini, Qwen3.8-Flash-Next and its Coder), else expert number order (the lowest numbers stay on the GPU) | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. A file of another model or version, or a file that is not a profile, stops the start with the reason. |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
@@ -687,8 +687,8 @@ F16 and BF16.
 - The weights stay in their GGUF blocks, so they take about the size of the files on the GPUs. A block-quantized
   embedding table stays in host memory. Inkling 2 Mini keeps its embedding table and its output head in FP16 on the
   GPU (about 1.2 GB more than the file). `--expert-offload` works as with NVFP4 experts.
-- Routed experts in F32, F16 or BF16 load in FP16 (2 bytes per value) and stay on the GPUs, also with
-  `--expert-offload`.
+- Routed experts in F32, F16 or BF16 load in FP16 (2 bytes per value). `--expert-offload` moves them as the
+  experts of a BF16 checkpoint.
 - `--draft-model mtp` uses the MTP layer in the model file if it has one (for example unsloth's 27B files and
   empero-ai's 35B-A3B files), else an MTP file (`mtp-*.gguf`) in the same folder or in its `MTP` subfolder.
 - Images (and the videos of Qwen models) need llama.cpp's vision projector file (`mmproj-*.gguf`) in the model

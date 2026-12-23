@@ -829,7 +829,8 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         plans = c.post("/api/models/plans", json={"paths": [path, "/elsewhere"]}).json()
         assert plans[path]["draft_model"].endswith("abc") and "DSpark" in plans[path]["draft_model"]
-        assert [r["state"] for r in plans[path]["rows"]][:2] == ["tight", "yes"]
+        rows = plans[path]["rows"]
+        assert [r["state"] for r in rows][:2] == ["ram", "yes"] and rows[0]["offload"] > 0
         assert "error" in plans["/elsewhere"]
 
 
