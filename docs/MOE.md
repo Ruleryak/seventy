@@ -275,3 +275,4 @@ Limits:
 - The replies repeat from run to run at one setting. Against the GPU path they can differ where two tokens are
   almost tied.
 - Layers with expert types that the CPU does not compute (for example Q4_0) stay on the GPU path; the log says so.
+- Other checkpoints (for example BF16), and builds in which no layer can use the CPU, are refused before the load.
