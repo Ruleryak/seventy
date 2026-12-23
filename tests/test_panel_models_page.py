@@ -426,20 +426,112 @@ def test_the_drafter_takes_the_bytes_that_engine_starts_measured():
     assert official["per_gpu"][1] - gguf["per_gpu"][1] == 130_560 * 2048 + 130_560 * 4
 
 
-ENGINE_STARTS = {
-    ("nano", 4, 0.0): 2_361_824, ("nano", 3, 0.0): 1_452_992, ("nano-mxfp4", 3, 0.0): 1_683_152,
-    ("nano-mxfp4", 2, 0.25): 1_062_032, ("nano-ud-iq2", 1, 0.25): 552_288, ("nano-ud-iq2", 2, 0.0): 2_299_312,
-    ("nano-ud-iq2", 4, 0.0): 3_646_640, ("nano-ud-q3", 3, 0.0): 1_841_840,
-    ("inkling-2-mini", 1, 0.0): 103_344, ("inkling-2-mini-q4", 1, 0.0): 319_488,
-    ("minicpm5-15b-q4", 1, 0.0): 1_368_880, ("minicpm5-2b-q8", 1, 0.0): 1_270_864,
-    ("qwen4-35b-a3b-nvfp4", 1, 0.0): 306_432, ("qwen4-35b-a3b", 1, 0.0): 309_568,
+CATALOG_STARTS = {
+    ("inkling-2-mini", 4, 0.0, 16): (1_058_320, 0),
+    ("inkling-2-mini", 1, 0.0, 32): (102_224, 0),
+    ("inkling-2-mini", 2, 0.0, 32): (1_667_984, 0),
+    ("inkling-2-mini", 3, 0.0, 32): (2_777_648, 0),
+    ("inkling-2-mini", 4, 0.0, 32): (4_858_688, 137_363_456),
+    ("inkling-2-mini-nvfp4", 1, 0.0, 32): (328_656, 0),
+    ("inkling-2-mini-nvfp4", 2, 0.0, 32): (1_907_488, 0),
+    ("inkling-2-mini-q4", 1, 0.0, 32): (318_112, 0),
+    ("inkling-2-mini-q4", 2, 0.0, 32): (1_900_032, 0),
+    ("inkling-2-mini-q4", 3, 0.0, 32): (3_033_456, 0),
+    ("inkling-2-mini-q4", 4, 0.0, 32): (5_158_512, 0),
+    ("inkling-2-mini-q4km", 1, 0.0, 32): (315_120, 0),
+    ("minicpm5-15b", 3, 0.0, 16): (494_816, 0),
+    ("minicpm5-15b", 4, 0.0, 16): (866_672, 0),
+    ("minicpm5-15b", 1, 0.0, 32): (39_872, 0),
+    ("minicpm5-15b", 2, 0.0, 32): (2_124_128, 0),
+    ("minicpm5-15b", 3, 0.0, 32): (2_810_736, 0),
+    ("minicpm5-15b", 4, 0.0, 32): (3_175_792, 0),
+    ("minicpm5-15b-q4", 1, 0.0, 16): (219_616, 0),
+    ("minicpm5-15b-q4", 2, 0.0, 16): (1_157_968, 0),
+    ("minicpm5-15b-q4", 1, 0.0, 32): (1_369_008, 0),
+    ("minicpm5-15b-q8", 1, 0.5, 16): (202_784, 0),
+    ("minicpm5-15b-q8", 2, 0.0, 16): (687_584, 0),
+    ("minicpm5-15b-q8", 1, 0.0, 32): (907_840, 0),
+    ("minicpm5-1b-q8", 1, 0.0, 16): (1_147_472, 0),
+    ("minicpm5-1b-q8", 1, 0.0, 32): (2_500_416, 0),
+    ("minicpm5-2b-q8", 1, 0.0, 16): (497_936, 0),
+    ("minicpm5-2b-q8", 1, 0.0, 32): (1_270_944, 0),
+    ("nano", 4, 0.5, 16): (514_032, 0),
+    ("nano", 2, 0.25, 32): (712_144, 0),
+    ("nano", 3, 0.0, 32): (1_465_504, 0),
+    ("nano", 4, 0.0, 32): (2_375_408, 137_363_456),
+    ("nano-mxfp4", 4, 0.25, 16): (182_672, 0),
+    ("nano-mxfp4", 2, 0.25, 32): (1_070_608, 0),
+    ("nano-mxfp4", 3, 0.0, 32): (1_697_440, 0),
+    ("nano-mxfp4", 4, 0.0, 32): (2_552_304, 137_363_456),
+    ("nano-ud-iq2", 1, 0.25, 32): (554_432, 0),
+    ("nano-ud-iq2", 2, 0.0, 32): (2_305_392, 0),
+    ("nano-ud-iq2", 3, 0.0, 32): (3_171_312, 0),
+    ("nano-ud-iq2", 4, 0.0, 32): (3_651_632, 137_363_456),
+    ("nano-ud-q3", 2, 0.3, 32): (1_471_952, 0),
+    ("nano-ud-q3", 3, 0.0, 32): (1_849_344, 0),
+    ("nano-ud-q3", 4, 0.0, 32): (2_671_680, 137_363_456),
+    ("qwen4-35b-a3b-nvfp4", 1, 0.0, 32): (306_432, 0), ("qwen4-35b-a3b-nvfp4", 2, 0.0, 32): (2_636_176, 131 << 20),
+    ("qwen4-35b-a3b-nvfp4", 4, 0.0, 32): (6_844_336, 131 << 20), ("qwen4-35b-a3b", 1, 0.0, 32): (309_568, 0),
+    ("qwen4-35b-a3b", 2, 0.0, 32): (2_428_912, 131 << 20), ("qwen4-35b-a3b", 4, 0.0, 32): (6_272_896, 131 << 20),
 }
-"""KV tokens per GPU of engine starts on this machine (4 x V100-SXM2 32 GB, NVLink) with the default settings and the
-default drafter (Mistral 5 Nano: MTP; Inkling 2 Mini: incoai's DFlash2; MiniCPM5: openbmb's DSpark), by (catalog key,
-GPUs, share of experts in host memory): starts of 2026-12-21 (Nano official 3 and 4 GPUs, the GGUF MXFP4 build on 2 GPUs
-and UD-IQ2_XXS on 1 GPU with a quarter of the experts in host memory, Inkling's official and UD-Q4_K_XL builds,
-MiniCPM5's Q4_K_M, RadixArk's Qwen4 NVFP4 with its DFlash2 drafter and unsloth's Qwen4 UD-Q4_K_XL with its MTP file on
-1 GPU; the GGUF builds on 2 to 4 GPUs; and MiniCPM5-2B)."""
+"""KV tokens per GPU of engine starts with the catalog's settings (the default drafter, 8 streams, the model's
+context) and the memory that another program held on one of their GPUs (bytes), by (catalog key, GPUs, share of
+experts in host memory, GPU memory GiB): the 2026-12-22 starts of the 2.0.2 engine of every recommended build of
+Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB and V100 16 GB, and the 2026-12-21 starts of
+Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 and UD-Q4_K_XL with its MTP file (FIRST_PLAN_STARTS of
+test_panel_families)."""
+
+RESERVE_SLACK = {"inkling2": (0.3, 0.07), "minicpm5": (0.11, 0.11), "nemochonk": (0.2, 0.2), "qwen": (0.1, 0.1)}
+"""The most that the reserve estimate may exceed the measured reserve (GiB, on one GPU and on more), as the tests of
+test_panel_families hold it per family (MiniCPM5: 0.04 for BF16 experts and the 1B model)."""
+
+
+def catalog_gap(build: dict, gpus: int, offload: float, gpu_bytes: int, tokens: int, held: int,
+                monkeypatch) -> tuple[float, float]:
+    """(MiB per GPU that the catalog estimate of build keeps beyond the engine start's KV cache (tokens, and the held
+    memory as KV tokens), the most it may keep): the start overhead table's spread for the build's family, GPU count
+    and drafter class (memory.start_overhead: the estimate takes the most of the measured starts), the reserve
+    estimate's slack (RESERVE_SLACK) and 64 MiB for the weights and state estimates (within 50 and 28 MiB of these
+    starts)."""
+    from seventy import memory
+
+    seen = {}
+    real = planner.kv_plan
+
+    def spy(s, cfg, tp, *a):
+        out = real(s, cfg, tp, *a)
+        seen[tp] = (cfg, out[0])
+        return out
+
+    monkeypatch.setattr(planner, "kv_plan", spy)
+    estimate = models.catalog_tokens(build, gpu_bytes, 4, offload)[gpus]
+    monkeypatch.setattr(planner, "kv_plan", real)
+    cfg, plan = seen[gpus]
+    per_token = plan.kv_per_block / 16
+    gap = (tokens + held / per_token - estimate) * per_token / 2**20
+    chosen = models.catalog_drafter(build, cfg)
+    kind = "mtp" if chosen.get("method") == "MTP" else "draft" if chosen else "none"
+    family = families.of(cfg)
+    spread = memory.start_overhead(family.name, gpus, kind)
+    slack = RESERVE_SLACK.get(family.name, RESERVE_SLACK["minicpm5"])[gpus > 1]
+    if family.name in ("minicpm5", "llama") and (not build.get("variant") and cfg.text.is_moe
+                                                  or cfg.text.hidden_size < 2048):
+        slack = 0.04
+    return gap, (spread.most - spread.least) / 2**20 + slack * 1024 + 64
+
+
+def test_the_catalog_holds_every_measured_start(monkeypatch):
+    """The catalog estimate of every recommended build (models.catalog_tokens with its default drafter) never gives
+    more KV cache than the engine start of the same build, GPU count, share of experts in host memory and GPU size
+    (CATALOG_STARTS, with the memory that another program held), and keeps at most the spread of the measured start
+    overheads, the reserve estimate's slack and 64 MiB more (catalog_gap): 43 starts on 1 to 4 GPUs of 32 and 16 GB
+    and 6 of Qwen4. Before, the band was 10 % below to 5 % above (25 % below and 6 % above on a tight row), and
+    MiniCPM5-15B-A2.5B with BF16 experts on 2 GPUs was 0.26 % above its start."""
+    for (key, gpus, offload, gib), (tokens, held) in CATALOG_STARTS.items():
+        build = next(r for r in models.RECOMMENDED if r.get("key") == key)
+        gap, most = catalog_gap(build, gpus, offload, V100_CUDA if gib == 32 else V100_16_CUDA, tokens, held,
+                                monkeypatch)
+        assert 0 <= gap <= most, (key, gpus, offload, gib, round(gap), round(most))
 
 
 def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
@@ -447,11 +539,7 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     share that gives planner.TINY_KV_TOKENS, counting the MTP drafter (the default drafter of Mistral 5 Nano); the
     estimate at the shares of engine starts with MTP on four 16 GB V100s: official 0.25 left 7,504 KV tokens, 0.5 gave
     500,816; GGUF MXFP4 refused without offload, 0.25 gave 150,016 (the catalog 109,536: each GPU keeps both router
-    copies, memory.weights_per_gpu, and the overhead guess of 1.25 GiB). On this machine (4 x 32 GB, NVLink) the catalog
-    is within 10 % below to 5 % above the engine starts (ENGINE_STARTS); a tight row (one GPU nearly full) within 25 %
-    below and 6 % above, about 0.5 GB of a 32 GB GPU (Inkling 2 Mini's official build with DFlash2: 19 % below; Qwen4
-    NVFP4 with DFlash2: 5.5 % above, its reserve is 0.23 GB more than the estimate). A build without routed_size stays
-    "no"."""
+    copies, memory.weights_per_gpu, and the overhead guess of 1.25 GiB). A build without routed_size stays "no"."""
     gpu16, gpu32 = V100_16_CUDA, V100_CUDA
     nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
@@ -467,14 +555,6 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     assert 100_000 < models.catalog_tokens(gguf, gpu16, 4, 0.25)[4] < 160_000
     big = models.catalog_rows(nano, gpu32, 4)
     assert [r["state"] for r in big] == ["ram", "ram", "yes", "yes"]
-    for (key, n, offload), tokens in ENGINE_STARTS.items():
-        build = next(r for r in models.RECOMMENDED if r.get("key") == key)
-        row = models.catalog_rows(build, gpu32, 4)[n - 1]
-        states = ("ram",) if offload else ("yes", "tight")
-        assert row["state"] in states and (offload == 0.0) == (row.get("offload", 0.0) == 0.0), (key, n, row)
-        estimate = models.catalog_tokens(build, gpu32, 4, offload)[n]
-        low, high = (0.75, 1.06) if row["state"] == "tight" else (0.9, 1.05)
-        assert low * tokens < estimate < high * tokens, (key, n, row)
     bf16 = next(r for r in models.RECOMMENDED if r["repo"] == MINICPM5 and not r.get("variant"))
     assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
 

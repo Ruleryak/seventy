@@ -480,11 +480,13 @@ class Family:
         default."""
         return 0
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """GPU bytes on each of tp GPUs that the family's loader keeps beyond its share of memory.checkpoint_bytes
         (the files' bytes over tp, with the format terms of memory.fp8_growth): copies that every GPU holds, second
         copies in another layout, and with mtp the MTP drafter's own copies. The plan adds them until a probe or a
-        start measures the weights; 0 by default."""
+        start measures the weights. routed: without a folder (path None, the catalog), the bytes of the routed
+        experts on all GPUs together (the catalog fact routed_size), for the parts that depend on their format;
+        0 by default."""
         return 0
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:

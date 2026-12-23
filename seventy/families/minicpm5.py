@@ -277,7 +277,7 @@ class MiniCPM5Family(Family):
         """Attention heads."""
         return [("attention heads", cfg.text.num_heads)]
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth on the first GPU (rank 0, whose weights GET /info gives; the start overheads of
         memory.start_overhead hold the other ranks' differences): each MoE layer's router [experts, hidden] and score
         bias [experts] in FP32, whole on every GPU (model.minicpm5.SigmoidMoE._load_router; the files count them at

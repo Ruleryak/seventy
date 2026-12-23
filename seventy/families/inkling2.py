@@ -540,7 +540,7 @@ class Inkling2Family(Family):
         return any(name.endswith("ffn_gate_up_exps.weight") and kind != "NVFP4" and gguf_expert_offloads(kind)
                    and name[: -len("weight")] + "scale" in tensors for name, kind in tensors.items())
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth, on every GPU: the message gates of the loop core (model.inkling2.MessageGate: four
         per layer, each a down [gate_rank, 2 x hidden] and a forget and a gain [hidden, gate_rank]) in FP32 and the
         layer's stacked copies of them in FP32 and BF16 for the gate kernels (10 bytes per value), and each MoE
@@ -558,7 +558,7 @@ class Inkling2Family(Family):
         router = ic.num_layers * ic.num_experts * h
         embed = 2 * cfg.text.vocab_size * h
         return (10 * gates - 2 * gates // tp + 6 * router - 2 * router // tp + gguf_nvfp4_factor_bytes(path) // tp
-                + embed - embed // tp + self.uneven_bytes(cfg, path, tp) + SMALL_FP32)
+                + embed - embed // tp + self.uneven_bytes(cfg, path, tp, routed) + SMALL_FP32)
 
     def own_drafter_growth(self, cfg, path) -> int:
         """Family.own_drafter_growth: the folded Markov head of the DSpark drafter (model.inkling2_dspark
@@ -585,11 +585,12 @@ class Inkling2Family(Family):
         vocab = cfg.text.vocab_size
         return vocab * rank * 2 + vocab * 4
 
-    def uneven_bytes(self, cfg, path, tp: int) -> int:
+    def uneven_bytes(self, cfg, path, tp: int, routed: int | None = None) -> int:
         """What the fullest of tp GPUs keeps beyond an equal share when the split is not even (3 GPUs): the
         attention projections of its KV heads and their query heads (split.max_head_split: 3 of 8 KV heads) and its
         routed experts (split.balanced: 43 of 128), each from the bytes of the files (ATTENTION_PROJECTIONS,
-        memory.routed_expert_bytes; without a folder, the catalog, from the shapes at 2 bytes per value); the output
+        memory.routed_expert_bytes; without a folder, the catalog, from the shapes at 2 bytes per value, the experts
+        from routed, the catalog fact routed_size, when given); the output
         head's rows (split.VOCAB_ALIGN units) and the vision tower's attention heads (6 of 16) and MLP columns, FP16
         in every format. The official build on 3 GPUs: 0.12 GB."""
         from ..memory import _tensor_bytes, routed_expert_bytes
@@ -617,7 +618,7 @@ class Inkling2Family(Family):
         else:
             h, d = t.hidden_size, t.head_dim
             attention = 2 * ic.num_layers * h * d * (3 * t.num_heads + 2 * t.num_kv_heads)
-            experts = 2 * ic.num_layers * ic.num_experts * 3 * h * t.moe_intermediate_size
+            experts = routed or 2 * ic.num_layers * ic.num_experts * 3 * h * t.moe_intermediate_size
         return (out + int(attention * kv / t.num_kv_heads) - attention // tp
                 + int(experts * (e1 - e0) / ic.num_experts) - experts // tp)
 

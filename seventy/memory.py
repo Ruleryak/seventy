@@ -1697,15 +1697,17 @@ def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
     return (v1 - v0) * t.hidden_size * 2
 
 
-def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | None = None, mtp: bool = False) -> int:
+def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | None = None, mtp: bool = False,
+                    routed: int | None = None) -> int:
     """GPU bytes of the weights on each of tp GPUs: total (the bytes of all GPUs together that the files give, as
     checkpoint_bytes and offload_split count them) split over the GPUs, the head copy of tied embeddings
     (tied_head_bytes) and what the family's loader keeps beyond that on every GPU (Family.weight_growth: second
     copies, parts that every GPU holds in full; path: the model folder, None for the catalog; mtp: with the MTP
-    drafter). The rule of the engine's weights check, of the panel's first plan and of its catalog rows."""
+    drafter; routed: without path, the bytes of the routed experts, Family.weight_growth). The rule of the engine's
+    weights check, of the panel's first plan and of its catalog rows."""
     from . import families
 
-    return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp)
+    return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp, routed)
 
 
 START_OVERHEADS = Path(__file__).with_name("start_overheads.json")

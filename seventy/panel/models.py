@@ -63,13 +63,16 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     planner's rules for a model whose files are not on this machine: its facts instead of its files. size: the bytes
     of the weights on all GPUs together (as checkpoint_bytes counts them, without an MTP drafter in a file of its
     own), per GPU as the plan counts them (memory.weights_per_gpu, with the head copy of tied embeddings and the parts
-    that every GPU holds). With offload, that share of the routed experts (routed bytes of size; padding: the bytes
+    that every GPU holds; routed: the bytes of the routed experts of size, for the family's terms that depend on
+    their format). With offload, that share of the routed experts (padding: the bytes
     that the GPU layout adds to their GGUF blocks) stays in host memory as memory.offload_terms moves them
     (round(experts per GPU x share)), with the two prefill banks of the largest layer's host experts
     (memory.catalog_bank_bytes of bank_arrays, the catalog fact, which a family with prefill banks needs) and the
     extra slots of layers that run more than once per token (memory.loop_pool_share). gguf: a GGUF build. The default
-    drafter counts as the plan counts it: mtp, the GPU bytes of the model's MTP drafter in a file of its own on all
-    GPUs together (they split over them; mtp_whole: every GPU holds it whole), its attention layer in the KV cache and
+    drafter counts as the plan counts it: mtp, the GPU bytes of the model's MTP drafter on one GPU (a file of its
+    own, or the catalog fact mtp_size: measured on one GPU), which split over the GPUs except the parts that every
+    GPU keeps (Family.weight_growth with mtp: on n GPUs (mtp - growth on one) / n + growth on n; mtp_whole: every GPU
+    holds all of it), its attention layer in the KV cache and
     its context per state slot (rings: families.Family.mtp_ring_bytes, which also makes the prompt steps capture
     features); mtp_layer, an MTP layer whose bytes size already holds; drafter, (shape, GPU bytes on one GPU for each
     GPU count: memory.drafter_gpu_bytes) of a DFlash2 or DSpark drafter. whole: bytes of size that every GPU keeps
@@ -90,6 +93,16 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
         raise ValueError("an estimate with experts in host memory needs the bank_arrays fact of the build")
     on_mtp = bool(mtp or mtp_layer)
     max_len = s.max_model_len or cfg.text.max_context
+
+    def mtp_growth(n: int) -> int:
+        return (family.weight_growth(cfg, None, n, True, routed or None)
+                - family.weight_growth(cfg, None, n, False, routed or None))
+
+    def mtp_share(n: int) -> int:
+        if not mtp or mtp_whole:
+            return mtp
+        return (mtp - mtp_growth(1)) // n + mtp_growth(n)
+
     out = {}
     for n in GPU_COUNTS:
         if n > gpu_count or split_problems(cfg, n, shape):
@@ -100,8 +113,8 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
             on_gpus = offload_terms(cfg, n, offload, size, routed, padding, banks,
                                     int(routed * loop_pool_share(cfg, n, offload)))[0]
         draft = "mtp" if on_mtp else ("drafter" if shape is not None else None)
-        weights = (weights_per_gpu(cfg, on_gpus, n) + whole - whole // n + int((split or {}).get(str(n), 0))
-                   + mtp // (1 if mtp_whole else n) + drafter_bytes.get(n, 0))
+        weights = (weights_per_gpu(cfg, on_gpus, n, mtp=mtp_layer, routed=routed or None) + whole - whole // n
+                   + int((split or {}).get(str(n), 0)) + mtp_share(n) + drafter_bytes.get(n, 0))
         ring = rings if on_mtp else 0
         reserve = activation_estimate(cfg, n, s.prefill_budget, s.max_image_pixels, s.vision,
                                       dflash2=shape is not None or ring > 0, graphs=s.cuda_graphs, gguf=gguf)
@@ -1290,7 +1303,7 @@ def _catalog_parts(entry: dict):
     routed = int(facts.get("routed_size") or 0)
 
     def tokens(gpu_bytes: int, gpu_count: int, share: float) -> dict[int, int]:
-        return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed if share else 0, share, gguf,
+        return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf,
                           bank_arrays=facts.get("bank_arrays"), whole=int(facts.get("whole_size") or 0),
                           split=facts.get("split_bytes"), padding=int(facts.get("routed_padding") or 0),
                           **drafter_terms(chosen))

@@ -303,7 +303,7 @@ class QwenFamily(Family):
         one = self.graph_reserve if captures else self.graph_reserve // 2
         return one // 2 + one // (2 * tp)
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth, the parts that every GPU holds in full: each MoE layer's router and its FP16 copy with
         the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the query and
         gate rows of all query heads of the GPU's KV heads with fewer KV heads than GPUs (split.max_head_split); and for
