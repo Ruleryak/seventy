@@ -28,7 +28,7 @@ from ..parallel import Parallel
 from . import constrain, distributed, penalties
 from .cache import ModelCache
 from .runner import ModelRunner
-from .sampling import RowState, SamplingParams, TokenLogprobs, logprobs_of, sample
+from .sampling import RowState, SamplingParams, TokenLogprobs, chosen_top, logprobs_of, repeats, sample
 from .scheduler import Plan, Request, Scheduler, Status, Work
 
 
@@ -673,6 +673,8 @@ class Engine:
             return "length"
         if r.length >= self.config.max_model_len:
             return "length"
+        if p.repetition_detection and len(r.output) >= p.min_tokens and repeats(r.output, *p.repetition_detection):
+            return "repetition"
         return None
 
     def _sample(self, work: list[Work], logits: torch.Tensor, outputs: dict[str, RequestOutput],
@@ -702,7 +704,8 @@ class Engine:
             row += n
         if not owners:
             return
-        states = [RowState(r.params, r.prompt, r.output, r.generator, pen) for r, pen in zip(owners, done)]
+        states = [RowState(r.params, r.prompt, r.output, r.generator, pen, r.sampler_state)
+                  for r, pen in zip(owners, done)]
         picked = logits if rows == list(range(logits.shape[0])) else logits[rows]
         picked = picked.to(self.device)
         raw = None
@@ -776,8 +779,10 @@ class Engine:
             out.finished = r.status is Status.FINISHED
             out.finish_reason = r.finish_reason
             out.prompt_tokens, out.output_tokens = len(r.prompt), len(r.output)
+            if r.prompt_logprobs and not r.prompt_logprobs_sent and (out.finished
+                                                                      or len(r.prompt_logprobs) >= len(r.prompt)):
+                out.prompt_logprobs, r.prompt_logprobs_sent = r.prompt_logprobs, True
             if out.finished:
-                out.prompt_logprobs = r.prompt_logprobs or None
                 self.requests.pop(rid, None)
             result.append(out)
         return result
@@ -1041,7 +1046,7 @@ class Engine:
             row, n_rows = spans[i]
             L = logits[row : row + n_rows]
             raw = raws.get(i, L)
-            state = RowState(r.params, r.prompt, r.output, r.generator)
+            state = RowState(r.params, r.prompt, r.output, r.generator, state=r.sampler_state)
             if r.draft and n_rows == 1 + len(r.draft):
                 n, new = accept(L, r.draft, r.draft_q.to(L.device), r.draft_cand.to(L.device), state, self.eos)
             else:
@@ -1071,7 +1076,7 @@ class Engine:
                 r.output.append(t)
                 out.new_tokens.append(t)
                 if lp is not None:
-                    lp.top = lp.top[: r.params.logprobs]
+                    lp = chosen_top(lp, L[i], r.params)
                     r.logprobs.append(lp)
                     out.new_logprobs.append(lp)
                 reason = self._stop_reason(r, t)

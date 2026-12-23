@@ -310,3 +310,43 @@ def test_without_llguidance_the_reply_is_checked_only(tmp_path, monkeypatch):
         assert [c for c in contents if c] == ['{"city": "Paris"}']
     finally:
         gen.close()
+
+
+def test_unparsed_replies_refuse_the_reply_rules_and_keep_the_tags_as_text(app_and_engine):
+    """reasoning_format none returns the reply text as it is: the tags as their text (not the parser's marks), and
+    the fields that need the parsed reply (response_format, tool_choice required or named, parallel_tool_calls false)
+    get HTTP 400."""
+    client, engine, enc = app_and_engine
+    body = {"model": "nano", "messages": [{"role": "user", "content": "Hi?"}], "reasoning_format": "none"}
+    engine.reply = _reply(enc, enc.think, "Plan.", enc.think_end, "Answer.")
+    for stream in (False, True):
+        status, got, _ = _chat(client, body, stream)
+        assert status == 200 and got["content"] == "[THINK]Plan.[/THINK]Answer."
+    for extra in ({"response_format": {"type": "json_object"}}, {"tools": TOOLS, "tool_choice": "required"},
+                  {"tools": TOOLS, "parallel_tool_calls": False}):
+        r = client.post("/v1/chat/completions", json={**body, **extra})
+        assert r.status_code == 400 and "reasoning_format none" in r.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_each_choice_keeps_its_own_call_with_parallel_tool_calls_false(app_and_engine, stream):
+    """With n choices, the reply rules count the calls of each choice on their own: every choice keeps its first
+    call."""
+    client, engine, enc = app_and_engine
+    engine.reply = _reply(enc, enc.calls, "get_weather", enc.args, '{"city": "Paris"}', enc.calls, "get_weather",
+                          enc.args, '{"city": "Rome"}')
+    body = {"model": "nano", "messages": [{"role": "user", "content": "Paris and Rome?"}], "tools": TOOLS,
+            "parallel_tool_calls": False, "n": 2}
+    r = client.post("/v1/chat/completions", json={**body, "stream": stream})
+    assert r.status_code == 200
+    if stream:
+        chunks = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: {")]
+        calls = {}
+        for c in chunks:
+            for ch in c.get("choices", []):
+                calls.setdefault(ch["index"], []).extend(ch["delta"].get("tool_calls", []))
+    else:
+        calls = {ch["index"]: ch["message"].get("tool_calls") or [] for ch in r.json()["choices"]}
+    assert sorted(calls) == [0, 1]
+    for kept in calls.values():
+        assert len(kept) == 1 and json.loads(kept[0]["function"]["arguments"]) == {"city": "Paris"}

@@ -547,6 +547,7 @@ class Inkling2Family(Family):
     def chat(self, model_path: Path, cfg) -> ChatSetup:
         """The checkpoint's chat template and the message parser of seventy/api/inkling2_chat.py; a thinking budget
         ends the thinking message with <|end_message|>."""
+        from ..api.chat import ChatTemplate
         from ..api.inkling2_chat import END_MESSAGE, Inkling2Parser, prompt_encoder
 
         tokenizer, prompt, images = prompt_encoder(Path(model_path), getattr(cfg, "vision", None),
@@ -554,7 +555,7 @@ class Inkling2Family(Family):
         end = tokenizer.token_to_id(END_MESSAGE)
         return ChatSetup(tokenizer=tokenizer, prompt=prompt, parser=lambda reasoning, tools: Inkling2Parser(),
                          closing=((end,), end) if end is not None else ((), -1), images=images,
-                         reply_format="inkling")
+                         reply_format="inkling", prompt_options=ChatTemplate(model_path).prompt_options())
 
     def vision_tower(self, cfg, ckpt, device, par, precision: str = "fp16"):
         """The Inkling vision tower (seventy.model.inkling_vision.InklingVisionTower), or None when the checkpoint has

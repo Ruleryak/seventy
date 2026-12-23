@@ -63,6 +63,7 @@ import torch
 from ..model.mtp import STEP_ROWS_KERNEL
 from .cache import ModelCache
 from .penalties import CLOSE_MAX, NO_FORCE
+from .sampling import host_only
 from .spec import (FULL_VOCAB, KMAX, STOP_SLOTS, FullVocab, cut_at_stops, device_accept_top, full_vocab_row,
                    full_vocab_step)
 from .step import StepInput
@@ -579,8 +580,11 @@ class SpecGraphs:
 
 def eligible(params, top_k_max: int = KMAX) -> bool:
     """Whether a request's sampling fits the graph's device acceptance (penalties included): greedy, a top_k of 1 ..
-    top_k_max, or top_k 0 with any top_p (the whole vocabulary, spec.full_vocab_row)."""
+    top_k_max, or top_k 0 with any top_p (the whole vocabulary, spec.full_vocab_row); not a request whose sampling
+    takes the host path (sampling.host_only)."""
     if params.logprobs is not None or params.prompt_logprobs is not None or params.logit_bias:
+        return False
+    if host_only(params):
         return False
     if params.temperature == 0:
         return True

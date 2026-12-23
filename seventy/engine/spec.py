@@ -24,7 +24,8 @@ from dataclasses import dataclass
 import torch
 
 from .. import fallbacks
-from .sampling import KMAX, RowState, _apply_penalties, _filter
+from . import chain
+from .sampling import KMAX, RowState, _apply_penalties, _filter, ban_early_stops, chain_target, host_only
 
 FULL_VOCAB = os.environ.get("SEVENTY_SPEC_FULL_VOCAB", "1") != "0"
 """Whether the speculative graphs take rows of top_k 0 (FullVocab); else such rows take the host verify path
@@ -69,15 +70,20 @@ def _plain(r: RowState) -> bool:
     p = r.params
     return (p.temperature == 0 and p.repetition_penalty == 1.0 and not p.presence_penalty
             and not p.frequency_penalty and not p.logit_bias and not p.thinking_budget
-            and len(r.output) >= p.min_tokens)
+            and len(r.output) >= p.min_tokens and host_only(p) is None)
+
+
+def _target(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> chain.Target:
+    """The target distribution of one verify row and the update of the request's sampler state (llama.cpp's chain
+    for its rows, seventy.engine.chain)."""
+    if chain.uses_chain(row.params):
+        return chain_target(logits, row, eos_ids)
+    return chain.Target(_target_probs(logits, row, eos_ids))
 
 
 def _target_probs(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> torch.Tensor:
     p = row.params
-    x = _apply_penalties(logits.clone(), row)
-    if len(row.output) < p.min_tokens:
-        for t in (*eos_ids, *p.stop_token_ids):
-            x[t] = float("-inf")
+    x = ban_early_stops(_apply_penalties(logits.clone(), row), row, eos_ids)
     if p.temperature == 0:
         out = torch.zeros_like(x)
         out[int(x.argmax())] = 1.0
@@ -99,10 +105,12 @@ def accept(logits: torch.Tensor, drafts: list[int], q: torch.Tensor | None, cand
     gen = row.generator
     out: list[int] = []
     for i in range(k + 1):
-        state = RowState(row.params, row.prompt, row.output + out, gen)
-        p = _target_probs(logits[i], state, eos_ids)
+        state = RowState(row.params, row.prompt, row.output + out, gen, state=row.state)
+        t = _target(logits[i], state, eos_ids)
+        p = t.probs
         if i == k:
             out.append(int(torch.multinomial(p.cpu(), 1, generator=gen)))
+            t.take(out[-1])
             return k, out
         d = drafts[i]
         hit = (candidates[i] == d).nonzero()
@@ -110,12 +118,14 @@ def accept(logits: torch.Tensor, drafts: list[int], q: torch.Tensor | None, cand
         u = float(torch.rand((), generator=gen))
         if qd > 0 and u * qd <= float(p[d]):
             out.append(d)
+            t.take(d)
             continue
         qfull = torch.zeros_like(p)
         qfull.scatter_add_(0, candidates[i], q[i])
         residual = (p - qfull).clamp(min=0)
         total = float(residual.sum())
         out.append(int(torch.multinomial((residual / total if total > 0 else p).cpu(), 1, generator=gen)))
+        t.take(out[-1])
         return i, out
     return k, out
 

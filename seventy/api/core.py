@@ -303,6 +303,8 @@ class EngineClient:
         arrival = arrival or time.time()
         first = True
         rid = request_id or uuid.uuid4().hex
+        if rid in self.queues:
+            raise ValueError(f"the request id {rid!r} is in use")
         q: asyncio.Queue = asyncio.Queue()
         self.queues[rid] = q
         await self.push.send(pickle.dumps(("add", rid, list(prompt), asdict(params), images)))

@@ -299,7 +299,7 @@ A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memo
 | `--presence-penalty` | model, else `0` (off) | Sampling, `-2` to `2`: subtracted from the logit of each token that is already in the reply. |
 | `--frequency-penalty` | model, else `0` (off) | Sampling, `-2` to `2`: subtracted from the logit of each token once for each time that it is already in the reply. |
 | `--repetition-penalty` | model, else `1.0` (off) | Sampling: divides the positive logits (multiplies the negative logits) of the tokens of the prompt and the reply. |
-| `--penalty-window` | `0` (the whole reply) | Sampling: the three penalties count only the last this many tokens of the reply, as llama.cpp's `--repeat-last-n` (llama.cpp's default is 64). |
+| `--penalty-window` | `0` (the whole reply) | Sampling: the three penalties count only the last this many tokens of the reply. llama.cpp's `--repeat-last-n` (default 64) also counts the prompt: a request's `repeat_last_n` gives that window. |
 | `--thinking-budget` | `0` (off) | When the thinking of a chat reply reaches this many tokens, the engine ends it (see below). |
 | `--max-image-pixels` | the model's limit | Larger images are made smaller, to this number of pixels. Inkling 2 Mini: an image gets at most this number divided by 1,600 tokens. See [Images](#images). |
 | `--max-images-per-request` | `20` | The maximum images in one request. |
@@ -363,6 +363,46 @@ Limits:
   the tag tokens of its format gets the check of the finished reply only (the server says so at the start), and then
   a stream holds the content back until the reply ends.
 
+### Request fields
+
+The chat (`/v1/chat/completions`) and completion (`/v1/completions`) endpoints take the request fields of vLLM's and
+llama.cpp's OpenAI-compatible servers. A field that does not apply to seventy gets HTTP 400 with the reason when its
+value changes the reply; its default value passes. The server prints each unknown field once.
+
+| Fields | Effect |
+|---|---|
+| `n` (llama.cpp: `n_cmpl`) | 1 to 128 choices. With a `seed` s, choice i takes s + i (as vLLM). |
+| `stream` | Both endpoints. `stream_options.include_usage` (chat also `continuous_usage_stats`: the usage in every chunk), `stream_interval` (tokens per piece), `sse_ping_interval` (seconds between SSE comments while the stream is silent). |
+| `max_tokens` (llama.cpp: `n_predict`, -1 no limit), `min_tokens`, `ignore_eos`, `stop`, `stop_token_ids`, `include_stop_str_in_output` | As vLLM: the text ends before a stop string or stop token unless `include_stop_str_in_output`. |
+| `t_max_predict_ms`, `n_indent` | As llama.cpp: stop at the next line break after this time; stop before a line with less indentation. Finish reason `length`. |
+| `repetition_detection` | As vLLM: stop when the reply ends with a repeated token pattern. Finish reason `repetition`. |
+| `logprobs`, `top_logprobs` (llama.cpp: `n_probs`), `prompt_logprobs`, `logprob_token_ids`, `return_tokens_as_token_ids` | Log probabilities of the raw model distribution. |
+| `return_token_ids` (llama.cpp: `return_tokens`), `return_prompt_text`, `skip_special_tokens`, `request_id` | Token ids, the prompt text, special tokens in the text, the response id. |
+| `logit_bias` | OpenAI form, and llama.cpp's forms: `[[token, value]]`, a text for its tokens, `false` (never). |
+| `allowed_token_ids`, `bad_words` | As vLLM. |
+| `repeat_last_n` (llama.cpp: `repeat_penalty` is `repetition_penalty`) | The penalties count the last N tokens of the prompt and the reply; 0 turns them off. |
+| `typical_p`, `top_n_sigma`, `xtc_probability`, `xtc_threshold`, `dynatemp_range`, `dynatemp_exponent`, `min_keep`, `dry_*`, `mirostat*`, `adaptive_target`, `adaptive_decay`, `samplers` | llama.cpp's samplers (below). |
+| `thinking_token_budget` (vLLM), `reasoning_budget_tokens` (llama.cpp), `reasoning_budget_message` | The thinking budget of the request; 0 closes the thinking at once. Chat requests only. |
+| `include_reasoning`, `reasoning_format` (`none`, `deepseek-legacy`) | Leave the reasoning out; give the reply text as it is in the content (no reasoning or tool calls taken out); stream the reasoning in the content between thinking tags. |
+| `truncate_prompt_tokens`, `truncation_side`, `add_special_tokens` | As vLLM. |
+| `add_generation_prompt`, `continue_final_message`, `documents`, `echo` | Chat prompt options of the models with a chat template (Qwen4's own encoding: `add_generation_prompt` only; Mistral 5 Nano: `continue_final_message` only). |
+| `cache_salt`, `cache_prompt` | Share prefix-cache entries only with the same salt; `false`: do not start from the prefix cache. |
+
+llama.cpp's samplers: a request that gives `typical_p`, `top_n_sigma`, `xtc_probability`, `dynatemp_range`,
+`min_keep`, `dry_multiplier`, `mirostat` or `samplers` samples with llama.cpp's sampler chain and its order
+(penalties, DRY, top_n_sigma, top_k, typical_p, top_p, min_p, XTC, temperature; or the order of `samplers`). The
+other requests sample as vLLM: temperature first, then top_k, top_p and min_p. `adaptive_target` needs `adaptive_p`
+in `samplers`, as in llama.cpp.
+
+Limits: requests with llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words` or
+`logprob_token_ids` sample on the host in every step, which is slower. DRY scans its window at each step: about
+0.6 ms per 1,000 tokens of `dry_penalty_last_n` (default 64; -1: the whole context). Refused (HTTP 400): beam search,
+`best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, llama.cpp's `grammar` and `json_schema`
+(use `response_format`), slots and context shift fields, vLLM's disaggregated-serving and render-endpoint fields,
+`response_format` in completion requests, `stream_options.continuous_usage_stats` in completion streams,
+`reasoning_format` `none` with `response_format`, tool_choice `required` or a named function, or
+`parallel_tool_calls: false` (the reply is not parsed, so these cannot apply).
+
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in
 its memory plan.
@@ -421,8 +461,8 @@ Batches with more sequences than the speculative steps take (64 rows divided by 
 a DFlash2 drafter) always take plain steps, in CUDA graphs, up to `--max-num-seqs`.
 
 With a drafter, these requests run their steps outside the CUDA graphs, which is slower: requests with `logprobs`,
-`prompt_logprobs` or `logit_bias`, requests that have not reached their `min_tokens`, and requests with more than 8
-stop tokens.
+`prompt_logprobs` or `logit_bias`, requests that have not reached their `min_tokens`, requests with more than 8
+stop tokens, and the requests of the [request fields](#request-fields) that sample on the host.
 
 | Setting | Default | Effect |
 |---|---|---|

@@ -133,7 +133,7 @@ def bos_text(model_path: Path, tokenizer, needed: bool = True) -> str:
 def chat_setup(model_path: Path):
     """The families.ChatSetup of a MiniCPM5 checkpoint folder."""
     from ..families import ChatSetup
-    from .chat import ChatTemplate
+    from .chat import ChatTemplate, take_prompt_options
     from .prefix_tokens import PrefixTokenizer
     from .server import closing_tokens
 
@@ -145,11 +145,15 @@ def chat_setup(model_path: Path):
     def prompt(messages, tools, kwargs, has_media):
         if has_media:
             raise ValueError("this model does not take images or videos")
-        text = template.render(messages, tools=tools, add_generation_prompt=True, **{"bos_token": bos, **kwargs})
-        return prompt_tokens.encode(text), text.endswith(THINK_OPEN)
+        gen, cont = take_prompt_options(kwargs)
+        text = template.render(messages, tools=tools, add_generation_prompt=gen, continue_final_message=cont,
+                               **{"bos_token": bos, **kwargs})
+        return prompt_tokens.encode(text), gen and text.endswith(THINK_OPEN)
 
     parser = MiniCPM5OutputParser if '<function name="' in template.source else OutputParser
     return ChatSetup(tokenizer=tokenizer, prompt=prompt,
                      parser=lambda reasoning, tools: parser(reasoning=reasoning, tools=tools),
                      closing=closing_tokens(None, tokenizer),
-                     reply_format="minicpm5" if parser is MiniCPM5OutputParser else "qwen")
+                     reply_format="minicpm5" if parser is MiniCPM5OutputParser else "qwen",
+                     prompt_options=template.prompt_options(),
+                     close_with=lambda text: closing_tokens(None, tokenizer, text))
