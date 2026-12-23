@@ -133,11 +133,12 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
                 last = done == len(reply)
                 reason = (engine.finish if len(reply) == len(engine.reply) else "length") if last else None
                 out = RequestOutput(rid, step, last, reason, prompt_tokens=len(prompt), output_tokens=done)
+                if i == 0 and params.prompt_logprobs is not None:
+                    out.prompt_logprobs = engine.prompt_logprobs or [None] + [
+                        TokenLogprobs(t, -1.0, 1, [(t, -1.0)]) for t in prompt[1:]]
                 if params.logprobs is not None:
                     out.new_logprobs = [TokenLogprobs(t, -0.5, 1, [(t, -0.5), (0, -2.0)][: params.logprobs])
                                         for t in step]
-                if last:
-                    out.prompt_logprobs = engine.prompt_logprobs
                 yield out
 
     monkeypatch.setattr(server, "EngineClient", StandIn)

@@ -654,8 +654,10 @@ class Engine:
             out.finished = r.status is Status.FINISHED
             out.finish_reason = r.finish_reason
             out.prompt_tokens, out.output_tokens = len(r.prompt), len(r.output)
+            if r.prompt_logprobs and not r.prompt_logprobs_sent and (out.finished
+                                                                      or len(r.prompt_logprobs) >= len(r.prompt)):
+                out.prompt_logprobs, r.prompt_logprobs_sent = r.prompt_logprobs, True
             if out.finished:
-                out.prompt_logprobs = r.prompt_logprobs or None
                 self.requests.pop(rid, None)
             result.append(out)
         return result

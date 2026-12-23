@@ -96,6 +96,7 @@ class Request:
     think_scan: int = 0
     think_closed: bool = False
     sampler_state: dict = field(default_factory=dict)
+    prompt_logprobs_sent: bool = False
 
     def __setattr__(self, name, value):
         """A new blocks list (not an append to the current one) bumps blocks_epoch, so that the spec graphs know

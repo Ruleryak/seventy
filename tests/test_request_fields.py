@@ -130,8 +130,8 @@ def test_completions_stream_stop_string_echo_and_logprobs(app):
     assert pieces[-1]["finish_reason"] == "stop"
     tokens = [t for p in pieces for t in p["logprobs"]["tokens"]]
     offsets = [o for p in pieces for o in p["logprobs"]["text_offset"]]
-    assert tokens[:2] == ["a", "b"] and offsets == whole["logprobs"]["text_offset"][: len(offsets)]
-    assert offsets[0] == len(pieces[0]["text"])
+    assert tokens[:4] == ["a", "b", "a", "b"] and offsets == whole["logprobs"]["text_offset"][: len(offsets)]
+    assert offsets[:3] == [0, 1, 2] and pieces[0]["logprobs"]["tokens"] == ["a", "b"]
     assert engine.aborted
 
 
@@ -687,3 +687,21 @@ def test_a_request_id_in_use_is_refused_by_the_client():
                 pass
 
     asyncio.run(go())
+
+
+def test_echo_with_logprobs_as_vllm(app):
+    """A completion with echo and logprobs gives the logprobs of the prompt tokens first (the first one None), then
+    those of the reply, with running text offsets; the stream sends the prompt part with the echoed text."""
+    client, engine = app
+    engine.reply = ids("c d") + [EOS]
+    body = {**CMPL, "echo": True, "logprobs": 1, "max_tokens": 3}
+    r = client.post("/v1/completions", json=body).json()["choices"][0]
+    lp = r["logprobs"]
+    assert lp["tokens"][:2] == ["a", "b"] and lp["token_logprobs"][:2] == [None, -1.0]
+    assert lp["top_logprobs"][0] is None and lp["top_logprobs"][1] == {"b": -1.0}
+    assert lp["token_logprobs"][2:] == [-0.5, -0.5, -0.5] and lp["text_offset"] == [0, 1, 2, 3, 4]
+    assert "prompt_logprobs" not in r
+    s = _events(client.post("/v1/completions", json={**body, "stream": True}))
+    first = s[0]["choices"][0]
+    assert first["text"] == r["text"][: len(first["text"])] and first["logprobs"]["tokens"] == ["a", "b"]
+    assert [t for e in s for t in e["choices"][0]["logprobs"]["tokens"]] == lp["tokens"]

@@ -839,8 +839,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     await client.abort(sub)
                     reason, out.finished = "length", True
                 yield (i, d.reasoning if reasoning_on else "", content, d.tool_calls, out.new_logprobs,
-                       out.finished, reason, out.prompt_tokens, out_tokens, out.new_tokens,
-                       out.prompt_logprobs if out.finished else None)
+                       out.finished, reason, out.prompt_tokens, out_tokens, out.new_tokens, out.prompt_logprobs)
                 if out.finished:
                     return
 
@@ -931,13 +930,13 @@ def create_app(config: ServerConfig) -> FastAPI:
                                                                      "arguments": call.arguments}}]}, toks=toks)
                         toks = None
                         n_calls[i] += 1
+                    top = {"prompt_logprobs": prompt_entries(plp)} \
+                        if params.prompt_logprobs is not None and plp else None
                     if done:
                         reason = "tool_calls" if (n_calls[i] and why == "stop") else why
-                        top = {"prompt_logprobs": prompt_entries(plp)} \
-                            if params.prompt_logprobs is not None and plp else None
                         yield chunk(i, {}, reason=reason, lp=lp, toks=toks, top=top)
-                    elif (want_lp and lp) or (ids_on and toks):
-                        yield chunk(i, {}, lp=lp, toks=toks)
+                    elif (want_lp and lp) or (ids_on and toks) or top:
+                        yield chunk(i, {}, lp=lp, toks=toks, top=top)
             except (ValueError, RuntimeError) as e:
                 await abort_all(rids)
                 yield "data: " + json.dumps({"error": {"message": str(e), "type": "server_error"}}) + "\n\n"
@@ -987,6 +986,10 @@ def create_app(config: ServerConfig) -> FastAPI:
         stop_ids = stop_ids_of(params)
         as_ids = bool(body.get("return_tokens_as_token_ids"))
         ids_on = want_tokens(body)
+        own_prompt_lp = params.prompt_logprobs is not None
+        echo_lp = bool(echo) and params.logprobs is not None
+        if echo_lp and not own_prompt_lp:
+            params.prompt_logprobs = params.logprobs
 
         async def run(i: int):
             sub = rids[i]
@@ -1004,8 +1007,8 @@ def create_app(config: ServerConfig) -> FastAPI:
                 elif (indent.hit or clock.over(piece)) and not done:
                     await client.abort(sub)
                     reason, done = "length", True
-                yield (i, text, out.new_logprobs, done, reason, out.output_tokens,
-                       out.prompt_logprobs if out.finished else None, out.new_tokens)
+                yield (i, text, out.new_logprobs, done, reason, out.output_tokens, out.prompt_logprobs,
+                       out.new_tokens)
                 if done:
                     return
 
@@ -1019,6 +1022,25 @@ def create_app(config: ServerConfig) -> FastAPI:
             return {"tokens": toks, "token_logprobs": [x.logprob for x in lps],
                     "top_logprobs": [{token_text(t, as_ids): v for t, v in x.top} for x in lps],
                     "text_offset": offsets}, offset
+
+        def echo_logprobs(prompt_lps: list | None) -> tuple[dict, int]:
+            """vLLM's logprobs of an echoed prompt: each prompt token, its log probability (None for the first) and
+            its top tokens with itself; and the text offset after them."""
+            toks = [token_text(t, as_ids) for t in prompt]
+            lps = list(prompt_lps or [])[: len(prompt)]
+            lps += [None] * (len(prompt) - len(lps))
+            offsets, offset = [], 0
+            for t in toks:
+                offsets.append(offset)
+                offset += len(t)
+            top = [None if x is None else {token_text(x.token, as_ids): x.logprob,
+                                           **{token_text(t, as_ids): v for t, v in x.top[: params.logprobs]}}
+                   for x in lps]
+            return {"tokens": toks, "token_logprobs": [None if x is None else x.logprob for x in lps],
+                    "top_logprobs": top, "text_offset": offsets}, offset
+
+        def joined(a: dict, b: tuple[dict, int]) -> dict:
+            return {k: a[k] + b[0][k] for k in a}
 
         def join(a, b):
             return (a[0], a[1] + b[1], a[2] + b[2], *b[3:6], b[6] or a[6], a[7] + b[7])
@@ -1046,9 +1068,12 @@ def create_app(config: ServerConfig) -> FastAPI:
             choices = []
             for i, g in enumerate(got):
                 choice = {"index": i, "text": g["text"], "finish_reason": g["reason"], "logprobs": None}
-                if params.logprobs is not None:
+                if echo_lp:
+                    head, offset = echo_logprobs(g["prompt"])
+                    choice["logprobs"] = joined(head, token_logprobs(g["lps"], offset))
+                elif params.logprobs is not None:
                     choice["logprobs"] = token_logprobs(g["lps"], len(echo))[0]
-                if params.prompt_logprobs is not None and g["prompt"]:
+                if own_prompt_lp and g["prompt"]:
                     choice["prompt_logprobs"] = prompt_entries(g["prompt"])
                 if ids_on:
                     choice["prompt_token_ids"], choice["token_ids"] = prompt, g["ids"]
@@ -1073,18 +1098,21 @@ def create_app(config: ServerConfig) -> FastAPI:
                                               "model": config.served_model_name, "choices": [ch]},
                                              ensure_ascii=False) + "\n\n"
 
-            offsets, ctok, started = [len(echo)] * n, [0] * n, [False] * n
-            if echo:
+            offsets, ctok, started, echoed = [len(echo)] * n, [0] * n, [False] * n, [not echo_lp] * n
+            if echo and not echo_lp:
                 for i in range(n):
-                    yield chunk(i, echo, lp={"tokens": [], "token_logprobs": [], "top_logprobs": [],
-                                              "text_offset": []} if params.logprobs is not None else None)
+                    yield chunk(i, echo)
             try:
                 async for i, text, lp, done, why, ct, plp, toks in runs():
                     ctok[i] = ct
+                    if not echoed[i]:
+                        head, offsets[i] = echo_logprobs(plp)
+                        yield chunk(i, echo, lp=head)
+                        echoed[i] = True
                     block = None
                     if params.logprobs is not None:
                         block, offsets[i] = token_logprobs(lp, offsets[i])
-                    prompt_lp = prompt_entries(plp) if params.prompt_logprobs is not None and plp else None
+                    prompt_lp = prompt_entries(plp) if own_prompt_lp and plp else None
                     if text or done or lp or (ids_on and toks):
                         yield chunk(i, text, why if done else None, block, prompt_lp, toks)
             except (ValueError, RuntimeError) as e:
