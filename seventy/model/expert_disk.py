@@ -270,6 +270,13 @@ class ExpertDisk:
         return {"hits": out[0], "misses": out[1], "bytes": out[2], "read_s": out[3] / 1e9, "steps": out[4],
                 "ahead": out[5], "ahead_used": out[6]}
 
+    def jobs(self) -> int:
+        """The host-function jobs that the tier keeps: one per distinct stage of a captured CUDA graph (an eager
+        stage's job ends with its host function)."""
+        from ..ops import kernels
+
+        return int(kernels.lib().seventy_expert_disk_jobs(self.handle))
+
     def cached(self, layer: _Layer) -> list[int]:
         """The host cache slot of each local expert of the layer (-1: not in host memory)."""
         from ..ops import kernels

@@ -67,6 +67,8 @@ def test_disk_layer_steps_give_the_host_layer_bits(kinds, disk, stage, tmp_path,
         assert torch.isfinite(got).all() and torch.equal(got, want), (step, t)
         assert on_disk.cache.residents() == host.cache.residents(), step
     tier.check()
+    torch.cuda.synchronize()
+    assert tier.jobs() == 0
     stats = tier.stats()
     assert stats["misses"] > 0 and stats["bytes"] > 0
     if disk == 1.0:
@@ -86,9 +88,13 @@ def test_a_captured_decode_step_reads_the_disk_tier(kinds, tmp_path, monkeypatch
         on_disk(static)
         host(static)
     torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    assert on_disk.disk_tier.jobs() == 0
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = on_disk(static)
+    kept = on_disk.disk_tier.jobs()
+    assert kept >= 1
     before = on_disk.disk_tier.stats()["steps"]
     for seed in range(20, 30):
         static.copy_(_x(4, seed))
@@ -96,7 +102,11 @@ def test_a_captured_decode_step_reads_the_disk_tier(kinds, tmp_path, monkeypatch
         want = host(static)
         torch.cuda.synchronize()
         assert torch.equal(out, want), seed
-    assert on_disk.disk_tier.stats()["steps"] == before + 10
+        for t in (1 + seed % 3, 150 + seed):
+            on_disk(_x(t, seed))
+    torch.cuda.synchronize()
+    assert on_disk.disk_tier.stats()["steps"] == before + 30
+    assert on_disk.disk_tier.jobs() == kept
     on_disk.disk_tier.check()
 
 

@@ -169,6 +169,7 @@ SIGNATURES = {
     "seventy_expert_disk_stage": (_I32, [_P, _I32, _P, _P, _I32, _I32, _P, _P, _I32, _P, _P, _I32, _P, _P, _P]),
     "seventy_expert_disk_failed": (_I32, [_P, ctypes.c_char_p, _I32]),
     "seventy_expert_disk_stats": (None, [_P, _P]),
+    "seventy_expert_disk_jobs": (_I64, [_P]),
     "seventy_expert_disk_cached": (_I32, [_P, _I32, _P]),
     "seventy_expert_disk_free": (None, [_P]),
     "seventy_ple_conv": (_I32, [_P, _P, _P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _P]),

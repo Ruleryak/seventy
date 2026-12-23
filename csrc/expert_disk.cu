@@ -41,7 +41,8 @@
  * A decode step needs the experts that it uses and that are in no GPU slot (slot_of -1: the plan copies them from the
  * staging bank or reads them there); a prompt step needs every offloaded expert that it uses (the prompt-step bank
  * copy reads them all from the staging bank). The host function makes no CUDA calls, so the stage can be captured in
- * a CUDA graph (one job per distinct set of arguments, as csrc/ple_stage.cu). A failed read sets the failed state
+ * a CUDA graph (one job per distinct set of arguments, as csrc/ple_stage.cu, kept while the tier lives); an eager
+ * stage gets its own job, which the host function frees after it runs. A failed read sets the failed state
  * with its reason (seventy_expert_disk_failed); the engine stops on it before it uses the step's tokens. A tier with
  * exit_on_failure (the ranks of tensor-parallel workers, which have no step check) ends the process with the reason
  * before the step's products run.
@@ -209,6 +210,7 @@ struct DiskJob {
   int pairs, e0;
   const int32_t *slot_host;
   Ahead ahead;
+  bool once;
 };
 
 using DiskJobKey = std::tuple<int, const int32_t *, int, int, const int32_t *, int, const int32_t *, int,
@@ -402,6 +404,7 @@ void disk_job_run(void *data) {
     std::fflush(stderr);
     _exit(71);
   }
+  if (j->once) delete j;
 }
 
 }  // namespace
@@ -605,13 +608,22 @@ SEVENTY_API int seventy_expert_disk_stage(void *tier, int layer, const int32_t *
   const Ahead a = ahead ? Ahead{ahead_layer, ahead_host, ahead_pairs, ahead_slot_of != nullptr ? ahead_slot_host
                                                                                               : nullptr}
                         : Ahead{};
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  err = cudaStreamIsCapturing(stream, &capture);
+  if (err != cudaSuccess) return static_cast<int>(err);
+  if (capture == cudaStreamCaptureStatusNone) {
+    auto *job = new DiskJob{t, layer, ids_host, pairs, e0, sh, a, true};
+    err = cudaLaunchHostFunc(stream, disk_job_run, job);
+    if (err != cudaSuccess) delete job;
+    return static_cast<int>(err);
+  }
   const DiskJobKey key{layer, ids_host, pairs, e0, sh, a.layer, a.ids, a.pairs, a.slot_of};
   DiskJob *job;
   {
     std::lock_guard<std::mutex> g(t->mutex);
     auto it = t->index.find(key);
     if (it == t->index.end()) {
-      t->jobs.push_back(std::make_unique<DiskJob>(DiskJob{t, layer, ids_host, pairs, e0, sh, a}));
+      t->jobs.push_back(std::make_unique<DiskJob>(DiskJob{t, layer, ids_host, pairs, e0, sh, a, false}));
       job = t->jobs.back().get();
       t->index.emplace(key, job);
     } else {
@@ -638,6 +650,13 @@ SEVENTY_API void seventy_expert_disk_stats(void *tier, int64_t *out) {
   out[4] = t->steps;
   out[5] = t->ahead_reads;
   out[6] = t->ahead_hits;
+}
+
+SEVENTY_API int64_t seventy_expert_disk_jobs(void *tier) {
+  auto *t = static_cast<seventy::DiskTier *>(tier);
+  if (t == nullptr) return 0;
+  std::lock_guard<std::mutex> g(t->mutex);
+  return static_cast<int64_t>(t->jobs.size());
 }
 
 SEVENTY_API int seventy_expert_disk_cached(void *tier, int layer, int32_t *out) {
