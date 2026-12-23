@@ -521,12 +521,36 @@ The planner and the engine use one memory model. Per GPU:
   node. The experts are page-locked with `cudaHostRegister` on ordinary memory (`seventy/pinned.py`), because
   PyTorch's pinned allocator rounds each allocation up to a power of two. The built-in profiles (Flash-Next, the
   Flash-Next Coder, Inkling 2 Mini) are in `seventy/profiles/`.
+- Decode prefetch (`--expert-prefetch N`, `SEVENTY_EXPERT_PREFETCH`; off by default; `moe.link_prefetch`): N slots of
+  each layer's expert cache are stage slots. In a decode step of up to 16 rows, a MoE layer computes the router
+  logits of the MoE layer two MoE layers later from its own input (`SEVENTY_EXPERT_PREFETCH_AHEAD`), writes the
+  request of that layer's next plan step (its clock value) into the layer's mailbox, and starts
+  `seventy_expert_prefetch` on a side stream (`csrc/moe.cu`): the best-ranked experts in host memory are copied
+  into the stage slots, then published in the mailbox under the request. The later layer's plan does not wait. It
+  takes a staged copy only when the mailbox holds its own clock value and the step uses that expert: the stage slot
+  joins the cache, and the least recently used slot that the step does not use becomes the stage slot. A copy that
+  is late is never read, and the next request overwrites it. The forward pass joins the side stream at its end, so a
+  request never overlaps the next one, and a CUDA graph joins its branch. The products read the same bytes from a
+  slot or from host memory, so the outputs do not depend on when a copy completes. `SEVENTY_EXPERT_PREFETCH_WAIT=1`
+  makes the plan wait for the copies.
+- Expert rebalancing of prompt steps (`--expert-rebalance N`, `SEVENTY_EXPERT_REBALANCE`; several GPUs; off by
+  default; `seventy/model/rebalance.py`): each GPU keeps the gate and up weights of N experts of every other GPU per
+  MoE layer (the first of the expert profile), packed as the home GPU packs them. In a prompt step of at least
+  2,048 tokens (`SEVENTY_EXPERT_REBALANCE_ROWS`), the GPUs all-gather their pair counts per expert (the step stops
+  with an error when they differ) and each computes the same plan: whole slots of 64 pairs of the busiest GPU's
+  replicated experts go to the least busy GPU with a copy, until the costs are balanced (gate and up two thirds of a
+  pair, down one third). The helper computes the gate_up products and the SwiGLU of an expert's first pairs, which
+  are the home GPU's first slots of that expert, and one all_to_all sends the FP16 activations to the home GPU. The
+  home GPU skips those slots (the prefill MMA kernels end a slot without pairs at once), puts the activations in
+  their rows and runs the down products of all its pairs. The helper's slots hold the same pairs, weight bytes and
+  kernel as the home GPU's, so the outputs keep their bits.
 - Tests: `test_moe_reference.py` and `test_flash_next_reference.py` (first layers against transformers, FP32 on the
   CPU), `test_flash_next_verify.py` (verify and commit equal one-by-one decoding), `test_moe_kernels.py` (MoE kernels
   and expert slots), `test_qsa_kernels.py`, `test_rope.py`, `test_checkpoint_formats.py`, `test_fp8_linear.py` (kernels,
   formats and YaRN), `test_allreduce.py` (the halves of a split KV head merge to full attention),
   `test_flash_next_sp.py` (sequence-parallel prefill against the replicated path), `test_expert_profile.py` (expert
-  profiles).
+  profiles), `test_rebalance.py` and `test_rebalance_gpu.py` (the rebalancing plan; rebalanced prompt steps keep their
+  bits on 2, 3 and 4 GPUs).
 
 ## Mistral 5 Nano
 
