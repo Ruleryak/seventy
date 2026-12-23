@@ -636,7 +636,7 @@ class MaskStage:
                 if self.host is None or self.host.numel() < total:
                     raise ValueError("take() gave no room for the mask row of each logits row")
                 self.view[n:total] = index
-                kernels.apply_token_mask(logits, self.host[:n].view(rows, self.words), self.host[n:total])
+                kernels.apply_token_mask_host(logits, self.host, rows, self.words)
                 if self.event is None:
                     self.event = torch.cuda.Event()
                 self.event.record(torch.cuda.current_stream(logits.device))

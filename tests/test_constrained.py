@@ -1092,7 +1092,7 @@ def test_every_rank_reads_the_masks_that_rank_0_posts(monkeypatch):
         board.rows[:] = bits
         board.post(1)
         assert parent.poll(120)
-        got = parent.recv()
+        got = torch.from_numpy(parent.recv())
         assert torch.equal(got, _masked_reference(base, bits, mask_row, lo))
     finally:
         p.join(120)
@@ -1100,7 +1100,9 @@ def test_every_rank_reads_the_masks_that_rank_0_posts(monkeypatch):
 
 
 def _rank1_masks(port, device, conn, base, mask_row, lo, words):
-    """Rank 1 of test_every_rank_reads_the_masks_that_rank_0_posts."""
+    """Rank 1 of test_every_rank_reads_the_masks_that_rank_0_posts. It sends its logits as a NumPy array: a torch
+    tensor goes through the pipe as a handle to shared memory, which the other process can open only while this
+    process lives."""
     import itertools
 
     from torch.distributed import TCPStore
@@ -1121,4 +1123,4 @@ def _rank1_masks(port, device, conn, base, mask_row, lo, words):
     graph.replay()
     conn.send("started")
     torch.cuda.synchronize(dev)
-    conn.send(logits.cpu())
+    conn.send(logits.cpu().numpy())

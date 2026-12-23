@@ -564,6 +564,21 @@ def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.T
     check("apply_token_mask", code)
 
 
+def apply_token_mask_host(logits: torch.Tensor, host: torch.Tensor, mask_rows: int, words: int) -> None:
+    """apply_token_mask with its inputs in one pinned host buffer, read where they are: host (int32, CPU, pinned) holds
+    mask_rows rows of `words` mask words and after them the mask row of each logits row (constrain.MaskStage). One
+    library call with the buffer's addresses: no tensor views of the buffer (each costs microseconds of host time)."""
+    rows, width = logits.shape
+    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or not logits.is_cuda or host.dtype != torch.int32
+            or host.is_cuda or host.numel() < mask_rows * words + rows or words < (width + 31) // 32):
+        raise ValueError("apply_token_mask_host takes FP32 GPU logits and an int32 host buffer with room for the masks "
+                         "and one mask row per logits row")
+    at = host.data_ptr()
+    code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, at, words,
+                                          at + 4 * mask_rows * words, _stream(logits))
+    check("apply_token_mask", code)
+
+
 def wait_host_value(value: torch.Tensor, abort: torch.Tensor, want: torch.Tensor, timeout_ns: int) -> None:
     """Wait on want's current stream until value[0] is at least want[0]; want[0] <= 0 does not wait. value int64 and
     abort int32: CPU tensors in mapped host memory (registered page-locked memory, seventy.engine.constrain.MaskBoard);
