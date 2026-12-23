@@ -8,9 +8,10 @@ per constrained sequence the mask of one row and of a verify block (the matcher 
 for the grammars of a JSON schema, a forced tool call, a call with a 10-line code argument and the reasoning before
 them, and the masks of a step of several sequences in verify blocks: one sequence after another, and all at the same
 time (Grammars.fill, the engine's way). GPU (when there is one, and the kernel library): the masks of the steps
-outside the graphs (seventy.engine.constrain.MaskStage: take, index, apply), the copy of a verify block's masks to
-the GPU, and the penalties kernel of the speculative graphs with and without the mask rows (mask_row -1 for every
-row: the cost for requests without a constraint).
+outside the graphs (seventy.engine.constrain.MaskStage: take, index, apply), the penalties kernel of the speculative
+graphs with and without the mask rows (mask_row -1 for every row: the cost for requests without a constraint), with
+the mask words in GPU memory and on the mask board (mapped host memory, as the graphs read them), and the board's wait
+of a step without masks (step 0, which every speculative step runs).
 """
 
 from __future__ import annotations
@@ -147,7 +148,6 @@ def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
     dev = torch.device("cuda")
     g = torch.Generator().manual_seed(0)
     bits = torch.randint(-2**31, 2**31 - 1, (64, words), generator=g, dtype=torch.int64).int()
-    pinned = bits.pin_memory()
     stage = constrain.MaskStage(words)
     for rows in rows_list:
         logits = torch.randn(rows, width, device=dev)
@@ -167,18 +167,11 @@ def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
             times.append(time.perf_counter() - t0)
         print(f"  masks of the steps outside the graphs (MaskStage take + index + apply), {rows} rows: host "
               f"{us(host_times)}; until the GPU is done {us(times)}")
-        dst = torch.empty(rows, words, dtype=torch.int32, device=dev)
-        times = []
-        for _ in range(200):
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            dst.copy_(pinned[:rows], non_blocking=True)
-            torch.cuda.synchronize()
-            times.append(time.perf_counter() - t0)
-        print(f"  copy of {rows} mask rows to the GPU ({rows * words * 4 / 1024:.0f} KiB): {us(times)}")
     if not kernels_available():
         print("  kernel library not found: no penalties-kernel timing")
         return
+    board = constrain.MaskBoard(64, words)
+    board.rows[:] = bits.numpy()
     for b, k1 in ((1, 8), (4, 8), (16, 2)):
         rows = b * k1
         logits = torch.randn(rows, width, device=dev)
@@ -188,9 +181,11 @@ def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
         tok = torch.zeros(b, k1, dtype=torch.long, device=dev)
         neutral = (torch.zeros(b, device=dev), torch.zeros(b, device=dev), torch.ones(b, device=dev))
         dbits = bits.to(dev)
+        every = torch.arange(rows, dtype=torch.int32, device=dev) % 64
         cases = {"no mask input": None,
                  "mask_row -1 on every row": (dbits, torch.full((rows,), -1, dtype=torch.int32, device=dev)),
-                 "a mask on every row": (dbits, torch.arange(rows, dtype=torch.int32, device=dev) % 64)}
+                 "a mask on every row (GPU memory)": (dbits, every),
+                 "a mask on every row (mask board)": (board.bits, every)}
         for name, mask in cases.items():
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             for _ in range(20):
@@ -201,6 +196,14 @@ def gpu_costs(width: int, words: int, rows_list: list[int]) -> None:
             end.record()
             torch.cuda.synchronize()
             print(f"  penalties kernel, {b} x {k1} rows, {name}: {start.elapsed_time(end) / 500 * 1e3:6.1f} us")
+    want = torch.zeros(1, dtype=torch.long, device=dev)
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(500):
+        board.wait(want)
+    end.record()
+    torch.cuda.synchronize()
+    print(f"  mask board wait of a step without masks (step 0): {start.elapsed_time(end) / 500 * 1e3:6.1f} us")
 
 
 def main() -> None:

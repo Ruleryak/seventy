@@ -517,7 +517,8 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
     [rows / rows_per_seq, rows_per_seq] or None: the tokens that leave each sequence's penalty window. force:
     (force_off int32 [B], close int64 [B, C], close_len int32 [B], think_end int64 [B]) or None: forced tokens. mask:
     (mask_bits int32 [M, words], mask_row int32 [rows]) or None: grammar masks of the whole vocabulary, row mask_row[r]
-    for logits row r (-1: none; seventy.engine.constrain)."""
+    for logits row r (-1: none; seventy.engine.constrain). mask_bits may be a CPU tensor in mapped host memory (the
+    mask board of the speculative graphs, constrain.MaskBoard)."""
     rows, width = logits.shape
     if (logits.dtype != torch.float32 or logits.stride(1) != 1 or counts.dtype != torch.int32
             or prompt.dtype != torch.uint8 or counts.stride() != prompt.stride() or counts.stride(1) != 1
