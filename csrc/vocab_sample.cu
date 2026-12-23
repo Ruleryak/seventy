@@ -20,7 +20,7 @@
  *                      some residual is left, else plain weights; ranks in vocabulary order), and on this rank the
  *                      chunk and the entry of that point: the first entry whose cumulative weight passes it, at most
  *                      the last entry of positive weight.
- *   full_vocab_finish  per sequence (one thread) with temp > 0: the drafts up to n, then the owner rank's token, cut
+ *   full_vocab_finish  per sequence (one thread) with temp > 0: the drafts up to n, then the picked rank's token, cut
  *                      at the first stop token and at the token limit (cut_at_stops), written over the top-k
  *                      acceptance's accepted count and new tokens.
  */
