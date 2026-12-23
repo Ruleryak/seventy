@@ -299,6 +299,10 @@ class Inkling2Family(Family):
 
     name = "inkling2"
     title = "Inkling 2"
+
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """None: the row-invariant attention (seventy.ops.inkling canon) takes INT8 and FP16 caches."""
+        return None
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
     model_types = ("inkling2_loop", "inkling2_loop_text")
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}

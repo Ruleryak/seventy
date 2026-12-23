@@ -227,6 +227,9 @@ class Engine:
         if config.kv_dtype not in family.kv_dtypes:
             raise ValueError(f"{family.display_name} models take only the KV cache format "
                              f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")
+        gap = family.row_invariant_gap(self.model_config, config.kv_dtype) if kernels.ROW_INVARIANT else None
+        if gap is not None:
+            raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover this model: {gap}. Unset it to run the model.")
         if self.device.type == "cuda":
             devices = [self.device.index] if tp == 1 else list(range(tp))
             _check_gpus(devices)

@@ -146,6 +146,12 @@ class MiniCPM5Family(Family):
 
     name = "minicpm5"
     title = "MiniCPM5"
+
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """MiniCPM5 with an INT8 KV cache (seventy.ops.attention_hd.decode_canon)."""
+        if kv_dtype != "int8":
+            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
+        return None
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES
     gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}

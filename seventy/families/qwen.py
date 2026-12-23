@@ -28,6 +28,14 @@ class QwenFamily(Family):
 
     name = "qwen"
     title = "Qwen"
+
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """The Qwen3.5 family with an INT8 KV cache (kernels.canon_attention); Qwen4-Exp models are not covered."""
+        if cfg.text.exp is not None:
+            return "Qwen4-Exp models have no row-invariant kernels"
+        if kv_dtype != "int8":
+            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
+        return None
     gguf_architectures = {"qwen35": "Qwen3_5ForConditionalGeneration",
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
                           "qwen4exp": "Qwen4ExpForConditionalGeneration"}
