@@ -23,3 +23,19 @@ def test_other_models_and_caches_name_the_gap():
     assert "Qwen4" in families.named("qwen").row_invariant_gap(_cfg(exp=object()), "int8")
     assert families.named("llama").row_invariant_gap(_cfg(), "int8")
     assert families.named("nemochonk").row_invariant_gap(_cfg(), "int8")
+
+
+def test_row_variant_turns_the_mode_off_for_its_block_only(monkeypatch):
+    """kernels.row_variant (the drafters' calls): the default launch shapes inside, the mode back after the block, also
+    after an error."""
+    import pytest
+
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    with kernels.row_variant():
+        assert kernels.ROW_INVARIANT is False
+    assert kernels.ROW_INVARIANT is True
+    with pytest.raises(RuntimeError), kernels.row_variant():
+        raise RuntimeError("drafter failed")
+    assert kernels.ROW_INVARIANT is True

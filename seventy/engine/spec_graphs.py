@@ -297,6 +297,14 @@ class SpecGraphs:
         if stash is not None:
             self.model.commit(step, self.cache, stash, (n + 1).int())
         self.penalties.add(x["slots"], new, n + 1, x["leaving"])
+        from ..ops import kernels
+
+        with kernels.row_variant():
+            return self._draft(option, b, blk, x, step, cap, pos, n, new)
+
+    def _draft(self, option, b, blk, x, step, cap, pos, n, new):
+        """The drafter part of _body (default launch shapes: kernels.row_variant)."""
+        dev = self.device
         if option == PLAIN:
             if self.mtp:
                 self.drafter.after_plain(step, cap[self.layers[0]], new, self.cache)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import os
@@ -1059,6 +1060,21 @@ k split for every batch (seventy_nvfp4_gemm_rows); the attention of Inkling 2 Mi
 of the Qwen3.5 family (canon_attention) and of heads of 128 (attention_hd.decode_canon) takes key ranges from each
 row's own position; the Inkling 2 message gates take the fused kernels up to 64 tokens; a prefill step holds the
 prompt of one request (Scheduler single_prefill). Off by default: it costs speed at some shapes."""
+
+
+@contextlib.contextmanager
+def row_variant():
+    """The default launch shapes inside, also in the row-invariant mode (ROW_INVARIANT off for the block). For the
+    drafters: their bits change which drafts they propose, never the tokens of greedy and seeded rows (acceptance
+    takes the target's token: seventy.engine.noise)."""
+    global ROW_INVARIANT
+    saved, ROW_INVARIANT = ROW_INVARIANT, False
+    try:
+        yield
+    finally:
+        ROW_INVARIANT = saved
+
+
 DENSE_WK_SPLIT = os.environ.get("SEVENTY_DENSE_WK_SPLIT", "1") == "1"
 """FP16 weights of fewer than 100 column tiles (3200 columns) with at most 64 rows take seventy_dense_gemm_wk: 4 warps
 per 32-column tile and k split over about 80 / tiles blocks (at most k / 256), the last block of a tile adding the
