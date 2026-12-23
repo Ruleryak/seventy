@@ -167,9 +167,12 @@ def test_the_plan_counts_the_fp32_tower(cache, monkeypatch):
     extra = families.of(cfg).vision_fp32_activation(cfg, 1540**2, 1)
     assert (memory.activation_estimate(cfg, 1, 512, vision_fp32=True) - memory.activation_estimate(cfg, 1, 512)
             == extra)
-    monkeypatch.setattr(memory, "vision_fp32_growth", lambda path, prefixes: 3 << 30)
+    seen = []
+    monkeypatch.setattr(memory, "vision_fp32_growth",
+                        lambda path, prefixes, tp=1, whole=(): seen.append((tp, whole)) or 3 << 30)
     a, b = planner.plan(fp16, inv), planner.plan(fp32, inv)
     assert b["weights"] - a["weights"] == (3 << 30) // 3
+    assert set(seen) == {(3, families.of(cfg).vision_whole)}
     off = planner.plan(Settings(**base, vision=False, vision_precision="fp32"), inv)
     assert off["errors"] == [] and off["weights"] < a["weights"]
 
@@ -213,6 +216,36 @@ def test_fp32_growth_counts_the_values_not_held_in_16_bits(tmp_path):
                "vision_encoder.c": torch.zeros(10, 4, dtype=torch.float8_e4m3fn),
                "layers.0.c": torch.zeros(10, 4, dtype=torch.float8_e4m3fn)}, str(st / "model.safetensors"))
     assert memory.vision_fp32_growth(st, ("vision_encoder.",)) == 40 * 3
+
+
+def test_fp32_growth_counts_the_parts_that_every_gpu_holds_on_each_gpu(tmp_path):
+    """The FP32 tower's patch convolution, merger, adapter and norms are not split over the GPUs
+    (model.pixtral.PixtralTower), so with a projector of types other than 16-bit they count on each of tp GPUs; the
+    encoder blocks split. Mistral 5 Nano's vision_whole names them in the checkpoint and in the projector file."""
+    from seventy.families.nemochonk import NemoChonkFamily
+
+    whole = NemoChonkFamily.vision_whole
+    gguf_dir = tmp_path / "gguf"
+    gguf_dir.mkdir()
+    write_gguf(gguf_dir / "model.gguf", {"general.architecture": "nemochonk"}, [("x", (32,), "F16", bytes(64))])
+    write_gguf(gguf_dir / "mmproj-test.gguf", {"general.architecture": "clip"},
+               [("v.blk.0.attn_q.weight", (64, 2), "Q8_0", bytes(4 * 34)),
+                ("v.patch_embd.weight", (16,), "F32", bytes(64)),
+                ("mm.patch_merger.weight", (32, 2), "Q8_0", bytes(2 * 34)),
+                ("mm.1.weight", (64, 2), "Q8_0", bytes(4 * 34)),
+                ("mm.2.weight", (32,), "F32", bytes(128)),
+                ("v.blk.0.ln1.weight", (8,), "F16", bytes(16))])
+    split, each = 2 * 128, 2 * (16 + 64 + 128 + 32)
+    assert memory.vision_fp32_growth(gguf_dir, NemoChonkFamily.vision_prefixes, 1, whole) == split + each
+    assert memory.vision_fp32_growth(gguf_dir, NemoChonkFamily.vision_prefixes, 4, whole) == split + 4 * each
+    st = tmp_path / "st"
+    st.mkdir()
+    from safetensors.torch import save_file
+
+    save_file({"vision_encoder.transformer.layers.0.attention.wq.weight": torch.zeros(10, 4, dtype=torch.float8_e4m3fn),
+               "vision_language_adapter.w_in.weight": torch.zeros(5, 4, dtype=torch.float8_e4m3fn)},
+              str(st / "model.safetensors"))
+    assert memory.vision_fp32_growth(st, NemoChonkFamily.vision_prefixes, 3, whole) == 40 * 3 + 3 * 20 * 3
 
 
 def test_the_start_page_has_the_precision_pills():

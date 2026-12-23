@@ -344,6 +344,10 @@ class NemoChonkFamily(Family):
     name = NAME
     title = "Mistral 5 Nano"
     vision_prefixes = ("vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.")
+    vision_whole = ("vision_encoder.patch_conv.", "vision_encoder.ln_pre.", "vision_language_adapter.", "patch_merger.",
+                    "pre_mm_projector_norm.", "v.patch_embd.", "v.pre_ln.", "v.token_embd.", "mm.")
+    """Family.vision_whole: the patch convolution, the merger, the adapter and the norms (model.pixtral.PixtralTower;
+    the projector file's names: gguf_nemochonk.VISION_TOP); the encoder blocks split over the GPUs."""
     architectures = (ARCHITECTURE,)
     gguf_architectures = {"nemochonk": ARCHITECTURE, "mistral5": ARCHITECTURE}
     mtp_tokens = 3

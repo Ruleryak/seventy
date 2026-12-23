@@ -773,27 +773,32 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
     return _tensor_bytes(path, lambda name: name.startswith(prefixes))
 
 
-def vision_fp32_growth(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",)) -> int:
+def vision_fp32_growth(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",), tp: int = 1,
+                       whole: tuple[str, ...] = ()) -> int:
     """GPU bytes that the FP32 vision tower (--vision-precision fp32) holds beyond the count of checkpoint_bytes and
-    vision_bytes, for all GPUs together: it keeps 16-bit values as they are and the values of other types in FP32. A
-    GGUF projector file (counted at 2 bytes a value): 2 bytes more for each value of another type (F32, Q8_0); 3.3 GB
-    for ggml-org's Q8_0 projector of Mistral 5 Nano. Safetensors files (counted at their size): 4 bytes less the
-    stored size for each value of a type below 4 bytes that is not 16-bit; 0 for Mistral's BF16 checkpoint."""
+    vision_bytes, for all tp GPUs together: it keeps 16-bit values as they are and the values of other types in FP32.
+    The tensors whose names start with one of whole (the family's vision_whole) are on every GPU, so they count tp
+    times; the others split over the GPUs. A GGUF projector file (counted at 2 bytes a value): 2 bytes more for each
+    value of another type (F32, Q8_0); 3.3 GB for ggml-org's Q8_0 projector of Mistral 5 Nano on one GPU.
+    Safetensors files (counted at their size): 4 bytes less the stored size for each value of a type below 4 bytes
+    that is not 16-bit; 0 for Mistral's BF16 checkpoint."""
     from .config import is_gguf_folder
 
+    times = lambda name: tp if whole and name.startswith(whole) else 1
     if is_gguf_folder(path):
         from .gguf import header, vision_file
 
         vision = vision_file(path)
         if vision is None:
             return 0
-        return sum(2 * math.prod(dims) for _, dims, kind, _ in header(vision).tensors if kind not in ("F16", "BF16"))
+        return sum(2 * math.prod(dims) * times(name) for name, dims, kind, _ in header(vision).tensors
+                   if kind not in ("F16", "BF16"))
     total = 0
     for f in _shard_files(Path(path)):
         st = f.stat()
         for name, dtype, shape, nbytes in _shard_meta(str(f), st.st_size, st.st_mtime_ns):
             if name.startswith(prefixes) and dtype not in ("F16", "BF16", "F32"):
-                total += max(0, 4 * math.prod(shape) - nbytes)
+                total += max(0, 4 * math.prod(shape) - nbytes) * times(name)
     return total
 
 
