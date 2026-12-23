@@ -425,16 +425,14 @@ def generation_sampling(generation: dict | None) -> dict:
 
 def model_sampling(path: str | Path) -> dict:
     """generation_sampling of the generation_config.json in a checkpoint folder; without one, the sampling_defaults
-    of the folder's model family ({} when there are none)."""
+    of the folder's model family ({} when there are none). A configuration that cannot be read raises its error:
+    the model card's sampling values must not be replaced by the server's generic ones without a word."""
     f = Path(path) / "generation_config.json"
     if f.is_file():
         return generation_sampling(json.loads(f.read_text()))
     from . import families
 
-    try:
-        family = families.for_raw(families.folder_config(Path(path)) or {})
-    except (OSError, ValueError):
-        family = None
+    family = families.for_raw(families.folder_config(Path(path)) or {})
     return dict(family.sampling_defaults) if family is not None else {}
 
 

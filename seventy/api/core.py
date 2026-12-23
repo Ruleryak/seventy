@@ -45,7 +45,7 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
                           "draft_name": display_name(c.draft_model) if engine.drafter is not None else None,
                           "tensor_parallel": c.tensor_parallel,
                           "max_model_len": c.max_model_len, "max_num_seqs": c.max_num_seqs,
-                          "kv_dtype": c.kv_dtype, "memory": engine.memory}))
+                          "kv_dtype": c.kv_dtype, "memory": engine.memory, "fallbacks": engine.fallbacks}))
     ctx = zmq.Context()
     pull = ctx.socket(zmq.PULL)
     pull.connect(req_addr)
@@ -105,18 +105,18 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
     except BaseException:
         failed = True
         traceback.print_exc()
-        raise
-    finally:
-        print("seventy: stopping the engine", flush=True)
-        _exit_after(60 if failed else 300, 70)
-        engine.close()
-        print("seventy: engine stopped", flush=True)
+    print("seventy: stopping the engine", flush=True)
+    _exit_after(60 if failed else 300, 70)
+    engine.close()
+    print("seventy: engine stopped", flush=True)
+    if failed:
+        raise SystemExit(1)
 
 
 def _exit_after(seconds: float, code: int) -> None:
-    """End this process if it still runs after `seconds`: after a failed step the workers may wait in a collective
-    that never completes, and the shutdown would wait for them. The workers and the API process end when this
-    process is gone."""
+    """End this process if it still runs after `seconds`. A failed step aborts the collectives of every rank
+    (Engine.step, distributed.fail), so the shutdown does not wait for ranks in a collective; this timer only ends
+    a shutdown that still does not finish. The workers and the API process end when this process is gone."""
     import threading
 
     timer = threading.Timer(seconds, lambda: (print("seventy: the engine did not stop; exiting", flush=True),

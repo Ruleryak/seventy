@@ -151,9 +151,10 @@ def gpus(engine_session: int | None = None) -> list[Gpu]:
     return out
 
 
-def busy_gpus() -> set[int]:
+def busy_gpus() -> set[int] | str:
     """The ids (PCI bus order, as gpus()) of the GPUs on which some process runs CUDA work (NVML compute
-    processes); empty when NVML cannot tell."""
+    processes), or why NVML cannot tell (a str): a probe must then not start, since it could share a GPU with
+    another program and take a lack of memory for a model that does not fit."""
     try:
         nv = _nvml()
         found = []
@@ -162,8 +163,14 @@ def busy_gpus() -> set[int]:
             found.append((_text(nv.nvmlDeviceGetPciInfo(h).busId).lower(), h))
         found.sort(key=lambda x: x[0])
         return {i for i, (_, h) in enumerate(found) if nv.nvmlDeviceGetComputeRunningProcesses(h)}
-    except Exception:
-        return set()
+    except (ImportError, OSError) as e:
+        return f"NVML cannot be loaded ({type(e).__name__}: {e})"
+    except Exception as e:
+        import pynvml
+
+        if isinstance(e, pynvml.NVMLError):
+            return f"NVML cannot list the GPUs' processes ({e})"
+        raise
 
 
 def driver_version() -> str:

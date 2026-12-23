@@ -7,13 +7,14 @@ import faulthandler
 import os
 import pickle
 import signal
+import sys
 import traceback
 from pathlib import Path
 
 import torch
 
 from ..checkpoint import Checkpoint
-from .. import families, memory, upload
+from .. import fallbacks, families, memory, upload
 from ..config import load_config
 from ..model import moe
 from ..ops import cpu_experts
@@ -27,15 +28,17 @@ from .runner import ModelRunner
 def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None, yarn_factor: float | None = None,
                expert_offload: float = 0.0, expert_profile: str | None = None, vision: bool = True,
                loop: tuple[str, int] | None = None, expert_compute: str | None = None):
-    """This rank's shard of the model, with the peer-to-peer all-reduce when the start check passes on every rank.
+    """This rank's shard of the model, with the peer-to-peer all-reduce when the start check passes on every rank
+    (peer_check, before the model loads).
     expert_offload: the share of each rank's routed NVFP4 experts kept in pinned host memory (moe.EXPERT_OFFLOAD),
     the most used first in GPU memory by expert_profile (a file of moe.save_profile; the ranks count the experts'
     use for it) or by the built-in profile of the model, else by index. vision=False: no vision tower (text only;
     its memory goes to the KV cache). loop: (loop adapter, passes) for recurrent depth (config.loop_spec).
     expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE).
-    With tensor parallel, it ends with a first NCCL all-reduce: NCCL then makes its communicator (and its buffers
-    in GPU memory) before the caller measures the memory that is left for the KV cache. Ranks that may split a KV
+    With tensor parallel, it ends with a first NCCL all-reduce and all_to_all (parallel.ordered_all_reduce): NCCL
+    then makes its communicator and its peer connections (and their buffers in GPU memory) before the caller measures
+    the memory that is left for the KV cache. Ranks that may split a KV
     head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
@@ -48,24 +51,16 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
         moe.EXPERT_PROFILE = (moe.load_profile(expert_profile, cfg.text) if expert_profile else None) or \
             moe.builtin_profile(cfg.text)
     family = families.of(cfg)
+    custom = peer_check(rank, size, device, cfg.text.hidden_size)
     with Checkpoint(Path(model_path)) as ckpt:
         model = family.text_model(cfg)(cfg, ckpt, device, dtype, par=Parallel(rank, size), layers=layers)
         model.vision = None
         if vision and cfg.vision is not None and torch.device(device).type == "cuda":
             model.vision = family.vision_tower(cfg, ckpt, device, Parallel(rank, size))
-    if (size > 1 and torch.device(device).type == "cuda" and os.environ.get("SEVENTY_CUSTOM_ALLREDUCE", "1") != "0"
-            and distributed.peer_access(size)):
+    if custom is not None:
         import dataclasses
 
-        from .allreduce import CustomAllReduce
-
-        custom = CustomAllReduce(rank, size, torch.device(device), dim=cfg.text.hidden_size)
-        if custom.usable:
-            model.par = dataclasses.replace(model.par, custom=custom)
-        elif rank == 0:
-            print(f"seventy: the GPUs report peer access, but the peer-to-peer all-reduce check failed "
-                  f"({custom.problem}); every all-reduce uses NCCL without peer-to-peer transfers "
-                  f"(NCCL_P2P_DISABLE={os.environ.get('NCCL_P2P_DISABLE')}), which is slower", flush=True)
+        model.par = dataclasses.replace(model.par, custom=custom)
     if size > 1 and torch.device(device).type == "cuda":
         from ..split import kv_groups
 
@@ -79,7 +74,26 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
             model.par = dataclasses.replace(model.par, kv_group=mine)
             torch.distributed.all_reduce(torch.zeros(1, device=device), group=mine)
         torch.distributed.all_reduce(torch.zeros(1, device=device))
+        warm = torch.zeros(size, device=device)
+        torch.distributed.all_to_all_single(torch.empty_like(warm), warm)
     return cfg, model
+
+
+def peer_check(rank: int, size: int, device, dim: int):
+    """The peer-to-peer all-reduce (allreduce.CustomAllReduce, its setup and start check on every rank) when the GPUs
+    report peer access, before any NCCL collective: some hosts report peer access but drop or delay the peer writes,
+    and NCCL's own peer-to-peer transfers would then wait forever too. When the check fails, NCCL runs without
+    peer-to-peer transfers (NCCL_P2P_DISABLE=1, read when NCCL makes its communicator at the first collective), and
+    rank 0 reports it (seventy.fallbacks). The check also runs with SEVENTY_CUSTOM_ALLREDUCE=0, which only keeps the
+    kernels out of use. Returns the all-reduce for Parallel.custom, or None."""
+    if size == 1 or torch.device(device).type != "cuda" or not distributed.peer_access(size):
+        return None
+    from .allreduce import CustomAllReduce
+
+    custom = CustomAllReduce(rank, size, torch.device(device), dim=dim)
+    if not custom.usable:
+        return None
+    return custom if os.environ.get("SEVENTY_CUSTOM_ALLREDUCE", "1") != "0" else None
 
 
 def _watch_parent() -> None:
@@ -106,6 +120,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
     distributed.share_cpus(size)
+    model = drafter = cache = runner = graphs = None
+    failed = False
     try:
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         device = torch.device(device_name)
@@ -131,6 +147,9 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             if msg[0] == "budget":
                 conn.send(("budget", distributed.memory_budget(device, utilization, msg[1]) if device.type == "cuda"
                            else (1 << 40, 1 << 40)))
+                continue
+            if msg[0] == "fallbacks":
+                conn.send(("fallbacks", fallbacks.taken()))
                 continue
             if msg[0] in ("init", "free"):
                 graphs = None
@@ -211,11 +230,22 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 graphs = DecodeGraphs(model, cache, device, msg[1], tuple(msg[2]))
                 graphs.capture()
                 conn.send(("captured", None))
-    except Exception:
+    except Exception as e:
+        first = distributed.failure_reason()
+        distributed.fail(f"{type(e).__name__}: {e}")
+        text = f"stopped because {first}" if first is not None else traceback.format_exc()
+        if first is None:
+            print(text, file=sys.stderr, flush=True)
+            failed = True
         try:
-            conn.send(("error", traceback.format_exc()))
-        except Exception:
+            conn.send(("error", text))
+        except (BrokenPipeError, EOFError, OSError):
             pass
-        raise
     finally:
+        graphs = cache = drafter = None
+        if runner is not None:
+            runner.spec_graphs = runner.graphs = None
+        runner = model = None
         distributed.shutdown()
+    if failed:
+        raise SystemExit(1)

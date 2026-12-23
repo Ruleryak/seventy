@@ -409,6 +409,21 @@ class Supervisor:
                 if self.status.state == "crashed":
                     self._launch(good)
 
+    def start_failed(self, settings: Settings, error: BaseException) -> None:
+        """Record a start that failed before the engine process ran (the automatic start of the last good settings
+        when the panel starts): an error report with the traceback, and the status "crashed" with the reason, as a
+        crash of the engine process (_crash)."""
+        import traceback
+
+        reason = f"the engine did not start: {type(error).__name__}: {error}"
+        name = time.strftime("start-%Y%m%d-%H%M%S") + ".json"
+        report = {"time": time.time(), "run": None, "reason": reason, "exit_code": None, "stage": None,
+                  "settings": settings.public(),
+                  "log_tail": "".join(traceback.format_exception(type(error), error, error.__traceback__))}
+        (self.home / "reports" / name).write_text(json.dumps(report, indent=2))
+        with self.lock:
+            self.status.state, self.status.detail, self.status.last_report = "crashed", reason, name
+
     def reports(self) -> list[dict]:
         out = []
         for f in sorted((self.home / "reports").glob("*.json"), reverse=True)[:50]:

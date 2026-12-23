@@ -1,7 +1,8 @@
 """The NVLink all-reduce kernels (csrc/allreduce.cu) on 2, 3 or 4 GPUs: one-shot against a reference, two-shot
 against one-shot, and 400 calls in a row with changing row counts mixed with the FP32 all-reduce (slot reuse). Also
 the bounded waits (a rank that calls alone gives up and every rank sees it) and the start check (a failure on one
-rank turns the kernels off on every rank, and NCCL then runs without peer-to-peer transfers)."""
+rank turns the kernels off on every rank, and NCCL then runs without peer-to-peer transfers). On a host whose peer
+writes do not arrive, the kernel tests skip with the check's reason: no rank waits and no worker keeps running."""
 
 import os
 
@@ -22,7 +23,11 @@ def run_rank(rank, world, port, queue):
     distributed.init(rank, world, port, "nccl")
     dev = torch.device("cuda", rank)
     ar = CustomAllReduce(rank, world, dev)
-    errors = [] if ar.usable else [f"the start check failed: {ar.problem}"]
+    if not ar.usable:
+        queue.put((rank, f"check: {ar.problem}"))
+        distributed.shutdown()
+        return
+    errors = []
     for rows in (1, 3, 8, 13, 32, 64):
         g = torch.Generator().manual_seed(rows)
         xs = [(torch.randn(rows, 5120, generator=g) * 2).half() for _ in range(world)]
@@ -115,6 +120,11 @@ def test_one_shot_and_two_shot_all_reduce(world):
     results = dict(from_ranks(queue, procs, 300) for _ in range(world))
     for p in procs:
         p.join(timeout=60)
+    checks = {r: e for r, e in results.items() if isinstance(e, str)}
+    if checks:
+        assert len(checks) == world, results
+        pytest.skip(f"the peer writes of this host do not arrive (the start check failed on every rank: "
+                    f"{checks[0][len('check: '):]}); the engine uses NCCL without peer-to-peer transfers here")
     assert all(not e for e in results.values()), results
 
 

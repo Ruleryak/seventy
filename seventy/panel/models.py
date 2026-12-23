@@ -205,13 +205,26 @@ def check(path: str | Path, gpu_bytes: int = 0, gpu_count: int = 0) -> ModelInfo
 
 
 def _check(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
-    """(check of folder p, its ModelConfig or None). A folder whose files cannot be read (a damaged weight file)
-    is a model that seventy cannot serve, with the reason; the other folders of a scan stay unaffected."""
+    """(check of folder p, its ModelConfig or None). A folder whose files cannot be read (a damaged weight file:
+    the readers' OSError, ValueError, EOFError, struct.error) is a model that seventy cannot serve, with the reason.
+    Any other exception is a defect of the check: its reason says so and the traceback goes to the panel's log. In
+    both cases the other folders of a scan stay unaffected."""
+    import struct
+
     try:
         return _check_folder(p, gpu_bytes, gpu_count)
-    except Exception as e:
+    except (OSError, ValueError, EOFError, struct.error) as e:
         return ModelInfo(str(p), _name(p), "unknown", False, 0,
                          [f"the folder cannot be read ({type(e).__name__}: {str(e)[:200] or 'damaged file'})"]), None
+    except Exception as e:
+        import sys
+        import traceback
+
+        print(f"seventy panel: the check of {p} failed:", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        return ModelInfo(str(p), _name(p), "unknown", False, 0,
+                         [f"the check of this folder failed with a program error ({type(e).__name__}: "
+                          f"{str(e)[:200]}); the panel's log has the traceback"]), None
 
 
 def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
@@ -424,10 +437,12 @@ and the params.json of Mistral's format (families.Family.folder_config)."""
 def remote_base_config(fs, repo: str, endpoint=None, token=None) -> dict:
     """The raw configuration of a GGUF repository's base model on the Hub: its config.json, else what a family reads
     from its other configuration files (REMOTE_CONFIG_FILES: Mistral's params.json). Raises an exception when it has
-    neither."""
+    neither (hub_missing tells that case from a request that failed)."""
     try:
         return json.loads(fs.read_text(f"{repo}/config.json"))
-    except Exception:
+    except hub_errors() as e:
+        if not hub_missing(e):
+            raise
         from huggingface_hub import HfApi
 
         names = [s.rfilename for s in HfApi(endpoint=endpoint or None, token=token or None).model_info(repo).siblings]
@@ -543,6 +558,30 @@ def remote_is_gguf(repo: str, revision: str | None = None, endpoint: str | None 
 
     info = HfApi(endpoint=endpoint or None, token=token or None).model_info(repo.strip(), revision=revision)
     return is_gguf_files([s.rfilename for s in info.siblings or []])
+
+
+def hub_errors() -> tuple:
+    """The exception types of a failed request to the Hub or to the download endpoint: the operating system's and
+    huggingface_hub's (OSError: also its HTTP status errors and FileNotFoundError), an entry that is not there, an
+    answer that cannot be parsed (ValueError: also JSON errors), and the HTTP client's transport errors. Other
+    exceptions are program errors and are not caught as these."""
+    import httpx
+    from huggingface_hub.errors import EntryNotFoundError
+
+    return (OSError, ValueError, EntryNotFoundError, httpx.HTTPError)
+
+
+def hub_missing(e: Exception) -> bool:
+    """Whether a failed Hub request says that the repository, the revision or the file is not there (hub_errors has
+    the other failures: no network, no access, a gated repository, a mirror that fails)."""
+    from huggingface_hub.errors import (EntryNotFoundError, GatedRepoError, RepositoryNotFoundError,
+                                        RevisionNotFoundError)
+
+    if isinstance(e, GatedRepoError):
+        return False
+    if isinstance(e, (FileNotFoundError, EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError)):
+        return True
+    return getattr(getattr(e, "response", None), "status_code", None) == 404
 
 
 def hub_error(e: Exception) -> str:
@@ -674,22 +713,31 @@ def _gguf_gpu_bytes(tensors: list, arch: str | None = None) -> tuple[int, int, l
     return gpu, host, unknown
 
 
+def header_problem(e: Exception) -> str:
+    """Why the header of a GGUF file on the Hub was not read: the reader's own words for a file that is not a GGUF
+    header that seventy reads, else the failed request (hub_error)."""
+    if isinstance(e, ValueError) and not isinstance(e, json.JSONDecodeError) and str(e):
+        return str(e)
+    return hub_error(e)
+
+
 HEADER_READS = 8
 """The GGUF headers that the check of a GGUF repository reads at the same time."""
 
 
 def _remote_headers(fs, paths: list[str], tell) -> dict[str, tuple[dict, list] | Exception]:
     """The headers of GGUF files on the Hub (_remote_header), HEADER_READS at a time; a file whose read fails twice
-    gives the exception. tell(step, done, total) is called after each file."""
+    gives the exception (hub_errors; header_problem has its words). tell(step, done, total) is called after each
+    file."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     def read(path: str):
         try:
             return _remote_header(fs, path)
-        except Exception:
+        except hub_errors():
             try:
                 return _remote_header(fs, path)
-            except Exception as e:
+            except hub_errors() as e:
                 return e
 
     out: dict[str, tuple[dict, list] | Exception] = {}
@@ -739,7 +787,7 @@ def _check_gguf_drafter_remote(repo: str, fs, path: str, size: int, tell) -> Mod
     h = headers[path]
     if isinstance(h, Exception):
         return ModelInfo(repo, repo, "drafter", False, size, [f"the header of the drafter file cannot be read: "
-                                                              f"{type(h).__name__}"])
+                                                              f"{header_problem(h)}"])
     meta, tensors = h
     try:
         raw = config_from(meta, tensors)
@@ -777,6 +825,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     base, raw = None, None
     tell("Reading the configuration of the base model", 0, 0)
     tried: set[str] = set()
+    failed: list[str] = []
     while bases and len(tried) < 6:
         b = bases.pop(0)
         if b in tried:
@@ -786,13 +835,17 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             raw = remote_base_config(fs, b, endpoint, token)
             base = b
             break
-        except Exception:
-            try:
-                up = getattr(HfApi(endpoint=endpoint or None, token=token or None).model_info(b), "card_data", None)
-                more = getattr(up, "base_model", None) if up is not None else None
-                bases += [more] if isinstance(more, str) else list(more or [])
-            except Exception:
+        except hub_errors() as e:
+            if not hub_missing(e):
+                failed.append(f"{b}: {hub_error(e)}")
                 continue
+        try:
+            up = getattr(HfApi(endpoint=endpoint or None, token=token or None).model_info(b), "card_data", None)
+            more = getattr(up, "base_model", None) if up is not None else None
+            bases += [more] if isinstance(more, str) else list(more or [])
+        except hub_errors() as e:
+            if not hub_missing(e):
+                failed.append(f"{b}: {hub_error(e)}")
     by_variant = gguf_variants(files, files)
     if not by_variant:
         drafters = sorted(f for f in files if f.endswith(".gguf") and any(w in f.lower() for w in ("dspark", "dflash")))
@@ -826,10 +879,10 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             if unknown:
                 v["reasons"].append(f"{len(unknown)} tensors in block formats that seventy does not read yet")
             v["mtp"] = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) > 0
-        except Exception as e:
-            v["reasons"].append(f"the header cannot be read: {type(e).__name__}")
+        except hub_errors() as e:
+            v["reasons"].append(f"the header cannot be read: {header_problem(e)}")
         variants.append(v)
-    mtp = None
+    mtp, mtp_problem = None, None
     own = sorted(f for f in files if Path(f).name.startswith("mtp-") and f.endswith(".gguf"))
     if own:
         mtp = {"repo": repo, "file": next((f for f in own if "Q8_0" in f), own[0])}
@@ -837,24 +890,27 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
         guess = "ggml-org/" + base.split("/")[-1] + "-GGUF"
         try:
             api = HfApi(endpoint=endpoint or None, token=token or None)
-            names = [x.rfilename for x in api.model_info(guess).siblings]
+            names = [x.rfilename for x in api.model_info(guess).siblings or []]
             found = sorted(n for n in names if n.startswith("mtp-") and n.endswith(".gguf"))
             if found:
                 mtp = {"repo": guess, "file": next((n for n in found if "Q8_0" in n), found[0])}
-        except Exception:
-            pass
+        except hub_errors() as e:
+            if not hub_missing(e):
+                mtp_problem = f"the MTP file of {guess} was not looked up ({hub_error(e)})"
     hub_arch = (getattr(info, "gguf", None) or {}).get("architecture")
     if mtp is None and any(a in INKLING_GGUF for a in [hub_arch] + [v.get("arch") for v in variants]):
         drafter = inkling_drafter_file(files)
         if drafter:
             mtp = {"repo": repo, "file": drafter, "kind": "DSpark drafter"}
     twin = gguf_twin(repo)
-    reasons = [] if base else [f"the model card names no base model with a config.json (for the configuration and "
-                               f"the tokenizer){f', and {twin} has none' if twin else ''}"]
+    reasons = [] if base else [f"the configuration of the base model was not read ({'; '.join(failed)})"] if failed \
+        else [f"the model card names no base model with a config.json (for the configuration and the tokenizer)"
+              f"{f', and {twin} has none' if twin else ''}"]
     projectors = sorted(f for f in files if Path(f).name.startswith("mmproj") and f.endswith(".gguf"))
     projector = next((f for end in ("-F16.gguf", "-BF16.gguf", "-F32.gguf") for f in projectors if f.endswith(end)),
                      projectors[0] if projectors else None)
     details = {"format": "gguf", "base_model": base, "variants": variants, "mtp_file": mtp,
+               "mtp_problem": mtp_problem,
                "mmproj_file": {"repo": repo, "file": projector} if projector else None,
                "vision": bool(projector and raw and raw.get("vision_config"))}
     if raw is not None:

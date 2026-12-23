@@ -34,7 +34,7 @@ import os
 import torch
 import torch.nn.functional as F
 
-from .. import ops
+from .. import fallbacks, ops
 from ..checkpoint import Checkpoint
 from ..config import ModelConfig
 from ..engine.cache import ModelCache
@@ -142,6 +142,7 @@ class Projection:
         self.block = None
         self.dense = None
         self.clamp = clamp
+        refused = ""
         cuda = torch.device(device).type == "cuda" and dtype == torch.float16 and not keep_dense
         if cuda and FP8_BLOCKS and all(ckpt.kind(s.module) == "mxfp8" for s in sources):
             from ..ops.latent_moe import Fp8BlockWeight
@@ -159,7 +160,10 @@ class Projection:
                 self.block = BlockLinear(weight)
                 return
             except ValueError:
-                pass
+                from .latent_moe import MXFP8_IN_FP16
+
+                refused = "+".join(src.module for src in sources)
+                fallbacks.report(MXFP8_IN_FP16, refused)
         if cuda and FP8_BLOCKS and hasattr(ckpt, "gguf_part"):
             from .latent_moe import BlockLinear, gguf_q8_weight
 
@@ -176,7 +180,9 @@ class Projection:
                      for s in sources for r in (s.rows or ((0, ckpt.out_rows(s.module)),))]
             weight = torch.cat(parts)
             if weight.shape[1] % 64 == 0 and weight.float().abs().max().item() <= 65504.0:
-                self.dense = DenseFP16(to_device(weight.half(), device))
+                from .latent_moe import _fp16
+
+                self.dense = DenseFP16(to_device(_fp16(weight, refused), device))
                 self.out_features = self.dense.n
                 return
         self.linear = Linear(ckpt, sources, dtype, device, cols=cols, keep_dense=keep_dense)
@@ -263,6 +269,8 @@ class GDPMixer:
         self.dt_bias = ckpt.tensor(f"{p}.decay.dt_bias")[h0:h1].float().to(device)
         self.norm = ckpt.tensor(f"{p}.o_norm.weight")[h0 * dv : h1 * dv].float().to(device)
         self.conv_dim = self.heads * (dk + steps * (dk + dv))
+        if torch.device(device).type == "cuda" and dtype == torch.float16 and not GDP_KERNELS:
+            fallbacks.report("SEVENTY_NANO_GDP=0: the GDP layers use PyTorch operations, which are much slower")
 
     def split(self, y: torch.Tensor):
         """(conv input, z, beta logits, decay logits) of the input projection's output, whose columns are
@@ -290,15 +298,13 @@ class GDPMixer:
         return self.out_proj(self.core(y, step, cache, layer, commit_lens=None, write=stash is None))
 
     def kernel_ops(self, y: torch.Tensor):
-        """seventy.ops.gdp (the GDP kernels of csrc/gdp.cu and csrc/gdp_chunk.cu) for FP16 CUDA tensors when the
-        library has them, else None (the PyTorch path)."""
+        """seventy.ops.gdp (the GDP kernels of csrc/gdp.cu and csrc/gdp_chunk.cu) for FP16 CUDA tensors, else None
+        (the PyTorch path; with SEVENTY_NANO_GDP=0 reported at load)."""
         if not (y.is_cuda and y.dtype == torch.float16 and GDP_KERNELS):
             return None
-        try:
-            from ..ops import gdp
-            from ..ops.gdp_reference import GdpLayout
-        except ImportError:
-            return None
+        from ..ops import gdp
+        from ..ops.gdp_reference import GdpLayout
+
         if getattr(self, "layout", None) is None:
             self.layout = GdpLayout(self.heads, self.steps, self.dk, self.dv)
         return gdp
@@ -369,6 +375,26 @@ class GDPMixer:
         return normed.reshape(t, h * dv).to(y.dtype)
 
 
+def dsa_kernels_take(index_heads: int, index_dim: int) -> bool:
+    """Whether the DSA kernels (seventy.ops.dsa) take an indexer of index_heads heads of index_dim values."""
+    from ..ops import dsa
+
+    return (index_heads, index_dim) == (dsa.INDEX_HEADS, dsa.INDEX_DIM)
+
+
+def dsa_path_note(index_heads: int, index_dim: int) -> None:
+    """Report the PyTorch path of DSA layers on a GPU (seventy.fallbacks): SEVENTY_NANO_DSA=0, or an indexer of
+    another shape than the kernels take."""
+    from ..ops import dsa
+
+    if not DSA_KERNELS:
+        fallbacks.report("SEVENTY_NANO_DSA=0: the DSA layers use PyTorch operations, which are much slower")
+    elif not dsa_kernels_take(index_heads, index_dim):
+        fallbacks.report(f"the DSA layers have an indexer of {index_heads} heads of {index_dim} values, and the DSA "
+                         f"kernels take {dsa.INDEX_HEADS} heads of {dsa.INDEX_DIM}: these layers use PyTorch "
+                         "operations, which are much slower")
+
+
 class DSAMixer:
     """Sparse MQA with the lightning indexer. This rank computes its own query heads (16 split by HeadSplit.narrow);
     the K/V head and the indexer are on every rank."""
@@ -394,6 +420,8 @@ class DSAMixer:
                        ckpt.tensor(f"{ip}.k_norm.bias").float().to(device))
         self.scale = d ** -0.5
         self.weight_scale = (self.index_dim * self.index_heads) ** -0.5
+        if torch.device(device).type == "cuda" and dtype == torch.float16:
+            dsa_path_note(self.index_heads, self.index_dim)
 
     def projections(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(qkv(x), index_q(layer_norm(x))): both FP8 block products in one launch (latent_moe.fp8_block_gemm_group,
@@ -516,15 +544,13 @@ class DSAMixer:
                              step.context_lens_t, block_size, step.max_query_len, top=self.top)
 
     def kernel_ops(self, x: torch.Tensor, index_scales: torch.Tensor | None):
-        """seventy.ops.dsa (the DSA kernels of csrc/dsa.cu) for FP16 CUDA tensors with the FP8 indexer key cache when
-        the library has them, else None (the PyTorch path)."""
+        """seventy.ops.dsa (the DSA kernels of csrc/dsa.cu) for FP16 CUDA tensors with the FP8 indexer key cache and
+        an indexer of the kernels' shape (dsa_kernels_take), else None (the PyTorch path, reported at load)."""
         if not (x.is_cuda and x.dtype == torch.float16 and index_scales is not None and DSA_KERNELS):
             return None
-        try:
-            from ..ops import dsa
-        except ImportError:
-            return None
-        return dsa if self.index_heads == dsa.INDEX_HEADS and self.index_dim == dsa.INDEX_DIM else None
+        from ..ops import dsa
+
+        return dsa if dsa_kernels_take(self.index_heads, self.index_dim) else None
 
 
 class ReferenceLatentMoE:

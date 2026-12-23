@@ -12,7 +12,7 @@ the model families, the numerics and the memory model.
 | Architecture | Qwen: `Qwen3_5ForConditionalGeneration` (`model_type: qwen3_5`): Qwen3.8-27B and dense Qwen3.5 models. Gated DeltaNet layers plus gated full-attention layers, and the vision tower. Also the mixture-of-experts architectures `Qwen3_5MoeForConditionalGeneration` (Qwen3.6-35B-A3B), `Qwen4ExpForConditionalGeneration` (Qwen3.8 Flash-Next) and `Qwen4MoeForConditionalGeneration` (Qwen4-35B-A3B, the same architecture), see [MOE.md](MOE.md). Mistral 5 Nano: `NemoChonkForCausalLM` (text and images), see [Mistral 5 Nano](#mistral-5-nano). Inkling 2: `Inkling2LoopForConditionalGeneration` (text and images), see [Inkling 2 models](#inkling-2-models). MiniCPM5: `MiniCPM5MoEForCausalLM` and `LlamaForCausalLM` with heads of 128 (text), see [MiniCPM5 and dense Llama models](#minicpm5-and-dense-llama-models). |
 | Weights | NVFP4 (`compressed-tensors` `nvfp4-pack-quantized` and ModelOpt, used weight-only), FP8 and MXFP8 (ModelOpt), Mistral's format (MXFP4 experts; BF16 projections with FP8 block scales, kept as FP8), BF16 and FP16 (computed in FP16), and GGUF files in 22 block formats. |
 | Speculative decoding | DFlash2 drafters (`DFlash2DraftModel`), DSpark drafters (MiniCPM5's, and Inkling 2's `mtp.safetensors`), or the MTP layer of the model (`--draft-model mtp`). |
-| GPUs | V100 16 GB and 32 GB; 1, 2, 3 or 4 GPUs in tensor parallel (8 GPUs are not tested); any set of GPU ids; NVLink or PCIe. Without peer-to-peer access between all GPUs, every all-reduce uses NCCL. The engine also checks at start that peer writes arrive: if they do not on a host that reports peer access, every all-reduce uses NCCL without peer-to-peer transfers. The waits of the peer-to-peer all-reduce end after 30 s: the engine then stops with an error instead of a hang. |
+| GPUs | V100 16 GB and 32 GB; 1, 2, 3 or 4 GPUs in tensor parallel (8 GPUs are not tested); any set of GPU ids; NVLink or PCIe. Without peer-to-peer access between all GPUs, every all-reduce uses NCCL. The engine also checks at start, before any NCCL transfer, that peer buffers open and peer writes arrive: if they do not on a host that reports peer access, every all-reduce uses NCCL without peer-to-peer transfers (also with `SEVENTY_CUSTOM_ALLREDUCE=0`). The waits of the peer-to-peer all-reduce end after 30 s: the engine then stops with an error instead of a hang. A GPU process that fails writes its reason into a page of host memory that every GPU process maps; each process then aborts its NCCL transfers at once, and the engine stops with that reason. |
 | API | OpenAI-compatible HTTP: chat completions (streaming, tools, thinking on or off, reasoning effort, images and videos), completions with logprobs and prompt logprobs, tokenize, models, Prometheus metrics. |
 | Control panel | Start page in two modes (Guided and Advanced) with the memory plan, Models page (recommended builds, installed models with removal, Hub check and search, folder import, downloads), live dashboard with history and totals, engine log, crash reports, automatic restart, API key. |
 
@@ -139,6 +139,13 @@ API server process ──requests/tokens──────┘
   18 of the 48 value heads). The kernels see the usual uniform groups. Uneven splits are allowed on up to 4 GPUs;
   on 8 GPUs every count must divide evenly.
 - The API server is a separate process, so tokenizing, detokenizing and parsing never delay a GPU step.
+- Slower paths (`seventy/fallbacks.py`): a path that keeps the output but costs speed or memory, because a shape, a
+  type or the host does not fit the fast path, is reported once with its reason and the modules it applies to: NCCL
+  without peer-to-peer transfers after a failed peer check, weight copies from pageable memory, PyTorch operations
+  instead of a kernel (DSA indexer shape, SwiGLU width, whole-vocabulary sampling, drafter walks), MXFP8 weights in
+  FP16, GGUF rows that the exact kernel does not take. The load, the profile run and the graph captures reach these
+  paths, and the engine collects the reasons of every rank before it is ready: `/info` gives them as `fallbacks`, and
+  the panel's dashboard shows them.
 
 ## Control panel
 
@@ -314,6 +321,14 @@ On several GPUs with the peer-to-peer all-reduce, the small all-gathers of these
 statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one launch over the peer buffers
 (`seventy_ar_gather` in `csrc/allreduce.cu`, `Parallel.gather_into`) instead of NCCL: each GPU writes its bytes into
 every peer's slot and sets a flag; the bytes are those of NCCL. `SEVENTY_AR_GATHER=0` keeps NCCL.
+
+Every all-reduce has one arithmetic: each value is the sum of the GPUs' values in GPU order in FP32, rounded once.
+The peer-to-peer kernels add so; the all-reduces that go through NCCL (prompt steps, more than 64 rows, GPUs without
+peer-to-peer access, vision towers) only move bytes on NCCL and add on each GPU (`ordered_all_reduce` in
+`seventy/parallel.py`): up to 1 MiB, one all-gather of every GPU's values; above, an exchange of shards
+(`all_to_all`), the sum of this GPU's shard and an all-gather of the sums (the bytes of a ring all-reduce). NCCL's
+own all-reduce adds in an order that depends on the value's place in the message and rounds FP16 sums at each step,
+so two equal rows of one step could get different sums.
 
 ## Images and videos
 

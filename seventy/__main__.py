@@ -145,9 +145,8 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
 
 def cmd_engine(args: argparse.Namespace) -> int:
     """Start the engine and its API server. The PyTorch allocator uses expandable segments (less fragmentation, so the
-    measured activation reserve holds), and NCCL does not register the buffers of collectives in CUDA graphs
-    (NCCL_GRAPH_REGISTER=0): with expandable segments, the registered all-gather of a replayed decode graph on 2 GPUs
-    wrote past its buffer (compute-sanitizer memcheck, Flash-Next GGUF without a drafter)."""
+    measured activation reserve holds); the process groups then keep NCCL from registering the buffers of collectives
+    in CUDA graphs (distributed.nccl_environment)."""
     import json
     import os
     from pathlib import Path
@@ -156,7 +155,6 @@ def cmd_engine(args: argparse.Namespace) -> int:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
     os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
     if args.gguf_int8:
         if args.expert_offload:
             print("seventy: --expert-offload works with the exact GGUF products only; leave out --gguf-int8",
@@ -173,11 +171,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if args.mtp_experts != "model":
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
     from . import memory
-    from .api.server import ServerConfig, run
+    from .api.server import ServerConfig, SettingsError, run
     from .config import (ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems,
                          load_config, loop_default_passes)
     from .engine.engine import EngineConfig
-    from .engine.sampling import SamplingParams
     from .hub import ModelNotFound, resolve, resolve_loop_adapter, served_name
 
     tp = args.tensor_parallel or (len(args.gpus.split(",")) if args.gpus else 1)
@@ -239,13 +236,6 @@ def cmd_engine(args: argparse.Namespace) -> int:
                                                               / "generation_config.json").is_file():
         print(f"seventy: no generation_config.json in {args.generation_config}", file=sys.stderr)
         return 1
-    try:
-        if (sampling.get("thinking_budget") or 0) < 0:
-            raise ValueError("thinking_budget must not be negative")
-        SamplingParams(**{k: v for k, v in sampling.items() if k != "thinking_budget"}).check()
-    except ValueError as e:
-        print(f"seventy: {e}", file=sys.stderr)
-        return 1
     engine = EngineConfig(
         model=model, max_num_seqs=args.max_num_seqs,
         max_model_len=min(args.max_model_len or cfg.text.max_context, cfg.text.max_context),
@@ -267,7 +257,11 @@ def cmd_engine(args: argparse.Namespace) -> int:
         max_images_per_request=args.max_images_per_request, max_videos_per_request=args.max_videos_per_request,
         sampling=sampling, generation_config=args.generation_config,
     )
-    run(server, args.host, args.port)
+    try:
+        run(server, args.host, args.port)
+    except SettingsError as e:
+        print(f"seventy: {e}", file=sys.stderr)
+        return 1
     return 0
 
 

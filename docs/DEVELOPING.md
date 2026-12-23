@@ -254,7 +254,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_VISION_FUSED` | `0` | The Inkling 2 vision tower runs its residual adds, LayerNorms and rotary embeddings as separate PyTorch operations (not on the kernels of `csrc/vit_fused.cu`) |
 | `SEVENTY_AR` | `home` | All-reduce and norm where the home rank of a row also takes the norm |
 | `SEVENTY_AR` | `flags` | All-reduce on the flag protocol |
-| `SEVENTY_CUSTOM_ALLREDUCE` | `0` | NCCL for all all-reduces (the engine does this itself when the GPUs have no peer-to-peer access, or when its start check finds that peer writes do not arrive) |
+| `SEVENTY_CUSTOM_ALLREDUCE` | `0` | NCCL for all all-reduces (the engine does this itself when the GPUs have no peer-to-peer access, or when its start check finds that peer writes do not arrive). The start check still runs: when it fails, NCCL also runs without peer-to-peer transfers |
 | `SEVENTY_GEMM_WK` | `0` | NVFP4 GEMM without the warp split over k |
 | `SEVENTY_MOE_WIDE` | `0` | NVFP4 and MXFP4 expert products of prefill plans (slots of 64 rows) on the kernel with one 32-column tile per warp (not two) |
 | `SEVENTY_GDN_SCAN` | `single` | Gated DeltaNet prefill state scan in one kernel |

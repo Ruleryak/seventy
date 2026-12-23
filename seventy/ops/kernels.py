@@ -8,6 +8,7 @@ import os
 
 import torch
 
+from .. import fallbacks
 from ..nvfp4 import GemmWeight, Nvfp4Weight
 from ._lib import check, lib
 
@@ -1918,6 +1919,18 @@ def gguf_gemv_swiglu(x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, kind
 def gguf_gemv_fits(kind: str, k: int) -> bool:
     """Whether the exact GGUF kernel (gguf_gemv) takes weights of kind with rows of k values."""
     return kind in GGUF_TYPE_IDS and bool(lib().seventy_gguf_gemv_type(GGUF_TYPE_IDS[kind], k))
+
+
+def gguf_exact(kind: str, k: int, what: str, instead: str) -> bool:
+    """gguf_gemv_fits(kind, k) for the weights `what` of a model on a GPU. When the exact kernel does not take them,
+    reports the reason and the path that they take instead (seventy.fallbacks). The kernel has every GGUF block type
+    and takes rows of a multiple of 64 values."""
+    if gguf_gemv_fits(kind, k):
+        return True
+    reason = (f"rows of {k} values (the exact kernel takes multiples of 64)" if gguf_gemv_fits(kind, 1 << 14)
+              else "the exact kernel does not have this type")
+    fallbacks.report(f"{what} in GGUF {kind}: {reason}; {instead}")
+    return False
 
 
 GGUF_SPLIT_ROWS = {"Q2_K": 16, "Q3_K": 16} if os.environ.get("SEVENTY_GGUF_SPLIT_ROWS", "1") != "0" else {}

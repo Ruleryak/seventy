@@ -96,6 +96,41 @@ def closing_tokens(encoder, tokenizer, text: str = THINKING_CLOSE) -> tuple[tupl
     return tuple(encode_text(tokenizer, text + "\n")) + (end,), end
 
 
+class SettingsError(ValueError):
+    """Sampling settings of the server (the model's generation_config.json and the values given at start) that no
+    request can use."""
+
+
+def settings_params(g: dict, closing: tuple[tuple[int, ...], int], thinking: bool, **own) -> SamplingParams:
+    """The SamplingParams of a request with the sampling settings g (request_sampling) and its own fields. closing:
+    ChatSetup.closing of the model; thinking: the prompt ends in an open thinking block, so a thinking budget applies
+    (with the model's closing tokens; a model without a thinking end token has no thinking to end)."""
+    p = SamplingParams(
+        temperature=float(g.get("temperature", 1.0)), top_p=float(g.get("top_p", 1.0)),
+        top_k=int(g.get("top_k") or 0), min_p=float(g.get("min_p") or 0.0),
+        presence_penalty=float(g.get("presence_penalty") or 0.0),
+        frequency_penalty=float(g.get("frequency_penalty") or 0.0),
+        repetition_penalty=float(g.get("repetition_penalty") or 1.0),
+        penalty_window=int(g.get("penalty_window") or 0), **own)
+    budget = int(g.get("thinking_budget") or 0)
+    if budget < 0:
+        raise ValueError("thinking_budget must not be negative")
+    close, think_end = closing
+    if budget and thinking and close:
+        p.thinking_budget, p.thinking_close, p.think_end = budget, close, think_end
+    return p
+
+
+def check_settings(settings: dict, closing: tuple[tuple[int, ...], int]) -> None:
+    """Raises SettingsError when the server's sampling settings are not valid: checks the SamplingParams of a chat
+    request with thinking on and no sampling fields of its own, with the closing tokens of the model (a thinking
+    budget needs 1 to CLOSE_MAX of them)."""
+    try:
+        settings_params(settings, closing, True).check()
+    except (TypeError, ValueError) as e:
+        raise SettingsError(str(e)) from e
+
+
 def template_kwargs(defaults: dict, body: dict) -> dict:
     """The chat template options of a request: the server defaults, then the request's own chat_template_kwargs key by
     key, then the OpenAI fields reasoning_effort and response_format when the request's chat_template_kwargs do not
@@ -143,6 +178,7 @@ def create_app(config: ServerConfig) -> FastAPI:
     chat_setup = families.of(model_cfg).chat(model_path, model_cfg)
     tokenizer = chat_setup.tokenizer
     defaults = sampling_settings(model_path, config.sampling, config.generation_config)
+    check_settings(defaults, chat_setup.closing)
     client = EngineClient(config.engine)
     max_len = config.engine.max_model_len
     images_cfg = multimodal.ImageSettings.from_model(model_path)
@@ -173,7 +209,6 @@ def create_app(config: ServerConfig) -> FastAPI:
     def error(status: int, message: str, kind: str = "invalid_request_error") -> JSONResponse:
         return JSONResponse(status_code=status, content={"error": {"message": message, "type": kind, "code": status}})
 
-    close, think_end = chat_setup.closing
     bos = getattr(tokenizer, "bos_id", None)
 
     def text_prompt(text: str) -> list[int]:
@@ -185,7 +220,6 @@ def create_app(config: ServerConfig) -> FastAPI:
     def sampling(body: dict, prompt_len: int, thinking: bool = False) -> SamplingParams:
         """thinking: the prompt ends in an open thinking block (a chat request with thinking on), so a thinking budget
         applies."""
-        g = request_sampling(defaults, body)
         limit = body.get("max_completion_tokens") or body.get("max_tokens") or config.max_tokens_default
         room = max_len - prompt_len
         max_tokens = min(int(limit), room) if limit else room
@@ -194,23 +228,12 @@ def create_app(config: ServerConfig) -> FastAPI:
             n_lp = int(body.get("top_logprobs") or 0)
         elif isinstance(body.get("logprobs"), int) and not isinstance(body.get("logprobs"), bool):
             n_lp = int(body["logprobs"])
-        p = SamplingParams(
-            max_tokens=max(1, max_tokens), temperature=float(g.get("temperature", 1.0)),
-            top_p=float(g.get("top_p", 1.0)), top_k=int(g.get("top_k") or 0), min_p=float(g.get("min_p") or 0.0),
-            seed=body.get("seed"), stop_token_ids=tuple(body.get("stop_token_ids") or ()),
-            ignore_eos=bool(body.get("ignore_eos", False)), logprobs=n_lp,
-            prompt_logprobs=body.get("prompt_logprobs"),
-            presence_penalty=float(g.get("presence_penalty") or 0.0),
-            frequency_penalty=float(g.get("frequency_penalty") or 0.0),
-            repetition_penalty=float(g.get("repetition_penalty") or 1.0), min_tokens=int(body.get("min_tokens") or 0),
-            logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size),
-            penalty_window=int(g.get("penalty_window") or 0),
-        )
-        budget = int(g.get("thinking_budget") or 0)
-        if budget < 0:
-            raise ValueError("thinking_budget must not be negative")
-        if budget and thinking and close:
-            p.thinking_budget, p.thinking_close, p.think_end = budget, close, think_end
+        p = settings_params(
+            request_sampling(defaults, body), chat_setup.closing, thinking,
+            max_tokens=max(1, max_tokens), seed=body.get("seed"),
+            stop_token_ids=tuple(body.get("stop_token_ids") or ()), ignore_eos=bool(body.get("ignore_eos", False)),
+            logprobs=n_lp, prompt_logprobs=body.get("prompt_logprobs"), min_tokens=int(body.get("min_tokens") or 0),
+            logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size))
         p.check()
         return p
 

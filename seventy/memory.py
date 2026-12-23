@@ -675,12 +675,7 @@ def _tensor_bytes(path: str | Path, keep) -> int:
         return sum(size for name, _, size in _gguf_tensors(Path(path)) if keep(name))
     total = 0
     for f in _shard_files(Path(path)):
-        try:
-            st = f.stat()
-            sizes = _shard_sizes(str(f), st.st_size, st.st_mtime_ns)
-        except (OSError, ValueError):
-            continue
-        total += sum(b for name, b in sizes if keep(name))
+        total += sum(b for name, _, _, b in shard_meta(f) if keep(name))
     return total
 
 
@@ -697,9 +692,20 @@ def _shard_meta(path: str, size: int, mtime: int) -> tuple[tuple[str, str, tuple
                  for name, m in header.items() if name != "__metadata__")
 
 
-def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...]:
-    """(tensor name, bytes) of one safetensors file (_shard_meta)."""
-    return tuple((name, nbytes) for name, _, _, nbytes in _shard_meta(path, size, mtime))
+class UnreadableShard(OSError):
+    """A safetensors file of a checkpoint whose header cannot be read (a damaged or partial download). The byte
+    counts of the memory model raise it: a file counted as 0 bytes would make plans and the start's checks too
+    small."""
+
+
+def shard_meta(f: Path) -> tuple[tuple[str, str, tuple[int, ...], int], ...]:
+    """_shard_meta of the safetensors file f; UnreadableShard (with the file and the reason) when its header cannot
+    be read."""
+    try:
+        st = f.stat()
+        return _shard_meta(str(f), st.st_size, st.st_mtime_ns)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise UnreadableShard(f"the checkpoint file {f} cannot be read ({type(e).__name__}: {e})") from e
 
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
@@ -825,11 +831,7 @@ def loop_activation_bytes(cfg: ModelConfig, rows: int) -> int:
     from .model.loop import CHUNK_ROWS
 
     hidden = cfg.text.hidden_size
-    try:
-        st = Path(lp.adapter).stat()
-        sizes = _shard_sizes(str(lp.adapter), st.st_size, st.st_mtime_ns)
-    except (OSError, ValueError):
-        sizes = ()
+    sizes = [(name, b) for name, _, _, b in shard_meta(Path(lp.adapter))]
     mixer_row = sum(b for name, b in sizes if name.endswith(".mixer.mix_a")) // hidden
     return rows * (hidden * 2 * 4 + mixer_row) + min(rows, CHUNK_ROWS) * hidden * 4 * 8
 
@@ -842,11 +844,7 @@ def loop_adapter_bytes(cfg: ModelConfig) -> int:
     lp = cfg.text.loop
     if lp is None:
         return 0
-    try:
-        st = Path(lp.adapter).stat()
-        sizes = _shard_sizes(str(lp.adapter), st.st_size, st.st_mtime_ns)
-    except (OSError, ValueError):
-        return 0
+    sizes = [(name, b) for name, _, _, b in shard_meta(Path(lp.adapter))]
     if Path(lp.adapter).name == "adapter_model.safetensors":
         return sum(b for _, b in sizes) // 2
     total = 0
@@ -1266,12 +1264,7 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
     if padding:
         return out
     for f in _shard_files(Path(path)):
-        try:
-            st = f.stat()
-            sizes = _shard_sizes(str(f), st.st_size, st.st_mtime_ns)
-        except (OSError, ValueError):
-            continue
-        for name, nbytes in sizes:
+        for name, _, _, nbytes in shard_meta(f):
             layer = LAYER_NUMBER.search(name)
             if layer is None or name.startswith("mtp.") or ROUTED_EXPERT.search(name) is None:
                 continue
@@ -1585,12 +1578,8 @@ def fp8_growth(path: str | Path, keep=None) -> int:
     NVFP4 and MXFP4 routed experts (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
     meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for f in _shard_files(Path(path)):
-        try:
-            st = f.stat()
-            meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes
-                         in _shard_meta(str(f), st.st_size, st.st_mtime_ns) if keep is None or keep(name)})
-        except (OSError, ValueError, KeyError):
-            continue
+        meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes in shard_meta(f)
+                     if keep is None or keep(name)})
     return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
             + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
 

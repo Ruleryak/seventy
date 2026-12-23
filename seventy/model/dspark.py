@@ -48,7 +48,7 @@ from ..memory import dspark_window
 from ..ops import reference as R
 from ..parallel import MLP_ALIGN, SINGLE, Parallel
 from ..upload import to_device
-from .dflash2 import Draft, Drafter
+from .dflash2 import Draft, Drafter, walk_on_kernel
 from .layers import _to_dtype
 
 ARCHITECTURES = ("Qwen3DSparkModel",)
@@ -408,8 +408,7 @@ class DSparkDrafter:
         tokens of each row and their ids; gumbel: [B, N, C] noise (or None: greedy)."""
         b, n, kk = ids.shape
         rank = self.w1.shape[1]
-        if (ids.is_cuda and kk <= 32 and self.w1.dtype == torch.float16 and rank % 2 == 0 and rank <= 256
-                and os.environ.get("SEVENTY_DRAFTER_WALK") != "torch"):
+        if ids.is_cuda and walk_on_kernel("DSpark", kk, self.w1.dtype, rank, 2, 256):
             from ..ops import kernels
 
             tokens, probs = kernels.dspark_walk(anchors, values, ids, self.w1, self.w2, temps, gumbel)

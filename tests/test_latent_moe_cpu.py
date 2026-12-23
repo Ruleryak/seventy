@@ -7,6 +7,7 @@ kernels, and decode in a CUDA graph."""
 import pytest
 import torch
 
+from seventy import fallbacks
 from seventy.model import latent_moe as lm
 from seventy.ops import cpu_experts
 from seventy.parallel import Parallel
@@ -95,9 +96,10 @@ def test_tiled_types_stay_on_the_gpu_path(kinds, monkeypatch, capsys):
     expert_pool slots, as the plan counts them."""
     t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 22)
     monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
-    monkeypatch.setattr(lm, "_NOTED_KINDS", set())
+    fallbacks.taken()
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
     assert layer.cpu is None and f"{kinds[0]}/{kinds[1]} experts stay on the GPU path" in capsys.readouterr().out
+    assert any(f"{kinds[0]}/{kinds[1]} experts stay on the GPU path" in r for r in fallbacks.taken())
     assert layer.gate_up.pool > 0
     r, f = (x.cuda() for x in _inputs(3, 7))
     _close(layer(r, f), _reference(t, ckpt, r.cpu(), f.cpu()))

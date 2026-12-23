@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 
-from .. import families, memory, upload
+from .. import fallbacks, families, memory, upload
 from ..config import load_config, mtp_tokens_default
 from ..ops import cpu_experts
 from ..parallel import Parallel
@@ -34,6 +34,9 @@ from .scheduler import Plan, Request, Scheduler, Status, Work
 
 @dataclass
 class EngineConfig:
+    """The engine's settings. The defaults are those of `seventy engine` without options (host_cache_gib None: a
+    quarter of the free RAM for the host tier of the prefix cache; 0 turns it off)."""
+
     model: str
     device: str = "cuda"
     max_num_seqs: int = 8
@@ -47,7 +50,7 @@ class EngineConfig:
     cuda_graphs: bool = True
     prefix_cache: bool = True
     cache_entries: int = 0
-    host_cache_gib: float | None = 0.0
+    host_cache_gib: float | None = None
     draft_model: str | None = None
     mtp_tokens: int | None = None
     yarn_factor: float | None = None
@@ -92,6 +95,15 @@ def display_name(path: str | Path) -> str:
         if part.startswith("models--"):
             return part[len("models--"):].replace("--", "/")
     return Path(path).name
+
+
+class CollectiveFailure(RuntimeError):
+    """The tensor-parallel group stopped: another rank failed, or a wait of the peer-to-peer all-reduce gave up
+    (distributed.FailureWord). The message has the first reason."""
+
+
+FAILED_CLOSE_S = 10.0
+"""Seconds that rank 0 may take to start closing after a recorded failure of a rank (Engine._watch_workers)."""
 
 
 def _stage(name: str, detail: str = "") -> None:
@@ -212,6 +224,8 @@ class Engine:
 
     def __init__(self, config: EngineConfig):
         self.config = config
+        self.fallbacks: list[str] = []
+        fallbacks.taken()
         faulthandler.register(signal.SIGUSR1, all_threads=True)
         tp = config.tensor_parallel
         distributed.share_cpus(tp)
@@ -231,8 +245,8 @@ class Engine:
             _check_gpus(devices)
             _check_weights_fit(config, devices, self.model_config)
         if self.device.type == "cuda" and tp > 1 and not distributed.peer_access(tp):
-            print("seventy: not every pair of these GPUs has peer-to-peer access (NVLink or PCIe P2P); every "
-                  "all-reduce uses NCCL, which is slower", flush=True)
+            fallbacks.report("not every pair of these GPUs has peer-to-peer access (NVLink or PCIe P2P); every "
+                             "all-reduce uses NCCL, which is slower")
         torch.cuda.set_device(self.device)
         kv_dtype = torch.int8 if config.kv_dtype == "int8" else torch.float16
         self.workers, peers = [], []
@@ -326,6 +340,7 @@ class Engine:
             _stage("cache", f"{host[0] * config.block_size} KV tokens and {host[1]} states in host memory "
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
         graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host)
+        self.fallbacks = self._fallbacks()
         self.memory = {"gpu_total": tightest_total, "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
                        "graphs": graphs, "budget_min": budget_min, "reserve": reserve, **measured}
@@ -401,6 +416,14 @@ class Engine:
             _expect(conn, "ok", proc)
         gc.collect()
         torch.cuda.empty_cache()
+
+    def _fallbacks(self) -> list[str]:
+        """The reasons for slower paths that every rank reported while it loaded, measured and captured
+        (seventy.fallbacks), each once."""
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("fallbacks",)))
+        workers = [_expect(conn, "fallbacks", proc) for conn, proc in zip(self._peers, self.workers)]
+        return fallbacks.merged(fallbacks.taken(), *workers)
 
     def _peak_reset(self) -> None:
         for conn in self._peers:
@@ -485,16 +508,26 @@ class Engine:
         return peak, embeddings
 
     def _watch_workers(self) -> None:
-        """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever: end the process instead,
-        so whoever runs it (the API process, the panel) sees the failure."""
+        """A tensor-parallel worker that is gone without a recorded failure (killed, a crash of the process) leaves
+        rank 0 waiting in a collective: end the process instead, so whoever runs it (the API process, the panel)
+        sees the failure. After a recorded failure (distributed.FailureWord), the collectives of rank 0 are aborted
+        and its step stops with the reason; the process ends only if it has not started to close after
+        FAILED_CLOSE_S seconds."""
         import time
 
+        failed_at = None
         while not getattr(self, "_closing", False):
             for p in self.workers:
-                if not p.is_alive() and not getattr(self, "_closing", False):
-                    print(f"seventy: tensor-parallel worker {p.name} exited with code {p.exitcode}; stopping",
-                          flush=True)
-                    os._exit(70)
+                if p.is_alive() or getattr(self, "_closing", False):
+                    continue
+                why = distributed.failure_reason()
+                if why is not None:
+                    failed_at = failed_at or time.monotonic()
+                    if time.monotonic() - failed_at < FAILED_CLOSE_S:
+                        continue
+                print(f"seventy: tensor-parallel worker {p.name} exited with code {p.exitcode}"
+                      f"{f' ({why})' if why else ''}; stopping", flush=True)
+                os._exit(70)
             time.sleep(1.0)
 
     @property
@@ -615,6 +648,18 @@ class Engine:
                 self.scheduler.finish(r, reason)
 
     def step(self) -> list[RequestOutput]:
+        """One engine step. When it fails, the other ranks stop too (distributed.fail): a rank that waits in a
+        collective for this one gets an error at once. When another rank failed first, the error names it."""
+        try:
+            return self._step()
+        except BaseException as e:
+            first = distributed.failure_reason()
+            distributed.fail(f"{type(e).__name__}: {e}")
+            if first is not None and not isinstance(e, CollectiveFailure):
+                raise CollectiveFailure(f"tensor parallel stopped: {first}") from e
+            raise
+
+    def _step(self) -> list[RequestOutput]:
         plan: Plan = self.scheduler.schedule()
         outputs: dict[str, RequestOutput] = {}
         if plan.copies:
@@ -661,12 +706,16 @@ class Engine:
 
     def _check_collectives(self) -> None:
         """Stop when a wait of the peer-to-peer all-reduce gave up on any rank (seventy.engine.allreduce): its sums
-        are wrong from then on."""
-        custom = self.model.par.custom
-        problem = custom.failure() if custom is not None else None
-        if problem:
-            raise RuntimeError(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
-                               "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 to use NCCL")
+        are wrong from then on. Also stop when another rank failed (distributed.FailureWord)."""
+        problem = distributed.failure_reason()
+        if problem is None:
+            return
+        word = distributed.failure().word()
+        if word >> 8 == distributed.FAILED:
+            raise CollectiveFailure(f"tensor parallel stopped: {problem}")
+        raise CollectiveFailure(f"the peer-to-peer all-reduce stopped: {problem}. Peer writes between these GPUs do "
+                                "not arrive reliably. Start seventy again with SEVENTY_CUSTOM_ALLREDUCE=0 and "
+                                "NCCL_P2P_DISABLE=1 to use NCCL without peer-to-peer transfers")
 
     def _check_reads(self) -> None:
         """Stop when the step read weight rows from their files and a read failed (the n-gram table with

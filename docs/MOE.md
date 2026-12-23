@@ -627,13 +627,12 @@ on the GPUs.
 
 - It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
   GGUF experts in F32, F16 or BF16 stay on the GPUs.
-- Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs), and
-  so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
-  for each token, and each pass can pick other experts. These layers get 16 GPU slots for each pass (48), so the
-  experts of all three passes stay on the GPU for the next token. The extra slots take at most half of the GPU memory
-  that the share frees in a layer: on one GPU 1.6 GiB at `--expert-offload 0.5`, 1.2 GiB at 0.9. The replies are the
-  same as without offload. Tokens per second on one GPU (engine step times, 4 chat prompts, temperature 1, 256 tokens
-  per request; GPU memory from the memory model):
+- Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs). Layers 6
+  to 17 run 3 times for each token, and each pass can pick other experts. These layers get 16 GPU slots for each pass
+  (48), so the experts of all three passes stay on the GPU for the next token. The extra slots take at most half of the
+  GPU memory that the share frees in a layer: on one GPU 1.6 GiB at `--expert-offload 0.5`, 1.2 GiB at 0.9. The replies
+  are the same as without offload. Tokens per second on one GPU (engine step times, 4 chat prompts, temperature 1, 256
+  tokens per request; GPU memory from the memory model):
 
   | `--expert-offload` | GPU memory | 1 stream | 4 streams | 8 streams |
   |---|---|---:|---:|---:|

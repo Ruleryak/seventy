@@ -291,8 +291,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if p["autostart"] and good is not None:
             try:
                 sup.start(good)
-            except Exception:
-                pass
+            except Exception as e:
+                sup.start_failed(good, e)
         yield
         watch_stop.set()
         tele.stop()
@@ -426,6 +426,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if sup.status.state in BUSY:
             raise HTTPException(409, "an engine runs; the probe waits until it stops")
         busy = await asyncio.to_thread(hardware.busy_gpus)
+        if isinstance(busy, str):
+            return {"probe": f"failed: {busy}, so it cannot tell which GPU is free"}
         free = next((g for g in s.gpus if g not in busy), None)
         if free is None:
             return {"probe": "waiting"}
@@ -610,8 +612,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             return p
         if p.get("probe") == "none" and s.gpus and not p.get("measured") and sup.status.state not in BUSY:
             busy = await asyncio.to_thread(hardware.busy_gpus)
-            free = next((g for g in s.gpus if g not in busy), None)
-            if free is None:
+            free = None if isinstance(busy, str) else next((g for g in s.gpus if g not in busy), None)
+            if isinstance(busy, str):
+                p["probe"] = f"failed: {busy}, so it cannot tell which GPU is free"
+            elif free is None:
                 p["probe"] = "waiting"
             else:
                 probes.run(s.model, len(s.gpus), free, s.dense_q8)
@@ -743,8 +747,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             try:
                 gguf_repo = await asyncio.to_thread(models.remote_is_gguf, str(body.get("repo", "")),
                                                     body.get("revision") or None, endpoint, hf_token)
-            except Exception:
-                gguf_repo = False
+            except models.hub_errors() as e:
+                raise HTTPException(502, f"the file list of {body.get('repo')} cannot be read, so the download does "
+                                         f"not start: {models.hub_error(e)}")
             if gguf_repo:
                 raise HTTPException(422, f"{body.get('repo')} is a GGUF repository: give the variant to download "
                                          f"(Check on the Models page lists them)")

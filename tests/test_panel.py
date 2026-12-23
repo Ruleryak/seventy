@@ -479,13 +479,95 @@ def test_check_remote_reads_only_the_config_and_index(monkeypatch, tmp_path):
     assert not (tmp_path / "cache").exists()
     gguf = FakeHub({"model-Q4_K_M.gguf": b"x"})
     monkeypatch.setattr(huggingface_hub, "HfApi", gguf.api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", gguf.fs)
     listed = models.check_remote("owner/gguf")
     assert not listed.ok and listed.kind == "gguf" and "base model" in listed.reasons[0]
     assert listed.details["variants"][0]["reasons"] == []
     picked = models.check_remote("owner/gguf", only="Q4_K_M")
-    assert "header cannot be read" in picked.details["variants"][0]["reasons"][0]
+    assert picked.details["variants"][0]["reasons"][0] == \
+        "the header cannot be read: the GGUF header ends before its last field (a truncated or partial file)"
     with pytest.raises(ValueError):
         models.check_remote("not a repo")
+
+
+def _gguf_check(monkeypatch, read_text, model_info, gguf: bytes | None = None):
+    """check_gguf_remote of a one-file GGUF repository with these Hub answers; gguf: the bytes of its file, whose
+    header the check then reads."""
+    import io
+
+    import huggingface_hub
+
+    from seventy.panel import models
+
+    fs = type("Fs", (), {"read_text": read_text, "open": lambda self, path, mode="rb", block_size=0: io.BytesIO(gguf)})
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", lambda **kw: fs())
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **kw: type("Api", (), {"model_info": model_info})())
+    info = type("I", (), {"card_data": type("C", (), {"base_model": "o/base"})()})()
+    return models.check_gguf_remote("o/m-GGUF", info, {"m-Q4_K_M.gguf": 100}, None, None, None,
+                                    only="Q4_K_M" if gguf else None)
+
+
+def _missing(*a, **k):
+    raise FileNotFoundError("no such file")
+
+
+def _status(code: int):
+    def fail(*a, **k):
+        from huggingface_hub.errors import HfHubHTTPError
+
+        response = type("R", (), {"status_code": code, "reason_phrase": "", "headers": {}, "request": None})()
+        raise HfHubHTTPError(f"status {code}", response=response)
+    return fail
+
+
+def test_gguf_check_tells_a_failed_hub_request_from_a_missing_base_model(monkeypatch):
+    """The base model of a GGUF repository: a base that is not there gives the "names no base model" reason; a
+    request that fails (no network, a status that is not 404) gives the failure with the repository's name; a
+    program error is not caught."""
+    def no_network(*a, **k):
+        raise ConnectionError("no route")
+
+    gone = _gguf_check(monkeypatch, _missing, _missing)
+    assert not gone.ok and "names no base model with a config.json" in gone.reasons[0]
+    for fail, words in ((no_network, "the download source cannot be reached"),
+                        (_status(503), "the download source answered 503")):
+        got = _gguf_check(monkeypatch, fail, _missing)
+        assert got.reasons[0] == f"the configuration of the base model was not read (o/base: {words}; o/m: {words})"
+        got = _gguf_check(monkeypatch, _missing, fail)
+        assert got.reasons[0].startswith("the configuration of the base model was not read (o/base: " + words)
+    assert "names no base model" in _gguf_check(monkeypatch, _status(404), _status(404)).reasons[0]
+
+    def bug(*a, **k):
+        raise AttributeError("a program error")
+
+    with pytest.raises(AttributeError):
+        _gguf_check(monkeypatch, bug, _missing)
+
+
+def test_gguf_check_reports_a_failed_mtp_file_lookup(monkeypatch, tmp_path):
+    """The MTP file of ggml-org's repository of the base model: found, it joins the download; a repository that is
+    not there means no MTP file; a failed request is in the details (mtp_problem), which the Models page shows."""
+    from test_gguf import random_blocks, write_gguf
+
+    config = json.dumps(hub_config())
+    write_gguf(tmp_path / "m.gguf", {"general.architecture": "qwen4exp"},
+               [("blk.1.ffn_gate_exps.weight", (32, 4, 2), "Q8_0", random_blocks("Q8_0", 4 * 2, 1).tobytes())])
+    gguf = (tmp_path / "m.gguf").read_bytes()
+
+    def found(self, repo, **k):
+        return type("I", (), {"siblings": [type("S", (), {"rfilename": "mtp-base-Q8_0.gguf"})()]})()
+
+    def check(model_info):
+        return _gguf_check(monkeypatch, lambda self, path: config, model_info, gguf).details
+
+    d = check(found)
+    assert d["mtp_file"] == {"repo": "ggml-org/base-GGUF", "file": "mtp-base-Q8_0.gguf"} and d["mtp_problem"] is None
+    d = check(_missing)
+    assert d["mtp_file"] is None and d["mtp_problem"] is None
+    d = check(_status(500))
+    assert d["mtp_file"] is None
+    assert d["mtp_problem"] == ("the MTP file of ggml-org/base-GGUF was not looked up (the download source "
+                                "answered 500)")
 
 
 def test_check_remote_refuses_packed_integer_weights_under_another_config(monkeypatch, tmp_path):
@@ -525,6 +607,31 @@ def test_downloads_check_the_repository_first(tmp_path, monkeypatch):
         assert r.status_code == 422 and "architecture X" in r.json()["detail"] and not started
         assert c.post("/api/downloads", json={"repo": "o/m", "force": True}).status_code == 200 and started
         assert c.post("/api/models/check-remote", json={"repo": "o/m"}).json()["reasons"] == bad.reasons
+
+
+def test_forced_download_stops_when_the_file_list_cannot_be_read(tmp_path, monkeypatch):
+    """A forced download asks the Hub for the file list (a GGUF repository downloads one variant only). When that
+    request fails, the download does not start and the answer gives the failure."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel import models
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+
+    def no_hub(*a, **k):
+        raise ConnectionError("no route")
+
+    monkeypatch.setattr(models, "remote_is_gguf", no_hub)
+    started = []
+    monkeypatch.setattr(models.Downloads, "start",
+                        lambda self, *a, **k: started.append(a) or models.Download("i", a[0], None, None))
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
+        r = c.post("/api/downloads", json={"repo": "o/g", "force": True})
+        assert r.status_code == 502 and not started
+        assert r.json()["detail"] == ("the file list of o/g cannot be read, so the download does not start: the "
+                                      "download source cannot be reached")
 
 
 def test_gguf_downloads_need_a_variant_and_reuse_the_check(tmp_path, monkeypatch):
@@ -1046,6 +1153,35 @@ def test_automatic_starts_are_independent_settings(tmp_path, monkeypatch):
             assert (st["autostart"], st["auto_restart"]) == (autostart, auto_restart)
 
 
+def test_a_failed_automatic_start_is_reported(tmp_path, monkeypatch):
+    """The automatic start of the last good settings at panel start: when it fails before the engine process runs,
+    the status says so with the reason and an error report holds the traceback (it was dropped without a word)."""
+    from dataclasses import asdict
+
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel import supervisor
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+
+    def no_disk(self, settings):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(supervisor.Supervisor, "_launch", no_disk)
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "prefs.json").write_text(json.dumps({"autostart": True}))
+    (home / "last_good.json").write_text(json.dumps(asdict(Settings(model="/m", gpus=[0], port=free_port()))))
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
+        st = c.get("/api/state").json()["status"]
+        assert st["state"] == "crashed"
+        assert st["detail"] == "the engine did not start: OSError: [Errno 28] No space left on device"
+        report = c.get("/api/reports").json()[0]
+        assert report["reason"] == st["detail"] and report["name"] == st["last_report"]
+
+
 def test_settings_page_shows_the_mirror_address_always_and_groups_the_automatic_starts():
     """The Settings page keeps its layout when a choice changes: the mirror address field is always shown and is
     disabled unless "Custom mirror" is selected; the two automatic start switches are in one group with a heading and
@@ -1330,3 +1466,28 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
                  "if (d.yarn_problem) out.yarn_factor = null;",
                  "if (!(out.expert_offload > 0)) out.expert_profile = null;"):
         assert line in body, line
+
+
+def test_dashboard_shows_the_slower_paths_of_the_engine():
+    """The dashboard shows each slower path that the running engine reported (/info "fallbacks"), each with its
+    reason, in a box that stays hidden when there is none (and when no engine runs)."""
+    import re
+
+    web = Path(planner.__file__).parent / "webui"
+    html = (web / "index.html").read_text()
+    js = (web / "app.js").read_text()
+    assert '<div id="fallbacks" class="msg warn banner stack tight" role="status" hidden></div>' in html
+    assert "renderFallbacks(info && info.fallbacks ? info.fallbacks : []);" in js
+    body = re.search(r"function renderFallbacks\(list\) \{.*?\n\}", js, re.S).group(0)
+    script = ("const box = { dataset: {}, hidden: true, rows: [], replaceChildren(...r) { this.rows = r; } };"
+              "const $ = () => box;"
+              "const el = (tag, attrs, ...kids) => kids.map((k) => (typeof k === 'string' ? k : k.join(''))).join('');"
+              + body +
+              "const out = [];"
+              "renderFallbacks(['every all-reduce uses NCCL without peer-to-peer transfers']);"
+              "out.push([box.hidden, box.rows]);"
+              "renderFallbacks([]);"
+              "out.push([box.hidden, box.rows]);"
+              "console.log(JSON.stringify(out));")
+    got = run_rules(script)
+    assert got == [[False, ["Slower path: every all-reduce uses NCCL without peer-to-peer transfers"]], [True, []]]

@@ -948,6 +948,8 @@ def test_a_gguf_repository_of_a_mistral_format_model_takes_its_base_configuratio
 
         def read_text(self, path):
             repo, name = path.rsplit("/", 1)
+            if name not in repos.get(repo.split("@")[0], {}):
+                raise FileNotFoundError(path)
             return repos[repo.split("@")[0]][name].decode()
 
         def open(self, path, mode="rb", block_size=0):
@@ -989,7 +991,11 @@ def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_o
 
         def model_info(self, repo, revision=None, files_metadata=False):
             if repo not in repos:
-                raise huggingface_hub.errors.RepositoryNotFoundError(repo)
+                import httpx
+                from huggingface_hub.errors import RepositoryNotFoundError
+
+                missing = httpx.Response(404, request=httpx.Request("GET", f"https://hub.example/api/models/{repo}"))
+                raise RepositoryNotFoundError(repo, response=missing)
             sib = [type("S", (), {"rfilename": k, "size": len(v)})() for k, v in repos[repo].items()]
             return type("I", (), {"siblings": sib, "card_data": None})()
 
@@ -999,6 +1005,8 @@ def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_o
 
         def read_text(self, path):
             repo, name = path.rsplit("/", 1)
+            if name not in repos.get(repo.split("@")[0], {}):
+                raise FileNotFoundError(path)
             return repos[repo.split("@")[0]][name].decode()
 
         def open(self, path, mode="rb", block_size=0):

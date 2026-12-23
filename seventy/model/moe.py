@@ -44,7 +44,11 @@ EXPERT_OFFLOAD = 0.0
 GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
 """GGUF experts of a decode step: by default on the exact tensor-core kernel (csrc/gguf_gemv.cu); with
 SEVENTY_GGUF_INT8=1 (engine option --gguf-int8) on llama.cpp's int8 products (csrc/gguf_mmvq.cu: gate, up, SwiGLU
-and the Q8_1 blocks of its output in one launch, then down); types neither has on the FP32 kernel of csrc/gguf.cu."""
+and the Q8_1 blocks of its output in one launch, then down); rows that neither takes on the FP32 kernel of
+csrc/gguf.cu (reported: EXPERT_PATH)."""
+EXPERT_PATH = ("decode steps use the slower FP32 kernel and prompt steps one expert at a time with the weights in "
+               "FP16")
+"""The path of GGUF experts that the exact kernel does not take (kernels.gguf_exact)."""
 MTP_EXPERTS = os.environ.get("SEVENTY_MTP_EXPERTS", "model")
 """GGUF MTP drafter's routed experts: "model" keeps the checkpoint's type; "q2_0" (engine option --mtp-experts q2_0)
 requantizes them to Q2_0 at load (requantize_q2_0): about a quarter of Q8_0's memory. The drafter only proposes
@@ -597,8 +601,8 @@ class MoE:
         self.gguf_int8 = GGUF_INT8 and gkind == ukind and all(
             kind in kernels.GGUF_MMVQ_TYPE_IDS and k % (256 if gguf.BLOCKS[kind][0] == 256 else 32) == 0
             for _, kind, k in self.gguf.values())
-        self.gguf_exact = not self.gguf_int8 and torch.device(device).type == "cuda" and all(
-            kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf.values())
+        self.gguf_exact = not self.gguf_int8 and torch.device(device).type == "cuda" and all([
+            kernels.gguf_exact(kind, k, "routed experts", EXPERT_PATH) for _, kind, k in self.gguf.values()])
         self.gguf_ptrs = {}
         if self.gguf_exact:
             for name, (w, kind, k) in list(self.gguf.items()):
@@ -1170,10 +1174,11 @@ class Inkling2MoE:
         """The rank's experts of a GGUF file (gguf_inkling2.Inkling2GGUFCheckpoint.experts), one projection at a time:
         NVFP4 blocks become the NVFP4 stack (gguf.nvfp4_blocks_to_modelopt, the .scale factor as alpha: exact); other
         block types stay in their blocks (self.gguf: (uint8 [experts, rows, bytes], type, k)): for the exact GGUF
-        kernels, K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes; the types that those kernels
-        do not take (Q4_0, Q4_1, Q5_1) as stored, for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the CPU). The .scale factor of each expert
-        applies to every block type, as llama.cpp applies it (unsloth's low-bit UD files store the IQ1_S, IQ2_XXS and
-        Q2_0 experts of layers 0 to 19 with one; their values are about 10^4 times the model's): blocks keep it in
+        kernels, K-quants as 32-row tiles and the types of kernels.GGUF_PLANAR in planes; rows that those kernels do
+        not take (kernels.gguf_exact) as stored, for kernels.gguf_moe (_exact). Float tensors become FP16 (FP32 on the
+        CPU). The .scale factor of each expert applies to every block type, as llama.cpp applies it (unsloth's low-bit
+        UD files store the IQ1_S, IQ2_XXS and Q2_0 experts of layers 0 to 19 with one; their values are about 10^4
+        times the model's): blocks keep it in
         gguf_scale (FP32, on the products of decode and prefill steps: _pair_scale), FP16 stacks are multiplied by it.
         Returns [gate_up, down] (an empty stack for a projection in self.gguf)."""
         import numpy as np
@@ -1218,7 +1223,7 @@ class Inkling2MoE:
                 elif exact and kind in kernels.GGUF_PLANAR:
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf[which] = (w, kind, k)
-                self.exact_kernel[which] = kernels.gguf_gemv_fits(kind, k)
+                self.exact_kernel[which] = kernels.gguf_exact(kind, k, "routed experts", EXPERT_PATH)
                 if factor is not None:
                     self.gguf_scale[which] = to_device(factor, device)
                 out.append(ExpertStack())
@@ -1304,7 +1309,7 @@ class Inkling2MoE:
     def _project(self, which: str, x: torch.Tensor, row_div: int, plan: tuple, per: int, out: torch.Tensor,
                  pair_weight: torch.Tensor | None = None, compact: int = 0, ptrs=None) -> None:
         """One projection of the plan's pairs into out: the exact GGUF kernels (gguf_gemv, or gguf_moe_gemm for the
-        prefill plan of slots of 64), kernels.gguf_moe for the GGUF types that they do not take (slots of up to 8
+        prefill plan of slots of 64), kernels.gguf_moe for the GGUF rows that they do not take (slots of up to 8
         pairs; larger steps take _loop), else MoE._experts (seventy_moe_mma for NVFP4, seventy_moe_gemm for FP16).
         ptrs: the pointer tables of a PrefillStage bank (offloaded experts)."""
         from ..ops import kernels
