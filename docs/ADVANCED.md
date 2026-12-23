@@ -95,7 +95,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--penalty-window` | `0` (the whole reply) | The penalties count only the last N tokens of the reply. |
 | `--thinking-budget` | `0` (off) | A chat reply's thinking ends at N tokens. |
 | `--loop-adapter`, `--loop-passes` | none | [Loop adapters](#loop-adapters). |
-| `SEVENTY_ROW_INVARIANT=1` (environment) | off | Repeatable mode: a seeded or greedy reply does not change with the batch, the step kind, CUDA graphs or the prefix cache. Slower. The engine refuses models that the mode does not cover. |
+| `--repeatable` | off | Repeatable mode: a seeded or greedy reply does not change with the batch, the step kind, CUDA graphs or the prefix cache. Slower. The engine refuses models that the mode does not cover. |
 
 - The KV cache holds the context of all running requests. The engine prints its size at start (`cache N KV tokens
   on each GPU`); a prompt larger than it gets an error.
@@ -107,7 +107,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 
 - The engine takes plain decode steps when they are faster than verify steps (`SEVENTY_SPEC_PLAIN=0`: never).
 - MiniCPM5's DSpark drafters verify 2 to 8 rows by their confidences (`SEVENTY_SPEC_ADAPTIVE=0`: always 8).
-- Both choose by measured step times: for repeatable drafter counters, set both to `0`.
+- Both choose by measured step times: to compare drafter counters of two runs, set both to `0`.
 - Requests with `logit_bias`, more than 32 stop tokens, `min_tokens` or host-sampled fields step outside the CUDA
   graphs, which is slower (`seventy:spec_host_steps_total`).
 

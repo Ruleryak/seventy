@@ -103,6 +103,7 @@ CUDACXX=/usr/local/cuda-12.9/bin/nvcc uv build --wheel
 - Line information for profiling: add `--config-settings=cmake.define.SEVENTY_LINEINFO=ON` to the install command.
 - Some parts keep an earlier path for A/B comparisons, selected by a `SEVENTY_*` environment variable for the engine
   or the tests. `git grep -n 'environ.get("SEVENTY_' seventy` lists them.
+- `SEVENTY_ROW_INVARIANT=1` is the engine option `--repeatable` ([ADVANCED.md](ADVANCED.md#engine-options)).
 
 ## Speed charts
 
