@@ -1258,7 +1258,7 @@ SEVENTY_API int seventy_decode_attention_hd(void *out, const void *q, const void
       : verify_kernel
           ? verify_i8_hd_launch(po, pml, qh, static_cast<const int8_t *>(k_cache),
                                 static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables, table_width,
-                                query_start, context_lens, num_seqs, rows, shift, hq, hkv, splits, scale, stream)
+                                query_start, context_lens, num_seqs, rows, shift, hq, hkv, splits, scale, stream, 0)
       : i8_kernel
           ? decode_i8_hd_launch(po, pml, qh, static_cast<const int8_t *>(k_cache),
                                 static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables, table_width,

@@ -34,7 +34,7 @@ int verify_i8_hd_launch(float *partial_o, float *partial_ml, const half *q, cons
                         const int8_t *v_cache, const float *k_scale, const float *v_scale, const int *block_tables,
                         int table_width, const int *query_start, const int *context_lens, int num_seqs, int rows,
                         int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream,
-                        int canon = 0);
+                        int canon);
 
 /*
  * The row-invariant mode of verify_i8_hd_launch (canon > 0) for steps with at most kHdWarpMaxRows query rows per
