@@ -34,7 +34,7 @@ def app_and_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
     monkeypatch.setattr(server.families, "of", lambda c: family)
     monkeypatch.setattr(server, "model_sampling", lambda path: dict(family.sampling_defaults))
-    engine = types.SimpleNamespace(prompts=[], params=[], reply=[])
+    engine = types.SimpleNamespace(prompts=[], params=[], reply=[], aborted=[])
 
     class StandIn:
         def __init__(self, config):
@@ -47,7 +47,7 @@ def app_and_engine(tmp_path, monkeypatch):
             pass
 
         async def abort(self, rid):
-            pass
+            engine.aborted.append(rid)
 
         async def generate(self, prompt, params, rid, images=None, arrival=None):
             engine.prompts.append(prompt)
@@ -177,6 +177,24 @@ def test_tool_choice_required_and_named_are_enforced(app_and_engine, stream):
     assert r.status_code == 400 and "not in tools" in r.json()["error"]["message"]
     r = client.post("/v1/chat/completions", json={**body, "tools": None, "tool_choice": "required"})
     assert r.status_code == 400
+
+
+def test_a_stream_never_sends_a_call_that_breaks_a_named_tool_choice(app_and_engine):
+    """tool_choice names get_weather and the model calls get_time first (the prompt offers only get_weather, the
+    model calls the other anyway): the stream ends with the error and holds no delta of that call, and the engine
+    stops the request when the call shows before the reply ends."""
+    client, engine, enc = app_and_engine
+    tools = TOOLS + [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}]
+    body = {"model": "nano", "messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": tools,
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}}, "stream": True}
+    engine.reply = _reply(enc, enc.calls, "get_time", enc.args, '{"zone": "CET"}', enc.calls, "get_weather",
+                          enc.args, '{"city": "Paris"}')
+    r = client.post("/v1/chat/completions", json=body)
+    chunks = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: {")]
+    calls = [t for c in chunks if c.get("choices") for t in c["choices"][0]["delta"].get("tool_calls", [])]
+    errors = [c["error"]["message"] for c in chunks if "error" in c]
+    assert calls == [] and errors and "called 'get_time'" in errors[0]
+    assert engine.aborted
 
 
 @pytest.mark.parametrize("stream", [False, True])

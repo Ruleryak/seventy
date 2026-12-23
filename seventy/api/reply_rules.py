@@ -204,9 +204,17 @@ class ReplyRules:
         """True when the content must be held back until the reply ends (it is checked then)."""
         return self.forced is not None or self.json is not None
 
+    def _check_names(self, calls: list) -> None:
+        """Raise ReplyError when a call names another function than the one that tool_choice names."""
+        other = [c.name for c in calls if self.name is not None and c.name != self.name]
+        if other:
+            raise ReplyError(f"the model called {other[0]!r}, but tool_choice requires {self.name!r}")
+
     def keep(self, calls: list) -> tuple[list, bool]:
         """(the calls of calls to return, True when generation must stop): with parallel_tool_calls false, the first
-        call only, and stop after it."""
+        call only, and stop after it. Raises ReplyError for a call to another function than the one that tool_choice
+        names, before the call is returned (so a stream never sends it)."""
+        self._check_names(calls)
         if not self.single:
             self.calls += len(calls)
             return calls, False
@@ -224,9 +232,7 @@ class ReplyRules:
                 want = f"the function {self.name!r}" if self.name else "a function"
                 raise ReplyError(f"the model replied without calling {want}, which tool_choice requires "
                                  f"(finish reason {reason})")
-            other = [c.name for c in calls if self.name is not None and c.name != self.name]
-            if other:
-                raise ReplyError(f"the model called {other[0]!r}, but tool_choice requires {self.name!r}")
+            self._check_names(calls)
         if self.json is None or calls:
             return
         try:
