@@ -1416,19 +1416,26 @@ class _ExpertCacheDev(ctypes.Structure):
                 ("clock", ctypes.c_void_p), ("host_index", ctypes.c_void_p), ("uses", ctypes.c_void_p),
                 ("ptrs", ctypes.c_int64 * 4),
                 ("host", ctypes.c_int64 * 4), ("pool", ctypes.c_int64 * 4), ("bytes", ctypes.c_int64 * 4),
-                ("pool_size", ctypes.c_int32), ("pad", ctypes.c_int32)]
+                ("pool_size", ctypes.c_int32), ("stage_count", ctypes.c_int32), ("stage_slot", ctypes.c_void_p),
+                ("mailbox", ctypes.c_void_p)]
 
 
-def expert_cache_struct(slot_of, owner, stamp, clock, host_index, uses, ptrs, hosts, pools, pool: int) -> torch.Tensor:
+def expert_cache_struct(slot_of, owner, stamp, clock, host_index, uses, ptrs, hosts, pools, pool: int,
+                        stage_slot: torch.Tensor | None = None, mailbox: torch.Tensor | None = None) -> torch.Tensor:
     """The device struct of an expert cache (ExpertCacheDev in csrc/moe.cu) as a uint8 GPU tensor: the state tensors
     (int32; uses may be None), and with pool > 0 the 4 pointer tables (int64 [experts]), the 4 host banks (pinned,
-    [hosted, ...]) and the 4 slot banks ([pool, ...]) of gate_up wpk, gate_up wsc, down wpk, down wsc."""
+    [hosted, ...]) and the 4 slot banks ([pool, ...]) of gate_up wpk, gate_up wsc, down wpk, down wsc. stage_slot
+    (int32 [S], S <= 8) and mailbox (int32 [5 + S]): the prefetch's stage slots among the pool and its mailbox."""
     c = _ExpertCacheDev()
     if ctypes.sizeof(c) != lib().seventy_expert_cache_bytes():
         raise RuntimeError("the expert cache struct does not match the kernel library")
     c.slot_of, c.owner, c.stamp, c.clock, c.host_index = (t.data_ptr() for t in (slot_of, owner, stamp, clock,
                                                                                     host_index))
     c.uses = uses.data_ptr() if uses is not None else None
+    if stage_slot is not None and stage_slot.numel():
+        if stage_slot.numel() > 8 or mailbox is None or mailbox.numel() < 5 + stage_slot.numel():
+            raise ValueError("expert cache: at most 8 stage slots and a mailbox of 5 + stage slots")
+        c.stage_count, c.stage_slot, c.mailbox = stage_slot.numel(), stage_slot.data_ptr(), mailbox.data_ptr()
     for a in range(4 if pool else 0):
         per_expert = hosts[a][0].numel() * hosts[a].element_size()
         if per_expert % 16 or pools[a][0].numel() * pools[a].element_size() != per_expert:
@@ -1438,6 +1445,26 @@ def expert_cache_struct(slot_of, owner, stamp, clock, host_index, uses, ptrs, ho
     c.pool_size = pool
     raw = bytes(c)
     return torch.tensor(list(raw), dtype=torch.uint8).to(slot_of.device)
+
+
+def expert_prefetch_request(cache) -> None:
+    """The request of the next cache step of cache (an ExpertCache with stage slots) in its mailbox, on the current
+    stream before a side stream starts expert_prefetch (csrc/moe.cu, ExpertCacheDev)."""
+    check("expert_prefetch_request", lib().seventy_expert_prefetch_request(cache.dev.data_ptr(),
+                                                                           _stream(cache.dev)))
+
+
+def expert_prefetch(logits: torch.Tensor, experts: int, e0: int, e1: int, top: int, count: int, cache) -> None:
+    """Copy up to count of the local experts [e0, e1) that are only in host memory into the stage slots of cache
+    (csrc/moe.cu, expert_prefetch_kernel) and publish them for the requested step: the experts in the top `top` of a
+    row of logits (FP32 [rows <= 16, >= experts], rows may be strided: the layer's router on the input of an earlier
+    layer), best rank first."""
+    _expect(logits, "logits", torch.float32)
+    if logits.stride(1) != 1:
+        raise ValueError("expert_prefetch: logits need contiguous columns")
+    check("expert_prefetch", lib().seventy_expert_prefetch(logits.data_ptr(), logits.stride(0), logits.shape[0],
+                                                           experts, e0, e1, top, count, cache.dev.data_ptr(),
+                                                           _stream(logits)))
 
 
 def moe_route_plan(logits: torch.Tensor, k: int, renorm: bool, experts: int, e0: int, e1: int, per: int | None = None,

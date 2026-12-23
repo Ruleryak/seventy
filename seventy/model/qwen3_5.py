@@ -43,6 +43,7 @@ EMBED_KERNEL = os.environ.get("SEVENTY_EMBED_KERNEL", "1") != "0"
 bits as the indexing and mask steps); SEVENTY_EMBED_KERNEL=0: PyTorch indexing."""
 from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from .loop import loop_cd
+from .moe import join_prefetch
 
 
 def gguf_head(ckpt, module: str, v0: int, v1: int, dtype, device):
@@ -315,9 +316,10 @@ class Qwen35TextModel:
         self.embed, self.embed_gguf = load_embedding(ckpt, f"{p}embed_tokens", v0, v1, dtype, device)
         count = t.num_layers if layers is None else layers
         self.layers = [self.make_layer(t, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
-        from .moe import link_prefill_stage
+        from .moe import link_prefetch, link_prefill_stage
 
         self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers])
+        link_prefetch([layer.mlp for layer in self.layers])
         inv_freq, self.rope_scale = frequencies(t)
         for layer in self.layers:
             if layer.kind == "full_attention":
@@ -545,6 +547,8 @@ class Qwen35TextModel:
                 x, residual = self._layer(i, i, x, residual, step, cache, rope, slots, stash, capture, captured)
         else:
             x, residual = self._looped(x, residual, step, cache, rope, slots, stash, capture, captured)
+        if x.is_cuda:
+            join_prefetch(x.device)
         if FINAL in capture:
             captured[FINAL] = x
         if top:

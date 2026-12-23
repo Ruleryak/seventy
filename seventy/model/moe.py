@@ -60,6 +60,24 @@ EXPERT_PROFILE: dict[str, list[int]] | None = None
 experts are offloaded (default: by index)."""
 EXPERT_COUNT = False
 """Count each expert's (token, expert) pairs on the GPU, for save_profile."""
+EXPERT_PREFETCH = max(0, min(8, int(os.environ.get("SEVENTY_EXPERT_PREFETCH", "0"))))
+"""Decode prefetch of offloaded experts (link_prefetch): the experts per MoE layer, rank and step that are copied
+into stage slots of the layer's expert cache ahead of its step (taken from its EXPERT_POOL slots); 0 turns it off
+(SEVENTY_EXPERT_PREFETCH)."""
+PREFETCH_AHEAD = max(1, int(os.environ.get("SEVENTY_EXPERT_PREFETCH_AHEAD", "2")))
+"""The prefetch of a MoE layer starts this many MoE layers before it (SEVENTY_EXPERT_PREFETCH_AHEAD)."""
+PREFETCH_TOP = max(1, int(os.environ.get("SEVENTY_EXPERT_PREFETCH_TOP", "16")))
+"""The prefetch copies only experts in the top PREFETCH_TOP of a row's predicted logits
+(SEVENTY_EXPERT_PREFETCH_TOP)."""
+PREFETCH_WAIT = os.environ.get("SEVENTY_EXPERT_PREFETCH_WAIT", "0") == "1"
+"""The step of a layer waits until its prefetch is complete (SEVENTY_EXPERT_PREFETCH_WAIT=1). Default: it takes only
+the copies that are complete when its plan runs, and the forward pass waits for the prefetch at its end."""
+PREFETCH_ROWS = 16
+"""Decode steps of up to this many rows prefetch."""
+PREFETCH_STREAM = 7
+"""The side stream index (layers.side_stream) of the prefetch."""
+STAGE_STAMP = -1
+"""The stamp of a stage slot (0xffffffff as uint32 in csrc/moe.cu, kStageStamp)."""
 PROFILE_VERSION = 1
 
 
@@ -268,16 +286,20 @@ class ExpertCache:
     an offloaded expert that a step uses takes the least recently used slot that the step does not use, is copied
     there from host memory once, and is read from the slot until another expert takes it. The pointer tables of the
     stacks always point to the copy the products read. warm: offloaded experts to put in the slots first (in order).
-    Prefill steps read the experts that are not in a slot from host memory."""
+    Prefill steps read the experts that are not in a slot from host memory. stage: slots of the pool kept for the
+    decode prefetch (link_prefetch; at most 8, at least one slot stays a cache slot): the prefetch copies experts into
+    them ahead of a step, and the step takes a copy that is complete and that it uses (csrc/moe.cu,
+    ExpertCacheDev)."""
 
-    def __init__(self, gate_up: ExpertStack, down: ExpertStack, warm: list[int], count: bool = False):
+    def __init__(self, gate_up: ExpertStack, down: ExpertStack, warm: list[int], count: bool = False, stage: int = 0):
         from ..ops.kernels import expert_cache_struct
 
         dev = gate_up.gemm.wpk.device
         experts, pool, base = gate_up.gemm_experts, gate_up.pool, gate_up.on_gpu
+        stage = max(0, min(stage, 8, pool - 1))
         slot_of = [-2 if e in gate_up.bank_index else -1 for e in range(experts)]
         owner = [-1] * pool
-        for s, e in enumerate(warm[:pool]):
+        for s, e in enumerate(warm[: pool - stage]):
             owner[s], slot_of[e] = e, s
             for stack in (gate_up, down):
                 i = stack.host_index[e]
@@ -285,10 +307,13 @@ class ExpertCache:
                 stack.gemm.wsc[base + s].copy_(stack.host[1][i])
                 stack.gemm_ptrs[0][e] = stack.gemm.wpk[base + s].data_ptr()
                 stack.gemm_ptrs[1][e] = stack.gemm.wsc[base + s].data_ptr()
-        self.pool = pool
+        self.pool, self.stage = pool, stage
         self.slot_of = torch.tensor(slot_of, dtype=torch.int32, device=dev)
         self.owner = torch.tensor(owner or [-1], dtype=torch.int32, device=dev)
         self.stamp = torch.zeros(max(pool, 1), dtype=torch.int32, device=dev)
+        self.stamp[pool - stage : pool] = STAGE_STAMP
+        self.stage_slot = torch.arange(pool - stage, pool, dtype=torch.int32, device=dev)
+        self.mailbox = torch.zeros(5 + stage, dtype=torch.int32, device=dev)
         self.clock = torch.zeros(1, dtype=torch.int32, device=dev)
         self.host_index = torch.tensor([gate_up.host_index.get(e, -1) for e in range(experts)], dtype=torch.int32,
                                        device=dev)
@@ -298,11 +323,16 @@ class ExpertCache:
         self.dev = expert_cache_struct(
             self.slot_of, self.owner, self.stamp, self.clock, self.host_index, self.uses,
             [s.gemm_ptrs[a] if pool else None for s, a in arrays], [s.host[a] if pool else None for s, a in arrays],
-            [b[base:] for b in banks], pool)
+            [b[base:] for b in banks], pool, self.stage_slot, self.mailbox)
 
     def residents(self) -> list[int]:
-        """The offloaded experts now in a slot (slot order; -1: empty slot)."""
+        """The offloaded experts now in a slot (slot order; -1: empty slot or stage slot)."""
         return self.owner.tolist()[: self.pool]
+
+    def prefetch_counts(self) -> tuple[int, int]:
+        """(copies the decode prefetch made into the stage slots, copies that steps adopted) so far."""
+        mail = self.mailbox.tolist()
+        return mail[4], mail[3]
 
     def count_prefill(self, ids: torch.Tensor, e0: int) -> None:
         """Add the local (token, expert) pairs of a prefill step (ids: global expert ids) to uses."""
@@ -407,6 +437,36 @@ def link_prefill_stage(mlps: list, visits: list[int] | None = None) -> PrefillSt
     return PrefillStage(staged, order)
 
 
+def link_prefetch(mlps: list) -> int:
+    """Link each MoE layer of mlps (in forward order) to the MoE layer PREFETCH_AHEAD MoE layers later for the decode
+    prefetch (MoE._prefetch) where that layer has an expert cache with stage slots and FP16 gates. Returns the
+    number of linked layers."""
+    moes = [m for m in mlps if isinstance(m, MoE)]
+    linked = 0
+    for a, b in zip(moes, moes[PREFETCH_AHEAD:]):
+        cache = b.cache
+        if cache is None or not cache.stage or b.gates is None or not b.device.type == "cuda":
+            continue
+        a.prefetch_next = b
+        b.pf_logits = torch.empty(PREFETCH_ROWS, b.gates.n, dtype=torch.float32, device=b.device)
+        b.pf_event = torch.cuda.Event()
+        linked += 1
+    return linked
+
+
+_PREFETCHING: set = set()
+
+
+def join_prefetch(device) -> None:
+    """Make the current stream of device wait for the prefetch copies started since the last join (the end of a
+    forward pass: each request is then complete before the next pass requests again, and a CUDA graph joins its
+    side stream)."""
+    index = torch.device(device).index
+    if index in _PREFETCHING:
+        _PREFETCHING.discard(index)
+        torch.cuda.current_stream(device).wait_stream(side_stream(device, PREFETCH_STREAM))
+
+
 SIDE_STREAM = os.environ.get("SEVENTY_SIDE_STREAM", "1") == "1"
 """Decode steps run each MoE layer's shared expert on a side stream beside the routed experts (SEVENTY_SIDE_STREAM)."""
 
@@ -450,6 +510,8 @@ class MoE:
     stage_index = -1
     stage_ptrs = None
     gguf = None
+    prefetch_next = None
+    pf_pending = False
     SHARED = "shared_expert"
     """The name of the shared expert's module under the MLP."""
 
@@ -508,7 +570,7 @@ class MoE:
                     stack.to_gemm(resident, pool)
                 if pool or EXPERT_COUNT:
                     self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
-                                             count=EXPERT_COUNT)
+                                             count=EXPERT_COUNT, stage=EXPERT_PREFETCH)
             else:
                 for stack in (self.gate_up, self.down):
                     stack.to_gemm()
@@ -640,7 +702,39 @@ class MoE:
         self.gguf_ptrs = {name: ptrs[name] for name in names if name != "pad"}
         if pool or EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep],
-                                     count=EXPERT_COUNT)
+                                     count=EXPERT_COUNT, stage=EXPERT_PREFETCH)
+
+    def _prefetched(self) -> None:
+        """Before this layer's plan: the request of its prefetch is consumed (one per step); with PREFETCH_WAIT the
+        current stream waits until the copies are complete."""
+        if self.pf_pending:
+            self.pf_pending = False
+            if PREFETCH_WAIT:
+                torch.cuda.current_stream(self.device).wait_event(self.pf_event)
+
+    def _prefetch(self, x: torch.Tensor) -> None:
+        """After this layer's plan in a decode step: start the prefetch of the linked layer's experts (link_prefetch):
+        its router on this layer's input x on the current stream (Eliseev and Mazur, "Fast Inference of
+        Mixture-of-Experts Language Models with Offloading", 2023), its request, then kernels.expert_prefetch on the
+        side stream while the layers in between compute."""
+        nxt = self.prefetch_next
+        t = x.shape[0]
+        if nxt is None or t > PREFETCH_ROWS or nxt.pf_pending:
+            return
+        from ..ops import kernels
+
+        logits = nxt.pf_logits[:t]
+        kernels.dense_gemm(x, nxt.gates, out=logits)
+        kernels.expert_prefetch_request(nxt.cache)
+        cur = torch.cuda.current_stream(x.device)
+        side = side_stream(x.device, PREFETCH_STREAM)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            kernels.expert_prefetch(logits, nxt.cfg.num_experts, nxt.e0, nxt.e1, PREFETCH_TOP, EXPERT_PREFETCH,
+                                    nxt.cache)
+            nxt.pf_event.record(side)
+        nxt.pf_pending = True
+        _PREFETCHING.add(x.device.index)
 
     def _shared_side(self, x: torch.Tensor):
         """(the shared expert's output, join) for a decode step on the GPU: with SIDE_STREAM the shared expert runs on
@@ -674,7 +768,9 @@ class MoE:
         if t <= SMALL_TOKENS:
             shared, join = self._shared_side(x)
             logits, gate = self._logits(x)
+            self._prefetched()
             ids, weights, plan = self._route_plan(logits, 8)
+            self._prefetch(x)
             y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
             if self.gguf_int8:
                 aq = kernels.gguf_gate_up(kernels.gguf_q8_1(x), gw, uw, gkind, hidden, plan, t * k, k)
@@ -870,7 +966,9 @@ class MoE:
         t, k, n = x.shape[0], self.top_k, self.cfg.num_experts
         logits, gate = self._logits(x)
         per = self._per(False)
+        self._prefetched()
         ids, weights, plan = self._route_plan(logits, per)
+        self._prefetch(x)
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
         pairs = t * k
         h = torch.empty(pairs, self.gate_up.n, dtype=torch.float16, device=x.device)
