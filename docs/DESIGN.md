@@ -466,7 +466,11 @@ The planner and the engine use one memory model. Per GPU:
   the profile run, before the KV budget and after the CUDA graphs. After the graphs, each rank also bounds the peak of
   its whole start (`distributed.start_peak`: the memory outside the pool then, plus the largest pool of the start),
   and the engine stops a start whose memory in use or start peak is above the cap on any GPU: a real GPU of that size
-  would have run out of memory. The KV budget counts the memory of other programs on the GPU too. The panel's
+  would have run out of memory. The memory outside the pool can also grow while the engine serves (CUDA loads the
+  code of a kernel when it first runs; buffers made at first use), so a step sets the limit again on every rank
+  every `CAP_CHECK_SECONDS` (10 s) and updates the memory in use of `/info`; a GPU above the cap then gives a log
+  line with the numbers. Between two checks, the memory in use can be above the cap by what was added outside the
+  pool since the last check. The KV budget counts the memory of other programs on the GPU too. The panel's
   `--gpu-memory` is a GPU size as NVML reports it: the inventory takes each GPU as a GPU of that size, and the engine
   gets the size less `planner.CUDA_HIDDEN`, the plan's own rule for the memory that CUDA does not show.
 

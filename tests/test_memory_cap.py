@@ -104,3 +104,58 @@ def test_the_start_peak_bounds_the_memory_in_use_of_the_whole_start(gpu, monkeyp
     monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda d=None: 5 * GIB)
     assert distributed.start_peak(dev, 0) == GIB // 2 + 5 * GIB
     assert distributed.start_peak(dev, 9 * GIB) == GIB // 2 + 9 * GIB
+
+
+def test_the_cap_is_held_again_while_the_engine_serves(gpu, capsys):
+    """Memory outside PyTorch's pool that appears after the start (CUDA loads the code of a kernel when it first runs)
+    counts against the cap while the engine serves: a step after engine.CAP_CHECK_SECONDS holds the cap again on
+    every rank (the pool's limit becomes the cap less the memory outside it now), memory["in_use"] becomes the
+    fullest GPU's memory in use now, and a GPU above the cap gives one line with the numbers for each new highest.
+    A step before the period ends checks nothing."""
+    import multiprocessing
+    import time
+
+    from seventy.engine import engine as eng
+
+    e = object.__new__(eng.Engine)
+    mine, theirs = multiprocessing.Pipe()
+    e.device, e._cap, e._capped = torch.device("cuda", 0), 12 * GIB, True
+    e._peers, e.workers = [mine], [SimpleNamespace(is_alive=lambda: True, name="worker-1")]
+    e.memory, e.requests = {"cap": 12 * GIB, "in_use": 2 * GIB}, {}
+    e.stats = {"steps": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
+    e.model = SimpleNamespace(par=SimpleNamespace(custom=None))
+    e.scheduler = SimpleNamespace(schedule=lambda: SimpleNamespace(copies=[], decode=[], prefill=[]),
+                                  cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
+
+    def step(worker_in_use: int, due: bool = True) -> None:
+        e._cap_checked = time.monotonic() - (eng.CAP_CHECK_SECONDS if due else 0)
+        if due:
+            theirs.send(("cap", (worker_in_use, 0)))
+        e.step()
+
+    gpu["used"] = 3 * GIB
+    step(int(11.5 * GIB))
+    assert gpu["fractions"] == [(12 * GIB - int(1.5 * GIB)) / TOTAL]
+    assert theirs.recv_bytes() and e.memory["in_use"] == int(11.5 * GIB)
+    assert capsys.readouterr().out == ""
+    step(13 * GIB)
+    assert e.memory["in_use"] == 13 * GIB and len(gpu["fractions"]) == 2
+    assert "a GPU has 13.00 GiB in use while serving" in capsys.readouterr().out
+    step(13 * GIB)
+    assert capsys.readouterr().out == ""
+    gpu["used"] = 4 * GIB
+    step(0, due=False)
+    assert len(gpu["fractions"]) == 3 and e.memory["in_use"] == 13 * GIB
+
+
+def test_info_has_the_memory_in_use_of_the_latest_check():
+    """/info's memory.in_use is the value of the engine's latest cap check (sent with its counters), not the value
+    at the start."""
+    from seventy.api import core
+
+    client = object.__new__(core.EngineClient)
+    client.info, client.stats = {"memory": {"cap": 12 * GIB, "in_use": 11 * GIB}}, {}
+    client.take_stats({"steps": 5, "memory_in_use": 12 * GIB + 1})
+    assert client.info["memory"]["in_use"] == 12 * GIB + 1 and client.stats["steps"] == 5
+    client.take_stats({"steps": 6})
+    assert client.info["memory"]["in_use"] == 12 * GIB + 1 and client.stats == {"steps": 6}

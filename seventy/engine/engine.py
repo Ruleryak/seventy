@@ -32,6 +32,11 @@ from .sampling import RowState, SamplingParams, TokenLogprobs, logprobs_of, samp
 from .scheduler import Plan, Request, Scheduler, Status, Work
 
 
+CAP_CHECK_SECONDS = 10.0
+"""While the engine serves under a memory cap below the GPU's memory, the period of the cap's check
+(Engine._recheck_cap, after a step)."""
+
+
 @dataclass
 class EngineConfig:
     model: str
@@ -243,6 +248,9 @@ class Engine:
                   "all-reduce uses NCCL, which is slower", flush=True)
         torch.cuda.set_device(self.device)
         self._cap = distributed.memory_cap(self.device, config.gpu_memory_utilization, config.gpu_memory_limit)
+        self._capped = self.device.type == "cuda" and self._cap < torch.cuda.get_device_properties(
+            self.device).total_memory
+        self._cap_checked = time.monotonic()
         self._pool_peak = 0
         kv_dtype = torch.int8 if config.kv_dtype == "int8" else torch.float16
         self.workers, peers = [], []
@@ -411,6 +419,7 @@ class Engine:
         of that stage was set)."""
         if self.device.type != "cuda":
             return 0
+        self._cap_checked = time.monotonic()
         distributed.hold_cap(self.device, self._cap)
         used = [(distributed.memory_in_use(self.device), distributed.start_peak(self.device, self._pool_peak))]
         for conn in self._peers:
@@ -427,6 +436,26 @@ class Engine:
             _stage("memory", f"{gib(top)} GiB of the {gib(self._cap)} GiB cap in use on the fullest GPU (at most "
                              f"{gib(peak)} GiB during the start); the rest is kept for the activations")
         return top
+
+    def _recheck_cap(self) -> None:
+        """Hold the memory cap again on every rank while the engine serves (step calls it every CAP_CHECK_SECONDS
+        when the cap is below the GPU's memory): the memory outside PyTorch's pool can grow after the start (CUDA
+        loads the code of a kernel when it first runs; NCCL and libraries make buffers at first use), and the pool's
+        limit must count it. memory["in_use"] becomes the memory in use on the fullest GPU now. A GPU above the cap
+        gives one line with the numbers for each new highest."""
+        self._cap_checked = time.monotonic()
+        distributed.hold_cap(self.device, self._cap)
+        used = [distributed.memory_in_use(self.device)]
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("cap",)))
+        for conn, proc in zip(self._peers, self.workers):
+            used.append(_expect(conn, "cap", proc)[0])
+        top = max(used)
+        self.memory["in_use"] = top
+        if top > max(self._cap, getattr(self, "_over_cap", 0)):
+            self._over_cap = top
+            print(f"seventy: GPU memory cap of {self._cap / 2**30:.2f} GiB: a GPU has {top / 2**30:.2f} GiB in use "
+                  f"while serving (memory outside seventy's tensors grew after the start)", flush=True)
 
     def _teardown(self) -> None:
         """Free what _build made, on every rank."""
@@ -681,6 +710,8 @@ class Engine:
             if self.drafter is not None:
                 self._draft_after_prefill(plan.prefill)
         self._check_collectives()
+        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS:
+            self._recheck_cap()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
         self.stats["cache_hit_tokens"] = self.scheduler.cache.hit_tokens
