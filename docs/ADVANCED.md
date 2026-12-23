@@ -317,6 +317,11 @@ The KV cache holds the context of all running requests together. A prompt larger
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in
 its memory plan.
 
+For a mixture-of-experts model, the engine also prints where the routed experts are: `seventy: expert placement:`,
+then for each group of layers `gpu` (all experts on the GPU), `host` (the GPU computes the experts in host memory) or
+`cpu` (the CPU computes them), the layer numbers, the expert formats (for example `Q4_K+Q5_0`), and for `host` and
+`cpu` the experts of the first GPU in host memory, of all (`80/128`), and its slots for copies (`slots 16`).
+
 ### Draft with the MTP layer of the model
 
 The engine can use the model's own MTP layer as the drafter instead of a DFlash2 drafter. You then do not download a
