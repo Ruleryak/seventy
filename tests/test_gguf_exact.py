@@ -447,7 +447,8 @@ def test_iq_decode_blocks_that_take_several_slots():
 
     for kind in IQ:
         experts, n, k, top, tokens = 96, 4096, 512, 4, 160
-        w, _, _ = weights(kind, False, experts, n, k, 31 + len(kind))
+        w = torch.from_numpy(random_blocks(kind, experts * n * k // 256, 31 + len(kind)).reshape(experts, n, -1))
+        w = w.cuda()
         tw, tk = kernels.gguf_tile_k(w, kind), kernels.GGUF_IQ_TILED[kind]
         g = torch.Generator().manual_seed(len(kind))
         x = (torch.randn(tokens, k, generator=g) * 0.3).half().cuda()
@@ -459,7 +460,8 @@ def test_iq_decode_blocks_that_take_several_slots():
         y = torch.full((tokens * top, n), float("nan"), dtype=torch.float32, device="cuda")
         kernels.gguf_gemv(x, tw, tk, k, y, plan, row_div=top, pair_weight=pw)
         assert torch.equal(y, want), kind
-        u = kernels.gguf_tile_k(weights(kind, False, experts, n, k, 37 + len(kind))[0], kind)
+        u = torch.from_numpy(random_blocks(kind, experts * n * k // 256, 37 + len(kind)).reshape(experts, n, -1))
+        u = kernels.gguf_tile_k(u.cuda(), kind)
         h = torch.full((tokens * top, n), float("nan"), dtype=torch.float16, device="cuda")
         kernels.gguf_gemv_swiglu(x, tw, u, tk, k, h, plan, row_div=top)
         assert torch.equal(h, _swiglu_alone(kernels, x, tw, u, tk, k, ids, top)), kind

@@ -1347,7 +1347,9 @@ __device__ __forceinline__ int t8_lane(int p, int i) { return (i & 3) + 4 * p + 
 template <int kRec>
 struct GT8 {
   static constexpr bool kPlanar = true;
-  static __host__ __device__ __forceinline__ int64_t row_bytes(int k) { return static_cast<int64_t>(k / 256) * kRec / 8; }
+  static __host__ __device__ __forceinline__ int64_t row_bytes(int k) {
+    return static_cast<int64_t>(k / 256) * kRec / 8;
+  }
   static __device__ __forceinline__ const uint8_t *row(const uint8_t *w, int r, int k) {
     return w + static_cast<int64_t>(r >> 3) * (k / 256) * kRec + (r & 7);
   }
@@ -1862,16 +1864,16 @@ __host__ __device__ __forceinline__ int iq_pitch(int ch) { return 36 * ch + ((2 
 /*
  * gguf_iq_kernel: gguf_gemv_body<F, 1, 1, false, false, W, false, G> with a plan (slots of up to 8 pairs), the same
  * products and sums bit for bit, for the i-quant decode steps; with kDual the fused gate, up and SwiGLU of
- * gguf_gemv_body<F, 1, 2, .., W, .., kDual> (rows of wbase / wptrs and wbase2 / wptrs2). The activation rows of the slot
- * wait in shared memory (kWhole: all steps at once; else chunks of W steps, double buffered, the next one loading
+ * gguf_gemv_body<F, 1, 2, .., W, .., kDual> (rows of wbase / wptrs and wbase2 / wptrs2). The activation rows of the
+ * slot wait in shared memory (kWhole: all steps at once; else chunks of W steps, double buffered, the next one loading
  * while the current one computes), and each warp loads its next weight step while it computes the current one: the
  * products read no global memory, so the loads of the next step are in flight during them (they stay in their own
- * branch, so the compiler does not move them to their use). The first weight step and the x row of each staged row
- * (lane c of each warp) load before the staging. kPipe (kWhole only): a block that takes several slots (slot +
- * gridDim.y) loads the next slot's entries at the start of the current one, and its first weight step and x rows
- * during the last step. MINB blocks per SM bound the registers (__launch_bounds__).
+ * branch, so the compiler does not move them to their use). The x row of each staged row is lane c's of each warp;
+ * kEarly: the first weight step loads before the staging (else after it). kPipe (kWhole and kEarly): a block that
+ * takes several slots (slot + gridDim.y) loads the next slot's entries at the start of the current one, and its first
+ * weight step and x rows during the last step. MINB blocks per SM bound the registers (__launch_bounds__).
  */
-template <class F, int W, int G, int MINB, bool kWhole, bool kPipe, bool kDual>
+template <class F, int W, int G, int MINB, bool kWhole, bool kEarly, bool kPipe, bool kDual>
 __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
     void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
     const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
@@ -1879,7 +1881,7 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
     const int32_t *num_slots, const float *pair_weight, int compact, int ch) {
   constexpr int S = F::kSubs, kQ = 8 / S, kThreads = W * G * 32, D = kDual ? 2 : 1;
   constexpr int kPer = kWhole ? 1 : (8 * W * 32 + kThreads - 1) / kThreads;
-  static_assert(!kPipe || kWhole, "kPipe needs kWhole");
+  static_assert(!kPipe || (kWhole && kEarly), "kPipe needs kWhole and kEarly");
   struct Raws {
     typename F::Raw v[D];
   };
@@ -1916,7 +1918,7 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
   expert_rows(slot_expert[slot], row);
   int xl = x_row(start, m);
   Raws raw0, raw1;
-  load(row, warp, raw0);
+  if (kEarly) load(row, warp, raw0);
   for (;;) {
     const int nslot = slot + gridDim.y;
     const bool next_slot = kPipe && nslot < live;
@@ -1950,6 +1952,7 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
         xoff[l] = (xok[l] ? xrow : 0) * (k / 8) + q % cw;
       }
     }
+    if (!kEarly) load(row, warp, raw0);
     __syncthreads();
     float tot[D][8];
 #pragma unroll
@@ -2081,7 +2084,7 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
       m = min(slot_count[slot], 8);
       expert_rows(slot_expert[slot], row);
       xl = x_row(start, m);
-      load(row, warp, raw0);
+      if (kEarly) load(row, warp, raw0);
     }
   }
 }
@@ -2947,8 +2950,13 @@ constexpr bool iq_kernel_type() {
          std::is_base_of<GIQ1_M, F>::value || std::is_base_of<GIQ4_XS, F>::value;
 }
 
-/* Launches gguf_iq_kernel<F, W, G, MINB, kWhole, kPipe, kDual> for a plan (ch: all steps with kWhole, else W). */
-template <class F, int W, int G, int MINB, bool kWhole, bool kPipe, bool kDual>
+/* The most shared memory of a block that stages the activation rows of all steps of a slot (with its codebook and
+   partial sums; the limit without an opt-in). */
+constexpr int kIqWholeBytes = 48 * 1024;
+
+/* Launches gguf_iq_kernel<F, W, G, MINB, kWhole, kEarly, kPipe, kDual> for a plan (ch: all steps with kWhole, else
+   W). */
+template <class F, int W, int G, int MINB, bool kWhole, bool kEarly, bool kPipe, bool kDual>
 void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
                const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
                const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
@@ -2957,7 +2965,7 @@ void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, 
   const size_t smem = static_cast<size_t>(kWhole ? 1 : 2) * 8 * iq_pitch(ch) * sizeof(uint4);
   const int columns = ((n + 7) / 8 + G - 1) / G;
   const dim3 grid(columns, planned_rows(max_slots, columns));
-  gguf_iq_kernel<F, W, G, MINB, kWhole, kPipe, kDual><<<grid, W * G * 32, smem, stream>>>(
+  gguf_iq_kernel<F, W, G, MINB, kWhole, kEarly, kPipe, kDual><<<grid, W * G * 32, smem, stream>>>(
       out, out_ld, x, row_div, k, n, wptrs, wbase, wptrs2, wbase2, w_stride, order, slot_expert, slot_start,
       slot_count, num_slots, pair_weight, compact, ch);
 }
@@ -2975,23 +2983,31 @@ bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int
                const int32_t *slot_count, const int32_t *num_slots, int max_slots, const float *pair_weight,
                int compact, cudaStream_t stream) {
   const int steps = k / 256;
-  const int w = steps <= 4 ? 1 : (dual || F::kMid) ? 2 : 4;
-  if (k % 256 || steps % w) return false;
-#define SEVENTY_IQ(WW, GG, MB, WH, PI, DU)                                                                           \
-  iq_launch<F, WW, GG, MB, WH, PI, DU>(out, out_ld, x, row_div, k, n, wptrs, wbase, wptrs2, wbase2, w_stride, order, \
-                                       slot_expert, slot_start, slot_count, num_slots, max_slots, pair_weight,      \
-                                       compact, stream)
+  if (k % 256) return false;
+#define SEVENTY_IQ(WW, GG, MB, WH, EA, PI, DU)                                                                       \
+  iq_launch<F, WW, GG, MB, WH, EA, PI, DU>(out, out_ld, x, row_div, k, n, wptrs, wbase, wptrs2, wbase2, w_stride,     \
+                                           order, slot_expert, slot_start, slot_count, num_slots, max_slots,         \
+                                           pair_weight, compact, stream)
   if (dual) {
-    if (w == 1)
-      SEVENTY_IQ(1, 4, 4, true, false, true);
+    if (steps <= 4)
+      SEVENTY_IQ(1, 4, 4, true, false, false, true);
+    else if (steps % 2 == 0 && 8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 1 * 8 * 16 * 4 <= kIqWholeBytes)
+      SEVENTY_IQ(2, 4, 2, true, false, false, true);
+    else if (steps % 2 == 0)
+      SEVENTY_IQ(2, 4, 2, false, false, false, true);
     else
-      SEVENTY_IQ(2, 4, 2, false, false, true);
-  } else if (w == 1) {
-    SEVENTY_IQ(1, 4, 4, true, false, false);
-  } else if (w == 2) {
-    SEVENTY_IQ(2, 4, 2, false, false, false);
+      return false;
+  } else if (steps <= 4) {
+    if constexpr (F::kGrid > 0)
+      SEVENTY_IQ(1, 8, 3, true, true, false, false);
+    else
+      SEVENTY_IQ(1, 4, 4, true, false, false, false);
+  } else if constexpr (F::kMid) {
+    if (steps % 2) return false;
+    SEVENTY_IQ(2, 4, 2, false, false, false, false);
   } else {
-    SEVENTY_IQ(4, 2, 2, false, false, false);
+    if (steps % 4) return false;
+    SEVENTY_IQ(4, 2, 2, false, false, false, false);
   }
 #undef SEVENTY_IQ
   return true;
