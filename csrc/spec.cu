@@ -194,7 +194,8 @@ __global__ void __launch_bounds__(32) spec_accept_kernel(
   const float c0 = warp_scan(r0 / rs);
   const float c1 = warp_scan(r1 / rs) + __shfl_sync(0xffffffffu, c0, 31);
   int pick = __popc(__ballot_sync(0xffffffffu, c0 < u)) + __popc(__ballot_sync(0xffffffffu, c1 < u));
-  pick = min(pick, kAccTop - 1);
+  const unsigned w0 = __ballot_sync(0xffffffffu, r0 > 0.0f), w1 = __ballot_sync(0xffffffffu, r1 > 0.0f);
+  pick = min(pick, w1 != 0u ? 63 - __clz(w1) : (w0 != 0u ? 31 - __clz(w0) : 0));
   const int64_t sampled_next = idx[(static_cast<int64_t>(b) * k1 + ns) * kAccTop + pick];
 
   const int n = greedy ? n_greedy : ns;

@@ -226,6 +226,10 @@ and `libseventy_cpu_avx2.so`.
   `*_workspace` and `*_bytes` functions return a size in bytes.
 - Python loads the library with `ctypes` (`seventy/ops/_lib.py`). To test another build of the library, set
   `SEVENTY_KERNELS_LIB` to its path.
+- The loader refuses a library of another kernel ABI version. When the parameters of a C function change, raise
+  `SEVENTY_ABI_VERSION` (`csrc/seventy.h`) and `ABI_VERSION` (`seventy/ops/_lib.py`), then write the record of
+  `tests/test_kernel_abi.py` again: `python tests/test_kernel_abi.py`. The test fails on a changed function while
+  the version stays. New functions need no new version.
 - Each kernel has a test in `tests/` that compares it with a PyTorch reference: most references are in
   `seventy/ops/reference.py`, the others in the tests or in the modules (for example `seventy/engine/penalties.py`).
 - For profiling, build with line information: add `--config-settings=cmake.define.SEVENTY_LINEINFO=ON` to the

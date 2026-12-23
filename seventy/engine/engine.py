@@ -25,7 +25,7 @@ from .. import fallbacks, families, memory, upload
 from ..config import load_config, mtp_tokens_default
 from ..ops import cpu_experts
 from ..parallel import Parallel
-from . import distributed, penalties
+from . import constrain, distributed, penalties
 from .cache import ModelCache
 from .runner import ModelRunner
 from .sampling import RowState, SamplingParams, TokenLogprobs, logprobs_of, sample
@@ -584,13 +584,49 @@ class Engine:
                 raise ValueError("image positions do not match the prompt")
         else:
             images = None
+        grammar = self._grammar(params.constraint) if params.constraint is not None else None
         gen = torch.Generator()
         gen.manual_seed(params.seed if params.seed is not None else torch.randint(0, 2**62, ()).item())
         r = Request(rid, prompt, params, generator=gen, images=images,
-                    cache_key=images.cache_key(prompt) if images is not None else None)
+                    cache_key=images.cache_key(prompt) if images is not None else None, grammar=grammar)
         self.scheduler.add(r)
         self.requests[rid] = r
         return rid
+
+    def _grammar(self, constraint: constrain.Constraint) -> constrain.Constrained:
+        """The matcher of a request's grammar, compiled on a worker thread (seventy.engine.constrain.Grammars; the
+        tokenizer of the matchers is built when the first constrained request comes, in about a second)."""
+        grammars = getattr(self, "_grammars", None)
+        if grammars is None:
+            path = Path(self.config.model)
+            tokenizer = families.of(self.model_config).tokenizer_file(path)
+            grammars = self._grammars = constrain.Grammars(path, tokenizer, self.model_config.text.vocab_size,
+                                                           self.eos)
+        return constrain.Constrained(constraint, grammars.compile(constraint.grammar), grammars.eos,
+                                     grammars.token_bytes)
+
+    def _masks(self, logits: torch.Tensor, rows: list[int], requests: list[Request],
+               drafts: list[list[int]] | None = None) -> None:
+        """Apply the grammars of requests to their logits rows in place (seventy.engine.constrain): requests[i] owns
+        the rows from rows[i]; with drafts, row rows[i] + j predicts the token after drafts[i][:j]. The matchers of
+        all requests compute at the same time into the host rows of the stage; one copy and one kernel apply them."""
+        jobs, at = [], 0
+        for i, r in enumerate(requests):
+            d = drafts[i] if drafts is not None else []
+            if r.grammar.needs(d):
+                jobs.append((r.grammar, d, at, rows[i]))
+                at += len(d) + 1
+        if not jobs:
+            return
+        stage = self._grammars.stage
+        out = stage.take(at, logits.shape[0])
+        index = np.full(logits.shape[0], -1, dtype=np.int32)
+        for (_, _, first, row), has in zip(jobs, self._grammars.fill([j[:3] for j in jobs], out)):
+            for j, on in enumerate(has):
+                if on:
+                    index[row + j] = first + j
+        if (index >= 0).any():
+            stage.apply(logits, at, index)
 
     def abort(self, request_id: str) -> None:
         r = self.requests.get(request_id)
@@ -636,7 +672,7 @@ class Engine:
                 penalized: list[bool] | None = None) -> None:
         """Sample the next token of each work item that asked for logits. penalized[i]: work item i's logits
         already have its sampling penalties (a decode graph applied them)."""
-        rows, owners, done, row = [], [], [], 0
+        rows, owners, done, bound, row = [], [], [], [], 0
         for i, w in enumerate(work):
             r = w.request
             n = w.count if w.logits == "all" else (1 if w.logits == "last" else 0)
@@ -651,6 +687,8 @@ class Engine:
                     r.prompt_logprobs += lps[: max(0, len(r.prompt) - len(r.prompt_logprobs))]
             r.computed = w.start + w.count
             if r.computed == r.length and n:
+                if r.grammar is not None:
+                    bound.append(len(owners))
                 rows.append(row + n - 1)
                 owners.append(r)
                 done.append(bool(penalized and penalized[i]))
@@ -659,9 +697,17 @@ class Engine:
             return
         states = [RowState(r.params, r.prompt, r.output, r.generator, pen) for r, pen in zip(owners, done)]
         picked = logits if rows == list(range(logits.shape[0])) else logits[rows]
-        tokens, lps = sample(picked.to(self.device), states, self.eos)
+        picked = picked.to(self.device)
+        raw = None
+        if bound:
+            if any(owners[i].params.logprobs is not None for i in bound):
+                raw = picked.clone()
+            self._masks(picked, bound, [owners[i] for i in bound])
+        tokens, lps = sample(picked, states, self.eos, raw=raw)
         for r, t, lp in zip(owners, tokens, lps):
             r.output.append(t)
+            if r.grammar is not None:
+                r.grammar.advance([t])
             if lp is not None:
                 r.logprobs.append(lp)
             out = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
@@ -835,9 +881,11 @@ class Engine:
         limit = min(p.max_tokens - len(r.output), self.config.max_model_len - r.length)
         return stop, max(1, limit)
 
-    def _spec_rows(self, work: list[Work]) -> tuple[list[dict], int] | None:
-        """The packed rows of a speculative graph step and its option (SpecGraphs.choose: the verify rows per
-        sequence, or PLAIN for a step without drafts), or None when the work needs the step outside the graphs."""
+    def _spec_rows(self, work: list[Work]) -> tuple[list[dict], int, list] | None:
+        """The packed rows of a speculative graph step, its option (SpecGraphs.choose: the verify rows per sequence,
+        or PLAIN for a step without drafts) and the grammar jobs of the step (Grammars.fill: (matcher, drafts, first
+        board row) of each constrained sequence, whose row j takes board row first + j: mask_base), or None when the
+        work needs the step outside the graphs. The masks themselves come later (_post_masks)."""
         from .spec import STOP_SLOTS
         from .spec_graphs import PLAIN, eligible, step_rows
 
@@ -846,7 +894,7 @@ class Engine:
             return None
         verify = g.choose(len(work), [w.request.draft_conf for w in work], min(len(w.request.draft) for w in work))
         k = step_rows(verify) - 1
-        rows = []
+        rows, masked = [], []
         for w in work:
             r = w.request
             p = r.params
@@ -868,6 +916,8 @@ class Engine:
             off, close, end = penalties.force_inputs(r)
             if close:
                 row.update(force_off=off, close=close, think_end=end)
+            if r.grammar is not None and r.grammar.needs(r.draft[:k]):
+                masked.append((r.grammar, r.draft[:k], row))
             if p.temperature > 0 and verify == PLAIN:
                 row["u_residual"] = torch.rand(1, generator=r.generator)
             elif p.temperature > 0:
@@ -876,7 +926,28 @@ class Engine:
                 row["u_residual"] = torch.rand(k + 1, generator=gen)
                 row["u_gumbel"] = torch.rand(g.block - 1, g.top, generator=gen)
             rows.append(row)
-        return rows, verify
+        jobs = []
+        for i, (c, d, row) in enumerate(masked):
+            row["mask_base"] = i * (k + 1)
+            jobs.append((c, d, i * (k + 1)))
+        return rows, verify, jobs
+
+    def _post_masks(self, board, jobs: list, step: int) -> None:
+        """The grammar masks of a speculative graph step into the mask board (constrain.MaskBoard), then the step's
+        number, which lets the graphs of every rank go on. Rows that take no mask (after a refused draft, before a
+        trigger) allow every token. The number is written also when the masks fail (rows allow every token, the
+        error goes on), so that no GPU waits for it."""
+        out = board.rows[: sum(len(d) + 1 for _, d, _ in jobs)]
+        try:
+            for (_, d, first), has in zip(jobs, self._grammars.fill(jobs, out)):
+                for j, taken in enumerate(has):
+                    if not taken:
+                        out[first + j] = -1
+        except BaseException:
+            out[:] = -1
+            raise
+        finally:
+            board.post(step)
 
     def _spec_decode(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
         from .spec import accept, cut_host
@@ -884,10 +955,26 @@ class Engine:
 
         spec = self._spec_rows(work)
         if spec is not None:
-            rows, verify = spec
-            started = time.perf_counter()
+            rows, verify, jobs = spec
             g = self.runner.spec_graphs
-            out = g.to_host(self.runner.spec_step(rows, verify))
+            step = g.board.next() if jobs else 0
+            overlap = bool(jobs) and all(c.compiled for c, _, _ in jobs)
+            if jobs and not overlap:
+                self._post_masks(g.board, jobs, step)
+            started = time.perf_counter()
+            try:
+                launched = self.runner.spec_step(rows, verify, step)
+            except BaseException:
+                if overlap:
+                    g.board.rows[: sum(len(d) + 1 for _, d, _ in jobs)] = -1
+                    g.board.post(step)
+                raise
+            if overlap:
+                self._post_masks(g.board, jobs, step)
+            out = g.to_host(launched)
+            problem = g.board.failure() if jobs else None
+            if problem:
+                raise RuntimeError(f"constrained decoding: {problem}; the step's tokens are not returned")
             ns, news = out["n"].tolist(), out["new"].tolist()
             g.observe(len(work), verify, time.perf_counter() - started, sum(ns) + len(ns))
             plain = verify == PLAIN
@@ -907,7 +994,7 @@ class Engine:
                 r.computed = w.start + n + 1
                 r.draft, r.draft_q, r.draft_cand, r.draft_conf = drafts[i], probs[i], cands[i], conf[i]
                 o = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
-                reason = None
+                reason, before = None, len(r.output)
                 for j, t in enumerate(news[i][: n + 1]):
                     r.output.append(t)
                     o.new_tokens.append(t)
@@ -916,6 +1003,8 @@ class Engine:
                         if j < n:
                             r.cacheable = False
                         break
+                if r.grammar is not None:
+                    r.grammar.advance(r.output[before:])
                 if reason:
                     self.scheduler.finish(r, reason)
                 r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
@@ -924,11 +1013,27 @@ class Engine:
                 self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)
             return
         logits = self.runner.verify(work)
-        lens, rows, positions, slots, results, row = [], [], [], [], [], 0
-        for w in work:
+        spans, raws, bound, row = [], {}, ([], [], []), 0
+        for i, w in enumerate(work):
             r = w.request
             n_rows = w.count if w.logits == "all" else 1
+            spans.append((row, n_rows))
+            if r.grammar is not None:
+                if r.params.logprobs is not None:
+                    raws[i] = logits[row : row + n_rows].clone()
+                drafted = bool(r.draft) and n_rows == 1 + len(r.draft)
+                bound[0].append(row if drafted else row + n_rows - 1)
+                bound[1].append(r)
+                bound[2].append(r.draft if drafted else [])
+            row += n_rows
+        if bound[1]:
+            self._masks(logits, *bound)
+        lens, rows, positions, slots, results = [], [], [], [], []
+        for i, w in enumerate(work):
+            r = w.request
+            row, n_rows = spans[i]
             L = logits[row : row + n_rows]
+            raw = raws.get(i, L)
             state = RowState(r.params, r.prompt, r.output, r.generator)
             if r.draft and n_rows == 1 + len(r.draft):
                 n, new = accept(L, r.draft, r.draft_q.to(L.device), r.draft_cand.to(L.device), state, self.eos)
@@ -937,12 +1042,11 @@ class Engine:
             stop, limit = self._stops(r)
             n = cut_host(n, new, set(stop), limit)
             new = new[: n + 1]
-            results.append((w, n, new, L))
+            results.append((w, n, new, raw))
             lens.append(n + 1)
             rows += list(range(row, row + n + 1))
             positions += list(range(w.start, w.start + n + 1))
             slots += [r.slot] * (n + 1)
-            row += n_rows
         self.runner.accept(lens, rows, positions, slots)
         self.stats["verify_steps"] += len(work)
         mtp_drafts = self._mtp_after_verify(results) if self.runner.mtp else None
@@ -955,7 +1059,7 @@ class Engine:
             out = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
             lp_rows = logprobs_of(L[: len(new)], torch.tensor(new, device=L.device), r.params.logprobs or 0) \
                 if r.params.logprobs is not None else [None] * len(new)
-            reason = None
+            reason, before = None, len(r.output)
             for i, (t, lp) in enumerate(zip(new, lp_rows)):
                 r.output.append(t)
                 out.new_tokens.append(t)
@@ -968,6 +1072,8 @@ class Engine:
                     if i < n:
                         r.cacheable = False
                     break
+            if r.grammar is not None:
+                r.grammar.advance(r.output[before:])
             if reason:
                 self.scheduler.finish(r, reason)
             else:
@@ -1002,6 +1108,9 @@ class Engine:
         """Stop the workers. Every rank tears its process group down at the same time (NCCL needs that). With
         --expert-profile, every rank first adds its expert counts to the profile file."""
         self._closing = True
+        grammars = getattr(self, "_grammars", None)
+        if grammars is not None:
+            grammars.pool.shutdown(wait=False, cancel_futures=True)
         if self.config.expert_profile:
             from ..model import moe
 

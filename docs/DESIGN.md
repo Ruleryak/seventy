@@ -340,6 +340,88 @@ peer-to-peer access, vision towers) only move bytes on NCCL and add on each GPU 
 own all-reduce adds in an order that depends on the value's place in the message and rounds FP16 sums at each step,
 so two equal rows of one step could get different sums.
 
+## Constrained decoding
+
+`response_format` and `tool_choice` become a grammar of the whole reply (`seventy/api/grammars.py`), in the Lark
+syntax of llguidance (MIT, a pip dependency without GPU code; the grammar engine of vLLM, SGLang and llama.cpp's
+`--llguidance`): the reasoning (any tokens up to its end tag, not the end tokens), then JSON of the schema (`%json`,
+llguidance's JSON schema compiler) or the tool calls in the family's format, with control tokens by id (`<[id]>`) so
+that only the tag token matches a tag. The call grammars follow llama.cpp's chat parsers for the same formats
+(`common/parsers/qwen3-coder.cpp`, `ministral3.cpp`, `inkling.cpp`, `minicpm5.cpp`): Qwen's XML calls take the
+required parameters in any order (all orders up to 3 of them), then the optional ones; a string parameter is text up to
+`\n</parameter>\n` (lazy lexeme). tool_choice `auto` gives a constraint with triggers: the grammar starts at the
+call tag (`<tool_call>`, `[TOOL_CALLS]`, `<function`, `<|content_invoke_tool_json|>`) and, for Qwen and MiniCPM5 with
+thinking, only after `</think>`. The API process validates the grammar (HTTP 400) and sends it with the sampling
+parameters (`SamplingParams.constraint`).
+
+The engine (`seventy/engine/constrain.py`) builds the llguidance tokenizer of the model at the first constrained
+request and compiles each request's grammar into a matcher, both on worker threads (llguidance drops the GIL), so steps
+go on; a request waits for its matcher at its first mask. Before a step, `constrain.fill` gives the bit masks of the
+rows of all constrained requests of the step at the same time: it hands their matchers to an llguidance executor
+(`LLExecutor`, its own threads, without the GIL), so the step waits for its slowest request, not for the sum. Row j of
+a verify block predicts the token after the drafts before it, so the executor takes a request's drafts in turn, writes
+each row's mask, and rolls back (an end token among the drafts ends the rows: llguidance keeps no history entry for
+it). The first draft that the grammar refuses ends the masks of the block (the rows after it take none): its row
+gives it probability zero, so greedy, keyed and rejection-sampled acceptance all stop there, which cuts the draft at
+that token. After the step, the matcher takes the kept tokens. Rows in a free part (before a trigger) take no mask and
+do not touch the matcher.
+
+Free-text values of XML calls: in the free text of a Qwen XML string argument, llguidance walks the vocabulary trie
+again for most rows (it keeps no mask of a lexer state), about 3 ms each. Inside such a value the grammar is one
+lexeme and the parser does not move, so the mask of a row is a function of the lexeme's automaton state: the longest
+suffix of the value that is a prefix of `\n</parameter>\n` and of `</parameter>`, and the bytes of an incomplete
+UTF-8 character at its end (a lead byte allows only continuation bytes). `TextValues` follows the calls of the kept
+reply and of the drafts from the bytes of their tokens (function and parameter heads, the free-text parameters that
+the API names in `Constraint.texts`), and each request keeps the masks of its current value by state; `fill` copies
+the rows whose state it has and gives the others to the executor. A value that only drafts have reached is not kept:
+the value that the reply opens next can be another one.
+
+Where the masks go:
+
+- Steps outside the graphs (prefill, decode graphs, verify steps on the host): rank 0 has the whole logits; the masks
+  set the refused tokens to -inf before the sampler. `constrain.MaskStage` holds one pinned host buffer that the
+  executor fills, with the mask row of each logits row after the masks; for FP32 rows on the GPU the token-mask
+  kernel reads the buffer where it is (mapped host memory; each block reads the words of its 8192 tokens once, side
+  by side) and an event follows it, and the next step waits for that event before it writes the buffer again;
+  PyTorch for other rows. The forward passes give inference
+  tensors, so the write runs in `torch.inference_mode`. The logprobs come from the logits before the masks.
+- Speculative graphs: the penalties kernel (`csrc/penalties.cu`) takes a mask row index per logits row (`mask_row` in
+  the packed inputs, -1: none) and sets the refused tokens of each rank's vocabulary shard to -inf after the
+  penalties, before the top-k and the whole-vocabulary statistics, so every rank's acceptance sees the same masked
+  logits. The mask words are on the mask board (`constrain.MaskBoard`): page-locked host memory that every rank's GPU
+  reads directly, with tensor-parallel ranks one shared file in /dev/shm that each rank maps and registers (removed
+  once all have mapped it). The graph of a step starts before its masks exist: rank 0 packs the step (sequence i's
+  rows take board rows from `mask_base`), starts it on every rank, and then computes the masks into the board while
+  the GPUs run the forward pass; it writes the step's number last (`mask_step`, a graph input; 0: a step without
+  masks). In each rank's graph one thread waits for that number just before the penalties
+  (`seventy_wait_host_value`, system-scope acquire loads: the masks that the host wrote before the number are then
+  visible to the next kernels), and each block of the penalties kernel reads the mask words of its 8192 tokens once,
+  side by side, into shared memory. So
+  the masks travel to no rank as a message or a copy, and the host's mask time hides behind the forward pass; a step
+  waits only when the masks take longer than its forward pass. The host writes the rows of the next step only after
+  the step has ended on rank 0's GPU: every rank's penalties come before the all-gather of the top tokens, so every
+  rank has read its masks by then. The host's stores reach memory in program order (x86), so the rows are there
+  before the number. A matcher that is still compiling gets its masks before the step starts (the GPUs would wait for
+  the compilation). A wait of more than 30 s writes an abort word on the board; the engine stops after that step with
+  the reason and returns none of its tokens. A forced closing token of a thinking budget takes no mask (the grammars
+  allow the reasoning's end tag).
+
+Cost (Qwen3.8 tokenizer, 248,320 logits, one CPU thread per request; `bench/bench_constrained.py`): requests without
+a constraint add two attribute checks per row per step (0.03 µs for 1 row, 2.1 µs for 64 rows); the speculative
+graphs read one int per row and wait for step 0 (the penalties kernel of 8 rows on a V100: 12.8 µs with mask_row -1,
+11.9 µs without the mask input; the wait 1.1 µs in a graph). Eight masked rows: 21.3 µs with the words in GPU
+memory, 33.6 µs on the board (a TP2 shard: +0.8 µs). A constrained row takes about 10 µs in the reasoning, 24 µs in
+JSON and 27 µs in an XML call (median).
+A free-text XML argument without the value cache: 3.1 ms per row (median; a 10-line code argument: 83 of 110 rows over
+1 ms, 259 ms in all); with it: 3.8 µs per row and 23.5 µs per 8-row verify block (median), 7.9 ms in all, the first
+row of each text state at about 3 ms. Eight requests in 8-row verify blocks of an XML call (cold matchers): 38.9 ms
+per step one after another, 21.9 ms at the same time (median). Host-step masks (`MaskStage`, V100): 21 µs of host time
+for 1 row and 23 µs for 8 rows, 47 / 88 µs until the GPU is done (a copy and the kernel: 38 / 44 µs host, 51 / 87 µs
+until done). Speculative steps (Qwen3.8-27B + DFlash2 at TP2, the same 392-token write_file call, 62 steps): with
+the masks before the step and in the step message, 1.52 s with the call grammar against 1.44 s without (host masks
+57 ms, message and copies about 17 ms); with the board, 1.44 s against 1.43 to 1.44 s, and the steps take 2.3 to
+2.8 ms more in all (the matcher's advance after each step 1.4 ms).
+
 ## Images and videos
 
 - The API process fetches (`data:` or `http(s):` URLs only, at most 64 MiB), decodes and resizes each image. Qwen: the

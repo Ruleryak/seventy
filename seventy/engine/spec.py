@@ -185,7 +185,8 @@ def device_accept_top(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor,
     resid = (p_n - q_on_idx[rows, n_sampled]).clamp(min=0)
     resid = torch.where((n_sampled < k)[:, None] & (resid.sum(-1, keepdim=True) > 0), resid, p_n)
     cdf = torch.cumsum(resid / resid.sum(-1, keepdim=True), -1)
-    pick = (cdf < u_residual[rows, n_sampled][:, None]).sum(-1).clamp(max=kmax - 1)
+    last = torch.where(resid > 0, ranks, torch.zeros_like(ranks)).amax(-1)
+    pick = torch.minimum((cdf < u_residual[rows, n_sampled][:, None]).sum(-1), last)
     sampled_next = idx[rows, n_sampled, pick]
 
     greedy = temp == 0
@@ -436,7 +437,7 @@ def full_vocab_accept(fv: FullVocab, drafts: torch.Tensor, q: torch.Tensor, cand
     per_rank = torch.where(use_res[None], every[..., 0], every[..., 1])
     ends = per_rank.cumsum(0)
     target = u_residual[rows, n] * ends[-1]
-    owner = (ends <= target[None]).sum(0).clamp(max=size - 1)
+    owner = torch.minimum((ends <= target[None]).sum(0), _last_positive(per_rank.t()))
     rank = par.rank if size > 1 else 0
     t = (target - (ends[rank] - per_rank[rank])).clamp_min(0)
     weights = torch.where(use_res[:, None], res_sums, sums)

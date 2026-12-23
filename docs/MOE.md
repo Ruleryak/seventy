@@ -340,8 +340,10 @@ positions with the B70 build (median difference 0.03), at 161 of 163 with IQ3_M 
 Concise IQ1_M (0.06). Their MTP layers accept 41 % (B70), 32 % (IQ3_M: the MTP layer's experts are IQ3_S too) and 47 %
 (Concise) of the drafts. The IQ3_S experts decode slower than the other block formats. With all three, chat, a tool
 call and an image (B70 with ggml-org's projector file, Concise with unsloth's, IQ3_M with its own) work; with Concise
-IQ1_M, which its author marks as "emergency only", the tool call came without its arguments and a code request spent
-all its tokens on thinking. The checksums of the downloaded files are those of their repositories.
+IQ1_M, which its author marks as "emergency only", the model alone writes a malformed tool call (llama.cpp too, without
+its tool-call grammar); with the grammar of the call ([constrained decoding](ADVANCED.md#tune-the-engine)) seventy gives
+`get_weather` with `{"city": "Lyon"}`, the reply of llama.cpp's server on the same file. A code request spent all its
+tokens on thinking. The checksums of the downloaded files are those of their repositories.
 
 You can run each command again: the engine and `hf download` do not download again the files that they have. A model
 folder holds one model: the engine refuses a folder with the files of more than one model, and names them. Without

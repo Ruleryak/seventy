@@ -553,7 +553,8 @@ class Inkling2Family(Family):
                                                    getattr(cfg, "image_token_id", None))
         end = tokenizer.token_to_id(END_MESSAGE)
         return ChatSetup(tokenizer=tokenizer, prompt=prompt, parser=lambda reasoning, tools: Inkling2Parser(),
-                         closing=((end,), end) if end is not None else ((), -1), images=images)
+                         closing=((end,), end) if end is not None else ((), -1), images=images,
+                         reply_format="inkling")
 
     def vision_tower(self, cfg, ckpt, device, par):
         """The Inkling vision tower (seventy.model.inkling_vision.InklingVisionTower), or None when the checkpoint has

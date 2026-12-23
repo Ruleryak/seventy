@@ -78,8 +78,10 @@ class ModelRunner:
             if reply[0] != "captured":
                 raise RuntimeError(f"a worker failed to capture CUDA graphs: {reply}")
 
-    def spec_step(self, rows: list[dict], verify: int | None = None) -> dict:
-        packed = self.spec_graphs.pack(rows, verify)
+    def spec_step(self, rows: list[dict], verify: int | None = None, mask_step: int = 0) -> dict:
+        """Start a speculative graph step on every rank (SpecGraphs.pack: rows, verify, mask_step) and return its
+        outputs on this rank's GPU (not yet computed)."""
+        packed = self.spec_graphs.pack(rows, verify, mask_step)
         self._send(("spec", packed))
         return self.spec_graphs.run_packed(*packed)
 

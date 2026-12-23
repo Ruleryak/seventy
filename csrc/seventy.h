@@ -10,7 +10,7 @@
 #endif
 #define SEVENTY_API SEVENTY_EXTERN __attribute__((visibility("default")))
 
-#define SEVENTY_ABI_VERSION 2
+#define SEVENTY_ABI_VERSION 3
 
 /*
  * Every function returns 0 on success. A value below 10000 is a cudaError_t from the launch. A value from
@@ -441,7 +441,9 @@ SEVENTY_API int seventy_inkling_conv_commit(const int64_t *entries, int num_entr
  * leaving int64 [rows / rows_per_seq, rows_per_seq] or null: per sequence with a penalty window, the tokens that
  * leave its window as the drafts join it (-1: none). force_off int32 [rows / rows_per_seq] or null: the row of each
  * verify block that takes close[b, 0] (forced tokens of the thinking budget; close int64 [rows / rows_per_seq,
- * close_ld], close_len int32 and think_end int64 [rows / rows_per_seq]).
+ * close_ld], close_len int32 and think_end int64 [rows / rows_per_seq]). mask_row int32 [rows] or null: the row of
+ * mask_bits (int32 [*, mask_ld], bit t % 32 of word t / 32 allows token t of the whole vocabulary) that each logits
+ * row takes (-1: none; grammars of constrained decoding): the tokens that it refuses get -inf.
  */
 SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int width, const int *counts,
                                         const uint8_t *prompt, int64_t counts_ld, const int *slots,
@@ -449,6 +451,27 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
                                         const float *presence, const float *frequency, const float *repetition,
                                         const int64_t *leaving, const int *force_off, const int64_t *close,
                                         int close_ld, const int *close_len, const int64_t *think_end,
+                                        const int *mask_bits, int64_t mask_ld, const int *mask_row,
+                                        cudaStream_t stream);
+
+/*
+ * Grammar masks on whole FP32 logits rows [rows, width] (row stride ld), in place (csrc/penalties.cu): row r takes
+ * the mask bits[mask_row[r], :] (int32 words of row stride bits_ld; bit t % 32 of word t / 32 allows token t) and its
+ * refused tokens get -inf; mask_row -1: the row stays (constrained decoding outside the speculative graphs). bits and
+ * mask_row may be in mapped host memory (page-locked; the kernel reads each word once).
+ */
+SEVENTY_API int seventy_apply_token_mask(float *logits, int64_t ld, int rows, int width, const int *bits,
+                                         int64_t bits_ld, const int *mask_row, cudaStream_t stream);
+
+/*
+ * Wait on the stream until the host value *value (int64, mapped host memory) is at least *want (int64 on the device,
+ * a graph input); *want <= 0: no wait (csrc/penalties.cu). One thread reads the value with system-scope acquire
+ * loads, about every 0.3 us: what the host wrote before the value is then visible to the next kernels of the stream.
+ * After timeout_ns it writes 1 to *abort (int32, mapped host memory) and the stream goes on; the host reads abort
+ * after the step. The speculative graphs wait so for the grammar masks of their step, which the host computes while
+ * the GPUs run the forward pass.
+ */
+SEVENTY_API int seventy_wait_host_value(const int64_t *value, int *abort, const int64_t *want, int64_t timeout_ns,
                                         cudaStream_t stream);
 
 /*

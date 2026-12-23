@@ -173,9 +173,16 @@ class SpecGraphs:
         self.slot_len: dict[int, int] = {}
         self.table_version = 0
         self.tables_sent: dict[tuple[int, int], tuple] = {}
+        parts = getattr(model, "vocab_parts", None) or [model.vocab_span]
+        self.words = (max(stop for _, stop in parts) + 31) // 32
+        self.board = None
 
     def bucket(self, n: int) -> int | None:
         return next((b for b in self.buckets if b >= n), None)
+
+    def mask_rows(self) -> int:
+        """The rows of the largest step: the rows of the mask board (MaskBoard)."""
+        return max(b * step_rows(option) for b, option in self.keys())
 
 
     def keys(self) -> list[tuple[int, int]]:
@@ -201,6 +208,7 @@ class SpecGraphs:
             ("think_end", (b,), torch.long, -1), ("wide_temp", (b,), torch.float32, 0.0),
             ("full_temp", (b * v,), torch.float32, 0.0), ("full_min_p", (b * v,), torch.float32, 0.0),
             ("probe", (b * v,), torch.long, -1), ("full_top_p", (b * v,), torch.float32, 1.0),
+            ("mask_row", (b * v,), torch.int32, -1), ("mask_step", (1,), torch.long, 0),
         ]
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
@@ -255,7 +263,8 @@ class SpecGraphs:
         stash: dict | None = None if blk == 1 else {}
         self.model.penalty_ctx = self.penalties.context(
             x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],
-            (x["force_off"], x["close"], x["close_len"], x["think_end"]))
+            (x["force_off"], x["close"], x["close_len"], x["think_end"]), (self.board.bits, x["mask_row"]),
+            (self.board, x["mask_step"]))
         full = None
         if FULL_VOCAB:
             full = FullVocab(x["full_temp"], x["full_min_p"], x["probe"], top_p=x["full_top_p"])
@@ -310,6 +319,9 @@ class SpecGraphs:
         stream that allocated it, so warm-ups on many streams would keep their blocks reserved."""
         pool = torch.cuda.graph_pool_handle()
         side = torch.cuda.Stream(self.device)
+        from .constrain import MaskBoard
+
+        self.board = MaskBoard(self.mask_rows(), self.words, getattr(self.model, "par", None))
         for key in sorted(self.keys(), reverse=True):
             x = self._inputs(key)
             side.wait_stream(torch.cuda.current_stream(self.device))
@@ -429,18 +441,20 @@ class SpecGraphs:
             self.yields[rows] = (1 - w) * self.yields.get(rows, 0.0) + w * y
             self.samples[rows] = seen + n
 
-    def pack(self, rows: list[dict], verify: int | None = None) -> tuple:
+    def pack(self, rows: list[dict], verify: int | None = None, mask_step: int = 0) -> tuple:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
         top_k, top_p, min_p, q, cand, u_accept, u_residual, u_gumbel (the uniform draws of the drafter's Gumbel noise,
         which the graph transforms), stop (up to STOP_SLOTS ids), limit (most new
         tokens), presence, frequency, repetition, leaving (the tokens that leave the penalty window, one per row),
         force_off, close, think_end (forced tokens of the thinking budget)} (host values), table_key (sequence id, blocks epoch) to send only
-        appended blocks, and rebuild ((prompt or None, output) to set the slot's penalty counts before the step).
+        appended blocks, rebuild ((prompt or None, output) to set the slot's penalty counts before the step), and
+        mask_base (the board row of the sequence's first row: its row j takes the grammar mask of board row
+        mask_base + j; seventy.engine.constrain.MaskBoard).
         verify: the option of the step (one of options[b]: the verify rows of each sequence, or PLAIN; default
-        rows[b]).
+        rows[b]). mask_step: the number of the step's masks on the board, which the graph waits for (0: none).
         Returns what run_packed takes (and what rank 0 sends to the other ranks): the block tables travel as updates
         of each rank's per-slot tables, whole when a slot's sequence or block list changed, else the appended
-        blocks."""
+        blocks. The masks do not travel: every rank reads them from the board."""
         b = self.bucket(len(rows))
         option = self.rows[b] if verify is None else verify
         v = step_rows(option)
@@ -480,6 +494,9 @@ class SpecGraphs:
                 if val is not None:
                     val = val.numpy() if isinstance(val, torch.Tensor) else np.asarray(val)
                     views[key][i] = val[: views[key].shape[1]]
+            if r.get("mask_base") is not None:
+                views["mask_row"][i * v : (i + 1) * v] = np.arange(r["mask_base"], r["mask_base"] + v)
+        views["mask_step"][0] = mask_step
         rebuilds = [(r["slot"], *r["rebuild"]) for r in rows if r.get("rebuild") is not None]
         return (b, option), len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
 
@@ -555,8 +572,8 @@ class SpecGraphs:
         torch.cuda.current_stream(self.device).synchronize()
         return host
 
-    def run(self, rows: list[dict], verify: int | None = None) -> dict[str, torch.Tensor]:
-        return self.run_packed(*self.pack(rows, verify))
+    def run(self, rows: list[dict], verify: int | None = None, mask_step: int = 0) -> dict[str, torch.Tensor]:
+        return self.run_packed(*self.pack(rows, verify, mask_step))
 
 
 

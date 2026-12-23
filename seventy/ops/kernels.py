@@ -508,14 +508,18 @@ def full_vocab_finish(n_io: torch.Tensor, new_io: torch.Tensor, picks: torch.Ten
 def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Tensor, slots: torch.Tensor,
                     tokens: torch.Tensor | None, rows_per_seq: int, vocab_lo: int, presence: torch.Tensor,
                     frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
-                    force: tuple[torch.Tensor, ...] | None = None) -> None:
+                    force: tuple[torch.Tensor, ...] | None = None,
+                    mask: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
     """Repetition, frequency and presence penalties on FP32 logits [rows, width] of the vocabulary shard from
     vocab_lo, in place (seventy.engine.penalties.reference_penalties is the reference). counts int32 and prompt uint8
     [slots, >= width]: per state slot, the times each token is in the output and whether it is in the prompt. slots
     int32 [rows / rows_per_seq]; tokens int64 [rows / rows_per_seq, rows_per_seq] (the newest token and the drafts of
     each verify block) or None; presence, frequency, repetition FP32 [rows / rows_per_seq]. leaving int64
     [rows / rows_per_seq, rows_per_seq] or None: the tokens that leave each sequence's penalty window. force:
-    (force_off int32 [B], close int64 [B, C], close_len int32 [B], think_end int64 [B]) or None: forced tokens."""
+    (force_off int32 [B], close int64 [B, C], close_len int32 [B], think_end int64 [B]) or None: forced tokens. mask:
+    (mask_bits int32 [M, words], mask_row int32 [rows]) or None: grammar masks of the whole vocabulary, row mask_row[r]
+    for logits row r (-1: none; seventy.engine.constrain). mask_bits may be a CPU tensor in mapped host memory (the
+    mask board of the speculative graphs, constrain.MaskBoard)."""
     rows, width = logits.shape
     if (logits.dtype != torch.float32 or logits.stride(1) != 1 or counts.dtype != torch.int32
             or prompt.dtype != torch.uint8 or counts.stride() != prompt.stride() or counts.stride(1) != 1
@@ -530,14 +534,63 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
         if (off.dtype != torch.int32 or close.dtype != torch.long or close.stride(1) != 1
                 or close_len.dtype != torch.int32 or think_end.dtype != torch.long):
             raise ValueError("apply_penalties takes int32 force offsets and lengths, int64 close and think_end")
+    bits = row = None
+    if mask is not None:
+        bits, row = mask
+        if (bits.dtype != torch.int32 or bits.stride(1) != 1 or row.dtype != torch.int32 or not row.is_contiguous()
+                or row.numel() != rows):
+            raise ValueError("apply_penalties takes int32 mask words and one int32 mask row per logits row")
     ptr = lambda t: t.data_ptr() if t is not None else None
     code = lib().seventy_apply_penalties(logits.data_ptr(), logits.stride(0), rows, width, counts.data_ptr(),
                                          prompt.data_ptr(), counts.stride(0), slots.data_ptr(), ptr(tokens),
                                          rows_per_seq, vocab_lo, presence.data_ptr(), frequency.data_ptr(),
                                          repetition.data_ptr(), ptr(leaving), ptr(off), ptr(close),
                                          close.stride(0) if close is not None else 1, ptr(close_len),
-                                         ptr(think_end), _stream(logits))
+                                         ptr(think_end), ptr(bits), bits.stride(0) if bits is not None else 0,
+                                         ptr(row), _stream(logits))
     check("apply_penalties", code)
+
+
+def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.Tensor) -> None:
+    """Grammar masks on FP32 logits [rows, width] of the whole vocabulary, in place: row r takes bits[mask_row[r]]
+    (int32 words; bit t % 32 of word t // 32 allows token t), its refused tokens get -inf; mask_row -1 leaves the row
+    (seventy.engine.constrain.apply_masks). bits and mask_row may be CPU tensors in pinned (mapped) host memory: the
+    kernel reads them there (constrain.MaskStage)."""
+    rows, width = logits.shape
+    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or bits.dtype != torch.int32 or bits.stride(1) != 1
+            or mask_row.dtype != torch.int32 or not mask_row.is_contiguous() or mask_row.numel() != rows):
+        raise ValueError("apply_token_mask takes FP32 logits, int32 mask words and one int32 mask row per row")
+    code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, bits.data_ptr(),
+                                          bits.stride(0), mask_row.data_ptr(), _stream(logits))
+    check("apply_token_mask", code)
+
+
+def apply_token_mask_host(logits: torch.Tensor, host: torch.Tensor, mask_rows: int, words: int) -> None:
+    """apply_token_mask with its inputs in one pinned host buffer, read where they are: host (int32, CPU, pinned) holds
+    mask_rows rows of `words` mask words and after them the mask row of each logits row (constrain.MaskStage). One
+    library call with the buffer's addresses: no tensor views of the buffer (each costs microseconds of host time)."""
+    rows, width = logits.shape
+    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or not logits.is_cuda or host.dtype != torch.int32
+            or host.is_cuda or host.numel() < mask_rows * words + rows or words < (width + 31) // 32):
+        raise ValueError("apply_token_mask_host takes FP32 GPU logits and an int32 host buffer with room for the masks "
+                         "and one mask row per logits row")
+    at = host.data_ptr()
+    code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, at, words,
+                                          at + 4 * mask_rows * words, _stream(logits))
+    check("apply_token_mask", code)
+
+
+def wait_host_value(value: torch.Tensor, abort: torch.Tensor, want: torch.Tensor, timeout_ns: int) -> None:
+    """Wait on want's current stream until value[0] is at least want[0]; want[0] <= 0 does not wait. value int64 and
+    abort int32: CPU tensors in mapped host memory (registered page-locked memory, seventy.engine.constrain.MaskBoard);
+    want int64 on the GPU (a graph input). After timeout_ns, 1 goes to abort[0] and the stream goes on."""
+    if (value.dtype != torch.long or abort.dtype != torch.int32 or want.dtype != torch.long or not want.is_cuda
+            or value.is_cuda or abort.is_cuda or timeout_ns <= 0):
+        raise ValueError("wait_host_value takes an int64 host value, an int32 host abort word, an int64 GPU target "
+                         "and a positive time limit")
+    code = lib().seventy_wait_host_value(value.data_ptr(), abort.data_ptr(), want.data_ptr(), int(timeout_ns),
+                                         _stream(want))
+    check("wait_host_value", code)
 
 
 def spec_accept(pred: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, drafts: torch.Tensor, q: torch.Tensor,

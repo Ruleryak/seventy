@@ -1,0 +1,326 @@
+"""The grammars of constrained decoding for the chat API: response_format and tool calls as llguidance Lark text
+(seventy.engine.constrain applies them while the engine samples).
+
+A grammar covers the reply as the model's family writes it (ReplyFormat): the reasoning (any tokens up to its end tag,
+not the end tokens), then the content or the tool calls. Control tokens appear by id (<[id]>), so that only the
+token itself matches a tag. JSON values follow their JSON schema (%json, the JSON schema compiler of llguidance).
+
+- response_format json_object / json_schema: the content is one JSON value of the schema (json_object: an object or
+  an array), then the end token. With tools and tool_choice "auto", the reply is that JSON value or tool calls.
+- tool_choice "required" or a named function (the server offers only that function): the reply is one or more tool
+  calls (one with parallel_tool_calls false), then the end token; the arguments follow the tool's parameters schema.
+- tool_choice "auto" with tools: the grammar starts at the first tool-call token (a trigger, as the lazy grammars of
+  llama.cpp), after the reasoning; the tokens before it are free.
+
+The call formats are those of the families' chat templates and reply parsers (seventy.api.parsing for Qwen,
+mistral_parsing, inkling2_chat, minicpm5_chat), as llama.cpp's grammars of them (common/parsers/qwen3-coder.cpp,
+ministral3.cpp, inkling.cpp, minicpm5.cpp, MIT, Copyright the ggml authors): the XML calls of Qwen take the
+required parameters in any order (in schema order above MAX_ORDERS orders), then the optional ones; a string
+parameter is free text.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import itertools
+import json
+from dataclasses import dataclass
+
+from ..engine.constrain import Constraint, check_grammar
+
+TAGS = {
+    "qwen": {"think": "<think>", "think_end": "</think>", "call": "<tool_call>", "call_end": "</tool_call>"},
+    "minicpm5": {"think": "<think>", "think_end": "</think>", "function": "<function", "function_end": "</function>",
+                 "param": "<param", "param_end": "</param>"},
+    "mistral": {"think": "[THINK]", "think_end": "[/THINK]", "calls": "[TOOL_CALLS]", "args": "[ARGS]"},
+    "inkling": {"message": "<|message_model|>", "thinking": "<|content_thinking|>", "text": "<|content_text|>",
+                "tool": "<|content_invoke_tool_json|>", "end": "<|end_message|>"},
+}
+"""The control tokens of each reply format (all must be single tokens of the tokenizer)."""
+
+MAX_ORDERS = 6
+"""Most orders of the required parameters of an XML call (3 parameters) that the grammar lists."""
+
+WS = 'WS: /[ \\t\\r\\n]+/'
+PARAM_CLOSE = "\n</parameter>\n"
+"""The end of a parameter of the Qwen XML calls (the line break before it ends the value)."""
+
+
+@dataclass(frozen=True)
+class ReplyFormat:
+    """The reply format of a model family: kind (a key of TAGS), the token id of each tag, and the end tokens."""
+
+    kind: str
+    ids: dict
+    eos: tuple[int, ...]
+
+    @staticmethod
+    def of(kind: str, tokenizer, eos) -> "ReplyFormat":
+        """The format of kind with the tag ids of a tokenizer (token_to_id; ValueError when a tag is not one
+        token)."""
+        ids = {}
+        for name, text in TAGS[kind].items():
+            t = tokenizer.token_to_id(text)
+            if t is None:
+                raise ValueError(f"the tokenizer has no token {text!r} for the {kind} reply format")
+            ids[name] = int(t)
+        return ReplyFormat(kind, ids, tuple(int(e) for e in eos))
+
+    def tag(self, name: str) -> str:
+        """The grammar item of a tag token."""
+        return f"<[{self.ids[name]}]>"
+
+    def free(self, *stops: str) -> str:
+        """The grammar item of any tokens but the named tags and the end tokens (reasoning text)."""
+        refused = sorted({self.ids[s] for s in stops} | set(self.eos))
+        return f"<[^{','.join(str(t) for t in refused)}]>*"
+
+
+def lit(text: str) -> str:
+    """A grammar string literal."""
+    return json.dumps(text, ensure_ascii=False)
+
+
+def schema_text(schema) -> str:
+    """A JSON schema as the body of %json."""
+    return json.dumps(schema if isinstance(schema, (dict, bool)) else {}, ensure_ascii=False)
+
+
+def tools_of(tools: list | None) -> list[tuple[str, dict]]:
+    """(name, parameters schema) of each function of an OpenAI tools list."""
+    out = []
+    for t in tools or []:
+        fn = t.get("function", t) if isinstance(t, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"]:
+            params = fn.get("parameters")
+            out.append((fn["name"], params if isinstance(params, dict) else {"type": "object"}))
+    return out
+
+
+def _types(schema) -> set[str]:
+    """The JSON types that a property schema allows ("string" for a schema that tells none)."""
+    from .mistral_parsing import schema_types
+
+    return schema_types(schema)
+
+
+def _with_defs(sub, root: dict):
+    """A property schema with the $defs and definitions of its root (its $ref point there)."""
+    if not isinstance(sub, dict):
+        return sub
+    extra = {k: root[k] for k in ("$defs", "definitions") if k in root and k not in sub}
+    return {**sub, **extra} if extra else sub
+
+
+class Builder:
+    """Collects the rules of one grammar."""
+
+    def __init__(self, fmt: ReplyFormat):
+        self.fmt = fmt
+        self.rules: list[str] = []
+        self.count = itertools.count()
+        self.texts: dict[str, list[str]] = {}
+        """The free-text string parameters of each function (XML calls of the Qwen format)."""
+
+    def rule(self, body: str, name: str = "r") -> str:
+        """A new rule of body; returns its name."""
+        n = f"{name}{next(self.count)}"
+        self.rules.append(f"{n}: {body}")
+        return n
+
+    def json(self, schema) -> str:
+        """A rule of one JSON value of schema."""
+        return self.rule(f"%json {schema_text(schema)}", "j")
+
+    def text(self, start: str) -> str:
+        """The grammar of start and the collected rules."""
+        return "\n".join([f"start: {start}", *self.rules, WS]) + "\n"
+
+    def string_value(self, schema, lead: str, close: str) -> str:
+        """A rule of the text of a string parameter of an XML call, close included: lead and one of its enum or const
+        strings, else any text up to the first close (lead included). The reply parser ends the value at the first
+        end tag (close without its line breaks), also where no line break comes before it: the text holds no other
+        end tag."""
+        values = fixed_strings(schema)
+        if values:
+            return self.rule(f"{lit(lead)} ({' | '.join(lit(v) for v in values)}) {lit(close)}", "e")
+        name = f"s{next(self.count)}"
+        tag = _regex(close.strip("\n"))
+        self.rules.append(f"{name}[lazy]: /(?s:.*){_regex(close)}/ & ~/(?s:.*){tag}(?s:.*){tag}(?s:.*)/")
+        return name
+
+
+def fixed_strings(schema) -> list[str]:
+    """The enum or const strings of a string parameter's schema (empty: the parameter is free text)."""
+    values = schema.get("enum") if isinstance(schema, dict) else None
+    if isinstance(schema, dict) and "const" in schema:
+        values = [schema["const"]]
+    if isinstance(values, list) and values and all(isinstance(v, str) for v in values):
+        return values
+    return []
+
+
+def _regex(text: str) -> str:
+    """text as a regular expression that matches it literally (inside /.../ of a grammar)."""
+    out = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch in "\\.+*?()|[]{}^$#&-~/":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _orders(items: list[str]) -> list[list[str]]:
+    """The orders in which the required parameters may come: all of them up to MAX_ORDERS, else the given one."""
+    perms = list(itertools.permutations(items)) if len(items) <= 3 else [tuple(items)]
+    return [list(p) for p in perms[:MAX_ORDERS]]
+
+
+def _xml_params(g: Builder, schema: dict, param) -> str:
+    """The parameters of an XML call: the required ones (in any order up to MAX_ORDERS orders), then any optional
+    ones. param(name, property schema) gives the rule of one parameter."""
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = [k for k in schema.get("required", []) if k in props] if isinstance(schema.get("required"), list) else []
+    rules = {k: param(k, _with_defs(v, schema)) for k, v in props.items()}
+    optional = [rules[k] for k in props if k not in required]
+    parts = []
+    if required:
+        parts.append("(" + " | ".join(" ".join(rules[k] for k in order) for order in _orders(required)) + ")")
+    if optional:
+        parts.append(f"({' | '.join(optional)})*")
+    return " ".join(parts) if parts else '""'
+
+
+def _qwen_call(g: Builder, name: str, schema: dict) -> str:
+    """One XML call of the Qwen format (seventy.api.parsing): <tool_call> <function=NAME> parameters </function>
+    </tool_call>."""
+    f = g.fmt
+
+    def param(key: str, sub) -> str:
+        head = lit(f"<parameter={key}>")
+        if "string" in _types(sub):
+            if not fixed_strings(sub) and key not in g.texts.setdefault(name, []):
+                g.texts[name].append(key)
+            return g.rule(f"{head} {g.string_value(sub, chr(10), PARAM_CLOSE)}", "p")
+        return g.rule(f"{head} \"\\n\" {g.json(sub)} \"\\n</parameter>\\n\"", "p")
+
+    body = _xml_params(g, schema, param)
+    return g.rule(f"{f.tag('call')} \"\\n\" {lit(f'<function={name}>')} \"\\n\" {body} \"</function>\" \"\\n\"? "
+                  f"{f.tag('call_end')}", "c")
+
+
+def _minicpm5_call(g: Builder, name: str, schema: dict) -> str:
+    """One call of the MiniCPM5 format (seventy.api.minicpm5_chat): <function name="NAME"><param name="ARG">VALUE
+    </param>...</function>; a string VALUE is a CDATA block or text without "<"."""
+    f = g.fmt
+
+    def param(key: str, sub) -> str:
+        head = f"{f.tag('param')} {lit(f' name={json.dumps(key)}>')}"
+        if "string" in _types(sub):
+            values = sub.get("enum") if isinstance(sub, dict) else None
+            if isinstance(values, list) and values and all(isinstance(v, str) and "<" not in v for v in values):
+                value = "(" + " | ".join(lit(v) for v in values) + ")"
+            else:
+                cdata = f"c{next(g.count)}"
+                g.rules.append(f"{cdata}[lazy]: /<!\\[CDATA\\[(?s:.*)\\]\\]>/")
+                value = f"({cdata} | /[^<]*/)"
+            return g.rule(f"{head} {value} {f.tag('param_end')}", "p")
+        return g.rule(f"{head} {g.json(sub)} {f.tag('param_end')}", "p")
+
+    body = _xml_params(g, schema, param)
+    return g.rule(f"{f.tag('function')} {lit(f' name={json.dumps(name)}>')} {body} WS? {f.tag('function_end')}",
+                  "c")
+
+
+def _mistral_call(g: Builder, name: str, schema: dict) -> str:
+    """One call of the Mistral format (seventy.api.mistral_parsing): [TOOL_CALLS]NAME[ARGS]{arguments}."""
+    f = g.fmt
+    return g.rule(f"{f.tag('calls')} {lit(name)} {f.tag('args')} {g.json(schema)}", "c")
+
+
+def _inkling_body(g: Builder, name: str, schema: dict) -> str:
+    """The tool message body of Inkling 2 after <|content_invoke_tool_json|>: {"name": NAME, "args": {...}} and
+    <|end_message|> (seventy.api.inkling2_chat)."""
+    f = g.fmt
+    return g.rule(f"\"{{\" WS? \"\\\"name\\\"\" WS? \":\" WS? {lit(json.dumps(name))} WS? \",\" WS? \"\\\"args\\\"\" "
+                  f"WS? \":\" WS? {g.json(schema)} WS? \"}}\" {f.tag('end')}", "b")
+
+
+def _calls(g: Builder, tools: list[tuple[str, dict]], single: bool, lazy: bool) -> str:
+    """The grammar item of the tool calls: one or more (one when single). lazy: the first call starts at its trigger
+    token (Inkling: the tool message's kind token; the header before it was free text)."""
+    f = g.fmt
+    if f.kind == "inkling":
+        bodies = g.rule(" | ".join(_inkling_body(g, n, s) for n, s in tools), "a")
+        names = " | ".join(lit(n) for n, _ in tools)
+        call = g.rule(f"{f.tag('message')} ({names})? {f.tag('tool')} {bodies}", "c")
+        first = g.rule(f"{f.tag('tool')} {bodies}", "c") if lazy else call
+        return first if single else f"{first} {call}*"
+    make = {"qwen": _qwen_call, "minicpm5": _minicpm5_call, "mistral": _mistral_call}[f.kind]
+    call = g.rule(" | ".join(make(g, n, s) for n, s in tools), "t")
+    if single:
+        return call
+    gap = "" if f.kind == "mistral" else "WS? "
+    return f"{call} ({gap}{call})*"
+
+
+def _content_json(g: Builder, schema) -> str:
+    """The grammar item of content that is one JSON value of schema."""
+    f = g.fmt
+    if f.kind == "inkling":
+        return f"{f.tag('message')} {f.tag('text')} WS? {g.json(schema)} WS? {f.tag('end')}"
+    return f"WS? {g.json(schema)}"
+
+
+def _reasoning(g: Builder, thinking: bool, calls_only: bool) -> str:
+    """The grammar item of the reasoning before the content or the calls. thinking: the prompt ends inside the
+    reasoning (Qwen, MiniCPM5). Mistral may open it with [THINK] and end it with [/THINK] (or with [TOOL_CALLS] when
+    the reply is calls); Inkling writes it as thinking messages."""
+    f = g.fmt
+    if f.kind == "inkling":
+        text = g.rule(f.free("end"), "f")
+        return g.rule(f"{f.tag('message')} {f.tag('thinking')} {text} {f.tag('end')}", "h") + "*"
+    open_tag, close_tag = f.tag("think"), f.tag("think_end")
+    if f.kind == "mistral":
+        text = g.rule(f.free("think_end", "calls"), "f")
+        close = f"{close_tag}?" if calls_only else close_tag
+        return g.rule(f"{open_tag} {text} {close}", "h") + "?"
+    text = g.rule(f.free("think_end"), "f")
+    if thinking:
+        return f"{text} {close_tag}"
+    return g.rule(f"{open_tag} {text} {close_tag}", "h") + "?"
+
+
+def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_schema, tools: list | None,
+               thinking: bool, lazy: bool = True) -> Constraint | None:
+    """The Constraint of a chat request (module docstring), or None when the reply is free. forced: tool_choice
+    "required" or a named function (tools: the offered tools); single: parallel_tool_calls false; json_schema: the
+    schema of response_format (None: no JSON format); thinking: the prompt ends inside the reasoning; lazy: build the
+    grammar of tool calls for tool_choice "auto" (False: leave such replies free). ValueError when the grammar
+    cannot be used."""
+    if fmt is None:
+        return None
+    funcs = tools_of(tools)
+    if not (forced and funcs) and json_schema is None and not (lazy and funcs):
+        return None
+    g = Builder(fmt)
+    if forced and funcs:
+        start = f"{_reasoning(g, thinking, True)} WS? {_calls(g, funcs, single, False)}"
+        out = Constraint(g.text(start))
+    elif json_schema is not None:
+        body = _content_json(g, json_schema)
+        if funcs:
+            body = f"({body} | WS? {_calls(g, funcs, single, False)})"
+        out = Constraint(g.text(f"{_reasoning(g, thinking, False)} {body}"))
+    else:
+        trigger = {"qwen": "call", "minicpm5": "function", "mistral": "calls", "inkling": "tool"}[fmt.kind]
+        after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()
+        out = Constraint(g.text(_calls(g, funcs, single, True)), triggers=(fmt.ids[trigger],), after=after)
+    texts = tuple((name, tuple(params)) for name, params in g.texts.items() if params)
+    if texts and fmt.kind == "qwen":
+        out = dataclasses.replace(out, texts=(fmt.ids["call"], fmt.ids["call_end"], texts))
+    check_grammar(out.grammar)
+    return out

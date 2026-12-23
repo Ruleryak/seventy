@@ -324,17 +324,43 @@ report). The model then writes its answer or tool call. Only chat requests with 
 thinking that repeats one sentence without end; set it above the longest thinking that your work needs (with
 Qwen4-35B-A3B in agent work, 16384 is a safe start).
 
-Tool and format fields (OpenAI API): seventy has no constrained decoding, so the server checks the reply.
+Tool and format fields (OpenAI API): the engine enforces them while it samples (constrained decoding with a grammar
+of the reply, as vLLM and llama.cpp do), so the reply has the format.
 
+- `response_format`: `text`, `json_object` (the content is a JSON object or array) or `json_schema` (the content is
+  JSON that matches the schema). The reasoning comes first, as usual.
 - `tool_choice`: `none`, `auto` (the default), `required`, or `{"type": "function", "function": {"name": ...}}` (the
-  prompt then offers only that function). A reply without the required call gets an error (HTTP 500, or an error
-  event in a stream).
-- `parallel_tool_calls: false`: the reply stops after its first call.
-- `response_format`: `text`, `json_object` (a JSON object or array) or `json_schema`. A reply that does not match gets
-  an error. A schema keyword that the check cannot apply (for example `if`, `patternProperties`, a remote `$ref`) gets
-  HTTP 400.
-- With a required call or a JSON format, a stream holds the content back until the reply ends (the reasoning streams
-  as usual). A reply cut at `max_tokens` (finish reason `length`) is returned without the check.
+  prompt then offers only that function). With `required` or a named function the reply is one or more tool calls
+  (one with `parallel_tool_calls: false`), with arguments that match the tool's `parameters` schema.
+- `auto` with tools: the reply is free until the model starts a tool call (after its reasoning); from there the call
+  follows the format of the model and the tool's schema. This applies also without a `response_format`.
+- `parallel_tool_calls: false`: the reply has at most one call.
+- The server also checks the finished reply (the last guard): a reply that does not match gets an error (HTTP 500,
+  or an error event in a stream). A reply cut at `max_tokens` (finish reason `length`) is returned without the check.
+- A schema keyword that the check or the grammar cannot apply (for example `if`, `patternProperties`, a remote
+  `$ref`) gets HTTP 400.
+
+Limits:
+
+- `min_tokens` and `ignore_eos` with `response_format`, `required` or a named function get HTTP 400 (a complete reply
+  allows only its end token). With tool_choice `auto`, they turn the grammar of the calls off.
+- The XML tool calls of Qwen and MiniCPM5 hold string arguments as plain text: the grammar enforces their `enum` and
+  `const`, not other string keywords (`pattern`, `maxLength`). JSON arguments (Mistral, Inkling) follow the whole
+  schema.
+- The first constrained request after the start builds the tokenizer of the grammars on a worker thread: about 2
+  seconds and 200 MB of host memory for a vocabulary of 248,000 tokens. Each request then compiles its grammar on a
+  worker thread (a few milliseconds).
+- Host time per token of a constrained reply: about 10 µs in the reasoning and 25 to 30 µs in JSON or a call
+  (median, one CPU thread, 248,000 tokens); a verify step of 8 rows up to 8 times that. The constrained requests of a
+  step compute their masks at the same time. In the free text of an XML string argument of the Qwen format,
+  llguidance takes about 3 ms for most rows; the engine keeps the masks of the argument's text states and computes
+  each state once per argument (a 10-line code argument: 24 µs per 8-row verify step, median).
+  With a drafter, the host computes the masks of a step while the GPUs run its forward pass, so they add step time
+  only when they take longer than it (Qwen3.8-27B + DFlash2 on 2 GPUs: a 392-token tool call takes 1.44 s with the
+  call grammar and 1.43 to 1.44 s without). Requests without these fields take no grammar work.
+- The models of the four families have a reply format (Qwen, Mistral 5 Nano, Inkling 2, MiniCPM5). A tokenizer without
+  the tag tokens of its format gets the check of the finished reply only (the server says so at the start), and then
+  a stream holds the content back until the reply ends.
 
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in

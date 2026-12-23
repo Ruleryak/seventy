@@ -84,20 +84,28 @@ def nccl_environment() -> None:
 
 
 class SharedPage:
-    """4096 bytes of host memory that all ranks map: a file in /dev/shm (else the temporary directory), removed
-    once every rank has mapped it."""
+    """Host memory that all ranks map (4096 bytes, or size rounded up to whole pages): a file in /dev/shm (else the
+    temporary directory), removed once every rank has mapped it. Every rank must make it at the same time (store
+    rendezvous under key). The file's pages are allocated at once (posix_fallocate): a full /dev/shm gives an
+    OSError here, not a bus error at the first write."""
 
-    def __init__(self, store, key: str, rank: int, world: int):
+    def __init__(self, store, key: str, rank: int, world: int, size: int = mmap.PAGESIZE, prefix: str = "seventy-ar-"):
+        self.size = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE
         if rank == 0:
             folder = "/dev/shm" if os.access("/dev/shm", os.W_OK) else tempfile.gettempdir()
-            fd, path = tempfile.mkstemp(prefix="seventy-ar-", dir=folder)
-            os.ftruncate(fd, mmap.PAGESIZE)
+            fd, path = tempfile.mkstemp(prefix=prefix, dir=folder)
+            try:
+                os.posix_fallocate(fd, 0, self.size)
+            except OSError:
+                os.close(fd)
+                os.unlink(path)
+                raise
             store.set(f"{key}/page", path)
         else:
             path = store.get(f"{key}/page").decode()
             fd = os.open(path, os.O_RDWR)
         try:
-            self.map = mmap.mmap(fd, mmap.PAGESIZE)
+            self.map = mmap.mmap(fd, self.size)
         finally:
             os.close(fd)
         self._view = ctypes.c_char.from_buffer(self.map)

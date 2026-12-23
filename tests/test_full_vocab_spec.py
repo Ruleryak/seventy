@@ -326,3 +326,19 @@ def test_kernel_steps_match_the_pytorch_steps(size, monkeypatch):
     assert torch.equal(got[0][~wide], _step_inputs(case)[3][~wide])
     assert (got[0] == ref[0]).float().mean() >= 0.98
     assert (got[1] == ref[1]).all(-1).float().mean() >= 0.95
+
+
+@pytest.mark.gpu
+def test_a_rank_without_weight_never_owns_the_token(monkeypatch):
+    """Two vocabulary shards, the second without weight (every logit -inf, as a grammar mask leaves it), and
+    u_residual = 1 (the bound of the uniform numbers): the CDF point is the whole sum, and the token comes from the
+    first shard, the last one with weight."""
+    logits, drafts, q, cand, temp, min_p, u_accept, u_residual = _case(13, b=32, v=70000, c=16)
+    logits[:, :, 35000:] = float("-inf")
+    case = tuple(t.cuda() for t in (logits, drafts, q, cand, temp, min_p, u_accept, torch.ones_like(u_residual)))
+    n, new = _sharded_step(case, 2, True, monkeypatch)
+    wide = (_step_inputs(case)[2] > 0).cpu()
+    n, new = n.cpu(), new.cpu()
+    for i in torch.nonzero(wide)[:, 0].tolist():
+        kept = new[i, : int(n[i]) + 1]
+        assert bool((kept < 35000).all()), (i, kept)
