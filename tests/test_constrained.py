@@ -283,6 +283,79 @@ def test_a_string_argument_ends_at_its_first_end_tag(setup):
         assert not takes(value), value
 
 
+def test_text_values_follow_the_free_text_values_of_xml_calls(setup):
+    """TextValues: a free-text string parameter of the called function is a TEXT value (numbered, with its automaton
+    state); other parameters (JSON, enum strings) are PARAM values; a special token other than the call tag (the
+    call end tag, the end of the reasoning) leaves the call."""
+    cons = constraint(setup.fmt, forced=True, single=False, json_schema=None, tools=TOOLS, thinking=False)
+    call, end = setup.fmt.ids["call"], setup.fmt.ids["call_end"]
+    assert cons.texts == (call, end, (("search", ("q",)),))
+    values = constrain.TextValues(cons.texts, setup.grammars.token_bytes)
+    ids = lambda t: setup.tok.encode(t).ids
+    state = values.start
+
+    def feed(tokens):
+        nonlocal state
+        for t in tokens:
+            state = values.feed(state, t)
+        return state
+
+    assert feed(ids("<parameter=q>\nx\n")) == values.start
+    feed([call] + ids("\n<function=get_weather>\n<parameter=days>\n"))
+    assert state[0] == constrain.PARAM and values.key(state) is None
+    feed(ids("3\n</parameter>\n<parameter=city>\nLyon\n</parameter>\n</function>\n") + [end, call])
+    assert state[0] == constrain.CALL
+    feed(ids("\n<function=search>\n<parameter=q>"))
+    assert values.key(state) == (1, 0, 0, b"")
+    assert values.key(feed(ids("\n"))) == (1, 1, 0, b"")
+    assert values.key(feed(ids("a <b>\n"))) == (1, 1, 0, b"")
+    assert values.key(feed(ids("</param"))) == (1, 8, 7, b"")
+    assert values.key(feed(ids("x\u00e9"[:1]) + ids("\u00e9")[:1])) == (1, 0, 0, "\u00e9".encode()[:1])
+    assert values.key(feed(ids("\u00e9")[1:])) == (1, 0, 0, b"")
+    feed(ids("\n</parameter>\n"))
+    assert state[0] == constrain.CALL and state[5] == 1
+    feed([setup.fmt.ids["think_end"]])
+    assert state[0] == constrain.OUT
+
+
+def test_free_text_values_take_their_masks_from_the_cache(setup, monkeypatch):
+    """In a free-text value the masks repeat by TextValues key: the request's cache gives them, llguidance computes
+    each key once per value (it took 4 to 10 ms for most of them on a 248,000-token vocabulary). The rows and masks
+    stay those of serial_masks (no cache) for drafts in the value, refused drafts, drafts across the end of the value
+    and into the next value."""
+    counter = CountingExecutor(setup.grammars.executor)
+    monkeypatch.setattr(setup.grammars, "executor", counter)
+    cons = constraint(setup.fmt, forced=True, single=False, json_schema=None, tools=TOOLS[1:], thinking=False)
+    call, end = setup.fmt.ids["call"], setup.fmt.ids["call_end"]
+    ids = lambda t: setup.tok.encode(t).ids
+    text = "line one\n  x < y </b>\nline one\n\n  x < y </b>\nlast line\n"
+    one = [call] + ids(f"\n<function=search>\n<parameter=q>\n{text * 3}\n</parameter>\n</function>\n") + [end]
+    path = one + one
+    rng = np.random.default_rng(5)
+    work = {}
+    for cached in (False, True):
+        c = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos,
+                                  setup.grammars.token_bytes if cached else None)
+        ref = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+        counter.calls.clear()
+        for p in range(len(path)):
+            d = path[p : p + 5]
+            bad = list(d)
+            if bad:
+                bad[int(rng.integers(len(bad)))] = int(rng.integers(WIDTH))
+            for drafts in (d, bad, []):
+                out = np.full((len(drafts) + 1, setup.grammars.words), 7, dtype=np.int32)
+                got = setup.grammars.fill([(c, drafts, 0)], out)[0]
+                want = np.zeros_like(out)
+                assert got == serial_masks(ref, drafts, want), (cached, p, drafts)
+                assert all(np.array_equal(out[j], want[j]) for j in range(len(got)) if got[j]), (cached, p)
+            c.advance([path[p]])
+            ref.advance([path[p]])
+            assert c.failed is None and ref.failed is None
+        work[cached] = sum(rows for _, rows in counter.calls)
+    assert work[True] * 2 < work[False], work
+
+
 def test_tool_calls_of_auto_take_a_mask_only_after_the_trigger(setup):
     """tool_choice auto: no mask before the end of the reasoning and the call tag (the matcher is not even asked),
     the call grammar after it."""
@@ -343,7 +416,8 @@ def serial_masks(c, drafts, out):
 
 
 class CountingExecutor:
-    """An llguidance executor that records the matchers of each call (and passes the call on)."""
+    """An llguidance executor that records each call (and passes it on): ("plain", matchers) or ("drafts", the rows
+    that its matchers may give: drafts + 1 each)."""
 
     def __init__(self, executor):
         self.executor, self.calls = executor, []
@@ -353,7 +427,7 @@ class CountingExecutor:
         return self.executor.unsafe_compute_mask_ptr(jobs, *args)
 
     def unsafe_compute_mask_ptr_with_draft_token(self, jobs, *args):
-        self.calls.append(("drafts", len(jobs)))
+        self.calls.append(("drafts", sum(len(d) + 1 for _, _, d in jobs)))
         return self.executor.unsafe_compute_mask_ptr_with_draft_token(jobs, *args)
 
 
@@ -467,8 +541,9 @@ def test_a_step_computes_the_masks_of_its_requests_together(setup, monkeypatch):
         for j, on in enumerate(rows):
             if on:
                 want[i * 4 + j] = want[i * 4 + j].masked_fill(~keep[j], float("-inf"))
+    computed = sum(len(r.draft) - r.grammar.plan(r.draft)[0] + 1 for r in reqs)
     eng._masks(logits, [i * 4 for i in range(len(reqs))], reqs, [r.draft for r in reqs])
-    assert counter.calls == [("drafts", len(reqs))] and torch.equal(logits, want)
+    assert counter.calls == [("drafts", computed)] and torch.equal(logits, want)
     counter.calls.clear()
     eng._sample([Work(r, r.length - 1, 1, "last") for r in reqs], model.logits(len(reqs)), {})
     assert counter.calls == [("plain", len(reqs) - 1)]
@@ -479,7 +554,7 @@ def test_a_step_computes_the_masks_of_its_requests_together(setup, monkeypatch):
     reqs, refs = requests()
     work = [Work(r, r.length - 1, 4, "all", [r.last_token] + r.draft) for r in reqs]
     rows, verify = eng._spec_rows(work)
-    assert verify != PLAIN and counter.calls == [("drafts", len(reqs))]
+    assert verify != PLAIN and counter.calls == [("drafts", computed)]
     for row, r, ref in zip(rows, reqs, refs):
         bits = np.zeros((4, setup.grammars.words), np.int32)
         has = serial_masks(ref, r.draft, bits)
@@ -529,9 +604,11 @@ def test_the_constraint_travels_as_a_dict():
     """The API process sends the sampling parameters as a dict (dataclasses.asdict)."""
     from dataclasses import asdict
 
-    p = SamplingParams(constraint=constrain.Constraint("start: \"a\"\n", (3,), (4,)))
+    p = SamplingParams(constraint=constrain.Constraint("start: \"a\"\n", (3,), (4,), (5, 6, (("f", ("a", "b")),))))
     q = SamplingParams(**asdict(p))
     assert q.constraint == p.constraint and isinstance(q.constraint, constrain.Constraint)
+    r = SamplingParams(**json.loads(json.dumps(asdict(p))))
+    assert r.constraint == p.constraint
 
 
 def test_graph_masks_follow_the_kernel_reference():

@@ -21,6 +21,7 @@ parameter is free text.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import json
 from dataclasses import dataclass
@@ -118,6 +119,8 @@ class Builder:
         self.fmt = fmt
         self.rules: list[str] = []
         self.count = itertools.count()
+        self.texts: dict[str, list[str]] = {}
+        """The free-text string parameters of each function (XML calls of the Qwen format)."""
 
     def rule(self, body: str, name: str = "r") -> str:
         """A new rule of body; returns its name."""
@@ -138,15 +141,23 @@ class Builder:
         strings, else any text up to the first close (lead included). The reply parser ends the value at the first
         end tag (close without its line breaks), also where no line break comes before it: the text holds no other
         end tag."""
-        values = schema.get("enum") if isinstance(schema, dict) else None
-        if isinstance(schema, dict) and "const" in schema:
-            values = [schema["const"]]
-        if isinstance(values, list) and values and all(isinstance(v, str) for v in values):
+        values = fixed_strings(schema)
+        if values:
             return self.rule(f"{lit(lead)} ({' | '.join(lit(v) for v in values)}) {lit(close)}", "e")
         name = f"s{next(self.count)}"
         tag = _regex(close.strip("\n"))
         self.rules.append(f"{name}[lazy]: /(?s:.*){_regex(close)}/ & ~/(?s:.*){tag}(?s:.*){tag}(?s:.*)/")
         return name
+
+
+def fixed_strings(schema) -> list[str]:
+    """The enum or const strings of a string parameter's schema (empty: the parameter is free text)."""
+    values = schema.get("enum") if isinstance(schema, dict) else None
+    if isinstance(schema, dict) and "const" in schema:
+        values = [schema["const"]]
+    if isinstance(values, list) and values and all(isinstance(v, str) for v in values):
+        return values
+    return []
 
 
 def _regex(text: str) -> str:
@@ -191,6 +202,8 @@ def _qwen_call(g: Builder, name: str, schema: dict) -> str:
     def param(key: str, sub) -> str:
         head = lit(f"<parameter={key}>")
         if "string" in _types(sub):
+            if not fixed_strings(sub) and key not in g.texts.setdefault(name, []):
+                g.texts[name].append(key)
             return g.rule(f"{head} {g.string_value(sub, chr(10), PARAM_CLOSE)}", "p")
         return g.rule(f"{head} \"\\n\" {g.json(sub)} \"\\n</parameter>\\n\"", "p")
 
@@ -306,5 +319,8 @@ def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_sche
         trigger = {"qwen": "call", "minicpm5": "function", "mistral": "calls", "inkling": "tool"}[fmt.kind]
         after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()
         out = Constraint(g.text(_calls(g, funcs, single, True)), triggers=(fmt.ids[trigger],), after=after)
+    texts = tuple((name, tuple(params)) for name, params in g.texts.items() if params)
+    if texts and fmt.kind == "qwen":
+        out = dataclasses.replace(out, texts=(fmt.ids["call"], fmt.ids["call_end"], texts))
     check_grammar(out.grammar)
     return out

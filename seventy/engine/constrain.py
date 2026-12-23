@@ -39,11 +39,14 @@ GRAMMAR, FREE, WAIT = "grammar", "free", "wait"
 class Constraint:
     """The grammar of a request's reply (module docstring). grammar: llguidance Lark text. triggers: token ids that
     start the grammar (the grammar takes the trigger as its first token); empty: the grammar starts with the reply.
-    after: token ids after which the triggers count (empty: from the start of the reply)."""
+    after: token ids after which the triggers count (empty: from the start of the reply). texts: the free-text
+    string parameters of XML calls (Qwen format) for the mask cache of TextValues: (call tag id, call end tag id,
+    ((function name, (parameter names, ...)), ...)); empty: none."""
 
     grammar: str
     triggers: tuple[int, ...] = ()
     after: tuple[int, ...] = ()
+    texts: tuple = ()
 
     @staticmethod
     def of(value) -> "Constraint | None":
@@ -52,8 +55,12 @@ class Constraint:
         if value is None or isinstance(value, Constraint):
             return value
         if isinstance(value, dict):
+            texts = value.get("texts") or ()
+            if texts:
+                call, end, funcs = texts
+                texts = (int(call), int(end), tuple((str(f), tuple(str(p) for p in ps)) for f, ps in funcs))
             return Constraint(str(value["grammar"]), tuple(value.get("triggers") or ()),
-                              tuple(value.get("after") or ()))
+                              tuple(value.get("after") or ()), texts)
         raise ValueError(f"a constraint must be a Constraint or a dict, not {type(value).__name__}")
 
 
@@ -135,6 +142,109 @@ def allowed(bits: np.ndarray, token: int) -> bool:
     return bool((int(bits[token >> 5]) >> (token & 31)) & 1)
 
 
+VALUE_CLOSE = b"\n</parameter>\n"
+"""The end of a parameter value of the Qwen XML calls (seventy.api.grammars.PARAM_CLOSE)."""
+VALUE_TAG = b"</parameter>"
+"""The end tag that a free-text value may not hold (seventy.api.grammars.Builder.string_value)."""
+OUT, CALL, TEXT, PARAM = range(4)
+
+
+def _kmp(pattern: bytes) -> list[list[int]]:
+    """The transitions of the string-matching automaton of pattern: [state][byte] -> the length of the longest
+    suffix of the text that is a prefix of pattern (state len(pattern): matched)."""
+    fail = [0] * (len(pattern) + 1)
+    for i in range(1, len(pattern)):
+        k = fail[i]
+        while k and pattern[i] != pattern[k]:
+            k = fail[k]
+        fail[i + 1] = k + 1 if pattern[i] == pattern[k] else 0
+    table = []
+    for state in range(len(pattern) + 1):
+        row = []
+        for byte in range(256):
+            k = state if state < len(pattern) else fail[state]
+            while k and pattern[k] != byte:
+                k = fail[k]
+            row.append(k + 1 if pattern[k] == byte else 0)
+        table.append(row)
+    return table
+
+
+_CLOSE_STEPS, _TAG_STEPS = _kmp(VALUE_CLOSE), _kmp(VALUE_TAG)
+
+
+def _utf8_length(lead: int) -> int:
+    """The bytes of a UTF-8 character with this lead byte (0xC0 and above)."""
+    return 2 if lead < 0xE0 else (3 if lead < 0xF0 else 4)
+
+
+class TextValues:
+    """Where a reply is in the free-text string values of its XML calls (Qwen format), from the bytes of its tokens.
+    Inside such a value the grammar (seventy.api.grammars.Builder.string_value) is one lexeme, any text without the
+    end tag up to the first VALUE_CLOSE; the parser does not move until the lexeme ends. So the llguidance mask of a
+    row in the value is a function of the lexeme's automaton state: (c, t, pend), the longest suffix of the value's
+    bytes that is a prefix of VALUE_CLOSE and of VALUE_TAG, and the bytes of an incomplete UTF-8 character at its end
+    (the text is UTF-8: a lead byte allows only continuation bytes). The key (value number, c, t, pend) names the mask; the rows of one
+    value come back to a few keys (a line break, the token after it), and llguidance takes 4 to 10 ms for each of them
+    (a walk of the vocabulary trie that it does not keep). The masks of a value then come from Constrained's cache.
+
+    A state is a tuple (mode, function, line, c, t, value, pend): mode OUT (no call), CALL (the structure of a call), TEXT
+    (a free-text value: its lexeme starts right after the parameter head "<parameter=NAME>", the line break after the
+    head included), PARAM (another parameter value: JSON or enum strings, which hold no VALUE_CLOSE); line: the bytes
+    of the call's current line up to the ">" of a head. texts: Constraint.texts; token_bytes(token): its bytes
+    (special tokens: None)."""
+
+    def __init__(self, texts: tuple, token_bytes):
+        self.call, self.end, funcs = texts
+        self.free = {name.encode(): {p.encode() for p in params} for name, params in funcs}
+        self.token_bytes = token_bytes
+        self.start = (OUT, b"", b"", 0, 0, 0, b"")
+
+    def feed(self, state: tuple, token: int) -> tuple:
+        """The state after one token. The call tag starts a call; any other special token (the call end tag, the
+        reasoning's end tag) ends it."""
+        mode, func, line, c, t, value, pend = state
+        if token == self.call:
+            return CALL, b"", b"", 0, 0, value, b""
+        if mode == OUT:
+            return state
+        data = self.token_bytes(token)
+        if data is None:
+            return OUT, b"", b"", 0, 0, value, b""
+        for byte in data:
+            if mode == TEXT:
+                c, t = _CLOSE_STEPS[c][byte], _TAG_STEPS[t][byte]
+                if pend:
+                    pend = b"" if len(pend) + 1 == _utf8_length(pend[0]) else pend + bytes((byte,))
+                elif byte >= 0xC0:
+                    pend = bytes((byte,))
+                if c == len(VALUE_CLOSE):
+                    mode, line, c, t = CALL, b"", 0, 0
+            elif mode == PARAM:
+                c = _CLOSE_STEPS[c][byte]
+                if c == len(VALUE_CLOSE):
+                    mode, line, c = CALL, b"", 0
+            elif byte == 10:
+                line = b""
+            else:
+                line = line + bytes((byte,)) if len(line) < 1024 else line
+                if byte != 62:
+                    continue
+                if line.startswith(b"<function="):
+                    func = line[10:-1]
+                elif line.startswith(b"<parameter="):
+                    if line[11:-1] in self.free.get(func, ()):
+                        mode, value, c, t, pend = TEXT, value + 1, 0, 0, b""
+                    else:
+                        mode, c = PARAM, 0
+        return mode, func, line, c, t, value, pend
+
+    @staticmethod
+    def key(state: tuple) -> tuple | None:
+        """The key of the mask of a row in this state (inside a free-text value), else None."""
+        return (state[5], state[3], state[4], state[6]) if state[0] == TEXT else None
+
+
 def default_mask_threads() -> int:
     """The threads of the masks of a step: half the CPUs, 1 to 16 (the engine's other threads and processes keep
     the rest)."""
@@ -166,6 +276,7 @@ class Grammars:
         self.width = width
         self.words = (width + 31) // 32
         self.eos = tuple(eos)
+        self._bytes: dict[int, bytes | None] = {}
         self.executor_threads = mask_threads or default_mask_threads()
         self.executor = _llguidance().LLExecutor(self.executor_threads)
         self.stage = MaskStage(self.words)
@@ -180,18 +291,42 @@ class Grammars:
         """The masks of a step's requests at the same time (seventy.engine.constrain.fill on this executor)."""
         return fill(self.executor, jobs, out)
 
+    def token_bytes(self, token: int) -> bytes | None:
+        """The bytes of a token (None: a special token), from the matchers' tokenizer (waits for it)."""
+        data = self._bytes.get(token, False)
+        if data is False:
+            tok = self.vocab.result().tok
+            data = self._bytes[token] = None if tok.is_special_token(token) else tok.decode_bytes([token])
+        return data
+
 
 class Constrained:
     """The matcher of one request and where its reply is: in the grammar (GRAMMAR), before a trigger (FREE), or
     before the end of the reasoning that the triggers wait for (WAIT). matcher: the llguidance matcher, or a future of
-    it (Grammars.compile); eos: the end tokens of the model (those of the Vocabulary)."""
+    it (Grammars.compile); eos: the end tokens of the model (those of the Vocabulary); token_bytes: the bytes of a
+    token (Grammars.token_bytes; None: no mask cache of free-text values). With Constraint.texts, `text` follows the
+    free-text values of the reply (TextValues) and `cache` holds the masks of the current value by key."""
 
-    def __init__(self, constraint: Constraint, matcher, eos: tuple[int, ...]):
+    def __init__(self, constraint: Constraint, matcher, eos: tuple[int, ...], token_bytes=None):
         self.constraint = constraint
         self._m = matcher
         self.eos = frozenset(int(t) for t in eos)
         self.state = GRAMMAR if not constraint.triggers else (WAIT if constraint.after else FREE)
         self.failed: str | None = None
+        self.values = TextValues(constraint.texts, token_bytes) if constraint.texts and token_bytes else None
+        self.text = self.values.start if self.values is not None else None
+        self.cache: dict = {}
+
+    def keys(self, drafts: list[int]) -> list:
+        """The mask key of each row of a step with these drafts (TextValues.key; None: outside a free-text value)."""
+        if self.values is None:
+            return [None] * (len(drafts) + 1)
+        state = self.text
+        keys = [TextValues.key(state)]
+        for t in drafts:
+            state = self.values.feed(state, int(t))
+            keys.append(TextValues.key(state))
+        return keys
 
     @property
     def m(self):
@@ -258,7 +393,13 @@ class Constrained:
 
     def advance(self, tokens: list[int]) -> None:
         """Take the tokens that the reply kept. A token that the grammar refuses (it cannot come from a masked row)
-        stops the masks of the request; the reply check of the API reports the reply then."""
+        stops the masks of the request; the reply check of the API reports the reply then. The cache keeps the masks
+        of the current free-text value and of later ones (drafts may have reached them)."""
+        if self.values is not None:
+            for t in tokens:
+                self.text = self.values.feed(self.text, int(t))
+            if self.cache:
+                self.cache = {k: v for k, v in self.cache.items() if k[0] >= self.text[5]}
         if self.failed is not None:
             return
         for t in tokens:
@@ -303,25 +444,54 @@ def fill(executor, jobs: list, out: np.ndarray) -> list[list[bool]]:
         if where is None or c.m is None:
             continue
         at, keep = where
+        keys = c.keys(drafts)
+        taken = 0
+        if at == 0 and c.cache:
+            at = _cached_rows(c, drafts, keys, out, first, rows)
+            if at is None:
+                continue
+            if at and not c.m.consume_tokens(drafts[:at]):
+                c._fail(f"the matcher refused drafts that its cached masks allow: {c.m.get_error()}")
+                rows[:] = [False] * len(rows)
+                continue
+            keep = taken = at
         if at < len(drafts):
             drafted.append((c.m, first + at, drafts[at:]))
         else:
             plain.append((c.m, first + at))
-        work.append((c, drafts, first, at, keep, rows))
+        work.append((c, drafts, first, at, keep, rows, keys, taken))
     size = out.shape[1] * 4
     if plain:
         executor.unsafe_compute_mask_ptr(plain, out.ctypes.data, size, out.shape[0])
     if drafted:
         executor.unsafe_compute_mask_ptr_with_draft_token(drafted, out.ctypes.data, size, out.shape[0])
-    for c, drafts, first, at, keep, rows in work:
-        if c.m.is_error():
+    for c, drafts, first, at, keep, rows, keys, taken in work:
+        if c.m.is_error() or (taken and not c.m.rollback(taken)):
             c._fail(f"the matcher failed on the drafts: {c.m.get_error()}")
+            rows[:] = [False] * len(rows)
             continue
         for j in range(at, len(drafts) + 1):
             rows[j] = j >= keep
+            if rows[j] and keys[j] is not None and keys[j] not in c.cache:
+                c.cache[keys[j]] = out[first + j].copy()
             if j == len(drafts) or drafts[j] in c.eos or not allowed(out[first + j], drafts[j]):
                 break
     return result
+
+
+def _cached_rows(c: "Constrained", drafts: list[int], keys: list, out: np.ndarray, first: int, rows: list[bool]):
+    """The leading rows of a step whose masks are in the request's cache (free-text values: TextValues): copies them
+    and marks them. Returns the first row that the matcher must give (after the drafts before it), or None when no
+    row is left (all rows cached, or a cached row refuses its draft or the draft is an end token)."""
+    for j, key in enumerate(keys):
+        mask = c.cache.get(key) if key is not None else None
+        if mask is None:
+            return j
+        out[first + j] = mask
+        rows[j] = True
+        if j == len(drafts) or drafts[j] in c.eos or not allowed(mask, drafts[j]):
+            return None
+    return None
 
 
 class MaskStage:
