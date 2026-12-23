@@ -1046,6 +1046,36 @@ void moe_mma_launch(void *out, const half *xh, int row_div, const uint4 *wp, con
 }  // namespace
 }  // namespace seventy
 
+/*
+ * seventy_nvfp4_gemm in the row-invariant mode: nvfp4_gemm_wk with 8 warps (8 contiguous ranges of k, added in warp
+ * order) for every batch of up to 64 rows and every k. The m-tiles of 8 rows do not share sums, so a row gets the
+ * same bits in a call of any number of rows (the default launches take other warps, k-groups or kernels by batch).
+ */
+SEVENTY_API int seventy_nvfp4_gemm_rows(void *out, const void *x, const void *wpk, const void *wsc, const float *alpha,
+                                        int m, int n, int n_padded, int k, cudaStream_t stream) {
+  using namespace seventy;
+  if (out == nullptr || x == nullptr || wpk == nullptr || wsc == nullptr || alpha == nullptr)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (m <= 0 || m > 64 || n <= 0 || n_padded < n || n_padded % 32 || k <= 0 || k % kStepK)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  auto *o = static_cast<half *>(out);
+  const auto *xh = static_cast<const half *>(x);
+  const auto *wp = static_cast<const uint4 *>(wpk);
+  const auto *sp = static_cast<const uint32_t *>(wsc);
+  const int n_tiles = n_padded / 32;
+  switch ((m + 7) / 8) {
+    case 1: launch_wk_w<1, 8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream); break;
+    case 2: launch_wk_w<2, 8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream); break;
+    case 3: launch_wk_w<3, 8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream); break;
+    case 4: launch_wk_w<4, 8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream); break;
+    case 5: launch_wk_w<5, 8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream); break;
+    case 6: launch_wk_w<6, 8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream); break;
+    case 7: launch_wk_w<7, 8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream); break;
+    default: launch_wk_w<8, 8>(o, xh, wp, sp, alpha, m, n, k, n_tiles, stream); break;
+  }
+  return launch_status();
+}
+
 SEVENTY_API int seventy_moe_mma_act(void *out, const void *x, int row_div, const void *wpk, const void *wsc,
                                     const float *alpha, const void *wpk_ptrs, const void *wsc_ptrs, int64_t w_stride,
                                     int64_t s_stride, int n, int n_padded, int k,

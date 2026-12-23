@@ -88,7 +88,7 @@ def nvfp4_gemm_config(w: GemmWeight, m: int, device: torch.device) -> tuple[int,
     about 1100 warps in flight up to 16 rows, about 900 above, and at least 4 (up to 16 rows) or 8 k steps per split."""
     tiles = w.n_padded // 32
     ksteps = w.k // 64
-    small = m <= 16 or (ROW_INVARIANT and m <= 64)
+    small = m <= 16
     warps = 8 if small else 4
     splits = round((1088 if small else 900) / tiles)
     return max(1, min(splits, max(1, ksteps // (4 if small else 8)))), warps
@@ -100,6 +100,12 @@ def nvfp4_gemm(x: torch.Tensor, w: GemmWeight, splits: int | None = None, warps:
     m, k = x.shape
     if k != w.k:
         raise ValueError(f"x has k = {k}, the weight has k = {w.k}")
+    if ROW_INVARIANT and 0 < m <= 64 and splits is None and warps is None:
+        out = torch.empty(m, w.n, dtype=torch.float16, device=x.device) if out is None else out
+        check("nvfp4_gemm_rows", lib().seventy_nvfp4_gemm_rows(
+            out.data_ptr(), x.data_ptr(), w.wpk.data_ptr(), w.wsc.data_ptr(), w.alpha.data_ptr(), m, w.n, w.n_padded,
+            k, _stream(x)))
+        return out
     auto_splits, auto_warps = nvfp4_gemm_config(w, m, x.device)
     splits = auto_splits if splits is None else splits
     warps = auto_warps if warps is None else warps
@@ -1029,11 +1035,13 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
 
 
 ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
-"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step gets the same bits in a step of
-any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes) give the same
-tokens. dense_gemm and dense_gemm_seg take the launch shape of 16 rows for every step of up to 64 rows; the Inkling 2
-attention takes its row-invariant key ranges (seventy.ops.inkling.CANON_RANGES) and its message gates the fused
-kernels up to 64 tokens. Off by default: it costs speed at some shapes."""
+"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step (at most 64 rows) gets the same
+bits in a step of any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes)
+give the same tokens. dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one
+k split for every batch (seventy_nvfp4_gemm_rows); the attention of Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES),
+of the Qwen3.5 family (canon_attention) and of heads of 128 (attention_hd.decode_canon) takes key ranges from each
+row's own position; the Inkling 2 message gates take the fused kernels up to 64 tokens; a prefill step holds the
+prompt of one request (Scheduler single_prefill). Off by default: it costs speed at some shapes."""
 DENSE_WK_SPLIT = os.environ.get("SEVENTY_DENSE_WK_SPLIT", "1") == "1"
 """FP16 weights of fewer than 100 column tiles (3200 columns) with at most 64 rows take seventy_dense_gemm_wk: 4 warps
 per 32-column tile and k split over about 80 / tiles blocks (at most k / 256), the last block of a tile adding the

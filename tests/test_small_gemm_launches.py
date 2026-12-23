@@ -226,3 +226,20 @@ def test_dense_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k
         for j in range(m):
             one = kernels.dense_gemm_seg((x[j : j + 1],) * 3, w, ends)
             assert torch.equal(one, seg[j : j + 1]), f"seg row {j}"
+
+
+@pytest.mark.parametrize("m", [2, 17, 24, 40, 64])
+@pytest.mark.parametrize("n,k", [(12288, 5120), (5120, 17408), (34816, 5120)])
+def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
+    """With kernels.ROW_INVARIANT, each row of nvfp4_gemm gets the same bits alone and in a call of up to 64 rows (the
+    shapes of the Qwen3.8-27B projections); without it, 17 or more rows take other warps and splits."""
+    from seventy import nvfp4
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(m * 13 + n)
+    w = nvfp4.pack_for_gemm([nvfp4.quantize(torch.randn(n, k, device="cuda", generator=gen) * 0.02)])
+    x = torch.randn(m, k, device="cuda", generator=gen).half()
+    full = kernels.nvfp4_gemm(x, w)
+    for j in range(m):
+        assert torch.equal(kernels.nvfp4_gemm(x[j : j + 1].contiguous(), w), full[j : j + 1]), f"row {j}"
