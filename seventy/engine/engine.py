@@ -326,8 +326,13 @@ class Engine:
             streams = min(config.max_num_seqs, memory.auto_streams(
                 budget_min, per_slot, per_block, config.max_model_len, config.block_size, config.prefix_cache,
                 config.cache_entries, has_host))
-            _stage("cache", f"{streams} streams: the most of {config.max_num_seqs} that leave a KV cache of at least "
-                            f"{min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens (--max-num-seqs sets them)")
+            blocks, _ = memory.kv_blocks(budget_min, streams, per_slot, per_block, config.max_model_len,
+                                         config.block_size, config.prefix_cache, config.cache_entries, has_host)
+            whole = blocks * config.block_size >= config.max_model_len and streams >= memory.AUTO_FULL_STREAMS
+            target = (f"hold one request at the full context ({config.max_model_len:,} tokens)" if whole else
+                      f"leave a KV cache of at least {min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens")
+            _stage("cache", f"{streams} streams: the most of {config.max_num_seqs} that {target} (--max-num-seqs "
+                            f"sets them)")
             config.max_num_seqs = streams
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)

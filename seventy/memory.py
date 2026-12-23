@@ -1851,18 +1851,22 @@ def kv_blocks(budget: int, streams: int, per_slot: int, per_block: int, max_mode
 
 AUTO_STREAMS = 8
 """The most streams of a start without --max-num-seqs (auto_streams)."""
+AUTO_FULL_STREAMS = 2
+"""The fewest streams that auto_streams takes to keep one request at the full context in the KV cache."""
 
 
 def auto_streams(budget: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
                  prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> int:
     """The streams of a start without --max-num-seqs: the most, up to AUTO_STREAMS, whose state slots leave a KV
-    cache of at least SMALL_KV_TOKENS tokens per GPU (or max_model_len, when that is shorter: small_kv_warning), else
-    the most that leave the engine's smallest KV cache (64 blocks, or max_model_len), else 1 (the engine then refuses
-    with kv_shortage). On two 16 GB V100s, Inkling 2 Mini NVFP4 gets 2 streams (55,872 KV tokens) instead of 8
-    (5,216)."""
+    cache of one request at max_model_len, when at least AUTO_FULL_STREAMS streams do; else the most that leave at
+    least SMALL_KV_TOKENS tokens per GPU (or max_model_len, when that is shorter: small_kv_warning), else the most that
+    leave the engine's smallest KV cache (64 blocks, or max_model_len), else 1 (the engine then refuses with
+    kv_shortage). On two 16 GB V100s, Inkling 2 Mini NVFP4 gets 3 streams (37,616 KV tokens) instead of 8 (5,216)."""
     need = -(-max_model_len // block_size)
-    for least in (min(SMALL_KV_TOKENS, max_model_len), min(need, 64) * block_size):
-        for streams in range(AUTO_STREAMS, 0, -1):
+    targets = ((max_model_len, AUTO_FULL_STREAMS), (min(SMALL_KV_TOKENS, max_model_len), 1),
+               (min(need, 64) * block_size, 1))
+    for least, fewest in targets:
+        for streams in range(AUTO_STREAMS, fewest - 1, -1):
             blocks, _ = kv_blocks(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache,
                                   cache_entries, host)
             if blocks * block_size >= least:
