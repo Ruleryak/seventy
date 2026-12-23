@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
+import math
 import os
 import secrets
 import time
@@ -463,8 +465,10 @@ def create_app(config: ServerConfig) -> FastAPI:
             repetition_penalty=float(g.get("repetition_penalty") or 1.0), min_tokens=int(body.get("min_tokens") or 0),
             logit_bias=logit_bias(body.get("logit_bias"), model_cfg.text.vocab_size,
                                   lambda text: encode_text(tokenizer, text)),
-            penalty_window=int(g.get("penalty_window") or 0),
+            penalty_window=int(g.get("penalty_window") or 0), **engine_fields(body),
         )
+        if body.get("repeat_last_n") == 0:
+            p.presence_penalty, p.frequency_penalty, p.repetition_penalty = 0.0, 0.0, 1.0
         budget = int(defaults.get("thinking_budget") or 0)
         if budget < 0:
             raise ValueError("thinking_budget must not be negative")
@@ -475,6 +479,119 @@ def create_app(config: ServerConfig) -> FastAPI:
             p.thinking_budget, p.thinking_close, p.think_end = budget, ending, end
         p.check()
         return p
+
+    vocab = model_cfg.text.vocab_size
+
+    def token_list(body: dict, name: str) -> tuple[int, ...]:
+        value = body.get(name)
+        if value is None:
+            return ()
+        if not isinstance(value, list) or not all(isinstance(t, int) and not isinstance(t, bool) for t in value):
+            raise ValueError(f"{name} must be a list of token ids")
+        if any(not 0 <= t < vocab for t in value):
+            raise ValueError(f"{name}: a token id is not in the vocabulary (0 to {vocab - 1})")
+        return tuple(value)
+
+    def bad_word_ids(words) -> tuple[tuple[int, ...], ...]:
+        """vLLM's bad_words as token sequences: each word as it is and after a space (when that gives other
+        tokens of the same count)."""
+        if words is None:
+            return ()
+        if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
+            raise ValueError("bad_words must be a list of texts")
+        out: list[tuple[int, ...]] = []
+        for word in words:
+            for space in (False, True):
+                ids = tuple(encode_text(tokenizer, (" " if space else "") + word.lstrip()))
+                if not ids:
+                    if not space:
+                        raise ValueError("bad_words entries must give at least one token")
+                    continue
+                if not space or (ids[0] != out[-1][0] and len(ids) == len(out[-1])):
+                    out.append(ids)
+        return tuple(out)
+
+    vocab_words: list[str] = []
+
+    @functools.lru_cache(maxsize=16)
+    def dry_ids(words: tuple[str, ...]) -> tuple:
+        """The DRY sequence breakers of a request as token sequences (seventy.engine.chain.dry_breakers); the text
+        of every token is read once (about a second for 250,000 tokens): call it in a thread first."""
+        from ..engine.chain import dry_breakers
+
+        if not vocab_words:
+            n = tokenizer.get_vocab_size() if hasattr(tokenizer, "get_vocab_size") else vocab
+            vocab_words.extend(tokenizer.decode([i], skip_special_tokens=False) for i in range(min(n, vocab)))
+        return dry_breakers(list(words), vocab_words, lambda text: encode_text(tokenizer, text))
+
+    def breakers_of(body: dict) -> tuple[str, ...]:
+        """llama.cpp's dry_sequence_breakers (default: line break, colon, quote, star); at most 64 distinct."""
+        from ..engine.chain import DRY_MAX_BREAKERS
+
+        words = body.get("dry_sequence_breakers")
+        if words is None:
+            return ("\n", ":", '"', "*")
+        if not isinstance(words, list) or not words or not all(isinstance(w, str) for w in words):
+            raise ValueError("dry_sequence_breakers must be a non-empty list of texts")
+        words = tuple(dict.fromkeys(words))
+        if len(words) > DRY_MAX_BREAKERS:
+            raise ValueError(f"dry_sequence_breakers must have at most {DRY_MAX_BREAKERS} distinct texts")
+        return words
+
+    def engine_fields(body: dict) -> dict:
+        """The SamplingParams fields of vLLM's token fields (allowed_token_ids, bad_words, logprob_token_ids,
+        repetition_detection) and llama.cpp's sampler fields (seventy.engine.chain); values out of range are refused
+        (ValueError)."""
+        from ..engine.chain import sampler_order
+
+        def number(name, default, low=None, high=None, whole=False):
+            v = body.get(name)
+            if v is None:
+                return default
+            if isinstance(v, bool) or not isinstance(v, int if whole else (int, float)) or not math.isfinite(v):
+                raise ValueError(f"{name} must be a{' whole' if whole else ''} number")
+            if (low is not None and v < low) or (high is not None and v > high):
+                raise ValueError(f"{name} must be in [{low}, {high}]")
+            return v
+
+        out = {"allowed_token_ids": token_list(body, "allowed_token_ids"),
+               "logprob_token_ids": token_list(body, "logprob_token_ids"),
+               "bad_words": bad_word_ids(body.get("bad_words")),
+               "penalty_last_n": number("repeat_last_n", 0, -1, None, True),
+               "typical_p": float(number("typical_p", 1.0)), "top_n_sigma": float(number("top_n_sigma", -1.0)),
+               "xtc_probability": float(number("xtc_probability", 0.0, 0.0, 1.0)),
+               "xtc_threshold": float(number("xtc_threshold", 0.1)),
+               "dynatemp_range": float(number("dynatemp_range", 0.0, 0.0)),
+               "dynatemp_exponent": float(number("dynatemp_exponent", 1.0)),
+               "min_keep": number("min_keep", 0, 0, None, True),
+               "dry_multiplier": float(number("dry_multiplier", 0.0, 0.0)),
+               "dry_base": float(number("dry_base", 1.75)),
+               "dry_allowed_length": number("dry_allowed_length", 2, 0, None, True),
+               "dry_penalty_last_n": number("dry_penalty_last_n", 64, -1, None, True),
+               "mirostat": number("mirostat", 0, 0, 2, True),
+               "mirostat_tau": float(number("mirostat_tau", 5.0)), "mirostat_eta": float(number("mirostat_eta", 0.1)),
+               "adaptive_target": float(number("adaptive_target", -1.0, None, 1.0)),
+               "adaptive_decay": float(number("adaptive_decay", 0.9, 0.0, 0.99)),
+               "samplers": sampler_order(body["samplers"]) if body.get("samplers") is not None else ()}
+        if out["dry_base"] < 1.0:
+            out["dry_base"] = 1.75
+        if out["dry_multiplier"] > 0 and out["dry_penalty_last_n"] != 0:
+            out["dry_breakers"] = dry_ids(breakers_of(body))
+        found = body.get("repetition_detection")
+        if found is not None:
+            if not isinstance(found, dict) or set(found) - {"max_pattern_size", "min_pattern_size", "min_count"}:
+                raise ValueError("repetition_detection must be an object of max_pattern_size, min_pattern_size and "
+                                 "min_count")
+            values = [found.get(k, 0) for k in ("max_pattern_size", "min_pattern_size", "min_count")]
+            if any(isinstance(v, bool) or not isinstance(v, int) for v in values):
+                raise ValueError("repetition_detection values must be whole numbers")
+            out["repetition_detection"] = tuple(values)
+        return out
+
+    async def warm(body: dict) -> None:
+        """Read the token texts for DRY in a thread (dry_ids), so that sampling does not stop the event loop."""
+        if body.get("dry_multiplier"):
+            await asyncio.to_thread(dry_ids, breakers_of(body))
 
     def closing(body: dict) -> tuple[tuple[int, ...], int]:
         """The closing tokens of a chat request's thinking budget and the end token: the model's, or those of the
@@ -632,6 +749,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             open_thinking = thinking
             if thinking and fields.thinking_budget(body)[1]:
                 prompt, open_thinking = prompt + list(closing(body)[0]), False
+            await warm(body)
             params = sampling(body, len(prompt), open_thinking)
         except (ValueError, TemplateError) as e:
             return error(400, str(e))
@@ -813,6 +931,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         try:
             prompt = truncated(prompt, body)
             limits = Limits.of(body)
+            await warm(body)
             params = sampling(body, len(prompt))
         except ValueError as e:
             return error(400, str(e))

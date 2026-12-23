@@ -24,13 +24,6 @@ def _off(value) -> bool:
     return value is None or value is False or (not isinstance(value, bool) and value in (0, "", [], {}))
 
 
-def _at_most(limit: float) -> Callable[[object], bool]:
-    def neutral(value) -> bool:
-        return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and value <= limit)
-
-    return neutral
-
-
 def _one_of(*values) -> Callable[[object], bool]:
     """None or one of values (true and false match only themselves, not 1 and 0)."""
     def neutral(value) -> bool:
@@ -44,18 +37,17 @@ def _one_of(*values) -> Callable[[object], bool]:
     return neutral
 
 
-def _any(value) -> bool:
-    """Every value: a setting of a sampler that changes nothing while the sampler is off."""
-    return True
-
-
 TAKEN_BOTH = {
     "model", "stream", "stream_options", "max_tokens", "n", "temperature", "top_p", "top_k", "min_p",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stop_token_ids", "ignore_eos",
     "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "user",
     "session_id", "request_id", "include_stop_str_in_output", "skip_special_tokens", "return_token_ids",
     "return_tokens", "return_tokens_as_token_ids", "truncate_prompt_tokens", "truncation_side", "add_special_tokens",
-    "stream_interval", "sse_ping_interval", "t_max_predict_ms", "n_indent",
+    "stream_interval", "sse_ping_interval", "t_max_predict_ms", "n_indent", "allowed_token_ids", "bad_words",
+    "logprob_token_ids", "repetition_detection", "repeat_last_n", "typical_p", "top_n_sigma", "xtc_probability",
+    "xtc_threshold", "dynatemp_range", "dynatemp_exponent", "min_keep", "dry_multiplier", "dry_base",
+    "dry_allowed_length", "dry_penalty_last_n", "dry_sequence_breakers", "mirostat", "mirostat_tau", "mirostat_eta",
+    "adaptive_target", "adaptive_decay", "samplers",
 }
 """Fields that both endpoints apply. user, session_id: ids for the client's own records, which vLLM takes without
 effect on the reply. return_tokens: llama.cpp's field, which gives the ids as vLLM's return_token_ids."""
@@ -126,34 +118,11 @@ REFUSED_COMPLETIONS = {
 }
 
 PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
-    "logprob_token_ids": (_off, ""),
-    "allowed_token_ids": (_off, ""),
-    "bad_words": (_off, ""),
     "add_generation_prompt": (_one_of(True), ""),
     "continue_final_message": (_off, ""),
     "documents": (_off, ""),
     "cache_salt": (_off, ""),
-    "repetition_detection": (_off, ""),
     "cache_prompt": (_one_of(True), ""),
-    "top_n_sigma": (_at_most(0), ""),
-    "xtc_probability": (_off, ""),
-    "xtc_threshold": (_any, ""),
-    "typical_p": (_one_of(1), ""),
-    "dynatemp_range": (_at_most(0), ""),
-    "dynatemp_exponent": (_any, ""),
-    "repeat_last_n": (_off, ""),
-    "dry_multiplier": (_off, ""),
-    "dry_base": (_any, ""),
-    "dry_allowed_length": (_any, ""),
-    "dry_penalty_last_n": (_any, ""),
-    "dry_sequence_breakers": (_any, ""),
-    "mirostat": (_off, ""),
-    "mirostat_tau": (_any, ""),
-    "mirostat_eta": (_any, ""),
-    "adaptive_target": (lambda v: v is None or (isinstance(v, (int, float)) and v < 0), ""),
-    "adaptive_decay": (_any, ""),
-    "min_keep": (_off, ""),
-    "samplers": (_off, ""),
     "echo": (_off, ""),
 }
 """Fields of the reference servers that this branch does not apply yet: refused when not neutral, with the reason

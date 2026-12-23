@@ -476,3 +476,61 @@ def test_special_tokens_follow_the_tokenizer_config(tmp_path):
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({"add_bos_token": False}))
     assert special_tokens(tokenizer(True), tmp_path) == ([], [])
     assert special_tokens(tokenizer(False), None) == ([], [])
+
+
+def test_engine_sampler_fields_reach_the_engine(app):
+    """vLLM's token fields and llama.cpp's sampler fields become the SamplingParams of the engine's host path."""
+    client, engine = app
+    a, b, c = ids("a b c")
+    body = {**CMPL, "allowed_token_ids": [a, b], "bad_words": ["c", "a b"], "logprobs": 1, "logprob_token_ids": [c],
+            "repetition_detection": {"max_pattern_size": 4, "min_count": 3}, "repeat_last_n": 32,
+            "typical_p": 0.9, "top_n_sigma": 1.5, "xtc_probability": 0.3, "xtc_threshold": 0.2,
+            "dynatemp_range": 0.4, "dynatemp_exponent": 2, "min_keep": 3, "mirostat": 2, "mirostat_tau": 4,
+            "mirostat_eta": 0.2, "adaptive_target": 0.4, "adaptive_decay": 0.8, "samplers": "kpt"}
+    assert client.post("/v1/completions", json=body).status_code == 200
+    p = engine.params[-1]
+    assert p.allowed_token_ids == (a, b) and p.bad_words == ((c,), (a, b)) and p.logprob_token_ids == (c,)
+    assert p.repetition_detection == (4, 0, 3) and p.penalty_last_n == 32
+    assert (p.typical_p, p.top_n_sigma, p.xtc_probability, p.xtc_threshold) == (0.9, 1.5, 0.3, 0.2)
+    assert (p.dynatemp_range, p.dynatemp_exponent, p.min_keep) == (0.4, 2.0, 3)
+    assert (p.mirostat, p.mirostat_tau, p.mirostat_eta, p.adaptive_target, p.adaptive_decay) == (2, 4.0, 0.2, 0.4, 0.8)
+    assert p.samplers == ("top_k", "top_p", "temperature")
+    client.post("/v1/completions", json={**CMPL, "repeat_last_n": 0, "presence_penalty": 1.0,
+                                         "repetition_penalty": 1.3})
+    p = engine.params[-1]
+    assert (p.presence_penalty, p.repetition_penalty) == (0.0, 1.0)
+
+
+def test_dry_breakers_from_the_tokenizer(app):
+    """dry_sequence_breakers (default: line break, colon, quote, star) become the head and tail tokens of the
+    vocabulary's texts; dry_base below 1 takes llama.cpp's default."""
+    from fields_app import WORDS
+
+    client, engine = app
+    client.post("/v1/completions", json={**CMPL, "dry_multiplier": 0.8, "dry_base": 0.5})
+    p = engine.params[-1]
+    assert p.dry_base == 1.75 and p.dry_multiplier == 0.8 and (WORDS.index("\n"), ()) in p.dry_breakers
+    client.post("/v1/completions", json={**CMPL, "dry_multiplier": 0.8, "dry_sequence_breakers": ["STOP"]})
+    assert engine.params[-1].dry_breakers == ((WORDS.index("STOP"), ()),)
+    for bad in ({"dry_sequence_breakers": []}, {"dry_sequence_breakers": [str(i) for i in range(65)]}):
+        r = client.post("/v1/completions", json={**CMPL, "dry_multiplier": 0.8, **bad})
+        assert r.status_code == 400, bad
+
+
+@pytest.mark.parametrize("bad", [
+    {"allowed_token_ids": [9999]}, {"allowed_token_ids": "a"}, {"bad_words": "a"}, {"logprob_token_ids": [1]},
+    {"repetition_detection": {"max_pattern_size": 3, "min_count": 1}}, {"repetition_detection": {"x": 1}},
+    {"mirostat": 3}, {"xtc_probability": 1.5}, {"adaptive_decay": 1.0}, {"min_keep": -1}, {"samplers": ["infill"]},
+    {"samplers": "kz"}, {"repeat_last_n": -2}, {"typical_p": 0}, {"dynatemp_range": -1}, {"adaptive_target": 1.5},
+])
+def test_engine_sampler_fields_out_of_range(app, bad):
+    client, _ = app
+    assert client.post("/v1/completions", json={**CMPL, **bad}).status_code == 400
+
+
+def test_repetition_finish_reason_passes(app):
+    client, engine = app
+    engine.finish = "repetition"
+    r = client.post("/v1/completions", json={**CMPL, "repetition_detection": {"max_pattern_size": 2,
+                                                                             "min_count": 3}}).json()
+    assert r["choices"][0]["finish_reason"] == "repetition"
