@@ -96,11 +96,17 @@ def test_gguf_experts_match_their_dequantized_weights(gate_up, down):
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5 * want.abs().max().item())
 
 
+TWO_SCALES = ("Q4_1", "Q5_1", "Q4_K", "Q5_K")
+"""GGUF types whose blocks start with two FP16 scales (d, then the minimum m or dmin)."""
+
+
 def _blocks(rng, kind: str, rows: int, k: int, d: float = 0.01) -> np.ndarray:
-    """Random GGUF blocks of kind [rows, row bytes] whose FP16 super-block scale (the first two bytes) is d."""
+    """Random GGUF blocks of kind [rows, row bytes] whose FP16 super-block scale (the first two bytes) is d; the
+    second FP16 scale of the TWO_SCALES types is d too (random bytes there give infinite or NaN scales)."""
     per, size = gguf.BLOCKS[kind]
     data = rng.integers(0, 256, (rows, k // per, size), dtype=np.uint8)
-    data[:, :, :2] = np.frombuffer(np.float16(d).tobytes(), np.uint8)
+    scales = 4 if kind in TWO_SCALES else 2
+    data[:, :, :scales] = np.tile(np.frombuffer(np.float16(d).tobytes(), np.uint8), scales // 2)
     return data.reshape(rows, -1)
 
 
