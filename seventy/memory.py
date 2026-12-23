@@ -1758,7 +1758,16 @@ def start_overhead(family: str, tp: int, drafter: str) -> StartOverhead:
 
 
 RESERVE_MARGIN = 512 << 20
-"""The least margin of the activation reserve for the allocator (Engine._measure_reserve, activation_estimate)."""
+"""The least margin of the activation reserve for the allocator (Engine._measure_reserve, activation_estimate: a
+tenth of the activations, at least this). With expandable segments, PyTorch's allocator keeps the blocks that steps
+free and maps more pages while the GPU has free memory; when it has none, it gives the cached blocks back and tries
+again (seventy:gpu_alloc_retries_total). Cached memory that shares pages with live tensors stays. Measured under
+the long mixed load of tests/test_reserve_margin.py on CLI starts (2026-12-23): Inkling 2 Mini with DFlash2 on one
+GPU failed a 36 MiB allocation with 485 MiB of such cached memory while each prompt step also held the drafter
+features of the step before (288 MiB; ModelRunner._release_features drops them now). After that fix, the steps of
+Inkling 2 Mini with DFlash2, Qwen4-35B-A3B UD-Q4_K_XL with MTP and Mistral 5 Nano UD-IQ2_XXS with MTP (one GPU
+each) and of Qwen4-35B-A3B NVFP4 with DFlash2 (four GPUs) allocated at most their measured activations (sampled
+every 20 ms), no allocation failed, and the allocator gave back its cached blocks 144, 0, 254 and 0 times."""
 
 
 def start_minimum(reserve: int | None = None) -> int:
