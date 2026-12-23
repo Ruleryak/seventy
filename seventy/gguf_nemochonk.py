@@ -649,6 +649,11 @@ class NemoChonkGGUF:
         """The GGUF type of the routed experts of a MoE projection (prefix: the sublayer, proj: "w1" or "w2")."""
         return self.raw[self.experts_map[f"{prefix}.experts.{proj}"][0]].type
 
+    def gguf_expert_tensor(self, prefix: str, proj: str):
+        """The GGUF tensor (gguf.Tensor, mapped from its file) of all experts of a MoE projection, for the expert
+        disk tier (seventy.model.expert_disk)."""
+        return self.raw[self.experts_map[f"{prefix}.experts.{proj}"][0]]
+
     def gguf_experts(self, prefix: str, proj: str, e0: int, e1: int) -> tuple[np.ndarray, str, int]:
         """Experts e0 .. e1 - 1 of a MoE projection in their GGUF blocks as stored: (uint8 [experts, rows, bytes per
         row], the GGUF type, values per row). Row r of expert e is output r of W_e (w1: [expert hidden, latent], w2:

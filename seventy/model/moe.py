@@ -859,6 +859,7 @@ class MoE:
     disk_pending = None
     disk_next = None
     _disk_ahead = None
+    _gguf_raw = None
     prefetch_next = None
     pf_pending = False
     pf_open = False
@@ -984,7 +985,12 @@ class MoE:
         """Routed experts of a GGUF file with a projection of a float type (gguf.FLOAT_TYPES) load as the experts of
         a BF16 checkpoint do: dense stacks gate_up [experts, 2 x width, hidden] (the gate rows, then the up rows) and
         down [experts, hidden, width] in dtype (FP16 on the GPU), from this rank's experts e0 .. e1 - 1
-        (gguf.expert_values; a block type in such a layer is dequantized), with expert offload as _place_dense."""
+        (gguf.expert_values; a block type in such a layer is dequantized), with expert offload as _place_dense. The
+        expert disk tier reads GGUF blocks as stored, not these stacks: with --expert-disk such a layer stops the
+        load with the reason."""
+        if EXPERT_DISK > 0 and not self.keep_dense and self._offload_plan() is not None:
+            raise ValueError(f"{self.prefix}: --expert-disk reads GGUF experts of block types; these experts are of "
+                             "a float type and load as 16-bit stacks (use --expert-offload without --expert-disk)")
         w = {name: _to_dtype(gguf.expert_values(experts[name], self.e0, self.e1), dtype)
              for name in ("gate", "up", "down")}
         self._place_dense(torch.cat((w.pop("gate"), w.pop("up")), dim=1), w.pop("down"), device)
@@ -1161,7 +1167,7 @@ class MoE:
         first = next(iter(self.gguf.values()))[0]
         placeholder = torch.zeros(local, 1, 16, dtype=torch.uint8, device=first.device)
         names = [name for pair in pairs for name in pair if name != "pad"] + ["pad"]
-        disk = EXPERT_DISK > 0 and first.is_cuda
+        disk = EXPERT_DISK > 0 and first.is_cuda and self._gguf_raw is not None
         cached = [e for e in prefer if e not in keep]
         first_cached = cached[: disk_tier(first.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
         arrays = {}
@@ -1193,7 +1199,8 @@ class MoE:
         self.gate_up, self.down = stack(*pairs[0]), stack(*pairs[1])
         self.gguf_ptrs = {name: ptrs[name] for name in names if name != "pad"}
         if disk:
-            self._disk_register(names, host_index, banks, ptrs, arrays, cached, pool)
+            self._disk_register([name for pair in pairs for name in pair], host_index, banks, ptrs, arrays, cached,
+                                pool)
             return
         if pool or EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep],
@@ -1456,10 +1463,12 @@ class MoE:
     def _disk_register(self, names: list[str], host_index: dict, banks: dict, ptrs: dict, arrays: dict,
                        cached: list[int], pool: int) -> None:
         """Register the layer's offloaded GGUF experts with the device's expert disk tier (expert_disk): the
-        descriptor of each array (names: the 3 projections and "pad", in host-bank order) from the GGUF tensors in
-        their mapped files, and the host-bank arrays of the first offloaded experts by use (cached) for the host
-        cache. The host banks, pointer table entries of the offloaded experts and the expert cache follow when the
-        tier has its staging bank (_disk_finish)."""
+        descriptor of each of the 4 host-bank arrays (names: the arrays of gate_up, then of down, as _offload_gguf
+        pairs them; "pad" is the 16-byte placeholder) from the GGUF tensors in their mapped files (_gguf_raw), and
+        the host-bank arrays of the first offloaded experts by use (cached) for the host cache. The host banks,
+        pointer table entries of the offloaded experts and the expert cache follow when the tier has its staging
+        bank (_disk_finish)."""
+        from .. import gguf
         from . import expert_disk
 
         tier = disk_tier(self.device, self.par.rank)
@@ -1471,6 +1480,9 @@ class MoE:
                 shapes.append((1, 16))
                 continue
             t = self._gguf_raw[name]
+            if getattr(self, "gguf_float", False) and t.type in gguf.FLOAT_TYPES and t.type != "F16":
+                raise ValueError(f"{self.prefix} {name}: the expert disk tier reads the experts as stored, and {t.type} "
+                                 "experts load as FP16 values (F16 and the quantized types can stay on disk)")
             desc = expert_disk.gguf_tensor_desc(t, self.gguf[name][1], self.e0, tier.file)
             if desc[1] != banks[name][0].numel():
                 raise ValueError(f"the disk tier's layout of {self.prefix} {name} ({t.type}) has {desc[1]} bytes "
@@ -1492,15 +1504,13 @@ class MoE:
         names, ptrs, cached, pool = self.disk_pending
         tier, layer = self.disk_tier, self.disk_layer
         views = tier.host_views(layer)
-        hosts = dict(zip(names, views))
-        for name in names:
+        for name, view in zip(names, views):
             table = ptrs[name].cpu()
             for e, h in enumerate(layer.host_index):
                 if h >= 0:
-                    table[e] = hosts[name][h].data_ptr()
+                    table[e] = view[h].data_ptr()
             ptrs[name].copy_(table)
-        for stack, (a, b) in ((self.gate_up, (names[0], names[1])), (self.down, (names[2], names[3]))):
-            stack.host = (hosts[a], hosts[b])
+        self.gate_up.host, self.down.host = (views[0], views[1]), (views[2], views[3])
         warm = cached[:pool]
         if warm:
             tier.fill(layer, [self.e0 + e for e in warm])
@@ -2057,11 +2067,18 @@ class Inkling2MoE:
     stage_ptrs = None
     cpu = None
     """The CPU store of the experts in host memory (cpu_experts.CpuExpertLayer) with --expert-compute cpu, else None."""
+    disk_tier = None
+    disk_layer = None
+    disk_pending = None
+    disk_next = None
+    _disk_ahead = None
+    _gguf_raw = None
 
     def __init__(self, cfg, ckpt: Checkpoint, p: str, dtype, device, keep_dense: bool, par: Parallel | None = None,
                  visits: int = 1):
         self.cfg, self.dtype, self.device = cfg, dtype, torch.device(device)
         self.prefix = p
+        self.par = par if par is not None else Parallel()
         self.visits = visits
         self.tp = par.size if par is not None else 1
         self.top_k = cfg.experts_per_token
@@ -2154,6 +2171,9 @@ class Inkling2MoE:
         prefer = MoE._preference(self, self.prefix)
         resident = sorted(prefer[: max(0, local - hosted - pool)])
         pool += min(pool * (self.visits - 1), hosted // 2)
+        if EXPERT_DISK > 0:
+            self._disk_gguf(resident, pool, prefer)
+            return
         stacks = []
         for which, stack in (("gate_up", self.gate_up), ("down", self.down)):
             if which in self.gguf:
@@ -2254,6 +2274,71 @@ class Inkling2MoE:
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 
+    def _disk_gguf(self, resident: list[int], pool: int, prefer: list[int]) -> None:
+        """Expert offload with the expert disk tier (--expert-disk; both projections GGUF blocks): the GPU banks and
+        pointer tables of _host_gguf, one 16-byte placeholder array for both projections, and the offloaded experts
+        registered with the device's tier (MoE._disk_register: in the model files, the most used of them in the
+        host cache). MoE._disk_finish (moe.finish_disk_tiers) makes the host banks and the expert cache."""
+        from types import SimpleNamespace
+
+        if self._gguf_raw is None or set(self.gguf) != {"gate_up", "down"}:
+            kinds = ", ".join("NVFP4" if stack.packed is not None or stack.gemm is not None else "FP16"
+                              for which, stack in (("gate_up", self.gate_up), ("down", self.down))
+                              if which not in self.gguf)
+            raise ValueError(f"{self.prefix}: --expert-disk reads GGUF experts of block types; this layer has {kinds} "
+                             "experts (use --expert-offload without --expert-disk)")
+        local = self.e1 - self.e0
+        keep = set(resident)
+        off = [e for e in range(local) if e not in keep]
+        bank_index = {e: i for i, e in enumerate(resident)}
+        host_index = {e: i for i, e in enumerate(off)}
+        cached = [e for e in prefer if e not in keep]
+        first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)]
+        placeholder = torch.zeros(local, 1, 16, dtype=torch.uint8, device=self.device)
+        banks, ptrs, arrays = {}, {}, {}
+        for name in ("gate_up", "down", "pad"):
+            w = self.gguf[name][0] if name != "pad" else placeholder
+            bank = torch.empty((len(resident) + pool, *w.shape[1:]), dtype=torch.uint8, device=w.device)
+            if resident:
+                bank[: len(resident)] = w[torch.tensor(resident, device=w.device)]
+            arrays[name] = w[torch.tensor(first or [0], device=w.device)].cpu()
+            banks[name] = bank
+            ptrs[name] = expert_table([bank[bank_index[e]] if e in keep else None for e in range(local)], w.device,
+                                      PAD_ALIGN if name == "pad" else TILE_ALIGN)
+            if name != "pad":
+                self.gguf[name] = (bank, *self.gguf[name][1:])
+                self.gguf_ptrs[name] = ptrs[name]
+            del w
+        torch.cuda.empty_cache()
+
+        def stack(a):
+            return SimpleNamespace(gemm=SimpleNamespace(wpk=banks[a], wsc=banks["pad"]),
+                                   gemm_ptrs=(ptrs[a], ptrs["pad"]), host=(None, None), host_index=host_index,
+                                   bank_index=bank_index, gemm_experts=local, pool=pool, on_gpu=len(resident),
+                                   nvfp4=False, packed=None)
+
+        self.gate_up, self.down = stack("gate_up"), stack("down")
+        MoE._disk_register(self, ["gate_up", "pad", "down", "pad"], host_index, banks, ptrs, arrays, cached, pool)
+
+    def _disk_finish(self) -> None:
+        """MoE._disk_finish: the host banks in the staging bank, the tables, the expert cache."""
+        MoE._disk_finish(self)
+
+    def _stage_disk(self, ids: torch.Tensor) -> None:
+        """MoE._stage_disk: a disk layer's experts of a decode step into the staging bank before the plan."""
+        MoE._stage_disk(self, ids)
+
+    def _prompt_bank(self, ids: torch.Tensor) -> int | None:
+        """The prefill stage bank of a prompt step with these picks (PrefillStage.acquire), or None without a stage;
+        a disk layer without a stage first gets the offloaded experts that the step uses into the staging bank."""
+        if self.disk_layer is None:
+            return self.stage.acquire(self) if self.stage is not None else None
+        ids = ids.reshape(-1).to(torch.int32).contiguous()
+        if self.stage is not None:
+            return self.stage.acquire(self, ids)
+        self.disk_tier.stage(self.disk_layer, ids, None)
+        return None
+
     def _host_gguf(self, which: str, resident: list[int], pool: int):
         """Expert offload of a projection in GGUF blocks (as MoE._offload_gguf): the resident experts and pool slots
         in a GPU bank, the others in pinned host memory, and a pointer table to every expert's blocks (gguf_ptrs).
@@ -2308,6 +2393,7 @@ class Inkling2MoE:
         cuda = self.device.type == "cuda" and dtype == torch.float16
         local = self.e1 - self.e0
         out = []
+        self._gguf_raw = {w: experts[w] for w in ("gate_up", "down")} if EXPERT_DISK > 0 else None
         cpu_rows = cuda and cpu_reads_rows(tuple(experts[w].type for w in ("gate_up", "down")), self.prefix)
         for which in ("gate_up", "down"):
             t = experts[which]
@@ -2466,9 +2552,15 @@ class Inkling2MoE:
         per = 8 if quantized else kernels.MOE_ROWS_PER_SLOT
         if self.counter is None:
             self.counter = torch.zeros(1, dtype=torch.int32, device=x.device)
-        ids, weights, plan = latent_moe.moe_route_sigmoid_plan(self._logits(x), k, self.bias, self.scale, self.e0,
-                                                               self.e1, per, self.counter, eps=ROUTE_EPS,
-                                                               cache=self.cache)
+        if self.disk_layer is not None:
+            ids, weights = latent_moe.moe_route_sigmoid(self._logits(x), k, self.bias, self.scale, eps=ROUTE_EPS)
+            ids = ids.reshape(-1)
+            self._stage_disk(ids)
+            plan = kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
+        else:
+            ids, weights, plan = latent_moe.moe_route_sigmoid_plan(self._logits(x), k, self.bias, self.scale,
+                                                                   self.e0, self.e1, per, self.counter,
+                                                                   eps=ROUTE_EPS, cache=self.cache)
         pairs = ids.numel()
         if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
             a = torch.empty(pairs, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
@@ -2543,7 +2635,7 @@ class Inkling2MoE:
         if self.cache is not None:
             self.cache.count_prefill(ids, self.e0)
         m = max(1, int(local))
-        bank = self.stage.acquire(self) if self.stage is not None else None
+        bank = self._prompt_bank(ids)
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         if "gate_up" in self.gguf_scale:
             h = torch.empty(m, self._rows("gate_up"), dtype=torch.float32, device=x.device)
@@ -2602,7 +2694,7 @@ class Inkling2MoE:
         counts = torch.bincount(flat, minlength=self.e1 - self.e0).tolist()
         if self.cache is not None and x.is_cuda:
             self.cache.count_prefill(ids.reshape(-1), self.e0)
-        bank = self.stage.acquire(self) if self.stage is not None and x.is_cuda else None
+        bank = self._prompt_bank(ids) if x.is_cuda else None
         arrays = self.stage.banks[bank] if bank is not None else None
         start = 0
         for e, n in enumerate(counts):

@@ -427,6 +427,9 @@ class LatentMoE(moe.MoE):
 
         self.gguf = {}
         parts = {proj: self.ckpt_experts(ckpt, proj) for proj in ("w1", "w2")}
+        self._gguf_raw = ({proj: ckpt.gguf_expert_tensor(self.prefix, proj) for proj in ("w1", "w2")}
+                          if moe.EXPERT_DISK > 0 and not self.mxfp4_blocks and hasattr(ckpt, "gguf_expert_tensor")
+                          else None)
         self.gguf_float = any(kind in gguf.FLOAT_TYPES for _, kind, _ in parts.values())
         for proj, (rows, kind, k) in parts.items():
             w = torch.from_numpy(rows)
@@ -800,13 +803,14 @@ class LatentMoE(moe.MoE):
         gp = self.gguf_ptrs
         if t <= SMALL_TOKENS:
             per = kernels.MOE_ROWS_PER_SLOT if self.gguf_float else 8
-            if FUSED_ROUTE:
+            if FUSED_ROUTE and self.disk_layer is None:
                 ids, weights, plan = latent_moe.moe_route_sigmoid_plan(
                     self.logits(r), k, self.bias, s.routed_scale, self.e0, self.e1, per, self.route_counter,
                     bias_on_logits=s.bias_on_logits, cache=self.cache)
             else:
                 ids, weights = self.route(r)
                 ids = ids.reshape(-1)
+                self._stage_disk(ids)
                 plan = kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
             lat = self.latent(r)
             a = torch.empty(t * k, w1.shape[1], dtype=torch.float16, device=r.device)
@@ -834,7 +838,7 @@ class LatentMoE(moe.MoE):
             return self._gguf_pairs_dequantized(lat, ids, weights), ids, None
         plan, rows, _ = kernels.moe_plan_large(ids, self.e0, self.e1, 64)
         m = ids.numel()
-        bank = self.stage.acquire(self) if self.stage is not None else None
+        bank = self._prompt_bank(ids)
         ptrs = ((self.stage_ptrs[bank][0][0], self.stage_ptrs[bank][1][0]) if bank is not None
                 else (gp.get("w1"), gp.get("w2")))
         if bank is None and self.pool is not None:
@@ -847,6 +851,18 @@ class LatentMoE(moe.MoE):
         if bank is not None:
             self.stage.release(self, bank)
         return y, ids, rows
+
+    def _prompt_bank(self, ids: torch.Tensor) -> int | None:
+        """The prefill stage bank of a prompt step with these picks (ids int32 [pairs]; PrefillStage.acquire), or
+        None without a stage; a layer of the expert disk tier without a stage first gets the offloaded experts that
+        the step uses into its host banks (the staging bank)."""
+        if self.disk_layer is None:
+            return self.stage.acquire(self) if self.stage is not None else None
+        ids = ids.to(torch.int32).contiguous()
+        if self.stage is not None:
+            return self.stage.acquire(self, ids)
+        self.disk_tier.stage(self.disk_layer, ids, None)
+        return None
 
     def _gguf_moe(self, proj: str, x: torch.Tensor, row_div: int, plan: tuple, per: int, out: torch.Tensor,
                   pair_weight: torch.Tensor | None = None) -> None:
@@ -892,7 +908,7 @@ class LatentMoE(moe.MoE):
         mine = torch.nonzero((local >= 0) & (local < experts)).reshape(-1)
         order = mine[torch.argsort(local[mine], stable=True)]
         counts = torch.bincount(local[order], minlength=experts).tolist()
-        bank = self.stage.acquire(self) if self.stage is not None else None
+        bank = self._prompt_bank(ids)
         arrays = self.stage.banks[bank] if bank is not None else None
         start = 0
         for e, c in enumerate(counts):
