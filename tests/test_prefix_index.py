@@ -192,6 +192,29 @@ def _state(cache) -> tuple:
             list(host.spills) if host else [])
 
 
+def _check_tree(index, entries) -> None:
+    """The radix tree of index holds exactly entries: each ends at the node of its tokens (also its node in
+    index.nodes); every node below the root has entries under it, its path tokens in ref, the node above it as
+    parent, and an entry ending at it or two children (no chain of one)."""
+    for e in entries:
+        node = index.path(e.tokens)[-1]
+        assert node.depth == len(e.tokens) and node.ends.get(id(e)) is e and index.nodes[id(e)] is node
+    assert len(index.nodes) == len(entries) and index.root.parent is None
+    stack, seen = [(index.root, None)], 0
+    while stack:
+        node, parent = stack.pop()
+        seen += len(node.ends)
+        assert set(node.under) == set(node.ends).union(*(c.under for c in node.children.values()))
+        if parent is not None:
+            assert node.under and (node.ends or len(node.children) >= 2) and node.depth > parent.depth
+            assert all(e.tokens[: node.depth] == node.ref[: node.depth] for e in node.under.values())
+            assert node.parent is parent
+        for first, child in node.children.items():
+            assert child.ref[node.depth] == first
+            stack.append((child, node))
+    assert seen == len(entries)
+
+
 def _where(cache, e) -> tuple | None:
     if e is None:
         return None
@@ -202,33 +225,36 @@ def _where(cache, e) -> tuple | None:
     raise AssertionError("the entry is in no list")
 
 
-def _tokens(rng: random.Random, docs: list[list[int]]) -> list[int]:
+def _tokens(rng: random.Random, docs: list[list[int]], alphabet: int) -> list[int]:
     """A token list that shares a start with one of docs (often all of it, sometimes none) and goes on randomly."""
     doc = rng.choice(docs)
     cut = rng.choice([0, len(doc), rng.randrange(len(doc) + 1)])
-    return doc[:cut] + [rng.randrange(3) for _ in range(rng.randrange(0, 12))] or [rng.randrange(3)]
+    return doc[:cut] + [rng.randrange(alphabet) for _ in range(rng.randrange(0, 12))] or [rng.randrange(alphabet)]
 
 
-@pytest.mark.parametrize("chunk", [1, 3, 8])
-@pytest.mark.parametrize("seed", range(8))
-def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, chunk, seed):
+@pytest.mark.parametrize("factor", [-1, scheduler.INDEX_FACTOR, 10**9])
+@pytest.mark.parametrize("alphabet", [2, 3, 8])
+@pytest.mark.parametrize("seed", range(6))
+def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, factor, alphabet, seed):
     """Random adds (prompt snapshots, branch and final entries), lookups (with pinning and host fetches), finds,
     branch points, evictions to the host tier and clears on the cache and on the 2.0.2 list scans: equal results and
-    equal lists after every step, with index levels of 1, 3 and 8 tokens. The same token list often goes to several
-    calls in a row, with changes of the cache between them (the kept paths of the last list)."""
-    monkeypatch.setattr(scheduler, "INDEX_CHUNK", chunk)
+    equal lists after every step, with tokens from alphabets of 2, 3 and 8 (many splits and joins of the tree). The
+    same token list often goes to several calls in a row, with changes of the cache between them (the kept paths of
+    the last list). The cache takes its indexes always (factor -1), never (10**9), or when the scans would read more
+    (the default: both during the run; the indexes take their pending entries then)."""
     monkeypatch.setattr(scheduler, "SNAPSHOT_MIN", 4)
+    monkeypatch.setattr(scheduler, "INDEX_FACTOR", factor)
     rng = random.Random(seed)
-    docs = [[rng.randrange(3) for _ in range(rng.randrange(1, 40))] for _ in range(4)]
+    docs = [[rng.randrange(alphabet) for _ in range(rng.randrange(1, 40))] for _ in range(4)]
     caches, most = [], rng.choice([3, 5, 8])
     for host_cls, cache_cls in ((HostTier, PrefixCache), (OldHostTier, OldPrefixCache)):
         caches.append(cache_cls(BlockAllocator(400), SlotAllocator(40), most, host_cls(60, 6, 16)))
     new, old = caches
-    tokens = _tokens(rng, docs)
+    tokens = _tokens(rng, docs, alphabet)
     for _ in range(400):
         op = rng.choice(["add", "add", "add", "lookup", "lookup", "find", "branch", "evict", "spills", "clear"])
         if rng.random() < 0.6:
-            tokens = _tokens(rng, docs)
+            tokens = _tokens(rng, docs, alphabet)
         if op == "add":
             snapshot, branch, nblocks = rng.random() < 0.4, rng.random() < 0.2, rng.randrange(1, 4)
             for cache in caches:
@@ -262,6 +288,10 @@ def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, chunk, seed)
             new.clear()
             old.clear()
         assert _state(new) == _state(old)
+        for index, entries in ((new.index, new.entries), (new.host.index, new.host.entries)):
+            assert list(index.pending.values()) == [e for e in entries if id(e) in index.pending]
+            assert len(index.order) == len(entries)
+            _check_tree(index, [e for e in entries if id(e) not in index.pending])
 
 
 class Counted(list):
@@ -315,3 +345,41 @@ def test_entries_put_into_the_lists_directly_are_found():
     cache.host.entries.pop()
     assert cache.lookup(body + [7]) is None and cache.lookup(body[:1000] + [5, 9]) is cache.entries[0]
     assert cache.branch_point(body + [7], 0, 2900) == 1999
+
+
+def test_a_path_from_before_removals_is_used_only_while_its_nodes_stay_linked(monkeypatch):
+    """PrefixIndex.insert takes a caller's path of an earlier version (PrefixCache.add walks before its evictions)
+    while each node is still the child of the one before; a removal that joins a node of the path, or a pending entry
+    that goes in first (it can extend the path), makes it walk again. Removals go up the parents and compare no
+    tokens."""
+    walks = []
+    real = scheduler.PrefixIndex.path
+    monkeypatch.setattr(scheduler.PrefixIndex, "path", lambda self, t: walks.append(len(t)) or real(self, t))
+    a, b, c, f = (CacheEntry(t, [], 0, 0) for t in ([1, 2, 3, 4], [1, 2, 3, 9, 9], [1, 2, 5], [1, 2, 5, 6]))
+    index = scheduler.PrefixIndex([a, b, c, f])
+    index.catch_up()
+    walks.clear()
+    new = [1, 2, 3, 4, 7]
+    path = index.path(new)
+    assert [n.depth for n in path] == [0, 2, 3, 4]
+    index.remove(c)
+    assert len(walks) == 1
+    d = CacheEntry(new, [], 0, 0)
+    index.insert(d, path)
+    assert len(walks) == 1 and index.nodes[id(d)].parent is path[-1]
+    path = index.path([1, 2, 3, 4, 7, 7])
+    index.remove(b)
+    assert len(walks) == 2 and path[2].parent is None
+    e = CacheEntry([1, 2, 3, 4, 7, 7], [], 0, 0)
+    index.insert(e, path)
+    assert len(walks) == 3
+    g, h = CacheEntry([1, 2, 3, 4, 7, 7, 1, 9], [], 0, 0), CacheEntry([1, 2, 3, 4, 7, 7, 1], [], 0, 0)
+    path = index.path(g.tokens)
+    index.add(h)
+    index.insert(g, path)
+    assert len(walks) == 6 and not index.pending and index.nodes[id(g)].parent is index.nodes[id(h)]
+    _check_tree(index, [a, f, d, e, h, g])
+    walks.clear()
+    for x in (a, f, d, e, h, g):
+        index.remove(x)
+    assert not walks and not index.root.children and not index.root.under and not index.nodes

@@ -205,11 +205,12 @@ COMMON_PREFIX_STEP = 256
 """Tokens of the first slice comparison of common_prefix."""
 
 
-def common_prefix(a: list[int], b: list[int], limit: int) -> int:
-    """The number of leading tokens that a and b share, at most limit. The slice comparisons grow from
-    COMMON_PREFIX_STEP tokens while they match, then get half as long at each step around the first difference."""
+def common_prefix(a: list[int], b: list[int], limit: int, start: int = 0) -> int:
+    """The number of leading tokens that a and b share, at most limit; start: a number of leading tokens that they
+    are known to share. The slice comparisons grow from COMMON_PREFIX_STEP tokens while they match, then get half
+    as long at each step around the first difference."""
     n = min(len(a), len(b), limit)
-    i, step, grow = 0, COMMON_PREFIX_STEP, True
+    i, step, grow = min(start, n), COMMON_PREFIX_STEP, True
     while step and i < n:
         j = min(n, i + step)
         if a[i:j] == b[i:j]:
@@ -247,105 +248,155 @@ class CacheEntry:
         return self.superseded or self.diverged
 
 
-INDEX_CHUNK = 256
-"""Tokens per level of PrefixIndex."""
-
-
 class _Node:
-    """A level of PrefixIndex: the entries that share the token chunks on the way to it (under) and those that end
-    in its chunk (ends), by id."""
+    """A node of PrefixIndex at depth tokens from the root: ref holds its path's tokens ([0, depth); the tokens of
+    an entry under it), children are by the token at depth, ends are the entries of exactly depth tokens and under
+    the entries of its subtree (by id). parent is the node above it (None for the root and for a node that left the
+    tree)."""
 
-    __slots__ = ("children", "ends", "under")
+    __slots__ = ("depth", "ref", "parent", "children", "ends", "under")
 
-    def __init__(self):
-        self.children: dict[tuple[int, ...], _Node] = {}
+    def __init__(self, depth: int, ref: list[int], parent: "_Node | None" = None):
+        self.depth = depth
+        self.ref = ref
+        self.parent = parent
+        self.children: dict[int, _Node] = {}
         self.ends: dict[int, CacheEntry] = {}
         self.under: dict[int, CacheEntry] = {}
 
 
 class PrefixIndex:
-    """The prefix-cache entries of one list (GPU or host tier) by their tokens: a tree whose level d holds the token
-    chunk [d * INDEX_CHUNK, (d + 1) * INDEX_CHUNK) as an exact key (a tuple of the tokens, no hash that two token
-    lists could share). An entry of n tokens is under every node on the path of its n // INDEX_CHUNK full chunks and
-    ends at the last one. A query walks the path of its own chunks once (path) and compares at most one chunk with
-    each entry that ends on it, so it costs about the query's length, not the sum of the entries' lengths. Entries
-    with the same number of tokens are also kept together (exact). Results come in the order in which the entries
-    were added (the order of the list, which only appends). The tree refers to each distinct chunk's tokens once:
-    about 8 bytes per token of the entries' distinct starts. version counts the changes (paths of an older version
-    can name removed nodes)."""
+    """The prefix-cache entries of one list (GPU or host tier) by their tokens: a radix tree whose edges are spans of
+    the entries' own token lists, with a node where an entry ends or two entries part. A walk takes the child by its
+    next token and compares the child's span with list comparisons (exact, in C): first at most COMMON_PREFIX_STEP
+    tokens, then the rest. A call so costs about one comparison of the tokens that the request shares with the
+    entries, not the sum of the entries' lengths. Entries with the same number of tokens are also kept together
+    (lengths, exact), and each entry's last node (nodes), so that a removal goes up the parents without comparing
+    tokens. Results come in the order in which the entries were added (the order of the list, which only appends).
+    New entries wait in pending until a call needs the tree (catch_up), so a cache whose list scans stay cheap does
+    not pay for it, and an entry that leaves before that never goes in. version counts the changes of the tree (a
+    path of an older version can name nodes that the tree no longer has)."""
 
     def __init__(self, entries=()):
-        self.root = _Node()
+        self.root = _Node(0, [])
         self.order: dict[int, int] = {}
         self.lengths: dict[int, dict[int, CacheEntry]] = {}
+        self.pending: dict[int, CacheEntry] = {}
+        self.nodes: dict[int, _Node] = {}
         self.count = itertools.count()
         self.version = 0
         for e in entries:
             self.add(e)
 
-    @staticmethod
-    def _key(tokens: list[int], depth: int) -> tuple[int, ...]:
-        return tuple(tokens[depth * INDEX_CHUNK : (depth + 1) * INDEX_CHUNK])
+    def catch_up(self) -> None:
+        """Put the pending entries into the tree, in the order they were added."""
+        pending, self.pending = self.pending, {}
+        for e in pending.values():
+            self._insert(e)
 
     def path(self, tokens: list[int]) -> list[_Node]:
-        """The nodes on the path of tokens' full chunks: the root, then one node per level while an entry shares the
-        chunks so far."""
+        """The nodes whose whole path tokens start tokens, from the root."""
         nodes = [self.root]
-        for d in range(len(tokens) // INDEX_CHUNK):
-            node = nodes[-1].children.get(self._key(tokens, d))
-            if node is None:
+        node, n = self.root, len(tokens)
+        while node.depth < n:
+            child = node.children.get(tokens[node.depth])
+            if child is None or child.depth > n:
                 break
-            nodes.append(node)
+            lo, hi = node.depth + 1, child.depth
+            mid = min(hi, lo + COMMON_PREFIX_STEP)
+            if tokens[lo:mid] != child.ref[lo:mid] or tokens[mid:hi] != child.ref[mid:hi]:
+                break
+            nodes.append(child)
+            node = child
         return nodes
 
-    def add(self, e: CacheEntry, path: list[_Node] | None = None) -> None:
-        """Index entry e; path: path(e.tokens) of this version, when the caller has it."""
+    @staticmethod
+    def _attached(path: list[_Node]) -> bool:
+        """Whether each node of path is still the child of the node before it."""
+        return all(b.parent is a for a, b in zip(path, path[1:]))
+
+    def add(self, e: CacheEntry) -> None:
+        """Index entry e (pending until catch_up)."""
         key = id(e)
-        self.version += 1
         self.order[key] = next(self.count)
         self.lengths.setdefault(len(e.tokens), {})[key] = e
-        nodes = self.path(e.tokens) if path is None else list(path)
-        for d in range(len(nodes) - 1, len(e.tokens) // INDEX_CHUNK):
-            child = nodes[-1].children[self._key(e.tokens, d)] = _Node()
-            nodes.append(child)
+        self.pending[key] = e
+
+    def insert(self, e: CacheEntry, path: list[_Node] | None = None) -> None:
+        """Put entry e into the tree now, after the pending entries (e must not be indexed yet). path: path(e.tokens)
+        from before removals only; it is used while each of its nodes is still the child of the one before (a
+        removal only takes out or joins nodes, so such a path still ends where a new walk would). When pending
+        entries go in first, e walks again."""
+        if self.pending:
+            self.catch_up()
+            path = None
+        key = id(e)
+        self.order[key] = next(self.count)
+        self.lengths.setdefault(len(e.tokens), {})[key] = e
+        self._insert(e, path if path is not None and self._attached(path) else None)
+
+    def _insert(self, e: CacheEntry, path: list[_Node] | None = None) -> None:
+        key, tokens = id(e), e.tokens
+        n = len(tokens)
+        self.version += 1
+        nodes = self.path(tokens) if path is None else list(path)
+        node = nodes[-1]
+        if node.depth < n:
+            child = node.children.get(tokens[node.depth])
+            if child is None:
+                leaf = node.children[tokens[node.depth]] = _Node(n, tokens, node)
+                nodes.append(leaf)
+            else:
+                split = common_prefix(tokens, child.ref, min(child.depth, n), node.depth + 1)
+                mid = _Node(split, child.ref, node)
+                mid.children[child.ref[split]] = child
+                child.parent = mid
+                mid.under = dict(child.under)
+                node.children[tokens[node.depth]] = mid
+                nodes.append(mid)
+                if split < n:
+                    leaf = mid.children[tokens[split]] = _Node(n, tokens, mid)
+                    nodes.append(leaf)
         for node in nodes:
             node.under[key] = e
         nodes[-1].ends[key] = e
+        self.nodes[key] = nodes[-1]
 
     def remove(self, e: CacheEntry) -> None:
-        key = id(e)
+        key, tokens = id(e), e.tokens
         if self.order.pop(key, None) is None:
             return
-        self.version += 1
-        same = self.lengths[len(e.tokens)]
+        same = self.lengths[len(tokens)]
         del same[key]
         if not same:
-            del self.lengths[len(e.tokens)]
-        node = self.root
-        del node.under[key]
-        for d in range(len(e.tokens) // INDEX_CHUNK):
-            k = self._key(e.tokens, d)
-            child = node.children[k]
-            del child.under[key]
-            if not child.under:
-                del node.children[k]
-                return
-            node = child
+            del self.lengths[len(tokens)]
+        if self.pending.pop(key, None) is not None:
+            return
+        self.version += 1
+        node = self.nodes.pop(key)
         del node.ends[key]
+        while node is not None:
+            del node.under[key]
+            if node.ref is tokens and node.under:
+                node.ref = next(iter(node.under.values())).tokens
+            parent = node.parent
+            if parent is not None:
+                first = node.ref[parent.depth]
+                if not node.under:
+                    del parent.children[first]
+                    node.parent = None
+                elif not node.ends and len(node.children) == 1:
+                    only = next(iter(node.children.values()))
+                    parent.children[first] = only
+                    only.parent = parent
+                    node.parent = None
+            node = parent
 
     def prefixes(self, tokens: list[int], limit: int, path: list[_Node]) -> list[CacheEntry]:
         """The entries whose tokens are the first n of tokens, for n up to limit, in the order they were added. path:
         path(tokens)."""
         stop = min(limit, len(tokens))
-        out = []
-        for d, node in enumerate(path):
-            lo = d * INDEX_CHUNK
-            if lo > stop:
-                break
-            for e in node.ends.values():
-                n = len(e.tokens)
-                if n <= stop and e.tokens[lo:] == tokens[lo:n]:
-                    out.append(e)
+        out = [e for node in path if node.depth <= stop for e in node.ends.values()]
         return sorted(out, key=lambda e: self.order[id(e)])
 
     def exact(self, tokens: list[int]) -> list[CacheEntry]:
@@ -356,34 +407,37 @@ class PrefixIndex:
         """The entries whose tokens are longer than tokens and start with them. path: the path of tokens or of a
         token list that starts with them."""
         n = len(tokens)
-        full = n // INDEX_CHUNK
-        if len(path) <= full:
-            return []
-        node, lo = path[full], full * INDEX_CHUNK
-        rest = tuple(tokens[lo:])
-        out = [e for e in node.ends.values() if len(e.tokens) > n and e.tokens[lo:n] == tokens[lo:n]]
-        for k, child in node.children.items():
-            if k[: len(rest)] == rest:
-                out.extend(child.under.values())
-        return out
+        node = next((x for x in path if x.depth >= n), None)
+        if node is None:
+            last = path[-1]
+            if last.depth == n:
+                node = last
+            else:
+                child = last.children.get(tokens[last.depth]) if last.depth < n else None
+                if child is None or child.depth <= n or tokens[last.depth :] != child.ref[last.depth : n]:
+                    return []
+                node = child
+        if node.depth > n:
+            return list(node.under.values())
+        return [e for k, e in node.under.items() if k not in node.ends]
 
     def longest_common(self, tokens: list[int], limit: int, path: list[_Node]) -> int:
         """The most leading tokens that tokens shares with one entry, at most limit (common_prefix with each). path:
         path(tokens)."""
         stop = min(limit, len(tokens))
-        nodes = path[: stop // INDEX_CHUNK + 1]
-        node = nodes[-1]
-        if not node.under:
+        if not self.root.under:
             return 0
-        lo = (len(nodes) - 1) * INDEX_CHUNK
-        rest = tokens[lo : min(stop, lo + INDEX_CHUNK)]
-        rest_key = tuple(rest)
-        best = 0
-        for k in node.children:
-            best = max(best, common_prefix(rest_key, k, len(rest)))
-        for e in node.ends.values():
-            best = max(best, common_prefix(rest, e.tokens[lo:], len(rest)))
-        return lo + best
+        node = self.root
+        for x in path:
+            if x.depth > stop:
+                return stop
+            node = x
+        if node.depth >= stop:
+            return node.depth
+        child = node.children.get(tokens[node.depth])
+        if child is None:
+            return node.depth
+        return common_prefix(tokens, child.ref, min(child.depth, stop), node.depth)
 
 
 class HostTier:
@@ -470,10 +524,17 @@ class HostTier:
         return out
 
 
+INDEX_FACTOR = 8
+"""PrefixCache takes its indexes instead of the list scans for a token list of n tokens when the scans would read
+more than INDEX_FACTOR * n tokens: a call through the indexes reads about n to 2 n tokens (two slices of the shared
+spans), and each pending entry about as many as it shares with the tree when it goes in."""
+
+
 class PrefixCache:
-    """The prefix-cache entries on the GPU (and the host tier's, through host), found by their tokens through a
-    PrefixIndex of each list: a lookup costs about the length of the request's tokens, however many entries of any
-    length the cache holds."""
+    """The prefix-cache entries on the GPU (and the host tier's, through host). A call scans the entry lists while
+    that reads few tokens; when the scans would read more than INDEX_FACTOR times the request's tokens (many entries
+    that start as the request does), it takes the PrefixIndex of each list, which costs about the request's length
+    however many entries the cache holds. Both give the same entries and flags."""
 
     def __init__(self, blocks: BlockAllocator, slots: SlotAllocator, max_entries: int,
                  host: HostTier | None = None):
@@ -509,6 +570,11 @@ class PrefixCache:
     def _all(self) -> list[CacheEntry]:
         return self.entries + self.host.entries if self.host is not None else self.entries
 
+    def _catch_up(self) -> None:
+        """Put the pending entries of both indexes into their trees."""
+        for index in self._indexes():
+            index.catch_up()
+
     def _indexes(self) -> list[PrefixIndex]:
         """The index of the GPU entries, then that of the host tier's."""
         return [self.index] + ([self.host.index] if self.host is not None else [])
@@ -529,19 +595,37 @@ class PrefixCache:
     def lookup(self, tokens: list[int]) -> CacheEntry | None:
         """The entry with the longest token prefix of `tokens` (leaving at least one token to compute), on the GPU
         or in the host tier; the GPU entry when both have the same tokens. Entries that extend it and are not branch
-        entries become diverged."""
-        paths = self._paths(tokens)
-        best = None
-        for index, path in paths:
-            for e in index.prefixes(tokens, len(tokens) - 1, path):
-                if best is None or len(e.tokens) > len(best.tokens):
+        entries become diverged. Each of the two passes scans the lists while that reads at most INDEX_FACTOR times
+        the tokens (the first slices tokens for every shorter entry, the second the match for every longer entry
+        that is not diverged or a branch entry), else it takes the indexes."""
+        n, entries = len(tokens), self._all()
+        limit = INDEX_FACTOR * max(n, 1)
+        if len(entries) > INDEX_FACTOR and sum(len(e.tokens) for e in entries if len(e.tokens) < n) > limit:
+            self._catch_up()
+            best = None
+            for index, path in self._paths(tokens):
+                for e in index.prefixes(tokens, n - 1, path):
+                    if best is None or len(e.tokens) > len(best.tokens):
+                        best = e
+        else:
+            best = None
+            for e in entries:
+                m = len(e.tokens)
+                if m < n and (best is None or m > len(best.tokens)) and tokens[:m] == e.tokens:
                     best = e
-        if best is not None:
-            best.used = next(self.clock)
-            for index, path in paths:
-                for e in index.extending(best.tokens, path):
-                    if not e.diverged and not e.branch:
-                        e.diverged = True
+        if best is None:
+            return None
+        best.used = next(self.clock)
+        m = len(best.tokens)
+        longer = [e for e in entries if len(e.tokens) > m and not e.diverged and not e.branch]
+        if m * len(longer) > limit:
+            self._catch_up()
+            extending = [e for index, path in self._paths(tokens) for e in index.extending(best.tokens, path)]
+            longer = [e for e in extending if not e.diverged and not e.branch]
+        else:
+            longer = [e for e in longer if e.tokens[:m] == best.tokens]
+        for e in longer:
+            e.diverged = True
         return best
 
     def find(self, tokens: list[int]) -> CacheEntry | None:
@@ -557,7 +641,14 @@ class PrefixCache:
         need = matched + SNAPSHOT_MIN + 1
         if need > end:
             return None
-        best = max(index.longest_common(tokens, end, path) for index, path in self._paths(tokens))
+        if not any(index.pending for index in self._indexes()):
+            best = max(index.longest_common(tokens, end, path) for index, path in self._paths(tokens))
+        else:
+            best = 0
+            for e in self._all():
+                m = max(need, best + 1)
+                if m <= end and len(e.tokens) >= m and e.tokens[m - 1] == tokens[m - 1]:
+                    best = max(best, common_prefix(tokens, e.tokens, end))
         return best - 1 if need <= best < end else None
 
     def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
@@ -575,20 +666,29 @@ class PrefixCache:
             self.blocks.give(blocks)
             self.slots.give(slot)
             return
-        paths = self._paths(tokens)
-        for index, path in paths:
-            for e in index.prefixes(tokens, n - 1, path):
-                if not e.branch and (not e.snapshot or snapshot):
-                    e.superseded = True
+        can = [e for e in self._all() if len(e.tokens) < n and not e.branch and (not e.snapshot or snapshot)]
+        walked = None
+        if len(can) > INDEX_FACTOR and sum(len(e.tokens) for e in can) > INDEX_FACTOR * n:
+            self._catch_up()
+            paths = self._paths(tokens)
+            shorter = [e for index, path in paths for e in index.prefixes(tokens, n - 1, path)]
+            can = [e for e in shorter if not e.branch and (not e.snapshot or snapshot)]
+            walked = paths[0]
+        else:
+            can = [e for e in can if tokens[: len(e.tokens)] == e.tokens]
+        for e in can:
+            e.superseded = True
         if self.host is not None:
             for e in self.host.index.exact(tokens):
                 e.superseded = True
-        version = self.index.version
         while len(self.entries) >= self.max_entries:
             self.evict()
         entry = CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch)
         index = self.index
-        index.add(entry, paths[0][1] if index is paths[0][0] and index.version == version else None)
+        if walked is not None and walked[0] is index:
+            index.insert(entry, walked[1])
+        else:
+            index.add(entry)
         self._entries.append(entry)
 
     def evict(self) -> bool:
