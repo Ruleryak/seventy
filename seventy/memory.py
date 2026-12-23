@@ -702,7 +702,8 @@ def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...
 
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
-                        vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False) -> int:
+                        vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False,
+                        vision_fp32: bool = False) -> int:
     """An estimate, before a first start, of the memory the engine keeps free on each GPU (the engine measures it
     when it starts: Engine._measure_reserve). Fitted to measured starts with a margin: the prompt step holds the
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
@@ -713,7 +714,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     is more (Family.layer_peak_bytes); the vision tower holds
     about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
     for smaller patches; a Pixtral tower's largest image is max_image_size squared), and its q, k, v and attention
-    output (about 55 %) split over the GPUs, its residual stream does not; the CUDA graphs take the family's
+    output (about 55 %) split over the GPUs, its residual stream does not (vision_fp32: the FP32 tower of
+    --vision-precision fp32, which adds Family.vision_fp32_activation); the CUDA graphs take the family's
     Family.graph_bytes (up to a quarter GiB); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
@@ -736,6 +738,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
             pixels = min(pixels, v.max_image_size ** 2)
         per_mp = 0.062 * 2**30 * v.hidden_size / 1152 * (16 / v.patch_size) ** 2
         image = int(per_mp * pixels / 1e6 * (0.45 + 0.55 / tp))
+        if vision_fp32:
+            image += families.of(cfg).vision_fp32_activation(cfg, pixels, tp)
         image = max(image, prompt + pixels // (v.patch_size * v.spatial_merge_size) ** 2 * 2 * t.hidden_size)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2) if graphs else 0
@@ -767,6 +771,30 @@ def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",
     if is_gguf_folder(path):
         prefixes = ("model.visual.",)
     return _tensor_bytes(path, lambda name: name.startswith(prefixes))
+
+
+def vision_fp32_growth(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",)) -> int:
+    """GPU bytes that the FP32 vision tower (--vision-precision fp32) holds beyond the count of checkpoint_bytes and
+    vision_bytes, for all GPUs together: it keeps 16-bit values as they are and the values of other types in FP32. A
+    GGUF projector file (counted at 2 bytes a value): 2 bytes more for each value of another type (F32, Q8_0); 3.3 GB
+    for ggml-org's Q8_0 projector of Mistral 5 Nano. Safetensors files (counted at their size): 4 bytes less the
+    stored size for each value of a type below 4 bytes that is not 16-bit; 0 for Mistral's BF16 checkpoint."""
+    from .config import is_gguf_folder
+
+    if is_gguf_folder(path):
+        from .gguf import header, vision_file
+
+        vision = vision_file(path)
+        if vision is None:
+            return 0
+        return sum(2 * math.prod(dims) for _, dims, kind, _ in header(vision).tensors if kind not in ("F16", "BF16"))
+    total = 0
+    for f in _shard_files(Path(path)):
+        st = f.stat()
+        for name, dtype, shape, nbytes in _shard_meta(str(f), st.st_size, st.st_mtime_ns):
+            if name.startswith(prefixes) and dtype not in ("F16", "BF16", "F32"):
+                total += max(0, 4 * math.prod(shape) - nbytes)
+    return total
 
 
 def mtp_layer_bytes(cfg: ModelConfig, path: str | Path) -> int:

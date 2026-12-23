@@ -108,7 +108,8 @@ def test_config_has_the_vision_tower():
 
 def _tower_and_reference(depth: int | None, fp32: bool = False, device: str = "cuda", rgb: np.ndarray | None = None):
     """(seventy's tower embeddings, the FP32 reference's, columns, rows) of the test image (or rgb), with the first
-    depth encoder blocks (None: all); fp32: the tower's FP32 path (PixtralTower fp32)."""
+    depth encoder blocks (None: all); fp32: the tower's FP32 path (the family's tower with precision fp32, as
+    --vision-precision fp32 loads it)."""
     import dataclasses
 
     from seventy.checkpoint import Checkpoint
@@ -132,11 +133,8 @@ def _tower_and_reference(depth: int | None, fp32: bool = False, device: str = "c
     if depth is not None:
         cfg = dataclasses.replace(cfg, vision=dataclasses.replace(cfg.vision, depth=depth))
     with Checkpoint(path) as ckpt:
-        tower = of(cfg).vision_tower(cfg, ckpt, device, SINGLE)
-        if fp32:
-            from seventy.model.pixtral import PixtralTower
-
-            tower = PixtralTower(cfg.vision, ckpt, device, SINGLE, tower.break_row.cpu(), fp32=True)
+        tower = of(cfg).vision_tower(cfg, ckpt, device, SINGLE, "fp32" if fp32 else "fp16")
+    assert tower.fp32 == fp32
     img = mm.prepare_pixtral_image(rgb, mm.PixtralSettings())
     got = tower.encode(torch.from_numpy(img.pixels)).float().cpu()
     assert got.shape == want.shape == (rows * (cols + 1) - 1, 3072)
@@ -176,7 +174,7 @@ def test_tower_matches_reference():
 
 @pytest.mark.model
 def test_fp32_tower_matches_reference_on_the_cpu():
-    """The tower's FP32 path (SEVENTY_VISION_FP32=1) with all 30 blocks on the CPU, a 112 x 84 image: within 0.1 % of
+    """The tower's FP32 path (--vision-precision fp32) with all 30 blocks on the CPU, a 112 x 84 image: within 0.1 % of
     the FP32 reference, cosine above 0.99999 in every row (the output is FP16)."""
     got, want, _, _ = _tower_and_reference(None, fp32=True, device="cpu", rgb=synthetic_image(84, 112, 3))
     err, cos = _compare(got, want)

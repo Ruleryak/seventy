@@ -190,7 +190,7 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "preserve": True, "efforts": None, "mtp_name": "MTP layer", "mtp_tokens_fixed": False,
         **family.panel_details(cfg),
         "drafter_order": list(DRAFTER_ORDER.get(t.family, DEFAULT_DRAFTER_ORDER)),
-        "kv_dtypes": list(family.kv_dtypes),
+        "kv_dtypes": list(family.kv_dtypes), "vision_precisions": list(family.vision_precisions),
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)],
         "fits": [n for n, t in tokens.items() if t >= 1024] if tokens is not None else None,
         "fit_tokens": {str(n): t for n, t in tokens.items()} if tokens is not None else None,

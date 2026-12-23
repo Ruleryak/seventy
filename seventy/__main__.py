@@ -113,6 +113,23 @@ def _gpu_problems(tp: int) -> list[str]:
     return gpu_set_problems(inv, ids)
 
 
+def _vision_precision_problem(args: argparse.Namespace, cfg, model) -> str | None:
+    """Why --vision-precision fp32 cannot apply to this model (resolved path model; the end of a sentence), or None
+    (also for fp16, the default)."""
+    if args.vision_precision == "fp16":
+        return None
+    from . import families, memory
+
+    family = families.of(cfg)
+    if args.vision_precision not in family.vision_precisions:
+        return f"is not available for {family.display_name} (Mistral 5 Nano has it)"
+    if args.no_vision:
+        return "sets the precision of the vision tower, which --no-vision leaves out: give only one of them"
+    if cfg.vision is None or not memory.vision_bytes(model, family.vision_prefixes):
+        return "needs the vision tower, and this model folder has none (a GGUF build: add its vision projector file)"
+    return None
+
+
 def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str | None:
     """Why --expert-compute cpu cannot run with these options and this model (resolved path model; the end of a
     sentence), or None."""
@@ -218,6 +235,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
         if problem:
             print(f"seventy: --expert-compute cpu {problem}", file=sys.stderr)
             return 1
+    problem = _vision_precision_problem(args, cfg, model)
+    if problem:
+        print(f"seventy: --vision-precision {args.vision_precision} {problem}", file=sys.stderr)
+        return 1
     if draft_model == "mtp":
         if not has_mtp(model):
             print("seventy: --draft-model mtp needs a checkpoint with an MTP layer (mtp.* tensors)", file=sys.stderr)
@@ -255,7 +276,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         draft_model=draft_model, mtp_tokens=args.mtp_tokens, prefix_cache=not args.no_prefix_cache,
         cache_entries=args.cache_entries, host_cache_gib=args.host_cache_gib, yarn_factor=args.yarn_factor,
         expert_offload=args.expert_offload, expert_profile=args.expert_profile, expert_compute=args.expert_compute,
-        vision=not args.no_vision,
+        vision=not args.no_vision, vision_precision=args.vision_precision,
         max_image_pixels=args.max_image_pixels,
         loop_adapter=loop_adapter, loop_passes=passes,
     )
@@ -362,6 +383,11 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--no-vision", action="store_true",
                      help="do not load the vision tower: text only (requests with images or videos are refused), and "
                           "its GPU memory goes to the KV cache")
+    eng.add_argument("--vision-precision", choices=("fp16", "fp32"), default="fp16",
+                     help="the numbers of the vision tower: fp16 (default; FP16 products with FP32 sums) or fp32 "
+                          "(Mistral 5 Nano only: every product in FP32, image embeddings 0.02 %% off the exact ones "
+                          "instead of about 3 %%; 4.5 to 5.3 times the time to read an image and up to 0.4 GiB more "
+                          "memory per GPU)")
     eng.add_argument("--cache-entries", type=int, default=0,
                      help="prefix-cache entries (state slots) besides the running streams (default: three per stream, "
                           "down to one when they would take more than a tenth of the memory and the host tier is on, "

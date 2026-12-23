@@ -520,9 +520,9 @@ class Inkling2Family(Family):
         return ChatSetup(tokenizer=tokenizer, prompt=prompt, parser=lambda reasoning, tools: Inkling2Parser(),
                          closing=((end,), end) if end is not None else ((), -1), images=images)
 
-    def vision_tower(self, cfg, ckpt, device, par):
+    def vision_tower(self, cfg, ckpt, device, par, precision: str = "fp16"):
         """The Inkling vision tower (seventy.model.inkling_vision.InklingVisionTower), or None when the checkpoint has
-        no vision tensors."""
+        no vision tensors. precision: fp16 only (Family.vision_precisions)."""
         from ..model.inkling_vision import PREFIX, InklingVisionTower
 
         if not ckpt.names(f"{PREFIX}backbone."):

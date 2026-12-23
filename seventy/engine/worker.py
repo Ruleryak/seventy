@@ -26,12 +26,13 @@ from .runner import ModelRunner
 
 def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None, yarn_factor: float | None = None,
                expert_offload: float = 0.0, expert_profile: str | None = None, vision: bool = True,
-               loop: tuple[str, int] | None = None, expert_compute: str | None = None):
+               loop: tuple[str, int] | None = None, expert_compute: str | None = None, vision_precision: str = "fp16"):
     """This rank's shard of the model, with the peer-to-peer all-reduce when the start check passes on every rank.
     expert_offload: the share of each rank's routed NVFP4 experts kept in pinned host memory (moe.EXPERT_OFFLOAD),
     the most used first in GPU memory by expert_profile (a file of moe.save_profile; the ranks count the experts'
     use for it) or by the built-in profile of the model, else by index. vision=False: no vision tower (text only;
-    its memory goes to the KV cache). loop: (loop adapter, passes) for recurrent depth (config.loop_spec).
+    its memory goes to the KV cache); vision_precision: the tower's (Family.vision_precisions). loop: (loop adapter,
+    passes) for recurrent depth (config.loop_spec).
     expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE).
     With tensor parallel, it ends with a first NCCL all-reduce: NCCL then makes its communicator (and its buffers
@@ -52,7 +53,7 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
         model = family.text_model(cfg)(cfg, ckpt, device, dtype, par=Parallel(rank, size), layers=layers)
         model.vision = None
         if vision and cfg.vision is not None and torch.device(device).type == "cuda":
-            model.vision = family.vision_tower(cfg, ckpt, device, Parallel(rank, size))
+            model.vision = family.vision_tower(cfg, ckpt, device, Parallel(rank, size), vision_precision)
     if (size > 1 and torch.device(device).type == "cuda" and os.environ.get("SEVENTY_CUSTOM_ALLREDUCE", "1") != "0"
             and distributed.peer_access(size)):
         import dataclasses
@@ -101,7 +102,8 @@ def _watch_parent() -> None:
 def worker_main(rank: int, size: int, port: int, backend: str, device_name: str, model_path: str, dtype_name: str,
                 utilization: float, conn, layers=None, draft_path: str | None = None,
                 yarn_factor: float | None = None, expert_offload: float = 0.0,
-                expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None) -> None:
+                expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None,
+                vision_precision: str = "fp16") -> None:
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
@@ -115,7 +117,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         distributed.init(rank, size, port, backend)
         dtype = getattr(torch, dtype_name)
         cfg, model = load_shard(model_path, rank, size, device, dtype, layers, yarn_factor=yarn_factor,
-                                expert_offload=expert_offload, expert_profile=expert_profile, vision=vision, loop=loop)
+                                expert_offload=expert_offload, expert_profile=expert_profile, vision=vision, loop=loop,
+                                vision_precision=vision_precision)
         drafter = None
         if draft_path:
             from .engine import make_drafter

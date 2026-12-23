@@ -504,9 +504,24 @@ class NemoChonkFamily(Family):
 
         return chat_setup(model_path, cfg)
 
-    def vision_tower(self, cfg, ckpt, device, par):
+    vision_precisions = ("fp16", "fp32")
+
+    def vision_fp32_activation(self, cfg, pixels: int, tp: int = 1) -> int:
+        """Family.vision_fp32_activation: the FP32 copies of one encoder block's projections (4 bytes a value) and 8
+        bytes more per patch and hidden value (q, k, v and the attention output in FP32, not FP16), split over the
+        GPUs. Measured for a 1540 x 1540 image (12,100 patches): 0.372 GiB more on one GPU (the tower alone), 0.18,
+        0.12 and 0.08 GiB more in the engine's largest-image peak on 2, 3 and 4 GPUs; this count: 0.388, 0.194, 0.129
+        and 0.097 GiB. On one GPU for 1,656 and 8,800 patches: 0.218 and 0.322 GiB measured, 0.228 and 0.337 GiB
+        counted."""
+        v = cfg.vision
+        d = v.hidden_size
+        patches = pixels // v.patch_size ** 2
+        return (4 * (4 * d * d + 3 * d * v.intermediate_size) + 8 * patches * d) // tp
+
+    def vision_tower(self, cfg, ckpt, device, par, precision: str = "fp16"):
         """The Pixtral tower (seventy.model.pixtral.PixtralTower) with the [IMG_BREAK] row of the token embeddings (a
-        GGUF folder: the projector file's copy), or None when the checkpoint has no vision tensors."""
+        GGUF folder: the projector file's copy), or None when the checkpoint has no vision tensors. precision fp32:
+        the tower's FP32 path."""
         if not ckpt.names("vision_encoder.transformer."):
             return None
         from ..gguf_nemochonk import IMG_BREAK_ROW
@@ -515,7 +530,7 @@ class NemoChonkFamily(Family):
         token = cfg.vision.break_token_id
         row = ckpt.tensor(IMG_BREAK_ROW) if ckpt.names(IMG_BREAK_ROW) else \
             ckpt.rows("tok_embeddings.weight", token, token + 1)
-        return PixtralTower(cfg.vision, ckpt, device, par=par, break_row=row.cpu())
+        return PixtralTower(cfg.vision, ckpt, device, par=par, break_row=row.cpu(), fp32=precision == "fp32")
 
     def vision_probes(self, cfg, model_path, max_image_pixels):
         """The largest image the server takes (a square at max_image_size, or within max_image_pixels): one image,
