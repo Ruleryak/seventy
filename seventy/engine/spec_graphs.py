@@ -347,8 +347,12 @@ class SpecGraphs:
         feats = torch.cat([cap[i] for i in self.layers], dim=-1)
         self.drafter.write_context(feats, pos.reshape(-1), x["slots"].repeat_interleave(blk))
         anchors = new[torch.arange(b, device=dev), n]
-        d = self.drafter.propose(anchors, x["starts"] + n + 1, x["slots"], x["temp"],
-                                 lambda ids: draft_noise(ids, x["keys"], n, x["u_gumbel"]))
+
+        def noise(ids: torch.Tensor, first: int = 0) -> torch.Tensor:
+            """draft_noise of the candidates ids [B, m, C] of the drafts first .. first + m - 1."""
+            return draft_noise(ids, x["keys"], n + first, x["u_gumbel"][:, first:])
+
+        d = self.drafter.propose(anchors, x["starts"] + n + 1, x["slots"], x["temp"], noise)
         out = {"n": n, "new": new, "drafts": d.tokens, "probs": d.probs, "cand": d.candidates}
         if d.confidence is not None:
             out["conf"] = d.confidence

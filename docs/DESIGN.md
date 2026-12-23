@@ -695,7 +695,12 @@ The planner and the engine use one memory model. Per GPU:
   sends the partner's 6 heads and merges the halves. A QSA selection puts the positions of each parity at entries of
   the same parity, so each GPU reads only its own entries. The pooled indexer keys stay on every GPU.
 - MTP (`seventy/model/mtp.py`; `seventy/model/mtp_exp.py` for Flash-Next and Qwen4, on hyper-connection streams).
-  Qwen4 drafts 3 tokens per step by default: its fourth draft is accepted too seldom to pay for its verify row. The
+  Qwen4 drafts 3 tokens per step by default: with the model's sampling settings and 4 streams, a fourth draft gives
+  code 0.5 % more tokens per second and prose and other languages 5 to 11 % fewer (MTP layer of 2026-12-07, NVFP4,
+  1 and 4 GPUs). Qwen's first MTP layer (2026-12-03) is accepted far less often at the later positions: teacher-forced
+  on the same target states of a code reply, 0.92 / 0.65 / 0.26 / 0.09 per position in seventy and 0.91 / 0.63 /
+  0.28 / 0.09 in an independent FP32 reference of vLLM's MTP (new layer: 0.90 / 0.78 / 0.67 / 0.58 and 0.91 / 0.79 /
+  0.67 / 0.58). The drafter recognizes the first layer and the engine writes a notice. The
   norm of the MTP input streams is one over all streams for Qwen4 and one per stream for Flash-Next, the choice whose
   drafts are accepted more often for each model.
 - The Qwen4-Exp text model (`seventy/model/qwen4_exp.py`): hyper-connections (`csrc/hyper.cu`), the n-gram
@@ -911,10 +916,22 @@ The planner and the engine use one memory model. Per GPU:
   padding rows get -inf logits. 1 to 4 GPUs.
 - Drafters read the inputs of the visits 5, 23 and 41 and the final normed state (target_layer_ids 5, 23, 41, 48, as
   Mistral's vLLM fork). The DSpark drafter of `mtp.safetensors` (`seventy/model/inkling2_dspark.py`) runs whole on
-  every GPU: each GPU gives the top candidates of its part of the head, and an all-gather makes them equal. The
+  every GPU. Each draft takes the top 32 tokens of softcap(U + B) over the whole vocabulary (the fork's draft
+  distribution; the restricted softmax is the draft probability of rejection sampling): each GPU gives the top tokens
+  of its part of the vocabulary, and an all-gather makes them equal. With the top 32 tokens of U only (the earlier
+  rule, `SEVENTY_DSPARK_CANDIDATES=base`), a token that the Markov bias lifts from outside them is never drafted:
+  20 GSM8K problems, temperature 1, 7 drafts, every step verifies, 1 GPU: 2.92 tokens per verify step instead of 3.51
+  (the DSpark number of the `incoai/Inkling-2-Mini-DFlash2` card: 3.52). The
   memory plan counts it whole on every GPU (`Family.own_drafter_whole`). Its block attention and ring writes run on
-  the kernels of the DFlash2 drafter. It gives no confidences, so its verify rows do not adapt per step; the 32-row
-  budget and the plain steps apply.
+  the kernels of the DFlash2 drafter; in its block attention every block row sees the same context positions (the
+  window before the block, `seventy_drafter_attention_step` with row step 0), as the fork's block decode attention.
+  The Markov head context of each position goes to a ring of 128 rows per slot; of a longer write (after a prompt),
+  only the newest 128 positions of each slot write their rows. Its global layer reads the last 4,096 positions
+  (`SEVENTY_INKLING_DRAFT_WINDOW`); in the fork it reads the whole context. Teacher-forced on real target features
+  (greedy replies to prompts of 18,030 and 45,530 tokens, 7 drafts), the whole context gives 5.43 and 4.53 accepted
+  drafts per verify step, the window 5.25 and 4.67, so the ring keeps the window. It gives no confidences, so its verify
+  rows do not adapt per step; the 32-row budget and the plain steps apply. tests/test_inkling2_dspark_reference.py
+  compares it with an independent reference of the fork's drafter.
 - Verify steps keep the new convolution inputs (`stash`) and commit only the accepted rows (`commit`).
 - GGUF: `seventy/gguf_inkling2.py` maps llama.cpp's `inkling2_loop` names and undoes the converter's changes. Each
   expert projection keeps its type: NVFP4 blocks become the NVFP4 stack (exact, with the `.scale` factor as alpha),

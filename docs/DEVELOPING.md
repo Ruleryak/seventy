@@ -316,7 +316,8 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_INKLING_DRAFT_WINDOW` | a number of tokens | Inkling 2: the positions that the global layer of the DSpark drafter reads (default 4096) |
 | `SEVENTY_MINICPM5_PACK_DENSE` | `0` | MiniCPM5: the dense FP16 weights of BF16 checkpoints on cuBLAS (not on the dense GEMM kernel) |
 | `SEVENTY_DSPARK_HEAD` | `fp16`, `fp8` or `nvfp4` | DSpark drafters: the copy of the output head that picks the candidates (default `fp8` with an FP8 drafter, else `fp16`) |
-| `SEVENTY_DSPARK_TOP_K` | a number | DSpark drafters: the target logits that feed the Markov head (default 32) |
+| `SEVENTY_DSPARK_TOP_K` | a number | DSpark drafters: the candidates of each draft (default 32): MiniCPM5, the target logits that feed the Markov head; Inkling 2, the top tokens of its draft distribution |
+| `SEVENTY_DSPARK_CANDIDATES` | `base` | Inkling 2: the DSpark drafter picks its candidates from the top tokens of the target logits before the Markov bias (not from the whole vocabulary after it, as Mistral's vLLM fork) |
 | `SEVENTY_SPEC_ADAPTIVE` | `0` | Drafters with confidences: every step verifies all rows |
 | `SEVENTY_SPEC_PLAIN` | `0` | Speculative decoding without plain steps: every step verifies drafts |
 | `SEVENTY_ROW_INVARIANT` | `1` | Plain steps, verify steps and other batches give the same tokens (`ROW_INVARIANT` in `seventy/ops/kernels.py`); slower |

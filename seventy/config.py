@@ -21,8 +21,9 @@ under another name."""
 MTP_TOKENS = 4
 """Drafts per step of the MTP drafter when --mtp-tokens is not given (mtp_tokens_default)."""
 MTP_TOKENS_THREE = ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
-"""Architectures whose MTP drafter drafts 3 tokens per step by default: the fourth draft is accepted too seldom to
-pay for its verify row."""
+"""Architectures whose MTP drafter drafts 3 tokens per step by default. Qwen4-35B-A3B with the MTP layer of 2026-12-07,
+RadixArk NVFP4, 4 streams, the model's sampling settings, 32 prompts of each kind: a fourth draft gave code 0.5 %
+more tokens per second, and prose and other languages 5 to 11 % fewer, on 1 GPU and on 4 GPUs."""
 TEXT_MODEL_TYPES = ("qwen3_5_text", "qwen3_5", "qwen3_5_moe_text", "qwen3_5_moe") + EXP_MODEL_TYPES
 MODELOPT_ALGOS = ("NVFP4", "W4A16_NVFP4", "FP8", "MXFP8")
 """ModelOpt formats seventy reads: NVFP4 weights (the activation part of NVFP4 W4A4 is not used; activations stay

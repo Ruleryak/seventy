@@ -251,3 +251,18 @@ def test_a_seeded_row_of_the_sampler_chain_keeps_the_chain_in_verify_steps(monke
     rows = torch.stack([_logits([1, 2, 3]), _logits([1, 2, 3, 4])])
     n, new = spec.accept(rows, [4], torch.ones(1, 1), torch.tensor([[4]]), row, ())
     assert taken and len(new) == n + 1
+
+
+def test_the_noise_of_one_draft_is_its_part_of_the_block_noise():
+    """The speculative graphs give a drafter its Gumbel noise as a function of the candidate ids and the first draft
+    index (Inkling 2's Markov candidates are known one draft at a time): the noise of draft i alone, draft_noise with
+    the accepted count + i and the uniform numbers from i on, equals draft i's part of the noise of the whole block,
+    for keyed and plain rows."""
+    g = torch.Generator().manual_seed(3)
+    ids = torch.randint(0, 5000, (2, 4, 3), generator=g)
+    keys = torch.tensor([[1, noise.key_of(11), 40], [0, 0, 0]])
+    accepted = torch.tensor([2, 1])
+    u = torch.rand(2, 5, 3, generator=g)
+    whole = noise.draft_noise(ids, keys, accepted, u)
+    for i in range(4):
+        assert torch.equal(noise.draft_noise(ids[:, i : i + 1], keys, accepted + i, u[:, i:]), whole[:, i : i + 1])

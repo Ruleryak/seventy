@@ -841,6 +841,11 @@ SEVENTY_API int seventy_drafter_attention(void *out, const void *q, const void *
                                           const int64_t *slots, const int64_t *starts, int seqs, int heads,
                                           int kv_heads, int head_dim, int block, int window, int ring, float scale,
                                           void *workspace, int64_t workspace_bytes, cudaStream_t stream);
+SEVENTY_API int seventy_drafter_attention_step(void *out, const void *q, const void *k_ring, const void *v_ring,
+                                               const int64_t *slots, const int64_t *starts, int seqs, int heads,
+                                               int kv_heads, int head_dim, int block, int window, int ring,
+                                               float scale, int row_step, void *workspace, int64_t workspace_bytes,
+                                               cudaStream_t stream);
 SEVENTY_API int seventy_silu_mul_scale(void *out, float *scale, const float *gate_up, int rows, int inter,
                                        cudaStream_t stream);
 

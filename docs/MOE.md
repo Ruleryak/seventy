@@ -78,6 +78,21 @@ The BF16 checkpoint on 4 GPUs with the MTP drafter:
 ~/seventy-env/bin/seventy engine --model Qwen/Qwen4-35B-A3B --gpus 0,1,2,3 --draft-model mtp
 ```
 
+### The MTP layer of 2026-12-07
+
+Qwen replaced the MTP layer of Qwen4-35B-A3B on 2026-12-07. `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8`,
+`RadixArk/Qwen4-35B-A3B-NVFP4` and `unsloth/Qwen4-35B-A3B-GGUF` have the new layer since that day. The main model
+did not change. With the first layer, the later drafts of a step are seldom accepted: drafts accepted per position on
+a code prompt (NVFP4, 1 GPU, 4 drafts, greedy) 0.93 / 0.65 / 0.19 / 0.09 with the first layer, 0.90 / 0.81 / 0.66 /
+0.57 with the new layer. When a checkpoint has the first layer, the engine writes a notice when it starts.
+
+To get the new layer:
+
+- A model ID on the command line (`--model Qwen/Qwen4-35B-A3B-FP8`): the engine downloads the changed files when it
+  starts.
+- A folder made with `hf download`: run the same `hf download` command again. It downloads only the changed files.
+- Panel: remove the model on the Models page, then download it again (all its files).
+
 ### The n-gram table
 
 The GPUs never hold the n-gram table. `--ngram-table` (panel: **N-gram table** in **Advanced**) sets how they read it:
@@ -402,10 +417,12 @@ The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V
 | 4 | DFlash2 | 154.8 | 287.7 | 451.7 |
 
 Tokens per verify step (with the bonus token), one GPU, one stream, temperature 1, up to 1,024 tokens per reply:
-DFlash2 4.13, DSpark (7 drafts) 2.66. The four prompts: three questions of the GSM8K test set (Janet's ducks, Josh's
+DFlash2 4.13, DSpark (7 drafts) 3.70. The four prompts: three questions of the GSM8K test set (Janet's ducks, Josh's
 house, James's sprints), each with "Please reason step by step, and put your final answer within \boxed{}.", and a
 request for a Python function `has_close_elements(numbers: list[float], threshold: float) -> bool` (a HumanEval
-task).
+task). With the method of the card of `incoai/Inkling-2-Mini-DFlash2` (the first 20 problems of the GSM8K test set
+with that suffix, temperature 1, up to 4,096 tokens, 7 drafts), the DSpark drafter gives 3.51 tokens per verify step
+(the card's DSpark number on all of GSM8K: 3.52).
 
 ### The GGUF model of Inkling 2 Mini without the panel
 

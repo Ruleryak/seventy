@@ -87,6 +87,7 @@ class HyperConnection:
                        if combine else None)
         self.rank = self.down.dense.shape[0]
         self.packed = None
+        self.work = None
         if torch.device(device).type == "cuda" and dtype == torch.float16:
             first = torch.cat([self.down.dense] + ([self.inject.dense] if combine else []))
             self.used = first.shape[0]
@@ -94,7 +95,6 @@ class HyperConnection:
             if pad:
                 first = torch.cat((first, first.new_zeros(pad, first.shape[1])))
             self.packed = (first.half().contiguous(), self.up.dense.half().contiguous())
-            self.work = None
             if HC_SPLIT:
                 from ..ops import kernels
 

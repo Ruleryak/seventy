@@ -382,6 +382,8 @@ class Engine:
             with _plain_load_shortage("the drafter", config, tp, self.model_config, self.device):
                 self.drafter = make_drafter(self._draft_spec(config), str(path), self.model, self.device,
                                             torch.float16, self.model.par)
+            if getattr(self.drafter, "notice", None):
+                print(f"seventy: {self.drafter.notice}", flush=True)
         if kernels.ROW_INVARIANT:
             why = row_invariant_scope(config.max_num_seqs, family.row_invariant_tokens(self.model_config),
                                       self.drafter.cfg.block if self.drafter is not None else None)
