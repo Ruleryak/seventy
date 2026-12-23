@@ -176,19 +176,30 @@ class ModelRunner:
         With capture (speculative decoding), the drafter's context features of every row are kept."""
         payload = self.payload(work)
         self._send(("step", payload, capture))
+        self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
         logits, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
         return logits
 
+    def _release_features(self) -> None:
+        """Drop the drafter features and the step input of the last forward step before the next one: the engine
+        uses them only in the step that made them (drafter context, first drafts), and a prompt step's features (a
+        value per row, target layer and hidden value) would otherwise stay allocated during the next prompt step,
+        which the activation reserve's profile does not hold."""
+        self._feats = None
+        self._run_step = None
+
     def run_payload(self, payload, capture: bool) -> None:
+        self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
         _, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
 
     def verify_payload(self, payload) -> None:
+        self._release_features()
         self._step = build_step(payload, self.cache.block_size, self.device)
         self._stash = {}
         _, cap = self.model.forward(self._step, self.cache, capture=self.layers, stash=self._stash)
@@ -198,6 +209,7 @@ class ModelRunner:
         """Speculative verify step: logits of every row; state commits wait for accept()."""
         payload = self.payload(work)
         self._send(("verify", payload))
+        self._release_features()
         self._step = build_step(payload, self.cache.block_size, self.device)
         self._stash = {}
         logits, cap = self.model.forward(self._step, self.cache, capture=self.layers, stash=self._stash)
