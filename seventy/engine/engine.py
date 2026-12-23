@@ -85,6 +85,13 @@ ROW_INVARIANT_ROWS = 64
 """Most rows of a decode or verify step that the row-invariant mode covers (kernels.ROW_INVARIANT_ROWS)."""
 
 
+def start_streams(max_num_seqs: int | None) -> int:
+    """The streams that the start plans for before it sizes the KV cache (the profile run, its CUDA graphs, the
+    host buffers of offloaded experts, the row-invariant scope): a given --max-num-seqs, else memory.AUTO_STREAMS,
+    the most that the automatic count (memory.engine_streams) can take."""
+    return memory.AUTO_STREAMS if max_num_seqs is None else max_num_seqs
+
+
 def row_invariant_scope(max_num_seqs: int, tokens: int | None, block: int | None) -> str | None:
     """Why the row-invariant mode cannot cover an engine with these settings, or None: a plain step holds one row
     per sequence (at most ROW_INVARIANT_ROWS); a verify step holds up to the drafter's block of rows per sequence,
@@ -252,7 +259,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         need += memory.vision_fp32_growth(config.model, fam.vision_prefixes, len(devices), fam.vision_whole)
     if offload > 0:
         table = memory.host_table_bytes(config.model)
-        streams = getattr(config, "max_num_seqs", None) or memory.AUTO_STREAMS
+        streams = start_streams(getattr(config, "max_num_seqs", None))
         pinned = memory.host_memory(config.model, cfg, host, streams,
                                     memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None)))
         free = memory.available_host_memory()
@@ -385,7 +392,8 @@ class Engine:
             if getattr(self.drafter, "notice", None):
                 print(f"seventy: {self.drafter.notice}", flush=True)
         if kernels.ROW_INVARIANT:
-            why = row_invariant_scope(config.max_num_seqs, family.row_invariant_tokens(self.model_config),
+            why = row_invariant_scope(start_streams(config.max_num_seqs),
+                                      family.row_invariant_tokens(self.model_config),
                                       self.drafter.cfg.block if self.drafter is not None else None)
             if why is not None:
                 raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover these settings: {why}. Unset it or "
@@ -462,7 +470,8 @@ class Engine:
                host: tuple[int, int] = (0, 0)) -> int:
         """The KV cache, state slots, runner, CUDA graphs and scheduler on every rank, for num_blocks blocks and
         total_slots slots (entries of them prefix-cache entries). The graphs have the buckets of the configured
-        streams (max_num_seqs), also on a small cache. Returns the memory the graphs took on this GPU."""
+        streams (start_streams of max_num_seqs: the profile run's small cache comes before the automatic count),
+        also on a small cache. Returns the memory the graphs took on this GPU."""
         config, tp = self.config, self.config.tensor_parallel
         kv_name = "int8" if self._kv_dtype == torch.int8 else "float16"
         for conn in self._peers:
@@ -481,7 +490,7 @@ class Engine:
             _expect(conn, "ok", proc)
         self.runner = ModelRunner(self.model, self.cache, self.device, self._peers, self.drafter)
         self._mtp_ready: dict[int, bool] = {}
-        slots = config.max_num_seqs
+        slots = start_streams(config.max_num_seqs)
         need = -(-config.max_model_len // config.block_size)
         before_graphs = torch.cuda.memory_reserved(self.device)
         if graphs:
@@ -568,7 +577,7 @@ class Engine:
 
         config = self.config
         _stage("memory", "measuring the activation memory")
-        sizes = profile_prompts(config.prefill_budget, config.max_model_len, config.max_num_seqs,
+        sizes = profile_prompts(config.prefill_budget, config.max_model_len, start_streams(config.max_num_seqs),
                                 PROMPT_LOGPROBS_CHUNK, single=kernels.ROW_INVARIANT)
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
         free, total = torch.cuda.mem_get_info(self.device)

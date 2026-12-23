@@ -559,3 +559,44 @@ def test_the_qwen_vision_probe_is_the_largest_image(tmp_path):
     probes, largest = qwen.vision_probes(None, tmp_path, 1_000_000)
     rows, cols = probes[0].shape[0] // 28, probes[0].shape[1] // 28
     assert largest == 1_000_000 and rows * cols == 1_000_000 // 784
+
+
+def test_a_start_without_max_num_seqs_plans_for_the_most_automatic_streams(monkeypatch):
+    """Without --max-num-seqs (EngineConfig.max_num_seqs None) the engine takes its stream count after the profile
+    run (memory.engine_streams of the measured budget). Before that, the profile prompts, the profile run's small
+    cache (its scheduler and CUDA graphs), the host buffers of offloaded experts and the row-invariant scope plan for
+    start_streams: memory.AUTO_STREAMS, the most that the automatic count takes; with --max-num-seqs N, N."""
+    from types import SimpleNamespace
+
+    from seventy import memory
+    from seventy.engine import engine as E
+
+    assert E.start_streams(None) == memory.AUTO_STREAMS and E.start_streams(3) == 3
+    assert E.row_invariant_scope(E.start_streams(None), 10, 8) is None
+
+    class Stop(Exception):
+        """Ends _measure_reserve at its profile prompts."""
+
+    seen = []
+
+    def prompts(budget, max_model_len, streams, chunk, single=False):
+        seen.append(streams)
+        raise Stop
+
+    monkeypatch.setattr(E, "profile_prompts", prompts)
+    monkeypatch.setattr(E, "_stage", lambda *a: None)
+    monkeypatch.setattr(E, "ModelCache", lambda *a, **k: SimpleNamespace(slot_peers=[]))
+    monkeypatch.setattr(E, "ModelRunner", lambda *a, **k: SimpleNamespace(mtp=False))
+    monkeypatch.setattr(E.memory, "kv_split", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    eng = E.Engine.__new__(E.Engine)
+    eng._peers, eng.workers, eng.drafter, eng.model = [], [], None, None
+    eng.device, eng._kv_dtype = torch.device("cpu"), torch.int8
+    eng.model_config = SimpleNamespace(text=SimpleNamespace(num_layers=2, eos_token_ids=[0]))
+    for given, want in ((None, memory.AUTO_STREAMS), (3, 3)):
+        eng.config = E.EngineConfig(model="m", device="cpu", max_num_seqs=given)
+        with pytest.raises(Stop):
+            eng._measure_reserve()
+        eng._build(64, 20, 0, False)
+        assert seen[-1] == want and eng.scheduler.max_running == want
