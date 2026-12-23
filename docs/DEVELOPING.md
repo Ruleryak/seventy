@@ -248,6 +248,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_VERIFY_SPLITD_CONTEXT` | a number of tokens | Verify attention on the split-D kernel from this many cached keys, whatever the rows per KV head |
 | `SEVENTY_VERIFY_ATTN` | `wmma` | Verify attention on the WMMA kernel |
 | `SEVENTY_HD_DECODE` | `block` | Attention for heads of 128 (MiniCPM5, dense Llama models) on INT8 caches: decode and verify steps on `decode_i8_hd_kernel` (not on the warp kernel up to 16 rows per KV head, or on the verify kernel above 32 rows) |
+| `SEVENTY_HD_VERIFY_FROM` | `T:keys,...` | Verify steps of T new tokens on heads of 128 (MiniCPM5) on INT8 caches: sequences with fewer cached keys than `keys` on per-token decode blocks, the others on the verify kernel (`inf`: per-token blocks at every context); replaces `attention_hd.VERIFY_FROM` |
 | `SEVENTY_HD_PREFILL` | `wmma` | Prefill attention for heads of 128 (MiniCPM5, dense Llama models) on the earlier WMMA kernel (64-token tiles, one block per tile and head) |
 | `SEVENTY_INKLING_PREFILL` | `group` | Inkling 2 global layers in prefill steps attend in groups of 21 tokens (not on the head-128 prefill kernel) |
 | `SEVENTY_VISION_ATTN` | `sdpa` | The vision towers of Mistral 5 Nano and Inkling 2 attend with PyTorch's SDPA (not the kernel of `csrc/dense_attention.cu`) |

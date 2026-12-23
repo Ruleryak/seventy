@@ -166,3 +166,172 @@ def test_decode_warp_and_verify_kernels(block_size, hq, hkv, new, ctx):
                               True).float()
     assert torch.isfinite(got).all()
     assert (got - want).abs().max().item() < 5e-3 * max(1.0, want.abs().max().item())
+
+
+def _warp_case(hq, hkv, block_size, ctx, new, seed):
+    """INT8 caches with shuffled block tables, queries and qkv rows for sequences of `new` tokens after `ctx` keys."""
+    dev = torch.device("cuda")
+    torch.manual_seed(seed)
+    per = max(c + n for c, n in zip(ctx, new)) // block_size + 2
+    gen = torch.Generator().manual_seed(seed)
+    tables = torch.randperm(len(new) * per, generator=gen).int().view(len(new), per).to(dev)
+    nb = len(new) * per
+    k_cache = torch.randint(-127, 128, (nb, block_size, hkv, D), dtype=torch.int8, device=dev)
+    v_cache = torch.randint(-127, 128, (nb, block_size, hkv, D), dtype=torch.int8, device=dev)
+    ks = torch.rand(nb, block_size, hkv, device=dev) * 0.02
+    vs = torch.rand(nb, block_size, hkv, device=dev) * 0.02
+    qs = [0]
+    for n in new:
+        qs.append(qs[-1] + n)
+    t = qs[-1]
+    q = (torch.randn(t, hq, D, device=dev) * 2).half()
+    qkv = torch.randn(t, 2 * D * hq + 2 * hkv * D, device=dev).half()
+    qs_t = torch.tensor(qs, dtype=torch.int32, device=dev)
+    ctx_t = torch.tensor(ctx, dtype=torch.int32, device=dev)
+    return q, qkv, k_cache, v_cache, tables, ks, vs, qs_t, ctx_t, per
+
+
+@pytest.mark.parametrize("gated", [True, False])
+@pytest.mark.parametrize("hq, hkv, block_size, new, ctx", [
+    (32, 2, 16, [1], [100]), (32, 2, 16, [1], [2047]), (32, 2, 16, [1], [12000]), (32, 2, 8, [1], [81911]),
+    (32, 2, 16, [1, 1, 1], [0, 3000, 12000]), (32, 2, 32, [1, 1, 1, 1], [255, 256, 8191, 40000]),
+    (16, 2, 16, [1, 1], [5000, 37]), (8, 2, 16, [2, 1], [9000, 500]), (16, 1, 16, [1, 1], [20000, 40])])
+def test_decode_fused_merge_gives_the_bits_of_the_combine_kernel(gated, hq, hkv, block_size, new, ctx):
+    """Steps of up to 16 rows per (sequence, KV head) (decode_i8w_hd): the merge in the decode kernel's last block
+    gives the bits of the combine kernel, with one split (the block writes the output), several, and more than 32
+    splits (two rounds per virtual warp), contexts of other lengths in one step, NaN in the reused workspace memory,
+    and again in a second call (the counters are back to zero)."""
+    needs_gpu()
+    dev = torch.device("cuda")
+    q, qkv, k_cache, v_cache, tables, ks, vs, qs_t, ctx_t, per = _warp_case(hq, hkv, block_size, ctx, new, 31)
+    attention_hd._counters(dev, 1)
+    args = (q, qkv, k_cache, v_cache, tables, qs_t, ctx_t, max(new), per, D ** -0.5, ks, vs, gated)
+    want = attention_hd.decode(*args, fused_merge=False)
+    for _ in range(2):
+        poison = torch.full((q.shape[0] * hq * 256 * 130,), float("nan"), device=dev)
+        del poison
+        got = attention_hd.decode(*args, fused_merge=True)
+        assert torch.equal(got, want)
+    assert int(attention_hd._COUNTERS[dev].abs().sum()) == 0
+
+
+def test_decode_fused_merge_in_a_graph_follows_the_context():
+    """A CUDA graph of the decode step with the fused merge, replayed with other context lengths (other numbers of
+    used splits, one split included), gives the bits of the combine kernel at each replay."""
+    needs_gpu()
+    dev = torch.device("cuda")
+    hq, hkv, block_size = 32, 2, 16
+    q, qkv, k_cache, v_cache, tables, ks, vs, qs_t, ctx_t, per = _warp_case(hq, hkv, block_size, [30000, 30000],
+                                                                             [1, 1], 32)
+    attention_hd._counters(dev, 1)
+    args = (q, qkv, k_cache, v_cache, tables, qs_t, ctx_t, 1, per, D ** -0.5, ks, vs, True)
+    attention_hd.decode(*args, fused_merge=True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            out = attention_hd.decode(*args, fused_merge=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    for lens in ([30000, 30000], [17, 2900], [255, 29999], [12345, 0], [30000, 30000]):
+        ctx_t.copy_(torch.tensor(lens, dtype=torch.int32))
+        graph.replay()
+        torch.cuda.synchronize()
+        want = attention_hd.decode(*args, fused_merge=False)
+        assert torch.equal(out, want), lens
+
+
+VERIFY_CASES = [
+    (32, 2, 16, [8, 8], [5000, 40], attention_hd.INT_MAX), (32, 2, 16, [8, 8], [5000, 40], 1000),
+    (32, 2, 16, [3, 3, 3], [100, 20000, 2047], 2048), (32, 2, 8, [2], [12000], attention_hd.INT_MAX),
+    (32, 2, 16, [16], [3000], 1), (16, 2, 16, [6, 6], [700, 9000], 4096),
+    (32, 2, 16, [6, 2], [70, 3], attention_hd.INT_MAX), (32, 2, 32, [6, 2], [70, 3000], 1000),
+    (32, 2, 16, [4, 4], [0, 255], attention_hd.INT_MAX)]
+"""Verify steps (more than 16 rows per KV head): per-token decode blocks for every sequence, sequences on both sides
+of the threshold in one step, every sequence on the verify kernel, 2 to 16 tokens, a head group of 8 (16-row groups
+of 2 tokens), sequences with fewer tokens than the longest, no context."""
+
+
+@pytest.mark.parametrize("hq, hkv, block_size, new, ctx, verify_from", VERIFY_CASES)
+def test_verify_per_token_blocks_match_reference(hq, hkv, block_size, new, ctx, verify_from):
+    """Verify steps on per-token decode blocks (below verify_from context keys) and on the verify kernel whose splits
+    the decode launch merges give the gated attention of the reference, also with NaN in the reused workspace."""
+    needs_gpu()
+    dev = torch.device("cuda")
+    q, qkv, k_cache, v_cache, tables, ks, vs, qs_t, ctx_t, per = _warp_case(hq, hkv, block_size, ctx, new, 33)
+    t = q.shape[0]
+    qs = qs_t.tolist()
+    gate = qkv[:, : 2 * D * hq].view(t, hq, 2, D)[:, :, 1].reshape(t, hq * D)
+    want = reference.paged_attention(q, k_cache, v_cache, qs, ctx, tables, D ** -0.5, ks, vs).reshape(t, hq * D)
+    want = reference.sigmoid_gate(want, gate).float()
+    attention_hd._counters(dev, 1)
+    poison = torch.full((t * hq * 256 * 130,), float("nan"), device=dev)
+    del poison
+    got = attention_hd.decode(q, qkv, k_cache, v_cache, tables, qs_t, ctx_t, max(new), per, D ** -0.5, ks, vs, True,
+                              verify_from=verify_from).float()
+    assert torch.isfinite(got).all()
+    assert (got - want).abs().max().item() < 5e-3 * max(1.0, want.abs().max().item())
+    assert int(attention_hd._COUNTERS[dev].abs().sum()) == 0
+
+
+@pytest.mark.parametrize("hq, hkv, block_size, new, ctx", [(32, 2, 16, [8, 8], [5000, 40]),
+                                                           (32, 2, 16, [3, 3, 3], [100, 20000, 2047]),
+                                                           (32, 2, 16, [16], [3000]), (16, 2, 16, [6, 6], [700, 9000])])
+def test_verify_long_sequences_keep_the_bits_of_the_verify_kernel(hq, hkv, block_size, new, ctx):
+    """Sequences at or above verify_from run on the verify kernel; the decode launch's merge of their splits gives the
+    bits of the combine kernel."""
+    needs_gpu()
+    q, qkv, k_cache, v_cache, tables, ks, vs, qs_t, ctx_t, per = _warp_case(hq, hkv, block_size, ctx, new, 34)
+    args = (q, qkv, k_cache, v_cache, tables, qs_t, ctx_t, max(new), per, D ** -0.5, ks, vs, True)
+    want = attention_hd.decode(*args, verify_from=0)
+    got = attention_hd.decode(*args, verify_from=1)
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("block_size, new, ctx", [(16, [8], [5000]), (16, [4, 4], [30000, 12]), (8, [2], [2047]),
+                                                  (16, [3, 3, 3], [255, 256, 9999]), (32, [6], [40000])])
+def test_verify_per_token_rows_equal_plain_steps(block_size, new, ctx):
+    """With the split count of a plain step (token_splits), each row of a verify step on per-token decode blocks gets
+    the bits of a plain step (one new token) at its position."""
+    needs_gpu()
+    dev = torch.device("cuda")
+    hq, hkv = 32, 2
+    q, qkv, k_cache, v_cache, tables, ks, vs, qs_t, ctx_t, per = _warp_case(hq, hkv, block_size, ctx, new, 35)
+    seqs, n = len(new), new[0]
+    plain_splits = min(attention_hd.decode_splits(seqs, hkv, hq // hkv, k_cache), per // 2)
+    full = attention_hd.decode(q, qkv, k_cache, v_cache, tables, qs_t, ctx_t, n, per, D ** -0.5, ks, vs, True,
+                               verify_from=attention_hd.INT_MAX, token_splits=plain_splits)
+    for j in range(n):
+        rows = torch.tensor([b * n + j for b in range(seqs)], device=dev)
+        plain = attention_hd.decode(q[rows], qkv[rows], k_cache, v_cache, tables,
+                                    torch.arange(seqs + 1, dtype=torch.int32, device=dev),
+                                    ctx_t + j, 1, per, D ** -0.5, ks, vs, True)
+        assert torch.equal(full[rows], plain), j
+
+
+def test_verify_per_token_blocks_in_a_graph_follow_the_context():
+    """A CUDA graph of an 8-token verify step with verify_from 8192, replayed with contexts on both sides of it (the
+    per-token blocks, the verify kernel, both in one step), gives the bits of eager steps."""
+    needs_gpu()
+    dev = torch.device("cuda")
+    hq, hkv, block_size = 32, 2, 16
+    q, qkv, k_cache, v_cache, tables, ks, vs, qs_t, ctx_t, per = _warp_case(hq, hkv, block_size, [30000, 30000],
+                                                                             [8, 8], 36)
+    attention_hd._counters(dev, 1)
+    args = (q, qkv, k_cache, v_cache, tables, qs_t, ctx_t, 8, per, D ** -0.5, ks, vs, True)
+    attention_hd.decode(*args, verify_from=8192)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            out = attention_hd.decode(*args, verify_from=8192)
+    torch.cuda.current_stream().wait_stream(stream)
+    for lens in ([30000, 30000], [17, 2900], [8191, 8192], [12345, 0], [30000, 30000]):
+        ctx_t.copy_(torch.tensor(lens, dtype=torch.int32))
+        graph.replay()
+        torch.cuda.synchronize()
+        want = attention_hd.decode(*args, verify_from=8192)
+        assert torch.equal(out, want), lens

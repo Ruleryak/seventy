@@ -10,7 +10,7 @@
 #endif
 #define SEVENTY_API SEVENTY_EXTERN __attribute__((visibility("default")))
 
-#define SEVENTY_ABI_VERSION 2
+#define SEVENTY_ABI_VERSION 3
 
 /*
  * Every function returns 0 on success. A value below 10000 is a cudaError_t from the launch. A value from
@@ -1012,7 +1012,12 @@ SEVENTY_API int seventy_dsa_attention(void *out, float *workspace, const void *q
  * positions int64 [3, tokens]); no query or key norm. seventy_attn_prep_hd writes the rotated queries to q_out
  * [tokens, hq, head_dim] and the keys and values to the caches at slots. seventy_decode_attention_hd takes steps of
  * up to 4096 query rows (group x new tokens) per sequence and KV head, the arguments and workspace of
- * seventy_decode_attention; seventy_prefill_attention_hd those of seventy_flash_attention.
+ * seventy_decode_attention. On INT8 caches with blocks of a power of 2 tokens (8 or more), counters (int32, one per
+ * sequence, KV head and group of 16 rows, zero between calls and after the call; may be NULL) let the decode kernel
+ * merge its splits itself (the same bits as the combine kernel). Steps with more than 16 rows per KV head and
+ * counters, verify_from > 0: sequences with fewer context keys than verify_from (INT_MAX: all) run on per-token
+ * decode blocks with split_cap splits (at most splits), the others on the verify kernel with splits splits.
+ * seventy_prefill_attention_hd takes the arguments of seventy_flash_attention.
  */
 SEVENTY_API int seventy_attn_prep_hd(void *q_out, void *k_cache, void *v_cache, float *k_scale, float *v_scale,
                                      int kv_type, const void *qkv, int ld, const int64_t *positions,
@@ -1024,8 +1029,9 @@ SEVENTY_API int seventy_decode_attention_hd(void *out, const void *q, const void
                                             int ld, const int *block_tables, int table_width,
                                             const int *query_start, const int *context_lens, int num_seqs,
                                             int tokens, int max_query_len, int block_size, int hq, int hkv,
-                                            int head_dim, int splits, float scale, int gated, void *workspace,
-                                            int64_t workspace_bytes, cudaStream_t stream);
+                                            int head_dim, int splits, int split_cap, int verify_from, float scale,
+                                            int gated, int *counters, void *workspace, int64_t workspace_bytes,
+                                            cudaStream_t stream);
 SEVENTY_API int seventy_prefill_attention_hd(void *out, const void *q, const void *k_cache, const void *v_cache,
                                              const float *k_scale, const float *v_scale, int kv_type, const void *qkv,
                                              int ld, const int *tiles, int num_tiles, const int *block_tables,

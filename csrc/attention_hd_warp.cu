@@ -1,16 +1,20 @@
 #include <cfloat>
+#include <climits>
 
 #include "attention_hd_warp.cuh"
 #include "common.cuh"
 
 /*
  * decode_i8w_hd: decode attention over an INT8 paged cache (blocks of a power of 2 tokens, at least 8; heads of 128
- * values) for up to 16 query rows per (sequence, KV head): row r of a sequence is new token r / group, query head
- * r % group. seventy_decode_attention_hd (csrc/attention_hd.cu) takes it for these steps, which are the decode steps
+ * values) for the query rows of a (sequence, KV head) in groups of 16 (8 when a step has at most 8 rows per KV head):
+ * row r of a sequence is new token r / group, query head r % group. A row group takes the keys up to its last token
+ * (its split ranges come from that key count; the rows of earlier tokens mask the later keys).
+ * seventy_decode_attention_hd (csrc/attention_hd.cu) takes it for steps of up to 16 rows, which are the decode steps
  * of MiniCPM5; SEVENTY_HD_DECODE=block selects decode_i8_hd_kernel instead.
  *
- * One block of 8 warps per (split, sequence, KV head); seventy.ops.attention_hd.decode_splits gives about one block
- * per SM. A split takes whole 32-key chunks; warp w of the block takes chunks w, w + 8, ... of the split and keeps its
+ * One block of 8 warps per (split, row group, sequence, KV head), row group fastest; seventy.ops.attention_hd.
+ * decode_splits gives about one block per SM. A split takes whole 32-key chunks; warp w of the block takes chunks w,
+ * w + 8, ... of the split and keeps its
  * own online softmax, so the warps never wait for each other inside the key loop. Per chunk, a warp:
  *   - stores the chunk's K, V and scales (in registers since the previous chunk) to its own shared memory. A load
  *     covers 8 consecutive keys of one cache block per 8 lanes (16 bytes per lane), so a warp load reads 4 whole
@@ -26,7 +30,9 @@
  *     32 p + 16 (c / 4) + 4 u + c % 4.
  * At the end each warp writes its maxima, sums and outputs to its shared memory; the block merges the 8 warps in a
  * fixed order and writes one partial output with its maximum (natural log) and sum. combine_w_kernel merges the
- * splits. Precision: FP16 Q, K, V and P operands, FP32 accumulation and softmax statistics.
+ * splits; with counters, the last block of a (sequence, KV head, row group) to finish merges them itself with the same
+ * arithmetic (merge_warps; a single used split writes the output directly), which saves the combine launch.
+ * Precision: FP16 Q, K, V and P operands, FP32 accumulation and softmax statistics.
  *
  * Kernel time on one V100 (MiniCPM5 shapes, 32 query and 2 KV heads, one token per sequence; eager profiler, decode
  * + combine): 32K tokens 1 sequence 35.6 + 5.0 us (decode_i8_hd_kernel 39.5 + 6.7), 128K 95.4 + 5.0 (115.0 + 6.7),
@@ -101,6 +107,12 @@ __device__ __forceinline__ void w_ldg_f32_pred(float &r, const void *p, bool pre
                : "l"(p), "r"(static_cast<int>(pred)));
 }
 
+__device__ __forceinline__ void w_ldg_f2_pred(float2 &r, const void *p, bool pred) {
+  asm volatile("{\n\t.reg .pred q;\n\tsetp.ne.b32 q, %3, 0;\n\t@q ld.global.cg.v2.f32 {%0, %1}, [%2];\n\t}"
+               : "+f"(r.x), "+f"(r.y)
+               : "l"(p), "r"(static_cast<int>(pred)));
+}
+
 __device__ __forceinline__ int w_kswz(int key) { return (key & 3) | (((key >> 3) & 1) << 2); }
 
 __device__ __forceinline__ int w_vswz(int key) { return (key & 1) | ((key & 2) << 1); }
@@ -109,31 +121,213 @@ __device__ __forceinline__ uint32_t w_word(const uint4 &v, int i) {
   return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
 }
 
-template <int MT>
+/*
+ * One round of combine_w_kernel for a lane: 8 splits (maximum and sum ml, 4 output values x) into the running maximum
+ * m, sum l and outputs acc; a split without keys (maximum -FLT_MAX) adds nothing.
+ */
+__device__ __forceinline__ void combine_round(float &m, float &l, float4 &acc, const float2 (&ml)[8],
+                                              const float4 (&x)[8]) {
+  float mr = m;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) mr = fmaxf(mr, ml[i].x);
+  const float keep = m == -FLT_MAX ? 0.f : expf(m - mr);
+  acc.x *= keep;
+  acc.y *= keep;
+  acc.z *= keep;
+  acc.w *= keep;
+  l *= keep;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float w = ml[i].x == -FLT_MAX ? 0.f : expf(ml[i].x - mr);
+    acc.x += w == 0.f ? 0.f : w * x[i].x;
+    acc.y += w == 0.f ? 0.f : w * x[i].y;
+    acc.z += w == 0.f ? 0.f : w * x[i].z;
+    acc.w += w == 0.f ? 0.f : w * x[i].w;
+    l += w * ml[i].y;
+  }
+  m = mr;
+}
+
+/*
+ * Value d of query row qr (token * hq + head) of the output from the merged quotient: rounded to FP16, then times
+ * sigmoid(gate) when gated (gate at qkv[token * ld + head * 256 + 128 + d]).
+ */
+__device__ __forceinline__ void out_value(half *out, const half *qkv, int ld, int hq, int gated, int qr, int d,
+                                          float quot) {
+  const float a = __half2float(__float2half_rn(quot));
+  const int64_t oi = static_cast<int64_t>(qr) * kWD + d;
+  if (!gated) {
+    out[oi] = __float2half_rn(a);
+    return;
+  }
+  const int t = qr / hq, head = qr - t * hq;
+  const float g = __half2float(qkv[static_cast<int64_t>(t) * ld + head * 2 * kWD + kWD + d]);
+  out[oi] = __float2half_rn(a / (1.0f + expf(-g)));
+}
+
+/* Scratch of combine_task. */
+struct CombineSmem {
+  float4 wacc[4][kWD / 4];
+  float wm[4], wl[4];
+};
+
+/*
+ * The merge of the splits of (token t, query head) by 128 threads (c = 0..127, the caller's barriers in step): every
+ * split below `splits` has a maximum and a sum (unused splits: -FLT_MAX and 0), so all loads issue at once: warp
+ * c / 32 takes splits 8 w .. 8 w + 7, then 32 more, ...; each lane holds 4 output values. The warps merge their
+ * maxima, sums and outputs through shared memory in a fixed order, then the result is divided by the sum, rounded to
+ * FP16 and multiplied by sigmoid(gate) when gated. Inactive threads only take part in the barrier.
+ */
+__device__ __forceinline__ void combine_task(CombineSmem &cs, half *out, const float *partial_o,
+                                             const float *partial_ml, const half *qkv, int ld, int hq, int splits,
+                                             int gated, int t, int head, int c, bool active) {
+  constexpr int kPer = 8;
+  const int warp = c >> 5, lane = c & 31;
+  if (active) {
+    const int64_t base = (static_cast<int64_t>(t) * hq + head) * splits;
+    const float4 *po = reinterpret_cast<const float4 *>(partial_o) + base * (kWD / 4) + lane;
+    const float2 *pml = reinterpret_cast<const float2 *>(partial_ml) + base;
+    float m = -FLT_MAX, l = 0.f;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll 1
+    for (int s0 = warp * kPer; s0 < splits; s0 += 4 * kPer) {
+      float2 ml[kPer];
+      float4 x[kPer];
+#pragma unroll
+      for (int i = 0; i < kPer; ++i) {
+        const bool ok = s0 + i < splits;
+        ml[i] = ok ? __ldcg(pml + s0 + i) : make_float2(-FLT_MAX, 0.f);
+        x[i] = ok ? __ldcg(po + static_cast<int64_t>(s0 + i) * (kWD / 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+      combine_round(m, l, acc, ml, x);
+    }
+    cs.wacc[warp][lane] = acc;
+    if (lane == 0) {
+      cs.wm[warp] = m;
+      cs.wl[warp] = l;
+    }
+  }
+  __syncthreads();
+  if (active) {
+    const float mx = fmaxf(fmaxf(cs.wm[0], cs.wm[1]), fmaxf(cs.wm[2], cs.wm[3]));
+    float o = 0.f, sum = 0.f;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const float f = cs.wm[w] == -FLT_MAX ? 0.f : expf(cs.wm[w] - mx);
+      o += f * reinterpret_cast<const float *>(cs.wacc[w])[c];
+      sum += f * cs.wl[w];
+    }
+    out_value(out, qkv, ld, hq, gated, t * hq + head, c, o / sum);
+  }
+  __syncthreads();
+}
+
+/*
+ * combine_task's merge, one warp per task: task i (first, first + step, ... below tasks) merges the splits of query
+ * row q_row(i) (token * hq + head): the first `count` of its `stride` entries, the same rounds and arithmetic as
+ * combine_task (splits from `count` on hold no keys: leaving them out gives the same bits). The warp issues the loads
+ * of all 4 virtual warps at once, keeps their states in its shared memory c and writes the row's 128 outputs.
+ */
+template <class QRow>
+__device__ __forceinline__ void merge_warps(half *out, const float *partial_o, const float *partial_ml,
+                                            const half *qkv, int ld, int hq, int count, int stride, int gated,
+                                            int first, int tasks, int step, QRow q_row, CombineSmem &c) {
+  constexpr int kPer = 8;
+  const int lane = threadIdx.x & 31;
+#pragma unroll 1
+  for (int i = first; i < tasks; i += step) {
+    const int qr = q_row(i);
+    const int64_t base = static_cast<int64_t>(qr) * stride;
+    const float4 *po = reinterpret_cast<const float4 *>(partial_o) + base * (kWD / 4) + lane;
+    const float2 *pml = reinterpret_cast<const float2 *>(partial_ml) + base;
+    float2 ml[4][kPer];
+    float4 x[4][kPer];
+#pragma unroll
+    for (int vw = 0; vw < 4; ++vw)
+#pragma unroll
+      for (int k = 0; k < kPer; ++k) {
+        const int sp = vw * kPer + k;
+        ml[vw][k] = make_float2(-FLT_MAX, 0.f);
+        x[vw][k] = make_float4(0.f, 0.f, 0.f, 0.f);
+        w_ldg_f2_pred(ml[vw][k], pml + sp, sp < count);
+        w_ldg_pred(reinterpret_cast<uint4 &>(x[vw][k]), po + static_cast<int64_t>(sp) * (kWD / 4), sp < count);
+      }
+#pragma unroll
+    for (int vw = 0; vw < 4; ++vw) {
+      float m = -FLT_MAX, l = 0.f;
+      float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (vw * kPer < count) combine_round(m, l, acc, ml[vw], x[vw]);
+#pragma unroll 1
+      for (int s0 = vw * kPer + 4 * kPer; s0 < count; s0 += 4 * kPer) {
+        float2 mr[kPer];
+        float4 xr[kPer];
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+          mr[k] = make_float2(-FLT_MAX, 0.f);
+          xr[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+          w_ldg_f2_pred(mr[k], pml + s0 + k, s0 + k < count);
+          w_ldg_pred(reinterpret_cast<uint4 &>(xr[k]), po + static_cast<int64_t>(s0 + k) * (kWD / 4), s0 + k < count);
+        }
+        combine_round(m, l, acc, mr, xr);
+      }
+      c.wacc[vw][lane] = acc;
+      if (lane == 0) {
+        c.wm[vw] = m;
+        c.wl[vw] = l;
+      }
+    }
+    __syncwarp();
+    const float mx = fmaxf(fmaxf(c.wm[0], c.wm[1]), fmaxf(c.wm[2], c.wm[3]));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int d = lane + 32 * j;
+      float o = 0.f, sum = 0.f;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        const float f = c.wm[w] == -FLT_MAX ? 0.f : expf(c.wm[w] - mx);
+        o += f * reinterpret_cast<const float *>(c.wacc[w])[d];
+        sum += f * c.wl[w];
+      }
+      out_value(out, qkv, ld, hq, gated, qr, d, o / sum);
+    }
+    __syncwarp();
+  }
+}
+
+template <int MT, bool FUSED>
 __global__ void __launch_bounds__(kWThreads, 1) decode_i8w_hd_kernel(
     float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache, const int8_t *v_cache,
     const float *k_scale, const float *v_scale, const int *block_tables, int table_width, const int *query_start,
     const int *context_lens, int block_shift, int hq, int hkv, int group, int group_magic, int max_splits,
-    float scale) {
+    float scale, int row_groups, half *out, const half *qkv, int ld, int gated, int *counters, int split_cap,
+    int long_from) {
   extern __shared__ __align__(16) unsigned char w_smem[];
   HdWarpSmem &s = *reinterpret_cast<HdWarpSmem *>(w_smem);
-  const int split = blockIdx.x, b = blockIdx.y, kh = blockIdx.z;
+  const int split = blockIdx.x / row_groups, rg = blockIdx.x % row_groups, b = blockIdx.y, kh = blockIdx.z;
+  const int r0 = rg * 8 * MT;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int quad = (lane >> 2) & 3, idx = (lane & 3) + ((lane >> 4) << 2);
   const int t0 = query_start[b];
   const int tokens = query_start[b + 1] - t0;
-  const int rows = min(8 * MT, group * tokens);
-  if (tokens <= 0) return;
   const int ctx = context_lens[b];
-  const int total = ctx + tokens;
-  const int used = max(1, min(max_splits, (total + kHdWarpSplitKeys - 1) / kHdWarpSplitKeys));
-  auto token_of = [&](int r) { return (r * group_magic) >> 16; };
+  if (ctx >= long_from) {
+    merge_warps(out, partial_o, partial_ml, qkv, ld, hq, max_splits, max_splits, gated, blockIdx.x * kWWarps + warp,
+                tokens * group, gridDim.x * kWWarps,
+                [&](int i) { return (t0 + i / group) * hq + kh * group + i % group; },
+                reinterpret_cast<CombineSmem *>(w_smem)[warp]);
+    return;
+  }
+  const int rows = min(8 * MT, group * tokens - r0);
+  if (tokens <= 0 || rows <= 0 || split >= split_cap) return;
+  auto token_of = [&](int r) { return ((r0 + r) * group_magic) >> 16; };
+  const int total = ctx + token_of(rows - 1) + 1;
+  const int used = max(1, min(split_cap, (total + kHdWarpSplitKeys - 1) / kHdWarpSplitKeys));
   auto q_row = [&](int r) {
     const int tok = token_of(r);
-    return (t0 + tok) * hq + kh * group + r - tok * group;
+    return (t0 + tok) * hq + kh * group + r0 + r - tok * group;
   };
   if (split >= used) {
-    if (tid < rows) {
+    if (!FUSED && tid < rows) {
       const int64_t i = static_cast<int64_t>(q_row(tid)) * max_splits + split;
       partial_ml[i * 2] = -FLT_MAX;
       partial_ml[i * 2 + 1] = 0.0f;
@@ -387,6 +581,13 @@ __global__ void __launch_bounds__(kWThreads, 1) decode_i8w_hd_kernel(
       acc.w += f * x.w;
       l += f * s.wl[w][row];
     }
+    if (FUSED && used == 1) {
+      const float sum = l * 256.f;
+      const float av[4] = {acc.x, acc.y, acc.z, acc.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) out_value(out, qkv, ld, hq, gated, q_row(row), 4 * c4 + j, av[j] / sum);
+      continue;
+    }
     const int64_t i = static_cast<int64_t>(q_row(row)) * max_splits + split;
     *reinterpret_cast<float4 *>(partial_o + i * kWD + 4 * c4) = acc;
     if (c4 == 0) {
@@ -394,96 +595,52 @@ __global__ void __launch_bounds__(kWThreads, 1) decode_i8w_hd_kernel(
       partial_ml[i * 2 + 1] = l * 256.f;
     }
   }
+  if (!FUSED || used == 1) return;
+  __shared__ int last;
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    int *counter = counters + (static_cast<int64_t>(b) * gridDim.z + kh) * row_groups + rg;
+    const int ticket = atomicAdd(counter, 1);
+    last = ticket == used - 1;
+    if (last) *counter = 0;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  merge_warps(out, partial_o, partial_ml, qkv, ld, hq, used, max_splits, gated, warp, rows, kWWarps, q_row,
+              reinterpret_cast<CombineSmem *>(w_smem)[warp]);
 }
 
 /*
- * combine_w_kernel: one block of 4 warps per (token, query head) merges the splits of decode_i8w_hd. Every split
- * below `splits` has a maximum and a sum (unused splits: -FLT_MAX and 0), so the kernel needs no sequence data and
- * issues all its loads at once: warp w takes splits 8 w .. 8 w + 7, then 32 more, ...; each lane holds 4 output
- * values. The warps merge their maxima, sums and outputs through shared memory in a fixed order, then the result is
- * divided by the sum, rounded to FP16 and multiplied by sigmoid(gate) when gated.
+ * combine_w_kernel: one block of 4 warps per (token, query head) merges the splits of decode_i8w_hd or verify_i8_hd
+ * (combine_task).
  */
 __global__ void __launch_bounds__(128) combine_w_kernel(half *out, const float *partial_o, const float *partial_ml,
                                                         const half *qkv, int ld, int hq, int splits, int gated) {
-  constexpr int kPer = 8;
-  const int t = blockIdx.x, head = blockIdx.y;
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int64_t base = (static_cast<int64_t>(t) * hq + head) * splits;
-  const float4 *po = reinterpret_cast<const float4 *>(partial_o) + base * (kWD / 4) + lane;
-  const float2 *pml = reinterpret_cast<const float2 *>(partial_ml) + base;
-  float m = -FLT_MAX, l = 0.f;
-  float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll 1
-  for (int s0 = warp * kPer; s0 < splits; s0 += 4 * kPer) {
-    float2 ml[kPer];
-    float4 x[kPer];
-#pragma unroll
-    for (int i = 0; i < kPer; ++i) {
-      const bool ok = s0 + i < splits;
-      ml[i] = ok ? pml[s0 + i] : make_float2(-FLT_MAX, 0.f);
-      x[i] = ok ? po[static_cast<int64_t>(s0 + i) * (kWD / 4)] : make_float4(0.f, 0.f, 0.f, 0.f);
-    }
-    float mr = m;
-#pragma unroll
-    for (int i = 0; i < kPer; ++i) mr = fmaxf(mr, ml[i].x);
-    const float keep = m == -FLT_MAX ? 0.f : expf(m - mr);
-    acc.x *= keep;
-    acc.y *= keep;
-    acc.z *= keep;
-    acc.w *= keep;
-    l *= keep;
-#pragma unroll
-    for (int i = 0; i < kPer; ++i) {
-      const float w = ml[i].x == -FLT_MAX ? 0.f : expf(ml[i].x - mr);
-      acc.x += w == 0.f ? 0.f : w * x[i].x;
-      acc.y += w == 0.f ? 0.f : w * x[i].y;
-      acc.z += w == 0.f ? 0.f : w * x[i].z;
-      acc.w += w == 0.f ? 0.f : w * x[i].w;
-      l += w * ml[i].y;
-    }
-    m = mr;
-  }
-  __shared__ float4 wacc[4][kWD / 4];
-  __shared__ float wm[4], wl[4];
-  wacc[warp][lane] = acc;
-  if (lane == 0) {
-    wm[warp] = m;
-    wl[warp] = l;
-  }
-  __syncthreads();
-  const int d = threadIdx.x;
-  const float mx = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
-  float o = 0.f, sum = 0.f;
-#pragma unroll
-  for (int w = 0; w < 4; ++w) {
-    const float f = wm[w] == -FLT_MAX ? 0.f : expf(wm[w] - mx);
-    o += f * reinterpret_cast<const float *>(wacc[w])[d];
-    sum += f * wl[w];
-  }
-  const float a = __half2float(__float2half_rn(o / sum));
-  const int64_t oi = (static_cast<int64_t>(t) * hq + head) * kWD + d;
-  if (!gated) {
-    out[oi] = __float2half_rn(a);
-    return;
-  }
-  const float g = __half2float(qkv[static_cast<int64_t>(t) * ld + head * 2 * kWD + kWD + d]);
-  out[oi] = __float2half_rn(a / (1.0f + expf(-g)));
+  __shared__ CombineSmem cs;
+  combine_task(cs, out, partial_o, partial_ml, qkv, ld, hq, splits, gated, blockIdx.x, blockIdx.y, threadIdx.x, true);
 }
 
-template <int MT>
+template <int MT, bool FUSED>
 int decode_i8w_rows(float *po, float *pml, const half *q, const int8_t *k, const int8_t *v, const float *ks,
                     const float *vs, const int *block_tables, int table_width, const int *query_start,
                     const int *context_lens, int num_seqs, int rows, int block_shift, int hq, int hkv, int splits,
-                    float scale, cudaStream_t stream) {
+                    int split_cap, int long_from, float scale, half *out, const half *qkv, int ld, int gated,
+                    int *counters, cudaStream_t stream) {
   constexpr int smem = static_cast<int>(sizeof(HdWarpSmem));
-  auto kern = decode_i8w_hd_kernel<MT>;
+  static_assert(kWWarps * sizeof(CombineSmem) <= sizeof(HdWarpSmem), "the combine scratch fits");
+  auto kern = decode_i8w_hd_kernel<MT, FUSED>;
   static const cudaError_t attr = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   if (attr != cudaSuccess) return static_cast<int>(attr);
   const int group = hq / hkv;
   const int magic = (65536 + group - 1) / group;
-  kern<<<dim3(splits, num_seqs, hkv), kWThreads, smem, stream>>>(
+  const int row_groups = (rows + 8 * MT - 1) / (8 * MT);
+  int blocks = split_cap * row_groups;
+  if (long_from < INT_MAX) blocks = max(blocks, (rows + kWWarps - 1) / kWWarps);
+  kern<<<dim3(blocks, num_seqs, hkv), kWThreads, smem, stream>>>(
       po, pml, q, k, v, ks, vs, block_tables, table_width, query_start, context_lens, block_shift, hq, hkv, group,
-      magic, splits, scale);
+      magic, splits, scale, row_groups, out, qkv, ld, gated, counters, split_cap, long_from);
   return SEVENTY_OK;
 }
 
@@ -492,13 +649,27 @@ int decode_i8w_rows(float *po, float *pml, const half *q, const int8_t *k, const
 int decode_i8w_hd_launch(float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache,
                          const int8_t *v_cache, const float *k_scale, const float *v_scale, const int *block_tables,
                          int table_width, const int *query_start, const int *context_lens, int num_seqs, int rows,
-                         int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream) {
+                         int block_shift, int hq, int hkv, int splits, int split_cap, int long_from, float scale,
+                         half *out, const half *qkv, int ld, int gated, int *counters, cudaStream_t stream) {
+  if (split_cap < 1 || split_cap > splits ||
+      (counters == nullptr && (rows > kHdWarpMaxRows || long_from < INT_MAX || split_cap != splits)))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (counters != nullptr) {
+    if (rows <= 8)
+      return decode_i8w_rows<1, true>(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables,
+                                      table_width, query_start, context_lens, num_seqs, rows, block_shift, hq, hkv,
+                                      splits, split_cap, long_from, scale, out, qkv, ld, gated, counters, stream);
+    return decode_i8w_rows<2, true>(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables,
+                                    table_width, query_start, context_lens, num_seqs, rows, block_shift, hq, hkv,
+                                    splits, split_cap, long_from, scale, out, qkv, ld, gated, counters, stream);
+  }
   if (rows <= 8)
-    return decode_i8w_rows<1>(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables,
-                              table_width, query_start, context_lens, num_seqs, rows, block_shift, hq, hkv, splits,
-                              scale, stream);
-  return decode_i8w_rows<2>(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables, table_width,
-                            query_start, context_lens, num_seqs, rows, block_shift, hq, hkv, splits, scale, stream);
+    return decode_i8w_rows<1, false>(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables,
+                                     table_width, query_start, context_lens, num_seqs, rows, block_shift, hq, hkv,
+                                     splits, split_cap, long_from, scale, out, qkv, ld, gated, nullptr, stream);
+  return decode_i8w_rows<2, false>(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables,
+                                   table_width, query_start, context_lens, num_seqs, rows, block_shift, hq, hkv,
+                                   splits, split_cap, long_from, scale, out, qkv, ld, gated, nullptr, stream);
 }
 
 
