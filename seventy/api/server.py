@@ -416,13 +416,14 @@ def create_app(config: ServerConfig) -> FastAPI:
         it, nxt = events.__aiter__(), None
         try:
             while True:
-                if nxt is None:
-                    nxt = asyncio.ensure_future(it.__anext__())
-                if ping > 0 and not (await asyncio.wait({nxt}, timeout=ping))[0]:
-                    yield ":\n\n"
-                    continue
+                if ping > 0:
+                    if nxt is None:
+                        nxt = asyncio.ensure_future(it.__anext__())
+                    if not (await asyncio.wait({nxt}, timeout=ping))[0]:
+                        yield ":\n\n"
+                        continue
                 try:
-                    e = await nxt
+                    e = await (nxt if nxt is not None else it.__anext__())
                 except StopAsyncIteration:
                     return
                 nxt = None
