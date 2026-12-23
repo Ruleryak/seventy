@@ -101,6 +101,8 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key += ["loop", s.loop_passes]
     if s.dense_q8:
         key.append("dense q8")
+    if s.expert_rebalance and len(s.gpus) > 1:
+        key += ["rebalance", s.expert_rebalance]
     return json.dumps(key)
 
 
@@ -287,6 +289,15 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if offload and s.gguf_int8:
         errors.append("Experts in host memory work with the exact GGUF products only; turn off GGUF products with "
                       "8-bit activations")
+    if s.expert_prefetch and not 0 <= s.expert_prefetch <= 8:
+        errors.append("Expert prefetch copies 1 to 8 experts per layer")
+    elif s.expert_prefetch and offload and not memory.can_prefetch(cfg, s.model):
+        errors.append("only the Qwen mixture-of-experts models prefetch experts; turn off Expert prefetch")
+    if s.expert_rebalance and not 0 <= s.expert_rebalance <= 8:
+        errors.append("Expert rebalancing keeps 1 to 8 copies per GPU and layer")
+    elif s.expert_rebalance and tp > 1 and not memory.can_rebalance(cfg, s.model):
+        errors.append("only the Qwen mixture-of-experts models with NVFP4 experts rebalance; turn off Expert "
+                      "rebalancing")
     if s.expert_compute not in ("gpu", "cpu"):
         errors.append("the experts in host memory are computed by the GPU or by the CPU (gpu or cpu)")
     elif s.expert_compute == "cpu" and offload:
@@ -329,6 +340,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
                                                 memory.head_in_fp16(cfg, s.model, s.dense_q8))
         weights += memory.loop_adapter_bytes(cfg)
+        if s.expert_rebalance and tp > 1 and memory.can_rebalance(cfg, s.model):
+            weights += memory.replica_bytes(cfg, tp, s.expert_rebalance)
         overhead = overhead_guess(cfg, tp, bool(s.draft_model), max_len) + held
         graphs = None
     rings = families.of(cfg).mtp_ring_bytes(s.model, tp) if mtp else 0

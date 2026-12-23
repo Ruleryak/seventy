@@ -64,6 +64,8 @@ class Settings:
     expert_offload: float = 0.0
     expert_profile: str | None = None
     expert_compute: str = "gpu"
+    expert_prefetch: int = 0
+    expert_rebalance: int = 0
     yarn_factor: float | None = None
     activation_reserve: float | None = None
     cache_entries: int = 0
@@ -158,6 +160,10 @@ class Settings:
             cmd += ["--expert-profile", self.expert_profile]
         if self.expert_offload > 0 and self.expert_compute == "cpu":
             cmd += ["--expert-compute", "cpu"]
+        if self.expert_offload > 0 and self.expert_prefetch:
+            cmd += ["--expert-prefetch", str(self.expert_prefetch)]
+        if len(self.gpus) > 1 and self.expert_rebalance:
+            cmd += ["--expert-rebalance", str(self.expert_rebalance)]
         return cmd
 
     def environment(self) -> dict[str, str]:
