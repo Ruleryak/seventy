@@ -34,6 +34,16 @@ def test_required_and_named_checks():
         named.check("", [ToolCall(name="b", arguments="{}")], "stop")
 
 
+def test_a_call_to_another_function_is_refused_before_it_is_returned():
+    """With a named tool_choice, keep refuses a call to another function at once, so that a stream never sends it;
+    a call to the named function passes."""
+    named = ReplyRules({"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "a"}}})
+    good = ToolCall(name="a", arguments="{}")
+    assert named.keep([good]) == ([good], False)
+    with pytest.raises(ReplyError, match="called 'b'"):
+        named.keep([ToolCall(name="b", arguments="{}")])
+
+
 def test_single_call_stops_after_the_first():
     rules = ReplyRules({"tools": TOOLS, "parallel_tool_calls": False})
     one, two = ToolCall(name="a", arguments="{}"), ToolCall(name="b", arguments="{}")

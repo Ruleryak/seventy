@@ -929,7 +929,12 @@ def create_app(config: ServerConfig) -> FastAPI:
                     text += dec.flush()
                 d = Delta(content=text) if raw_reply else parser.feed(text, final=out.finished)
                 content = indent.feed(stops.feed(d.content, final=out.finished), final=out.finished)
-                calls, enough = own_rules.keep(d.tool_calls)
+                try:
+                    calls, enough = own_rules.keep(d.tool_calls)
+                except ReplyError:
+                    if not out.finished:
+                        await client.abort(sub)
+                    raise
                 made += calls
                 reason = out.finish_reason
                 if (stops.hit or enough) and not out.finished:
