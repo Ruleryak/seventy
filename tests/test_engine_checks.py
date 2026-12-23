@@ -462,6 +462,8 @@ def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_conte
     assert profile_prompts(8192, 2048, 8, 512) == [512, 2047, 2047, 2047, 1539]
     assert profile_prompts(8192, 512, 4, 512) == [511, 511, 511, 511]
     assert profile_prompts(8192, 2, 1, 512) == [1]
+    assert profile_prompts(8192, 262144, 8, 512, single=True) == [512, 8192]
+    assert profile_prompts(8192, 2048, 8, 512, single=True) == [512, 2047]
 
 
 def test_a_small_kv_cache_gets_a_warning_with_the_stream_state():

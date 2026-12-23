@@ -73,11 +73,16 @@ class RequestOutput:
     output_tokens: int = 0
 
 
-def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int) -> list[int]:
+def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int,
+                    single: bool = False) -> list[int]:
     """The prompt lengths of the engine's profile run: together the largest prompt step that the scheduler makes
     (the prefill budget, or fewer tokens when max_num_seqs prompts of the longest length, max_model_len - 1, take
-    less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens."""
+    less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens.
+    single (prefill steps of one request, the row-invariant mode): the prompt_logprobs prompt, then one prompt of the
+    whole budget (each its own step, the largest step of one request)."""
     longest = max(1, max_model_len - 1)
+    if single:
+        return [min(logprobs_chunk, budget, longest), min(budget, longest)]
     total = min(budget, max_num_seqs * longest)
     sizes = [min(logprobs_chunk, total, longest)]
     rest = total - sizes[0]
@@ -451,7 +456,7 @@ class Engine:
         config = self.config
         _stage("memory", "measuring the activation memory")
         sizes = profile_prompts(config.prefill_budget, config.max_model_len, config.max_num_seqs,
-                                PROMPT_LOGPROBS_CHUNK)
+                                PROMPT_LOGPROBS_CHUNK, single=kernels.ROW_INVARIANT)
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
         free, total = torch.cuda.mem_get_info(self.device)
         try:
