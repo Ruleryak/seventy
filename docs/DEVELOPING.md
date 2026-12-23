@@ -272,6 +272,9 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_TOP_MERGE` | `0` | On several GPUs, the shards' top candidates of the output head merge in PyTorch steps and a second top-k (not one launch of `csrc/top_merge.cu`) |
 | `SEVENTY_AR_GATHER` | `0` | Small all-gathers on several GPUs (sampling statistics, top candidates) on NCCL (not the peer-to-peer all-gather of `csrc/allreduce.cu`) |
 | `SEVENTY_HEAD_ARGMAX` | `0` | The draft argmax of an NVFP4 draft head by an FP32 copy of its logits and top-k (not one launch of `csrc/argmax_rows.cu` on the FP16 logits) |
+| `SEVENTY_EXPERT_DISK_AHEAD` | `1` | With `--expert-disk`: decode steps also read the next layer's predicted experts (its router on this layer's input) into its host cache, in the same batch of reads (the same replies) |
+| `SEVENTY_EXPERT_DISK_DIRECT` | `0` | With `--expert-disk`: buffered reads that drop their pages after each read (not `O_DIRECT`) |
+| `SEVENTY_EXPERT_DISK_THREADS` | a number | With `--expert-disk`: reads in flight per GPU (default 8) |
 | `SEVENTY_EMBED_KERNEL` | `0` | Embedding rows of token ids by PyTorch indexing and mask steps (not one launch of `csrc/embed_rows.cu`) |
 | `SEVENTY_SPEC_BUCKETS` | `pow2` | Graphs of speculative steps only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 5 to 7 sequences replays the graph of 8) |
 | `SEVENTY_DECODE_BUCKETS` | `pow2` | Graphs of decode steps without a drafter only for the powers of two (1, 2, 4, 8, ...) and the largest batch (a batch of 3 replays the graph of 4) |
