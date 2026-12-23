@@ -50,6 +50,9 @@ class Gpu:
     memory_reserved: int = 0
     """Memory that the driver reserves for itself (NVML's reserved memory, nvmlMemory_v2): CUDA reports memory_total
     less this as the GPU's memory (274 MiB on a V100-SXM2-32GB and 240 MiB on a V100-PCIE-16GB with driver 580)."""
+    memory_physical: int = 0
+    """The GPU's own memory size when the panel's memory cap (seventy panel --gpu-memory) sets memory_total to less,
+    else 0."""
 
 
 @dataclass
@@ -207,9 +210,28 @@ def driver_version() -> str:
     return _text(_nvml().nvmlSystemGetDriverVersion())
 
 
-def inventory(disk_path: str | None = None, engine_session: int | None = None) -> Inventory:
+CAP_HIDDEN = 288 << 20
+"""The memory that CUDA does not show of a GPU that the panel's GPU memory size caps (seventy panel --gpu-memory): at
+least the driver's reserved memory of the V100s (274 MiB on a V100-SXM2-32GB, 240 MiB on a V100-PCIE-16GB with driver
+580). A capped start's engine gets the size less this as its --gpu-memory (planner.engine_gpu_memory), and the plans
+take the capped GPU with this reserved memory, so that both have the same memory."""
+
+
+def cap_gpus(gpus: list[Gpu], memory_cap: int | None) -> list[Gpu]:
+    """gpus with memory_total at most memory_cap (the panel's --gpu-memory, a memory size as NVML reports it), the
+    GPU's own size in memory_physical and CAP_HIDDEN as its reserved memory: the plans, the Models page and the starts
+    then take each GPU as a GPU of that size."""
+    for g in gpus:
+        if memory_cap and g.memory_total > memory_cap:
+            g.memory_physical, g.memory_total = g.memory_total, int(memory_cap)
+            g.memory_reserved = CAP_HIDDEN
+    return gpus
+
+
+def inventory(disk_path: str | None = None, engine_session: int | None = None,
+              memory_cap: int | None = None) -> Inventory:
     """The machine; engine_session: the process session of the panel's engine, whose GPU memory a new start frees
-    (gpus)."""
+    (gpus); memory_cap: the panel's GPU memory size (cap_gpus)."""
     from .models import hub_cache
 
     mem = _meminfo()
@@ -219,7 +241,7 @@ def inventory(disk_path: str | None = None, engine_session: int | None = None) -
         probe = probe.parent
     disk = shutil.disk_usage(probe).free if probe.exists() else 0
     try:
-        driver, found, error = driver_version(), gpus(engine_session), None
+        driver, found, error = driver_version(), cap_gpus(gpus(engine_session), memory_cap), None
     except Exception as e:
         driver, found, error = "", [], f"NVML is not available: {e}"
     notes: list[str] = []

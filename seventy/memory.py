@@ -1996,6 +1996,9 @@ def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | No
     return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp, routed)
 
 
+CAP_NOTE = " that the memory cap allows (--gpu-memory, --gpu-memory-utilization)"
+"""The words that a shortage message adds to the GPU's memory when a cap sets it."""
+
 START_OVERHEADS = Path(__file__).with_name("start_overheads.json")
 """The memory outside the weights, the drafter, the KV cache and the activation reserve that engine starts measured
 on the tightest GPU (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's
@@ -2071,11 +2074,12 @@ def start_minimum(reserve: int | None = None) -> int:
 
 
 def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool,
-                     reserve: int | None = None) -> str:
+                     reserve: int | None = None, capped: bool = False) -> str:
     """Why the engine cannot start, beginning with "does not fit on N GPUs": the weights (with the drafter: drafter)
     take per_gpu bytes on each of gpus GPUs, and with start_minimum(reserve) they need more than total, the memory
-    of the smallest GPU (reserve: an activation reserve set by hand). offload: the model has routed experts that can
-    stay in host memory (can_offload). The message names the options that free GPU memory."""
+    of the smallest GPU (reserve: an activation reserve set by hand; capped: the memory that --gpu-memory or
+    --gpu-memory-utilization allows). offload: the model has routed experts that can stay in host memory
+    (can_offload). The message names the options that free GPU memory."""
     gib = 2**30
     what = "the model and the drafter do" if drafter else "the model does"
     need = "they need" if drafter else "it needs"
@@ -2086,14 +2090,17 @@ def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload
         options.append("no drafter")
     return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: {need} about {per_gpu / gib:.1f} GiB per GPU, "
             f"and a start needs about {start_minimum(reserve) / gib:.1f} GiB more (the CUDA context and the activation "
-            f"memory), but the smallest GPU has {total / gib:.1f} GiB; use {_listed(options)}")
+            f"memory), but the smallest GPU has {total / gib:.1f} GiB{CAP_NOTE if capped else ''}; use "
+            f"{_listed(options)}")
 
 
-def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
+def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, offload: bool,
+                  capped: bool = False) -> str:
     """Why the engine cannot start, beginning with "does not fit on N GPUs": loading part ("the model" or "the
-    drafter") ran out of GPU memory with used bytes in use of total, the memory of the GPU. drafter: a drafter is part
-    of the start; offload: the model has routed experts that can stay in host memory (can_offload). The message names
-    the options that free GPU memory."""
+    drafter") ran out of GPU memory with used bytes in use of total, the memory of the GPU (capped: the memory that
+    --gpu-memory or --gpu-memory-utilization allows). drafter: a drafter is part of the start; offload: the model has
+    routed experts that can stay in host memory (can_offload). The message names the options that free GPU
+    memory."""
     gib = 2**30
     what = "the model and the drafter do" if drafter else "the model does"
     options = ["more GPUs (--gpus)"]
@@ -2102,15 +2109,17 @@ def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, of
     if drafter:
         options.append("no drafter")
     return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: loading {part} ran out of GPU memory with "
-            f"{used / gib:.1f} GiB of the GPU's {total / gib:.1f} GiB in use; use {_listed(options)}")
+            f"{used / gib:.1f} GiB of the GPU's {total / gib:.1f} GiB{CAP_NOTE if capped else ''} in use; use "
+            f"{_listed(options)}")
 
 
 def activation_shortage(used: int, total: int, prefill_budget: int, drafter: bool, offload: bool,
-                        vision: bool) -> str:
+                        vision: bool, capped: bool = False) -> str:
     """Why the engine cannot start: the profile run of one prompt step of prefill_budget tokens (and of the largest
-    image, with vision) ran out of GPU memory on a GPU of total bytes, of which the weights, the drafter and the CUDA
-    context took used. offload: the model has routed experts that can stay in host memory. The message names the
-    options that free GPU memory or make the prompt step smaller."""
+    image, with vision) ran out of GPU memory on a GPU of total bytes (capped: the memory that --gpu-memory or
+    --gpu-memory-utilization allows), of which the weights, the drafter and the CUDA context took used. offload: the
+    model has routed experts that can stay in host memory. The message names the options that free GPU memory or make
+    the prompt step smaller."""
     gib = 2**30
     options = [f"a smaller prompt step (--prefill-budget, for example {max(512, prefill_budget // 2)})",
                "more GPUs (--gpus)"]
@@ -2122,7 +2131,8 @@ def activation_shortage(used: int, total: int, prefill_budget: int, drafter: boo
         options.append("no drafter")
     loaded = "the weights and the drafter" if drafter else "the weights"
     return (f"not enough GPU memory for the activations: {loaded} take {used / gib:.1f} GiB of the "
-            f"{total / gib:.1f} GiB of the GPU, and one prompt step of {prefill_budget:,} tokens"
+            f"{total / gib:.1f} GiB of the GPU{CAP_NOTE if capped else ''}, and one prompt step of "
+            f"{prefill_budget:,} tokens"
             f"{' or the largest image' if vision else ''} needs more than the {max(0, total - used) / gib:.1f} GiB "
             f"that is left. Use {_listed(options)}")
 
@@ -2204,7 +2214,7 @@ def kv_shortage(free: int, state: int, streams: int, entries: int, offload: bool
     gib = 2**30
     if free <= 0:
         why = (f"the weights and the activation reserve take {-free / gib:.1f} GiB more than the budget of the "
-               f"smallest GPU (--gpu-memory-utilization)")
+               f"smallest GPU (--gpu-memory, --gpu-memory-utilization)")
     else:
         why = (f"{free / gib:.1f} GiB is left after the weights and the activation reserve, and the state of "
                f"{streams} streams and {entries} prefix-cache entries takes {state / gib:.1f} GiB of it")

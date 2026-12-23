@@ -634,7 +634,8 @@ function renderModels() {
   const { inv, list } = MODELS;
   const nInst = list.length;
   const mem = inv && inv.gpus.length ? [...new Set(inv.gpus.map((g) => fmt.gib(g.memory_total)))] : [];
-  const sub = inv ? `${fmt.gb(inv.disk_free)} free on disk. Each GPU column is a count of this machine's ${mem.length === 1 ? mem[0] : ""} GPUs${mem.length > 1 ? ", largest first" : ""}.`.replace("  ", " ") : "";
+  const capped = inv && inv.gpus.some((g) => g.memory_physical) ? " The panel takes each GPU as a GPU of this size (seventy panel --gpu-memory)." : "";
+  const sub = inv ? `${fmt.gb(inv.disk_free)} free on disk. Each GPU column is a count of this machine's ${mem.length === 1 ? mem[0] : ""} GPUs${mem.length > 1 ? ", largest first" : ""}.${capped}`.replace("  ", " ") : "";
   const tabs = el("div", { class: "tabs-page", role: "tablist", "aria-label": "Models" },
     ...[["recommended", "Recommended"], ["installed", "Installed", nInst], ["find", "Find and import"]].map(([k, l, c]) =>
       el("button", { type: "button", role: "tab", "aria-selected": String(MODELS.tab === k), onclick: () => go(k === "recommended" ? `models/recommended/${MODELS.family}` : `models/${k}`) },

@@ -99,6 +99,17 @@ starts.
 
 Settings, logs and history are in `~/.local/state/seventy`. Use `--home` to choose another folder.
 
+To leave GPU memory to other programs, or to plan for a smaller GPU on a larger one, give the panel a GPU memory size
+in GiB, as `nvidia-smi` shows it:
+
+```bash
+~/seventy-env/bin/seventy panel --gpu-memory 12
+```
+
+The panel then takes each GPU as a GPU of at most this size: the GPU tiles, the Models page, the plans and Guided use
+it, and each engine start gets it as `--gpu-memory`, less the memory that CUDA does not show (0.28 GiB). Without
+`--gpu-memory`, the panel uses each GPU's own memory size, as the GPU reports it.
+
 ## Start without the panel
 
 `--model` and `--draft-model` take a Hugging Face model ID or a local model folder. With a model ID, the engine
@@ -259,7 +270,8 @@ your settings.
 A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memory and the CPU computing them
 (`--expert-offload 1 --expert-compute cpu`; 7.4 GB of the GPU in use with `--gpu-memory-utilization 0.3`). The CPU
 also computes the experts in host memory of the other mixture-of-experts models that the option lists, on one or
-more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory).
+more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory). For a GPU of 12 GB, see
+[docs/MOE.md](MOE.md#one-gpu-of-12-gb).
 
 ## Tune the engine
 
@@ -275,7 +287,8 @@ more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory)
 | `--expert-compute` | `gpu` | With `--expert-offload` above 0: `cpu` makes the CPU compute the experts in host memory in decoding steps; the GPU does not copy them over PCIe. GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 Mini, NVFP4 checkpoints of the Qwen models and of Inkling 2 Mini, and Mistral's checkpoint of Mistral 5 Nano, on one or more GPUs, and a CPU with AVX2, FMA, F16C and BMI2. With part of Nano's GGUF experts on the GPU, they are a cache of the experts that the last tokens used (`SEVENTY_CPU_EXPERT_POOL`). Mistral 5 Nano UD-IQ2_XXS with all experts in host memory on one V100: 30.3 to 31.3 tokens per second instead of 15.2 to 15.4. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory). |
 | `--expert-disk` | `0` | With `--expert-offload` above 0, GGUF builds of Qwen and MiniCPM5 mixture-of-experts models: the share (0 to 1) of the experts in host memory that stays in the model files. Host memory keeps the rest and a buffer of one layer; the engine reads the others from the disk when a step needs them. For models larger than host memory. The replies are the same; decoding is as fast as the disk reads. Not with `--expert-compute cpu` or `--expert-prefetch`. See [docs/MOE.md](MOE.md#experts-on-disk). |
 | `--expert-profile` | the model's built-in profile (Inkling 2 Mini, Qwen3.8-Flash-Next and its Coder), else expert number order (the lowest numbers stay on the GPU) | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. A file of another model or version, or a file that is not a profile, stops the start with the reason. |
-| `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
+| `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory (of `--gpu-memory`, when given) that seventy uses. Lower it only to leave memory for other programs. The engine holds it as `--gpu-memory` does. |
+| `--gpu-memory` | the GPU's memory | The most memory in use on each GPU, in GiB, as CUDA counts it (the size that `nvidia-smi` shows, less about 0.27 GiB that the driver keeps on a V100). The engine runs as on GPUs of this size: the weights check, the activation reserve and the KV cache use it, and PyTorch's allocator refuses more (also for the CUDA graphs). The memory outside PyTorch (the CUDA context, NCCL and library buffers, other programs on the GPU) counts against it, measured again at each start stage and every 10 s while the engine serves (between two checks, memory that CUDA adds outside PyTorch can take the memory in use above the cap; a GPU above the cap gives a log line with the numbers). A start that ends above the cap stops with the numbers. The log shows the memory in use (`... GiB of the ... GiB cap in use`). |
 | `--activation-reserve` | measured at start | GPU memory (GiB) kept free for activations and CUDA graphs. The log shows the measured value (`keeping ... GiB free on each GPU`). A smaller `--prefill-budget` or `--max-image-pixels`, or `--no-vision`, makes it smaller. |
 | `--kv-cache-dtype` | `int8` | `fp16` keeps the KV cache in FP16, at twice the memory per token. For Inkling 2, it sets the format of the global layers; the local layers always keep their 1,024-token windows in FP16. |
 | `--cache-entries` | 3 per stream, fewer when memory is tight | Earlier conversations that the prefix cache keeps on the GPUs, besides the running requests. Each keeps a state, as a stream does. A prompt that shares more than 512 tokens of its start with a cached one and then differs, for example the same system prompt or document with another question, also keeps an entry at the point where they differ: the next prompt that starts the same way computes only its own rest. With the host tier (`--host-cache-gib`, on by default), the default goes down to 1 per stream when the states would take more than a tenth of the memory for the KV cache and the states. The other entries wait in host memory. On one GPU this gives longer contexts (Qwen4-35B-A3B GGUF with DFlash2: 365,000 KV tokens instead of 255,000). Without the host tier (`--host-cache-gib 0`), the default stays 3 per stream when those states leave room for a KV cache of 1,024 tokens; else it goes down in the same way, and then to what fits. When no entry fits, the engine starts without a prefix cache and says so in its log. |

@@ -117,6 +117,7 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
             "running": len(s.running), "waiting": len(s.waiting),
             "kv_blocks_total": s.blocks.total, "kv_blocks_free": len(s.blocks.free),
             "block_size": engine.cache.block_size, "step_ms": step_ms, "uptime_s": time.time() - started,
+            "memory_in_use": engine.memory.get("in_use"),
         }
 
     alive = True
@@ -305,17 +306,25 @@ class EngineClient:
             if parent is not None:
                 parent.close()
 
+    def take_stats(self, stats: dict) -> None:
+        """Keep the engine's latest counters, and the memory in use of /info current (the engine checks it again
+        while it serves under a memory cap: Engine._recheck_cap)."""
+        self.stats = stats
+        memory = self.info.get("memory")
+        if isinstance(memory, dict) and stats.get("memory_in_use") is not None:
+            memory["in_use"] = stats["memory_in_use"]
+
     async def _read(self) -> None:
         while True:
             msg = pickle.loads(await self.pull.recv())
             if msg[0] == "out":
-                self.stats = msg[2]
+                self.take_stats(msg[2])
                 for out in msg[1]:
                     q = self.queues.get(out.id)
                     if q is not None:
                         q.put_nowait(out)
             elif msg[0] == "stats":
-                self.stats = msg[1]
+                self.take_stats(msg[1])
             elif msg[0] == "error":
                 q = self.queues.get(msg[1])
                 if q is not None:

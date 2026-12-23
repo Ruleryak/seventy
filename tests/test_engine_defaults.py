@@ -25,6 +25,7 @@ FROM_ARGS = {
     "expert_profile": lambda a: a.expert_profile,
     "expert_compute": lambda a: a.expert_compute,
     "expert_disk": lambda a: a.expert_disk,
+    "gpu_memory_limit": lambda a: int(a.gpu_memory * 2**30) if a.gpu_memory else None,
     "vision": lambda a: not a.no_vision,
     "max_image_pixels": lambda a: a.max_image_pixels,
     "vision_precision": lambda a: a.vision_precision,

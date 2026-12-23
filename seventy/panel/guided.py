@@ -67,9 +67,10 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
            probes: Probes | None = None) -> dict:
     """The settings that the profile decides (SLOT_KEYS, and the model): its GPUs (the GPU count with the most
     memory), the share of experts in host memory that the GPU count needs (planner.offload_share, the rule of the
-    Models page's rows, with the fewest streams of the use), the stream count of its use that leaves each stream enough room by the plan, the context and the reply
-    limit of many short jobs, the KV cache format, the 8-bit options of "speed" and the thinking of its choice. The
-    maximum context shrinks to what the KV cache holds when one full request does not fit."""
+    Models page's rows, with the fewest streams of the use; no drafter when the start fits only without it), the
+    stream count of its use that leaves each stream enough room by the plan, the context and the reply limit of many
+    short jobs, the KV cache format, the 8-bit options of "speed" and the thinking of its choice. The maximum context
+    shrinks to what the KV cache holds when one full request does not fit."""
     model, n = profile["model"], int(profile["gpus"])
     gpus = count_gpus(inv, n)
     use, priority = profile["use"], profile["priority"]
@@ -83,8 +84,10 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
            **thinking_values(details, profile["think"])}
     longest = details.get("max_context") or 0
     fewest = STREAM_STEPS[use][0][-1] if use in STREAM_STEPS else out["max_num_seqs"]
-    share, _ = offload_share(_settings(model, gpus, {**out, "max_num_seqs": fewest}), inv, profiles, probes)
+    share, first = offload_share(_settings(model, gpus, {**out, "max_num_seqs": fewest}), inv, profiles, probes)
     out["expert_offload"] = share
+    if first.get("drafter_left_out"):
+        out["draft_model"] = None
     if use in STREAM_STEPS:
         steps, least = STREAM_STEPS[use]
         out["max_num_seqs"] = steps[-1]

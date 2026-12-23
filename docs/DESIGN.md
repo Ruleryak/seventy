@@ -688,6 +688,26 @@ The planner and the engine use one memory model. Per GPU:
   request's tokens, the call takes a radix tree of each list (edges are spans of the entries' own token lists, exact
   comparisons), so the matches of a request cost about its own length, not the sum of the entries' lengths. The
   first such call makes the trees; new entries go in when a call next needs them; a removal compares no tokens.
+- Memory cap (`--gpu-memory`, `--gpu-memory-utilization`; `distributed.memory_cap`): the cap is the GPU's memory, at
+  most `--gpu-memory`, times the share. The weights check, the KV budget and the shortage messages use the cap in
+  place of the GPU's memory, and the engine reports the capped size as `gpu_total`, so the panel's profiles compare
+  with plans of that size. The cap holds for every allocation: `distributed.hold_cap` sets PyTorch's allocator limit
+  (`set_per_process_memory_fraction`) to the cap less the memory in use outside its pool (cudaMemGetInfo less
+  `memory_reserved`: the CUDA context, NCCL and library buffers, the custom all-reduce buffers, other programs). The
+  pool holds the weights, the KV cache, the activations and the CUDA graph pools, also with expandable segments. The
+  memory outside the pool grows during the start (NCCL makes its communicator and connections at the first
+  collectives of the profile run; library workspaces), so every rank sets the limit again before the load, before
+  the profile run, before the KV budget and after the CUDA graphs. After the graphs, each rank also bounds the peak of
+  its whole start (`distributed.start_peak`: the memory outside the pool then, plus the largest pool of the start),
+  and the engine stops a start whose memory in use or start peak is above the cap on any GPU: a real GPU of that size
+  would have run out of memory. The memory outside the pool can also grow while the engine serves (CUDA loads the
+  code of a kernel when it first runs; buffers made at first use), so a step sets the limit again on every rank
+  every `CAP_CHECK_SECONDS` (10 s) and updates the memory in use of `/info`; a GPU above the cap then gives a log
+  line with the numbers. Between two checks, the memory in use can be above the cap by what was added outside the
+  pool since the last check. The KV budget counts the memory of other programs on the GPU too. The panel's
+  `--gpu-memory` is a GPU size as NVML reports it: the inventory takes each GPU as a GPU of that size, and the engine
+  gets the size less `planner.CUDA_HIDDEN` (`hardware.CAP_HIDDEN`), which the inventory also takes as the reserved
+  memory of each capped GPU, so that the plan and the engine have the same memory.
 
 ## Mixture-of-experts models
 

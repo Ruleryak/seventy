@@ -190,8 +190,9 @@ def test_the_default_drafter_follows_the_family_order_and_the_paired_models():
 def test_the_plan_of_each_gpu_count(cache, tmp_path, monkeypatch):
     """MiniCPM5 BF16: one GPU holds less than one full request, two hold several; Inkling splits over 1 to 4 GPUs
     (on 3 its 8 KV heads split 3, 3 and 2), with more KV tokens on more GPUs; Nano fits one GPU only with more than
-    half of its experts in host memory, and without that choice (experts that cannot stay in host memory) it is "no";
-    the rows go up to the machine's GPU count."""
+    half of its experts in host memory (the engine ran Mistral's checkpoint on one GPU with 0.8), does not fit one
+    8 GB GPU at all, and without that choice (experts that cannot stay in host memory) it is "no"; the rows go up to
+    the machine's GPU count."""
     cpm, inkling, nano = skeleton(MINICPM5, cache), skeleton(INKLING, cache), skeleton(NANO, cache)
     inv = fake_inventory()
     rows = planner.count_plans(str(cpm), None, inv)
@@ -204,6 +205,8 @@ def test_the_plan_of_each_gpu_count(cache, tmp_path, monkeypatch):
     assert split[1]["tokens"] < split[2]["tokens"] < split[3]["tokens"]
     ram = planner.count_plans(str(nano), "mtp", fake_inventory(2))
     assert len(ram) == 2 and ram[0]["state"] == "ram" and ram[0]["offload"] > 0.5
+    small = planner.count_plans(str(nano), "mtp", fake_inventory(2, 8 << 30))
+    assert small[0]["state"] == "no" and "no room" in small[0]["note"]
     monkeypatch.setattr(planner.memory, "can_offload", lambda cfg, path: False)
     no = planner.count_plans(str(nano), "mtp", fake_inventory(2))
     assert len(no) == 2 and no[0]["state"] == "no" and "no room" in no[0]["note"]
@@ -290,11 +293,13 @@ def test_a_tiny_kv_cache_shows_a_share_of_experts_in_host_memory(monkeypatch, ca
     smallest_share_of(gguf, V100_CUDA, 2, rows[1])
 
 
-def smallest_share_of(build: dict, gpu_bytes: int, gpus: int, row: dict) -> None:
+def smallest_share_of(build: dict, gpu_bytes: int, gpus: int, row: dict, drafted: bool = True) -> None:
     """row's share of experts in host memory is the smallest of planner.OFFLOAD_SHARES that gives the catalog estimate
-    of build planner.TINY_KV_TOKENS on gpus GPUs, and row has the tokens of that share."""
-    share = row["offload"]
-    at = lambda x: models.catalog_tokens(build, gpu_bytes, gpus, x)[gpus]
+    of build planner.TINY_KV_TOKENS on the row's GPU count (of gpus), and row has the tokens of that share; drafted
+    False: the estimate without the build's drafter (a row with drafter_left_out)."""
+    share, n = row["offload"], row["gpus"]
+    tokens = models._catalog_parts(build)[3]
+    at = lambda x: tokens(gpu_bytes, gpus, x, drafted)[n]
     assert share in planner.OFFLOAD_SHARES and row["tokens"] == at(share) >= planner.TINY_KV_TOKENS, row
     assert share == planner.OFFLOAD_SHARES[0] or at(round(share - 0.05, 2)) < planner.TINY_KV_TOKENS, row
 
@@ -538,22 +543,30 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     share that gives planner.TINY_KV_TOKENS, counting the MTP drafter (the default drafter of Mistral 5 Nano); the
     estimate at the shares of engine starts with MTP on four 16 GB V100s: official 0.25 left 7,504 KV tokens, 0.5 gave
     500,816; GGUF MXFP4 refused without offload, 0.25 gave 150,016 (the catalog 109,536: each GPU keeps both router
-    copies, memory.weights_per_gpu, and the overhead guess of 1.25 GiB). A build without routed_size stays "no"."""
+    copies, memory.weights_per_gpu, and the overhead guess of 1.25 GiB). A build without routed_size stays "no". The
+    MTP drafter stays out when no share fits with it (GGUF MXFP4 on one GPU: its MTP layer holds experts of its own on
+    the GPU): the row then has the smallest share without it."""
     gpu16, gpu32 = V100_16_CUDA, V100_CUDA
     nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
     assert [r["state"] for r in rows] == ["no", "ram", "ram", "ram"]
-    smallest_share_of(nano, gpu16, 4, rows[3])
+    for n in (2, 3, 4):
+        smallest_share_of(nano, gpu16, 4, rows[n - 1])
+    assert rows[1]["drafter"] == "MTP"
     assert 400_000 < models.catalog_tokens(nano, gpu16, 4, 0.5)[4] < 520_000
     assert f"{rows[3]['offload']:.0%} of the experts in host memory" in rows[3]["note"]
     assert rows[3]["source"] == "catalog"
     gguf = next(r for r in models.RECOMMENDED if r["repo"] == NANO + "-GGUF" or r.get("key") == "nano-mxfp4")
     small = models.catalog_rows(gguf, gpu16, 4)
-    assert [r["state"] for r in small] == ["no", "ram", "ram", "ram"]
+    assert [r["state"] for r in small] == ["ram", "ram", "ram", "ram"]
+    assert small[0]["drafter"] is None and small[0]["drafter_left_out"] and planner.NO_DRAFTER_NOTE in small[0]["note"]
+    smallest_share_of(gguf, gpu16, 4, small[0], drafted=False)
+    assert small[1]["drafter"] == "MTP"
     smallest_share_of(gguf, gpu16, 4, small[3])
     assert 100_000 < models.catalog_tokens(gguf, gpu16, 4, 0.25)[4] < 160_000
     big = models.catalog_rows(nano, gpu32, 4)
     assert [r["state"] for r in big] == ["ram", "ram", "yes", "yes"]
+    smallest_share_of(nano, gpu32, 4, big[0])
     bf16 = next(r for r in models.RECOMMENDED if r["repo"] == MINICPM5 and not r.get("variant"))
     assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
 
@@ -824,7 +837,8 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
         assert not q4["installed"] and [r["state"] for r in q4["rows"]] == ["yes"] * 4
         assert q4["rows"][0]["source"] == "catalog" and q4["rows"][0]["tokens"] > 1_000_000
         nano = by_key["nano"]
-        assert nano["rows"][0]["state"] == "ram" and nano["rows"][3]["state"] == "yes"
+        assert nano["rows"][0]["state"] == "ram" and nano["rows"][0]["offload"] > 0.5
+        assert nano["rows"][3]["state"] == "yes"
         assert by_key["35b-a3b"]["rows"][0]["source"] == "catalog"
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         plans = c.post("/api/models/plans", json={"paths": [path, "/elsewhere"]}).json()

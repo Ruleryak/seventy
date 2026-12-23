@@ -360,8 +360,53 @@ def peer_access(size: int) -> bool:
     return all(torch.cuda.can_device_access_peer(a, b) for a in range(size) for b in range(size) if a != b)
 
 
-def memory_budget(device: torch.device, utilization: float, reserve_bytes: int) -> tuple[int, int]:
-    """(bytes this GPU can still give to the KV cache and state slots, its total memory). Every rank gets the KV
-    cache of the rank with the smallest budget; on GPUs with different memory sizes, that is the smallest GPU."""
+def memory_size(device: torch.device, limit: int | None = None) -> int:
+    """The memory size that the engine plans with on device: the GPU's total memory, at most limit bytes
+    (--gpu-memory). With a limit, the engine runs as on a GPU of that size."""
+    total = torch.cuda.get_device_properties(device).total_memory
+    return min(total, int(limit)) if limit else total
+
+
+def memory_cap(device: torch.device, utilization: float, limit: int | None = None) -> int:
+    """The most memory in use on device that the engine allows: utilization (--gpu-memory-utilization) of
+    memory_size."""
+    return int(memory_size(device, limit) * utilization)
+
+
+def hold_cap(device: torch.device, cap: int) -> None:
+    """Keep the memory in use on device at cap bytes or less: PyTorch's allocator may then hold cap less the memory
+    in use outside its pool (the CUDA context, NCCL and library buffers, other programs on the GPU), and a request for
+    more raises a CUDA out-of-memory error. The pool holds the weights, the KV cache, the activations and the CUDA
+    graphs' memory. The memory outside the pool can grow (NCCL connections, library workspaces): call it again after
+    each start stage. No limit when cap is the GPU's total memory or more."""
     free, total = torch.cuda.mem_get_info(device)
-    return int(total * utilization) - (total - free) - reserve_bytes, total
+    if cap >= total:
+        return
+    outside = total - free - torch.cuda.memory_reserved(device)
+    if outside >= cap:
+        raise RuntimeError(f"GPU memory cap of {cap / 2**30:.2f} GiB: {outside / 2**30:.2f} GiB of the GPU is already "
+                           f"in use outside seventy's tensors (the CUDA context, other programs); use a larger cap")
+    torch.cuda.set_per_process_memory_fraction((cap - outside) / total, device)
+
+
+def memory_in_use(device: torch.device) -> int:
+    """The memory in use on device (by every program, as cudaMemGetInfo counts it)."""
+    free, total = torch.cuda.mem_get_info(device)
+    return total - free
+
+
+def start_peak(device: torch.device, pool_peak: int) -> int:
+    """An upper bound of the memory in use on device at any time of the start so far: the memory in use now outside
+    PyTorch's pool (it only grows during a start) plus the largest that the pool held (pool_peak: the peaks before
+    the last resets of the peak statistics, and max_memory_reserved since)."""
+    free, total = torch.cuda.mem_get_info(device)
+    outside = total - free - torch.cuda.memory_reserved(device)
+    return outside + max(pool_peak, torch.cuda.max_memory_reserved(device))
+
+
+def memory_budget(device: torch.device, utilization: float, reserve_bytes: int,
+                  limit: int | None = None) -> tuple[int, int]:
+    """(bytes this GPU can still give to the KV cache and state slots, the memory size the engine plans with:
+    memory_size). Every rank gets the KV cache of the rank with the smallest budget; on GPUs with different memory
+    sizes, that is the smallest GPU. The memory in use counts that of other programs on the GPU too."""
+    return memory_cap(device, utilization, limit) - memory_in_use(device) - reserve_bytes, memory_size(device, limit)

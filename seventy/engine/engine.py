@@ -34,6 +34,11 @@ from .sampling import RowState, SamplingParams, TokenLogprobs, chosen_top, logpr
 from .scheduler import Plan, Request, Scheduler, Status, Work
 
 
+CAP_CHECK_SECONDS = 10.0
+"""While the engine serves under a memory cap below the GPU's memory, the period of the cap's check
+(Engine._recheck_cap, after a step)."""
+
+
 @dataclass
 class EngineConfig:
     """The engine's settings. The defaults are those of `seventy engine` without options (host_cache_gib None: a
@@ -48,6 +53,7 @@ class EngineConfig:
     max_model_len: int = 262144
     block_size: int = 16
     gpu_memory_utilization: float = 1.0
+    gpu_memory_limit: int | None = None
     prefill_budget: int = 8192
     kv_dtype: str = "int8"
     activation_reserve_gib: float | None = None
@@ -214,9 +220,12 @@ def _plain_load_shortage(part: str, config: EngineConfig, tp: int, cfg, device: 
         yield
     except torch.OutOfMemoryError:
         used = torch.cuda.memory_allocated(device)
-        total = torch.cuda.get_device_properties(device).total_memory
+        total = distributed.memory_cap(device, getattr(config, "gpu_memory_utilization", 1.0),
+                                       getattr(config, "gpu_memory_limit", None))
+        capped = total < torch.cuda.get_device_properties(device).total_memory
         offload = config.expert_offload < 1.0 and memory.can_offload(cfg, config.model)
-        raise RuntimeError(memory.load_shortage(part, used, total, tp, bool(config.draft_model), offload)) from None
+        raise RuntimeError(memory.load_shortage(part, used, total, tp, bool(config.draft_model), offload,
+                                                capped)) from None
 
 
 def _check_expert_profile(config: EngineConfig, cfg) -> None:
@@ -234,15 +243,17 @@ def _check_expert_profile(config: EngineConfig, cfg) -> None:
 def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     """Stop before loading when the checkpoint files divided over the GPUs, with memory.start_minimum (the least memory
     outside the weights of measured starts and the least activation reserve, or the reserve set by hand), are larger
-    than the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take
-    about the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of
-    the output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the rule
-    of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With offload,
-    host memory holds the offloaded experts and the ones that take turns in the GPU slots (memory.expert_host_share; in
-    the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU expert pool), and each GPU keeps two
-    banks of its host experts for prefill (moe.PrefillStage). The host-memory check counts these experts, the n-gram
-    tables, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory, the rule of the
-    panel's figure). An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
+    than the memory cap of the smallest GPU (distributed.memory_cap: its memory, at most --gpu-memory, times
+    --gpu-memory-utilization): the load or the first prompt step would end in a CUDA out-of-memory error. The weights
+    take about the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy
+    of the output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the
+    rule of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With
+    offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
+    (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
+    expert pool), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
+    check counts these experts, the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory
+    (memory.host_memory, the rule of the panel's figure). An MTP drafter in a separate GGUF file
+    (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -286,12 +297,16 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     need += mtp_file
     drafter = drafter or mtp_file > 0
     per_gpu = memory.weights_per_gpu(cfg, need, len(devices), config.model, config.draft_model == "mtp") + own
-    total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
+    utilization = getattr(config, "gpu_memory_utilization", 1.0)
+    limit = getattr(config, "gpu_memory_limit", None)
+    total = min(distributed.memory_cap(i, utilization, limit) for i in devices)
     reserve = getattr(config, "activation_reserve_gib", None)
     reserve = None if reserve is None else int(reserve * 2**30)
     if per_gpu + memory.start_minimum(reserve) > total:
         offloadable = offload < 1.0 and memory.can_offload(cfg, config.model)
-        raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable, reserve))
+        capped = total < min(torch.cuda.get_device_properties(i).total_memory for i in devices)
+        raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable, reserve,
+                                                   capped))
 
 
 class Engine:
@@ -353,6 +368,12 @@ class Engine:
             fallbacks.report("not every pair of these GPUs has peer-to-peer access (NVLink or PCIe P2P); every "
                              "all-reduce uses NCCL, which is slower")
         torch.cuda.set_device(self.device)
+        self._cap = (distributed.memory_cap(self.device, config.gpu_memory_utilization, config.gpu_memory_limit)
+                     if self.device.type == "cuda" else 0)
+        self._capped = self.device.type == "cuda" and self._cap < torch.cuda.get_device_properties(
+            self.device).total_memory
+        self._cap_checked = time.monotonic()
+        self._pool_peak = 0
         kv_dtype = torch.int8 if config.kv_dtype == "int8" else torch.float16
         self.workers, peers = [], []
         self._store = distributed.master_store(tp) if tp > 1 else None
@@ -369,7 +390,8 @@ class Engine:
                                       config.vision, loop),
                                 kwargs=dict(vision_precision=config.vision_precision,
                                             expert_compute=getattr(config, "expert_compute", None),
-                                            expert_disk=config.expert_disk))
+                                            expert_disk=config.expert_disk,
+                                            memory_limit=config.gpu_memory_limit))
                 p.start()
                 child.close()
                 self.workers.append(p)
@@ -381,6 +403,7 @@ class Engine:
             distributed.bind_numa(self.device, tp)
         from .worker import load_shard
 
+        distributed.hold_cap(self.device, self._cap)
         with_loop = (f" with the loop adapter {display_name(config.loop_adapter)}, {config.loop_passes} passes"
                      if loop else "")
         _stage("weights", f"loading {display_name(path)} on {tp} GPU(s){with_loop}")
@@ -417,11 +440,14 @@ class Engine:
             _expect(conn, "loaded", proc)
         self._peers = peers
         self._kv_dtype = kv_dtype
+        distributed.hold_cap(self.device, self._cap)
         if config.activation_reserve_gib is None:
             reserve, measured = self._measure_reserve()
         else:
             reserve, measured = int(config.activation_reserve_gib * 2**30), {}
-        budgets = [distributed.memory_budget(self.device, config.gpu_memory_utilization, reserve)]
+        distributed.hold_cap(self.device, self._cap)
+        budgets = [distributed.memory_budget(self.device, config.gpu_memory_utilization, reserve,
+                                             config.gpu_memory_limit)]
         for conn, proc in zip(peers, self.workers):
             conn.send(("budget", reserve))
             budgets.append(tuple(_expect(conn, "budget", proc)))
@@ -474,7 +500,10 @@ class Engine:
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
         graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host)
         self.fallbacks = self._fallbacks()
-        self.memory = {"gpu_total": tightest_total, "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
+        in_use = self._hold_cap()
+        self.memory = {"gpu_total": tightest_total, "cap": self._cap, "in_use": in_use,
+                       "start_peak": getattr(self, "_start_peak", 0),
+                       "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
                        "graphs": graphs, "budget_min": budget_min, "reserve": reserve, **measured}
 
@@ -534,6 +563,53 @@ class Engine:
                       "images": 0, "accepted_at": [0] * (self.drafter.cfg.block - 1 if self.drafter else 0)}
         return graph_bytes
 
+    def _hold_cap(self) -> int:
+        """Hold the memory cap again on every rank once the KV cache and the CUDA graphs are in place (the memory
+        outside PyTorch's pool can grow during the start: distributed.hold_cap) and return the memory in use on the
+        fullest GPU. With a cap below the GPU's memory, a GPU whose memory in use is above the cap stops the start:
+        the cap holds for every allocation, also those outside PyTorch (the CUDA context, NCCL, the libraries), also
+        for the peak of the start (distributed.start_peak: NCCL makes its buffers in the profile run, after the limit
+        of that stage was set)."""
+        if self.device.type != "cuda":
+            return 0
+        self._cap_checked = time.monotonic()
+        distributed.hold_cap(self.device, self._cap)
+        used = [(distributed.memory_in_use(self.device), distributed.start_peak(self.device, self._pool_peak))]
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("cap",)))
+        for conn, proc in zip(self._peers, self.workers):
+            used.append(tuple(_expect(conn, "cap", proc)))
+        top, peak = max(u for u, _ in used), max(p for _, p in used)
+        self._start_peak = peak
+        if self._cap < torch.cuda.get_device_properties(self.device).total_memory:
+            gib = lambda b: f"{b / 2**30:.2f}"
+            if top > self._cap or peak > self._cap:
+                raise RuntimeError(f"GPU memory cap of {gib(self._cap)} GiB: a GPU had up to {gib(peak)} GiB in use "
+                                   f"during the start and has {gib(top)} GiB in use after it")
+            _stage("memory", f"{gib(top)} GiB of the {gib(self._cap)} GiB cap in use on the fullest GPU (at most "
+                             f"{gib(peak)} GiB during the start); the rest is kept for the activations")
+        return top
+
+    def _recheck_cap(self) -> None:
+        """Hold the memory cap again on every rank while the engine serves (step calls it every CAP_CHECK_SECONDS
+        when the cap is below the GPU's memory): the memory outside PyTorch's pool can grow after the start (CUDA
+        loads the code of a kernel when it first runs; NCCL and libraries make buffers at first use), and the pool's
+        limit must count it. memory["in_use"] becomes the memory in use on the fullest GPU now. A GPU above the cap
+        gives one line with the numbers for each new highest."""
+        self._cap_checked = time.monotonic()
+        distributed.hold_cap(self.device, self._cap)
+        used = [distributed.memory_in_use(self.device)]
+        for conn in self._peers:
+            conn.send_bytes(pickle.dumps(("cap",)))
+        for conn, proc in zip(self._peers, self.workers):
+            used.append(_expect(conn, "cap", proc)[0])
+        top = max(used)
+        self.memory["in_use"] = top
+        if top > max(self._cap, getattr(self, "_over_cap", 0)):
+            self._over_cap = top
+            print(f"seventy: GPU memory cap of {self._cap / 2**30:.2f} GiB: a GPU has {top / 2**30:.2f} GiB in use "
+                  f"while serving (memory outside seventy's tensors grew after the start)", flush=True)
+
     def _teardown(self) -> None:
         """Free what _build made, on every rank."""
         self.runner.graphs = None
@@ -561,6 +637,7 @@ class Engine:
         for conn in self._peers:
             conn.send_bytes(pickle.dumps(("peak_reset",)))
         torch.cuda.synchronize(self.device)
+        self._pool_peak = max(getattr(self, "_pool_peak", 0), torch.cuda.max_memory_reserved(self.device))
         torch.cuda.reset_peak_memory_stats(self.device)
         self._peak_base = torch.cuda.memory_allocated(self.device)
 
@@ -593,6 +670,7 @@ class Engine:
                                 PROMPT_LOGPROBS_CHUNK, single=kernels.ROW_INVARIANT)
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
         free, total = torch.cuda.mem_get_info(self.device)
+        cap = min(total, getattr(self, "_cap", total))
         try:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
             vision, embeddings = self._vision_peak() if self.vision else (0, 0)
@@ -609,8 +687,9 @@ class Engine:
         except torch.OutOfMemoryError:
             offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
-            raise RuntimeError(memory.activation_shortage(total - free, total, config.prefill_budget,
-                                                          self.drafter is not None, offload, self.vision)) from None
+            raise RuntimeError(memory.activation_shortage(total - free, cap, config.prefill_budget,
+                                                          self.drafter is not None, offload, self.vision,
+                                                          cap < total)) from None
         prompt = max(peaks)
         self._teardown()
         activations = max(vision, embeddings + prompt)
@@ -887,6 +966,8 @@ class Engine:
                 d = tier.stats()
                 self.stats.update(expert_disk_hits=d["hits"], expert_disk_reads=d["misses"],
                                   expert_disk_read_bytes=d["bytes"], expert_disk_read_s=round(d["read_s"], 3))
+        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS:
+            self._recheck_cap()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
         self.stats["cache_hit_tokens"] = self.scheduler.cache.hit_tokens

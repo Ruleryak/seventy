@@ -37,7 +37,7 @@ from .. import __version__, families, memory
 from ..config import UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config
 from ..expert_profiles import has_builtin_profile
 from . import store
-from .hardware import Inventory, cuda_memory, gpu_set_problems, nvlink_full
+from .hardware import CAP_HIDDEN, Inventory, cuda_memory, gpu_set_problems, nvlink_full
 from .supervisor import Settings
 
 def overhead_guess(cfg, tp: int, draft_model: str | None, max_len: int) -> memory.StartOverhead:
@@ -59,6 +59,21 @@ def gpu_cuda_memory(inv: Inventory, ids: list[int]) -> int:
     """The memory of the smallest GPU in ids as CUDA reports it (hardware.cuda_memory)."""
     known = {g.id: g for g in inv.gpus}
     return min(cuda_memory(known[i]) for i in ids)
+
+
+CUDA_HIDDEN = CAP_HIDDEN
+"""The memory that CUDA does not show of a GPU under the panel's GPU memory size (hardware.CAP_HIDDEN)."""
+
+
+def engine_gpu_memory(memory_cap: int) -> float:
+    """The engine's --gpu-memory (GiB, 4 decimals, as the supervisor writes it) for a panel GPU memory size of
+    memory_cap bytes (seventy panel --gpu-memory: the size that NVML reports): the size less CUDA_HIDDEN. ValueError
+    when nothing is left, since every engine start would refuse that value."""
+    value = round((memory_cap - CUDA_HIDDEN) / 2**30, 4)
+    if value <= 0:
+        raise ValueError(f"--gpu-memory is a GPU memory size in GiB above {CUDA_HIDDEN / 2**30:.4f} (the memory that "
+                         f"CUDA does not show)")
+    return value
 
 
 def gpu_held(inv: Inventory, ids: list[int]) -> int:
@@ -543,12 +558,14 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     out.update({"host_table": table, "host_experts": host_experts, "host_buffers": pinned.buffers,
                 "disk_experts": disk_experts, "host_staging": staging,
                 "host_cache": host_cache, "host_tier_min": tier_min, "ram_available": inv.ram_available,
-                "ngram_mode": mode})
+                "ngram_mode": mode, "host_short": False})
     if inv.ram_available and table + pinned.total > inv.ram_available - (4 << 30):
+        out["host_short"] = True
         errors.append(f"host memory: the n-gram tables, the experts in host memory and the engine's buffers need "
                       f"{(table + pinned.total) / 2**30:.1f} GiB, but {inv.ram_available / 2**30:.1f} GiB is free; "
                       f"keep fewer experts in host memory, or read the n-gram table from its file")
     elif inv.ram_available and table + pinned.total + host_cache > inv.ram_available - (4 << 30):
+        out["host_short"] = True
         errors.append(f"host memory: the prefix cache in host memory ({host_cache / 2**30:.1f} GiB) and the rest "
                       f"need more than the {inv.ram_available / 2**30:.1f} GiB that is free; give it less")
     budget = int(gpu_bytes * s.gpu_memory_utilization)
@@ -634,6 +651,10 @@ one (the
 engine refuses some of these starts, for example Mistral 5 Nano GGUF with MTP on four 16 GB GPUs)."""
 
 
+NO_DRAFTER_NOTE = "without the drafter, which does not fit next to the experts"
+"""The note of a row whose start leaves the default drafter out (offload_share)."""
+
+
 def count_gpus(inv: Inventory, n: int) -> list[int]:
     """The GPUs of a plan for n GPUs: the n GPUs with the most memory (the lowest ids among equals). When NVLink does
     not join every pair of them, the first set of n GPUs (lowest ids first) of the same memory sizes whose every pair
@@ -670,9 +691,11 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
     when s already keeps experts in host memory or when the model's experts cannot stay there (memory.can_offload);
     else the smallest share of OFFLOAD_SHARES (smallest_share) whose plan gives at least TINY_KV_TOKENS (when the
     plan of s does not fit at all and no share gives that many, the smallest that gives a KV cache), when that plan
-    also passes the host-memory checks (a larger share needs
-    more host memory, so no larger share passes them then), or 0 when none does. cfg: the model's ModelConfig,
-    first: the plan of s, when known."""
+    also passes the host-memory checks (a larger share needs more host memory, so no larger share passes them then),
+    or 0 when none does. When no share fits with the drafter of s, share 0 and then the same search without it: the
+    plan then has drafter_left_out (the drafter's GPU memory goes to the experts and the KV cache; with most experts
+    in host memory, drafts are not faster: the verify steps read the experts of every drafted token). cfg: the model's
+    ModelConfig, first: the plan of s, when known."""
     p = first if first is not None else plan(s, inv, profiles, probes)
     plain = p.get("kv_tokens") if _fits(p) else None
     if (plain is not None and plain >= TINY_KV_TOKENS) or s.expert_offload:
@@ -684,18 +707,31 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
             return 0.0, p
     if not memory.can_offload(cfg, s.model):
         return 0.0, p
-    tried: dict[float, dict] = {}
+    def search(t: Settings) -> tuple[float, dict] | None:
+        """(share, plan) of the smallest share of settings t, or None."""
+        tried: dict[float, dict] = {}
 
-    def planned(share: float) -> dict:
-        if share not in tried:
-            tried[share] = plan(dataclasses.replace(s, expert_offload=share), inv, profiles, probes)
-        return tried[share]
+        def planned(share: float) -> dict:
+            if share not in tried:
+                tried[share] = plan(dataclasses.replace(t, expert_offload=share), inv, profiles, probes)
+            return tried[share]
 
-    share = smallest_share(lambda x: bool(planned(x).get("ok")) and planned(x)["kv_tokens"] >= TINY_KV_TOKENS)
-    if share is None and plain is None:
-        share = smallest_share(lambda x: bool(planned(x).get("ok")))
-    if share is not None and _fits(tried[share]):
-        return share, tried[share]
+        share = smallest_share(lambda x: bool(planned(x).get("ok")) and planned(x)["kv_tokens"] >= TINY_KV_TOKENS)
+        if share is None and plain is None:
+            share = smallest_share(lambda x: bool(planned(x).get("ok")))
+        return (share, tried[share]) if share is not None and _fits(tried[share]) else None
+
+    found = search(s)
+    if found is not None:
+        return found
+    if s.draft_model:
+        bare = dataclasses.replace(s, draft_model=None)
+        q = plan(bare, inv, profiles, probes)
+        if _fits(q) and (plain is None or q["kv_tokens"] >= TINY_KV_TOKENS):
+            return 0.0, {**q, "drafter_left_out": True}
+        found = search(bare)
+        if found is not None:
+            return found[0], {**found[1], "drafter_left_out": True}
     return 0.0, p
 
 
@@ -745,8 +781,9 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
                "source": p.get("weights_source"), "offload": 0.0}
         plain = p.get("kv_tokens") if _fits(p) else None
         share, p = offload_share(s, inv, profiles, probes, cfg=cfg, first=p)
-        if share:
-            row.update(tokens=p.get("kv_tokens"), offload=share, source=p.get("weights_source"))
+        if share or p.get("drafter_left_out"):
+            row.update(tokens=p.get("kv_tokens"), offload=share, source=p.get("weights_source"),
+                       drafter_left_out=bool(p.get("drafter_left_out")))
         if not _fits(p):
             errors = p.get("errors") or []
             room = any("no room left" in e or "does not fit on" in e for e in errors)
@@ -755,7 +792,10 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
         elif row["offload"]:
             row.update(state="ram", note=f"with {row['offload']:.0%} of the experts in host memory "
                                          f"({p.get('host_experts', 0) / 2**30:.0f} GiB)" +
-                       (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
+                       (f"; without them the KV cache holds {plain:,} tokens" if plain else "") +
+                       (f"; {NO_DRAFTER_NOTE}" if p.get("drafter_left_out") else ""))
+        elif p.get("drafter_left_out"):
+            row.update(state="yes" if p["kv_tokens"] >= p["max_model_len"] else "tight", note=NO_DRAFTER_NOTE)
         elif p["kv_tokens"] < p["max_model_len"]:
             row.update(state="tight", note=f"less than one request at the full context ({p['max_model_len']:,} "
                                            f"tokens)")

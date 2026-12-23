@@ -232,8 +232,15 @@ def move_saved_model(prefs: Prefs, sup: Supervisor, old: str, new: str) -> None:
     sup.move_model(old, new)
 
 
-def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool = False) -> FastAPI:
+def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool = False,
+               gpu_memory: float | None = None) -> FastAPI:
+    """The panel. gpu_memory (seventy panel --gpu-memory): every GPU counts as a GPU of at most this many GiB (the
+    size that NVML reports): the plans, the Models page and every engine start, which gets the size less the memory
+    that CUDA does not show (planner.CUDA_HIDDEN) as its --gpu-memory. ValueError when that leaves no memory
+    (planner.engine_gpu_memory)."""
     home = Path(home or default_home())
+    memory_cap = int(gpu_memory * 2**30) if gpu_memory is not None else None
+    engine_memory = planner.engine_gpu_memory(memory_cap) if memory_cap is not None else None
     home.mkdir(parents=True, exist_ok=True)
     home.chmod(0o700)
     token, need_token = "", require_token
@@ -259,8 +266,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         """hardware.inventory with the process session of the panel's engine, whose GPU memory a new start frees (the
         engine leads its own session: supervisor)."""
         if sup.status.state != "cold" and sup.status.pid:
-            return hardware.inventory(engine_session=sup.status.pid)
-        return hardware.inventory()
+            return hardware.inventory(engine_session=sup.status.pid, memory_cap=memory_cap)
+        return hardware.inventory(memory_cap=memory_cap)
 
     tele = Telemetry(home, engine_url, engine_pid=lambda: sup.status.pid if sup.status.state != "cold" else None,
                      engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None, problems=problems)
@@ -305,7 +312,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                          "automatic starts is not known; check the Settings page and start the engine")
         elif p["autostart"] and good is not None:
             try:
-                sup.start(good)
+                sup.start(capped(good))
             except Exception as e:
                 sup.start_failed(good, e)
                 problems.add("autostart", f"the automatic start of the last good settings failed ({type(e).__name__}: "
@@ -329,6 +336,12 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 return JSONResponse({"error": "UI token required"}, status_code=401)
         return await call_next(request)
 
+    def capped(s: Settings) -> Settings:
+        """s with the engine's --gpu-memory of the panel's GPU memory size (none without one): the size less the
+        memory that CUDA does not show, so that the engine has the memory of the plan."""
+        s.gpu_memory = engine_memory
+        return s
+
     def settings_from(body: dict) -> Settings:
         """The Settings of a request body; 400 for a key that is neither a setting nor one of REQUEST_KEYS."""
         try:
@@ -337,7 +350,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             raise HTTPException(400, f"bad settings: {e}")
         if not s.model or not s.gpus:
             raise HTTPException(400, "choose a model and at least one GPU")
-        return s
+        return capped(s)
 
     @app.get("/")
     async def index():
@@ -770,7 +783,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if why:
             raise HTTPException(409, why)
         await asyncio.to_thread(sup.stop)
-        await asyncio.to_thread(sup.start, s)
+        await asyncio.to_thread(sup.start, capped(s))
         return {"ok": True}
 
     @app.post("/api/prefs")
@@ -908,10 +921,11 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     return app
 
 
-def run(host: str, port: int, home: Path | None = None, require_token: bool = False) -> None:
+def run(host: str, port: int, home: Path | None = None, require_token: bool = False,
+        gpu_memory: float | None = None) -> None:
     import uvicorn
 
-    app = create_app(host, home, require_token)
+    app = create_app(host, home, require_token, gpu_memory)
     query = f"?token={app.state.token}" if app.state.need_token else ""
     print(f"seventy panel {__version__}: {panel_address(host, port, query)}", flush=True)
     if app.state.need_token:

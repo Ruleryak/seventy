@@ -562,7 +562,7 @@ const FIELDS = [
     const gpus = (START.inv && START.inv.gpus) || [];
     const ctl = el("div", { class: "gpu-tiles", role: "group", "aria-labelledby": "lbl-gpus" }, ...gpus.map((g) => {
       const on = s.gpus.includes(g.id);
-      return el("button", { type: "button", class: "gpu-tile" + (on ? " on" : ""), "aria-pressed": String(on), "data-key": `gpu-${g.id}`, title: g.name,
+      return el("button", { type: "button", class: "gpu-tile" + (on ? " on" : ""), "aria-pressed": String(on), "data-key": `gpu-${g.id}`, title: g.memory_physical ? `${g.name}, ${fmt.gib(g.memory_physical)}: the panel takes it as a GPU of ${fmt.gib(g.memory_total)} (seventy panel --gpu-memory)` : g.name,
         onclick: () => { const next = on ? s.gpus.filter((x) => x !== g.id) : [...s.gpus, g.id].sort((a, b) => a - b); if (next.length) set("gpus", next); } },
       el("strong", {}, `GPU ${g.id}`), el("span", {}, fmt.gib(g.memory_total)));
     }));
