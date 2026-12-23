@@ -911,7 +911,8 @@ int launch_rows(bool up, const RowsArgs &a, cudaStream_t stream) {
  * sums of their gate and up rows (gate[pair * ld + j], up[pair * ld + j]; j = i, or 2 i for interleaved rows, gate
  * and up rows alternating), as the CPU's gated_value: the sums times
  * the pick's scale factor (scale[pair], or 1), rounded to FP16 in mode 0, the activation of csrc/cpu/act_math.h
- * (act 1: SwiGLU; 2: SiTU-GLU with gate_cap, up_cap), rounded to FP16. blockIdx.y is the pair.
+ * (act 1: SwiGLU; 2: SiTU-GLU with gate_cap, up_cap), rounded to FP16 (NaN as 0x7E00, the host's FP16 of the
+ * canonical NaN). blockIdx.y is the pair.
  */
 __global__ void __launch_bounds__(256) pool_gated_kernel(half *h, const float *gate, const float *up, int ld,
                                                          int width, int interleaved, const float *scale,
@@ -929,7 +930,7 @@ __global__ void __launch_bounds__(256) pool_gated_kernel(half *h, const float *g
       u = __half2float(__float2half_rn(u));
     }
     const float v = act == 1 ? seventy_act::swiglu(g, u) : seventy_act::situ(g, u, gate_cap, up_cap);
-    h[static_cast<size_t>(p) * width + i] = __float2half_rn(v);
+    h[static_cast<size_t>(p) * width + i] = v != v ? __ushort_as_half(0x7e00) : __float2half_rn(v);
   }
 }
 

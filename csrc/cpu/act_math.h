@@ -8,7 +8,8 @@
  * polynomial of degree 7 of e^r (Horner), times 2^k (in two steps when 2^k is not a normal value). tanh(x): of
  * a = |x|, for a < 0.6 the odd Taylor polynomial of degree 19, else 1 - 2 / (exp(2 a) + 1); then the sign of x
  * (tanh(-0) = -0). Measured against FP64: exp within 0.91 and tanh within 1.37 units in the last place; NaN gives
- * NaN.
+ * NaN. The activations give every NaN as the quiet NaN 0x7FC00000 (FP16 0x7E00 on both sides): the hardware's NaN
+ * of an invalid operation (0 inf) differs between x86 and the GPU.
  */
 #pragma once
 
@@ -129,13 +130,16 @@ SEVENTY_ACT float tanh(float x) {
     return from_bits(to_bits(t) | sign);
 }
 
+/* v, with any NaN as the quiet NaN 0x7FC00000. */
+SEVENTY_ACT float canonical_nan(float v) { return v != v ? from_bits(0x7fc00000u) : v; }
+
 /* SwiGLU: silu(g) u = g / (1 + exp(-g)) u. */
-SEVENTY_ACT float swiglu(float g, float u) { return mul(div(g, add(1.0f, exp(-g))), u); }
+SEVENTY_ACT float swiglu(float g, float u) { return canonical_nan(mul(div(g, add(1.0f, exp(-g))), u)); }
 
 /* SiTU-GLU: gate_cap tanh(g / gate_cap) / (1 + exp(-g)) up_cap tanh(u / up_cap), from left to right. */
 SEVENTY_ACT float situ(float g, float u, float gate_cap, float up_cap) {
     const float a = div(mul(gate_cap, tanh(div(g, gate_cap))), add(1.0f, exp(-g)));
-    return mul(mul(a, up_cap), tanh(div(u, up_cap)));
+    return canonical_nan(mul(mul(a, up_cap), tanh(div(u, up_cap))));
 }
 
 }  // namespace seventy_act

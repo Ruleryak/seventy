@@ -68,7 +68,8 @@ def tanh(x: np.ndarray) -> np.ndarray:
 
 def gated(g, u, scale, act: int, mode: int, gate_cap: float = 1.0, up_cap: float = 1.0) -> np.ndarray:
     """The FP16 bits (uint16) of the hidden values of gated_value (csrc/cpu/cpu_experts.cpp) for float32 gate and up
-    products g, u and scale factors: act 1 SwiGLU, 2 SiTU-GLU; mode 0 rounds the scaled products to FP16 first."""
+    products g, u and scale factors: act 1 SwiGLU, 2 SiTU-GLU; mode 0 rounds the scaled products to FP16 first. A NaN
+    result is the quiet NaN 0x7FC00000 (FP16 0x7E00)."""
     with np.errstate(all="ignore"):
         g, u, scale = (np.asarray(v, dtype=F32) for v in (g, u, scale))
         gs, us = g * scale, u * scale
@@ -79,6 +80,7 @@ def gated(g, u, scale, act: int, mode: int, gate_cap: float = 1.0, up_cap: float
         else:
             gc, uc = F32(gate_cap), F32(up_cap)
             v = ((gc * tanh(gs / gc)) / (F32(1.0) + exp(-gs))) * uc * tanh(us / uc)
+        v = np.where(np.isnan(v), np.array([0x7FC00000], dtype=np.uint32).view(F32)[0], v)
         return v.astype(F32).astype(np.float16).view(np.uint16)
 
 
