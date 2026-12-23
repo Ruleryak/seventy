@@ -5,12 +5,12 @@
 
 Host side (CPU): the grammar work that a step of requests without a constraint adds (the checks of Engine._sample),
 per constrained sequence the mask of one row and of a verify block (the matcher takes the drafts and gives them back)
-for the grammars of a JSON schema, a forced tool call and the reasoning before them, and the masks of a step of
-several sequences in verify blocks: one sequence after another, and all at the same time (Grammars.fill, the
-engine's way). GPU (when there is one, and the kernel library): the masks of the steps outside the graphs
-(seventy.engine.constrain.MaskStage: take, index, apply), the copy of a verify block's masks to the GPU, and the
-penalties kernel of the speculative graphs with and without the mask rows (mask_row -1 for every row: the cost for
-requests without a constraint).
+for the grammars of a JSON schema, a forced tool call, a call with a 10-line code argument and the reasoning before
+them, and the masks of a step of several sequences in verify blocks: one sequence after another, and all at the same
+time (Grammars.fill, the engine's way). GPU (when there is one, and the kernel library): the masks of the steps
+outside the graphs (seventy.engine.constrain.MaskStage: take, index, apply), the copy of a verify block's masks to
+the GPU, and the penalties kernel of the speculative graphs with and without the mask rows (mask_row -1 for every
+row: the cost for requests without a constraint).
 """
 
 from __future__ import annotations
@@ -33,11 +33,18 @@ SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}, "score"
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {
     "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
     "required": ["city", "days"]}}}]
+WRITE = [{"type": "function", "function": {"name": "write_file", "parameters": {
+    "type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+    "required": ["path", "content"]}}}]
+CODE = ('def fib(n):\n    """The first n Fibonacci numbers."""\n    out = [0, 1]\n    while len(out) < n:\n'
+        '        out.append(out[-1] + out[-2])\n    return out[:n]\n\n\nif __name__ == "__main__":\n    print(fib(20))')
 REPLIES = {
     "qwen": {"json": ["</think>", "\n\n", '{"answer": "The capital of France is Paris.", "score": 9, "tags": ["geo"]}'],
              "call": ["</think>", "\n\n", "<tool_call>",
                       "\n<function=get_weather>\n<parameter=city>\nLyon\n</parameter>\n<parameter=days>\n3\n"
                       "</parameter>\n</function>\n", "</tool_call>"],
+             "code": ["</think>", "\n\n", "<tool_call>", "\n<function=write_file>\n<parameter=path>\nfib.py\n"
+                      "</parameter>\n<parameter=content>\n" + CODE + "\n</parameter>\n</function>\n", "</tool_call>"],
              "think": ["The user asks for the weather in Lyon, so I should call the tool with the city and the days. "
                        * 3]},
 }
@@ -220,6 +227,9 @@ def main() -> None:
                                            thinking=True), reply["think"] + reply["json"]),
         "forced tool call": (constraint(fmt, forced=True, single=False, json_schema=None, tools=TOOLS,
                                         thinking=True), reply["think"] + reply["call"]),
+        "tool call with a 10-line code argument": (
+            constraint(fmt, forced=True, single=False, json_schema=None, tools=WRITE, thinking=True),
+            reply["think"] + reply["code"]),
     }
     print("host, per constrained sequence (llguidance masks, one thread):")
     for name, (cons, parts) in cases.items():
@@ -234,6 +244,9 @@ def main() -> None:
                   f"{us(blocks[:think])}")
             print(f"    {name} tokens, 1 row: {us(singles[think:])}; {block}-row verify block: "
                   f"{us(blocks[think:])}")
+            slow = sum(t > 1e-3 for t in singles[think:])
+            print(f"    {name}: masks of the {len(ids) - think} tokens after the reasoning: "
+                  f"{sum(singles[think:]) * 1e3:.1f} ms in all, {slow} rows over 1 ms")
     cons, parts = cases["forced tool call"]
     ids = tokens(tok, parts)
     think = len(tokens(tok, reply["think"]))
