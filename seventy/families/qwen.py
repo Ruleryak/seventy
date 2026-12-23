@@ -27,13 +27,16 @@ class QwenFamily(Family):
     """The qwen family (module docstring)."""
 
     name = "qwen"
+    gguf_float_layers_whole = True
     title = "Qwen"
     cpu_experts = True
     """--expert-compute cpu: the GGUF and NVFP4 experts of Qwen3.6-35B-A3B and the Qwen4 MoE models
     (cpu_experts_model)."""
+
     gguf_architectures = {"qwen35": "Qwen3_5ForConditionalGeneration",
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
                           "qwen4exp": "Qwen4ExpForConditionalGeneration"}
+    expert_disk = True
     expert_pool = 16
     """16 expert cache slots per layer and GPU (8 by default) for the mixture-of-experts models that route the top 8 of
     256 experts (Qwen4-35B-A3B, Qwen3.6-35B-A3B; model_expert_pool). Qwen4-35B-A3B on one GPU with --expert-offload
@@ -41,9 +44,23 @@ class QwenFamily(Family):
     tok/s, unsloth's UD-Q4_K_XL 38.6 / 37.3 / 44.0 -> 43.2 / 40.9 / 46.1; Qwen3.6-35B-A3B UD-Q4_K_XL (unsloth) 41.1 /
     42.9 / 50.5 -> 48.1 / 50.7 / 56.7 (two rounds each); the same tokens and log probabilities. The slots
     come out of the experts that stay on the GPU: the same GPU memory."""
+    expert_prefetch = True
+    expert_rebalance = True
     gguf_fp16_names = ("hc_",)
     """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16
     (unsloth's Qwen4-35B-A3B UD-Q4_K_XL stores 356 M of their values in Q8_0 and Q5_K: 0.32 GB more on the GPU)."""
+
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """The Qwen3.5 family with an INT8 KV cache (kernels.canon_attention); Qwen4-Exp models are not covered."""
+        if cfg.text.exp is not None:
+            return "Qwen4-Exp models have no row-invariant kernels"
+        if kv_dtype != "int8":
+            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
+        return None
+
+    def row_invariant_tokens(self, cfg) -> int | None:
+        """kernels.canon_attention covers 64 rows per KV head."""
+        return 64 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
 
     def model_expert_pool(self, cfg) -> int:
         """Family.model_expert_pool: expert_pool for the measured router shape (top 8 of 256 experts); 8 for the others
@@ -220,7 +237,7 @@ class QwenFamily(Family):
 
         from .. import multimodal
         from ..api import qwen4_chat
-        from ..api.chat import ChatTemplate
+        from ..api.chat import ChatTemplate, take_prompt_options
         from ..api.parsing import OutputParser
         from ..api.prefix_tokens import PrefixTokenizer
         from ..api.server import closing_tokens
@@ -234,18 +251,23 @@ class QwenFamily(Family):
         prompt_tokens = PrefixTokenizer(tokenizer)
 
         def prompt(messages, tools, kwargs, has_media):
+            gen, cont = take_prompt_options(kwargs)
             if encoder is not None:
                 options = {k: kwargs[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
                            if k in kwargs}
                 thinking = qwen4_chat.effort(options.get("enable_thinking"), options.get("reasoning_effort")) != "off"
-                return encoder.ids(encoder.encode(messages, tools, add_generation_prompt=True, **options)), thinking
+                return encoder.ids(encoder.encode(messages, tools, add_generation_prompt=gen, **options)), \
+                    thinking and gen
             text = template.render(multimodal.template_messages(messages) if has_media else messages, tools=tools,
-                                   add_generation_prompt=True, **kwargs)
-            return prompt_tokens.encode(text), kwargs.get("enable_thinking", True) is not False
+                                   add_generation_prompt=gen, continue_final_message=cont, **kwargs)
+            return prompt_tokens.encode(text), gen and kwargs.get("enable_thinking", True) is not False
 
         return ChatSetup(tokenizer=tokenizer, prompt=prompt,
+                         prompt_options=template.prompt_options() if template is not None
+                         else frozenset({"add_generation_prompt"}),
                          parser=lambda reasoning, tools: OutputParser(reasoning=reasoning, tools=tools),
-                         closing=closing_tokens(encoder, tokenizer))
+                         closing=closing_tokens(encoder, tokenizer), reply_format="qwen",
+                         close_with=lambda text: closing_tokens(encoder, tokenizer, text))
 
     def panel_details(self, cfg) -> dict:
         """The residual streams of a Qwen4-Exp model (hyper-connections); thinking on or off and the thinking of
@@ -310,7 +332,7 @@ class QwenFamily(Family):
         one = self.graph_reserve if captures else self.graph_reserve // 2
         return one // 2 + one // (2 * tp)
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth, the parts that every GPU holds in full: each MoE layer's router and its FP16 copy with
         the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the query and
         gate rows of all query heads of the GPU's KV heads with fewer KV heads than GPUs (split.max_head_split); and for
@@ -345,7 +367,8 @@ class QwenFamily(Family):
             out += ple - ple // tp
         return out
 
-    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1) -> int:
+    def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
+                         scaled: bool = False) -> int:
         """A Qwen4-Exp model on one GPU: a Gated DeltaNet layer of the prompt step holds the old and the new residual
         streams (FP32, hc_count of them), the embeddings (FP32) and the layer's input (FP16), the in_proj and the
         convolution outputs (FP16), and the chunked gated delta rule's buffers (ops.gdn_prefill, FP16, per value

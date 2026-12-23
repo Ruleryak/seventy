@@ -28,6 +28,11 @@ TEXT_TAGS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")
 """Control tokens that a decoded reply keeps as text (the reply parser finds reasoning and tool calls by them), as
 the reference's MistralTokenizer keeps them when it skips special tokens."""
 
+TAG_MARKS = {"[THINK]": "\ud800", "[/THINK]": "\ud801", "[TOOL_CALLS]": "\ud802", "[ARGS]": "\ud803"}
+"""The characters that stand for the TEXT_TAGS tokens in a reply decoded for the reply parser (Tekken.marked): lone
+surrogates, which decoded UTF-8 text never holds, so the parser finds the tags by token and a tag that the model writes
+with ordinary tokens stays text, as in the reference, which matches the tags by token id."""
+
 FILLER = "<SPECIAL_{id}>"
 """The text of a control token id that tekken.json does not name (mistral_common's SPECIAL_TOKEN_TEMPLATE)."""
 
@@ -152,20 +157,29 @@ class Tekken:
             out.extend(part.ids)
         return out
 
-    def decode(self, ids, skip_special_tokens: bool = True) -> str:
+    def decode(self, ids, skip_special_tokens: bool = True, marks: bool = False) -> str:
         """The text of token ids. A run of text tokens decodes as one byte string (an incomplete UTF-8 sequence at
-        its end shows as U+FFFD); control tokens show as their text, or only TEXT_TAGS with skip_special_tokens.
-        Ids at or above the vocabulary size are dropped."""
+        its end shows as U+FFFD); control tokens show as their text, or only TEXT_TAGS with skip_special_tokens
+        (with marks: as their TAG_MARKS character). An id at or above the vocabulary size raises ValueError (no text
+        of the reply is dropped)."""
+        outside = [t for t in ids if t >= self.vocab_size]
+        if outside:
+            raise ValueError(f"token id {outside[0]} is outside the vocabulary of {self.vocab_size} tokens")
         out = []
         for special, run in groupby(ids, lambda t: t < self.num_special):
             run = list(run)
             if not special:
                 out.append(self.bpe.decode(run, skip_special_tokens=False))
             elif skip_special_tokens:
-                out.extend(self.special_texts[t] for t in run if t in self.tag_ids)
+                texts = (self.special_texts[t] for t in run if t in self.tag_ids)
+                out.extend(TAG_MARKS[t] if marks else t for t in texts)
             else:
                 out.extend(self.special_texts[t] for t in run if t >= 0)
         return "".join(out)
+
+    def marked(self) -> "MarkedTekken":
+        """This tokenizer for the reply parser: decode gives the TEXT_TAGS tokens as TAG_MARKS characters."""
+        return MarkedTekken(self)
 
     def decode_bytes(self, token_id: int) -> bytes:
         """The bytes of one text token, or the UTF-8 text of a control token."""
@@ -202,3 +216,14 @@ class Tekken:
     def special(self, text: str) -> int:
         """The id of a control token; raises KeyError when the tokenizer has no such token."""
         return self.special_ids[text]
+
+
+class MarkedTekken:
+    """A Tekken tokenizer whose decode gives the TEXT_TAGS tokens as TAG_MARKS characters (for the reply parser)."""
+
+    def __init__(self, tok: Tekken):
+        self.tok = tok
+
+    def decode(self, ids, skip_special_tokens: bool = True) -> str:
+        """Tekken.decode with marks."""
+        return self.tok.decode(ids, skip_special_tokens, marks=True)

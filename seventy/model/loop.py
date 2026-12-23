@@ -147,8 +147,9 @@ class LoraGroup:
     """The low-rank terms of one Linear in one layer visit: u = x [a_t of every term] in one product (up to
     kernels.LORA_ROWS rows on the GPU: the k-split dense GEMM), then all terms add their columns of u times their b_t to
     their output columns in one kernels.lora_add launch (up to kernels.LORA_PARTS parts each); larger steps (prompts)
-    use cuBLAS. a: the joined a_t and its DenseWeight when another pass of the layer made them (the passes differ in
-    b_t only)."""
+    use cuBLAS. The launches keep each b_t in lane order (kernels.LoraParts; the terms drop theirs), and the cuBLAS
+    path takes them back in rank order per product. a: the joined a_t and its DenseWeight when another pass of the
+    layer made them (the passes differ in b_t only)."""
 
     def __init__(self, terms: list[LoraTerm], a: tuple | None = None):
         self.terms = terms
@@ -176,6 +177,8 @@ class LoraGroup:
                     off % 2 == 0 and b_t.shape[1] % 2 == 0 for off, _, b_t in parts):
                 step = kernels.LORA_PARTS
                 self.launches = [kernels.LoraParts(parts[i : i + step]) for i in range(0, len(parts), step)]
+                for t in terms:
+                    t.parts = None
 
     def apply(self, x: torch.Tensor, y: torch.Tensor) -> None:
         from ..ops import kernels
@@ -186,6 +189,10 @@ class LoraGroup:
                 kernels.lora_add(y, u, parts)
             return
         u = x @ self.a_t
+        if self.launches is not None:
+            for parts in self.launches:
+                parts.addmm(y, u)
+            return
         for (r0, r1), term in zip(self.ranks, self.terms):
             for off, b_t in term.parts:
                 y[:, off : off + b_t.shape[1]].addmm_(u[:, r0:r1], b_t)

@@ -364,9 +364,13 @@ def fp8_block_config(m: int, tiles: int, ksteps: int) -> tuple[int, int, int]:
     """(warps per block, k splits, staged) of seventy_fp8_block_gemm for m rows, tiles 32-column tiles and ksteps
     64-k steps, from a sweep on Nano's shapes (3072 or 12288 by 3072 to 12288): up to 32 rows the warp-split kernel
     (8, 4 or 2 warps by width; k split once per 64 steps from 9 rows), more rows the staged kernel (blocks of 4
-    warps share the activations) with k split for about 160 blocks, at most 6 ways."""
-    if m <= 32:
-        if m <= 8:
+    warps share the activations) with k split for about 160 blocks, at most 6 ways. The warps and k splits set the
+    order of a row's sums: in the row-invariant mode (kernels.ROW_INVARIANT) every step of up to 64 rows takes the
+    configuration of 1 to 8 rows."""
+    from . import kernels
+
+    if m <= 32 or (kernels.ROW_INVARIANT and m <= 64):
+        if m <= 8 or kernels.ROW_INVARIANT:
             return (8 if tiles <= 100 else 4 if tiles <= 200 else 2), 1, 0
         return (4 if tiles <= 200 else 2), max(1, ksteps // 64), 0
     groups = -(-tiles // 4)

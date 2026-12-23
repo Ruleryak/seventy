@@ -90,8 +90,8 @@ struct Spin {
  * half, a sender writes its 16-byte packs straight into the receiver's slot, and the receiver spins on its own
  * slots until no half is 0x7f7f, then writes 0x7f7f back. A payload half equal to 0x7f7f is sent as the NaN 0x7e00.
  * There is no separate flag store and no fence, so a call costs one NVLink write latency per phase. This is the
- * protocol of 1Cat-vLLM's sm70_cross_device_reduce_1stage_push (Apache-2.0), as the lab kernel for the fused
- * all-reduce and Gemma RMS norm used it. FP32 data (ar_sum_push_kernel) uses whole 32-bit words: empty is
+ * protocol of 1Cat-vLLM's sm70_cross_device_reduce_1stage_push (Apache-2.0). FP32 data (ar_sum_push_kernel) uses
+ * whole 32-bit words: empty is
  * 0x7f7f7f7f and a payload word equal to it is sent as 0x7f7f7f7e. The push slots have their own region of the
  * buffer (after the flag-protocol data areas), filled with 0x7f by seventy_ar_alloc, and every row block has its own
  * epoch bit (push_epochs, local), so the two halves of the region alternate per row from call to call. Row b of a
@@ -547,8 +547,8 @@ __global__ void __launch_bounds__(kThreads) ar_norm_push_kernel(ArContext ctx, h
 }
 
 /*
- * ar_norm_push_all_kernel: the two-shot all-reduce and norm with the structure of the lab kernel for the fused
- * all-reduce and norm (the critical path holds only the sum): the home rank of row b waits for its world slots,
+ * ar_norm_push_all_kernel: the two-shot all-reduce and norm, with only the sum on the critical path: the home rank
+ * of row b waits for its world slots,
  * adds them in FP32 in rank order, rounds once to FP16 and writes the sum into every other rank's phase-2 area at
  * once; then every rank adds the sum to its residual row, takes the RMS norm and writes both. Same rounding as
  * ar_norm_push_kernel (bitwise the same output), with the residual complete on every rank. Without weight, out is

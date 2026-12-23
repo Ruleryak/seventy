@@ -8,6 +8,9 @@ model downloads, network access, and the panel as a service.
 - Linux x86_64 with glibc 2.28 or later, for example Ubuntu 20.04, Debian 11 or RHEL 8, or later. The release notes
   list the systems that each release was tested on.
 - 1, 2, 3 or 4 NVIDIA V100 or V100S GPUs (16 GB or 32 GB), or 8 (not tested). Other GPUs are not supported.
+  - 8 GPUs: only Inkling 2 Mini splits over 8 GPUs. On more than 4 GPUs every count of heads must divide evenly,
+    and the KV heads of the Qwen models (Qwen3.8-27B: 4; Qwen4, Qwen3.6-35B-A3B and Flash-Next: 2), MiniCPM5 (2)
+    and Mistral 5 Nano (1) do not. The panel shows these counts as "does not run on this count".
   - On a machine with more GPUs, choose the GPUs with `--gpus`. For 3 GPUs, see [Three GPUs](#three-gpus).
   - With more than one GPU, NVLink is recommended. Without NVLink or PCIe peer-to-peer access, every all-reduce goes
     through NCCL, which is slower. `seventy info` shows the peer access that the driver reports. The engine checks
@@ -96,10 +99,23 @@ starts.
 
 Settings, logs and history are in `~/.local/state/seventy`. Use `--home` to choose another folder.
 
+To leave GPU memory to other programs, or to plan for a smaller GPU on a larger one, give the panel a GPU memory size
+in GiB, as `nvidia-smi` shows it:
+
+```bash
+~/seventy-env/bin/seventy panel --gpu-memory 12
+```
+
+The panel then takes each GPU as a GPU of at most this size: the GPU tiles, the Models page, the plans and Guided use
+it, and each engine start gets it as `--gpu-memory`, less the memory that CUDA does not show (0.28 GiB). Without
+`--gpu-memory`, the panel uses each GPU's own memory size, as the GPU reports it.
+
 ## Start without the panel
 
 `--model` and `--draft-model` take a Hugging Face model ID or a local model folder. With a model ID, the engine
-downloads missing files into the Hugging Face cache.
+downloads missing files into the Hugging Face cache. For a GGUF model, `--model` also takes the repository and the
+variant, `OWNER/NAME:VARIANT` ([GGUF checkpoints](#gguf-checkpoints)). A model ID of GGUF files with more than one
+model and no variant is refused before the download, with the variants that it has.
 
 The commands below start Qwen3.8-27B. For the other model families, see
 [Run Mistral 5 Nano](../README.md#run-mistral-5-nano), [Run Inkling 2 Mini](../README.md#run-inkling-2-mini) and
@@ -148,8 +164,9 @@ The 27B model does not fit on one 16 GB GPU. Two 16 GB GPUs run it with the defa
   --gpus 0,1
 ```
 
-With the DFlash2 drafter on two 16 GB GPUs, use 2 streams. With 8 streams there is no memory left for the KV cache,
-and the engine stops with a message that names the options to change:
+With the DFlash2 drafter on two 16 GB GPUs, 8 streams leave no memory for the KV cache. Without `--max-num-seqs` the
+engine takes fewer streams by itself; `--max-num-seqs 8` stops with a message that names the options to change. With
+2 streams:
 
 ```bash
 ~/seventy-env/bin/seventy engine \
@@ -213,13 +230,17 @@ Mistral 5 Nano on four 16 GB GPUs:
   --expert-offload 0.5
 ```
 
-- With 8 streams (the default), Inkling 2 Mini on two 16 GB GPUs keeps only about 5,500 KV tokens (NVFP4). The engine
-  prints a warning that names `--max-num-seqs`.
+- Without `--max-num-seqs`, the engine takes the most streams, up to 8, whose states leave a KV cache that holds one
+  request at the full context (`--max-model-len`), when 2 or more streams do; else the most that leave at least
+  32,768 tokens on each GPU. It prints the count. With `--max-num-seqs 8`, Inkling 2 Mini on two 16 GB GPUs keeps
+  only about 5,200 KV tokens (NVFP4), and the engine prints a warning that names `--max-num-seqs`.
 - A start that does not fit stops before it serves, with a message that names the options to change. For example:
   MiniCPM5 Q8_0 with DSpark on one GPU, BF16 with DSpark on two GPUs.
 - Without NVLink, each all-reduce crosses PCIe, so more GPUs can decode slower. MiniCPM5 Q4_K_M with DSpark and 4
   streams gives 934 tokens per second on 2 GPUs, 492 on 3 and 435 on 4. Use the fewest GPUs that hold the model and
-  the KV cache that you need.
+  the KV cache that you need. When NVLink does not join all the GPUs, the panel (Start, Guided) selects by default
+  the fewest GPUs that hold one request at the full context, and for a GPU count it takes GPUs that NVLink joins when
+  there are such.
 
 ### Three GPUs
 
@@ -249,7 +270,8 @@ your settings.
 A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memory and the CPU computing them
 (`--expert-offload 1 --expert-compute cpu`; 7.4 GB of the GPU in use with `--gpu-memory-utilization 0.3`). The CPU
 also computes the experts in host memory of the other mixture-of-experts models that the option lists, on one or
-more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory).
+more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory). For a GPU of 12 GB, see
+[docs/MOE.md](MOE.md#one-gpu-of-12-gb).
 
 ## Tune the engine
 
@@ -258,13 +280,15 @@ more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory)
 
 | Option | Default | Effect |
 |---|---|---|
-| `--max-num-seqs` | `8` | The requests that run at the same time (streams). Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
+| `--max-num-seqs` | up to `8` | The requests that run at the same time (streams). Without it, the engine takes the most streams, up to 8, that leave a KV cache for one request at the full context when 2 or more streams do, else the most that leave at least 32,768 tokens on each GPU. Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
 | `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
-| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
+| `--expert-offload` | `0` | Mixture-of-experts models (NVFP4, MXFP4, FP8, BF16, FP16, MXFP8 or GGUF experts, also with `--gguf-int8`): the share (0 to 1) of each GPU's routed experts that stays in host memory. With a dense model, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
 | `--expert-compute` | `gpu` | With `--expert-offload` above 0: `cpu` makes the CPU compute the experts in host memory in decoding steps; the GPU does not copy them over PCIe. GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 Mini, NVFP4 checkpoints of the Qwen models and of Inkling 2 Mini, and Mistral's checkpoint of Mistral 5 Nano, on one or more GPUs, and a CPU with AVX2, FMA, F16C and BMI2. With part of Nano's GGUF experts on the GPU, they are a cache of the experts that the last tokens used (`SEVENTY_CPU_EXPERT_POOL`). Mistral 5 Nano UD-IQ2_XXS with all experts in host memory on one V100: 30.3 to 31.3 tokens per second instead of 15.2 to 15.4. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory). |
-| `--expert-profile` | the model's built-in profile | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. |
-| `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
+| `--expert-disk` | `0` | With `--expert-offload` above 0, GGUF builds of Qwen and MiniCPM5 mixture-of-experts models: the share (0 to 1) of the experts in host memory that stays in the model files. Host memory keeps the rest and a buffer of one layer; the engine reads the others from the disk when a step needs them. For models larger than host memory. The replies are the same; decoding is as fast as the disk reads. Not with `--expert-compute cpu` or `--expert-prefetch`. See [docs/MOE.md](MOE.md#experts-on-disk). |
+| `--expert-profile` | the model's built-in profile (Inkling 2 Mini, Qwen3.8-Flash-Next and its Coder), else expert number order (the lowest numbers stay on the GPU) | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. A file of another model or version, or a file that is not a profile, stops the start with the reason. |
+| `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory (of `--gpu-memory`, when given) that seventy uses. Lower it only to leave memory for other programs. The engine holds it as `--gpu-memory` does. |
+| `--gpu-memory` | the GPU's memory | The most memory in use on each GPU, in GiB, as CUDA counts it (the size that `nvidia-smi` shows, less about 0.27 GiB that the driver keeps on a V100). The engine runs as on GPUs of this size: the weights check, the activation reserve and the KV cache use it, and PyTorch's allocator refuses more (also for the CUDA graphs). The memory outside PyTorch (the CUDA context, NCCL and library buffers, other programs on the GPU) counts against it, measured again at each start stage and every 10 s while the engine serves (between two checks, memory that CUDA adds outside PyTorch can take the memory in use above the cap; a GPU above the cap gives a log line with the numbers). A start that ends above the cap stops with the numbers. The log shows the memory in use (`... GiB of the ... GiB cap in use`). |
 | `--activation-reserve` | measured at start | GPU memory (GiB) kept free for activations and CUDA graphs. The log shows the measured value (`keeping ... GiB free on each GPU`). A smaller `--prefill-budget` or `--max-image-pixels`, or `--no-vision`, makes it smaller. |
 | `--kv-cache-dtype` | `int8` | `fp16` keeps the KV cache in FP16, at twice the memory per token. For Inkling 2, it sets the format of the global layers; the local layers always keep their 1,024-token windows in FP16. |
 | `--cache-entries` | 3 per stream, fewer when memory is tight | Earlier conversations that the prefix cache keeps on the GPUs, besides the running requests. Each keeps a state, as a stream does. A prompt that shares more than 512 tokens of its start with a cached one and then differs, for example the same system prompt or document with another question, also keeps an entry at the point where they differ: the next prompt that starts the same way computes only its own rest. With the host tier (`--host-cache-gib`, on by default), the default goes down to 1 per stream when the states would take more than a tenth of the memory for the KV cache and the states. The other entries wait in host memory. On one GPU this gives longer contexts (Qwen4-35B-A3B GGUF with DFlash2: 365,000 KV tokens instead of 255,000). Without the host tier (`--host-cache-gib 0`), the default stays 3 per stream when those states leave room for a KV cache of 1,024 tokens; else it goes down in the same way, and then to what fits. When no entry fits, the engine starts without a prefix cache and says so in its log. |
@@ -273,11 +297,14 @@ more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory)
 | `--ngram-table` | `auto` | Qwen4-Exp models (Qwen4, Flash-Next): how the GPUs read the n-gram table. `preload` keeps a copy in pinned host memory (fastest). `mapped` reads the rows from the model file through the page cache. `stream` reads them from the file for each step and keeps almost nothing in memory (slowest; for machines with little RAM). `auto` preloads when the table takes at most half of the free host memory (see `--host-cache-gib`), else `mapped`. See [MOE.md](MOE.md). |
 | `--dense-q8` | off | Keeps the dense BF16 and FP16 weights (and a BF16 output head) in 8-bit blocks (Q8_0). This halves their GPU memory, which goes to the KV cache, and decodes one or a few streams faster. The output can change a little. Example: `RadixArk/Qwen4-35B-A3B-NVFP4` on one 32 GB GPU without a drafter has 455,000 KV tokens without it and 606,000 with it. Mistral 5 Nano: see [docs/MOE.md](MOE.md#mistral-5-nano). |
 | `--gguf-int8` | off | GGUF models: multiplies the weights with activations rounded to 8 bits, as llama.cpp does. Faster on some shapes; the output can change a little. |
+| `--nano-fp8` | off | Mistral 5 Nano from Mistral's checkpoint: rounds the BF16 master weights of the attention, indexer, shared expert and dense FFN layers to FP8 at load, as Mistral's reference server does. This halves their GPU memory (about 1.3 GB in all) and the bytes that each step reads. The output changes: 94 % of these values move, by about 2.8 % of each weight. On 3 GPUs, over three texts (4,059 positions), the most likely next token differs at 2.04 % of the positions and the mean log-loss changes by at most 0.006 (1.4170, 1.4004 and 1.3954 nats per token against 1.4143, 1.4005 and 1.3897); the greedy replies to four chat prompts differ after 50 to 275 characters. On one GPU (`--expert-offload 0.8`, MTP) the KV cache holds 839,024 tokens instead of 643,792. |
+| `--mxfp8-rows` | off | MXFP8 checkpoints (Flash-Next): keeps the MXFP8 weights as FP8 with one scale per row instead of one scale per 32 values. The smallest values round; the output can change a little. |
 | `--host-cache-gib` | a quarter of the free RAM | Host memory (GiB, all GPUs together) for prefix-cache entries that leave the GPUs and for requests that wait for memory. A conversation that comes back is copied back to the GPUs instead of read again. `0` turns it off. The engine locks this memory while it runs. Under a memory limit (cgroup v1 or v2, for example a container's), the free RAM is the part of the limit that is not in use. |
 | `--no-prefix-cache` | the prefix cache is on | Stops the reuse of earlier prompts. The prefix cache reuses a saved prompt only when a new prompt starts with all of it, for example the next turn of the same chat. A new chat with the same system prompt and a different first message does not reuse it: the engine computes the whole prompt again. This option frees the extra states of the prefix cache. |
 | `--prefill-budget` | `8192` | The prompt tokens in one engine step. A smaller value needs less activation memory and reads long prompts more slowly. |
 | `--no-cuda-graphs` | CUDA graphs are on | Runs without CUDA graphs. Decoding is slower. Use it only to find a problem. |
 | `--no-vision` | the vision tower is on | Does not load the vision tower. The engine reads text only and refuses images and videos. The vision weights' memory goes to the KV cache (divided over the GPUs: about 0.9 GiB for the 27B model, 3.3 GB for Mistral 5 Nano and 0.64 GB for Inkling 2 Mini). |
+| `--vision-precision` | `fp16` | Mistral 5 Nano: `fp32` computes the vision tower in FP32. The image embeddings are then 0.02 % off the exact values instead of 1.7 to 3.2 % (Mistral's own BF16 numerics: 7.2 to 8.1 %), and within 0.02 % of each other on 1 to 4 GPUs (FP16: 0.6 to 2.4 % apart). Reading an image takes 4.5 to 5.3 times as long (one V100: 7.2 s instead of 1.4 s for 1540 x 1540 pixels), and the largest image needs up to 0.4 GiB more memory per GPU. A Q8_0 vision projector file (ggml-org's) takes 6.6 GB instead of 3.3 GB. With other models, the engine stops. |
 | `--default-chat-template-kwargs` | none | Chat template settings for all requests, for example `'{"enable_thinking": false}'` or `'{"preserve_thinking": true}'`. A request's own `chat_template_kwargs` replace the same keys. `preserve_thinking` keeps the thinking of earlier replies in the prompt, so each agent request reads the earlier text from the prefix cache. The panel sends `{"preserve_thinking": true}` unless **Keep the thinking of earlier turns** is off. |
 | `--max-tokens-default` | the remaining context | The maximum output tokens for a request that does not set `max_tokens`. |
 | `--generation-config` | `auto` | Where the sampling values come from, as in vLLM: `auto`, the model's `generation_config.json`; `vllm`, none (the values that change nothing); or a folder with a `generation_config.json`. |
@@ -288,7 +315,7 @@ more GPUs. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory)
 | `--presence-penalty` | model, else `0` (off) | Sampling, `-2` to `2`: subtracted from the logit of each token that is already in the reply. |
 | `--frequency-penalty` | model, else `0` (off) | Sampling, `-2` to `2`: subtracted from the logit of each token once for each time that it is already in the reply. |
 | `--repetition-penalty` | model, else `1.0` (off) | Sampling: divides the positive logits (multiplies the negative logits) of the tokens of the prompt and the reply. |
-| `--penalty-window` | `0` (the whole reply) | Sampling: the three penalties count only the last this many tokens of the reply, as llama.cpp's `--repeat-last-n` (llama.cpp's default is 64). |
+| `--penalty-window` | `0` (the whole reply) | Sampling: the three penalties count only the last this many tokens of the reply. llama.cpp's `--repeat-last-n` (default 64) also counts the prompt: a request's `repeat_last_n` gives that window. |
 | `--thinking-budget` | `0` (off) | When the thinking of a chat reply reaches this many tokens, the engine ends it (see below). |
 | `--max-image-pixels` | the model's limit | Larger images are made smaller, to this number of pixels. Inkling 2 Mini: an image gets at most this number divided by 1,600 tokens. See [Images](#images). |
 | `--max-images-per-request` | `20` | The maximum images in one request. |
@@ -314,9 +341,98 @@ report). The model then writes its answer or tool call. Only chat requests with 
 thinking that repeats one sentence without end; set it above the longest thinking that your work needs (with
 Qwen4-35B-A3B in agent work, 16384 is a safe start).
 
+Tool and format fields (OpenAI API): the engine enforces them while it samples (constrained decoding with a grammar
+of the reply, as vLLM and llama.cpp do), so the reply has the format.
+
+- `response_format`: `text`, `json_object` (the content is a JSON object or array) or `json_schema` (the content is
+  JSON that matches the schema). The reasoning comes first, as usual.
+- The same with the fields of llama.cpp and vLLM (one format per request): llama.cpp's `json_schema` (a schema) and
+  `grammar` (GBNF or Lark text: the content follows the grammar), and vLLM's `structured_outputs` with one of `json`,
+  `json_object`, `regex`, `choice` (the content is one of the strings) or `grammar`. Not `structural_tag`, nor
+  llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`).
+- `tool_choice`: `none`, `auto` (the default), `required`, or `{"type": "function", "function": {"name": ...}}` (the
+  prompt then offers only that function). With `required` or a named function the reply is one or more tool calls
+  (one with `parallel_tool_calls: false`), with arguments that match the tool's `parameters` schema.
+- `auto` with tools: the reply is free until the model starts a tool call (after its reasoning); from there the call
+  follows the format of the model and the tool's schema. This applies also without a `response_format`.
+- `parallel_tool_calls: false`: the reply has at most one call.
+- The server also checks the finished reply (the last guard): a reply that does not match gets an error (HTTP 500,
+  or an error event in a stream). A reply cut at `max_tokens` (finish reason `length`), by `repetition_detection`
+  (finish reason `repetition`) or by the request's own `stop` strings or `stop_token_ids` is returned as it is,
+  without the check.
+- A schema keyword that the check or the grammar cannot apply (for example `if`, `patternProperties`, a remote
+  `$ref`) gets HTTP 400.
+
+Limits:
+
+- `min_tokens` and `ignore_eos` with `response_format`, `required` or a named function get HTTP 400 (a complete reply
+  allows only its end token). With tool_choice `auto`, they turn the grammar of the calls off.
+- The XML tool calls of Qwen and MiniCPM5 hold string arguments as plain text: the grammar enforces their `enum` and
+  `const`, not other string keywords (`pattern`, `maxLength`). JSON arguments (Mistral, Inkling) follow the whole
+  schema.
+- The first constrained request after the start builds the tokenizer of the grammars on a worker thread: about 2
+  seconds and 200 MB of host memory for a vocabulary of 248,000 tokens. Each request then compiles its grammar on a
+  worker thread (a few milliseconds).
+- Host time per token of a constrained reply: about 10 µs in the reasoning and 25 to 30 µs in JSON or a call
+  (median, one CPU thread, 248,000 tokens); a verify step of 8 rows up to 8 times that. The constrained requests of a
+  step compute their masks at the same time. In the free text of an XML string argument of the Qwen format,
+  llguidance takes about 3 ms for most rows; the engine keeps the masks of the argument's text states and computes
+  each state once per argument (a 10-line code argument: 24 µs per 8-row verify step, median).
+  With a drafter, the host computes the masks of a step while the GPUs run its forward pass, so they add step time
+  only when they take longer than it (Qwen3.8-27B + DFlash2 on 2 GPUs: a 392-token tool call takes 1.44 s with the
+  call grammar and 1.43 to 1.44 s without). Requests without these fields take no grammar work.
+- The models of the four families have a reply format (Qwen, Mistral 5 Nano, Inkling 2, MiniCPM5). A tokenizer without
+  the tag tokens of its format gets the check of the finished reply only (the server says so at the start), and then
+  a stream holds the content back until the reply ends.
+
+### Request fields
+
+The chat (`/v1/chat/completions`) and completion (`/v1/completions`) endpoints take the request fields of vLLM's and
+llama.cpp's OpenAI-compatible servers. A field that does not apply to seventy gets HTTP 400 with the reason when its
+value changes the reply; its default value passes. The server prints each unknown field once.
+
+| Fields | Effect |
+|---|---|
+| `n` (llama.cpp: `n_cmpl`) | 1 to 128 choices. With a `seed` s, choice i takes s + i (as vLLM). |
+| `stream` | Both endpoints. `stream_options.include_usage` (chat also `continuous_usage_stats`: the usage in every chunk), `stream_interval` (tokens per piece), `sse_ping_interval` (seconds between SSE comments while the stream is silent). |
+| `max_tokens` (llama.cpp: `n_predict`, -1 no limit), `min_tokens`, `ignore_eos`, `stop`, `stop_token_ids`, `include_stop_str_in_output` | As vLLM: the text ends before a stop string or stop token unless `include_stop_str_in_output`. |
+| `t_max_predict_ms`, `n_indent` | As llama.cpp: stop at the next line break after this time; stop before a line with less indentation. Finish reason `length`. |
+| `repetition_detection` | As vLLM: stop when the reply ends with a repeated token pattern. Finish reason `repetition`. |
+| `logprobs`, `top_logprobs` (llama.cpp: `n_probs`), `prompt_logprobs`, `logprob_token_ids`, `return_tokens_as_token_ids` | Log probabilities of the raw model distribution. |
+| `return_token_ids` (llama.cpp: `return_tokens`), `return_prompt_text`, `skip_special_tokens`, `request_id` | Token ids, the prompt text, special tokens in the text, the response id. |
+| `logit_bias` | OpenAI form, and llama.cpp's forms: `[[token, value]]`, a text for its tokens, `false` (never). |
+| `allowed_token_ids`, `bad_words` | As vLLM. |
+| `repeat_last_n` (llama.cpp: `repeat_penalty` is `repetition_penalty`) | The penalties count the last N tokens of the prompt and the reply; 0 turns them off. |
+| `typical_p`, `top_n_sigma`, `xtc_probability`, `xtc_threshold`, `dynatemp_range`, `dynatemp_exponent`, `min_keep`, `dry_*`, `mirostat*`, `adaptive_target`, `adaptive_decay`, `samplers` | llama.cpp's samplers (below). |
+| `thinking_token_budget` (vLLM), `reasoning_budget_tokens` (llama.cpp), `reasoning_budget_message` | The thinking budget of the request; 0 closes the thinking at once. Chat requests only. |
+| `include_reasoning`, `reasoning_format` (`none`, `deepseek-legacy`) | Leave the reasoning out; give the reply text as it is in the content (no reasoning or tool calls taken out); stream the reasoning in the content between thinking tags. |
+| `truncate_prompt_tokens`, `truncation_side`, `add_special_tokens` | As vLLM. |
+| `add_generation_prompt`, `continue_final_message`, `documents`, `echo` | Chat prompt options of the models with a chat template (Qwen4's own encoding: `add_generation_prompt` only; Mistral 5 Nano: `continue_final_message` only). |
+| `cache_salt`, `cache_prompt` | Share prefix-cache entries only with the same salt; `false`: do not start from the prefix cache. |
+
+llama.cpp's samplers: a request that gives `typical_p`, `top_n_sigma`, `xtc_probability`, `dynatemp_range`,
+`min_keep`, `dry_multiplier`, `mirostat` or `samplers` samples with llama.cpp's sampler chain and its order
+(penalties, DRY, top_n_sigma, top_k, typical_p, top_p, min_p, XTC, temperature; or the order of `samplers`). The
+other requests sample as vLLM: temperature first, then top_k, top_p and min_p. `adaptive_target` needs `adaptive_p`
+in `samplers`, as in llama.cpp.
+
+Limits: requests with llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words` or
+`logprob_token_ids` sample on the host in every step, which is slower. DRY scans its window at each step: about
+0.6 ms per 1,000 tokens of `dry_penalty_last_n` (default 64; -1: the whole context). Refused (HTTP 400): beam search,
+`best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, llama.cpp's lazy grammars, slots and
+context shift fields, vLLM's disaggregated-serving and render-endpoint fields, the format fields (`response_format`,
+`json_schema`, `grammar`, `structured_outputs`) in completion requests, `stream_options.continuous_usage_stats` in
+completion streams, `reasoning_format` `none` with a format field, tool_choice `required` or a named function, or
+`parallel_tool_calls: false` (the reply is not parsed, so these cannot apply).
+
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in
 its memory plan.
+
+For a mixture-of-experts model, the engine also prints where the routed experts are: `seventy: expert placement:`,
+then for each group of layers `gpu` (all experts on the GPU), `host` (the GPU computes the experts in host memory) or
+`cpu` (the CPU computes them), the layer numbers, the expert formats (for example `Q4_K+Q5_0`), and for `host` and
+`cpu` the experts of the first GPU in host memory, of all (`80/128`), and its slots for copies (`slots 16`).
 
 ### Draft with the MTP layer of the model
 
@@ -365,15 +481,22 @@ drafts: all of them, or fewer when a step would have more than 32 rows.
 
 With any drafter, the engine can also take plain decode steps: one token per sequence, no drafts. For each batch
 size, it measures the tokens per second of the speculative steps and of the plain steps, and takes the faster one.
-Example: on one GPU, Inkling 2 Mini with the DFlash2 drafter takes plain steps at 4 or more streams and speculative
-steps at one stream. The metric `seventy:spec_plain_steps_total` of `/metrics` counts the plain steps.
+Example: on one GPU, Inkling 2 Mini with the DFlash2 drafter and chat prompts at temperature 1 takes plain steps at 4
+streams (a verify step of 8 rows costs 2.8 plain steps there, and gives about 2.3 tokens) and speculative steps at one
+stream. With text that the drafter predicts well, it takes speculative steps at each stream count. The metric
+`seventy:spec_plain_steps_total` of `/metrics` counts the plain steps.
 
 Batches with more sequences than the speculative steps take (64 rows divided by the drafter's block: 8 sequences with
 a DFlash2 drafter) always take plain steps, in CUDA graphs, up to `--max-num-seqs`.
 
-With a drafter, these requests run their steps outside the CUDA graphs, which is slower: requests with `logprobs`,
-`prompt_logprobs` or `logit_bias`, requests that have not reached their `min_tokens`, and requests with more than 8
-stop tokens.
+With a drafter, these requests run their steps outside the CUDA graphs, which is slower: requests with `logit_bias`,
+requests that have not reached their `min_tokens`, requests with more than 32 stop tokens, and the requests of the
+[request fields](#request-fields) that sample on the host. Requests with `logprobs` stay in the graphs; their values
+can differ from those of a step outside the graphs in the last bits. One such request takes the steps of the whole
+batch outside the graphs. The metric `seventy:spec_host_steps_total` of `/metrics` counts these steps by reason
+(`logprobs`, `logit_bias`, `host_only`: the request fields that sample on the host, `min_tokens`, `stop_tokens`,
+`sampling`: top_k above 64; `drafts`: a sequence with too few drafts; `no_graph`: `--no-cuda-graphs`, or more
+sequences than the graphs hold).
 
 | Setting | Default | Effect |
 |---|---|---|
@@ -404,6 +527,8 @@ with a `data:` URL (base64) or an `http(s):` URL. The engine fetches `http(s):` 
   Inkling 2 Mini gives an image at most N / 1,600 tokens.
 - `--max-images-per-request` (default 20) sets the maximum number of images in one request.
 - Transparent pixels become white. Inkling 2 Mini puts them on a grey checkerboard, as its reference processor does.
+- The engine turns each image upright by its EXIF orientation tag. Mistral's processor for Mistral 5 Nano
+  (`mistral_common`) does not.
 - Each image adds time before the first token, compared with a text prompt of the same length. Mistral 5 Nano on
   3 GPUs: about 0.15 s for a 640 x 488 photo and 1.1 s for 1540 x 1540 pixels. Inkling 2 Mini on one GPU: about
   0.1 s for 640 x 640 pixels, 1.4 s for 2560 x 2560 pixels and 6.4 s for 4096 x 4096 pixels.
@@ -580,8 +705,8 @@ F16 and BF16.
 - The weights stay in their GGUF blocks, so they take about the size of the files on the GPUs. A block-quantized
   embedding table stays in host memory. Inkling 2 Mini keeps its embedding table and its output head in FP16 on the
   GPU (about 1.2 GB more than the file). `--expert-offload` works as with NVFP4 experts.
-- Routed experts in F32, F16 or BF16 load in FP16 (2 bytes per value) and stay on the GPUs, also with
-  `--expert-offload`.
+- Routed experts in F32, F16 or BF16 load in FP16 (2 bytes per value). `--expert-offload` moves them as the
+  experts of a BF16 checkpoint.
 - `--draft-model mtp` uses the MTP layer in the model file if it has one (for example unsloth's 27B files and
   empero-ai's 35B-A3B files), else an MTP file (`mtp-*.gguf`) in the same folder or in its `MTP` subfolder.
 - Images (and the videos of Qwen models) need llama.cpp's vision projector file (`mmproj-*.gguf`) in the model
@@ -591,45 +716,43 @@ F16 and BF16.
   NVFP4 build). Without a projector file, the model reads text only.
 - A GGUF model folder holds all shards of one variant, plus the `config.json` and the tokenizer files of the Hugging
   Face model. For Qwen4 models, it also holds `encoding_qwen4.py` and the `tokenizer-compat` folder. For Mistral 5
-  Nano, it holds `tekken.json` of the Mistral checkpoint instead.
+  Nano, it holds `params.json` and `tekken.json` of the Mistral checkpoint instead. The panel's **Download** and
+  `--model OWNER/NAME:VARIANT` make this folder.
 
 In the panel, open **Models** and then **Find and import**. Enter the repository under **Check a Hub repository**
-and select **Check**. The result lists the variants with their size on the GPUs and in host memory, and on how many of
-your GPUs each one fits. Select **Download** next to a variant. The panel downloads the variant, the configuration and
+and select **Check**. The result lists the variants with their file sizes. A variant that the **Recommended** tab
+lists shows on how many of your GPUs it fits, with its default drafter; for another variant this is not known before
+the download reads the headers of its files, and the **Installed** tab then shows it. Select **Download** next to a
+variant. The panel downloads the variant, the configuration and
 tokenizer files of the base model, an MTP file when the variant has no MTP layer, and the vision projector file when
 the repository has one. Then it makes the model folder. When the model card names no base model, the check uses the
 repository of the same owner and name without the GGUF ending (for example `openbmb/MiniCPM5-15B-A2.5B` for
 `openbmb/MiniCPM5-15B-A2.5B-GGUF`). The **Recommended** tab has GGUF builds with a one-click download.
 
-Without the panel, for example `unsloth/Qwen3.8-27B-GGUF` (variant UD-Q4_K_M, 16.6 GB, with its MTP layer):
+Without the panel, give the repository and the variant to `--model`. For example, `unsloth/Qwen3.8-27B-GGUF`, variant
+UD-Q4_K_M (16.6 GB, with its MTP layer), on one GPU with the MTP layer as the drafter:
 
-1. Download the GGUF file and its vision projector file into a new folder (without `mmproj-F16.gguf`, the model reads
-   text only):
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M --gpus 0 --draft-model mtp
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_M.gguf mmproj-F16.gguf \
-     --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
-   ```
+- The engine finds the base model as the panel's **Check** does. It downloads the variant's files, the configuration
+  and tokenizer files of the base model and the vision projector file of the repository into the Hugging Face cache.
+  Then it makes the model folder in the `models` folder of the panel home (`~/.local/state/seventy/models`, or
+  `$SEVENTY_HOME/models`), the same folder that the panel's **Download** makes, and prints its path.
+- The variant is one of these names: a name from the panel's **Check** list; the end of the file names after a dash
+  (`UD-Q4_K_M` for `Qwen3.8-27B-UD-Q4_K_M.gguf`); a subfolder of the repository (`OWNER/NAME/UD-Q4_K_XL`); or a file
+  (`OWNER/NAME/FILE.gguf`). Upper and lower case are the same. For a name that fits no variant, or more than one, the
+  engine stops and lists the variants.
+- A repository with one GGUF model needs no variant: `--model OWNER/NAME`.
+- `--no-vision`: the engine does not download the vision projector file.
+- `--draft-model mtp`: when the model file has no MTP layer, the engine downloads the MTP file of the repository, or
+  for Flash-Next, Qwen4 and Mistral 5 Nano the MTP file of ggml-org's GGUF repository of the base model.
+- You can run the command again: the engine does not download again the files that the Hugging Face cache holds.
+  Without network access, it uses the model folder that it made before.
 
-2. Download the configuration, the tokenizer and the image settings of the Hugging Face model into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download Qwen/Qwen3.8-27B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja preprocessor_config.json \
-     video_preprocessor_config.json --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
-   ```
-
-3. Start the engine on one GPU with the MTP layer as the drafter:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine \
-     --model "$HOME/models/seventy/qwen3.8-27b-gguf" \
-     --gpus 0 \
-     --draft-model mtp
-   ```
-
-You can run each download again: `hf download` skips the files that it has. For the GGUF files of Flash-Next,
-Qwen4-35B-A3B, Mistral 5 Nano, Inkling 2 Mini and MiniCPM5, see [docs/MOE.md](MOE.md).
+For the GGUF files of Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano, Inkling 2 Mini and MiniCPM5, see
+[docs/MOE.md](MOE.md).
 
 ## Use a Hugging Face mirror
 

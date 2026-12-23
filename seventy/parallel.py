@@ -32,8 +32,7 @@ class Parallel:
             return x
         if self.custom is not None and x.dim() == 2 and self.custom.fits(x):
             return self.custom.reduce(x)
-        torch.distributed.all_reduce(x)
-        return x
+        return ordered_all_reduce(x)
 
     def all_gather(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """x of every rank, in rank order (views of one buffer [size * rows, ...]): one gather_into, which writes into
@@ -66,3 +65,54 @@ class Parallel:
 
 
 SINGLE = Parallel()
+
+
+GATHER_SUM_BYTES = 1 << 20
+"""ordered_all_reduce of up to this many bytes gathers every rank's whole tensor (one collective); a larger one
+exchanges shards (all_to_all), adds this rank's shard and gathers the sums, which moves as many bytes as a ring
+all-reduce."""
+
+
+def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
+    """The sum of x over the ranks of group (default: all ranks), in place in x, with the arithmetic of the
+    peer-to-peer all-reduce (csrc/allreduce.cu): each value is the sum of the ranks' values in rank order in FP32
+    (FP64 for FP64 tensors), rounded once to the dtype of x. NCCL's all-reduce adds in an order that depends on the
+    value's place in the message (its ring chunk) and rounds FP16 sums at each step, so two equal rows of one step
+    could get different sums, and a row's sum could change with the other rows of the step. Integer tensors take
+    NCCL's all-reduce (their sums are exact in any order). Returns x."""
+    world = torch.distributed.get_world_size(group)
+    if world == 1:
+        return x
+    if not x.is_floating_point():
+        torch.distributed.all_reduce(x, group=group)
+        return x
+    flat = x.reshape(-1)
+    if not flat.is_contiguous():
+        flat = flat.contiguous()
+    n = flat.numel()
+    wide = torch.float64 if x.dtype == torch.float64 else torch.float32
+    if n * x.element_size() <= GATHER_SUM_BYTES:
+        parts = torch.empty(world * n, dtype=x.dtype, device=x.device)
+        torch.distributed.all_gather_into_tensor(parts, flat, group=group)
+        total = rank_order_sum(parts.view(world, n), wide).to(x.dtype)
+    else:
+        shard = -(-n // world)
+        if shard * world != n:
+            flat = torch.nn.functional.pad(flat, (0, shard * world - n))
+        mine = torch.empty(world * shard, dtype=x.dtype, device=x.device)
+        torch.distributed.all_to_all_single(mine, flat, group=group)
+        summed = rank_order_sum(mine.view(world, shard), wide).to(x.dtype)
+        gathered = torch.empty(world * shard, dtype=x.dtype, device=x.device)
+        torch.distributed.all_gather_into_tensor(gathered, summed, group=group)
+        total = gathered[:n]
+    x.copy_(total.view(x.shape))
+    return x
+
+
+def rank_order_sum(parts: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """parts[0] + parts[1] + ... in this order, in dtype: one addition per part, so no reduction kernel chooses the
+    order."""
+    total = parts[0].to(dtype, copy=True)
+    for p in range(1, parts.shape[0]):
+        total.add_(parts[p])
+    return total

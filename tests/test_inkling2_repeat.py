@@ -10,6 +10,7 @@ from queue import Empty
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.ops import kernels_available
 
@@ -31,7 +32,7 @@ def _snapshot(env: str, repo: str):
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(repo, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
 
 
@@ -52,7 +53,9 @@ def _greedy(eng, prompts):
 def _engine_runs(gpus: int, path: str, draft: str | None, queue) -> None:
     """Run the greedy requests twice in one engine (in a process of its own: an engine on several GPUs sets up its
     all-reduce buffers once per process) and put both results in queue. The process leads a process group of its own,
-    so that the test can stop the engine's workers when it fails."""
+    so that the test can stop the engine's workers when it fails. 4 streams (the two requests and room for two more);
+    the test process gives back the GPU memory that its other tests cached first (torch.cuda.empty_cache), since the
+    engine's budget is the free memory of the GPU."""
     os.setsid()
     from seventy.api.inkling2_chat import prompt_encoder
     from seventy.engine.engine import Engine, EngineConfig
@@ -60,7 +63,7 @@ def _engine_runs(gpus: int, path: str, draft: str | None, queue) -> None:
     os.environ["SEVENTY_SPEC_PLAIN"] = "0"
     _, prompt, _ = prompt_encoder(path)
     prompts = [prompt([{"role": "user", "content": t}], None, {}, False)[0] for t in TEXTS]
-    eng = Engine(EngineConfig(model=str(path), max_num_seqs=2, max_model_len=4096, tensor_parallel=gpus,
+    eng = Engine(EngineConfig(model=str(path), max_num_seqs=4, max_model_len=4096, tensor_parallel=gpus,
                               prefix_cache=False, host_cache_gib=0.0, gpu_memory_utilization=0.9,
                               draft_model=draft, vision=False))
     try:
@@ -92,6 +95,7 @@ def test_two_runs_give_the_same_tokens_and_log_probabilities(gpus, drafter):
     draft = _snapshot("SEVENTY_TEST_INKLING_DFLASH2", "incoai/Inkling-2-Mini-DFlash2") if drafter else None
     if path is None or (drafter and draft is None):
         pytest.skip("needs the Inkling 2 Mini checkpoint (and its DFlash2 drafter)")
+    torch.cuda.empty_cache()
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     proc = ctx.Process(target=_engine_runs, args=(gpus, str(path), str(draft) if draft else None, queue))

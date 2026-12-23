@@ -2,8 +2,9 @@
 families (moe.MoE._load_gguf_float), as in openbmb's BF16 GGUF of MiniCPM5-15B-A2.5B. They load as the experts of a
 BF16 checkpoint do (dense stacks, FP16 on the GPU), so the layer gives the bits of the same layer built from the
 checkpoint form of their values: on the CPU, on the GPU in decode and prefill steps, and with --expert-offload, which
-keeps them on the GPU (MoE.offloadable). A block type in a layer with float experts is dequantized. The GGUF expert
-kernels do not read float types: before this path, the first decode step stopped with a KeyError."""
+moves a share of them to host memory as for a BF16 checkpoint (MoE._place_dense). A block type in a layer with float
+experts is dequantized. The GGUF expert kernels do not read float types: before this path, the first decode step
+stopped with a KeyError."""
 
 from types import SimpleNamespace
 
@@ -98,13 +99,14 @@ def test_float_experts_load_as_the_experts_of_a_checkpoint(kinds, rank, size):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("kind", ["BF16", "F32"])
-def test_float_experts_on_the_gpu_stay_there_with_experts_in_host_memory(kind, monkeypatch):
+def test_float_experts_move_to_host_memory_with_offload(kind, monkeypatch):
     want = moe.MoE(CFG, _Checkpoint(_kinds(kind), 4), PREFIX, Parallel(), torch.float16, "cuda", False)
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(moe, "EXPERT_POOL", 2)
     got = moe.MoE(CFG, _GGUFCheckpoint(_kinds(kind), 4), PREFIX, Parallel(), torch.float16, "cuda", False)
-    assert got.gate_up.weight.is_cuda and got.gate_up.weight.dtype == torch.float16
-    assert got.cache is None and not got.offloadable
-    for tokens in (5, 100):
+    assert got.gate_up.bank.is_cuda and got.gate_up.bank.dtype == torch.float16 and got.gate_up.weight is None
+    assert got.cache is not None and got.offloadable and got.gate_up.on_gpu == EXPERTS // 2 - 2
+    for tokens in (5, 100, 1, 3):
         x = (torch.randn(tokens, HIDDEN, generator=torch.Generator().manual_seed(tokens)) * 0.05).half().cuda()
         out = got(x)
         assert torch.isfinite(out).all() and torch.equal(out, want(x))

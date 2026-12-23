@@ -2,8 +2,8 @@
 CPU-dequantized GGUF blocks: the row kernel of each GGUF type, a layer of experts in both rounding modes (the hidden
 values rounded to FP16 where the GPU kernels round them), rows that give the same bits in a call of any number of
 rows, the MXFP4 layout of Mistral's checkpoints, the step in a CUDA graph, the GPU's planar and tiled forms of the
-GGUF rows, and the gated experts (SwiGLU, SiTU-GLU) with one row per pick. SEVENTY_TEST_NANO_GGUF (a Mistral 5 Nano
-GGUF file) adds a check on real expert blocks."""
+GGUF rows, and the gated experts (SwiGLU, SiTU-GLU) with one row per pick. SEVENTY_TEST_NANO_GGUF_DIR (a folder of a
+Mistral 5 Nano GGUF build, as for tests/test_nemochonk_gguf.py) adds a check on real expert blocks."""
 
 import ctypes
 import os
@@ -362,26 +362,23 @@ def test_mxfp4_to_ggml_inverts_from_ggml():
     assert np.array_equal(cpu_experts.mxfp4_to_ggml(w.packed, w.scales), rows)
 
 
-def test_flushed_mxfp4_groups_match_the_nvfp4_weights():
+def test_mxfp4_rows_keep_groups_far_below_the_largest_of_their_row():
+    """The ggml rows of MXFP4 experts hold every value as stored, also a group 60 exponents below its row's largest
+    (seventy 2.0.1 made such a group zero in these rows)."""
     rng = np.random.default_rng(7)
     packed = torch.from_numpy(rng.integers(0, 256, (16, 384), dtype=np.uint8))
     scales = torch.from_numpy(rng.integers(115, 131, (16, 24), dtype=np.uint8))
     scales[3, 5] = 60
-    rows = cpu_experts.mxfp4_to_ggml(packed, scales, flush=True)
-    e4m3, alpha = mxfp4.nvfp4_scales(scales)
-    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2).long()
-    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float64)
-    from seventy.nvfp4 import scale_values
-
-    s16 = scale_values(e4m3).double().repeat_interleave(16, dim=-1)
-    want = values[codes] * s16 * alpha.double()[:, None]
+    packed[3, 80:96] = 0x21
+    rows = cpu_experts.mxfp4_to_ggml(packed, scales)
+    want = mxfp4.dequantize(mxfp4.Mxfp4Weight(packed, scales), torch.float64)
     assert torch.equal(fp64(rows, "MXFP4"), want)
-    assert float(want[3, 160:192].abs().max()) == 0.0
+    assert float(want[3, 160:192].abs().min()) > 0.0
 
 
-@pytest.mark.skipif(not os.environ.get("SEVENTY_TEST_NANO_GGUF"), reason="SEVENTY_TEST_NANO_GGUF is not set")
+@pytest.mark.skipif(not os.environ.get("SEVENTY_TEST_NANO_GGUF_DIR"), reason="SEVENTY_TEST_NANO_GGUF_DIR is not set")
 def test_real_nano_experts_match_fp64():
-    g = gguf.GGUFFile(os.environ["SEVENTY_TEST_NANO_GGUF"])
+    g = gguf.GGUFFile(gguf.model_files(os.environ["SEVENTY_TEST_NANO_GGUF_DIR"])[0][0])
     up_t = next(t for t in g.tensors.values() if t.name.endswith("ffn_up_exps.weight"))
     down_t = g.tensors[up_t.name.replace("ffn_up_exps", "ffn_down_exps")]
     experts = up_t.dims[2]
@@ -428,8 +425,7 @@ def test_step_in_a_cuda_graph_matches_run():
     w_d.copy_(w_d.flip(0))
     graph.replay()
     torch.cuda.synchronize()
-    flipped = want.flip(0)
-    assert (out.cpu() - flipped).norm() / flipped.norm() < 1e-6
+    assert torch.equal(out.cpu(), want.flip(0))
 
 
 @pytest.mark.gpu
@@ -625,3 +621,37 @@ def test_the_mxfp8_layers_of_an_nvfp4_checkpoint_stay_on_the_gpu_path(tmp_path):
     assert got.moe == frozenset(range(4)) and got.cpu == frozenset({0, 1, 3})
     qwen = SimpleNamespace(text=SimpleNamespace(family="qwen"), quant=SimpleNamespace(method="modelopt"))
     assert memory.cpu_expert_layers(tmp_path, qwen).cpu == frozenset(range(4))
+
+
+def test_experts_left_to_the_gpu_path_are_a_reported_fallback(capsys):
+    """moe.note_gpu_layout (expert types that the CPU kernels do not take with --expert-compute cpu) prints its line
+    once and lists it among the engine's fallbacks (seventy.fallbacks, /info)."""
+    from seventy import fallbacks
+    from seventy.model import moe
+
+    fallbacks.taken()
+    moe.note_gpu_layout(("Q4_0", "Q4_1"))
+    moe.note_gpu_layout(("Q4_0", "Q4_1"))
+    assert capsys.readouterr().out.count("Q4_0/Q4_1 experts stay on the GPU path") == 1
+    assert any("Q4_0/Q4_1 experts stay on the GPU path" in r for r in fallbacks.taken())
+
+
+def test_layers_that_the_cpu_computes_keep_their_i_quants_in_rows(monkeypatch):
+    """The GPU keeps i-quant experts as 8-row tiles (kernels.GGUF_IQ_TILED), which the CPU kernels do not read. A
+    layer whose host experts the CPU computes (--expert-compute cpu with experts in host memory, types that the CPU
+    takes) keeps them in GGUF rows (moe.cpu_reads_rows); the MTP layer, a run without experts in host memory or
+    without the CPU path, and a layer of a type that the CPU does not take keep the tiles."""
+    from seventy.model import moe
+
+    monkeypatch.setattr(cpu_experts, "has_type", lambda kind: True)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    kinds = ("IQ2_XXS", "IQ2_XXS", "IQ3_S")
+    assert moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
+    assert not moe.cpu_reads_rows(kinds, "mtp.layers.0.mlp")
+    assert not moe.cpu_reads_rows(("Q4_0", "Q4_0", "Q4_1"), "model.layers.3.mlp")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    assert not moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    assert not moe.cpu_reads_rows(kinds, "model.layers.3.mlp")

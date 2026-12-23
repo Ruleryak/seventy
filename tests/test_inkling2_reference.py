@@ -15,6 +15,7 @@ import types
 import pytest
 import torch
 import torch.nn.functional as F
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from conftest import available_memory
 from seventy.checkpoint import Checkpoint
@@ -159,7 +160,7 @@ def inkling_path():
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache (SEVENTY_TEST_INKLING_MODEL)")
 
 

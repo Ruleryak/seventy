@@ -1741,11 +1741,29 @@
  "entries": {
   "27b": {
    "config": "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
-   "mtp_size": 849398784
+   "mtp_size": 849398784,
+   "gpu_size": 19709882552,
+   "head_fp16": true
   },
   "35b-a3b": {
    "config": "nvidia/Qwen3.6-35B-A3B-NVFP4",
-   "gpu_size": 23424338320
+   "gpu_size": 21860885904,
+   "routed_size": 18119639040,
+   "head_fp16": false,
+   "bank_arrays": {
+    "mlp.experts.down_proj.input_scale": 1024,
+    "mlp.experts.down_proj.weight_scale_2": 1024,
+    "mlp.experts.gate_proj.input_scale": 1024,
+    "mlp.experts.gate_proj.weight_scale_2": 1024,
+    "mlp.experts.up_proj.input_scale": 1024,
+    "mlp.experts.up_proj.weight_scale_2": 1024,
+    "mlp.experts.down_proj.weight_scale": 16777216,
+    "mlp.experts.gate_proj.weight_scale": 16777216,
+    "mlp.experts.up_proj.weight_scale": 16777216,
+    "mlp.experts.down_proj.weight": 134217728,
+    "mlp.experts.gate_proj.weight": 134217728,
+    "mlp.experts.up_proj.weight": 134217728
+   }
   },
   "35b-a3b-q4": {
    "config": "Qwen/Qwen3.6-35B-A3B",
@@ -1778,8 +1796,27 @@
   },
   "flash-next": {
    "config": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
-   "gpu_size": 79691871252,
-   "mtp": true
+   "gpu_size": 73777225156,
+   "mtp": true,
+   "routed_size": 64364478760,
+   "head_fp16": true,
+   "bank_arrays": {
+    "mlp.experts.down_proj.weight_scale_2": 2048,
+    "mlp.experts.gate_proj.weight_scale_2": 2048,
+    "mlp.experts.up_proj.weight_scale_2": 2048,
+    "mlp.experts.down_proj.weight_scale.nvfp4_csf_exceptions": 618408,
+    "mlp.experts.gate_proj.weight_scale.nvfp4_csf_exceptions": 2639804,
+    "mlp.experts.up_proj.weight_scale.nvfp4_csf_exceptions": 2032500,
+    "mlp.experts.down_proj.weight": 419430400,
+    "mlp.experts.down_proj.weight_scale.nvfp4_csf_fixed": 27525120,
+    "mlp.experts.gate_proj.weight": 419430400,
+    "mlp.experts.gate_proj.weight_scale.nvfp4_csf_fixed": 26542080,
+    "mlp.experts.up_proj.weight": 419430400,
+    "mlp.experts.up_proj.weight_scale.nvfp4_csf_fixed": 26542080,
+    "mlp.experts.down_proj.input_scale": 2048,
+    "mlp.experts.gate_proj.input_scale": 2048,
+    "mlp.experts.up_proj.input_scale": 2048
+   }
   },
   "flash-next-coder": {
    "bank_arrays": {
@@ -1799,26 +1836,70 @@
   "inkling-2-mini": {
    "config": "thinkingmachines/Inkling-2-Mini",
    "gpu_size": 23785383936,
-   "size_growth": 265289728
+   "size_growth": 265289728,
+   "routed_size": 11466199200,
+   "head_fp16": true,
+   "bank_arrays": {
+    "mlp.experts.w13_weight_amax": 512,
+    "mlp.experts.w13_weight_outer_scale_denominator": 4,
+    "mlp.experts.w2_weight_amax": 512,
+    "mlp.experts.w2_weight_outer_scale_denominator": 4,
+    "mlp.experts.w13_weight_scale": 42467328,
+    "mlp.experts.w2_weight_scale": 21233664,
+    "mlp.experts.w13_weight": 339738624,
+    "mlp.experts.w2_weight": 169869312
+   }
   },
   "inkling-2-mini-nvfp4": {
    "config": "thinkingmachines/Inkling-2-Mini",
    "gpu_size": 19366200832,
-   "size_growth": 265289728
+   "size_growth": 265289728,
+   "routed_size": 15797866496,
+   "head_fp16": true,
+   "bank_arrays": {
+    "ffn_down_exps": 363331584,
+    "ffn_down_exps.scales": 21233664,
+    "ffn_gate_up_exps": 721944576,
+    "ffn_gate_up_exps.scales": 42467328,
+    "ffn_down_exps.placeholder": 2048,
+    "ffn_gate_up_exps.placeholder": 2048
+   },
+   "routed_padding": 9437184
   },
   "inkling-2-mini-q4": {
    "config": "thinkingmachines/Inkling-2-Mini",
    "gpu_size": 19368896000,
-   "size_growth": 265289728
+   "size_growth": 265289728,
+   "routed_size": 15797866496,
+   "head_fp16": true,
+   "bank_arrays": {
+    "ffn_down_exps": 363331584,
+    "ffn_down_exps.scales": 21233664,
+    "ffn_gate_up_exps": 721944576,
+    "ffn_gate_up_exps.scales": 42467328,
+    "ffn_down_exps.placeholder": 2048,
+    "ffn_gate_up_exps.placeholder": 2048
+   },
+   "routed_padding": 9437184
   },
   "inkling-2-mini-q4km": {
    "config": "thinkingmachines/Inkling-2-Mini",
    "gpu_size": 19531793920,
-   "size_growth": 265289728
+   "size_growth": 265289728,
+   "routed_size": 16307453952,
+   "head_fp16": true,
+   "bank_arrays": {
+    "ffn_down_exps": 363331584,
+    "ffn_down_exps.placeholder": 2048,
+    "ffn_gate_up_exps": 382205952,
+    "ffn_gate_up_exps.placeholder": 2048
+   },
+   "routed_padding": 28311552
   },
   "minicpm5-15b": {
    "config": "openbmb/MiniCPM5-15B-A2.5B",
-   "gpu_size": 30006764160
+   "gpu_size": 30006764160,
+   "head_fp16": true
   },
   "minicpm5-15b-q4": {
    "bank_arrays": {
@@ -1860,34 +1941,48 @@
   },
   "nano": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 61675741184,
+   "gpu_size": 60343612942,
    "mtp_size": 2371338240,
    "routed_size": 47915728896,
-   "size_growth": 88080384
+   "whole_size": 147816448,
+   "head_fp16": true
   },
   "nano-mxfp4": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 57036362974,
+   "gpu_size": 56244530462,
    "host_embed": 855638016,
    "mtp_size": 2271508992,
    "routed_size": 47915728896,
-   "size_growth": 88080384
+   "size_growth": 88080384,
+   "whole_size": 95289344
   },
   "nano-ud-iq2": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 29805628922,
+   "gpu_size": 29745437982,
    "host_embed": 452984832,
    "mtp_size": 2272997888,
    "routed_size": 23303553024,
-   "size_growth": 88080384
+   "size_growth": 88080384,
+   "whole_size": 92241920,
+   "split_bytes": {
+    "3": 161480704,
+    "4": 44688384,
+    "8": 22344192
+   }
   },
   "nano-ud-q3": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 52754481218,
+   "gpu_size": 52942425374,
    "host_embed": 660602880,
    "mtp_size": 2271949312,
    "routed_size": 45487226880,
-   "size_growth": 88080384
+   "size_growth": 88080384,
+   "whole_size": 96763904,
+   "split_bytes": {
+    "3": 140673024,
+    "4": 1391616,
+    "8": 695808
+   }
   },
   "qwen4-35b-a3b": {
    "config": "Qwen/Qwen4-35B-A3B",
@@ -1895,14 +1990,40 @@
    "host_embed": 286064640,
    "host_table": 11520258048,
    "mtp_size": 624641536,
-   "size_growth": 78643200
+   "size_growth": 78643200,
+   "routed_size": 21944598528,
+   "head_fp16": false,
+   "bank_arrays": {
+    "ffn_gate_exps": 184549376,
+    "ffn_gate_exps.placeholder": 4096,
+    "ffn_up_exps": 184549376,
+    "ffn_up_exps.placeholder": 4096,
+    "ffn_down_exps": 220200960,
+    "ffn_down_exps.placeholder": 4096
+   }
   },
   "qwen4-35b-a3b-nvfp4": {
    "config": "RadixArk/Qwen4-35B-A3B-NVFP4",
    "gpu_size": 24877007360,
    "host_table": 20480458752,
    "mtp_size": 1717249536,
-   "size_growth": 78643200
+   "size_growth": 78643200,
+   "routed_size": 18119639040,
+   "head_fp16": true,
+   "bank_arrays": {
+    "mlp.experts.down_proj.input_scale": 1024,
+    "mlp.experts.down_proj.weight_scale_2": 1024,
+    "mlp.experts.gate_proj.input_scale": 1024,
+    "mlp.experts.gate_proj.weight_scale_2": 1024,
+    "mlp.experts.up_proj.input_scale": 1024,
+    "mlp.experts.up_proj.weight_scale_2": 1024,
+    "mlp.experts.down_proj.weight_scale": 16777216,
+    "mlp.experts.gate_proj.weight_scale": 16777216,
+    "mlp.experts.up_proj.weight_scale": 16777216,
+    "mlp.experts.down_proj.weight": 134217728,
+    "mlp.experts.gate_proj.weight": 134217728,
+    "mlp.experts.up_proj.weight": 134217728
+   }
   }
  }
 }

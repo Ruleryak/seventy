@@ -37,6 +37,9 @@ class DictCheckpoint:
     def kind(self, module):
         return "mxfp8" if f"{module}.qscale_weight" in self.t else "dense"
 
+    def has_masters(self, module):
+        return self.kind(module) == "mxfp8"
+
     def _cut(self, x, rows, cols):
         r0, r1 = rows or (0, x.shape[0])
         c0, c1 = cols or (0, x.shape[1])
@@ -204,6 +207,9 @@ def _checkpoint_layer_12(offload: float = 0.0):
 
         def kind(self, module):
             return "mxfp8" if f"{module}.qscale_weight" in handle.keys() else "dense"
+
+        def has_masters(self, module):
+            return self.kind(module) == "mxfp8"
 
         def mxfp8_blocks(self, module, rows=None, cols=None):
             self.tensor(f"{module}.weight"), self.tensor(f"{module}.qscale_weight")

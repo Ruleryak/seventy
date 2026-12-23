@@ -284,20 +284,14 @@ def dot32(kind: str, rows: np.ndarray, x: torch.Tensor, scales: np.ndarray | Non
     return out
 
 
-def mxfp4_to_ggml(packed: torch.Tensor, scales: torch.Tensor, flush: bool = False) -> np.ndarray:
+def mxfp4_to_ggml(packed: torch.Tensor, scales: torch.Tensor) -> np.ndarray:
     """ggml block_mxfp4 rows uint8 [..., n, k / 32 * 17] of MXFP4 codes (packed uint8 [..., n, k / 2], value 2i in
-    the low nibble of byte i) and E8M0 scale bytes [..., n, k / 32]: the inverse of seventy.mxfp4.from_ggml. flush:
-    the codes of the groups that the NVFP4 form flushes (mxfp4.nvfp4_scales: more than 17 exponents below the row's
-    largest) become 0, so that the rows hold the GPU's weights."""
+    the low nibble of byte i) and E8M0 scale bytes [..., n, k / 32]: the inverse of seventy.mxfp4.from_ggml, every
+    code and scale byte as stored."""
     p = packed.cpu()
     elems = torch.stack((p & 0x0F, p >> 4), dim=-1).flatten(-2)
     groups = elems.unflatten(-1, (-1, 32))
     qs = groups[..., :16] | (groups[..., 16:] << 4)
-    if flush:
-        from .. import mxfp4
-
-        e4m3, _ = mxfp4.nvfp4_scales(scales.cpu())
-        qs = qs.masked_fill((e4m3[..., ::2] == 0).unsqueeze(-1), 0)
     blocks = torch.cat((scales.cpu().unsqueeze(-1), qs), dim=-1)
     return blocks.flatten(-2).numpy()
 

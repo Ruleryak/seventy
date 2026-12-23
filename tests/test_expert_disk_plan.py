@@ -1,0 +1,142 @@
+"""Expert disk tier (--expert-disk) in the memory model, the engine's start check, the CLI rules and the panel's
+plan and start command, on a sparse GGUF folder of MiniCPM5 (no kernel library needed)."""
+
+import pytest
+
+@pytest.fixture
+def minicpm5_q4km(tmp_path, monkeypatch):
+    """A sparse GGUF folder in the layout of openbmb's MiniCPM5 Q4_K_M (Q4_K gate and up, Q6_K or Q4_K down) with the
+    checkpoint's config.json (from the Hugging Face cache, else a skip)."""
+    import shutil
+
+    from seventy.config import load_config
+    from test_panel_families import MINICPM5, snapshot, sparse_gguf
+
+    root = tmp_path / "hub"
+    root.mkdir()
+    monkeypatch.setenv("HF_HUB_CACHE", str(root))
+    folder = tmp_path / "cpm"
+    folder.mkdir()
+    shutil.copyfile(snapshot(MINICPM5) / "config.json", folder / "config.json")
+    hidden, width, experts = 2048, 768, 160
+    tensors = [("token_embd.weight", (hidden, 1024), "Q4_K")]
+    for i in range(1, 12):
+        tensors += [(f"blk.{i}.ffn_{w}_exps.weight", (hidden, width, experts), "Q4_K") for w in ("gate", "up")]
+        tensors.append((f"blk.{i}.ffn_down_exps.weight", (width, hidden, experts), "Q6_K" if i in {1, 2} else "Q4_K"))
+    sparse_gguf(folder / "MiniCPM5-Q4_K_M.gguf", {"general.architecture": "minicpm5_moe"}, tensors)
+    return folder, load_config(folder)
+
+
+def test_the_memory_model_keeps_the_disk_share_in_the_model_files(minicpm5_q4km):
+    """expert_disk_split: host memory keeps off - round(off x share) of each layer's off offloaded experts, one
+    staging bank (one layer's offloaded experts, as large as one prefill bank) and the read buffers; the rest stays
+    in the files. Share 0 is offload_split's host memory."""
+    from seventy import memory
+
+    folder, cfg = minicpm5_q4km
+    _, host = memory.offload_split(folder, cfg, 1, 0.5)
+    assert memory.expert_disk_split(folder, cfg, 1, 0.5, 0.0) == (host, 0, 0)
+    off = round(cfg.text.num_experts * memory.expert_host_share(cfg, 1, 0.5))
+    bank = memory.prefill_bank_bytes(folder, cfg, 1, 0.5)
+    for share in (0.25, 0.75, 1.0):
+        ram, staging, in_files = memory.expert_disk_split(folder, cfg, 1, 0.5, share)
+        kept = (off - round(off * share)) / off
+        assert in_files == host - int(host * kept) and in_files > 0
+        assert 0 <= bank / 2 - staging < 1 << 20
+        reads = memory.EXPERT_DISK_THREADS * 8192
+        assert int(host * kept) + staging + reads <= ram < int(host * kept) + staging + reads + (128 << 20)
+    assert memory.expert_disk_split(folder, cfg, 1, 0.5, 1.0)[0] < host / 8
+
+
+def test_the_disk_tier_refusals(minicpm5_q4km, tmp_path):
+    from seventy import memory
+
+    folder, cfg = minicpm5_q4km
+    assert memory.disk_problem(cfg, folder, 0.5, 0.0) is None
+    assert memory.disk_problem(cfg, folder, 0.5, 0.5) is None
+    assert "from 0 to 1" in memory.disk_problem(cfg, folder, 0.5, 1.5)
+    assert "--expert-offload too" in memory.disk_problem(cfg, folder, 0.0, 0.5)
+    assert "--expert-compute cpu" in memory.disk_problem(cfg, folder, 0.5, 0.5, "cpu")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "config.json").write_text((folder / "config.json").read_text())
+    assert "GGUF" in memory.disk_problem(cfg, plain, 0.5, 0.5)
+
+
+def test_the_engine_counts_host_memory_without_the_disk_share(minicpm5_q4km, monkeypatch):
+    """The start check of host memory counts the experts that stay in host memory: a start that does not fit the
+    free memory with every offloaded expert there fits with --expert-disk, and the error names the option."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from seventy import memory
+    from seventy.engine import engine
+
+    folder, cfg = minicpm5_q4km
+    _, host = memory.offload_split(folder, cfg, 1, 0.5)
+    ram, _, _ = memory.expert_disk_split(folder, cfg, 1, 0.5, 0.75)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(total_memory=32 << 30))
+    monkeypatch.setattr(memory, "available_host_memory", lambda: (host + ram) // 2)
+    start = lambda disk: SimpleNamespace(model=str(folder), draft_model=None, expert_offload=0.5, vision=True,
+                                         expert_disk=disk)
+    with pytest.raises(RuntimeError, match="larger --expert-disk"):
+        engine._check_weights_fit(start(0.0), [0], cfg)
+    engine._check_weights_fit(start(0.75), [0], cfg)
+    with pytest.raises(RuntimeError, match="--expert-disk keeps in the model files"):
+        engine._check_weights_fit(SimpleNamespace(**{**vars(start(0.5)), "expert_offload": 0.0}), [0], cfg)
+
+
+def test_the_panel_plans_and_starts_the_disk_tier(minicpm5_q4km):
+    """The plan of the Start page counts the experts in host memory with the disk share, the bytes left in the files
+    and the staging bank; it refuses the disk share without experts in host memory; the start command has the
+    option only with experts in host memory."""
+    from seventy import memory
+    from seventy.panel import planner
+    from seventy.panel.supervisor import Settings
+    from test_panel_families import fake_inventory
+
+    folder, cfg = minicpm5_q4km
+    inv = fake_inventory(1)
+    base = planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5), inv)
+    disk = planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.75), inv)
+    ram, staging, in_files = memory.expert_disk_split(folder, cfg, 1, 0.5, 0.75)
+    assert not disk.get("errors") and disk["host_experts"] == ram < base["host_experts"]
+    assert disk["disk_experts"] == in_files and disk["host_staging"] == staging and base["disk_experts"] == 0
+    assert disk["weights"] == base["weights"]
+    cpu = planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.5,
+                                expert_compute="cpu"), inv)
+    assert any("Experts on disk" in e for e in cpu["errors"])
+    s = Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.75)
+    assert s.command()[-2:] == ["--expert-disk", "0.75"]
+    assert "--expert-disk" not in Settings(model=str(folder), gpus=[0], expert_disk=0.75).command()
+
+
+def test_expert_prefetch_and_the_disk_tier_exclude_each_other(capsys, monkeypatch):
+    """The decode prefetch copies experts from the host banks ahead of their step; a disk layer's host banks are the
+    staging bank, which the tier fills only for the step that needs them. The command line refuses the two options
+    together, and moe.link_prefetch links no disk layer."""
+    import torch
+
+    from seventy import __main__ as cli
+    from seventy.model import moe
+
+    args = ["engine", "--model", "/path/to/model", "--expert-offload", "0.5", "--expert-disk", "0.5",
+            "--expert-prefetch", "2"]
+    assert cli.main(args) == 1
+    assert "--expert-prefetch copies experts from host memory" in capsys.readouterr().err
+
+    def layer(disk):
+        m = moe.MoE.__new__(moe.MoE)
+        m.cache = type("Cache", (), {"stage": 2})()
+        m.gates = type("Gates", (), {"n": 8})()
+        m.device = torch.device("cuda")
+        m.disk_layer = disk
+        return m
+
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "Event", lambda *a, **k: None)
+    before = [layer(None) for _ in range(moe.PREFETCH_AHEAD)]
+    plain, on_disk = layer(None), layer(object())
+    assert moe.link_prefetch(before + [plain]) == 1 and before[0].prefetch_next is plain
+    assert moe.link_prefetch(before + [on_disk]) == 0

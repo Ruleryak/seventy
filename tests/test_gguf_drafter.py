@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 from safetensors.torch import save_file
 
 from seventy import memory
@@ -149,7 +150,8 @@ def test_the_gguf_drafter_of_inkling_is_refused_with_the_reason(tmp_path):
     _write_gguf(tmp_path / "dspark-Inkling-2-Mini-BF16.gguf", _meta(**{"dflash.has_markov_context": True}), tensors)
     reasons = memory.drafter_problems(None, tmp_path)
     assert len(reasons) == 1 and "mtp" in reasons[0]
-    assert not is_dspark(tmp_path)
+    with pytest.raises(ValueError, match="--draft-model mtp"):
+        is_dspark(tmp_path)
 
 
 @pytest.mark.parametrize("drafter", ["inkling", "dspark"])
@@ -177,7 +179,8 @@ def test_a_gguf_model_folder_without_config_json_says_so_with_a_drafter_beside_t
     with pytest.raises(UnsupportedModel) as e:
         load_config(folder)
     assert e.value.reasons == [f"no config.json in {folder} (a GGUF folder also needs the base model's config.json "
-                               f"and tokenizer.json)"]
+                               f"and tokenizer.json: --model OWNER/NAME:VARIANT, or Download on the panel's Models "
+                               f"page, makes the folder of a GGUF model on the Hugging Face Hub with them)"]
     monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
     assert cli.main(["engine", "--model", str(folder)]) == 1
     out = capsys.readouterr().out
@@ -213,7 +216,7 @@ def test_openbmb_dspark_gguf_equals_its_safetensors_drafter():
         from huggingface_hub import snapshot_download
 
         st = Path(snapshot_download("openbmb/MiniCPM5-15B-A2.5B-DSpark", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("openbmb/MiniCPM5-15B-A2.5B-DSpark is not in the Hugging Face cache")
     raw, want = memory.drafter_config(folder), json.loads((st / "config.json").read_text())
     assert {k: raw[k] for k in KEYS if k in want} == {k: want[k] for k in KEYS if k in want}
@@ -367,7 +370,7 @@ def _inkling_dspark_files():
 
         base = Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True,
                                       allow_patterns=["config.json", "mtp.safetensors"]))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache")
     if not (base / "mtp.safetensors").is_file():
         pytest.skip("mtp.safetensors of thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache")

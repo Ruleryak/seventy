@@ -34,7 +34,7 @@ seventy serves these architectures:
     GGUF Q8_0 files).
 
 It reads NVFP4 weights (compressed-tensors and ModelOpt), FP8 weights (ModelOpt, and the block-scaled FP8 of
-Hugging Face checkpoints, kept in FP16 on the GPUs), BF16 and FP16 weights, Mistral's checkpoint format (MXFP4
+Hugging Face checkpoints: routed experts stay FP8 on the GPUs, other weights FP16), BF16 and FP16 weights, Mistral's checkpoint format (MXFP4
 experts), and llama.cpp GGUF files in 22 block formats ([GGUF checkpoints](docs/ADVANCED.md#gguf-checkpoints)). A
 DFlash2 drafter, a DSpark drafter or the model's MTP layer makes decoding faster (speculative decoding).
 [docs/MOE.md](docs/MOE.md) covers the mixture-of-experts models and expert offload to host memory. A loop adapter
@@ -60,7 +60,7 @@ GPUs: the number of 32 GB GPUs, unless the row names another size.
 | Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF, with the vision projector | 1 | the MTP layer in the file |
 | Qwen3.6-35B-A3B, distilled from Qwen3.8 | `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | GGUF | 1 to 4 | the MTP layer in the file |
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` | BF16; text, images, videos | 3 or 4 | the MTP layer |
-| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | block-scaled FP8 experts (FP16 on the GPUs) | 3 or 4 | the MTP layer |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | block-scaled FP8 experts (FP8 on the GPUs) | 3 or 4 | the MTP layer |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | NVFP4 experts (ModelOpt) | 1 to 4 (on 1 GPU, `--dense-q8` gives more KV cache) | `RadixArk/Qwen4-35B-A3B-Dflash2`, or the MTP layer |
 | Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF, with the vision projector | 1 to 4 | the MTP layer in the file, or `RadixArk/Qwen4-35B-A3B-Dflash2` |
 | Qwen3.8 Flash-Next | `nvidia/Qwen3.8-Flash-Next-FP4-Local` | NVFP4; text, images, videos | 4, or 3 with `--expert-offload 0.25` | the MTP layer |
@@ -95,6 +95,20 @@ To check a checkpoint folder before you start it:
 ```
 seventy check-model /path/to/checkpoint
 ```
+
+To check a downloaded model for files that changed on the Hub (a model ID in the Hugging Face cache, a snapshot
+folder of the cache, or a GGUF folder that the panel made), and then download only these files:
+
+```
+seventy update-model Qwen/Qwen4-35B-A3B
+seventy update-model Qwen/Qwen4-35B-A3B --fetch
+```
+
+`--fetch` downloads into a staging folder and checks the hash of each file; the model changes only when every file
+passes, and then the old files leave the cache. A failed update leaves the model as it was, so you can run it again.
+`--fetch` refuses a model that an engine uses, and an engine does not start with a model while its update runs. A
+model in the cache moves to the folder of the new revision; the command prints it, and the panel's saved start
+settings use it.
 
 ## Speed
 
@@ -369,7 +383,8 @@ docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 8000:8000 \
 ```
 
 Open [http://127.0.0.1:8270/](http://127.0.0.1:8270/), or the address of the computer that runs seventy on port 8270.
-The address in the container log (`docker logs seventy`) is the address inside the container.
+The container log (`docker logs seventy`) says the same: inside a container the panel does not know the address of
+the computer.
 
 - The image ([cr.hf.co/ruleryak/seventy](https://huggingface.co/containers/Ruleryak/seventy)) holds seventy,
   Python and PyTorch. [docker/Dockerfile](docker/Dockerfile) builds it.
@@ -414,8 +429,9 @@ changes.
 To add another model, open **Models** and then **Find and import**:
 
 - **Check a Hub repository**: enter the Hugging Face repository and select **Check**. The panel tells you if seventy
-  can serve the model and on how many of your GPUs it fits. For a GGUF repository, it lists the variants. Then select
-  **Download**.
+  can serve the model and on how many of your GPUs it fits with the drafter that Start picks. For a GGUF repository,
+  it lists the variants; for a variant that **Recommended** does not list, the fit shows on **Installed** after the
+  download. Then select **Download**.
 - **Search the Hub**: enter words of the model name and select **Search**. Select **Check** next to a result.
 - **Import a folder**: enter a model folder, or a folder of model folders, that is already on the machine. Select
   **Check**, then **Add folder**. The panel does not copy the files.
@@ -423,7 +439,16 @@ To add another model, open **Models** and then **Find and import**:
 **Installed** lists the models on the machine. **Remove** shows the files that it deletes and asks before it deletes
 them. You cannot remove a model while the engine, the saved start settings or a download uses it.
 
-The panel connects to the Hugging Face Hub only when you select **Check**, **Search** or **Download**.
+**Check for updates** compares the files of a model in the Hugging Face cache, or of a GGUF build that the panel
+downloaded, with the newest revision on the Hub. It reads no model file: the cache names each file by its hash. When
+files changed, select **Update** to download only these files. The old files leave the cache, and the saved start
+settings use the updated model. You cannot update a model while an engine uses it, and you cannot start the engine
+with a model while its update runs. A failed update leaves the model as it was. The tooltip of the button lists the
+files and their sizes. The panel does not know the Hub repository of a folder that you added, so it cannot check
+it.
+
+The panel connects to the Hugging Face Hub only when you select **Check**, **Search**, **Download**, **Check for
+updates** or **Update**.
 
 The **Dashboard** shows the speed, the requests, the KV cache and the GPUs (here 6 streams at 32K tokens of
 context):
@@ -659,6 +684,13 @@ The API base URL on the GPU machine is `http://127.0.0.1:8000/v1`. For a client 
   `http(s):` URL, as in [Run Mistral 5 Nano](#run-mistral-5-nano). Qwen models also read videos (`video_url` parts).
   Sizes and limits: [Images](docs/ADVANCED.md#images).
 - For streaming, add `"stream": true` and use curl's `--no-buffer` option.
+- A tool call whose arguments are not JSON, or have a value that the tool's schema does not allow (for example text
+  for an `integer` parameter), comes back with an `error` field that gives the reason. `/metrics` counts these calls
+  in `seventy:invalid_tool_calls_total`.
+- Mistral 5 Nano takes the requests that Mistral's request validation takes: the last message is a user or tool
+  message, or an assistant message that the request continues (`"continue_final_message": true`, or `"prefix": true`
+  on that message); tool call ids have 9 letters and digits (as in the replies), and the tool results answer the
+  calls of the assistant message before them.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -669,6 +701,7 @@ The API base URL on the GPU machine is `http://127.0.0.1:8000/v1`. For a client 
 | `/detokenize` | Detokenization |
 | `/health` | Engine health |
 | `/metrics` | Prometheus metrics |
+| `/info` | Engine settings, memory, and slower paths with their reasons (`fallbacks`, also on the panel dashboard) |
 
 ## Credits
 
@@ -677,17 +710,17 @@ that uses it.
 
 | Project | What seventy uses | License |
 |---|---|---|
-| [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM), a fork of [vLLM](https://github.com/vllm-project/vllm) | The push protocol of its tensor-parallel all-reduce for sm_70: the data in a slot is also its ready flag (`csrc/allreduce.cu`); the split-D structure of its sm_70 D256 prefill attention (`flash_attention_splitd` in `csrc/flash_attention.cu`) | Apache-2.0 |
+| [1Cat-vLLM](https://github.com/1CatAI/1Cat-vLLM), a fork of [vLLM](https://github.com/vllm-project/vllm) | The push protocol of its tensor-parallel all-reduce for sm_70: the data in a slot is also its ready flag (`csrc/allreduce.cu`); the split-D structure of its sm_70 D256 prefill attention (`flash_attention_splitd` in `csrc/flash_attention.cu`); vLLM's rules of the request fields `bad_words` and `repetition_detection` (`seventy/engine/sampling.py`) | Apache-2.0 |
 | [DeepSpec](https://github.com/deepseek-ai/DeepSpec) | The layout of the DSpark drafter and its Markov head (`seventy/model/dspark.py`) | MIT |
 | [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) | The split of the chunked gated delta rule into a sequential state recurrence and parallel chunk outputs (`csrc/gdn_chunk.cu`, and the chunked Gated DeltaProduct in `csrc/gdp_chunk.cu`) | MIT |
-| [ggml](https://github.com/ggml-org/llama.cpp) (llama.cpp) | The GGUF file format, its block formats, their dequantization and the i-quant lookup tables (`seventy/gguf.py`, `seventy/gguf_tables.py`, `csrc/gguf.cu`, `csrc/gguf_tables.cuh`); the block definitions and the int8 dot products of its CUDA backend, copied with their license (`csrc/ggml/`), and the method of its `mul_mat_vec_q` kernel and its Q8_1 activations (`csrc/gguf_mmvq.cu`); the 16-entry table lookup of its `get_int_from_table_16` for 4-bit values (`csrc/gguf_gemv.cu`); the tensor names and the changes of its GGUF converters for Mistral 5 Nano, Inkling 2 and MiniCPM5 and of their vision projector files, and its MXFP4 nibble order (`seventy/gguf_nemochonk.py`, `seventy/gguf_inkling2.py`, `seventy/gguf_minicpm5.py`, `seventy/mxfp4.py`); parts of its Mistral 5 Nano and Inkling 2 models (`seventy/model/nemochonk.py`, `seventy/model/nemochonk_mtp.py`, `seventy/model/inkling2.py`, `seventy/ops/dsa.py`, `csrc/dsa.cu`); the reply format of MiniCPM5 (`seventy/api/minicpm5_chat.py`) | MIT |
+| [ggml](https://github.com/ggml-org/llama.cpp) (llama.cpp) | The GGUF file format, its block formats, their dequantization and the i-quant lookup tables (`seventy/gguf.py`, `seventy/gguf_tables.py`, `csrc/gguf.cu`, `csrc/gguf_tables.cuh`); the block definitions and the int8 dot products of its CUDA backend, copied with their license (`csrc/ggml/`), and the method of its `mul_mat_vec_q` kernel and its Q8_1 activations (`csrc/gguf_mmvq.cu`); the 16-entry table lookup of its `get_int_from_table_16` for 4-bit values (`csrc/gguf_gemv.cu`); the tensor names and the changes of its GGUF converters for Mistral 5 Nano, Inkling 2 and MiniCPM5 and of their vision projector files, and its MXFP4 nibble order (`seventy/gguf_nemochonk.py`, `seventy/gguf_inkling2.py`, `seventy/gguf_minicpm5.py`, `seventy/mxfp4.py`); parts of its Mistral 5 Nano and Inkling 2 models (`seventy/model/nemochonk.py`, `seventy/model/nemochonk_mtp.py`, `seventy/model/inkling2.py`, `seventy/ops/dsa.py`, `csrc/dsa.cu`); the reply format of MiniCPM5 (`seventy/api/minicpm5_chat.py`); its sampler chain of the server's request fields: penalties, DRY (ported in llama.cpp from Koboldcpp, original author pi6am), top_n_sigma, typical, XTC, dynamic temperature, mirostat, adaptive-p (`seventy/engine/chain.py`); the tool-call grammars of its chat parsers for Qwen, Mistral, Inkling and MiniCPM5 replies (`seventy/api/grammars.py`) | MIT |
 | [Looped-Qwen3.8](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) ([loopedqwen](https://github.com/jasontitus/loopedqwen), [loopedqwen-next](https://github.com/jasontitus/loopedqwen-next)) | The format of its loop adapters and the forward pass of their passes: the entry, the mixers, the low-rank terms of each pass and LoopCD-Hidden; for Qwen4-Exp models the norms of each hyper-connection stream and the router's low-rank term (`seventy/model/loop.py`) | MIT |
 | [LoopUS](https://huggingface.co/yhfgyyf/loop-Qwen4-35B-A3B-FP8) ([looped-Qwen3.8-Qwen4](https://github.com/yhfgyyf/looped-Qwen3.8-Qwen4)) | The format of its loop adapter for Qwen4 and the forward pass of its passes: the selective gates of the entry and the exit, the step embeddings and the low-rank terms in every pass (`seventy/model/loop.py`) | Apache-2.0 |
 | [Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview), Mistral's fork of vLLM | The math of Mistral 5 Nano: the Gated DeltaProduct, the sparse attention and its indexer, the latent MoE, the residual streams and the MTP layer (`seventy/model/nemochonk.py`, `seventy/model/nemochonk_mtp.py`, `seventy/model/latent_moe.py`, `seventy/ops/dsa.py`, `csrc/dsa.cu`); the vision tower of Mistral 5 Nano (`seventy/model/pixtral.py`); the reply parser of Mistral models (`seventy/api/mistral_parsing.py`); the DSpark drafter of Inkling 2 (`seventy/model/inkling2_dspark.py`) | Apache-2.0 |
 | [mistral-common](https://github.com/mistralai/mistral-common) | The request encoding of Mistral models (`seventy/api/mistral_chat.py`), the token rules of its Tekken tokenizer (`seventy/api/tekken.py`) and the image rules of Mistral 5 Nano (`seventy/multimodal.py`) | Apache-2.0 |
 | [Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B) | The chat encoding of Qwen4 models, ported from `encoding_qwen4.py` of the model repository: messages, tools and reasoning as protocol and data segments (`seventy/api/qwen4_chat.py`) | Apache-2.0 |
 | [Strata](https://github.com/Niko1221/Strata) | The Q2_0 quantization of the MTP layer's experts (`seventy/model/moe.py`); the warp sum of 8 values and the staged first product of hyper-connections (`csrc/hyper.cu`); the fused gate, up and SwiGLU of the int8 expert kernel (`csrc/gguf_mmvq.cu`); Strata's license is in `seventy/data/LICENSE.strata` | MIT |
-| [transformers](https://github.com/huggingface/transformers) | The text models of Inkling 2 and MiniCPM5 (`seventy/model/inkling2.py`, `seventy/model/minicpm5.py`, `csrc/inkling_model.cu`); the vision tower of Inkling 2 and its image processor (`seventy/model/inkling_vision.py`, `seventy/multimodal.py`); the BPE conversion of the Tekken tokenizer (`seventy/api/tekken.py`) | Apache-2.0 |
+| [transformers](https://github.com/huggingface/transformers) | The text models of Inkling 2 and MiniCPM5 (`seventy/model/inkling2.py`, `seventy/model/minicpm5.py`, `csrc/inkling_model.cu`); the vision tower of Inkling 2 and its image processor (`seventy/model/inkling_vision.py`, `seventy/multimodal.py`); the BPE conversion of the Tekken tokenizer (`seventy/api/tekken.py`); the cut of continue_final_message in its `apply_chat_template` (`seventy/api/chat.py`) | Apache-2.0 |
 
 ## License
 

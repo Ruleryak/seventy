@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import functools
 import json
+import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import ACTIVATION, CacheLayout, Family, KVSpec, LayerCache, StateSpec
+from . import (ACTIVATION, CUBLAS_WORKSPACE, VISION_CHUNK, CacheLayout, Family, KVSpec, LayerCache, StateSpec,
+               allocation_bytes)
 
 NAME = "nemochonk"
 ARCHITECTURE = "NemoChonkForCausalLM"
@@ -286,13 +289,16 @@ TEKKEN_TAIL = 1 << 16
 
 def tekken_settings(path: str | Path) -> dict:
     """The model settings of a folder's tekken.json (its model_settings_builder: reasoning_effort, json_schema), from
-    the end of the file; {} without them."""
+    the end of the file; {} without the file or without the settings. A tekken.json that cannot be read raises
+    ValueError with the reason (its settings are not dropped without a message)."""
     file = Path(path) / "tekken.json"
+    if not file.is_file():
+        return {}
     try:
         st = file.stat()
-    except OSError:
-        return {}
-    return _tekken_settings(str(file), st.st_size, st.st_mtime_ns)
+        return _tekken_settings(str(file), st.st_size, st.st_mtime_ns)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{file} cannot be read: {e}") from None
 
 
 @functools.lru_cache(maxsize=16)
@@ -313,10 +319,7 @@ def _tekken_settings(file: str, size: int, mtime: int) -> dict:
             return value if isinstance(value, dict) else {}
         except ValueError:
             pass
-    try:
-        value = json.loads(Path(file).read_text()).get("model_settings_builder")
-    except (OSError, ValueError):
-        return {}
+    value = json.loads(Path(file).read_text()).get("model_settings_builder")
     return value if isinstance(value, dict) else {}
 
 
@@ -344,6 +347,10 @@ class NemoChonkFamily(Family):
     name = NAME
     title = "Mistral 5 Nano"
     vision_prefixes = ("vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.")
+    vision_whole = ("vision_encoder.patch_conv.", "vision_encoder.ln_pre.", "vision_language_adapter.", "patch_merger.",
+                    "pre_mm_projector_norm.", "v.patch_embd.", "v.pre_ln.", "v.token_embd.", "mm.")
+    """Family.vision_whole: the patch convolution, the merger, the adapter and the norms (model.pixtral.PixtralTower;
+    the projector file's names: gguf_nemochonk.VISION_TOP); the encoder blocks split over the GPUs."""
     architectures = (ARCHITECTURE,)
     gguf_architectures = {"nemochonk": ARCHITECTURE, "mistral5": ARCHITECTURE}
     mtp_tokens = 3
@@ -367,6 +374,14 @@ class NemoChonkFamily(Family):
     moe_down_proj / moe_up_proj): latent_moe.LatentMoE keeps them in FP16 (unsloth's UD-IQ2_XXS stores them in Q8_0:
     0.12 GB more on the GPU, measured)."""
 
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """Mistral 5 Nano with an INT8 KV cache: the FP8 block GEMM in the configuration of 8 rows, the GDP decode
+        kernel with a fixed split count and the DSA attention in fixed parts give each row the same bits (token
+        identity across step choices and batches proven at 1 and 4 streams on 4 GPUs with the MTP layer)."""
+        if kv_dtype != "int8":
+            return f"the row-invariant runs were proven with the INT8 KV cache, not {kv_dtype}"
+        return None
+
     def folder_config(self, path: Path) -> dict | None:
         """{"architectures": [ARCHITECTURE], "params": params} for a folder with a NemoChonk params.json, or for a
         GGUF folder of llama.cpp's nemochonk architecture (the params from its metadata,
@@ -376,9 +391,13 @@ class NemoChonkFamily(Family):
             from ..config import is_gguf_folder
 
             if is_gguf_folder(path):
+                from ..config import UnsupportedModel
                 from ..gguf_nemochonk import params_from_gguf
 
-                params = params_from_gguf(path)
+                try:
+                    params = params_from_gguf(path)
+                except ValueError as e:
+                    raise UnsupportedModel([str(e)]) from None
         return None if params is None else {"architectures": [ARCHITECTURE], "params": params}
 
     def gguf_checkpoint(self, path: Path):
@@ -404,7 +423,7 @@ class NemoChonkFamily(Family):
             from ..config import is_gguf_folder
             from ..gguf_nemochonk import vision_params
 
-            if is_gguf_folder(path) and vision_params(path, []) is None:
+            if is_gguf_folder(path) and vision_params(path, None) is None:
                 vision = None
         text = TextConfig(
             hidden_size=int(params["dim"]),
@@ -506,9 +525,24 @@ class NemoChonkFamily(Family):
 
         return chat_setup(model_path, cfg)
 
-    def vision_tower(self, cfg, ckpt, device, par):
+    vision_precisions = ("fp16", "fp32")
+
+    def vision_fp32_activation(self, cfg, pixels: int, tp: int = 1) -> int:
+        """Family.vision_fp32_activation: the FP32 copies of one encoder block's projections (4 bytes a value) and 8
+        bytes more per patch and hidden value (q, k, v and the attention output in FP32, not FP16), split over the
+        GPUs. Measured for a 1540 x 1540 image (12,100 patches): 0.372 GiB more on one GPU (the tower alone), 0.18,
+        0.12 and 0.08 GiB more in the engine's largest-image peak on 2, 3 and 4 GPUs; this count: 0.388, 0.194, 0.129
+        and 0.097 GiB. On one GPU for 1,656 and 8,800 patches: 0.218 and 0.322 GiB measured, 0.228 and 0.337 GiB
+        counted."""
+        v = cfg.vision
+        d = v.hidden_size
+        patches = pixels // v.patch_size ** 2
+        return (4 * (4 * d * d + 3 * d * v.intermediate_size) + 8 * patches * d) // tp
+
+    def vision_tower(self, cfg, ckpt, device, par, precision: str = "fp16"):
         """The Pixtral tower (seventy.model.pixtral.PixtralTower) with the [IMG_BREAK] row of the token embeddings (a
-        GGUF folder: the projector file's copy), or None when the checkpoint has no vision tensors."""
+        GGUF folder: the projector file's copy), or None when the checkpoint has no vision tensors. precision fp32:
+        the tower's FP32 path."""
         if not ckpt.names("vision_encoder.transformer."):
             return None
         from ..gguf_nemochonk import IMG_BREAK_ROW
@@ -517,11 +551,11 @@ class NemoChonkFamily(Family):
         token = cfg.vision.break_token_id
         row = ckpt.tensor(IMG_BREAK_ROW) if ckpt.names(IMG_BREAK_ROW) else \
             ckpt.rows("tok_embeddings.weight", token, token + 1)
-        return PixtralTower(cfg.vision, ckpt, device, par=par, break_row=row.cpu())
+        return PixtralTower(cfg.vision, ckpt, device, par=par, break_row=row.cpu(), fp32=precision == "fp32")
 
     def vision_probes(self, cfg, model_path, max_image_pixels):
-        """The largest image the server takes (a square at max_image_size, or within max_image_pixels): one image,
-        whose peak the engine takes as is."""
+        """The largest image the server takes (PixtralSettings.largest: the most tokens of one image, a square at
+        max_image_size without max_image_pixels): one image, whose peak the engine takes as is."""
         import numpy as np
 
         from .. import multimodal
@@ -531,6 +565,43 @@ class NemoChonkFamily(Family):
         cols, rows = settings.largest()
         u = settings.unit
         return [np.zeros((rows * u, cols * u, 3), dtype=np.float32)], rows * u * cols * u
+
+    def largest_image(self, cfg, max_image_pixels: int | None) -> tuple[int, int]:
+        """Family.largest_image: the engine's probe (vision_probes), the nearly square grid of whole image tokens of
+        pixtral_largest (multimodal.PixtralSettings.largest) at max_image_size or within max_image_pixels, and its
+        tokens with an [IMG_BREAK] token after each row but the last."""
+        v = cfg.vision
+        unit = v.patch_size * v.spatial_merge_size
+        cols, rows = pixtral_largest(unit, v.max_image_size, max_image_pixels)
+        return rows * unit * cols * unit, rows * cols + rows - 1
+
+    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
+        """Family.vision_peak_bytes: the tensors of the Pixtral tower (model.pixtral.PixtralTower) alive at its peak,
+        in the down projection of a block's MLP on its first chunk of VISION_CHUNK rows, on rank 0 (the most heads and
+        MLP columns). For each patch: the FP32 residual stream, the rotary cos and sin (FP32, head size) and the
+        attention output of the rank's heads (FP16). The q, k, v projection of the last chunk (FP16, the rank's
+        heads), which stays referenced until the block ends. For each row of the chunk: its attention output (FP16),
+        the gate and up values (FP16), their SwiGLU product (FP32), the FP32 down projection output and the larger of
+        the product's FP16 copy and the output scaled back (FP32), and three FP32 row scales. cuBLAS's workspace
+        (CUBLAS_WORKSPACE). On more than one GPU, the image's FP32 pixels, which rank 0 broadcasts. Each tensor takes
+        whole allocation blocks (allocation_bytes). The engine's allocations at the peak of a 1540 x 1540 image (12,100
+        patches) hold exactly these tensors, and the engine measured exactly this count on 1 to 4 GPUs: 519,655,424,
+        373,494,272, 325,644,800 and 294,572,544 bytes."""
+        from ..split import balanced
+
+        v = cfg.vision
+        d, inter, head = v.hidden_size, v.intermediate_size, v.hidden_size // v.num_heads
+        pixels = self.largest_image(cfg, max_image_pixels)[0]
+        patches = pixels // v.patch_size ** 2
+        rows = min(patches, VISION_CHUNK)
+        last = patches - (patches - 1) // VISION_CHUNK * VISION_CHUNK
+        h0, h1 = balanced(v.num_heads, tp, 0)
+        i0, i1 = balanced(inter, tp, 0, 8 if inter % 8 == 0 else 1)
+        width, columns = (h1 - h0) * head, i1 - i0
+        tensors = [patches * d * 4, patches * head * 4, patches * head * 4, patches * width * 2, last * 3 * width * 2,
+                   rows * width * 2, rows * columns * 4, rows * columns * 4, rows * d * 4, max(rows * columns * 2,
+                   rows * d * 4), rows * 4, rows * 4, rows * 4, CUBLAS_WORKSPACE] + ([pixels * 3 * 4] if tp > 1 else [])
+        return sum(allocation_bytes(n) for n in tensors)
 
     def tokenizer_file(self, path: Path) -> Path:
         """tekken.json."""
@@ -558,33 +629,131 @@ class NemoChonkFamily(Family):
         (10 bytes per value); the fit holds the MoE layer's pair buffers (the FP16 expert_hidden and FP32 latent
         values of each of the experts_per_token pairs of a row), so the dense layer adds what it holds beyond them.
         UD-IQ2_XXS on one GPU (--expert-offload 0.25, 8192 rows): the prompt step peaks in a dense layer at
-        1.46 GiB (two FP32 temporaries of 384 MiB), and the official checkpoint's fused FP8 kernel has no such
-        temporaries (1.35 GiB on one GPU too)."""
+        1.46 GiB (two FP32 temporaries of 384 MiB). The official checkpoint has no such temporaries: with the 16-bit
+        masters (the default) and with --nano-fp8, the GEMM gives an FP32 product to latent_moe.scale_act_f16 (one
+        launch, one rounding to FP16); one GPU, --expert-offload 0.8, MTP: 1.35 GiB measured with each."""
         fc = cfg.text.family_config
         dense = rows * (-(-fc.dense_hidden // tp)) * 10 if gguf else 0
         pairs = rows * fc.experts_per_token * (2 * fc.expert_hidden + 4 * fc.latent_dim)
         return rows * cfg.text.hidden_size * 48 + max(0, dense - pairs) + (ONE_GPU_GRAPHS if tp == 1 else 0)
 
-    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
+    def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth: each MoE layer's router [experts, hidden] on every GPU twice in FP16 (the router of
         latent_moe.LatentMoE._set_router and its DenseWeight for the decode product; the files hold it once, 88 MB),
+        its latent down projection [latent, hidden] whole on every GPU in FP16 (LatentMoE.down_proj; 132 MB in all),
+        and the other tensors that every GPU keeps whole (whole_bytes: 0.1 GB in Mistral's checkpoint), and on an
+        uneven split the larger share of the fullest GPU (uneven_bytes),
         and with mtp the MTP layer's router so, and the drafts' NVFP4 copy of the output head shard
         (nemochonk_mtp.draft_head: half a byte per value, a scale byte per 8 values in the product's layout and 8 bytes
         per row; 0.45 GB on one GPU). The official checkpoint on one GPU, --expert-offload 0.8: 22.06 GB of weights and
-        2.27 GB of MTP drafter measured, the estimate with these terms within 0.01 GB. A GGUF folder
-        with a separate MTP file: the head copy is in that file's count (gguf_mtp_bytes, MTP_GGUF_GROWTH); with the
-        MTP layer inside the model file (DwarfStar's mistral5 files) it counts here."""
+        2.27 GB of MTP drafter measured, the estimate with these terms within 0.01 GB. A GGUF folder with
+        a separate MTP file counts its nextn block in gguf_mtp_bytes, and the head copy here too."""
         from ..memory import VOCAB_ALIGN, balanced
 
         t, n = cfg.text, cfg.text.family_config
         router = n.num_experts * t.hidden_size * 2
         layers = sum(1 for b in n.blocks if b.ffn == "E") + (n.mtp_layers if mtp else 0)
-        out = layers * (2 * router - router // tp)
-        if mtp and not self.gguf_mtp_bytes(path):
+        down = sum(1 for b in n.blocks if b.ffn == "E") * n.latent_dim * t.hidden_size * 2
+        whole = down + (self.whole_bytes(cfg, path) if path is not None else 0)
+        out = (layers * (2 * router - router // tp) + whole - whole // tp + self.uneven_bytes(cfg, path, tp)
+               + self.gguf_split_bytes(cfg, path, tp))
+        if mtp:
             v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
             values = (v1 - v0) * t.hidden_size
             out += values // 2 + values // 8 + 8 * (v1 - v0)
         return out
+
+    def whole_bytes(self, cfg, path) -> int:
+        """Bytes (as memory.counted_bytes counts them) of the tensors that every GPU keeps whole besides the routers
+        and the latent down projections: the K/V head and the lightning indexer of the sparse-attention layers
+        (model.nemochonk.SparseMQA) and the vision tower's patch merger and adapter (model.pixtral), in the names of
+        Mistral's files (layers.S: the mixer's sublayer) and of llama.cpp's GGUF files (blk.N: the block)."""
+        from ..memory import counted_bytes
+
+        blocks = cfg.text.family_config.blocks
+        dsa = "|".join(str(b.mixer_sublayer) for b in blocks if b.mixer == "*")
+        gguf = "|".join(str(i) for i, b in enumerate(blocks) if b.mixer == "*")
+        keep = re.compile(rf"(^layers\.({dsa})\.attention\.(wk|wv|indexer\.(wq_b|wk|weights_proj))\.|"
+                          rf"^blk\.({gguf})\.(attn_k|attn_v|indexer\.attn_q_b|indexer\.attn_k|indexer\.proj|"
+                          rf"idx_wq_b|idx_wk|idx_weights)\.|^patch_merger\.|^vision_language_adapter\.|"
+                          rf"^mm\.(patch_merger|1|2)\.)")
+        return counted_bytes(path, lambda name: keep.search(name) is not None) if dsa else 0
+
+    def gguf_split_bytes(self, cfg, path, tp: int) -> int:
+        """What the first GPU of tp keeps beyond its share of a GGUF folder's weights that split by columns (the
+        output projections of the sparse-attention and GDP mixers, the shared experts' and the dense FFNs' down
+        projections): a column range that does not start and end on the blocks of the weight's type loads in FP16
+        (gguf.GGUFCheckpoint.gguf_part gives None; latent_moe.block_linear and layers.Linear then take the FP16
+        values), two bytes a value instead of the blocks. 0 without a GGUF folder or on one GPU. unsloth's UD-Q3_K_XL on
+        3 GPUs: the shared experts' 1,408 of 4,096 columns are not on the 256-value blocks of its K-quants."""
+        from ..config import is_gguf_folder
+
+        if tp == 1 or path is None or not is_gguf_folder(path):
+            return 0
+        import math
+
+        from ..gguf import BLOCKS, header, model_files
+        from ..split import MLP_ALIGN, balanced, head_split
+
+        t, n = cfg.text, cfg.text.family_config
+        o0, o1 = head_split(t.num_heads, t.num_kv_heads, 0, tp).narrow().own
+        g0, g1 = balanced(n.gdp_heads, tp, 0)
+        cols = {"ffn_down_shexp": balanced(n.expert_hidden * n.shared_experts, tp, 0, MLP_ALIGN),
+                "ffn_down": balanced(n.dense_hidden, tp, 0, MLP_ALIGN)}
+        out = 0
+        for f in model_files(path)[0]:
+            for name, dims, kind, _ in header(f).tensors:
+                parts = name.split(".")
+                if len(parts) != 4 or parts[0] != "blk" or kind not in BLOCKS or kind in ("F32", "F16", "BF16"):
+                    continue
+                if not parts[1].isdigit() or int(parts[1]) >= len(n.blocks):
+                    continue
+                block = n.blocks[int(parts[1])]
+                if parts[2] == "attn_output":
+                    c0, c1 = ((o0 * t.head_dim, o1 * t.head_dim) if block.mixer == "*"
+                              else (g0 * n.gdp_v_dim, g1 * n.gdp_v_dim))
+                elif parts[2] in cols:
+                    c0, c1 = cols[parts[2]]
+                else:
+                    continue
+                per, size = BLOCKS[kind]
+                if c0 % per == 0 and c1 % per == 0:
+                    continue
+                rows = math.prod(dims[1:])
+                out += 2 * rows * (c1 - c0) - rows * dims[0] // per * size // tp
+        return out
+
+    def uneven_bytes(self, cfg, path, tp: int) -> int:
+        """What the fullest of tp GPUs keeps beyond an equal share when the split is not even (3 GPUs): its routed
+        experts (split.balanced: 171 of 512; memory.routed_expert_bytes, without a folder from the shapes at the
+        MXFP4 size of 17 bytes per 32 values), the query and output projections of its sparse-attention heads (6 of
+        16) and its shared-expert columns (MLP_ALIGN units), counted from the files (memory.counted_bytes), and the
+        vision tower's attention heads (6 of 16, FP16). Mistral's checkpoint on 3 GPUs: 0.09 GB."""
+        from ..memory import counted_bytes, routed_expert_bytes
+        from ..split import MLP_ALIGN, balanced
+
+        t, n = cfg.text, cfg.text.family_config
+        share = lambda part, total: part / total - 1 / tp
+        e0, e1 = balanced(n.num_experts, tp, 0)
+        h0, h1 = balanced(t.num_heads, tp, 0)
+        s0, s1 = balanced(n.expert_hidden * n.shared_experts, tp, 0, MLP_ALIGN)
+        out = 0.0
+        v = cfg.vision
+        if v is not None:
+            v0, v1 = balanced(v.num_heads, tp, 0)
+            out += 2 * v.depth * 4 * v.hidden_size * v.hidden_size * share(v1 - v0, v.num_heads)
+        moe = sum(1 for b in n.blocks if b.ffn == "E")
+        if path is None:
+            experts = moe * n.num_experts * 2 * n.expert_hidden * n.latent_dim * 17 // 32
+            return int(out + experts * share(e1 - e0, n.num_experts))
+        dsa = "|".join(str(b.mixer_sublayer) for b in n.blocks if b.mixer == "*")
+        query = re.compile(rf"^layers\.({dsa})\.attention\.(wq|wo)\.")
+        shared = re.compile(r"^layers\.\d+\.shared_experts\.")
+        out += routed_expert_bytes(path) * share(e1 - e0, n.num_experts)
+        out += counted_bytes(path, lambda name: query.search(name) is not None) * share(h1 - h0, t.num_heads)
+        out += counted_bytes(path, lambda name: shared.search(name) is not None) * share(
+            s1 - s0, n.expert_hidden * n.shared_experts)
+        return int(out)
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
         """The sparse-attention selection workspace of decode and verify steps (model.nemochonk.select_workspace, one
@@ -595,35 +764,51 @@ class NemoChonkFamily(Family):
         return SELECT_ROWS * (ld * 4 + 2048 * 4 + 4 * 4 + SELECT_CAP * 2 * 4 + 2 * (ld // 32) * 4)
 
     def gguf_mtp_bytes(self, path) -> int:
-        """The bytes of the nextn block of the folder's MTP file (memory.gguf_gpu_bytes, with its other tensors at
-        two bytes a value) times MTP_GGUF_GROWTH; 0 without an MTP file."""
+        """GPU bytes of the nextn block of the folder's MTP file, all GPUs together, by the rules of the model's GGUF
+        tensors (memory.gguf_gpu_bytes with gguf_fp16_names: MXFP4 experts with the FP32 factor of each row, Q8_0 and
+        other block types in their blocks, latent_moe.block_linear); 0 without an MTP file. The file's own head and
+        embedding table do not load (the drafter takes the target's); the drafts' copy of the output head is in
+        weight_growth."""
         from ..config import is_gguf_folder
         from ..gguf import header, model_files
+        from ..memory import gguf_gpu_bytes
 
         if not is_gguf_folder(path):
             return 0
-        total = 0
-        for f in model_files(path)[1]:
-            for name, dims, kind, nbytes in header(f).tensors:
-                values = 1
-                for d in dims:
-                    values *= d
-                if name.startswith("blk."):
-                    total += nbytes if "_exps" in name else 2 * values
-        return int(total * MTP_GGUF_GROWTH)
+        tensors = [(name, dims, kind) for f in model_files(path)[1] for name, dims, kind, _ in header(f).tensors
+                   if name.startswith("blk.")]
+        return gguf_gpu_bytes(tensors, fp16_names=self.gguf_fp16_names)[0] if tensors else 0
 
     def split_counts(self, cfg) -> list[tuple[str, int]]:
         """The attention query heads and the GDP heads."""
         return [("attention heads", cfg.text.num_heads), ("GDP heads", cfg.text.family_config.gdp_heads)]
 
 
-ONE_GPU_GRAPHS = 64 << 20
+def pixtral_max_tokens(unit: int, max_image_size: int, max_pixels: int | None) -> int:
+    """The most image tokens of one image of a Pixtral tower (multimodal.PixtralSettings.max_tokens): a square of
+    max_image_size pixels per side in whole tokens of unit x unit pixels; with max_pixels (--max-image-pixels) at most
+    max_pixels // unit**2 tokens, one at least."""
+    side = -(-max_image_size // unit)
+    limit = side * side
+    if max_pixels:
+        limit = min(limit, max(1, max_pixels // (unit * unit)))
+    return limit
+
+
+def pixtral_largest(unit: int, max_image_size: int, max_pixels: int | None) -> tuple[int, int]:
+    """(columns, rows) of the largest token grid of a Pixtral tower (multimodal.PixtralSettings.largest, the engine's
+    memory probe): a nearly square grid of pixtral_max_tokens tokens or a few more, at most max_image_size per side.
+    Without PyTorch, so that the panel's estimate takes the engine's rule."""
+    limit = pixtral_max_tokens(unit, max_image_size, max_pixels)
+    side = -(-max_image_size // unit)
+    cols = min(side, math.isqrt(limit))
+    return cols, min(side, -(-limit // cols))
+
+
+ONE_GPU_GRAPHS = 100 << 20
 """The CUDA graphs of Mistral 5 Nano on one GPU beyond those on 2 to 4: starts on one GPU measured 0.463 GiB (official
-checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB."""
-MTP_GGUF_GROWTH = 1.215
-"""The MTP drafter of ggml-org's MXFP4 GGUF build takes 2.27 GB on one GPU (probe), its nextn block 1.87 GB in the
-count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter
-also takes 2.27 GB)."""
+checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB: up to
+0.1 GiB more. With 64 MiB the estimate of the UD-IQ2_XXS start was 9 MiB below its measured reserve."""
 SELECT_ROWS = 64
 """model.nemochonk.SELECT_ROWS (the family module does not import PyTorch)."""
 SELECT_TOP = 2048

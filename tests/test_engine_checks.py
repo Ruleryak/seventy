@@ -2,6 +2,7 @@
 model over the GPUs, and the memory of the weights (with the head copy of tied embeddings); the engine's own check of
 the GPUs; the message when the KV cache does not fit; and the CPU threads of each engine process."""
 
+import json
 import os
 from types import SimpleNamespace
 
@@ -303,7 +304,8 @@ def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_pa
         (tmp_path / method / "config.json").write_text(json.dumps(raw))
     assert memory.draft_tokens(cfg, str(tmp_path / "DFlash2")) == 15
     assert memory.draft_tokens(cfg, str(tmp_path / "DSpark")) == 8
-    assert memory.draft_tokens(cfg, str(tmp_path / "none")) == 0
+    with pytest.raises(memory.UnreadableFile, match="the drafter .*none cannot be read"):
+        memory.draft_tokens(cfg, str(tmp_path / "none"))
     table = bytes(68 * 32)
     for arch, host in (("qwen35", 68 * 32), ("inkling2_loop", 0)):
         folder = tmp_path / arch
@@ -396,9 +398,11 @@ def test_kv_shortage_names_the_numbers_and_the_options():
 
 
 def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monkeypatch):
-    """Weights that fit the GPU's memory but leave less than memory.START_MINIMUM (a 16 GB V100 with MiniCPM5 GGUF
-    Q8_0 and its DSpark drafter: 15.7 GiB of 15.8 GiB) stop the start with the options that apply, instead of a CUDA
-    out-of-memory error while the drafter loads."""
+    """Weights that fit the GPU's memory but leave less than memory.start_minimum (a 16 GB V100 with MiniCPM5 GGUF Q8_0
+    and its DSpark drafter: 15.7 GiB of 15.8 GiB) stop the start with the options that apply, instead of a CUDA
+    out-of-memory error while the drafter loads. The minimum is the least memory outside the weights of the measured
+    starts (459,169,280 bytes: MiniCPM5-1B Q4 on one V100 without a drafter) and the reserve's least margin (512 MiB),
+    or a reserve set by hand."""
     from seventy.engine import engine
 
     sizes = {"m": int(14.9 * 2**30), "d": int(0.8 * 2**30)}
@@ -409,10 +413,17 @@ def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monke
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda i: SimpleNamespace(total_memory=int(15.77 * 2**30)))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
+    assert memory.start_minimum() == 459_169_280 + memory.RESERVE_MARGIN
+    assert memory.start_minimum(256 << 20) == 459_169_280 + (256 << 20)
     plain = SimpleNamespace(model="m", draft_model=None)
+    with pytest.raises(RuntimeError, match=r"it needs about 14\.9 GiB per GPU, and a start needs about 0\.9 GiB more"):
+        engine._check_weights_fit(plain, [0], tiny_config(False))
+    engine._check_weights_fit(SimpleNamespace(model="m", draft_model=None, activation_reserve_gib=0.25), [0],
+                              tiny_config(False))
+    sizes["m"] = int(14.7 * 2**30)
     engine._check_weights_fit(plain, [0], tiny_config(False))
-    with pytest.raises(RuntimeError, match=r"the model and the drafter do not fit on 1 GPU: they need about 15\.7 GiB "
-                                           r"per GPU, and a start needs about 0\.8 GiB more") as e:
+    with pytest.raises(RuntimeError, match=r"the model and the drafter do not fit on 1 GPU: they need about 15\.5 GiB "
+                                           r"per GPU, and a start needs about 0\.9 GiB more") as e:
         engine._check_weights_fit(SimpleNamespace(model="m", draft_model="d"), [0], tiny_config(False))
     assert "--gpus" in str(e.value) and "--expert-offload" in str(e.value) and "no drafter" in str(e.value)
     sizes["m"] = int(15.2 * 2**30)
@@ -464,6 +475,8 @@ def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_conte
     assert profile_prompts(8192, 2048, 8, 512) == [512, 2047, 2047, 2047, 1539]
     assert profile_prompts(8192, 512, 4, 512) == [511, 511, 511, 511]
     assert profile_prompts(8192, 2, 1, 512) == [1]
+    assert profile_prompts(8192, 262144, 8, 512, single=True) == [512, 8192]
+    assert profile_prompts(8192, 2048, 8, 512, single=True) == [512, 2047]
 
 
 def test_a_small_kv_cache_gets_a_warning_with_the_stream_state():
@@ -494,3 +507,98 @@ def test_out_of_memory_while_loading_says_does_not_fit(monkeypatch):
     assert str(e.value) == ("the model and the drafter do not fit on 1 GPU: loading the drafter ran out of GPU memory "
                             "with 30.1 GiB of the GPU's 31.7 GiB in use; use more GPUs (--gpus), a part of the experts "
                             "in host memory (--expert-offload) or no drafter")
+
+
+def test_an_unreadable_checkpoint_file_stops_the_byte_counts(tmp_path):
+    """The memory model's byte counts read every safetensors header of a checkpoint: a file whose header cannot be
+    read (a partial download) raises UnreadableFile with its name (it counted 0 bytes, so plans and the start's
+    checks were too small)."""
+    import struct
+
+    from seventy import memory
+
+    header = json.dumps({"model.layers.0.mlp.weight": {"dtype": "F16", "shape": [4, 4], "data_offsets": [0, 32]}})
+    good = tmp_path / "model-00001-of-00002.safetensors"
+    good.write_bytes(struct.pack("<Q", len(header)) + header.encode() + bytes(32))
+    (tmp_path / "model-00002-of-00002.safetensors").write_bytes(struct.pack("<Q", 4096) + b'{"model.lay')
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+        "model.layers.0.mlp.weight": good.name, "model.layers.1.mlp.weight": "model-00002-of-00002.safetensors"}}))
+    with pytest.raises(memory.UnreadableFile, match="model-00002-of-00002.safetensors cannot be read"):
+        memory._tensor_bytes(tmp_path, lambda name: True)
+
+
+def test_the_profile_runs_one_repeated_token_and_tokens_that_spread_over_the_experts():
+    """The reserve's profile step runs twice (Engine._measure_reserve): once with one token repeated, once with
+    engine.profile_tokens spread, plain tokens of the lower half of the vocabulary (at most 100,000), each profile
+    prompt with tokens of its own, so that a mixture of experts routes the rows to many experts; the larger peak
+    counts. A small vocabulary keeps the tokens in its lower half too."""
+    from seventy.engine.engine import PROFILE_TOKEN, profile_tokens
+
+    assert profile_tokens(5, 0, 151_936, False) == [PROFILE_TOKEN] * 5
+    first, second = profile_tokens(8192, 0, 248_320, True), profile_tokens(8192, 1, 248_320, True)
+    assert min(first) >= PROFILE_TOKEN and max(first) < 100_000 and len(set(first)) == 8192 and first != second
+    small = profile_tokens(4096, 0, 32_000, True)
+    assert min(small) >= PROFILE_TOKEN and max(small) < 16_000
+    tiny = profile_tokens(64, 0, 256, True)
+    assert min(tiny) >= 64 and max(tiny) < 128
+
+
+def test_the_qwen_vision_probe_is_the_largest_image(tmp_path):
+    """Family.vision_probes (the Qwen towers): one image with the most merged patches that the largest area holds,
+    whose peak the engine scales to that area (Engine._vision_peak): 4,096 x 4,096 pixels (128 x 128 patches of 32
+    pixels) for 16,777,216 pixels; 2,800 x 2,800 for 7,840,000 pixels of 28-pixel patches."""
+    import json
+
+    from seventy import families
+
+    qwen = families.named("qwen")
+    probes, largest = qwen.vision_probes(None, tmp_path, None)
+    assert largest == 16_777_216 and [p.shape for p in probes] == [(4096, 4096, 3)]
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps({"patch_size": 14, "merge_size": 2,
+                                                                  "max_pixels": 7_840_000}))
+    probes, largest = qwen.vision_probes(None, tmp_path, None)
+    assert largest == 7_840_000 and [p.shape for p in probes] == [(2800, 2800, 3)]
+    probes, largest = qwen.vision_probes(None, tmp_path, 1_000_000)
+    rows, cols = probes[0].shape[0] // 28, probes[0].shape[1] // 28
+    assert largest == 1_000_000 and rows * cols == 1_000_000 // 784
+
+
+def test_a_start_without_max_num_seqs_plans_for_the_most_automatic_streams(monkeypatch):
+    """Without --max-num-seqs (EngineConfig.max_num_seqs None) the engine takes its stream count after the profile
+    run (memory.engine_streams of the measured budget). Before that, the profile prompts, the profile run's small
+    cache (its scheduler and CUDA graphs), the host buffers of offloaded experts and the row-invariant scope plan for
+    start_streams: memory.AUTO_STREAMS, the most that the automatic count takes; with --max-num-seqs N, N."""
+    from types import SimpleNamespace
+
+    from seventy import memory
+    from seventy.engine import engine as E
+
+    assert E.start_streams(None) == memory.AUTO_STREAMS and E.start_streams(3) == 3
+    assert E.row_invariant_scope(E.start_streams(None), 10, 8) is None
+
+    class Stop(Exception):
+        """Ends _measure_reserve at its profile prompts."""
+
+    seen = []
+
+    def prompts(budget, max_model_len, streams, chunk, single=False):
+        seen.append(streams)
+        raise Stop
+
+    monkeypatch.setattr(E, "profile_prompts", prompts)
+    monkeypatch.setattr(E, "_stage", lambda *a: None)
+    monkeypatch.setattr(E, "ModelCache", lambda *a, **k: SimpleNamespace(slot_peers=[]))
+    monkeypatch.setattr(E, "ModelRunner", lambda *a, **k: SimpleNamespace(mtp=False))
+    monkeypatch.setattr(E.memory, "kv_split", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    eng = E.Engine.__new__(E.Engine)
+    eng._peers, eng.workers, eng.drafter, eng.model = [], [], None, None
+    eng.device, eng._kv_dtype = torch.device("cpu"), torch.int8
+    eng.model_config = SimpleNamespace(text=SimpleNamespace(num_layers=2, eos_token_ids=[0]))
+    for given, want in ((None, memory.AUTO_STREAMS), (3, 3)):
+        eng.config = E.EngineConfig(model="m", device="cpu", max_num_seqs=given)
+        with pytest.raises(Stop):
+            eng._measure_reserve()
+        eng._build(64, 20, 0, False)
+        assert seen[-1] == want and eng.scheduler.max_running == want

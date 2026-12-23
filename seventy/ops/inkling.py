@@ -17,6 +17,7 @@ import math
 import torch
 
 from . import inkling_reference as reference
+from . import kernels
 from ._lib import check, lib
 
 HEAD_DIM = 128
@@ -28,6 +29,9 @@ MAX_ROWS = 64
 PER_SEQUENCE_ROWS = 64
 """Steps with at most this many new tokens per sequence run the convolutions with one block per sequence, which also
 writes the state (decode and verify steps). Longer steps run one block per token and write the state after."""
+CANON_RANGES = 40
+"""Most key ranges per row in the row-invariant mode (canon of seventy_inkling_attention): at one sequence, about as
+many blocks as SMs for decode steps."""
 MIN_SPLIT_KEYS = 128
 
 
@@ -155,14 +159,16 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
               sink: torch.Tensor | None = None, gate: torch.Tensor | None = None, window: int = 0,
               block_tables: torch.Tensor | None = None, table_rows: torch.Tensor | None = None,
               ring_slots: torch.Tensor | None = None, chunk: tuple | None = None, splits: int | None = None,
-              min_split_keys: int = MIN_SPLIT_KEYS, heads_per_block: int = 0) -> torch.Tensor:
+              min_split_keys: int = MIN_SPLIT_KEYS, heads_per_block: int = 0, canon: int | None = None
+              ) -> torch.Tensor:
     """Gated attention output FP16 [T, Hq * 128] of q FP16 [T, Hq, 128], at most MAX_ROWS rows (Hq / Hkv times
     max_query_len) per sequence and KV head. Keys: the paged caches with block_tables (row table_rows[b], or b), or
     the ring of ring_slots[b] (k_cache [slots + 1, ring, Hkv, 128]); chunk = (k, v, k_scale, v_scale, start_t,
     row_t): positions from start_t[b] on are rows row_t[b] + p - start_t[b] of the chunk caches. rel FP32
     [T, Hq, 16] and proj_t FP32 [extent, 16]: the relative bias; sink FP16 [T, Hq] and gate FP16 [T, Hq * 128] are
     views with any row stride. window > 0: a row sees its last window positions. FP16 caches and chunk caches take no
-    scales (None)."""
+    scales (None). canon: the row-invariant mode with at most canon key ranges per row (0: off; None: CANON_RANGES
+    with kernels.ROW_INVARIANT for steps of at most 32 rows per KV head without chunk caches or table rows)."""
     _check_cache(k_cache, k_scale, v_scale)
     if chunk is not None:
         _check_cache(chunk[0], chunk[2], chunk[3])
@@ -184,6 +190,11 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
                                    None if ring_slots is None else ring_slots.tolist(), ring_rows, ref_chunk)
     num_seqs = context_lens_t.numel()
     rows = hq // hkv * max_query_len
+    if canon is None:
+        canon = CANON_RANGES if kernels.ROW_INVARIANT and rows <= 32 and chunk is None and table_rows is None else 0
+    if canon:
+        heads_per_block = 1
+        splits = 2 * (canon + 2)
     if heads_per_block == 0:
         heads_per_block = heads_per_block_for(num_seqs, hkv, rows)
     if splits is None:
@@ -204,7 +215,8 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
         _ptr(ck), _ptr(cv), _ptr(cks), _ptr(cvs), _ptr(rel), _ptr(proj_t), 0 if proj_t is None else proj_t.shape[0],
         _ptr(sink), _ld(sink), _ptr(gate), _ld(gate), *paged, _ptr(cstart), _ptr(crow), query_start_t.data_ptr(),
         context_lens_t.data_ptr(), num_seqs, t, max_query_len, hq, hkv, window, scale, splits, min_split_keys,
-        heads_per_block, _ptr(_counters(q.device, num_seqs * hkv)), _ptr(ws), 0 if ws is None else ws.numel() * 4,
+        heads_per_block, canon, _ptr(_counters(q.device, num_seqs * hkv)), _ptr(ws),
+        0 if ws is None else ws.numel() * 4,
         _stream(q),
     )
     check("inkling_attention", code)

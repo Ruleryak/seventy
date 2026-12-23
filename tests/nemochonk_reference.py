@@ -10,8 +10,8 @@ indexer.py, sparse_mqa.py, moe.py, mlp.py, wide_residual.py, mtp.py and model.py
 vllm/third_party/flash_linear_attention/ops/fused_recurrent.py (flash-linear-attention, MIT); the block structure
 also from llama.cpp (MIT), src/models/nemochonk.cpp.
 
-Numerics: FP32 for all activations, states and caches. The FP8 layers use the FP8 E4M3 values that the reference
-serves (round of w / qscale, clamp to 448), or the BF16 master weights with fp8_weights=False. The MXFP4 experts are
+Numerics: FP32 for all activations, states and caches. The FP8 layers use the BF16 master weights, or with
+fp8_weights the FP8 E4M3 values that the reference serves (round of w / qscale, clamp to 448). The MXFP4 experts are
 exact. Options emulate the FP8 indexer and the FP8 K/V cache of the reference (off by default).
 """
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import struct
 from dataclasses import dataclass, field
@@ -178,9 +179,10 @@ def clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
 
 @dataclass
 class Options:
-    """Numerics of a reference run. The defaults give the exact FP32 math of the served weights."""
+    """Numerics of a reference run. The defaults give the exact FP32 math of the weights that the engine serves: the
+    BF16 masters of the FP8 layers, or their FP8 serving form when SEVENTY_NANO_FP8=1 (seventy's --nano-fp8)."""
 
-    fp8_weights: bool = True
+    fp8_weights: bool = field(default_factory=lambda: os.environ.get("SEVENTY_NANO_FP8", "0") == "1")
     fp8_indexer: bool = False
     fp8_kv: bool = False
     threads: int = 16

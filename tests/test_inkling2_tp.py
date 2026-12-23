@@ -1,11 +1,9 @@
 """seventy's Inkling 2 text model in tensor parallel on 2, 3 and 4 GPUs against one GPU, the whole model
 (SEVENTY_TEST_INKLING_TP_LAYERS layers, default all 24). On 3 GPUs the 8 KV heads split 3, 3 and 2 with whole groups
 of query heads (split.head_split), and the 128 experts 43, 43 and 42. Two sequences of different lengths in one step
-(more than 64 rows: the prefill projections): a prompt of each, then four decode steps of both. The comparison is in
-log probabilities (raw logits move together by up to a few units with the order of the sums, which does not change
-the probabilities): for each row the log probability of the 1-GPU top token, and the top token itself where the
-1-GPU top two differ by more than FLIP_MARGIN. Tensor parallel changes the order of the sums (all-reduce), so near
-ties of the expert picks in the loop can tip at a few rows."""
+(more than 64 rows: the prefill projections): a prompt of each, then four decode steps of both. Every logit must
+agree to 1 % of the largest one, and the greedy token must be the same in every row whose two best logits differ by
+more than twice the largest difference."""
 
 import os
 
@@ -13,6 +11,7 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 from conftest import from_ranks
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.ops import kernels_available
 
@@ -22,8 +21,6 @@ pytestmark = [pytest.mark.gpu, pytest.mark.model, pytest.mark.slow,
                                  reason="needs 2 or more CUDA GPUs and the kernel library")]
 
 LAYERS = int(os.environ.get("SEVENTY_TEST_INKLING_TP_LAYERS", "24"))
-FLIP_MARGIN = 0.1
-"""Rows whose 1-GPU top two log probabilities differ by more than this keep their top token."""
 PROMPTS = (
     [371, 157021, 161319, 220, 32329, 160581, 82, 150053, 149876, 161703, 153350, 13, 151337, 150332, 160358,
      149914, 149881, 149876, 151290, 193381, 36026, 30, 220, 80730] * 4,
@@ -44,7 +41,7 @@ def checkpoint_path():
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
 
 
@@ -109,14 +106,10 @@ def test_tensor_parallel_matches_one_gpu(one_gpu, size):
     many = logits(size, path)
     finite = torch.isfinite(one)
     assert torch.equal(finite, torch.isfinite(many))
-    lp1 = torch.log_softmax(one.masked_fill(~finite, float("-inf")), dim=-1)
-    lpn = torch.log_softmax(many.masked_fill(~finite, float("-inf")), dim=-1)
-    top = lp1.argmax(-1, keepdim=True)
-    d = (lpn.gather(-1, top) - lp1.gather(-1, top)).abs().view(-1)
-    gap = lp1.topk(2, dim=-1).values
-    clear = (gap[:, 0] - gap[:, 1]) > FLIP_MARGIN
-    print(f"\nInkling TP{size} vs 1 GPU, {LAYERS} layers, {one.shape[0]} rows: log prob of the 1-GPU top token, "
-          f"median |diff| {d.median().item():.4f}, largest {d.max().item():.4f}; top token equal in "
-          f"{int((lpn.argmax(-1) == lp1.argmax(-1)).sum())} rows")
-    assert d.median().item() < 0.02 and d.max().item() < 1.0
-    assert torch.equal(lpn.argmax(-1)[clear], lp1.argmax(-1)[clear])
+    diff = (many - one)[finite].abs().max().item()
+    largest = one[finite].abs().max().item()
+    print(f"\nInkling TP{size} vs 1 GPU, {LAYERS} layers: max |logit diff| {diff:.4f} (max |logit| {largest:.1f})")
+    assert diff < 0.01 * max(largest, 1.0)
+    top2 = one.topk(2, dim=-1).values
+    clear = (top2[:, 0] - top2[:, 1]) > 2 * diff
+    assert torch.equal(many.argmax(-1)[clear], one.argmax(-1)[clear])
