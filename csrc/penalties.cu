@@ -35,8 +35,11 @@
  *
  * Waits for host values (seventy_wait_host_value): the speculative graphs start before the host has computed the
  * grammar masks of the step; one thread waits until the host writes the step's number, then the penalties read the
- * masks. A wait that passes its time limit writes 1 to the abort word (mapped host memory) and lets the step go on;
- * the host reads that word after the step and drops the step.
+ * masks. The wait reads the number with system-scope acquire loads: the host wrote the masks before the number, so
+ * every later kernel of the stream sees the masks with plain loads (PTX memory model: the acquire synchronizes with
+ * the host's stores, and stream order carries it to the next kernel; cache-volatile loads of the words were 4 to 20
+ * times slower than a copy). A wait that passes its time limit writes 1 to the abort word (mapped host memory) and
+ * lets the step go on; the host reads that word after the step and drops the step.
  */
 
 namespace seventy {
@@ -48,14 +51,13 @@ constexpr int kPenaltyChunk = 8192;
 constexpr int kMaskWords = kPenaltyChunk / 32 + 1;
 
 /*
- * The mask words of tokens [lo + v0, lo + v1) of a mask row into dst (shared memory), side by side and with
- * cache-volatile loads (mapped host memory that the host writes again for the next step): word t / 32 of the row is
- * dst[t / 32 - w0]. Returns w0. Every thread of the block must call it.
+ * The mask words of tokens [lo + v0, lo + v1) of a mask row into dst (shared memory), side by side: word t / 32 of
+ * the row is dst[t / 32 - w0]. Returns w0. Every thread of the block must call it.
  */
 __device__ __forceinline__ int64_t stage_mask_words(int *dst, const int *bits, int64_t lo, int v0, int v1) {
   const int64_t w0 = (lo + v0) >> 5;
   const int n = v1 > v0 ? static_cast<int>(((lo + v1 - 1) >> 5) - w0 + 1) : 0;
-  for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = __ldcv(bits + w0 + i);
+  for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = bits[w0 + i];
   __syncthreads();
   return w0;
 }
@@ -131,7 +133,7 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
 __global__ void apply_token_mask_kernel(float *logits, int64_t ld, int width, const int *bits, int64_t bits_ld,
                                         const int *mask_row) {
   const int row = blockIdx.y;
-  const int m = __ldcv(mask_row + row);
+  const int m = mask_row[row];
   if (m < 0) return;
   float *x_row = logits + static_cast<int64_t>(row) * ld;
   const int v0 = blockIdx.x * kPenaltyChunk;
@@ -148,12 +150,17 @@ __device__ __forceinline__ uint64_t globaltimer_ns() {
   return t;
 }
 
+__device__ __forceinline__ long long load_acquire_sys(const int64_t *p) {
+  long long v;
+  asm volatile("ld.acquire.sys.global.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
+
 __global__ void wait_host_value_kernel(const int64_t *value, int *abort, const int64_t *want, int64_t timeout_ns) {
   const long long w = *want;
   if (w <= 0) return;
-  const long long *at = reinterpret_cast<const long long *>(value);
   uint64_t start = 0;
-  for (uint32_t polls = 1; __ldcv(at) < w; ++polls) {
+  for (uint32_t polls = 1; load_acquire_sys(value) < w; ++polls) {
     if ((polls & 255u) == 0) {
       const uint64_t now = globaltimer_ns();
       if (start == 0) {

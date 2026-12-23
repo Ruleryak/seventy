@@ -368,8 +368,9 @@ Where the masks go:
   rows take board rows from `mask_base`), starts it on every rank, and then computes the masks into the board while
   the GPUs run the forward pass; it writes the step's number last (`mask_step`, a graph input; 0: a step without
   masks). In each rank's graph one thread waits for that number just before the penalties
-  (`seventy_wait_host_value`), and each block of the penalties kernel reads the mask words of its 8192 tokens once,
-  side by side, into shared memory (cache-volatile loads: the host writes the same rows again for later steps). So
+  (`seventy_wait_host_value`, system-scope acquire loads: the masks that the host wrote before the number are then
+  visible to the next kernels), and each block of the penalties kernel reads the mask words of its 8192 tokens once,
+  side by side, into shared memory. So
   the masks travel to no rank as a message or a copy, and the host's mask time hides behind the forward pass; a step
   waits only when the masks take longer than its forward pass. The host writes the rows of the next step only after
   the step has ended on rank 0's GPU: every rank's penalties come before the all-gather of the top tokens, so every

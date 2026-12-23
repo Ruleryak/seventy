@@ -517,6 +517,11 @@ BOARD_TIMEOUT_NS = 30 * 10**9
 """How long a speculative graph waits for the masks of its step before it gives up (MaskBoard.failure)."""
 
 
+def _unregister(rt, address: int, *keep) -> None:
+    """Unregister the page-locked memory at address (keep: the objects that hold the mapping until then)."""
+    rt.cudaHostUnregister(address)
+
+
 class MaskBoard:
     """The grammar masks of the speculative graph steps, in page-locked host memory that every rank's GPU reads
     directly (mapped, no copies): rows int32 [rows, words] and a step number. The graph of a step starts before its
@@ -558,7 +563,7 @@ class MaskBoard:
             if int(err) != 0:
                 raise RuntimeError(f"cudaHostRegister of the grammar masks' {self.size / 2**20:.1f} MiB of host "
                                    f"memory failed ({err}): a limit on locked memory (ulimit -l)?")
-            weakref.finalize(self, rt.cudaHostUnregister, self.address, self.map, self._view)
+            weakref.finalize(self, _unregister, rt, self.address, self.map, self._view)
         self.value = torch.from_numpy(np.frombuffer(self.map, dtype=np.int64, count=1, offset=0))
         self.abort = torch.from_numpy(np.frombuffer(self.map, dtype=np.int32, count=1, offset=8))
         self.rows = np.frombuffer(self.map, dtype=np.int32, count=rows * words, offset=BOARD_HEADER).reshape(rows,

@@ -1004,24 +1004,40 @@ def test_a_graph_waits_for_the_masks_of_its_step():
     mask_row = torch.tensor([0, -1, 2, 1], dtype=torch.int32, device=dev)
     want = torch.zeros(1, dtype=torch.long, device=dev)
     graph = _board_penalties(board, logits, mask_row, lo, want)
-    for step in (1, 2):
+    for step in range(1, 21):
         logits.copy_(base)
         want.fill_(step)
         graph.replay()
         done = torch.cuda.Event()
         done.record()
-        time.sleep(0.3)
+        time.sleep(0.3 if step < 3 else 0.01)
         assert not done.query()
         bits = torch.randint(-2**31, 2**31 - 1, (3, words), generator=g, dtype=torch.int64).int().numpy()
         board.rows[:] = bits
         board.post(step)
         done.synchronize()
-        assert torch.equal(logits.cpu(), _masked_reference(base, bits, mask_row, lo))
+        assert torch.equal(logits.cpu(), _masked_reference(base, bits, mask_row, lo)), step
     logits.copy_(base)
     want.fill_(0)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(logits.cpu(), _masked_reference(base, bits, mask_row, lo)) and board.failure() is None
+
+
+@pytest.mark.gpu
+def test_a_dropped_board_unregisters_its_memory():
+    """A board that is dropped unregisters its page-locked memory before the mapping goes: new boards (which may get
+    the same addresses) and other page-locked memory register again."""
+    import gc
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    for _ in range(6):
+        board = constrain.MaskBoard(4, 1000)
+        board.rows[:] = -1
+        del board
+        gc.collect()
+    assert torch.empty(1 << 20, dtype=torch.uint8).pin_memory().is_pinned()
 
 
 @pytest.mark.gpu

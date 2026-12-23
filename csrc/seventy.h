@@ -465,10 +465,11 @@ SEVENTY_API int seventy_apply_token_mask(float *logits, int64_t ld, int rows, in
 
 /*
  * Wait on the stream until the host value *value (int64, mapped host memory) is at least *want (int64 on the device,
- * a graph input); *want <= 0: no wait (csrc/penalties.cu). One thread reads the value about every 0.3 us. After
- * timeout_ns it writes 1 to *abort (int32, mapped host memory) and the stream goes on; the host reads abort after
- * the step. The speculative graphs wait so for the grammar masks of their step, which the host computes while the
- * GPUs run the forward pass.
+ * a graph input); *want <= 0: no wait (csrc/penalties.cu). One thread reads the value with system-scope acquire
+ * loads, about every 0.3 us: what the host wrote before the value is then visible to the next kernels of the stream.
+ * After timeout_ns it writes 1 to *abort (int32, mapped host memory) and the stream goes on; the host reads abort
+ * after the step. The speculative graphs wait so for the grammar masks of their step, which the host computes while
+ * the GPUs run the forward pass.
  */
 SEVENTY_API int seventy_wait_host_value(const int64_t *value, int *abort, const int64_t *want, int64_t timeout_ns,
                                         cudaStream_t stream);
