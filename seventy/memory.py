@@ -1123,8 +1123,8 @@ def cpu_has_expert_kernels() -> bool:
 def can_cpu_experts(cfg: ModelConfig, path: str | Path) -> bool:
     """Whether the CPU can compute the experts in host memory of a checkpoint in decode steps (--expert-compute cpu,
     with --expert-offload above 0, on any number of GPUs and a CPU with CPU_EXPERT_FLAGS): a model of a family that
-    has it (families.Family.cpu_experts_model) as a GGUF build, or as an NVFP4 checkpoint (the CPU reads the GPU's
-    GEMM tiles: one host copy). With Mistral's MXFP4 checkpoint the experts would be twice in host memory."""
+    has it (families.Family.cpu_experts_model) as a GGUF build, or as an NVFP4 or MXFP4 checkpoint (cpu_expert_quant:
+    the CPU reads the GPU's NVFP4 GEMM tiles, one host copy)."""
     from . import families
 
     return can_offload(cfg, path) and families.of(cfg).cpu_experts_model(cfg) and cpu_expert_format(cfg, path)
@@ -1132,14 +1132,21 @@ def can_cpu_experts(cfg: ModelConfig, path: str | Path) -> bool:
 
 def cpu_expert_format(cfg: ModelConfig, path: str | Path) -> bool:
     """Whether the experts of a checkpoint are in a format whose host copy the CPU reads (--expert-compute cpu): a
-    GGUF build, or an NVFP4 checkpoint (compressed-tensors or ModelOpt)."""
+    GGUF build, or a checkpoint of cpu_expert_quant."""
     from .config import is_gguf_folder
 
-    return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt")
+    return is_gguf_folder(path) or cpu_expert_quant(cfg)
 
 
-CPU_EXPERT_MODELS = ("GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, and NVFP4 "
-                     "checkpoints of the Qwen and Inkling 2 models")
+def cpu_expert_quant(cfg: ModelConfig) -> bool:
+    """Whether the CPU computes the experts of a safetensors checkpoint with this quantization from the GPU's own
+    host copy: NVFP4 (compressed-tensors or ModelOpt), and MXFP4 (Mistral's checkpoint of Mistral 5 Nano), which the
+    loader repacks to NVFP4 GEMM tiles (with one scale per 32 values: cpu_experts NVFP4G32)."""
+    return cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
+
+
+CPU_EXPERT_MODELS = ("GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 "
+                     "checkpoints of the Qwen and Inkling 2 models, and Mistral's checkpoint of Mistral 5 Nano")
 """The models whose experts in host memory the CPU computes (--expert-compute cpu; can_cpu_experts), for messages."""
 
 
@@ -1157,7 +1164,7 @@ and NVFP4 (csrc/cpu/cpu_experts.cpp). The CPU reads the experts in the form that
 Q6_K as 32-row tiles, Q8_0, IQ4_NL and Q2_0 as planes: ops.kernels.GGUF_TILED, GGUF_PLANAR; NVFP4 as GEMM tiles), so
 that prefill steps on the GPU read the CPU's copy in host memory."""
 GPU_FORM_TYPES = {"Q4_KT": "Q4_K", "Q5_KT": "Q5_K", "Q6_KT": "Q6_K", "Q8_0P": "Q8_0", "Q6_KP": "Q6_K",
-                  "IQ4_NLP": "IQ4_NL", "Q2_0P": "Q2_0", "NVFP4G": "NVFP4"}
+                  "IQ4_NLP": "IQ4_NL", "Q2_0P": "Q2_0", "NVFP4G": "NVFP4", "NVFP4G32": "NVFP4"}
 """The GGUF type of each form in which the GPU kernels keep experts (tiles, planes, NVFP4 GEMM tiles)."""
 
 
@@ -1207,11 +1214,12 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
     """The MoE layers of a checkpoint whose routed experts the CPU computes with --expert-compute cpu. A GGUF folder:
     from the headers of its model files (gguf.model_files), blk.N.*_exps weights, without the MTP layer (blocks from
     block_count less nextn_predict_layers, or MTP files). An NVFP4 checkpoint (cfg's quantization nvfp4 or modelopt):
-    every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles). Empty for other checkpoints."""
+    every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles), and so for an MXFP4 checkpoint
+    (cpu_expert_quant). Empty for other checkpoints."""
     from .config import is_gguf_folder
 
     if not is_gguf_folder(path):
-        if cfg is not None and cfg.quant.method in ("nvfp4", "modelopt"):
+        if cfg is not None and cpu_expert_quant(cfg):
             layers = _routed_layers(path)
             return CpuExpertLayers(layers, layers, ())
         return CpuExpertLayers(frozenset(), frozenset(), ())

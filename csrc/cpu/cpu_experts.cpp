@@ -241,6 +241,7 @@ const TypeInfo kTypes[] = {
     repacked<Q5_K, gather_tile_k<11>>(213, kLayoutTiled, &tiled_rows<untile_k<11>>),
     repacked<Q6_K, gather_tile_q6_k>(214, kLayoutTiled, &tiled_rows<untile_q6_k>),
     repacked<NVFP4X, gather_nvfp4g>(250, kLayoutTiled, nullptr, 16),
+    repacked<NVFP4X, gather_nvfp4g32>(251, kLayoutTiled, nullptr, 32),
 };
 
 const TypeInfo *find_type(int id) {

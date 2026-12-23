@@ -255,7 +255,7 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["offload"] = can_offload(cfg, p)
         info.details["cpu_experts"] = can_cpu_experts(cfg, p)
         info.details["cpu_experts_family"] = family.cpu_experts_model(cfg)
-        info.details["cpu_expert_layers"] = cpu_layers(p) if info.details["cpu_experts"] else None
+        info.details["cpu_expert_layers"] = cpu_layers(p, cfg) if info.details["cpu_experts"] else None
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
         info.details["mtp_experts_q2"] = gguf and cfg.text.is_moe and family.name in MTP_Q2_FAMILIES
         info.details["yarn_problem"] = yarn_problem(raw, p, generation)
@@ -278,13 +278,14 @@ moe.MoE requantizes the routed experts of a layer under the "mtp." prefix, which
 dense DSpark drafter."""
 
 
-def cpu_layers(p: Path) -> dict:
-    """The GGUF blocks of folder p whose routed experts the CPU computes with --expert-compute cpu (memory.
-    cpu_expert_layers, the engine's rule; from the local GGUF headers): {"cpu": blocks the CPU computes, "moe": MoE
-    blocks without the MTP layer, "refused": the GGUF types of the other blocks}."""
+def cpu_layers(p: Path, cfg=None) -> dict:
+    """The MoE layers of folder p whose routed experts the CPU computes with --expert-compute cpu (memory.
+    cpu_expert_layers, the engine's rule; from the local GGUF or safetensors headers, with the model's config cfg for
+    NVFP4 and MXFP4 checkpoints): {"cpu": layers the CPU computes, "moe": MoE layers without the MTP layer,
+    "refused": the GGUF types of the other layers}."""
     from .. import memory
 
-    got = memory.cpu_expert_layers(p)
+    got = memory.cpu_expert_layers(p, cfg)
     return {"cpu": len(got.cpu), "moe": len(got.moe), "refused": list(got.refused)}
 
 

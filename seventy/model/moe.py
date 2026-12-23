@@ -850,13 +850,16 @@ class MoE:
         y = self._cpu_join(y, host, y_cpu, cur, side)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
 
-    def _nvfp4_to_cpu(self, prefer: list[int], interleaved: bool = False, act: int | None = None) -> None:
+    def _nvfp4_to_cpu(self, prefer: list[int], interleaved: bool = False, act: int | None = None,
+                      clamp: float = 0.0) -> None:
         """Move the host experts of the repacked NVFP4 stacks (ExpertStack.to_gemm without GPU slots) into the CPU
-        store (cpu_experts.CpuExpertLayer, NVFP4 GEMM tiles: codes and scales as the GPU kernels read them, the row
-        factors alpha / 2^7): the stacks' host arrays become views of the store (one host copy, read by the GPU in
-        prefill steps) and their pointer tables lead there. gate_up holds the gate rows, then the up rows (SwiGLU),
-        or alternating rows (interleaved: SiTU-GLU of Inkling 2, as its kernel's epilogue, without FP16 rounding of
-        the gate and up products)."""
+        store (cpu_experts.CpuExpertLayer, NVFP4 GEMM tiles: codes and scales as the GPU kernels read them, one scale
+        per 16 values or per 32 (ExpertStack.scale_group: NVFP4G32), the row factors alpha / 2^7): the stacks' host
+        arrays become views of the store (one host copy, read by the GPU in prefill steps) and their pointer tables
+        lead there. gate_up holds the gate rows, then the up rows (SwiGLU), or alternating rows (interleaved: SiTU-GLU
+        of Inkling 2, as its kernel's epilogue, without FP16 rounding of the gate and up products), or the up rows of
+        the clamped squared ReLU (act ACT_RELU2 with clamp: the latent MoE of Nano, applied to the FP32 product as
+        seventy_moe_mma_act does, and the sums per token)."""
         from ..ops import cpu_experts
 
         gu, dn = self.gate_up, self.down
@@ -865,11 +868,14 @@ class MoE:
         dim, width = gu.gemm.k, dn.gemm.k
         if act is None:
             act = cpu_experts.ACT_SWIGLU
+        kind = "NVFP4G32" if getattr(gu, "scale_group", 16) == 32 else "NVFP4G"
+        relu2 = act == cpu_experts.ACT_RELU2
         self.cpu = cpu_experts.CpuExpertLayer(
-            "NVFP4G", "NVFP4G", local, dim, width, 0.0, device=self.device, top_k=self.top_k, slots=len(hosted),
-            act=act, gate_type="NVFP4G", fused=cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS,
-            caps=getattr(self, "caps", (1.0, 1.0)), pairs=True,
-            mode=cpu_experts.MODE_NVFP4 if interleaved else cpu_experts.MODE_GGUF)
+            kind, kind, local, dim, width, clamp, device=self.device, top_k=self.top_k, slots=len(hosted),
+            act=act, gate_type=None if relu2 else kind,
+            fused=0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS,
+            caps=getattr(self, "caps", (1.0, 1.0)), pairs=not relu2,
+            mode=cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF)
         shift = nvfp4.GEMM_ALPHA_SHIFT
         for a in range(0, len(hosted), 64):
             part = hosted[a : a + 64]

@@ -393,12 +393,11 @@ def test_inkling_weights_count_the_copies_that_every_gpu_holds(cache, tmp_path, 
     assert seen and set(seen) == {size - growth}
 
 
-def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_nvfp4_checkpoints_on_one_gpu(cache, tmp_path,
-                                                                                            monkeypatch):
+def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_fp4_checkpoints(cache, tmp_path, monkeypatch):
     """The switch "CPU computes the host experts" (--expert-compute cpu): the model check gives it to the GGUF builds
-    of the families that have it and to NVFP4 checkpoints (Inkling 2's), not to Mistral's MXFP4 checkpoint of Nano
-    (it would keep its experts twice in host memory); the plan refuses it on two GPUs, for other models and on a CPU
-    without the kernels' features, and ignores it without experts in host memory;
+    of the families that have it, to NVFP4 checkpoints (Inkling 2's) and to Mistral's MXFP4 checkpoint of Nano (the
+    CPU reads the GPU's repacked NVFP4 tiles: one host copy); the plan takes it on two GPUs, refuses it for other
+    models and on a CPU without the kernels' features, and ignores it without experts in host memory;
     with it, host memory keeps no copies for the GPU slots in the layers that the CPU computes (the CPU path has none;
     memory.cpu_expert_layers, all or some of them), except in Nano's layers with a GPU expert pool, where it keeps
     every expert (the pool takes the whole GPU share and caches them; SEVENTY_CPU_EXPERT_POOL=off: only the offloaded
@@ -407,18 +406,20 @@ def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_nvfp4_checkpoints_
     nano, inkling = skeleton(NANO, cache), skeleton(INKLING, cache)
     cfg = load_config(nano)
     assert models.check(nano).details["cpu_experts_family"] is True
-    assert models.check(nano).details["cpu_experts"] is False
+    assert models.check(nano).details["cpu_experts"] is True
     assert models.check(inkling).details["cpu_experts_family"] is True
     assert models.check(inkling).details["cpu_experts"] is True
     gguf = tmp_path / "nano-gguf"
     gguf.mkdir()
     (gguf / "model.gguf").touch()
-    assert memory.can_cpu_experts(cfg, gguf) and not memory.can_cpu_experts(cfg, nano)
+    assert memory.can_cpu_experts(cfg, gguf) and memory.can_cpu_experts(cfg, nano)
     assert memory.can_cpu_experts(load_config(inkling), gguf)
     assert set(memory.cpu_expert_families()) == {"Mistral 5 Nano", "Qwen", "MiniCPM5", "Inkling 2"}
     inv = fake_inventory()
     inv.cpu_experts = True
     one = Settings(model=str(nano), gpus=[0], expert_offload=0.9, expert_compute="cpu")
+    assert planner.plan(one, inv)["errors"] == []
+    monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: False)
     assert planner.plan(one, inv)["errors"] == [
         f"the CPU computes the experts of {memory.CPU_EXPERT_MODELS} only; turn off CPU computes the host experts"]
     monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: True)
@@ -1262,7 +1263,8 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
     built = {f.name for f in Path(models.__file__).parents[1].joinpath("model").glob("*.py")
              if 'MoE(t, ckpt, "mtp.' in f.read_text()}
     assert built == {"mtp.py"}
-    assert n["cpu_expert_layers"] is None
+    assert n["cpu_expert_layers"]["cpu"] == n["cpu_expert_layers"]["moe"] > 0
+    assert i["cpu_expert_layers"]["cpu"] == i["cpu_expert_layers"]["moe"] > 0
     q2 = planner.plan(Settings(model=str(inkling), gpus=[0], draft_model="mtp", mtp_experts="q2_0"), fake_inventory())
     assert any("Qwen GGUF" in w for w in q2["warnings"])
     layers = types.SimpleNamespace(cpu=frozenset({1, 2}), moe=frozenset({1, 2, 3}), refused=("Q4_K",))

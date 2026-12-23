@@ -362,7 +362,7 @@ class LatentMoE(moe.MoE):
         if cuda:
             self._to_gemm(share)
             if self.cpu_mode:
-                self._to_cpu(raw_up, raw_down)
+                self._to_cpu()
             torch.cuda.empty_cache()
         del raw_up, raw_down
 
@@ -538,24 +538,14 @@ class LatentMoE(moe.MoE):
             if moe.EXPERT_COUNT and not self.prefix.startswith("mtp"):
                 self.cache = moe.ExpertCache(self.gate_up, self.down, [], count=True)
 
-    def _to_cpu(self, raw_up: tuple[torch.Tensor, torch.Tensor], raw_down: tuple[torch.Tensor, torch.Tensor]) -> None:
-        """Put the experts in host memory (the stacks' host_index) into the CPU store (cpu_experts.CpuExpertLayer),
-        as ggml block_mxfp4 rows with the NVFP4 form's flushed groups, for the decode steps (_cpu_sums). The stacks
-        keep their host arrays for the prefill stage, so these experts are twice in host memory."""
-        hosted = sorted(self.gate_up.host_index) if self.gate_up.host_index else []
-        if not hosted:
+    def _to_cpu(self) -> None:
+        """Move the experts in host memory of the repacked NVFP4 stacks (Mistral's MXFP4 checkpoint: GEMM tiles with
+        one scale per 32 values) into the CPU store (moe.MoE._nvfp4_to_cpu with the clamped squared ReLU), for the
+        decode steps (_cpu_sums): one host copy, which the prefill stage reads too."""
+        if not self.gate_up.host_index:
             self.cpu_mode = False
             return
-        n = self.e1 - self.e0
-        self.cpu = cpu_experts.CpuExpertLayer("MXFP4", "MXFP4", n, self.spec.latent, self.spec.expert_hidden,
-                                              self.spec.clamp, mode=cpu_experts.MODE_NVFP4, device=self.device,
-                                              top_k=self.top_k, slots=len(hosted))
-        for e in hosted:
-            up = cpu_experts.mxfp4_to_ggml(raw_up[0][e], raw_up[1][e], flush=True)
-            down = cpu_experts.mxfp4_to_ggml(raw_down[0][e], raw_down[1][e], flush=True)
-            self.cpu.load([e], up, down)
-        prefer = [e for e in self._preference(self.prefix) if e in set(hosted)]
-        self._set_cpu_mask(hosted, prefer)
+        moe.MoE._nvfp4_to_cpu(self, self._preference(self.prefix), act=cpu_experts.ACT_RELU2, clamp=self.spec.clamp)
 
     def _set_cpu_mask(self, hosted: list[int], prefer: list[int]) -> None:
         """cpu_mask (bool [local experts] on the GPU): the host experts that the CPU computes in decode steps, all

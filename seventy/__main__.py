@@ -131,9 +131,11 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
 
     path = Path(model)
     gguf = any(f.suffix == ".gguf" for f in (folder_files(path) if path.is_dir() else [path]))
-    if not gguf and cfg.quant.method not in ("nvfp4", "modelopt"):
-        return ("needs a GGUF build or an NVFP4 checkpoint of the model (with other checkpoints the experts would be "
-                "twice in host memory)")
+    from .memory import cpu_expert_quant
+
+    if not gguf and not cpu_expert_quant(cfg):
+        return ("needs a GGUF build, an NVFP4 checkpoint or Mistral's MXFP4 checkpoint of the model (with other "
+                "checkpoints the experts would be twice in host memory)")
     if not cpu_experts.cpu_supported():
         return "needs a CPU with " + ", ".join(cpu_experts.CPU_FLAGS)
     from .memory import cpu_experts_type_problem

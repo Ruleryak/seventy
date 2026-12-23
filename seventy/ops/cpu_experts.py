@@ -42,9 +42,10 @@ GPU_SHARE = float(os.environ.get("SEVENTY_CPU_EXPERT_GPU_SHARE", "0"))
 SMT = os.environ.get("SEVENTY_CPU_EXPERT_SMT", "0") == "1"
 """SEVENTY_CPU_EXPERT_SMT=1: a worker on every hardware thread (both threads of each core)."""
 GPU_FORMS = {"Q8_0P": 108, "Q6_KP": 114, "IQ4_NLP": 120, "Q2_0P": 142, "Q4_KT": 212, "Q5_KT": 213, "Q6_KT": 214,
-             "NVFP4G": 250}
+             "NVFP4G": 250, "NVFP4G32": 251}
 """The GPU's repacked forms that the CPU kernels read as stored: of GGUF types (kernels.GGUF_PLANAR and GGUF_TILED),
-and NVFP4 GEMM tiles (nvfp4.pack_for_gemm: NVFP4G, codes and scales in two regions, per-row factors by set_alpha)."""
+and NVFP4 GEMM tiles (nvfp4.pack_for_gemm: NVFP4G, codes and scales in two regions, per-row factors by set_alpha;
+NVFP4G32 with one scale per 32 values, the repacked MXFP4 of Mistral's Nano checkpoint)."""
 REGIONS = 5
 """Store regions per layer: 0 W1, 1 down, 2 the up rows of two-tensor gated forms, 3 and 4 the scales of NVFP4G W1
 and down."""

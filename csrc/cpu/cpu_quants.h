@@ -686,8 +686,9 @@ struct NVFP4X {
 
 /* Block b (64 values) of one 32-row tile of an NVFP4 weight in the GPU's GEMM form (seventy/nvfp4.py pack_for_gemm:
    codes [k / 32][32 lanes][16 bytes], 4-byte words of 8 codes at nibbles 3, 7, 2, 6, 1, 5, 0, 4; scales [k / 64][32
-   lanes][4 bytes]; lane l holds row 8 ((l >> 2) & 3) + (l & 3) + 4 (l >= 16)) as 32 NVFP4X blocks dst [32][68]. */
-inline void gather_nvfp4g(const uint8_t *codes, size_t, const uint8_t *scales, size_t, int, int b, uint8_t *dst) {
+   lanes][4 bytes]; lane l holds row 8 ((l >> 2) & 3) + (l & 3) + 4 (l >= 16)) as 32 NVFP4X blocks dst [32][68]:
+   nvfp4g_block with the block's scales lane_scales [32 lanes][4 bytes]. */
+inline void nvfp4g_block(const uint8_t *codes, const uint8_t *lane_scales, int b, uint8_t *dst) {
     const __m256i from_hi = _mm256_setr_epi8(1, 3, -128, -128, 0, 2, -128, -128, 5, 7, -128, -128, 4, 6, -128, -128,
                                              9, 11, -128, -128, 8, 10, -128, -128, 13, 15, -128, -128, 12, 14, -128,
                                              -128);
@@ -697,7 +698,7 @@ inline void gather_nvfp4g(const uint8_t *codes, size_t, const uint8_t *scales, s
     const __m128i low = _mm_set1_epi8(0x0f);
     for (int lane = 0; lane < 32; ++lane) {
         uint8_t *out = dst + (8 * ((lane >> 2) & 3) + (lane & 3) + 4 * (lane >> 4)) * 68;
-        memcpy(out, scales + (static_cast<size_t>(b) * 32 + lane) * 4, 4);
+        memcpy(out, lane_scales + lane * 4, 4);
         for (int c = 0; c < 2; ++c) {
             const __m128i raw = _mm_loadu_si128(
                 reinterpret_cast<const __m128i *>(codes + ((static_cast<size_t>(2 * b + c)) * 32 + lane) * 16));
@@ -707,6 +708,23 @@ inline void gather_nvfp4g(const uint8_t *codes, size_t, const uint8_t *scales, s
             _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + 4 + 32 * c), v);
         }
     }
+}
+
+inline void gather_nvfp4g(const uint8_t *codes, size_t, const uint8_t *scales, size_t, int, int b, uint8_t *dst) {
+    nvfp4g_block(codes, scales + static_cast<size_t>(b) * 32 * 4, b, dst);
+}
+
+/* gather_nvfp4g of GEMM tiles with one scale per 32 values (repacked MXFP4, seventy/model/latent_moe.py SCALE_GROUP:
+   scales [k / 64][32 lanes][2 bytes], those of values 0 .. 31 and 32 .. 63 of each block): each scale goes to both
+   of its groups of 16. */
+inline void gather_nvfp4g32(const uint8_t *codes, size_t, const uint8_t *scales, size_t, int, int b, uint8_t *dst) {
+    uint8_t wide[32 * 4];
+    const uint8_t *s = scales + static_cast<size_t>(b) * 32 * 2;
+    for (int lane = 0; lane < 32; ++lane) {
+        wide[4 * lane] = wide[4 * lane + 1] = s[2 * lane];
+        wide[4 * lane + 2] = wide[4 * lane + 3] = s[2 * lane + 1];
+    }
+    nvfp4g_block(codes, wide, b, dst);
 }
 
 /* One tile (32 rows) of Q6_KT as GGUF Q6_K rows of row_bytes. */

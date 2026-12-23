@@ -256,6 +256,65 @@ def test_nvfp4_gemm_tiles_match_fp64(tokens):
         assert float(((got - want).abs() / scale).max()) < 1e-6
 
 
+def nvfp4_gemm32(n: int, k: int, seed: int, scale: float = 1.0):
+    """nvfp4_gemm of weights whose scales repeat in pairs (repacked MXFP4), with the GEMM tiles' scales of one per 32
+    values (moe.ExpertStack.to_gemm with scale_group 32: Mistral's checkpoint of Nano)."""
+    from seventy import nvfp4
+
+    g = torch.Generator().manual_seed(seed)
+    w = nvfp4.quantize(torch.randn(n, k, generator=g) * scale)
+    sc = w.scales.clone()
+    sc[..., 1::2] = sc[..., 0::2]
+    w = nvfp4.Nvfp4Weight(w.packed, sc, w.global_scale)
+    gemm = nvfp4.pack_for_gemm([w])
+    gemm.wsc = gemm.wsc[..., 0::2].contiguous()
+    plain = nvfp4.dequantize(nvfp4.Nvfp4Weight(w.packed, sc, 1.0), torch.float32).double()
+    return gemm, plain, float(gemm.alpha[0]) / nvfp4.GEMM_ALPHA_SHIFT
+
+
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_nvfp4_tiles_with_a_scale_per_32_values_match_fp64(tokens):
+    k = 512
+    gemm, plain, _ = nvfp4_gemm32(64, k, seed=tokens + 30)
+    x = (torch.randn(tokens, k, generator=torch.Generator().manual_seed(5)) * 0.5).half().float()
+    for tile in range(2):
+        got = cpu_experts.dot32("NVFP4G32", gemm.wpk[tile].numpy(), x, gemm.wsc[tile].numpy()).double()
+        w = plain[32 * tile : 32 * (tile + 1)]
+        want, scale = w @ x.double().T, w.abs() @ x.double().abs().T
+        assert float(((got - want).abs() / scale).max()) < 1e-6
+
+
+def test_latent_layer_of_mistral_nvfp4_tiles_matches_fp64():
+    """The latent MoE layer of Mistral's checkpoint of Nano in the CPU store as the GPU keeps it (NVFP4 GEMM tiles
+    with one scale per 32 values, row factors set per expert): the clamped squared ReLU of the FP32 up product
+    (the NVFP4 kernels' rounding), rounded to FP16 once, and the weighted sums per token."""
+    latent, hidden, experts, tokens, k, clamp = 256, 512, 4, 3, 2, 6.0
+    layer = cpu_experts.CpuExpertLayer("NVFP4G32", "NVFP4G32", experts, latent, hidden, clamp,
+                                       mode=cpu_experts.MODE_NVFP4)
+    up, down = {}, {}
+    for e in range(experts):
+        w1, p1, a1 = nvfp4_gemm32(hidden, latent, seed=40 + e, scale=0.05)
+        w2, p2, a2 = nvfp4_gemm32(latent, hidden, seed=50 + e, scale=0.05)
+        layer.load([e], w1.wpk.numpy()[None], w2.wpk.numpy()[None], None, w1.wsc.numpy()[None], w2.wsc.numpy()[None])
+        layer.set_alpha(0, [e], np.full((1, hidden), a1, np.float32))
+        layer.set_alpha(1, [e], np.full((1, latent), a2, np.float32))
+        up[e], down[e] = p1 * a1, p2 * a2
+    gen = torch.Generator().manual_seed(8)
+    x = (torch.randn(tokens, latent, generator=gen) * 2.0).half()
+    ids = torch.stack([torch.randperm(experts, generator=gen)[:k] for _ in range(tokens)]).int()
+    weights = torch.rand(tokens, k, generator=gen)
+    got = layer.run(x, ids, weights).double()
+    want = torch.zeros_like(got)
+    for i in range(tokens):
+        for j in range(k):
+            e = int(ids[i, j])
+            u = up[e] @ x[i].double()
+            h = torch.relu(clamp * torch.tanh(u / clamp)) ** 2
+            want[i] += float(weights[i, j]) * (down[e] @ h.half().double())
+    err = float((got - want).norm() / want.norm())
+    assert err < 1e-4, f"relative error {err:.3e}"
+
+
 @pytest.mark.parametrize("interleaved", [False, True])
 def test_nvfp4_gated_layer_matches_fp64(interleaved):
     """A gated layer of NVFP4 GEMM tiles: the gate and up rows of one stack (Qwen: the gate rows, then the up rows,
@@ -469,7 +528,10 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "q3_k_m") == (
         "computes no layer of this build: every MoE layer has experts of Q4_0, Q4_1, which stay on the GPU path "
         f"(the CPU computes the expert types {', '.join(memory.CPU_EXPERT_TYPES)}); leave out --expert-compute cpu")
-    assert "GGUF build" in cli._cpu_experts_problem(args, 1, nano, tmp_path / "st")
+    assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "st") is None
+    bf16 = SimpleNamespace(cpu_experts=True, title="Qwen", cpu_experts_model=lambda cfg: True,
+                           quant=SimpleNamespace(method=None))
+    assert "GGUF build" in cli._cpu_experts_problem(args, 1, bf16, tmp_path / "st")
     assert cli._cpu_experts_problem(args, 1, nvfp4, tmp_path / "st") is None
     assert cli._cpu_experts_problem(args, 2, nano, tmp_path / "gguf") is None
     assert "--expert-offload" in cli._cpu_experts_problem(argparse.Namespace(expert_offload=0.0), 1, nano,
