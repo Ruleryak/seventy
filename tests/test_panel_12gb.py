@@ -198,3 +198,19 @@ def test_the_plan_marks_a_host_memory_shortage(monkeypatch, tmp_path):
     more = real(Settings(model=cpm, gpus=[0], expert_offload=0.75), inv)
     assert not half["host_short"] and not half["errors"]
     assert more["host_short"] and more["errors"][0].startswith("host memory:")
+
+
+def test_catalog_rows_go_on_after_a_share_that_does_not_fit_in_host_memory():
+    """catalog_rows tries the shares with the drafter, then share 0 and the shares without it, as count_plans does;
+    a share that needs more host memory than is free is skipped, and the tries go on. unsloth's UD-Q3_K_XL build of
+    Mistral 5 Nano on one 32 GB GPU with 32 GiB of free host memory: 75 % of the experts in host memory with the MTP
+    drafter needs more host memory than is free, 50 % without the drafter fits. The official checkpoint on three
+    24 GB GPUs with 16 GiB free: no share fits with the drafter, and without it all experts fit on the GPUs (the row
+    of a plain plan, without the drafter)."""
+    by_key = {e["key"]: e for e in models.RECOMMENDED}
+    row = models.catalog_rows(by_key["nano-ud-q3"], 32 * GIB, 1, 32 * GIB)[0]
+    assert row["state"] == "ram" and row["offload"] == 0.5 and row["drafter"] is None and row["drafter_left_out"]
+    assert planner.NO_DRAFTER_NOTE in row["note"]
+    row = models.catalog_rows(by_key["nano"], 24 * GIB, 3, 16 * GIB)[2]
+    assert row["state"] == "tight" and row["offload"] == 0.0 and row["drafter"] is None and row["drafter_left_out"]
+    assert row["note"] == planner.NO_DRAFTER_NOTE and row["host_parts"]["experts"] == 0

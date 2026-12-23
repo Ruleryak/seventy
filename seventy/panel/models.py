@@ -1176,7 +1176,8 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
     with no network request: the estimate of fit_tokens, with the default drafter of catalog_drafter (each row's
     drafter names it). A count that does not hold a build with routed_size gets the state "ram" with the first share
     of planner.OFFLOAD_TRIES that fits on the GPUs and in host memory, as count_plans gives it (without the drafter
-    when no share fits with it: drafter_left_out); so does a count whose KV cache would be tiny
+    when no share fits with it: drafter_left_out, from share 0, which keeps the state of a plain row; a share that
+    does not fit in host memory is skipped, and the tries go on); so does a count whose KV cache would be tiny
     (planner.TINY_KV_TOKENS) when a share gives at least that many tokens. Each count that runs
     the build has host (bytes) and host_parts: its n-gram tables, its experts in host memory, the engine's buffers in
     host memory (memory.host_memory with the catalog fact host_embed) and the smallest prefix cache in host memory
@@ -1212,26 +1213,36 @@ def catalog_rows(entry: dict, gpu_bytes: int, gpu_count: int, ram_available: int
         plain = row.get("tokens") if row["state"] in ("yes", "tight") else None
         if routed and (row["state"] == "no" or (plain is not None and plain < TINY_KV_TOKENS)):
             drafted = bool(mtp or mtp_layer or drafter)
-            tries = [(share, True) for share in OFFLOAD_TRIES] + [(share, False) for share in OFFLOAD_TRIES
+            tries = [(share, True) for share in OFFLOAD_TRIES] + [(share, False) for share in (0.0,) + OFFLOAD_TRIES
                                                                   if drafted]
+            noted = False
             for share, with_drafter in tries:
+                host = int(routed * expert_host_share(cfg, n, share)) if share else 0
+                if ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
+                    if not noted:
+                        noted = True
+                        row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
+                                       f"{(in_ram + host + buffers) / 2**30:.0f} GiB of host memory, more than is "
+                                       f"free")
+                    continue
                 got = fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf,
                                  mtp if with_drafter else 0, drafter if with_drafter else None,
                                  mtp_layer and with_drafter, facts.get("bank_arrays")).get(n, 0)
-                host = int(routed * expert_host_share(cfg, n, share))
-                if ram_available and in_ram + host + buffers > ram_available - HOST_SPARE:
-                    row["note"] = (f"with {share:.0%} of the experts in host memory, these need "
-                                   f"{(in_ram + host + buffers) / 2**30:.0f} GiB of host memory, more than is free")
-                    break
-                if got >= (1024 if plain is None else TINY_KV_TOKENS):
-                    experts = host
+                if got < (1024 if plain is None else TINY_KV_TOKENS):
+                    continue
+                experts = host
+                if share:
                     row.update(state="ram", tokens=got, offload=share,
                                note=f"with {share:.0%} of the experts in host memory ({host / 2**30:.0f} GiB)" +
                                (f"; without them the KV cache holds {plain:,} tokens" if plain else "") +
                                ("" if with_drafter else f"; {NO_DRAFTER_NOTE}"))
-                    if not with_drafter:
-                        row["drafter_left_out"] = True
-                    break
+                else:
+                    longest = row.get("max_len") or 0
+                    row.update(state="tight" if longest and got < longest else "yes", tokens=got, offload=0.0,
+                               note=NO_DRAFTER_NOTE)
+                if not with_drafter:
+                    row["drafter_left_out"] = True
+                break
         if row["state"] in ("yes", "tight", "ram"):
             row["host_parts"] = {"tables": table, "experts": experts, "buffers": buffers,
                                  "prefix_cache": host_tier_floor(cfg, n, mtp > 0 or mtp_layer)}
