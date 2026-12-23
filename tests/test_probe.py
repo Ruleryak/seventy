@@ -12,8 +12,8 @@ FLASH_NEXT_TP4 = {"tp": 4, "vision": 237581656, "base": 658495984, "mtp": 570987
                  "experts_per_rank": 128, "count": {"linear_attention": 35, "linear_attention+ple": 1,
                  "full_attention": 12}}
 FLASH_NEXT_POOL = 8
-"""The expert cache slots of Flash-Next (memory.expert_pool: families.qwen keeps 8 for its top 10 of 512 experts),
-which the engine had when it measured the numbers of FLASH_NEXT_TP4."""
+"""The expert cache slots of Flash-Next (top 10 of 512 experts) that the engine had when it measured the numbers of
+FLASH_NEXT_TP4 (the default is now QwenFamily.expert_pool)."""
 
 
 def test_probe_weights_match_what_the_engine_measured_for_flash_next():
