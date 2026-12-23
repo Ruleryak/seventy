@@ -625,8 +625,8 @@ session_id return_tokens_as_token_ids return_token_ids return_weight_versions ro
 return_token_offsets return_prompt_text mm_payload return_mm_kwargs cache_salt kv_transfer_params ec_transfer_params
 vllm_xargs repetition_detection stream_interval""".split()
 """vLLM's ChatCompletionRequest fields (vllm/entrypoints/openai/chat_completion/protocol.py, upstream 12-23)."""
-VLLM_COMPLETIONS = """model prompt echo frequency_penalty logit_bias logprobs max_tokens n presence_penalty seed stop stream
-stream_options suffix temperature top_p user use_beam_search top_k min_p repetition_penalty watermarking
+VLLM_COMPLETIONS = """model prompt echo frequency_penalty logit_bias logprobs max_tokens n presence_penalty seed stop
+stream stream_options suffix temperature top_p user use_beam_search top_k min_p repetition_penalty watermarking
 length_penalty stop_token_ids include_stop_str_in_output ignore_eos min_tokens skip_special_tokens
 spaces_between_special_tokens truncate_prompt_tokens truncation_side allowed_token_ids prompt_logprobs
 logprob_token_ids bad_words prompt_embeds add_special_tokens response_format structured_outputs priority request_id
