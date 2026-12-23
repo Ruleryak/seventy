@@ -992,22 +992,99 @@ def host_memory(path: str | Path | None, cfg: ModelConfig, experts: int, max_num
 
 
 def fp8_growth_of(sizes: dict[str, int]) -> int:
-    """fp8_growth from the bytes of each tensor (name: bytes)."""
+    """fp8_growth of the block-scaled FP8 weights that are not routed experts, from the bytes of each tensor (name:
+    bytes): FP16 copies, two bytes a value, without their scales (routed experts: fp8_expert_growth_of)."""
     suffix = "_scale_inv"
-    return sum(sizes.get(name[: -len(suffix)], 0) - b for name, b in sizes.items() if name.endswith(suffix))
+    return sum(sizes.get(name[: -len(suffix)], 0) - b for name, b in sizes.items()
+               if name.endswith(suffix) and not ROUTED_EXPERT.search(name))
 
 
-def mxfp8_stack_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
-    """Bytes that the GPUs hold beyond the files for stacked MXFP8 experts, from (dtype, shape, bytes) of each tensor
-    (name: tuple): an F8_E4M3 tensor of three dimensions with a U8 <name>_scale and no <name>_amax (the MXFP8 expert
-    layers of Inkling 2 Mini). The engine keeps these experts in FP16, at two bytes a value, and not their scales
-    (moe.Inkling2MoE)."""
-    out = 0
+def fp8_experts_stay() -> bool:
+    """Whether the loader keeps FP8 routed experts in FP8 (moe.FP8_EXPERTS: SEVENTY_FP8_EXPERTS is not 0)."""
+    return os.environ.get("SEVENTY_FP8_EXPERTS", "1") != "0"
+
+
+def fp8_expert_scale_bytes(shape: tuple[int, ...], scale_shape: tuple[int, ...], block: bool) -> int | None:
+    """GPU bytes of the scales of one FP8 routed expert module (weight [n, k]) as moe.Fp8Experts keeps them: block
+    FP8 (block: weight_scale_inv [n / bn, k / bk]) one FP32 scale per (32-row tile, 64-k step); FP8 with a scale per
+    row one FP32 factor per row of the 32-row tiles. None when the loader cannot keep the module in FP8 (moe.fp8_experts:
+    k or the k blocks not a multiple of 64, row blocks not a multiple of 32)."""
+    n, k = shape
+    tiles = -(-n // 32)
+    if k % 64:
+        return None
+    if not block:
+        return tiles * 32 * 4
+    bn, bk = -(-n // scale_shape[0]), -(-k // scale_shape[1])
+    if bk % 64 or bn % 32:
+        return None
+    return tiles * (k // 64) * 4
+
+
+def fp8_expert_arrays_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> dict[str, int]:
+    """Bytes that the GPUs hold beyond the files for each FP8 routed expert tensor (name: growth), from (dtype, shape,
+    bytes) of each tensor: with fp8_experts_stay, the values as stored and the scales as moe.Fp8Experts keeps them
+    (fp8_expert_scale_bytes, less the stored scale); else, and for a module that cannot stay FP8, an FP16 copy (two
+    bytes a value) without the scale. The FP8 weights are the E4M3 tensors of two dimensions with a weight_scale_inv
+    (block FP8) or an F32 weight_scale (one per row or tensor)."""
+    stay = fp8_experts_stay()
+    out: dict[str, int] = {}
+    for name, (dtype, shape, nbytes) in meta.items():
+        if dtype != "F8_E4M3" or len(shape) != 2 or not name.endswith(".weight") or not ROUTED_EXPERT.search(name):
+            continue
+        base = name[: -len(".weight")]
+        block = meta.get(f"{base}.weight_scale_inv")
+        row = meta.get(f"{base}.weight_scale")
+        scale_name = f"{base}.weight_scale_inv" if block is not None else f"{base}.weight_scale"
+        scale = block if block is not None else row
+        if scale is None or (block is None and scale[0] != "F32"):
+            continue
+        gpu = fp8_expert_scale_bytes(shape, scale[1], block is not None) if stay else None
+        if gpu is None:
+            out[name] = nbytes
+            out[scale_name] = -scale[2]
+        else:
+            out[scale_name] = gpu - scale[2]
+    return out
+
+
+def fp8_expert_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """fp8_growth of the FP8 routed experts (fp8_expert_arrays_of summed)."""
+    return sum(fp8_expert_arrays_of(meta).values())
+
+
+def mxfp8_stack_arrays_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> dict[str, int]:
+    """Bytes that the GPUs hold beyond the files for each tensor of stacked MXFP8 experts (name: growth), from (dtype,
+    shape, bytes) of each tensor (name: tuple): an F8_E4M3 tensor of three dimensions with a U8 <name>_scale and no
+    <name>_amax (the MXFP8 expert layers of Inkling 2 Mini). The engine keeps these experts in FP16, at two bytes a
+    value, and not their scales (moe.Inkling2MoE)."""
+    out: dict[str, int] = {}
     for name, (dtype, shape, nbytes) in meta.items():
         scale = meta.get(f"{name}_scale")
         if dtype == "F8_E4M3" and len(shape) == 3 and scale and scale[0] == "U8" and f"{name}_amax" not in meta:
-            out += nbytes - scale[2]
+            out[name] = nbytes
+            out[f"{name}_scale"] = -scale[2]
     return out
+
+
+def mxfp8_stack_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """mxfp8_stack_arrays_of summed."""
+    return sum(mxfp8_stack_arrays_of(meta).values())
+
+
+def routed_growth(path: str | Path) -> dict[str, int]:
+    """Bytes that the GPUs hold beyond the files for each routed expert tensor of a safetensors checkpoint (name:
+    growth; fp8_expert_arrays_of and mxfp8_stack_arrays_of): the part of fp8_growth that moves with the experts under
+    --expert-offload. Empty for a GGUF folder."""
+    meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
+    for f in _shard_files(Path(path)):
+        try:
+            st = f.stat()
+            meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes
+                         in _shard_meta(str(f), st.st_size, st.st_mtime_ns)})
+        except (OSError, ValueError, KeyError):
+            continue
+    return {**fp8_expert_arrays_of(meta), **mxfp8_stack_arrays_of(meta)}
 
 
 def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
@@ -1070,15 +1147,13 @@ def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | Non
 
 
 def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
-    """Whether --expert-offload works for a checkpoint: the NVFP4, MXFP4 (Mistral 5 Nano: repacked to NVFP4 on load)
-    or GGUF routed experts of a mixture-of-experts model of a family whose experts can stay in host memory
-    (families.Family.expert_offload; GGUF: with the exact products, not --gguf-int8)."""
+    """Whether --expert-offload works for a checkpoint: a mixture-of-experts model of a family whose experts can stay
+    in host memory (families.Family.expert_offload), with routed experts in any format that the loaders read: NVFP4,
+    MXFP4 (repacked to NVFP4), FP8 (kept FP8), BF16 and FP16, MXFP8 (FP16 on the GPU), and GGUF blocks for the exact
+    products or the int8 products (--gguf-int8), GGUF float types as FP16. path: the checkpoint (not read)."""
     from . import families
-    from .config import is_gguf_folder
 
-    if not cfg.text.is_moe or not families.of(cfg).expert_offload:
-        return False
-    return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
+    return bool(cfg.text.is_moe and families.of(cfg).expert_offload)
 
 
 CPU_EXPERT_FLAGS = ("avx2", "bmi2", "fma", "f16c")
@@ -1242,10 +1317,11 @@ def gguf_stack_bytes(kind: str, dims: tuple[int, ...]) -> int:
 def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> dict[tuple[int, str], int]:
     """{(layer, array): bytes} of the routed experts of the layers whose experts can move to host memory, as the host
     arrays of moe.PrefillStage hold them for all experts: an NVFP4 projection has its 4-bit values (32 of 36 bytes of
-    a GGUF NVFP4 block) and its scales, another GGUF projection its blocks as the GPU keeps them (gguf_stack_bytes)
+    a GGUF NVFP4 block) and its scales, another GGUF projection its blocks as the GPU keeps them (gguf_gpu_stack_bytes)
     and BANK_PLACEHOLDER bytes per expert. The names of a safetensors checkpoint give the arrays (experts.E. of
-    per-expert tensors summed). Not the MTP layer, not the layers of families.Family.gpu_expert_layers. padding: only
-    the bytes that the GPU layout adds to the stored GGUF blocks (gguf_stack_bytes less the stored size)."""
+    per-expert tensors summed), with the bytes that the GPU keeps (routed_growth: FP8 scales as the FP8 kernel reads
+    them, MXFP8 stacks in FP16). Not the MTP layer, not the layers of families.Family.gpu_expert_layers. padding: only
+    the bytes that the GPU layout adds to the stored ones (negative: fewer)."""
     from . import families
     from .config import is_gguf_folder
 
@@ -1262,8 +1338,7 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
 
         tensors = [t for f in model_files(path)[0] for t in header(f).tensors]
         return gguf_bank_arrays(tensors, cfg, kept, padding)
-    if padding:
-        return out
+    growth = routed_growth(path)
     for f in _shard_files(Path(path)):
         try:
             st = f.stat()
@@ -1275,7 +1350,7 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
             if layer is None or name.startswith("mtp.") or ROUTED_EXPERT.search(name) is None:
                 continue
             array = EXPERT_INDEX.sub(r"\1experts.", name[layer.end():])
-            add(int(layer.group(1)), array, nbytes)
+            add(int(layer.group(1)), array, growth.get(name, 0) + (0 if padding else nbytes))
     return out
 
 
@@ -1295,14 +1370,22 @@ def gguf_bank_arrays(tensors, cfg: ModelConfig, kept: frozenset[int] = frozenset
             continue
         layer = int(parts[1])
         if padding:
-            add(layer, parts[2], gguf_stack_bytes(kind, dims) - nbytes if kind != "NVFP4" else 0)
+            add(layer, parts[2], gguf_gpu_stack_bytes(kind, dims) - nbytes if kind != "NVFP4" else 0)
         elif kind == "NVFP4":
             add(layer, parts[2], nbytes * 32 // 36)
             add(layer, parts[2] + ".scales", nbytes - nbytes * 32 // 36)
         else:
-            add(layer, parts[2], gguf_stack_bytes(kind, dims))
+            add(layer, parts[2], gguf_gpu_stack_bytes(kind, dims))
             add(layer, parts[2] + ".placeholder", BANK_PLACEHOLDER * cfg.text.num_experts)
     return out
+
+
+def gguf_gpu_stack_bytes(kind: str, dims: tuple[int, ...]) -> int:
+    """Bytes on the GPU of a GGUF tensor of routed experts (gguf_stack_bytes), with a float type (gguf.FLOAT_TYPES) at
+    two bytes a value: the loaders keep float experts as FP16 values."""
+    from .gguf import FLOAT_TYPES
+
+    return 2 * math.prod(dims) if kind in FLOAT_TYPES else gguf_stack_bytes(kind, dims)
 
 
 def bank_arrays(path: str | Path, cfg: ModelConfig) -> dict[str, dict[str, int]]:
@@ -1469,22 +1552,6 @@ ROUTED_EXPERT = re.compile(r"\.mlp\.experts\.|(^|\.)experts\.\d+\.")
 layers.N.experts.E.* (Mistral's format; not shared_experts)."""
 
 
-def gguf_float_expert_layers(path: str | Path) -> frozenset[int]:
-    """The layers (GGUF block numbers) of a GGUF folder's model files with a routed expert tensor
-    (blk.N.*_exps.weight) of a float type (gguf.FLOAT_TYPES), from the file headers. The loaders keep these experts
-    as FP16 values on the GPUs, also with --expert-offload (moe.MoE, latent_moe.LatentMoE, moe.Inkling2MoE)."""
-    from .gguf import FLOAT_TYPES, header, model_files
-
-    out = set()
-    for f in model_files(path)[0]:
-        for name, _, kind, _ in header(f).tensors:
-            parts = name.split(".")
-            if (len(parts) == 4 and parts[0] == "blk" and parts[1].isdigit() and parts[2].endswith("_exps")
-                    and parts[3] == "weight" and kind in FLOAT_TYPES):
-                out.add(int(parts[1]))
-    return frozenset(out)
-
-
 def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset(),
                         only: frozenset[int] | None = None) -> int:
     """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT) without the MTP layer's (the names that start
@@ -1578,8 +1645,9 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
 
 def fp8_growth(path: str | Path, keep=None) -> int:
     """Bytes that the GPUs hold beyond the files for the formats that the engine keeps in another size: the
-    block-scaled FP8 weights of a checkpoint (the weights with a weight_scale_inv tensor) and its stacked MXFP8 experts
-    (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their scales; the BF16 weights with
+    block-scaled FP8 weights of a checkpoint other than routed experts (the weights with a weight_scale_inv tensor)
+    and its stacked MXFP8 experts (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their
+    scales; FP8 routed experts with their scales as the FP8 kernel reads them (fp8_expert_growth_of); the BF16 weights with
     FP8 scales of Mistral's format, which it keeps in FP8 (qscale_growth_of, negative); and the FP32 row factors of
     NVFP4 and MXFP4 routed experts (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
     meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
@@ -1590,8 +1658,8 @@ def fp8_growth(path: str | Path, keep=None) -> int:
                          in _shard_meta(str(f), st.st_size, st.st_mtime_ns) if keep is None or keep(name)})
         except (OSError, ValueError, KeyError):
             continue
-    return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
-            + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
+    return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + fp8_expert_growth_of(meta)
+            + mxfp8_stack_growth_of(meta) + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
 
 
 def _gguf_values(path: Path) -> int:

@@ -331,7 +331,7 @@ class Family:
     """True when every GPU holds the whole drafter of the model's own drafter file (it does not split over GPUs)."""
     expert_offload: bool = True
     """True when the family's mixture of experts can keep a share of its routed experts in host memory
-    (--expert-offload; memory.can_offload checks the expert format)."""
+    (--expert-offload, memory.can_offload), in every expert format that its loader reads."""
     prefill_banks: bool = True
     """True when the family's model keeps two GPU banks of one layer's offloaded experts for prefill steps
     (moe.link_prefill_stage), which the memory model counts with --expert-offload."""
@@ -348,14 +348,9 @@ class Family:
 
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
-        (memory.routed_expert_bytes leaves them out): by default the layers of a GGUF folder with float experts
-        (memory.gguf_float_expert_layers), else none."""
-        if path is None:
-            return frozenset()
-        from ..config import is_gguf_folder
-        from ..memory import gguf_float_expert_layers
-
-        return gguf_float_expert_layers(path) if is_gguf_folder(path) else frozenset()
+        (memory.routed_expert_bytes leaves them out): none by default, as the loaders move the experts of every
+        format (memory.can_offload)."""
+        return frozenset()
 
     def expert_visits(self, cfg) -> dict[int, int]:
         """The MoE layers that run more than once for each token, with their runs per token: with --expert-offload

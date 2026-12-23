@@ -262,3 +262,60 @@ def test_offloaded_fp8_experts_give_the_bits_of_the_gpu_layer(kind, offload, poo
         for a, b in zip(want, got):
             wa, gb = a(x), b(x)
             assert torch.isfinite(gb).all() and torch.equal(wa, gb), (step, tokens)
+
+
+def _sparse_safetensors(path, tensors: dict[str, tuple[str, tuple[int, ...]]]) -> int:
+    """A safetensors file with the header of tensors (name: (dtype, shape)) and a hole for the data; returns the size."""
+    import json
+    import struct
+
+    width = {"F8_E4M3": 1, "BF16": 2, "F32": 4, "U8": 1}
+    header, offset = {}, 0
+    for name, (dtype, shape) in tensors.items():
+        n = width[dtype]
+        for d in shape:
+            n *= d
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + n]}
+        offset += n
+    raw = json.dumps(header).encode()
+    raw += b" " * (-len(raw) % 8)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<Q", len(raw)) + raw)
+        fh.truncate(8 + len(raw) + offset)
+    return 8 + len(raw) + offset
+
+
+def test_the_memory_model_keeps_fp8_experts_in_fp8(tmp_path, monkeypatch):
+    """The memory model counts FP8 routed experts as the loader keeps them (moe.fp8_experts): the values as stored
+    and the scales per (32-row tile, 64-k step), one FP32 each, instead of FP16 copies; the FP8 weights that are not
+    routed experts still grow to FP16. With SEVENTY_FP8_EXPERTS=0 the experts grow to FP16 as before. The scale
+    bytes are those of the kernel's arrays."""
+    from seventy import memory
+
+    p = "model.language_model.layers.0.mlp"
+    tensors = {f"{p}.shared_expert.up_proj.weight": ("F8_E4M3", (512, 2048)),
+               f"{p}.shared_expert.up_proj.weight_scale_inv": ("F32", (4, 16))}
+    for e in range(4):
+        for name, shape, scale in (("gate_proj", (512, 2048), (4, 16)), ("up_proj", (512, 2048), (4, 16)),
+                                   ("down_proj", (2048, 512), (16, 4))):
+            tensors[f"{p}.experts.{e}.{name}.weight"] = ("F8_E4M3", shape)
+            tensors[f"{p}.experts.{e}.{name}.weight_scale_inv"] = ("F32", scale)
+    size = _sparse_safetensors(tmp_path / "model.safetensors", tensors)
+    gpu_scales = 4 * (2 * 16 * 32 + 64 * 8) * 4
+    file_scales = 4 * 3 * 64 * 4
+    shared_growth = 512 * 2048 - 4 * 16 * 4
+    monkeypatch.delenv("SEVENTY_FP8_EXPERTS", raising=False)
+    assert memory.checkpoint_bytes(tmp_path) == size + shared_growth + gpu_scales - file_scales
+    growth = memory.routed_growth(tmp_path)
+    assert sum(growth.values()) == gpu_scales - file_scales
+    assert all(name.endswith("weight_scale_inv") for name in growth)
+    assert memory.fp8_expert_scale_bytes((512, 2048), (4, 16), True) == 16 * 32 * 4
+    assert memory.fp8_expert_scale_bytes((512, 2048), (32, 16), True) is None
+    assert memory.fp8_expert_scale_bytes((512, 2048), (1,), False) == 512 * 4
+    monkeypatch.setenv("SEVENTY_FP8_EXPERTS", "0")
+    values = 4 * 3 * 512 * 2048
+    assert memory.checkpoint_bytes(tmp_path) == size + shared_growth + values - file_scales
+    monkeypatch.delenv("SEVENTY_FP8_EXPERTS")
+    ckpt = _Fp8Checkpoint(["layers.0.mlp"], 1)
+    f8 = moe.fp8_experts(ckpt, [[f"layers.0.mlp.experts.{e}.down_proj"] for e in range(EXPERTS)], "cpu")
+    assert f8.scales[0].numel() * 4 == memory.fp8_expert_scale_bytes((HIDDEN, WIDTH), (4, 2), True)

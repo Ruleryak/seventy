@@ -162,10 +162,10 @@ TIPS.cpuexperts = ["CPU computes the host experts",
 TIP_MAKERS.offload = () => {
   const m = curModel(), d = (m && m.details) || {};
   if (!d.offload) return ["Experts in host memory", d.moe
-    ? "This model's experts cannot stay in host memory yet (only NVFP4, MXFP4 and GGUF experts can), so this option does nothing."
+    ? "This model's experts cannot stay in host memory, so this option does nothing."
     : "Only mixture-of-experts models have experts. This model is dense, so this option does nothing."];
   return ["Experts in host memory",
-    "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones, by the model's expert profile. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it.",
+    "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones, by the model's expert profile. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it. It works for experts in every format: NVFP4, MXFP4, FP8, BF16, FP16 and GGUF (also with GGUF products with 8-bit activations); the answers are the same as with all experts on the GPU.",
     "When a token needs an expert that is in RAM, the GPU copies it first, so decoding gets slower as the share grows (Flash-Next on 4 GPUs with MTP: about 131 tok/s at 0 %, 120 at 10 %, 95 at 25 %). Use the smallest share that fits."];
 };
 
@@ -185,7 +185,6 @@ function cpuExpertsBlock(s, d) {
 /* Why GGUF products with 8-bit activations do not apply to settings s of the model with details d, or null. */
 function int8Block(s, d) {
   if (d.weights !== "gguf") return "Only GGUF models have this option.";
-  if (s.expert_offload > 0 && d.offload) return "Off with experts in host memory: they use the exact GGUF products.";
   return null;
 }
 /* Why Draft tokens per step does not apply to settings s of the model with details d, or null. */
@@ -425,7 +424,7 @@ const FIELDS = [
   { id: "gguf_int8", g: "model", label: "GGUF products with 8-bit activations", tip: "int8", render(s, d, set) {
     const why = int8Block(s, d);
     return [switchEl({ "aria-labelledby": "lbl-gguf_int8", "data-key": "gguf_int8", disabled: why ? true : null }, s.gguf_int8 && !why, (v) => set("gguf_int8", v)),
-      why || "Faster on some shapes; answers are not exact.", { na: !!why, alts: [int8Block({ ...s, expert_offload: 0.5 }, d), "Faster on some shapes; answers are not exact."] }];
+      why || "Faster on some shapes; answers are not exact.", { na: !!why, alts: ["Only GGUF models have this option.", "Faster on some shapes; answers are not exact."] }];
   } },
   { id: "ngram_table", g: "model", label: "N-gram table", tip: "ngram", render(s, d, set) {
     const has = (d.streams || 1) > 1;

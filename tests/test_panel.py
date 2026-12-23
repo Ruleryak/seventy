@@ -1320,7 +1320,7 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
     assert got[0] is None and "MTP layer as drafter" in got[1] and "no MTP layer" in got[2]
     assert got[3] is None and "Mistral 5 Nano" in got[4] and "Qwen GGUF" in got[4]
     assert "drafter" in got[5] and "GGUF mixture-of-experts" in got[6]
-    assert got[7] is None and "host memory" in got[8] and "Only GGUF" in got[9]
+    assert got[7] is None and got[8] is None and "Only GGUF" in got[9]
     assert all(re.fullmatch(r"sk-[A-Za-z0-9_-]{32}", k) for k in got[10:]) and got[10] != got[11]
     body = re.search(r"function body\(\) \{.*?\n\}", js, re.S).group(0)
     for line in ('if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;',

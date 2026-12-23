@@ -14,7 +14,7 @@ import torch
 from seventy.model import moe
 from seventy.parallel import Parallel
 
-pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")]
+gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 
 HIDDEN, WIDTH, SHARED, EXPERTS, TOP_K = 256, 128, 128, 16, 4
 CFG = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, shared_expert_intermediate_size=SHARED,
@@ -93,6 +93,8 @@ def _run(layers: list, x: torch.Tensor) -> list[torch.Tensor]:
     return [m(x) for m in layers]
 
 
+@gpu
+@pytest.mark.gpu
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("offload,pool", [(0.25, 4), (0.5, 2), (0.9, 0), (0.5, 0)])
 @pytest.mark.parametrize("rank,size", [(0, 1), (1, 3)])
@@ -113,6 +115,8 @@ def test_offloaded_16_bit_experts_give_the_bits_of_the_gpu_layer(fused, offload,
             assert torch.isfinite(b).all() and torch.equal(a, b), (step, tokens)
 
 
+@gpu
+@pytest.mark.gpu
 def test_a_layer_without_offload_keeps_its_stacks(monkeypatch):
     """No offload: the stacks stay as they were (FP16 [experts, n, k] on the GPU), without a cache."""
     layer = _layers(_Checkpoint(PREFIXES, 3, True), Parallel(), 0.0, 8, monkeypatch)[0]
@@ -120,6 +124,8 @@ def test_a_layer_without_offload_keeps_its_stacks(monkeypatch):
     assert layer.gate_up.weight.shape == (EXPERTS, 2 * WIDTH, HIDDEN) and layer.offloadable
 
 
+@gpu
+@pytest.mark.gpu
 def test_the_mtp_layer_keeps_its_experts_on_the_gpu(monkeypatch):
     ckpt = _Checkpoint(["mtp.layers.0.mlp"], 5, True)
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
@@ -127,6 +133,8 @@ def test_the_mtp_layer_keeps_its_experts_on_the_gpu(monkeypatch):
     assert layer.gate_up.weight is not None and layer.gate_up.bank is None
 
 
+@gpu
+@pytest.mark.gpu
 def test_the_slots_hold_the_most_used_experts_first(monkeypatch):
     """With a profile, the most used experts stay in the bank and the next ones fill the slots first."""
     ckpt = _Checkpoint(PREFIXES, 9, False)
@@ -138,3 +146,23 @@ def test_the_slots_hold_the_most_used_experts_first(monkeypatch):
     for e in range(EXPERTS):
         want = ckpt.t[f"{PREFIXES[0]}.experts.{e}.down_proj.weight"].half().cuda()
         assert torch.equal(layer.down.bank_weight(e), want)
+
+
+@pytest.mark.parametrize("gguf_int8", [False, True])
+def test_bf16_moe_checkpoints_and_int8_gguf_products_take_expert_offload(moe_model_path, gguf_int8):
+    """A BF16 MoE checkpoint can keep experts in host memory (memory.can_offload), and the plan takes a share of them
+    with or without the 8-bit GGUF products (the int8 kernels read experts through the pointer tables too): the
+    35B-A3B in BF16 (67 GB) fits one 32 GB GPU with 90 % of its experts in host memory, not with 50 %."""
+    from seventy import memory
+    from seventy.config import load_config
+    from seventy.panel import planner
+    from seventy.panel.supervisor import Settings
+
+    from test_panel import fake_inventory
+
+    cfg = load_config(moe_model_path)
+    assert cfg.quant.method in ("bf16", "fp16") and memory.can_offload(cfg, moe_model_path)
+    plans = {share: planner.plan(Settings(model=str(moe_model_path), gpus=[0], expert_offload=share,
+                                          gguf_int8=gguf_int8), fake_inventory()) for share in (0.5, 0.9)}
+    assert plans[0.9]["errors"] == [] and plans[0.9]["kv_tokens"] > 0
+    assert [e for e in plans[0.5]["errors"] if "does not fit on 1 GPU" in e and "larger share" in e]
