@@ -121,6 +121,8 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key += ["loop", s.loop_passes]
     if s.dense_q8:
         key.append("dense q8")
+    if s.expert_rebalance and len(s.gpus) > 1:
+        key += ["rebalance", s.expert_rebalance]
     return json.dumps(key)
 
 
@@ -413,6 +415,18 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                       "host memory to 0")
     if not 0 <= offload <= 1:
         errors.append("Experts in host memory is a share from 0 to 100 %")
+    if s.expert_prefetch and not 0 <= s.expert_prefetch <= 8:
+        errors.append("Expert prefetch copies 1 to 8 experts per layer")
+    elif s.expert_prefetch and offload and not memory.can_prefetch(cfg, s.model):
+        errors.append("only the Qwen mixture-of-experts models prefetch experts; turn off Expert prefetch")
+    elif s.expert_prefetch and offload and s.expert_disk:
+        errors.append("Expert prefetch copies experts from host memory, and Experts on disk reads them in each step; "
+                      "turn off one of them")
+    if s.expert_rebalance and not 0 <= s.expert_rebalance <= 8:
+        errors.append("Expert rebalancing keeps 1 to 8 copies per GPU and layer")
+    elif s.expert_rebalance and tp > 1 and not memory.can_rebalance(cfg, s.model):
+        errors.append("only the Qwen mixture-of-experts models with NVFP4 experts rebalance; turn off Expert "
+                      "rebalancing")
     if s.expert_compute not in ("gpu", "cpu"):
         errors.append("the experts in host memory are computed by the GPU or by the CPU (gpu or cpu)")
     elif s.expert_compute == "cpu" and offload:
@@ -469,6 +483,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             fam = families.of(cfg)
             weights += memory.vision_fp32_growth(s.model, fam.vision_prefixes, tp, fam.vision_whole) // tp
         weights += memory.loop_adapter_bytes(cfg)
+        if s.expert_rebalance and tp > 1 and memory.can_rebalance(cfg, s.model):
+            weights += memory.replica_bytes(cfg, tp, s.expert_rebalance)
         guess = overhead_guess(cfg, tp, s.draft_model, max_len)
         overhead = guess.most + held
         graphs = None

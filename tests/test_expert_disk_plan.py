@@ -110,3 +110,33 @@ def test_the_panel_plans_and_starts_the_disk_tier(minicpm5_q4km):
     s = Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.75)
     assert s.command()[-2:] == ["--expert-disk", "0.75"]
     assert "--expert-disk" not in Settings(model=str(folder), gpus=[0], expert_disk=0.75).command()
+
+
+def test_expert_prefetch_and_the_disk_tier_exclude_each_other(capsys, monkeypatch):
+    """The decode prefetch copies experts from the host banks ahead of their step; a disk layer's host banks are the
+    staging bank, which the tier fills only for the step that needs them. The command line refuses the two options
+    together, and moe.link_prefetch links no disk layer."""
+    import torch
+
+    from seventy import __main__ as cli
+    from seventy.model import moe
+
+    args = ["engine", "--model", "/path/to/model", "--expert-offload", "0.5", "--expert-disk", "0.5",
+            "--expert-prefetch", "2"]
+    assert cli.main(args) == 1
+    assert "--expert-prefetch copies experts from host memory" in capsys.readouterr().err
+
+    def layer(disk):
+        m = moe.MoE.__new__(moe.MoE)
+        m.cache = type("Cache", (), {"stage": 2})()
+        m.gates = type("Gates", (), {"n": 8})()
+        m.device = torch.device("cuda")
+        m.disk_layer = disk
+        return m
+
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "Event", lambda *a, **k: None)
+    before = [layer(None) for _ in range(moe.PREFETCH_AHEAD)]
+    plain, on_disk = layer(None), layer(object())
+    assert moe.link_prefetch(before + [plain]) == 1 and before[0].prefetch_next is plain
+    assert moe.link_prefetch(before + [on_disk]) == 0

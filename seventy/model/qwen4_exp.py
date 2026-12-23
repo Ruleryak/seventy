@@ -40,7 +40,7 @@ from ..upload import to_device
 from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from ..split import balanced, head_split, kv_groups
 from .loop import loop_cd
-from .moe import MoE, link_prefill_stage
+from .moe import MoE, join_prefetch, link_prefetch, link_prefill_stage
 from .qwen3_5 import (FINAL, GDN_COMMIT_LAYERS, AttentionLayer, GatedDeltaNetLayer, Qwen35TextModel,
                       gguf_head, load_embedding)
 
@@ -862,6 +862,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         count = t.num_layers if layers is None else layers
         self.layers = [ExpLayer(t, ckpt, i, par, dtype, device, keep_dense, eos) for i in range(count)]
         self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers])
+        link_prefetch([layer.mlp for layer in self.layers])
         half = t.rotary_dim // 2
         inv_freq, self.rope_scale = frequencies(t)
         self.inv_freq = inv_freq.to(device)
@@ -969,6 +970,8 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             self._tap_layers = ()
         else:
             h = self._looped(h, run, capture, captured)
+        if h.is_cuda:
+            join_prefetch(h.device)
         if ple_stash:
             stash["ple"] = ple_stash
         if STREAMS in capture:

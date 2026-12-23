@@ -194,6 +194,23 @@ def cmd_engine(args: argparse.Namespace) -> int:
     os.environ["SEVENTY_NGRAM_TABLE"] = args.ngram_table
     if args.mtp_experts != "model":
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
+    if args.expert_prefetch:
+        if not 1 <= args.expert_prefetch <= 8 or not args.expert_offload:
+            print("seventy: --expert-prefetch takes 1 to 8 experts per layer and needs --expert-offload (it copies "
+                  "experts from host memory)", file=sys.stderr)
+            return 1
+        if args.expert_disk:
+            print("seventy: --expert-prefetch copies experts from host memory ahead of their step, and --expert-disk "
+                  "reads them from the model files in the step that needs them; leave out one of them",
+                  file=sys.stderr)
+            return 1
+        os.environ["SEVENTY_EXPERT_PREFETCH"] = str(args.expert_prefetch)
+    if args.expert_rebalance:
+        if args.expert_rebalance < 0:
+            print("seventy: --expert-rebalance takes a number of experts per GPU and layer (1 or more)",
+                  file=sys.stderr)
+            return 1
+        os.environ["SEVENTY_EXPERT_REBALANCE"] = str(args.expert_rebalance)
     from . import memory
     from .api.server import ServerConfig, SettingsError, run
     from .config import (ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems,
@@ -246,6 +263,18 @@ def cmd_engine(args: argparse.Namespace) -> int:
         reasons = [f"{model}: {e}"]
     if reasons:
         print("seventy cannot serve this model:\n" + "\n".join(f"  - {r}" for r in reasons))
+        return 1
+    if args.expert_rebalance and tp < 2:
+        print("seventy: --expert-rebalance moves expert products between GPUs: give several GPUs (--gpus)",
+              file=sys.stderr)
+        return 1
+    if args.expert_rebalance and not memory.can_rebalance(cfg, model):
+        print("seventy: --expert-rebalance needs a mixture-of-experts model of the Qwen family with NVFP4 experts",
+              file=sys.stderr)
+        return 1
+    if args.expert_prefetch and not memory.can_prefetch(cfg, model):
+        print("seventy: --expert-prefetch needs a mixture-of-experts model of the Qwen family whose experts can stay "
+              "in host memory (NVFP4 or GGUF experts)", file=sys.stderr)
         return 1
     if args.expert_compute == "cpu":
         problem = _cpu_experts_problem(args, tp, cfg, model)
@@ -456,6 +485,16 @@ def main(argv: list[str] | None = None) -> int:
                           "more GPUs, a CPU with "
                           f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
                           f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
+    eng.add_argument("--expert-prefetch", type=int, default=0, metavar="N",
+                     help="with --expert-offload: before each decode step of up to 16 rows, copy the N (1 to 8) host "
+                          "experts per MoE layer that the router of the layer two MoE layers before predicts into "
+                          "GPU slots on a side stream; a step uses a copy only when it is complete (the slots come "
+                          "from the expert cache; replies are the same bits as without; off by default)")
+    eng.add_argument("--expert-rebalance", type=int, default=0, metavar="N",
+                     help="several GPUs: each GPU keeps copies of the gate and up weights of N experts of every other "
+                          "GPU per MoE layer (the most used of the expert profile) and takes over gate and up "
+                          "products of the busiest GPU in prompt steps of 2,048 tokens or more (NVFP4 experts; "
+                          "replies are the same bits as without; off by default)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "

@@ -1290,6 +1290,36 @@ def expert_disk_split(path: str | Path, cfg: ModelConfig, tp: int, offload: floa
     return cached + staging + reads, staging, host - cached
 
 
+def can_prefetch(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether --expert-prefetch works for a checkpoint: experts that can stay in host memory (can_offload) in MoE
+    layers of a family with the decode prefetch (families.Family.expert_prefetch)."""
+    from . import families
+
+    return can_offload(cfg, path) and families.of(cfg).expert_prefetch
+
+
+def can_rebalance(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether --expert-rebalance works for a checkpoint: NVFP4 routed experts (not GGUF) of a mixture-of-experts
+    model of a family with rebalanced prompt steps (families.Family.expert_rebalance)."""
+    from . import families
+    from .config import is_gguf_folder
+
+    return (cfg.text.is_moe and families.of(cfg).expert_rebalance and not is_gguf_folder(path)
+            and cfg.quant.method in ("nvfp4", "modelopt"))
+
+
+def replica_bytes(cfg: ModelConfig, tp: int, per_gpu: int) -> int:
+    """GPU bytes per GPU of the gate and up copies of --expert-rebalance per_gpu: per_gpu experts of each other GPU in
+    every layer, repacked NVFP4 (one byte per two values, one E4M3 scale per 16 values, one FP32 alpha per row of
+    the 32-row padded tiles)."""
+    t = cfg.text
+    if tp < 2 or not per_gpu or not t.is_moe:
+        return 0
+    rows, k = 2 * t.moe_intermediate_size, t.hidden_size
+    expert = rows * k // 2 + rows * k // 16 + 4 * (-(-rows // 32) * 32)
+    return per_gpu * (tp - 1) * expert * t.num_layers
+
+
 CPU_EXPERT_FLAGS = ("avx2", "bmi2", "fma", "f16c")
 """The x86 features that the CPU expert kernels need (--expert-compute cpu: libseventy_cpu_avx2.so)."""
 

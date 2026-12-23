@@ -910,6 +910,20 @@ def test_settings_command_has_every_engine_option():
     assert json.loads(plain[plain.index("--default-chat-template-kwargs") + 1]) == {"preserve_thinking": True}
 
 
+def test_settings_command_has_prefetch_and_rebalancing_only_where_they_run():
+    """Expert prefetch reaches the engine command only with experts in host memory, expert rebalancing only with
+    several GPUs; the planner's measured-start key keeps rebalanced starts apart (their copies take GPU memory)."""
+    from seventy.panel.planner import profile_key
+
+    on = Settings(model="/m", gpus=[0, 1], expert_offload=0.5, expert_prefetch=2, expert_rebalance=3).command()
+    pairs = {on[i]: on[i + 1] for i in range(len(on) - 1) if on[i].startswith("--")}
+    assert pairs["--expert-prefetch"] == "2" and pairs["--expert-rebalance"] == "3"
+    off = Settings(model="/m", gpus=[0], expert_offload=0.0, expert_prefetch=2, expert_rebalance=3).command()
+    assert "--expert-prefetch" not in off and "--expert-rebalance" not in off
+    keys = {profile_key(Settings(model="/m", gpus=[0, 1], expert_rebalance=r), 2**35) for r in (0, 2, 3)}
+    assert len(keys) == 3
+
+
 def test_settings_command_has_the_sampling_settings():
     """The sampling fields of the Start page reach the engine command under the OpenAI and vLLM field names, the
     values that change nothing included (the panel starts the engine with the values that it shows)."""

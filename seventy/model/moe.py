@@ -102,6 +102,30 @@ EXPERT_DISK = 0.0
 model files and are read as the router picks them (expert_disk). 0: every offloaded expert in pinned host memory."""
 DISK_TIERS: dict = {}
 """The expert disk tier (expert_disk.ExpertDisk) of each device, made by the first layer that uses it."""
+EXPERT_PREFETCH = max(0, min(8, int(os.environ.get("SEVENTY_EXPERT_PREFETCH", "0"))))
+"""Decode prefetch of offloaded experts (link_prefetch): the experts per MoE layer, rank and step that are copied
+into stage slots of the layer's expert cache ahead of its step (taken from its EXPERT_POOL slots); 0 turns it off
+(SEVENTY_EXPERT_PREFETCH)."""
+PREFETCH_AHEAD = max(1, int(os.environ.get("SEVENTY_EXPERT_PREFETCH_AHEAD", "2")))
+"""The prefetch of a MoE layer starts this many MoE layers before it (SEVENTY_EXPERT_PREFETCH_AHEAD)."""
+PREFETCH_TOP = max(1, int(os.environ.get("SEVENTY_EXPERT_PREFETCH_TOP", "16")))
+"""The prefetch copies only experts in the top PREFETCH_TOP of a row's predicted logits
+(SEVENTY_EXPERT_PREFETCH_TOP)."""
+PREFETCH_WAIT = os.environ.get("SEVENTY_EXPERT_PREFETCH_WAIT", "0") == "1"
+"""The step of a layer waits until its prefetch is complete (SEVENTY_EXPERT_PREFETCH_WAIT=1). Default: it takes only
+the copies that are complete when its plan runs, and the forward pass waits for the prefetch at its end."""
+PREFETCH_ROWS = 16
+"""Decode steps of up to this many rows prefetch."""
+PREFETCH_STREAM = 7
+"""The side stream index (layers.side_stream) of the prefetch."""
+STAGE_STAMP = -1
+"""The stamp of a stage slot (0xffffffff as uint32 in csrc/moe.cu, kStageStamp)."""
+EXPERT_REBALANCE = max(0, int(os.environ.get("SEVENTY_EXPERT_REBALANCE", "0")))
+"""Expert rebalancing of prompt steps on several GPUs (seventy/model/rebalance.py): each GPU keeps gate_up copies of
+this many experts of every other GPU per MoE layer (the most used of the expert profile); 0 turns it off
+(SEVENTY_EXPERT_REBALANCE)."""
+REBALANCE_ROWS = max(1, int(os.environ.get("SEVENTY_EXPERT_REBALANCE_ROWS", "2048")))
+"""Prompt steps of at least this many tokens rebalance (SEVENTY_EXPERT_REBALANCE_ROWS)."""
 
 
 def disk_tier(device, rank: int = 0) -> "expert_disk.ExpertDisk":
@@ -498,16 +522,20 @@ class ExpertCache:
     an offloaded expert that a step uses takes the least recently used slot that the step does not use, is copied
     there from host memory once, and is read from the slot until another expert takes it. The pointer tables of the
     stacks always point to the copy the products read. warm: offloaded experts to put in the slots first (in order).
-    Prefill steps read the experts that are not in a slot from host memory."""
+    Prefill steps read the experts that are not in a slot from host memory. stage: slots of the pool kept for the
+    decode prefetch (link_prefetch; at most 8, at least one slot stays a cache slot): the prefetch copies experts into
+    them ahead of a step, and the step takes a copy that is complete and that it uses (csrc/moe.cu,
+    ExpertCacheDev)."""
 
-    def __init__(self, gate_up: ExpertStack, down: ExpertStack, warm: list[int], count: bool = False):
+    def __init__(self, gate_up: ExpertStack, down: ExpertStack, warm: list[int], count: bool = False, stage: int = 0):
         from ..ops.kernels import expert_cache_struct
 
         dev = cache_banks(gate_up)[0].device
         experts, pool, base = gate_up.gemm_experts, gate_up.pool, gate_up.on_gpu
+        stage = max(0, min(stage, 8, pool - 1))
         slot_of = [-2 if e in gate_up.bank_index else -1 for e in range(experts)]
         owner = [-1] * pool
-        for s, e in enumerate(warm[:pool]):
+        for s, e in enumerate(warm[: pool - stage]):
             owner[s], slot_of[e] = e, s
             for stack in (gate_up, down):
                 i = stack.host_index[e]
@@ -516,10 +544,13 @@ class ExpertCache:
                 wsc[base + s].copy_(stack.host[1][i])
                 stack.gemm_ptrs[0][e] = wpk[base + s].data_ptr()
                 stack.gemm_ptrs[1][e] = wsc[base + s].data_ptr()
-        self.pool = pool
+        self.pool, self.stage = pool, stage
         self.slot_of = torch.tensor(slot_of, dtype=torch.int32, device=dev)
         self.owner = torch.tensor(owner or [-1], dtype=torch.int32, device=dev)
         self.stamp = torch.zeros(max(pool, 1), dtype=torch.int32, device=dev)
+        self.stamp[pool - stage : pool] = STAGE_STAMP
+        self.stage_slot = torch.arange(pool - stage, pool, dtype=torch.int32, device=dev)
+        self.mailbox = torch.zeros(5 + stage, dtype=torch.int32, device=dev)
         self.clock = torch.zeros(1, dtype=torch.int32, device=dev)
         self.host_index = torch.tensor([gate_up.host_index.get(e, -1) for e in range(experts)], dtype=torch.int32,
                                        device=dev)
@@ -529,7 +560,7 @@ class ExpertCache:
         self.dev = expert_cache_struct(
             self.slot_of, self.owner, self.stamp, self.clock, self.host_index, self.uses,
             [s.gemm_ptrs[a] if pool else None for s, a in arrays], [s.host[a] if pool else None for s, a in arrays],
-            [b[base:] for b in banks], pool)
+            [b[base:] for b in banks], pool, self.stage_slot, self.mailbox)
 
     @classmethod
     def counting(cls, experts: int, device) -> "ExpertCache":
@@ -550,8 +581,13 @@ class ExpertCache:
         return c
 
     def residents(self) -> list[int]:
-        """The offloaded experts now in a slot (slot order; -1: empty slot)."""
+        """The offloaded experts now in a slot (slot order; -1: empty slot or stage slot)."""
         return self.owner.tolist()[: self.pool]
+
+    def prefetch_counts(self) -> tuple[int, int]:
+        """(copies the decode prefetch made into the stage slots, copies that steps adopted) so far."""
+        mail = self.mailbox.tolist()
+        return mail[4], mail[3]
 
     def count_prefill(self, ids: torch.Tensor, e0: int) -> None:
         """Add the local (token, expert) pairs of a prefill step (ids: global expert ids) to uses."""
@@ -685,6 +721,41 @@ def link_prefill_stage(mlps: list, visits: list[int] | None = None) -> PrefillSt
     return PrefillStage(staged, order)
 
 
+def link_prefetch(mlps: list) -> int:
+    """Link each MoE layer of mlps (in forward order) to the MoE layer PREFETCH_AHEAD MoE layers later for the decode
+    prefetch (MoE._prefetch) where that layer has an expert cache with stage slots and FP16 gates, and no expert disk
+    tier (its host banks are the staging bank, filled only for the step that needs them). Returns the number of
+    linked layers."""
+    moes = [m for m in mlps if isinstance(m, MoE)]
+    linked = 0
+    for a, b in zip(moes, moes[PREFETCH_AHEAD:]):
+        cache = b.cache
+        if (cache is None or not cache.stage or b.gates is None or not b.device.type == "cuda"
+                or b.disk_layer is not None):
+            continue
+        a.prefetch_next = b
+        b.pf_logits = torch.empty(PREFETCH_ROWS, b.gates.n, dtype=torch.float32, device=b.device)
+        b.pf_event = torch.cuda.Event()
+        linked += 1
+    return linked
+
+
+_PREFETCHING: dict = {}
+"""Device index -> the MoE layers whose prefetch started since the last join_prefetch (MoE.pf_open)."""
+
+
+def join_prefetch(device) -> None:
+    """Make the current stream of device wait for the prefetch copies started since the last join (the end of a
+    forward pass: each request is then complete before the next forward pass requests again, and a CUDA graph joins
+    its side stream)."""
+    index = torch.device(device).index
+    layers = _PREFETCHING.pop(index, None)
+    if layers is not None:
+        for m in layers:
+            m.pf_open = False
+        torch.cuda.current_stream(device).wait_stream(side_stream(device, PREFETCH_STREAM))
+
+
 SIDE_STREAM = os.environ.get("SEVENTY_SIDE_STREAM", "1") == "1"
 """Decode steps run each MoE layer's shared expert on a side stream beside the routed experts (SEVENTY_SIDE_STREAM)."""
 
@@ -742,6 +813,10 @@ class MoE:
     disk_pending = None
     disk_next = None
     _disk_ahead = None
+    prefetch_next = None
+    pf_pending = False
+    pf_open = False
+    rebalance = None
     SHARED = "shared_expert"
     """The name of the shared expert's module under the MLP."""
 
@@ -805,7 +880,7 @@ class MoE:
                     self._nvfp4_to_cpu(prefer)
                 if pool or EXPERT_COUNT:
                     self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
-                                             count=EXPERT_COUNT)
+                                             count=EXPERT_COUNT, stage=EXPERT_PREFETCH)
             else:
                 for stack in (self.gate_up, self.down):
                     stack.to_gemm()
@@ -814,11 +889,41 @@ class MoE:
             torch.cuda.empty_cache()
         if self.cache is None and EXPERT_COUNT and self.device.type == "cuda" and not p.startswith("mtp."):
             self.cache = ExpertCache.counting(self.e1 - self.e0, self.device)
+        if (EXPERT_REBALANCE and par.size > 1 and self.gguf is None and self.gate_up.gemm is not None
+                and not p.startswith("mtp.") and ckpt.is_nvfp4(f"{ep}.{self.e0}.gate_proj")):
+            self._load_replicas(ckpt, ep, device)
         self.width = cfg.moe_intermediate_size
         self.gates = None
         self.gate_scale = 1.0
         if self.device.type == "cuda" and dtype == torch.float16:
             self.use_fp16_gates()
+
+    def _load_replicas(self, ckpt: Checkpoint, ep: str, device) -> None:
+        """The gate_up copies of other GPUs' experts for rebalancing (seventy/model/rebalance.py): EXPERT_REBALANCE
+        experts of each other GPU, the first of this layer's EXPERT_PROFILE ranking, read from the checkpoint and
+        packed as the home GPU packs them (the same bytes)."""
+        def stack_of(mine: list[int]) -> ExpertStack:
+            return _stack_nvfp4(len(mine), lambda j: [ckpt.nvfp4_part(f"{ep}.{mine[j]}.{m}_proj")
+                                                      for m in ("gate", "up")], device)
+
+        self.set_replicas(stack_of, EXPERT_REBALANCE, (EXPERT_PROFILE or {}).get(self.prefix))
+
+    def set_replicas(self, stack_of, per_rank: int, ranking: list[int] | None) -> None:
+        """Rebalancing state with gate_up copies of per_rank experts of each other GPU (rebalance.choose_replicas
+        by ranking): stack_of(experts) gives their NVFP4 ExpertStack (gate and up rows, global expert ids), which is
+        repacked as their home GPUs repack them."""
+        from types import SimpleNamespace
+
+        from .rebalance import choose_replicas
+
+        n, size = self.cfg.num_experts, self.par.size
+        spans = [balanced(n, size, r) for r in range(size)]
+        everyone = [choose_replicas(spans, r, per_rank, ranking) for r in range(size)]
+        mine = everyone[self.par.rank]
+        stack = stack_of(mine)
+        stack.to_gemm(scale_group=self.gate_up.scale_group)
+        self.rebalance = SimpleNamespace(spans=spans, replicas=everyone, index={e: j for j, e in enumerate(mine)},
+                                         stack=stack, moves=0, steps=0)
 
     @property
     def offloadable(self) -> bool:
@@ -1040,7 +1145,47 @@ class MoE:
             return
         if pool or EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep],
-                                     count=EXPERT_COUNT)
+                                     count=EXPERT_COUNT, stage=EXPERT_PREFETCH)
+
+    def _prefetched(self) -> None:
+        """Before this layer's plan: the request of its prefetch is consumed (one per step); with PREFETCH_WAIT the
+        current stream waits until the copies are complete."""
+        if self.pf_pending:
+            self.pf_pending = False
+            if PREFETCH_WAIT:
+                torch.cuda.current_stream(self.device).wait_event(self.pf_event)
+
+    def _prefetch(self, x: torch.Tensor) -> None:
+        """After this layer's plan in a decode step: start the prefetch of the linked layer's experts (link_prefetch):
+        its router on this layer's input x on the current stream (Eliseev and Mazur, "Fast Inference of
+        Mixture-of-Experts Language Models with Offloading", 2023), its request, then kernels.expert_prefetch on the
+        side stream while the layers in between compute. A layer that runs several times in one forward pass (the
+        core layers of a looped model) requests again only after its previous prefetch is complete: the current
+        stream waits for it first. A prefetch kernel therefore never runs beside the next request of its layer (it
+        publishes its copies under the request it was started for), beside the plan that adopts them, or beside the
+        router product that writes its logits."""
+        nxt = self.prefetch_next
+        t = x.shape[0]
+        if nxt is None or t > PREFETCH_ROWS or nxt.pf_pending:
+            return
+        from ..ops import kernels
+
+        cur = torch.cuda.current_stream(x.device)
+        if nxt.pf_open:
+            cur.wait_event(nxt.pf_event)
+        logits = nxt.pf_logits[:t]
+        kernels.dense_gemm(x, nxt.gates, out=logits)
+        kernels.expert_prefetch_request(nxt.cache)
+        side = side_stream(x.device, PREFETCH_STREAM)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            kernels.expert_prefetch(logits, nxt.cfg.num_experts, nxt.e0, nxt.e1, PREFETCH_TOP, EXPERT_PREFETCH,
+                                    nxt.cache)
+            nxt.pf_event.record(side)
+        nxt.pf_pending = True
+        if not nxt.pf_open:
+            nxt.pf_open = True
+            _PREFETCHING.setdefault(x.device.index, []).append(nxt)
 
     def _offload_gguf_cpu(self, hosted: int) -> None:
         """Expert offload of GGUF experts with the experts in host memory computed on the CPU in decode steps
@@ -1347,7 +1492,9 @@ class MoE:
             shared, join = self._shared_side(x)
             logits, gate = self._logits(x)
             self._ahead(x)
+            self._prefetched()
             ids, weights, plan = self._route_plan(logits, 8)
+            self._prefetch(x)
             y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
             if self.gguf_int8:
                 gp = self.gguf_ptrs
@@ -1583,7 +1730,9 @@ class MoE:
         t, k, n = x.shape[0], self.top_k, self.cfg.num_experts
         logits, gate = self._logits(x)
         per = self._per(False)
+        self._prefetched()
         ids, weights, plan = self._route_plan(logits, per)
+        self._prefetch(x)
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
         pairs = t * k
         h = torch.empty(pairs, self.gate_up.n, dtype=torch.float16, device=x.device)
@@ -1606,20 +1755,89 @@ class MoE:
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
         ids = ids.reshape(-1)
         per = self._per(True)
-        plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, per)
+        moves = self._rebalance_plan(ids, per) if self.rebalance is not None and x.shape[0] >= REBALANCE_ROWS \
+            else None
+        if moves and moves[1] is not None:
+            up_plan, plan, rows, local = kernels.moe_plan_large_skip(ids, self.e0, self.e1, per, moves[1])
+        else:
+            plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, per)
+            up_plan = plan
         if self.cache is not None:
             self.cache.count_prefill(ids, self.e0)
-        m = max(1, int(local))
+        m = max(1, int(local) if moves is None else moves[2])
+        exchange = self._rebalance_send(x, ids, per, moves) if moves and moves[0] else None
         bank = self.stage.acquire(self) if self.stage is not None else None
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         h = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=x.device)
-        self._experts(x, k, self.gate_up, plan, per, h, compact=2, ptrs=ptrs[0])
+        self._experts(x, k, self.gate_up, up_plan, per, h, compact=2, ptrs=ptrs[0])
         a = ops.silu_mul(h)
+        if exchange is not None:
+            work, received, places = exchange
+            work.wait()
+            at = 0
+            for row, count in places:
+                a[row : row + count] = received[at : at + count]
+                at += count
         y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
         self._experts(a, 1, self.down, plan, per, y, pair_weight=weights.reshape(-1), compact=3, ptrs=ptrs[1])
         if bank is not None:
             self.stage.release(self, bank)
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, shared, gate, rows=rows, norm=norm)
+
+    def _rebalance_plan(self, ids: torch.Tensor, per: int) -> tuple | None:
+        """(moves, skip, local pairs, counts) of a prompt step with rebalancing: the pair counts of every expert,
+        gathered from every GPU (one host synchronization, which also gives the local pair count; the GPUs must
+        agree, else the step fails), and rebalance.rebalance_plan. skip: pairs each local expert leaves to helpers
+        (int64 GPU tensor, None without moves)."""
+        from .rebalance import home_skips, rebalance_plan
+
+        rb, par = self.rebalance, self.par
+        counts = torch.bincount(ids.long(), minlength=self.cfg.num_experts).int()
+        every = torch.empty(par.size, counts.numel(), dtype=torch.int32, device=counts.device)
+        torch.distributed.all_gather_into_tensor(every, counts)
+        every = every.tolist()
+        if any(c != every[0] for c in every):
+            raise RuntimeError("expert rebalancing: the GPUs routed the prompt step differently (their pair counts "
+                               "differ), so they cannot share a plan")
+        counts = every[0]
+        moves = rebalance_plan(counts, rb.spans, rb.replicas, per)
+        rb.steps += 1
+        rb.moves += len(moves)
+        local = sum(counts[self.e0 : self.e1])
+        if not moves:
+            return [], None, local, counts
+        skip = torch.tensor(home_skips(moves, par.rank, self.e0, self.e1), dtype=torch.int64, device=ids.device)
+        return moves, skip, local, counts
+
+    def _rebalance_send(self, x: torch.Tensor, ids: torch.Tensor, per: int, moves: tuple):
+        """The helper side of a rebalanced step: the gate_up products and SwiGLU of the pairs this GPU computes for
+        others (on its replicas, in slots of per pairs, as the home GPU's kernel call would), sent with one
+        all_to_all that also brings the activations of this GPU's moved pairs. Returns (the all_to_all's work, the
+        received rows, (first row, rows) of each received block in this GPU's plan order)."""
+        from ..ops import kernels
+        from .rebalance import exchange_layout, pair_order, receive_rows, send_pairs
+
+        rb, par = self.rebalance, self.par
+        plan_moves, _, _, counts = moves
+        send, send_split, recv, recv_split = exchange_layout(plan_moves, par.rank, par.size)
+        width = self.gate_up.n // 2
+        if send:
+            pairs = send_pairs(pair_order(ids), counts, send)
+            experts = [rb.index[mv.expert] for mv in send for _ in range(mv.count // per)]
+            slots = len(experts)
+            dev = x.device
+            plan = (pairs, torch.tensor(experts, dtype=torch.int32, device=dev),
+                    torch.arange(0, slots * per, per, dtype=torch.int32, device=dev),
+                    torch.full((slots,), per, dtype=torch.int32, device=dev),
+                    torch.tensor([slots], dtype=torch.int32, device=dev), slots)
+            h = torch.empty(pairs.numel(), self.gate_up.n, dtype=torch.float16, device=dev)
+            self._experts(x, self.top_k, rb.stack, plan, per, h, compact=2)
+            out = ops.silu_mul(h)
+        else:
+            out = torch.empty(0, width, dtype=torch.float16, device=x.device)
+        received = torch.empty(sum(recv_split), width, dtype=torch.float16, device=x.device)
+        work = torch.distributed.all_to_all_single(received, out, recv_split, send_split, async_op=True)
+        return work, received, receive_rows(recv, counts, self.e0, self.e1)
 
     def _route_plan(self, logits: torch.Tensor, per: int) -> tuple:
         """(ids [tokens * top_k], weights [tokens, top_k], the plan with slots of per pairs) of router logits: in one
