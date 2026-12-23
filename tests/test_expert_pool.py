@@ -157,8 +157,8 @@ def same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
                                                ("IQ2_XS", "IQ2_S"), ("MXFP4", "IQ3_XXS"), ("IQ1_M", "IQ1_M")])
 def test_any_split_between_pool_and_cpu_gives_the_cpu_bits(up_kind, down_kind):
     """The weighted output rows of a step whose host picks the GPU pool computes in part are the bits of the CPU
-    computing all of them (CpuExpertLayer.run of a layer with one row per pick): one token, 5 tokens that share experts, and 20 (more picks of
-    one expert than a slot of the pool plan holds)."""
+    computing all of them (CpuExpertLayer.run of a layer with one row per pick): one token, 5 tokens that share
+    experts, and 20 (more picks of one expert than a slot of the pool plan holds)."""
     experts, k = 10, 4
     hosted = list(range(experts))
     dev = torch.device("cuda")

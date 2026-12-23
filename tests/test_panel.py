@@ -1067,8 +1067,8 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     """The Start page's switch "CPU computes the host experts" follows "Experts in host memory" and is always shown
     (the layout does not shift): a switch that is disabled, with the reason, unless the model is a GGUF build or an
     NVFP4 checkpoint of a model with the option, on any number of GPUs, with experts in host memory and the CPU has
-    the kernels' features. Its tooltip gives measured speeds. A switch that is on but disabled is not sent (the plan and the start get gpu). The inventory
-    tells the page whether this CPU has the features."""
+    the kernels' features. Its tooltip gives measured speeds. A switch that is on but disabled is not sent (the plan
+    and the start get gpu). The inventory tells the page whether this CPU has the features."""
     import re
     import shutil
     import subprocess
