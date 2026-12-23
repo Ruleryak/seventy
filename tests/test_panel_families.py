@@ -943,6 +943,21 @@ def test_the_inkling_estimate_holds_every_measured_reserve(tp, drafter, gguf, sc
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
 
 
+def test_the_reserve_holds_the_image_embeddings_that_a_prompt_step_holds():
+    """A prompt step holds the embeddings of every image that its rows reach (memory.pending_image_bytes): the prefill
+    budget and two of the largest images, one that began in the step before and one that goes on in the next. Inkling
+    2 Mini with DFlash2 on one GPU (tests/test_reserve_margin.py, 2026-12-23): the profile measured a prompt step of
+    2,580,898,816 bytes and 48,886,272 bytes of embeddings for the largest image (2 x hidden x its tokens); the steps
+    of the mixed load allocated up to 2,642,250,240 bytes, 12,465,152 bytes more than the two together."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][INKLING])
+    tokens = families.of(cfg).largest_image(cfg, None)[1]
+    row = 2 * cfg.text.hidden_size
+    assert row * tokens == 48_886_272
+    held, waiting = memory.pending_image_bytes(row, tokens, 8192)
+    assert 2_580_898_816 + row * tokens < 2_642_250_240 <= 2_580_898_816 + held
+    assert waiting == held - row * tokens
+
+
 INKLING_TOWER_PEAKS = [(1, 657_393_152), (2, 496_745_984), (3, 441_101_824), (4, 390_960_640)]
 """The largest-image peak (Engine._vision_peak: the 4120 x 4120 probe, 42,436 patches) of Inkling 2 Mini's vision
 tower that `seventy engine` starts of the official checkpoint measured on 1 to 4 GPUs (2026-12-23, no drafter)."""
