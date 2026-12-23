@@ -169,6 +169,8 @@ def cmd_engine(args: argparse.Namespace) -> int:
         return 1
     if args.dense_q8:
         os.environ["SEVENTY_DENSE_Q8"] = "1"
+    if args.repeatable:
+        os.environ["SEVENTY_ROW_INVARIANT"] = "1"
     os.environ["SEVENTY_NGRAM_TABLE"] = args.ngram_table
     if args.mtp_experts != "model":
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
@@ -342,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--dense-q8", action="store_true",
                      help="keep the dense BF16 and FP16 weights in 8-bit blocks (Q8_0, as GGUF Q8_0 files): half "
                           "their memory and faster decoding, slightly less exact")
+    eng.add_argument("--repeatable", action="store_true",
+                     help="the same reply to a seeded or greedy request whatever runs beside it (slower; off by "
+                          "default)")
     eng.add_argument("--ngram-table", choices=["auto", "preload", "mapped", "stream"], default="auto",
                      help="Qwen4-Exp models: how the GPUs reach the n-gram table: preload (a copy in pinned host "
                           "memory, fastest), mapped (rows read from the model file as used; the page cache keeps "

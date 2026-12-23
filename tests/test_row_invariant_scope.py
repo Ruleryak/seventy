@@ -190,3 +190,18 @@ def test_host_verify_steps_keep_to_the_row_limit():
     plan = s.schedule()
     assert len(plan.decode) == 10 and sum(w.count for w in plan.decode) <= 64
     assert sorted(w.count for w in plan.decode) == [1, 1, 1, 8, 8, 8, 8, 8, 8, 8]
+
+
+def test_the_mode_is_a_switch_that_is_off_by_default(monkeypatch):
+    """seventy engine --repeatable turns the mode on (SEVENTY_ROW_INVARIANT=1, which kernels.ROW_INVARIANT reads when
+    the engine's modules load); without the option the mode stays off."""
+    import os
+
+    from seventy import __main__ as cli
+
+    monkeypatch.setattr(cli, "_gpu_problems", lambda tp: ["no GPU in this test"])
+    for options, want in (([], None), (["--repeatable"], "1")):
+        env = {k: v for k, v in os.environ.items() if k != "SEVENTY_ROW_INVARIANT"}
+        monkeypatch.setattr(os, "environ", env)
+        assert cli.main(["engine", "--model", "/path/to/model", *options]) == 1
+        assert env.get("SEVENTY_ROW_INVARIANT") == want
