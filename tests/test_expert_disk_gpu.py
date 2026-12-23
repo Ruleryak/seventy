@@ -174,3 +174,23 @@ def test_reads_ahead_keep_the_bits(tmp_path, monkeypatch):
     st = disk[0].disk_tier.stats()
     disk[0].disk_tier.check()
     assert st["ahead"] > 0 and st["ahead_used"] > 0
+
+
+@pytest.mark.parametrize("stage", [False, True])
+def test_int8_steps_of_a_disk_layer_give_the_host_layer_bits(stage, tmp_path, monkeypatch):
+    """--gguf-int8 with --expert-disk, once the int8 products take expert offload (the offload of every format,
+    which adds MoE._gguf_blocks; skipped before that merge): prompt steps (the per-expert dequantization from the
+    host banks, which the disk tier fills first: PrefillStage.acquire with the step's ids, or the tier's stage without
+    a prefill stage) and decode steps (the int8 kernels through the pointer tables) of a disk layer give the bits of
+    the host layer."""
+    if not hasattr(moe.MoE, "_gguf_blocks"):
+        pytest.skip("int8 GGUF products take expert offload only with the offload of every format")
+    monkeypatch.setattr(moe, "GGUF_INT8", True)
+    host, on_disk = _layers(KINDS[0], tmp_path, monkeypatch, 0.5, stage)
+    assert host.gguf_int8 and on_disk.gguf_int8
+    for step, t in enumerate([150, 1, 300, 4, 70, 2]):
+        x = _x(t, 200 + step)
+        want, got = host(x), on_disk(x)
+        assert torch.isfinite(got).all() and torch.equal(got, want), (step, t)
+    on_disk.disk_tier.check()
+    assert on_disk.disk_tier.stats()["misses"] > 0
