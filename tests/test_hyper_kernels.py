@@ -101,3 +101,49 @@ def test_fused_hyper_connection_rows_do_not_depend_on_the_launch(split):
         for j in range(n):
             xj, ij = run(h[j : j + 1])
             assert torch.equal(xj, x[j : j + 1]) and torch.equal(ij, inj[j : j + 1]), (n, j)
+
+
+@pytest.mark.parametrize("hidden,rank", [(HIDDEN, RANK), (2048, 256)])
+def test_up_combine_in_lane_order_keeps_every_bit(hidden, rank):
+    """hc_up_combine with the up weight in lane order (one 16-byte read per lane and row) gives the bits of the rank
+    order at 1 to 8 rows."""
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(rank)
+    d = HC * hidden
+    first = (torch.randn(rank + HC + 4, d, generator=g) * 0.01).half().cuda()
+    up = (torch.randn(d, rank, generator=g) * 0.02).half().cuda()
+    lanes = kernels.hc_up_lanes(up)
+    norm = (1 + torch.randn(d, generator=g) * 0.1).cuda()
+    for rows in range(1, 9):
+        h = (torch.randn(rows, d, generator=g) * 3).cuda()
+        s, _, rs = kernels.hc_down(h, norm, first, rank + HC, rank, HC, 1e-6)
+        want = kernels.hc_up_combine(s, up, h, norm, rs, HC)
+        assert torch.equal(kernels.hc_up_combine(s, lanes, h, norm, rs, HC, lanes=True), want), rows
+
+
+@pytest.mark.parametrize("hidden,rank", [(HIDDEN, RANK), (2048, 256)])
+def test_injection_inside_the_sliced_down_keeps_every_bit(hidden, rank):
+    """hc_down on the sliced kernel with the previous block's injection inside (h + y w per stream, written to a new
+    tensor) gives the bits of seventy_hc_inject followed by hc_down: the new streams, s, the injection weights and
+    the stream scales, at 1 to 8 rows; h itself is not changed."""
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(hidden + rank)
+    d = HC * hidden
+    first = (torch.randn(rank + HC + 4, d, generator=g) * 0.01).half().cuda()
+    norm = (1 + torch.randn(d, generator=g) * 0.1).cuda()
+    work = kernels.hc_split_work(torch.device("cuda"), rank + HC, d)
+    for rows in range(1, 9):
+        h = (torch.randn(rows, d, generator=g) * 3).cuda()
+        y = (torch.randn(rows, hidden, generator=g)).half().cuda()
+        w = (2 * torch.rand(rows, HC, generator=g)).cuda()
+        want_h = kernels.hc_inject(h.clone(), y, w, HC)
+        want = kernels.hc_down(want_h, norm, first, rank + HC, rank, HC, 1e-6, work=work)
+        before = h.clone()
+        out = torch.empty_like(h)
+        got = kernels.hc_down(h, norm, first, rank + HC, rank, HC, 1e-6, work=work, injection=(y, w, out))
+        assert torch.equal(h, before), rows
+        assert torch.equal(out, want_h), rows
+        for a, b in zip(got, want):
+            assert torch.equal(a, b), rows

@@ -88,16 +88,21 @@ class HyperConnection:
         self.rank = self.down.dense.shape[0]
         self.packed = None
         self.work = None
+        self.lanes, self.order = False, None
         if torch.device(device).type == "cuda" and dtype == torch.float16:
             first = torch.cat([self.down.dense] + ([self.inject.dense] if combine else []))
             self.used = first.shape[0]
             pad = -first.shape[0] % 8
             if pad:
                 first = torch.cat((first, first.new_zeros(pad, first.shape[1])))
-            self.packed = (first.half().contiguous(), self.up.dense.half().contiguous())
-            if HC_SPLIT:
-                from ..ops import kernels
+            from ..ops import kernels
 
+            up = self.up.dense.half().contiguous()
+            self.lanes = self.rank in kernels.HC_LANE_RANKS
+            self.order = kernels.hc_up_order(self.rank).to(up.device) if self.lanes else None
+            self.packed = (first.half().contiguous(), kernels.hc_up_lanes(up) if self.lanes else up)
+            del up
+            if HC_SPLIT:
                 self.work = kernels.hc_split_work(device, self.used, first.shape[1])
             self.down.dense = self.up.dense = None
             if self.inject is not None:
@@ -108,7 +113,8 @@ class HyperConnection:
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
         streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (HC_SPLIT;
         else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split or seventy_hc_down,
-        seventy_hc_up_combine); else seventy_hc_norm,
+        seventy_hc_up_combine, the up weight in lane order at ranks 256 and 320: kernels.hc_up_lanes, taken back
+        in rank order for cuBLAS); else seventy_hc_norm,
         then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine.
         The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS
         takes its aligned kernels."""
@@ -123,11 +129,13 @@ class HyperConnection:
             first, up = self.packed
             s, inject, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps,
                                             work=self.work)
-            return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc), inject
+            return kernels.hc_up_combine(s, up, h, self.norm, rs, self.hc, lanes=self.lanes), inject
         if self.packed is not None:
             from ..ops import kernels
 
             first, up = self.packed
+            if self.lanes:
+                up = up[:, self.order]
             n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
             d = torch.mm(n, first.T, out_dtype=torch.float32)
             s, inject = kernels.hc_act(d, self.rank, self.hc, self.inject is not None)
@@ -139,6 +147,25 @@ class HyperConnection:
         if self.inject is None:
             return x, None
         return x, 2.0 * torch.sigmoid(F.linear(n, self.inject.dense) / self.hc)
+
+    def after_injection(self, h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, inject) -> tuple:
+        """(block input, injection weights or None, new streams) of the streams h + y w (the previous block's output y
+        FP16 [T, hidden] added to every stream with its weights w [T, hc]): on the sliced fused kernels
+        (1 to 8 rows) the injection runs inside seventy_hc_down_split (one launch less, the same sums as
+        seventy_hc_inject), which writes the new streams to a new tensor; else inject(h, y, w) and then this
+        hyper-connection."""
+        if (self.packed is not None and self.work is not None and 0 < h.shape[0] <= 8 and h.is_cuda
+                and y.dtype == torch.float16):
+            from ..ops import kernels
+
+            first, up = self.packed
+            out = torch.empty_like(h)
+            s, inj, rs = kernels.hc_down(h, self.norm, first, self.used, self.rank, self.hc, self.eps,
+                                         work=self.work, injection=(y, w, out))
+            return kernels.hc_up_combine(s, up, out, self.norm, rs, self.hc, lanes=self.lanes), inj, out
+        h = inject(h, y, w)
+        x, inj = self(h)
+        return x, inj, h
 
 
 class NGramTable:
@@ -1043,8 +1070,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             y = layer.mixer(xin, step, cache, ci, rope, slots, stash, self.gdn_slot[ci])
         else:
             y = layer.mixer(xin, step, cache, ci, rope, slots)
-        h = self._inject(h, self.par.all_reduce(y), inject)
-        x, inject = layer.mlp_hc(h)
+        x, inject, h = layer.mlp_hc.after_injection(h, self.par.all_reduce(y), inject, self._inject)
         return self._inject(h, self.par.all_reduce(layer.mlp(x.to(self.dtype))), inject)
 
     def _looped(self, h: torch.Tensor, run: tuple, capture: tuple[int, ...], captured: dict) -> torch.Tensor:
@@ -1138,8 +1164,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
                 y = layer.mixer(xin, step, cache, i, rope, slots, self)
             else:
                 y = layer.mixer(xin, step, cache, i, rope, slots)
-            h = self._inject(h, scatter(y), inject)
-            x, inject = layer.mlp_hc(h)
+            x, inject, h = layer.mlp_hc.after_injection(h, scatter(y), inject, self._inject)
             h = self._inject(h, scatter(layer.mlp(gather(x.to(self.dtype)))), inject)
             if i in capture and i not in taps:
                 captured[i] = gather(h)

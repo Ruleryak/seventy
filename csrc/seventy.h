@@ -95,14 +95,15 @@ SEVENTY_API int seventy_nvfp4_gemm_dequantize(void *out, const void *wpk, const 
  * commit = 0 leaves the state and history unchanged (speculative verify). commit_lens (int32 [num_seqs], may be
  * null) limits each sequence to its first commit_lens[b] rows (the commit pass after acceptance; out may be null).
  * tiled > 0 (hv a multiple of it): value head h goes out at head position (h % tiled) * (hv / tiled) + h / tiled, the
- * input order of a GGUF output projection kept in its blocks; 0: in order.
+ * input order of a GGUF output projection kept in its blocks; 0: in order. rows: the rows of y and out (T). split: the
+ * value columns of a head in 1, 2 or 4 blocks (the same results; 0: chosen by the number of sequences and heads).
  */
 SEVENTY_API int seventy_gdn_recurrent(void *out, void *conv_state, float *state, const void *y, int ld,
                                       const float *conv_w, const float *a_log, const float *dt_bias,
                                       const float *norm_w, const int *query_start, const int *context_lens,
                                       const int *state_slots, const int *commit_lens, int commit, int num_seqs,
                                       int hk, int hv, int dk, int dv, int taps, float eps, int sigmoid_gate,
-                                      int tiled, cudaStream_t stream);
+                                      int tiled, int rows, int split, cudaStream_t stream);
 
 /*
  * The commit pass of seventy_gdn_recurrent for `layers` layers in one launch. The arrays of layer l start at a fixed
@@ -115,7 +116,7 @@ SEVENTY_API int seventy_gdn_commit_layers(void *conv_state, float *state, const 
                                           const float *dt_bias, const float *norm_w, const int *query_start,
                                           const int *context_lens, const int *state_slots, const int *commit_lens,
                                           int num_seqs, int layers, int hk, int hv, int dk, int dv, int taps,
-                                          float eps, cudaStream_t stream);
+                                          float eps, int split, cudaStream_t stream);
 
 /*
  * Attention prep for full-attention layers (head size 256), one launch per layer step: RMS norm of each query and
@@ -860,6 +861,18 @@ SEVENTY_API int seventy_silu_mul(void *out, const void *gate_up, int64_t rows, i
 SEVENTY_API int seventy_lora_add(void *y, int64_t y_ld, const void *u, int64_t u_ld, const void *const *b,
                                  const int *cols, const int *ns, const int *r0s, const int *rs, int parts, int rows,
                                  cudaStream_t stream);
+
+/*
+ * seventy_lora_add with each b[i] in lane order (kernels.LoraParts): KS = seventy_lora_slices(rs, parts) (16, 4 or 1)
+ * slices of L = rs[i] / KS ranks; b[i] uint4 [groups][L / 4][32], groups of 32 / KS column pairs (the last one padded
+ * with zeros), lane l = KS c + s of group g holding ranks s L + 4 q .. + 3 of column pair (32 / KS) g + c at
+ * (g L / 4 + q) 32 + l, each rank a pair of FP16 values. u 16-byte aligned, u_ld and r0s[i] multiples of 8. The same
+ * sums as seventy_lora_add, bit for bit.
+ */
+SEVENTY_API int seventy_lora_slices(const int *rs, int parts);
+SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int64_t u_ld, const void *const *b,
+                                       const int *cols, const int *ns, const int *r0s, const int *rs, int parts,
+                                       int rows, cudaStream_t stream);
 
 /*
  * Routed experts in GGUF block formats (csrc/gguf.cu; type: the GGML type id: Q4_0 2, Q4_1 3, Q5_0 6, Q5_1 7,

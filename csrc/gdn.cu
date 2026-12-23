@@ -244,6 +244,268 @@ __global__ void __launch_bounds__(kThreads) gdn_recurrent_kernel(
     for (int j = 0; j < kTaps - 1; ++j) conv_slot[j] = __float2half_rn(hist[j]);
 }
 
+/*
+ * gdn_cols_kernel: gdn_recurrent_kernel with the value columns of a head cut into SPLIT parts, one block of
+ * kThreads / SPLIT threads per (sequence, value head, part): the state of a block is 128 x 128 / SPLIT floats, so that
+ * SPLIT times more blocks share the SMs and the state reads of some blocks run while others compute. The columns are
+ * independent in the recurrence; each block computes the convolution, norms and gates of all q and k channels of its
+ * key head (as every block of the head) and of its own value channels, with the same operations in the same order as
+ * gdn_recurrent_kernel (in chunks of kChunk / 2 tokens: the chunks only group the work that does not depend on the
+ * state), so the state, the history and o are the same bits. The gated RMS norm of the output needs
+ * all columns of a head: the block writes o (FP16, as the reference rounds it) to out, and gdn_out_norm_kernel
+ * then replaces it with the normalized, gated result in place (the same sums as gdn_recurrent_kernel).
+ */
+template <int kTaps, int SPLIT>
+__global__ void __launch_bounds__(kThreads / SPLIT, SPLIT) gdn_cols_kernel(
+    half *out, half *conv_state, float *state, const half *y, int ld, const float *conv_w, const float *a_log,
+    const float *dt_bias, const int *query_start, const int *context_lens, const int *state_slots,
+    const int *commit_lens, int commit, int hk, int hv, int64_t y_ls, int64_t conv_ls, int64_t state_ls,
+    int params_ls, int tiled) {
+  constexpr int kT = kThreads / SPLIT;
+  constexpr int kV = kD / SPLIT;
+  constexpr int kStage = 2 * kD + kV;
+  constexpr int kCh = kChunk / 2;
+  __shared__ __align__(16) half raw[kCh][kStage];
+  __shared__ __align__(16) float qs[kCh][kD];
+  __shared__ __align__(16) float ks[kCh][kD];
+  __shared__ float vs[kCh][kV];
+  __shared__ float ab[kCh][2];
+  __shared__ float kq_s[kCh], decay_s[kCh], beta_s[kCh];
+  __shared__ float hqk[2 * kD][kTaps - 1];
+  const int part = static_cast<int>(blockIdx.x) % SPLIT;
+  const int bh = static_cast<int>(blockIdx.x) / SPLIT;
+  const int b = bh / hv;
+  const int h = bh % hv;
+  const int oh = tiled > 0 ? (h % tiled) * (hv / tiled) + h / tiled : h;
+  const int t0 = query_start[b];
+  const int tokens = commit_lens != nullptr ? commit_lens[b] : query_start[b + 1] - t0;
+  if (tokens <= 0) return;
+  const bool fresh = context_lens[b] == 0;
+  const int slot = state_slots[b];
+  const int rep = hv / hk;
+  const int kh = h / rep;
+  const int key_size = hk * kD;
+  const int conv_dim = 2 * key_size + hv * kD;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int quarter = lane & (kLanes - 1);
+  if (blockIdx.y > 0) {
+    const int layer = blockIdx.y;
+    y += layer * y_ls;
+    conv_state += layer * conv_ls;
+    state += layer * state_ls;
+    if (params_ls) {
+      conv_w += static_cast<int64_t>(layer) * conv_dim * kTaps;
+      a_log += layer * hv;
+      dt_bias += layer * hv;
+    }
+  }
+  const int v = part * kV + warp * kCols + lane / kLanes;
+  const bool outputs = out != nullptr;
+
+  float S[kRows];
+  float *sp = state + ((static_cast<int64_t>(slot) * hv + h) * kD) * kD;
+#pragma unroll
+  for (int g = 0; g < kRows / 4; ++g)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) S[4 * g + j] = fresh ? 0.0f : sp[(16 * g + 4 * quarter + j) * kD + v];
+
+  constexpr int kQk = 2 * kD / kT;
+  float hv_hist[kTaps - 1];
+  int chs[kQk + 1];
+#pragma unroll
+  for (int c = 0; c <= kQk; ++c) {
+    const int local = c < kQk ? tid + c * kT : 2 * kD + tid;
+    const bool on = c < kQk || tid < kV;
+    chs[c] = !on ? -1 : local < kD ? kh * kD + local : local < 2 * kD ? key_size + kh * kD + local - kD
+                                                       : 2 * key_size + h * kD + part * kV + local - 2 * kD;
+    const int ch = chs[c] < 0 ? 0 : chs[c];
+    const half *hs = conv_state + (static_cast<int64_t>(slot) * conv_dim + ch) * (kTaps - 1);
+#pragma unroll
+    for (int j = 0; j < kTaps - 1; ++j) {
+      const float v0 = (chs[c] < 0 || fresh) ? 0.0f : __half2float(hs[j]);
+      if (c < kQk)
+        hqk[local][j] = v0;
+      else
+        hv_hist[j] = v0;
+    }
+  }
+
+  const float decay_scale = -expf(a_log[h]);
+  const float bias = dt_bias[h];
+  const float qscale = rsqrtf(static_cast<float>(kD));
+
+  for (int c0 = 0; c0 < tokens; c0 += kCh) {
+    const int n = min(kCh, tokens - c0);
+    const half *rows = y + static_cast<int64_t>(t0 + c0) * ld;
+    for (int e = tid; e < n * kStage; e += kT) {
+      const int t = e / kStage, c = e - t * kStage;
+      const int src = c < kD ? kh * kD + c : c < 2 * kD ? key_size + kh * kD + c - kD
+                                                         : 2 * key_size + h * kD + part * kV + c - 2 * kD;
+      raw[t][c] = rows[static_cast<int64_t>(t) * ld + src];
+    }
+    if (tid < 2 * n) {
+      const int t = tid >> 1;
+      ab[t][tid & 1] = __half2float(rows[static_cast<int64_t>(t) * ld + conv_dim + hv * kD + (tid & 1) * hv + h]);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int c = 0; c <= kQk; ++c) {
+      if (chs[c] < 0) continue;
+      const int local = c < kQk ? tid + c * kT : 2 * kD + tid;
+      float *dst = local < kD ? &qs[0][local] : local < 2 * kD ? &ks[0][local - kD] : &vs[0][local - 2 * kD];
+      const int stride = local < 2 * kD ? kD : kV;
+      float w[kTaps], hist[kTaps - 1];
+#pragma unroll
+      for (int j = 0; j < kTaps; ++j) w[j] = conv_w[chs[c] * kTaps + j];
+#pragma unroll
+      for (int j = 0; j < kTaps - 1; ++j) hist[j] = c < kQk ? hqk[local][j] : hv_hist[j];
+#pragma unroll 1
+      for (int t = 0; t < n; ++t) {
+        const float x = __half2float(raw[t][local]);
+        float acc = w[kTaps - 1] * x;
+#pragma unroll
+        for (int j = 0; j < kTaps - 1; ++j) acc += w[j] * hist[j];
+#pragma unroll
+        for (int j = 0; j < kTaps - 2; ++j) hist[j] = hist[j + 1];
+        hist[kTaps - 2] = x;
+        dst[t * stride] = round_half(acc / (1.0f + expf(-acc)));
+      }
+#pragma unroll
+      for (int j = 0; j < kTaps - 1; ++j) {
+        if (c < kQk)
+          hqk[local][j] = hist[j];
+        else
+          hv_hist[j] = hist[j];
+      }
+    }
+    if (tid < n) {
+      decay_s[tid] = expf(decay_scale * softplus(ab[tid][1] + bias));
+      beta_s[tid] = 1.0f / (1.0f + expf(-ab[tid][0]));
+    }
+    __syncthreads();
+    for (int t = warp; t < n; t += kT / 32) {
+      float4 q4 = reinterpret_cast<const float4 *>(qs[t])[lane];
+      float4 k4 = reinterpret_cast<const float4 *>(ks[t])[lane];
+      const float qn = qscale * rsqrtf(warp_sum(q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w) + 1e-6f);
+      const float kn = rsqrtf(warp_sum(k4.x * k4.x + k4.y * k4.y + k4.z * k4.z + k4.w * k4.w) + 1e-6f);
+      q4 = make_float4(q4.x * qn, q4.y * qn, q4.z * qn, q4.w * qn);
+      k4 = make_float4(k4.x * kn, k4.y * kn, k4.z * kn, k4.w * kn);
+      const float kq = warp_sum(q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w);
+      reinterpret_cast<float4 *>(qs[t])[lane] = q4;
+      reinterpret_cast<float4 *>(ks[t])[lane] = k4;
+      if (lane == 0) kq_s[t] = kq;
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+      const float4 *k4 = reinterpret_cast<const float4 *>(ks[t]) + quarter;
+      const float4 *q4 = reinterpret_cast<const float4 *>(qs[t]) + quarter;
+      const float decay = decay_s[t];
+      float sk[2] = {0.0f, 0.0f};
+      float sq[2] = {0.0f, 0.0f};
+#pragma unroll
+      for (int g = 0; g < kRows / 4; ++g) {
+        const float4 kk = k4[4 * g];
+        S[4 * g] *= decay;
+        S[4 * g + 1] *= decay;
+        S[4 * g + 2] *= decay;
+        S[4 * g + 3] *= decay;
+        sk[g & 1] += S[4 * g] * kk.x + S[4 * g + 1] * kk.y + S[4 * g + 2] * kk.z + S[4 * g + 3] * kk.w;
+        if (outputs) {
+          const float4 qq = q4[4 * g];
+          sq[g & 1] += S[4 * g] * qq.x + S[4 * g + 1] * qq.y + S[4 * g + 2] * qq.z + S[4 * g + 3] * qq.w;
+        }
+      }
+      float dot_k = sk[0] + sk[1];
+      dot_k += __shfl_xor_sync(0xffffffffu, dot_k, 1);
+      dot_k += __shfl_xor_sync(0xffffffffu, dot_k, 2);
+      const float delta = beta_s[t] * (vs[t][v - part * kV] - dot_k);
+#pragma unroll
+      for (int g = 0; g < kRows / 4; ++g) {
+        const float4 kk = k4[4 * g];
+        S[4 * g] += kk.x * delta;
+        S[4 * g + 1] += kk.y * delta;
+        S[4 * g + 2] += kk.z * delta;
+        S[4 * g + 3] += kk.w * delta;
+      }
+      if (outputs) {
+        float dot_q = sq[0] + sq[1];
+        dot_q += __shfl_xor_sync(0xffffffffu, dot_q, 1);
+        dot_q += __shfl_xor_sync(0xffffffffu, dot_q, 2);
+        if (quarter == 0)
+          out[static_cast<int64_t>(t0 + c0 + t) * hv * kD + oh * kD + v] =
+              __float2half_rn(round_half(dot_q + delta * kq_s[t]));
+      }
+    }
+    __syncthreads();
+  }
+
+  if (!commit) return;
+#pragma unroll
+  for (int g = 0; g < kRows / 4; ++g)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sp[(16 * g + 4 * quarter + j) * kD + v] = S[4 * g + j];
+  if (tid < kV) {
+    half *hs = conv_state + (static_cast<int64_t>(slot) * conv_dim + chs[kQk]) * (kTaps - 1);
+#pragma unroll
+    for (int j = 0; j < kTaps - 1; ++j) hs[j] = __float2half_rn(hv_hist[j]);
+  }
+}
+
+/*
+ * gdn_out_norm_kernel: the gated RMS norm of gdn_recurrent_kernel on o in out (FP16, from gdn_cols_kernel), in
+ * place: one warp per (row, value head) of the rows of the sequences (query_start[num_seqs] of them, at most rows),
+ * lane l with the values 4 l .. 4 l + 3, the same sums and products. With commit_lens, only the rows that
+ * gdn_cols_kernel computed (the first commit_lens[b] rows of sequence b): the other rows of out stay as they are, as
+ * with gdn_recurrent_kernel.
+ */
+__global__ void __launch_bounds__(256) gdn_out_norm_kernel(half *out, const half *y, int ld, const float *norm_w,
+                                                           const int *query_start, const int *commit_lens,
+                                                           int num_seqs, int rows, int hv, int conv_dim, float eps,
+                                                           int sigmoid_gate, int tiled) {
+  const int lane = threadIdx.x & 31;
+  const int item = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  if (item >= min(rows, query_start[num_seqs]) * hv) return;
+  const int t = item / hv, h = item % hv;
+  if (commit_lens != nullptr) {
+    int lo = 0, hi = num_seqs - 1;
+    while (lo < hi) {
+      const int mid = (lo + hi + 1) / 2;
+      if (query_start[mid] <= t)
+        lo = mid;
+      else
+        hi = mid - 1;
+    }
+    if (t - query_start[lo] >= commit_lens[lo]) return;
+  }
+  const int oh = tiled > 0 ? (h % tiled) * (hv / tiled) + h / tiled : h;
+  half *o = out + static_cast<int64_t>(t) * hv * kD + oh * kD + 4 * lane;
+  const uint2 raw2 = *reinterpret_cast<const uint2 *>(o);
+  const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&raw2.x));
+  const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&raw2.y));
+  const float4 o4 = make_float4(lo.x, lo.y, hi.x, hi.y);
+  const float s2 = warp_sum(o4.x * o4.x + o4.y * o4.y + o4.z * o4.z + o4.w * o4.w);
+  const float rinv = rsqrtf(s2 / kD + eps);
+  const half *zr = y + static_cast<int64_t>(t) * ld + conv_dim + h * kD + 4 * lane;
+  const float ov[4] = {o4.x, o4.y, o4.z, o4.w};
+  half res[4];
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    const float z = __half2float(zr[e]);
+    const float gate = sigmoid_gate ? 1.0f / (1.0f + expf(-z)) : z / (1.0f + expf(-z));
+    const float r = ov[e] * rinv * norm_w[4 * lane + e] * gate;
+    res[e] = __float2half_rn(r);
+  }
+  uint2 packed;
+  *reinterpret_cast<half2 *>(&packed.x) = __halves2half2(res[0], res[1]);
+  *reinterpret_cast<half2 *>(&packed.y) = __halves2half2(res[2], res[3]);
+  *reinterpret_cast<uint2 *>(o) = packed;
+}
+
 template <int kTaps>
 __global__ void __launch_bounds__(256) gdn_qk_history_kernel(half *conv_state, const half *y, int ld,
                                                              const int *query_start, const int *context_lens,
@@ -271,16 +533,36 @@ __global__ void __launch_bounds__(256) gdn_qk_history_kernel(half *conv_state, c
   }
 }
 
+/* Column parts per head (1: gdn_recurrent_kernel, 2 or 4: gdn_cols_kernel) for a launch of `blocks` (sequence,
+   head) pairs. */
+int gdn_split(int blocks) { return blocks > 0 ? 1 : 1; }
+
 template <int kTaps>
 void launch_recurrent(dim3 grid, half *out, half *conv_state, float *state, const half *y, int ld, const float *conv_w,
                       const float *a_log, const float *dt_bias, const float *norm_w, const int *query_start,
                       const int *context_lens, const int *state_slots, const int *commit_lens, int commit, int hk,
                       int hv, float eps, int64_t y_ls, int64_t conv_ls, int64_t state_ls, int params_ls,
-                      int sigmoid_gate, int tiled, cudaStream_t stream) {
-  gdn_recurrent_kernel<kTaps><<<grid, kThreads, 0, stream>>>(out, conv_state, state, y, ld, conv_w, a_log, dt_bias,
-                                                             norm_w, query_start, context_lens, state_slots,
-                                                             commit_lens, commit, hk, hv, eps, y_ls, conv_ls,
-                                                             state_ls, params_ls, sigmoid_gate, tiled);
+                      int sigmoid_gate, int tiled, int split, int rows, cudaStream_t stream) {
+  if (split == 1) {
+    gdn_recurrent_kernel<kTaps><<<grid, kThreads, 0, stream>>>(out, conv_state, state, y, ld, conv_w, a_log, dt_bias,
+                                                               norm_w, query_start, context_lens, state_slots,
+                                                               commit_lens, commit, hk, hv, eps, y_ls, conv_ls,
+                                                               state_ls, params_ls, sigmoid_gate, tiled);
+  } else {
+    const dim3 cols(grid.x * split, grid.y);
+    if (split == 2)
+      gdn_cols_kernel<kTaps, 2><<<cols, kThreads / 2, 0, stream>>>(
+          out, conv_state, state, y, ld, conv_w, a_log, dt_bias, query_start, context_lens, state_slots, commit_lens,
+          commit, hk, hv, y_ls, conv_ls, state_ls, params_ls, tiled);
+    else
+      gdn_cols_kernel<kTaps, 4><<<cols, kThreads / 4, 0, stream>>>(
+          out, conv_state, state, y, ld, conv_w, a_log, dt_bias, query_start, context_lens, state_slots, commit_lens,
+          commit, hk, hv, y_ls, conv_ls, state_ls, params_ls, tiled);
+    if (out != nullptr && rows > 0)
+      gdn_out_norm_kernel<<<(rows * hv + 7) / 8, 256, 0, stream>>>(out, y, ld, norm_w, query_start, commit_lens,
+                                                                   static_cast<int>(grid.x) / hv, rows, hv,
+                                                                   2 * hk * kD + hv * kD, eps, sigmoid_gate, tiled);
+  }
   if (commit)
     gdn_qk_history_kernel<kTaps><<<dim3(grid.x / hv, grid.y), 256, 0, stream>>>(
         conv_state, y, ld, query_start, context_lens, state_slots, commit_lens, hk, hv, y_ls, conv_ls);
@@ -294,20 +576,21 @@ SEVENTY_API int seventy_gdn_recurrent(void *out, void *conv_state, float *state,
                                       const float *norm_w, const int *query_start, const int *context_lens,
                                       const int *state_slots, const int *commit_lens, int commit, int num_seqs,
                                       int hk, int hv, int dk, int dv, int taps, float eps, int sigmoid_gate,
-                                      int tiled, cudaStream_t stream) {
+                                      int tiled, int rows, int split, cudaStream_t stream) {
   using namespace seventy;
   if ((out == nullptr && commit_lens == nullptr) || conv_state == nullptr || state == nullptr || y == nullptr ||
       conv_w == nullptr || a_log == nullptr || dt_bias == nullptr || norm_w == nullptr || query_start == nullptr ||
       context_lens == nullptr || state_slots == nullptr)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (dk != kD || dv != kD || hk <= 0 || hv <= 0 || hv % hk || taps < 2 || taps > 4 || num_seqs < 0 || tiled < 0 ||
-      (tiled > 0 && hv % tiled))
+      (tiled > 0 && hv % tiled) || rows < 0 || (split != 0 && split != 1 && split != 2 && split != 4))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (num_seqs == 0) return SEVENTY_OK;
   const auto launch = taps == 2 ? launch_recurrent<2> : taps == 3 ? launch_recurrent<3> : launch_recurrent<4>;
   launch(dim3(static_cast<unsigned>(num_seqs * hv)), static_cast<half *>(out), static_cast<half *>(conv_state), state,
          static_cast<const half *>(y), ld, conv_w, a_log, dt_bias, norm_w, query_start, context_lens, state_slots,
-         commit_lens, commit, hk, hv, eps, 0, 0, 0, 0, sigmoid_gate, tiled, stream);
+         commit_lens, commit, hk, hv, eps, 0, 0, 0, 0, sigmoid_gate, tiled,
+         split > 0 ? split : gdn_split(num_seqs * hv), rows, stream);
   return launch_status();
 }
 
@@ -316,19 +599,21 @@ SEVENTY_API int seventy_gdn_commit_layers(void *conv_state, float *state, const 
                                           const float *dt_bias, const float *norm_w, const int *query_start,
                                           const int *context_lens, const int *state_slots, const int *commit_lens,
                                           int num_seqs, int layers, int hk, int hv, int dk, int dv, int taps,
-                                          float eps, cudaStream_t stream) {
+                                          float eps, int split, cudaStream_t stream) {
   using namespace seventy;
   if (conv_state == nullptr || state == nullptr || y == nullptr || conv_w == nullptr || a_log == nullptr ||
       dt_bias == nullptr || norm_w == nullptr || query_start == nullptr || context_lens == nullptr ||
       state_slots == nullptr || commit_lens == nullptr || layers < 1 || layers > 65535 || y_ls < 0 || conv_ls < 0 ||
       state_ls < 0)
     return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (dk != kD || dv != kD || hk <= 0 || hv <= 0 || hv % hk || taps < 2 || taps > 4 || num_seqs < 0)
+  if (dk != kD || dv != kD || hk <= 0 || hv <= 0 || hv % hk || taps < 2 || taps > 4 || num_seqs < 0 ||
+      (split != 0 && split != 1 && split != 2 && split != 4))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (num_seqs == 0) return SEVENTY_OK;
   const auto launch = taps == 2 ? launch_recurrent<2> : taps == 3 ? launch_recurrent<3> : launch_recurrent<4>;
   launch(dim3(static_cast<unsigned>(num_seqs * hv), static_cast<unsigned>(layers)), nullptr,
          static_cast<half *>(conv_state), state, static_cast<const half *>(y), ld, conv_w, a_log, dt_bias, norm_w,
-         query_start, context_lens, state_slots, commit_lens, 1, hk, hv, eps, y_ls, conv_ls, state_ls, 1, 0, 0, stream);
+         query_start, context_lens, state_slots, commit_lens, 1, hk, hv, eps, y_ls, conv_ls, state_ls, 1, 0, 0,
+         split > 0 ? split : gdn_split(num_seqs * hv * layers), 0, stream);
   return launch_status();
 }

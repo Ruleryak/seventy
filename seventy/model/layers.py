@@ -19,6 +19,7 @@ from ..upload import to_device
 SMALL_BATCH = 64
 GGUF_COLS = 8
 GGUF_ROWS = 32
+GGUF_Q8_ROWS = 64
 GGUF_STEP_ROWS = 128
 ACTIVE_LORA: dict = {}
 """The low-rank terms of the layer visit that runs now (a looped model, seventy/model/loop.py): id(Linear) ->
@@ -30,8 +31,9 @@ GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
 """GGUF weights: up to GGUF_ROWS rows of x in one launch of the exact tensor-core kernel (csrc/gguf_gemv.cu) per
 part; with SEVENTY_GGUF_INT8=1 (engine option --gguf-int8, and for rows that kernel does not take: reported, INT8_PATH)
 llama.cpp's int8 product (csrc/gguf_mmvq.cu: the activations in Q8_1 blocks, GGUF_COLS rows per launch). Up to
-GGUF_STEP_ROWS rows (a verify step of several sequences) take the same kernels GGUF_ROWS rows at a time; more rows
-(prefill) dequantize the weight to FP16 for cuBLAS."""
+GGUF_STEP_ROWS rows (a verify step of several sequences) take the same kernels GGUF_ROWS rows at a time
+(GGUF_Q8_ROWS when every part of the projection is Q8_0 in tiles: one launch reads the weight once for up to 64
+rows); more rows (prefill) dequantize the weight to FP16 for cuBLAS."""
 INT8_PATH = "their products use llama.cpp's int8 kernel, which rounds the activations to 8 bits"
 """The path of GGUF weights that the exact kernel does not take (kernels.gguf_exact)."""
 DENSE_Q8 = os.environ.get("SEVENTY_DENSE_Q8", "0") == "1"
@@ -214,7 +216,7 @@ class Linear:
         return True
 
     def _gguf_call(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
-        """x W^T for up to GGUF_ROWS rows: each part on the exact kernel (one launch), on the int8 kernel (GGUF_COLS
+        """x W^T for up to _gguf_rows() rows: each part on the exact kernel (one launch), on the int8 kernel (GGUF_COLS
         rows per launch; GGUF_INT8, or rows the exact kernel does not take), or an FP16 part on cuBLAS. With
         several parts and up to PARALLEL_ROWS rows on the GPU, the parts after the first run on side streams beside it
         (they write their own columns)."""
@@ -382,14 +384,21 @@ class Linear:
             group.apply(x, y)
         return y
 
+    def _gguf_rows(self) -> int:
+        """Rows of x per launch of the exact GGUF kernels: GGUF_Q8_ROWS when every part is Q8_0 in tiles on the exact
+        kernel, else GGUF_ROWS."""
+        q8 = all(kind == "Q8_0T" for _, kind, _ in self.gguf) and all(self.gguf_exact)
+        return GGUF_Q8_ROWS if q8 else GGUF_ROWS
+
     def _product(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         """x W^T, written to out when given."""
-        if self.gguf is not None and 0 < x.shape[0] <= GGUF_ROWS:
+        rows = self._gguf_rows() if self.gguf is not None else GGUF_ROWS
+        if self.gguf is not None and 0 < x.shape[0] <= rows:
             return self._gguf_call(x, out)
         if self.gguf is not None and x.shape[0] <= GGUF_STEP_ROWS and x.is_cuda:
             y = out if out is not None else torch.empty(x.shape[0], self.out_features, dtype=x.dtype, device=x.device)
-            for r in range(0, x.shape[0], GGUF_ROWS):
-                self._gguf_call(x[r : r + GGUF_ROWS], y[r : r + GGUF_ROWS])
+            for r in range(0, x.shape[0], rows):
+                self._gguf_call(x[r : r + rows], y[r : r + rows])
             return y
         if self.gemm is not None and 0 < x.shape[0] <= SMALL_BATCH and x.is_contiguous():
             return kernels.nvfp4_gemm(x, self.gemm, out=out)

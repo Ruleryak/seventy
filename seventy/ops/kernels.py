@@ -211,10 +211,12 @@ def gdn_recurrent(
     commit_lens: torch.Tensor | None = None,
     sigmoid_gate: bool = False,
     tiled: int = 0,
+    split: int = 0,
 ) -> torch.Tensor | None:
     """Fused Gated DeltaNet decode/verify step; see seventy_gdn_recurrent in csrc/seventy.h. With commit_lens, the
     commit pass of speculative decoding: no outputs, the state takes the first commit_lens[b] rows. tiled > 0: value
-    head h goes out at (h % tiled) * (hv / tiled) + h / tiled (a GGUF output projection kept in its blocks)."""
+    head h goes out at (h % tiled) * (hv / tiled) + h / tiled (a GGUF output projection kept in its blocks). split:
+    value columns of a head in 1, 2 or 4 blocks (the same bits; 0: the kernel library chooses)."""
     _expect(y, "y", torch.float16)
     _expect(conv_state, "conv_state", torch.float16)
     _expect(state, "state", torch.float32)
@@ -232,7 +234,8 @@ def gdn_recurrent(
         y.shape[1], conv_weight.data_ptr(), a_log.data_ptr(), dt_bias.data_ptr(), norm_weight.data_ptr(),
         query_start.data_ptr(), context_lens.data_ptr(), state_slots.data_ptr(),
         commit_lens.data_ptr() if commit_lens is not None else None, 1 if (commit or commit_lens is not None) else 0,
-        context_lens.numel(), hk, hv, dk, dv, conv_weight.shape[1], eps, int(sigmoid_gate), tiled, _stream(y),
+        context_lens.numel(), hk, hv, dk, dv, conv_weight.shape[1], eps, int(sigmoid_gate), tiled, y.shape[0],
+        split, _stream(y),
     )
     check("gdn_recurrent", code)
     return out
@@ -253,11 +256,12 @@ def gdn_commit_layers(
     hk: int,
     hv: int,
     eps: float,
+    split: int = 0,
 ) -> None:
     """The commit pass of gdn_recurrent for the first y_all.shape[0] Gated DeltaNet layers in one launch; see
     seventy_gdn_commit_layers in csrc/seventy.h. y_all: [layers, T, ld]; conv_all, state_all: the caches of all
     layers; the parameters stacked per layer: conv weights [layers, conv_dim, taps], a_log and dt_bias
-    [layers, hv], norm [layers, dv]."""
+    [layers, hv], norm [layers, dv]. split as in gdn_recurrent."""
     _expect(y_all, "y_all", torch.float16)
     _expect(conv_all, "conv_all", torch.float16)
     _expect(state_all, "state_all", torch.float32)
@@ -276,7 +280,7 @@ def gdn_commit_layers(
         conv_all.data_ptr(), state_all.data_ptr(), y_all.data_ptr(), ld, tokens * ld, conv_all.stride(0),
         state_all.stride(0), conv_weight_all.data_ptr(), a_log_all.data_ptr(), dt_bias_all.data_ptr(),
         norm_all.data_ptr(), query_start.data_ptr(), context_lens.data_ptr(), state_slots.data_ptr(),
-        commit_lens.data_ptr(), context_lens.numel(), layers, hk, hv, dk, dv, conv_weight_all.shape[2], eps,
+        commit_lens.data_ptr(), context_lens.numel(), layers, hk, hv, dk, dv, conv_weight_all.shape[2], eps, split,
         _stream(y_all),
     )
     check("gdn_commit_layers", code)
@@ -1533,8 +1537,9 @@ LORA_RANK = 256
 
 class LoraParts:
     """The parts of one lora_add launch, up to LORA_PARTS: (first output column, first column of u, b) each, b FP16
-    [r, n] contiguous on the GPU with r a multiple of 16 up to LORA_RANK and n and the column even. Holds the host
-    arrays of seventy_lora_add (made once) and keeps the b tensors alive."""
+    [r, n] contiguous on the GPU with r a multiple of 16 up to LORA_RANK and n and the column even. Keeps b in lane
+    order (lora_pack, for seventy_lora_add_lanes; the caller may drop its own b) and the host arrays of the launch
+    (made once)."""
 
     def __init__(self, parts: list[tuple[int, int, torch.Tensor]]):
         if not 1 <= len(parts) <= LORA_PARTS:
@@ -1546,28 +1551,79 @@ class LoraParts:
                 raise ValueError(f"lora_add: ranks must be multiples of 16 up to {LORA_RANK}, columns and widths "
                                  "even")
         n = len(parts)
-        self.b = [b for _, _, b in parts]
+        rs = (ctypes.c_int * n)(*[b.shape[0] for _, _, b in parts])
+        self.slices = lora_slices([b.shape[0] for _, _, b in parts])
+        self.shapes = [tuple(b.shape) for _, _, b in parts]
+        self.b = [lora_pack(b, self.slices) for _, _, b in parts]
         self.ptrs = (ctypes.c_void_p * n)(*[b.data_ptr() for b in self.b])
         self.cols = (ctypes.c_int * n)(*[col for col, _, _ in parts])
-        self.ns = (ctypes.c_int * n)(*[b.shape[1] for b in self.b])
+        self.ns = (ctypes.c_int * n)(*[b.shape[1] for _, _, b in parts])
         self.r0s = (ctypes.c_int * n)(*[r0 for _, r0, _ in parts])
-        self.rs = (ctypes.c_int * n)(*[b.shape[0] for b in self.b])
+        self.rs = rs
         self.count = n
         self.width = max(col + b.shape[1] for col, _, b in parts)
         self.rank = max(r0 + b.shape[0] for _, r0, b in parts)
+
+    def dense(self, i: int) -> torch.Tensor:
+        """b of part i as FP16 [r, n] (a new tensor, lora_unpack)."""
+        return lora_unpack(self.b[i], self.slices, *self.shapes[i])
+
+    def addmm(self, y: torch.Tensor, u: torch.Tensor) -> None:
+        """y[:, col : col + n] += u[:, r0 : r0 + r] b with cuBLAS for each part in order (any number of rows)."""
+        for i in range(self.count):
+            col, r0, r = self.cols[i], self.r0s[i], self.rs[i]
+            y[:, col : col + self.ns[i]].addmm_(u[:, r0 : r0 + r], self.dense(i))
+
+
+def lora_slices(ranks: list[int]) -> int:
+    """KS of a lora_add launch with these ranks (seventy_lora_slices): 16 when all are multiples of 256, 4 when all
+    are multiples of 64, else 1."""
+    n = len(ranks)
+    return lib().seventy_lora_slices((ctypes.c_int * n)(*ranks), n)
+
+
+def lora_pack(b: torch.Tensor, slices: int) -> torch.Tensor:
+    """b FP16 [r, n] in the lane order of seventy_lora_add_lanes for KS = slices: FP16 [groups, r / (4 KS), 32 / KS,
+    KS, 4, 2] (rank s L + 4 q + i of column pair (32 / KS) g + c at [g, q, c, s, i]), the last group padded with
+    zeros."""
+    r, n = b.shape
+    per = 32 // slices
+    groups = -(-(n // 2) // per)
+    v = b.view(r, n // 2, 2)
+    if groups * per != n // 2:
+        v = torch.cat((v, v.new_zeros(r, groups * per - n // 2, 2)), dim=1)
+    v = v.view(slices, r // (4 * slices), 4, groups, per, 2)
+    return v.permute(3, 1, 4, 0, 2, 5).contiguous()
+
+
+def lora_unpack(packed: torch.Tensor, slices: int, r: int, n: int) -> torch.Tensor:
+    """FP16 [r, n] from lora_pack's lane order."""
+    v = packed.permute(3, 1, 4, 0, 2, 5)
+    return v.reshape(r, -1)[:, :n].contiguous()
 
 
 def lora_add(y: torch.Tensor, u: torch.Tensor, parts: LoraParts) -> None:
     """y[:, col : col + n] += u[:, r0 : r0 + r] b in place for each part (col, r0, b) in one launch: FP16 y [rows, >=
     parts.width] and u [rows, >= parts.rank] (rows may be strided, as the columns of a wider tensor), up to LORA_ROWS
-    rows (seventy_lora_add)."""
+    rows (seventy_lora_add_lanes; seventy_lora_add with b in rank order when u is not 16-byte aligned or the rows or
+    first ranks are not multiples of 8 values). Bit for bit the same sums either way."""
     for t, name in ((y, "y"), (u, "u")):
         if not t.is_cuda or t.dtype != torch.float16 or t.dim() != 2 or t.stride(1) != 1:
             raise ValueError(f"lora_add: {name} must be an FP16 CUDA matrix with contiguous rows")
     if y.shape[0] != u.shape[0] or y.shape[1] < parts.width or u.shape[1] < parts.rank:
         raise ValueError("lora_add: y or u is smaller than the parts")
+    lanes = u.data_ptr() % 16 == 0 and u.stride(0) % 8 == 0 and all(r0 % 8 == 0 for r0 in parts.r0s)
+    if lanes:
+        check("lora_add", lib().seventy_lora_add_lanes(y.data_ptr(), y.stride(0), u.data_ptr(), u.stride(0),
+                                                       ctypes.addressof(parts.ptrs), ctypes.addressof(parts.cols),
+                                                       ctypes.addressof(parts.ns), ctypes.addressof(parts.r0s),
+                                                       ctypes.addressof(parts.rs), parts.count, y.shape[0],
+                                                       _stream(y)))
+        return
+    dense = [parts.dense(i) for i in range(parts.count)]
+    ptrs = (ctypes.c_void_p * parts.count)(*[b.data_ptr() for b in dense])
     check("lora_add", lib().seventy_lora_add(y.data_ptr(), y.stride(0), u.data_ptr(), u.stride(0),
-                                             ctypes.addressof(parts.ptrs), ctypes.addressof(parts.cols),
+                                             ctypes.addressof(ptrs), ctypes.addressof(parts.cols),
                                              ctypes.addressof(parts.ns), ctypes.addressof(parts.r0s),
                                              ctypes.addressof(parts.rs), parts.count, y.shape[0], _stream(y)))
 
@@ -2427,14 +2483,16 @@ def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tens
 
 
 def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
-            eps: float, work: tuple[torch.Tensor, torch.Tensor] | None = None
+            eps: float, work: tuple[torch.Tensor, torch.Tensor] | None = None,
+            injection: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
             ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """The norm, the first product and the act step of a hyper-connection in one launch (seventy_hc_down): of the
     streams h FP32 [rows, hc * hidden] (1 to HC_ROWS rows) with the norm weight FP32 [hc * hidden] (already 1 + w) and
     the first c_used rows of first (FP16 [>= c_used, hc * hidden], row-major), (s = silu(d / hc) FP32 [rows, rank],
     2 sigmoid(d / hc) FP32 [rows, hc] or None, the stream scales rs FP32 [rows, hc]). work (hc_split_work, up to 8
     rows): the weight rows in slices over more blocks (seventy_hc_down_split), the same values up to the order of
-    the FP32 sums."""
+    the FP32 sums. injection (y FP16 [rows, hidden], w FP32 [rows, hc], out FP32 like h; with work only): the
+    streams are h + y w per stream (hc_inject's sums), written to out, which the caller then uses as the streams."""
     _expect(h, "h", torch.float32)
     _expect(first, "first", torch.float16)
     h = h.contiguous()
@@ -2442,12 +2500,19 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
     rs = torch.empty(rows, hc, dtype=torch.float32, device=h.device)
     s = torch.empty(rows, rank, dtype=torch.float32, device=h.device)
     w = torch.empty(rows, hc, dtype=torch.float32, device=h.device) if c_used > rank else None
+    if injection is not None and work is None:
+        raise ValueError("hc_down: an injection needs the sliced kernel (work)")
+    y, wi, hout = injection if injection is not None else (None, None, None)
+    if y is not None:
+        _expect(y, "y", torch.float16)
+        y, wi = y.contiguous(), wi.contiguous()
     if work is not None:
         ws, counters = work
         check("hc_down_split", lib().seventy_hc_down_split(
             rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None, h.data_ptr(), norm.data_ptr(),
             first.data_ptr(), rows, k, k // hc, c_used, rank, hc, eps, ws.data_ptr(), ws.numel() * 4,
-            counters.data_ptr(), _stream(h)))
+            counters.data_ptr(), y.data_ptr() if y is not None else None, wi.data_ptr() if wi is not None else None,
+            hout.data_ptr() if hout is not None else None, _stream(h)))
         return s, w, rs
     check("hc_down", lib().seventy_hc_down(rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None,
                                            h.data_ptr(), norm.data_ptr(), first.data_ptr(), rows, k, k // hc, c_used,
@@ -2456,10 +2521,11 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
 
 
 def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torch.Tensor, rs: torch.Tensor,
-                  hc: int) -> torch.Tensor:
+                  hc: int, lanes: bool = False) -> torch.Tensor:
     """The second product and the combine step of a hyper-connection in one launch (seventy_hc_up_combine): the mean
     over streams of sigmoid(up s) times the normalized streams (h rs norm, FP32), FP16 [rows, hidden], for s FP32
-    [rows, rank], up FP16 [hc * hidden, rank] (row-major) and rs from hc_down."""
+    [rows, rank], up FP16 [hc * hidden, rank] (row-major; with lanes, each row in the lane order of hc_up_lanes) and
+    rs from hc_down."""
     _expect(s, "s", torch.float32)
     _expect(up, "up", torch.float16)
     rows, rank = s.shape
@@ -2467,8 +2533,28 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
     x = torch.empty(rows, hidden, dtype=torch.float16, device=s.device)
     check("hc_up_combine", lib().seventy_hc_up_combine(x.data_ptr(), s.contiguous().data_ptr(), up.data_ptr(),
                                                        h.contiguous().data_ptr(), norm.data_ptr(), rs.data_ptr(), rows,
-                                                       rank, hc, hidden, _stream(s)))
+                                                       rank, hc, hidden, int(lanes), _stream(s)))
     return x
+
+
+HC_LANE_RANKS = (256, 320)
+"""Ranks whose up weight hc_up_combine reads in lane order (hc_up_lanes)."""
+
+
+def hc_up_lanes(up: torch.Tensor) -> torch.Tensor:
+    """The rows of up [rows, rank] (rank 256 or 320) in the lane order of seventy_hc_up_combine: lane l's pairs of
+    ranks 2 l + 64 i, 2 l + 64 i + 1 for i < 4 at 8 l .. 8 l + 7, then (rank 320) ranks 256 + 2 l, + 1 at 256 + 2 l."""
+    rows, rank = up.shape
+    head = up[:, :256].reshape(rows, 4, 32, 2).transpose(1, 2).reshape(rows, 256)
+    return torch.cat((head, up[:, 256:]), dim=1).contiguous()
+
+
+def hc_up_order(rank: int) -> torch.Tensor:
+    """For hc_up_lanes' layout: the lane-order column of each rank (up = lanes[:, hc_up_order(rank)])."""
+    r = torch.arange(rank)
+    i, rem = r // 64, r % 64
+    lane, e = rem // 2, rem % 2
+    return torch.where(r < 256, lane * 8 + i * 2 + e, r)
 
 
 def hc_inject(h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, hc: int) -> torch.Tensor:
