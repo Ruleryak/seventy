@@ -291,6 +291,10 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         errors.append("the experts in host memory are computed by the GPU or by the CPU (gpu or cpu)")
     elif s.expert_compute == "cpu" and offload:
         errors.extend(cpu_experts_problems(cfg, s.model, tp, inv))
+    disk = s.expert_disk if offload else 0.0
+    problem = memory.disk_problem(cfg, s.model, offload, disk, s.expert_compute)
+    if problem:
+        errors.append(f"Experts on disk {problem.replace('--expert-offload', 'Experts in host memory')}")
     if errors:
         return out
     pool = memory.expert_pool(cfg)
@@ -364,6 +368,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     table = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
         _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
+    disk_experts = staging = 0
+    if disk:
+        host_experts, staging, disk_experts = memory.expert_disk_split(s.model, cfg, tp, offload, disk, pool)
     pinned = memory.host_memory(s.model, cfg, host_experts, s.max_num_seqs,
                                 memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens))
     host_cache = 0
@@ -376,6 +383,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         table = 0
     tier_min = memory.host_tier_minimum(per_slot, per_block, tp) if s.prefix_cache and s.host_cache_gib != 0 else 0
     out.update({"host_table": table, "host_experts": host_experts, "host_buffers": pinned.buffers,
+                "disk_experts": disk_experts, "host_staging": staging,
                 "host_cache": host_cache, "host_tier_min": tier_min, "ram_available": inv.ram_available,
                 "ngram_mode": mode})
     if inv.ram_available and table + pinned.total > inv.ram_available - (4 << 30):

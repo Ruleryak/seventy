@@ -65,6 +65,14 @@ def gguf_desc(loaded: str, raw: str, rows: int, width: int, file: int = -1, offs
     return desc
 
 
+def gguf_tensor_desc(t, loaded: str, e0: int, file_index) -> list[int]:
+    """gguf_desc of a GGUF tensor of routed experts t (gguf.Tensor, dims [k, n, experts], mapped from its file) for
+    the rank whose first expert is e0, loaded as type loaded; file_index(path) gives the index of its file."""
+    rows, width = t.data.shape[0] // t.dims[2], t.data.shape[1]
+    path, offset = file_span(t.data)
+    return gguf_desc(loaded, t.type, rows, width, file_index(path), offset + e0 * rows * width)
+
+
 def zero_desc(size: int) -> list[int]:
     """The descriptor of an array of size zero bytes per expert (the GGUF pad array)."""
     desc = [0] * DESC

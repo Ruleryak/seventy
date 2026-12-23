@@ -722,14 +722,11 @@ class MoE:
                 descs.append(expert_disk.zero_desc(16))
                 shapes.append((1, 16))
                 continue
-            t = self.gguf_raw_tensor(name)
-            rows, width = t.data.shape[0] // t.dims[2], t.data.shape[1]
-            path, offset = expert_disk.file_span(t.data)
-            desc = expert_disk.gguf_desc(self.gguf[name][1], t.type, rows, width, tier.file(path),
-                                         offset + self.e0 * rows * width)
+            t = self._gguf_raw[name]
+            desc = expert_disk.gguf_tensor_desc(t, self.gguf[name][1], self.e0, tier.file)
             if desc[1] != banks[name][0].numel():
-                raise ValueError(f"the disk tier's layout of {self.prefix} {name} ({t.type}) has {desc[1]} bytes per "
-                                 f"expert, the GPU bank {banks[name][0].numel()}")
+                raise ValueError(f"the disk tier's layout of {self.prefix} {name} ({t.type}) has {desc[1]} bytes "
+                                 f"per expert, the GPU bank {banks[name][0].numel()}")
             descs.append(desc)
             shapes.append(tuple(banks[name].shape[1:]))
         hi = [host_index.get(e, -1) for e in range(local)]
@@ -738,10 +735,6 @@ class MoE:
         self.disk_tier = tier
         self.disk_pending = (names, ptrs, cached, pool)
         self.disk_layer = tier.add_layer(self, hi, descs, shapes, initial)
-
-    def gguf_raw_tensor(self, name: str):
-        """The GGUF tensor (gguf.Tensor, mapped from its file) of projection name of this layer's routed experts."""
-        return self._gguf_raw[name]
 
     def _disk_finish(self) -> None:
         """After the tier's finish(): the host banks are views of the staging bank, the pointer tables of the

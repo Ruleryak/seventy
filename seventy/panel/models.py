@@ -26,9 +26,9 @@ from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
                       mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_cpu_experts, can_offload,
-                      catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp, drafter_gpu_bytes,
-                      drafter_method, drafter_problems, drafter_quant_problem, expert_host_share, index_files,
-                      kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
+                      catalog_bank_bytes, checkpoint_bytes, disk_problem, drafter_base, drafter_for_exp,
+                      drafter_gpu_bytes, drafter_method, drafter_problems, drafter_quant_problem, expert_host_share,
+                      index_files, kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
                       state_bytes_per_slot, unloaded_bytes, vision_bytes, weights_per_gpu)
 
 
@@ -255,6 +255,8 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["offload"] = can_offload(cfg, p)
         info.details["cpu_experts"] = can_cpu_experts(cfg, p)
         info.details["cpu_experts_family"] = family.cpu_experts
+        info.details["expert_disk"] = info.details["offload"] and disk_problem(cfg, p, 0.5, 0.5) is None
+        info.details["expert_disk_family"] = family.expert_disk and cfg.text.is_moe
         info.details["cpu_expert_layers"] = cpu_layers(p) if info.details["cpu_experts"] else None
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
         info.details["mtp_experts_q2"] = gguf and cfg.text.is_moe and family.name in MTP_Q2_FAMILIES

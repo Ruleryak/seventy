@@ -170,3 +170,39 @@ def test_a_short_file_fails_with_its_reason(tmp_path):
     with pytest.raises(RuntimeError, match="expert disk tier failed"):
         tier.fill(layer, [11])
     tier.close()
+
+
+def test_the_descriptors_of_a_gguf_file_read_the_rank_experts(tmp_path):
+    """gguf_tensor_desc finds each expert tensor in its mapped GGUF file (file_span): the tier then reads the rows of
+    the rank's experts (e0 = 2 of 4) and converts them as the load does."""
+    from seventy import gguf
+
+    from test_gguf import random_blocks, write_gguf
+
+    experts, k = 4, 512
+    layout = {"gate": ("Q4_K", 32), "up": ("Q5_K", 32), "down": ("Q8_0", 64)}
+    tensors, raw = [], {}
+    for name, (kind, n) in layout.items():
+        values, size = gguf.BLOCKS[kind]
+        blocks = random_blocks(kind, experts * n * k // values, len(name))
+        raw[name] = blocks.reshape(experts, n, -1)
+        tensors.append((f"blk.0.ffn_{name}_exps.weight", (k, n, experts), kind, blocks.tobytes()))
+    path = tmp_path / "m.gguf"
+    write_gguf(path, {"general.architecture": "test"}, tensors)
+    f = gguf.GGUFFile(path)
+    tier = expert_disk.ExpertDisk(1.0, "cpu", threads=2)
+    loaded = {"gate": "Q4_KT", "up": "Q5_KT", "down": "Q8_0P"}
+    descs = [expert_disk.gguf_tensor_desc(f.tensors[f"blk.0.ffn_{name}_exps.weight"], loaded[name], 2, tier.file)
+             for name in layout] + [expert_disk.zero_desc(16)]
+    assert tier.paths == [str(path)]
+    layer = tier.add_layer(_Module(2), [0, 1], descs, [(d[1],) for d in descs], [])
+    tier.finish()
+    tier.fill(layer, [3, 2, 0])
+    for e in (0, 1):
+        for a, name in enumerate(layout):
+            rows = torch.from_numpy(raw[name][2 + e].copy())
+            kind = layout[name][0]
+            want = (kernels.gguf_tile_k(rows, kind) if kind in kernels.GGUF_TILED else kernels.gguf_planar(rows, kind))
+            got = tier.staging[a][e * descs[a][1] : (e + 1) * descs[a][1]].numpy()
+            assert np.array_equal(got, want.numpy().reshape(-1)), (e, name)
+    tier.close()
