@@ -1,8 +1,9 @@
 """The NVLink all-reduce kernels (csrc/allreduce.cu) on 2, 3 or 4 GPUs: one-shot against a reference, two-shot
 against one-shot, and 400 calls in a row with changing row counts mixed with the FP32 all-reduce (slot reuse). Also
 the bounded waits (a rank that calls alone gives up and every rank sees it) and the start check (a failure on one
-rank turns the kernels off on every rank, and NCCL then runs without peer-to-peer transfers). On a host whose peer
-writes do not arrive, the kernel tests skip with the check's reason: no rank waits and no worker keeps running."""
+rank turns the kernels off on every rank, and NCCL then runs without peer-to-peer transfers). The kernel tests skip
+only on GPUs without peer access; on GPUs that report it, a failed start check fails them with its reason (no rank
+waits and no worker keeps running)."""
 
 import os
 
@@ -121,11 +122,22 @@ def test_one_shot_and_two_shot_all_reduce(world):
     for p in procs:
         p.join(timeout=60)
     checks = {r: e for r, e in results.items() if isinstance(e, str)}
-    if checks:
-        assert len(checks) == world, results
-        pytest.skip(f"the peer writes of this host do not arrive (the start check failed on every rank: "
-                    f"{checks[0][len('check: '):]}); the engine uses NCCL without peer-to-peer transfers here")
+    start_check_outcome(checks, world, distributed.peer_access(world))
     assert all(not e for e in results.values()), results
+
+
+def start_check_outcome(checks: dict, world: int, peer: bool) -> None:
+    """The result of a start check that failed (checks: rank -> "check: reason"): it fails on every rank or on none;
+    a skip only where these GPUs have no peer access (the kernels cannot run there; the engine uses NCCL); on GPUs
+    that report peer access (NVLink, or PCIe peer-to-peer) the failed check fails the test with its reason."""
+    if not checks:
+        return
+    assert len(checks) == world, checks
+    reason = checks[0][len("check: "):]
+    if not peer:
+        pytest.skip(f"these {world} GPUs have no peer access ({reason}); the engine uses NCCL here")
+    pytest.fail(f"the start check of the peer-to-peer all-reduce failed on every rank of {world} GPUs that report "
+                f"peer access: {reason}")
 
 
 def run_lone_rank(rank, world, port, queue):

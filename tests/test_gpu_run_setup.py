@@ -33,3 +33,19 @@ def test_gpu_tests_skip_without_cuda_and_cpu_runs_need_no_library(monkeypatch):
     monkeypatch.setattr(conftest.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(conftest, "kernels_available", lambda: False)
     conftest.pytest_collection_modifyitems(None, [types.SimpleNamespace(keywords={})])
+
+
+def test_a_failed_all_reduce_start_check_skips_only_without_peer_access():
+    """test_allreduce: a start check that failed on every rank is a skip only on GPUs without peer access; on GPUs
+    that report peer access (NVLink, PCIe peer-to-peer) it fails the test, so that a broken check or setup is not
+    reported as "skipped"."""
+    import test_allreduce
+
+    test_allreduce.start_check_outcome({}, 2, True)
+    failed = {0: "check: rank 1: peer writes did not arrive", 1: "check: rank 1: peer writes did not arrive"}
+    with pytest.raises(pytest.fail.Exception, match="report peer access: rank 1: peer writes did not arrive"):
+        test_allreduce.start_check_outcome(failed, 2, True)
+    with pytest.raises(pytest.skip.Exception, match="no peer access"):
+        test_allreduce.start_check_outcome(failed, 2, False)
+    with pytest.raises(AssertionError):
+        test_allreduce.start_check_outcome({0: failed[0]}, 2, True)
