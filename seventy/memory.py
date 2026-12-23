@@ -1081,6 +1081,60 @@ def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
     return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
 
 
+EXPERT_DISK_THREADS = int(os.environ.get("SEVENTY_EXPERT_DISK_THREADS", "8"))
+"""Reads in parallel of the expert disk tier per rank (model/expert_disk.py; a disk reads faster with several
+requests in flight), each with a read buffer of one expert array."""
+
+
+def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: float, compute: str | None = None
+                 ) -> str | None:
+    """Why --expert-disk share cannot run with this model and options (the end of a sentence after "--expert-disk"),
+    or None: a share from 0 to 1 of the experts that --expert-offload moves to host memory, of a GGUF build of a
+    family with the disk tier (families.Family.expert_disk), without --expert-compute cpu."""
+    from . import families
+    from .config import is_gguf_folder
+
+    if share == 0:
+        return None
+    if not 0 < share <= 1:
+        return f"is a share of the offloaded experts from 0 to 1, not {share:g}"
+    if offload <= 0:
+        return "keeps in the model files a share of the experts that --expert-offload moves off the GPUs: give " \
+               "--expert-offload too"
+    family = families.of(cfg)
+    if not cfg.text.is_moe or not family.expert_disk:
+        return f"is not available for {family.title} models (Qwen and MiniCPM5 GGUF builds have it)"
+    if not is_gguf_folder(path):
+        return "reads the experts from GGUF files: give a GGUF build of the model"
+    if compute == "cpu":
+        return "does not work with --expert-compute cpu (the CPU computes the experts in host memory where they are)"
+    return None
+
+
+def expert_disk_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, share: float,
+                      pool: int | None = None) -> tuple[int, int, int]:
+    """(host memory, of it the pinned staging bank, bytes left in the model files) of the offloaded experts of all
+    ranks together with --expert-offload offload and --expert-disk share (model/expert_disk.py): each rank and layer
+    keeps off - round(off x share) of its off offloaded experts (expert_host_share) in its host cache, and one staging
+    bank per rank holds one layer's offloaded experts (the largest of each array over the layers, as
+    prefill_bank_bytes counts a bank), plus a read buffer per read thread. The rest stays in the model files: it takes
+    no more disk space. share 0: (offload_split's host bytes, 0, 0)."""
+    _, host = offload_split(path, cfg, tp, offload, pool)
+    if share <= 0 or not host:
+        return host, 0, 0
+    hshare = expert_host_share(cfg, tp, offload, pool)
+    per_gpu = max(1, cfg.text.num_experts // tp)
+    off = round(per_gpu * hshare)
+    kept = (off - round(off * share)) / off if off else 0.0
+    largest: dict[str, int] = {}
+    for (_, array), nbytes in _bank_arrays(path, cfg).items():
+        largest[array] = max(largest.get(array, 0), nbytes)
+    staging = int(sum(largest.values()) * hshare)
+    reads = tp * EXPERT_DISK_THREADS * (max(largest.values(), default=0) // max(1, cfg.text.num_experts) + 8192)
+    cached = int(host * kept)
+    return cached + staging + reads, staging, host - cached
+
+
 CPU_EXPERT_FLAGS = ("avx2", "bmi2", "fma", "f16c")
 """The x86 features that the CPU expert kernels need (--expert-compute cpu: libseventy_cpu_avx2.so)."""
 

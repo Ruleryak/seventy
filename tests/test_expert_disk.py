@@ -1,0 +1,172 @@
+"""Expert disk tier (seventy/model/expert_disk.py, csrc/expert_disk.cu) on the CPU: the host-side layout transforms
+give the bytes of the load-time repack (ops.kernels.gguf_tile_k, gguf_planar) for every GGUF layout that a host bank
+holds, and the tier writes into the staging bank exactly the host-bank rows of the experts that a step needs, from
+its host cache or from the model file, with the decode rule (experts in a GPU slot are not needed) and the
+prompt-step rule."""
+
+import numpy as np
+import pytest
+import torch
+
+from seventy.model import expert_disk
+from seventy.ops import kernels, kernels_available
+
+pytestmark = pytest.mark.skipif(not kernels_available(), reason="needs the kernel library")
+
+BLOCK_BYTES = {"Q4_K": 144, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34, "IQ4_NL": 18}
+
+
+def _rows(rows: int, kind: str, blocks: int, seed: int) -> np.ndarray:
+    """Random raw GGUF rows of a type (the transforms move bytes; any values do)."""
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 256, size=(rows, blocks * BLOCK_BYTES[kind]), dtype=np.uint8)
+
+
+@pytest.mark.parametrize("kind", ["Q4_K", "Q5_K", "Q6_K"])
+@pytest.mark.parametrize("rows,blocks", [(32, 1), (64, 3), (96, 2)])
+def test_tile_transform_is_the_load_repack(kind, rows, blocks):
+    raw = _rows(rows, kind, blocks, rows + blocks)
+    tiled = kernels.GGUF_TILED[kind]
+    want = kernels.gguf_tile_k(torch.from_numpy(raw.copy()), kind).numpy().reshape(-1)
+    desc = expert_disk.gguf_desc(tiled, kind, rows, raw.shape[1])
+    assert np.array_equal(expert_disk.transform(desc, raw), want)
+
+
+@pytest.mark.parametrize("kind", ["Q6_K", "Q8_0", "IQ4_NL"])
+@pytest.mark.parametrize("rows,blocks", [(1, 1), (5, 3), (16, 7)])
+def test_planar_transform_is_the_load_repack(kind, rows, blocks):
+    raw = _rows(rows, kind, blocks, 7 * rows + blocks)
+    want = kernels.gguf_planar(torch.from_numpy(raw.copy()), kind).numpy().reshape(-1)
+    desc = expert_disk.gguf_desc(kernels.GGUF_PLANAR[kind], kind, rows, raw.shape[1])
+    assert desc[1] == want.size
+    assert np.array_equal(expert_disk.transform(desc, raw), want)
+
+
+def test_raw_transform_and_refusals():
+    raw = _rows(4, "Q8_0", 2, 3)
+    desc = expert_disk.gguf_desc("Q8_0", "Q8_0", 4, raw.shape[1])
+    assert np.array_equal(expert_disk.transform(desc, raw), raw.reshape(-1))
+    with pytest.raises(ValueError, match="no layout"):
+        expert_disk.gguf_desc("IQ9_X", "Q8_0", 4, raw.shape[1])
+    bad = expert_disk.gguf_desc("Q4_KT", "Q4_K", 33, 144)
+    with pytest.raises(kernels.KernelError):
+        expert_disk.transform(bad, np.zeros(33 * 144, dtype=np.uint8))
+
+
+class _Module:
+    """The two attributes of a MoE layer that the tier reads."""
+
+    def __init__(self, e0: int):
+        self.e0 = e0
+
+
+def _layer_file(tmp_path, experts: int, e0: int, layout):
+    """A model file of `experts` experts per array (layout: (raw type, rows, blocks) of gate, up, down), stored
+    expert after expert per array with a header in front (offsets not page-aligned), and the host-bank bytes of each
+    array of each expert by the load-time repack."""
+    parts, banks, offsets = [np.arange(1000, dtype=np.uint64).view(np.uint8)[:5003]], [], []
+    pos = 5003
+    for a, (kind, rows, blocks) in enumerate(layout):
+        data = np.stack([_rows(rows, kind, blocks, 100 * a + e) for e in range(experts)])
+        offsets.append(pos)
+        parts.append(data.reshape(-1))
+        pos += data.size
+        loaded = kernels.GGUF_TILED.get(kind, kind)
+        banks.append([kernels.gguf_tile_k(torch.from_numpy(d.copy()), kind).numpy().reshape(-1)
+                      if loaded != kind else d.reshape(-1) for d in data])
+    path = tmp_path / "experts.bin"
+    np.concatenate(parts).tofile(path)
+    descs = []
+    for a, (kind, rows, blocks) in enumerate(layout):
+        width = blocks * BLOCK_BYTES[kind]
+        descs.append(expert_disk.gguf_desc(kernels.GGUF_TILED.get(kind, kind), kind, rows, width, 0,
+                                           offsets[a] + e0 * rows * width))
+    descs.append(expert_disk.zero_desc(16))
+    banks.append([np.zeros(16, dtype=np.uint8)] * experts)
+    return path, descs, banks
+
+
+LAYOUT = [("Q4_K", 32, 2), ("Q4_K", 32, 2), ("Q6_K", 64, 1)]
+
+
+def _tier(tmp_path, share, experts=12, resident=(0, 5), direct=True, e0=0, cached_first=()):
+    """A tier of one layer of `experts` local experts (resident: the ones on the GPU) on the file of _layer_file."""
+    path, descs, banks = _layer_file(tmp_path, experts + e0, e0, LAYOUT)
+    hosted = [e for e in range(experts) if e not in resident]
+    host_index = [hosted.index(e) if e in hosted else -1 for e in range(experts)]
+    tier = expert_disk.ExpertDisk(share, "cpu", threads=3, direct=direct)
+    for d in descs[:3]:
+        d[14] = tier.file(str(path))
+    shapes = [(d[1],) for d in descs]
+    cached = [(e, [torch.from_numpy(banks[a][e0 + e]) for a in range(4)]) for e in cached_first]
+    layer = tier.add_layer(_Module(e0), host_index, descs, shapes, cached)
+    tier.finish()
+    return tier, layer, banks, host_index
+
+
+def _staged(tier, layer, host_index, e):
+    return [tier.staging[a][host_index[e] * layer.descs[a][1] : (host_index[e] + 1) * layer.descs[a][1]].numpy()
+            for a in range(4)]
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_prompt_step_rule_reads_every_used_offloaded_expert(tmp_path, direct):
+    tier, layer, banks, hi = _tier(tmp_path, 1.0, direct=direct)
+    assert layer.slots == 0 and layer.hosted == 10
+    ids = [3, 0, 7, 3, 11, 5, 1]
+    tier.fill(layer, ids)
+    for e in {3, 7, 11, 1}:
+        assert all(np.array_equal(s, banks[a][e]) for a, s in enumerate(_staged(tier, layer, hi, e)))
+    st = tier.stats()
+    assert st["misses"] == 4 and st["hits"] == 0 and st["bytes"] >= 4 * sum(d[2] * d[3] for d in layer.descs[:3])
+    tier.close()
+
+
+def test_decode_rule_skips_experts_in_gpu_slots_and_the_cache_keeps_the_last_used(tmp_path):
+    tier, layer, banks, hi = _tier(tmp_path, 0.7, cached_first=(1, 2, 3, 4))
+    assert layer.slots == 3
+    assert [e for e, s in enumerate(tier.cached(layer)) if s >= 0] == [1, 2, 3]
+    slot_of = [-2 if h < 0 else -1 for h in hi]
+    slot_of[7] = 0
+    tier.fill(layer, [1, 7, 9], slot_of)
+    st = tier.stats()
+    assert (st["hits"], st["misses"]) == (1, 1)
+    assert all(np.array_equal(s, banks[a][9]) for a, s in enumerate(_staged(tier, layer, hi, 9)))
+    assert {e for e, s in enumerate(tier.cached(layer)) if s >= 0} == {1, 2, 9}
+    tier.fill(layer, [9, 1, 4, 6], slot_of)
+    assert {e for e, s in enumerate(tier.cached(layer)) if s >= 0} == {1, 4, 9}
+    for e in (9, 1, 4, 6):
+        assert all(np.array_equal(s, banks[a][e]) for a, s in enumerate(_staged(tier, layer, hi, e)))
+    tier.close()
+
+
+def test_cache_hits_give_the_same_rows_as_reads(tmp_path):
+    tier, layer, banks, hi = _tier(tmp_path, 0.0)
+    assert layer.slots == layer.hosted
+    for step in range(3):
+        tier.fill(layer, [2, 4, 6, 8, 10, 11])
+        for e in (2, 4, 6, 8, 10, 11):
+            assert all(np.array_equal(s, banks[a][e]) for a, s in enumerate(_staged(tier, layer, hi, e)))
+    st = tier.stats()
+    assert (st["misses"], st["hits"]) == (6, 12)
+    tier.close()
+
+
+def test_rank_offset_reads_the_rank_experts(tmp_path):
+    tier, layer, banks, hi = _tier(tmp_path, 1.0, experts=6, resident=(), e0=6)
+    tier.fill(layer, [6, 11, 2, 13])
+    for e in (0, 5):
+        assert all(np.array_equal(s, banks[a][6 + e]) for a, s in enumerate(_staged(tier, layer, hi, e)))
+    assert tier.stats()["misses"] == 2
+    tier.close()
+
+
+def test_a_short_file_fails_with_its_reason(tmp_path):
+    tier, layer, banks, hi = _tier(tmp_path, 1.0)
+    layer_path = tmp_path / "experts.bin"
+    size = layer_path.stat().st_size
+    with open(layer_path, "r+b") as f:
+        f.truncate(size - 4096 * 3)
+    with pytest.raises(RuntimeError, match="expert disk tier failed"):
+        tier.fill(layer, [11])
+    tier.close()

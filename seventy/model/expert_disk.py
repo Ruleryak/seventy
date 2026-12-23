@@ -1,0 +1,252 @@
+"""Expert disk tier (--expert-disk): offloaded experts that host memory does not keep stay in the model files and are
+read as the router picks them.
+
+With --expert-offload, a share of each layer's routed experts leaves GPU memory (moe.MoE._offload_gguf). Without the
+disk tier all of them are in pinned host memory (the host banks). With --expert-disk D, a layer keeps only
+hosted - round(hosted x D) of its offloaded experts in host memory (its host cache, least recently used out), and
+the host banks of all layers are one pinned staging bank that holds one layer's offloaded experts. Before the plan of
+a decode step (moe.MoE._route_plan) or the bank copy of a prompt step (moe.PrefillStage), a host function on the
+stream writes the experts that the step needs into the staging bank: from the host cache, or read from the model
+files and converted to the layout of the host banks (csrc/expert_disk.cu, the same bytes as the GPU repack at load).
+The GPU kernels then read the same bytes through the same pointer tables as with all offloaded experts in host
+memory: the replies are the same bit for bit; decoding is slower by the reads.
+
+The model files are read with O_DIRECT (no page cache): host memory holds only the host cache and the staging bank.
+Nothing is written to the disk.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import weakref
+
+import numpy as np
+import torch
+
+from .. import memory, pinned
+
+KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5}
+"""Transform kinds of csrc/expert_disk.cu by the type a host bank holds."""
+
+DESC = 16
+"""int64 values per array descriptor."""
+
+THREADS = memory.EXPERT_DISK_THREADS
+"""Reads in parallel (memory.EXPERT_DISK_THREADS)."""
+
+DIRECT = os.environ.get("SEVENTY_EXPERT_DISK_DIRECT", "1") != "0"
+"""Read the model files with O_DIRECT (no page cache); 0: buffered reads that drop their pages after each read."""
+
+
+def gguf_desc(loaded: str, raw: str, rows: int, width: int, file: int = -1, offset0: int = 0) -> list[int]:
+    """The descriptor of one host array of GGUF experts: loaded is the type in the host bank (the raw GGUF type raw,
+    or its tiled or planar type of ops.kernels), rows the rows per expert, width the raw bytes per row, file the index
+    of the model file and offset0 the file offset of the rank's first expert."""
+    from ..ops import kernels
+
+    desc = [0] * DESC
+    planes: tuple = ()
+    if loaded in kernels.GGUF_TILED.values():
+        kind, size = KINDS[loaded], rows * width
+    elif loaded in kernels.GGUF_PLANAR.values():
+        block, planes = kernels.GGUF_PLANES[raw]
+        out = width // block * sum(z - a for a, z in planes)
+        kind, size = KINDS["planar"], rows * (out + -out % 16)
+        desc[4], desc[5] = block, len(planes)
+    elif loaded == raw:
+        kind, size = KINDS["raw"], rows * width
+    else:
+        raise ValueError(f"the disk tier has no layout for {raw} experts loaded as {loaded}")
+    desc[0], desc[1], desc[2], desc[3] = kind, size, rows, width
+    for p, (a, z) in enumerate(planes):
+        desc[6 + 2 * p], desc[7 + 2 * p] = a, z
+    desc[14], desc[15] = file, offset0
+    return desc
+
+
+def zero_desc(size: int) -> list[int]:
+    """The descriptor of an array of size zero bytes per expert (the GGUF pad array)."""
+    desc = [0] * DESC
+    desc[0], desc[1], desc[14] = KINDS["zero"], size, -1
+    return desc
+
+
+def transform(desc: list[int], raw: np.ndarray) -> np.ndarray:
+    """The host-bank bytes of one expert from its raw bytes (seventy_expert_disk_transform)."""
+    from ..ops import kernels
+
+    src = np.ascontiguousarray(raw, dtype=np.uint8)
+    out = np.empty(desc[1], dtype=np.uint8)
+    d = (ctypes.c_int64 * DESC)(*desc)
+    kernels.check("expert_disk_transform", kernels.lib().seventy_expert_disk_transform(d, src.ctypes.data,
+                                                                                         out.ctypes.data))
+    return out
+
+
+def file_span(a: np.ndarray) -> tuple[str, int]:
+    """(path, file offset) of the first byte of an array that is a mapping of a file (/proc/self/maps)."""
+    addr = a.ctypes.data
+    with open("/proc/self/maps") as f:
+        for line in f:
+            parts = line.split(maxsplit=5)
+            lo, hi = (int(x, 16) for x in parts[0].split("-"))
+            if lo <= addr < hi and len(parts) == 6 and parts[5].startswith("/"):
+                return parts[5].rstrip("\n"), int(parts[2], 16) + addr - lo
+    raise ValueError("the expert data is not in a mapped file")
+
+
+class _Layer:
+    """One layer of the disk tier: the MoE module, its index in the C tier, its host index (local expert -> row of
+    the host banks, -1 on the GPU), its 4 array descriptors and host-bank shapes, and its host cache slots."""
+
+    def __init__(self, module, index: int, host_index: list[int], descs: list[list[int]], shapes: list[tuple],
+                 slots: int):
+        self.module, self.index, self.host_index, self.descs, self.shapes = module, index, host_index, descs, shapes
+        self.slots = slots
+        self.hosted = sum(1 for h in host_index if h >= 0)
+
+
+class ExpertDisk:
+    """The disk tier of one rank: the C tier (csrc/expert_disk.cu) with the model files and the layers (their host
+    caches filled at load), and after finish() the pinned staging bank (4 arrays) that is every disk layer's host
+    banks. A failed read stops the engine before it uses the step (check() on rank 0; exit_on_failure on the ranks of
+    tensor-parallel workers ends their process with the reason)."""
+
+    def __init__(self, share: float, device, threads: int = THREADS, direct: bool = DIRECT, pin: bool | None = None,
+                 exit_on_failure: bool = False):
+        from ..ops import kernels
+
+        self.share, self.device, self.threads, self.direct = share, torch.device(device), threads, direct
+        self.pin = self.device.type == "cuda" if pin is None else pin
+        self.paths: list[str] = []
+        self.layers: list[_Layer] = []
+        self.staging: list[torch.Tensor] | None = None
+        self.ids_host: torch.Tensor | None = None
+        self.slot_host: torch.Tensor | None = None
+        self._old: list = []
+        self.handle = kernels.lib().seventy_expert_disk_new(threads, int(direct), int(exit_on_failure))
+        if not self.handle:
+            raise RuntimeError("the expert disk tier could not start")
+        self._free = weakref.finalize(self, kernels.lib().seventy_expert_disk_free, self.handle)
+
+    def file(self, path: str) -> int:
+        """The index of a model file (opened on first use)."""
+        from ..ops import kernels
+
+        if path not in self.paths:
+            with open(path, "rb"):
+                pass
+            if kernels.lib().seventy_expert_disk_file(self.handle, path.encode()) != len(self.paths):
+                raise RuntimeError(f"the expert disk tier cannot open {path}")
+            self.paths.append(path)
+        return self.paths.index(path)
+
+    def slots(self, hosted: int) -> int:
+        """Host cache slots of a layer with `hosted` offloaded experts: the ones that the share does not move to disk."""
+        return hosted - int(round(hosted * self.share))
+
+    def add_layer(self, module, host_index: list[int], descs: list[list[int]], shapes: list[tuple],
+                  cached: list[tuple[int, list[torch.Tensor]]]) -> _Layer:
+        """Register a layer: host_index per local expert, the 4 array descriptors (file indices from file()) and
+        host-bank shapes per expert; cached: (local expert, its 4 host-bank arrays on the CPU) to put into the host
+        cache, most used first (as many as there are slots: the least used of them leaves the cache first)."""
+        from ..ops import kernels
+
+        hosted = sum(1 for h in host_index if h >= 0)
+        layer = _Layer(module, len(self.layers), list(host_index), descs, shapes, self.slots(hosted))
+        hi = (ctypes.c_int32 * len(host_index))(*host_index)
+        desc = (ctypes.c_int64 * (4 * DESC))(*[v for d in descs for v in d])
+        if kernels.lib().seventy_expert_disk_layer(self.handle, len(host_index), hi, desc, layer.slots) != layer.index:
+            raise RuntimeError("the expert disk tier refused a layer (its sizes, files or host memory)")
+        self.layers.append(layer)
+        for e, arrays in reversed(cached[: layer.slots]):
+            data = [a.contiguous().view(torch.uint8) for a in arrays]
+            src = (ctypes.c_uint64 * 4)(*[d.data_ptr() for d in data])
+            kernels.check("expert_disk_put", kernels.lib().seventy_expert_disk_put(self.handle, layer.index, e, src))
+        return layer
+
+    def finish(self) -> None:
+        """Give the C tier its staging bank: per array the largest layer's offloaded experts."""
+        from ..ops import kernels
+
+        sizes = [max(layer.hosted * layer.descs[a][1] for layer in self.layers) for a in range(4)]
+        self.staging = [self._host(max(s, 16)) for s in sizes]
+        ptrs = (ctypes.c_uint64 * 4)(*[s.data_ptr() for s in self.staging])
+        nbytes = (ctypes.c_int64 * 4)(*[s.numel() for s in self.staging])
+        kernels.check("expert_disk_staging", kernels.lib().seventy_expert_disk_staging(self.handle, ptrs, nbytes))
+        self.ids_host = self._host(65536 * 4).view(torch.int32)
+        self.slot_host = self._host(max(len(layer.host_index) for layer in self.layers) * 4).view(torch.int32)
+
+    def _host(self, size: int) -> torch.Tensor:
+        """size bytes of host memory at a page boundary: pinned (pinned.empty) for a GPU rank, else plain."""
+        if self.pin:
+            return pinned.empty(size)
+        buf = torch.empty(size + pinned.ALIGN, dtype=torch.uint8)
+        start = -buf.data_ptr() % pinned.ALIGN
+        return buf[start : start + size]
+
+    def host_views(self, layer: _Layer) -> list[torch.Tensor]:
+        """The layer's host banks: views of the staging bank, [hosted, *shape] per array."""
+        return [self.staging[a][: layer.hosted * layer.descs[a][1]].view(layer.hosted, *layer.shapes[a])
+                for a in range(4)]
+
+    def fill(self, layer: _Layer, ids, slot_of=None) -> None:
+        """Write the needed experts of the global expert ids (int sequence) into the staging bank now (decode rule
+        with slot_of, an int sequence per local expert; prompt-step rule without)."""
+        from ..ops import kernels
+
+        ids = np.ascontiguousarray(np.asarray(ids, dtype=np.int32))
+        so = None if slot_of is None else np.ascontiguousarray(np.asarray(slot_of, dtype=np.int32))
+        rc = kernels.lib().seventy_expert_disk_fill(self.handle, layer.index, ids.ctypes.data, ids.size,
+                                                    layer.module.e0, None if so is None else so.ctypes.data)
+        self.check()
+        kernels.check("expert_disk_fill", rc)
+
+    def stage(self, layer: _Layer, ids: torch.Tensor, slot_of: torch.Tensor | None) -> None:
+        """Enqueue on the current stream the copy of ids (int32 global expert ids on the GPU; slot_of: the expert
+        cache's slots for the decode rule) and the host function that writes the needed experts into the staging
+        bank (seventy_expert_disk_stage). Capturable in a CUDA graph."""
+        from ..ops import kernels
+
+        pairs = ids.numel()
+        if pairs > self.ids_host.numel():
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("the expert disk tier's id buffer is too small for a captured step")
+            self._old.append(self.ids_host)
+            self.ids_host = self._host(pairs * 4).view(torch.int32)
+        if ids.dtype != torch.int32 or not ids.is_contiguous():
+            raise ValueError("the expert ids of the disk tier must be contiguous int32")
+        stream = torch.cuda.current_stream(ids.device).cuda_stream
+        kernels.check("expert_disk_stage", kernels.lib().seventy_expert_disk_stage(
+            self.handle, layer.index, ids.data_ptr(), self.ids_host.data_ptr(), pairs, layer.module.e0,
+            None if slot_of is None else slot_of.data_ptr(), self.slot_host.data_ptr(), stream))
+
+    def check(self) -> None:
+        """Raise the reason of a failed read (the step's experts are then not the model's)."""
+        from ..ops import kernels
+
+        buf = ctypes.create_string_buffer(512)
+        if kernels.lib().seventy_expert_disk_failed(self.handle, buf, 512):
+            raise RuntimeError(f"seventy: the expert disk tier failed: {buf.value.decode(errors='replace')}")
+
+    def stats(self) -> dict:
+        """Host cache hits, misses (experts read from the files), bytes read, read seconds, filled steps."""
+        from ..ops import kernels
+
+        out = (ctypes.c_int64 * 5)()
+        kernels.lib().seventy_expert_disk_stats(self.handle, out)
+        return {"hits": out[0], "misses": out[1], "bytes": out[2], "read_s": out[3] / 1e9, "steps": out[4]}
+
+    def cached(self, layer: _Layer) -> list[int]:
+        """The host cache slot of each local expert of the layer (-1: not in host memory)."""
+        from ..ops import kernels
+
+        out = (ctypes.c_int32 * len(layer.host_index))()
+        kernels.check("expert_disk_cached", kernels.lib().seventy_expert_disk_cached(self.handle, layer.index, out))
+        return list(out)
+
+    def close(self) -> None:
+        """Free the C tier (its host caches and file handles)."""
+        self._free()
+        self.handle = None

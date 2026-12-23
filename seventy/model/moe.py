@@ -60,6 +60,27 @@ EXPERT_PROFILE: dict[str, list[int]] | None = None
 experts are offloaded (default: by index)."""
 EXPERT_COUNT = False
 """Count each expert's (token, expert) pairs on the GPU, for save_profile."""
+EXPERT_DISK = 0.0
+"""Share (0 to 1) of each layer's offloaded experts that host memory does not keep (--expert-disk): they stay in the
+model files and are read as the router picks them (expert_disk). 0: every offloaded expert in pinned host memory."""
+DISK_TIERS: dict = {}
+"""The expert disk tier (expert_disk.ExpertDisk) of each device, made by the first layer that uses it."""
+
+
+def disk_tier(device, rank: int = 0) -> "expert_disk.ExpertDisk":
+    """The expert disk tier of a device (one per rank; a worker rank's tier ends its process on a failed read)."""
+    from . import expert_disk
+
+    key = str(torch.device(device))
+    if key not in DISK_TIERS:
+        DISK_TIERS[key] = expert_disk.ExpertDisk(EXPERT_DISK, device, exit_on_failure=rank != 0)
+    return DISK_TIERS[key]
+
+
+def check_disk_tiers() -> None:
+    """Raise the reason of a failed read of an expert disk tier of this process (expert_disk.ExpertDisk.check)."""
+    for tier in DISK_TIERS.values():
+        tier.check()
 PROFILE_VERSION = 1
 
 
@@ -364,14 +385,28 @@ class PrefillStage:
         ev.record(self.stream)
         self.ready[b], self.held[b] = ev, i
 
-    def acquire(self, m: "MoE") -> int:
-        """The bank with m's offloaded experts, once the current stream waits for their copy."""
+    def acquire(self, m: "MoE", ids: torch.Tensor | None = None) -> int:
+        """The bank with m's offloaded experts, once the current stream waits for their copy. A layer of the expert
+        disk tier (m.disk_layer) needs the step's expert ids (int32 on the GPU): the staging bank (its host banks)
+        gets the experts that the step uses, then the bank copy runs on the current stream."""
         i = m.stage_index
         b = i % 2
         if self.order:
             n = len(self.order)
             self.visit = next(((self.visit + d) % n for d in range(1, n + 1) if self.order[(self.visit + d) % n] == i),
                               self.visit)
+        if getattr(m, "disk_layer", None) is not None:
+            if ids is None:
+                raise ValueError("a prompt step of an expert disk layer needs its expert ids")
+            cur = torch.cuda.current_stream(m.device)
+            if self.free[b] is not None:
+                cur.wait_event(self.free[b])
+            m.disk_tier.stage(m.disk_layer, ids, None)
+            for a in range(4):
+                src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
+                self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
+            self.held[b] = None
+            return b
         if self.held[b] != i:
             self._copy(i, b)
         torch.cuda.current_stream(m.device).wait_event(self.ready[b])
@@ -385,14 +420,26 @@ class PrefillStage:
         j = (m.stage_index + 1) % len(self.layers)
         if self.order:
             j = self.order[(self.visit + 1) % len(self.order)]
-        if j % 2 != b and self.held[j % 2] != j:
+        if j % 2 != b and self.held[j % 2] != j and getattr(self.layers[j], "disk_layer", None) is None:
             self._copy(j, j % 2)
+
+
+def finish_disk_tiers(mlps: list) -> None:
+    """Make the expert disk tiers of the layers in mlps (expert_disk.ExpertDisk.finish), then give each disk layer
+    its host banks in the staging bank (MoE._disk_finish)."""
+    layers = [m for m in mlps if getattr(m, "disk_pending", None) is not None]
+    for tier in {id(m.disk_tier): m.disk_tier for m in layers}.values():
+        tier.finish()
+    for m in layers:
+        m._disk_finish()
 
 
 def link_prefill_stage(mlps: list, visits: list[int] | None = None) -> PrefillStage | None:
     """The PrefillStage of a model's MoE layers with offloaded experts (None without): MoE layers and layers with
     the same expert stacks (Inkling2MoE). visits: the indices into mlps in the order a forward pass visits them, when
     layers run more than once (PrefillStage order)."""
+    finish_disk_tiers(mlps)
+
     def offloaded(m) -> bool:
         stack = getattr(m, "gate_up", None)
         return getattr(stack, "host", None) is not None and getattr(stack, "gemm", None) is not None
@@ -450,6 +497,9 @@ class MoE:
     stage_index = -1
     stage_ptrs = None
     gguf = None
+    disk_tier = None
+    disk_layer = None
+    disk_pending = None
     SHARED = "shared_expert"
     """The name of the shared expert's module under the MLP."""
 
@@ -558,6 +608,7 @@ class MoE:
         import numpy as np
 
         self.gguf = {}
+        self._gguf_raw = experts
         for name, t in experts.items():
             k, n, total = t.dims
             rows = t.data.reshape(total, n, -1)[self.e0 : self.e1]
@@ -616,14 +667,23 @@ class MoE:
         first = next(iter(self.gguf.values()))[0]
         placeholder = torch.zeros(local, 1, 16, dtype=torch.uint8, device=first.device)
         names = [name for pair in pairs for name in pair if name != "pad"] + ["pad"]
+        disk = EXPERT_DISK > 0 and first.is_cuda
+        cached = [e for e in prefer if e not in keep]
+        arrays = {}
         for name in names:
             w = self.gguf[name][0] if name != "pad" else placeholder
             bank = torch.empty((len(resident) + pool, *w.shape[1:]), dtype=torch.uint8, device=w.device)
             if resident:
                 bank[: len(resident)] = w[torch.tensor(resident, device=w.device)]
-            host = pinned.empty((len(off), *w.shape[1:]))
-            host.copy_(w[torch.tensor(off, device=w.device)].cpu())
-            table = [(bank[bank_index[e]] if e in keep else host[host_index[e]]).data_ptr() for e in range(local)]
+            if disk:
+                host = None
+                arrays[name] = w[torch.tensor(cached[: disk_tier(w.device, self.par.rank).slots(len(off))] or [0],
+                                              device=w.device)].cpu()
+                table = [bank[bank_index[e]].data_ptr() if e in keep else 0 for e in range(local)]
+            else:
+                host = pinned.empty((len(off), *w.shape[1:]))
+                host.copy_(w[torch.tensor(off, device=w.device)].cpu())
+                table = [(bank[bank_index[e]] if e in keep else host[host_index[e]]).data_ptr() for e in range(local)]
             banks[name], hosts[name] = bank, host
             ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
             if name != "pad":
@@ -638,9 +698,74 @@ class MoE:
 
         self.gate_up, self.down = stack(*pairs[0]), stack(*pairs[1])
         self.gguf_ptrs = {name: ptrs[name] for name in names if name != "pad"}
+        if disk:
+            self._disk_register(names, host_index, banks, ptrs, arrays, cached, pool)
+            return
         if pool or EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep],
                                      count=EXPERT_COUNT)
+
+    def _disk_register(self, names: list[str], host_index: dict, banks: dict, ptrs: dict, arrays: dict,
+                       cached: list[int], pool: int) -> None:
+        """Register the layer's offloaded GGUF experts with the device's expert disk tier (expert_disk): the
+        descriptor of each array (names: the 3 projections and "pad", in host-bank order) from the GGUF tensors in
+        their mapped files, and the host-bank arrays of the first offloaded experts by use (cached) for the host
+        cache. The host banks, pointer table entries of the offloaded experts and the expert cache follow when the
+        tier has its staging bank (_disk_finish)."""
+        from . import expert_disk
+
+        tier = disk_tier(self.device, self.par.rank)
+        local = self.e1 - self.e0
+        descs, shapes = [], []
+        for name in names:
+            if name == "pad":
+                descs.append(expert_disk.zero_desc(16))
+                shapes.append((1, 16))
+                continue
+            t = self.gguf_raw_tensor(name)
+            rows, width = t.data.shape[0] // t.dims[2], t.data.shape[1]
+            path, offset = expert_disk.file_span(t.data)
+            desc = expert_disk.gguf_desc(self.gguf[name][1], t.type, rows, width, tier.file(path),
+                                         offset + self.e0 * rows * width)
+            if desc[1] != banks[name][0].numel():
+                raise ValueError(f"the disk tier's layout of {self.prefix} {name} ({t.type}) has {desc[1]} bytes per "
+                                 f"expert, the GPU bank {banks[name][0].numel()}")
+            descs.append(desc)
+            shapes.append(tuple(banks[name].shape[1:]))
+        hi = [host_index.get(e, -1) for e in range(local)]
+        slots = tier.slots(len(host_index))
+        initial = [(e, [arrays[name][i] for name in names]) for i, e in enumerate(cached[:slots])]
+        self.disk_tier = tier
+        self.disk_pending = (names, ptrs, cached, pool)
+        self.disk_layer = tier.add_layer(self, hi, descs, shapes, initial)
+
+    def gguf_raw_tensor(self, name: str):
+        """The GGUF tensor (gguf.Tensor, mapped from its file) of projection name of this layer's routed experts."""
+        return self._gguf_raw[name]
+
+    def _disk_finish(self) -> None:
+        """After the tier's finish(): the host banks are views of the staging bank, the pointer tables of the
+        offloaded experts point into them, and the expert cache starts with the most used offloaded experts in its
+        GPU slots (read into the staging bank first)."""
+        names, ptrs, cached, pool = self.disk_pending
+        tier, layer = self.disk_tier, self.disk_layer
+        views = tier.host_views(layer)
+        hosts = dict(zip(names, views))
+        for name in names:
+            table = ptrs[name].cpu()
+            for e, h in enumerate(layer.host_index):
+                if h >= 0:
+                    table[e] = hosts[name][h].data_ptr()
+            ptrs[name].copy_(table)
+        for stack, (a, b) in ((self.gate_up, (names[0], names[1])), (self.down, (names[2], names[3]))):
+            stack.host = (hosts[a], hosts[b])
+        warm = cached[:pool]
+        if warm:
+            tier.fill(layer, [self.e0 + e for e in warm])
+        if pool or EXPERT_COUNT:
+            self.cache = ExpertCache(self.gate_up, self.down, cached, count=EXPERT_COUNT)
+        torch.cuda.synchronize(self.device)
+        self.disk_pending = None
 
     def _shared_side(self, x: torch.Tensor):
         """(the shared expert's output, join) for a decode step on the GPU: with SIDE_STREAM the shared expert runs on
@@ -708,7 +833,7 @@ class MoE:
             if self.cache is not None:
                 self.cache.count_prefill(ids, self.e0)
             m = max(1, int(local))
-            bank = self.stage.acquire(self) if self.stage is not None else None
+            bank = self.stage.acquire(self, ids) if self.stage is not None else None
             gp = self.gguf_ptrs
             ptrs = ((self.stage_ptrs[bank][0][0], self.stage_ptrs[bank][0][1], self.stage_ptrs[bank][1][0])
                     if bank is not None else (gp.get("gate"), gp.get("up"), gp.get("down")))
@@ -913,11 +1038,13 @@ class MoE:
         from ..ops import kernels
 
         k, n = self.top_k, self.cfg.num_experts
-        if logits.shape[0] <= FUSED_ROUTE_TOKENS:
+        if logits.shape[0] <= FUSED_ROUTE_TOKENS and self.disk_layer is None:
             return kernels.moe_route_plan(logits, k, self.cfg.norm_topk_prob, n, self.e0, self.e1, per,
                                           cache=self.cache)
         ids, weights = self._route_logits(logits)
         ids = ids.reshape(-1)
+        if self.disk_layer is not None:
+            self.disk_tier.stage(self.disk_layer, ids, self.cache.slot_of if self.cache is not None else None)
         return ids, weights, kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
 
     def _per(self, large: bool) -> int:

@@ -218,6 +218,10 @@ def cmd_engine(args: argparse.Namespace) -> int:
         if problem:
             print(f"seventy: --expert-compute cpu {problem}", file=sys.stderr)
             return 1
+    problem = memory.disk_problem(cfg, model, args.expert_offload, args.expert_disk, args.expert_compute)
+    if problem:
+        print(f"seventy: --expert-disk {problem}", file=sys.stderr)
+        return 1
     if draft_model == "mtp":
         if not has_mtp(model):
             print("seventy: --draft-model mtp needs a checkpoint with an MTP layer (mtp.* tensors)", file=sys.stderr)
@@ -255,7 +259,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         draft_model=draft_model, mtp_tokens=args.mtp_tokens, prefix_cache=not args.no_prefix_cache,
         cache_entries=args.cache_entries, host_cache_gib=args.host_cache_gib, yarn_factor=args.yarn_factor,
         expert_offload=args.expert_offload, expert_profile=args.expert_profile, expert_compute=args.expert_compute,
-        vision=not args.no_vision,
+        expert_disk=args.expert_disk, vision=not args.no_vision,
         max_image_pixels=args.max_image_pixels,
         loop_adapter=loop_adapter, loop_passes=passes,
     )
@@ -326,6 +330,12 @@ def main(argv: list[str] | None = None) -> int:
                           "GGUF experts; not with --gguf-int8) kept in pinned host memory: frees GPU memory for the KV "
                           "cache or for a model that does not fit. The most used experts stay on the GPU, and a few GPU slots per layer take turns holding "
                           "the others; decoding is slower when the router picks experts that are in host memory")
+    eng.add_argument("--expert-disk", type=float, default=0.0, metavar="SHARE",
+                     help="share (0 to 1) of the experts that --expert-offload moves off the GPUs that stays in the "
+                          "model files (GGUF builds of Qwen and MiniCPM5 models): host memory keeps the rest and a "
+                          "buffer of one layer, and the engine reads the others from the disk as the router picks "
+                          "them (no page cache, nothing written). For models larger than host memory; decoding is "
+                          "as fast as the disk reads them. Replies are the same as with all of them in host memory")
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "

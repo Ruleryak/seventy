@@ -56,6 +56,7 @@ class EngineConfig:
     expert_offload: float = 0.0
     expert_profile: str | None = None
     expert_compute: str | None = None
+    expert_disk: float = 0.0
     vision: bool = True
     max_image_pixels: int | None = None
 
@@ -177,16 +178,23 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     need, host = memory.offload_split(config.model, cfg, len(devices), offload, cpu_layers=on_cpu)
     if not getattr(config, "vision", True):
         need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
+    disk = getattr(config, "expert_disk", 0.0)
+    problem = memory.disk_problem(cfg, config.model, offload, disk, getattr(config, "expert_compute", None))
+    if problem:
+        raise RuntimeError(f"--expert-disk {problem}")
     if offload > 0:
         table = memory.host_table_bytes(config.model)
-        pinned = memory.host_memory(config.model, cfg, host, getattr(config, "max_num_seqs", 8),
+        ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk)
+        pinned = memory.host_memory(config.model, cfg, ram, getattr(config, "max_num_seqs", 8),
                                     memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None)))
         free = memory.available_host_memory()
         if free is not None and pinned.total + table > free:
-            raise RuntimeError(f"--expert-offload {offload} keeps about {host / 2**30:.1f} GiB of "
-                               f"experts in host memory (and the model's n-gram tables take {table / 2**30:.1f} GiB, "
-                               f"its embedding table and logits buffer {pinned.buffers / 2**30:.1f} GiB), "
-                               f"but {free / 2**30:.1f} GiB is available; use a smaller share")
+            files = f", {in_files / 2**30:.1f} GiB stay in the model files" if disk else ""
+            raise RuntimeError(f"--expert-offload {offload} keeps about {ram / 2**30:.1f} GiB of "
+                               f"experts in host memory{files} (and the model's n-gram tables take "
+                               f"{table / 2**30:.1f} GiB, its embedding table and logits buffer "
+                               f"{pinned.buffers / 2**30:.1f} GiB), but {free / 2**30:.1f} GiB is available; use a "
+                               f"smaller share{' or a larger --expert-disk' if disk < 1 else ''}")
     drafter = bool(config.draft_model and config.draft_model != "mtp")
     own = 0
     if drafter:
@@ -247,7 +255,7 @@ class Engine:
                                 args=(rank, tp, port, "nccl", f"cuda:{rank}", str(path), "float16",
                                       config.gpu_memory_utilization, child, None, self._draft_spec(config),
                                       config.yarn_factor, config.expert_offload, config.expert_profile,
-                                      config.vision, loop))
+                                      config.vision, loop, config.expert_disk))
                 p.start()
                 child.close()
                 self.workers.append(p)
@@ -264,7 +272,8 @@ class Engine:
         with _plain_load_shortage("the model", config, tp, self.model_config, self.device):
             _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
                                        expert_offload=config.expert_offload, expert_profile=config.expert_profile,
-                                       vision=config.vision, loop=loop, expert_compute=compute)
+                                       vision=config.vision, loop=loop, expert_compute=compute,
+                                       expert_disk=config.expert_disk)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
         if (compute or cpu_experts.COMPUTE) == "cpu":
@@ -636,6 +645,10 @@ class Engine:
             if self.drafter is not None:
                 self._draft_after_prefill(plan.prefill)
         self._check_collectives()
+        if self.config.expert_disk:
+            from ..model.moe import check_disk_tiers
+
+            check_disk_tiers()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
         self.stats["cache_hit_tokens"] = self.scheduler.cache.hit_tokens
