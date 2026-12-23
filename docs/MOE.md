@@ -473,10 +473,12 @@ The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V
 | 4 | DFlash2 | 154.8 | 287.7 | 451.7 |
 
 Tokens per verify step (with the bonus token), one GPU, one stream, temperature 1, up to 1,024 tokens per reply:
-DFlash2 4.13, DSpark (7 drafts) 2.66. The four prompts: three questions of the GSM8K test set (Janet's ducks, Josh's
+DFlash2 4.13, DSpark (7 drafts) 3.70. The four prompts: three questions of the GSM8K test set (Janet's ducks, Josh's
 house, James's sprints), each with "Please reason step by step, and put your final answer within \boxed{}.", and a
 request for a Python function `has_close_elements(numbers: list[float], threshold: float) -> bool` (a HumanEval
-task).
+task). With the method of the card of `incoai/Inkling-2-Mini-DFlash2` (the first 20 problems of the GSM8K test set
+with that suffix, temperature 1, up to 4,096 tokens, 7 drafts), the DSpark drafter gives 3.51 tokens per verify step
+(the card's DSpark number on all of GSM8K: 3.52).
 
 ### The GGUF model of Inkling 2 Mini without the panel
 

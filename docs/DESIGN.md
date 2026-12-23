@@ -708,7 +708,7 @@ The planner and the engine use one memory model. Per GPU:
   of its part of the vocabulary, and an all-gather makes them equal. With the top 32 tokens of U only (the earlier
   rule, `SEVENTY_DSPARK_CANDIDATES=base`), a token that the Markov bias lifts from outside them is never drafted:
   20 GSM8K problems, temperature 1, 7 drafts, every step verifies, 1 GPU: 2.92 tokens per verify step instead of 3.51
-  (the drafter card: 3.52). The
+  (the DSpark number of the `incoai/Inkling-2-Mini-DFlash2` card: 3.52). The
   memory plan counts it whole on every GPU (`Family.own_drafter_whole`). Its block attention and ring writes run on
   the kernels of the DFlash2 drafter; in its block attention every block row sees the same context positions (the
   window before the block, `seventy_drafter_attention_step` with row step 0), as the fork's block decode attention.
