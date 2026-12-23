@@ -516,12 +516,14 @@ class Engine:
         config, tp = self.config, self.config.tensor_parallel
         kv_name = "int8" if self._kv_dtype == torch.int8 else "float16"
         for conn in self._peers:
-            conn.send_bytes(pickle.dumps(("init", num_blocks, config.block_size, total_slots, kv_name, host)))
+            conn.send_bytes(pickle.dumps(("init", num_blocks, config.block_size, total_slots, kv_name, host,
+                                          config.max_model_len)))
         mtp = config.draft_model == "mtp"
         self.cache = ModelCache(self.model_config.text, num_blocks, config.block_size, total_slots, torch.float16,
                                 self.device, par=Parallel(0, tp), kv_dtype=self._kv_dtype,
                                 extra_attention_layers=(self.model_config.text.num_layers,) if mtp else (),
-                                kv_split=memory.kv_split(self.model_config, tp, config.block_size))
+                                kv_split=memory.kv_split(self.model_config, tp, config.block_size),
+                                max_context=config.max_model_len)
         if self.drafter is not None:
             self.drafter.allocate(total_slots)
             self.cache.slot_peers.append(self.drafter)

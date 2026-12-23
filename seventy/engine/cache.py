@@ -96,6 +96,7 @@ class ModelCache:
         kv_dtype: torch.dtype | None = None,
         extra_attention_layers: tuple[int, ...] = (),
         kv_split: int = 1,
+        max_context: int = 0,
     ):
         """kv_dtype: the attention KV cache format, torch.int8 (with per-token, per-head FP32 scales) or the activation
         dtype. Default: int8 on CUDA, the activation dtype elsewhere.
@@ -111,12 +112,17 @@ class ModelCache:
         kv_split: the ranks of each group that shares a KV head (split.kv_groups, memory.kv_split) keep one share of
         its tokens each: this rank, index kv_part of its group, keeps the keys and values of slots s with
         s % kv_split == kv_part, at row s // kv_split (blocks of block_size // kv_split rows). The pooled indexer
-        keys and the positions stay per token on every rank."""
+        keys and the positions stay per token on every rank.
+
+        max_context: the longest context of a sequence (the engine's max_model_len; 0: not known). Layers whose
+        prompt-step buffers grow with the context make them this size in every prompt step (the Qwen4-Exp prefill
+        selection: qwen4_exp.prefill_key_blocks), so that the profile of the engine measures them."""
         device = torch.device(device)
         self.device = device
         self.block_size = block_size
         self.num_blocks = num_blocks
         self.num_slots = num_slots
+        self.max_context = max_context
         self.scratch_block = num_blocks
         self.scratch_slot = num_slots
         self.kv_dtype = kv_dtype or (torch.int8 if device.type == "cuda" else dtype)
