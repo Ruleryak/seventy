@@ -356,6 +356,34 @@ def test_free_text_values_take_their_masks_from_the_cache(setup, monkeypatch):
     assert work[True] * 2 < work[False], work
 
 
+def test_drafts_into_the_next_value_leave_the_cache_to_the_kept_value(setup):
+    """Drafts that end a free-text value and open the next one give rows of the next value, but the cache takes only
+    the masks of the value that the kept reply is in (the next value that the reply opens may be another one); the
+    rows and masks stay those of serial_masks along the whole call."""
+    note = [{"type": "function", "function": {"name": "note", "parameters": {
+        "type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "required": ["a", "b"]}}}]
+    cons = constraint(setup.fmt, forced=True, single=True, json_schema=None, tools=note, thinking=False)
+    ids = lambda t: setup.tok.encode(t).ids
+    path = [setup.fmt.ids["call"]] + ids("\n<function=note>\n<parameter=a>\nx y\nz\n</parameter>\n<parameter=b>\n"
+                                         "u\nv w\n</parameter>\n</function>\n") + [setup.fmt.ids["call_end"]]
+    c = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos, setup.grammars.token_bytes)
+    ref = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+    crossed = False
+    for p in range(len(path)):
+        drafts = path[p : p + 24]
+        keys = c.keys(drafts)
+        out = np.zeros((len(drafts) + 1, setup.grammars.words), dtype=np.int32)
+        got = setup.grammars.fill([(c, drafts, 0)], out)[0]
+        want = np.zeros_like(out)
+        assert got == serial_masks(ref, drafts, want), p
+        assert all(np.array_equal(out[j], want[j]) for j in range(len(got)) if got[j]), p
+        assert all(k[0] == c.text_value() for k in c.cache), (p, list(c.cache))
+        crossed |= c.text_value() == 1 and any(k is not None and k[0] == 2 and on for k, on in zip(keys, got))
+        c.advance([path[p]])
+        ref.advance([path[p]])
+    assert crossed and c.failed is None
+
+
 def test_tool_calls_of_auto_take_a_mask_only_after_the_trigger(setup):
     """tool_choice auto: no mask before the end of the reasoning and the call tag (the matcher is not even asked),
     the call grammar after it."""

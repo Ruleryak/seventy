@@ -305,7 +305,7 @@ class Constrained:
     before the end of the reasoning that the triggers wait for (WAIT). matcher: the llguidance matcher, or a future of
     it (Grammars.compile); eos: the end tokens of the model (those of the Vocabulary); token_bytes: the bytes of a
     token (Grammars.token_bytes; None: no mask cache of free-text values). With Constraint.texts, `text` follows the
-    free-text values of the reply (TextValues) and `cache` holds the masks of the current value by key."""
+    free-text values of the kept reply (TextValues) and `cache` holds the masks of its current value by key."""
 
     def __init__(self, constraint: Constraint, matcher, eos: tuple[int, ...], token_bytes=None):
         self.constraint = constraint
@@ -316,6 +316,12 @@ class Constrained:
         self.values = TextValues(constraint.texts, token_bytes) if constraint.texts and token_bytes else None
         self.text = self.values.start if self.values is not None else None
         self.cache: dict = {}
+
+    def text_value(self) -> int | None:
+        """The number of the free-text value that the kept reply is in (None: outside one). The cache takes only the
+        masks of this value: a value that only drafts have reached may differ from the one that the reply opens next
+        (another parameter, other parameters before it)."""
+        return self.text[5] if self.values is not None and self.text[0] == TEXT else None
 
     def keys(self, drafts: list[int]) -> list:
         """The mask key of each row of a step with these drafts (TextValues.key; None: outside a free-text value)."""
@@ -394,12 +400,12 @@ class Constrained:
     def advance(self, tokens: list[int]) -> None:
         """Take the tokens that the reply kept. A token that the grammar refuses (it cannot come from a masked row)
         stops the masks of the request; the reply check of the API reports the reply then. The cache keeps the masks
-        of the current free-text value and of later ones (drafts may have reached them)."""
+        of the current free-text value only."""
         if self.values is not None:
             for t in tokens:
                 self.text = self.values.feed(self.text, int(t))
-            if self.cache:
-                self.cache = {k: v for k, v in self.cache.items() if k[0] >= self.text[5]}
+            if self.cache and self.text_value() != next(iter(self.cache))[0]:
+                self.cache = {}
         if self.failed is not None:
             return
         for t in tokens:
@@ -470,9 +476,10 @@ def fill(executor, jobs: list, out: np.ndarray) -> list[list[bool]]:
             c._fail(f"the matcher failed on the drafts: {c.m.get_error()}")
             rows[:] = [False] * len(rows)
             continue
+        value = c.text_value()
         for j in range(at, len(drafts) + 1):
             rows[j] = j >= keep
-            if rows[j] and keys[j] is not None and keys[j] not in c.cache:
+            if rows[j] and keys[j] is not None and keys[j][0] == value and keys[j] not in c.cache:
                 c.cache[keys[j]] = out[first + j].copy()
             if j == len(drafts) or drafts[j] in c.eos or not allowed(out[first + j], drafts[j]):
                 break
