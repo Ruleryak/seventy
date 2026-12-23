@@ -1781,6 +1781,15 @@ def auto_streams(budget: int, per_slot: int, per_block: int, max_model_len: int,
     return 1
 
 
+def engine_streams(max_num_seqs: int | None, budget: int, per_slot: int, per_block: int, max_model_len: int,
+                   block_size: int, prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> int:
+    """The streams of a start (EngineConfig.max_num_seqs): a given count exactly (--max-num-seqs N, never fewer:
+    a start that it does not fit is refused, kv_shortage), None: auto_streams of the measured budget."""
+    if max_num_seqs is not None:
+        return max_num_seqs
+    return auto_streams(budget, per_slot, per_block, max_model_len, block_size, prefix_cache, cache_entries, host)
+
+
 def small_kv_warning(tokens: int, max_model_len: int, streams: int, per_slot: int) -> str | None:
     """The warning of a start whose KV cache holds fewer than SMALL_KV_TOKENS tokens per GPU (or fewer than
     max_model_len, when that is shorter), else None. per_slot: the bytes of one stream's state on one GPU. On two

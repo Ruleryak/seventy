@@ -1327,7 +1327,28 @@ def test_without_max_num_seqs_a_start_takes_the_streams_that_leave_a_usable_kv_c
     monkeypatch.setattr(server, "run", lambda config, host, port: seen.append(config.engine))
     assert cli.main(["engine", "--model", str(inkling), "--gpus", "0,1"]) in (0, None)
     assert cli.main(["engine", "--model", str(inkling), "--gpus", "0,1", "--max-num-seqs", "4"]) in (0, None)
-    assert [(c.max_num_seqs, c.streams_auto) for c in seen] == [(8, True), (4, False)]
+    assert [c.max_num_seqs for c in seen] == [None, 4]
+
+
+def test_a_given_stream_count_is_exact_and_none_is_automatic(cache):
+    """EngineConfig.max_num_seqs as the command line: None (no --max-num-seqs) takes memory.auto_streams of the
+    measured budget; a given count is taken exactly, also where the automatic count is smaller (never "at most N");
+    EngineConfig() has None, as `seventy engine` without options."""
+    import dataclasses
+
+    from seventy.engine.engine import EngineConfig
+
+    cfg = load_config(skeleton(INKLING, cache))
+    per_slot = memory.state_bytes_per_slot(cfg, 2)
+    per_block = memory.kv_bytes_per_block(cfg, 16, "int8", 2, 0, memory.kv_split(cfg, 2, 16))
+    size = dict(max_model_len=1_048_576, block_size=16, prefix_cache=True, host=True)
+    budget = 865_395_712
+    assert memory.engine_streams(None, budget, per_slot, per_block, **size) == 3
+    assert memory.engine_streams(None, 40 << 30, per_slot, per_block, **size) == memory.AUTO_STREAMS
+    for n in (1, 4, 8, 12):
+        assert memory.engine_streams(n, budget, per_slot, per_block, **size) == n
+    assert EngineConfig(model="/path/to/model").max_num_seqs is None
+    assert "streams_auto" not in {f.name for f in dataclasses.fields(EngineConfig)}
 
 
 def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):

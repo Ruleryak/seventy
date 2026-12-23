@@ -39,10 +39,10 @@ class EngineConfig:
 
     model: str
     device: str = "cuda"
-    max_num_seqs: int = 8
-    streams_auto: bool = False
-    """True when the user did not set --max-num-seqs: the engine takes memory.auto_streams of the measured budget,
-    at most max_num_seqs."""
+    max_num_seqs: int | None = None
+    """The streams (requests that run at once): exactly this many, as --max-num-seqs N; None, as the command line
+    without --max-num-seqs: memory.engine_streams of the measured budget (up to memory.AUTO_STREAMS). The engine then
+    sets the count it took here."""
     max_model_len: int = 262144
     block_size: int = 16
     gpu_memory_utilization: float = 1.0
@@ -206,7 +206,8 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
     if offload > 0:
         table = memory.host_table_bytes(config.model)
-        pinned = memory.host_memory(config.model, cfg, host, getattr(config, "max_num_seqs", 8),
+        streams = getattr(config, "max_num_seqs", None) or memory.AUTO_STREAMS
+        pinned = memory.host_memory(config.model, cfg, host, streams,
                                     memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None)))
         free = memory.available_host_memory()
         if free is not None and pinned.total + table > free:
@@ -330,13 +331,14 @@ class Engine:
         per_slot = memory.state_bytes_per_slot(self.model_config, tp, extra_layers=int(mtp),
                                                kv_dtype=config.kv_dtype) + ring
         has_host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot, 1)[1] > 0
-        if getattr(config, "streams_auto", False):
-            streams = min(config.max_num_seqs, memory.auto_streams(
-                budget_min, per_slot, per_block, config.max_model_len, config.block_size, config.prefix_cache,
-                config.cache_entries, has_host))
-            _stage("cache", f"{streams} streams: the most of {config.max_num_seqs} that leave a KV cache of at least "
-                            f"{min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens (--max-num-seqs sets them)")
-            config.max_num_seqs = streams
+        auto = config.max_num_seqs is None
+        config.max_num_seqs = memory.engine_streams(config.max_num_seqs, budget_min, per_slot, per_block,
+                                                    config.max_model_len, config.block_size, config.prefix_cache,
+                                                    config.cache_entries, has_host)
+        if auto:
+            _stage("cache", f"{config.max_num_seqs} streams: the most of {memory.AUTO_STREAMS} that leave a KV cache "
+                            f"of at least {min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens "
+                            f"(--max-num-seqs sets them)")
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
         entries = memory.prefix_entries(config.max_num_seqs, config.prefix_cache, config.cache_entries, budget_min,

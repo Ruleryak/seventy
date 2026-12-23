@@ -243,7 +243,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy: no generation_config.json in {args.generation_config}", file=sys.stderr)
         return 1
     engine = EngineConfig(
-        model=model, max_num_seqs=args.max_num_seqs or memory.AUTO_STREAMS, streams_auto=args.max_num_seqs is None,
+        model=model, max_num_seqs=args.max_num_seqs,
         max_model_len=min(args.max_model_len or cfg.text.max_context, cfg.text.max_context),
         gpu_memory_utilization=args.gpu_memory_utilization, prefill_budget=args.prefill_budget,
         activation_reserve_gib=args.activation_reserve,
