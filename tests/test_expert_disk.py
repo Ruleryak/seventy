@@ -13,7 +13,8 @@ from seventy.ops import kernels, kernels_available
 
 pytestmark = pytest.mark.skipif(not kernels_available(), reason="needs the kernel library")
 
-BLOCK_BYTES = {"Q4_K": 144, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34, "IQ4_NL": 18}
+BLOCK_BYTES = {"Q4_K": 144, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34, "IQ4_NL": 18,
+               **{kind: block for kind, (block, _) in kernels.GGUF_IQ_PLANES.items()}}
 
 
 def _rows(rows: int, kind: str, blocks: int, seed: int) -> np.ndarray:
@@ -29,6 +30,16 @@ def test_tile_transform_is_the_load_repack(kind, rows, blocks):
     tiled = kernels.GGUF_TILED[kind]
     want = kernels.gguf_tile_k(torch.from_numpy(raw.copy()), kind).numpy().reshape(-1)
     desc = expert_disk.gguf_desc(tiled, kind, rows, raw.shape[1])
+    assert np.array_equal(expert_disk.transform(desc, raw), want)
+
+
+@pytest.mark.parametrize("kind", sorted(kernels.GGUF_IQ_TILED))
+@pytest.mark.parametrize("rows,blocks", [(8, 1), (32, 3), (40, 2)])
+def test_iq_tile_transform_is_the_load_repack(kind, rows, blocks):
+    raw = _rows(rows, kind, blocks, 3 * rows + blocks)
+    want = kernels.gguf_tile_k(torch.from_numpy(raw.copy()), kind).numpy().reshape(-1)
+    desc = expert_disk.gguf_desc(kernels.GGUF_IQ_TILED[kind], kind, rows, raw.shape[1])
+    assert desc[1] == want.size
     assert np.array_equal(expert_disk.transform(desc, raw), want)
 
 

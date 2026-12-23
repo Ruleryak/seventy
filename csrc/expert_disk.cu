@@ -51,13 +51,17 @@
  *   1 RAW: the bytes as they are.
  *   2 TILE_Q4K / 3 TILE_Q5K / 4 TILE_Q6K: the 32-row tiles of seventy.ops.kernels.gguf_tile_k.
  *   5 PLANAR: the planes of seventy.ops.kernels.gguf_planar (block bytes, up to 4 byte ranges), rows padded to 16.
+ *   6 IQ_TILE: the 8-row tiles of the i-quants (seventy.ops.kernels.GGUF_IQ_PLANES): per tile and block, plane after
+ *     plane; a lane plane holds for each of the 32 lanes the byte ranges of unit (lane >> 2) & 3 of row
+ *     (lane & 3) + 4 (lane >> 4), a row plane the byte ranges of each of the 8 rows. Up to 8 ranges, each one value:
+ *     start | z << 16 | u << 32 | lane plane << 48 | first range of a plane << 49.
  *   0 ZERO: zero bytes (the GGUF pad array).
  */
 
 namespace seventy {
 namespace {
 
-enum DiskKind { kZero = 0, kRaw = 1, kTileQ4K = 2, kTileQ5K = 3, kTileQ6K = 4, kPlanar = 5 };
+enum DiskKind { kZero = 0, kRaw = 1, kTileQ4K = 2, kTileQ5K = 3, kTileQ6K = 4, kPlanar = 5, kIqTile = 6 };
 
 constexpr int64_t kAlign = 4096;
 
@@ -70,7 +74,67 @@ struct DiskArray {
   int64_t block = 0;
   int nplanes = 0;
   int64_t plane_lo[4] = {0, 0, 0, 0}, plane_hi[4] = {0, 0, 0, 0};
+  int64_t ranges[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 };
+
+/* An array descriptor of seventy.model.expert_disk (DESC values): kind, bytes per expert, rows, width, block, planes
+   or ranges, 8 values of planes (lo, hi pairs) or ranges, file index, file offset of the rank's first expert. */
+bool parse_desc(const int64_t *q, DiskArray &d) {
+  d.kind = static_cast<int>(q[0]);
+  d.bytes = q[1];
+  d.rows = q[2];
+  d.width = q[3];
+  d.block = q[4];
+  d.nplanes = static_cast<int>(q[5]);
+  if (d.nplanes < 0 || d.nplanes > (d.kind == kIqTile ? 8 : 4)) return false;
+  for (int p = 0; p < 4; ++p) {
+    d.plane_lo[p] = q[6 + 2 * p];
+    d.plane_hi[p] = q[7 + 2 * p];
+  }
+  for (int r = 0; r < 8; ++r) d.ranges[r] = q[6 + r];
+  d.file = static_cast<int>(q[14]);
+  d.offset0 = q[15];
+  d.stride = d.rows * d.width;
+  return true;
+}
+
+bool iq_tile(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
+  const int64_t n = d.rows, width = d.width, size = d.block;
+  const int count = d.nplanes;
+  if (size <= 0 || n % 8 || width % size || d.bytes != n * width || count < 1 || count > 8) return false;
+  if (!((d.ranges[0] >> 49) & 1)) return false;
+  int64_t record = 0;
+  for (int r = 0; r < count; ++r) {
+    const int64_t start = d.ranges[r] & 0xffff, z = (d.ranges[r] >> 16) & 0xffff, u = (d.ranges[r] >> 32) & 0xffff;
+    const bool lane = (d.ranges[r] >> 48) & 1;
+    if (start + z + (lane ? 3 * u : 0) > size) return false;
+    record += lane ? 32 * z : 8 * z;
+  }
+  if (record != 8 * size) return false;
+  const int64_t nb = width / size;
+  uint8_t *o = dst;
+  for (int64_t t = 0; t < n / 8; ++t) {
+    const uint8_t *tile = src + t * 8 * width;
+    for (int64_t b = 0; b < nb; ++b)
+      for (int first = 0; first < count;) {
+        int last = first + 1;
+        while (last < count && !((d.ranges[last] >> 49) & 1)) ++last;
+        const bool lane = (d.ranges[first] >> 48) & 1;
+        for (int l = 0; l < (lane ? 32 : 8); ++l) {
+          const int64_t row = lane ? (l & 3) + 4 * (l >> 4) : l, unit = lane ? (l >> 2) & 3 : 0;
+          const uint8_t *s = tile + row * width + b * size;
+          for (int r = first; r < last; ++r) {
+            const int64_t start = d.ranges[r] & 0xffff, z = (d.ranges[r] >> 16) & 0xffff;
+            const int64_t u = (d.ranges[r] >> 32) & 0xffff;
+            std::memcpy(o, s + start + u * unit, z);
+            o += z;
+          }
+        }
+        first = last;
+      }
+  }
+  return true;
+}
 
 const uint8_t kWordOrder[4] = {0, 2, 1, 3};
 
@@ -169,6 +233,8 @@ bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
       }
       return true;
     }
+    case kIqTile:
+      return iq_tile(d, src, dst);
     default:
       return false;
   }
@@ -414,17 +480,7 @@ SEVENTY_API int seventy_expert_disk_transform(const int64_t *desc, const void *s
   using namespace seventy;
   if (desc == nullptr || src == nullptr || dst == nullptr) return SEVENTY_ERR_INVALID_ARGUMENT;
   DiskArray d;
-  d.kind = static_cast<int>(desc[0]);
-  d.bytes = desc[1];
-  d.rows = desc[2];
-  d.width = desc[3];
-  d.block = desc[4];
-  d.nplanes = static_cast<int>(desc[5]);
-  if (d.nplanes < 0 || d.nplanes > 4) return SEVENTY_ERR_INVALID_ARGUMENT;
-  for (int p = 0; p < d.nplanes; ++p) {
-    d.plane_lo[p] = desc[6 + 2 * p];
-    d.plane_hi[p] = desc[7 + 2 * p];
-  }
+  if (!parse_desc(desc, d)) return SEVENTY_ERR_INVALID_ARGUMENT;
   return transform(d, static_cast<const uint8_t *>(src), static_cast<uint8_t *>(dst)) ? SEVENTY_OK
                                                                                      : SEVENTY_ERR_INVALID_ARGUMENT;
 }
@@ -487,21 +543,8 @@ SEVENTY_API int seventy_expert_disk_layer(void *tier, int experts, const int32_t
     hosted += host_index[e] >= 0;
   }
   for (int a = 0; a < 4; ++a) {
-    const int64_t *q = desc + 16 * a;
     DiskArray &d = L.arr[a];
-    d.kind = static_cast<int>(q[0]);
-    d.bytes = q[1];
-    d.rows = q[2];
-    d.width = q[3];
-    d.block = q[4];
-    d.nplanes = static_cast<int>(q[5]);
-    for (int p = 0; p < 4; ++p) {
-      d.plane_lo[p] = q[6 + 2 * p];
-      d.plane_hi[p] = q[7 + 2 * p];
-    }
-    d.file = static_cast<int>(q[14]);
-    d.offset0 = q[15];
-    d.stride = d.rows * d.width;
+    if (!parse_desc(desc + 16 * a, d)) return -1;
     if (d.kind != kZero && (d.file < 0 || d.file >= static_cast<int>(t->files.size()))) return -1;
     if (d.bytes % 16 || d.bytes < 16) return -1;
   }

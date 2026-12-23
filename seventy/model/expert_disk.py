@@ -26,7 +26,7 @@ import torch
 
 from .. import memory, pinned
 
-KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5}
+KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5, "iq_tile": 6}
 """Transform kinds of csrc/expert_disk.cu by the type a host bank holds."""
 
 DESC = 16
@@ -44,6 +44,21 @@ DIRECT = os.environ.get("SEVENTY_EXPERT_DISK_DIRECT", "1") != "0"
 """Read the model files with O_DIRECT (no page cache); 0: buffered reads that drop their pages after each read."""
 
 
+def _iq_ranges(raw: str) -> tuple[int, list[int]]:
+    """(bytes per block, the byte ranges of the 8-row tiles of i-quant type raw) as the IQ_TILE transform of
+    csrc/expert_disk.cu reads them: per range of each plane of ops.kernels.GGUF_IQ_PLANES, start | z << 16 | u << 32,
+    with bit 48 for a lane plane and bit 49 for the first range of a plane."""
+    from ..ops import kernels
+
+    block, planes = kernels.GGUF_IQ_PLANES[raw]
+    ranges = []
+    for plane, spans in planes:
+        for i, span in enumerate(spans):
+            start, z, u = span if plane == "lane" else (*span, 0)
+            ranges.append(start | z << 16 | u << 32 | (plane == "lane") << 48 | (i == 0) << 49)
+    return block, ranges
+
+
 def gguf_desc(loaded: str, raw: str, rows: int, width: int, file: int = -1, offset0: int = 0) -> list[int]:
     """The descriptor of one host array of GGUF experts: loaded is the type in the host bank (the raw GGUF type raw,
     or its tiled or planar type of ops.kernels), rows the rows per expert, width the raw bytes per row, file the index
@@ -59,6 +74,11 @@ def gguf_desc(loaded: str, raw: str, rows: int, width: int, file: int = -1, offs
         out = width // block * sum(z - a for a, z in planes)
         kind, size = KINDS["planar"], rows * (out + -out % 16)
         desc[4], desc[5] = block, len(planes)
+    elif loaded in kernels.GGUF_IQ_TILED.values():
+        block, ranges = _iq_ranges(raw)
+        kind, size = KINDS["iq_tile"], rows * width
+        desc[4], desc[5] = block, len(ranges)
+        desc[6 : 6 + len(ranges)] = ranges
     elif loaded == raw:
         kind, size = KINDS["raw"], rows * width
     else:
