@@ -363,8 +363,8 @@ class Inkling2Drafter:
         """The attention of a drafter layer for the blocks on the DFlash2 drafter kernels (FP16 [B x block, heads x
         head size]): kernels.drafter_qk norms and rotates q and k and writes the block's keys and values to the ring
         at their positions (the target's context overwrites them when it reads those tokens), and
-        kernels.drafter_attention lets every block row read the ring's last window positions and the whole block. Row
-        t of a block reads the positions from start + t - window + 1 on (the PyTorch path: from start - window on)."""
+        kernels.drafter_attention (per_block) lets every block row read the window positions before the block and
+        the whole block, as the PyTorch path and the block decode attention of Mistral's vLLM fork."""
         from ..ops import kernels
 
         cfg = self.cfg
@@ -374,7 +374,8 @@ class Inkling2Drafter:
                                  slots.repeat_interleave(blk), self.inv_freq, self.k_ring[li], self.v_ring[li], h, kv,
                                  cfg.eps)
         window = cfg.local_window if layer.local else cfg.ring - blk
-        return kernels.drafter_attention(q16, self.k_ring[li], self.v_ring[li], slots, starts, blk, window, d ** -0.5)
+        return kernels.drafter_attention(q16, self.k_ring[li], self.v_ring[li], slots, starts, blk, window, d ** -0.5,
+                                         per_block=True)
 
     def _gather_vocab(self, part: torch.Tensor) -> torch.Tensor:
         """The rows of every rank's vocabulary part (target.vocab_parts, in rank order) as one tensor on every rank:

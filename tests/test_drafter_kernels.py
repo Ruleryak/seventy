@@ -115,6 +115,29 @@ def test_drafter_qk_and_attention(heads):
     assert err < 2e-2 * max(1.0, want.float().abs().max().item()), err
 
 
+
+@pytest.mark.parametrize("window, ring", [(1024, 1040), (4104, 4112)])
+def test_drafter_attention_per_block_window(window, ring):
+    """per_block (seventy_drafter_attention_step, row_step 0): every row of a block sees the window positions before
+    the block and the whole block, as the DSpark drafter of Inkling 2 (24 query heads, 8 KV heads, blocks of 8),
+    against FP32 attention over those keys; starts near 0, at the window and past the ring (wrapped rows)."""
+    torch.manual_seed(4)
+    heads, kv, d, blk = 24, 8, 128, 8
+    starts = torch.tensor([3, window, 3 * ring + 17], device=DEV)
+    slots = torch.tensor([2, 0, 1], device=DEV)
+    k_ring = torch.randn(3, ring, kv, d, device=DEV).half()
+    v_ring = torch.randn(3, ring, kv, d, device=DEV).half()
+    q = (torch.randn(len(starts) * blk, heads, d, device=DEV) * 2).half()
+    out = kernels.drafter_attention(q, k_ring, v_ring, slots, starts, blk, window, d ** -0.5, per_block=True)
+    for b, (start, slot) in enumerate(zip(starts.tolist(), slots.tolist())):
+        pos = torch.arange(max(0, start - window), start + blk, device=DEV)
+        keys = k_ring[slot, pos % ring].float().repeat_interleave(heads // kv, 1)
+        vals = v_ring[slot, pos % ring].float().repeat_interleave(heads // kv, 1)
+        qb = q[b * blk : (b + 1) * blk].float()
+        s = torch.einsum("qhd,khd->hqk", qb, keys) * d ** -0.5
+        want = torch.einsum("hqk,khd->qhd", torch.softmax(s, -1), vals).reshape(blk, -1)
+        torch.testing.assert_close(out[b * blk : (b + 1) * blk].float(), want, rtol=0, atol=1e-2)
+
 def test_silu_mul_scale_and_row_scale_gemm():
     torch.manual_seed(3)
     rows, inter, n = 10, 4352, 640

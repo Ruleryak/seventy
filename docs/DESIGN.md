@@ -700,8 +700,12 @@ The planner and the engine use one memory model. Per GPU:
   Mistral's vLLM fork). The DSpark drafter of `mtp.safetensors` (`seventy/model/inkling2_dspark.py`) runs whole on
   every GPU: each GPU gives the top candidates of its part of the head, and an all-gather makes them equal. The
   memory plan counts it whole on every GPU (`Family.own_drafter_whole`). Its block attention and ring writes run on
-  the kernels of the DFlash2 drafter. It gives no confidences, so its verify rows do not adapt per step; the 32-row
-  budget and the plain steps apply.
+  the kernels of the DFlash2 drafter; in its block attention every block row sees the same context positions (the
+  window before the block, `seventy_drafter_attention_step` with row step 0), as the fork's block decode attention.
+  The Markov head context of each position goes to a ring of 128 rows per slot; of a longer write (after a prompt),
+  only the newest 128 positions of each slot write their rows. It gives no confidences, so its verify rows do not
+  adapt per step; the 32-row budget and the plain steps apply. tests/test_inkling2_dspark_reference.py compares it
+  with an independent reference of the fork's drafter.
 - Verify steps keep the new convolution inputs (`stash`) and commit only the accepted rows (`commit`).
 - GGUF: `seventy/gguf_inkling2.py` maps llama.cpp's `inkling2_loop` names and undoes the converter's changes. Each
   expert projection keeps its type: NVFP4 blocks become the NVFP4 stack (exact, with the `.scale` factor as alpha),

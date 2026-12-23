@@ -1235,23 +1235,28 @@ def drafter_qk(q: torch.Tensor | None, kv: torch.Tensor, q_norm: torch.Tensor | 
 
 
 def drafter_attention(q: torch.Tensor, k_ring: torch.Tensor, v_ring: torch.Tensor, slots: torch.Tensor,
-                      starts: torch.Tensor, block: int, window: int, scale: float) -> torch.Tensor:
+                      starts: torch.Tensor, block: int, window: int, scale: float,
+                      per_block: bool = False) -> torch.Tensor:
     """Block attention of the drafter over its rings: q FP16 [seqs * block, heads, 128] -> FP16
-    [seqs * block, heads * 128]."""
+    [seqs * block, heads * 128]. Row t of a block at start sees the block and the context from start + t - window + 1
+    on (each row its own window), or with per_block the window positions before the block (every row the same:
+    seventy_drafter_attention_step with row_step 0)."""
     _expect(q, "q", torch.float16)
     rows, heads, d = q.shape
     seqs = rows // block
     kv_heads, ring = k_ring.shape[2], k_ring.shape[1]
     slots = slots.to(torch.int64).contiguous()
     starts = starts.to(torch.int64).contiguous()
+    span = window + 1 if per_block else window
     groups = lib().seventy_drafter_attention_groups(heads, kv_heads, block)
-    splits = lib().seventy_drafter_attention_splits(seqs, groups, block, window)
+    splits = lib().seventy_drafter_attention_splits(seqs, groups, block, span)
     need = lib().seventy_drafter_attention_workspace(seqs, groups, splits)
     ws = torch.empty(need // 4 + 1, dtype=torch.float32, device=q.device)
     out = torch.empty(rows, heads * d, dtype=torch.float16, device=q.device)
-    code = lib().seventy_drafter_attention(out.data_ptr(), q.data_ptr(), k_ring.data_ptr(), v_ring.data_ptr(),
-                                           slots.data_ptr(), starts.data_ptr(), seqs, heads, kv_heads, d, block,
-                                           window, ring, scale, ws.data_ptr(), need, _stream(q))
+    code = lib().seventy_drafter_attention_step(out.data_ptr(), q.data_ptr(), k_ring.data_ptr(), v_ring.data_ptr(),
+                                                slots.data_ptr(), starts.data_ptr(), seqs, heads, kv_heads, d, block,
+                                                span, ring, scale, 0 if per_block else 1, ws.data_ptr(), need,
+                                                _stream(q))
     check("drafter_attention", code)
     return out
 
