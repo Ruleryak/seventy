@@ -912,8 +912,8 @@ def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypa
 
 INKLING_RESERVES = [
     (1, "none", False, False, 3_154_724_864), (1, "none", True, False, 3_154_724_864),
-    (1, "dflash2", False, False, 3_511_240_704), (1, "dflash2", True, False, 3_454_618_112),
-    (1, "dflash2", True, True, 3_777_841_664), (1, "mtp", False, False, 3_488_172_032),
+    (1, "dflash2", False, False, 3_511_240_704), (1, "dflash2", True, False, 3_498_658_304),
+    (1, "dflash2", True, True, 3_800_910_336), (1, "mtp", False, False, 3_488_172_032),
     (1, "mtp", True, False, 3_395_897_856),
     (2, "none", False, False, 2_958_626_304), (2, "none", True, False, 2_958_626_304),
     (2, "dflash2", False, False, 3_216_576_000), (2, "dflash2", True, False, 3_208_187_904),
@@ -931,7 +931,8 @@ the embeddings that a prompt step can hold (memory.pending_image_bytes): the sta
 (8192 rows of 4,608 bytes and one more image), as an engine start with that term measured on one GPU. The rows of
 the official build with DFlash2 on 1 and 4 GPUs and with its own DSpark drafter (mtp; 7 drafts on one GPU) are
 2026-12-23 starts whose CUDA graphs Engine._build measured after it gave the allocator's cached blocks back (before,
-the capture's own release hid them: DSpark 0 bytes measured on 1 and 2 GPUs, DFlash2 186 instead of 246 MiB on 1)."""
+the capture's own release hid them: DSpark 0 bytes measured on 1 and 2 GPUs, DFlash2 186 instead of 246 MiB on 1),
+and so are the 1-GPU DFlash2 rows of unsloth's UD-IQ4_XS and UD-IQ2_XXS (234 MiB of graphs each)."""
 
 
 @pytest.mark.parametrize("tp, drafter, gguf, scaled, measured", INKLING_RESERVES)
