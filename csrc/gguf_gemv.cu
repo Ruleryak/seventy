@@ -2088,6 +2088,13 @@ bool q8t_staged(void *out, int out_ld, const half *x, int k, int n, int cols, co
 }
 
 
+/* Most activation rows of one Q8_0T launch (gguf_q8t_rows_kernel); gguf_q8t_kernel and the staged kernel take up to
+   32. */
+constexpr int kQ8tMaxRows = 64;
+/* Threads of the largest gguf_q8t_rows_kernel block (one warp per 8 activation rows of kQ8tMaxRows): its launch
+   bound. A block of more threads than the bound does not launch. */
+constexpr int kQ8tRowsThreads = 32 * ((kQ8tMaxRows + 7) / 8);
+
 /*
  * gguf_q8t_rows_kernel (9 to 64 activation rows on weights of many tiles): one block per tile, one warp per RG groups
  * of 8 activation rows. A warp runs all splits of the tile in order (split sp: steps sp, sp + splits, ...) with the
@@ -2098,8 +2105,9 @@ bool q8t_staged(void *out, int out_ld, const half *x, int k, int n, int cols, co
  * registers at 32 rows, one 8-warp block per SM, each warp 1/splits of k).
  */
 template <int RG>
-__global__ void __launch_bounds__(128) gguf_q8t_rows_kernel(void *out, int out_ld, const half *x, int k, int n,
-                                                             int cols, const uint8_t *w, int splits, int fp32) {
+__global__ void __launch_bounds__(kQ8tRowsThreads)
+    gguf_q8t_rows_kernel(void *out, int out_ld, const half *x, int k, int n, int cols, const uint8_t *w, int splits,
+                         int fp32) {
   const int lane = threadIdx.x & 31, t0 = (threadIdx.x >> 5) * RG;
   const int tiles = n / 32, steps = k / 64, tile = blockIdx.x;
   const int qp = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
@@ -2165,9 +2173,6 @@ __global__ void __launch_bounds__(128) gguf_q8t_rows_kernel(void *out, int out_l
     for (int j = 0; j < 8; ++j) q8t_put(out, out_ld, fp32, tiles, cols, tile, lane, j, t0 + t, run[t][j]);
 }
 
-/* Most activation rows of one Q8_0T launch (gguf_q8t_rows_kernel); gguf_q8t_kernel and the staged kernel take up to
-   32. */
-constexpr int kQ8tMaxRows = 64;
 /* Fewest weight tiles for gguf_q8t_rows_kernel (one block per tile): below, too few blocks fill the GPU. */
 constexpr int kQ8tRowsTiles = 160;
 
