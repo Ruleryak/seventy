@@ -1,8 +1,8 @@
 """Routed experts computed on the CPU (seventy/ops/cpu_experts.py, csrc/cpu) against FP64 products of the
 CPU-dequantized GGUF blocks: the row kernel of each GGUF type, a layer of experts in both rounding modes (the hidden
 values rounded to FP16 where the GPU kernels round them), rows that give the same bits in a call of any number of
-rows, the MXFP4 layout of Mistral's checkpoints, and the step in a CUDA graph. SEVENTY_TEST_NANO_GGUF (a Mistral 5
-Nano GGUF file) adds a check on real expert blocks."""
+rows, the MXFP4 layout of Mistral's checkpoints, and the step in a CUDA graph. SEVENTY_TEST_NANO_GGUF_DIR (a folder of
+a Mistral 5 Nano GGUF build, as for tests/test_nemochonk_gguf.py) adds a check on real expert blocks."""
 
 import ctypes
 import os
@@ -139,9 +139,9 @@ def test_mxfp4_rows_keep_groups_far_below_the_largest_of_their_row():
     assert float(want[3, 160:192].abs().min()) > 0.0
 
 
-@pytest.mark.skipif(not os.environ.get("SEVENTY_TEST_NANO_GGUF"), reason="SEVENTY_TEST_NANO_GGUF is not set")
+@pytest.mark.skipif(not os.environ.get("SEVENTY_TEST_NANO_GGUF_DIR"), reason="SEVENTY_TEST_NANO_GGUF_DIR is not set")
 def test_real_nano_experts_match_fp64():
-    g = gguf.GGUFFile(os.environ["SEVENTY_TEST_NANO_GGUF"])
+    g = gguf.GGUFFile(gguf.model_files(os.environ["SEVENTY_TEST_NANO_GGUF_DIR"])[0][0])
     up_t = next(t for t in g.tensors.values() if t.name.endswith("ffn_up_exps.weight"))
     down_t = g.tensors[up_t.name.replace("ffn_up_exps", "ffn_down_exps")]
     experts = up_t.dims[2]
@@ -188,8 +188,7 @@ def test_step_in_a_cuda_graph_matches_run():
     w_d.copy_(w_d.flip(0))
     graph.replay()
     torch.cuda.synchronize()
-    flipped = want.flip(0)
-    assert (out.cpu() - flipped).norm() / flipped.norm() < 1e-6
+    assert torch.equal(out.cpu(), want.flip(0))
 
 
 @pytest.mark.gpu

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.gguf import dequantize
 from seventy.gguf_nemochonk import NemoChonkGGUF, logit, pattern_of, unpack_mxfp4
@@ -26,7 +27,7 @@ def gguf_dir() -> Path:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(GGUF_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return Path(GGUF_REPO)
 
 
@@ -103,7 +104,7 @@ def test_tensors_match_the_checkpoint(monkeypatch):
     g = _gguf_source()
     try:
         ck = Checkpoint(snapshot_download(NANO_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"{NANO_REPO} is not in the Hugging Face cache")
     names = [n for n in g.names() if ".experts." not in n]
     names += [n for n in g.names() if ".experts.7." in n or ".experts.300." in n]
@@ -129,7 +130,7 @@ def _gguf_folder(tmp_path) -> Path:
         pytest.skip(f"no Nano GGUF model file in {source} (set SEVENTY_TEST_NANO_GGUF_DIR)")
     try:
         snap = Path(snapshot_download(NANO_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"{NANO_REPO} is not in the Hugging Face cache")
     for f in files:
         (tmp_path / f.name).symlink_to(f)
@@ -415,7 +416,7 @@ def test_the_panel_check_accepts_the_requantized_builds(monkeypatch, variant):
         pytest.skip(f"SEVENTY_TEST_NANO_UD_FILES does not hold the 4 files of {UD_REPO}; found {sorted(files)}")
     try:
         snap = Path(snapshot_download(NANO_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"{NANO_REPO} is not in the Hugging Face cache")
 
     class Fs:
@@ -514,7 +515,7 @@ def test_antirez_mistral5_file_against_the_checkpoint():
         from huggingface_hub import snapshot_download
 
         ck_dir = Path(snapshot_download(NANO_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("the Nano checkpoint is not in the Hugging Face cache")
     g, ck = NemoChonkGGUF(folder), Checkpoint(ck_dir)
     have = set(ck.names())

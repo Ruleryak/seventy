@@ -458,9 +458,10 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
     if hidden is not None and int(hidden) != t.hidden_size:
         out.append(f"the drafter is for a model of hidden size {hidden}; this model's is {t.hidden_size}")
     try:
-        layers = _drafter_block(raw)[2]
+        _drafter_block(raw)
     except (KeyError, TypeError, ValueError):
-        return out + ["the drafter's config.json has no block size"]
+        out.append("the drafter's config.json has no block size")
+    layers = [int(i) for i in (raw.get("dflash_config") or raw).get("target_layer_ids") or []]
     from . import families
 
     own, top = families.of(cfg).drafter_layers(cfg)

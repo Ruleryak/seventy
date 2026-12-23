@@ -1,6 +1,7 @@
 import copy
 
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.config import UnsupportedModel, load_config, parse_config
 
@@ -268,7 +269,7 @@ def test_a_nano_params_json_with_a_quantization_config_is_refused():
 
     try:
         snap = Path(snapshot_download("mistralai/NemoChonk-Nano-95B-A7B-Preview", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("the Nano checkpoint is not in the Hugging Face cache")
     params = json.loads((snap / "params.json").read_text())
     problems: list[str] = []

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn.functional as F
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 DRAFTER_REPO = "openbmb/MiniCPM5-15B-A2.5B-DSpark"
 DEV = "cuda"
@@ -28,7 +29,7 @@ def drafter_path() -> Path:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(DRAFTER_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"drafter checkpoint not found (set SEVENTY_TEST_DSPARK or download {DRAFTER_REPO})")
 
 

@@ -178,15 +178,17 @@ def test_plan_for_the_real_checkpoint(model_path, tmp_path):
 
 @pytest.mark.model
 def test_plan_for_the_mtp_drafter(model_path, tmp_path):
-    """MTP: no drafter checkpoint, one more attention layer in the KV cache, a profile of its own; a model without
-    an MTP layer, or a draft count out of range, cannot start."""
+    """MTP: no drafter checkpoint, the MTP layer's weights on each GPU (a plan without the MTP drafter leaves them
+    out), one more attention layer in the KV cache, a profile of its own; a model without an MTP layer, or a draft
+    count out of range, cannot start."""
     from seventy.panel import models
 
     inv = fake_inventory()
     plain = planner.plan(Settings(model=str(model_path), gpus=[0, 1, 2, 3]), inv)
     s = Settings(model=str(model_path), gpus=[0, 1, 2, 3], draft_model="mtp")
     p = planner.plan(s, inv)
-    assert p["errors"] == [] and p["ok"] and p["weights"] == plain["weights"]
+    assert p["errors"] == [] and p["ok"]
+    assert p["weights"] - plain["weights"] == memory.mtp_layer_bytes(load_config(model_path), model_path) // 4
     t = load_config(model_path).text
     layers = len(t.attention_layers)
     assert p["kv_tokens"] == pytest.approx(plain["kv_tokens"] * layers / (layers + 1), rel=0.01)
@@ -762,7 +764,7 @@ def test_probes_run_in_the_background_and_feed_the_plan(model_path, tmp_path, mo
         if not probes.running:
             break
         time.sleep(0.05)
-    assert probes.status(s.model, 2) == "failed: CUDA out of memory"
+    assert probes.status(s.model, 2) == "failed: does not fit on 2 GPUs: one GPU's share is more than its memory"
     probes.run(s.model, 2, 0)
     assert not probes.running
 

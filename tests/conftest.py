@@ -9,16 +9,30 @@ from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.ops import kernels_available
 
 MODEL_REPO = "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    gpu_ok = torch.cuda.is_available() and kernels_available()
-    for item in items:
-        if "gpu" in item.keywords and not gpu_ok:
+    """GPU tests skip on a machine without a CUDA GPU. With a GPU, a kernel library that does not load stops the run
+    with its error when GPU tests are selected (they would all skip, and the run would look green)."""
+    gpu = [item for item in items if "gpu" in item.keywords]
+    if not gpu:
+        return
+    if torch.cuda.is_available() and not kernels_available():
+        from seventy.ops import _lib
+
+        try:
+            _lib.lib()
+        except (_lib.KernelError, OSError) as e:
+            raise pytest.UsageError(f"{len(gpu)} GPU tests are selected and CUDA GPUs are visible, but the kernel "
+                                    f"library does not load: {e}") from e
+    if not torch.cuda.is_available():
+        for item in gpu:
             item.add_marker(pytest.mark.skip(reason="needs a CUDA GPU and the kernel library"))
 
 
@@ -126,7 +140,7 @@ def _find_model() -> Path | None:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(MODEL_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
 
 
@@ -145,7 +159,7 @@ def moe_model_path() -> Path:
             from huggingface_hub import snapshot_download
 
             path = Path(snapshot_download(MOE_REPO, local_files_only=True))
-        except Exception:
+        except LocalEntryNotFoundError:
             path = None
     if path is None or not (path / "config.json").is_file():
         pytest.skip(f"MoE checkpoint not found (set SEVENTY_TEST_MOE_MODEL or download {MOE_REPO})")
@@ -167,7 +181,7 @@ def flash_next_path() -> Path:
             from huggingface_hub import snapshot_download
 
             path = Path(snapshot_download(FLASH_NEXT_REPO, local_files_only=True))
-        except Exception:
+        except LocalEntryNotFoundError:
             path = None
     if path is None or not (path / "config.json").is_file():
         pytest.skip(f"Flash-Next checkpoint not found (set SEVENTY_TEST_FLASH_NEXT or download {FLASH_NEXT_REPO})")
@@ -210,6 +224,22 @@ def loop_adapter_path() -> Path:
 
 
 MOE_LOOP_REPO = "SV212/Qwen3.6-35B-A3B-Looped"
+MOE_LOOP_MODEL_REPO = "nvidia/Qwen3.6-35B-A3B-NVFP4"
+
+
+@pytest.fixture(scope="session")
+def moe_loop_model_path() -> Path:
+    """The model of the 35B-A3B's loop adapter (Qwen3.6-35B-A3B): SEVENTY_TEST_MOE_LOOP_MODEL, else
+    MOE_LOOP_MODEL_REPO in the Hugging Face cache (complete)."""
+    path = os.environ.get("SEVENTY_TEST_MOE_LOOP_MODEL")
+    if path:
+        return Path(path)
+    try:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(MOE_LOOP_MODEL_REPO, local_files_only=True))
+    except LocalEntryNotFoundError:
+        pytest.skip(f"Qwen3.6-35B-A3B not found (set SEVENTY_TEST_MOE_LOOP_MODEL or download {MOE_LOOP_MODEL_REPO})")
 
 
 QWEN4_REPOS = ("Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B")
@@ -256,7 +286,7 @@ def drafter_path() -> Path:
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(DRAFTER_REPO, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip(f"drafter checkpoint not found (set SEVENTY_TEST_DRAFTER or download {DRAFTER_REPO})")
 
 

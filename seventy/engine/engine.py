@@ -356,6 +356,7 @@ class Engine:
         for conn, proc in zip(self._peers, self.workers):
             _expect(conn, "ok", proc)
         self.runner = ModelRunner(self.model, self.cache, self.device, self._peers, self.drafter)
+        self._mtp_ready: dict[int, bool] = {}
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
         before_graphs = torch.cuda.memory_reserved(self.device)
@@ -692,8 +693,9 @@ class Engine:
         if not picked:
             return
         rs = [w.request for w in picked]
+        ready = [self._mtp_ready.get(id(w), False) for w in picked]
         d = self.runner.mtp_first(rows, [r.last_token for r in rs], [w.start + w.count - 1 for w in picked],
-                                  [r.blocks for r in rs], [r.rope_delta for r in rs], [r.slot for r in rs])
+                                  [r.blocks for r in rs], [r.rope_delta for r in rs], [r.slot for r in rs], ready)
         self._keep_drafts(rs, d)
 
     def _keep_drafts(self, requests: list[Request], d) -> None:
@@ -708,14 +710,15 @@ class Engine:
         """Drafter context for the prefill rows within the drafter's window of the sequence end, and of the
         request's branch point (scheduler.Request.branch), whose snapshot keeps the drafter's ring. With the MTP
         drafter: its keys and values of every prefill row (the token after each row; the last prompt row waits for
-        the first draft)."""
+        the first draft, unless the prefill stops before the prompt's last token: then this pass takes it)."""
         if self.runner.mtp:
-            tokens = []
+            tokens, self._mtp_ready = [], {}
             for w in work:
                 r = w.request
                 stop = min(w.start + w.count + 1, r.length)
                 nxt = r.token_range(w.start + 1, stop) if stop > w.start + 1 else []
                 tokens += list(nxt) + [0] * (w.count - len(nxt))
+                self._mtp_ready[id(w)] = len(nxt) == w.count
             self.runner.mtp_prefill(tokens)
             return
         window = self.drafter.cfg.window
