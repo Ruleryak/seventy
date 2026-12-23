@@ -116,6 +116,12 @@ Object.assign(TIPS, {
   profile: ["Expert profile",
     "With experts in host memory, the experts that the model uses most stay on the GPU. The profile says which ones those are. Built-in profile: the profile built into seventy for the model.",
     "My profile file: the path of a profile file with your own counts (select Check). The engine adds the counts of each run to the file when it stops, so the profile learns from your own prompts."],
+  prefetch: ["Expert prefetch",
+    "With experts in host memory, a decoding step copies each host expert that it needs over PCIe before it computes it. With prefetch, each MoE layer predicts the experts of the layer two layers later (that layer's router on its own input) and copies the most likely host experts into spare GPU slots on a side stream, while the layers in between compute. A step uses a copy only when it is complete and needed; it never waits for one. The replies are the same as without prefetch, bit for bit.",
+    "The spare slots come from the expert cache (no extra GPU memory), so fewer experts stay cached between steps. Steps of up to 16 rows only."],
+  rebalance: ["Expert rebalancing",
+    "On several GPUs, each GPU holds its own share of the experts, and in a prompt step every GPU waits for the GPU whose experts the prompt uses most. With rebalancing, each GPU also keeps copies of the gate and up weights of the most used experts of every other GPU (by the expert profile) and computes part of the busiest GPU's work for it. The replies are the same as without, bit for bit.",
+    "The copies take GPU memory, which the KV cache loses. Prompt steps of 2,048 tokens or more, NVFP4 experts only."],
   images: ["Images per request",
     "The most images that one request can contain. Each image adds hundreds to thousands of prompt tokens.",
     "0 refuses requests with images."],
@@ -179,6 +185,22 @@ function cpuExpertsBlock(s, d) {
   if (!(START.inv && START.inv.cpu_experts)) return "This CPU does not have AVX2, FMA, F16C and BMI2.";
   if ((s.gpus || []).length !== 1) return "On one GPU only.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  return null;
+}
+
+/* Why expert prefetch does not apply to settings s of the model with details d, or null. */
+function prefetchBlock(s, d) {
+  if (!d.moe) return "This model is dense: it has no experts.";
+  if (!d.prefetch) return "Only the Qwen mixture-of-experts models with NVFP4 or GGUF experts have this option.";
+  if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  return null;
+}
+
+/* Why expert rebalancing does not apply to settings s of the model with details d, or null. */
+function rebalanceBlock(s, d) {
+  if (!d.moe) return "This model is dense: it has no experts.";
+  if (!d.rebalance) return "Only the Qwen mixture-of-experts models with NVFP4 experts have this option.";
+  if ((s.gpus || []).length < 2) return "On several GPUs only.";
   return null;
 }
 
@@ -246,7 +268,7 @@ function modelDefaults(m) {
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: 8, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
-    cuda_graphs: true, prefix_cache: true, vision: true, expert_offload: 0, expert_profile: null, expert_compute: "gpu", yarn_factor: null,
+    cuda_graphs: true, prefix_cache: true, vision: true, expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_prefetch: 0, expert_rebalance: 0, yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
@@ -473,6 +495,22 @@ const FIELDS = [
     const alts = [ok, ...[[0], [0, 1]].flatMap((g) => [0, 0.5].map((x) => cpuExpertsBlock({ ...s, gpus: g, expert_offload: x }, d)))];
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
       (v) => set("expert_compute", v ? "cpu" : "gpu")), why || ok, { na: !!why, alts }];
+  } },
+  { id: "expert_prefetch", g: "gpus", label: "Expert prefetch", tip: "prefetch", render(s, d, set) {
+    const why = prefetchBlock(s, d), v = why ? 0 : s.expert_prefetch || 0;
+    const on = (n) => `Copies the ${n} host expert${n > 1 ? "s" : ""} per layer that the router predicts, ahead of each decoding step. The same replies.`;
+    const off = "Off: each decoding step copies the host experts it needs when it needs them.";
+    const pills = pillsEl([[0, "Off"], [1, "1"], [2, "2"], [4, "4"]].map(([x, t]) => [x, t, x && why ? why : null]), v, (x) => set("expert_prefetch", x),
+      "Expert prefetch", { "data-key": "expert_prefetch" });
+    return [pills, why || (v ? on(v) : off), { na: !!why, alts: [off, on(1), on(2), on(4), prefetchBlock({ ...s, expert_offload: 0 }, d)] }];
+  } },
+  { id: "expert_rebalance", g: "gpus", label: "Expert rebalancing", tip: "rebalance", render(s, d, set) {
+    const why = rebalanceBlock(s, d), v = why ? 0 : s.expert_rebalance || 0;
+    const on = (n) => `Each GPU keeps copies of ${n} expert${n > 1 ? "s" : ""} of every other GPU per layer and takes over work of the busiest GPU in prompt steps. The same replies.`;
+    const off = "Off: each GPU computes the experts it holds.";
+    const pills = pillsEl([[0, "Off"], [1, "1"], [2, "2"], [4, "4"]].map(([x, t]) => [x, t, x && why ? why : null]), v, (x) => set("expert_rebalance", x),
+      "Expert rebalancing", { "data-key": "expert_rebalance" });
+    return [pills, why || (v ? on(v) : off), { na: !!why, alts: [off, on(1), on(2), on(4), rebalanceBlock({ ...s, gpus: [0] }, d)] }];
   } },
   { id: "expert_profile", g: "gpus", label: "Expert profile", tip: "profile", render(s, d) {
     const why = !d.offload ? "Only models whose experts can stay in host memory have a profile." : !(s.expert_offload > 0) ? "On with experts in host memory (above)." : null;
@@ -706,6 +744,8 @@ function body() {
   if (!(out.expert_offload > 0)) out.expert_profile = null;
   const d = details();
   if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";
+  if (out.expert_prefetch && prefetchBlock(out, d)) out.expert_prefetch = 0;
+  if (out.expert_rebalance && rebalanceBlock(out, d)) out.expert_rebalance = 0;
   if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
