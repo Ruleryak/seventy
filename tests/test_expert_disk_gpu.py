@@ -133,3 +133,34 @@ def test_the_split_router_and_plan_give_the_bits_of_one_launch(t):
         ids2 = ids2.reshape(-1)
         assert torch.equal(ids, ids2) and torch.equal(weights, weights2)
         same_plan(plan, kernels.moe_plan(ids2, e0, e1, 8))
+
+
+def test_reads_ahead_keep_the_bits(tmp_path, monkeypatch):
+    """With reads ahead (expert_disk.AHEAD), a decode step of a disk layer also reads the next disk layer's predicted
+    experts into its host cache: two chained disk layers still give the host layers' bits, eager and in prompt steps,
+    and some predicted experts are used."""
+    from seventy.model import expert_disk
+
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(moe, "EXPERT_POOL", 3)
+    monkeypatch.setattr(moe, "DISK_TIERS", {})
+    monkeypatch.setattr(expert_disk, "AHEAD", True)
+    ckpts = []
+    for i, kinds in enumerate(KINDS[:2]):
+        (tmp_path / str(i)).mkdir()
+        ckpts.append(_FileCheckpoint(dict(zip(("gate", "up", "down"), kinds)), 21 + i, tmp_path / str(i)))
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    host = [moe.MoE(CFG, c, PREFIX, Parallel(), torch.float16, "cuda", False) for c in ckpts]
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.5)
+    disk = [moe.MoE(CFG, c, PREFIX, Parallel(), torch.float16, "cuda", False) for c in ckpts]
+    moe.finish_disk_tiers(disk)
+    assert disk[0].disk_next is disk[1] and disk[1].disk_next is None
+    for step, t in enumerate([1, 2, 4, 1, 3, 150, 1, 2, 8, 1]):
+        x = _x(t, 300 + step)
+        want = host[1](host[0](x).half())
+        got = disk[1](disk[0](x).half())
+        assert torch.equal(got, want), (step, t)
+    st = disk[0].disk_tier.stats()
+    disk[0].disk_tier.check()
+    assert st["ahead"] > 0 and st["ahead_used"] > 0

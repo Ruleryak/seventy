@@ -864,7 +864,9 @@ SEVENTY_API void seventy_ple_stager_free(void *stager);
  * host cache per layer. Capturable in CUDA graphs. Order: new, file (each model file), layer (each layer; put fills
  * its host cache), staging (the bank, at least each layer's offloaded experts per array), then fill or stage.
  * desc: per array (4) 16 int64: kind, bytes per expert, rows, row bytes, block bytes, planes, 4 (lo, hi) plane
- * ranges, file index, file offset of expert 0.
+ * ranges, file index, file offset of expert 0. ahead_*: the predicted experts of another layer (ahead_layer >= 0),
+ * read into its host cache in the same parallel batch. stats: hits, misses, bytes read, read ns, filled steps,
+ * experts read ahead, of them used.
  */
 SEVENTY_API int seventy_expert_disk_transform(const int64_t *desc, const void *src, void *dst);
 SEVENTY_API void *seventy_expert_disk_new(int threads, int direct, int exit_on_failure);
@@ -874,9 +876,13 @@ SEVENTY_API int seventy_expert_disk_layer(void *tier, int experts, const int32_t
                                           int slots);
 SEVENTY_API int seventy_expert_disk_put(void *tier, int layer, int expert, const uint64_t *src);
 SEVENTY_API int seventy_expert_disk_fill(void *tier, int layer, const int32_t *ids, int pairs, int e0,
-                                         const int32_t *slot_of);
+                                         const int32_t *slot_of, int ahead_layer, const int32_t *ahead_ids,
+                                         int ahead_pairs, const int32_t *ahead_slot_of);
 SEVENTY_API int seventy_expert_disk_stage(void *tier, int layer, const int32_t *ids, int32_t *ids_host, int pairs,
-                                          int e0, const int32_t *slot_of, int32_t *slot_host, cudaStream_t stream);
+                                          int e0, const int32_t *slot_of, int32_t *slot_host, int ahead_layer,
+                                          const int32_t *ahead_ids, int32_t *ahead_host, int ahead_pairs,
+                                          const int32_t *ahead_slot_of, int32_t *ahead_slot_host,
+                                          cudaStream_t stream);
 SEVENTY_API int seventy_expert_disk_failed(void *tier, char *reason, int size);
 SEVENTY_API void seventy_expert_disk_stats(void *tier, int64_t *out);
 SEVENTY_API int seventy_expert_disk_cached(void *tier, int layer, int32_t *out);

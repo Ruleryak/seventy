@@ -35,6 +35,10 @@ DESC = 16
 THREADS = memory.EXPERT_DISK_THREADS
 """Reads in parallel (memory.EXPERT_DISK_THREADS)."""
 
+AHEAD = os.environ.get("SEVENTY_EXPERT_DISK_AHEAD", "0") == "1"
+"""Decode steps also read the next disk layer's predicted experts (its router on this layer's input) into its host
+cache, in the same parallel batch as this layer's reads (more reads in flight; the replies do not change)."""
+
 DIRECT = os.environ.get("SEVENTY_EXPERT_DISK_DIRECT", "1") != "0"
 """Read the model files with O_DIRECT (no page cache); 0: buffered reads that drop their pages after each read."""
 
@@ -184,7 +188,10 @@ class ExpertDisk:
         nbytes = (ctypes.c_int64 * 4)(*[s.numel() for s in self.staging])
         kernels.check("expert_disk_staging", kernels.lib().seventy_expert_disk_staging(self.handle, ptrs, nbytes))
         self.ids_host = self._host(65536 * 4).view(torch.int32)
-        self.slot_host = self._host(max(len(layer.host_index) for layer in self.layers) * 4).view(torch.int32)
+        self.ahead_host = self._host(4096 * 4).view(torch.int32)
+        widest = max(len(layer.host_index) for layer in self.layers)
+        self.slot_host = self._host(widest * 4).view(torch.int32)
+        self.ahead_slot_host = self._host(widest * 4).view(torch.int32)
 
     def _host(self, size: int) -> torch.Tensor:
         """size bytes of host memory at a page boundary: pinned (pinned.empty) for a GPU rank, else plain."""
@@ -199,24 +206,36 @@ class ExpertDisk:
         return [self.staging[a][: layer.hosted * layer.descs[a][1]].view(layer.hosted, *layer.shapes[a])
                 for a in range(4)]
 
-    def fill(self, layer: _Layer, ids, slot_of=None) -> None:
+    def fill(self, layer: _Layer, ids, slot_of=None, ahead: tuple | None = None) -> None:
         """Write the needed experts of the global expert ids (int sequence) into the staging bank now (decode rule
-        with slot_of, an int sequence per local expert; prompt-step rule without)."""
+        with slot_of, an int sequence per local expert; prompt-step rule without). ahead: (another layer, its
+        predicted global ids, its slot_of or None): those that it has in neither its GPU slots nor its host cache are
+        read into its host cache in the same batch."""
         from ..ops import kernels
 
-        ids = np.ascontiguousarray(np.asarray(ids, dtype=np.int32))
-        so = None if slot_of is None else np.ascontiguousarray(np.asarray(slot_of, dtype=np.int32))
+        arr = lambda v: None if v is None else np.ascontiguousarray(np.asarray(v, dtype=np.int32))
+        ptr = lambda a: None if a is None else a.ctypes.data
+        ids, so = arr(ids), arr(slot_of)
+        nxt, pred, nso = (ahead[0], arr(ahead[1]), arr(ahead[2])) if ahead else (None, None, None)
         rc = kernels.lib().seventy_expert_disk_fill(self.handle, layer.index, ids.ctypes.data, ids.size,
-                                                    layer.module.e0, None if so is None else so.ctypes.data)
+                                                    layer.module.e0, ptr(so), nxt.index if nxt else -1, ptr(pred),
+                                                    pred.size if pred is not None else 0, ptr(nso))
         self.check()
         kernels.check("expert_disk_fill", rc)
 
-    def stage(self, layer: _Layer, ids: torch.Tensor, slot_of: torch.Tensor | None) -> None:
+    def stage(self, layer: _Layer, ids: torch.Tensor, slot_of: torch.Tensor | None,
+              ahead: tuple | None = None) -> None:
         """Enqueue on the current stream the copy of ids (int32 global expert ids on the GPU; slot_of: the expert
         cache's slots for the decode rule) and the host function that writes the needed experts into the staging
-        bank (seventy_expert_disk_stage). Capturable in a CUDA graph."""
+        bank (seventy_expert_disk_stage). ahead: (the next layer, its predicted ids int32 on the GPU, its slot_of or
+        None), as fill. Capturable in a CUDA graph."""
         from ..ops import kernels
 
+        nxt, pred, nso = ahead if ahead else (None, None, None)
+        if pred is not None and (pred.numel() > self.ahead_host.numel() or pred.dtype != torch.int32
+                                 or not pred.is_contiguous()):
+            raise ValueError(f"the predicted expert ids of the disk tier must be contiguous int32, at most "
+                             f"{self.ahead_host.numel()}")
         pairs = ids.numel()
         if pairs > self.ids_host.numel():
             if torch.cuda.is_current_stream_capturing():
@@ -228,7 +247,10 @@ class ExpertDisk:
         stream = torch.cuda.current_stream(ids.device).cuda_stream
         kernels.check("expert_disk_stage", kernels.lib().seventy_expert_disk_stage(
             self.handle, layer.index, ids.data_ptr(), self.ids_host.data_ptr(), pairs, layer.module.e0,
-            None if slot_of is None else slot_of.data_ptr(), self.slot_host.data_ptr(), stream))
+            None if slot_of is None else slot_of.data_ptr(), self.slot_host.data_ptr(),
+            nxt.index if nxt is not None else -1, pred.data_ptr() if pred is not None else None,
+            self.ahead_host.data_ptr(), pred.numel() if pred is not None else 0,
+            nso.data_ptr() if nso is not None else None, self.ahead_slot_host.data_ptr(), stream))
 
     def check(self) -> None:
         """Raise the reason of a failed read (the step's experts are then not the model's)."""
@@ -239,12 +261,14 @@ class ExpertDisk:
             raise RuntimeError(f"seventy: the expert disk tier failed: {buf.value.decode(errors='replace')}")
 
     def stats(self) -> dict:
-        """Host cache hits, misses (experts read from the files), bytes read, read seconds, filled steps."""
+        """Host cache hits, misses (experts read from the files for a step), bytes read, read seconds, filled steps,
+        experts read ahead (predicted for the next layer) and of them the ones that a step then used."""
         from ..ops import kernels
 
-        out = (ctypes.c_int64 * 5)()
+        out = (ctypes.c_int64 * 7)()
         kernels.lib().seventy_expert_disk_stats(self.handle, out)
-        return {"hits": out[0], "misses": out[1], "bytes": out[2], "read_s": out[3] / 1e9, "steps": out[4]}
+        return {"hits": out[0], "misses": out[1], "bytes": out[2], "read_s": out[3] / 1e9, "steps": out[4],
+                "ahead": out[5], "ahead_used": out[6]}
 
     def cached(self, layer: _Layer) -> list[int]:
         """The host cache slot of each local expert of the layer (-1: not in host memory)."""

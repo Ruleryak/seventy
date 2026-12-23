@@ -204,6 +204,10 @@ class SigmoidMoE(MoE):
         self._stage_disk(ids)
         return ids, weights, kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
 
+    def _predict_score(self, logits: torch.Tensor) -> torch.Tensor:
+        """The values whose top k are this layer's picks: sigmoid of the logits plus the correction bias."""
+        return torch.sigmoid(logits) + self.bias
+
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(expert ids [tokens, k], weights FP32 [tokens, k]) of each token."""
         logits = self._router_logits(x)

@@ -244,6 +244,7 @@ struct DiskLayer {
   std::vector<int32_t> cached;
   std::vector<int32_t> owner;
   std::vector<uint64_t> stamp;
+  std::vector<uint8_t> ahead;
   std::vector<uint32_t> mark;
   uint32_t mark_gen = 0;
 };
@@ -256,15 +257,24 @@ struct DiskFile {
 
 struct DiskTier;
 
+struct Ahead {
+  int layer = -1;
+  const int32_t *ids = nullptr;
+  int pairs = 0;
+  const int32_t *slot_of = nullptr;
+};
+
 struct DiskJob {
   DiskTier *tier;
   int layer;
   const int32_t *ids_host;
   int pairs, e0;
   const int32_t *slot_host;
+  Ahead ahead;
 };
 
-using DiskJobKey = std::tuple<int, const int32_t *, int, int, const int32_t *>;
+using DiskJobKey = std::tuple<int, const int32_t *, int, int, const int32_t *, int, const int32_t *, int,
+                              const int32_t *>;
 
 struct DiskTier {
   bool direct = true;
@@ -281,7 +291,7 @@ struct DiskTier {
   std::map<DiskJobKey, DiskJob *> index;
   std::atomic<int> failed{0};
   char reason[512] = {0};
-  std::atomic<int64_t> hits{0}, misses{0}, bytes_read{0}, read_ns{0}, steps{0};
+  std::atomic<int64_t> hits{0}, misses{0}, bytes_read{0}, read_ns{0}, steps{0}, ahead_reads{0}, ahead_hits{0};
 };
 
 void fail(DiskTier &t, const char *fmt, const std::string &path, int64_t offset, int err) {
@@ -319,14 +329,55 @@ bool read_raw(DiskTier &t, const DiskArray &d, int expert, uint8_t *scratch, con
   return true;
 }
 
-void fill(DiskTier &t, int li, const int32_t *ids, int pairs, int e0, const int32_t *slot_of) {
-  std::lock_guard<std::mutex> g(t.mutex);
-  DiskLayer &L = t.layers[li];
-  ++t.steps;
+bool convert(DiskTier &t, const DiskArray &d, int e, uint8_t *scratch, uint8_t *dst) {
+  if (d.kind == kZero) {
+    std::memset(dst, 0, d.bytes);
+    return true;
+  }
+  const uint8_t *raw = nullptr;
+  if (!read_raw(t, d, e, scratch, &raw)) return false;
+  if (transform(d, raw, dst)) return true;
+  int expected = 0;
+  if (t.failed.compare_exchange_strong(expected, 1))
+    std::snprintf(t.reason, sizeof(t.reason), "the expert layout of kind %d does not match its sizes", d.kind);
+  return false;
+}
+
+void next_mark(DiskLayer &L) {
   if (++L.mark_gen == 0) {
     std::fill(L.mark.begin(), L.mark.end(), 0u);
     L.mark_gen = 1;
   }
+}
+
+std::vector<int> lru_slots(const DiskLayer &L, bool keep_marked) {
+  std::vector<int> victims;
+  for (int s = 0; s < L.slots; ++s)
+    if (L.owner[s] < 0 || !keep_marked || L.mark[L.owner[s]] != L.mark_gen) victims.push_back(s);
+  std::sort(victims.begin(), victims.end(), [&](int x, int y) {
+    const bool ex = L.owner[x] < 0, ey = L.owner[y] < 0;
+    if (ex != ey) return ex;
+    return L.stamp[x] != L.stamp[y] ? L.stamp[x] < L.stamp[y] : x < y;
+  });
+  return victims;
+}
+
+void take_slot(DiskLayer &L, int s, int e, uint64_t now) {
+  if (L.owner[s] >= 0) L.cached[L.owner[s]] = -1;
+  L.owner[s] = e;
+  L.cached[e] = s;
+  L.stamp[s] = now;
+  L.ahead[s] = 0;
+}
+
+/* The experts of the step (ids of layer li) into the staging bank; with ahead, in the same parallel batch, the
+   predicted experts of layer ahead->layer that are in neither its GPU slots nor its host cache into its host cache
+   (least recently used slots; the predicted ones that are cached become the most recent). */
+void fill(DiskTier &t, int li, const int32_t *ids, int pairs, int e0, const int32_t *slot_of, const Ahead *ahead) {
+  std::lock_guard<std::mutex> g(t.mutex);
+  DiskLayer &L = t.layers[li];
+  ++t.steps;
+  next_mark(L);
   std::vector<int> need;
   for (int p = 0; p < pairs; ++p) {
     const int e = ids[p] - e0;
@@ -338,14 +389,52 @@ void fill(DiskTier &t, int li, const int32_t *ids, int pairs, int e0, const int3
   const uint64_t now = static_cast<uint64_t>(t.steps.load());
   std::vector<int> miss;
   for (int e : need) {
-    if (L.cached[e] < 0)
+    const int s = L.cached[e];
+    if (s < 0) {
       miss.push_back(e);
-    else
-      L.stamp[L.cached[e]] = now;
+      continue;
+    }
+    L.stamp[s] = now;
+    if (L.ahead[s]) {
+      ++t.ahead_hits;
+      L.ahead[s] = 0;
+    }
   }
   t.hits += static_cast<int64_t>(need.size() - miss.size());
   t.misses += static_cast<int64_t>(miss.size());
-  t.workers->run(static_cast<int>(need.size()) * 4, [&](int worker, int task) {
+  std::vector<std::pair<int, int>> pre;
+  DiskLayer *N = nullptr;
+  if (ahead != nullptr && ahead->layer >= 0 && ahead->layer != li &&
+      ahead->layer < static_cast<int>(t.layers.size()) && t.layers[ahead->layer].slots > 0) {
+    N = &t.layers[ahead->layer];
+    next_mark(*N);
+    std::vector<int> want;
+    for (int p = 0; p < ahead->pairs; ++p) {
+      const int e = ahead->ids[p] - e0;
+      if (e < 0 || e >= N->experts || N->host_index[e] < 0 || N->mark[e] == N->mark_gen) continue;
+      if (ahead->slot_of != nullptr && ahead->slot_of[e] != -1) continue;
+      N->mark[e] = N->mark_gen;
+      if (N->cached[e] >= 0)
+        N->stamp[N->cached[e]] = now;
+      else
+        want.push_back(e);
+    }
+    const std::vector<int> victims = lru_slots(*N, true);
+    for (size_t i = 0; i < want.size() && i < victims.size(); ++i) {
+      take_slot(*N, victims[i], want[i], now);
+      N->ahead[victims[i]] = 1;
+      pre.emplace_back(want[i], victims[i]);
+    }
+    t.ahead_reads += static_cast<int64_t>(pre.size());
+  }
+  const int mine = static_cast<int>(need.size()) * 4;
+  t.workers->run(mine + static_cast<int>(pre.size()) * 4, [&](int worker, int task) {
+    if (task >= mine) {
+      const auto [e, s] = pre[(task - mine) / 4];
+      const DiskArray &d = N->arr[task % 4];
+      convert(t, d, e, t.scratch[worker], N->cache[task % 4] + static_cast<int64_t>(s) * d.bytes);
+      return;
+    }
     const int e = need[task / 4], a = task % 4;
     const DiskArray &d = L.arr[a];
     uint8_t *dst = t.staging[a] + static_cast<int64_t>(L.host_index[e]) * d.bytes;
@@ -353,34 +442,14 @@ void fill(DiskTier &t, int li, const int32_t *ids, int pairs, int e0, const int3
       std::memcpy(dst, L.cache[a] + static_cast<int64_t>(L.cached[e]) * d.bytes, d.bytes);
       return;
     }
-    if (d.kind == kZero) {
-      std::memset(dst, 0, d.bytes);
-      return;
-    }
-    const uint8_t *raw = nullptr;
-    if (!read_raw(t, d, e, t.scratch[worker], &raw)) return;
-    if (!transform(d, raw, dst)) {
-      int expected = 0;
-      if (t.failed.compare_exchange_strong(expected, 1))
-        std::snprintf(t.reason, sizeof(t.reason), "the expert layout of kind %d does not match its sizes", d.kind);
-    }
+    convert(t, d, e, t.scratch[worker], dst);
   });
   if (L.slots == 0) return;
-  std::vector<int> victims;
-  for (int s = 0; s < L.slots; ++s)
-    if (L.owner[s] < 0 || L.mark[L.owner[s]] != L.mark_gen) victims.push_back(s);
-  std::sort(victims.begin(), victims.end(), [&](int x, int y) {
-    const bool ex = L.owner[x] < 0, ey = L.owner[y] < 0;
-    if (ex != ey) return ex;
-    return L.stamp[x] != L.stamp[y] ? L.stamp[x] < L.stamp[y] : x < y;
-  });
+  const std::vector<int> victims = lru_slots(L, true);
   const size_t take = victims.size() < miss.size() ? victims.size() : miss.size();
   for (size_t i = 0; i < take; ++i) {
     const int s = victims[i], e = miss[i];
-    if (L.owner[s] >= 0) L.cached[L.owner[s]] = -1;
-    L.owner[s] = e;
-    L.cached[e] = s;
-    L.stamp[s] = now;
+    take_slot(L, s, e, now);
     for (int a = 0; a < 4; ++a)
       std::memcpy(L.cache[a] + static_cast<int64_t>(s) * L.arr[a].bytes,
                   t.staging[a] + static_cast<int64_t>(L.host_index[e]) * L.arr[a].bytes, L.arr[a].bytes);
@@ -389,7 +458,7 @@ void fill(DiskTier &t, int li, const int32_t *ids, int pairs, int e0, const int3
 
 void disk_job_run(void *data) {
   DiskJob *j = static_cast<DiskJob *>(data);
-  fill(*j->tier, j->layer, j->ids_host, j->pairs, j->e0, j->slot_host);
+  fill(*j->tier, j->layer, j->ids_host, j->pairs, j->e0, j->slot_host, j->ahead.layer >= 0 ? &j->ahead : nullptr);
   if (j->tier->failed && j->tier->exit_on_failure) {
     std::fprintf(stderr, "seventy: the expert disk tier failed: %s; stopping\n", j->tier->reason);
     std::fflush(stderr);
@@ -520,6 +589,7 @@ SEVENTY_API int seventy_expert_disk_layer(void *tier, int experts, const int32_t
   L.cached.assign(experts, -1);
   L.owner.assign(L.slots, -1);
   L.stamp.assign(L.slots, 0);
+  L.ahead.assign(L.slots, 0);
   L.mark.assign(experts, 0);
   t->layers.push_back(std::move(L));
   return static_cast<int>(t->layers.size()) - 1;
@@ -544,9 +614,7 @@ SEVENTY_API int seventy_expert_disk_put(void *tier, int layer, int expert, const
       L.cached[L.owner[s]] = -1;
     }
   }
-  L.owner[s] = expert;
-  L.cached[expert] = s;
-  L.stamp[s] = static_cast<uint64_t>(t->steps.load());
+  take_slot(L, s, expert, static_cast<uint64_t>(t->steps.load()));
   for (int a = 0; a < 4; ++a) {
     uint8_t *dst = L.cache[a] + static_cast<int64_t>(s) * L.arr[a].bytes;
     if (L.arr[a].kind == kZero || src[a] == 0)
@@ -558,40 +626,54 @@ SEVENTY_API int seventy_expert_disk_put(void *tier, int layer, int expert, const
 }
 
 SEVENTY_API int seventy_expert_disk_fill(void *tier, int layer, const int32_t *ids, int pairs, int e0,
-                                         const int32_t *slot_of) {
+                                         const int32_t *slot_of, int ahead_layer, const int32_t *ahead_ids,
+                                         int ahead_pairs, const int32_t *ahead_slot_of) {
   using namespace seventy;
   auto *t = static_cast<DiskTier *>(tier);
   if (t == nullptr || layer < 0 || layer >= static_cast<int>(t->layers.size()) || (pairs > 0 && ids == nullptr))
     return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (t->staging[0] == nullptr) return SEVENTY_ERR_INVALID_ARGUMENT;
-  fill(*t, layer, ids, pairs, e0, slot_of);
+  if (t->staging[0] == nullptr || (ahead_layer >= 0 && ahead_pairs > 0 && ahead_ids == nullptr))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  const Ahead ahead{ahead_layer, ahead_ids, ahead_pairs, ahead_slot_of};
+  fill(*t, layer, ids, pairs, e0, slot_of, ahead_layer >= 0 ? &ahead : nullptr);
   return t->failed ? SEVENTY_ERR_INVALID_ARGUMENT : SEVENTY_OK;
 }
 
 SEVENTY_API int seventy_expert_disk_stage(void *tier, int layer, const int32_t *ids, int32_t *ids_host, int pairs,
-                                          int e0, const int32_t *slot_of, int32_t *slot_host, cudaStream_t stream) {
+                                          int e0, const int32_t *slot_of, int32_t *slot_host, int ahead_layer,
+                                          const int32_t *ahead_ids, int32_t *ahead_host, int ahead_pairs,
+                                          const int32_t *ahead_slot_of, int32_t *ahead_slot_host,
+                                          cudaStream_t stream) {
   using namespace seventy;
   auto *t = static_cast<DiskTier *>(tier);
-  if (t == nullptr || layer < 0 || layer >= static_cast<int>(t->layers.size()) || ids == nullptr ||
-      ids_host == nullptr || (slot_of != nullptr && slot_host == nullptr) || t->staging[0] == nullptr)
+  const int nl = t != nullptr ? static_cast<int>(t->layers.size()) : 0;
+  const bool ahead = ahead_layer >= 0 && ahead_pairs > 0;
+  if (t == nullptr || layer < 0 || layer >= nl || ids == nullptr || ids_host == nullptr ||
+      (slot_of != nullptr && slot_host == nullptr) || t->staging[0] == nullptr ||
+      (ahead && (ahead_layer >= nl || ahead_ids == nullptr || ahead_host == nullptr ||
+                 (ahead_slot_of != nullptr && ahead_slot_host == nullptr))))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (pairs == 0) return SEVENTY_OK;
-  cudaError_t err = cudaMemcpyAsync(ids_host, ids, static_cast<size_t>(pairs) * sizeof(int32_t),
-                                    cudaMemcpyDeviceToHost, stream);
+  auto d2h = [&](int32_t *dst, const int32_t *src, int n) {
+    return cudaMemcpyAsync(dst, src, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+  };
+  cudaError_t err = d2h(ids_host, ids, pairs);
+  if (err == cudaSuccess && slot_of != nullptr) err = d2h(slot_host, slot_of, t->layers[layer].experts);
+  if (err == cudaSuccess && ahead) err = d2h(ahead_host, ahead_ids, ahead_pairs);
+  if (err == cudaSuccess && ahead && ahead_slot_of != nullptr)
+    err = d2h(ahead_slot_host, ahead_slot_of, t->layers[ahead_layer].experts);
   if (err != cudaSuccess) return static_cast<int>(err);
-  if (slot_of != nullptr) {
-    err = cudaMemcpyAsync(slot_host, slot_of, static_cast<size_t>(t->layers[layer].experts) * sizeof(int32_t),
-                          cudaMemcpyDeviceToHost, stream);
-    if (err != cudaSuccess) return static_cast<int>(err);
-  }
   const int32_t *sh = slot_of != nullptr ? slot_host : nullptr;
-  const DiskJobKey key{layer, ids_host, pairs, e0, sh};
+  const Ahead a = ahead ? Ahead{ahead_layer, ahead_host, ahead_pairs, ahead_slot_of != nullptr ? ahead_slot_host
+                                                                                              : nullptr}
+                        : Ahead{};
+  const DiskJobKey key{layer, ids_host, pairs, e0, sh, a.layer, a.ids, a.pairs, a.slot_of};
   DiskJob *job;
   {
     std::lock_guard<std::mutex> g(t->mutex);
     auto it = t->index.find(key);
     if (it == t->index.end()) {
-      t->jobs.push_back(std::make_unique<DiskJob>(DiskJob{t, layer, ids_host, pairs, e0, sh}));
+      t->jobs.push_back(std::make_unique<DiskJob>(DiskJob{t, layer, ids_host, pairs, e0, sh, a}));
       job = t->jobs.back().get();
       t->index.emplace(key, job);
     } else {
@@ -616,6 +698,8 @@ SEVENTY_API void seventy_expert_disk_stats(void *tier, int64_t *out) {
   out[2] = t->bytes_read;
   out[3] = t->read_ns;
   out[4] = t->steps;
+  out[5] = t->ahead_reads;
+  out[6] = t->ahead_hits;
 }
 
 SEVENTY_API int seventy_expert_disk_cached(void *tier, int layer, int32_t *out) {

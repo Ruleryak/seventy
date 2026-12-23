@@ -206,3 +206,32 @@ def test_the_descriptors_of_a_gguf_file_read_the_rank_experts(tmp_path):
             got = tier.staging[a][e * descs[a][1] : (e + 1) * descs[a][1]].numpy()
             assert np.array_equal(got, want.numpy().reshape(-1)), (e, name)
     tier.close()
+
+
+def test_reads_ahead_fill_the_next_layer_cache_with_its_predicted_experts(tmp_path):
+    """fill with ahead (the next layer's predicted experts) reads, in the same batch, the predicted experts that the
+    next layer has in neither a GPU slot nor its host cache into its host cache, at most its slots; the next layer's
+    step then finds them there (stats ahead_used) and stages the same rows as reads from the file."""
+    path, descs, banks = _layer_file(tmp_path, 12, 0, LAYOUT)
+    tier = expert_disk.ExpertDisk(0.6, "cpu", threads=3)
+    for d in descs[:3]:
+        d[14] = tier.file(str(path))
+    hi = [-1, -1] + list(range(10))
+    first = tier.add_layer(_Module(0), hi, descs, [(d[1],) for d in descs], [])
+    second = tier.add_layer(_Module(0), hi, descs, [(d[1],) for d in descs],
+                            [(2, [torch.from_numpy(banks[a][2]) for a in range(4)])])
+    assert second.slots == 4
+    tier.finish()
+    slot_of = [-2, -2] + [-1] * 10
+    slot_of[5] = 1
+    tier.fill(first, [3, 4], ahead=(second, [0, 2, 5, 6, 7, 8, 9, 10], slot_of))
+    cached = {e for e, s in enumerate(tier.cached(second)) if s >= 0}
+    assert cached == {2, 6, 7, 8}
+    st = tier.stats()
+    assert st["ahead"] == 3 and st["misses"] == 2 and st["ahead_used"] == 0
+    tier.fill(second, [6, 7, 9], slot_of)
+    for e in (6, 7, 9):
+        assert all(np.array_equal(s, banks[a][e]) for a, s in enumerate(_staged(tier, second, hi, e)))
+    st = tier.stats()
+    assert st["ahead_used"] == 2 and st["misses"] == 3 and st["hits"] == 2
+    tier.close()

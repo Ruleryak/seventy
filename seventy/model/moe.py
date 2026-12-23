@@ -432,6 +432,9 @@ def finish_disk_tiers(mlps: list) -> None:
         tier.finish()
     for m in layers:
         m._disk_finish()
+    for m, nxt in zip(layers, layers[1:]):
+        if nxt.disk_tier is m.disk_tier:
+            m.disk_next = nxt
 
 
 def link_prefill_stage(mlps: list, visits: list[int] | None = None) -> PrefillStage | None:
@@ -500,6 +503,8 @@ class MoE:
     disk_tier = None
     disk_layer = None
     disk_pending = None
+    disk_next = None
+    _disk_ahead = None
     SHARED = "shared_expert"
     """The name of the shared expert's module under the MLP."""
 
@@ -793,6 +798,7 @@ class MoE:
         if t <= SMALL_TOKENS:
             shared, join = self._shared_side(x)
             logits, gate = self._logits(x)
+            self._ahead(x)
             ids, weights, plan = self._route_plan(logits, 8)
             y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
             if self.gguf_int8:
@@ -1045,10 +1051,29 @@ class MoE:
     def _stage_disk(self, ids: torch.Tensor) -> None:
         """Before the plan of a decode step (ids: int32 global expert ids on the GPU): a layer of the expert disk tier
         gets the offloaded experts that the step uses and that are in no GPU slot into its host banks (the staging
-        bank; expert_disk.ExpertDisk.stage). The plan of such a layer runs apart from the router (the same result as
-        the one launch of both), after the stage."""
-        if self.disk_layer is not None:
-            self.disk_tier.stage(self.disk_layer, ids, self.cache.slot_of if self.cache is not None else None)
+        bank; expert_disk.ExpertDisk.stage), with the next disk layer's predicted experts (_ahead) when they are
+        there. The plan of such a layer runs apart from the router (the same result as the one launch of both), after
+        the stage."""
+        if self.disk_layer is None:
+            return
+        ahead, self._disk_ahead = self._disk_ahead, None
+        self.disk_tier.stage(self.disk_layer, ids, self.cache.slot_of if self.cache is not None else None, ahead)
+
+    def _ahead(self, x: torch.Tensor) -> None:
+        """With expert_disk.AHEAD, before a decode step's router: the next disk layer's predicted experts for this
+        layer's input x (its router on x), for _stage_disk. Only the reads change, not the products."""
+        from . import expert_disk
+
+        nxt = self.disk_next
+        if nxt is None or not expert_disk.AHEAD:
+            return
+        score = nxt._predict_score(nxt._logits(x)[0][:, : nxt.cfg.num_experts])
+        ids = torch.topk(score, nxt.top_k, dim=1).indices.to(torch.int32).reshape(-1)
+        self._disk_ahead = (nxt.disk_layer, ids, nxt.cache.slot_of if nxt.cache is not None else None)
+
+    def _predict_score(self, logits: torch.Tensor) -> torch.Tensor:
+        """The values whose top k are this layer's picks, from its router logits (softmax routing: the logits)."""
+        return logits
 
     def _per(self, large: bool) -> int:
         """Pairs per slot of a plan: for the tensor-core kernel (experts after to_gemm) 8 (small batches, one 8-row
