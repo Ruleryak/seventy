@@ -59,6 +59,10 @@ FP8_EXPERTS = os.environ.get("SEVENTY_FP8_EXPERTS", "1") != "0"
 """FP8 routed experts of a checkpoint (block FP8 with weight_scale_inv, FP8 with a scale per row) stay FP8 on the GPU
 for seventy_moe_fp8 (Fp8Experts: one byte per value); SEVENTY_FP8_EXPERTS=0 keeps them as FP16 copies (two bytes per
 value, the FP16 rounding of each value) on seventy_moe_gemm."""
+FP8_PREFILL = os.environ.get("SEVENTY_FP8_PREFILL", "grouped")
+"""Prompt steps of FP8 experts: "grouped" runs seventy_moe_fp8 on slots of 16 pairs in plan order (MoE._large; each
+row gets the bits that a decode step gives it); "dequant" dequantizes each picked expert to its FP16 values and
+multiplies on cuBLAS (MoE._loop; the bits of the FP16 copy)."""
 EXPERT_PROFILE: dict[str, list[int]] | None = None
 """Expert use per MoE layer prefix: the layer's expert ids, most used first. The most used stay in GPU memory when
 experts are offloaded (default: by index)."""
@@ -1134,7 +1138,8 @@ class MoE:
             out = x.new_zeros(0, x.shape[1])
         elif self.gguf is not None and x.is_cuda:
             out = self._gguf_call(x, norm)
-        elif x.is_cuda and x.dtype == torch.float16 and (t <= SMALL_TOKENS or self.gate_up.gemm is not None):
+        elif x.is_cuda and x.dtype == torch.float16 and (t <= SMALL_TOKENS or self.gate_up.gemm is not None or (
+                self.gate_up.fp8 is not None and FP8_PREFILL == "grouped")):
             out = self._small(x, norm) if t <= SMALL_TOKENS else self._large(x, norm)
         else:
             shared = self._shared(x)
@@ -1191,9 +1196,10 @@ class MoE:
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, shared, gate, norm=norm)
 
     def _large(self, x: torch.Tensor, norm: tuple | None = None):
-        """More than SMALL_TOKENS tokens on the GPU (prefill) with repacked NVFP4 experts: the same grouped expert
-        products as _small with slots of 64 pairs, on rows in plan order (only this rank's pairs; one host
-        synchronization for their number). FP16 experts (BF16 checkpoints) take _loop: cuBLAS per expert."""
+        """More than SMALL_TOKENS tokens on the GPU (prefill) with repacked NVFP4 experts or FP8 experts
+        (FP8_PREFILL grouped): the same grouped expert products as _small with slots of 64 (NVFP4) or 16 (FP8)
+        pairs, on rows in plan order (only this rank's pairs; one host synchronization for their number). FP16
+        experts (BF16 checkpoints) take _loop: cuBLAS per expert."""
         from ..ops import kernels
 
         k = self.top_k
@@ -1232,11 +1238,14 @@ class MoE:
 
     def _per(self, large: bool) -> int:
         """Pairs per slot of a plan: for the tensor-core kernel (experts after to_gemm) 8 (small batches, one 8-row
-        tile) or 64 (prefill); for moe_gemm MOE_ROWS_PER_SLOT or LARGE_ROWS."""
+        tile) or 64 (prefill); for FP8 experts (seventy_moe_fp8) 8 or 16; for moe_gemm MOE_ROWS_PER_SLOT or
+        LARGE_ROWS."""
         from ..ops import kernels
 
-        if self.gate_up.gemm is not None or self.gate_up.fp8 is not None:
+        if self.gate_up.gemm is not None:
             return 64 if large else 8
+        if self.gate_up.fp8 is not None:
+            return 16 if large else 8
         return LARGE_ROWS if large else kernels.MOE_ROWS_PER_SLOT
 
     @staticmethod

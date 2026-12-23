@@ -206,10 +206,37 @@ def test_the_grouped_fp8_product(kind, per):
     assert torch.allclose(y, out.float() * pw[:, None], rtol=1e-3, atol=1e-3)
 
 
-def _layers(ckpt, par: Parallel, offload: float, pool: int, monkeypatch, fp8: bool = True) -> list:
+@gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["fp8-block", "fp8"])
+def test_slots_of_8_and_16_pairs_give_the_same_bits(kind):
+    """Each row gets the same bits in a slot of 8 pairs (decode) and of 16 pairs (prompt steps, FP8_PREFILL
+    grouped): the m-tiles of a slot run the same products in the same order."""
+    ckpt = _Fp8Checkpoint(PREFIXES[:1], 12, kind)
+    p = PREFIXES[0]
+    f8 = moe.fp8_experts(ckpt, [[f"{p}.experts.{e}.gate_proj", f"{p}.experts.{e}.up_proj"] for e in range(EXPERTS)],
+                         "cuda")
+    stack = moe.ExpertStack()
+    stack.fp8 = f8
+    stack.fp8_bank(None, 0, "cuda")
+    g = torch.Generator().manual_seed(13)
+    tokens = 40
+    x = (torch.randn(tokens, HIDDEN, generator=g) * 0.5).half().cuda()
+    ids = torch.randint(0, EXPERTS, (tokens * TOP_K,), generator=g).int()
+    outs = []
+    for per in (8, 16):
+        out = torch.zeros(tokens * TOP_K, 2 * WIDTH, dtype=torch.float16, device="cuda")
+        kernels.moe_fp8(x, TOP_K, f8, _plan_rows(ids, 0, EXPERTS, per), out, per)
+        outs.append(out)
+    assert torch.equal(outs[0], outs[1])
+
+
+def _layers(ckpt, par: Parallel, offload: float, pool: int, monkeypatch, fp8: bool = True,
+            prefill: str = "grouped") -> list:
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", offload)
     monkeypatch.setattr(moe, "EXPERT_POOL", pool)
     monkeypatch.setattr(moe, "FP8_EXPERTS", fp8)
+    monkeypatch.setattr(moe, "FP8_PREFILL", prefill)
     layers = [moe.MoE(CFG, ckpt, p, par, torch.float16, "cuda", False) for p in PREFIXES]
     if offload:
         moe.link_prefill_stage(layers)
@@ -220,11 +247,12 @@ def _layers(ckpt, par: Parallel, offload: float, pool: int, monkeypatch, fp8: bo
 @pytest.mark.gpu
 @pytest.mark.parametrize("kind", ["fp8-block", "fp8"])
 def test_fp8_layers_take_half_the_memory_and_prompt_steps_keep_the_fp16_bits(kind, monkeypatch):
-    """The FP8 layer keeps one byte per value (plus the scales) where the FP16 copy keeps two; its prompt steps give
-    the bits of the FP16 copy; its decode steps are close to it (other sums, exact values)."""
+    """The FP8 layer keeps one byte per value (plus the scales) where the FP16 copy keeps two; with FP8_PREFILL
+    dequant its prompt steps give the bits of the FP16 copy; its decode steps (and grouped prompt steps) are close to
+    it (other sums of the exact values)."""
     ckpt = _Fp8Checkpoint(PREFIXES, 6, kind)
     fp16 = _layers(ckpt, Parallel(), 0.0, 8, monkeypatch, fp8=False)
-    fp8 = _layers(ckpt, Parallel(), 0.0, 8, monkeypatch)
+    fp8 = _layers(ckpt, Parallel(), 0.0, 8, monkeypatch, prefill="dequant")
     assert fp8[0].gate_up.fp8 is not None and fp16[0].gate_up.fp8 is None
     values = 3 * WIDTH * HIDDEN * EXPERTS
     held = sum(t.numel() * t.element_size() for s in (fp8[0].gate_up, fp8[0].down) for t in (s.fp8.values,
@@ -240,6 +268,11 @@ def test_fp8_layers_take_half_the_memory_and_prompt_steps_keep_the_fp16_bits(kin
         for a, b in zip(fp16, fp8):
             want, got = a(x).float(), b(x).float()
             assert torch.allclose(got, want, rtol=1e-2, atol=1e-2 * want.abs().max().item()), tokens
+    monkeypatch.setattr(moe, "FP8_PREFILL", "grouped")
+    x = (torch.randn(200, HIDDEN, generator=g) * 0.05).half().cuda()
+    for a, b in zip(fp16, fp8):
+        want, got = a(x).float(), b(x).float()
+        assert torch.allclose(got, want, rtol=1e-2, atol=1e-2 * want.abs().max().item())
 
 
 @gpu
@@ -247,11 +280,12 @@ def test_fp8_layers_take_half_the_memory_and_prompt_steps_keep_the_fp16_bits(kin
 @pytest.mark.parametrize("kind", ["fp8-block", "fp8"])
 @pytest.mark.parametrize("offload,pool", [(0.25, 4), (0.5, 2), (0.9, 0)])
 @pytest.mark.parametrize("rank,size", [(0, 1), (1, 3)])
-def test_offloaded_fp8_experts_give_the_bits_of_the_gpu_layer(kind, offload, pool, rank, size, monkeypatch):
+@pytest.mark.parametrize("prefill", ["grouped", "dequant"])
+def test_offloaded_fp8_experts_give_the_bits_of_the_gpu_layer(kind, offload, pool, rank, size, prefill, monkeypatch):
     ckpt = _Fp8Checkpoint(PREFIXES, 9, kind)
     par = Parallel(rank=rank, size=size)
-    want = _layers(ckpt, par, 0.0, pool, monkeypatch)
-    got = _layers(ckpt, par, offload, pool, monkeypatch)
+    want = _layers(ckpt, par, 0.0, pool, monkeypatch, prefill=prefill)
+    got = _layers(ckpt, par, offload, pool, monkeypatch, prefill=prefill)
     local = got[0].e1 - got[0].e0
     hosted = int(round(local * offload))
     assert got[0].gate_up.fp8.ptrs is not None and got[0].gate_up.host[0].shape[0] == hosted
