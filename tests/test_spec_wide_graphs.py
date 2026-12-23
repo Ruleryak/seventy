@@ -284,3 +284,15 @@ def test_graph_logprobs_over_vocabulary_shards_equal_the_whole_vocabulary(size):
             assert int(out["lp_rank"][i]) == h.rank, (r, i)
             assert out["lp_ids"][i].tolist() == [t for t, _ in h.top], (r, i)
             assert torch.allclose(out["lp_top"][i], torch.tensor([v for _, v in h.top]), atol=1e-5), (r, i)
+
+
+def test_one_gpu_keeps_one_graph_per_key(monkeypatch):
+    """capture makes both graphs of each (bucket, option) on tensor parallel ranks, only the whole-vocabulary one on
+    one GPU (the graph without the work was not faster there and cost driver memory), and only the one without the
+    work when FULL_VOCAB is off."""
+    g = _graphs(monkeypatch, 0)
+    assert g._sets() == (True,)
+    g.model.par = types.SimpleNamespace(size=2)
+    assert g._sets() == (False, True)
+    monkeypatch.setattr(spec_graphs, "FULL_VOCAB", False)
+    assert g._sets() == (False,)

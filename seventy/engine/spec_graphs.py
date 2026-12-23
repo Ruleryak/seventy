@@ -48,9 +48,12 @@ graphs.
 
 Whole-vocabulary rows (spec.full_vocab_row: sampled rows of top_k 0) need the work of spec.FullVocab in the step:
 sums over the whole vocabulary, and on tensor parallel ranks several all-gathers. With SEVENTY_SPEC_FULL_VOCAB on
-(the default), each (bucket, option) has two graphs on the same inputs: one without that work, which steps replay
-when no row samples from the whole vocabulary, and one with it (wide_graphs). The rows of a step get the same tokens
-from both graphs: the whole-vocabulary work changes only the rows of wide_temp > 0.
+(the default) and tensor parallel ranks, each (bucket, option) has two graphs on the same inputs: one without that
+work, which steps replay when no row samples from the whole vocabulary, and one with it (wide_graphs). The rows of a
+step get the same tokens from both graphs: the whole-vocabulary work changes only the rows of wide_temp > 0. On one
+GPU each (bucket, option) has only the graph with the work (_sets): Inkling 2 Mini with DFlash2, greedy requests,
+the same steps in both: without the work a step took 0.10 to 0.20 ms less on 2 and 4 GPUs (0.13 to 1.0 % more
+tokens per second), and no less on one GPU, where the second graph set cost 92 MiB of GPU memory (4 sequences).
 
 Logprobs: a step with a sequence that asks for logprobs replays the whole-vocabulary graph, which keeps the LM head's
 input of the step (FullVocab.hidden), and then the key's logprob graph (lp_graphs): spec.graph_logprobs computes the
@@ -382,7 +385,7 @@ class SpecGraphs:
         self.board = MaskBoard(self.mask_rows(), self.words, getattr(self.model, "par", None))
         for key in sorted(self.keys(), reverse=True):
             x = self._inputs(key)
-            for wide in (False, True) if FULL_VOCAB else (False,):
+            for wide in self._sets():
                 side.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(side):
                     for _ in range(2):
@@ -402,10 +405,20 @@ class SpecGraphs:
                     with torch.cuda.graph(graph, pool=pool):
                         lp = self._lp_body(out)
                     self.lp_graphs[key] = (graph, lp)
+            if key not in self.graphs:
+                self.graphs[key] = self.wide_graphs[key]
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if any(len(opts) > 1 for opts in self.options.values()):
             self._time_graphs()
+
+    def _sets(self) -> tuple[bool, ...]:
+        """The graphs that capture makes for each (bucket, option), by their wide flag: without and with the
+        whole-vocabulary work on tensor parallel ranks (FULL_VOCAB), only with it on one GPU (steps of the graph
+        without it then replay the one with it), only without it when FULL_VOCAB is off (module docstring)."""
+        if not FULL_VOCAB:
+            return (False,)
+        return (False, True) if getattr(getattr(self.model, "par", None), "size", 1) > 1 else (True,)
 
     def _time_graphs(self, replays: int = 3) -> None:
         """The first costs: each graph's replay time with random tokens (the same on every rank) on the scratch block
