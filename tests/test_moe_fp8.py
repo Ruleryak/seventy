@@ -160,7 +160,11 @@ def test_the_cpu_layer_reads_fp8_experts_as_their_fp32_values(kind):
 
 
 def _plan_rows(ids: torch.Tensor, e0: int, e1: int, per: int):
-    return kernels.moe_plan(ids.int().cuda(), e0, e1, per)
+    """The plan of the engine's FP8 steps: moe_plan for slots of 8 pairs (decode, MoE._small), moe_plan_large for
+    slots of 16 or 32 pairs (prompt steps, MoE._large)."""
+    if per <= 8:
+        return kernels.moe_plan(ids.int().cuda(), e0, e1, per)
+    return kernels.moe_plan_large(ids.int().cuda(), e0, e1, per)[0]
 
 
 @gpu

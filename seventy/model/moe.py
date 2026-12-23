@@ -230,7 +230,7 @@ class ExpertStack:
         if stage is not None:
             per = 2 * n * k
             return stage[i * per : (i + 1) * per].view(torch.float16).view(n, k)
-        return self.host[0][i].view(torch.float16).to(self.bank.device)
+        return self.host[0][i].view(torch.float16).view(n, k).to(self.bank.device)
 
     scale_group = 16
 
@@ -1446,8 +1446,10 @@ class Inkling2MoE:
         """Whether --expert-offload can keep a share of this layer's experts in host memory: each projection is an
         NVFP4 stack (packed, or repacked for seventy_moe_mma), GGUF blocks (self.gguf: the types of
         families.inkling2.gguf_expert_offloads, the rule of the memory estimate too) or a 16-bit stack on the GPU
-        (the MXFP8 experts of the checkpoint and GGUF float experts, as FP16 values: ExpertStack.to_bank)."""
+        (the MXFP8 experts of the checkpoint and GGUF float experts, as FP16 values), also after ExpertStack.to_bank
+        moved it into a GPU bank and host memory."""
         return all(which in self.gguf or getattr(stack, "packed", None) is not None or stack.gemm is not None
+                   or getattr(stack, "bank", None) is not None
                    or (getattr(stack, "weight", None) is not None and stack.weight.is_cuda
                        and stack.weight.dtype == torch.float16)
                    for which, stack in (("gate_up", self.gate_up), ("down", self.down)))
