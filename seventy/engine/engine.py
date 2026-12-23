@@ -372,7 +372,10 @@ class Engine:
                host: tuple[int, int] = (0, 0)) -> int:
         """The KV cache, state slots, runner, CUDA graphs and scheduler on every rank, for num_blocks blocks and
         total_slots slots (entries of them prefix-cache entries). The graphs have the buckets of the configured
-        streams (max_num_seqs), also on a small cache. Returns the memory the graphs took on this GPU."""
+        streams (max_num_seqs), also on a small cache. Returns the memory the graphs took on this GPU: the allocator
+        gives its cached free blocks back first, because the capture gives them back at its end (torch.cuda.empty_cache
+        in graphs.py and spec_graphs.py), which hid the graphs' growth (Inkling 2 Mini with its DSpark drafter on one
+        GPU: 0 bytes measured, 186 MiB built)."""
         config, tp = self.config, self.config.tensor_parallel
         kv_name = "int8" if self._kv_dtype == torch.int8 else "float16"
         for conn in self._peers:
@@ -392,6 +395,8 @@ class Engine:
         self.runner = ModelRunner(self.model, self.cache, self.device, self._peers, self.drafter)
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
         before_graphs = torch.cuda.memory_reserved(self.device)
         if graphs:
             _stage("graphs", "capturing CUDA graphs")
