@@ -153,9 +153,11 @@ __device__ __forceinline__ int64_t key_row(const AttnParams &prm, int mode, int 
 
 /*
  * The output rows of the KV heads kh0 .. kh0 + heads - 1 of a sequence from the partial outputs of its used splits
- * (all written and visible), with the sink and the gate. One warp per row computes the row maximum and the weight of
- * each split (into scratch: heads * rows * (used + 1) floats of shared memory), then every thread adds the splits of
- * some output values. Every thread of the block takes part.
+ * (all written and visible), with the sink and the gate. One warp per row reads the maxima and sums of the row's
+ * splits once (up to 4 per lane), computes the row maximum and the weight of each split (into scratch: heads * rows *
+ * (used + 1) floats of shared memory), then every thread adds the splits of some output values. The loads of 8
+ * splits of two output values issue together; each output value keeps its order of additions (4 running sums over
+ * the splits in groups of 4, the rest on the first). Every thread of the block takes part.
  */
 __device__ void merge_splits(const AttnParams &prm, int kh0, int heads, int t0, int rows, int group, int used,
                              float *scratch) {
@@ -167,8 +169,17 @@ __device__ void merge_splits(const AttnParams &prm, int kh0, int heads, int t0, 
     const int rr = r % rows;
     const int t = t0 + rr / group, h = (kh0 + r / rows) * group + rr % group;
     const int64_t base = (static_cast<int64_t>(t) * prm.hq + h) * prm.splits;
+    const float2 *pml = reinterpret_cast<const float2 *>(prm.partial_ml) + base;
+    float2 ml[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int sp = lane + 32 * i;
+      ml[i] = sp < used ? __ldcg(pml + sp) : make_float2(-FLT_MAX, 0.0f);
+    }
     float m = -FLT_MAX;
-    for (int sp = lane; sp < used; sp += 32) m = fmaxf(m, __ldcg(prm.partial_ml + (base + sp) * 2));
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      if (lane + 32 * i < used) m = fmaxf(m, ml[i].x);
 #pragma unroll
     for (int x = 16; x > 0; x >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, x));
     float sk = -FLT_MAX;
@@ -177,11 +188,14 @@ __device__ void merge_splits(const AttnParams &prm, int kh0, int heads, int t0, 
       m = fmaxf(m, sk);
     }
     float l = 0.0f;
-    for (int sp = lane; sp < used; sp += 32) {
-      const float ms = __ldcg(prm.partial_ml + (base + sp) * 2);
-      const float wgt = ms == -FLT_MAX ? 0.0f : __expf(ms - m);
-      wts[r * used + sp] = wgt;
-      l += __ldcg(prm.partial_ml + (base + sp) * 2 + 1) * wgt;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int sp = lane + 32 * i;
+      if (sp < used) {
+        const float wgt = ml[i].x == -FLT_MAX ? 0.0f : __expf(ml[i].x - m);
+        wts[r * used + sp] = wgt;
+        l += ml[i].y * wgt;
+      }
     }
     l = warp_sum(l);
     if (lane == 0) {
@@ -190,24 +204,58 @@ __device__ void merge_splits(const AttnParams &prm, int kh0, int heads, int t0, 
     }
   }
   __syncthreads();
-  for (int idx = threadIdx.x; idx < nr * kD; idx += blockDim.x) {
-    const int r = idx / kD, d = idx % kD, rr = r % rows;
-    const int t = t0 + rr / group, h = (kh0 + r / rows) * group + rr % group;
-    const float *po = prm.partial_o + (static_cast<int64_t>(t) * prm.hq + h) * prm.splits * kD + d;
-    const float *wr = wts + r * used;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-    int sp = 0;
-    for (; sp + 4 <= used; sp += 4) {
-      o0 += __ldcg(po + sp * kD) * wr[sp];
-      o1 += __ldcg(po + (sp + 1) * kD) * wr[sp + 1];
-      o2 += __ldcg(po + (sp + 2) * kD) * wr[sp + 2];
-      o3 += __ldcg(po + (sp + 3) * kD) * wr[sp + 3];
+  const int total = nr * kD;
+  const int n4 = used & ~3;
+  for (int idx0 = threadIdx.x; idx0 < total; idx0 += 2 * blockDim.x) {
+    const float *po[2];
+    const float *wr[2];
+    float o[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int idx = min(idx0 + k * static_cast<int>(blockDim.x), total - 1);
+      const int r = idx / kD, d = idx % kD, rr = r % rows;
+      const int t = t0 + rr / group, h = (kh0 + r / rows) * group + rr % group;
+      po[k] = prm.partial_o + (static_cast<int64_t>(t) * prm.hq + h) * prm.splits * kD + d;
+      wr[k] = wts + r * used;
     }
-    for (; sp < used; ++sp) o0 += __ldcg(po + sp * kD) * wr[sp];
-    float a = __half2float(__float2half_rn(((o0 + o1) + (o2 + o3)) * inv[r]));
-    if (prm.gate != nullptr)
-      a = a / (1.0f + __expf(-__half2float(prm.gate[static_cast<int64_t>(t) * prm.gate_ld + h * kD + d])));
-    prm.out[(static_cast<int64_t>(t) * prm.hq + h) * kD + d] = __float2half_rn(a);
+    int sp = 0;
+    for (; sp + 8 <= n4; sp += 8) {
+      float x[2][8];
+#pragma unroll
+      for (int k = 0; k < 2; ++k)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) x[k][i] = __ldcg(po[k] + (sp + i) * kD);
+#pragma unroll
+      for (int k = 0; k < 2; ++k)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[k][i & 3] += x[k][i] * wr[k][sp + i];
+    }
+    for (; sp + 4 <= n4; sp += 4) {
+      float x[2][4];
+#pragma unroll
+      for (int k = 0; k < 2; ++k)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[k][i] = __ldcg(po[k] + (sp + i) * kD);
+#pragma unroll
+      for (int k = 0; k < 2; ++k)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[k][i] += x[k][i] * wr[k][sp + i];
+    }
+    for (; sp < used; ++sp) {
+#pragma unroll
+      for (int k = 0; k < 2; ++k) o[k][0] += __ldcg(po[k] + sp * kD) * wr[k][sp];
+    }
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int idx = idx0 + k * static_cast<int>(blockDim.x);
+      if (idx >= total) continue;
+      const int r = idx / kD, d = idx % kD, rr = r % rows;
+      const int t = t0 + rr / group, h = (kh0 + r / rows) * group + rr % group;
+      float a = __half2float(__float2half_rn(((o[k][0] + o[k][1]) + (o[k][2] + o[k][3])) * inv[r]));
+      if (prm.gate != nullptr)
+        a = a / (1.0f + __expf(-__half2float(prm.gate[static_cast<int64_t>(t) * prm.gate_ld + h * kD + d])));
+      prm.out[(static_cast<int64_t>(t) * prm.hq + h) * kD + d] = __float2half_rn(a);
+    }
   }
 }
 
