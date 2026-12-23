@@ -31,17 +31,17 @@ class _Checkpoint:
     """A MoE layer of random weights: the router, the shared expert and its gate as BF16 tensors, the routed experts
     as GGUF tensors of the given types (experts(module), as gguf.GGUFCheckpoint)."""
 
-    def __init__(self, kinds: dict[str, str], seed: int):
+    def __init__(self, kinds: dict[str, str], seed: int, hidden: int = HIDDEN):
         g = torch.Generator().manual_seed(seed)
         sp = f"{PREFIX}.shared_expert"
-        self.t = {f"{PREFIX}.gate.weight": (torch.randn(EXPERTS, HIDDEN, generator=g) * 0.05).bfloat16(),
-                  f"{PREFIX}.shared_expert_gate.weight": (torch.randn(1, HIDDEN, generator=g) * 0.05).bfloat16(),
-                  f"{sp}.gate_proj.weight": (torch.randn(SHARED, HIDDEN, generator=g) * 0.03).bfloat16(),
-                  f"{sp}.up_proj.weight": (torch.randn(SHARED, HIDDEN, generator=g) * 0.03).bfloat16(),
-                  f"{sp}.down_proj.weight": (torch.randn(HIDDEN, SHARED, generator=g) * 0.03).bfloat16()}
+        self.t = {f"{PREFIX}.gate.weight": (torch.randn(EXPERTS, hidden, generator=g) * 0.05).bfloat16(),
+                  f"{PREFIX}.shared_expert_gate.weight": (torch.randn(1, hidden, generator=g) * 0.05).bfloat16(),
+                  f"{sp}.gate_proj.weight": (torch.randn(SHARED, hidden, generator=g) * 0.03).bfloat16(),
+                  f"{sp}.up_proj.weight": (torch.randn(SHARED, hidden, generator=g) * 0.03).bfloat16(),
+                  f"{sp}.down_proj.weight": (torch.randn(hidden, SHARED, generator=g) * 0.03).bfloat16()}
         self.blocks = {}
-        for i, (name, (n, k)) in enumerate((("gate", (WIDTH, HIDDEN)), ("up", (WIDTH, HIDDEN)),
-                                            ("down", (HIDDEN, WIDTH)))):
+        for i, (name, (n, k)) in enumerate((("gate", (WIDTH, hidden)), ("up", (WIDTH, hidden)),
+                                            ("down", (hidden, WIDTH)))):
             kind = kinds[name]
             values, _ = gguf.BLOCKS[kind]
             raw = random_blocks(kind, EXPERTS * n * (k // values), seed + 7 * i)
@@ -76,6 +76,28 @@ def test_pinned_memory_starts_at_a_page():
     for size in (1, 100, 3 << 20, (1 << 24) + 17):
         assert pinned.empty((size,)).data_ptr() % pinned.ALIGN == 0, size
     assert pinned.ALIGN % 64 == 0
+
+
+@pytest.mark.parametrize("hidden,tiled", [(2048, True), (2560, False)])
+def test_iq2_xs_gate_and_up_stay_in_rows_where_the_fused_kernel_is_the_general_one(hidden, tiled, monkeypatch):
+    """moe.GGUF_SWIGLU_ROWS: IQ2_XS gate and up experts load as 8-row tiles where their fused gate, up and SwiGLU runs
+    on gguf_iq_kernel (k 2048), and stay in GGUF rows where the general kernel would read the tiles (k 2560, as Qwen3.8
+    Flash-Next); the down projection keeps its tiles. Decode and prompt steps give the bits of the layer with tiles."""
+    ckpt = _Checkpoint({"gate": "IQ2_XS", "up": "IQ2_XS", "down": "IQ2_XS"}, 9, hidden)
+    cfg = SimpleNamespace(**{**vars(CFG), "hidden_size": hidden})
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    layer = moe.MoE(cfg, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    kinds = {name: kind for name, (_, kind, _) in layer.gguf.items()}
+    assert kinds == {"gate": "IQ2_XST" if tiled else "IQ2_XS", "up": "IQ2_XST" if tiled else "IQ2_XS",
+                     "down": "IQ2_XST"}
+    monkeypatch.setattr(moe, "GGUF_SWIGLU_ROWS", ())
+    tiles = moe.MoE(cfg, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    assert all(kind == "IQ2_XST" for _, kind, _ in tiles.gguf.values())
+    for t in (3, 150):
+        x = (torch.randn(t, hidden, generator=torch.Generator().manual_seed(t)) * 0.02).half().cuda()
+        got = layer(x)
+        assert torch.isfinite(got).all() and torch.equal(got, tiles(x)), t
 
 
 @pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("Q5_K", "Q5_K", "Q4_K"), ("Q8_0", "Q8_0", "Q6_K")])

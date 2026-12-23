@@ -1688,6 +1688,23 @@ GGUF_EXPERT_TILED = {**GGUF_TILED, **GGUF_IQ_TILED}
 """GGUF types of routed experts that load as tiles (gguf_tile_k), and the tiled type names."""
 
 
+GGUF_IQ_SWIGLU_GRID = {"IQ2_XXS": 512, "IQ2_XS": 1024, "IQ2_S": 2048, "IQ3_XXS": 256, "IQ3_S": 512, "IQ1_S": 2048}
+"""The i-quant types whose fused gate, up and SwiGLU over 8-row tiles can run on gguf_iq_kernel (csrc/gguf_gemv.cu,
+iq_dual_type), with the 32-bit codebook entries that a block stages (the traits' kGrid)."""
+
+
+def gguf_iq_swiglu_fused(kind: str, k: int) -> bool:
+    """Whether gguf_gemv_swiglu over the 8-row tiles of kind with rows of k values runs on gguf_iq_kernel (the rule of
+    iq_decode in csrc/gguf_gemv.cu): a type of GGUF_IQ_SWIGLU_GRID, more than 4 steps of 256 values, an even step
+    count, and the staged activation rows (8 rows of iq_pitch(steps) 16-byte units), the codebook and the partial sums
+    within 48 KiB. Otherwise the general kernel reads the tiles."""
+    steps = k // 256
+    if kind not in GGUF_IQ_SWIGLU_GRID or k % 256 or steps <= 4 or steps % 2:
+        return False
+    pitch = 36 * steps + (2 - 4 * steps) % 8
+    return 8 * pitch * 16 + 4 * GGUF_IQ_SWIGLU_GRID[kind] + 4 * 8 * 16 * 4 <= 48 * 1024
+
+
 def _iq_perm(kind: str, nb: int, device) -> torch.Tensor:
     """The byte order of an 8-row tile of kind with nb blocks per row (GGUF_IQ_PLANES): tile byte t is byte perm[t] of
     the 8 rows (row-major [8, nb * block bytes])."""

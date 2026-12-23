@@ -2955,12 +2955,12 @@ constexpr bool iq_kernel_type() {
 }
 
 /* The i-quant tiles whose fused gate, up and SwiGLU run on gguf_iq_kernel (all steps staged): the types measured
-   faster there than on the general kernel at every token count (IQ2_S, IQ1_M and IQ4_XS are not). */
+   faster there than the GGUF rows on the general kernel at every token count (IQ1_M and IQ4_XS are not). */
 template <class F>
 constexpr bool iq_dual_type() {
   return std::is_base_of<GIQ2_XXS, F>::value || std::is_base_of<GIQ2_XS, F>::value ||
-         std::is_base_of<GIQ3_XXS, F>::value || std::is_base_of<GIQ3_S, F>::value ||
-         std::is_base_of<GIQ1_S, F>::value;
+         std::is_base_of<GIQ2_S, F>::value || std::is_base_of<GIQ3_XXS, F>::value ||
+         std::is_base_of<GIQ3_S, F>::value || std::is_base_of<GIQ1_S, F>::value;
 }
 
 /* The most shared memory of a block that stages the activation rows of all steps of a slot (with its codebook and

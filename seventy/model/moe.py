@@ -53,6 +53,10 @@ tokens that the model verifies, so this changes how many drafts are accepted, ne
 GGUF_TILE_EXPERTS = 16
 """GGUF experts of the exact kernel that load as tiles (kernels.GGUF_EXPERT_TILED: kernels.gguf_tile_k) are tiled in
 place, this many experts at a time (the size of the extra GPU memory while loading)."""
+GGUF_SWIGLU_ROWS = ("IQ2_XS",)
+"""i-quant types whose gate and up stay in GGUF rows when the fused gate, up and SwiGLU over their tiles would take
+the general kernel (not kernels.gguf_iq_swiglu_fused): there the tiles were slower than the rows at 2 tokens (IQ2_XS,
+n 640, k 2560 as Qwen3.8 Flash-Next: +0.4 % and +0.5 % in two runs) and faster at 1 and 4 to 64 tokens."""
 EXPERT_POOL = 8
 """GPU slots per layer and rank for copies of offloaded experts (ExpertCache), taken from the GPU share
 (memory.expert_pool)."""
@@ -575,7 +579,8 @@ class MoE:
         """Routed experts in GGUF blocks (gguf.GGUFCheckpoint.experts): this rank's experts e0 .. e1 - 1 of each of
         gate, up and down as uint8 [experts, rows, bytes per row] on the device, with their GGUF type and k. On the
         exact kernel, the types of kernels.GGUF_TILED (Q4_K, Q5_K, Q6_K) load as 32-row tiles, the i-quants of
-        kernels.GGUF_IQ_TILED as 8-row tiles and the other types of kernels.GGUF_PLANAR repacked into planes."""
+        kernels.GGUF_IQ_TILED as 8-row tiles (not the gate and up of GGUF_SWIGLU_ROWS) and the other types of
+        kernels.GGUF_PLANAR repacked into planes."""
         import numpy as np
 
         self.gguf = {}
@@ -600,7 +605,11 @@ class MoE:
             kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf.values())
         self.gguf_ptrs = {}
         if self.gguf_exact:
+            keep_rows = (gkind == ukind and gkind in GGUF_SWIGLU_ROWS
+                         and not kernels.gguf_iq_swiglu_fused(gkind, self.gguf["gate"][2]))
             for name, (w, kind, k) in list(self.gguf.items()):
+                if keep_rows and name in ("gate", "up"):
+                    continue
                 if kind in kernels.GGUF_EXPERT_TILED and w.shape[1] % 32 == 0 and kernels.gguf_gemv_fits(
                         kernels.GGUF_EXPERT_TILED[kind], k):
                     for a in range(0, w.shape[0], GGUF_TILE_EXPERTS):
