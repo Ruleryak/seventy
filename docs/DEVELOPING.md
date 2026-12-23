@@ -314,6 +314,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_DSPARK_TOP_K` | a number | DSpark drafters: the target logits that feed the Markov head (default 32) |
 | `SEVENTY_SPEC_ADAPTIVE` | `0` | Drafters with confidences: every step verifies all rows |
 | `SEVENTY_SPEC_PLAIN` | `0` | Speculative decoding without plain steps: every step verifies drafts |
+| `SEVENTY_ROW_INVARIANT` | `1` | Row-invariant steps: each row of a decode or verify step of up to 64 rows gets the same bits in any step, and a prefill step holds one prompt, so plain steps, verify steps and other batches give the same tokens (`seventy/ops/kernels.py` `ROW_INVARIANT`). Inkling 2, the Qwen3.5 family and MiniCPM5 (the last two with the INT8 KV cache); the engine refuses other models. Slower at some shapes |
 | `SEVENTY_SPEC_FULL_VOCAB` | `0` | Sampled rows of top_k 0 take the host verify path (not the whole-vocabulary sampling of the speculative graphs) |
 | `SEVENTY_SPEC_FULL_VOCAB_KERNELS` | `0` | Whole-vocabulary sampling in PyTorch steps (not the kernels of `csrc/vocab_sample.cu`) |
 
