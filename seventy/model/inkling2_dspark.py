@@ -28,8 +28,12 @@ probability q of rejection sampling, so the output distribution is unchanged); t
 hidden_out (folded at load) times the latent.
 
 Rings: one per drafter layer, of `ring` positions per slot (position p at row p % ring); the local layers read the
-last `window` positions, the global layer 1 the last ring - block positions (lossless: a shorter context can only
-lower the acceptance). The Markov head context f_rnn of each processed position goes to a ring of F_RING positions
+last `window` positions, the global layer 1 the last ring - block positions (GLOBAL_WINDOW 4,096 by default; the
+verify step keeps the output exact with any window). Mistral's vLLM fork lets the global layer read the whole context.
+Teacher-forced on real target features (Inkling 2 Mini, greedy replies of 256 tokens to prompts of 18,030 and 45,530
+tokens, 120 anchors each, 7 drafts), the whole context gives 5.43 and 4.53 accepted drafts per verify step, the last
+4,104 positions 5.25 and 4.67 (the difference changes sign), and a whole-context ring takes 4 KiB per position
+and slot. The Markov head context f_rnn of each processed position goes to a ring of F_RING positions
 per slot; a draft from the anchor at position P reads the one of position P - 1 (the newest accepted token, also
 after a verify step whose later rows were rejected).
 

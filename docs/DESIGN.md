@@ -713,9 +713,12 @@ The planner and the engine use one memory model. Per GPU:
   the kernels of the DFlash2 drafter; in its block attention every block row sees the same context positions (the
   window before the block, `seventy_drafter_attention_step` with row step 0), as the fork's block decode attention.
   The Markov head context of each position goes to a ring of 128 rows per slot; of a longer write (after a prompt),
-  only the newest 128 positions of each slot write their rows. It gives no confidences, so its verify rows do not
-  adapt per step; the 32-row budget and the plain steps apply. tests/test_inkling2_dspark_reference.py compares it
-  with an independent reference of the fork's drafter.
+  only the newest 128 positions of each slot write their rows. Its global layer reads the last 4,096 positions
+  (`SEVENTY_INKLING_DRAFT_WINDOW`); in the fork it reads the whole context. Teacher-forced on real target features
+  (greedy replies to prompts of 18,030 and 45,530 tokens, 7 drafts), the whole context gives 5.43 and 4.53 accepted
+  drafts per verify step, the window 5.25 and 4.67, so the ring keeps the window. It gives no confidences, so its verify
+  rows do not adapt per step; the 32-row budget and the plain steps apply. tests/test_inkling2_dspark_reference.py
+  compares it with an independent reference of the fork's drafter.
 - Verify steps keep the new convolution inputs (`stash`) and commit only the accepted rows (`commit`).
 - GGUF: `seventy/gguf_inkling2.py` maps llama.cpp's `inkling2_loop` names and undoes the converter's changes. Each
   expert projection keeps its type: NVFP4 blocks become the NVFP4 stack (exact, with the `.scale` factor as alpha),
