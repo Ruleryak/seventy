@@ -664,3 +664,21 @@ def test_openai_fields_that_change_the_reply(app, name, value):
         value = {"search_context_size": "low"}
     assert client.post("/v1/chat/completions", json={**CHAT, name: value}).status_code == 400
     assert client.post("/v1/chat/completions", json={**CHAT, "modalities": ["text"]}).status_code == 200
+
+
+def test_a_request_id_in_use_is_refused_by_the_client():
+    """Two requests with one id (vLLM's request_id) at the same time: the second is refused before it can take the
+    first one's output queue."""
+    import asyncio
+
+    from seventy.api.core import EngineClient
+
+    client = object.__new__(EngineClient)
+    client.dead, client.queues = None, {"chatcmpl-x": asyncio.Queue}
+
+    async def go():
+        with pytest.raises(ValueError, match="in use"):
+            async for _ in client.generate([1], None, "chatcmpl-x"):
+                pass
+
+    asyncio.run(go())
