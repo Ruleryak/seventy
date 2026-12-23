@@ -385,8 +385,9 @@ per second; on 4 GPUs, 3,646,640 KV tokens per GPU and 271 / 762 / 1,113 tokens 
 GPUs with 30 % of its experts in host memory (`--expert-offload 0.3`): 1,464,448 KV tokens per GPU, 58 / 159 / 240
 tokens per second.
 
-The i-quant experts read fewer bytes than MXFP4, but their decoding takes more GPU work, so the requantized builds
-decode about 15 to 20 % slower than ggml-org's MXFP4 build. seventy computes the products of the dequantized values
+The i-quant experts read fewer bytes than MXFP4, but their decoding takes more GPU work: at 1 / 4 / 8 streams the other
+builds decode 15 to 22 % slower than ggml-org's MXFP4 build (grokked-it's IQ3_M 33 to 36 % slower), and detectivevoke's
+IQ1_M build, which has the fewest expert bytes, 4 to 6 % faster. seventy computes the products of the dequantized values
 exactly (FP16 activations, FP32 sums). Against llama.cpp on the same file (which rounds the activations to 8 bits),
 seventy picks llama.cpp's greedy token at 161 of 163 positions with either unsloth build, and at 159 of 163 with
 AtomicChat's Q3_K_M (the median difference of the log-probabilities of llama.cpp's three best tokens: 0.03 to 0.04).
