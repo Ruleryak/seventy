@@ -88,8 +88,8 @@ def run(s: Scheduler, cache: HistoryCache, requests: list[Request], stagger: boo
     assert all(r.status is Status.FINISHED for r in requests)
 
 
-def scheduler(exact: bool = True) -> Scheduler:
-    return Scheduler(num_blocks=4000, block_size=BS, num_slots=16, max_model_len=16384, prefill_budget=BUDGET,
+def scheduler(exact: bool = True, budget: int = BUDGET) -> Scheduler:
+    return Scheduler(num_blocks=4000, block_size=BS, num_slots=16, max_model_len=16384, prefill_budget=budget,
                      cache_entries=12, single_prefill=exact, exact_reuse=exact)
 
 
@@ -101,9 +101,9 @@ def text(seed: int, n: int) -> list[int]:
 DOC = text(1, 1800)
 
 
-def alone(prompt: list[int], tokens: int = 12) -> list[int]:
+def alone(prompt: list[int], tokens: int = 12, budget: int = BUDGET) -> list[int]:
     """The rows of a request with this prompt in a scheduler with an empty cache."""
-    s, cache = scheduler(), HistoryCache()
+    s, cache = scheduler(budget=budget), HistoryCache()
     r = Request("y", list(prompt), SamplingParams(max_tokens=tokens))
     run(s, cache, [r])
     return cache.rows["y"]
@@ -166,3 +166,14 @@ def test_default_mode_reuses_what_the_cache_holds():
     s.add(y)
     plan = step(s, cache)
     assert [w.start for w in plan.prefill] == [len(first) + 11]
+
+
+def test_a_request_with_prompt_logprobs_leaves_no_entry_for_others():
+    """A request with prompt_logprobs takes prefill steps of PROMPT_LOGPROBS_CHUNK rows, not the grid: the same
+    prompt after it without prompt_logprobs gets the rows of an empty cache."""
+    prompt = DOC + text(7, 40)
+    s, cache = scheduler(budget=1024), HistoryCache()
+    run(s, cache, [Request("x", list(prompt), SamplingParams(max_tokens=4, prompt_logprobs=1))])
+    y = Request("y", list(prompt), SamplingParams(max_tokens=12))
+    run(s, cache, [y])
+    assert cache.rows["y"] == alone(prompt, budget=1024)

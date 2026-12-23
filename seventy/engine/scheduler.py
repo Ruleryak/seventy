@@ -452,7 +452,8 @@ class Scheduler:
         prefill_budget (the grid) or at its prompt snapshot; it reuses snapshots at grid points and the prompt
         snapshot of a prompt of the same length (exact_entry); its branch snapshots go to grid points, and a prompt
         keeps one more snapshot at its last grid point (the next turn of a conversation starts there); the last
-        token of the prompt is a decode row also after a cache hit."""
+        token of the prompt is a decode row also after a cache hit. A request with prompt_logprobs (prefill steps of
+        PROMPT_LOGPROBS_CHUNK rows) leaves no entry."""
         self.blocks = BlockAllocator(num_blocks)
         self.single_prefill = single_prefill
         self.exact_reuse = exact_reuse
@@ -639,6 +640,8 @@ class Scheduler:
             r.status = Status.RUNNING
             self.running.append(r)
             r.branch, r.grid_point = None, None
+            if self.exact_reuse and r.params.prompt_logprobs is not None:
+                r.cacheable = False
             if key is not None and r.cacheable and len(r.prompt) >= SNAPSHOT_MIN:
                 r.branch = self.cache.branch_point(key, r.computed, len(r.prompt) - 1)
                 if self.exact_reuse:
