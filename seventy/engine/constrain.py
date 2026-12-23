@@ -435,8 +435,10 @@ def fill(executor, jobs: list, out: np.ndarray) -> list[list[bool]]:
     LLExecutor, without the GIL): a step waits for its slowest request, not for the sum. The rows of one request come
     in turn (row j + 1 needs the matcher after draft j): the executor takes the drafts, stops at the first draft that
     the mask before it refuses and at an end token, and gives the drafts back (llguidance keeps no history entry for
-    an end token, and the executor does not take it). out: C-contiguous int32 [rows, words]. Returns, per job, the
-    rows that take a mask (the same rows that the executor writes)."""
+    an end token, and the executor does not take it). In a free-text XML value, the leading rows whose masks the
+    request keeps (Constrained.cache) come from the cache; the matcher takes their drafts, the executor gives the
+    other rows, and the masks of new keys of the kept value go to the cache. out: C-contiguous int32 [rows, words].
+    Returns, per job, the rows that take a mask."""
     if out.dtype != np.int32 or out.ndim != 2 or not out.flags["C_CONTIGUOUS"]:
         raise ValueError("the mask rows must be C-contiguous int32 words [rows, words]")
     plain, drafted, work, result = [], [], [], []
