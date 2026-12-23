@@ -27,7 +27,7 @@ import os
 import torch
 import torch.nn.functional as F
 
-from .. import gguf, nvfp4, ops, pinned
+from .. import fallbacks, gguf, memory, nvfp4, ops, pinned
 from ..checkpoint import Checkpoint
 from ..config import TextConfig
 from ..expert_profiles import PROFILE_VERSION, builtin_profile, load_profile, profile_key
@@ -414,6 +414,13 @@ SIDE_STREAM = os.environ.get("SEVENTY_SIDE_STREAM", "1") == "1"
 """Decode steps run each MoE layer's shared expert on a side stream beside the routed experts (SEVENTY_SIDE_STREAM)."""
 
 
+def note_gpu_layout(kinds: tuple) -> None:
+    """Report once per set of types that --expert-compute cpu leaves experts of these types to the GPU path (the CPU
+    kernels do not have one of them; seventy.fallbacks, which /info lists)."""
+    fallbacks.report(f"--expert-compute cpu: the {'/'.join(kinds)} experts stay on the GPU path (the GPU reads them "
+                     "from host memory over PCIe)")
+
+
 def requantize_q2_0(w: torch.Tensor, kind: str, k: int, chunk: int = 32) -> torch.Tensor:
     """GGUF expert blocks w (uint8 [experts, rows, bytes per row] on the GPU, type kind, rows of k values) as Q2_0
     blocks (uint8 [experts, rows, k / 64 * 18]): each block of 64 values gets the FP16 scale d with the least squared
@@ -453,6 +460,8 @@ class MoE:
     stage_index = -1
     stage_ptrs = None
     gguf = None
+    cpu = None
+    """The CPU store of the experts in host memory (cpu_experts.CpuExpertLayer) with --expert-compute cpu, else None."""
     SHARED = "shared_expert"
     """The name of the shared expert's module under the MLP."""
 
@@ -504,11 +513,14 @@ class MoE:
             offload = EXPERT_OFFLOAD if not p.startswith("mtp.") else 0.0
             hosted = int(round(n * offload))
             if hosted:
-                pool = max(0, min(EXPERT_POOL, n - hosted - 1))
+                cpu = self._cpu_nvfp4()
+                pool = 0 if cpu else max(0, min(EXPERT_POOL, n - hosted - 1))
                 prefer = self._preference(p)
                 resident = prefer[: n - hosted - pool]
                 for stack in (self.gate_up, self.down):
                     stack.to_gemm(resident, pool)
+                if cpu:
+                    self._nvfp4_to_cpu(prefer)
                 if pool or EXPERT_COUNT:
                     self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
                                              count=EXPERT_COUNT)
@@ -599,7 +611,31 @@ class MoE:
             local = self.e1 - self.e0
             hosted = int(round(local * offload))
             if hosted and torch.device(device).type == "cuda":
-                self._offload_gguf(hosted)
+                if self._cpu_layout():
+                    self._offload_gguf_cpu(hosted)
+                else:
+                    self._offload_gguf(hosted)
+
+    def _cpu_nvfp4(self) -> bool:
+        """Whether the CPU computes this layer's repacked NVFP4 experts in host memory in decode steps
+        (--expert-compute cpu; not the MTP layer)."""
+        from ..ops import cpu_experts
+
+        return cpu_experts.enabled() and not self.prefix.startswith("mtp.")
+
+    def _cpu_layout(self) -> bool:
+        """Whether the CPU computes this layer's experts in host memory in decode steps (--expert-compute cpu): the
+        CPU kernels have each projection's type in the form that the exact GPU kernels read. Else a note (once per set
+        of types) says that the experts stay on the GPU path."""
+        from ..ops import cpu_experts
+
+        if not cpu_experts.enabled() or self.prefix.startswith("mtp."):
+            return False
+        kinds = tuple(self.gguf[m][1] for m in ("gate", "up", "down"))
+        if memory.cpu_expert_types_ok(*kinds) and all(cpu_experts.has_type(kind) for kind in kinds):
+            return True
+        note_gpu_layout(kinds)
+        return False
 
     def _offload_gguf(self, hosted: int, pairs: tuple = (("gate", "up"), ("down", "pad"))) -> None:
         """Expert offload of GGUF experts (exact kernel): the most used experts (_preference) stay in a GPU bank per
@@ -647,6 +683,220 @@ class MoE:
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep],
                                      count=EXPERT_COUNT)
 
+    def _offload_gguf_cpu(self, hosted: int) -> None:
+        """Expert offload of GGUF experts with the experts in host memory computed on the CPU in decode steps
+        (--expert-compute cpu): the most used experts (_preference) stay in a GPU bank per projection (no GPU slots),
+        the others go to the CPU store (cpu_experts.CpuExpertLayer, SwiGLU, gate and up in two regions) in the form
+        that the exact GPU kernels read (GGUF rows, planes or tiles): one host copy, page-locked. The pointer tables
+        (gguf_ptrs) lead to the bank or to the CPU store, and the stand-in stacks present the store's regions as the
+        host arrays of _offload_gguf, so that prefill steps read the experts in host memory as there (PrefillStage)."""
+        from types import SimpleNamespace
+
+        from ..ops import cpu_experts
+
+        local = self.e1 - self.e0
+        prefer = self._preference(self.prefix)
+        resident = sorted(prefer[: local - hosted])
+        keep = set(resident)
+        off = [e for e in range(local) if e not in keep]
+        bank_index = {e: i for i, e in enumerate(resident)}
+        host_index = {e: i for i, e in enumerate(off)}
+        (gw, gkind, dim), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
+        self.cpu = cpu_experts.CpuExpertLayer(ukind, dkind, local, dim, width, 0.0, device=self.device,
+                                              top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SWIGLU,
+                                              gate_type=gkind, pairs=True)
+        for a in range(0, len(off), 64):
+            part = torch.tensor(off[a : a + 64], device=gw.device)
+            self.cpu.load(off[a : a + 64], gw[part].cpu().numpy(), dw[part].cpu().numpy(), uw[part].cpu().numpy())
+        self.cpu.pin()
+        del gw, uw, dw
+        regions = {"gate": 0, "up": 2, "down": 1}
+        banks, hosts, ptrs = {}, {}, {}
+        for name, region in regions.items():
+            w = self.gguf[name][0]
+            bank = torch.empty((len(resident), *w.shape[1:]), dtype=torch.uint8, device=w.device)
+            if resident:
+                bank[:] = w[torch.tensor(resident, device=w.device)]
+            host = self.cpu.expert_pointers(region)
+            table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
+            banks[name], hosts[name] = bank, self.cpu.host_view(region)
+            ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
+            self.gguf[name] = (bank, *self.gguf[name][1:])
+            del w
+        banks["pad"] = torch.zeros(len(resident), 1, 16, dtype=torch.uint8, device=self.device)
+        hosts["pad"] = pinned.empty((len(off), 1, 16))
+        hosts["pad"].zero_()
+        ptrs["pad"] = torch.tensor([banks["pad"][bank_index[e]].data_ptr() if e in keep
+                                    else hosts["pad"][host_index[e]].data_ptr() for e in range(local)],
+                                   dtype=torch.int64, device=self.device)
+        torch.cuda.empty_cache()
+
+        def stack(a, b):
+            return SimpleNamespace(gemm=SimpleNamespace(wpk=banks[a], wsc=banks[b]), gemm_ptrs=(ptrs[a], ptrs[b]),
+                                   host=(hosts[a], hosts[b]), host_index=host_index, bank_index=bank_index,
+                                   gemm_experts=local, pool=0, on_gpu=len(resident), nvfp4=False)
+
+        self.gate_up, self.down = stack("gate", "up"), stack("down", "pad")
+        self.gguf_ptrs = {name: ptrs[name] for name in regions}
+        self._set_cpu_mask(off, [e for e in prefer if e not in keep])
+        if EXPERT_COUNT:
+            self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
+
+    def _set_cpu_mask(self, hosted: list[int], prefer: list[int]) -> None:
+        """cpu_mask (bool [local experts] on the GPU): the host experts that the CPU computes in decode steps, all
+        but cpu_experts.gpu_read of them (prefer: the host experts in order of preference); gpu_any: whether the GPU
+        computes any expert in decode steps."""
+        from ..ops import cpu_experts
+
+        local = self.e1 - self.e0
+        read = set(cpu_experts.gpu_read(prefer))
+        mask = torch.zeros(local, dtype=torch.bool)
+        mask[[e for e in hosted if e not in read]] = True
+        self.cpu_mask = mask.to(self.device)
+        self.gpu_any = len(hosted) - int(mask.sum()) + (local - len(hosted)) > 0
+
+    def _count_picks(self, ids: torch.Tensor) -> None:
+        """Add every local pick of a decode step with experts on the CPU to the expert use counts (--expert-profile),
+        without host synchronization."""
+        if self.cache is None or self.cache.uses is None:
+            return
+        local = ids.reshape(-1).long() - self.e0
+        inside = (local >= 0) & (local < self.cache.uses.numel())
+        self.cache.uses.index_add_(0, local.clamp(0, self.cache.uses.numel() - 1), inside.int())
+
+    def _host_picks(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(host bool: the picks of this rank's experts of cpu_mask, cpu_ids int32: their local expert ids, the ids
+        of the CPU store, and -1 for the others) of the global expert ids of a step."""
+        local = ids.long() - self.e0
+        n = self.cpu_mask.numel()
+        host = (local >= 0) & (local < n) & self.cpu_mask[local.clamp(0, n - 1)]
+        return host, torch.where(host, local, -1).int()
+
+    def _cpu_side(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
+                  scales: torch.Tensor | None = None) -> tuple:
+        """(host [t, k]: the picks of cpu_mask, y_cpu, current stream, side stream): the CPU computes the host picks
+        of a step (cpu_experts step, one row per pick, local expert ids: _host_picks) on side stream 5 while the
+        current stream goes on."""
+        host, cpu_ids = MoE._host_picks(self, ids)
+        cur = torch.cuda.current_stream(x.device)
+        side = side_stream(x.device, 5)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            y_cpu = self.cpu.step(x, cpu_ids, weights, scales)
+        return host, y_cpu, cur, side
+
+    @staticmethod
+    def _cpu_join(y: torch.Tensor | None, host: torch.Tensor, y_cpu: torch.Tensor, cur, side) -> torch.Tensor:
+        """The rows of a step's picks: y_cpu for the host picks, y (the GPU's rows, None without GPU picks) for the
+        others, once the current stream waits for the side stream."""
+        cur.wait_stream(side)
+        out = y_cpu if y is None else torch.where(host.reshape(-1, 1), y_cpu, y)
+        if not torch.cuda.is_current_stream_capturing():
+            y_cpu.record_stream(cur)
+        return out
+
+    def _gguf_cpu_step(self, x: torch.Tensor, norm: tuple | None = None):
+        """A step of up to SMALL_TOKENS tokens with experts on the CPU (--expert-compute cpu): the picks of cpu_mask
+        run on the CPU (cpu_experts, on side stream 5) and give one row per pick; the others run on the GPU at the
+        same time on the kernels of _gguf_call (the plan skips the CPU picks, whose id becomes -1 there). moe_finish
+        adds the rows of both in the order of the GPU path."""
+        from ..ops import kernels
+
+        t, k = x.shape[0], self.top_k
+        (gw, gkind, hidden), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
+        shared, join = self._shared_side(x)
+        logits, gate = self._logits(x)
+        ids, weights = self._route_logits(logits)
+        ids = ids.reshape(t, k)
+        self._count_picks(ids)
+        host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
+        y = None
+        if self.gpu_any:
+            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            gp = self.gguf_ptrs
+            y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
+            if gkind == ukind:
+                a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device)
+                kernels.gguf_gemv_swiglu(x, gw, uw, gkind, hidden, a, plan, row_div=k, gate_ptrs=gp["gate"],
+                                         up_ptrs=gp["up"])
+            else:
+                h = torch.empty(t * k, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
+                kernels.gguf_gemv(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, ptrs=gp["gate"])
+                kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp["up"])
+                a = ops.silu_mul(h)
+            kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp["down"])
+        y = self._cpu_join(y, host, y_cpu, cur, side)
+        return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, join(shared), gate, norm=norm)
+
+    def _nvfp4_cpu_step(self, x: torch.Tensor, norm: tuple | None = None):
+        """A step of up to SMALL_TOKENS tokens of repacked NVFP4 experts with the experts in host memory on the CPU
+        (--expert-compute cpu): as _gguf_cpu_step, with the GPU picks on the kernels of _small."""
+        from ..ops import kernels
+
+        t, k = x.shape[0], self.top_k
+        logits, gate = self._logits(x)
+        ids, weights = self._route_logits(logits)
+        ids = ids.reshape(t, k)
+        self._count_picks(ids)
+        shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
+        host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
+        y = None
+        if self.gpu_any:
+            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            h = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=x.device)
+            self._experts(x, k, self.gate_up, plan, 8, h)
+            y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
+            self._experts(ops.silu_mul(h), 1, self.down, plan, 8, y, pair_weight=weights.reshape(-1))
+        y = self._cpu_join(y, host, y_cpu, cur, side)
+        return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
+
+    def _nvfp4_to_cpu(self, prefer: list[int], interleaved: bool = False, act: int | None = None,
+                      clamp: float = 0.0) -> None:
+        """Move the host experts of the repacked NVFP4 stacks (ExpertStack.to_gemm without GPU slots) into the CPU
+        store (cpu_experts.CpuExpertLayer, NVFP4 GEMM tiles: codes and scales as the GPU kernels read them, one scale
+        per 16 values or per 32 (ExpertStack.scale_group: NVFP4G32), the row factors alpha / 2^7): the stacks' host
+        arrays become views of the store (one host copy, read by the GPU in prefill steps) and their pointer tables
+        lead there. gate_up holds the gate rows, then the up rows (SwiGLU), or alternating rows (interleaved: SiTU-GLU
+        of Inkling 2, as its kernel's epilogue, without FP16 rounding of the gate and up products), or the up rows of
+        the clamped squared ReLU (act ACT_RELU2 with clamp: the latent MoE of Nano, applied to the FP32 product as
+        seventy_moe_mma_act does, and the sums per token)."""
+        from ..ops import cpu_experts
+
+        gu, dn = self.gate_up, self.down
+        hosted = sorted(gu.host_index, key=gu.host_index.get)
+        local = self.e1 - self.e0
+        dim, width = gu.gemm.k, dn.gemm.k
+        if act is None:
+            act = cpu_experts.ACT_SWIGLU
+        kind = "NVFP4G32" if getattr(gu, "scale_group", 16) == 32 else "NVFP4G"
+        relu2 = act == cpu_experts.ACT_RELU2
+        self.cpu = cpu_experts.CpuExpertLayer(
+            kind, kind, local, dim, width, clamp, device=self.device, top_k=self.top_k, slots=len(hosted),
+            act=act, gate_type=None if relu2 else kind,
+            fused=0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS,
+            caps=getattr(self, "caps", (1.0, 1.0)), pairs=not relu2,
+            mode=cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF)
+        shift = nvfp4.GEMM_ALPHA_SHIFT
+        for a in range(0, len(hosted), 64):
+            part = hosted[a : a + 64]
+            idx = [gu.host_index[e] for e in part]
+            self.cpu.load(part, gu.host[0][idx].numpy(), dn.host[0][idx].numpy(), None, gu.host[1][idx].numpy(),
+                          dn.host[1][idx].numpy())
+            for proj, stack in ((0, gu), (1, dn)):
+                alpha = stack.gemm.alpha.view(local, -1)[torch.tensor(part, device=stack.gemm.alpha.device)]
+                self.cpu.set_alpha(proj, part, (alpha[:, : stack.gemm.n] / shift).cpu().numpy())
+        self.cpu.pin()
+        for stack, (codes, scales) in ((gu, (0, 3)), (dn, (1, 4))):
+            shapes = (stack.host[0].shape, stack.host[1].shape)
+            stack.host = (self.cpu.host_view(codes).view(shapes[0]), self.cpu.host_view(scales).view(shapes[1]))
+            tables = [stack.gemm_ptrs[0].cpu(), stack.gemm_ptrs[1].cpu()]
+            for half, region in enumerate((codes, scales)):
+                where = self.cpu.expert_pointers(region)
+                for e in hosted:
+                    tables[half][e] = where[e]
+            stack.gemm_ptrs = tuple(t.to(self.device) for t in tables)
+        MoE._set_cpu_mask(self, hosted, [e for e in prefer if e in set(hosted)])
+
     def _shared_side(self, x: torch.Tensor):
         """(the shared expert's output, join) for a decode step on the GPU: with SIDE_STREAM the shared expert runs on
         the device's side stream, beside the router and the routed experts on the current stream (in a CUDA graph two
@@ -676,6 +926,8 @@ class MoE:
 
         t, k, n = x.shape[0], self.top_k, self.cfg.num_experts
         (gw, gkind, hidden), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
+        if t <= SMALL_TOKENS and self.cpu is not None:
+            return self._gguf_cpu_step(x, norm)
         if t <= SMALL_TOKENS:
             shared, join = self._shared_side(x)
             logits, gate = self._logits(x)
@@ -868,13 +1120,16 @@ class MoE:
             term.apply(x, logits)
 
     def _small(self, x: torch.Tensor, norm: tuple | None = None):
-        """Up to SMALL_TOKENS tokens on the GPU, without host synchronization: the logits (_logits: with FP16 gates
+        """Up to SMALL_TOKENS tokens on the GPU, without host synchronization (with experts on the CPU:
+        _nvfp4_cpu_step): the logits (_logits: with FP16 gates
         one product gives the router logits and the shared expert's gate logit; the BF16 weights times a power of
         two are exact in FP16, the tensor-core products are exact and the sums FP32, and the output scale 2^-e is
         exact), the route, the plan and the two grouped expert products, then moe_finish adds the gated shared
         expert."""
         from ..ops import kernels
 
+        if self.cpu is not None:
+            return self._nvfp4_cpu_step(x, norm)
         t, k, n = x.shape[0], self.top_k, self.cfg.num_experts
         logits, gate = self._logits(x)
         per = self._per(False)
@@ -1024,12 +1279,15 @@ class Inkling2MoE:
     stage = None
     stage_index = -1
     stage_ptrs = None
+    cpu = None
+    """The CPU store of the experts in host memory (cpu_experts.CpuExpertLayer) with --expert-compute cpu, else None."""
 
     def __init__(self, cfg, ckpt: Checkpoint, p: str, dtype, device, keep_dense: bool, par: Parallel | None = None,
                  visits: int = 1):
         self.cfg, self.dtype, self.device = cfg, dtype, torch.device(device)
         self.prefix = p
         self.visits = visits
+        self.tp = par.size if par is not None else 1
         self.top_k = cfg.experts_per_token
         self.experts = cfg.num_experts
         self.e0, self.e1 = par.span(self.experts) if par is not None else (0, self.experts)
@@ -1107,7 +1365,11 @@ class Inkling2MoE:
                 if stack.packed is not None:
                     stack.to_gemm()
             return
-        pool = max(0, min(EXPERT_POOL, local - hosted - 1))
+        if self._cpu_layout():
+            self._host_gguf_cpu(hosted)
+            return
+        cpu = self._cpu_nvfp4()
+        pool = 0 if cpu else max(0, min(EXPERT_POOL, local - hosted - 1))
         prefer = MoE._preference(self, self.prefix)
         resident = sorted(prefer[: local - hosted - pool])
         pool += min(pool * (self.visits - 1), hosted // 2)
@@ -1119,9 +1381,94 @@ class Inkling2MoE:
                 stack.to_gemm(resident, pool)
                 stacks.append(stack)
         self.gate_up, self.down = stacks
+        if cpu:
+            from ..ops import cpu_experts
+
+            MoE._nvfp4_to_cpu(self, prefer, interleaved=self.interleaved, act=cpu_experts.ACT_SITU)
         if pool or EXPERT_COUNT:
             keep = set(resident)
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=EXPERT_COUNT)
+
+    def _cpu_layout(self) -> bool:
+        """Whether the CPU computes this layer's experts in host memory in decode steps (--expert-compute cpu):
+        both projections are GGUF blocks on the exact GPU kernels, in a form that the CPU kernels have. NVFP4 stacks
+        stay on the GPU path (with a note)."""
+        from ..ops import cpu_experts
+
+        if not cpu_experts.enabled():
+            return False
+        kinds = tuple(self.gguf[w][1] if w in self.gguf else "NVFP4" for w in ("gate_up", "down"))
+        if all(w in self.gguf and self._exact(w) for w in ("gate_up", "down")) and memory.cpu_expert_types_ok(
+                *kinds) and all(cpu_experts.has_type(kind) for kind in kinds):
+            return True
+        if not self.gguf:
+            return False
+        note_gpu_layout(kinds)
+        return False
+
+    def _cpu_nvfp4(self) -> bool:
+        """Whether the CPU computes this layer's NVFP4 experts in host memory in decode steps (--expert-compute
+        cpu): both projections NVFP4 stacks (MoE._nvfp4_to_cpu after to_gemm)."""
+        from ..ops import cpu_experts
+
+        return (cpu_experts.enabled() and not self.gguf
+                and all(stack.packed is not None for stack in (self.gate_up, self.down)))
+
+    def _host_gguf_cpu(self, hosted: int) -> None:
+        """Expert offload with the experts in host memory computed on the CPU in decode steps (--expert-compute cpu):
+        the most used experts (MoE._preference) stay in a GPU bank per projection (no GPU slots), the others go to the
+        CPU store (cpu_experts.CpuExpertLayer, SiTU-GLU, the gate and up rows of one tensor) in the form that the exact
+        GPU kernels read: one host copy, page-locked. The pointer tables (gguf_ptrs) lead to the bank or to the store,
+        and the stand-in stacks of _host_gguf present the store's regions as host arrays, so that prefill steps read
+        the experts in host memory as there (PrefillStage)."""
+        from types import SimpleNamespace
+
+        from ..ops import cpu_experts
+
+        local = self.e1 - self.e0
+        prefer = MoE._preference(self, self.prefix)
+        resident = sorted(prefer[: local - hosted])
+        keep = set(resident)
+        off = [e for e in range(local) if e not in keep]
+        bank_index = {e: i for i, e in enumerate(resident)}
+        host_index = {e: i for i, e in enumerate(off)}
+        (w1, kind1, dim), (w2, kind2, width) = self.gguf["gate_up"], self.gguf["down"]
+        self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, dim, width, 0.0, device=self.device,
+                                              top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SITU,
+                                              gate_type=kind1, fused=cpu_experts.FUSED_ROWS, caps=self.caps, pairs=True,
+                                              scaled="gate_up" in self.gguf_scale)
+        for a in range(0, len(off), 64):
+            part = torch.tensor(off[a : a + 64], device=w1.device)
+            self.cpu.load(off[a : a + 64], w1[part].cpu().numpy(), w2[part].cpu().numpy())
+        self.cpu.pin()
+        del w1, w2
+        stacks = []
+        pad_bank = torch.zeros(len(resident), 1, 16, dtype=torch.uint8, device=self.device)
+        pad_host = pinned.empty((len(off), 1, 16))
+        pad_host.zero_()
+        pad_table = torch.tensor([pad_bank[bank_index[e]].data_ptr() if e in keep
+                                  else pad_host[host_index[e]].data_ptr() for e in range(local)],
+                                 dtype=torch.int64, device=self.device)
+        for which, region in (("gate_up", 0), ("down", 1)):
+            w, kind, k = self.gguf[which]
+            bank = torch.empty((len(resident), *w.shape[1:]), dtype=torch.uint8, device=w.device)
+            if resident:
+                bank[:] = w[torch.tensor(resident, device=w.device)]
+            host = self.cpu.expert_pointers(region)
+            table = torch.tensor([bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)],
+                                 dtype=torch.int64, device=w.device)
+            self.gguf[which] = (bank, kind, k)
+            self.gguf_ptrs[which] = table
+            stacks.append(SimpleNamespace(gemm=SimpleNamespace(wpk=bank, wsc=pad_bank), gemm_ptrs=(table, pad_table),
+                                          host=(self.cpu.host_view(region), pad_host), host_index=host_index,
+                                          bank_index=bank_index, gemm_experts=local, pool=0, on_gpu=len(resident),
+                                          nvfp4=False, packed=None))
+            del w
+        torch.cuda.empty_cache()
+        self.gate_up, self.down = stacks
+        MoE._set_cpu_mask(self, off, [e for e in prefer if e not in keep])
+        if EXPERT_COUNT:
+            self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 
     def _host_gguf(self, which: str, resident: list[int], pool: int):
         """Expert offload of a projection in GGUF blocks (as MoE._offload_gguf): the resident experts and pool slots
@@ -1320,6 +1667,8 @@ class Inkling2MoE:
         plan in one launch (latent_moe.moe_route_sigmoid_plan), the two expert products and moe_finish."""
         from ..ops import kernels, latent_moe
 
+        if self.cpu is not None:
+            return self._cpu_small(x)
         k = self.top_k
         quantized = self.gguf or self.gate_up.gemm is not None or self.down.gemm is not None
         per = 8 if quantized else kernels.MOE_ROWS_PER_SLOT
@@ -1346,6 +1695,43 @@ class Inkling2MoE:
             pair_weight = pair_weight * self._pair_scale("down", ids)
         self._project("down", a, 1, plan, per, y, pair_weight=pair_weight)
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, None, None)
+
+    def _cpu_small(self, x: torch.Tensor) -> torch.Tensor:
+        """Up to SMALL_TOKENS tokens with experts on the CPU (--expert-compute cpu): the picks of cpu_mask run on the
+        CPU (cpu_experts, on side stream 5) and give one row per pick (the .scale factors of gguf_scale on the gate
+        and up products and in the pair weights, as in _small); the others run on the GPU at the same time on the
+        kernels of _small (the plan skips the CPU picks, whose id becomes -1 there). moe_finish adds the rows of both
+        in the order of the GPU path."""
+        from ..ops import kernels, latent_moe
+
+        t, k = x.shape[0], self.top_k
+        ids, weights = latent_moe.moe_route_sigmoid(self._logits(x), k, self.bias, self.scale, eps=ROUTE_EPS)
+        ids = ids.reshape(t, k)
+        MoE._count_picks(self, ids)
+        pair_weight = weights.reshape(-1).float()
+        if "down" in self.gguf_scale:
+            pair_weight = pair_weight * self._pair_scale("down", ids)
+        up_scale = self._pair_scale("gate_up", ids) if "gate_up" in self.gguf_scale else None
+        host, y_cpu, cur, side = MoE._cpu_side(self, x, ids, pair_weight.view(t, k),
+                                               up_scale.view(t, k) if up_scale is not None else None)
+        y = None
+        if self.gpu_any:
+            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
+                a = torch.empty(t * k, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
+                kernels.moe_mma_situ(x, k, self.gate_up, plan, a, 8, *self.caps)
+            elif up_scale is not None:
+                h = torch.empty(t * k, self._rows("gate_up"), dtype=torch.float32, device=x.device)
+                self._project("gate_up", x, k, plan, 8, h, pair_weight=up_scale)
+                a = self.activation(h.half())
+            else:
+                h = torch.empty(t * k, self._rows("gate_up"), dtype=torch.float16, device=x.device)
+                self._project("gate_up", x, k, plan, 8, h)
+                a = self.activation(h)
+            y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
+            self._project("down", a, 1, plan, 8, y, pair_weight=pair_weight)
+        y = MoE._cpu_join(y, host, y_cpu, cur, side)
+        return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
 
     def _pair_scale(self, which: str, ids: torch.Tensor) -> torch.Tensor:
         """The .scale factor of the expert of each pair (FP32 [pairs]) of a GGUF projection with factors

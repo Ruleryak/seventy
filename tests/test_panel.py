@@ -1215,10 +1215,10 @@ def test_settings_page_shows_the_mirror_address_always_and_groups_the_automatic_
 
 def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     """The Start page's switch "CPU computes the host experts" follows "Experts in host memory" and is always shown
-    (the layout does not shift): a switch that is disabled, with the reason, unless the model is a GGUF build of
-    Mistral 5 Nano on one GPU with experts in host memory and the CPU has the kernels' features. Its tooltip gives
-    measured speeds. A switch that is on but disabled is not sent (the plan and the start get gpu). The inventory
-    tells the page whether this CPU has the features."""
+    (the layout does not shift): a switch that is disabled, with the reason, unless the model is a GGUF build or an
+    NVFP4 checkpoint of a model with the option, on any number of GPUs, with experts in host memory and the CPU has
+    the kernels' features. Its tooltip gives measured speeds. A switch that is on but disabled is not sent (the plan
+    and the start get gpu). The inventory tells the page whether this CPU has the features."""
     import re
     import shutil
     import subprocess
@@ -1231,7 +1231,7 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     assert 'expert_compute: "gpu"' in js
     assert 'if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";' in js
     tip = re.search(r'TIPS\.cpuexperts = \[(.*?)\];\n', js, re.S).group(1)
-    assert "tok/s" in tip and "UD-IQ2_XXS" in tip and "One GPU" in tip
+    assert "tok/s" in tip and "UD-IQ2_XXS" in tip and "several GPUs" in tip
     assert "cpu_experts" in hardware.Inventory("580", [], "cpu", 32, 1, 1, 1, "/").to_dict()
     node = shutil.which("node")
     if node is None:
@@ -1239,13 +1239,15 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
     rule = re.search(r"function cpuExpertsBlock\(s, d\) \{.*?\n\}", js, re.S).group(0)
     cases = [
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0.9}, True, None),
-        ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0, 1], "expert_offload": 0.9}, True,
-         "On one GPU only."),
+        ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0, 1], "expert_offload": 0.9}, True, None),
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0}, True,
          "On with experts in host memory (above)."),
         ({"cpu_experts_family": True, "cpu_experts": False}, {"gpus": [0], "expert_offload": 0.9}, True,
-         "Only the GGUF builds of this model have this option."),
-        ({}, {"gpus": [0], "expert_offload": 0.9}, True, "Only the GGUF builds of Mistral 5 Nano have this option."),
+         "Only GGUF builds and NVFP4 or MXFP4 checkpoints of this model have this option (with other checkpoints the "
+         "experts would be twice in RAM)."),
+        ({}, {"gpus": [0], "expert_offload": 0.9}, True,
+         "Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 have this option; this model does "
+         "not."),
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0.9}, False,
          "This CPU does not have AVX2, FMA, F16C and BMI2."),
         ({"cpu_experts_family": True, "cpu_experts": True, "cpu_expert_layers": {"cpu": 0, "moe": 28,

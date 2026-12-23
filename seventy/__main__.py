@@ -138,18 +138,21 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
 
     if not args.expert_offload:
         return "computes the experts that --expert-offload keeps in host memory: give --expert-offload (0 to 1)"
-    if tp > 1:
-        return "runs on one GPU: give one GPU (--gpus N)"
-    if not families.of(cfg).cpu_experts:
-        return f"is not available for {families.of(cfg).title} (Mistral 5 Nano has it)"
+    if not families.of(cfg).cpu_experts_model(cfg):
+        from .memory import CPU_EXPERT_MODELS
+
+        return f"is not available for this model (it is for {CPU_EXPERT_MODELS})"
     from pathlib import Path
 
     from .gguf import folder_files
 
     path = Path(model)
-    if not any(f.suffix == ".gguf" for f in (folder_files(path) if path.is_dir() else [path])):
-        return ("needs a GGUF build of the model (with Mistral's checkpoint the experts would be twice in host "
-                "memory; ggml-org's MXFP4 GGUF holds the same weights)")
+    gguf = any(f.suffix == ".gguf" for f in (folder_files(path) if path.is_dir() else [path]))
+    from .memory import cpu_expert_quant
+
+    if not gguf and not cpu_expert_quant(cfg):
+        return ("needs a GGUF build, an NVFP4 checkpoint or Mistral's MXFP4 checkpoint of the model (with other "
+                "checkpoints the experts would be twice in host memory)")
     if not cpu_experts.cpu_supported():
         return "needs a CPU with " + ", ".join(cpu_experts.CPU_FLAGS)
     from .memory import cpu_experts_type_problem
@@ -442,7 +445,9 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "
-                          "with the GPU's numerics; one GPU, a GGUF build of Mistral 5 Nano, a CPU with "
+                          "with the GPU's numerics; a GGUF build of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, "
+                          "MiniCPM5 or Inkling 2, or an NVFP4 checkpoint of the Qwen and Inkling 2 models, on one or "
+                          "more GPUs, a CPU with "
                           f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
                           f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",

@@ -259,12 +259,13 @@ def test_offload_check_rejects_measured_zero_host_memory(monkeypatch):
     from seventy.engine import engine
 
     split = []
-    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(): (
+    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(),
+                        pool_layers=frozenset(): (
         split.append(cpu_layers) or (10 << 30, 4 << 30)))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
     monkeypatch.setattr(memory, "available_host_memory", lambda: 0)
-    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path, cfg=None: memory.CpuExpertLayers(
         frozenset({3}), frozenset({3, 4}), ("Q4_K",)))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
     config = SimpleNamespace(model="m", draft_model=None, expert_offload=0.5, vision=True)
@@ -318,7 +319,8 @@ def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_pa
     assert memory.gguf_host_embedding_bytes(tmp_path / "DFlash2") == 0
     pinned = memory.host_memory(tmp_path / "qwen35", cfg, 4 << 30, 8, 3)
     assert pinned.total == (4 << 30) + pinned.buffers and pinned.buffers == 68 * 32 + 519 * row
-    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(): (
+    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(),
+                        pool_layers=frozenset(): (
         10 << 30, 4 << 30))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)

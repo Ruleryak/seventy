@@ -174,6 +174,16 @@ class MiniCPM5Family(Family):
     name = "minicpm5"
     gguf_float_layers_whole = True
     title = "MiniCPM5"
+    cpu_experts = True
+    """--expert-compute cpu: the GGUF experts of the MiniCPM5 MoE models."""
+
+    architectures = ARCHITECTURES
+    model_types = MODEL_TYPES
+    gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}
+    expert_pool = 16
+    """16 expert cache slots per layer (8 elsewhere): top 16 of 160 experts. Q4_K_M GGUF on 1 GPU with
+    --expert-offload 0.5, decode at 1 / 8 streams went from 25-28 / 43-46 tok/s to 33 / 50-60. The slots come out of
+    the experts that stay on the GPU: the same GPU memory."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
         """MiniCPM5 with an INT8 KV cache (seventy.ops.attention_hd.decode_canon)."""
@@ -186,13 +196,6 @@ class MiniCPM5Family(Family):
         from ..ops.attention_hd import DECODE_ROWS
 
         return DECODE_ROWS // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
-    architectures = ARCHITECTURES
-    model_types = MODEL_TYPES
-    gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}
-    expert_pool = 16
-    """16 expert cache slots per layer (8 elsewhere): top 16 of 160 experts. Q4_K_M GGUF on 1 GPU with
-    --expert-offload 0.5, decode at 1 / 8 streams went from 25-28 / 43-46 tok/s to 33 / 50-60. The slots come out of
-    the experts that stay on the GPU: the same GPU memory."""
 
     def parse(self, raw, path, generation, yarn_factor):
         """parse_minicpm5."""

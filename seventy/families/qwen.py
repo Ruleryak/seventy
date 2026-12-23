@@ -29,18 +29,10 @@ class QwenFamily(Family):
     name = "qwen"
     gguf_float_layers_whole = True
     title = "Qwen"
+    cpu_experts = True
+    """--expert-compute cpu: the GGUF and NVFP4 experts of Qwen3.6-35B-A3B and the Qwen4 MoE models
+    (cpu_experts_model)."""
 
-    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """The Qwen3.5 family with an INT8 KV cache (kernels.canon_attention); Qwen4-Exp models are not covered."""
-        if cfg.text.exp is not None:
-            return "Qwen4-Exp models have no row-invariant kernels"
-        if kv_dtype != "int8":
-            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
-        return None
-
-    def row_invariant_tokens(self, cfg) -> int | None:
-        """kernels.canon_attention covers 64 rows per KV head."""
-        return 64 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
     gguf_architectures = {"qwen35": "Qwen3_5ForConditionalGeneration",
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
                           "qwen4exp": "Qwen4ExpForConditionalGeneration"}
@@ -55,11 +47,28 @@ class QwenFamily(Family):
     """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16
     (unsloth's Qwen4-35B-A3B UD-Q4_K_XL stores 356 M of their values in Q8_0 and Q5_K: 0.32 GB more on the GPU)."""
 
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """The Qwen3.5 family with an INT8 KV cache (kernels.canon_attention); Qwen4-Exp models are not covered."""
+        if cfg.text.exp is not None:
+            return "Qwen4-Exp models have no row-invariant kernels"
+        if kv_dtype != "int8":
+            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
+        return None
+
+    def row_invariant_tokens(self, cfg) -> int | None:
+        """kernels.canon_attention covers 64 rows per KV head."""
+        return 64 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
+
     def model_expert_pool(self, cfg) -> int:
         """Family.model_expert_pool: expert_pool for the measured router shape (top 8 of 256 experts); 8 for the others
         (Flash-Next and its Coder build route the top 10: not measured)."""
         t = cfg.text
         return self.expert_pool if (t.num_experts, t.experts_per_token) == (256, 8) else 8
+
+    def cpu_experts_model(self, cfg) -> bool:
+        """Qwen3.6-35B-A3B (no ExpConfig) and the Qwen4 MoE models (model_type qwen4_moe: ExpConfig.mtp_full_norm);
+        not Flash-Next (its CPU path is not tested)."""
+        return cfg.text.exp is None or cfg.text.exp.mtp_full_norm
 
     @property
     def architectures(self) -> tuple[str, ...]:

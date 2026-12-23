@@ -118,7 +118,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 utilization: float, conn, layers=None, draft_path: str | None = None,
                 yarn_factor: float | None = None, expert_offload: float = 0.0,
                 expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None,
-                vision_precision: str = "fp16") -> None:
+                vision_precision: str = "fp16", expert_compute: str | None = None) -> None:
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
@@ -128,14 +128,17 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     try:
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         device = torch.device(device_name)
+        if expert_compute is not None:
+            cpu_experts.COMPUTE = expert_compute
         if device.type == "cuda":
             torch.cuda.set_device(device)
-            distributed.bind_numa(device, size)
+            if cpu_experts.COMPUTE != "cpu":
+                distributed.bind_numa(device, size)
         distributed.init(rank, size, port, backend)
         dtype = getattr(torch, dtype_name)
         cfg, model = load_shard(model_path, rank, size, device, dtype, layers, yarn_factor=yarn_factor,
                                 expert_offload=expert_offload, expert_profile=expert_profile, vision=vision, loop=loop,
-                                vision_precision=vision_precision)
+                                vision_precision=vision_precision, expert_compute=expert_compute)
         drafter = None
         if draft_path:
             from .engine import make_drafter

@@ -372,7 +372,11 @@ class Family:
     """True when the family's model keeps two GPU banks of one layer's offloaded experts for prefill steps
     (moe.link_prefill_stage), which the memory model counts with --expert-offload."""
     cpu_experts: bool = False
-    """True when decode steps can compute the experts in host memory on the CPU (--expert-compute cpu)."""
+    """True when decode steps can compute the experts in host memory on the CPU (--expert-compute cpu) for the
+    family's models (cpu_experts_model)."""
+    cpu_expert_pool: bool = False
+    """True when the family's GGUF layers that the CPU computes have a GPU expert pool (ops.expert_pool: the GPU
+    share of the experts as LRU slots that the GPU computes with the CPU's numerics; memory.CPU_POOL_TYPES)."""
     expert_pool: int = 8
     """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
     --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""
@@ -381,6 +385,17 @@ class Family:
         """The expert cache slots per MoE layer and GPU of one of the family's models (memory.expert_pool):
         expert_pool by default."""
         return self.expert_pool
+
+    def cpu_experts_model(self, cfg) -> bool:
+        """Whether decode steps can compute this model's experts in host memory on the CPU (--expert-compute cpu):
+        cpu_experts by default."""
+        return self.cpu_experts
+
+    def gpu_path_expert_layers(self, path) -> frozenset[int]:
+        """The layers of an NVFP4 or MXFP4 safetensors checkpoint (memory.cpu_expert_quant) whose routed experts are
+        in another form, which the loader keeps on the GPU path with --expert-compute cpu (memory.cpu_expert_layers
+        leaves them out): none by default."""
+        return frozenset()
 
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload

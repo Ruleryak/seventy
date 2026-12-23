@@ -194,7 +194,7 @@ Mistral 5 Nano needs 3 GPUs of 32 GB, or fewer with part of its experts in host 
 decoding; see [Experts in host memory](#experts-in-host-memory)). Tested: 2 GPUs with `--expert-offload 0.25`
 (Mistral's checkpoint, ggml-org's MXFP4 build); 1 GPU with `--expert-offload 0.8` (Mistral's checkpoint) or
 `--expert-offload 0.25` (unsloth's UD-IQ2_XXS, which also runs on 2 GPUs without it). 4 GPUs decode faster and have a
-larger KV cache. On one GPU, the CPU can also compute the experts in host memory of a GGUF build
+larger KV cache. The CPU can also compute the experts in host memory
 ([The CPU computes the experts in host memory](#the-cpu-computes-the-experts-in-host-memory)). The start and request
 commands are in [Run Mistral 5 Nano](../README.md#run-mistral-5-nano).
 
@@ -575,16 +575,21 @@ on the GPUs.
 
 ### The CPU computes the experts in host memory
 
-With a GGUF build of Mistral 5 Nano on one GPU, the CPU can compute the experts in host memory in decoding steps
-(`--expert-compute cpu`). The GPU then does not copy them over PCIe; it computes the experts in its own memory at the
-same time. Prompt steps still read the experts in host memory over PCIe. On the panel, the switch is **CPU computes
-the host experts** under **Experts in host memory** (**Start**, **Advanced**, **GPUs and memory**; off by default).
+With experts in host memory, the CPU can compute them in decoding steps (`--expert-compute cpu`). The GPU then does
+not copy them over PCIe; it computes the experts in its own memory at the same time. Prompt steps still read the
+experts in host memory over PCIe. On the panel, the switch is **CPU computes the host experts** under **Experts in
+host memory** (**Start**, **Advanced**, **GPUs and memory**; off by default).
 
-Start the engine on one GPU, for example with unsloth's UD-IQ2_XXS build (the engine makes the model folder as in
-[The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel)). Do one of
+The option is for GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 Mini, NVFP4
+checkpoints of the Qwen models and of Inkling 2 Mini, and Mistral's checkpoint of Mistral 5 Nano, on one or more
+GPUs. The experts stay in host memory once: the GPU reads the CPU's copy in prompt steps.
+
+Start the engine. With a GGUF build of Mistral 5 Nano by its name, for example unsloth's UD-IQ2_XXS, the engine makes
+the model folder as in
+[The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel). Do one of
 these:
 
-- All experts in host memory (the least GPU memory):
+- Mistral 5 Nano (GGUF), one GPU, all experts in host memory (the least GPU memory):
 
   ```bash
   ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
@@ -598,8 +603,48 @@ these:
     --expert-offload 1 --expert-compute cpu --gpu-memory-utilization 0.3
   ```
 
-Speed on one V100 32 GB with two Xeon Gold 6244 (8 cores each, one memory channel each: 28 GB/s read together), no
-MTP, no images, one stream: four short prompts and one prompt of 3,947 tokens (`--max-num-seqs 4 --no-vision
+- Mistral 5 Nano (GGUF), one GPU, half of the experts in host memory. The GPU's half is a cache of the experts that
+  the last tokens used (see the GPU expert cache below):
+
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
+    --expert-offload 0.5 --expert-compute cpu
+  ```
+
+- Mistral's checkpoint of Mistral 5 Nano, one GPU:
+
+  ```bash
+  ~/seventy-env/bin/seventy engine --model mistralai/NemoChonk-Nano-95B-A7B-Preview --gpus 0 \
+    --expert-offload 0.6 --expert-compute cpu
+  ```
+
+- Another model, for example Qwen4-35B-A3B UD-Q4_K_XL
+  ([its GGUF folder](#the-gguf-model-of-qwen4-35b-a3b-without-the-panel)), one GPU:
+
+  ```bash
+  ~/seventy-env/bin/seventy engine --model ./qwen4-gguf/UD-Q4_K_XL --gpus 0 \
+    --expert-offload 0.5 --expert-compute cpu
+  ```
+
+- Several GPUs, for example two. The engine of each GPU computes its own experts on its own part of the CPU cores:
+
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0,1 \
+    --expert-offload 0.5 --expert-compute cpu
+  ```
+
+The GPU expert cache (GGUF builds of Mistral 5 Nano, below 100 % in host memory): in each layer, the experts that
+stay on the GPU are a cache of the experts that the last tokens used. The GPU computes the picks of the experts in the
+cache, the CPU the others at the same time, and a copy in the background brings experts that the CPU computed into the
+cache in place of the least recently used ones. Host memory then holds all experts of these layers.
+`SEVENTY_CPU_EXPERT_POOL` sets the cache: `all` (the default: the whole GPU share), a number of slots per layer (the
+rest of the GPU share keeps fixed experts), or `off` (no cache: the GPU share keeps fixed experts, and host memory
+holds only the experts in host memory). The cache computes with the CPU's numbers, so at one setting the replies do
+not depend on which experts the cache holds. Another setting can give other replies: fixed experts on the GPU and
+`off` compute with other numerics.
+
+Speed of Mistral 5 Nano GGUF builds on one V100 32 GB with two Xeon Gold 6244 (8 cores each, one memory channel each:
+28 GB/s read together), no MTP, no images, one stream: four short prompts and one prompt of 3,947 tokens (`--max-num-seqs 4 --no-vision
 --host-cache-gib 1`, no other work on the machine). Without the option, each layer keeps 16 GPU slots in which the
 experts in host memory take turns; with all experts in host memory it has no slots. llama.cpp 76559a2 ran three
 prompts of 3,600 to 3,900 tokens with `-ngl 99 -t 16 -lm none`.
@@ -608,45 +653,48 @@ prompts of 3,600 to 3,900 tokens with `-ngl 99 -t 16 -lm none`.
 |---|---|---:|---:|
 | UD-IQ2_XXS | `--expert-offload 1 --expert-compute cpu` | 30.3 to 31.3 | 268 |
 | UD-IQ2_XXS | `--expert-offload 1` | 15.2 to 15.4 | 264 |
-| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu` | 30.9 to 31.4 | 299 |
+| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu`, `SEVENTY_CPU_EXPERT_POOL=off` | 30.9 to 31.4 | 299 |
 | UD-IQ2_XXS | `--expert-offload 0.95` | 24.1 to 27.8 | 292 |
-| UD-IQ2_XXS | `--expert-offload 0.5 --expert-compute cpu` | 45.9 to 53.3 | 457 |
+| UD-IQ2_XXS | `--expert-offload 0.5 --expert-compute cpu`, `SEVENTY_CPU_EXPERT_POOL=off` | 45.9 to 53.3 | 457 |
 | UD-IQ2_XXS | `--expert-offload 0.5` | 41.5 to 47.2 | 494 |
 | UD-IQ2_XXS | llama.cpp `-cmoe` (all experts on the CPU) | 17.9 to 18.4 | 283 to 298 |
 | UD-Q3_K_XL | `--expert-offload 1 --expert-compute cpu` | 24.3 to 25.0 | 212 |
-| UD-Q3_K_XL | `--expert-offload 0.55 --expert-compute cpu` | 36.0 to 36.8 | 361 |
+| UD-Q3_K_XL | `--expert-offload 0.55 --expert-compute cpu`, `SEVENTY_CPU_EXPERT_POOL=off` | 36.0 to 36.8 | 361 |
 | UD-Q3_K_XL | `--expert-offload 0.55` | 25.7 to 32.1 | 467 |
 | UD-Q3_K_XL | llama.cpp `-cmoe` | 7.4 to 10.6 | 164 to 176 |
 | UD-Q3_K_XL | llama.cpp `-cmoe --moe-cache-fit` (a GPU cache of 22.8 GB; 31.6 GB in use) | 39.4 to 53.2 | 645 to 906 |
 
 Limits:
 
-- One GPU, GGUF builds of Mistral 5 Nano, `--expert-offload` above 0. With Mistral's checkpoint the experts would be
-  in host memory twice; ggml-org's MXFP4 GGUF build has the same weights. The engine refuses the other cases before
-  it loads the model, with the reason.
+- `--expert-offload` above 0. The engine refuses other models and checkpoints (for example a BF16 checkpoint: its
+  experts would be twice in host memory) before it loads the model, with the reason.
 - An x86-64 CPU with AVX2, FMA, F16C and BMI2. A CPU with AVX-512 uses a faster library (the AVX2 library is 20 to
   25 % slower per layer on the CPU above).
 - The speed depends on the CPU's memory bandwidth and on free cores: other programs that use the CPU make decoding
   slower (17.9 to 22.9 tokens per second for UD-IQ2_XXS with all experts in host memory while other processes loaded
-  models).
-- The gain is largest with all experts in host memory. With a smaller share, the GPU slots keep the experts that the
-  last tokens used, and the GPU path gets closer.
+  models). On several GPUs, the engines of the GPUs share the cores and the memory bandwidth.
+- The gain is largest with all experts in host memory. With a smaller share, the GPU keeps the experts that the last
+  tokens used, and the GPU path gets closer.
 - The MTP drafter: its verify steps read about 2.3 times the experts of a plain step. With all experts in host
   memory it gave 25.2 to 37.3 tokens per second (30 to 35 without it).
-- The CPU uses the weights and number formats of the GPU's kernels (FP16 activations, FP32 sums); only the order of
-  the sums differs. At one share, the replies repeat exactly from run to run. Against the GPU path, 3 of 5 greedy
-  replies were the same over 129 to 257 tokens; the 2 others changed where two tokens were almost tied
-  (log-probability gaps of 0.003 and 0.04). Another share also changes the order of the sums.
-- The CPU computes the expert layers of the types IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS,
-  MXFP4, Q2_K and Q3_K. Layers with experts of other types (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, Q2_0: the GPU reads them as
-  tiles or planes) stay on the GPU path with their 16 GPU slots; the engine says so once in its log, and the panel's
-  plan counts them. The engine refuses a build in which no layer can use the CPU, before it loads the model (for
-  example AtomicChat's Q3_K_M: Q4_K experts in every layer).
+- The CPU uses the weights and number formats of the GPU's kernels (FP16 activations, FP32 sums, the GPU's FP16
+  roundings); the order of the sums differs, and SwiGLU and SiTU-GLU use the CPU's `exp` and `tanh`. The replies
+  repeat exactly from run to run at one share, and the GPU expert cache does not change them. Against the GPU path,
+  3 of 5 greedy replies of Mistral 5 Nano were the same over 129 to 257 tokens; the 2 others changed where two tokens
+  were almost tied (log-probability gaps of 0.003 and 0.04). Another share also changes the order of the sums.
+- The CPU computes the expert layers of the types of the exact GPU products (IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS,
+  IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q2_0, Q2_K, Q3_K, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0) and NVFP4. Layers with
+  experts of other types (for example Q4_0) stay on the GPU path with their 16 GPU slots; the engine says so once in
+  its log, and the panel's plan counts them. The engine refuses a build in which no layer can use the CPU, before it
+  loads the model.
+- The GPU expert cache: GGUF builds of Mistral 5 Nano only. Layers whose experts the GPU keeps as Q6_K tiles or as
+  planes (Q6_K, Q8_0, IQ4_NL, Q2_0) and Q5_0 layers have no cache; the CPU computes all their experts in host memory.
+  The published Nano builds have none of these layers.
 
 ## Limits
 
-- Experts in host memory are copied to the GPU when a step needs them, except with `--expert-compute cpu` (Mistral 5
-  Nano GGUF builds on one GPU, decoding steps only).
+- Experts in host memory are copied to the GPU when a step needs them, except with `--expert-compute cpu` (decoding
+  steps only).
 - Flash-Next drafts with its MTP layer. seventy has no DFlash2 drafter for Flash-Next, and it does not read GGUF
   drafter files (`dflash-*.gguf`).
 - Mistral 5 Nano: images, no videos (tested on 3 and 4 GPUs). seventy reads the GGUF builds of llama.cpp's

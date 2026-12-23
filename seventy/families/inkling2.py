@@ -373,14 +373,9 @@ class Inkling2Family(Family):
 
     name = "inkling2"
     title = "Inkling 2"
+    cpu_experts = True
+    """--expert-compute cpu: GGUF experts (Inkling2MoE._cpu_layout) and NVFP4 experts (Inkling2MoE._cpu_nvfp4)."""
 
-    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """None: the row-invariant attention (seventy.ops.inkling canon) takes INT8 and FP16 caches."""
-        return None
-
-    def row_invariant_tokens(self, cfg) -> int | None:
-        """seventy.ops.inkling's canon attention covers 32 rows per KV head."""
-        return 32 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
     model_types = ("inkling2_loop", "inkling2_loop_text")
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
@@ -396,6 +391,15 @@ class Inkling2Family(Family):
     GPU, decode at 1 / 4 / 8 streams with --expert-offload 0.5 went from 37 / 39 / 48 tok/s to 41 / 58 / 70 (two
     rounds), at 0.9 from 15 / 13 / 15 to 20 / 17 / 20, with the same tokens. The loop core's extra slots take
     0.4 GiB (0.9) to 0.8 GiB (0.5) more GPU memory on 1 GPU (memory.loop_pool_bytes)."""
+
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """None: the row-invariant attention (seventy.ops.inkling canon) takes INT8 and FP16 caches."""
+        return None
+
+    def row_invariant_tokens(self, cfg) -> int | None:
+        """seventy.ops.inkling's canon attention covers 32 rows per KV head."""
+        return 32 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
+
     def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
         """Family.graph_bytes: the most that Inkling 2 Mini's CUDA graphs took in starts with 8 streams of the
         official build and 21 GGUF builds: without a drafter 28 to 52 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DFlash2
@@ -496,6 +500,13 @@ class Inkling2Family(Family):
             states = tuple(StateSpec(f"conv_{m}", (heads * d, lags), ACTIVATION, "window") for m in "kv") + hidden
             layers.append(LayerCache(ic.cache_index(layer, p), (spec,), states))
         return CacheLayout(tuple(sorted(layers, key=lambda c: c.index)))
+
+    def gpu_path_expert_layers(self, path) -> frozenset[int]:
+        """The MXFP8 expert layers of a checkpoint (mxfp8_expert_layers): Inkling2MoE computes them on the GPU path
+        with --expert-compute cpu (the CPU reads NVFP4 stacks only, Inkling2MoE._cpu_nvfp4)."""
+        if path is None:
+            return frozenset()
+        return mxfp8_expert_layers(path)
 
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers whose experts stay on the GPUs with --expert-offload: in a checkpoint the MXFP8 layers
