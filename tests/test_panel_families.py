@@ -911,19 +911,22 @@ def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypa
 
 
 INKLING_RESERVES = [
-    (1, "none", False, False, 3_068_089_856), (1, "none", True, False, 3_068_089_856),
-    (1, "dflash2", False, False, 3_361_691_136), (1, "dflash2", True, False, 3_367_983_104),
-    (1, "dflash2", True, True, 3_691_206_656), (1, "mtp", False, False, 3_166_656_000),
-    (1, "mtp", True, False, 3_309_262_848),
-    (2, "none", False, False, 2_871_991_296), (2, "none", True, False, 2_871_991_296),
-    (2, "dflash2", False, False, 3_129_940_992), (2, "dflash2", True, False, 3_121_552_896),
-    (3, "none", False, False, 2_874_088_448), (3, "dflash2", False, False, 3_106_872_320),
-    (3, "dflash2", True, False, 3_096_387_072), (4, "none", False, False, 2_871_991_296),
-    (4, "dflash2", False, False, 3_100_580_864), (4, "dflash2", True, False, 3_096_387_072)]
+    (1, "none", False, False, 3_154_724_864), (1, "none", True, False, 3_154_724_864),
+    (1, "dflash2", False, False, 3_448_326_144), (1, "dflash2", True, False, 3_454_618_112),
+    (1, "dflash2", True, True, 3_777_841_664), (1, "mtp", False, False, 3_253_291_008),
+    (1, "mtp", True, False, 3_395_897_856),
+    (2, "none", False, False, 2_958_626_304), (2, "none", True, False, 2_958_626_304),
+    (2, "dflash2", False, False, 3_216_576_000), (2, "dflash2", True, False, 3_208_187_904),
+    (3, "none", False, False, 2_960_723_456), (3, "dflash2", False, False, 3_193_507_328),
+    (3, "dflash2", True, False, 3_183_022_080), (4, "none", False, False, 2_958_626_304),
+    (4, "dflash2", False, False, 3_187_215_872), (4, "dflash2", True, False, 3_183_022_080)]
 """The largest reserve that engine starts of Inkling 2 Mini measured with the default settings (8 streams, 8192
 prompt tokens per step, the vision tower), by (GPUs, drafter, GGUF, experts with .scale factors): 2026-12-22 starts
 of the official build and of 21 GGUF builds on V100-SXM2 32 GB (the GGUF builds with .scale factors: unsloth's
-UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL and UD-Q3_K_XL)."""
+UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL and UD-Q3_K_XL). Each value is the start's measured parts
+(prompt step, vision tower, CUDA graphs and the largest image's embeddings, 48,886,272 bytes on every GPU count) with
+the embeddings that a prompt step can hold (memory.pending_image_bytes): the start's reserve and 86,635,008 bytes
+(8192 rows of 4,608 bytes and one more image), as an engine start with that term measured on one GPU."""
 
 
 @pytest.mark.parametrize("tp, drafter, gguf, scaled, measured", INKLING_RESERVES)
@@ -1048,12 +1051,12 @@ def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
 
 
 @pytest.mark.parametrize("key, dflash2, gguf, tp, prompt, reserve", [
-    ("qwen4-35b-a3b-nvfp4", True, False, 1, 1_549_244_928, 2_386_008_576),
-    ("qwen4-35b-a3b", False, True, 1, 1_857_612_288, 2_585_324_032),
-    ("qwen4-35b-a3b-nvfp4", True, False, 2, 1_782_097_920, 2_534_975_488),
-    ("qwen4-35b-a3b-nvfp4", True, False, 4, 1_496_852_480, 2_205_689_856),
-    ("qwen4-35b-a3b", False, True, 2, 1_782_098_432, 2_465_769_984),
-    ("qwen4-35b-a3b", False, True, 4, 1_496_852_992, 2_182_621_696)])
+    ("qwen4-35b-a3b-nvfp4", True, False, 1, 1_549_244_928, 2_486_671_872),
+    ("qwen4-35b-a3b", False, True, 1, 1_857_612_288, 2_685_987_328),
+    ("qwen4-35b-a3b-nvfp4", True, False, 2, 1_782_097_920, 2_635_638_784),
+    ("qwen4-35b-a3b-nvfp4", True, False, 4, 1_496_852_480, 2_306_353_152),
+    ("qwen4-35b-a3b", False, True, 2, 1_782_098_432, 2_566_433_280),
+    ("qwen4-35b-a3b", False, True, 4, 1_496_852_992, 2_283_284_992)])
 def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, prompt, reserve):
     """Before a first start, the activation reserve of Qwen4-35B-A3B holds what engine starts measured, and at most 0.1
     GiB more: on one GPU (two series of starts measured the same prompt steps) RadixArk's NVFP4 build with its DFlash2
@@ -1063,7 +1066,9 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, p
     (qwen.ple_layer_peak_bytes: within 1 % of rank 0's peak), and the CUDA graphs take less (Family.graph_bytes).
     Before, the estimate on 2 and 4 GPUs was 0.3 GiB short (NVFP4: 2.03 GiB for 2.36 and 2.05 measured). With experts in
     host memory, 16 expert cache slots per layer (Family.expert_pool): both builds decoded 5 to 21 % faster than with 8
-    at 0.5 on one GPU, with the same tokens."""
+    at 0.5 on one GPU, with the same tokens. The reserves are those of the starts with the embeddings that a prompt
+    step can hold (memory.pending_image_bytes): 100,663,296 bytes more (8192 rows of 4,096 bytes and one more image
+    of 67,108,864 bytes, the embeddings that every start measured on 1, 2 and 4 GPUs)."""
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
     assert memory.expert_pool(cfg) == 16
@@ -1124,10 +1129,13 @@ def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured):
 
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():
     """With a small prefill budget, the largest image is the reserve's largest activation: the estimate keeps the
-    tower's peak on one GPU (519,655,424 bytes measured), its CUDA graphs and the least margin."""
+    tower's peak on one GPU (519,655,424 bytes measured) with the embeddings that can wait meanwhile
+    (memory.pending_image_bytes), its CUDA graphs and the least margin."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
-    graphs = families.of(cfg).graph_bytes(cfg, 1, False)
-    assert memory.activation_estimate(cfg, 1, 1024) == 519_655_424 + graphs + memory.RESERVE_MARGIN
+    family = families.of(cfg)
+    graphs = family.graph_bytes(cfg, 1, False)
+    waiting = memory.pending_image_bytes(2 * cfg.text.hidden_size, family.largest_image(cfg, None)[1], 1024)[1]
+    assert memory.activation_estimate(cfg, 1, 1024) == 519_655_424 + waiting + graphs + memory.RESERVE_MARGIN
 
 
 @pytest.mark.parametrize("limit", [None, 4_000_000, 1_000_000, 250_000, 500])
