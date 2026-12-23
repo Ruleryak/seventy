@@ -360,8 +360,9 @@ def test_a_path_from_before_removals_is_used_only_while_its_nodes_stay_linked(mo
     that goes in first (it can extend the path), makes it walk again. Removals go up the parents and compare no
     tokens."""
     walks = []
-    real = scheduler.PrefixIndex.path
-    monkeypatch.setattr(scheduler.PrefixIndex, "path", lambda self, t: walks.append(len(t)) or real(self, t))
+    real = scheduler.PrefixIndex.walk
+    monkeypatch.setattr(scheduler.PrefixIndex, "walk",
+                        lambda self, t, spans=None: walks.append(len(t)) or real(self, t, spans))
     a, b, c, f = (CacheEntry(t, [], 0, 0) for t in ([1, 2, 3, 4], [1, 2, 3, 9, 9], [1, 2, 5], [1, 2, 5, 6]))
     index = scheduler.PrefixIndex([a, b, c, f])
     index.catch_up()
@@ -410,3 +411,36 @@ def test_a_cache_whose_calls_only_scan_makes_no_index():
     cache.host.entries.extend(extra)
     assert cache.lookup([1] * 40 + [3, 3]) is extra[3]
     assert cache.made() is not None and cache.host.made() is not None
+
+
+def test_branch_point_after_lookup_reads_no_tokens():
+    """lookup and branch_point of the same token list share one walk of each index, which also gives the longest
+    start that the list shares with an entry: branch_point then reads no tokens, also when the walk stops inside the
+    span of a node (here the entries part from the request one token after their shared body)."""
+    body = list(range(5000))
+    cache = PrefixCache(BlockAllocator(100), SlotAllocator(40), 30, HostTier(100, 20, 16))
+    for k in range(12):
+        cache.add(Counted(body + [5, k]), cache.blocks.take(1), cache.slots.take())
+    query = Counted(body + [7, 7, 7])
+    assert cache.lookup(query) is None and cache.made() is not None
+    Counted.reads = 0
+    assert cache.branch_point(query, 0, len(query) - 1) == len(body) - 1
+    assert Counted.reads == 0
+
+
+def test_the_first_indexed_call_reads_each_entry_about_once():
+    """The first call that takes the indexes puts every entry into the trees (catch_up). The slices of the node
+    spans are kept for all entries of that call, so each entry reads the tokens that it shares with the tree about
+    once: at most 1.5 times what the list scans of 2.0.2 read in the same lookup (each shorter entry's length)."""
+    body = list(range(3000))
+    entries = [CacheEntry(Counted(body + [5, k]), [], 0, k) for k in range(30)]
+    query = Counted(body + [7, 7, 7])
+    reads = {}
+    for cls in (PrefixCache, OldPrefixCache):
+        cache = cls(BlockAllocator(10), SlotAllocator(10), 40)
+        cache.entries.extend(entries)
+        Counted.reads = 0
+        assert cache.lookup(query) is None
+        reads[cls] = Counted.reads
+    assert reads[OldPrefixCache] == 30 * len(entries[0].tokens)
+    assert reads[PrefixCache] <= 1.5 * reads[OldPrefixCache], reads
