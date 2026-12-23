@@ -23,6 +23,27 @@ from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
 
 
+class AllocatorCounters:
+    """The PyTorch allocator counters of one GPU for the engine's stats: allocations that the allocator retried after
+    it gave its cached free memory back to CUDA (memory too full or in pieces too small), and allocations that failed
+    (out of memory). torch.cuda.memory_stats takes about as long as a small kernel launch, so the counters are read at
+    most once per `period` seconds."""
+
+    def __init__(self, device, period: float = 1.0):
+        self.device, self.period = device, period
+        self.at, self.values = None, {"alloc_retries": 0, "alloc_ooms": 0}
+
+    def read(self, now: float) -> dict:
+        """The counters, read again when `period` seconds passed since the last read (now: time.monotonic())."""
+        if self.at is None or now - self.at >= self.period:
+            import torch
+
+            s = torch.cuda.memory_stats(self.device)
+            self.at = now
+            self.values = {"alloc_retries": int(s.get("num_alloc_retries", 0)), "alloc_ooms": int(s.get("num_ooms", 0))}
+        return self.values
+
+
 def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> None:
     """The engine process. It ignores SIGINT: the API process stops it with a "shutdown" message, so the
     tensor-parallel ranks tear down together. It also stops when the API process is gone."""
@@ -72,10 +93,12 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
             return False
         return True
 
+    allocator = AllocatorCounters(engine.device)
+
     def snapshot() -> dict:
         s = engine.scheduler
         return {
-            **counters, **engine.stats,
+            **counters, **engine.stats, **allocator.read(time.monotonic()),
             "running": len(s.running), "waiting": len(s.waiting),
             "kv_blocks_total": s.blocks.total, "kv_blocks_free": len(s.blocks.free),
             "block_size": engine.cache.block_size, "step_ms": step_ms, "uptime_s": time.time() - started,

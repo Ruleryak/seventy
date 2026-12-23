@@ -512,6 +512,11 @@ def create_app(config: ServerConfig) -> FastAPI:
                          + [f'seventy:spec_accepted_tokens_per_pos_total{{position="{j}"}} {v}'
                             for j, v in enumerate(at)])
         m("vision_encodes_total", "counter", s.get("images", 0), "Images and video frame pairs encoded.")
+        m("gpu_alloc_retries_total", "counter", s.get("alloc_retries", 0),
+          "Allocations on the first GPU that the PyTorch allocator retried after it freed its cached memory (memory "
+          "full or in pieces too small).")
+        m("gpu_alloc_ooms_total", "counter", s.get("alloc_ooms", 0),
+          "Allocations on the first GPU that failed: out of memory.")
         m("uptime_seconds", "gauge", round(s.get("uptime_s", 0.0), 1), "Seconds since the engine started.")
         lines.extend(client.ttft.lines("seventy:time_to_first_token_seconds",
                                        "Time from the HTTP request to its first token."))

@@ -1,0 +1,65 @@
+"""The PyTorch allocator counters in the engine's stats (seventy.api.core.AllocatorCounters) and their lines in
+/metrics: allocations retried after the allocator freed its cached memory, and allocations that failed. The test of
+the activation reserve under a long mixed load (tests/test_reserve_margin.py) reads them from a real server."""
+
+import types
+
+from seventy.api import core
+from seventy.engine.engine import EngineConfig
+
+
+def test_the_allocator_counters_are_read_at_most_once_per_period(monkeypatch):
+    """The counters come from torch.cuda.memory_stats (num_alloc_retries, num_ooms) of the engine's first GPU and are
+    read again only when the period has passed: the engine builds its stats after every step."""
+    import torch
+
+    calls = []
+
+    def stats(device):
+        calls.append(device)
+        return {"num_alloc_retries": len(calls), "num_ooms": 2 * len(calls)}
+
+    monkeypatch.setattr(torch.cuda, "memory_stats", stats)
+    counters = core.AllocatorCounters("cuda:0", period=1.0)
+    assert counters.read(100.0) == {"alloc_retries": 1, "alloc_ooms": 2}
+    assert counters.read(100.9) == {"alloc_retries": 1, "alloc_ooms": 2}
+    assert counters.read(101.0) == {"alloc_retries": 2, "alloc_ooms": 4}
+    assert calls == ["cuda:0", "cuda:0"]
+
+
+def test_metrics_show_the_allocator_counters(tmp_path, monkeypatch):
+    """/metrics gives the engine's allocator counters as Prometheus counters (0 before the first stats)."""
+    from fastapi.testclient import TestClient
+
+    from seventy.api import server
+
+    cfg = types.SimpleNamespace(image_token_id=None, video_token_id=None, vision_start_token_id=None,
+                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=1000))
+    setup = types.SimpleNamespace(tokenizer=None, closing=((), -1), images=None)
+    family = types.SimpleNamespace(chat=lambda path, c: setup, sampling_defaults={})
+    monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
+    monkeypatch.setattr(server.families, "of", lambda c: family)
+    monkeypatch.setattr(server, "model_sampling", lambda path: {})
+
+    class StandIn:
+        def __init__(self, config):
+            self.info, self.stats, self.dead = {"vision": False}, {}, None
+            self.ttft, self.latency = core.Histogram((1.0,)), core.Histogram((1.0,))
+
+        async def start(self):
+            pass
+
+        async def shutdown(self):
+            pass
+
+    monkeypatch.setattr(server, "EngineClient", StandIn)
+    config = server.ServerConfig(engine=EngineConfig(model=str(tmp_path), max_model_len=4096),
+                                 served_model_name="m")
+    app = server.create_app(config)
+    with TestClient(app) as client:
+        lines = client.get("/metrics").text.splitlines()
+        assert "seventy:gpu_alloc_retries_total 0" in lines and "seventy:gpu_alloc_ooms_total 0" in lines
+        app.state.client.stats = {"alloc_retries": 3, "alloc_ooms": 1}
+        lines = client.get("/metrics").text.splitlines()
+    assert "# TYPE seventy:gpu_alloc_retries_total counter" in lines
+    assert "seventy:gpu_alloc_retries_total 3" in lines and "seventy:gpu_alloc_ooms_total 1" in lines
