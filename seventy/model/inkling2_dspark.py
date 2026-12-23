@@ -56,6 +56,10 @@ from .layers import _to_dtype
 MTP_FILE = "mtp.safetensors"
 TOP_K = 32
 GLOBAL_WINDOW = int(os.environ.get("SEVENTY_INKLING_DRAFT_WINDOW", "4096"))
+CANDIDATES = os.environ.get("SEVENTY_DSPARK_CANDIDATES", "base")
+"""The draft candidates of each Markov step: base, the top_k tokens of the base logits U_i (each gets its bias B_i);
+markov, the top_k tokens of softcap(U_i + B_i) over the whole vocabulary (the reference's draft distribution, cut to
+its top_k)."""
 """Context positions that the drafter's global layer reads (its ring)."""
 F_RING = 128
 """Positions of the Markov head context f_rnn kept per state slot (row p % F_RING): more than the rows of a verify
@@ -391,13 +395,22 @@ class Inkling2Drafter:
         """The top k (FP32 logits before the softcap, token ids) of the target head over the unpadded vocabulary, for
         hidden rows h. With tensor parallel, each rank takes the top k of its vocabulary part, and the top k of all
         ranks' candidates follow (the same on every rank)."""
+        logits, start = self._base_logits(h)
+        return self._top_parts(logits, k, start)
+
+    def _base_logits(self, h: torch.Tensor) -> tuple[torch.Tensor, int]:
+        """The logits of the target head over the rank's unpadded vocabulary part for hidden rows h, and the part's
+        first token id."""
         start, stop = self.target.vocab_span
         cut = max(0, min(stop, self.target.ic.unpadded_vocab_size) - start)
         if self.target.lm_head_packed is not None:
-            logits = self.target.head(h.to(self.dtype))[:, :cut]
-        else:
-            logits = h.float() @ self.target.lm_head[:cut].float().T
-        values, ids = torch.topk(logits, k, dim=-1)
+            return self.target.head(h.to(self.dtype))[:, :cut], start
+        return h.float() @ self.target.lm_head[:cut].float().T, start
+
+    def _top_parts(self, scores: torch.Tensor, k: int, start: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The top k (values, token ids) of the scores of the rank's vocabulary part (first id start), the same on
+        every rank: each rank's top k, all-gathered, and their top k."""
+        values, ids = torch.topk(scores, k, dim=-1)
         ids = ids + start
         if self.par.size > 1:
             vs, ks = self.par.all_gather(values.contiguous()), self.par.all_gather(ids.contiguous())
@@ -428,13 +441,21 @@ class Inkling2Drafter:
         dev = anchors.device
         h = self.hidden(anchors.reshape(-1), starts.reshape(-1), slots.reshape(-1))[:, 1 : n + 1]
         flat = h.reshape(b * n, -1)
-        values, ids = self._base_top(flat, kk)
-        values, ids = values.view(b, n, kk), ids.view(b, n, kk)
+        markov = CANDIDATES == "markov"
+        if markov:
+            base, start = self._base_logits(flat)
+            base = base.float().view(b, n, -1)
+            part_w = self.fold_w[start : start + base.shape[-1]]
+            part_b = self.fold_b[start : start + base.shape[-1]]
+            ids = torch.empty(b, n, kk, dtype=torch.long, device=dev)
+        else:
+            values, ids = self._base_top(flat, kk)
+            values, ids = values.view(b, n, kk), ids.view(b, n, kk)
+            fold_w = self.fold_w[ids].float()
+            fold_b = self.fold_b[ids]
         f = self.f_rnn[slots.reshape(-1).long(), (starts.reshape(-1) - 1) % F_RING]
         ctx = self._mm(torch.cat((flat, f.repeat_interleave(n, dim=0)), dim=-1), self.rnn_ctx).view(b, n, -1)
         ctx = ctx + self.rnn_bias
-        fold_w = self.fold_w[ids].float()
-        fold_b = self.fold_b[ids]
         greedy = temps <= 0
         safe_t = torch.where(greedy, torch.ones_like(temps), temps)
         state = torch.zeros(b, r, dtype=torch.float32, device=dev)
@@ -448,7 +469,11 @@ class Inkling2Drafter:
             gate = torch.sigmoid(gate)
             state = gate * state + (1 - gate) * torch.tanh(cand)
             latent = torch.tanh(out)
-            scores = self._cap(values[:, i] + torch.einsum("bkr,br->bk", fold_w[:, i], latent) + fold_b[:, i])
+            if markov:
+                whole = self._cap(base[:, i] + self._mm(latent, part_w) + part_b)
+                scores, ids[:, i] = self._top_parts(whole, kk, start)
+            else:
+                scores = self._cap(values[:, i] + torch.einsum("bkr,br->bk", fold_w[:, i], latent) + fold_b[:, i])
             scaled = scores / safe_t[:, None]
             p = torch.softmax(scaled, dim=-1)
             choice = scores.argmax(-1)

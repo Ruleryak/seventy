@@ -242,3 +242,18 @@ def test_markov_context_after_a_long_write(dspark_case):
     for p in range(n - F_RING, n):
         want = ref.mix(features[p : p + 1], ref.layers, ref.w["markov_head.dflare_norm.weight"])[0]
         assert _rel(drafter.f_rnn[0, p % F_RING], want) < 1e-5, p
+
+
+def test_markov_candidates_match_the_reference_on_the_cpu(dspark_case, monkeypatch):
+    """SEVENTY_DSPARK_CANDIDATES=markov (the top_k tokens of softcap(U_i + B_i) over the whole vocabulary): the
+    greedy drafts of the reference's whole-vocabulary rule up to the first near tie, with the global window rule."""
+    from seventy.model import inkling2_dspark
+
+    monkeypatch.setattr(inkling2_dspark, "CANDIDATES", "markov")
+    path, ref, target = dspark_case
+    drafter = inkling2_dspark.Inkling2Drafter(path, target, "cpu", torch.float32, num_slots=1)
+    for features, anchor in _cases(ref):
+        drafts, _ = _seventy(drafter, features, anchor, "cpu")
+        want, _, gaps = ref.draft(features, anchor, global_window=drafter.cfg.window)
+        keep = _until_tie(want, gaps, 0.01)
+        assert drafts[: len(keep)] == keep
