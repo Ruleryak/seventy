@@ -166,3 +166,28 @@ def test_bf16_moe_checkpoints_and_int8_gguf_products_take_expert_offload(moe_mod
                                           gguf_int8=gguf_int8), fake_inventory()) for share in (0.5, 0.9)}
     assert plans[0.9]["errors"] == [] and plans[0.9]["kv_tokens"] > 0
     assert [e for e in plans[0.5]["errors"] if "does not fit on 1 GPU" in e and "larger share" in e]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, gpu])])
+def test_a_profile_run_without_offload_counts_the_16_bit_experts_of_inkling(device, monkeypatch):
+    """--expert-profile without --expert-offload: an Inkling 2 layer with FP16 expert stacks (the MXFP8 experts of the
+    checkpoint, GGUF float experts) that stay whole on the GPU gets a cache without slots that counts its picks
+    (ExpertCache.counting), not a cache built from offload banks that such stacks do not have. The stacks stay as
+    they are. On the CPU the layer is taken as offloadable, as CUDA FP16 stacks are."""
+    from seventy.ops import _lib
+
+    if not _lib.available():
+        pytest.skip("needs the kernel library")
+    m = moe.Inkling2MoE.__new__(moe.Inkling2MoE)
+    weights = (torch.randn(8, 2 * WIDTH, HIDDEN).half().to(device), torch.randn(8, HIDDEN, WIDTH).half().to(device))
+    m.gate_up, m.down = moe.ExpertStack(weight=weights[0]), moe.ExpertStack(weight=weights[1])
+    m.gguf, m.cache, m.prefix, m.device, m.visits = {}, None, "layers.20.mlp", torch.device(device), 1
+    monkeypatch.setattr(moe, "EXPERT_COUNT", True)
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    if device == "cpu":
+        monkeypatch.setattr(moe.Inkling2MoE, "offloadable", property(lambda self: True))
+    assert m.offloadable
+    m._to_gemm(8)
+    assert m.cache is not None and m.cache.pool == 0
+    assert m.cache.uses.tolist() == [0] * 8 and m.cache.slot_of.tolist() == [-2] * 8
+    assert m.gate_up.weight is weights[0] and m.down.weight is weights[1]

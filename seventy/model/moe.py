@@ -522,6 +522,24 @@ class ExpertCache:
             [s.gemm_ptrs[a] if pool else None for s, a in arrays], [s.host[a] if pool else None for s, a in arrays],
             [b[base:] for b in banks], pool)
 
+    @classmethod
+    def counting(cls, experts: int, device) -> "ExpertCache":
+        """A cache without slots for a layer whose experts all stay in GPU memory, in any form (NVFP4, GGUF blocks,
+        FP16): the plan kernels and count_prefill only add the layer's picks to uses (for save_profile)."""
+        from ..ops.kernels import expert_cache_struct
+
+        c = cls.__new__(cls)
+        dev = torch.device(device)
+        c.pool = 0
+        c.slot_of = torch.full((experts,), -2, dtype=torch.int32, device=dev)
+        c.owner = torch.full((1,), -1, dtype=torch.int32, device=dev)
+        c.stamp = torch.zeros(1, dtype=torch.int32, device=dev)
+        c.clock = torch.zeros(1, dtype=torch.int32, device=dev)
+        c.host_index = torch.full((experts,), -1, dtype=torch.int32, device=dev)
+        c.uses = torch.zeros(experts, dtype=torch.int32, device=dev)
+        c.dev = expert_cache_struct(c.slot_of, c.owner, c.stamp, c.clock, c.host_index, c.uses, [], [], [], 0)
+        return c
+
     def residents(self) -> list[int]:
         """The offloaded experts now in a slot (slot order; -1: empty slot)."""
         return self.owner.tolist()[: self.pool]
@@ -1446,7 +1464,7 @@ class Inkling2MoE:
                 if stack.packed is not None:
                     stack.to_gemm()
             if EXPERT_COUNT and self.offloadable and not self.gguf:
-                self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
+                self.cache = ExpertCache.counting(local, self.device)
             return
         pool = max(0, min(EXPERT_POOL, local - hosted - 1))
         prefer = MoE._preference(self, self.prefix)
