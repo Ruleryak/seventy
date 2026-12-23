@@ -620,7 +620,8 @@ __global__ void __launch_bounds__(256) nvfp4_gemm_dequantize_kernel(half *out, c
  * of each expert's wpk and wsc, which may point into mapped host memory for experts kept off the GPU). blockIdx.y is a
  * slot (at most MT * 8 pairs of one expert); blockIdx.x takes W adjacent 32-column tiles; the whole k range runs in one
  * block, with the structure of nvfp4_gemm_kernel (the slot's activation rows, gathered through the order, staged per
- * 64-k step in shared memory, double buffered). Output: FP16, or with pair_weight FP32 times pair_weight[pair].
+ * 64-k step in shared memory, double buffered). Output: FP16, or with pair_weight FP32 times pair_weight[pair]. A
+ * slot without pairs (a slot that expert rebalancing gives to another GPU) ends at once.
  */
 template <int MT, int W>
 __device__ __forceinline__ void load_rows(uint4 (&r)[Stage<MT, W>::kLoads], const half *x, const int *xrow, int m,
@@ -669,6 +670,7 @@ __global__ void __launch_bounds__(W * 32) moe_mma_kernel(void *out, const half *
   const int slot = blockIdx.y;
   if (slot >= *num_slots) return;
   const int e = slot_expert[slot], start = slot_start[slot], m = min(slot_count[slot], kRows);
+  if (m <= 0) return;
   for (int r = threadIdx.x; r < kRows; r += blockDim.x) {
     const int p = r < m ? order[start + r] : 0;
     pair_of[r] = p;

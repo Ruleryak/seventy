@@ -34,8 +34,9 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     its memory goes to the KV cache). loop: (loop adapter, passes) for recurrent depth (config.loop_spec).
     expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE).
-    With tensor parallel, it ends with a first NCCL all-reduce: NCCL then makes its communicator (and its buffers
-    in GPU memory) before the caller measures the memory that is left for the KV cache. Ranks that may split a KV
+    With tensor parallel, it ends with a first NCCL all-reduce (with expert rebalancing also an all_to_all and an
+    all-gather): NCCL then makes its communicator and connections (and their buffers in GPU memory) before the caller
+    measures the memory that is left for the KV cache. Ranks that may split a KV
     head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
@@ -44,7 +45,7 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     moe.EXPERT_POOL = memory.expert_pool(cfg)
     moe.EXPERT_COUNT = bool(expert_profile)
     moe.EXPERT_PROFILE = None
-    if expert_offload > 0:
+    if expert_offload > 0 or (moe.EXPERT_REBALANCE and size > 1):
         moe.EXPERT_PROFILE = (moe.load_profile(expert_profile, cfg.text) if expert_profile else None) or \
             moe.builtin_profile(cfg.text)
     family = families.of(cfg)
@@ -79,6 +80,11 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
             model.par = dataclasses.replace(model.par, kv_group=mine)
             torch.distributed.all_reduce(torch.zeros(1, device=device), group=mine)
         torch.distributed.all_reduce(torch.zeros(1, device=device))
+        if moe.EXPERT_REBALANCE:
+            warm = torch.zeros(size, 8, dtype=torch.float16, device=device)
+            torch.distributed.all_to_all_single(torch.empty_like(warm), warm)
+            counts = torch.zeros(size, 8, dtype=torch.int32, device=device)
+            torch.distributed.all_gather_into_tensor(counts, counts[0].contiguous())
     return cfg, model
 
 

@@ -2012,10 +2012,12 @@ def gguf_moe(x: torch.Tensor, row_div: int, weight: torch.Tensor, kind: str, k: 
     return out
 
 
-def moe_plan_large(ids: torch.Tensor, e0: int, e1: int, per: int) -> tuple:
+def moe_plan_large(ids: torch.Tensor, e0: int, e1: int, per: int, skip: torch.Tensor | None = None) -> tuple:
     """moe_plan for any number of pairs, with PyTorch on the GPU (no host synchronization): the local pairs in
     order of (local expert, pair), slots of at most per pairs, and rows int32 [pairs] (each local pair's position in
-    the order, -1 for other pairs). Returns (plan, rows, local pairs upper bound = pairs)."""
+    the order, -1 for other pairs). skip: int64 [e1 - e0] multiples of per; the first skip[e] pairs of local expert e
+    keep their rows, but their slots get no pairs (expert rebalancing: another GPU computes them). Returns (plan,
+    rows, local pairs = the GPU count of the local pairs)."""
     pairs = ids.numel()
     dev = ids.device
     experts = e1 - e0
@@ -2033,6 +2035,8 @@ def moe_plan_large(ids: torch.Tensor, e0: int, e1: int, per: int) -> tuple:
     j = s - (slot_end[e] - per_e[e])
     start = off[e] + j * per
     count = torch.clamp(counts[e] - j * per, 0, per)
+    if skip is not None and experts:
+        count = torch.where(j * per < skip[e], torch.zeros_like(count), count)
     num = slot_end[-1:].int() if experts else torch.zeros(1, dtype=torch.int32, device=dev)
     rows = torch.full((pairs,), -1, dtype=torch.int32, device=dev)
     rows[order.long()] = torch.arange(pairs, dtype=torch.int32, device=dev)
