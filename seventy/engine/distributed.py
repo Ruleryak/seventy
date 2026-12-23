@@ -297,7 +297,7 @@ def share_cpus(size: int) -> None:
     """Give each of the size engine processes an equal share of the usable CPUs for PyTorch's CPU threads (unless
     OMP_NUM_THREADS is set). PyTorch's default counts the cores of the machine and ignores a CPU quota; the
     tensor-parallel processes then run many more threads than CPUs, and on a busy host each multithreaded CPU
-    operation (weight conversions at load time) waits for its slowest thread. On a rented 4-GPU machine with 80
+    operation (weight conversions at load time) waits for its slowest thread. On one 4-GPU machine with 80
     cores, a quota of 38 CPUs and other load, small CPU operations took minutes."""
     if "OMP_NUM_THREADS" not in os.environ:
         torch.set_num_threads(max(1, usable_cpus() // size))

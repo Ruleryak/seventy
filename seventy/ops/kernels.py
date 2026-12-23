@@ -550,8 +550,8 @@ def full_vocab_pick(every: torch.Tensor, rank: int, n: torch.Tensor, corr: torch
 def full_vocab_finish(n_io: torch.Tensor, new_io: torch.Tensor, picks: torch.Tensor, owner: torch.Tensor,
                       n_full: torch.Tensor, drafts: torch.Tensor, stop: torch.Tensor, limit: torch.Tensor,
                       wide_temp: torch.Tensor) -> None:
-    """For the sequences with wide_temp > 0: new_io [B, k + 1] = the drafts up to n_full, then the owner's token of
-    picks int64 [size, B]; n_io [B] = n_full cut at stop tokens and at limit (cut_at_stops). In place."""
+    """For the sequences with wide_temp > 0: new_io [B, k + 1] = the drafts up to n_full, then the token of the rank in
+    owner from picks int64 [size, B]; n_io [B] = n_full cut at stop tokens and at limit (cut_at_stops). In place."""
     b, k = drafts.shape
     code = lib().seventy_full_vocab_finish(n_io.data_ptr(), new_io.data_ptr(), picks.data_ptr(), owner.data_ptr(),
                                            n_full.data_ptr(), drafts.data_ptr(), drafts.stride(0), stop.data_ptr(),

@@ -2,7 +2,7 @@
 
 On some machines, copies to a GPU from pageable host memory are slow (1 to 2 GB/s instead of 6 to 10 GB/s), and
 far slower when several processes copy at the same time, as the tensor-parallel processes do when they load the
-model: on one rented 4-GPU machine they fell to 0.03 GB/s and the load took 26 minutes. Copies from pinned memory
+model: on one 4-GPU machine they fell to 0.03 GB/s and the load took 26 minutes. Copies from pinned memory
 stayed at 3 GB/s or more there.
 
 to_device copies a tensor in chunks through two pinned buffers: while the GPU reads one buffer, the CPU fills the

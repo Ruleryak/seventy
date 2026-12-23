@@ -580,8 +580,8 @@ SEVENTY_API int seventy_nucleus_select(int64_t *prefix, float *above, float *flo
  * full_vocab_accept: from the stats summed over the ranks, n_out int64 [rows], totals FP32 [rows, 2] (this rank's
  * residual and plain sums), corr FP32 and corr_col int64 [rows, c]. full_vocab_pick: from every FP32 [size, rows, 2]
  * (the totals of every rank), pick int64 [rows] (this rank's token) and owner int64 [rows]. full_vocab_finish: for rows
- * with wide_temp > 0, writes the drafts, the owner's token (picks int64 [size, rows]) and the cut count over n_io int64
- * [rows] and new_io int64 [rows, k + 1]. c <= 64; chunks <= 4096; size <= 8.
+ * with wide_temp > 0, writes the drafts, the token of the rank in owner (picks int64 [size, rows]) and the cut count
+ * over n_io int64 [rows] and new_io int64 [rows, k + 1]. c <= 64; chunks <= 4096; size <= 8.
  */
 SEVENTY_API int seventy_vocab_row_stats(float *stats, const float *sums, int chunks, const float *x, int64_t ld,
                                         int rows, int n, int64_t lo, const int64_t *probe, const float *top,

@@ -402,7 +402,7 @@ tokens per second than plain decode steps, so the engine takes plain steps there
 ([plain steps](ADVANCED.md#plain-steps)) and runs at about the speed of no drafter.
 
 Tokens per second of all streams (engine step times, 4 chat prompts, temperature 1, 384 tokens per request, 250 W).
-The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V100-SXM2 32 GB, NVLink, 250 W):
+The rows of 2, 3 and 4 GPUs come from another 4-GPU machine with the same GPUs (4 x V100-SXM2 32 GB, NVLink, 250 W):
 
 | GPUs | Drafter | 1 stream | 4 streams | 8 streams |
 |---|---|---:|---:|---:|
