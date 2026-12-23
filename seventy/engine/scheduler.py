@@ -619,8 +619,8 @@ class PrefixCache(_IndexedList):
         the tokens (the first slices tokens for every shorter entry, the second the match for every longer entry
         that is not diverged or a branch entry), else it takes the indexes."""
         n, entries = len(tokens), self._all()
-        limit = INDEX_FACTOR * max(n, 1)
-        if len(entries) > INDEX_FACTOR and sum(len(e.tokens) for e in entries if len(e.tokens) < n) > limit:
+        many = len(entries) > INDEX_FACTOR
+        if many and sum(len(e.tokens) for e in entries if len(e.tokens) < n) > INDEX_FACTOR * max(n, 1):
             self._catch_up()
             best = None
             for index, path, _ in self._walks(tokens):
@@ -637,8 +637,8 @@ class PrefixCache(_IndexedList):
             return None
         best.used = next(self.clock)
         m = len(best.tokens)
-        if len(entries) > INDEX_FACTOR and m * sum(
-                1 for e in entries if len(e.tokens) > m and not e.diverged and not e.branch) > limit:
+        if many and m * sum(
+                1 for e in entries if len(e.tokens) > m and not e.diverged and not e.branch) > INDEX_FACTOR * max(n, 1):
             self._catch_up()
             for index, path, _ in self._walks(tokens):
                 for e in index.extending(best.tokens, path):
@@ -685,7 +685,14 @@ class PrefixCache(_IndexedList):
             self.slots.give(slot)
             return
         n = len(tokens)
-        same = self.find(tokens)
+        if self._index is None:
+            same = None
+            for e in self._entries:
+                if len(e.tokens) == n and e.tokens == tokens:
+                    same = e
+                    break
+        else:
+            same = self.index.first_exact(tokens)
         if same is not None:
             same.used = next(self.clock)
             same.snapshot = same.snapshot and snapshot
