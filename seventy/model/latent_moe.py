@@ -589,9 +589,9 @@ class LatentMoE(moe.MoE):
         n = self.e1 - self.e0
         hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
         if hosted:
-            pool = 0 if self.cpu_mode else max(0, min(moe.EXPERT_POOL, n - hosted - 1))
+            pool = 0 if self.cpu_mode else moe.gpu_path_slots(n, hosted)
             prefer = self._preference(self.prefix)
-            resident = prefer[: n - hosted - pool]
+            resident = prefer[: max(0, n - hosted - pool)]
             for stack in (self.gate_up, self.down):
                 stack.to_gemm(resident, pool, scale_group=SCALE_GROUP)
             if pool or moe.EXPERT_COUNT:

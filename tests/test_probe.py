@@ -1,4 +1,5 @@
 import gc
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -72,6 +73,26 @@ def test_probe_banks_hold_the_largest_layer_of_each_host_array():
     assert per_layer - plain == 2 * (((17 << 19) + 64) * 2 // 4)
     arrays, _ = memory.probe_weights({**probe_dict, "bank_arrays": {"0": nvfp4, "1": q8}}, 0.5, pool=0)
     assert arrays - plain == 2 * int(((17 << 20) + (1 << 20) + 16 * 8) * 2 / 8)
+
+
+def test_gpu_path_layers_beside_cpu_layers_keep_their_slots_on_the_gpu():
+    """--expert-compute cpu at share 1: a layer that stays on the GPU path keeps expert_pool slots
+    (memory.gpu_path_slots) in GPU memory of its own, and host memory keeps each of its experts once; the CPU layers
+    keep no slots. probe_weights (the plan with a probe) and offload_terms (the engine's memory check and the plan
+    without one) count the same slot bytes."""
+    probe_dict = {"tp": 1, "vision": 0, "base": 0, "mtp": 0, "layer": {"x": 64 << 20}, "experts": {"x": 64 << 20},
+                  "experts_per_rank": 64, "count": {"x": 2}, "kinds": ["x", "x"]}
+    per = 1 << 20
+    gpu, host = memory.probe_weights(probe_dict, 1.0, banks=False, pool=16, cpu_layers=frozenset({0}))
+    assert (gpu, host) == (16 * per, 128 * per)
+    gpu_only, host_only = memory.probe_weights(probe_dict, 1.0, banks=False, pool=16)
+    assert (gpu_only, host_only) == (0, 128 * per)
+    cfg = SimpleNamespace(text=SimpleNamespace(num_experts=64, is_moe=True))
+    total, routed = 128 * per, 128 * per
+    keep, held = memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16, on_cpu=64 * per)
+    assert (keep, held) == (16 * per, 128 * per)
+    assert memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16) == (0, 128 * per)
+    assert memory.extra_pool_slots(64, 1.0, 3, 16) == 0 and memory.extra_pool_slots(64, 1.0, 3, 16, True) == 32
 
 
 @pytest.mark.gpu

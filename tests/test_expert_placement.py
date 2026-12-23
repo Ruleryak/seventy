@@ -111,6 +111,35 @@ def test_gguf_experts_carry_their_gguf_types(host, monkeypatch):
         "seventy: expert placement: gpu 0 Q4_K+Q6_K | host 1 Q4_K+Q6_K 7/8 slots 3 | host 2 Q4_K+Q6_K 8/8 slots 0")
 
 
+def test_gpu_path_layers_keep_their_slots_beside_cpu_layers(host, monkeypatch):
+    """With --expert-compute cpu, a layer whose types the CPU does not compute (Q4_0 blocks of the int8 kernels)
+    stays on the GPU path with EXPERT_POOL slots at any share, also with all its experts in host memory (docs/MOE.md);
+    without it, the slots come from the GPU share (none at share 1). The loader's banks and host arrays follow
+    memory.gpu_path_slots and gpu_path_growth, the rule of the panel's plan and the engine's memory check."""
+    from seventy import memory
+    from seventy.ops import cpu_experts
+
+    def blocks():
+        return {"gate": (torch.zeros(8, 32, 144, dtype=torch.uint8), "Q4_0", 256),
+                "up": (torch.zeros(8, 32, 144, dtype=torch.uint8), "Q4_0", 256),
+                "down": (torch.zeros(8, 32, 144, dtype=torch.uint8), "Q4_0", 256)}
+
+    monkeypatch.setattr(moe, "EXPERT_POOL", 4)
+    got = {}
+    for compute in ("gpu", "cpu"):
+        monkeypatch.setattr(cpu_experts, "COMPUTE", compute)
+        for hosted in (2, 6, 8):
+            m = _moe(gguf=blocks())
+            m._offload_gguf(hosted)
+            p = placement.layer_place(0, m)
+            beside = compute == "cpu"
+            slots = memory.gpu_path_slots(8, hosted, 4, beside)
+            assert (p.hosted, p.slots) == (min(8, hosted + slots), slots), (compute, hosted)
+            assert m.gguf["gate"][0].shape[0] == 8 - hosted + memory.gpu_path_growth(8, hosted, 4, beside)
+            got[compute, hosted] = p.slots
+    assert got == {("gpu", 2): 4, ("gpu", 6): 1, ("gpu", 8): 0, ("cpu", 2): 4, ("cpu", 6): 4, ("cpu", 8): 4}
+
+
 def test_inkling_layers_that_run_three_times_get_slots_for_each_pass(host, monkeypatch):
     """Inkling2MoE._to_gemm with GGUF gate_up and down blocks (Q4_K tiles, Q5_0 as stored): the loop layers' slots
     for each pass, at most half of the experts in host memory more."""
@@ -196,12 +225,15 @@ def test_say_prints_one_line_for_moe_models_only(capsys):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("kinds,offload,compute,where", [
-    (("IQ3_S", "Q4_K"), 1.0, "cpu", "host"), (("IQ3_S", "IQ3_S"), 1.0, "cpu", "cpu"),
-    (("IQ3_S", "Q4_K"), 0.5, "cpu", "host"), (("IQ3_S", "IQ3_S"), 0.5, "gpu", "host"),
+    (("IQ3_S", "Q4_K"), 1.0, "cpu", "cpu"), (("IQ3_S", "IQ3_S"), 1.0, "cpu", "cpu"),
+    (("F16", "F16"), 1.0, "cpu", "host"), (("F16", "F16"), 0.5, "cpu", "host"),
+    (("IQ3_S", "Q4_K"), 0.5, "cpu", "cpu"), (("IQ3_S", "IQ3_S"), 0.5, "gpu", "host"),
     (("IQ3_S", "Q6_K"), 0.0, "gpu", "gpu")])
 def test_nano_layers_on_the_gpu(kinds, offload, compute, where, monkeypatch):
-    """Real Nano GGUF layers (latent_moe.LatentMoE on the GPU): tiled types stay on the GPU path with --expert-compute
-    cpu, CPU types go to the CPU, and the GPU slots are those of the layer's expert cache."""
+    """Real Nano GGUF layers (latent_moe.LatentMoE on the GPU): CPU types (memory.CPU_EXPERT_TYPES) go to the CPU
+    with --expert-compute cpu, float experts stay on the GPU path with their slots (memory.gpu_path_slots: at any
+    share beside the CPU layers), and the GPU slots are those of the layer's expert cache."""
+    from seventy import memory
     from seventy.model import latent_moe as lm
     from seventy.ops import cpu_experts
     from seventy.parallel import Parallel
@@ -215,6 +247,7 @@ def test_nano_layers_on_the_gpu(kinds, offload, compute, where, monkeypatch):
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=offload)
     place = placement.layer_place(0, layer)
     share = int(round(SPEC.experts * offload))
-    slots = max(0, min(moe.EXPERT_POOL, SPEC.experts - share - 1)) if where == "host" else 0
-    assert place == placement.LayerPlace(0, where, tuple(sorted(set(kinds))), SPEC.experts, share + slots, slots)
+    slots = memory.gpu_path_slots(SPEC.experts, share, moe.EXPERT_POOL, compute == "cpu") if where == "host" else 0
+    hosted = min(SPEC.experts, share + slots)
+    assert place == placement.LayerPlace(0, where, tuple(sorted(set(kinds))), SPEC.experts, hosted, slots)
     assert (layer.cpu is not None) == (where == "cpu")

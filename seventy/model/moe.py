@@ -177,6 +177,15 @@ def save_profile(path, cfg: TextConfig, mlps: list) -> None:
         os.replace(tmp, p)
 
 
+def gpu_path_slots(experts: int, hosted: int) -> int:
+    """The EXPERT_POOL slots of a layer on the GPU path with `hosted` of its `experts` in host memory
+    (memory.gpu_path_slots, the rule of the panel's plan): from its GPU share, or with --expert-compute cpu at any
+    share (the layers whose types the CPU does not compute)."""
+    from ..ops import cpu_experts
+
+    return memory.gpu_path_slots(experts, hosted, EXPERT_POOL, cpu_experts.enabled())
+
+
 class ExpertStack:
     """The rank's experts of one projection, stacked: NVFP4 (packed, scales, alpha), dense (weight), or MXFP8 (mx:
     E4M3 values uint8 [E, n, k] and power-of-two exponents uint8 [E, n, k / 32], dequantized one expert at a time)."""
@@ -908,9 +917,9 @@ class MoE:
             hosted = int(round(n * offload))
             if hosted:
                 cpu = self._cpu_nvfp4()
-                pool = 0 if cpu else max(0, min(EXPERT_POOL, n - hosted - 1))
+                pool = 0 if cpu else gpu_path_slots(n, hosted)
                 prefer = self._preference(p)
-                resident = prefer[: n - hosted - pool]
+                resident = prefer[: max(0, n - hosted - pool)]
                 for stack in (self.gate_up, self.down):
                     stack.to_gemm(resident, pool)
                 if cpu:
@@ -1006,9 +1015,9 @@ class MoE:
         hosted = int(round(n * offload))
         if not (hosted and self.device.type == "cuda" and self.dtype == torch.float16):
             return None
-        pool = max(0, min(EXPERT_POOL, n - hosted - 1))
+        pool = gpu_path_slots(n, hosted)
         prefer = self._preference(self.prefix)
-        return prefer[: n - hosted - pool], pool, prefer
+        return prefer[: max(0, n - hosted - pool)], pool, prefer
 
     def _offload_cache(self, resident: list[int], pool: int, prefer: list[int]) -> None:
         """The ExpertCache of offloaded stacks (pool slots, warm with the preferred host experts; or counting only)."""
@@ -1136,13 +1145,14 @@ class MoE:
         projection with EXPERT_POOL slots after them; the others go to pinned host memory, and each projection gets a
         pointer table (gguf_ptrs) to every expert's weights. Two stand-in stacks (pairs of projections of self.gguf;
         "pad" is a 16-byte placeholder), by default (gate, up) and (down, pad), present the banks as ExpertStack does,
-        so that ExpertCache (decode) and PrefillStage (prefill) handle them as NVFP4 experts."""
+        so that ExpertCache (decode) and PrefillStage (prefill) handle them as NVFP4 experts. The slots:
+        gpu_path_slots."""
         from types import SimpleNamespace
 
         local = self.e1 - self.e0
-        pool = max(0, min(EXPERT_POOL, local - hosted - 1))
+        pool = gpu_path_slots(local, hosted)
         prefer = self._preference(self.prefix)
-        resident = sorted(prefer[: local - hosted - pool])
+        resident = sorted(prefer[: max(0, local - hosted - pool)])
         keep = set(resident)
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
@@ -2140,9 +2150,9 @@ class Inkling2MoE:
             self._host_gguf_cpu(hosted)
             return
         cpu = self._cpu_nvfp4()
-        pool = 0 if cpu else max(0, min(EXPERT_POOL, local - hosted - 1))
+        pool = 0 if cpu else gpu_path_slots(local, hosted)
         prefer = MoE._preference(self, self.prefix)
-        resident = sorted(prefer[: local - hosted - pool])
+        resident = sorted(prefer[: max(0, local - hosted - pool)])
         pool += min(pool * (self.visits - 1), hosted // 2)
         stacks = []
         for which, stack in (("gate_up", self.gate_up), ("down", self.down)):

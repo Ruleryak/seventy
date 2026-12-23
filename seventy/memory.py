@@ -1208,11 +1208,29 @@ def cpu_expert_pool(gpu_share: int) -> int:
     return max(0, min(int(CPU_EXPERT_POOL), gpu_share))
 
 
+def gpu_path_slots(experts: int, hosted: int, pool: int, beside_cpu: bool = False) -> int:
+    """The GPU slots of the expert cache of a MoE layer on the GPU path (moe.MoE) with `hosted` of its `experts` (on
+    one GPU) in host memory and the model's expert_pool slots `pool`: taken from the experts that stay on the GPU, at
+    least one of them resident. beside_cpu: a layer that stays on the GPU path with --expert-compute cpu (its types are
+    not CPU_EXPERT_TYPES) keeps `pool` slots at any share, also with all its experts in host memory: the slots that its
+    GPU share does not hold take GPU memory of their own (gpu_path_growth). No slots without experts in host memory."""
+    if not hosted:
+        return 0
+    return max(0, min(pool, experts - 1 if beside_cpu else experts - hosted - 1))
+
+
+def gpu_path_growth(experts: int, hosted: int, pool: int, beside_cpu: bool = False) -> int:
+    """The experts' worth of GPU memory beyond the GPU share (experts - hosted) of a layer on the GPU path: the slots
+    of gpu_path_slots that the share does not hold (only beside_cpu)."""
+    return max(0, gpu_path_slots(experts, hosted, pool, beside_cpu) - (experts - hosted))
+
+
 def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | None = None,
-                      cpu: bool = False) -> float:
+                      cpu: bool = False, beside_cpu: bool = False) -> float:
     """The share of a MoE model's routed experts in host memory with --expert-offload offload: the offloaded ones
-    and those that take turns in the GPU slots of the expert cache (pool slots, default expert_pool), or with
-    --expert-compute cpu (cpu) those of the GPU expert pool (cpu_expert_pool)."""
+    and those that take turns in the GPU slots of the expert cache (pool slots, default expert_pool; beside_cpu: of a
+    layer on the GPU path with --expert-compute cpu, gpu_path_slots), or with --expert-compute cpu (cpu) those of the
+    GPU expert pool (cpu_expert_pool)."""
     t = cfg.text
     per_gpu = max(1, t.num_experts // tp) if t.is_moe else 1
     hosted = round(per_gpu * offload)
@@ -1220,8 +1238,8 @@ def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | Non
         return 0.0
     if cpu:
         return (hosted + cpu_expert_pool(per_gpu - hosted)) / per_gpu
-    pool = max(0, min(expert_pool(cfg) if pool is None else pool, per_gpu - hosted - 1))
-    return (hosted + pool) / per_gpu
+    pool = gpu_path_slots(per_gpu, hosted, expert_pool(cfg) if pool is None else pool, beside_cpu)
+    return min(per_gpu, hosted + pool) / per_gpu
 
 
 def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
@@ -1510,8 +1528,8 @@ def offload_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, p
     on_pool = routed_expert_bytes(path, kept, pool_layers & cpu_layers) if pool_layers else 0
     padding = sum(_bank_arrays(path, cfg, padding=True).values())
     banks = prefill_bank_bytes(path, cfg, tp, offload, pool, cpu_layers) if family.prefill_banks else 0
-    return offload_terms(cfg, tp, offload, total, routed, padding, banks, loop_pool_bytes(path, cfg, tp, offload),
-                         pool, on_cpu, on_pool)
+    return offload_terms(cfg, tp, offload, total, routed, padding, banks,
+                         loop_pool_bytes(path, cfg, tp, offload, cpu_layers), pool, on_cpu, on_pool)
 
 
 def offload_terms(cfg: ModelConfig, tp: int, offload: float, total: int, routed: int, padding: int, banks: int,
@@ -1521,14 +1539,20 @@ def offload_terms(cfg: ModelConfig, tp: int, offload: float, total: int, routed:
     (prefill_bank_bytes, 0 for a family without prefill banks), loop_pool (loop_pool_bytes), on_cpu (the routed
     bytes of the layers whose experts the CPU computes) and on_pool (those of them with a GPU expert pool, whose
     host memory holds the experts of the pool too: cpu_expert_pool). The GPUs keep total less round(experts per GPU
-    x offload) of the experts of each GPU; host memory keeps the share of expert_host_share. The rule of
+    x offload) of the experts of each GPU, and with CPU layers (on_cpu) the slots of the other layers that their GPU
+    share does not hold (gpu_path_growth); host memory keeps the share of expert_host_share. The rule of
     offload_split and of the catalog rows (models.fit_tokens, with the catalog facts)."""
     grown = routed + padding
-    host = int((grown - on_cpu) * expert_host_share(cfg, tp, offload, pool)
+    beside = on_cpu > 0
+    host = int((grown - on_cpu) * expert_host_share(cfg, tp, offload, pool, beside_cpu=beside)
                + (on_cpu - on_pool) * expert_host_share(cfg, tp, offload, 0)
                + on_pool * expert_host_share(cfg, tp, offload, cpu=True))
     per_gpu = max(1, cfg.text.num_experts // tp)
-    moved = int(grown * round(per_gpu * offload) / per_gpu)
+    hosted = round(per_gpu * offload)
+    moved = int(grown * hosted / per_gpu)
+    growth = gpu_path_growth(per_gpu, hosted, expert_pool(cfg) if pool is None else pool, beside)
+    if growth:
+        moved -= int((grown - on_cpu) * growth / per_gpu)
     return total - moved + banks + loop_pool, host
 
 
@@ -1641,9 +1665,11 @@ def prefill_bank_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: flo
     """Bytes on the GPUs of all ranks together of the two banks of moe.PrefillStage with --expert-offload offload:
     each bank has an array for each host array of a layer, as large as the largest of that array over the layers
     whose experts move (_bank_arrays), each layer with its share of experts in host memory (expert_host_share with
-    pool slots; none in cpu_layers, the layers whose experts the CPU computes). Each of those layers also has four
-    pointer tables per bank (8 bytes per expert of the rank). The allocator gives each array blocks of 512 bytes."""
-    shares = {False: expert_host_share(cfg, tp, offload, pool), True: expert_host_share(cfg, tp, offload, 0)}
+    pool slots, gpu_path_slots beside cpu_layers; none in cpu_layers, the layers whose experts the CPU computes).
+    Each of those layers also has four pointer tables per bank (8 bytes per expert of the rank). The allocator gives
+    each array blocks of 512 bytes."""
+    shares = {False: expert_host_share(cfg, tp, offload, pool, beside_cpu=bool(cpu_layers)),
+              True: expert_host_share(cfg, tp, offload, 0)}
     largest: dict[str, float] = {}
     layers = set()
     for (layer, array), nbytes in _bank_arrays(path, cfg).items():
@@ -1683,15 +1709,16 @@ def catalog_bank_bytes(arrays: dict[str, int], cfg: ModelConfig, tp: int, offloa
     return _banks_of({a: b * share for a, b in arrays.items()}, cfg.text.num_layers, cfg, tp)
 
 
-def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int) -> int:
+def extra_pool_slots(experts_per_gpu: int, offload: float, visits: int, pool: int, beside_cpu: bool = False) -> int:
     """GPU slots beyond expert_pool of a MoE layer that runs `visits` times per token, on one GPU with
     experts_per_gpu experts (moe.Inkling2MoE: expert_pool slots for each run, at most half of the offloaded experts,
     so that the layer keeps at least half of the GPU memory that its offload frees). pool: the model's expert_pool
-    slots (no default: a default would differ from the engine's number for some families)."""
+    slots (no default: a default would differ from the engine's number for some families); beside_cpu: a layer on
+    the GPU path with --expert-compute cpu (gpu_path_slots)."""
     hosted = round(experts_per_gpu * offload)
     if hosted == 0 or visits < 2:
         return 0
-    pool = max(0, min(pool, experts_per_gpu - hosted - 1))
+    pool = gpu_path_slots(experts_per_gpu, hosted, pool, beside_cpu)
     return min(pool * (visits - 1), hosted // 2)
 
 
@@ -1708,10 +1735,12 @@ def loop_pool_share(cfg: ModelConfig, tp: int, offload: float) -> float:
     return slots * tp / (cfg.text.num_experts * max(1, cfg.text.num_layers))
 
 
-def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float) -> int:
+def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float,
+                    cpu_layers: frozenset[int] = frozenset()) -> int:
     """Bytes on the GPUs of all ranks together of the extra expert slots (extra_pool_slots) of the MoE layers that run
     more than once per token (Family.expert_visits), from the size of their routed experts in the checkpoint. Layers
-    whose experts stay on the GPUs (Family.gpu_expert_layers) have no slots."""
+    whose experts stay on the GPUs (Family.gpu_expert_layers) have no slots. cpu_layers: the layers whose experts the
+    CPU computes (--expert-compute cpu); the others then have the slots of gpu_path_slots (beside_cpu)."""
     from . import families
 
     family = families.of(cfg)
@@ -1721,9 +1750,10 @@ def loop_pool_bytes(path: str | Path, cfg: ModelConfig, tp: int, offload: float)
     kept = family.gpu_expert_layers(path)
     per_gpu = max(1, cfg.text.num_experts // tp)
     total = 0
-    for runs in sorted(set(visits.values())):
-        layers = {i for i, v in visits.items() if v == runs and i not in kept}
-        slots = extra_pool_slots(per_gpu, offload, runs, expert_pool(cfg))
+    beside = {i: bool(cpu_layers) and i not in cpu_layers for i in visits}
+    for runs, gpu_path in sorted({(v, beside[i]) for i, v in visits.items()}):
+        layers = {i for i, v in visits.items() if v == runs and beside[i] == gpu_path and i not in kept}
+        slots = extra_pool_slots(per_gpu, offload, runs, expert_pool(cfg), gpu_path)
         if not slots:
             continue
 
@@ -1758,12 +1788,16 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
     its kind. banks: the family keeps the prefill banks (families.Family.prefill_banks). visits: the layers that run
     more than once per token and their runs (Family.expert_visits), with their extra expert slots on the GPU
     (extra_pool_slots). pool: the model's expert_pool slots (memory.expert_pool(cfg); no default). cpu_layers: the
-    layers whose experts the CPU computes (--expert-compute cpu, cpu_expert_layers), without slots; pool_layers: those
-    of them with a GPU expert pool (CpuExpertLayers.pool), with its slots (cpu_expert_pool) in host memory too."""
+    layers whose experts the CPU computes (--expert-compute cpu, cpu_expert_layers), without slots, beside which the
+    other layers have the slots of gpu_path_slots (beside_cpu: also those beyond their GPU share, on the GPU);
+    pool_layers: those of them with a GPU expert pool (CpuExpertLayers.pool), with its slots (cpu_expert_pool) in host
+    memory too."""
     n = probe.get("experts_per_rank") or 0
     hosted = round(n * offload) if n else 0
     pool_slots = pool
-    pool = max(0, min(pool_slots, n - hosted - 1)) if hosted else 0
+    beside = bool(cpu_layers)
+    pool = gpu_path_slots(n, hosted, pool_slots, beside)
+    growth = gpu_path_growth(n, hosted, pool_slots, beside)
     cpu_pool = cpu_expert_pool(n - hosted) if hosted else 0
     drafter = (probe.get("mtp_q2_0") or probe["mtp"]) if mtp_experts == "q2_0" else probe["mtp"]
     gpu = probe["base"] + (probe["vision"] if vision else 0) + (drafter if mtp else 0)
@@ -1774,15 +1808,18 @@ def probe_weights(probe: dict, offload: float = 0.0, vision: bool = True, mtp: b
         e = probe["expert_scale"][i] if "expert_scale" in probe else 1.0
         o = probe["other_scale"][i] if "other_scale" in probe else 1.0
         per = (stack - alpha) * e / n if n else 0.0
-        extra = extra_pool_slots(n, offload, (visits or {}).get(i, 1), pool_slots) if n else 0
-        gpu += int((probe["layer"][kind] - stack) * o + stack * e - per * (hosted - extra))
+        on_path = i not in cpu_layers
+        extra = extra_pool_slots(n, offload, (visits or {}).get(i, 1), pool_slots, beside and on_path) if n else 0
+        gpu += int((probe["layer"][kind] - stack) * o + stack * e
+                   - per * (hosted - extra - (growth if on_path else 0)))
         slots = cpu_pool if i in pool_layers else 0 if i in cpu_layers else pool
-        host += int(per * (hosted + slots))
-        bank = max(bank, int(per * (hosted + slots)))
+        host += int(per * min(n, hosted + slots))
+        bank = max(bank, int(per * min(n, hosted + slots)))
     if probe.get("bank_arrays") and hosted:
         largest: dict[str, float] = {}
         for layer, arrays in probe["bank_arrays"].items():
-            off = hosted + (cpu_pool if int(layer) in pool_layers else 0 if int(layer) in cpu_layers else pool)
+            off = min(n, hosted + (cpu_pool if int(layer) in pool_layers else 0 if int(layer) in cpu_layers
+                                   else pool))
             for array, nbytes in arrays.items():
                 largest[array] = max(largest.get(array, 0.0), nbytes * off / (n * probe["tp"]))
         bank = max(bank, int(sum(largest.values())))
