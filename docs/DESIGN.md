@@ -486,7 +486,12 @@ The planner and the engine use one memory model. Per GPU:
   sends the partner's 6 heads and merges the halves. A QSA selection puts the positions of each parity at entries of
   the same parity, so each GPU reads only its own entries. The pooled indexer keys stay on every GPU.
 - MTP (`seventy/model/mtp.py`; `seventy/model/mtp_exp.py` for Flash-Next and Qwen4, on hyper-connection streams).
-  Qwen4 drafts 3 tokens per step by default: its fourth draft is accepted too seldom to pay for its verify row. The
+  Qwen4 drafts 3 tokens per step by default: with the model's sampling settings and 4 streams, a fourth draft gives
+  code 0.5 % more tokens per second and prose and other languages 5 to 11 % fewer (MTP layer of 2026-12-07, NVFP4,
+  1 and 4 GPUs). Qwen's first MTP layer (2026-12-03) is accepted far less often at the later positions: teacher-forced
+  on the same target states of a code reply, 0.92 / 0.65 / 0.26 / 0.09 per position in seventy and 0.91 / 0.63 /
+  0.28 / 0.09 in an independent FP32 reference of vLLM's MTP (new layer: 0.90 / 0.78 / 0.67 / 0.58 and 0.91 / 0.79 /
+  0.67 / 0.58). The drafter recognizes the first layer and the engine writes a notice. The
   norm of the MTP input streams is one over all streams for Qwen4 and one per stream for Flash-Next, the choice whose
   drafts are accepted more often for each model.
 - The Qwen4-Exp text model (`seventy/model/qwen4_exp.py`): hyper-connections (`csrc/hyper.cu`), the n-gram
