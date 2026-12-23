@@ -1043,6 +1043,29 @@ def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
     return out
 
 
+CSF_FIXED = ".weight_scale.nvfp4_csf_fixed"
+"""The suffix of the CSF code of a module's NVFP4 block scales (checkpoint.csf_decode); the exceptions are in
+.weight_scale.nvfp4_csf_exceptions."""
+
+
+def csf_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """Bytes that the GPUs hold beyond the files for NVFP4 block scales in the CSF code of ModelOpt checkpoints, from
+    (dtype, shape, bytes) of each tensor (name: tuple): the loader decodes them to one FP8 E4M3 byte per 16 values
+    (checkpoint.csf_decode) of the U8 weight [rows, values / 2]. Qwen3.8 Flash-Next FP4: 3,417.8 MiB more than the
+    3,782.2 MiB of code of its routed experts."""
+    out = 0
+    for name, (_, _, nbytes) in meta.items():
+        if not name.endswith(CSF_FIXED):
+            continue
+        module = name[: -len(CSF_FIXED)]
+        weight = meta.get(f"{module}.weight")
+        if weight is None or len(weight[1]) != 2:
+            continue
+        exceptions = meta.get(f"{module}.weight_scale.nvfp4_csf_exceptions")
+        out += weight[1][0] * weight[1][1] * 2 // 16 - nbytes - (exceptions[2] if exceptions else 0)
+    return out
+
+
 def expert_factor_bytes_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
     """GPU bytes of the FP32 row factors of a checkpoint's NVFP4 and MXFP4 routed experts (moe.ExpertStack.alpha: one
     per output row of each expert's projection), which the files do not hold (they keep one global scale per
@@ -1271,10 +1294,11 @@ def gguf_stack_bytes(kind: str, dims: tuple[int, ...]) -> int:
 def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> dict[tuple[int, str], int]:
     """{(layer, array): bytes} of the routed experts of the layers whose experts can move to host memory, as the host
     arrays of moe.PrefillStage hold them for all experts: an NVFP4 projection has its 4-bit values (32 of 36 bytes of
-    a GGUF NVFP4 block) and its scales, another GGUF projection its blocks as the GPU keeps them (gguf_stack_bytes)
-    and BANK_PLACEHOLDER bytes per expert. The names of a safetensors checkpoint give the arrays (experts.E. of
-    per-expert tensors summed). Not the MTP layer, not the layers of families.Family.gpu_expert_layers. padding: only
-    the bytes that the GPU layout adds to the stored GGUF blocks (gguf_stack_bytes less the stored size)."""
+    a GGUF NVFP4 block) and its scales (decoded from a CSF code: one byte per 16 values, csf_growth_of), another
+    GGUF projection its blocks as the GPU keeps them (gguf_stack_bytes) and BANK_PLACEHOLDER bytes per expert. The
+    names of a safetensors checkpoint give the arrays (experts.E. of per-expert tensors summed). Not the MTP layer,
+    not the layers of families.Family.gpu_expert_layers. padding: only the bytes that the GPU layout adds to the
+    stored GGUF blocks (gguf_stack_bytes less the stored size)."""
     from . import families
     from .config import is_gguf_folder
 
@@ -1293,18 +1317,21 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
         return gguf_bank_arrays(tensors, cfg, kept, padding)
     if padding:
         return out
+    sizes: dict[str, int] = {}
     for f in _shard_files(Path(path)):
         try:
             st = f.stat()
-            sizes = _shard_sizes(str(f), st.st_size, st.st_mtime_ns)
+            sizes.update(_shard_sizes(str(f), st.st_size, st.st_mtime_ns))
         except (OSError, ValueError):
             continue
-        for name, nbytes in sizes:
-            layer = LAYER_NUMBER.search(name)
-            if layer is None or name.startswith("mtp.") or ROUTED_EXPERT.search(name) is None:
-                continue
-            array = EXPERT_INDEX.sub(r"\1experts.", name[layer.end():])
-            add(int(layer.group(1)), array, nbytes)
+    for name, nbytes in sizes.items():
+        layer = LAYER_NUMBER.search(name)
+        if layer is None or name.startswith("mtp.") or ROUTED_EXPERT.search(name) is None or ".nvfp4_csf_" in name:
+            continue
+        array = EXPERT_INDEX.sub(r"\1experts.", name[layer.end():])
+        add(int(layer.group(1)), array, nbytes)
+        if name.endswith(".weight") and f"{name[:-len('.weight')]}{CSF_FIXED}" in sizes:
+            add(int(layer.group(1)), f"{array}_scale", nbytes // 8)
     return out
 
 
@@ -1517,10 +1544,10 @@ def gguf_float_expert_layers(path: str | Path) -> frozenset[int]:
 def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset(),
                         only: frozenset[int] | None = None) -> int:
     """Bytes of the routed experts of a MoE checkpoint (ROUTED_EXPERT) without the MTP layer's (the names that start
-    with a family's mtp_prefixes, or mtp. in GGUF folders), from the headers of its files: the part that
-    --expert-offload can keep in host memory (the MTP layer keeps all its experts on the GPUs: moe.MoE,
-    latent_moe.LatentMoE). gpu_layers: layers whose experts stay on the GPUs (families.Family.gpu_expert_layers),
-    left out. only: count these layers only."""
+    with a family's mtp_prefixes, or mtp. in GGUF folders), from the headers of its files, with their block scales
+    decoded from the CSF code (csf_growth_of): the part that --expert-offload can keep in host memory (the MTP layer
+    keeps all its experts on the GPUs: moe.MoE, latent_moe.LatentMoE). gpu_layers: layers whose experts stay on the
+    GPUs (families.Family.gpu_expert_layers), left out. only: count these layers only."""
     from . import families
 
     mtp = tuple(sorted({"mtp.", *(p for f in families.families() for p in f.mtp_prefixes)}))
@@ -1531,8 +1558,10 @@ def routed_expert_bytes(path: str | Path, gpu_layers: frozenset[int] = frozenset
             return True
         return layer is not None and int(layer.group(1)) in gpu_layers
 
-    return _tensor_bytes(path, lambda name: ROUTED_EXPERT.search(name) is not None and not name.startswith(mtp)
-                         and not kept(name))
+    def routed(name: str) -> bool:
+        return ROUTED_EXPERT.search(name) is not None and not name.startswith(mtp) and not kept(name)
+
+    return _tensor_bytes(path, routed) + csf_growth_of(_header_meta(path, routed))
 
 
 def gguf_tables_on_gpu(arch: str | None) -> bool:
@@ -1617,12 +1646,9 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
     return gpu, host
 
 
-def fp8_growth(path: str | Path, keep=None) -> int:
-    """Bytes that the GPUs hold beyond the files for the formats that the engine keeps in another size: the
-    block-scaled FP8 weights of a checkpoint (the weights with a weight_scale_inv tensor) and its stacked MXFP8 experts
-    (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their scales; the BF16 weights with
-    FP8 scales of Mistral's format, which it keeps in FP8 (qscale_growth_of, negative); and the FP32 row factors of
-    NVFP4 and MXFP4 routed experts (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
+def _header_meta(path: str | Path, keep=None) -> dict[str, tuple[str, tuple[int, ...], int]]:
+    """(dtype, shape, bytes) of each tensor of a checkpoint's safetensors files (name: tuple) whose name keep(name)
+    accepts (default all)."""
     meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for f in _shard_files(Path(path)):
         try:
@@ -1631,8 +1657,19 @@ def fp8_growth(path: str | Path, keep=None) -> int:
                          in _shard_meta(str(f), st.st_size, st.st_mtime_ns) if keep is None or keep(name)})
         except (OSError, ValueError, KeyError):
             continue
+    return meta
+
+
+def fp8_growth(path: str | Path, keep=None) -> int:
+    """Bytes that the GPUs hold beyond the files for the formats that the engine keeps in another size: the
+    block-scaled FP8 weights of a checkpoint (the weights with a weight_scale_inv tensor) and its stacked MXFP8 experts
+    (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their scales; the BF16 weights with
+    FP8 scales of Mistral's format, which it keeps in FP8 (qscale_growth_of, negative); the FP32 row factors of
+    NVFP4 and MXFP4 routed experts (expert_factor_bytes_of); and the NVFP4 block scales in the CSF code, which it
+    decodes (csf_growth_of). keep(name): the tensors to count (default all)."""
+    meta = _header_meta(path, keep)
     return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
-            + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
+            + qscale_growth_of(meta) + expert_factor_bytes_of(meta) + csf_growth_of(meta))
 
 
 def _gguf_values(path: Path) -> int:

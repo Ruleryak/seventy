@@ -104,3 +104,33 @@ def test_stacked_mxfp8_experts_count_at_two_bytes_a_value(tmp_path):
     assert memory.fp8_growth(tmp_path) == 4 * 64 * 128 - 4 * 64 * 4 + factors
     size = (tmp_path / "model.safetensors").stat().st_size
     assert memory.checkpoint_bytes(tmp_path) == size + 4 * 64 * 128 - 4 * 64 * 4 + factors
+
+
+def test_csf_coded_expert_scales_count_as_the_engine_decodes_them(tmp_path):
+    """NVFP4 experts whose block scales are in the CSF code of ModelOpt checkpoints (weight_scale.nvfp4_csf_fixed and
+    _exceptions, as Qwen3.8 Flash-Next FP4): the loader decodes them to one FP8 E4M3 byte per 16 values
+    (checkpoint.csf_decode), so memory.checkpoint_bytes, memory.routed_expert_bytes and the host arrays of the prefill
+    banks count the decoded scales, not the code. Flash-Next FP4 on 3 and 4 GPUs: 3,417.8 MiB of decoded scales beyond
+    the code of the routed experts, and the weights of the fullest GPU measured 1,351 and 894 MiB above the estimate
+    without them."""
+    from seventy import memory
+    from seventy.panel import models
+
+    g = torch.Generator().manual_seed(3)
+    scales = torch.randint(100, 116, (64, 8), generator=g, dtype=torch.int32)
+    scales[3, 5] = 140
+    fixed, exceptions = csf_encode(scales.to(torch.uint8), 4)
+    assert exceptions.numel() == 1
+    name = "model.layers.0.mlp.experts.0.down_proj"
+    tensors = {f"{name}.weight": torch.zeros(64, 64, dtype=torch.uint8),
+               f"{name}.weight_scale.nvfp4_csf_fixed": fixed, f"{name}.weight_scale.nvfp4_csf_exceptions": exceptions,
+               "model.layers.0.self_attn.q_proj.weight": torch.zeros(32, 64, dtype=torch.bfloat16)}
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    growth = 64 * 8 - fixed.numel() - exceptions.numel() * 4
+    factors = 4 * 64
+    size = (tmp_path / "model.safetensors").stat().st_size
+    assert memory.checkpoint_bytes(tmp_path) == size + growth + factors
+    assert memory.routed_expert_bytes(tmp_path) == 64 * 64 + fixed.numel() + exceptions.numel() * 4 + growth
+    cfg = models.parse_config(models.catalog_facts()["configs"]["nvidia/Qwen3.8-Flash-Next-FP4-Local"])
+    assert memory._bank_arrays(tmp_path, cfg) == {(0, "mlp.experts.down_proj.weight"): 64 * 64,
+                                                  (0, "mlp.experts.down_proj.weight_scale"): 64 * 8}
