@@ -23,7 +23,7 @@ import torch.multiprocessing as mp
 
 from .. import families, memory, upload
 from ..config import load_config, mtp_tokens_default
-from ..ops import cpu_experts
+from ..ops import cpu_experts, kernels
 from ..parallel import Parallel
 from . import distributed, penalties
 from .cache import ModelCache
@@ -377,7 +377,8 @@ class Engine:
         graph_bytes = max(0, torch.cuda.memory_reserved(self.device) - before_graphs)
         self.scheduler = Scheduler(num_blocks, config.block_size, total_slots, config.max_model_len,
                                    prefill_budget=config.prefill_budget, max_running=min(slots, total_slots),
-                                   cache_entries=entries, host_blocks=host[0], host_slots=host[1])
+                                   cache_entries=entries, host_blocks=host[0], host_slots=host[1],
+                                   single_prefill=kernels.ROW_INVARIANT)
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}

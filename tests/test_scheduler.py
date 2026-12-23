@@ -362,3 +362,25 @@ def test_agent_turns_that_diverge_inside_the_output_keep_their_prompt_snapshots(
                     else:
                         del active[c]
         assert misses == 0, (seed, misses)
+
+
+def _prefill_chunks(single: bool) -> list[list[tuple[str, int, int]]]:
+    """(request, start, count) of the prefill steps of three prompts that arrive together, budget 100."""
+    s = Scheduler(num_blocks=64, block_size=16, num_slots=4, max_model_len=4096, prefill_budget=100,
+                  single_prefill=single)
+    for name, n in (("a", 30), ("b", 150), ("c", 40)):
+        s.add(Request(name, list(range(n)), SamplingParams(max_tokens=2)))
+    steps = []
+    for _ in range(6):
+        plan = s.schedule()
+        if plan.prefill:
+            steps.append([(w.request.id, w.start, w.count) for w in plan.prefill])
+        run_step(s, plan)
+    return steps
+
+
+def test_single_prefill_takes_one_prompt_per_step_in_its_own_chunks():
+    """With single_prefill (the row-invariant mode) each prefill step holds one request, and its chunks start at
+    multiples of the budget, as when the request is alone; by default the prompts share steps and the budget."""
+    assert _prefill_chunks(False) == [[("a", 0, 30), ("b", 0, 70)], [("b", 70, 80), ("c", 0, 20)], [("c", 20, 20)]]
+    assert _prefill_chunks(True) == [[("a", 0, 30)], [("b", 0, 100)], [("b", 100, 50)], [("c", 0, 40)]]

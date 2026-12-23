@@ -438,8 +438,11 @@ class Plan:
 class Scheduler:
     def __init__(self, num_blocks: int, block_size: int, num_slots: int, max_model_len: int,
                  prefill_budget: int = 4096, max_running: int | None = None, cache_entries: int = 0,
-                 host_blocks: int = 0, host_slots: int = 0):
+                 host_blocks: int = 0, host_slots: int = 0, single_prefill: bool = False):
+        """single_prefill: a prefill step takes the prompt chunk of one request only (the row-invariant mode,
+        kernels.ROW_INVARIANT): the bits of a prompt's prefill then do not depend on the other requests."""
         self.blocks = BlockAllocator(num_blocks)
+        self.single_prefill = single_prefill
         self.slots = SlotAllocator(num_slots)
         self.block_size = block_size
         self.max_model_len = max_model_len
@@ -593,8 +596,12 @@ class Scheduler:
                     plan.decode.append(Work(r, r.computed, 1, "last"))
         budget = self.prefill_budget
         for r in [x for x in self.running if x.computed < x.length - 1]:
+            if self.single_prefill and plan.prefill:
+                break
             budget = self._plan_prefill(plan, r, budget)
         while self.waiting and budget > 0 and len(self.running) < self.max_running:
+            if self.single_prefill and plan.prefill:
+                break
             r = self.waiting[0]
             key = (r.key_tokens if r.computed == 0 and self.cache.max_entries and r.params.prompt_logprobs is None
                    else None)
