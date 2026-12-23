@@ -284,7 +284,10 @@ class Inkling2Drafter:
     def write_context(self, features: torch.Tensor, positions: torch.Tensor, slots: torch.Tensor) -> None:
         """features: [N, taps x hidden] (the target features of N processed tokens); positions and slots: [N]. Writes
         the keys and values of every drafter layer and the Markov head context of every row to the rings (no host
-        synchronization)."""
+        synchronization). The rows of a slot are consecutive positions (at most the ring's, Engine._context); of the
+        Markov head contexts, only the newest F_RING positions of each slot go to their rows: an older position
+        would share a row with a newer one in the same write, and a write with repeated rows keeps any of the values
+        (the others go to the scratch slot)."""
         if features.shape[0] == 0:
             return
         cfg = self.cfg
@@ -302,7 +305,11 @@ class Inkling2Drafter:
             k = self._rope(_rms(k.view(-1, kv, d), layer.k_norm_ctx, cfg.eps), positions)
             self.k_ring[li, slots, rows] = k.to(self.dtype)
             self.v_ring[li, slots, rows] = v.view(-1, kv, d).to(self.dtype)
-        self.f_rnn[slots, positions % F_RING] = self._mix(features, cfg.layers, self.markov_norm)
+        scratch = self.f_rnn.shape[0] - 1
+        newest = torch.full((scratch + 1,), -1, dtype=positions.dtype, device=positions.device)
+        newest.scatter_reduce_(0, slots, positions, reduce="amax")
+        dst = torch.where(positions > newest[slots] - F_RING, slots, torch.full_like(slots, scratch))
+        self.f_rnn[dst, positions % F_RING] = self._mix(features, cfg.layers, self.markov_norm)
 
     def hidden(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
         """The final normed hidden states FP32 [B, block, hidden] of the blocks [anchor, mask ...] at positions
