@@ -1,0 +1,233 @@
+"""The request fields of the chat and completion endpoints.
+
+The fields come from the OpenAI API and from the OpenAI-compatible servers of vLLM (ChatCompletionRequest,
+CompletionRequest, SamplingParams) and llama.cpp (tools/server: /completion options, which its /v1 endpoints take
+too). Each field is in one of three groups:
+
+- TAKEN: the server applies the field (seventy.api.server).
+- REFUSED: the field does not apply to this engine. A request that gives such a field with a value other than its
+  neutral value (the value that changes nothing) gets HTTP 400 with the reason. The neutral value is accepted, so a
+  client that sends every field with its default value still works.
+- unknown (in no group): the server prints the field name once and continues, as vLLM does.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+CHAT = "chat"
+COMPLETIONS = "completions"
+
+
+def _off(value) -> bool:
+    """None, false, zero, an empty string, list or object."""
+    return value is None or value is False or (not isinstance(value, bool) and value in (0, "", [], {}))
+
+
+def _at_most(limit: float) -> Callable[[object], bool]:
+    def neutral(value) -> bool:
+        return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and value <= limit)
+
+    return neutral
+
+
+def _one_of(*values) -> Callable[[object], bool]:
+    """None or one of values (true and false match only themselves, not 1 and 0)."""
+    def neutral(value) -> bool:
+        if value is None:
+            return True
+        for v in values:
+            if value is v if isinstance(v, bool) or isinstance(value, bool) else value == v:
+                return True
+        return False
+
+    return neutral
+
+
+def _any(value) -> bool:
+    """Every value: a setting of a sampler that changes nothing while the sampler is off."""
+    return True
+
+
+TAKEN_BOTH = {
+    "model", "stream", "stream_options", "max_tokens", "n", "temperature", "top_p", "top_k", "min_p",
+    "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stop_token_ids", "ignore_eos",
+    "min_tokens", "logit_bias", "logprobs", "prompt_logprobs", "penalty_window", "thinking_budget", "user",
+}
+"""Fields that both endpoints apply. user: an end-user id for the client's own records, which the OpenAI API and
+vLLM take without effect on the reply."""
+TAKEN_CHAT = {
+    "messages", "max_completion_tokens", "top_logprobs", "tools", "tool_choice", "parallel_tool_calls",
+    "response_format", "reasoning_effort", "chat_template_kwargs",
+}
+TAKEN_COMPLETIONS = {"prompt", "echo"}
+
+REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
+    # vLLM, both endpoints
+    "use_beam_search": (_off, "seventy has no beam search"),
+    "length_penalty": (_one_of(1, 1.0), "length_penalty applies to beam search, which seventy does not have"),
+    "watermarking": (_off, "seventy has no watermark"),
+    "kv_transfer_params": (_off, "seventy has no disaggregated serving (KV transfer between servers)"),
+    "ec_transfer_params": (_off, "seventy has no disaggregated serving (encoder cache transfer between servers)"),
+    "vllm_xargs": (_off, "seventy has no vLLM extensions"),
+    "return_weight_versions": (_off, "seventy does not change the weights while it serves"),
+    "routed_experts_prompt_start": (_off, "seventy does not return the routed experts"),
+    "return_token_offsets": (_off, "return_token_offsets applies to vLLM's render endpoints only"),
+    "mm_payload": (_one_of("tensors"), "mm_payload applies to vLLM's render endpoints only"),
+    "return_mm_kwargs": (_one_of(True), "return_mm_kwargs applies to vLLM's render endpoints only"),
+    "media_io_kwargs": (_off, "seventy reads images and videos with the server's settings (--max-image-pixels)"),
+    "mm_processor_kwargs": (_off, "seventy prepares images and videos with the server's settings "
+                                  "(--max-image-pixels)"),
+    "chat_template": (_off, "seventy uses the model's own chat template (a template from a request is not run)"),
+    "priority": (_off, "seventy serves requests in the order they arrive (no priority scheduling)"),
+    "prompt_embeds": (_off, "seventy takes prompts as text or token ids, not as embeddings"),
+    "suffix": (_off, "seventy has no fill-in-the-middle completion"),
+    "best_of": (_one_of(1), "seventy has no best_of (vLLM and llama.cpp refuse it too)"),
+    "structured_outputs": (_off, "constrained decoding takes response_format and tool_choice"),
+    # llama.cpp
+    "n_keep": (_one_of(0, -1), "seventy never shifts the context (llama.cpp's --context-shift); a prompt longer "
+                               "than the context is refused"),
+    "n_discard": (_off, "seventy never shifts the context (llama.cpp's --context-shift)"),
+    "n_cache_reuse": (_off, "the prefix cache of seventy reuses whole prefixes only (no KV shifting)"),
+    "id_slot": (_one_of(-1), "seventy has no slots that a request can select"),
+    "lora": (_off, "seventy has no LoRA adapters"),
+    "backend_sampling": (_off, "seventy selects the sampling device itself"),
+    "grammar": (_off, "constrained decoding takes response_format and tool_choice"),
+    "json_schema": (_off, "constrained decoding takes response_format (json_schema)"),
+    "grammar_lazy": (_off, "constrained decoding takes response_format and tool_choice"),
+    "grammar_triggers": (_off, "constrained decoding takes response_format and tool_choice"),
+    "preserved_tokens": (_off, "constrained decoding takes response_format and tool_choice"),
+    "response_fields": (_off, "the responses of seventy have the OpenAI form"),
+    "return_progress": (_off, "the responses of seventy have the OpenAI form (no prompt progress)"),
+    "timings_per_token": (_off, "the responses of seventy have the OpenAI form (timings are in /metrics)"),
+    "post_sampling_probs": (_off, "the logprobs of seventy are those of the raw model distribution"),
+    "verbose": (_off, "the responses of seventy have the OpenAI form"),
+    "prompt_hints": (_off, "seventy does not change the messages of a request"),
+    "reasoning_control": (_off, "seventy has no endpoint that ends the thinking of a running request"),
+}
+"""Fields that do not apply to this engine: name -> (neutral value test, reason)."""
+
+REFUSED_CHAT: dict[str, tuple[Callable[[object], bool], str]] = {}
+REFUSED_COMPLETIONS = {
+    "response_format": (_off, "constrained decoding applies to chat requests"),
+}
+
+PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
+    "include_stop_str_in_output": (_off, ""),
+    "skip_special_tokens": (_one_of(True), ""),
+    "spaces_between_special_tokens": (_one_of(True), ""),
+    "truncate_prompt_tokens": (_one_of(-1), ""),
+    "truncation_side": (_off, ""),
+    "logprob_token_ids": (_off, ""),
+    "allowed_token_ids": (_off, ""),
+    "bad_words": (_off, ""),
+    "add_generation_prompt": (_one_of(True), ""),
+    "continue_final_message": (_off, ""),
+    "add_special_tokens": (_one_of(False), ""),
+    "documents": (_off, ""),
+    "request_id": (_off, ""),
+    "session_id": (_off, ""),
+    "return_tokens_as_token_ids": (_off, ""),
+    "return_token_ids": (_off, ""),
+    "return_prompt_text": (_off, ""),
+    "cache_salt": (_off, ""),
+    "repetition_detection": (_off, ""),
+    "stream_interval": (_one_of(1), ""),
+    "thinking_token_budget": (_one_of(-1), ""),
+    "include_reasoning": (_one_of(True), ""),
+    "n_predict": (_one_of(-1), ""),
+    "n_indent": (_off, ""),
+    "n_cmpl": (_one_of(1), ""),
+    "t_max_predict_ms": (_off, ""),
+    "cache_prompt": (_one_of(True), ""),
+    "return_tokens": (_off, ""),
+    "sse_ping_interval": (_one_of(-1, 0), ""),
+    "top_n_sigma": (_at_most(0), ""),
+    "xtc_probability": (_off, ""),
+    "xtc_threshold": (_any, ""),
+    "typical_p": (_one_of(1), ""),
+    "dynatemp_range": (_at_most(0), ""),
+    "dynatemp_exponent": (_any, ""),
+    "repeat_last_n": (_off, ""),
+    "repeat_penalty": (_one_of(1), ""),
+    "dry_multiplier": (_off, ""),
+    "dry_base": (_any, ""),
+    "dry_allowed_length": (_any, ""),
+    "dry_penalty_last_n": (_any, ""),
+    "dry_sequence_breakers": (_any, ""),
+    "mirostat": (_off, ""),
+    "mirostat_tau": (_any, ""),
+    "mirostat_eta": (_any, ""),
+    "adaptive_target": (lambda v: v is None or (isinstance(v, (int, float)) and v < 0), ""),
+    "adaptive_decay": (_any, ""),
+    "n_probs": (_off, ""),
+    "min_keep": (_off, ""),
+    "samplers": (_off, ""),
+    "reasoning_format": (_one_of("auto", "deepseek"), ""),
+    "reasoning_budget_tokens": (_one_of(-1), ""),
+    "thinking_budget_tokens": (_one_of(-1), ""),
+    "reasoning_budget_message": (_off, ""),
+    "echo": (_off, ""),
+}
+"""Fields of the reference servers that this branch does not apply yet: refused when not neutral, with the reason
+NOT_YET. Each change that applies one moves it to a TAKEN set."""
+NOT_YET = "seventy does not apply this field yet"
+
+STREAM_TAKEN = {"include_usage"}
+"""The stream_options fields that the server applies."""
+STREAM_REFUSED = {"continuous_usage_stats": NOT_YET}
+"""The stream_options fields of vLLM that the server refuses when they are on: name -> reason."""
+
+
+def taken(endpoint: str) -> set[str]:
+    """The fields that an endpoint applies."""
+    return TAKEN_BOTH | (TAKEN_CHAT if endpoint == CHAT else TAKEN_COMPLETIONS)
+
+
+def refused(endpoint: str) -> dict[str, tuple[Callable[[object], bool], str]]:
+    """The fields that an endpoint refuses when they are not neutral: name -> (neutral value test, reason)."""
+    own = REFUSED_CHAT if endpoint == CHAT else REFUSED_COMPLETIONS
+    out = {**REFUSED, **{k: (test, NOT_YET) for k, (test, _) in PENDING.items()}, **own}
+    for name in taken(endpoint):
+        out.pop(name, None)
+    return out
+
+
+def check(body: dict, endpoint: str) -> list[str]:
+    """Raise ValueError for the first refused field of a request that has a value other than its neutral value; else
+    return the names of the request's unknown fields (in no group)."""
+    if not isinstance(body, dict):
+        raise ValueError("the request body must be a JSON object")
+    no = refused(endpoint)
+    known = taken(endpoint)
+    unknown = []
+    for name, value in body.items():
+        if name in no:
+            neutral, reason = no[name]
+            if not neutral(value):
+                raise ValueError(f"{name}: {reason}")
+        elif name not in known:
+            unknown.append(name)
+    options = body.get("stream_options")
+    if isinstance(options, dict):
+        for name, value in options.items():
+            if name in STREAM_REFUSED:
+                if not _off(value):
+                    raise ValueError(f"stream_options.{name}: {STREAM_REFUSED[name]}")
+            elif name not in STREAM_TAKEN:
+                unknown.append(f"stream_options.{name}")
+    return unknown
+
+
+class UnknownFields:
+    """Prints each unknown request field once (the server log), as vLLM's warning about ignored fields."""
+
+    def __init__(self, out: Callable[[str], None] = lambda s: print(s, flush=True)):
+        self.seen: set[str] = set()
+        self.out = out
+
+    def report(self, names: list[str], endpoint: str) -> None:
+        for name in names:
+            if (endpoint, name) not in self.seen:
+                self.seen.add((endpoint, name))
+                self.out(f"seventy: the {endpoint} request field {name!r} is not known; it has no effect")

@@ -19,7 +19,7 @@ from .. import __version__, families, multimodal
 from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, load_config, model_sampling
 from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
-from . import qwen4_chat
+from . import fields, qwen4_chat
 from .chat import TemplateError
 from .core import EngineClient
 from .detok import IncrementalDecoder
@@ -172,6 +172,12 @@ def create_app(config: ServerConfig) -> FastAPI:
     def error(status: int, message: str, kind: str = "invalid_request_error") -> JSONResponse:
         return JSONResponse(status_code=status, content={"error": {"message": message, "type": kind, "code": status}})
 
+    unknown_fields = fields.UnknownFields()
+
+    def check_fields(body, endpoint: str) -> None:
+        """Refuse (ValueError) a request field that does not apply (seventy.api.fields); report unknown fields."""
+        unknown_fields.report(fields.check(body, endpoint), endpoint)
+
     close, think_end = chat_setup.closing
     bos = getattr(tokenizer, "bos_id", None)
 
@@ -293,6 +299,10 @@ def create_app(config: ServerConfig) -> FastAPI:
         arrival = time.time()
         check_key(request)
         body = await request.json()
+        try:
+            check_fields(body, fields.CHAT)
+        except ValueError as e:
+            return error(400, str(e))
         if int(body.get("n") or 1) != 1:
             return error(400, "only n = 1 is supported")
         try:
@@ -403,6 +413,10 @@ def create_app(config: ServerConfig) -> FastAPI:
         arrival = time.time()
         check_key(request)
         body = await request.json()
+        try:
+            check_fields(body, fields.COMPLETIONS)
+        except ValueError as e:
+            return error(400, str(e))
         raw = body.get("prompt", "")
         if isinstance(raw, list) and raw and isinstance(raw[0], int):
             prompt = list(raw)
