@@ -598,14 +598,13 @@ class MaskBoard:
 class MaskStage:
     """The host rows of the masks of a step and their way to the GPU (the steps outside the speculative graphs): one
     buffer (pinned memory with CUDA) that the matchers fill (take), with the mask row of each logits row after the
-    masks; one library call copies it to the GPU, runs the kernel and records an event
-    (seventy.ops.kernels.apply_token_mask_staged). A step waits for that event before it writes the buffer again."""
+    masks; the token-mask kernel reads it where it is (mapped host memory, each word once: no copy), and an event
+    follows the kernel. A step waits for that event before it writes the buffer again."""
 
     def __init__(self, words: int):
         self.words = words
         self.host: torch.Tensor | None = None
         self.view: np.ndarray | None = None
-        self.device: dict = {}
         self.event = None
 
     def take(self, rows: int, logits_rows: int = 0) -> np.ndarray:
@@ -623,8 +622,8 @@ class MaskStage:
     @torch.inference_mode()
     def apply(self, logits: torch.Tensor, rows: int, index: np.ndarray) -> None:
         """Set the logits of the tokens that the masks refuse to -inf, in place: logits row r takes mask row
-        index[r] of the rows of take (rows of them), -1 none. FP32 rows on the GPU: one library call (copy, kernel,
-        event); other rows PyTorch. The forward passes give inference tensors (torch.inference_mode), and torch
+        index[r] of the rows of take (rows of them), -1 none. FP32 rows on the GPU: the kernel on the host buffer,
+        then the event; other rows PyTorch. The forward passes give inference tensors (torch.inference_mode), and torch
         refuses in-place writes to them outside that mode: the writes run in it."""
         if len(index) != logits.shape[0]:
             raise ValueError(f"{len(index)} mask rows for {logits.shape[0]} logits rows")
@@ -637,14 +636,10 @@ class MaskStage:
                 if self.host is None or self.host.numel() < total:
                     raise ValueError("take() gave no room for the mask row of each logits row")
                 self.view[n:total] = index
-                dev, done = self.device.get(logits.device, (None, None))
-                if dev is None or dev.numel() < self.host.numel():
-                    done = torch.cuda.Event()
-                    done.record(torch.cuda.current_stream(logits.device))
-                    dev = torch.empty(self.host.numel(), dtype=torch.int32, device=logits.device)
-                    self.device[logits.device] = dev, done
-                kernels.apply_token_mask_staged(logits, self.host, dev, rows, self.words, done)
-                self.event = done
+                kernels.apply_token_mask(logits, self.host[:n].view(rows, self.words), self.host[n:total])
+                if self.event is None:
+                    self.event = torch.cuda.Event()
+                self.event.record(torch.cuda.current_stream(logits.device))
                 return
         picked = np.flatnonzero(index >= 0)
         if not len(picked):

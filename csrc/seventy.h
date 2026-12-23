@@ -475,16 +475,6 @@ SEVENTY_API int seventy_wait_host_value(const int64_t *value, int *abort, const 
                                         cudaStream_t stream);
 
 /*
- * seventy_apply_token_mask with its inputs in one host buffer (pinned memory): host holds mask_rows rows of mask
- * words (row stride bits_ld) and after them the mask row of each logits row (rows int32 values, -1: none). One
- * asynchronous copy of them to dev (as large), the kernel on dev, then done is recorded on the stream (null: no
- * event), so that the caller knows when it may write host again.
- */
-SEVENTY_API int seventy_apply_token_mask_staged(float *logits, int64_t ld, int rows, int width, const int *host,
-                                                int *dev, int mask_rows, int64_t bits_ld, cudaEvent_t done,
-                                                cudaStream_t stream);
-
-/*
  * The k <= 64 largest values of every row of x [rows, n] (FP32, row stride ld) and their ids, sorted by value
  * descending and then id ascending (csrc/topk.cu): values [rows, k], ids_out [rows, k] (int32). The id of element e
  * is ids[r * ids_ld + e] if ids is given (negative ids are skipped), else id_offset + e. Rows with fewer than k

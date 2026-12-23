@@ -198,25 +198,6 @@ SEVENTY_API int seventy_wait_host_value(const int64_t *value, int *abort, const 
   return launch_status();
 }
 
-SEVENTY_API int seventy_apply_token_mask_staged(float *logits, int64_t ld, int rows, int width, const int *host,
-                                                int *dev, int mask_rows, int64_t bits_ld, cudaEvent_t done,
-                                                cudaStream_t stream) {
-  using namespace seventy;
-  if (logits == nullptr || host == nullptr || dev == nullptr || rows < 0 || mask_rows < 0 || width < 1 || ld < width ||
-      bits_ld < (width + 31) / 32)
-    return SEVENTY_ERR_INVALID_ARGUMENT;
-  if (rows == 0) return SEVENTY_OK;
-  const int64_t words = static_cast<int64_t>(mask_rows) * bits_ld;
-  const cudaError_t err = cudaMemcpyAsync(dev, host, static_cast<size_t>(words + rows) * sizeof(int),
-                                          cudaMemcpyHostToDevice, stream);
-  if (err != cudaSuccess) return static_cast<int>(err);
-  const dim3 grid((width + kPenaltyChunk - 1) / kPenaltyChunk, rows);
-  apply_token_mask_kernel<<<grid, kPenaltyThreads, 0, stream>>>(logits, ld, width, dev, bits_ld, dev + words);
-  const int status = launch_status();
-  if (status != SEVENTY_OK || done == nullptr) return status;
-  return static_cast<int>(cudaEventRecord(done, stream));
-}
-
 SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int width, const int *counts,
                                         const uint8_t *prompt, int64_t counts_ld, const int *slots,
                                         const int64_t *tokens, int rows_per_seq, int64_t vocab_lo,

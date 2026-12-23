@@ -553,7 +553,8 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
 def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.Tensor) -> None:
     """Grammar masks on FP32 logits [rows, width] of the whole vocabulary, in place: row r takes bits[mask_row[r]]
     (int32 words; bit t % 32 of word t // 32 allows token t), its refused tokens get -inf; mask_row -1 leaves the row
-    (seventy.engine.constrain.apply_masks)."""
+    (seventy.engine.constrain.apply_masks). bits and mask_row may be CPU tensors in pinned (mapped) host memory: the
+    kernel reads them there (constrain.MaskStage)."""
     rows, width = logits.shape
     if (logits.dtype != torch.float32 or logits.stride(1) != 1 or bits.dtype != torch.int32 or bits.stride(1) != 1
             or mask_row.dtype != torch.int32 or not mask_row.is_contiguous() or mask_row.numel() != rows):
@@ -561,22 +562,6 @@ def apply_token_mask(logits: torch.Tensor, bits: torch.Tensor, mask_row: torch.T
     code = lib().seventy_apply_token_mask(logits.data_ptr(), logits.stride(0), rows, width, bits.data_ptr(),
                                           bits.stride(0), mask_row.data_ptr(), _stream(logits))
     check("apply_token_mask", code)
-
-
-def apply_token_mask_staged(logits: torch.Tensor, host: torch.Tensor, dev: torch.Tensor, mask_rows: int, words: int,
-                            done: torch.cuda.Event | None = None) -> None:
-    """apply_token_mask with its inputs in one pinned host buffer: host (int32) holds mask_rows rows of `words` mask
-    words and then the mask row of each logits row; one copy of them to dev (int32 on the logits' GPU, as large) and
-    the kernel; done (a recorded torch.cuda.Event) is recorded after them (seventy.engine.constrain.MaskStage)."""
-    rows, width = logits.shape
-    if (logits.dtype != torch.float32 or logits.stride(1) != 1 or host.dtype != torch.int32 or dev.dtype != torch.int32
-            or min(host.numel(), dev.numel()) < mask_rows * words + rows):
-        raise ValueError("apply_token_mask_staged takes FP32 logits and int32 host and GPU words with room for the "
-                         "masks and one mask row per logits row")
-    code = lib().seventy_apply_token_mask_staged(logits.data_ptr(), logits.stride(0), rows, width, host.data_ptr(),
-                                                 dev.data_ptr(), mask_rows, words,
-                                                 done.cuda_event if done is not None else None, _stream(logits))
-    check("apply_token_mask_staged", code)
 
 
 def wait_host_value(value: torch.Tensor, abort: torch.Tensor, want: torch.Tensor, timeout_ns: int) -> None:

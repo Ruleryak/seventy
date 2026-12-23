@@ -355,9 +355,10 @@ Where the masks go:
 
 - Steps outside the graphs (prefill, decode graphs, verify steps on the host): rank 0 has the whole logits; the masks
   set the refused tokens to -inf before the sampler. `constrain.MaskStage` holds one pinned host buffer that the
-  executor fills, with the mask row of each logits row after the masks; for FP32 rows on the GPU one library call
-  (`seventy_apply_token_mask_staged`) copies it to the GPU, runs the kernel and records an event, and the next step
-  waits for that event before it writes the buffer again; PyTorch for other rows. The forward passes give inference
+  executor fills, with the mask row of each logits row after the masks; for FP32 rows on the GPU the token-mask
+  kernel reads the buffer where it is (mapped host memory; each block reads the words of its 8192 tokens once, side
+  by side) and an event follows it, and the next step waits for that event before it writes the buffer again;
+  PyTorch for other rows. The forward passes give inference
   tensors, so the write runs in `torch.inference_mode`. The logprobs come from the logits before the masks.
 - Speculative graphs: the penalties kernel (`csrc/penalties.cu`) takes a mask row index per logits row (`mask_row` in
   the packed inputs, -1: none) and sets the refused tokens of each rank's vocabulary shard to -inf after the
