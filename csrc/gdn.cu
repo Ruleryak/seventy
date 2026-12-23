@@ -459,15 +459,29 @@ __global__ void __launch_bounds__(kThreads / SPLIT, SPLIT) gdn_cols_kernel(
 /*
  * gdn_out_norm_kernel: the gated RMS norm of gdn_recurrent_kernel on o in out (FP16, from gdn_cols_kernel), in
  * place: one warp per (row, value head) of the rows of the sequences (query_start[num_seqs] of them, at most rows),
- * lane l with the values 4 l .. 4 l + 3, the same sums and products.
+ * lane l with the values 4 l .. 4 l + 3, the same sums and products. With commit_lens, only the rows that
+ * gdn_cols_kernel computed (the first commit_lens[b] rows of sequence b): the other rows of out stay as they are, as
+ * with gdn_recurrent_kernel.
  */
 __global__ void __launch_bounds__(256) gdn_out_norm_kernel(half *out, const half *y, int ld, const float *norm_w,
-                                                           const int *query_start, int num_seqs, int rows, int hv,
-                                                           int conv_dim, float eps, int sigmoid_gate, int tiled) {
+                                                           const int *query_start, const int *commit_lens,
+                                                           int num_seqs, int rows, int hv, int conv_dim, float eps,
+                                                           int sigmoid_gate, int tiled) {
   const int lane = threadIdx.x & 31;
   const int item = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
   if (item >= min(rows, query_start[num_seqs]) * hv) return;
   const int t = item / hv, h = item % hv;
+  if (commit_lens != nullptr) {
+    int lo = 0, hi = num_seqs - 1;
+    while (lo < hi) {
+      const int mid = (lo + hi + 1) / 2;
+      if (query_start[mid] <= t)
+        lo = mid;
+      else
+        hi = mid - 1;
+    }
+    if (t - query_start[lo] >= commit_lens[lo]) return;
+  }
   const int oh = tiled > 0 ? (h % tiled) * (hv / tiled) + h / tiled : h;
   half *o = out + static_cast<int64_t>(t) * hv * kD + oh * kD + 4 * lane;
   const uint2 raw2 = *reinterpret_cast<const uint2 *>(o);
@@ -545,7 +559,7 @@ void launch_recurrent(dim3 grid, half *out, half *conv_state, float *state, cons
           out, conv_state, state, y, ld, conv_w, a_log, dt_bias, query_start, context_lens, state_slots, commit_lens,
           commit, hk, hv, y_ls, conv_ls, state_ls, params_ls, tiled);
     if (out != nullptr && rows > 0)
-      gdn_out_norm_kernel<<<(rows * hv + 7) / 8, 256, 0, stream>>>(out, y, ld, norm_w, query_start,
+      gdn_out_norm_kernel<<<(rows * hv + 7) / 8, 256, 0, stream>>>(out, y, ld, norm_w, query_start, commit_lens,
                                                                    static_cast<int>(grid.x) / hv, rows, hv,
                                                                    2 * hk * kD + hv * kD, eps, sigmoid_gate, tiled);
   }
