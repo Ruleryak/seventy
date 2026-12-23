@@ -1,7 +1,9 @@
-"""The decode-path selection of a Qwen4-Exp attention layer (kernels.qsa_select, steps of up to PREFILL_ROWS rows)
-gets a score matrix whose rows are as long as the step's block tables allow, not as long as the whole KV cache: a
-cache of millions of tokens made every step of a few rows allocate hundreds of MiB of scores and launch tens of
-thousands of empty thread blocks per row. The layer runs with stand-in kernels on the CPU."""
+"""The block scores of a Qwen4-Exp attention layer's selection stay small at any cache size and context. The decode
+path (kernels.qsa_select, steps of up to PREFILL_ROWS rows) gets a score matrix whose rows are as long as the step's
+block tables allow, not as long as the whole KV cache: a cache of millions of tokens made every step of a few rows
+allocate hundreds of MiB of scores and launch tens of thousands of empty thread blocks per row. The prefill path
+(kernels.qsa_select_prefill) scores at most SELECT_SCORE_BYTES at once: at 1,048,576 tokens of context, 256 rows took
+256 MiB that the engine's profile (short prompts) never measured. The layer runs with stand-in kernels on the CPU."""
 
 from types import SimpleNamespace
 
@@ -51,3 +53,36 @@ def test_scores_rows_follow_the_block_tables(monkeypatch, cache_blocks, tables, 
     x = torch.zeros(len(tables), 8)
     _layer()._kernels(x, step, cache, 0, None, None, SimpleNamespace(custom=None))
     assert seen == [want]
+
+
+@pytest.mark.parametrize("context, want_rows", [(4096, [256, 44]), (262_144 - 300, [256, 44]),
+                                                (1_048_576 - 300, [64] * 4 + [44])])
+def test_prefill_scores_stay_within_the_bound(monkeypatch, context, want_rows):
+    calls = []
+
+    def select_prefill(q, keys, query_start_t, context_lens_t, compress, top, row0):
+        calls.append((q.shape[0], keys.shape[0], row0))
+        return torch.arange(row0, row0 + q.shape[0], dtype=torch.int32)[:, None]
+
+    def attention(q, qkv, k, v, ks, vs, sel, *a, row0=0, **kw):
+        assert sel[:, 0].tolist() == list(range(row0, row0 + q.shape[0]))
+        return q
+
+    monkeypatch.setattr(qwen4_exp, "INDEXER_SIDE", False)
+    monkeypatch.setattr(kernels, "qsa_pool", lambda *a, **kw: None)
+    monkeypatch.setattr(kernels, "attn_prep", lambda qkv, *a, **kw: qkv)
+    monkeypatch.setattr(kernels, "qsa_select_prefill", select_prefill)
+    monkeypatch.setattr(kernels, "qsa_attention", attention)
+    layer = _layer()
+    monkeypatch.setattr(layer, "_pooled_keys", lambda cache, i, step, b, blocks: torch.empty(blocks, 1), raising=False)
+    n = 300
+    blocks = -(-(context + n) // 16)
+    step = StepInput.build([SequenceChunk(token_ids=[1] * n, context_len=context, block_table=list(range(blocks)),
+                                          state_slot=0)], 16, "cpu")
+    cache = SimpleNamespace(num_blocks=blocks, block_size=16, kv_split=1, kv_part=0, pooled={0: None},
+                            idx_ring={0: None}, positions=None, k={0: None}, v={0: None}, k_scale={}, v_scale={})
+    out = layer._kernels(torch.zeros(n, 8), step, cache, 0, None, None, SimpleNamespace(custom=None))
+    assert out.shape[0] == n
+    assert [rows for rows, _, _ in calls] == want_rows
+    assert [r0 for _, _, r0 in calls] == [sum(want_rows[:i]) for i in range(len(want_rows))]
+    assert max(rows * nb * 4 for rows, nb, _ in calls) <= qwen4_exp.SELECT_SCORE_BYTES
