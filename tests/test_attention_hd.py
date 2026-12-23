@@ -260,3 +260,31 @@ def test_decode_canon_rows_do_not_depend_on_the_step(hq, hkv, block_size, ctx, n
         alone = fn(q[part], qkv[part], k_cache, v_cache, tables[b : b + 1], i32([0, n]), i32([c]), n, D ** -0.5, ks,
                    vs)
         assert torch.equal(alone, full[part]), f"sequence {b}"
+
+
+@pytest.mark.parametrize("variant", HD_RI_VARIANTS)
+def test_steps_with_other_token_counts_per_sequence_keep_the_rows_of_plain_steps(variant):
+    """A host verify step whose sequences have 1, 3 and 8 new tokens (kernels.by_token_count around the variant)
+    gives each row the bits of a plain step at its position."""
+    needs_gpu()
+    from seventy.ops import kernels
+
+    dev = torch.device("cuda")
+    ctx, counts = [700, 5000, 2047], [1, 3, 8]
+    q, qkv, k_cache, v_cache, tables, ks, vs = _hd_canon_case(32, 2, 16, ctx, 8, 23)
+    rows = [b * 8 + j for b, n in enumerate(counts) for j in range(n)]
+    q, qkv = q[rows].contiguous(), qkv[rows].contiguous()
+    starts = [0]
+    for n in counts:
+        starts.append(starts[-1] + n)
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device=dev)  # noqa: E731
+    fn = getattr(attention_hd, variant)
+    got = kernels.by_token_count(
+        lambda q_, qkv_, t_, s_, c_, n: fn(q_, qkv_, k_cache, v_cache, t_, s_, c_, n, D ** -0.5, ks, vs),
+        q, qkv, tables, starts, i32(ctx), q.shape[1] * q.shape[2])
+    for b, n in enumerate(counts):
+        for j in range(n):
+            r = starts[b] + j
+            plain = fn(q[r : r + 1], qkv[r : r + 1], k_cache, v_cache, tables[b : b + 1], i32([0, 1]),
+                       i32([ctx[b] + j]), 1, D ** -0.5, ks, vs)
+            assert torch.equal(plain, got[r : r + 1]), (b, j)

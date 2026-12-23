@@ -1066,6 +1066,44 @@ drafters run the default shapes (row_variant): their bits change only which draf
 costs speed at some shapes."""
 
 
+ROW_INVARIANT_ROWS = 64
+"""Most rows of a step that the row-invariant mode covers (ROW_INVARIANT)."""
+
+
+def pad_rows(x: torch.Tensor) -> torch.Tensor:
+    """x [m, k] for a cuBLAS product: in the row-invariant mode (ROW_INVARIANT), on the GPU, with 0 < m <=
+    ROW_INVARIANT_ROWS, the same rows and zeros up to ROW_INVARIANT_ROWS rows, so that every step takes the product of
+    one shape (cuBLAS chooses its kernel, and with it the order of a row's sums, from the shape); else x. The caller
+    keeps the first m rows of the product."""
+    m = x.shape[0]
+    if not (ROW_INVARIANT and x.is_cuda and 0 < m <= ROW_INVARIANT_ROWS) or m == ROW_INVARIANT_ROWS:
+        return x
+    out = torch.zeros(ROW_INVARIANT_ROWS, *x.shape[1:], dtype=x.dtype, device=x.device)
+    out[:m] = x
+    return out
+
+
+def by_token_count(fn, q: torch.Tensor, qkv: torch.Tensor, block_tables: torch.Tensor, query_start: list[int],
+                   context_lens_t: torch.Tensor, width: int) -> torch.Tensor:
+    """The attention [T, width] of a step whose sequences have other numbers of new tokens (a host verify step), for
+    attention kernels of the row-invariant mode that take the same number n for every sequence: for each n, its
+    sequences' rows gathered, fn(q, qkv, block_tables, query_start_t, context_lens_t, n), the rows put back. The
+    kernels give a row the same bits in a step of any sequences, so the result is that of one step."""
+    out = torch.empty(q.shape[0], width, dtype=torch.float16, device=q.device)
+    groups: dict[int, list[int]] = {}
+    for b in range(len(query_start) - 1):
+        groups.setdefault(query_start[b + 1] - query_start[b], []).append(b)
+    for n, seqs in groups.items():
+        if n == 0:
+            continue
+        rows = torch.tensor([query_start[b] + j for b in seqs for j in range(n)], device=q.device)
+        idx = torch.tensor(seqs, device=q.device)
+        starts = torch.arange(len(seqs) + 1, dtype=torch.int32, device=q.device) * n
+        out[rows] = fn(q[rows], qkv[rows], block_tables[idx].contiguous(), starts,
+                       context_lens_t[idx].contiguous(), n)
+    return out
+
+
 @contextlib.contextmanager
 def row_variant():
     """The default launch shapes inside, also in the row-invariant mode (ROW_INVARIANT off for the block). For the

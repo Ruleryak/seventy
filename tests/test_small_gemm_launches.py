@@ -270,3 +270,21 @@ def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k
         assert torch.equal(kernels.nvfp4_gemm_rows(x, w, share=share), full), f"share {share}"
     want = x.float() @ kernels.nvfp4_gemm_dequantize(w).float()[: w.n].T
     torch.testing.assert_close(full.float(), want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("n,k", [(12288, 2048), (256, 2048), (2048, 4096)])
+def test_cublas_products_of_padded_rows_do_not_depend_on_the_step_in_row_invariant_mode(n, k, dtype, monkeypatch):
+    """kernels.pad_rows: with kernels.ROW_INVARIANT, a cuBLAS product of 1 to 64 rows (the dense projections of
+    checkpoints whose non-expert weights stay BF16, the router of a mixture of experts without FP16 gates) gives each
+    row the same bits alone and in a step of any number of rows."""
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(n + k)
+    w = (torch.randn(n, k, device="cuda", generator=gen) * 0.02).to(dtype)
+    x = torch.randn(64, k, device="cuda", generator=gen).to(dtype)
+    alone = torch.cat([torch.nn.functional.linear(kernels.pad_rows(x[j : j + 1]), w)[:1] for j in range(64)])
+    for m in (1, 2, 3, 4, 8, 17, 33, 64):
+        got = torch.nn.functional.linear(kernels.pad_rows(x[:m]), w)[:m]
+        assert torch.equal(got, alone[:m]), m

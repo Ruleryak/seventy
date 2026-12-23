@@ -844,12 +844,15 @@ class MoE:
             lg = kernels.dense_gemm(x, self.gates, row_scale=self.gate_rows[: x.shape[0]])
             self._router_term(x, lg)
             return lg, lg[:, self.cfg.num_experts]
+        from ..ops import kernels
+
+        t, xp = x.shape[0], kernels.pad_rows(x)
         if self.router.dtype == torch.float16:
-            logits = torch.mm(x, self.router.T, out_dtype=torch.float32) * self.gate_scale
-            gate = torch.mm(x, self.shared_gate.T, out_dtype=torch.float32) * self.gate_scale
+            logits = torch.mm(xp, self.router.T, out_dtype=torch.float32)[:t] * self.gate_scale
+            gate = torch.mm(xp, self.shared_gate.T, out_dtype=torch.float32)[:t] * self.gate_scale
         else:
-            logits = x.float() @ self.router.T
-            gate = x.float() @ self.shared_gate.T
+            logits = (xp.float() @ self.router.T)[:t]
+            gate = (xp.float() @ self.shared_gate.T)[:t]
         self._router_term(x, logits)
         return logits, gate[:, 0]
 

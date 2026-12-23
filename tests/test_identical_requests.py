@@ -163,3 +163,103 @@ def test_equal_requests_at_once_and_any_cache_state_give_the_same_reply(model):
     for key in ("next", "other"):
         first = next((j for j, (a, b) in enumerate(zip(one[key], two[key])) if a != b), None)
         assert one[key] == two[key], f"{key}: start 2 differs from token {first} on"
+
+
+DRAFTS = {"inkling": "SEVENTY_TEST_INKLING_DRAFT", "minicpm5": "SEVENTY_TEST_MINICPM5_DRAFT",
+          "qwen35": "SEVENTY_TEST_QWEN35_DRAFT", "nano": "SEVENTY_TEST_NANO_DRAFT", "qwen4": "SEVENTY_TEST_QWEN4_DRAFT"}
+"""The drafter of each model for the graph-versus-host test (a path, a repository id or "mtp"; unset: no drafter)."""
+PATH_TOKENS = 128
+
+
+def path_start(path: str, gpus: int, graphs: bool, draft: str | None, queue) -> None:
+    """One engine start in the row-invariant mode, with CUDA graphs (graph steps) or without (host steps, as a
+    request with a host-only sampler takes): a greedy and a seeded request alone, then 4 seeded requests with other
+    questions at once. Puts {"alone": [greedy, seeded], "four": [4 replies]} or ("skip", reason) on the queue."""
+    from seventy.engine.engine import Engine, EngineConfig
+    from seventy.ops import kernels
+
+    kernels.ROW_INVARIANT = os.environ.get("SEVENTY_TEST_IDENTICAL_DEFAULT_MODE") != "1"
+    try:
+        chat, first, _ = prompts(path)
+        try:
+            eng = Engine(EngineConfig(model=str(path), max_num_seqs=4, max_model_len=8192, tensor_parallel=gpus,
+                                      prefill_budget=PREFILL_BUDGET, vision=False, cuda_graphs=graphs,
+                                      draft_model=draft))
+        except ValueError as e:
+            if "does not cover" in str(e) or "fit" in str(e) or "memory" in str(e):
+                queue.put(("skip", str(e)))
+                return
+            raise
+        try:
+            from seventy.engine.sampling import SamplingParams
+
+            def reply(prompts_ids, params):
+                ids = [eng.add_request(list(p), SamplingParams(max_tokens=PATH_TOKENS, ignore_eos=True, **params))
+                       for p in prompts_ids]
+                out = {i: [] for i in ids}
+                while eng.has_work():
+                    for o in eng.step():
+                        out[o.id] += o.new_tokens
+                return [out[i] for i in ids]
+
+            one, _ = chat.prompt(first, None, {}, False)
+            out = {"alone": reply([one], dict(temperature=0.0)) + reply([one], PARAMS)}
+            asks = [[{"role": "user", "content": f"Box {i}: what does it hold? Answer in one sentence."}]
+                    for i in (3, 17, 42, 99)]
+            out["four"] = reply([chat.prompt(m, None, {}, False)[0] for m in asks], PARAMS)
+            queue.put(out)
+        finally:
+            eng.close()
+    except Exception as e:
+        queue.put(("error", f"{type(e).__name__}: {e}"))
+
+
+def _group_path_start(path, gpus, graphs, draft, queue):
+    os.setpgrp()
+    path_start(path, gpus, graphs, draft, queue)
+
+
+def run_path_start(path: str, gpus: int, graphs: bool, draft: str | None, timeout: float = 3600.0):
+    """path_start in a process group of its own."""
+    import torch.multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_group_path_start, args=(path, gpus, graphs, draft, queue))
+    proc.start()
+    try:
+        result = queue.get(timeout=timeout)
+    except Empty:
+        result = ("error", f"no result within {timeout:.0f} s")
+    proc.join(60)
+    if proc.is_alive():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.join(10)
+    return result
+
+
+@pytest.mark.parametrize("model", sorted(MODELS))
+def test_graph_steps_and_host_steps_give_the_same_tokens(model):
+    """The same seeded and greedy requests give the same tokens in an engine with CUDA graphs and in one with host
+    steps only (with the model's drafter when SEVENTY_TEST_<MODEL>_DRAFT names it), alone and 4 at once."""
+    path = os.environ.get(MODELS[model])
+    if not path:
+        pytest.skip(f"set {MODELS[model]} to the {model} checkpoint")
+    gpus = int(os.environ.get("SEVENTY_TEST_IDENTICAL_GPUS", "1"))
+    if torch.cuda.device_count() < gpus:
+        pytest.skip(f"needs {gpus} GPUs")
+    draft = os.environ.get(DRAFTS[model]) or None
+    graph = run_path_start(path, gpus, True, draft)
+    if isinstance(graph, tuple):
+        if graph[0] == "skip":
+            pytest.skip(graph[1])
+        pytest.fail(graph[1])
+    host = run_path_start(path, gpus, False, draft)
+    assert not (isinstance(host, tuple) and host[0] == "error"), host[1]
+    for key in ("alone", "four"):
+        for i, (a, b) in enumerate(zip(graph[key], host[key])):
+            first = next((j for j, (x, y) in enumerate(zip(a, b)) if x != y), None)
+            assert a == b, f"{key} request {i + 1}: host steps differ from graph steps from token {first} on"

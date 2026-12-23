@@ -62,8 +62,8 @@ def test_token_layout_makes_each_token_a_sequence_of_its_own():
 
 def test_row_invariant_attention_variant_is_chosen_by_the_setting(monkeypatch):
     """attention_hd.attend in the row-invariant mode with an INT8 cache and the same number of new tokens in each
-    sequence: decode_canon for "ranges", decode_tokens (once per step for the layout) for "tokens"; other steps
-    take decode."""
+    sequence: decode_canon for "ranges", decode_tokens (once per step for the layout) for "tokens"; a step with other
+    numbers of new tokens per sequence: the variant once per number (kernels.by_token_count)."""
     import torch
 
     from seventy.engine.step import StepInput
@@ -71,9 +71,15 @@ def test_row_invariant_attention_variant_is_chosen_by_the_setting(monkeypatch):
 
     calls = []
     monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
-    monkeypatch.setattr(attention_hd, "decode_canon", lambda *a, **k: calls.append("canon"))
-    monkeypatch.setattr(attention_hd, "decode", lambda *a, **k: calls.append("decode"))
-    monkeypatch.setattr(attention_hd, "decode_tokens", lambda *a, **k: calls.append(("tokens", id(a[-1]))))
+    def fake(name):
+        def fn(*a, **k):
+            calls.append((name, id(a[-1]), a[0].shape[0]))
+            return torch.zeros(a[0].shape[0], 32 * 128, dtype=torch.float16)
+        return fn
+
+    monkeypatch.setattr(attention_hd, "decode_canon", fake("canon"))
+    monkeypatch.setattr(attention_hd, "decode", fake("decode"))
+    monkeypatch.setattr(attention_hd, "decode_tokens", fake("tokens"))
     made = []
     real = attention_hd.token_layout
     monkeypatch.setattr(attention_hd, "token_layout", lambda *a: made.append(1) or real(*a))
@@ -95,6 +101,44 @@ def test_row_invariant_attention_variant_is_chosen_by_the_setting(monkeypatch):
     for _ in range(3):
         attention_hd.attend(q, q, k_cache, k_cache, uniform, 0.1, scale, scale)
     attention_hd.attend(q, q, k_cache, k_cache, step([0, 1, 4]), 0.1, scale, scale)
-    assert calls[0] == "canon" and calls[-1] == "decode"
+    assert calls[0][0] == "canon"
     assert [c[0] for c in calls[1:4]] == ["tokens"] * 3 and len({c[1] for c in calls[1:4]}) == 1
+    assert sorted((c[0], c[2]) for c in calls[4:]) == [("tokens", 1), ("tokens", 3)]
     assert len(made) == 1
+
+
+def test_pad_rows_only_pads_steps_of_the_mode_on_the_gpu(monkeypatch):
+    """kernels.pad_rows keeps x off the GPU and outside the mode."""
+    import torch
+
+    from seventy.ops import kernels
+
+    x = torch.ones(3, 8)
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    assert kernels.pad_rows(x) is x
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    assert kernels.pad_rows(x) is x
+
+
+def test_by_token_count_runs_each_number_of_new_tokens_as_one_step():
+    """kernels.by_token_count: a step with 2, 1, 2 and 3 new tokens runs fn once per count, on the rows, table rows
+    and contexts of those sequences, and puts each output row back at its place."""
+    import torch
+
+    from seventy.ops import kernels
+
+    starts = [0, 2, 3, 5, 8]
+    q = torch.arange(8, dtype=torch.float16).view(8, 1, 1).expand(8, 2, 2).contiguous()
+    tables = torch.tensor([[10], [11], [12], [13]], dtype=torch.int32)
+    lens = torch.tensor([100, 200, 300, 400], dtype=torch.int32)
+    calls = []
+
+    def fn(q_, qkv_, tables_, starts_, lens_, n):
+        calls.append((n, tables_[:, 0].tolist(), starts_.tolist(), lens_.tolist()))
+        return q_.reshape(q_.shape[0], -1) + 100 * n
+
+    out = kernels.by_token_count(fn, q, q, tables, starts, lens, 4)
+    assert sorted(calls) == [(1, [11], [0, 1], [200]), (2, [10, 12], [0, 2, 4], [100, 300]),
+                             (3, [13], [0, 3], [400])]
+    count = [2, 2, 1, 2, 2, 3, 3, 3]
+    assert out[:, 0].tolist() == [r + 100 * c for r, c in enumerate(count)]
