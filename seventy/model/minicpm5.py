@@ -194,12 +194,14 @@ class SigmoidMoE(MoE):
         """(ids int32 [tokens * k], weights FP32 [tokens, k], the plan with slots of per pairs): the router and the
         plan in one launch (moe_route_sigmoid_plan) for up to ROUTE_PLAN_PAIRS pairs and slots of up to 8 pairs."""
         k, n = self.top_k, self.cfg.num_experts
-        if logits.is_cuda and self.sub.n_group == 1 and per <= 8 and logits.shape[0] * k <= ROUTE_PLAN_PAIRS:
+        if (logits.is_cuda and self.sub.n_group == 1 and per <= 8 and logits.shape[0] * k <= ROUTE_PLAN_PAIRS
+                and self.disk_layer is None):
             return ROUTE_PLAN_KERNEL(logits, k, self.bias, self.sub.routed_scaling_factor, self.e0, self.e1, per,
                                      self.plan_counter, renorm=self.cfg.norm_topk_prob, eps=1e-20, experts=n,
                                      cache=self.cache)
         ids, weights = self._route_logits(logits)
         ids = ids.reshape(-1)
+        self._stage_disk(ids)
         return ids, weights, kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

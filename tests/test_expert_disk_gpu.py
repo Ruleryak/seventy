@@ -98,3 +98,38 @@ def test_a_captured_decode_step_reads_the_disk_tier(kinds, tmp_path, monkeypatch
         assert torch.equal(out, want), seed
     assert on_disk.disk_tier.stats()["steps"] == before + 10
     on_disk.disk_tier.check()
+
+
+@pytest.mark.parametrize("t", [1, 2, 5, 8, 64])
+def test_the_split_router_and_plan_give_the_bits_of_one_launch(t):
+    """A disk layer routes, stages, then plans (moe.MoE._stage_disk): the router and the plan apart give the ids,
+    weights and plan of the one launch of both (kernels.moe_route_plan; MiniCPM5's moe_route_sigmoid_plan)."""
+    from seventy.ops import kernels
+    from seventy.ops.latent_moe import moe_route_sigmoid, moe_route_sigmoid_plan
+
+    g = torch.Generator().manual_seed(t)
+    experts, k = 160, 8
+    logits = (torch.randn(t, experts, generator=g) * 2).cuda()
+    bias = (torch.randn(experts, generator=g) * 0.1).cuda()
+
+    def same_plan(a, b):
+        num = int(a[4].item())
+        assert num == int(b[4].item())
+        for i in (1, 2, 3):
+            assert torch.equal(a[i][:num], b[i][:num]), i
+        local = int(a[3][:num].sum().item())
+        assert torch.equal(a[0][:local], b[0][:local])
+
+    for e0, e1 in ((0, experts), (40, 120)):
+        ids, weights, plan = kernels.moe_route_plan(logits, k, True, experts, e0, e1, 8)
+        ids2, weights2 = kernels.moe_route(logits, k, True, experts=experts)
+        ids2 = ids2.reshape(-1)
+        assert torch.equal(ids, ids2) and torch.equal(weights, weights2)
+        same_plan(plan, kernels.moe_plan(ids2, e0, e1, 8))
+        counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+        ids, weights, plan = moe_route_sigmoid_plan(logits, k, bias, 2.5, e0, e1, 8, counter, eps=1e-20,
+                                                    experts=experts)
+        ids2, weights2 = moe_route_sigmoid(logits, k, bias, 2.5, eps=1e-20, experts=experts)
+        ids2 = ids2.reshape(-1)
+        assert torch.equal(ids, ids2) and torch.equal(weights, weights2)
+        same_plan(plan, kernels.moe_plan(ids2, e0, e1, 8))

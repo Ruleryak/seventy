@@ -1039,9 +1039,16 @@ class MoE:
                                           cache=self.cache)
         ids, weights = self._route_logits(logits)
         ids = ids.reshape(-1)
+        self._stage_disk(ids)
+        return ids, weights, kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
+
+    def _stage_disk(self, ids: torch.Tensor) -> None:
+        """Before the plan of a decode step (ids: int32 global expert ids on the GPU): a layer of the expert disk tier
+        gets the offloaded experts that the step uses and that are in no GPU slot into its host banks (the staging
+        bank; expert_disk.ExpertDisk.stage). The plan of such a layer runs apart from the router (the same result as
+        the one launch of both), after the stage."""
         if self.disk_layer is not None:
             self.disk_tier.stage(self.disk_layer, ids, self.cache.slot_of if self.cache is not None else None)
-        return ids, weights, kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
 
     def _per(self, large: bool) -> int:
         """Pairs per slot of a plan: for the tensor-core kernel (experts after to_gemm) 8 (small batches, one 8-row
