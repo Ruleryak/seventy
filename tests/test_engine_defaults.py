@@ -26,6 +26,7 @@ FROM_ARGS = {
     "expert_compute": lambda a: a.expert_compute,
     "vision": lambda a: not a.no_vision,
     "max_image_pixels": lambda a: a.max_image_pixels,
+    "vision_precision": lambda a: a.vision_precision,
 }
 """EngineConfig fields that cmd_engine takes from one option each, and how."""
 
