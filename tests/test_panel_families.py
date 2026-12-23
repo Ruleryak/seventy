@@ -435,8 +435,8 @@ GGUF_WEIGHT_STARTS = [
     ("SEVENTY_TEST_NANO_UD_IQ2_GGUF", "mtp", 4, 0.0, 8_381_319_168),
 ]
 """Weights and MTP drafter on the first GPU (GET /info) of engine starts of seventy 2.0.2 on V100s with GGUF builds of
-Mistral 5 Nano (each a folder with the model file, its mtp- and mmproj- files and tekken.json): ggml-org's MXFP4 build on
-2 GPUs with a quarter of the experts in host memory, on 3 and on 4 GPUs; unsloth's UD-Q3_K_XL on 3 and 4 GPUs and
+Mistral 5 Nano (each a folder with the model file, its mtp- and mmproj- files and tekken.json): ggml-org's MXFP4 build
+on 2 GPUs with a quarter of the experts in host memory, on 3 and on 4 GPUs; unsloth's UD-Q3_K_XL on 3 and 4 GPUs and
 UD-IQ2_XXS on 2 to 4 GPUs (with mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf and mmproj-BF16.gguf)."""
 
 
