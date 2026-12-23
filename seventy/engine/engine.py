@@ -27,6 +27,7 @@ from ..ops import cpu_experts
 from ..parallel import Parallel
 from . import distributed, penalties
 from .cache import ModelCache
+from .placement import say as say_placement
 from .runner import ModelRunner
 from .sampling import RowState, SamplingParams, TokenLogprobs, logprobs_of, sample
 from .scheduler import Plan, Request, Scheduler, Status, Work
@@ -269,6 +270,7 @@ class Engine:
         weights = torch.cuda.memory_allocated(self.device)
         if (compute or cpu_experts.COMPUTE) == "cpu":
             _say_cpu_layers(self.model)
+        say_placement(self.model)
         self.drafter = None
         if config.draft_model:
             _stage("drafter", "loading the MTP layer" if config.draft_model == "mtp"
