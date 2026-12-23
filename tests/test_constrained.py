@@ -1124,3 +1124,28 @@ def _rank1_masks(port, device, conn, base, mask_row, lo, words):
     conn.send("started")
     torch.cuda.synchronize(dev)
     conn.send(logits.cpu().numpy())
+
+
+@pytest.mark.parametrize("drafts", [False, True])
+@pytest.mark.parametrize("request_fields", [
+    {"grammar": 'root ::= ("yes" | "no") " " [0-9] [0-9]'},
+    {"structured_outputs": {"regex": "(yes|no) [0-9]{2}"}},
+    {"structured_outputs": {"choice": ["yes 42", "no 07"]}},
+])
+def test_the_request_grammar_fields_constrain_the_content(setup, request_fields, drafts):
+    """llama.cpp's grammar (GBNF) and vLLM's structured_outputs regex and choice become the content's grammar
+    (seventy.api.fields._formats, ReplyRules, the sub-grammar @user after the reasoning): every reply's content
+    matches it, with and without drafts."""
+    import re
+
+    from seventy.api import fields
+    from seventy.api.reply_rules import ReplyRules
+
+    body = fields.normalize({"messages": [], **request_fields}, fields.CHAT)
+    cons = ReplyRules(body).constraint(setup.fmt, None, thinking=True)
+    for seed in range(3):
+        out, reason = run(setup, cons, SamplingParams(max_tokens=200, temperature=1.0), seed, drafts)
+        reply = text(setup, out)
+        assert reason == "stop", (request_fields, seed, reply)
+        got = OutputParser(reasoning=True, tools=None).feed(reply, final=True).content
+        assert re.fullmatch(r"(yes|no) [0-9]{2}", got), (request_fields, seed, reply)

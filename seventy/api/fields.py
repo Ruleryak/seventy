@@ -56,7 +56,7 @@ TAKEN_CHAT = {
     "response_format", "reasoning_effort", "chat_template_kwargs", "include_reasoning", "return_prompt_text",
     "thinking_budget", "thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens",
     "reasoning_budget_message", "reasoning_format", "add_generation_prompt", "continue_final_message", "documents",
-    "echo",
+    "echo", "json_schema", "grammar", "structured_outputs",
 }
 TAKEN_COMPLETIONS = {"prompt", "echo"}
 
@@ -83,7 +83,6 @@ REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
     "prompt_embeds": (_off, "seventy takes prompts as text or token ids, not as embeddings"),
     "suffix": (_off, "seventy has no fill-in-the-middle completion"),
     "best_of": (_one_of(1), "seventy has no best_of (vLLM and llama.cpp refuse it too)"),
-    "structured_outputs": (_off, "constrained decoding takes response_format and tool_choice"),
     # llama.cpp
     "n_keep": (_one_of(0, -1), "seventy never shifts the context (llama.cpp's --context-shift); a prompt longer "
                                "than the context is refused"),
@@ -92,11 +91,12 @@ REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
     "id_slot": (_one_of(-1), "seventy has no slots that a request can select"),
     "lora": (_off, "seventy has no LoRA adapters"),
     "backend_sampling": (_off, "seventy selects the sampling device itself"),
-    "grammar": (_off, "constrained decoding takes response_format and tool_choice"),
-    "json_schema": (_off, "constrained decoding takes response_format (json_schema)"),
-    "grammar_lazy": (_off, "constrained decoding takes response_format and tool_choice"),
-    "grammar_triggers": (_off, "constrained decoding takes response_format and tool_choice"),
-    "preserved_tokens": (_off, "constrained decoding takes response_format and tool_choice"),
+    "grammar_lazy": (_off, "llama.cpp's lazy grammars are not supported (grammar, json_schema, response_format and "
+                    "tool_choice are)"),
+    "grammar_triggers": (_off, "llama.cpp's lazy grammars are not supported (grammar, json_schema, response_format and "
+                    "tool_choice are)"),
+    "preserved_tokens": (_off, "llama.cpp's lazy grammars are not supported (grammar, json_schema, response_format and "
+                    "tool_choice are)"),
     "response_fields": (_off, "the responses of seventy have the OpenAI form"),
     "return_progress": (_off, "the responses of seventy have the OpenAI form (no prompt progress)"),
     "timings_per_token": (_off, "the responses of seventy have the OpenAI form (timings are in /metrics)"),
@@ -120,6 +120,9 @@ REFUSED_CHAT: dict[str, tuple[Callable[[object], bool], str]] = {}
 THINKING_CHAT_ONLY = "a thinking budget applies to chat requests (the chat prompt tells where the thinking starts)"
 REFUSED_COMPLETIONS = {
     "response_format": (_off, "constrained decoding applies to chat requests"),
+    "json_schema": (_off, "constrained decoding applies to chat requests"),
+    "grammar": (_off, "constrained decoding applies to chat requests"),
+    "structured_outputs": (_off, "constrained decoding applies to chat requests"),
     "thinking_budget": (_off, THINKING_CHAT_ONLY),
     "thinking_token_budget": (_one_of(-1), THINKING_CHAT_ONLY),
     "reasoning_budget_tokens": (_one_of(-1), THINKING_CHAT_ONLY),
@@ -144,8 +147,82 @@ N_MAX = 128
 """Most choices (n) of one request."""
 
 
+STRUCTURED_KINDS = ("json", "json_object", "regex", "choice", "grammar")
+"""The kinds of vLLM's structured_outputs that constrained decoding takes (one per request)."""
+STRUCTURED_OPTIONS = ("disable_fallback", "disable_any_whitespace", "disable_additional_properties",
+                      "whitespace_pattern")
+"""Options of vLLM's structured_outputs that change nothing here (llguidance has no fallback backend; the JSON
+grammar allows the whitespace that the JSON schema allows)."""
+
+
+def _formats(body: dict) -> dict:
+    """A chat request with its reply format in the fields that constrained decoding reads: llama.cpp's json_schema
+    and vLLM's structured_outputs json and json_object as response_format (so that a chat template that names the
+    schema shows it), vLLM's regex and choice as a Lark grammar and its grammar as text in grammar, llama.cpp's
+    grammar (GBNF or Lark text) as it is (seventy.api.reply_rules.ReplyRules). ValueError for more than one format,
+    a structured_outputs with no kind, another kind (structural_tag) or more than one, and values of the wrong
+    type."""
+    import json
+
+    def given(name: str) -> bool:
+        value = body.get(name)
+        if name == "response_format":
+            return isinstance(value, dict) and value.get("type", "text") != "text" or not (
+                value is None or isinstance(value, dict))
+        return not _off(value)
+
+    formats = [n for n in ("response_format", "json_schema", "grammar", "structured_outputs") if given(n)]
+    if len(formats) > 1:
+        raise ValueError(f"the request gives the reply format in {' and '.join(formats)}: give one of them")
+    out = {k: v for k, v in body.items() if k not in ("json_schema", "grammar", "structured_outputs")}
+    if not formats or formats[0] == "response_format":
+        return out
+    value = body[formats[0]]
+    if formats[0] == "json_schema":
+        if not isinstance(value, dict):
+            raise ValueError("json_schema must be a JSON schema (an object)")
+        out["response_format"] = {"type": "json_schema", "json_schema": {"name": "json_schema", "schema": value}}
+        return out
+    if formats[0] == "grammar":
+        if not isinstance(value, str):
+            raise ValueError("grammar must be a grammar text (GBNF or Lark)")
+        out["grammar"] = value
+        return out
+    if not isinstance(value, dict):
+        raise ValueError("structured_outputs must be an object")
+    other = [k for k in value if k not in STRUCTURED_KINDS + STRUCTURED_OPTIONS and not _off(value[k])]
+    if other:
+        raise ValueError(f"structured_outputs {other[0]} is not supported (one of {', '.join(STRUCTURED_KINDS)})")
+    kinds = [k for k in STRUCTURED_KINDS if not _off(value.get(k))]
+    if len(kinds) != 1:
+        raise ValueError(f"structured_outputs needs exactly one of {', '.join(STRUCTURED_KINDS)}")
+    kind, spec = kinds[0], value[kinds[0]]
+    if kind == "json":
+        schema = json.loads(spec) if isinstance(spec, str) else spec
+        if not isinstance(schema, dict):
+            raise ValueError("structured_outputs json must be a JSON schema (an object, or its JSON text)")
+        out["response_format"] = {"type": "json_schema", "json_schema": {"name": "json", "schema": schema}}
+    elif kind == "json_object":
+        out["response_format"] = {"type": "json_object"}
+    elif kind == "regex":
+        if not isinstance(spec, str):
+            raise ValueError("structured_outputs regex must be a string")
+        out["grammar"] = "start: /" + spec.replace("/", "\\/") + "/"
+    elif kind == "choice":
+        if not isinstance(spec, list) or not spec or not all(isinstance(c, str) for c in spec):
+            raise ValueError("structured_outputs choice must be a list of strings")
+        out["grammar"] = "start: " + " | ".join(json.dumps(c, ensure_ascii=False) for c in spec)
+    else:
+        if not isinstance(spec, str):
+            raise ValueError("structured_outputs grammar must be a grammar text")
+        out["grammar"] = spec
+    return out
+
+
 def normalize(body: dict, endpoint: str) -> dict:
-    """The request with llama.cpp's names (ALIASES, n_probs) replaced by the names that the server reads. An alias
+    """The request with llama.cpp's names (ALIASES, n_probs) replaced by the names that the server reads, and in a
+    chat request the reply format of json_schema, grammar and structured_outputs in response_format or grammar
+    (_formats). An alias
     and its name with different values, n_predict 0 (llama.cpp: read the prompt only), an n out of range and a chat
     top_logprobs without logprobs true are refused (ValueError). n_predict -1 (llama.cpp: no limit) is the same as no
     max_tokens."""
@@ -174,6 +251,8 @@ def normalize(body: dict, endpoint: str) -> dict:
             if out.get("logprobs") not in (None, probs):
                 raise ValueError("n_probs and logprobs have different values: give one of them")
             out["logprobs"] = probs
+    if endpoint == CHAT:
+        out = _formats(out)
     n = out.get("n")
     if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= N_MAX):
         raise ValueError(f"n must be 1 to {N_MAX}")

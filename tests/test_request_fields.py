@@ -2,6 +2,8 @@
 servers of vLLM and llama.cpp is applied, or refused with HTTP 400 and the reason when it has a value that changes the
 reply; neutral values pass; unknown fields are reported once."""
 
+import json
+
 import pytest
 
 from fields_app import EOS, WORDS, ids, make_app
@@ -30,7 +32,6 @@ def test_groups_do_not_overlap():
     ("lora", [{"id": 0, "scale": 0.5}], "LoRA"),
     ("n_keep", 12, "context"),
     ("id_slot", 2, "slots"),
-    ("grammar", "root ::= \"a\"", "constrained decoding"),
     ("kv_transfer_params", {"do_remote_decode": True}, "disaggregated"),
 ])
 def test_refused_fields_give_400_with_the_reason(app, name, value, reason):
@@ -798,3 +799,32 @@ def test_a_second_request_with_an_id_in_use_is_refused_and_the_first_goes_on(app
     for _ in range(2):
         streamed = client.post("/v1/chat/completions", headers={"X-Request-Id": "dup"}, json={**CHAT, "stream": True})
         assert streamed.status_code == 200 and streamed.text.endswith("data: [DONE]\n\n")
+
+
+def test_the_format_fields_of_llama_cpp_and_vllm_map_onto_constrained_decoding():
+    """Chat requests: llama.cpp's json_schema and vLLM's structured_outputs json (object or JSON text) and json_object
+    become response_format; llama.cpp's grammar (GBNF or Lark) and vLLM's structured_outputs grammar, regex and choice
+    become the reply grammar (Lark text). More than one format, an empty or unknown kind and wrong types are refused;
+    completion requests refuse every format field (constrained decoding applies to chat requests)."""
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+    norm = lambda **kw: fields.normalize({"messages": [], **kw}, fields.CHAT)
+    want = {"type": "json_schema", "json_schema": {"name": "json_schema", "schema": schema}}
+    assert norm(json_schema=schema)["response_format"] == want and "json_schema" not in norm(json_schema=schema)
+    assert norm(structured_outputs={"json": json.dumps(schema)})["response_format"]["json_schema"]["schema"] == schema
+    assert norm(structured_outputs={"json_object": True})["response_format"] == {"type": "json_object"}
+    assert norm(grammar='root ::= "a"')["grammar"] == 'root ::= "a"'
+    assert norm(structured_outputs={"regex": "a/b+"})["grammar"] == "start: /a\\/b+/"
+    assert norm(structured_outputs={"choice": ["x", 'y"z']})["grammar"] == 'start: "x" | "y\\"z"'
+    assert norm(structured_outputs={"grammar": 'root ::= "a"', "disable_fallback": True})["grammar"] == 'root ::= "a"'
+    assert "grammar" not in norm(grammar="") and "response_format" not in norm(json_schema={})
+    for bad, words in ((dict(json_schema=schema, grammar='root ::= "a"'), "give one of them"),
+                       (dict(response_format={"type": "json_object"}, structured_outputs={"regex": "a"}), "give one"),
+                       (dict(structured_outputs={"regex": "a", "choice": ["b"]}), "exactly one"),
+                       (dict(structured_outputs={"structural_tag": "{}"}), "structural_tag is not supported"),
+                       (dict(structured_outputs={"choice": "a"}), "list of strings"),
+                       (dict(json_schema="{}"), "object"), (dict(grammar=["a"]), "grammar text")):
+        with pytest.raises(ValueError, match=words):
+            norm(**bad)
+    for name, value in (("json_schema", schema), ("grammar", 'root ::= "a"'), ("structured_outputs", {"regex": "a"})):
+        assert "applies to chat requests" in fields.refused(fields.COMPLETIONS)[name][1]
+        assert name in fields.taken(fields.CHAT)

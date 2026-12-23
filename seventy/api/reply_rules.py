@@ -144,8 +144,25 @@ def mismatch(value, schema, root=None, where: str = "$") -> str | None:
     return None
 
 
+def user_grammar(text) -> str:
+    """The Lark text of a request's reply grammar (grammar: llama.cpp's GBNF or Lark text; vLLM's structured_outputs
+    grammar, regex and choice, which seventy.api.fields gives as Lark text), converted by llguidance
+    (gbnf_to_lark.any_to_lark) and checked. ValueError when it is not a grammar or llguidance is not installed."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("grammar must be a grammar text (GBNF or Lark)")
+    try:
+        from llguidance.gbnf_to_lark import any_to_lark
+    except ImportError:
+        raise ValueError("a reply grammar needs the llguidance package (constrained decoding)") from None
+    try:
+        return any_to_lark(text)
+    except Exception as e:
+        raise ValueError(f"the grammar cannot be read ({e})") from None
+
+
 class ReplyRules:
-    """tool_choice, parallel_tool_calls and response_format of one chat request (ValueError for invalid values)."""
+    """tool_choice, parallel_tool_calls, response_format and the reply grammar (grammar: user_grammar) of one chat
+    request (ValueError for invalid values)."""
 
     def __init__(self, body: dict):
         tools = body.get("tools")
@@ -192,6 +209,10 @@ class ReplyRules:
                 self.json, self.schema = "schema", schema
             elif kind != "text":
                 raise ValueError(f"response_format type {kind!r} is not supported (text, json_object, json_schema)")
+        self.grammar: str | None = None
+        text = body.get("grammar")
+        if text is not None:
+            self.grammar = user_grammar(text)
         self.calls = 0
         self.enforced = False
 
@@ -201,9 +222,12 @@ class ReplyRules:
         reasoning; lazy: also the grammar of the calls of tool_choice "auto"."""
         from .grammars import constraint
 
+        if self.grammar is not None and fmt is None:
+            raise ValueError("a reply grammar (grammar, structured_outputs) needs constrained decoding, which this "
+                             "server does not have for this model")
         schema = {"type": ["object", "array"]} if self.json == "object" else self.schema
         out = constraint(fmt, forced=self.forced is not None, single=self.single, json_schema=schema, tools=tools,
-                         thinking=thinking, lazy=lazy)
+                         thinking=thinking, lazy=lazy, grammar=self.grammar)
         self.enforced = out is not None
         return out
 

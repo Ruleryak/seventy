@@ -346,6 +346,10 @@ of the reply, as vLLM and llama.cpp do), so the reply has the format.
 
 - `response_format`: `text`, `json_object` (the content is a JSON object or array) or `json_schema` (the content is
   JSON that matches the schema). The reasoning comes first, as usual.
+- The same with the fields of llama.cpp and vLLM (one format per request): llama.cpp's `json_schema` (a schema) and
+  `grammar` (GBNF or Lark text: the content follows the grammar), and vLLM's `structured_outputs` with one of `json`,
+  `json_object`, `regex`, `choice` (the content is one of the strings) or `grammar`. Not `structural_tag`, nor
+  llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`).
 - `tool_choice`: `none`, `auto` (the default), `required`, or `{"type": "function", "function": {"name": ...}}` (the
   prompt then offers only that function). With `required` or a named function the reply is one or more tool calls
   (one with `parallel_tool_calls: false`), with arguments that match the tool's `parameters` schema.
@@ -415,10 +419,10 @@ in `samplers`, as in llama.cpp.
 Limits: requests with llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words` or
 `logprob_token_ids` sample on the host in every step, which is slower. DRY scans its window at each step: about
 0.6 ms per 1,000 tokens of `dry_penalty_last_n` (default 64; -1: the whole context). Refused (HTTP 400): beam search,
-`best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, llama.cpp's `grammar` and `json_schema`
-(use `response_format`), slots and context shift fields, vLLM's disaggregated-serving and render-endpoint fields,
-`response_format` in completion requests, `stream_options.continuous_usage_stats` in completion streams,
-`reasoning_format` `none` with `response_format`, tool_choice `required` or a named function, or
+`best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, llama.cpp's lazy grammars, slots and
+context shift fields, vLLM's disaggregated-serving and render-endpoint fields, the format fields (`response_format`,
+`json_schema`, `grammar`, `structured_outputs`) in completion requests, `stream_options.continuous_usage_stats` in
+completion streams, `reasoning_format` `none` with a format field, tool_choice `required` or a named function, or
 `parallel_tool_calls: false` (the reply is not parsed, so these cannot apply).
 
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.

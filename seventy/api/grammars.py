@@ -294,27 +294,40 @@ def _reasoning(g: Builder, thinking: bool, calls_only: bool) -> str:
     return g.rule(f"{open_tag} {text} {close_tag}", "h") + "?"
 
 
+def _content_grammar(g: Builder) -> str:
+    """The grammar item of content that the request's own grammar (the sub-grammar @user) gives."""
+    f = g.fmt
+    if f.kind == "inkling":
+        return f"{f.tag('message')} {f.tag('text')} @user {f.tag('end')}"
+    return "@user"
+
+
 def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_schema, tools: list | None,
-               thinking: bool, lazy: bool = True) -> Constraint | None:
+               thinking: bool, lazy: bool = True, grammar: str | None = None) -> Constraint | None:
     """The Constraint of a chat request (module docstring), or None when the reply is free. forced: tool_choice
     "required" or a named function (tools: the offered tools); single: parallel_tool_calls false; json_schema: the
-    schema of response_format (None: no JSON format); thinking: the prompt ends inside the reasoning; lazy: build the
-    grammar of tool calls for tool_choice "auto" (False: leave such replies free). ValueError when the grammar
-    cannot be used."""
+    schema of response_format (None: no JSON format); grammar: the request's own grammar of the content (Lark text:
+    seventy.api.reply_rules.user_grammar), which the reply grammar takes as the sub-grammar @user of an llguidance
+    grammar list; thinking: the prompt ends inside the reasoning; lazy: build the grammar of tool calls for
+    tool_choice "auto" (False: leave such replies free). ValueError when the grammar cannot be used."""
     if fmt is None:
         return None
     funcs = tools_of(tools)
-    if not (forced and funcs) and json_schema is None and not (lazy and funcs):
+    if not (forced and funcs) and json_schema is None and grammar is None and not (lazy and funcs):
         return None
     g = Builder(fmt)
     if forced and funcs:
         start = f"{_reasoning(g, thinking, True)} WS? {_calls(g, funcs, single, False)}"
         out = Constraint(g.text(start))
-    elif json_schema is not None:
-        body = _content_json(g, json_schema)
+    elif json_schema is not None or grammar is not None:
+        body = _content_json(g, json_schema) if json_schema is not None else _content_grammar(g)
         if funcs:
             body = f"({body} | WS? {_calls(g, funcs, single, False)})"
-        out = Constraint(g.text(f"{_reasoning(g, thinking, False)} {body}"))
+        text = g.text(f"{_reasoning(g, thinking, False)} {body}")
+        if grammar is not None:
+            text = json.dumps({"grammars": [{"lark_grammar": text}, {"name": "user", "lark_grammar": grammar}]},
+                              ensure_ascii=False)
+        out = Constraint(text)
     else:
         trigger = {"qwen": "call", "minicpm5": "function", "mistral": "calls", "inkling": "tool"}[fmt.kind]
         after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()

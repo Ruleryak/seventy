@@ -867,9 +867,9 @@ def create_app(config: ServerConfig) -> FastAPI:
             if form not in fields.REASONING_FORMATS:
                 raise ValueError(f"reasoning_format must be one of {', '.join(fields.REASONING_FORMATS)}")
             rules = ReplyRules(body)
-            if form == "none" and (rules.forced or rules.json or rules.single):
+            if form == "none" and (rules.forced or rules.json or rules.single or rules.grammar):
                 raise ValueError("reasoning_format none returns the reply unparsed, so tool_choice required or named, "
-                                 "parallel_tool_calls false and response_format cannot apply to it")
+                                 "parallel_tool_calls false, response_format and a reply grammar cannot apply to it")
             prompt, thinking, tools, images = await asyncio.to_thread(chat_prompt, body)
             if body.get("add_special_tokens"):
                 if images is not None and (special_before or special_after):
