@@ -505,3 +505,38 @@ def test_prefetch_in_a_cuda_graph_keeps_the_bits():
         assert adopted > 0
     finally:
         moe.PREFETCH_AHEAD, moe.PREFETCH_WAIT, moe.EXPERT_PREFETCH = moe_prefetch
+
+
+@pytest.mark.parametrize("delay", ["none", "side", "main", "both"])
+def test_prefetch_in_a_loop_keeps_the_bits(delay, monkeypatch):
+    """Four linked MoE layers visited in three passes per forward pass (the core layers of a looped model: each layer
+    requests the prefetch of the next one once per pass) give over 30 decode steps the bits of the same visits without
+    prefetch, whether the side stream starts late in each pass, the main stream is slow, or both alternate; each
+    forward pass ends with join_prefetch."""
+    from seventy.model import moe
+
+    monkeypatch.setattr(moe, "PREFETCH_AHEAD", 1)
+    monkeypatch.setattr(moe, "PREFETCH_WAIT", False)
+    monkeypatch.setattr(moe, "EXPERT_PREFETCH", 2)
+    base = _layers(61, 0)
+    layers = _layers(61, 2)
+    assert moe.link_prefetch(layers) == 3
+    side = moe.side_stream(torch.device("cuda"), moe.PREFETCH_STREAM)
+    g = torch.Generator().manual_seed(62)
+    for step in range(30):
+        rows = (1, 4, 16, 3, 8)[step % 5]
+        xs = [torch.randn(rows, 256, generator=g).half().cuda() for _ in range(12)]
+        want = [base[v % 4](x) for v, x in enumerate(xs)]
+        got = []
+        for v, x in enumerate(xs):
+            if delay in ("side", "both") and v % 4 == 0 and (delay == "side" or step % 2):
+                with torch.cuda.stream(side):
+                    torch.cuda._sleep(1_000_000)
+            got.append(layers[v % 4](x))
+            if delay in ("main", "both") and (delay == "main" or not step % 2):
+                torch.cuda._sleep(300_000)
+        moe.join_prefetch(torch.device("cuda"))
+        torch.cuda.synchronize()
+        for v, (a, b) in enumerate(zip(got, want)):
+            assert torch.equal(a, b), (step, v)
+    assert not any(m.pf_pending or m.pf_open for m in layers)

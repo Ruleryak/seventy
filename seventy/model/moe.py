@@ -460,16 +460,19 @@ def link_prefetch(mlps: list) -> int:
     return linked
 
 
-_PREFETCHING: set = set()
+_PREFETCHING: dict = {}
+"""Device index -> the MoE layers whose prefetch started since the last join_prefetch (MoE.pf_open)."""
 
 
 def join_prefetch(device) -> None:
     """Make the current stream of device wait for the prefetch copies started since the last join (the end of a
-    forward pass: each request is then complete before the next pass requests again, and a CUDA graph joins its
-    side stream)."""
+    forward pass: each request is then complete before the next forward pass requests again, and a CUDA graph joins
+    its side stream)."""
     index = torch.device(device).index
-    if index in _PREFETCHING:
-        _PREFETCHING.discard(index)
+    layers = _PREFETCHING.pop(index, None)
+    if layers is not None:
+        for m in layers:
+            m.pf_open = False
         torch.cuda.current_stream(device).wait_stream(side_stream(device, PREFETCH_STREAM))
 
 
@@ -518,6 +521,7 @@ class MoE:
     gguf = None
     prefetch_next = None
     pf_pending = False
+    pf_open = False
     rebalance = None
     SHARED = "shared_expert"
     """The name of the shared expert's module under the MLP."""
@@ -753,17 +757,23 @@ class MoE:
         """After this layer's plan in a decode step: start the prefetch of the linked layer's experts (link_prefetch):
         its router on this layer's input x on the current stream (Eliseev and Mazur, "Fast Inference of
         Mixture-of-Experts Language Models with Offloading", 2023), its request, then kernels.expert_prefetch on the
-        side stream while the layers in between compute."""
+        side stream while the layers in between compute. A layer that runs several times in one forward pass (the
+        core layers of a looped model) requests again only after its previous prefetch is complete: the current
+        stream waits for it first. A prefetch kernel therefore never runs beside the next request of its layer (it
+        publishes its copies under the request it was started for), beside the plan that adopts them, or beside the
+        router product that writes its logits."""
         nxt = self.prefetch_next
         t = x.shape[0]
         if nxt is None or t > PREFETCH_ROWS or nxt.pf_pending:
             return
         from ..ops import kernels
 
+        cur = torch.cuda.current_stream(x.device)
+        if nxt.pf_open:
+            cur.wait_event(nxt.pf_event)
         logits = nxt.pf_logits[:t]
         kernels.dense_gemm(x, nxt.gates, out=logits)
         kernels.expert_prefetch_request(nxt.cache)
-        cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, PREFETCH_STREAM)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
@@ -771,7 +781,9 @@ class MoE:
                                     nxt.cache)
             nxt.pf_event.record(side)
         nxt.pf_pending = True
-        _PREFETCHING.add(x.device.index)
+        if not nxt.pf_open:
+            nxt.pf_open = True
+            _PREFETCHING.setdefault(x.device.index, []).append(nxt)
 
     def _shared_side(self, x: torch.Tensor):
         """(the shared expert's output, join) for a decode step on the GPU: with SIDE_STREAM the shared expert runs on

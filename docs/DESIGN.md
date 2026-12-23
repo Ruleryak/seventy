@@ -529,8 +529,10 @@ The planner and the engine use one memory model. Per GPU:
   into the stage slots, then published in the mailbox under the request. The later layer's plan does not wait. It
   takes a staged copy only when the mailbox holds its own clock value and the step uses that expert: the stage slot
   joins the cache, and the least recently used slot that the step does not use becomes the stage slot. A copy that
-  is late is never read, and the next request overwrites it. The forward pass joins the side stream at its end, so a
-  request never overlaps the next one, and a CUDA graph joins its branch. The products read the same bytes from a
+  is late is never read, and the next request overwrites it. The forward pass joins the side stream at its end, and
+  a layer that runs again in the same forward pass (the core layers of a looped model) waits for its previous
+  prefetch before it requests again, so a prefetch never overlaps the next request of its layer or the plan that
+  adopts its copies. A CUDA graph joins its branch. The products read the same bytes from a
   slot or from host memory, so the outputs do not depend on when a copy completes. `SEVENTY_EXPERT_PREFETCH_WAIT=1`
   makes the plan wait for the copies.
 - Expert rebalancing of prompt steps (`--expert-rebalance N`, `SEVENTY_EXPERT_REBALANCE`; several GPUs; off by
