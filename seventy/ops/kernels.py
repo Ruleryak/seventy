@@ -2013,14 +2013,78 @@ kernel variants for 17 to 32 rows of these types spill registers (Q2_K at 32 row
 two). Each row keeps its bits. SEVENTY_GGUF_SPLIT_ROWS=0: one launch."""
 
 
+GGUF_INT8_STEPS = (1, 2, 4, 8, 16, 32, 64)
+"""Tokens per decode step of the entries of GGUF_INT8_TABLE (a step takes the entry of the least of these that is at
+least its token count)."""
+GGUF_INT8_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 768, 4096): (0, 0, 3, 3, 7, 7, 7),
+    ('IQ1_MT', 2304, 2304): (21, 17, 21, 17, 17, 17, 1),
+    ('IQ1_MT', 4096, 768): (21, 21, 21, 17, 17, 17, 17),
+    ('IQ1_ST', 768, 4096): (0, 0, 3, 3, 7, 7, 7),
+    ('IQ1_ST', 2304, 2304): (5, 17, 17, 17, 17, 17, 1),
+    ('IQ1_ST', 4096, 768): (21, 17, 17, 17, 17, 17, 17),
+    ('IQ2_ST', 768, 4096): (0, 3, 3, 3, 7, 7, 7),
+    ('IQ2_ST', 2304, 2304): (5, 1, 1, 1, 1, 1, 1),
+    ('IQ2_ST', 4096, 768): (5, 1, 7, 1, 1, 1, 1),
+    ('IQ2_XST', 768, 4096): (0, 0, 0, 3, 5, 5, 5),
+    ('IQ2_XST', 2304, 2304): (5, 17, 17, 17, 17, 17, 1),
+    ('IQ2_XST', 4096, 768): (21, 17, 17, 17, 17, 17, 17),
+    ('IQ2_XXST', 768, 4096): (0, 9, 9, 9, 5, 5, 5),
+    ('IQ2_XXST', 2304, 2304): (5, 5, 5, 5, 5, 1, 1),
+    ('IQ2_XXST', 4096, 768): (5, 1, 5, 1, 1, 1, 17),
+    ('IQ3_ST', 768, 4096): (0, 0, 0, 0, 0, 0, 0),
+    ('IQ3_ST', 2304, 2304): (7, 1, 11, 11, 11, 11, 1),
+    ('IQ3_ST', 4096, 768): (0, 0, 0, 0, 0, 1, 11),
+    ('IQ3_XXST', 768, 4096): (0, 0, 0, 0, 0, 7, 7),
+    ('IQ3_XXST', 2304, 2304): (7, 17, 17, 17, 1, 1, 1),
+    ('IQ3_XXST', 4096, 768): (7, 17, 0, 17, 17, 17, 17),
+    ('IQ4_XST', 768, 4096): (0, 0, 0, 0, 7, 7, 7),
+    ('IQ4_XST', 2304, 2304): (7, 11, 11, 11, 11, 11, 11),
+    ('IQ4_XST', 4096, 768): (0, 0, 0, 0, 0, 0, 0),
+    ('Q4_KT', 768, 4096): (13, 9, 9, 1, 1, 17, 5),
+    ('Q4_KT', 2304, 2304): (5, 1, 1, 1, 1, 1, 1),
+    ('Q4_KT', 4096, 768): (5, 1, 1, 0, 0, 0, 0),
+    ('Q5_0', 2304, 1152): (7, 11, 11, 11, 11, 11, 11),
+    ('Q5_KT', 768, 4096): (0, 9, 0, 0, 1, 0, 0),
+    ('Q5_KT', 2304, 2304): (5, 1, 0, 0, 1, 0, 0),
+    ('Q5_KT', 4096, 768): (0, 0, 0, 0, 0, 0, 0),
+    ('Q6_KT', 768, 4096): (0, 9, 0, 0, 0, 0, 5),
+    ('Q6_KT', 2304, 2304): (5, 1, 1, 5, 1, 5, 5),
+    ('Q6_KT', 4096, 768): (5, 0, 0, 0, 0, 0, 0),
+    ('Q8_0P', 768, 4096): (0, 0, 0, 0, 0, 0, 0),
+    ('Q8_0P', 2304, 1152): (11, 13, 13, 13, 13, 7, 7),
+    ('Q8_0P', 2304, 2304): (0, 0, 0, 0, 0, 0, 3),
+    ('Q8_0P', 4096, 768): (0, 0, 0, 0, 0, 0, 0),
+}
+"""The int8 configs of gguf_gemv (its int8 argument) per expert layout, rows n and values per row k, one per entry of
+GGUF_INT8_STEPS: the fastest of the 11 configs of the int8 kernels where it measured at least 2 % faster than the
+exact kernel, else 0 (the exact products). Kernel benchmarks on one V100 (CUDA graphs of 16 routings, median of 3
+rounds), synthetic weights of each layout, the routed experts of Mistral 5 Nano (one rank of 3: 4096 x 768 and
+768 x 4096) and Inkling 2 Mini (2304 x 2304; 2304 x 1152 down in Q5_0 and Q8_0). A layout and shape that is not in
+the table keeps the exact products."""
+
+
+def gguf_int8_config(kind: str, n: int, k: int, tokens: int) -> int:
+    """The int8 config of gguf_gemv for the decode products of a plan of tokens tokens on experts of layout kind (n
+    rows of k values): GGUF_INT8_TABLE, 0 (exact) for a shape that is not in it or more than 64 tokens."""
+    configs = GGUF_INT8_TABLE.get((kind, n, k))
+    if configs is None or tokens > GGUF_INT8_STEPS[-1]:
+        return 0
+    return configs[next(i for i, t in enumerate(GGUF_INT8_STEPS) if t >= tokens)]
+
+
 def gguf_gemv(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out: torch.Tensor, plan: tuple | None = None,
               row_div: int = 1, pair_weight: torch.Tensor | None = None, compact: int = 0,
-              ptrs: torch.Tensor | None = None, rows: int = 8) -> torch.Tensor:
+              ptrs: torch.Tensor | None = None, rows: int = 8, int8: int = 0) -> torch.Tensor:
     """GGUF weights times FP16 activation rows x [*, k], exact (seventy_gguf_gemv): the arguments and the output of
     gguf_mmvq, with x itself instead of its Q8_1 blocks; without a plan, out may also be FP32 (logits). rows: pairs per
-    slot of the plan, 8 or 32 (prefill, moe_plan_large)."""
+    slot of the plan, 8 or 32 (prefill, moe_plan_large). int8: an int8 config (gguf_int8_config) for a plan of slots of
+    up to 8 pairs: the products of the layouts of the int8 kernels on int8 dot products, the activations rounded to
+    Q8_1 per 32 values (as gguf_q8_1); 0 or another layout: exact."""
     if rows > 8:
         compact |= 8
+    elif plan is not None and int8:
+        compact |= int8 << 16
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     n = weight.shape[-2] if plan is not None else weight.shape[0]

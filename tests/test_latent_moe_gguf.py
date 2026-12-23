@@ -174,16 +174,26 @@ def test_gguf_decode_runs_in_a_cuda_graph(kinds):
 
 @pytest.mark.parametrize("kinds", [("IQ2_XXS", "IQ3_S"), ("Q4_K", "Q6_K"), ("IQ4_XS", "Q8_0"), ("Q4_0", "Q4_0")])
 def test_int8_products_take_the_decode_steps(monkeypatch, kinds):
-    """--gguf-int8 (moe.GGUF_INT8) on the latent MoE: both projections stay in their GGUF rows (the int8 products read
-    the blocks as stored). Decode steps run on the int8 products: within 3e-2 of the reference's largest value (the
-    bound of the int8 kernel tests in test_gguf.py) and not the exact output (the Q8_1 rounding of the activations
-    shows). Prefill steps keep the exact products (tiles and rows give the same bits). Also in a CUDA graph."""
+    """--gguf-int8 (moe.GGUF_INT8) on the latent MoE. Types of the exact kernel keep its layouts (tiles, planes) and
+    the decode steps take the int8 configs of kernels.GGUF_INT8_TABLE (here an entry for each projection); types that
+    only the FP32 kernel takes (Q4_0) stay in their GGUF rows for the int8 products of gguf_mmvq_rows. Decode steps:
+    within 3e-2 of the reference's largest value (the bound of the int8 kernel tests in test_gguf.py) and not the
+    exact output (the Q8_1 rounding of the activations shows). Prefill steps keep the exact products. Also in a CUDA
+    graph."""
+    from seventy.ops import kernels
+
     t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 18)
     exact = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
     monkeypatch.setattr(moe, "GGUF_INT8", True)
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda")
-    assert layer.gguf_int8 and not exact.gguf_int8
-    assert [kind for _, kind, _ in layer.gguf.values()] == list(kinds)
+    assert not exact.gguf_int8 and not exact.gguf_int8_rows
+    assert [kind for _, kind, _ in layer.gguf.values()] == [kind for _, kind, _ in exact.gguf.values()]
+    if exact.gguf_exact:
+        assert layer.gguf_int8 and not layer.gguf_int8_rows
+        monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1)
+                                                         for w, kind, k in layer.gguf.values()})
+    else:
+        assert layer.gguf_int8_rows and [kind for _, kind, _ in layer.gguf.values()] == list(kinds)
     for tokens in (1, 7, 100):
         r, f = (x.cuda() for x in _inputs(tokens, 9))
         got = layer(r, f)

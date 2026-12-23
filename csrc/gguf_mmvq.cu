@@ -97,7 +97,7 @@ __global__ void __launch_bounds__(256) q8_1_kernel(block_q8_1 *out, const half *
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
   const float d = amax / 127.0f;
-  const int q = amax == 0.0f ? 0 : static_cast<int>(roundf(v / d));
+  const int q = static_cast<int>(roundf(v * (amax == 0.0f ? 0.0f : 1.0f / d)));
   int sum = q;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
@@ -373,7 +373,7 @@ __global__ void __launch_bounds__(kRowWarps * 32) gguf_gate_up_kernel(
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const float d = amax / 127.0f;
-    const int q = amax == 0.0f ? 0 : static_cast<int>(roundf(v / d));
+    const int q = static_cast<int>(roundf(v * (amax == 0.0f ? 0.0f : 1.0f / d)));
     int sum = q;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
