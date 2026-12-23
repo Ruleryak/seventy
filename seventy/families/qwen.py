@@ -27,6 +27,7 @@ class QwenFamily(Family):
     """The qwen family (module docstring)."""
 
     name = "qwen"
+    gguf_float_layers_whole = True
     title = "Qwen"
     gguf_architectures = {"qwen35": "Qwen3_5ForConditionalGeneration",
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",

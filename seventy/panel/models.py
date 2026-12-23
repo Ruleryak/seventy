@@ -666,11 +666,11 @@ def _remote_header(fs, path: str) -> tuple[dict, list]:
 def _gguf_gpu_bytes(tensors: list, arch: str | None = None) -> tuple[int, int, list[str]]:
     """(bytes on the GPUs, bytes in host memory, block formats seventy does not read) of GGUF tensors of a GGUF
     architecture, as memory.gguf_gpu_bytes counts them."""
-    from ..memory import gguf_fp16_names, gguf_gpu_bytes, gguf_tables_on_gpu
+    from ..memory import gguf_float_layers_whole, gguf_fp16_names, gguf_gpu_bytes, gguf_tables_on_gpu
 
     unknown = sorted(name for name, _, kind in tensors if kind is None)
     gpu, host = gguf_gpu_bytes([t for t in tensors if t[2] is not None], gguf_tables_on_gpu(arch),
-                               gguf_fp16_names(arch))
+                               gguf_fp16_names(arch), gguf_float_layers_whole(arch))
     return gpu, host, unknown
 
 

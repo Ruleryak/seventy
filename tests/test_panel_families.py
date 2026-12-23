@@ -408,7 +408,8 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
     assert models.check(inkling).details["cpu_experts"] is False
     gguf = tmp_path / "nano-gguf"
     gguf.mkdir()
-    (gguf / "model.gguf").touch()
+    sparse_gguf(gguf / "model.gguf", {"general.architecture": "nemochonk"},
+                [("blk.3.ffn_gate_exps.weight", (3072, 768, 512), "Q4_K")])
     assert memory.can_cpu_experts(cfg, gguf) and not memory.can_cpu_experts(cfg, nano)
     assert not memory.can_cpu_experts(load_config(inkling), gguf)
     assert memory.cpu_expert_families() == ["Mistral 5 Nano"]
@@ -686,6 +687,44 @@ def test_float_gguf_experts_stay_on_the_gpus_in_the_estimate(tmp_path):
     assert memory.routed_expert_bytes(mixed, frozenset({3})) == 10 * 3 * q4
     assert memory.offload_split(mixed, cfg, 1, 0.5)[1] > 0
 
+
+
+def test_a_layer_with_one_float_expert_projection_counts_all_its_experts_in_fp16(tmp_path):
+    """moe.MoE (the Qwen and MiniCPM5 families) loads a GGUF layer whose routed experts have one projection of a float
+    type as FP16 stacks, its block-type projections dequantized (_load_gguf_float): the estimate counts all of that
+    layer's experts at two bytes a value (Family.gguf_float_layers_whole), not the block projections at their block
+    size. A build whose routed experts are all of a float type has no expert that --expert-offload can move: the
+    model check, the plan and the start do not offer it (memory.can_offload)."""
+    from seventy import gguf
+
+    hidden, width, experts = 2048, 768, 160
+    values = hidden * width * experts
+
+    def folder(name: str, kinds: dict[int, tuple[str, str]]) -> Path:
+        out = tmp_path / name
+        out.mkdir()
+        shutil.copyfile(snapshot(MINICPM5) / "config.json", out / "config.json")
+        tensors = [("token_embd.weight", (hidden, 1024), "BF16")]
+        for i, (up, down) in kinds.items():
+            tensors += [(f"blk.{i}.ffn_{w}_exps.weight", (hidden, width, experts), up) for w in ("gate", "up")]
+            tensors.append((f"blk.{i}.ffn_down_exps.weight", (width, hidden, experts), down))
+        sparse_gguf(out / f"{name}.gguf", {"general.architecture": "minicpm5_moe"}, tensors)
+        return out
+
+    q4 = values // gguf.BLOCKS["Q4_K"][0] * gguf.BLOCKS["Q4_K"][1]
+    mixed = folder("mixed", {i: ("Q4_K", "BF16" if i == 3 else "Q4_K") for i in range(1, 12)})
+    blocks = folder("blocks", {i: ("Q4_K", "Q4_K") for i in range(1, 12)})
+    assert memory.checkpoint_bytes(mixed) - memory.checkpoint_bytes(blocks) == 3 * 2 * values - 3 * q4
+    layer = [(f"blk.3.ffn_{w}_exps.weight", (hidden, width, experts), "Q4_K") for w in ("gate", "up")]
+    layer.append(("blk.3.ffn_down_exps.weight", (width, hidden, experts), "BF16"))
+    assert memory.gguf_gpu_bytes(layer, float_layers_whole=True)[0] == 3 * 2 * values
+    assert memory.gguf_gpu_bytes(layer)[0] == 2 * q4 + 2 * values
+    cfg = load_config(mixed)
+    assert memory.can_offload(cfg, mixed) and memory.can_offload(cfg, blocks)
+    floats = folder("floats", {i: ("BF16", "BF16") for i in range(1, 12)})
+    assert not memory.can_offload(cfg, floats)
+    plan = planner.plan(Settings(model=str(floats), gpus=[0], expert_offload=0.5), fake_inventory())
+    assert any(e.startswith("only the NVFP4, MXFP4 or GGUF routed experts") for e in plan["errors"])
 
 def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypatch):
     """With --dense-q8 the plan takes the weights of a probe that ran with SEVENTY_DENSE_Q8=1 (here a fake with

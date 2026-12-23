@@ -225,6 +225,9 @@ class Family:
     gguf_fp16_names: tuple[str, ...] = ()
     """Name parts of GGUF tensors that the family's model keeps in FP16 on the GPUs whatever their type
     (memory.gguf_gpu_bytes)."""
+    gguf_float_layers_whole: bool = False
+    """True when a MoE layer of a GGUF file with a routed-expert projection of a float type loads all its experts as
+    FP16 values, the block types dequantized (moe.MoE._load_gguf_float; memory.gguf_gpu_bytes counts them so)."""
     mtp_tokens = 4
     """Drafts per step of the family's MTP drafter when --mtp-tokens is not given."""
     sampling_defaults: dict = {}

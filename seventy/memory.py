@@ -1072,13 +1072,16 @@ def expert_host_share(cfg: ModelConfig, tp: int, offload: float, pool: int | Non
 def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
     """Whether --expert-offload works for a checkpoint: the NVFP4, MXFP4 (Mistral 5 Nano: repacked to NVFP4 on load)
     or GGUF routed experts of a mixture-of-experts model of a family whose experts can stay in host memory
-    (families.Family.expert_offload; GGUF: with the exact products, not --gguf-int8)."""
+    (families.Family.expert_offload; GGUF: with the exact products, not --gguf-int8), and in a GGUF folder at least
+    one layer whose experts can move (not all of a float type: Family.gpu_expert_layers keeps those on the GPUs)."""
     from . import families
     from .config import is_gguf_folder
 
     if not cfg.text.is_moe or not families.of(cfg).expert_offload:
         return False
-    return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
+    if is_gguf_folder(path):
+        return routed_expert_bytes(path, families.of(cfg).gpu_expert_layers(path)) > 0
+    return cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
 
 
 CPU_EXPERT_FLAGS = ("avx2", "bmi2", "fma", "f16c")
@@ -1514,6 +1517,14 @@ def gguf_tables_on_gpu(arch: str | None) -> bool:
     return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
 
 
+def gguf_float_layers_whole(arch: str | None) -> bool:
+    """Whether the family of a GGUF architecture loads a MoE layer with a float-type expert tensor all in FP16
+    (families.Family.gguf_float_layers_whole)."""
+    from . import families
+
+    return any(arch in f.gguf_architectures and f.gguf_float_layers_whole for f in families.families())
+
+
 def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
     """The name parts of GGUF tensors that the family of a GGUF architecture keeps in FP16 on the GPUs whatever their
     type (families.Family.gguf_fp16_names)."""
@@ -1530,7 +1541,8 @@ file's blocks with the latent projections in FP16 (Family.gguf_fp16_names) and t
 (0.28 GB in the official checkpoint's layout)."""
 
 
-def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = ()) -> tuple[int, int]:
+def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = (),
+                   float_layers_whole: bool = False) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts in their
     blocks with the rows of GGUF_PLANES padded (gguf_stack_bytes), or in FP16 when their type is a float type
     (gguf.FLOAT_TYPES: the loaders keep them as FP16 values), the output head and the block-quantized
@@ -1538,12 +1550,16 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
     1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
-    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs."""
+    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs.
+    float_layers_whole (gguf_float_layers_whole): all routed experts of a layer with a float-type expert tensor are
+    FP16, also those of a block type."""
     from .gguf import BLOCKS, FLOAT_TYPES
 
     gpu = host = 0
     names = set()
     tables = ("token_embd.weight", "output.weight")
+    layer = lambda name: name.split(".")[1] if name.startswith("blk.") else None
+    whole = {layer(n) for n, _, k in tensors if "_exps" in n and k in FLOAT_TYPES} if float_layers_whole else set()
     for name, dims, kind in tensors:
         names.add(name)
         values = 1
@@ -1554,7 +1570,8 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
             rank -= 1
         per, size = BLOCKS.get(kind, (1, 2))
         stored = values // per * size
-        if (fp16_tables and name in tables) or any(part in name for part in fp16_names):
+        if (fp16_tables and name in tables) or any(part in name for part in fp16_names) or (
+                "_exps" in name and layer(name) in whole):
             gpu += 2 * values
         elif name.startswith("per_layer_token_embd") or _host_embedding(name, dims, kind):
             host += stored
@@ -1626,7 +1643,8 @@ def checkpoint_bytes(path: str | Path) -> int:
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
         arch = header(main[0]).metadata.get("general.architecture") if main else None
         tower = sum(2 * math.prod(dims) for _, dims, _, _ in header(vision).tensors) if vision else 0
-        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch))[0] + tower
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch),
+                              gguf_float_layers_whole(arch))[0] + tower
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 

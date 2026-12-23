@@ -145,6 +145,7 @@ class MiniCPM5Family(Family):
     """The minicpm5 family (module docstring)."""
 
     name = "minicpm5"
+    gguf_float_layers_whole = True
     title = "MiniCPM5"
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES
