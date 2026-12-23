@@ -352,6 +352,11 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         (memory.drafter_bytes_per_slot(drafter, tp) if drafter else 0) + rings
     room = int(gpu_bytes * s.gpu_memory_utilization) - weights - overhead - reserve
     per_block = memory.kv_bytes_per_block(cfg, 16, s.kv_cache_dtype, tp, int(mtp), memory.kv_split(cfg, tp, 16))
+    auto = s.max_num_seqs is None
+    if auto:
+        s = dataclasses.replace(s, max_num_seqs=memory.auto_streams(room, per_slot, per_block, max_len, 16,
+                                                                    s.prefix_cache, s.cache_entries,
+                                                                    s.host_cache_gib != 0))
     entries = memory.prefix_entries(s.max_num_seqs, s.prefix_cache, s.cache_entries, room, per_slot,
                                     s.host_cache_gib != 0, -(-min(max_len, 1024) // 16) * per_block)
     slots = s.max_num_seqs + entries
@@ -372,6 +377,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         "reserve_measured": bool(measured and measured.get("reserve_for") == reserve_settings(s)),
         "state": p.state,
         "cache_entries": entries,
+        "streams": s.max_num_seqs,
+        "streams_auto": auto,
         "kv": p.blocks * p.kv_per_block,
         "kv_tokens": p.kv_tokens,
         "max_model_len": max_len,

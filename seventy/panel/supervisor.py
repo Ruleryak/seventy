@@ -46,7 +46,7 @@ class Settings:
     dense_q8: bool = False
     ngram_table: str = "auto"
     max_model_len: int | None = None
-    max_num_seqs: int = 8
+    max_num_seqs: int | None = None
     gpu_memory_utilization: float = 1.0
     prefill_budget: int = 8192
     kv_cache_dtype: str = "int8"
@@ -106,10 +106,12 @@ class Settings:
     def command(self) -> list[str]:
         cmd = [sys.executable, "-m", "seventy", "engine", "--model", self.model,
                "--gpus", ",".join(map(str, self.gpus)), "--host", self.host, "--port", str(self.port),
-               "--max-num-seqs", str(self.max_num_seqs), "--gpu-memory-utilization", str(self.gpu_memory_utilization),
+               "--gpu-memory-utilization", str(self.gpu_memory_utilization),
                "--prefill-budget", str(self.prefill_budget), "--kv-cache-dtype", self.kv_cache_dtype,
                "--max-images-per-request", str(self.max_images_per_request),
                "--max-videos-per-request", str(self.max_videos_per_request)]
+        if self.max_num_seqs is not None:
+            cmd += ["--max-num-seqs", str(self.max_num_seqs)]
         if self.max_model_len:
             cmd += ["--max-model-len", str(self.max_model_len)]
         if self.draft_model:

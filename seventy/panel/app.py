@@ -621,7 +621,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         def make():
             out = planner.plan(s, inv, profiles, probes)
             if steps and out.get("ok") and not out.get("errors"):
-                out["ladder"] = ladder_of(s, inv, steps)
+                out["ladder"] = ladder_of(dataclasses.replace(s, max_num_seqs=out["streams"]), inv, steps)
             return out
 
         p = dict(await asyncio.to_thread(kept_answer, "plan", {k: v for k, v in body.items() if k != "probe"}, make))

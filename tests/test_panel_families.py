@@ -1316,6 +1316,46 @@ def test_without_max_num_seqs_a_start_takes_the_streams_that_leave_a_usable_kv_c
     assert [(c.max_num_seqs, c.streams_auto) for c in seen] == [(8, True), (4, False)]
 
 
+def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):
+    """The Start page sets no stream count by default (Settings.max_num_seqs None, the pill Automatic): the engine
+    then takes memory.auto_streams of its measured budget (its command line has no --max-num-seqs), and the plan shows
+    the count that the same rule gives for the plan's budget. With Inkling 2 Mini on two GPUs of 17 GiB, 8 streams
+    leave fewer than 32,768 KV tokens: the automatic count is the most that leave at least that many, and the plan of
+    that count set by hand is the same; one stream more leaves fewer. On 16 GiB no count leaves 32,768 tokens and 8
+    streams leave none: the automatic count is the most that leave a cache. On 32 GiB it is 8. A count set by hand
+    goes to the engine and to the plan as it is. The slider of "Set by hand" shows the plan's count, and the Start
+    page's limits are those of the engine."""
+    import re
+
+    assert Settings(model="m", gpus=[0]).max_num_seqs is None
+    assert "--max-num-seqs" not in Settings(model="m", gpus=[0]).command()
+    cmd = Settings(model="m", gpus=[0], max_num_seqs=4).command()
+    assert cmd[cmd.index("--max-num-seqs") + 1] == "4"
+    ink = skeleton(INKLING, cache)
+    least = min(memory.SMALL_KV_TOKENS, load_config(ink).text.max_context)
+
+    def plans(gib: float, n=None) -> dict:
+        return planner.plan(Settings(model=str(ink), gpus=[0, 1], max_num_seqs=n), fake_inventory(2, int(gib * 2**30)))
+
+    for gib in (16.5, 17):
+        auto, eight = plans(gib), plans(gib, 8)
+        n = auto["streams"]
+        assert auto["streams_auto"] and auto["ok"] and 1 < n < memory.AUTO_STREAMS and auto["kv_tokens"] >= least
+        assert not eight["streams_auto"] and eight["streams"] == 8 and eight["kv_tokens"] < least
+        assert plans(gib, n)["kv_tokens"] == auto["kv_tokens"] and plans(gib, n + 1)["kv_tokens"] < least
+    small, small8 = plans(16), plans(16, 8)
+    assert small["ok"] and small["streams"] >= 1 and 0 < small["kv_tokens"] < least and not small8["ok"]
+    assert plans(16, small["streams"] + 1)["kv_tokens"] == 0
+    full = plans(V100 / 2**30)
+    assert full["streams"] == memory.AUTO_STREAMS and full["kv_tokens"] == plans(V100 / 2**30, 8)["kv_tokens"]
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    assert "max_model_len: null, max_num_seqs: null," in js
+    assert 'pillsEl([["auto", "Automatic"], ["hand", "Set by hand"]], hand ? "hand" : "auto"' in js
+    assert "value: now, disabled: !hand" in js and "planned || AUTO_STREAMS" in js
+    limits = re.search(r"const AUTO_STREAMS = (\d+), AUTO_KV_TOKENS = (\d+);", js).groups()
+    assert tuple(map(int, limits)) == (memory.AUTO_STREAMS, memory.SMALL_KV_TOKENS)
+
+
 def test_plans_name_the_files_they_cannot_read(cache, monkeypatch):
     """A weight file whose header cannot be read is the plan's error, with the file named (the plan counted 0 bytes for
     it before); the Models page rows of a model whose default drafter cannot be read carry that error and are

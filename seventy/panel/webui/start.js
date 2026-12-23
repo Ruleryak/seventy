@@ -27,6 +27,7 @@ Object.assign(TIPS, {
     "It does not reserve memory: all requests share one KV cache. Keep the model's limit unless you want to stop very long requests."],
   seqs: ["Concurrent streams",
     "How many requests the engine works on at the same time. Other requests wait in a queue. More streams give more tokens per second in total, but each one gets a little slower.",
+    "Automatic: when it starts, the engine measures its memory and takes the most streams, up to 8, that leave a KV cache of at least 32,768 tokens on each GPU (or one request at the context limit, when that is shorter). The plan shows the count. Set by hand to choose the count yourself.",
     "Each stream keeps a state in GPU memory, so more streams leave a smaller KV cache. Use 1 or 2 for one person, 8 for several users or agents."],
   util: ["GPU memory budget",
     "The part of each GPU's memory that seventy may use: 1.00 is all of it. When the engine starts, it measures the memory that its largest steps need (a full prompt step, the largest image, the CUDA graphs) and keeps exactly that free, so 1.00 is safe.",
@@ -265,7 +266,7 @@ function modelDefaults(m) {
   const n = counts.length ? defaultCount(m, counts) : Math.max(1, all);
   return {
     model: m ? m.path : "", draft_model: d.default_drafter || null, mtp_tokens: null, mtp_experts: "model", gguf_int8: false, dense_q8: false,
-    ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: 8, gpu_memory_utilization: 1, prefill_budget: 8192,
+    ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
     cuda_graphs: true, prefix_cache: true, vision: true, expert_offload: 0, expert_profile: null, expert_compute: "gpu", yarn_factor: null,
@@ -541,7 +542,16 @@ const FIELDS = [
     why || (s.yarn_factor > 1 ? `Up to ${fmt.int(Math.round((d.max_context || 262144) * s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(Math.round((d.max_context || 262144) * 8))} tokens.`] }];
   } },
   { id: "max_num_seqs", g: "conv", label: "Concurrent streams", tip: "seqs", render(s, d, set) {
-    return [sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: s.max_num_seqs, onInput: (v, live) => set("max_num_seqs", v, live) })];
+    const hand = s.max_num_seqs !== null && s.max_num_seqs !== undefined;
+    const planned = START.plan && START.plan.streams_auto ? START.plan.streams : null;
+    const now = hand ? s.max_num_seqs : planned || AUTO_STREAMS;
+    const ctl = pillsEl([["auto", "Automatic"], ["hand", "Set by hand"]], hand ? "hand" : "auto",
+      (v) => set("max_num_seqs", v === "hand" ? now : null), "Concurrent streams", { "data-key": "max_num_seqs" });
+    const extra = sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: now, disabled: !hand,
+      onInput: (v, live) => set("max_num_seqs", v, live) });
+    const auto = (n) => `The engine starts the most streams, up to ${AUTO_STREAMS}, that leave a KV cache of at least ${fmt.int(AUTO_KV_TOKENS)} tokens on each GPU${n ? `: ${n} with these settings` : ""}.`;
+    const notes = ["Each stream keeps a state in GPU memory: more streams leave a smaller KV cache.", auto(planned)];
+    return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: [notes[0], auto(AUTO_STREAMS)] }];
   } },
   { id: "prefill_budget", g: "conv", label: "Prompt tokens per step", tip: "prefill", render(s, d, set) {
     return [sliderEl({ key: "prefill", label: "Prompt tokens per step", min: 512, max: 32768, step: 512, value: s.prefill_budget, format: fmtInt, onInput: (v, live) => set("prefill_budget", v, live) })];
@@ -554,9 +564,9 @@ const FIELDS = [
     return [switchEl({ "aria-labelledby": "lbl-prefix_cache", "data-key": "prefix_cache" }, s.prefix_cache, (v) => set("prefix_cache", v))];
   } },
   { id: "cache_entries", g: "conv", label: "Saved prompts per stream", tip: "entries", render(s, d, set) {
-    const per = s.cache_entries ? Math.max(1, Math.round(s.cache_entries / (s.max_num_seqs || 8))) : 0;
+    const per = s.cache_entries ? Math.max(1, Math.round(s.cache_entries / streamsOf(s))) : 0;
     return [sliderEl({ key: "entries", label: "Saved prompts per stream", min: 0, max: 8, value: per, ends: { min: "Automatic" }, disabled: !s.prefix_cache,
-      onInput: (v, live) => set("cache_entries", v ? v * (s.max_num_seqs || 8) : 0, live) }), s.prefix_cache ? "" : "On with the prefix cache.", { na: !s.prefix_cache, alts: ["On with the prefix cache."] }];
+      onInput: (v, live) => set("cache_entries", v ? v * streamsOf(s) : 0, live) }), s.prefix_cache ? "" : "On with the prefix cache.", { na: !s.prefix_cache, alts: ["On with the prefix cache."] }];
   } },
   { id: "host_cache_gib", g: "conv", label: "Prefix cache in host memory", tip: "hostcache", render(s, d, set) {
     const v = s.host_cache_gib, mode = v === 0 ? "off" : v === null || v === undefined ? "auto" : "hand";
@@ -752,7 +762,7 @@ async function runPlan() {
   planAbort = new AbortController();
   let p;
   try {
-    p = await api("/api/plan", { body: { ...s, probe: false, ladder: [...new Set([...LADDER, s.max_num_seqs])] }, signal: planAbort.signal });
+    p = await api("/api/plan", { body: { ...s, probe: false, ladder: [...new Set([...LADDER, s.max_num_seqs].filter(Boolean))] }, signal: planAbort.signal });
     START.planError = null;
   } catch (e) {
     if (e.name === "AbortError" || seq !== START.planSeq) return;
@@ -765,6 +775,22 @@ async function runPlan() {
   START.plannedBody = key;
   START.recalc.plan = false;
   renderSide();
+  refreshPlanFields();
+}
+/* The fields whose shown values come from the plan while they are not set by hand (the automatic stream count):
+   drawn again in place when a plan arrives, with the same room, without drawing the page again. */
+const PLAN_FIELDS = ["max_num_seqs"];
+function refreshPlanFields() {
+  const s = S(), d = details();
+  const set = (k, v, live) => { setValue(k, v); if (!live) renderStart(); };
+  for (const f of FIELDS.filter((x) => PLAN_FIELDS.includes(x.id) && (s[x.id] === null || s[x.id] === undefined))) {
+    const node = document.querySelector(`[data-field="${f.id}"]`);
+    if (!node) continue;
+    const [ctl, note, opts = {}] = f.render(s, d, set);
+    const tag = fieldTag(f.id);
+    if (tag && opts.na) { tag.style.visibility = "hidden"; tag.setAttribute("aria-hidden", "true"); }
+    node.replaceWith(fieldEl(f, ctl, note, { ...opts, tag }));
+  }
 }
 /* The recalculation marks of the page, without drawing it again: What you get dims its numbers and says
    Recalculating; the Guided choices do the same while their numbers are those of an earlier profile. */
@@ -787,9 +813,15 @@ async function measureWeights() {
   schedulePlan();
 }
 
+/* The most streams of an automatic count, and the KV tokens per GPU that it leaves at least (the engine's
+   memory.AUTO_STREAMS and memory.SMALL_KV_TOKENS). */
+const AUTO_STREAMS = 8, AUTO_KV_TOKENS = 32768;
+/* The streams of the settings: the count set by hand, else the plan's automatic count (the engine's rule), else the
+   most of an automatic count. */
+function streamsOf(s, p = START.plan) { return s.max_num_seqs || (p && p.streams) || AUTO_STREAMS; }
 /* What the memory holds, in plain numbers. */
 function capacity(s, p) {
-  const ctx = p.max_model_len, total = p.kv_tokens, n = s.max_num_seqs;
+  const ctx = p.max_model_len, total = p.kv_tokens, n = streamsOf(s, p);
   const fullAtOnce = Math.floor(total / ctx);
   return { total, streams: n, ctx, each: Math.min(ctx, Math.floor(total / n)), alone: Math.min(ctx, total), fullAtOnce, allFull: fullAtOnce >= n };
 }
@@ -995,7 +1027,8 @@ const PHRASE = {
     if (k) return USE_PHRASE[k];
     const mine = START.guided ? START.guided.derived : {};
     const len = s.max_model_len && !same(s.max_model_len, mine.max_model_len) ? ` of up to ${fmt.short(s.max_model_len)} tokens` : "";
-    return s.max_num_seqs === 1 ? `one conversation${len} at a time` : `${s.max_num_seqs} conversations${len} at once`;
+    const n = streamsOf(s);
+    return n === 1 ? `one conversation${len} at a time` : `${n} conversations${len} at once`;
   },
   priority: (s) => { const k = matchChoice("priority", s); return k ? PRIORITY_PHRASE[k] : "your own mix of speed and exactness"; },
   think: (s) => {
@@ -1036,7 +1069,7 @@ function choicePhrase(slot, key) {
 function defaultProfile(m) { return { model: m.path, gpus: null, use: "agents", priority: "balanced", think: "normal" }; }
 /* A profile that comes close to settings saved without one (an earlier version of the panel). */
 function profileFromSettings(s, m) {
-  return { model: m.path, gpus: (s.gpus || []).length || null, use: s.max_num_seqs >= 16 ? "jobs" : s.max_num_seqs <= 2 ? "chat" : "agents",
+  return { model: m.path, gpus: (s.gpus || []).length || null, use: streamsOf(s) >= 16 ? "jobs" : streamsOf(s) <= 2 ? "chat" : "agents",
     priority: s.kv_cache_dtype === "fp16" ? "exact" : s.dense_q8 || s.gguf_int8 ? "fast" : "balanced",
     think: s.thinking === false ? "quick" : s.thinking_budget === NORMAL_BUDGET ? "normal" : "deep" };
 }
@@ -1119,7 +1152,7 @@ function valueText(id, s) {
   switch (id) {
     case "gpus": return v.length === 1 ? `GPU ${v[0]}` : `GPUs ${v.join(", ")}`;
     case "max_model_len": return v ? fmt.int(v) : `model limit (${fmt.int(d.max_context)})`;
-    case "max_num_seqs": return String(v);
+    case "max_num_seqs": return v ? String(v) : `automatic (${streamsOf(s)})`;
     case "prefill_budget": return fmt.int(v);
     case "max_tokens_default": return v ? fmt.int(v) : "no limit";
     case "draft_model": { if (!v) return "none"; if (v === "mtp") return d.mtp_name || "MTP layer"; const dr = drafters().find((x) => x.path === v); return drafterLabel(dr && dr.details); }
@@ -1231,7 +1264,7 @@ function guidedView() {
 function profileLine() {
   const p = START.profile, base = START.base;
   const host = base.expert_offload > 0 ? `, with ${Math.round(base.expert_offload * 100)} % of the experts in host memory` : "";
-  return `${modelPhrase(curModel())} on ${PHRASE.gpus(base)}${host}. ${cap(USE_PHRASE[p.use])}, ${base.max_num_seqs} at once. Tuned for ${PRIORITY_PHRASE[p.priority]}. ${cap(PHRASE.think(base))}.`;
+  return `${modelPhrase(curModel())} on ${PHRASE.gpus(base)}${host}. ${cap(USE_PHRASE[p.use])}, ${streamsOf(base)} at once. Tuned for ${PRIORITY_PHRASE[p.priority]}. ${cap(PHRASE.think(base))}.`;
 }
 /* The top of Advanced: the Guided profile in one plain line, with the link back to Guided, and the overrides. */
 function guidedSetupSection() {
