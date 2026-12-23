@@ -28,7 +28,7 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
                expert_offload: float = 0.0, expert_profile: str | None = None, vision: bool = True,
                loop: tuple[str, int] | None = None, expert_compute: str | None = None):
     """This rank's shard of the model, with the peer-to-peer all-reduce when the start check passes on every rank.
-    expert_offload: the share of each rank's routed NVFP4 experts kept in pinned host memory (moe.EXPERT_OFFLOAD),
+    expert_offload: the share of each rank's routed experts kept in pinned host memory (moe.EXPERT_OFFLOAD),
     the most used first in GPU memory by expert_profile (a file of moe.save_profile; the ranks count the experts'
     use for it) or by the built-in profile of the model, else by index. vision=False: no vision tower (text only;
     its memory goes to the KV cache). loop: (loop adapter, passes) for recurrent depth (config.loop_spec).
