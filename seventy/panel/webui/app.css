@@ -55,6 +55,12 @@ pre.page-log { max-height: calc(100vh - 160px); }
 /* Models page */
 .cell.span { min-width: 0; }
 .dl-progress { display: grid; gap: 4px; justify-items: end; }
+.acts { display: inline-grid; gap: 6px; justify-items: stretch; }
+.btn.upd, .dl-progress.upd { min-width: 160px; height: 26px; box-sizing: border-box; text-align: center; }
+.btn.upd { display: inline-flex; align-items: center; justify-content: center; padding-top: 0; padding-bottom: 0; }
+.dl-progress.upd { justify-items: stretch; align-content: center; gap: 3px; }
+.dl-progress.upd .meter-thin { width: 100%; }
+.btn.upd:disabled { opacity: .55; cursor: not-allowed; }
 .meter-thin { width: 140px; height: 5px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
 .meter-thin > div { height: 100%; background: var(--accent); }
 .downloads { display: grid; gap: var(--sp-3); }

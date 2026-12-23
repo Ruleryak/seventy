@@ -91,7 +91,8 @@ To get the new layer:
 - A model ID on the command line (`--model Qwen/Qwen4-35B-A3B-FP8`): the engine downloads the changed files when it
   starts.
 - A folder made with `hf download`: run the same `hf download` command again. It downloads only the changed files.
-- Panel: remove the model on the Models page, then download it again (all its files).
+- Panel: on the Installed tab, **Check for updates**, then **Update** (only the changed files).
+- Command line: `seventy update-model MODEL --fetch` (only the changed files).
 
 ### The n-gram table
 

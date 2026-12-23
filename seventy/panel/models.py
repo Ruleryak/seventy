@@ -4,7 +4,8 @@ A folder is a target model when seventy.config accepts its configuration (config
 a model family reads from a folder without one, as Mistral's params.json), and a drafter when its architecture is a
 drafter's (memory.DRAFTERS: DFlash2, DSpark). A target's details tell whether it holds an MTP layer or an MTP drafter
 in a file of its own (the drafter option "mtp"); a drafter's details list the targets of the scan that it fits.
-Folders come from the Hugging Face cache (models--*/snapshots/*) and from folders the user adds.
+Folders come from the Hugging Face cache (one snapshot of each repository: cache_snapshot) and from folders that
+the user adds.
 Downloads use huggingface_hub with the endpoint from the panel settings or HF_ENDPOINT (default: the public Hub).
 check_remote applies the same checks to a Hub repository before its download, from config.json and the file list.
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -28,18 +30,12 @@ from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
                       mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
 from ..expert_profiles import has_builtin_profile
+from ..hub import hub_cache
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, UnreadableFile, _drafter_block, can_cpu_experts,
                       can_offload, catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp,
                       drafter_gpu_bytes, drafter_method, drafter_problems, drafter_quant_problem, expert_host_share,
                       index_files, kv_bytes_per_block, kv_split, loop_pool_share, split_problems, state_bytes_per_slot,
                       unloaded_bytes, vision_bytes, weights_per_gpu)
-
-
-def hub_cache() -> Path:
-    if os.environ.get("HF_HUB_CACHE"):
-        return Path(os.environ["HF_HUB_CACHE"])
-    home = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
-    return home / "hub"
 
 
 @dataclass
@@ -369,6 +365,45 @@ def missing_files(p: Path) -> list[str]:
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise UnreadableFile(f"the index {index.name} cannot be read ({type(e).__name__}: {e})") from e
     return [n for n in names if not (p / n).is_file()]
+
+
+SHARD_SERIES = re.compile(r"^(?P<stem>.+)-(?P<k>\d+)-of-(?P<n>\d+)(?P<ext>\.[^/]+)$")
+"""A file of a shard series: NAME-0000k-of-0000n.EXT (safetensors and GGUF shards)."""
+
+
+def incomplete_files(p: Path) -> list[str]:
+    """The files that folder p names and does not have, without a read of a model file: the weight files of its
+    safetensors index (missing_files), the members of each shard series (SHARD_SERIES) of which it has a member, and
+    its links that point to no file."""
+    out = set(missing_files(p))
+    names = set()
+    for f in p.rglob("*"):
+        if f.is_symlink() or f.is_file():
+            rel = str(f.relative_to(p))
+            names.add(rel)
+            if not f.exists():
+                out.add(rel)
+    for name in names:
+        m = SHARD_SERIES.match(name)
+        if m is None or int(m["n"]) > 100000:
+            continue
+        width = len(m["k"])
+        for k in range(1, int(m["n"]) + 1):
+            want = f"{m['stem']}-{k:0{width}d}-of-{m['n']}{m['ext']}"
+            if want not in names:
+                out.add(want)
+    return sorted(out)
+
+
+def cache_snapshot(repo: Path) -> Path | None:
+    """The snapshot folder of a cache repository (models--OWNER--NAME) that the Models page lists and that `seventy
+    update-model OWNER/NAME` checks: the newest checkpoint folder (is_checkpoint) that lacks no file
+    (incomplete_files), else the newest checkpoint folder (its check then names the missing files); None when no
+    snapshot is a checkpoint. A folder that an interrupted download left does not hide an older whole one."""
+    snaps = (repo / "snapshots").glob("*")
+    found = sorted((s for s in snaps if s.is_dir()), key=lambda s: s.stat().st_mtime, reverse=True)
+    checkpoints = [s for s in found if is_checkpoint(s)]
+    return next((s for s in checkpoints if not incomplete_files(s)), checkpoints[0] if checkpoints else None)
 
 
 def check_expert_profile(path: str, model: str) -> dict:
@@ -1528,8 +1563,8 @@ def scan(extra_dirs: list[str] = (), gpu_bytes: int = 0, gpu_count: int = 0) -> 
     cache = hub_cache()
     if cache.is_dir():
         for repo in sorted(cache.glob("models--*")):
-            snaps = sorted((repo / "snapshots").glob("*"), key=lambda s: s.stat().st_mtime, reverse=True)
-            folders += [s for s in snaps[:1] if is_checkpoint(s)]
+            snap = cache_snapshot(repo)
+            folders += [snap] if snap is not None else []
     for d in extra_dirs:
         base = Path(d).expanduser()
         if is_checkpoint(base):
@@ -1783,6 +1818,10 @@ class Download:
     """The id of the download of the same repository that this one waits for while it is queued, or None."""
     progress_error: str | None = None
     """Why the progress (done) cannot be read from the Hugging Face cache, or None."""
+    update: dict | None = None
+    """For the update of an installed model (Downloads.start_update): {"path": the model folder before the update,
+    "files", "bytes": the files to fetch, then "fetched", "removed": old files that left the cache, "kept": why the
+    old revision stays (or None)}; the folder after the update is path."""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1861,6 +1900,11 @@ class Downloads:
         self.ended: dict[str, threading.Event] = {}
         self.lock = threading.Lock()
         self.gguf_dir = gguf_dir
+        self.moved = None
+        """Called with (old folder, new folder) when an update moves a model to a new snapshot folder."""
+        self.blocked = None
+        """Called with a model folder when its update starts and before the folder changes: why it must not change
+        now (the panel's engine that starts with it), or None (updates.fetch's blocked)."""
 
     def start(self, repo: str, revision: str | None = None, endpoint: str | None = None,
               token: str | None = None, gguf: dict | None = None, adapter: bool = False) -> Download:
@@ -1885,6 +1929,56 @@ class Downloads:
         args = (d, token, adapter) if not gguf else (d, token)
         threading.Thread(target=self._in_turn, args=(d, target, args), daemon=True, name=f"download-{repo}").start()
         return d
+
+    def start_update(self, path: str, result: dict, endpoint: str | None = None, token: str | None = None,
+                     link_dirs=()) -> Download:
+        """Start (or queue) the update of the installed model at path: updates.fetch of result (an updates.check of
+        path), in turn with the other downloads of its first repository that changed. The update of the same folder
+        while it is queued or runs is the one returned. link_dirs: updates.fetch's."""
+        repos = [r["repo"] for r in result["repos"] if r["changed"] or r["added"]]
+        if not repos:
+            raise ValueError("the model has no changed file to fetch")
+        with self.lock:
+            for d in self.items.values():
+                if d.update and d.update["path"] == path and d.state in ("queued", "running"):
+                    return d
+            busy = [d for d in sorted(self.items.values(), key=lambda x: x.started)
+                    if d.repo == repos[0] and d.state in ("queued", "running")]
+            d = Download(uuid.uuid4().hex[:10], repos[0], None, endpoint, after=busy[-1].id if busy else None,
+                         update={"path": path, "files": result["files"], "bytes": result["bytes"]})
+            self.items[d.id] = d
+            self.ended[d.id] = threading.Event()
+        threading.Thread(target=self._in_turn, args=(d, self._run_update, (d, token, result, list(link_dirs))),
+                         daemon=True, name=f"update-{repos[0]}").start()
+        return d
+
+    def _run_update(self, d: Download, token: str | None, result: dict, link_dirs: list) -> None:
+        """updates.fetch of an update download (with the in-use guard and self.blocked); then self.moved when the
+        model has a new folder. The progress is the size of the files in the staging folders."""
+        from . import updates
+
+        d.state = "running"
+        try:
+            d.total = result["bytes"]
+            repos = [r["repo"] for r in result["repos"] if r["changed"] or r["added"]]
+            stop = threading.Event()
+            staging = [updates.stage_dir(hub_cache(), r) for r in repos]
+            watcher = threading.Thread(target=self._watch, args=(d, stop, None, staging), daemon=True)
+            watcher.start()
+            path = d.update["path"]
+            blocked = (lambda: self.blocked(path)) if self.blocked is not None else None
+            try:
+                out = updates.fetch(path, result, d.endpoint, token, link_dirs, blocked=blocked)
+            finally:
+                stop.set()
+            d.path = out["path"]
+            d.update.update(fetched=len(out["fetched"]), removed=len(out["removed"]), kept=out["kept"])
+            d.done = d.total
+            d.state = "done"
+            if self.moved is not None and out["path"] != d.update["path"]:
+                self.moved(d.update["path"], out["path"])
+        except Exception as e:
+            d.state, d.error = "failed", f"{type(e).__name__}: {e}"
 
     def _in_turn(self, d: Download, target, args: tuple) -> None:
         """Run target(*args) for d once the download that d waits for (d.after) has ended, then mark d as ended."""
@@ -1955,16 +2049,20 @@ class Downloads:
             d.state, d.error = "failed", f"{type(e).__name__}: {e}"
 
     @staticmethod
-    def _watch(d: Download, stop: threading.Event, repos: list[str] | None = None) -> None:
-        dirs = [hub_cache() / ("models--" + r.replace("/", "--")) / "blobs" for r in (repos or [d.repo])]
+    def _watch(d: Download, stop: threading.Event, repos: list[str] | None = None,
+               staging: list[Path] | None = None) -> None:
+        """Set d.done each second until stop: the bytes in the blobs folders of the repositories (repos, else d.repo;
+        less those at the start when repos are given), or the bytes of the files in the staging folders of an
+        update."""
+        dirs = staging or [hub_cache() / ("models--" + r.replace("/", "--")) / "blobs" for r in (repos or [d.repo])]
         start = None
         while not stop.wait(1.0):
             total = 0
             for blobs in dirs:
                 try:
-                    for f in blobs.glob("*") if blobs.is_dir() else ():
+                    for f in (blobs.rglob("*") if staging else blobs.glob("*")) if blobs.is_dir() else ():
                         try:
-                            total += f.stat().st_size
+                            total += f.stat().st_size if f.is_file() and not f.is_symlink() else 0
                         except FileNotFoundError:
                             continue
                 except OSError as e:
@@ -1972,7 +2070,7 @@ class Downloads:
             if repos:
                 start = total if start is None else start
                 total -= start
-            d.done = min(total, d.total) if d.total else total
+            d.done = max(0, min(total, d.total) if d.total else total)
 
     def list(self) -> list[dict]:
         with self.lock:

@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS
@@ -261,6 +261,24 @@ class Supervisor:
         else:
             self.key_file.unlink(missing_ok=True)
         store.write_json(self.last_good_file, {**asdict(settings), "api_key": None}, indent=None)
+
+    def move_model(self, old: str, new: str) -> None:
+        """Make the last good settings and the settings of the last start (which Restart uses) use the folder new
+        where they use the model or drafter folder old (an update that moved the model to a new snapshot folder; the
+        in-use guard keeps an update from a model that an engine uses)."""
+        same = lambda x: bool(x) and x != "mtp" and os.path.realpath(x) == os.path.realpath(old)
+        with self.lock:
+            last = self.settings
+            if last is not None and (same(last.model) or same(last.draft_model)):
+                self.settings = replace(last, model=new if same(last.model) else last.model,
+                                        draft_model=new if same(last.draft_model) else last.draft_model)
+        good = self.last_good()
+        if good is None:
+            return
+        if same(good.model) or same(good.draft_model):
+            good.model = new if same(good.model) else good.model
+            good.draft_model = new if same(good.draft_model) else good.draft_model
+            self._save_good(good)
 
     def log_path(self) -> Path | None:
         return self.home / "runs" / self.status.run / "engine.log" if self.status.run else None

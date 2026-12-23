@@ -21,6 +21,15 @@ _PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SPLIT = re.compile(r"-\d{5}-of-\d{5}$")
 
 
+def hub_cache() -> Path:
+    """The Hugging Face cache folder of huggingface_hub's settings: HF_HUB_CACHE, else HF_HOME/hub, else
+    ~/.cache/huggingface/hub."""
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"])
+    home = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
+    return home / "hub"
+
+
 class ModelNotFound(Exception):
     """The name is not a folder, or the Hub (or the cache) cannot give the model ID."""
 

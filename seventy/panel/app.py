@@ -37,9 +37,9 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
-from .. import __version__
+from .. import __version__, inuse
 from ..hub import default_home
-from . import guided, hardware, models, planner, removal, store
+from . import guided, hardware, models, planner, removal, store, updates
 from .supervisor import Settings, Supervisor
 from .telemetry import Telemetry
 
@@ -222,6 +222,16 @@ def checked_source(body: dict, p: dict) -> None:
         raise HTTPException(400, "the address of the mirror starts with http:// or https://")
 
 
+def move_saved_model(prefs: Prefs, sup: Supervisor, old: str, new: str) -> None:
+    """The saved start settings (prefs) and the last good settings (sup) that use the model or drafter folder old
+    use the folder new: an update moved the model to a new snapshot folder."""
+    same = lambda x: bool(x) and x != "mtp" and os.path.realpath(x) == os.path.realpath(old)
+    saved = prefs.load()["last_settings"]
+    if isinstance(saved, dict) and (same(saved.get("model")) or same(saved.get("draft_model"))):
+        prefs.update(last_settings={**saved, **{k: new for k in ("model", "draft_model") if same(saved.get(k))}})
+    sup.move_model(old, new)
+
+
 def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool = False) -> FastAPI:
     home = Path(home or default_home())
     home.mkdir(parents=True, exist_ok=True)
@@ -378,7 +388,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.get("/api/models")
     async def model_list():
         found = await asyncio.to_thread(scan_models)
-        return [vars(m) for m in found]
+        return [{**vars(m), "source": updates.source_repo(m.path)} for m in found]
 
     @app.get("/api/recommended")
     async def recommended():
@@ -459,6 +469,90 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             if saved:
                 out += [(saved.get("model"), why.format("model")), (saved.get("draft_model"), why.format("drafter"))]
         return out
+
+    def engine_users() -> list[tuple[str, str]]:
+        """The model and drafter of the engine that runs now, with the reason that an update shows."""
+        running = sup.settings if sup.status.state in BUSY else None
+        if running is None:
+            return []
+        return [(running.model, "the engine that runs now uses this model; stop the engine first"),
+                (running.draft_model, "the engine that runs now uses this drafter; stop the engine first")]
+
+    def moved(old: str, new: str) -> None:
+        """An update moved a model to a new snapshot folder (move_saved_model); the next scan lists the new one."""
+        move_saved_model(prefs, sup, old, new)
+        last_scan.clear()
+
+    downloads.moved = moved
+    downloads.blocked = lambda path: removal.in_use(path, engine_users())
+
+    def listed_model(path: str) -> models.ModelInfo:
+        """The model or drafter of the last scan at path; HTTPException 404 for another path."""
+        found = next((m for m in recent_scan() if m.path == path), None)
+        if found is None:
+            raise HTTPException(404, "the Models page does not list a model at this path")
+        return found
+
+    def update_blocked(path: str, result: dict | None = None) -> str | None:
+        """Why an update of the model at path cannot run now: the engine that runs uses it, a download of one of its
+        repositories runs, or the in-use guard refuses (inuse.update_refusal: an engine of another process uses
+        files of a repository that the update changes, or another update of it runs)."""
+        why = removal.in_use(path, engine_users())
+        if why:
+            return why
+        repos = {r["repo"] for r in (result or {}).get("repos", [])}
+        for d in downloads.list():
+            mine = (d.get("update") or {}).get("path") == path
+            if d["state"] in ("queued", "running") and (d["repo"] in repos or mine):
+                return f"a download of {d['repo']} runs"
+        return inuse.update_refusal([r["repo"] for r in (result or {}).get("repos", []) if r["changed"] or r["added"]])
+
+    def start_blocked(s: Settings) -> str | None:
+        """Why the engine cannot start with the settings s now: an update of its model, drafter or loop adapter
+        waits in the queue or runs (in this panel, or in another process: inuse.update_runs)."""
+        paths = [s.model, s.draft_model, s.loop_adapter]
+        for d in downloads.list():
+            u = d.get("update")
+            if u and d["state"] in ("queued", "running") and removal.in_use(u["path"], [(x, "same") for x in paths]):
+                return (f"an update of {d['repo']} {'waits in the queue' if d['state'] == 'queued' else 'runs'}; "
+                        f"start the engine after it ends")
+        return inuse.update_runs(paths)
+
+    async def update_check(body: dict) -> dict:
+        """updates.check of body["path"] through the download source; HTTPException for a folder of no known
+        source (400) and for a source that does not answer (502)."""
+        path = str(body.get("path", ""))
+        await asyncio.to_thread(listed_model, path)
+        endpoint, hf_token = hub_access(body)
+        try:
+            async with hub_gate:
+                result = await asyncio.to_thread(updates.check, path, endpoint, hf_token)
+        except updates.NoSource as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            raise HTTPException(502, f"the update check failed: {models.hub_error(e)}")
+        result["endpoint"] = endpoint
+        result["blocked"] = update_blocked(path, result)
+        return result
+
+    @app.post("/api/models/check-updates")
+    async def model_check_updates(body: dict):
+        return await update_check(body)
+
+    @app.post("/api/models/update")
+    async def model_update(body: dict):
+        result = await update_check(body)
+        if result["state"] == "current":
+            return {"state": "current", "check": result}
+        if result["state"] == "incomplete":
+            raise HTTPException(409, f"the folder lacks files that it names ({', '.join(result['missing'][:3])}); "
+                                     f"download the model again")
+        if result["blocked"]:
+            raise HTTPException(409, result["blocked"])
+        endpoint, hf_token = hub_access(body)
+        dirs = prefs.load()["model_dirs"] + [str(home / "models")]
+        d = downloads.start_update(result["path"], result, endpoint, hf_token, dirs)
+        return {"state": "started", "check": result, "download": d.to_dict()}
 
     def removal_args() -> tuple:
         running = [d["repo"] for d in downloads.list() if d["state"] in ("queued", "running")]
@@ -642,6 +736,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.post("/api/start")
     async def start(body: dict):
         s = settings_from(body)
+        why = await asyncio.to_thread(start_blocked, s)
+        if why:
+            raise HTTPException(409, why)
         inv = await asyncio.to_thread(machine)
         for _ in range(1200):
             if not probes.running:
@@ -669,6 +766,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         s = sup.settings or sup.last_good()
         if s is None:
             raise HTTPException(400, "nothing to restart")
+        why = await asyncio.to_thread(start_blocked, s)
+        if why:
+            raise HTTPException(409, why)
         await asyncio.to_thread(sup.stop)
         await asyncio.to_thread(sup.start, s)
         return {"ok": True}
