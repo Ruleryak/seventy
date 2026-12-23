@@ -25,6 +25,7 @@ def test_swiglu_inputs_of_any_shape_take_the_kernel_and_an_odd_width_is_reported
         return ops.reference.silu_mul(torch.Tensor(gate_up))
 
     monkeypatch.setattr(ops.kernels, "silu_mul", kernel)
+    monkeypatch.setattr(ops, "kernels_available", lambda: True)
     fallbacks.taken()
     x = (torch.randn(3, 5, 128) * 4).half()
     got = ops.silu_mul(x.as_subclass(OnGpu))
@@ -58,6 +59,7 @@ def test_a_dsa_indexer_of_another_shape_is_reported(monkeypatch):
 def test_whole_vocabulary_steps_report_what_the_kernels_do_not_take(monkeypatch):
     from seventy.engine import spec
 
+    monkeypatch.setattr(ops, "kernels_available", lambda: True)
     fallbacks.taken()
     logits = torch.zeros(2, 5000).as_subclass(OnGpu)
     assert spec.vocab_kernels(logits) and spec.vocab_kernels(logits, 64)
@@ -99,3 +101,19 @@ def test_drafter_walks_report_what_their_kernels_do_not_take(monkeypatch):
         "the DFlash2 drafter's walk with factors of rank 1056 (the kernel takes multiples of 32 up to 1024)" + tail,
         "the DSpark drafter's walk with factors of rank 255 (the kernel takes multiples of 2 up to 256)" + tail,
         "the DSpark drafter's walk with SEVENTY_DRAFTER_WALK=torch" + tail]
+
+
+def test_without_the_kernel_library_the_gpu_paths_take_pytorch(monkeypatch):
+    """A CUDA tensor on a host whose kernel library did not load: SwiGLU and the whole-vocabulary steps take the
+    PyTorch operations (as before), not a kernel call that fails."""
+    from seventy.engine import spec
+
+    def no_kernel(*a, **k):
+        raise AssertionError("a kernel was called without the kernel library")
+
+    monkeypatch.setattr(ops, "kernels_available", lambda: False)
+    monkeypatch.setattr(ops.kernels, "silu_mul", no_kernel)
+    x = (torch.randn(3, 128) * 4).half()
+    assert torch.equal(torch.Tensor(ops.silu_mul(x.as_subclass(OnGpu))), ops.reference.silu_mul(x))
+    logits = torch.randn(2, 4096).as_subclass(OnGpu)
+    assert spec.vocab_kernels(logits) is False

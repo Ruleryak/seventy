@@ -61,8 +61,8 @@ def nvfp4_dequantize(w: Nvfp4Weight) -> torch.Tensor:
 def silu_mul(gate_up: torch.Tensor) -> torch.Tensor:
     """silu(gate) * up, where gate_up holds [gate | up] along the last dimension. FP16 CUDA tensors of any shape take
     the kernel (kernels.silu_mul, which takes an even number of gate values); an odd number takes PyTorch operations
-    and is reported (seventy.fallbacks)."""
-    if gate_up.is_cuda and gate_up.dtype == torch.float16:
+    and is reported (seventy.fallbacks). Without the kernel library, PyTorch operations."""
+    if gate_up.is_cuda and gate_up.dtype == torch.float16 and kernels_available():
         width = gate_up.shape[-1]
         if width % 4 == 0:
             out = kernels.silu_mul(gate_up.reshape(-1, width).contiguous())

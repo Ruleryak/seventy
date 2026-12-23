@@ -47,8 +47,11 @@ def vocab_kernels(local: torch.Tensor, candidates: int = 0) -> bool:
     """Whether the whole-vocabulary steps on this rank's logits local take the kernels of csrc/vocab_sample.cu: CUDA
     logits in FP32 with stride 1 in the vocabulary (every model head gives them), SEVENTY_SPEC_FULL_VOCAB_KERNELS on,
     at most FULL_KERNEL_CANDIDATES candidates per draft position and FULL_KERNEL_CHUNKS chunks. On a GPU, any other
-    case takes the PyTorch steps and is reported with its reason (seventy.fallbacks)."""
-    if not local.is_cuda:
+    case takes the PyTorch steps and is reported with its reason (seventy.fallbacks). Without the kernel library,
+    the PyTorch steps."""
+    from ..ops import kernels_available
+
+    if not local.is_cuda or not kernels_available():
         return False
     chunks = -(-local.shape[1] // FULL_CHUNK)
     if not FULL_KERNELS:
