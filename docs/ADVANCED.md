@@ -102,9 +102,9 @@ Settings, logs and history are in `~/.local/state/seventy`. Use `--home` to choo
 ## Start without the panel
 
 `--model` and `--draft-model` take a Hugging Face model ID or a local model folder. With a model ID, the engine
-downloads missing files into the Hugging Face cache. A model ID of GGUF files with more than one model, or without
-the base model's config.json, is refused before the download: make a GGUF model folder as the GGUF steps of
-[docs/MOE.md](MOE.md) show, or use **Download** on the panel's **Models** page.
+downloads missing files into the Hugging Face cache. For a GGUF model, `--model` also takes the repository and the
+variant, `OWNER/NAME:VARIANT` ([GGUF checkpoints](#gguf-checkpoints)). A model ID of GGUF files with more than one
+model and no variant is refused before the download, with the variants that it has.
 
 The commands below start Qwen3.8-27B. For the other model families, see
 [Run Mistral 5 Nano](../README.md#run-mistral-5-nano), [Run Inkling 2 Mini](../README.md#run-inkling-2-mini) and
@@ -597,7 +597,8 @@ F16 and BF16.
   NVFP4 build). Without a projector file, the model reads text only.
 - A GGUF model folder holds all shards of one variant, plus the `config.json` and the tokenizer files of the Hugging
   Face model. For Qwen4 models, it also holds `encoding_qwen4.py` and the `tokenizer-compat` folder. For Mistral 5
-  Nano, it holds `tekken.json` of the Mistral checkpoint instead.
+  Nano, it holds `params.json` and `tekken.json` of the Mistral checkpoint instead. The panel's **Download** and
+  `--model OWNER/NAME:VARIANT` make this folder.
 
 In the panel, open **Models** and then **Find and import**. Enter the repository under **Check a Hub repository**
 and select **Check**. The result lists the variants with their size on the GPUs and in host memory, and on how many of
@@ -607,35 +608,30 @@ the repository has one. Then it makes the model folder. When the model card name
 repository of the same owner and name without the GGUF ending (for example `openbmb/MiniCPM5-15B-A2.5B` for
 `openbmb/MiniCPM5-15B-A2.5B-GGUF`). The **Recommended** tab has GGUF builds with a one-click download.
 
-Without the panel, for example `unsloth/Qwen3.8-27B-GGUF` (variant UD-Q4_K_M, 16.6 GB, with its MTP layer):
+Without the panel, give the repository and the variant to `--model`. For example, `unsloth/Qwen3.8-27B-GGUF`, variant
+UD-Q4_K_M (16.6 GB, with its MTP layer), on one GPU with the MTP layer as the drafter:
 
-1. Download the GGUF file and its vision projector file into a new folder (without `mmproj-F16.gguf`, the model reads
-   text only):
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M --gpus 0 --draft-model mtp
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_M.gguf mmproj-F16.gguf \
-     --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
-   ```
+- The engine finds the base model as the panel's **Check** does. It downloads the variant's files, the configuration
+  and tokenizer files of the base model and the vision projector file of the repository into the Hugging Face cache.
+  Then it makes the model folder in the `models` folder of the panel home (`~/.local/state/seventy/models`, or
+  `$SEVENTY_HOME/models`), the same folder that the panel's **Download** makes, and prints its path.
+- The variant is one of these names: a name from the panel's **Check** list; the end of the file names after a dash
+  (`UD-Q4_K_M` for `Qwen3.8-27B-UD-Q4_K_M.gguf`); a subfolder of the repository (`OWNER/NAME/UD-Q4_K_XL`); or a file
+  (`OWNER/NAME/FILE.gguf`). Upper and lower case are the same. For a name that fits no variant, or more than one, the
+  engine stops and lists the variants.
+- A repository with one GGUF model needs no variant: `--model OWNER/NAME`.
+- `--no-vision`: the engine does not download the vision projector file.
+- `--draft-model mtp`: when the model file has no MTP layer, the engine downloads the MTP file of the repository, or
+  for Flash-Next, Qwen4 and Mistral 5 Nano the MTP file of ggml-org's GGUF repository of the base model.
+- You can run the command again: the engine does not download again the files that the Hugging Face cache holds.
+  Without network access, it uses the model folder that it made before.
 
-2. Download the configuration, the tokenizer and the image settings of the Hugging Face model into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download Qwen/Qwen3.8-27B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja preprocessor_config.json \
-     video_preprocessor_config.json --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
-   ```
-
-3. Start the engine on one GPU with the MTP layer as the drafter:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine \
-     --model "$HOME/models/seventy/qwen3.8-27b-gguf" \
-     --gpus 0 \
-     --draft-model mtp
-   ```
-
-You can run each download again: `hf download` skips the files that it has. For the GGUF files of Flash-Next,
-Qwen4-35B-A3B, Mistral 5 Nano, Inkling 2 Mini and MiniCPM5, see [docs/MOE.md](MOE.md).
+For the GGUF files of Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano, Inkling 2 Mini and MiniCPM5, see
+[docs/MOE.md](MOE.md).
 
 ## Use a Hugging Face mirror
 

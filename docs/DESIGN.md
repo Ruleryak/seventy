@@ -69,6 +69,7 @@ assume one architecture.
 | `seventy/multimodal.py` | The image and video rules of each family: fetch, decode, resize, token grid, prompt spans and positions. |
 | `seventy/engine/` | Scheduler, KV and state cache, model runner, sampler, speculative decoding, workers. |
 | `seventy/api/` | HTTP server, chat encodings (the checkpoint's chat template, Qwen4's encoder, the Mistral encoding with its Tekken tokenizer, the Inkling 2 and MiniCPM5 templates), tool-call and reasoning parsers. |
+| `seventy/hub.py` | Model names on the command line: a folder, a model ID (`snapshot_download`), or a GGUF variant `OWNER/NAME:VARIANT` (also `OWNER/NAME/SUBFOLDER`, `OWNER/NAME/FILE.gguf`). A GGUF variant becomes the same folder of links in `<home>/models` that the panel's Download makes (`panel.models.check_gguf_remote` without header reads, `gguf_fetch`, `gguf_link`, `.seventy-source`). With `--draft-model mtp`, the MTP file is added after the download when the model file has no nextn layer. Without the Hub, the folder made before is used. |
 | `seventy/panel/` | Control panel server and web UI ([Control panel](#control-panel)). |
 | `tests/` | Unit tests (CPU), kernel tests (GPU, small memory), model tests (slow). |
 | `bench/` | Speed sweeps and charts, kernel benchmarks, a logprob comparison against a server. |
