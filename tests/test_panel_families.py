@@ -1020,7 +1020,7 @@ def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_o
 
 
 INKLING_PROBE_1 = {
-    "version": 2, "tp": 1, "vision": 0, "base": 1871648256, "mtp": 750684672, "mtp_q2_0": 0,
+    "version": memory.PROBE_VERSION, "tp": 1, "vision": 0, "base": 1871648256, "mtp": 750684672, "mtp_q2_0": 0,
     "layer": {"local_attention": 630959444, "global_attention": 631318876, "local_attention+loop": 649879892,
               "global_attention+loop": 650230108, "local_attention+mxfp8": 2093732180,
               "global_attention+mxfp8": 2094082396},
@@ -1032,9 +1032,10 @@ INKLING_PROBE_1 = {
     "experts_per_rank": 128, "layers_built": 24,
     "count": {"local_attention": 7, "global_attention": 1, "local_attention+loop": 10, "global_attention+loop": 2,
               "local_attention+mxfp8": 3, "global_attention+mxfp8": 1}}
-"""seventy.probe of Inkling-2-Mini on one GPU (12-19)."""
+"""seventy.probe of Inkling-2-Mini on one GPU (12-19). Probe version 3 measures the same: the experts of the MXFP8
+layers (FP16 stacks) count as movable, as they are here."""
 NANO_PROBE_3 = {
-    "version": 2, "tp": 3, "vision": 0, "base": 1074888571, "mtp": 663748096, "mtp_q2_0": 0,
+    "version": memory.PROBE_VERSION, "tp": 3, "vision": 0, "base": 1074888571, "mtp": 663748096, "mtp_q2_0": 0,
     "layer": {"gdp+dense": 67209612, "gdp": 41207786, "dsa+moe": 644077883, "gdp+moe": 671433288},
     "experts": {"gdp+dense": 0, "gdp": 0, "dsa+moe": 608486400, "gdp+moe": 608486400},
     "alpha": {"gdp+dense": 0, "gdp": 0, "dsa+moe": 3326976, "gdp+moe": 3326976},
