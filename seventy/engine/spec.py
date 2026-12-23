@@ -417,7 +417,7 @@ def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[st
         top, ids = torch.topk(raw, k, dim=-1)
         ids = (ids + lo).int()
     big = raw.amax(-1)
-    total = torch.exp(raw - big[:, None]).sum(-1)
+    total = (raw - big[:, None]).exp_().sum(-1)
     col = tokens - lo
     own = (col >= 0) & (col < width)
     value = torch.where(own, raw.gather(1, col.clamp(0, width - 1)[:, None])[:, 0], torch.zeros_like(big))
@@ -435,7 +435,7 @@ def graph_logprobs(model, hidden: torch.Tensor, tokens: torch.Tensor) -> dict[st
             _, top, ids = merge_top([vals], [cand], k)
     log_total = torch.log(total)
     lp = (value - big) - log_total
-    larger = (((raw - big[:, None]) - log_total[:, None]) > lp[:, None]).sum(-1)
+    larger = (raw - big[:, None]).sub_(log_total[:, None]).gt_(lp[:, None]).sum(-1).long()
     if size > 1:
         larger = torch.stack(par.all_gather(larger)).sum(0)
     return {"lp": lp, "lp_rank": larger + 1, "lp_top": (top - big[:, None]) - log_total[:, None],
