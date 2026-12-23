@@ -573,9 +573,8 @@ class NemoChonkFamily(Family):
         and with mtp the MTP layer's router so, and the drafts' NVFP4 copy of the output head shard
         (nemochonk_mtp.draft_head: half a byte per value, a scale byte per 8 values in the product's layout and 8 bytes
         per row; 0.45 GB on one GPU). The official checkpoint on one GPU, --expert-offload 0.8: 22.06 GB of weights and
-        2.27 GB of MTP drafter measured, the estimate with these terms within 0.01 GB. A GGUF folder
-        with a separate MTP file: the head copy is in that file's count (gguf_mtp_bytes, MTP_GGUF_GROWTH); with the
-        MTP layer inside the model file (DwarfStar's mistral5 files) it counts here."""
+        2.27 GB of MTP drafter measured, the estimate with these terms within 0.01 GB. A GGUF folder with
+        a separate MTP file counts its nextn block in gguf_mtp_bytes, and the head copy here too."""
         from ..memory import VOCAB_ALIGN, balanced
 
         t, n = cfg.text, cfg.text.family_config
@@ -584,7 +583,7 @@ class NemoChonkFamily(Family):
         down = sum(1 for b in n.blocks if b.ffn == "E") * n.latent_dim * t.hidden_size * 2
         whole = down + (self.whole_bytes(cfg, path) if path is not None else 0)
         out = layers * (2 * router - router // tp) + whole - whole // tp + self.uneven_bytes(cfg, path, tp)
-        if mtp and not self.gguf_mtp_bytes(path):
+        if mtp:
             v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
             values = (v1 - v0) * t.hidden_size
             out += values // 2 + values // 8 + 8 * (v1 - v0)
@@ -647,22 +646,20 @@ class NemoChonkFamily(Family):
         return SELECT_ROWS * (ld * 4 + 2048 * 4 + 4 * 4 + SELECT_CAP * 2 * 4 + 2 * (ld // 32) * 4)
 
     def gguf_mtp_bytes(self, path) -> int:
-        """The bytes of the nextn block of the folder's MTP file (memory.gguf_gpu_bytes, with its other tensors at
-        two bytes a value) times MTP_GGUF_GROWTH; 0 without an MTP file."""
+        """GPU bytes of the nextn block of the folder's MTP file, all GPUs together, by the rules of the model's GGUF
+        tensors (memory.gguf_gpu_bytes with gguf_fp16_names: MXFP4 experts with the FP32 factor of each row, Q8_0 and
+        other block types in their blocks, latent_moe.block_linear); 0 without an MTP file. The file's own head and
+        embedding table do not load (the drafter takes the target's); the drafts' copy of the output head is in
+        weight_growth."""
         from ..config import is_gguf_folder
         from ..gguf import header, model_files
+        from ..memory import gguf_gpu_bytes
 
         if not is_gguf_folder(path):
             return 0
-        total = 0
-        for f in model_files(path)[1]:
-            for name, dims, kind, nbytes in header(f).tensors:
-                values = 1
-                for d in dims:
-                    values *= d
-                if name.startswith("blk."):
-                    total += nbytes if "_exps" in name else 2 * values
-        return int(total * MTP_GGUF_GROWTH)
+        tensors = [(name, dims, kind) for f in model_files(path)[1] for name, dims, kind, _ in header(f).tensors
+                   if name.startswith("blk.")]
+        return gguf_gpu_bytes(tensors, fp16_names=self.gguf_fp16_names)[0] if tensors else 0
 
     def split_counts(self, cfg) -> list[tuple[str, int]]:
         """The attention query heads and the GDP heads."""
@@ -672,10 +669,6 @@ class NemoChonkFamily(Family):
 ONE_GPU_GRAPHS = 64 << 20
 """The CUDA graphs of Mistral 5 Nano on one GPU beyond those on 2 to 4: starts on one GPU measured 0.463 GiB (official
 checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB."""
-MTP_GGUF_GROWTH = 1.215
-"""The MTP drafter of ggml-org's MXFP4 GGUF build takes 2.27 GB on one GPU (probe), its nextn block 1.87 GB in the
-count of gguf_mtp_bytes (the engine keeps the MXFP4 experts in the layout of the official checkpoint, whose drafter
-also takes 2.27 GB)."""
 SELECT_ROWS = 64
 """model.nemochonk.SELECT_ROWS (the family module does not import PyTorch)."""
 SELECT_TOP = 2048

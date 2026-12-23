@@ -421,6 +421,52 @@ drafter (mtp.safetensors) on 1 GPU; Mistral 5 Nano's checkpoint with and without
 on 3 GPUs and on 2 GPUs with a quarter of the experts in host memory."""
 
 
+GGUF_WEIGHT_STARTS = [
+    ("SEVENTY_TEST_NANO_MXFP4_GGUF", "mtp", 2, 0.25, 23_497_712_640),
+    ("SEVENTY_TEST_NANO_MXFP4_GGUF", "mtp", 3, 0.0, 19_898_152_960),
+    ("SEVENTY_TEST_NANO_MXFP4_GGUF", "mtp", 4, 0.0, 14_966_339_584),
+]
+"""Weights and MTP drafter on the first GPU (GET /info) of engine starts of seventy 2.0.2 on V100s with ggml-org's
+MXFP4 build of Mistral 5 Nano (a folder with NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf, its mtp- and mmproj- files and
+tekken.json): on 2 GPUs with a quarter of the experts in host memory, on 3 and on 4 GPUs."""
+
+
+@pytest.mark.parametrize("env, drafter, gpus, offload, measured", GGUF_WEIGHT_STARTS)
+def test_the_mxfp4_weights_count_one_factor_per_expert_row(env, drafter, gpus, offload, measured, tmp_path):
+    """The engine repacks GGUF MXFP4 experts to NVFP4 stacks of the stored size and keeps an FP32 factor per row of
+    every expert (memory.MXFP4_ROW_FACTOR), and the MTP file's nextn block takes the GGUF rules of the model's tensors
+    (NemoChonkFamily.gguf_mtp_bytes: Q8_0 weights in their blocks; the file's head and embedding table do not load).
+    The plan's weights and drafter on the first GPU are within 0.2 % of the starts (at most 29 MiB low). With a growth
+    factor fitted on one 1-GPU probe (1.0223 of the stored experts) and the MTP file's bytes times 1.215, the
+    estimate was 160 to 355 MiB high."""
+    model = folder(env)
+    p = planner.plan(Settings(model=str(model), gpus=list(range(gpus)), draft_model=drafter, expert_offload=offload),
+                     fake_inventory(), planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    assert p["errors"] == [] and p["weights_source"] == "estimate"
+    assert abs(p["weights"] - measured) <= 0.002 * measured, (p["weights"] - measured) / 2**20
+
+
+def test_an_mxfp4_expert_tensor_and_the_nano_mtp_file_by_the_loader_rules(tmp_path):
+    """memory.gguf_gpu_bytes counts a GGUF MXFP4 expert tensor (dims: row length, rows, experts) at its stored blocks
+    plus 4 bytes per row of each expert; NemoChonkFamily.gguf_mtp_bytes counts the nextn block of the MTP file by the
+    same rules (Q8_0 at its blocks) and leaves out the file's output head and embedding table."""
+    from seventy import gguf
+
+    k, n, e = 4096, 768, 512
+    stored = k * n * e // 32 * 17
+    assert memory.gguf_gpu_bytes([("blk.3.ffn_down_exps.weight", (k, n, e, 1), "MXFP4")])[0] == stored + 4 * n * e
+    nano = tmp_path / "nano-gguf"
+    nano.mkdir()
+    sparse_gguf(nano / "model.gguf", {"general.architecture": "nemochonk"},
+                [("blk.3.ffn_gate_exps.weight", (3072, 768, 512), "Q4_K")])
+    sparse_gguf(nano / "mtp-model.gguf", {"general.architecture": "nemochonk", "nemochonk.nextn_predict_layers": 1},
+                [("output.weight", (3072, 262144, 1, 1), "Q8_0"), ("token_embd.weight", (3072, 262144, 1, 1), "Q8_0"),
+                 ("blk.40.ffn_down_exps.weight", (k, n, e, 1), "MXFP4"),
+                 ("blk.40.attn_q.weight", (3072, 4096, 1, 1), "Q8_0")])
+    q8 = 3072 * 4096 // gguf.BLOCKS["Q8_0"][0] * gguf.BLOCKS["Q8_0"][1]
+    assert families.named("nemochonk").gguf_mtp_bytes(nano) == stored + 4 * n * e + q8
+
+
 @pytest.mark.parametrize("repo, drafter, gpus, offload, measured", WEIGHT_STARTS)
 def test_the_weights_estimate_holds_what_every_gpu_keeps(repo, drafter, gpus, offload, measured, tmp_path):
     """Before a probe, the plan's weights on the first GPU are within 0.2 % of what engine starts measured (at most

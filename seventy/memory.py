@@ -1539,12 +1539,10 @@ def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
     return next((f.gguf_fp16_names for f in families.families() if arch in f.gguf_architectures), ())
 
 
-MXFP4_GPU_GROWTH = 1.0223
-"""GPU bytes of GGUF MXFP4 routed experts per stored byte (the engine's MXFP4 expert layout, latent_moe): the 1-GPU
-probes of Mistral 5 Nano's ggml-org MXFP4 build measured 53.70 GB for the model without its vision tower, where the
-file's blocks with the latent projections in FP16 (Family.gguf_fp16_names) and the routers' second copy
-(Family.weight_growth) are 52.63 GB, of which 47.92 GB experts. The rest (1.07 GB) holds the experts' FP32 row factors
-(0.28 GB in the official checkpoint's layout)."""
+MXFP4_ROW_FACTOR = 4
+"""GPU bytes per expert row of GGUF MXFP4 routed experts beyond the stored blocks: the engine repacks the blocks to
+NVFP4 stacks of the same size (4-bit codes, one E4M3 scale byte per 32 values: latent_moe.SCALE_GROUP) and keeps an FP32
+factor per row (latent_moe.load_mxfp4_experts: alpha), for every expert, also with --expert-offload."""
 
 
 def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = (),
@@ -1582,7 +1580,7 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
         elif name.startswith("per_layer_token_embd") or _host_embedding(name, dims, kind):
             host += stored
         elif "_exps" in name and kind == "MXFP4":
-            gpu += int(stored * MXFP4_GPU_GROWTH)
+            gpu += stored + MXFP4_ROW_FACTOR * math.prod(dims[1:rank])
         elif name.endswith("_exps.weight") and kind in FLOAT_TYPES:
             gpu += 2 * values
         elif "_exps" in name:

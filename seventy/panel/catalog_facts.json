@@ -1946,7 +1946,7 @@
   },
   "nano-mxfp4": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 57036362974,
+   "gpu_size": 56246763478,
    "host_embed": 855638016,
    "mtp_size": 2271508992,
    "routed_size": 47915728896,
@@ -1963,7 +1963,7 @@
   },
   "nano-ud-q3": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 52754481218,
+   "gpu_size": 52192483941,
    "host_embed": 660602880,
    "mtp_size": 2271949312,
    "routed_size": 45487226880,
