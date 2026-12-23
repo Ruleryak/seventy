@@ -22,7 +22,6 @@ def app(tmp_path, monkeypatch):
 def test_groups_do_not_overlap():
     for endpoint in (fields.CHAT, fields.COMPLETIONS):
         assert not fields.taken(endpoint) & set(fields.refused(endpoint))
-    assert not set(fields.REFUSED) & set(fields.PENDING)
 
 
 @pytest.mark.parametrize("name,value,reason", [
@@ -545,3 +544,66 @@ def test_cache_fields(app):
     assert engine.params[-1].cache_salt == "" and engine.params[-1].cache_prompt is True
     for bad in ({"cache_salt": ""}, {"cache_salt": "x" * 1025}, {"cache_salt": 5}, {"cache_prompt": "no"}):
         assert client.post("/v1/completions", json={**CMPL, **bad}).status_code == 400, bad
+
+
+TEMPLATE = ("{% for d in documents or [] %}x {{ d.text }} {% endfor %}"
+            "{% for m in messages %}{{ m.role }} {{ m.content }} STOP {% endfor %}"
+            "{% if add_generation_prompt %}assistant{% endif %}")
+
+
+def test_prompt_options(tmp_path, monkeypatch):
+    """add_generation_prompt, continue_final_message (the prompt ends inside the final message, as transformers
+    cuts it) and documents reach the chat template; echo puts the continued text before the reply (vLLM)."""
+    client, engine = make_app(tmp_path, monkeypatch, template=TEMPLATE)
+    with client:
+        engine.reply = ids("c d") + [EOS]
+        client.post("/v1/chat/completions", json=CHAT)
+        assert engine.prompts[-1] == ids("user hi STOP assistant")
+        client.post("/v1/chat/completions", json={**CHAT, "add_generation_prompt": False})
+        assert engine.prompts[-1] == ids("user hi STOP")
+        cont = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "a b"}],
+                "continue_final_message": True}
+        r = client.post("/v1/chat/completions", json=cont).json()
+        assert engine.prompts[-1] == ids("user hi STOP assistant a b")
+        plain = r["choices"][0]["message"]["content"]
+        assert plain.split() == ["c", "d"]
+        r = client.post("/v1/chat/completions", json={**cont, "echo": True}).json()
+        assert r["choices"][0]["message"]["content"] == "a b" + plain
+        s = _events(client.post("/v1/chat/completions", json={**cont, "echo": True, "stream": True}))
+        assert "".join(c["delta"].get("content", "") for e in s for c in e["choices"]) == "a b" + plain
+        client.post("/v1/chat/completions", json={**CHAT, "documents": [{"title": "t", "text": "z"}]})
+        assert engine.prompts[-1] == ids("x z user hi STOP assistant")
+        both = {**cont, "add_generation_prompt": True}
+        assert client.post("/v1/chat/completions", json=both).status_code == 400
+        gone = {"messages": [{"role": "assistant", "content": "y y"}], "continue_final_message": True,
+                "chat_template_kwargs": {"x": 1}}
+        assert client.post("/v1/chat/completions", json=gone).status_code == 200
+
+
+def test_prompt_options_the_model_cannot_take(app):
+    """A chat encoding without these options refuses them (the stand-in without a template); neutral values pass."""
+    client, _ = app
+    for bad in ({"add_generation_prompt": False}, {"continue_final_message": True},
+                {"documents": [{"text": "z"}]}, {"chat_template_kwargs": {"add_generation_prompt": False}}):
+        r = client.post("/v1/chat/completions", json={**CHAT, **bad})
+        assert r.status_code == 400 and "cannot apply" in r.json()["error"]["message"], bad
+    for ok in ({"add_generation_prompt": True}, {"continue_final_message": False}, {"documents": []}):
+        assert client.post("/v1/chat/completions", json={**CHAT, **ok}).status_code == 200
+
+
+def test_documents_need_a_template_that_reads_them(tmp_path, monkeypatch):
+    client, _ = make_app(tmp_path, monkeypatch, template=TEMPLATE.replace("documents or []", "[]"))
+    with client:
+        r = client.post("/v1/chat/completions", json={**CHAT, "documents": [{"text": "z"}]})
+        assert r.status_code == 400 and "documents" in r.json()["error"]["message"]
+
+
+def test_continued_text_as_transformers():
+    from seventy.api.chat import TemplateError, continued
+
+    msgs = [{"role": "assistant", "content": "Hello "}]
+    assert continued("<a>Hello</a>\n", msgs) == "<a>Hello"
+    assert continued("<a>Hello </a>", msgs) == "<a>Hello "
+    assert continued("<a>x</a>", [{"role": "assistant", "content": [{"type": "text", "text": "x"}]}]) == "<a>x"
+    with pytest.raises(TemplateError):
+        continued("<a>other</a>", msgs)

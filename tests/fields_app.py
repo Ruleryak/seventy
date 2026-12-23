@@ -51,11 +51,11 @@ class Engine:
 
 
 def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int = 256, closing: bool = True,
-             close_with: bool = True, bos: bool = False, **server_options):
+             close_with: bool = True, bos: bool = False, template: str | None = None, **server_options):
     """(TestClient context manager, Engine) of a server over the stand-in model; thinking: the chat prompt ends with
     an open thinking block; closing: the model has an end of thinking (</think>, closing tokens "z </think>");
     close_with: a thinking budget can close with another text (ChatSetup.close_with); bos: the tokenizer puts <s>
-    before a text."""
+    before a text; template: a chat template (Jinja) for the prompt, with the prompt options it takes."""
     from fastapi.testclient import TestClient
 
     from seventy.api import server
@@ -75,9 +75,22 @@ def make_app(tmp_path, monkeypatch, thinking: bool = False, max_model_len: int =
             words.append("<think>")
         return [WORDS.index(w) for w in words], on
 
+    if template is not None:
+        from seventy.api.chat import ChatTemplate, take_prompt_options
+
+        (tmp_path / "chat_template.jinja").write_text(template)
+        jinja = ChatTemplate(tmp_path)
+
+        def prompt(messages, tools, kwargs, has_media):
+            gen, cont = take_prompt_options(kwargs)
+            text = jinja.render(messages, tools=tools, add_generation_prompt=gen, continue_final_message=cont,
+                                **kwargs)
+            return [WORDS.index(w) for w in text.split()], False
+
     def chat(model_path, cfg):
         end = WORDS.index("</think>")
         return ChatSetup(tokenizer=tok, prompt=prompt,
+                         prompt_options=jinja.prompt_options() if template is not None else frozenset(),
                          parser=lambda reasoning, tools: OutputParser(reasoning=reasoning, tools=tools),
                          closing=((WORDS.index("z"), end), end) if closing else ((), -1),
                          close_with=(lambda text: (tuple(ids(text)) + (end,), end)) if close_with else None)

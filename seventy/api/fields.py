@@ -55,7 +55,8 @@ TAKEN_CHAT = {
     "messages", "max_completion_tokens", "top_logprobs", "tools", "tool_choice", "parallel_tool_calls",
     "response_format", "reasoning_effort", "chat_template_kwargs", "include_reasoning", "return_prompt_text",
     "thinking_budget", "thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens",
-    "reasoning_budget_message", "reasoning_format",
+    "reasoning_budget_message", "reasoning_format", "add_generation_prompt", "continue_final_message", "documents",
+    "echo",
 }
 TAKEN_COMPLETIONS = {"prompt", "echo"}
 
@@ -117,14 +118,6 @@ REFUSED_COMPLETIONS = {
     "reasoning_budget_message": (_off, THINKING_CHAT_ONLY),
 }
 
-PENDING: dict[str, tuple[Callable[[object], bool], str]] = {
-    "add_generation_prompt": (_one_of(True), ""),
-    "continue_final_message": (_off, ""),
-    "documents": (_off, ""),
-    "echo": (_off, ""),
-}
-"""Fields of the reference servers that this branch does not apply yet: refused when not neutral, with the reason
-NOT_YET. Each change that applies one moves it to a TAKEN set."""
 NOT_YET = "seventy does not apply this field yet"
 
 STREAM_TAKEN = {"include_usage"}
@@ -218,7 +211,7 @@ def taken(endpoint: str) -> set[str]:
 def refused(endpoint: str) -> dict[str, tuple[Callable[[object], bool], str]]:
     """The fields that an endpoint refuses when they are not neutral: name -> (neutral value test, reason)."""
     own = REFUSED_CHAT if endpoint == CHAT else REFUSED_COMPLETIONS
-    out = {**REFUSED, **{k: (test, NOT_YET) for k, (test, _) in PENDING.items()}, **own}
+    out = {**REFUSED, **own}
     for name in taken(endpoint):
         out.pop(name, None)
     return out

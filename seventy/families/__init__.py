@@ -207,6 +207,9 @@ class ChatSetup:
     """images(messages, tools, template_options, urls, max_pixels): (token ids, whether thinking is on,
     seventy.multimodal.PromptImages) of a chat request with images, for a model whose image tokens depend on the
     image size (the images are fetched, decoded and resized); None: prompt, then seventy.multimodal.expand."""
+    prompt_options: frozenset = frozenset()
+    """The request fields of seventy.api.chat.PROMPT_OPTIONS that prompt takes from its template options
+    (add_generation_prompt, continue_final_message, documents); the server refuses the others."""
     close_with: object = None
     """close_with(text): the closing tokens of a thinking budget with text before the end of the thinking, as
     closing (llama.cpp's reasoning_budget_message); None: the model's thinking budget closes with `closing` only."""

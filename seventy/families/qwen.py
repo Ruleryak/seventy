@@ -212,7 +212,7 @@ class QwenFamily(Family):
 
         from .. import multimodal
         from ..api import qwen4_chat
-        from ..api.chat import ChatTemplate
+        from ..api.chat import ChatTemplate, take_prompt_options
         from ..api.parsing import OutputParser
         from ..api.prefix_tokens import PrefixTokenizer
         from ..api.server import closing_tokens
@@ -226,16 +226,20 @@ class QwenFamily(Family):
         prompt_tokens = PrefixTokenizer(tokenizer)
 
         def prompt(messages, tools, kwargs, has_media):
+            gen, cont = take_prompt_options(kwargs)
             if encoder is not None:
                 options = {k: kwargs[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
                            if k in kwargs}
                 thinking = qwen4_chat.effort(options.get("enable_thinking"), options.get("reasoning_effort")) != "off"
-                return encoder.ids(encoder.encode(messages, tools, add_generation_prompt=True, **options)), thinking
+                return encoder.ids(encoder.encode(messages, tools, add_generation_prompt=gen, **options)), \
+                    thinking and gen
             text = template.render(multimodal.template_messages(messages) if has_media else messages, tools=tools,
-                                   add_generation_prompt=True, **kwargs)
-            return prompt_tokens.encode(text), kwargs.get("enable_thinking", True) is not False
+                                   add_generation_prompt=gen, continue_final_message=cont, **kwargs)
+            return prompt_tokens.encode(text), gen and kwargs.get("enable_thinking", True) is not False
 
         return ChatSetup(tokenizer=tokenizer, prompt=prompt,
+                         prompt_options=template.prompt_options() if template is not None
+                         else frozenset({"add_generation_prompt"}),
                          parser=lambda reasoning, tools: OutputParser(reasoning=reasoning, tools=tools),
                          closing=closing_tokens(encoder, tokenizer),
                          close_with=lambda text: closing_tokens(encoder, tokenizer, text))

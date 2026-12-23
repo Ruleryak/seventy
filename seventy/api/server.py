@@ -22,7 +22,7 @@ from ..config import ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, load_config, model_sam
 from ..engine.engine import EngineConfig
 from ..engine.sampling import SamplingParams
 from . import fields, qwen4_chat
-from .chat import TemplateError
+from .chat import PROMPT_OPTIONS, TemplateError
 from .core import EngineClient
 from .detok import IncrementalDecoder
 from .parsing import THINK_END, THINK_START
@@ -187,7 +187,38 @@ def template_kwargs(defaults: dict, body: dict) -> dict:
     for key in ("reasoning_effort", "response_format"):
         if body.get(key) and key not in own:
             kwargs[key] = body[key]
+    for key in PROMPT_OPTIONS:
+        if body.get(key) is not None and key not in own:
+            kwargs[key] = body[key]
     return kwargs
+
+
+def check_prompt_options(kwargs: dict, takes: frozenset) -> None:
+    """Refuse (ValueError) a prompt option of PROMPT_OPTIONS with a value that changes the prompt when the model's
+    chat handling does not take it (ChatSetup.prompt_options)."""
+    neutral = {"add_generation_prompt": True, "continue_final_message": False, "documents": None}
+    for key in PROMPT_OPTIONS:
+        value = kwargs.get(key)
+        if key in takes or value is None or value == neutral[key] or (key == "documents" and value == []):
+            continue
+        why = "its chat template does not read documents" if key == "documents" else \
+            "its chat encoding does not take this option"
+        raise ValueError(f"{key}: this model's prompt cannot apply it ({why})")
+
+
+def echoed(body: dict) -> str:
+    """vLLM's echo of a chat request: the text of the last message when it is an assistant message (the reply
+    continues it), else nothing."""
+    if not body.get("echo"):
+        return ""
+    messages = body.get("messages") or []
+    last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+    if last.get("role") != "assistant":
+        return ""
+    content = last.get("content") or ""
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return content if isinstance(content, str) else ""
 
 
 def choice_ids(rid: str, n: int) -> list[str]:
@@ -635,6 +666,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         if n_vid > config.max_videos_per_request:
             raise ValueError(f"the request has {n_vid} videos; the limit is {config.max_videos_per_request}")
         kwargs = template_kwargs(config.default_chat_template_kwargs, body)
+        check_prompt_options(kwargs, chat_setup.prompt_options)
         tools = body.get("tools") if body.get("tool_choice") != "none" else None
         if urls and chat_setup.images is not None:
             if n_vid:
@@ -771,6 +803,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         skip_special = body.get("skip_special_tokens") is not False
         stop_ids = stop_ids_of(params)
         reasoning_on = body.get("include_reasoning") is not False and not raw_reply
+        echo = echoed(body)
         as_ids = bool(body.get("return_tokens_as_token_ids"))
         ids_on = want_tokens(body)
         extra = {}
@@ -842,7 +875,8 @@ def create_app(config: ServerConfig) -> FastAPI:
                 calls, reason = g["calls"], g["reason"]
                 if calls and reason == "stop":
                     reason = "tool_calls"
-                message = {"role": "assistant", "content": g["content"] if (g["content"] or not calls) else None}
+                text = echo + g["content"]
+                message = {"role": "assistant", "content": text if (text or not calls) else None}
                 if reasoning_on and (thinking or g["reasoning"]):
                     message["reasoning_content"] = message["reasoning"] = g["reasoning"]
                 if calls:
@@ -874,6 +908,8 @@ def create_app(config: ServerConfig) -> FastAPI:
 
             for i in range(n):
                 yield chunk(i, {"role": "assistant", "content": ""}, top=extra if i == 0 else None)
+                if echo:
+                    yield chunk(i, {"content": echo})
             n_calls, ptok, ctok, in_think = [0] * n, len(prompt), [0] * n, [False] * n
             try:
                 async for i, r, c, tc, lp, done, why, pt, ct, toks, plp in runs():
