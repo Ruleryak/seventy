@@ -358,11 +358,12 @@ def _pairs_alone(kernels, x, w, kind, k, ids, top, pw, half_out=False):
 
 @pytest.mark.parametrize("k", [512, 768, 1024, 2048, 4096, 1280])
 def test_iq_decode_kernel_keeps_the_bits_of_the_general_kernel(k):
-    """Planned i-quant decode products (gguf_iq_kernel: activations staged whole for 2 or 3 steps, in chunks above;
-    1 to 4 steps on one warp, more on 2 or 4; k 1280 with 5 steps stays on the general kernel) on GGUF rows and on
-    8-row tiles (GGUF_IQ_TILED), directly and from a pointer table, with pair weights (FP32) and without (FP16): each
-    pair bit for bit what the general kernel gives the expert's rows for that activation row alone, for slots of 1 to
-    8 pairs (an expert with more than 8 pairs takes several slots)."""
+    """Planned i-quant decode products on GGUF rows (the general kernel) and on 8-row tiles (GGUF_IQ_TILED:
+    gguf_iq_kernel, 1 to 4 steps on one warp per row group with all steps staged, more on 2 warps in staged chunks;
+    IQ4_XS on 1 or 4 warps with the activations read directly; k 1280 with 5 steps stays on the general kernel),
+    directly and from a pointer table, with pair weights (FP32) and without (FP16): each pair bit for bit what the
+    general kernel gives the expert's rows for that activation row alone, for slots of 1 to 8 pairs (an expert with
+    more than 8 pairs takes several slots)."""
     from seventy.ops import kernels
 
     for kind in IQ:

@@ -41,9 +41,9 @@
  * kernels read the tiles through the traits GQ4_KT, GQ5_KT and GQ6_KT, with the values and sums of the GGUF types.
  *
  * Routed experts in the i-quant types (IQ1_S .. IQ4_XS) load as 8-row tiles (IQ2_XXST .. IQ4_XST: one coalesced load
- * per plane and warp), and the products of their decode steps (a plan, slots of up to 8 pairs) run on gguf_iq_kernel:
- * the block shape and sums of gguf_gemv_kernel, with the activations in shared memory and the next weight step in
- * flight during the products of the current one.
+ * per plane and warp), and the products of their decode steps (a plan, slots of up to 8 pairs), also the fused gate,
+ * up and SwiGLU, run on gguf_iq_kernel (iq_decode): the sums of gguf_gemv_kernel, with the next weight step in flight
+ * during the products of the current one and the activations staged in shared memory or read before that prefetch.
  */
 
 namespace seventy {
@@ -1861,27 +1861,30 @@ __global__ void __launch_bounds__(128, 4) gguf_gemv_short_kernel(
    and the pitch 2 mod 8, so that the 8 lanes of a quarter warp (2 units of 4 rows) read 8 different bank groups. */
 __host__ __device__ __forceinline__ int iq_pitch(int ch) { return 36 * ch + ((2 - 4 * ch) % 8 + 8) % 8; }
 
+/* How gguf_iq_kernel reads the activation rows of a slot: kXDirect, each step reads its rows from global memory
+   before it loads the next weight step; kXChunks, staged in shared memory in chunks of W steps (double buffered, the
+   next chunk loading while the current one computes); kXWhole, all steps staged at once. */
+enum IqX { kXDirect = 0, kXChunks = 1, kXWhole = 2 };
+
 /*
  * gguf_iq_kernel: gguf_gemv_body<F, 1, 1, false, false, W, false, G> with a plan (slots of up to 8 pairs), the same
  * products and sums bit for bit, for the i-quant decode steps; with kDual the fused gate, up and SwiGLU of
- * gguf_gemv_body<F, 1, 2, .., W, .., kDual> (rows of wbase / wptrs and wbase2 / wptrs2). The activation rows of the
- * slot wait in shared memory (kWhole: all steps at once; else chunks of W steps, double buffered, the next one loading
- * while the current one computes), and each warp loads its next weight step while it computes the current one: the
- * products read no global memory, so the loads of the next step are in flight during them (they stay in their own
- * branch, so the compiler does not move them to their use). The x row of each staged row is lane c's of each warp;
- * kEarly: the first weight step loads before the staging (else after it). kPipe (kWhole and kEarly): a block that
- * takes several slots (slot + gridDim.y) loads the next slot's entries at the start of the current one, and its first
- * weight step and x rows during the last step. MINB blocks per SM bound the registers (__launch_bounds__).
+ * gguf_gemv_body<F, 1, 2, .., W, .., kDual> (rows of wbase / wptrs and wbase2 / wptrs2). Each warp loads its next
+ * weight step while it computes the current one; the loads stay in their own branch, so the compiler does not move
+ * them to their use. A global load completes after the loads issued before it, so the products must not wait for a
+ * global load issued after that prefetch: the activations come from shared memory (X kXChunks, kXWhole) or are read
+ * before the prefetch (kXDirect). The x row of each staged row is lane c's of each warp; kEarly: the first weight step
+ * loads before the staging (else after it). MINB blocks per SM bound the registers (__launch_bounds__).
  */
-template <class F, int W, int G, int MINB, bool kWhole, bool kEarly, bool kPipe, bool kDual>
+template <class F, int W, int G, int MINB, int X, bool kEarly, bool kDual>
 __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
     void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
     const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
     const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
     const int32_t *num_slots, const float *pair_weight, int compact, int ch) {
   constexpr int S = F::kSubs, kQ = 8 / S, kThreads = W * G * 32, D = kDual ? 2 : 1;
-  constexpr int kPer = kWhole ? 1 : (8 * W * 32 + kThreads - 1) / kThreads;
-  static_assert(!kPipe || (kWhole && kEarly), "kPipe needs kWhole and kEarly");
+  constexpr bool kStaged = X != kXDirect;
+  constexpr int kPer = X == kXChunks ? (8 * W * 32 + kThreads - 1) / kThreads : 1;
   struct Raws {
     typename F::Raw v[D];
   };
@@ -1894,56 +1897,44 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
   const int p = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
   const int ra = (i & 1) + 4 * (i >> 2);
   const int src0 = (ra & 3) + 4 * p + 16 * (ra >> 2), src1 = ((ra + 2) & 3) + 4 * p + 16 * ((ra + 2) >> 2);
-  if constexpr (F::kGrid > 0) stage_grid<kThreads, (F::kGrid > 0 ? F::kGrid : 4)>(grid_s, F::grid_src(), tid);
+  if constexpr (F::kGrid > 0) {
+    stage_grid<kThreads, (F::kGrid > 0 ? F::kGrid : 4)>(grid_s, F::grid_src(), tid);
+    if constexpr (!kStaged) __syncthreads();
+  }
   const typename F::Lane L = F::lane(p);
   const int steps = k / 256, nsw = steps / W, pitch = iq_pitch(ch), buf = 8 * pitch, cw = ch * 32;
   const int row0 = (blockIdx.x * G + gi) * 8;
   const uint4 *xg = reinterpret_cast<const uint4 *>(x);
-  auto expert_rows = [&](int e, const uint8_t *(&rows)[D]) {
-    const int r = min(row0 + i, n - 1);
-    rows[0] = format_row<F>(wptrs != nullptr ? wptrs[e] : wbase + static_cast<int64_t>(e) * w_stride, r, k);
+  for (int slot = blockIdx.y; slot < live; slot += gridDim.y) {
+    const int e = slot_expert[slot], start = slot_start[slot], m = min(slot_count[slot], 8);
+    const uint8_t *row[D];
+    row[0] = format_row<F>(wptrs != nullptr ? wptrs[e] : wbase + static_cast<int64_t>(e) * w_stride,
+                           min(row0 + i, n - 1), k);
     if constexpr (kDual)
-      rows[1] = format_row<F>(wptrs2 != nullptr ? wptrs2[e] : wbase2 + static_cast<int64_t>(e) * w_stride, r, k);
-  };
-  auto load = [&](const uint8_t *const (&rows)[D], int b, Raws &raw) {
+      row[D - 1] = format_row<F>(wptrs2 != nullptr ? wptrs2[e] : wbase2 + static_cast<int64_t>(e) * w_stride,
+                                 min(row0 + i, n - 1), k);
+    const int xl = lane < m ? ((compact & 1) ? start + lane : order[start + lane] / row_div) : 0;
+    Raws raw0, raw1;
+    auto load = [&](int b, Raws &raw) {
 #pragma unroll
-    for (int d = 0; d < D; ++d) raw.v[d] = format_load<F>(rows[d], b, L, k);
-  };
-  auto x_row = [&](int first, int cnt) {
-    return lane < cnt ? ((compact & 1) ? first + lane : order[first + lane] / row_div) : 0;
-  };
-  int slot = blockIdx.y;
-  int start = slot_start[slot], m = min(slot_count[slot], 8);
-  const uint8_t *row[D];
-  expert_rows(slot_expert[slot], row);
-  int xl = x_row(start, m);
-  Raws raw0, raw1;
-  if (kEarly) load(row, warp, raw0);
-  for (;;) {
-    const int nslot = slot + gridDim.y;
-    const bool next_slot = kPipe && nslot < live;
-    int ne = 0, nstart = 0, nm = 0, nxl = 0;
-    const uint8_t *nrow[D];
-#pragma unroll
-    for (int d = 0; d < D; ++d) nrow[d] = row[d];
-    if (next_slot) {
-      ne = slot_expert[nslot];
-      nstart = slot_start[nslot];
-      nm = min(slot_count[nslot], 8);
-    }
+      for (int d = 0; d < D; ++d) raw.v[d] = format_load<F>(row[d], b, L, k);
+    };
+    if (kEarly) load(warp, raw0);
     const int units = m * cw;
-    for (int q0 = tid - lane; q0 < units; q0 += kThreads) {
-      const int q = q0 + lane;
-      const int xrow = __shfl_sync(0xffffffffu, xl, min(q / cw, 7));
-      if (q < units) {
-        const int cr = q / cw, j = q % cw;
-        iq_xs[cr * pitch + (j >> 5) * 36 + ((j & 31) >> 3) * 9 + (j & 7)] =
-            __ldg(xg + static_cast<int64_t>(xrow) * (k / 8) + j);
+    if constexpr (kStaged) {
+      for (int q0 = tid - lane; q0 < units; q0 += kThreads) {
+        const int q = q0 + lane;
+        const int xrow = __shfl_sync(0xffffffffu, xl, min(q / cw, 7));
+        if (q < units) {
+          const int cr = q / cw, j = q % cw;
+          iq_xs[cr * pitch + (j >> 5) * 36 + ((j & 31) >> 3) * 9 + (j & 7)] =
+              __ldg(xg + static_cast<int64_t>(xrow) * (k / 8) + j);
+        }
       }
     }
     int xoff[kPer];
     bool xok[kPer];
-    if constexpr (!kWhole) {
+    if constexpr (X == kXChunks) {
 #pragma unroll
       for (int l = 0; l < kPer; ++l) {
         const int q = tid + l * kThreads;
@@ -1952,8 +1943,10 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
         xoff[l] = (xok[l] ? xrow : 0) * (k / 8) + q % cw;
       }
     }
-    if (!kEarly) load(row, warp, raw0);
-    __syncthreads();
+    const uint4 *xd = xg;
+    if constexpr (!kStaged) xd += static_cast<int64_t>(__shfl_sync(0xffffffffu, xl, i % m)) * (k / 8) + 8 * p;
+    if (!kEarly) load(warp, raw0);
+    if constexpr (kStaged) __syncthreads();
     float tot[D][8];
 #pragma unroll
     for (int d = 0; d < D; ++d)
@@ -1962,35 +1955,47 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
     const int xrow_s = (i % m) * pitch + p * 9;
     uint4 xr[kPer];
     auto step = [&](const Raws &raw, Raws &next, int js) {
-      const int b = js * W + warp, c = kWhole ? 0 : js;
+      const int b = js * W + warp, c = X == kXChunks ? js : 0;
       const bool more = js + 1 < nsw;
+      uint32_t bxd[kStaged ? 1 : 2][16];
+      if constexpr (!kStaged) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+          for (int v = 0; v < 4; ++v) {
+            const uint4 q = __ldg(xd + 32 * b + 4 * r + v);
+            bxd[r][4 * v] = q.x;
+            bxd[r][4 * v + 1] = q.y;
+            bxd[r][4 * v + 2] = q.z;
+            bxd[r][4 * v + 3] = q.w;
+          }
+      }
       if (more) {
-        if constexpr (!kWhole) {
+        if constexpr (X == kXChunks) {
 #pragma unroll
           for (int l = 0; l < kPer; ++l)
             if (xok[l]) xr[l] = __ldg(xg + xoff[l] + (c + 1) * cw);
         }
-        load(row, b + W, next);
-      } else if (next_slot) {
-        expert_rows(ne, nrow);
-        nxl = x_row(nstart, nm);
-        load(nrow, warp, next);
+        load(b + W, next);
       }
       float s[D][2][S], mn[D][2][S];
 #pragma unroll
       for (int d = 0; d < D; ++d) F::scales(raw.v[d], L, s[d], mn[d]);
-      const uint4 *xb = iq_xs + (c & 1) * buf + xrow_s + (kWhole ? b : warp) * 36;
+      const uint4 *xb = iq_xs + (c & 1) * buf + xrow_s + (X == kXWhole ? b : warp) * 36;
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
-        uint32_t bx[16];
+        uint32_t bxs[16];
+        if constexpr (kStaged) {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) {
-          const uint4 q = xb[4 * r + v];
-          bx[4 * v] = q.x;
-          bx[4 * v + 1] = q.y;
-          bx[4 * v + 2] = q.z;
-          bx[4 * v + 3] = q.w;
+          for (int v = 0; v < 4; ++v) {
+            const uint4 q = xb[4 * r + v];
+            bxs[4 * v] = q.x;
+            bxs[4 * v + 1] = q.y;
+            bxs[4 * v + 2] = q.z;
+            bxs[4 * v + 3] = q.w;
+          }
         }
+        const uint32_t *bx = kStaged ? bxs : bxd[kStaged ? 0 : r];
 #pragma unroll
         for (int d = 0; d < D; ++d) {
           float s0[S], s1[S];
@@ -2010,7 +2015,7 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
           }
         }
       }
-      if constexpr (!kWhole) {
+      if constexpr (X == kXChunks) {
         if (more) {
 #pragma unroll
           for (int l = 0; l < kPer; ++l) {
@@ -2067,25 +2072,7 @@ __global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
         }
       }
     }
-    __syncthreads();
-    if constexpr (kPipe) {
-      if (!next_slot) break;
-      slot = nslot;
-      start = nstart;
-      m = nm;
-#pragma unroll
-      for (int d = 0; d < D; ++d) row[d] = nrow[d];
-      xl = nxl;
-      if (nsw & 1) raw0 = raw1;
-    } else {
-      slot = nslot;
-      if (slot >= live) break;
-      start = slot_start[slot];
-      m = min(slot_count[slot], 8);
-      expert_rows(slot_expert[slot], row);
-      xl = x_row(start, m);
-      if (kEarly) load(row, warp, raw0);
-    }
+    if (kStaged || W > 1) __syncthreads();
   }
 }
 
@@ -2941,40 +2928,44 @@ int planned_rows(int max_slots, int columns) {
   return rows < 1 ? 1 : rows < max_slots ? rows : max_slots;
 }
 
-/* The i-quant types (GGUF rows or 8-row tiles) whose planned decode products run on gguf_iq_kernel. */
+/* The i-quant 8-row tiles (GGUF_IQ_TILED) whose planned decode products run on gguf_iq_kernel (the GGUF rows stay on
+   gguf_gemv_kernel). */
 template <class F>
 constexpr bool iq_kernel_type() {
-  return std::is_base_of<GIQ2_XXS, F>::value || std::is_base_of<GIQ2_XS, F>::value ||
-         std::is_base_of<GIQ2_S, F>::value || std::is_base_of<GIQ3_XXS, F>::value ||
-         std::is_base_of<GIQ3_S, F>::value || std::is_base_of<GIQ1_S, F>::value ||
-         std::is_base_of<GIQ1_M, F>::value || std::is_base_of<GIQ4_XS, F>::value;
+  return is_tiled<F>::value &&
+         (std::is_base_of<GIQ2_XXS, F>::value || std::is_base_of<GIQ2_XS, F>::value ||
+          std::is_base_of<GIQ2_S, F>::value || std::is_base_of<GIQ3_XXS, F>::value ||
+          std::is_base_of<GIQ3_S, F>::value || std::is_base_of<GIQ1_S, F>::value ||
+          std::is_base_of<GIQ1_M, F>::value || std::is_base_of<GIQ4_XS, F>::value);
 }
 
 /* The most shared memory of a block that stages the activation rows of all steps of a slot (with its codebook and
    partial sums; the limit without an opt-in). */
 constexpr int kIqWholeBytes = 48 * 1024;
 
-/* Launches gguf_iq_kernel<F, W, G, MINB, kWhole, kEarly, kPipe, kDual> for a plan (ch: all steps with kWhole, else
-   W). */
-template <class F, int W, int G, int MINB, bool kWhole, bool kEarly, bool kPipe, bool kDual>
+/* Launches gguf_iq_kernel<F, W, G, MINB, X, kEarly, kDual> for a plan (ch: all steps with kXWhole, else W). */
+template <class F, int W, int G, int MINB, int X, bool kEarly, bool kDual>
 void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
                const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
                const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
                const int32_t *num_slots, int max_slots, const float *pair_weight, int compact, cudaStream_t stream) {
-  const int ch = kWhole ? k / 256 : W;
-  const size_t smem = static_cast<size_t>(kWhole ? 1 : 2) * 8 * iq_pitch(ch) * sizeof(uint4);
+  const int ch = X == kXWhole ? k / 256 : W;
+  const size_t smem =
+      X == kXDirect ? 0 : static_cast<size_t>(X == kXWhole ? 1 : 2) * 8 * iq_pitch(ch) * sizeof(uint4);
   const int columns = ((n + 7) / 8 + G - 1) / G;
   const dim3 grid(columns, planned_rows(max_slots, columns));
-  gguf_iq_kernel<F, W, G, MINB, kWhole, kEarly, kPipe, kDual><<<grid, W * G * 32, smem, stream>>>(
+  gguf_iq_kernel<F, W, G, MINB, X, kEarly, kDual><<<grid, W * G * 32, smem, stream>>>(
       out, out_ld, x, row_div, k, n, wptrs, wbase, wptrs2, wbase2, w_stride, order, slot_expert, slot_start,
       slot_count, num_slots, pair_weight, compact, ch);
 }
 
 /*
  * The planned decode products of an i-quant type F on gguf_iq_kernel (slots of up to 8 pairs), with the W of the
- * general kernels so that the sums are the same: 1 to 4 steps on one warp (all steps staged at once); more on 2 warps
- * (the kMid types, and the fused SwiGLU of any type) or 4 (IQ4_XS), in chunks, when W divides the steps. dual: the
- * fused gate, up and SwiGLU (wptrs2 / wbase2: up). Returns false when the general kernel takes the products.
+ * general kernels so that the sums are the same, in the layout measured fastest for each case: 1 to 4 steps on one
+ * warp per row group, 8 row groups per block, all steps staged (IQ4_XS: 4 row groups, x read directly); more steps
+ * on 2 warps in chunks (the kMid types) or on 4 warps with x read directly (IQ4_XS), when W divides the steps. dual:
+ * the fused gate, up and SwiGLU (wptrs2 / wbase2: up) of more than 4 steps on 2 warps, staged whole when the block
+ * fits kIqWholeBytes, else in chunks. Returns false when the general kernel takes the products.
  */
 template <class F>
 bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int k, int n,
@@ -2984,30 +2975,32 @@ bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int
                int compact, cudaStream_t stream) {
   const int steps = k / 256;
   if (k % 256) return false;
-#define SEVENTY_IQ(WW, GG, MB, WH, EA, PI, DU)                                                                       \
-  iq_launch<F, WW, GG, MB, WH, EA, PI, DU>(out, out_ld, x, row_div, k, n, wptrs, wbase, wptrs2, wbase2, w_stride,     \
-                                           order, slot_expert, slot_start, slot_count, num_slots, max_slots,         \
-                                           pair_weight, compact, stream)
+#define SEVENTY_IQ(WW, GG, MB, XX, EA, DU)                                                                           \
+  iq_launch<F, WW, GG, MB, XX, EA, DU>(out, out_ld, x, row_div, k, n, wptrs, wbase, wptrs2, wbase2, w_stride, order, \
+                                       slot_expert, slot_start, slot_count, num_slots, max_slots, pair_weight,      \
+                                       compact, stream)
+  constexpr bool kTable = F::kGrid == 0;
   if (dual) {
-    if (steps <= 4)
-      SEVENTY_IQ(1, 4, 4, true, false, false, true);
-    else if (steps % 2 == 0 && 8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 1 * 8 * 16 * 4 <= kIqWholeBytes)
-      SEVENTY_IQ(2, 4, 2, true, false, false, true);
-    else if (steps % 2 == 0)
-      SEVENTY_IQ(2, 4, 2, false, false, false, true);
-    else
+    if constexpr (kTable) {
       return false;
+    } else {
+      if (steps <= 4 || steps % 2) return false;
+      if (8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 8 * 16 * 4 <= kIqWholeBytes)
+        SEVENTY_IQ(2, 4, 2, kXWhole, false, true);
+      else
+        SEVENTY_IQ(2, 4, 2, kXChunks, false, true);
+    }
   } else if (steps <= 4) {
-    if constexpr (F::kGrid > 0)
-      SEVENTY_IQ(1, 8, 3, true, true, false, false);
+    if constexpr (kTable)
+      SEVENTY_IQ(1, 4, 4, kXDirect, false, false);
     else
-      SEVENTY_IQ(1, 4, 4, true, false, false, false);
-  } else if constexpr (F::kMid) {
-    if (steps % 2) return false;
-    SEVENTY_IQ(2, 4, 2, false, false, false, false);
-  } else {
+      SEVENTY_IQ(1, 8, 3, kXWhole, true, false);
+  } else if constexpr (kTable) {
     if (steps % 4) return false;
-    SEVENTY_IQ(4, 2, 2, false, false, false, false);
+    SEVENTY_IQ(4, 1, 4, kXDirect, false, false);
+  } else {
+    if (!F::kMid || steps % 2) return false;
+    SEVENTY_IQ(2, 4, 2, kXChunks, false, false);
   }
 #undef SEVENTY_IQ
   return true;
