@@ -1519,6 +1519,10 @@ class Download:
     gguf: dict | None = None
     after: str | None = None
     """The id of the download of the same repository that this one waits for while it is queued, or None."""
+    update: dict | None = None
+    """For the update of an installed model (Downloads.start_update): {"path": the model folder before the update,
+    "files", "bytes": the files to fetch, then "fetched", "removed": old files that left the cache, "kept": why the
+    old revision stays (or None)}; the folder after the update is path."""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1560,6 +1564,8 @@ class Downloads:
         self.ended: dict[str, threading.Event] = {}
         self.lock = threading.Lock()
         self.gguf_dir = gguf_dir
+        self.moved = None
+        """Called with (old folder, new folder) when an update moves a model to a new snapshot folder."""
 
     def start(self, repo: str, revision: str | None = None, endpoint: str | None = None,
               token: str | None = None, gguf: dict | None = None, adapter: bool = False) -> Download:
@@ -1584,6 +1590,52 @@ class Downloads:
         args = (d, token, adapter) if not gguf else (d, token)
         threading.Thread(target=self._in_turn, args=(d, target, args), daemon=True, name=f"download-{repo}").start()
         return d
+
+    def start_update(self, path: str, result: dict, endpoint: str | None = None, token: str | None = None,
+                     link_dirs=()) -> Download:
+        """Start (or queue) the update of the installed model at path: updates.fetch of result (an updates.check of
+        path), in turn with the other downloads of its first repository that changed. The update of the same folder
+        while it is queued or runs is the one returned. link_dirs: updates.fetch's."""
+        repos = [r["repo"] for r in result["repos"] if r["changed"] or r["added"]]
+        if not repos:
+            raise ValueError("the model has no changed file to fetch")
+        with self.lock:
+            for d in self.items.values():
+                if d.update and d.update["path"] == path and d.state in ("queued", "running"):
+                    return d
+            busy = [d for d in sorted(self.items.values(), key=lambda x: x.started)
+                    if d.repo == repos[0] and d.state in ("queued", "running")]
+            d = Download(uuid.uuid4().hex[:10], repos[0], None, endpoint, after=busy[-1].id if busy else None,
+                         update={"path": path, "files": result["files"], "bytes": result["bytes"]})
+            self.items[d.id] = d
+            self.ended[d.id] = threading.Event()
+        threading.Thread(target=self._in_turn, args=(d, self._run_update, (d, token, result, list(link_dirs))),
+                         daemon=True, name=f"update-{repos[0]}").start()
+        return d
+
+    def _run_update(self, d: Download, token: str | None, result: dict, link_dirs: list) -> None:
+        """updates.fetch of an update download; then self.moved when the model has a new folder."""
+        from . import updates
+
+        d.state = "running"
+        try:
+            d.total = result["bytes"]
+            repos = [r["repo"] for r in result["repos"] if r["changed"] or r["added"]]
+            stop = threading.Event()
+            watcher = threading.Thread(target=self._watch, args=(d, stop, repos), daemon=True)
+            watcher.start()
+            try:
+                out = updates.fetch(d.update["path"], result, d.endpoint, token, link_dirs)
+            finally:
+                stop.set()
+            d.path = out["path"]
+            d.update.update(fetched=len(out["fetched"]), removed=len(out["removed"]), kept=out["kept"])
+            d.done = d.total
+            d.state = "done"
+            if self.moved is not None and out["path"] != d.update["path"]:
+                self.moved(d.update["path"], out["path"])
+        except Exception as e:
+            d.state, d.error = "failed", f"{type(e).__name__}: {e}"
 
     def _in_turn(self, d: Download, target, args: tuple) -> None:
         """Run target(*args) for d once the download that d waits for (d.after) has ended, then mark d as ended."""
@@ -1686,7 +1738,7 @@ class Downloads:
             if repos:
                 start = total if start is None else start
                 total -= start
-            d.done = min(total, d.total) if d.total else total
+            d.done = max(0, min(total, d.total) if d.total else total)
 
     def list(self) -> list[dict]:
         with self.lock:

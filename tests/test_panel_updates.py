@@ -1,0 +1,299 @@
+"""The update check of installed models (seventy.panel.updates, the Installed tab's "Check for updates" and its
+API): the source of a cache snapshot and of a panel GGUF folder, the comparison with the Hub's hashes without a read
+of a model file, the fetch of the changed files only, the old files that leave the cache, and the saved start
+settings that follow a model to its new snapshot folder.
+
+The Hugging Face cache is a folder of the test with the layout of huggingface_hub (blobs named by their hash,
+snapshot entries as relative links). The Hub is a stand-in: no request leaves the machine."""
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from seventy.panel import updates
+from seventy.panel.models import GGUF_SOURCE
+
+LOCAL = "http://127.0.0.1:8270"
+"""The base URL of the panel test clients."""
+
+OLD, NEW = "a" * 40, "b" * 40
+"""The revision that the cache holds and the newest revision of the stand-in Hub."""
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class Hub:
+    """A stand-in Hub: {repo: {revision: {path: bytes}}}, the newest revision of each repository, and every call."""
+
+    def __init__(self, repos: dict, main: dict):
+        self.repos, self.main, self.calls = repos, main, []
+
+    def files(self, repo, revision=None):
+        return self.repos[repo][revision or self.main[repo]]
+
+
+class Sibling:
+    def __init__(self, name: str, data: bytes):
+        self.rfilename, self.size, self.blob_id = name, len(data), digest(data)
+        self.lfs = {"sha256": digest(data), "size": len(data)} if name.endswith((".safetensors", ".gguf")) else None
+
+
+def stand_in(monkeypatch, hub: Hub, cache: Path) -> None:
+    """Replace HfApi and hf_hub_download of huggingface_hub with the stand-in Hub; the download writes the blob and
+    the snapshot link as huggingface_hub does."""
+    import huggingface_hub
+
+    class Api:
+        def __init__(self, endpoint=None, token=None):
+            self.endpoint = endpoint
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            hub.calls.append(("model_info", repo, revision, self.endpoint))
+            files = hub.files(repo, revision)
+            return type("I", (), {"sha": revision or hub.main[repo],
+                                  "siblings": [Sibling(n, d) for n, d in sorted(files.items())]})()
+
+    def download(repo, filename, revision=None, endpoint=None, token=None):
+        hub.calls.append(("download", repo, filename, revision, endpoint))
+        data = hub.files(repo, revision)[filename]
+        root = cache / ("models--" + repo.replace("/", "--"))
+        blob = root / "blobs" / digest(data)
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(data)
+        pointer = root / "snapshots" / revision / filename
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        if pointer.is_symlink():
+            pointer.unlink()
+        pointer.symlink_to(os.path.relpath(blob, pointer.parent))
+        return str(pointer)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+
+
+def put(cache: Path, repo: str, revision: str, files: dict, main: bool = True) -> Path:
+    """A snapshot of repo at revision in the cache with files {path: bytes}; returns its folder."""
+    root = cache / ("models--" + repo.replace("/", "--"))
+    snap = root / "snapshots" / revision
+    for name, data in files.items():
+        blob = root / "blobs" / digest(data)
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(data)
+        pointer = snap / name
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.symlink_to(os.path.relpath(blob, pointer.parent))
+    if main:
+        (root / "refs").mkdir(parents=True, exist_ok=True)
+        (root / "refs" / "main").write_text(revision)
+    return snap
+
+
+@pytest.fixture
+def cache(tmp_path, monkeypatch):
+    root = tmp_path / "hub"
+    root.mkdir()
+    monkeypatch.setenv("HF_HUB_CACHE", str(root))
+    return root
+
+
+REPO = "owner/model"
+CONFIG = json.dumps({"architectures": ["X"]}).encode()
+OLD_FILES = {"config.json": CONFIG, "model-1.safetensors": b"one" * 10, "model-2.safetensors": b"two" * 10}
+NEW_FILES = {**OLD_FILES, "model-2.safetensors": b"TWO" * 10, "README.md": b"new card"}
+
+
+def test_a_snapshot_fetches_only_the_changed_and_added_files(cache, monkeypatch):
+    """A whole snapshot of an older revision: the check finds the changed shard and the added file by their
+    hashes, the fetch downloads these two only, links the unchanged files to the blobs that the cache has, moves
+    refs/main and removes the old revision with the blob that only it used."""
+    snap = put(cache, REPO, OLD, OLD_FILES)
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: NEW_FILES}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    result = updates.check(snap)
+    r = result["repos"][0]
+    assert result["kind"] == "snapshot" and result["state"] == "update"
+    assert (r["local"], r["hub"], r["whole"], r["same"]) == ([OLD], NEW, True, 2)
+    assert [f["file"] for f in r["changed"]] == ["model-2.safetensors"]
+    assert [f["file"] for f in r["added"]] == ["README.md"]
+    assert result["bytes"] == len(NEW_FILES["model-2.safetensors"]) + len(NEW_FILES["README.md"])
+    assert not [c for c in hub.calls if c[0] == "download"]
+    out = updates.fetch(snap, result, cache=cache)
+    assert sorted(c[2] for c in hub.calls if c[0] == "download") == ["README.md", "model-2.safetensors"]
+    new = cache / "models--owner--model" / "snapshots" / NEW
+    assert out["path"] == str(new) and out["kept"] is None
+    assert {str(f.relative_to(new)): f.read_bytes() for f in new.rglob("*") if f.is_file()} == NEW_FILES
+    assert all((new / n).is_symlink() for n in NEW_FILES)
+    assert (cache / "models--owner--model" / "refs" / "main").read_text() == NEW
+    assert not snap.exists()
+    blobs = {b.name for b in (cache / "models--owner--model" / "blobs").iterdir()}
+    assert blobs == {digest(d) for d in NEW_FILES.values()}
+    assert [Path(b).name for b in out["removed"]] == [digest(OLD_FILES["model-2.safetensors"])]
+
+
+def test_the_check_reads_no_model_file_and_an_up_to_date_model_is_current(cache, monkeypatch):
+    """The check compares the hashes that the cache names its blobs with: it works with every blob unreadable, and
+    a snapshot of the newest revision is current after one model_info call."""
+    snap = put(cache, REPO, NEW, NEW_FILES)
+    hub = Hub({REPO: {NEW: NEW_FILES}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    blobs = list((cache / "models--owner--model" / "blobs").iterdir())
+    for b in blobs:
+        b.chmod(0)
+    try:
+        result = updates.check(snap)
+    finally:
+        for b in blobs:
+            b.chmod(0o644)
+    assert result["state"] == "current" and result["files"] == 0 and result["bytes"] == 0
+    assert result["repos"][0]["same"] == len(NEW_FILES)
+    assert hub.calls == [("model_info", REPO, None, None)]
+
+
+def test_a_part_of_a_repository_gets_no_added_files(cache, monkeypatch):
+    """A snapshot that holds some files of its revision (a download of chosen files): the check compares these
+    files only and adds no file of the newest revision."""
+    snap = put(cache, REPO, OLD, {"model-2.safetensors": OLD_FILES["model-2.safetensors"]})
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: NEW_FILES}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    r = updates.check(snap)["repos"][0]
+    assert not r["whole"] and r["added"] == [] and [f["file"] for f in r["changed"]] == ["model-2.safetensors"]
+
+
+def test_a_file_that_the_newest_revision_does_not_have_is_gone(cache, monkeypatch):
+    """A file of the snapshot that the newest revision deleted is "gone": not fetched, not in the new snapshot."""
+    snap = put(cache, REPO, OLD, OLD_FILES)
+    newest = {k: v for k, v in NEW_FILES.items() if k != "model-1.safetensors"}
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: newest}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    result = updates.check(snap)
+    assert result["repos"][0]["gone"] == ["model-1.safetensors"]
+    out = updates.fetch(snap, result, cache=cache)
+    assert not (Path(out["path"]) / "model-1.safetensors").exists()
+
+
+def gguf_folder(tmp_path: Path, cache: Path, name: str, links: dict) -> Path:
+    """A GGUF folder as the panel makes it: GGUF_SOURCE and links {name: cache file}."""
+    folder = tmp_path / "home" / "models" / name
+    folder.mkdir(parents=True)
+    (folder / GGUF_SOURCE).write_text("owner/model-GGUF\nQ4_K_M\n")
+    for n, target in links.items():
+        (folder / n).symlink_to(Path(os.path.realpath(target)))
+    return folder
+
+
+GGUF = "owner/model-GGUF"
+BASE = "owner/base"
+G_OLD = {"Q4_K_M/m-00001-of-00002.gguf": b"g1" * 9, "Q4_K_M/m-00002-of-00002.gguf": b"g2" * 9,
+         "MTP/mtp-Q8_0.gguf": b"mtp-old" * 3, "Q8_0/m-Q8_0.gguf": b"q8" * 9}
+G_NEW = {**G_OLD, "Q4_K_M/m-00001-of-00002.gguf": b"G1" * 9, "MTP/mtp-Q8_0.gguf": b"mtp-new" * 3}
+
+
+def test_a_gguf_folder_points_its_changed_links_to_the_new_files(cache, tmp_path, monkeypatch):
+    """A GGUF folder of the panel: the check follows each link to its repository (GGUF files, the base model's
+    configuration) and compares the hashes; the fetch downloads the two changed files, points their links to the new
+    blobs, and removes the old blobs that no other folder links to with their snapshot entries."""
+    gsnap = put(cache, GGUF, OLD, G_OLD)
+    bsnap = put(cache, BASE, OLD, {"config.json": CONFIG})
+    folder = gguf_folder(tmp_path, cache, "model-Q4_K_M", {
+        "m-00001-of-00002.gguf": gsnap / "Q4_K_M/m-00001-of-00002.gguf",
+        "m-00002-of-00002.gguf": gsnap / "Q4_K_M/m-00002-of-00002.gguf",
+        "mtp-Q8_0.gguf": gsnap / "MTP/mtp-Q8_0.gguf", "config.json": bsnap / "config.json"})
+    other = gguf_folder(tmp_path, cache, "model-Q4_K_M-copy", {"mtp-Q8_0.gguf": gsnap / "MTP/mtp-Q8_0.gguf"})
+    hub = Hub({GGUF: {OLD: G_OLD, NEW: G_NEW}, BASE: {OLD: {"config.json": CONFIG}}}, {GGUF: NEW, BASE: OLD})
+    stand_in(monkeypatch, hub, cache)
+    result = updates.check(folder)
+    by = {r["repo"]: r for r in result["repos"]}
+    assert result["kind"] == "gguf" and result["state"] == "update"
+    assert sorted(f["file"] for f in by[GGUF]["changed"]) == ["MTP/mtp-Q8_0.gguf", "Q4_K_M/m-00001-of-00002.gguf"]
+    assert by[GGUF]["added"] == [] and not by[GGUF]["whole"] and by[GGUF]["same"] == 1
+    assert by[BASE]["changed"] == [] and by[BASE]["same"] == 1
+    out = updates.fetch(folder, result, link_dirs=[str(tmp_path / "home" / "models")], cache=cache)
+    assert out["path"] == str(folder)
+    assert sorted(c[2] for c in hub.calls if c[0] == "download") == ["MTP/mtp-Q8_0.gguf",
+                                                                       "Q4_K_M/m-00001-of-00002.gguf"]
+    assert (folder / "m-00001-of-00002.gguf").read_bytes() == G_NEW["Q4_K_M/m-00001-of-00002.gguf"]
+    assert (folder / "mtp-Q8_0.gguf").read_bytes() == G_NEW["MTP/mtp-Q8_0.gguf"]
+    assert (folder / "m-00002-of-00002.gguf").read_bytes() == G_OLD["Q4_K_M/m-00002-of-00002.gguf"]
+    blobs = {b.name for b in (cache / "models--owner--model-GGUF" / "blobs").iterdir()}
+    assert digest(G_OLD["Q4_K_M/m-00001-of-00002.gguf"]) not in blobs
+    assert digest(G_OLD["MTP/mtp-Q8_0.gguf"]) in blobs
+    assert (other / "mtp-Q8_0.gguf").read_bytes() == G_OLD["MTP/mtp-Q8_0.gguf"]
+    assert not (gsnap / "Q4_K_M/m-00001-of-00002.gguf").is_symlink()
+    assert (gsnap / "Q8_0/m-Q8_0.gguf").is_file()
+    assert [Path(b).name for b in out["removed"]] == [digest(G_OLD["Q4_K_M/m-00001-of-00002.gguf"])]
+    assert updates.check(folder)["state"] == "current"
+
+
+def test_an_old_revision_that_a_listed_folder_links_to_stays(cache, tmp_path, monkeypatch):
+    """A snapshot update whose old revision has a blob that a GGUF folder links to (the base model's configuration
+    of the GGUF folder) keeps the old revision, and says why."""
+    new_config = json.dumps({"architectures": ["Y"]}).encode()
+    snap = put(cache, REPO, OLD, OLD_FILES)
+    gguf_folder(tmp_path, cache, "model-Q4_K_M", {"config.json": snap / "config.json"})
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: {**OLD_FILES, "config.json": new_config}}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    out = updates.fetch(snap, updates.check(snap), link_dirs=[str(tmp_path / "home" / "models")], cache=cache)
+    assert "links to files of the old revision" in out["kept"] and snap.is_dir() and out["removed"] == []
+    assert (Path(out["path"]) / "config.json").read_bytes() == new_config
+
+
+def test_a_folder_without_a_known_source_is_refused(tmp_path, cache):
+    """A folder that the user added (no cache snapshot, no GGUF_SOURCE) has no known repository."""
+    folder = tmp_path / "mine"
+    folder.mkdir()
+    (folder / "config.json").write_bytes(CONFIG)
+    assert updates.source_repo(folder) is None
+    with pytest.raises(updates.NoSource):
+        updates.check(folder)
+
+
+def test_the_panel_checks_and_updates_a_model_and_its_saved_settings_follow(cache, tmp_path, monkeypatch):
+    """The panel API: /api/models gives each model's source repository; check-updates gives the check; update
+    fetches the changed file in a download, and the saved start settings and the last good settings that used the old
+    snapshot folder use the new one. The update is refused while the engine that runs uses the model."""
+    from fastapi.testclient import TestClient
+    from test_panel_families import fake_inventory
+
+    from seventy.panel import app as panel
+    from seventy.panel import hardware
+    from seventy.panel.supervisor import Settings
+
+    snap = put(cache, REPO, OLD, OLD_FILES)
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: NEW_FILES}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    home = tmp_path / "home"
+    app = panel.create_app("127.0.0.1", home)
+    with TestClient(app, base_url=LOCAL) as c:
+        listed = c.get("/api/models").json()
+        assert [(m["path"], m["source"]) for m in listed] == [(str(snap), REPO)]
+        assert hub.calls == []
+        c.post("/api/prefs", json={"last_settings": {"model": str(snap), "draft_model": "mtp"}})
+        app.state.supervisor._save_good(Settings(model=str(snap), gpus=[0]))
+        sup = app.state.supervisor
+        sup.settings, sup.status.state = Settings(model=str(snap), gpus=[0]), "ready"
+        check = c.post("/api/models/check-updates", json={"path": str(snap)}).json()
+        assert check["state"] == "update" and check["files"] == 2 and "engine" in check["blocked"]
+        assert c.post("/api/models/update", json={"path": str(snap)}).status_code == 409
+        sup.settings, sup.status.state = None, "cold"
+        r = c.post("/api/models/update", json={"path": str(snap)}).json()
+        assert r["state"] == "started" and r["download"]["update"]["path"] == str(snap)
+        for _ in range(100):
+            d = next(x for x in c.get("/api/downloads").json() if x["id"] == r["download"]["id"])
+            if d["state"] in ("done", "failed"):
+                break
+            time.sleep(0.05)
+        new = str(cache / "models--owner--model" / "snapshots" / NEW)
+        assert d["state"] == "done" and d["path"] == new and d["update"]["fetched"] == 2, d
+        assert c.get("/api/prefs").json()["last_settings"] == {"model": new, "draft_model": "mtp"}
+        assert sup.last_good().model == new
+        assert [m["path"] for m in c.get("/api/models").json()] == [new]
+        assert c.post("/api/models/check-updates", json={"path": new}).json()["state"] == "current"
+        assert c.post("/api/models/check-updates", json={"path": str(tmp_path)}).status_code == 404

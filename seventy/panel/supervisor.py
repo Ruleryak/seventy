@@ -243,6 +243,18 @@ class Supervisor:
             self.key_file.unlink(missing_ok=True)
         self.last_good_file.write_text(json.dumps({**asdict(settings), "api_key": None}))
 
+    def move_model(self, old: str, new: str) -> None:
+        """Make the last good settings use the folder new where they use the model or drafter folder old (an update
+        that moved the model to a new snapshot folder)."""
+        good = self.last_good()
+        if good is None:
+            return
+        same = lambda x: bool(x) and x != "mtp" and os.path.realpath(x) == os.path.realpath(old)
+        if same(good.model) or same(good.draft_model):
+            good.model = new if same(good.model) else good.model
+            good.draft_model = new if same(good.draft_model) else good.draft_model
+            self._save_good(good)
+
     def log_path(self) -> Path | None:
         return self.home / "runs" / self.status.run / "engine.log" if self.status.run else None
 
