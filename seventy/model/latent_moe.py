@@ -753,31 +753,34 @@ class LatentMoE(moe.MoE):
                   pair_weight: torch.Tensor | None = None) -> None:
         """One projection of the plan's pairs (slots of up to per pairs) into out, for experts that the exact GGUF
         kernel does not take: FP16 values of float experts on kernels.moe_gemm, other GGUF blocks on
-        kernels.gguf_moe."""
+        kernels.gguf_moe; both read offloaded experts through the projection's pointer table (gguf_ptrs)."""
         w, kind, k = self.gguf[proj]
         if w.dtype == torch.float16:
             kernels.moe_gemm(x, row_div, w, None, None, plan, out.shape[0], pair_weight=pair_weight, out=out, rows=per,
                              ptrs=self.gguf_ptrs.get(proj))
         else:
-            kernels.gguf_moe(x, row_div, w, kind, k, plan, out, pair_weight=pair_weight)
+            kernels.gguf_moe(x, row_div, w, kind, k, plan, out, pair_weight=pair_weight, ptrs=self.gguf_ptrs.get(proj))
 
     def _expert_fp16(self, proj: str, e: int, arrays: list | None = None) -> torch.Tensor:
         """FP16 weight [rows, values per row] of local expert e of a projection that the exact GGUF kernel does not
-        take: the FP16 values of float experts, else its blocks dequantized (kernels.gguf_dequant). Offloaded float
-        experts (moe.MoE._offload_gguf): the bank row, or for an expert in host memory its copy in arrays (the four
-        arrays of the layer's PrefillStage bank: w1, a placeholder, w2, a placeholder) when given, else in host
-        memory."""
+        take: the FP16 values of float experts, else its blocks dequantized (kernels.gguf_dequant). Offloaded experts
+        (moe.MoE._offload_gguf; in a layer with a float projection the other projection's blocks move too): the bank
+        row, or for an expert in host memory its copy in arrays (the four arrays of the layer's PrefillStage bank: w1,
+        a placeholder, w2, a placeholder) when given, else in host memory; blocks are then dequantized as above."""
         w, kind, k = self.gguf[proj]
         if proj in self.gguf_ptrs:
             stack = self.gate_up if proj == "w1" else self.down
             if e in stack.bank_index:
-                return w[stack.bank_index[e]]
-            i = stack.host_index[e]
-            if arrays is not None:
-                per = w[0].numel() * w.element_size()
-                a = arrays[0 if proj == "w1" else 2]
-                return a[i * per : (i + 1) * per].view(w.dtype).view(w.shape[1:])
-            return stack.host[0][i].view(w.dtype).view(w.shape[1:]).to(w.device)
+                raw = w[stack.bank_index[e]]
+            else:
+                i = stack.host_index[e]
+                if arrays is not None:
+                    per = math.prod(w.shape[1:]) * w.element_size()
+                    a = arrays[0 if proj == "w1" else 2]
+                    raw = a[i * per : (i + 1) * per].view(w.dtype).view(w.shape[1:])
+                else:
+                    raw = stack.host[0][i].view(w.dtype).view(w.shape[1:]).to(w.device)
+            return raw if w.dtype == torch.float16 else kernels.gguf_dequant(raw, kind, k)
         return w[e] if w.dtype == torch.float16 else kernels.gguf_dequant(w[e], kind, k)
 
     def _gguf_pairs_dequantized(self, lat: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:

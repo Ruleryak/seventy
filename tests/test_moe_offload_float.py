@@ -191,3 +191,40 @@ def test_a_profile_run_without_offload_counts_the_16_bit_experts_of_inkling(devi
     assert m.cache is not None and m.cache.pool == 0
     assert m.cache.uses.tolist() == [0] * 8 and m.cache.slot_of.tolist() == [-2] * 8
     assert m.gate_up.weight is weights[0] and m.down.weight is weights[1]
+
+
+def test_offloaded_block_experts_of_a_nano_float_layer_are_read_through_the_tables(monkeypatch):
+    """A Nano layer with one float projection (w1 F16) and one block projection (w2 Q8_0) offloads both
+    (LatentMoE._offload_gguf in a gguf_float layer): its block experts are then a bank of the resident experts plus
+    host copies. Prompt steps dequantize each expert from the bank row or the host copy (_expert_fp16), and decode
+    steps read the blocks through the projection's pointer table (_gguf_moe), not by local expert id in the bank.
+    CPU: the GPU kernels are replaced by the CPU dequantization and a recorder."""
+    from seventy import gguf
+    from seventy.model import latent_moe as lm
+    from seventy.ops import kernels
+
+    from test_gguf import random_blocks
+
+    experts, rows, k = 4, 8, 64
+    raw = torch.from_numpy(random_blocks("Q8_0", experts * rows * k // 32, 5).reshape(experts, rows, -1))
+    fp16 = torch.randn(experts, rows, k).half()
+    resident, hosted = [0, 2], [1, 3]
+    bank_index, host_index = {e: i for i, e in enumerate(resident)}, {e: i for i, e in enumerate(hosted)}
+    m = lm.LatentMoE.__new__(lm.LatentMoE)
+    m.gguf = {"w1": (fp16[resident].clone(), "F16", k), "w2": (raw[resident].clone(), "Q8_0", k)}
+    m.gate_up = SimpleNamespace(bank_index=bank_index, host_index=host_index,
+                                host=(fp16[hosted].view(torch.uint8).clone(), None))
+    m.down = SimpleNamespace(bank_index=bank_index, host_index=host_index, host=(raw[hosted].clone(), None))
+    m.gguf_ptrs = {"w1": torch.arange(experts), "w2": torch.arange(experts) + 100}
+
+    def dequant(blocks, kind, values):
+        return torch.from_numpy(gguf.dequantize(blocks.numpy(), kind).reshape(blocks.shape[0], values)).half()
+
+    monkeypatch.setattr(kernels, "gguf_dequant", dequant)
+    for e in range(experts):
+        assert torch.equal(m._expert_fp16("w1", e), fp16[e]), e
+        assert torch.equal(m._expert_fp16("w2", e), dequant(raw[e], "Q8_0", k)), e
+    calls = []
+    monkeypatch.setattr(kernels, "gguf_moe", lambda *args, **kwargs: calls.append(kwargs.get("ptrs")))
+    m._gguf_moe("w2", torch.zeros(2, rows).half(), 1, None, 2, torch.zeros(2, k))
+    assert len(calls) == 1 and calls[0] is m.gguf_ptrs["w2"]
