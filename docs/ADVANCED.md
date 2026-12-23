@@ -404,6 +404,8 @@ with a `data:` URL (base64) or an `http(s):` URL. The engine fetches `http(s):` 
   Inkling 2 Mini gives an image at most N / 1,600 tokens.
 - `--max-images-per-request` (default 20) sets the maximum number of images in one request.
 - Transparent pixels become white. Inkling 2 Mini puts them on a grey checkerboard, as its reference processor does.
+- The engine turns each image upright by its EXIF orientation tag. Mistral's processor for Mistral 5 Nano
+  (`mistral_common`) does not.
 - Each image adds time before the first token, compared with a text prompt of the same length. Mistral 5 Nano on
   3 GPUs: about 0.15 s for a 640 x 488 photo and 1.1 s for 1540 x 1540 pixels. Inkling 2 Mini on one GPU: about
   0.1 s for 640 x 640 pixels, 1.4 s for 2560 x 2560 pixels and 6.4 s for 4096 x 4096 pixels.

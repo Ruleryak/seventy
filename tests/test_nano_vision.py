@@ -71,6 +71,23 @@ def test_resize_matches_mistral_common(h, w):
     assert np.abs(normalized.transpose(2, 0, 1) - want).max() < 1e-5
 
 
+def test_images_turn_upright_by_their_exif_orientation():
+    """The server turns an image upright by its EXIF orientation tag before the resize (multimodal.decode_image, for
+    every model); Mistral's reference processor (mistral_common) does not (docs/ADVANCED.md, Images)."""
+    import io
+
+    from PIL import Image
+
+    rgb = synthetic_image(20, 40)
+    plain, tagged = io.BytesIO(), io.BytesIO()
+    Image.fromarray(rgb).save(plain, "PNG")
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    Image.fromarray(rgb).save(tagged, "PNG", exif=exif.tobytes())
+    assert np.array_equal(mm.decode_image(plain.getvalue()), rgb)
+    assert np.array_equal(mm.decode_image(tagged.getvalue()), np.rot90(rgb, -1))
+
+
 def test_spans_follow_the_chat_encoding():
     path = checkpoint_path()
     if path is None:
