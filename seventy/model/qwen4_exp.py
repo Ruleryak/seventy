@@ -683,7 +683,7 @@ class ExpAttention:
         else:
             iq16 = index()
         top = e.indexer_budget // e.indexer_compress
-        ld = cache.num_blocks * cache.block_size // e.indexer_compress
+        ld = select_blocks(cache, step, e.indexer_compress)
         parts = []
         if t > PREFILL_ROWS and step.query_start and len(step.query_start) == len(step.context_lens) + 1:
             for b in range(len(step.context_lens)):
@@ -786,6 +786,16 @@ PREFILL_ROWS = 64
 INDEXER_SIDE = os.environ.get("SEVENTY_INDEXER_SIDE", "1") == "1"
 """Steps of up to PREFILL_ROWS rows run each attention layer's indexer (its queries and pooled keys) on a side stream
 of the device, beside the QKV product (SEVENTY_INDEXER_SIDE)."""
+
+
+def select_blocks(cache: ModelCache, step: StepInput, compress: int) -> int:
+    """The row length (pooled key blocks) of the score matrix of kernels.qsa_select: the most blocks that a row of the
+    step can see, which is the width of the step's block tables (in a CUDA graph, the captured width for the longest
+    context) times the tokens per cache block, never more than the whole cache. A row scores only the blocks it
+    sees, so a longer row only takes memory (FP32 per row and block) and thread blocks that end at once: with a cache
+    of millions of tokens, the whole cache as the row length took hundreds of MiB per step and tens of thousands of
+    empty thread blocks per row."""
+    return max(1, min(cache.num_blocks, step.block_tables.shape[1]) * cache.block_size // compress)
 
 
 def _read_cache(c: torch.Tensor, scale: torch.Tensor | None, flat: torch.Tensor) -> torch.Tensor:
