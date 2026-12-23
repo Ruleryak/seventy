@@ -282,10 +282,14 @@ def cmd_panel(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .panel.app import run
+    from .panel.planner import engine_gpu_memory
 
-    if args.gpu_memory is not None and args.gpu_memory <= 0:
-        print("seventy: --gpu-memory is a memory size in GiB above 0", file=sys.stderr)
-        return 1
+    if args.gpu_memory is not None:
+        try:
+            engine_gpu_memory(int(args.gpu_memory * 2**30))
+        except ValueError as e:
+            print(f"seventy: {e}", file=sys.stderr)
+            return 1
     run(args.host, args.port, Path(args.home) if args.home else None, args.require_token, args.gpu_memory)
     return 0
 

@@ -58,6 +58,17 @@ def gpu_memory(inv: Inventory, ids: list[int]) -> int:
     return min(known[i].memory_total for i in ids)
 
 
+def engine_gpu_memory(memory_cap: int) -> float:
+    """The engine's --gpu-memory (GiB, 4 decimals, as the supervisor writes it) for a panel GPU memory size of
+    memory_cap bytes (seventy panel --gpu-memory: the size that NVML reports): the size less CUDA_HIDDEN. ValueError
+    when nothing is left, since every engine start would refuse that value."""
+    value = round((memory_cap - CUDA_HIDDEN) / 2**30, 4)
+    if value <= 0:
+        raise ValueError(f"--gpu-memory is a GPU memory size in GiB above {CUDA_HIDDEN / 2**30:.4f} (the memory that "
+                         f"CUDA does not show)")
+    return value
+
+
 def gpu_held(inv: Inventory, ids: list[int]) -> int:
     """The most memory that one GPU in ids holds for other programs and the driver (hardware.held_memory): the engine
     measures the KV cache budget from the free memory after loading, so this memory is not in it."""

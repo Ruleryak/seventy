@@ -218,9 +218,11 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                gpu_memory: float | None = None) -> FastAPI:
     """The panel. gpu_memory (seventy panel --gpu-memory): every GPU counts as a GPU of at most this many GiB (the
     size that NVML reports): the plans, the Models page and every engine start, which gets the size less the memory
-    that CUDA does not show (planner.CUDA_HIDDEN) as its --gpu-memory."""
+    that CUDA does not show (planner.CUDA_HIDDEN) as its --gpu-memory. ValueError when that leaves no memory
+    (planner.engine_gpu_memory)."""
     home = Path(home or default_home())
-    memory_cap = int(gpu_memory * 2**30) if gpu_memory else None
+    memory_cap = int(gpu_memory * 2**30) if gpu_memory is not None else None
+    engine_memory = planner.engine_gpu_memory(memory_cap) if memory_cap is not None else None
     home.mkdir(parents=True, exist_ok=True)
     home.chmod(0o700)
     token, need_token = "", require_token
@@ -320,7 +322,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     def capped(s: Settings) -> Settings:
         """s with the engine's --gpu-memory of the panel's GPU memory size (none without one): the size less the
         memory that CUDA does not show, so that the engine has the memory of the plan."""
-        s.gpu_memory = round((memory_cap - planner.CUDA_HIDDEN) / 2**30, 4) if memory_cap else None
+        s.gpu_memory = engine_memory
         return s
 
     def settings_from(body: dict) -> Settings:

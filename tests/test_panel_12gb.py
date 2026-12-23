@@ -214,3 +214,22 @@ def test_catalog_rows_go_on_after_a_share_that_does_not_fit_in_host_memory():
     row = models.catalog_rows(by_key["nano"], 24 * GIB, 3, 16 * GIB)[2]
     assert row["state"] == "tight" and row["offload"] == 0.0 and row["drafter"] is None and row["drafter_left_out"]
     assert row["note"] == planner.NO_DRAFTER_NOTE and row["host_parts"]["experts"] == 0
+
+
+def test_the_panel_refuses_a_gpu_memory_size_that_leaves_the_engine_nothing(monkeypatch, tmp_path, capsys):
+    """seventy panel --gpu-memory: each engine start gets the size less planner.CUDA_HIDDEN as its --gpu-memory, which
+    the engine takes only above 0. A size of CUDA_HIDDEN or less (0.25 GiB gave -0.0312 to every start) is refused
+    when the panel starts, with the reason, and the panel does not run; 12 GiB gives the engine 11.7188."""
+    from seventy import __main__ as cli
+    from seventy.panel import app as panel
+
+    runs = []
+    monkeypatch.setattr(panel, "run", lambda *a, **k: runs.append(a))
+    for size in ("0.25", "0.28125", "0", "-1"):
+        assert cli.main(["panel", "--home", str(tmp_path), "--gpu-memory", size]) == 1, size
+        assert "--gpu-memory is a GPU memory size in GiB above 0.2812" in capsys.readouterr().err, size
+    assert runs == []
+    assert cli.main(["panel", "--home", str(tmp_path), "--gpu-memory", "12"]) == 0 and len(runs) == 1
+    assert planner.engine_gpu_memory(TWELVE) == 11.7188
+    with pytest.raises(ValueError):
+        panel.create_app("127.0.0.1", tmp_path / "home", gpu_memory=0.25)
