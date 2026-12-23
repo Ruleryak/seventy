@@ -2127,16 +2127,14 @@ def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tens
 
 
 def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
-            eps: float, work: tuple[torch.Tensor, torch.Tensor] | None = None,
-            injection: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            eps: float, work: tuple[torch.Tensor, torch.Tensor] | None = None
             ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """The norm, the first product and the act step of a hyper-connection in one launch (seventy_hc_down): of the
     streams h FP32 [rows, hc * hidden] (1 to HC_ROWS rows) with the norm weight FP32 [hc * hidden] (already 1 + w) and
     the first c_used rows of first (FP16 [>= c_used, hc * hidden], row-major), (s = silu(d / hc) FP32 [rows, rank],
     2 sigmoid(d / hc) FP32 [rows, hc] or None, the stream scales rs FP32 [rows, hc]). work (hc_split_work, up to 8
     rows): the weight rows in slices over more blocks (seventy_hc_down_split), the same values up to the order of
-    the FP32 sums. injection (y FP16 [rows, hidden], w FP32 [rows, hc], out FP32 like h; with work only): the
-    streams are h + y w per stream (hc_inject's sums), written to out, which the caller then uses as the streams."""
+    the FP32 sums."""
     _expect(h, "h", torch.float32)
     _expect(first, "first", torch.float16)
     h = h.contiguous()
@@ -2144,19 +2142,12 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
     rs = torch.empty(rows, hc, dtype=torch.float32, device=h.device)
     s = torch.empty(rows, rank, dtype=torch.float32, device=h.device)
     w = torch.empty(rows, hc, dtype=torch.float32, device=h.device) if c_used > rank else None
-    if injection is not None and work is None:
-        raise ValueError("hc_down: an injection needs the sliced kernel (work)")
-    y, wi, hout = injection if injection is not None else (None, None, None)
-    if y is not None:
-        _expect(y, "y", torch.float16)
-        y, wi = y.contiguous(), wi.contiguous()
     if work is not None:
         ws, counters = work
         check("hc_down_split", lib().seventy_hc_down_split(
             rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None, h.data_ptr(), norm.data_ptr(),
             first.data_ptr(), rows, k, k // hc, c_used, rank, hc, eps, ws.data_ptr(), ws.numel() * 4,
-            counters.data_ptr(), y.data_ptr() if y is not None else None, wi.data_ptr() if wi is not None else None,
-            hout.data_ptr() if hout is not None else None, _stream(h)))
+            counters.data_ptr(), _stream(h)))
         return s, w, rs
     check("hc_down", lib().seventy_hc_down(rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None,
                                            h.data_ptr(), norm.data_ptr(), first.data_ptr(), rows, k, k // hc, c_used,
@@ -2165,11 +2156,10 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
 
 
 def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torch.Tensor, rs: torch.Tensor,
-                  hc: int, lanes: bool = False) -> torch.Tensor:
+                  hc: int) -> torch.Tensor:
     """The second product and the combine step of a hyper-connection in one launch (seventy_hc_up_combine): the mean
     over streams of sigmoid(up s) times the normalized streams (h rs norm, FP32), FP16 [rows, hidden], for s FP32
-    [rows, rank], up FP16 [hc * hidden, rank] (row-major; with lanes, each row in the lane order of hc_up_lanes) and
-    rs from hc_down."""
+    [rows, rank], up FP16 [hc * hidden, rank] (row-major) and rs from hc_down."""
     _expect(s, "s", torch.float32)
     _expect(up, "up", torch.float16)
     rows, rank = s.shape
@@ -2177,28 +2167,8 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
     x = torch.empty(rows, hidden, dtype=torch.float16, device=s.device)
     check("hc_up_combine", lib().seventy_hc_up_combine(x.data_ptr(), s.contiguous().data_ptr(), up.data_ptr(),
                                                        h.contiguous().data_ptr(), norm.data_ptr(), rs.data_ptr(), rows,
-                                                       rank, hc, hidden, int(lanes), _stream(s)))
+                                                       rank, hc, hidden, _stream(s)))
     return x
-
-
-HC_LANE_RANKS = (256, 320)
-"""Ranks whose up weight hc_up_combine reads in lane order (hc_up_lanes)."""
-
-
-def hc_up_lanes(up: torch.Tensor) -> torch.Tensor:
-    """The rows of up [rows, rank] (rank 256 or 320) in the lane order of seventy_hc_up_combine: lane l's pairs of
-    ranks 2 l + 64 i, 2 l + 64 i + 1 for i < 4 at 8 l .. 8 l + 7, then (rank 320) ranks 256 + 2 l, + 1 at 256 + 2 l."""
-    rows, rank = up.shape
-    head = up[:, :256].reshape(rows, 4, 32, 2).transpose(1, 2).reshape(rows, 256)
-    return torch.cat((head, up[:, 256:]), dim=1).contiguous()
-
-
-def hc_up_order(rank: int) -> torch.Tensor:
-    """For hc_up_lanes' layout: the lane-order column of each rank (up = lanes[:, hc_up_order(rank)])."""
-    r = torch.arange(rank)
-    i, rem = r // 64, r % 64
-    lane, e = rem // 2, rem % 2
-    return torch.where(r < 256, lane * 8 + i * 2 + e, r)
 
 
 def hc_inject(h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, hc: int) -> torch.Tensor:
