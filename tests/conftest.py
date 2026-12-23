@@ -158,28 +158,6 @@ def _find_model() -> Path | None:
         return None
 
 
-MOE_REPO = "empero-ai/Qwen3.8-35B-A3B-Distill"
-
-
-@pytest.fixture(scope="session")
-def moe_model_path() -> Path:
-    """A checkpoint of the qwen3_5_moe architecture: SEVENTY_TEST_MOE_MODEL, else MOE_REPO in the Hugging Face cache."""
-    override = os.environ.get("SEVENTY_TEST_MOE_MODEL")
-    path = None
-    if override:
-        path = Path(override)
-    else:
-        try:
-            from huggingface_hub import snapshot_download
-
-            path = Path(snapshot_download(MOE_REPO, local_files_only=True))
-        except LocalEntryNotFoundError:
-            path = None
-    if path is None or not (path / "config.json").is_file():
-        pytest.skip(f"MoE checkpoint not found (set SEVENTY_TEST_MOE_MODEL or download {MOE_REPO})")
-    return path
-
-
 FLASH_NEXT_REPO = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
 
 
@@ -237,25 +215,6 @@ def loop_adapter_path() -> Path:
     return _cached_loop_adapter("SEVENTY_TEST_LOOP_ADAPTER", LOOP_ADAPTER_REPO)
 
 
-MOE_LOOP_REPO = "SV212/Qwen3.6-35B-A3B-Looped"
-MOE_LOOP_MODEL_REPO = "nvidia/Qwen3.6-35B-A3B-NVFP4"
-
-
-@pytest.fixture(scope="session")
-def moe_loop_model_path() -> Path:
-    """The model of the 35B-A3B's loop adapter (Qwen3.6-35B-A3B): SEVENTY_TEST_MOE_LOOP_MODEL, else
-    MOE_LOOP_MODEL_REPO in the Hugging Face cache (complete)."""
-    path = os.environ.get("SEVENTY_TEST_MOE_LOOP_MODEL")
-    if path:
-        return Path(path)
-    try:
-        from huggingface_hub import snapshot_download
-
-        return Path(snapshot_download(MOE_LOOP_MODEL_REPO, local_files_only=True))
-    except LocalEntryNotFoundError:
-        pytest.skip(f"Qwen3.6-35B-A3B not found (set SEVENTY_TEST_MOE_LOOP_MODEL or download {MOE_LOOP_MODEL_REPO})")
-
-
 QWEN4_REPOS = ("Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B")
 
 
@@ -275,10 +234,27 @@ def qwen4_path() -> Path:
     pytest.skip(f"no Qwen4 checkpoint (set SEVENTY_TEST_QWEN4_MODEL or download {QWEN4_REPOS[0]})")
 
 
+QWEN4_BF16_REPO = "Qwen/Qwen4-35B-A3B"
+
+
 @pytest.fixture(scope="session")
-def moe_loop_path() -> Path:
-    """The 35B-A3B's PEFT loop adapter file (SEVENTY_TEST_MOE_LOOP or MOE_LOOP_REPO)."""
-    return _cached_loop_adapter("SEVENTY_TEST_MOE_LOOP", MOE_LOOP_REPO)
+def qwen4_bf16_path() -> Path:
+    """The BF16 checkpoint of Qwen4-35B-A3B (a mixture of experts with 16-bit experts): SEVENTY_TEST_QWEN4_BF16, else
+    QWEN4_BF16_REPO in the Hugging Face cache."""
+    override = os.environ.get("SEVENTY_TEST_QWEN4_BF16")
+    path = None
+    if override:
+        path = Path(override)
+    else:
+        try:
+            from huggingface_hub import snapshot_download
+
+            path = Path(snapshot_download(QWEN4_BF16_REPO, local_files_only=True))
+        except LocalEntryNotFoundError:
+            path = None
+    if path is None or not (path / "config.json").is_file():
+        pytest.skip(f"Qwen4 BF16 checkpoint not found (set SEVENTY_TEST_QWEN4_BF16 or download {QWEN4_BF16_REPO})")
+    return path
 
 
 @pytest.fixture(scope="session")

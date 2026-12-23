@@ -70,7 +70,7 @@ def test_every_catalog_entry_has_a_tab_a_model_and_a_label():
 
 def test_every_recommended_build_has_shipped_facts():
     """Every recommended build has GPU columns before a download (the facts of catalog_facts.json, made by
-    make_catalog_facts.py; MiniCPM5-2B, Qwen3.6-35B-A3B and Flash-Next had none and showed "not known before a
+    make_catalog_facts.py; MiniCPM5-2B and Flash-Next had none and showed "not known before a
     check"). On four 32 GB GPUs each GGUF build of Inkling 2 Mini and MiniCPM5 fits one GPU (tight: less than the
     full context), Flash-Next NVFP4 needs 3, or 1 or 2 with a share of its experts in host memory (its routed_size
     from the local copy), and its Coder GGUF fits one GPU."""
@@ -390,7 +390,7 @@ def test_catalog_rows_count_the_default_drafter():
     names = {r["key"]: models.catalog_rows(r, V100_CUDA, 4)[3]["drafter"] for r in models.RECOMMENDED}
     assert names["inkling-2-mini"] == names["inkling-2-mini-q4km"] == "incoai/Inkling-2-Mini-DFlash2"
     assert names["qwen4-35b-a3b-nvfp4"] == "RadixArk/Qwen4-35B-A3B-Dflash2" and names["qwen4-35b-a3b"] == "MTP"
-    assert names["27b"] == "incoai/Qwen3.8-27B-DFlash2" and names["35b-a3b-q4"] == "incoai/Qwen3.6-35B-A3B-DFlash2"
+    assert names["27b"] == "incoai/Qwen3.8-27B-DFlash2"
     assert names["flash-next"] == names["flash-next-coder"] == names["nano"] == "MTP"
     assert names["minicpm5-15b-q8"] == "openbmb/MiniCPM5-15B-A2.5B-DSpark" and names["minicpm5-1b-q8"] is None
     entry = next(r for r in models.RECOMMENDED if r["key"] == "inkling-2-mini-q4")
@@ -625,7 +625,7 @@ def test_a_hub_check_counts_the_drafter_that_start_picks(monkeypatch, tmp_path):
     rows = models.catalog_rows(entry, V100_CUDA, 4)
     assert [r["tokens"] for r in known.details["rows"]] == [r["tokens"] for r in rows]
     assert known.details["drafter"] == "openbmb/MiniCPM5-15B-A2.5B-DSpark"
-    qwen = config("35b-a3b-q4")
+    qwen = config("qwen4-35b-a3b")
     cfg = models.parse_config(qwen)
     size = 2 * (17 << 30)
     plain = models.fit_tokens(cfg, size, V100_CUDA, 4)
@@ -638,7 +638,7 @@ def test_a_hub_check_counts_the_drafter_that_start_picks(monkeypatch, tmp_path):
     assert with_mtp["rows"][1]["tokens"] == models.fit_tokens(cfg, size, V100_CUDA, 4, mtp_layer=True)[2]
     draft = tmp_path / "dflash2"
     draft.mkdir()
-    (draft / "config.json").write_text(json.dumps(facts["configs"]["incoai/Qwen3.6-35B-A3B-DFlash2"]))
+    (draft / "config.json").write_text(json.dumps(facts["configs"]["RadixArk/Qwen4-35B-A3B-Dflash2"]))
     found = [models.ModelInfo(str(draft), "dflash2", "drafter", True, 1, [], {"method": "DFlash2", "drafts": 15})]
     names = {k: v for k, v in names.items() if not k.startswith("mtp.")}
     hub_repo(monkeypatch, qwen, names, 2, 17 << 30)
@@ -839,7 +839,7 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
         nano = by_key["nano"]
         assert nano["rows"][0]["state"] == "ram" and nano["rows"][0]["offload"] > 0.5
         assert nano["rows"][3]["state"] == "yes"
-        assert by_key["35b-a3b"]["rows"][0]["source"] == "catalog"
+        assert by_key["qwen4-35b-a3b-nvfp4"]["rows"][0]["source"] == "catalog"
         path = next(m["path"] for m in c.get("/api/models").json() if m["name"] == MINICPM5)
         plans = c.post("/api/models/plans", json={"paths": [path, "/elsewhere"]}).json()
         assert plans[path]["draft_model"].endswith("abc") and "DSpark" in plans[path]["draft_model"]
@@ -1273,12 +1273,12 @@ def test_a_gguf_check_names_the_errors_of_its_base_model_search(monkeypatch):
 def test_every_build_has_the_facts_of_its_rows_and_the_head_rule_of_the_engine():
     """Every recommended build has gpu_size (the 27B: its local copy's files less the MTP layer, before its file
     size), every build whose routed experts can stay in host memory has routed_size and, when its family keeps
-    prefill banks, bank_arrays (Qwen3.6-35B-A3B NVFP4, Flash-Next, Qwen4 and Inkling 2 Mini: counted from local copies;
-    their rows offered no share of experts in host memory before), every Mistral 5 Nano build has whole_size (the
-    tensors that each GPU keeps whole: NemoChonkFamily.whole_bytes; unsloth's UD-Q3_K_XL and UD-IQ2_XXS had none, so
-    their rows on 3 and 4 GPUs counted 0.1 GB less than the engine keeps), and a build counted from a local copy has
-    head_fp16, the engine's rule (memory.head_in_fp16): nvidia's Qwen3.6-35B-A3B NVFP4 keeps an NVFP4 head, so its
-    DFlash2 drafter has no FP8 copy of it."""
+    prefill banks, bank_arrays (Flash-Next, Qwen4 and Inkling 2 Mini: counted from local copies; their rows offered no
+    share of experts in host memory before), every Mistral 5 Nano build has whole_size (the tensors that each GPU
+    keeps whole: NemoChonkFamily.whole_bytes; unsloth's UD-Q3_K_XL and UD-IQ2_XXS had none, so their rows on 3 and 4
+    GPUs counted 0.1 GB less than the engine keeps), and a build counted from a local copy has head_fp16, the engine's
+    rule (memory.head_in_fp16): RadixArk's Qwen4 NVFP4 keeps an FP16 head, so its DFlash2 drafter counts an FP8 copy
+    of it; unsloth's Qwen4 GGUF keeps a quantized head, so the same drafter with it (README's GGUF row) has none."""
     from seventy.memory import drafter_gpu_bytes
 
     facts = models.catalog_facts()
@@ -1286,14 +1286,16 @@ def test_every_build_has_the_facts_of_its_rows_and_the_head_rule_of_the_engine()
         own = facts["entries"][r["key"]]
         cfg = models.parse_config(facts["configs"][own["config"]])
         assert own.get("gpu_size"), r["key"]
-        if r["key"] in ("35b-a3b", "flash-next", "qwen4-35b-a3b", "qwen4-35b-a3b-nvfp4") or r["tab"] == "inkling":
+        if r["key"] in ("flash-next", "qwen4-35b-a3b", "qwen4-35b-a3b-nvfp4") or r["tab"] == "inkling":
             assert own.get("routed_size") and own.get("bank_arrays"), r["key"]
         if r["tab"] == "nano":
             assert own.get("whole_size"), r["key"]
-    assert facts["entries"]["35b-a3b"]["head_fp16"] is False
-    entry = next(r for r in models.RECOMMENDED if r["key"] == "35b-a3b")
-    cfg = models.parse_config(facts["configs"][facts["entries"]["35b-a3b"]["config"]])
+    raw = facts["configs"][facts["entries"]["dflash2-qwen4-35b-a3b"]["config"]]
+    assert facts["entries"]["qwen4-35b-a3b-nvfp4"]["head_fp16"] is True
+    entry = next(r for r in models.RECOMMENDED if r["key"] == "qwen4-35b-a3b-nvfp4")
+    cfg = models.parse_config(facts["configs"][facts["entries"]["qwen4-35b-a3b-nvfp4"]["config"]])
     chosen = models.catalog_drafter(entry, cfg)
-    raw = facts["configs"][facts["entries"]["dflash2-35b-a3b"]["config"]]
-    assert chosen["method"] == "DFlash2" and chosen["per_gpu"][1] == drafter_gpu_bytes(raw, cfg, 1, False)
-    assert chosen["per_gpu"][1] < drafter_gpu_bytes(raw, cfg, 1, True)
+    assert chosen["method"] == "DFlash2" and chosen["per_gpu"][1] == drafter_gpu_bytes(raw, cfg, 1, True)
+    assert facts["entries"]["qwen4-35b-a3b"]["head_fp16"] is False
+    gguf = models.parse_config(facts["configs"][facts["entries"]["qwen4-35b-a3b"]["config"]])
+    assert drafter_gpu_bytes(raw, gguf, 1, False) < drafter_gpu_bytes(raw, gguf, 1, True)
