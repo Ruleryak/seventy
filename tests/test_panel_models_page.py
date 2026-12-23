@@ -568,7 +568,8 @@ def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, mo
 def test_the_recommended_and_installed_tabs_make_no_network_request(cache, tmp_path, monkeypatch):
     """Everything that the Models and Start pages ask for on their own (the catalog, the models, the plans, the
     inventory, the downloads, the settings, the Guided choices) works with every network request refused and no
-    Hugging Face client made; the page scripts ask the Hub only from what a user clicks (Check, Search, Download)."""
+    Hugging Face client made; the page scripts ask the Hub only from what a user clicks (Check, Search, Download,
+    Check for updates, Update)."""
     import re
     import socket
 
@@ -601,7 +602,9 @@ def test_the_recommended_and_installed_tabs_make_no_network_request(cache, tmp_p
     assert "fit-remote" not in js
     hub = re.findall(r'api\(`?"?(/api/(?:models/check-remote|hub/search))', js)
     assert len(hub) == 2
-    for fn in ("runCheck", "runSearch", "startDownload"):
+    updates = re.findall(r'api\("(/api/models/(?:check-updates|update))"', js)
+    assert sorted(updates) == ["/api/models/check-updates", "/api/models/update"]
+    for fn in ("runCheck", "runSearch", "startDownload", "checkUpdates", "runUpdate"):
         callers = re.findall(rf"[^\n]*\b{fn}\(", js)
         assert all("function" in line or "onclick" in line or "onkeydown" in line or "=>" in line for line in callers)
 

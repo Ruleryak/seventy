@@ -8,7 +8,7 @@ const MODELS = {
   tab: "recommended", family: null, instFamily: "all",
   catalog: null, list: null, inv: null, prefs: null, downloads: [], confirm: null, removePlans: {}, removeMode: "list",
   notice: null, removing: false,
-  plans: {}, errors: {}, checking: {},
+  plans: {}, errors: {}, checking: {}, updates: {},
   find: { view: null, check: null, checkRepo: "", folder: null, folderPath: "", search: null, query: "", busy: null, error: null },
 };
 
@@ -290,6 +290,74 @@ function installedRows() {
   }
   return rows;
 }
+/* ---------- updates of installed models ---------- */
+/* "Check for updates" of a model or drafter whose Hub repository the panel knows (m.source: a folder of the Hugging
+   Face cache or a GGUF build that the panel downloaded). Only a click asks the download source: for the newest
+   revision and the hashes of the files that the folder holds (the cache names its files by their hashes, so no
+   model file is read). An update fetches the changed files only. MODELS.updates[path]: { busy } while a request
+   runs, { result } of the last check, { error }. */
+function updateDownload(m) {
+  return MODELS.downloads.filter((d) => d.update && (d.update.path === m.path || d.path === m.path)).slice(-1)[0];
+}
+async function checkUpdates(path) {
+  MODELS.updates[path] = { busy: true };
+  renderModels();
+  try { MODELS.updates[path] = { result: await api("/api/models/check-updates", { body: { path } }) }; }
+  catch (e) { MODELS.updates[path] = { error: e.message }; }
+  renderModels();
+}
+async function runUpdate(path) {
+  MODELS.updates[path] = { ...MODELS.updates[path], busy: true };
+  renderModels();
+  try {
+    const r = await api("/api/models/update", { body: { path } });
+    MODELS.updates[path] = r.state === "current" ? { result: r.check } : {};
+  } catch (e) { MODELS.updates[path] = { error: e.message }; }
+  await loadModelsPage(false);
+}
+const shortRev = (r) => (r ? r.slice(0, 7) : "unknown");
+/* The tooltip of a check: per repository, the revisions and the files to fetch with their sizes. */
+function updateTitle(r) {
+  const lines = [];
+  for (const x of r.repos) {
+    const fetch = [...x.changed.map((f) => `${f.file} (${fmt.gb(f.bytes)}, changed)`), ...x.added.map((f) => `${f.file} (${fmt.gb(f.bytes)}, new)`)];
+    lines.push(`${x.repo}: Hub revision ${shortRev(x.hub)}, this machine ${x.local.map(shortRev).join(", ")}; ${x.same} file${x.same === 1 ? "" : "s"} the same`
+      + (fetch.length ? `; to fetch: ${fetch.join(", ")}` : "") + (x.gone.length ? `; no longer on the Hub (kept): ${x.gone.join(", ")}` : ""));
+  }
+  return lines.join(". ") + ".";
+}
+const UPDATE_IDLE = "Asks the download source for the newest revision of the model's repository and the hashes of its files, and compares them with the files on this machine. It reads no model file and downloads nothing.";
+const UPDATE_NONE = "The panel checks models in the Hugging Face cache and GGUF builds that it downloaded. It does not know the Hub repository of a folder that you added.";
+function updateControl(m) {
+  const base = { class: "btn small upd", type: "button" };
+  const check = () => checkUpdates(m.path);
+  if (!m.source) return el("button", { ...base, disabled: true, title: UPDATE_NONE }, "Check for updates");
+  const d = updateDownload(m);
+  const u = MODELS.updates[m.path] || {};
+  if (d && d.state === "queued" && d.after) return el("div", { class: "dl-progress upd" }, el("div", { class: "xsmall ink2", title: "One download of a repository runs at a time; this update waits for the other." }, "Update queued"));
+  if (d && ["queued", "running"].includes(d.state)) {
+    const share = d.total ? Math.min(1, d.done / d.total) : 0;
+    return el("div", { class: "dl-progress upd", title: `Fetching ${d.update.files} changed file${d.update.files === 1 ? "" : "s"} of ${d.repo}` },
+      el("div", { class: "xsmall ink2" }, d.total ? `Update: ${fmt.gb(d.done)} of ${fmt.gb(d.total)}` : "Update: starting…"),
+      el("div", { class: "meter-thin" }, el("div", { style: `width:${(share * 100).toFixed(1)}%` })));
+  }
+  if (u.busy) return el("button", { ...base, disabled: true }, "Checking…");
+  if (u.error) return el("button", { ...base, title: `The check failed: ${sentence(u.error)} Click to check again.`, onclick: check }, "Check again");
+  if (u.result && u.result.state === "update") {
+    const r = u.result;
+    const why = r.blocked ? ` The update cannot start now: ${r.blocked}.` : " Click to fetch these files.";
+    return el("button", { ...base, class: "btn small primary upd", disabled: r.blocked ? true : null, title: updateTitle(r) + why, onclick: () => runUpdate(m.path) },
+      `Update · ${fmt.gb(r.bytes)}`);
+  }
+  if (u.result) return el("button", { ...base, title: `Up to date. ${updateTitle(u.result)} Click to check again.`, onclick: check }, "Up to date");
+  if (d && d.state === "done") {
+    const kept = d.update.kept ? ` ${sentence(d.update.kept)}` : d.update.removed ? ` ${d.update.removed} old file${d.update.removed === 1 ? "" : "s"} left the cache.` : "";
+    return el("button", { ...base, title: `Updated: fetched ${d.update.fetched} file${d.update.fetched === 1 ? "" : "s"} (${fmt.gb(d.total)}).${kept} Click to check again.`, onclick: check }, "Updated");
+  }
+  if (d && d.state === "failed") return el("button", { ...base, title: `The update failed: ${sentence(d.error)} Click to check again.`, onclick: check }, "Update failed");
+  return el("button", { ...base, title: UPDATE_IDLE, onclick: check }, "Check for updates");
+}
+
 function removeButton(m) {
   return el("button", { class: "btn small danger", type: "button", "aria-expanded": String(MODELS.confirm === m.path), onclick: () => openRemove(m.path) }, "Remove");
 }
@@ -302,7 +370,8 @@ function installedRow(m, list) {
   if (m.kind === "drafter") {
     rows.push(itemRow({ sub: true, name: `${d.method || "DFlash2"} drafter`, tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
       repo: m.name, about: (m.ok ? aboutDrafter(d, list) : sentence(m.reasons.join("; "))) + " " + whereText(m.path),
-      size: fmt.gb(m.size), span: "used with its model, on the model's GPUs", bad: !m.ok, action: removeButton(m) }));
+      size: fmt.gb(m.size), span: "used with its model, on the model's GPUs", bad: !m.ok,
+      action: el("div", { class: "acts" }, el("span", { class: "row" }, removeButton(m)), updateControl(m)) }));
   } else if (!m.ok) {
     const again = repo && !MODELS.downloads.some((x) => x.repo === repo && ["queued", "running"].includes(x.state));
     rows.push(itemRow({ bad: true, name: short, tags: [el("span", { class: "badge bad" }, "Cannot serve"), saved], repo: repo || m.path,
@@ -387,7 +456,9 @@ function readyRow(m, list, short, repo, saved) {
   const drafter = plan && plan.draft_model ? (plan.draft_model === "mtp" ? (d.mtp_name || "MTP layer") : `${((list.find((x) => x.path === plan.draft_model) || {}).details || {}).method || "DFlash2"} drafter`) : null;
   return itemRow({ name: short, tags: [el("span", { class: "badge ok" }, "Ready"), saved], repo: repo || m.path,
     about: `${aboutTarget(d)} ${whereText(m.path)}${drafter ? ` The plan uses the ${drafter}.` : ""}`, size: fmt.gb(m.size), rows,
-    host: plan && plan.rows ? plan.host || null : "loading", action: el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)) });
+    host: plan && plan.rows ? plan.host || null : "loading",
+    action: el("div", { class: "acts" }, el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)),
+      updateControl(m)) });
 }
 
 /* ---------- Find and import ---------- */

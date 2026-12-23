@@ -271,6 +271,64 @@ def cmd_engine(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update_model(args: argparse.Namespace) -> int:
+    """Check a model of the Hugging Face cache (a snapshot folder or a model ID) or a GGUF folder that the panel made
+    for files that changed on the Hub (seventy.panel.updates.check); with --fetch, download only these files."""
+    from pathlib import Path
+
+    from .hub import is_model_id
+    from .panel import updates
+    from .panel.models import hub_cache
+
+    path = Path(args.model).expanduser()
+    if not path.is_dir() and is_model_id(args.model):
+        snaps = hub_cache() / ("models--" + args.model.replace("/", "--")) / "snapshots"
+        found = sorted(snaps.iterdir(), key=lambda s: s.stat().st_mtime, reverse=True) if snaps.is_dir() else []
+        if not found:
+            print(f"the Hugging Face cache has no snapshot of {args.model}")
+            return 1
+        path = found[0]
+    try:
+        result = updates.check(path, args.endpoint)
+    except updates.NoSource as e:
+        print(f"seventy cannot check {path}: {e}")
+        return 1
+    except Exception as e:
+        print(f"the update check failed: {type(e).__name__}: {e}")
+        return 1
+    size = lambda b: f"{b / 1e9:.2f} GB" if b >= 1e8 else f"{b / 1e6:.1f} MB" if b >= 1e5 else f"{b / 1e3:.1f} kB"
+    print(path)
+    for r in result["repos"]:
+        print(f"  {r['repo']}: Hub revision {(r['hub'] or 'unknown')[:7]}, this machine "
+              f"{', '.join(x[:7] for x in r['local'])}; {r['same']} files the same")
+        for f in r["changed"] + r["added"]:
+            print(f"    {'changed' if f in r['changed'] else 'new':8s}{size(f['bytes']):>10s}  {f['file']}")
+        for name in r["gone"]:
+            print(f"    gone (kept)         {name}")
+    if result["state"] == "current":
+        print("up to date")
+        return 0
+    print(f"{result['files']} files to fetch, {size(result['bytes'])}")
+    if not args.fetch:
+        print("seventy update-model --fetch downloads them")
+        return 0
+    from .panel.app import Prefs, default_home, move_saved_model
+    from .panel.supervisor import Supervisor
+
+    home = Path(args.home) if args.home else default_home()
+    prefs = Prefs(home)
+    dirs = prefs.load()["model_dirs"] + [str(home / "models")]
+    out = updates.fetch(path, result, args.endpoint, None, dirs)
+    print(f"fetched {len(out['fetched'])} files; {len(out['removed'])} old files left the cache")
+    if out["kept"]:
+        print(f"the old revision stays: {out['kept']}")
+    if out["path"] != str(path):
+        print(f"the model is now in {out['path']}")
+        if home.is_dir():
+            move_saved_model(prefs, Supervisor(home), str(path), out["path"])
+    return 0
+
+
 def cmd_panel(args: argparse.Namespace) -> int:
     from pathlib import Path
 
@@ -401,6 +459,16 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--max-images-per-request", type=int, default=20)
     eng.add_argument("--max-videos-per-request", type=int, default=1)
     eng.set_defaults(fn=cmd_engine)
+    upd = sub.add_parser("update-model", help="check a downloaded model for files that changed on the Hub; --fetch "
+                         "downloads only these files")
+    upd.add_argument("model", help="a snapshot folder of the Hugging Face cache, a model ID in it, or a GGUF folder "
+                     "that the panel made")
+    upd.add_argument("--fetch", action="store_true",
+                     help="download the changed files; the old files leave the cache (stop an engine that serves the "
+                          "model first). The panel's saved start settings follow a model to its new folder")
+    upd.add_argument("--endpoint", help="the Hub or a mirror (default: HF_ENDPOINT, else the public Hub)")
+    upd.add_argument("--home", help="the panel's folder, for its settings and its model folders (default: as panel)")
+    upd.set_defaults(fn=cmd_update_model)
     pan = sub.add_parser("panel", help="the control panel: start, watch and stop the engine from a browser")
     pan.add_argument("--host", default="127.0.0.1", help="0.0.0.0 opens the panel to the network")
     pan.add_argument("--require-token", action="store_true",

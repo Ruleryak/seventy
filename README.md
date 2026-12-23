@@ -96,6 +96,17 @@ To check a checkpoint folder before you start it:
 seventy check-model /path/to/checkpoint
 ```
 
+To check a downloaded model for files that changed on the Hub (a model ID in the Hugging Face cache, a snapshot
+folder of the cache, or a GGUF folder that the panel made), and then download only these files:
+
+```
+seventy update-model Qwen/Qwen4-35B-A3B
+seventy update-model Qwen/Qwen4-35B-A3B --fetch
+```
+
+`--fetch` removes the old files from the cache, so stop an engine that serves the model first. A model in the cache
+moves to the folder of the new revision; the command prints it, and the panel's saved start settings use it.
+
 ## Speed
 
 These charts show the speed of seventy 1.10.0 on the 4 Tesla V100-SXM2-32GB GPUs of the test machine: tensor
@@ -423,7 +434,15 @@ To add another model, open **Models** and then **Find and import**:
 **Installed** lists the models on the machine. **Remove** shows the files that it deletes and asks before it deletes
 them. You cannot remove a model while the engine, the saved start settings or a download uses it.
 
-The panel connects to the Hugging Face Hub only when you select **Check**, **Search** or **Download**.
+**Check for updates** compares the files of a model in the Hugging Face cache, or of a GGUF build that the panel
+downloaded, with the newest revision on the Hub. It reads no model file: the cache names each file by its hash. When
+files changed, select **Update** to download only these files. The old files leave the cache, and the saved start
+settings use the updated model. You cannot update a model while the engine uses it. The tooltip of the button lists
+the files and their sizes. The panel does not know the Hub repository of a folder that you added, so it cannot check
+it.
+
+The panel connects to the Hugging Face Hub only when you select **Check**, **Search**, **Download**, **Check for
+updates** or **Update**.
 
 The **Dashboard** shows the speed, the requests, the KV cache and the GPUs (here 6 streams at 32K tokens of
 context):

@@ -214,6 +214,16 @@ def checked_source(body: dict, p: dict) -> None:
         raise HTTPException(400, "the address of the mirror starts with http:// or https://")
 
 
+def move_saved_model(prefs: Prefs, sup: Supervisor, old: str, new: str) -> None:
+    """The saved start settings (prefs) and the last good settings (sup) that use the model or drafter folder old
+    use the folder new: an update moved the model to a new snapshot folder."""
+    same = lambda x: bool(x) and x != "mtp" and os.path.realpath(x) == os.path.realpath(old)
+    saved = prefs.load()["last_settings"]
+    if isinstance(saved, dict) and (same(saved.get("model")) or same(saved.get("draft_model"))):
+        prefs.update(last_settings={**saved, **{k: new for k in ("model", "draft_model") if same(saved.get(k))}})
+    sup.move_model(old, new)
+
+
 def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool = False) -> FastAPI:
     home = Path(home or default_home())
     home.mkdir(parents=True, exist_ok=True)
@@ -456,13 +466,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 (running.draft_model, "the engine that runs now uses this drafter; stop the engine first")]
 
     def moved(old: str, new: str) -> None:
-        """An update moved a model to a new snapshot folder: the saved start settings and the last good settings
-        that use the old folder use the new one."""
-        same = lambda x: bool(x) and x != "mtp" and os.path.realpath(x) == os.path.realpath(old)
-        saved = prefs.load()["last_settings"]
-        if isinstance(saved, dict) and (same(saved.get("model")) or same(saved.get("draft_model"))):
-            prefs.update(last_settings={**saved, **{k: new for k in ("model", "draft_model") if same(saved.get(k))}})
-        sup.move_model(old, new)
+        """An update moved a model to a new snapshot folder (move_saved_model); the next scan lists the new one."""
+        move_saved_model(prefs, sup, old, new)
         last_scan.clear()
 
     downloads.moved = moved

@@ -297,3 +297,28 @@ def test_the_panel_checks_and_updates_a_model_and_its_saved_settings_follow(cach
         assert [m["path"] for m in c.get("/api/models").json()] == [new]
         assert c.post("/api/models/check-updates", json={"path": new}).json()["state"] == "current"
         assert c.post("/api/models/check-updates", json={"path": str(tmp_path)}).status_code == 404
+
+
+def test_the_update_model_command_checks_and_fetches(cache, tmp_path, monkeypatch, capsys):
+    """seventy update-model: a model ID gives its newest cache snapshot; without --fetch it lists the files and
+    downloads nothing; with --fetch it downloads them and the panel's saved start settings follow the model."""
+    from seventy.__main__ import main
+    from seventy.panel.app import Prefs
+
+    snap = put(cache, REPO, OLD, OLD_FILES)
+    hub = Hub({REPO: {OLD: OLD_FILES, NEW: NEW_FILES}}, {REPO: NEW})
+    stand_in(monkeypatch, hub, cache)
+    home = tmp_path / "home"
+    home.mkdir()
+    Prefs(home).update(last_settings={"model": str(snap)})
+    assert main(["update-model", REPO, "--home", str(home)]) == 0
+    text = capsys.readouterr().out
+    assert "model-2.safetensors" in text and "README.md" in text and "2 files to fetch" in text
+    assert not [c for c in hub.calls if c[0] == "download"]
+    assert main(["update-model", str(snap), "--fetch", "--home", str(home)]) == 0
+    new = str(cache / "models--owner--model" / "snapshots" / NEW)
+    assert new in capsys.readouterr().out
+    assert Prefs(home).load()["last_settings"] == {"model": new}
+    assert main(["update-model", REPO, "--home", str(home)]) == 0
+    assert "up to date" in capsys.readouterr().out
+    assert main(["update-model", str(tmp_path), "--home", str(home)]) == 1
