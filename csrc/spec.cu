@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "keyed.cuh"
 
 /*
  * Device kernels of speculative decoding (seventy/model/dflash2.py and seventy/engine/spec.py have the reference of
@@ -16,7 +17,13 @@
  *                 holds ranks j and j + 32 of the target's top 64 at a position. Greedy rows (temperature 0) accept
  *                 the drafts that match the target's argmax. Sampled rows filter the top 64 by top-k, top-p and min-p
  *                 as the reference does, accept draft i while u_accept * q(draft) <= p(draft) and q(draft) > 0, and
- *                 sample the next token from max(p - q, 0) (or p) at the first rejected position by its CDF.
+ *                 sample the next token from max(p - q, 0) (or p) at the first rejected position by its CDF. Keyed
+ *                 rows (keys[b] = (1, key, position of the token of position 0), seventy/engine/noise.py) take at
+ *                 each position the kept token with the largest scaled logit + keyed_gumbel, accept the drafts that
+ *                 match those tokens and take the token of the first other position.
+ *   draft_noise   the Gumbel noise of a drafter's candidates (seventy/engine/noise.py draft_noise): keyed rows take
+ *                 keyed_gumbel(key, position + accepted + 1 + j, candidate) for draft j, the other rows
+ *                 -log(-log(max(u, 1e-20))) of their uniform numbers. One thread per entry.
  */
 
 namespace seventy {
@@ -116,7 +123,7 @@ __global__ void __launch_bounds__(32) spec_accept_kernel(
     int64_t *n_out, int64_t *new_out, const int64_t *pred, const float *vals, const int64_t *idx,
     const int64_t *drafts, int64_t drafts_ld, const float *q, const int64_t *cand, const float *temp,
     const int64_t *top_k, const float *top_p, const float *min_p, const float *u_accept, const float *u_residual,
-    const int64_t *stop, int stops, const int64_t *limit, int k, int c) {
+    const int64_t *keys, const int64_t *stop, int stops, const int64_t *limit, int k, int c) {
   const int b = blockIdx.x, lane = threadIdx.x;
   const int k1 = k + 1;
   const float t = temp[b];
@@ -128,10 +135,12 @@ __global__ void __launch_bounds__(32) spec_accept_kernel(
   int n_greedy = 0;
   while (n_greedy < k && dr[n_greedy] == pred[static_cast<int64_t>(b) * k1 + n_greedy]) ++n_greedy;
 
-  float p0 = 0.0f, p1 = 0.0f;
+  float p0 = 0.0f, p1 = 0.0f, v0 = 0.0f, v1 = 0.0f;
+  bool keep0 = false, keep1 = false;
   auto probs_at = [&](int i) {
     const float *v = vals + (static_cast<int64_t>(b) * k1 + i) * kAccTop;
-    float v0 = v[lane] / safe, v1 = v[lane + 32] / safe;
+    v0 = v[lane] / safe;
+    v1 = v[lane + 32] / safe;
     if (lane >= tk) v0 = -INFINITY;
     if (lane + 32 >= tk) v1 = -INFINITY;
     const float m = warp_max(fmaxf(v0, v1));
@@ -142,8 +151,8 @@ __global__ void __launch_bounds__(32) spec_accept_kernel(
     const float inc0 = warp_scan(p0);
     const float inc1 = warp_scan(p1) + __shfl_sync(0xffffffffu, inc0, 31);
     const float first = __shfl_sync(0xffffffffu, p0, 0);
-    const bool keep0 = lane == 0 || ((inc0 - p0) < tp && p0 >= mp * first);
-    const bool keep1 = (inc1 - p1) < tp && p1 >= mp * first;
+    keep0 = lane == 0 || ((inc0 - p0) < tp && p0 >= mp * first);
+    keep1 = (inc1 - p1) < tp && p1 >= mp * first;
     p0 = keep0 ? p0 : 0.0f;
     p1 = keep1 ? p1 : 0.0f;
     const float kept = warp_sum(p0 + p1);
@@ -198,8 +207,24 @@ __global__ void __launch_bounds__(32) spec_accept_kernel(
   pick = min(pick, w1 != 0u ? 63 - __clz(w1) : (w0 != 0u ? 31 - __clz(w0) : 0));
   const int64_t sampled_next = idx[(static_cast<int64_t>(b) * k1 + ns) * kAccTop + pick];
 
-  const int n = greedy ? n_greedy : ns;
-  const int64_t nxt = greedy ? pred[static_cast<int64_t>(b) * k1 + n_greedy] : sampled_next;
+  int n = greedy ? n_greedy : ns;
+  int64_t nxt = greedy ? pred[static_cast<int64_t>(b) * k1 + n_greedy] : sampled_next;
+  if (!greedy && keys != nullptr && keys[3 * b] != 0) {
+    const int64_t key = keys[3 * b + 1], pos0 = keys[3 * b + 2];
+    for (int i = 0; i <= k; ++i) {
+      probs_at(i);
+      const int64_t *ri = idx + (static_cast<int64_t>(b) * k1 + i) * kAccTop;
+      const float s0 = keep0 && v0 > -INFINITY ? v0 + keyed_gumbel(key, pos0 + i, ri[lane]) : -INFINITY;
+      const float s1 = keep1 && v1 > -INFINITY ? v1 + keyed_gumbel(key, pos0 + i, ri[lane + 32]) : -INFINITY;
+      float best = s0 > -INFINITY ? s0 : -INFINITY;
+      int64_t tok = s0 > -INFINITY ? ri[lane] : kNoToken;
+      keyed_better(best, tok, s1, s1 > -INFINITY ? ri[lane + 32] : kNoToken);
+      keyed_warp_best(best, tok);
+      n = i;
+      nxt = tok;
+      if (i == k || dr[i] != tok) break;
+    }
+  }
   int64_t *nw = new_out + static_cast<int64_t>(b) * k1;
   for (int i = lane; i < k1; i += 32) {
     const int64_t v = i == n ? nxt : (i < k ? dr[i] : 0);
@@ -221,15 +246,42 @@ __global__ void __launch_bounds__(32) spec_accept_kernel(
   }
 }
 
+__global__ void draft_noise_kernel(float *out, const int64_t *ids, const int64_t *keys, const int64_t *accepted,
+                                   const float *u, int64_t u_ld, int b, int n, int c) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<int64_t>(b) * n * c) return;
+  const int row = static_cast<int>(i / (static_cast<int64_t>(n) * c));
+  const int j = static_cast<int>((i / c) % n), e = static_cast<int>(i % c);
+  if (keys[3 * row] != 0) {
+    out[i] = keyed_gumbel(keys[3 * row + 1], keys[3 * row + 2] + accepted[row] + 1 + j, ids[i]);
+  } else {
+    const float v = fmaxf(u[row * u_ld + static_cast<int64_t>(j) * c + e], 1e-20f);
+    out[i] = -logf(-logf(fminf(v, 1.0f)));
+  }
+}
+
 }  // namespace
 }  // namespace seventy
+
+SEVENTY_API int seventy_draft_noise(float *out, const int64_t *ids, const int64_t *keys, const int64_t *accepted,
+                                    const float *u, int64_t u_ld, int b, int n, int c, cudaStream_t stream) {
+  using namespace seventy;
+  if (out == nullptr || ids == nullptr || keys == nullptr || accepted == nullptr || u == nullptr || b < 0 || n < 0 ||
+      c < 0 || u_ld < static_cast<int64_t>(n) * c)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  const int64_t total = static_cast<int64_t>(b) * n * c;
+  if (total == 0) return SEVENTY_OK;
+  draft_noise_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(out, ids, keys, accepted, u,
+                                                                                    u_ld, b, n, c);
+  return launch_status();
+}
 
 SEVENTY_API int seventy_spec_accept(int64_t *n_out, int64_t *new_out, const int64_t *pred, const float *vals,
                                     const int64_t *idx, const int64_t *drafts, int64_t drafts_ld, const float *q,
                                     const int64_t *cand, const float *temp, const int64_t *top_k, const float *top_p,
                                     const float *min_p, const float *u_accept, const float *u_residual,
-                                    const int64_t *stop, int stops, const int64_t *limit, int rows, int k, int top,
-                                    int c, cudaStream_t stream) {
+                                    const int64_t *keys, const int64_t *stop, int stops, const int64_t *limit,
+                                    int rows, int k, int top, int c, cudaStream_t stream) {
   using namespace seventy;
   const bool no_drafts = drafts == nullptr || q == nullptr || cand == nullptr || u_accept == nullptr;
   if (n_out == nullptr || new_out == nullptr || pred == nullptr || vals == nullptr || idx == nullptr ||
@@ -239,7 +291,8 @@ SEVENTY_API int seventy_spec_accept(int64_t *n_out, int64_t *new_out, const int6
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (rows == 0) return SEVENTY_OK;
   spec_accept_kernel<<<rows, 32, 0, stream>>>(n_out, new_out, pred, vals, idx, drafts, drafts_ld, q, cand, temp,
-                                              top_k, top_p, min_p, u_accept, u_residual, stop, stops, limit, k, c);
+                                              top_k, top_p, min_p, u_accept, u_residual, keys, stop, stops, limit, k,
+                                              c);
   return launch_status();
 }
 

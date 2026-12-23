@@ -17,6 +17,14 @@ def needs_gpu():
         pytest.skip("needs a GPU and the kernel library")
 
 
+def poison_memory() -> None:
+    """Fill the CUDA caching allocator's free memory with NaN (one large block and many small ones, then freed), so
+    that a path that leaves output or workspace values unwritten cannot pass with the values of an earlier run."""
+    big = torch.full((64 << 20,), float("nan"), device="cuda")
+    small = [torch.full((16 << 10,), float("nan"), device="cuda") for _ in range(64)]
+    del big, small
+
+
 def make_step(new: list[int], ctx: list[int], block_size: int = 16, blocks_per_seq: int = 40):
     """Query starts, context lengths, block tables (shuffled blocks) and the slot of every new token."""
     gen = torch.Generator().manual_seed(len(new) * 7 + sum(ctx))
@@ -166,3 +174,132 @@ def test_decode_warp_and_verify_kernels(block_size, hq, hkv, new, ctx):
                               True).float()
     assert torch.isfinite(got).all()
     assert (got - want).abs().max().item() < 5e-3 * max(1.0, want.abs().max().item())
+
+
+HD_CANON_CASES = [
+    (32, 2, 16, [5000, 40], 8),
+    (32, 2, 16, [5116, 1], 8),
+    (32, 2, 8, [10230, 300, 2047], 3),
+    (8, 2, 16, [2556, 9], 6),
+    (8, 2, 16, [5117, 10236], 6),
+    (32, 2, 16, [81911], 1),
+]
+"""Steps of the row-invariant tests: MiniCPM5's 32/2 heads (128 rows per KV head at 8 tokens), a head group that does
+not fill 16 rows per token, rows that cross a step of the range ladder (5,120 and 10,240 keys), also inside a step of
+16 rows per KV head (the plain-step kernel), a plain step."""
+HD_RI_VARIANTS = ["decode_canon", "decode_tokens"]
+"""The row-invariant attention variants (attention_hd.ROW_INVARIANT_ATTENTION "ranges" and "tokens")."""
+
+
+def _hd_canon_case(hq, hkv, block_size, ctx, n, seed):
+    """INT8 caches with shuffled block tables, queries and qkv rows for len(ctx) sequences of n new tokens."""
+    dev = torch.device("cuda")
+    torch.manual_seed(seed)
+    per = max(ctx) // block_size + n // block_size + 2
+    gen = torch.Generator().manual_seed(seed)
+    tables = torch.randperm(len(ctx) * per, generator=gen).int().view(len(ctx), per).to(dev)
+    nb = len(ctx) * per
+    k_cache = torch.randint(-127, 128, (nb, block_size, hkv, D), dtype=torch.int8, device=dev)
+    v_cache = torch.randint(-127, 128, (nb, block_size, hkv, D), dtype=torch.int8, device=dev)
+    ks = torch.rand(nb, block_size, hkv, device=dev) * 0.02
+    vs = torch.rand(nb, block_size, hkv, device=dev) * 0.02
+    t = n * len(ctx)
+    q = (torch.randn(t, hq, D, device=dev) * 2).half()
+    qkv = torch.randn(t, 2 * D * hq + 2 * hkv * D, device=dev).half()
+    return q, qkv, k_cache, v_cache, tables, ks, vs
+
+
+@pytest.mark.parametrize("variant", HD_RI_VARIANTS)
+@pytest.mark.parametrize("hq, hkv, block_size, ctx, n", HD_CANON_CASES)
+def test_decode_canon_matches_reference(hq, hkv, block_size, ctx, n, variant):
+    """The row-invariant mode (decode_canon and decode_tokens) computes the gated attention of the reference, also
+    with NaN in the reused workspace memory."""
+    needs_gpu()
+    from seventy.ops import kernels
+
+    dev = torch.device("cuda")
+    q, qkv, k_cache, v_cache, tables, ks, vs = _hd_canon_case(hq, hkv, block_size, ctx, n, 21)
+    t = q.shape[0]
+    qs = [b * n for b in range(len(ctx) + 1)]
+    gate = qkv[:, : 2 * D * hq].view(t, hq, 2, D)[:, :, 1].reshape(t, hq * D)
+    want = reference.paged_attention(q, k_cache, v_cache, qs, ctx, tables, D ** -0.5, ks, vs).reshape(t, hq * D)
+    want = reference.sigmoid_gate(want, gate).float()
+    poison = torch.full((t * hq * kernels.VERIFY_CANON * 130,), float("nan"), device=dev)
+    del poison
+    fn = getattr(attention_hd, variant)
+    got = fn(q, qkv, k_cache, v_cache, tables, torch.tensor(qs, dtype=torch.int32, device=dev),
+             torch.tensor(ctx, dtype=torch.int32, device=dev), n, D ** -0.5, ks, vs).float()
+    assert torch.isfinite(got).all()
+    assert (got - want).abs().max().item() < 5e-3 * max(1.0, want.abs().max().item())
+
+
+@pytest.mark.parametrize("variant", HD_RI_VARIANTS)
+@pytest.mark.parametrize("hq, hkv, block_size, ctx, n", HD_CANON_CASES)
+def test_decode_canon_rows_do_not_depend_on_the_step(hq, hkv, block_size, ctx, n, variant):
+    """Each row of a verify step (n tokens per sequence) gets the bits of a plain step at its position, of a step of
+    the first tokens only, and of a step of its sequence alone in the row-invariant mode (decode_canon: steps of up
+    to 16 rows per KV head take the plain-step kernel, larger steps the verify kernel; decode_tokens: each token as a
+    plain step). decode_tokens' plain steps are those of the default mode for one sequence."""
+    needs_gpu()
+    dev = torch.device("cuda")
+    q, qkv, k_cache, v_cache, tables, ks, vs = _hd_canon_case(hq, hkv, block_size, ctx, n, 22)
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device=dev)  # noqa: E731
+    seqs = len(ctx)
+    fn = getattr(attention_hd, variant)
+    poison_memory()
+    full = fn(q, qkv, k_cache, v_cache, tables, i32([b * n for b in range(seqs + 1)]), i32(ctx), n, D ** -0.5, ks, vs)
+    for j in range(n):
+        rows = torch.tensor([b * n + j for b in range(seqs)], device=dev)
+        poison_memory()
+        plain = fn(q[rows], qkv[rows], k_cache, v_cache, tables, i32(list(range(seqs + 1))), i32([c + j for c in ctx]),
+                   1, D ** -0.5, ks, vs)
+        assert torch.equal(plain, full[rows]), f"token {j}"
+        if variant == "decode_tokens":
+            for b, c in enumerate(ctx):
+                poison_memory()
+                one = attention_hd.decode(q[b * n + j : b * n + j + 1], qkv[b * n + j : b * n + j + 1], k_cache,
+                                          v_cache, tables[b : b + 1], i32([0, 1]), i32([c + j]), 1, 0, D ** -0.5,
+                                          ks, vs)
+                assert torch.equal(one, full[b * n + j : b * n + j + 1]), f"default plain step {b} {j}"
+    for k in range(2, n):
+        rows = torch.tensor([b * n + j for b in range(seqs) for j in range(k)], device=dev)
+        starts = i32([b * k for b in range(seqs + 1)])
+        poison_memory()
+        first = fn(q[rows], qkv[rows], k_cache, v_cache, tables, starts, i32(ctx), k, D ** -0.5, ks, vs)
+        assert torch.equal(first, full[rows]), f"first {k} tokens"
+    for b, c in enumerate(ctx):
+        part = slice(b * n, (b + 1) * n)
+        poison_memory()
+        alone = fn(q[part], qkv[part], k_cache, v_cache, tables[b : b + 1], i32([0, n]), i32([c]), n, D ** -0.5, ks,
+                   vs)
+        assert torch.equal(alone, full[part]), f"sequence {b}"
+
+
+@pytest.mark.parametrize("variant", HD_RI_VARIANTS)
+def test_steps_with_other_token_counts_per_sequence_keep_the_rows_of_plain_steps(variant):
+    """A host verify step whose sequences have 1, 3 and 8 new tokens (kernels.by_token_count around the variant)
+    gives each row the bits of a plain step at its position."""
+    needs_gpu()
+    from seventy.ops import kernels
+
+    dev = torch.device("cuda")
+    ctx, counts = [700, 5000, 2047], [1, 3, 8]
+    q, qkv, k_cache, v_cache, tables, ks, vs = _hd_canon_case(32, 2, 16, ctx, 8, 23)
+    rows = [b * 8 + j for b, n in enumerate(counts) for j in range(n)]
+    q, qkv = q[rows].contiguous(), qkv[rows].contiguous()
+    starts = [0]
+    for n in counts:
+        starts.append(starts[-1] + n)
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device=dev)  # noqa: E731
+    fn = getattr(attention_hd, variant)
+    poison_memory()
+    got = kernels.by_token_count(
+        lambda q_, qkv_, t_, s_, c_, n: fn(q_, qkv_, k_cache, v_cache, t_, s_, c_, n, D ** -0.5, ks, vs),
+        q, qkv, tables, starts, i32(ctx), q.shape[1] * q.shape[2])
+    for b, n in enumerate(counts):
+        for j in range(n):
+            r = starts[b] + j
+            poison_memory()
+            plain = fn(q[r : r + 1], qkv[r : r + 1], k_cache, v_cache, tables[b : b + 1], i32([0, 1]),
+                       i32([ctx[b] + j]), 1, D ** -0.5, ks, vs)
+            assert torch.equal(plain, got[r : r + 1]), (b, j)

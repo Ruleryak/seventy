@@ -381,9 +381,9 @@ of 6 greedy chat requests (2 drafts per step) with `mtp.safetensors` (in two run
 55.9 % of the drafts accepted. The mainline Q8_0 file gives the same replies with 56.0 %. On unsloth's UD-Q4_K_XL,
 57.6 % to 57.8 % of the drafts are accepted with each of the three files and 57.8 % with `mtp.safetensors` beside it.
 
-On one GPU, the DFlash2 drafter makes one stream faster. At 4 or more streams, its verify steps give fewer tokens per
-second than plain decode steps, so the engine takes plain steps there by itself ([plain steps](ADVANCED.md#plain-steps))
-and runs at about the speed of no drafter.
+On one GPU, the DFlash2 drafter makes one stream faster. At 4 streams of chat prompts, its verify steps give fewer
+tokens per second than plain decode steps, so the engine takes plain steps there by itself
+([plain steps](ADVANCED.md#plain-steps)) and runs at about the speed of no drafter.
 
 Tokens per second of all streams (engine step times, 4 chat prompts, temperature 1, 384 tokens per request, 250 W).
 The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V100-SXM2 32 GB, NVLink, 250 W):

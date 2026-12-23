@@ -442,6 +442,54 @@ the masks before the step and in the step message, 1.52 s with the call grammar 
 57 ms, message and copies about 17 ms); with the board, 1.44 s against 1.43 to 1.44 s, and the steps take 2.3 to
 2.8 ms more in all (the matcher's advance after each step 1.4 ms).
 
+## Same tokens across steps
+
+Three things make a reply depend on the steps that produced it: random numbers per step, sums whose order depends
+on the shape of a step, and rows that other steps computed (the prefix cache).
+
+Keyed sampling (`seventy/engine/noise.py`). A sampled row with a seed takes the token at absolute position P as the
+argmax, over its kept tokens, of logit / T + G(seed, P, token), with G a Gumbel number from a counter hash (no
+generator state). A plain step, a verify step, the host sampler and the whole-vocabulary kernels compute the same
+token from the same logits. A verify step accepts a draft only when it equals that token (drafter-invariant
+speculative decoding, Daliri, Musco and Suresh, 2024), so the drafter changes how many tokens a step accepts, not which
+ones. Rows without a seed keep rejection sampling, which accepts more drafts.
+
+Row-invariant mode (`SEVENTY_ROW_INVARIANT=1`, `kernels.ROW_INVARIANT`). The kernels give a row the same bits in a
+step of 1 to 64 rows and any number of sequences, as a graph step or as a host step:
+- Attention splits a row's keys into aligned ranges whose size comes from the row's own key count (a ladder of
+  powers of two, at most 40 ranges per row), and merges the ranges in range order. When the rows of a step reach two
+  ladder sizes, the blocks of a second class run the first row's layout for the rows that have it. Kernels:
+  `csrc/inkling.cu` (kCanon), `csrc/verify_int8.cu` (Qwen3.5 family), `csrc/attention_hd_verify.cu` (heads of 128;
+  `canon_plain_i8_hd` for steps of up to 16 rows per KV head). A block takes several ranges in turn; each range
+  writes its own partial, so the merge does not depend on the block count. Heads of 128 have a second form
+  (`SEVENTY_HD_ROW_INVARIANT=tokens`, `attention_hd.decode_tokens`): each new token of a verify step runs as a plain
+  step of one token (the block table of its sequence, the context of the keys before it) with the split count of one
+  sequence. A host verify step whose sequences have other numbers of new tokens runs once per number
+  (`kernels.by_token_count`).
+- GEMMs take a launch shape that does not depend on the rows: the dense GEMM the warps and splits of 16 rows, the
+  NVFP4 GEMM 8 k ranges in warp order (`seventy_nvfp4_gemm_rows`, 1, 2 or 4 column tiles per block), the FP8 block
+  GEMM the configuration of 8 rows. Products that stay on cuBLAS (the BF16 projections of checkpoints that quantize
+  only the experts, a router without FP16 gates) get 64 rows (`kernels.pad_rows`): cuBLAS chooses its kernel from
+  the shape.
+- Inkling 2: the row RMS norm kernel, the fused message gates up to 64 tokens (token groups of 8 per block).
+  Qwen4: hyper-connections in groups of 8 rows, sparse attention in fixed parts. Mistral 5 Nano: a fixed GDP split
+  count.
+- A prefill step holds the prompt of one request. Its steps start at multiples of the prefill budget (the grid) or
+  at the prompt snapshot, because the bits of a prompt row depend on the step that computes it (its first row and
+  its number of rows). A request reuses a prefix-cache entry only when the entry holds the rows that the request
+  computes itself from token 0: a snapshot at a grid point, or the prompt snapshot of a prompt of the same length
+  (`Scheduler.exact_entry`). Branch snapshots go to grid points, and a prompt keeps one more snapshot at its last grid
+  point, so that the next turn of a conversation starts there. The last prompt token is a decode row also after a
+  cache hit. A request with prompt_logprobs prefills in steps of 512 rows and leaves no entry; its reply can differ
+  from the same request without prompt_logprobs.
+- A preempted request goes on from its own kept entry, or computes its prompt again on the grid and its output
+  positions again as decode rows without a new token (`Plan.replay`), never as prefill rows.
+- A step holds at most 64 rows: a host decode step gives the sequences beyond it no drafts in that step
+  (`Scheduler.max_step_rows`), and the engine refuses `--max-num-seqs` above 64 and a drafter block beyond the
+  rows that the family's attention covers (`Family.row_invariant_tokens`).
+- Drafters keep the default shapes (`kernels.row_variant`).
+The engine refuses the mode for models it does not cover (`Family.row_invariant_gap`).
+
 ## Images and videos
 
 - The API process fetches (`data:` or `http(s):` URLs only, at most 64 MiB), decodes and resizes each image. Qwen: the

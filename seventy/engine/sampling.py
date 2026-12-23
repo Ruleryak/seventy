@@ -8,6 +8,7 @@ import torch
 
 from . import chain
 from .constrain import Constraint
+from .noise import NO_KEY, key_of, pick, pick_vocab, scaled
 from .penalties import CLOSE_MAX, forced_token, windowed
 
 KMAX = 64
@@ -150,6 +151,19 @@ class RowState:
     generator: torch.Generator | None
     penalized: bool = False
     state: dict | None = None
+
+    @property
+    def key(self) -> int | None:
+        """The key of keyed sampling (seventy.engine.noise): sampled rows with a seed; None for the others and for
+        rows of llama.cpp's sampler chain (seventy.engine.chain), which draw from their seeded generator in every
+        step, as sample() does."""
+        p = self.params
+        return key_of(p.seed) if p.seed is not None and p.temperature > 0 and not chain.uses_chain(p) else None
+
+    @property
+    def position(self) -> int:
+        """The position of the row's next token in its sequence (prompt and output)."""
+        return len(self.prompt) + len(self.output)
 
 
 def host_only(p: SamplingParams) -> str | None:
@@ -328,18 +342,19 @@ TOP_P_MARGIN = 1e-4
 """The probability margin by which the top KMAX tokens must exceed top_p for sample_top to hold the whole nucleus."""
 
 
-def sample_top(logits: torch.Tensor, settings: torch.Tensor,
-               whole_vocab: bool | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+def sample_top(logits: torch.Tensor, settings: torch.Tensor, whole_vocab: bool | None = None,
+               keys: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """The next token of each row of FP32 logits [B, V], on their device, for all rows at once, and whether the token
     is exact. settings: FP32 [5, B] of temperature, top_k, top_p, min_p and a uniform random number u per row. A
     greedy row (temperature 0) takes the argmax. A sampled row takes the top KMAX logits divided by the temperature,
     keeps the top_k of them (all of them for top_k 0), then the smallest set whose probability reaches top_p and the
     tokens of at least min_p times the top probability (as _filter), and returns the token where the cumulative
-    probability passes u. A row of top_k 0 and top_p 1 (min_p_only) is exact only when the last of its top KMAX
-    logits misses min_p, so that no other token of the vocabulary passes it. A row of top_k 0 and top_p below 1
-    (top_p_only) measures top_p over the whole vocabulary (its log-sum-exp), and is exact only when its top KMAX
-    tokens hold more than top_p of the probability. The caller samples the inexact rows again. whole_vocab: whether
-    any row is top_p_only (None: read it from settings, which waits for the device)."""
+    probability passes u; a keyed row (keys: int64 [3, B] of keyed flag, key and position, seventy.engine.noise)
+    returns the keyed token of the kept tokens instead. A row of top_k 0 and top_p 1 (min_p_only) is exact only when
+    the last of its top KMAX logits misses min_p, so that no other token of the vocabulary passes it. A row of top_k 0
+    and top_p below 1 (top_p_only) measures top_p over the whole vocabulary (its log-sum-exp), and is exact only when
+    its top KMAX tokens hold more than top_p of the probability. The caller samples the inexact rows again.
+    whole_vocab: whether any row is top_p_only (None: read it from settings, which waits for the device)."""
     temp, top_k, top_p, min_p, u = settings
     k = min(KMAX, logits.shape[-1])
     vals, idx = torch.topk(logits, k, dim=-1)
@@ -363,8 +378,11 @@ def sample_top(logits: torch.Tensor, settings: torch.Tensor,
     probs = probs * keep
     cdf = torch.cumsum(probs / probs.sum(-1, keepdim=True), -1)
     last = torch.where(probs > 0, ranks, torch.zeros_like(ranks)).amax(-1)
-    pick = torch.minimum((cdf < u[:, None]).sum(-1), last)
-    return torch.where(temp > 0, idx.gather(1, pick[:, None])[:, 0], logits.argmax(-1)), exact
+    at = torch.minimum((cdf < u[:, None]).sum(-1), last)
+    token = idx.gather(1, at[:, None])[:, 0]
+    if keys is not None:
+        token = torch.where(keys[0] > 0, pick(vals, idx, keep, keys[1], keys[2]), token)
+    return torch.where(temp > 0, token, logits.argmax(-1)), exact
 
 
 def draw(logits: torch.Tensor, generator: torch.Generator | None) -> int:
@@ -393,9 +411,10 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
            raw: torch.Tensor | None = None) -> tuple[list[int], list]:
     """The next token of each row, and its logprobs (None for rows that did not ask for them). The rows that
     on_device accepts take sample_top together (greedy ones only: the argmax), with one random number each from their
-    generator; the others, and the min_p_only and top_p_only rows whose top logits do not hold every kept token, take
-    the host path (penalties, min_tokens, any top_k) one at a time. raw: the logits of the logprobs, when logits have
-    grammar masks (the logprobs are those of the model's own distribution); None: logits."""
+    generator (keyed rows: none, seventy.engine.noise); the others, and the min_p_only and top_p_only rows whose top
+    logits do not hold every kept token, take the host path (penalties, min_tokens, any top_k) one at a time. raw:
+    the logits of the logprobs, when logits have grammar masks (the logprobs are those of the model's own
+    distribution); None: logits."""
     tokens = [0] * len(rows)
     fast = [i for i, r in enumerate(rows) if on_device(r)]
     done = set()
@@ -405,12 +424,19 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
         if all(p.temperature == 0 for p in params):
             got, exact = greedy_ids(sel).tolist(), [True] * len(fast)
         else:
+            keyed = [rows[i].key for i in fast]
             settings = torch.tensor([[p.temperature for p in params], [p.top_k for p in params],
                                      [p.top_p for p in params], [p.min_p for p in params],
-                                     [float(torch.rand((), generator=rows[i].generator)) if p.temperature > 0
-                                      else 0.0 for i, p in zip(fast, params, strict=True)]], dtype=torch.float32)
+                                     [float(torch.rand((), generator=rows[i].generator))
+                                      if p.temperature > 0 and key is None else 0.0
+                                      for i, p, key in zip(fast, params, keyed, strict=True)]], dtype=torch.float32)
+            keys = None
+            if any(key is not None for key in keyed):
+                keys = torch.tensor([[int(key is not None) for key in keyed], [NO_KEY if key is None else key
+                                     for key in keyed], [rows[i].position for i in fast]], dtype=torch.long)
+                keys = keys.to(logits.device, non_blocking=True)
             got, exact = sample_top(sel, settings.to(logits.device, non_blocking=True),
-                                    whole_vocab=any(top_p_only(p) for p in params))
+                                    whole_vocab=any(top_p_only(p) for p in params), keys=keys)
             got, exact = got.tolist(), exact.tolist()
         for i, t, ok in zip(fast, got, exact, strict=True):
             if ok:
@@ -432,7 +458,10 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
         if p.temperature == 0:
             tokens[i] = int(x.argmax())
             continue
-        tokens[i] = draw(_filter(x / p.temperature, p), row.generator)
+        if row.key is not None:
+            tokens[i] = pick_vocab(_filter(scaled(x, p.temperature), p), row.key, row.position)
+        else:
+            tokens[i] = draw(_filter(x / p.temperature, p), row.generator)
     lps = [None] * len(rows)
     want = [i for i, r in enumerate(rows) if r.params.logprobs is not None]
     if want:

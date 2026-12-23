@@ -76,3 +76,28 @@ def test_fused_hyper_connection_matches_fp64(rows, split, hidden, rank):
     torch.testing.assert_close(s.double().cpu(), want_s, rtol=1e-4, atol=1e-4 * float(want_s.abs().max()))
     torch.testing.assert_close(inj.double().cpu(), 2 * torch.sigmoid(dd[:, rank : rank + HC]), rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(x.double().cpu(), want_x, rtol=2e-3, atol=2e-3 * float(want_x.abs().max()))
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_fused_hyper_connection_rows_do_not_depend_on_the_launch(split):
+    """hc_down and hc_up_combine give each row the same bits alone and in a launch of 2 to 8 rows (the row-invariant
+    mode runs steps of 9 to 64 rows on them in groups of 8 rows)."""
+    from seventy.ops import kernels
+
+    g = torch.Generator().manual_seed(17)
+    d = HC * HIDDEN
+    first = (torch.randn(RANK + HC + 4, d, generator=g) * 0.01).half().cuda()
+    up = (torch.randn(d, RANK, generator=g) * 0.02).half().cuda()
+    norm = (1 + torch.randn(d, generator=g) * 0.1).cuda()
+    h = (torch.randn(8, d, generator=g) * 3).cuda()
+    work = kernels.hc_split_work(torch.device("cuda"), RANK + HC, d) if split else None
+
+    def run(rows):
+        s, inj, rs = kernels.hc_down(rows, norm, first, RANK + HC, RANK, HC, 1e-6, work=work)
+        return kernels.hc_up_combine(s, up, rows, norm, rs, HC), inj
+
+    for n in (2, 5, 8):
+        x, inj = run(h[:n])
+        for j in range(n):
+            xj, ij = run(h[j : j + 1])
+            assert torch.equal(xj, x[j : j + 1]) and torch.equal(ij, inj[j : j + 1]), (n, j)

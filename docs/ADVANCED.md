@@ -462,8 +462,10 @@ drafts: all of them, or fewer when a step would have more than 32 rows.
 
 With any drafter, the engine can also take plain decode steps: one token per sequence, no drafts. For each batch
 size, it measures the tokens per second of the speculative steps and of the plain steps, and takes the faster one.
-Example: on one GPU, Inkling 2 Mini with the DFlash2 drafter takes plain steps at 4 or more streams and speculative
-steps at one stream. The metric `seventy:spec_plain_steps_total` of `/metrics` counts the plain steps.
+Example: on one GPU, Inkling 2 Mini with the DFlash2 drafter and chat prompts at temperature 1 takes plain steps at 4
+streams (a verify step of 8 rows costs 2.8 plain steps there, and gives about 2.3 tokens) and speculative steps at one
+stream. With text that the drafter predicts well, it takes speculative steps at each stream count. The metric
+`seventy:spec_plain_steps_total` of `/metrics` counts the plain steps.
 
 Batches with more sequences than the speculative steps take (64 rows divided by the drafter's block: 8 sequences with
 a DFlash2 drafter) always take plain steps, in CUDA graphs, up to `--max-num-seqs`.

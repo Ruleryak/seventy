@@ -203,3 +203,101 @@ def test_unsplit_dense_gemm_spread_over_small_blocks(m):
     for fp32 in (False, True):
         assert torch.equal(kernels.dense_gemm(x, narrow, out_fp32=fp32),
                            kernels.dense_gemm(x, full, out_fp32=fp32)[:, :3072])
+
+
+@pytest.mark.parametrize("m", [2, 17, 24, 40, 64])
+@pytest.mark.parametrize("n,k", [(201024, 2304), (8576, 2304), (2304, 3072), (128, 2304)])
+def test_dense_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
+    """With kernels.ROW_INVARIANT, each row of dense_gemm and dense_gemm_seg gets the same bits alone and in a call of
+    up to 64 rows (the shapes of the Inkling 2 Mini head, fused q/k/v, o_proj and router); without it, 17 or more rows
+    take other warps or splits than one row for some weights."""
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(m * 7 + n)
+    w = kernels.DenseWeight((torch.randn(n, k, device="cuda", generator=gen) * 0.02).half())
+    x = torch.randn(m, k, device="cuda", generator=gen).half()
+    full = kernels.dense_gemm(x, w)
+    for j in range(m):
+        assert torch.equal(kernels.dense_gemm(x[j : j + 1], w), full[j : j + 1]), f"row {j}"
+    if n % 32 == 0 and n // 32 >= 3:
+        ends = (n // 96, 2 * (n // 96))
+        seg = kernels.dense_gemm_seg((x, x, x), w, ends)
+        for j in range(m):
+            one = kernels.dense_gemm_seg((x[j : j + 1],) * 3, w, ends)
+            assert torch.equal(one, seg[j : j + 1]), f"seg row {j}"
+
+
+@pytest.mark.parametrize("m", [2, 9, 16, 33, 64])
+@pytest.mark.parametrize("n,k", [(3072, 3072), (12288, 3072), (3072, 12288), (96, 640)])
+def test_fp8_block_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
+    """With kernels.ROW_INVARIANT, each row of fp8_block_gemm (and of a group launch) gets the same bits alone and in
+    a call of up to 64 rows (Mistral 5 Nano's FP8 shapes); without it, 9 or more rows take other warps, k splits or
+    the staged kernel."""
+    from seventy.ops import kernels, latent_moe
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    fw = _fp8_weight(n, k, n + 3 * k)
+    x = torch.randn(m, k, generator=_gen(m + n)).half().cuda()
+    full = latent_moe.fp8_block_gemm(x, fw, out_fp32=True)
+    half = latent_moe.fp8_block_gemm(x, fw, act=1, clamp=4.0)
+    for j in range(m):
+        assert torch.equal(latent_moe.fp8_block_gemm(x[j : j + 1], fw, out_fp32=True), full[j : j + 1]), f"row {j}"
+        assert torch.equal(latent_moe.fp8_block_gemm(x[j : j + 1], fw, act=1, clamp=4.0), half[j : j + 1]), j
+    if latent_moe.fp8_block_group_warps(m, [fw]) is not None:
+        assert torch.equal(latent_moe.fp8_block_gemm_group([(x, fw, True, 0, 0.0)])[0], full)
+    ref = x.double() @ fw.dequantize().double().T
+    assert (full.double() - ref).abs().max().item() <= 1e-5 * ref.abs().max().item()
+
+
+@pytest.mark.parametrize("m", [2, 17, 24, 40, 64])
+@pytest.mark.parametrize("n,k", [(12288, 5120), (5120, 17408), (34816, 5120)])
+def test_nvfp4_gemm_rows_do_not_depend_on_the_step_in_row_invariant_mode(m, n, k, monkeypatch):
+    """With kernels.ROW_INVARIANT, each row of nvfp4_gemm gets the same bits alone and in a call of up to 64 rows (the
+    shapes of the Qwen3.8-27B projections), with 1, 2 or 4 column tiles per block, and the product of the dequantized
+    weight; without it, 9 or more rows take other warps, k-groups or kernels."""
+    from seventy import nvfp4
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(m * 13 + n)
+    w = nvfp4.pack_for_gemm([nvfp4.quantize(torch.randn(n, k, device="cuda", generator=gen) * 0.02)])
+    x = torch.randn(m, k, device="cuda", generator=gen).half()
+    full = kernels.nvfp4_gemm(x, w)
+    for j in range(m):
+        assert torch.equal(kernels.nvfp4_gemm(x[j : j + 1].contiguous(), w), full[j : j + 1]), f"row {j}"
+    for share in (1, 2, 4):
+        assert torch.equal(kernels.nvfp4_gemm_rows(x, w, share=share), full), f"share {share}"
+    want = x.float() @ kernels.nvfp4_gemm_dequantize(w).float()[: w.n].T
+    torch.testing.assert_close(full.float(), want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
+
+
+def poison_memory() -> None:
+    """Fill the CUDA caching allocator's free memory with NaN (one large block and many small ones, then freed), so
+    that a path that leaves output or workspace values unwritten cannot pass with the values of an earlier run."""
+    big = torch.full((64 << 20,), float("nan"), device="cuda")
+    small = [torch.full((16 << 10,), float("nan"), device="cuda") for _ in range(64)]
+    del big, small
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("n,k", [(12288, 2048), (256, 2048), (2048, 4096)])
+def test_cublas_products_of_padded_rows_do_not_depend_on_the_step_in_row_invariant_mode(n, k, dtype, monkeypatch):
+    """kernels.pad_rows: with kernels.ROW_INVARIANT, a cuBLAS product of 1 to 64 rows (the dense projections of
+    checkpoints whose non-expert weights stay BF16, the router of a mixture of experts without FP16 gates) gives each
+    row the same bits alone and in a step of any number of rows."""
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(n + k)
+    w = (torch.randn(n, k, device="cuda", generator=gen) * 0.02).to(dtype)
+    x = torch.randn(64, k, device="cuda", generator=gen).to(dtype)
+    alone = []
+    for j in range(64):
+        poison_memory()
+        alone.append(torch.nn.functional.linear(kernels.pad_rows(x[j : j + 1]), w)[:1])
+    alone = torch.cat(alone)
+    for m in (1, 2, 3, 4, 8, 17, 33, 64):
+        poison_memory()
+        got = torch.nn.functional.linear(kernels.pad_rows(x[:m]), w)[:m]
+        assert torch.equal(got, alone[:m]), m

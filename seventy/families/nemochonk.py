@@ -372,6 +372,14 @@ class NemoChonkFamily(Family):
     moe_down_proj / moe_up_proj): latent_moe.LatentMoE keeps them in FP16 (unsloth's UD-IQ2_XXS stores them in Q8_0:
     0.12 GB more on the GPU, measured)."""
 
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """Mistral 5 Nano with an INT8 KV cache: the FP8 block GEMM in the configuration of 8 rows, the GDP decode
+        kernel with a fixed split count and the DSA attention in fixed parts give each row the same bits (token
+        identity across step choices and batches proven at 1 and 4 streams on 4 GPUs with the MTP layer)."""
+        if kv_dtype != "int8":
+            return f"the row-invariant runs were proven with the INT8 KV cache, not {kv_dtype}"
+        return None
+
     def folder_config(self, path: Path) -> dict | None:
         """{"architectures": [ARCHITECTURE], "params": params} for a folder with a NemoChonk params.json, or for a
         GGUF folder of llama.cpp's nemochonk architecture (the params from its metadata,

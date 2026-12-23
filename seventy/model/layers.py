@@ -419,7 +419,7 @@ class Linear:
             if self.fp8_tail is not None:
                 y = torch.cat((y, F.linear(x, kernels.dense_unpack(self.fp8_tail))), dim=1)
             return y if out is None else out.copy_(y)
-        y = F.linear(x, self.weight())
+        y = F.linear(kernels.pad_rows(x), self.weight())[: x.shape[0]]
         return y if out is None else out.copy_(y)
 
 

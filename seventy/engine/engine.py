@@ -23,11 +23,12 @@ import torch.multiprocessing as mp
 
 from .. import fallbacks, families, memory, upload
 from ..config import load_config, mtp_tokens_default
-from ..ops import cpu_experts
+from ..ops import cpu_experts, kernels
 from ..parallel import Parallel
 from . import constrain, distributed, penalties
 from .cache import ModelCache
 from .placement import say as say_placement
+from .noise import key_of
 from .runner import ModelRunner
 from .sampling import RowState, SamplingParams, TokenLogprobs, chosen_top, logprobs_of, repeats, sample
 from .scheduler import Plan, Request, Scheduler, Status, Work
@@ -80,11 +81,34 @@ class RequestOutput:
     output_tokens: int = 0
 
 
-def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int) -> list[int]:
+ROW_INVARIANT_ROWS = 64
+"""Most rows of a decode or verify step that the row-invariant mode covers (kernels.ROW_INVARIANT_ROWS)."""
+
+
+def row_invariant_scope(max_num_seqs: int, tokens: int | None, block: int | None) -> str | None:
+    """Why the row-invariant mode cannot cover an engine with these settings, or None: a plain step holds one row
+    per sequence (at most ROW_INVARIANT_ROWS); a verify step holds up to the drafter's block of rows per sequence,
+    which the family's row-invariant attention covers up to `tokens` (Family.row_invariant_tokens; None: no
+    limit)."""
+    if max_num_seqs > ROW_INVARIANT_ROWS:
+        return (f"it covers steps of at most {ROW_INVARIANT_ROWS} rows, and --max-num-seqs {max_num_seqs} makes "
+                "plain steps of more rows")
+    if block is not None and tokens is not None and block > tokens:
+        return (f"the drafter verifies up to {block} tokens of a sequence in one step, and the model's "
+                f"row-invariant attention covers {tokens}")
+    return None
+
+
+def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int,
+                    single: bool = False) -> list[int]:
     """The prompt lengths of the engine's profile run: together the largest prompt step that the scheduler makes
     (the prefill budget, or fewer tokens when max_num_seqs prompts of the longest length, max_model_len - 1, take
-    less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens."""
+    less), each at most that long. The first prompt has prompt_logprobs and takes at most logprobs_chunk tokens.
+    single (prefill steps of one request, the row-invariant mode): the prompt_logprobs prompt, then one prompt of the
+    whole budget (each its own step, the largest step of one request)."""
     longest = max(1, max_model_len - 1)
+    if single:
+        return [min(logprobs_chunk, budget, longest), min(budget, longest)]
     total = min(budget, max_num_seqs * longest)
     sizes = [min(logprobs_chunk, total, longest)]
     rest = total - sizes[0]
@@ -262,7 +286,25 @@ class Engine:
             return f"mtp:{config.mtp_tokens or mtp_tokens_default(self.model_config.architecture)}"
         return config.draft_model
 
+    START_GRACE = 20.0
+    """Seconds that rank 0 gets to stop a failed start itself after a tensor-parallel worker exits (it raises the
+    worker's error where it waits for a worker message) before the worker watch ends the process."""
+
     def __init__(self, config: EngineConfig):
+        self._closing, self._starting, self.workers = False, True, []
+        try:
+            self._start(config)
+        except BaseException:
+            self._closing = True
+            for p in self.workers:
+                if p.is_alive():
+                    p.terminate()
+                p.join(timeout=10)
+            raise
+        self._starting = False
+
+    def _start(self, config: EngineConfig) -> None:
+        """Load the model on every rank, size the caches and build the runners (the body of __init__)."""
         self.config = config
         self.fallbacks: list[str] = []
         fallbacks.taken()
@@ -284,6 +326,9 @@ class Engine:
         if config.vision_precision not in family.vision_precisions:
             raise ValueError(f"the vision tower of {family.display_name} models runs in "
                              f"{' or '.join(family.vision_precisions)}, not {config.vision_precision}")
+        gap = family.row_invariant_gap(self.model_config, config.kv_dtype) if kernels.ROW_INVARIANT else None
+        if gap is not None:
+            raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover this model: {gap}. Unset it to run the model.")
         if self.device.type == "cuda":
             devices = [self.device.index] if tp == 1 else list(range(tp))
             _check_gpus(devices)
@@ -301,7 +346,7 @@ class Engine:
             ctx = mp.get_context("spawn")
             for rank in range(1, tp):
                 parent, child = ctx.Pipe()
-                p = ctx.Process(target=_worker_entry, daemon=True,
+                p = ctx.Process(target=_worker_entry, daemon=True, name=f"rank {rank}",
                                 args=(rank, tp, port, "nccl", f"cuda:{rank}", str(path), "float16",
                                       config.gpu_memory_utilization, child, None, self._draft_spec(config),
                                       config.yarn_factor, config.expert_offload, config.expert_profile,
@@ -310,6 +355,7 @@ class Engine:
                 child.close()
                 self.workers.append(p)
                 peers.append(parent)
+            self._watch_start()
             distributed.init(0, tp, port, "nccl", self._store)
         compute = getattr(config, "expert_compute", None)
         if self.device.type == "cuda" and (compute or cpu_experts.COMPUTE) != "cpu":
@@ -336,6 +382,12 @@ class Engine:
             with _plain_load_shortage("the drafter", config, tp, self.model_config, self.device):
                 self.drafter = make_drafter(self._draft_spec(config), str(path), self.model, self.device,
                                             torch.float16, self.model.par)
+        if kernels.ROW_INVARIANT:
+            why = row_invariant_scope(config.max_num_seqs, family.row_invariant_tokens(self.model_config),
+                                      self.drafter.cfg.block if self.drafter is not None else None)
+            if why is not None:
+                raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover these settings: {why}. Unset it or "
+                                 "change them.")
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
         upload.release()
@@ -403,10 +455,6 @@ class Engine:
         self.memory = {"gpu_total": tightest_total, "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
                        "graphs": graphs, "budget_min": budget_min, "reserve": reserve, **measured}
-        if self.workers:
-            import threading
-
-            threading.Thread(target=self._watch_workers, daemon=True, name="worker-watch").start()
 
     def _build(self, num_blocks: int, total_slots: int, entries: int, graphs: bool,
                host: tuple[int, int] = (0, 0)) -> int:
@@ -451,7 +499,9 @@ class Engine:
         graph_bytes = max(0, torch.cuda.memory_reserved(self.device) - before_graphs)
         self.scheduler = Scheduler(num_blocks, config.block_size, total_slots, config.max_model_len,
                                    prefill_budget=config.prefill_budget, max_running=min(slots, total_slots),
-                                   cache_entries=entries, host_blocks=host[0], host_slots=host[1])
+                                   cache_entries=entries, host_blocks=host[0], host_slots=host[1],
+                                   single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
+                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT else 0)
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
@@ -517,7 +567,7 @@ class Engine:
         config = self.config
         _stage("memory", "measuring the activation memory")
         sizes = profile_prompts(config.prefill_budget, config.max_model_len, config.max_num_seqs,
-                                PROMPT_LOGPROBS_CHUNK)
+                                PROMPT_LOGPROBS_CHUNK, single=kernels.ROW_INVARIANT)
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
         free, total = torch.cuda.mem_get_info(self.device)
         try:
@@ -567,28 +617,38 @@ class Engine:
             self.runner.release(["profile"])
         return peak, kept
 
-    def _watch_workers(self) -> None:
-        """A tensor-parallel worker that is gone without a recorded failure (killed, a crash of the process) leaves
-        rank 0 waiting in a collective: end the process instead, so whoever runs it (the API process, the panel)
-        sees the failure. After a recorded failure (distributed.FailureWord), the collectives of rank 0 are aborted
-        and its step stops with the reason; the process ends only if it has not started to close after
-        FAILED_CLOSE_S seconds."""
-        import time
+    def _watch_start(self) -> None:
+        """Start the worker watch (_watch_workers) in a daemon thread."""
+        import threading
 
-        failed_at = None
-        while not getattr(self, "_closing", False):
-            for p in self.workers:
-                if p.is_alive() or getattr(self, "_closing", False):
-                    continue
-                why = distributed.failure_reason()
-                if why is not None:
-                    failed_at = failed_at or time.monotonic()
-                    if time.monotonic() - failed_at < FAILED_CLOSE_S:
-                        continue
-                print(f"seventy: tensor-parallel worker {p.name} exited with code {p.exitcode}"
-                      f"{f' ({why})' if why else ''}; stopping", flush=True)
-                os._exit(70)
-            time.sleep(1.0)
+        threading.Thread(target=self._watch_workers, daemon=True, name="worker-watch").start()
+
+    def _watch_workers(self) -> None:
+        """A dead tensor-parallel worker leaves rank 0 waiting in a collective forever, also during the start (the
+        weight loading ends with NCCL collectives that wait for every rank): end the process instead, with the reason,
+        so whoever runs it (the API process, the panel, a script) sees the failure. During the start, rank 0 first
+        gets START_GRACE seconds to raise the error itself (__init__ then stops the watch). After a recorded failure
+        (distributed.FailureWord), the collectives of rank 0 are aborted and its step stops with the reason; the
+        process ends only if it has not started to close after FAILED_CLOSE_S seconds."""
+        while not self._closing:
+            dead = next((p for p in self.workers if not p.is_alive()), None)
+            if dead is None:
+                time.sleep(1.0)
+                continue
+            starting = self._starting
+            why = distributed.failure_reason()
+            grace = max(self.START_GRACE if starting else 0.0, FAILED_CLOSE_S if why is not None else 0.0)
+            end = time.monotonic() + grace
+            while not self._closing and time.monotonic() < end:
+                time.sleep(0.2)
+            if self._closing:
+                return
+            code = dead.exitcode
+            how = f"was killed by signal {-code}" if code is not None and code < 0 else f"exited with code {code}"
+            print(f"seventy: tensor-parallel worker {dead.name} {how}{' while the engine started' if starting else ''}"
+                  f"{f' ({why})' if why else ''}; stopping (the worker's own error, if it printed one, is above)",
+                  flush=True)
+            os._exit(70)
 
     @property
     def kv_capacity_tokens(self) -> int:
@@ -773,6 +833,10 @@ class Engine:
         outputs: dict[str, RequestOutput] = {}
         if plan.copies:
             self.runner.copy(plan.copies)
+        if plan.replay:
+            self.runner.run_decode(plan.replay)
+            for w in plan.replay:
+                w.request.computed = w.start + w.count
         if plan.decode:
             if self.drafter is not None:
                 self._spec_decode(plan.decode, outputs)
@@ -958,7 +1022,9 @@ class Engine:
                 row.update(force_off=off, close=close, think_end=end)
             if r.grammar is not None and r.grammar.needs(r.draft[:k]):
                 masked.append((r.grammar, r.draft[:k], row))
-            if p.temperature > 0 and verify == PLAIN:
+            if p.temperature > 0 and p.seed is not None:
+                row["keys"] = (1, key_of(p.seed), len(r.prompt) + len(r.output))
+            elif p.temperature > 0 and verify == PLAIN:
                 row["u_residual"] = torch.rand(1, generator=r.generator)
             elif p.temperature > 0:
                 gen = r.generator

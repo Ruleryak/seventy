@@ -316,16 +316,99 @@ def _sharded_step(case, size: int, kernels_on: bool, monkeypatch):
     return n, new
 
 
+ROUNDING = 2.0**-14
+"""The relative margin within which the FP32 sums of the device steps (over up to 70,000 weights, in other orders and
+shards than the float64 reference) can flip a decision: about 1,000 times the FP32 unit roundoff. A row may differ
+from the float64 reference only when one of its decisions (an acceptance test u_accept * q(draft) <= p(draft), or the
+CDF point of its new token) lies within this margin of its boundary."""
+
+
+def _float64_rows(case, stop, limit, wide):
+    """Per row with wide > 0, in float64 with the random numbers of the case: (accepted drafts after the cut, the new
+    tokens up to them, the smallest relative margin of the row's decisions: each acceptance test that ran, and the
+    distance of the CDF point from the edges of the picked token's interval); None for the other rows."""
+    from seventy.engine.spec import cut_host
+
+    logits, drafts, q, cand, temp, min_p, u_accept, u_residual = (t.cpu() for t in case)
+    b, k = drafts.shape
+    out = []
+    for i in range(b):
+        if not wide[i] > 0:
+            out.append(None)
+            continue
+        x = logits[i].double()
+        e = torch.exp((x - x.max(-1, keepdim=True).values) / float(temp[i]))
+        e = torch.where(e >= float(min_p[i]), e, torch.zeros_like(e))
+        total = e.sum(-1)
+        margins, n = [], 0
+        while n < k:
+            d = int(drafts[i, n])
+            qd = float(q[i, n][cand[i, n] == d].double().sum())
+            pd = float(e[n, d] / total[n])
+            if qd > 0:
+                lhs = float(u_accept[i, n]) * qd
+                margins.append(abs(lhs - pd) / max(lhs, pd))
+            if not (qd > 0 and float(u_accept[i, n]) * qd <= pd):
+                break
+            n += 1
+        w = e[n].clone()
+        if n < k:
+            q_tok = torch.zeros_like(w).scatter_add_(0, cand[i, n], q[i, n].double())
+            res = (w - torch.minimum(w, q_tok * total[n])).clamp(min=0)
+            if res.sum() > 0:
+                w = res
+        cum = torch.cumsum(w, 0)
+        point = float(u_residual[i, n]) * float(cum[-1])
+        last = int(torch.nonzero(w > 0).max())
+        pick = min(int((cum <= point).sum()), last)
+        low = float(cum[pick - 1]) if pick > 0 else 0.0
+        margins.append(min(abs(point - low), abs(float(cum[pick]) - point)) / float(cum[-1]))
+        new = drafts[i, :n].tolist() + [pick]
+        stops = {int(t) for t in stop[i].tolist() if t >= 0}
+        n_cut = cut_host(n, new, stops, int(limit[i]))
+        out.append((n_cut, new[: n_cut + 1], min(margins)))
+    return out
+
+
+def _check_rows(got, ref, n0, new0, wide):
+    """Every row equals the float64 reference unless one of its decisions lies within ROUNDING of its boundary; rows
+    that do not take the whole vocabulary keep their values. Returns the rows that differ."""
+    n, new = got[0].cpu(), got[1].cpu()
+    differ = []
+    for i, r in enumerate(ref):
+        if r is None:
+            assert int(n[i]) == int(n0[i]) and new[i].tolist() == new0[i].tolist(), i
+            continue
+        if (int(n[i]), new[i, : int(n[i]) + 1].tolist()) != (r[0], r[1]):
+            assert r[2] <= ROUNDING, (i, int(n[i]), new[i].tolist(), r)
+            differ.append(i)
+    return differ
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("size", [1, 3])
 def test_kernel_steps_match_the_pytorch_steps(size, monkeypatch):
-    case = tuple(t.cuda() for t in _case(12, b=48, v=70000, c=16))
-    ref = _sharded_step(case, 1, False, monkeypatch)
-    got = _sharded_step(case, size, True, monkeypatch)
-    wide = _step_inputs(case)[2] > 0
-    assert torch.equal(got[0][~wide], _step_inputs(case)[3][~wide])
-    assert (got[0] == ref[0]).float().mean() >= 0.98
-    assert (got[1] == ref[1]).all(-1).float().mean() >= 0.95
+    """The kernels (one shard or three) and the PyTorch steps give each row the float64 reference's accepted count
+    and tokens, except rows with a decision within FP32 rounding of its boundary (ROUNDING)."""
+    case = tuple(t.cuda() for t in _case(12, b=192, v=70000, c=16))
+    stop, limit, wide, n0, new0 = _step_inputs(case)
+    ref = _float64_rows(case, stop.cpu(), limit.cpu(), wide.cpu())
+    torch_rows = _check_rows(_sharded_step(case, 1, False, monkeypatch), ref, n0.cpu(), new0.cpu(), wide.cpu())
+    kernel_rows = _check_rows(_sharded_step(case, size, True, monkeypatch), ref, n0.cpu(), new0.cpu(), wide.cpu())
+    assert sum(r is not None for r in ref) > 100
+    assert len(torch_rows) <= 2 and len(kernel_rows) <= 2, (torch_rows, kernel_rows)
+
+
+def test_float64_rows_follow_the_rejection_rule():
+    """_float64_rows on a small case: its rows agree with run_reference (the same rule without the cut)."""
+    case = _case(3, b=32, v=500)
+    stop, limit, wide, _, _ = _step_inputs(case, stops=False)
+    limit = torch.full_like(limit, 10)
+    ref = _float64_rows(case, stop, limit, wide)
+    ns, news = run_reference(*case)
+    for i, r in enumerate(ref):
+        if r is not None:
+            assert (r[0], r[1]) == (ns[i], news[i]) and r[2] > 0
 
 
 @pytest.mark.gpu

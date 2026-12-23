@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from ..engine.cache import ModelCache
+from ..ops import kernels
 from . import penalties
 from .graphs import DecodeGraphs
 from .sampling import host_only
@@ -240,14 +241,16 @@ class ModelRunner:
             return
         dev = self.device
         r = torch.tensor(rows, dtype=torch.long, device=dev)
-        self.drafter.write_context(self._feats[r], torch.tensor(positions, dtype=torch.long, device=dev),
-                                   torch.tensor(slots, dtype=torch.long, device=dev))
+        with kernels.row_variant():
+            self.drafter.write_context(self._feats[r], torch.tensor(positions, dtype=torch.long, device=dev),
+                                       torch.tensor(slots, dtype=torch.long, device=dev))
 
     def draft(self, anchors: list[int], starts: list[int], slots: list[int], temperatures: list[float], generators):
         self._send(("draft", anchors, starts, slots))
         dev = self.device
-        return self.drafter.draft(torch.tensor(anchors, device=dev), torch.tensor(starts, device=dev),
-                                  torch.tensor(slots, device=dev), temperatures, generators)
+        with kernels.row_variant():
+            return self.drafter.draft(torch.tensor(anchors, device=dev), torch.tensor(starts, device=dev),
+                                      torch.tensor(slots, device=dev), temperatures, generators)
 
     def _tensors(self, *lists, dtype=torch.long):
         return [torch.tensor(x, dtype=dtype, device=self.device) for x in lists]
@@ -267,7 +270,8 @@ class ModelRunner:
         if send:
             self._send(("mtp_prefill", row_tokens))
         (tokens,) = self._tensors(row_tokens)
-        self._mtp_out = self.drafter.run(tokens, self._feats, self._run_step, self.cache)
+        with kernels.row_variant():
+            self._mtp_out = self.drafter.run(tokens, self._feats, self._run_step, self.cache)
 
     def mtp_first(self, rows, tokens, positions, tables, deltas, slots, ready=None, send: bool = True):
         """First drafts after a prefill: rows index the last prefill step's rows (each sequence's last prefill row);
@@ -276,7 +280,8 @@ class ModelRunner:
             self._send(("mtp_first", rows, tokens, positions, tables, deltas, slots, ready))
         r, tok, pos, dl, sl = self._tensors(rows, tokens, positions, deltas, slots)
         out = self._mtp_out[r] if ready and any(ready) else None
-        return self.drafter.first(self._feats[r], tok, pos, self._tables(tables), dl, sl, self.cache, out, ready)
+        with kernels.row_variant():
+            return self.drafter.first(self._feats[r], tok, pos, self._tables(tables), dl, sl, self.cache, out, ready)
 
     def mtp_verify(self, row_tokens, last_rows, positions, tables, deltas, slots, send: bool = True):
         """Drafts after a verify step outside the CUDA graphs: row_tokens is the token after each verify row,
@@ -284,7 +289,9 @@ class ModelRunner:
         if send:
             self._send(("mtp_verify", row_tokens, last_rows, positions, tables, deltas, slots))
         rt, lr, pos, dl, sl = self._tensors(row_tokens, last_rows, positions, deltas, slots)
-        return self.drafter.after_rows(self._step, self._feats, rt, lr, pos, self._tables(tables), dl, sl, self.cache)
+        with kernels.row_variant():
+            return self.drafter.after_rows(self._step, self._feats, rt, lr, pos, self._tables(tables), dl, sl,
+                                           self.cache)
 
     def close(self) -> None:
         for p in self.peers:

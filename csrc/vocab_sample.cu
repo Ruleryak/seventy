@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "keyed.cuh"
 
 /*
  * Speculative acceptance over the whole vocabulary (seventy/engine/spec.py: FullVocab.measure and full_vocab_accept
@@ -23,6 +24,9 @@
  *   full_vocab_finish  per sequence (one thread) with temp > 0: the drafts up to n, then the owner rank's token, cut
  *                      at the first stop token and at the token limit (cut_at_stops), written over the top-k
  *                      acceptance's accepted count and new tokens.
+ *   keyed_vocab_best   per keyed row (one block): the largest x / temp + keyed_gumbel of the kept tokens of this
+ *                      rank's span and its token. A token whose x / temp + kGumbelMax does not pass the thread's best
+ *                      so far cannot win and skips its Gumbel number.
  */
 
 namespace seventy {
@@ -336,8 +340,59 @@ __global__ void full_vocab_finish_kernel(int64_t *n_io, int64_t *new_io, const i
   n_io[b] = n < cap ? n : cap;
 }
 
+__global__ void keyed_vocab_best_kernel(float *best_out, int64_t *best_id, const float *x, int64_t ld, int n,
+                                        int64_t lo, const float *top, const float *temp, const float *min_p,
+                                        const int64_t *keys) {
+  __shared__ float sv[32];
+  __shared__ int64_t st[32];
+  const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+  float best = -INFINITY;
+  int64_t tok = kNoToken;
+  const float t = temp[r];
+  if (t > 0.0f && keys[3 * r] != 0) {
+    const float hi = top[r], inv = 1.0f / t, floor_p = min_p[r];
+    const int64_t key = keys[3 * r + 1], pos = keys[3 * r + 2];
+    const float *row = x + static_cast<int64_t>(r) * ld;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      const float xi = row[i];
+      if (kept_weight(xi, hi, inv, floor_p) <= 0.0f) continue;
+      const float scaled = xi / t;
+      if (scaled + kGumbelMax <= best) continue;
+      const float s = scaled + keyed_gumbel(key, pos, lo + i);
+      keyed_better(best, tok, s, lo + i);
+    }
+  }
+  keyed_warp_best(best, tok);
+  if (lane == 0) {
+    sv[warp] = best;
+    st[warp] = tok;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    best = lane < warps ? sv[lane] : -INFINITY;
+    tok = lane < warps ? st[lane] : kNoToken;
+    keyed_warp_best(best, tok);
+    if (lane == 0) {
+      best_out[r] = best;
+      best_id[r] = best > -INFINITY ? tok : kNoToken;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace seventy
+
+SEVENTY_API int seventy_keyed_vocab_best(float *best, int64_t *best_id, const float *x, int64_t ld, int rows, int n,
+                                         int64_t lo, const float *top, const float *temp, const float *min_p,
+                                         const int64_t *keys, cudaStream_t stream) {
+  using namespace seventy;
+  if (best == nullptr || best_id == nullptr || x == nullptr || top == nullptr || temp == nullptr ||
+      min_p == nullptr || keys == nullptr || rows < 0 || n < 0)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (rows == 0) return SEVENTY_OK;
+  keyed_vocab_best_kernel<<<rows, kChunkThreads, 0, stream>>>(best, best_id, x, ld, n, lo, top, temp, min_p, keys);
+  return launch_status();
+}
 
 SEVENTY_API int seventy_vocab_chunk_sums(float *sums, const float *x, int64_t ld, int rows, int n, int chunk,
                                          const float *top, const float *temp, const float *min_p,
