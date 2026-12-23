@@ -71,14 +71,15 @@ def test_every_recommended_build_has_shipped_facts():
     """Every recommended build has GPU columns before a download (the facts of catalog_facts.json, made by
     make_catalog_facts.py; MiniCPM5-2B, Qwen3.6-35B-A3B and Flash-Next had none and showed "not known before a
     check"). On four 32 GB GPUs each GGUF build of Inkling 2 Mini and MiniCPM5 fits one GPU (tight: less than the
-    full context), Flash-Next NVFP4 needs 3, and its Coder GGUF fits one GPU."""
+    full context), Flash-Next NVFP4 needs 3, or 1 or 2 with a share of its experts in host memory (its routed_size
+    from the local copy), and its Coder GGUF fits one GPU."""
     for r in models.RECOMMENDED:
-        rows = models.catalog_rows(r, 32 << 30, 4)
+        rows = models.catalog_rows(r, V100_CUDA, 4)
         assert rows is not None, r["key"]
         if r["tab"] in ("inkling", "minicpm5") and r["variant"]:
             assert rows[0]["state"] in ("yes", "tight"), (r["key"], rows[0])
-    by_key = {r["key"]: models.catalog_rows(r, 32 << 30, 4) for r in models.RECOMMENDED}
-    assert [x["state"] for x in by_key["flash-next"]][:2] == ["no", "no"] and by_key["flash-next"][2]["state"] != "no"
+    by_key = {r["key"]: models.catalog_rows(r, V100_CUDA, 4) for r in models.RECOMMENDED}
+    assert [x["state"] for x in by_key["flash-next"]][:2] == ["ram", "ram"] and by_key["flash-next"][2]["state"] != "no"
     assert by_key["flash-next-coder"][0]["state"] in ("yes", "tight", "ram")
 
 
@@ -882,3 +883,28 @@ def test_gguf_downloads_take_only_the_base_files_that_seventy_reads():
     for f in root.rglob("*.py"):
         text = f.read_text()
         assert '"vocab.json"' not in text and '"merges.txt"' not in text and "'merges.txt'" not in text, f
+
+
+def test_every_build_has_the_facts_of_its_rows_and_the_head_rule_of_the_engine():
+    """Every recommended build has gpu_size (the 27B: its local copy's files less the MTP layer, before its file
+    size), every build whose routed experts can stay in host memory has routed_size and, when its family keeps
+    prefill banks, bank_arrays (Qwen3.6-35B-A3B NVFP4, Flash-Next, Qwen4 and Inkling 2 Mini: counted from local copies;
+    their rows offered no share of experts in host memory before), and a build counted from a local copy has
+    head_fp16, the engine's rule (memory.head_in_fp16): nvidia's Qwen3.6-35B-A3B NVFP4 keeps an NVFP4 head, so its
+    DFlash2 drafter has no FP8 copy of it."""
+    from seventy.memory import drafter_gpu_bytes
+
+    facts = models.catalog_facts()
+    for r in models.RECOMMENDED:
+        own = facts["entries"][r["key"]]
+        cfg = models.parse_config(facts["configs"][own["config"]])
+        assert own.get("gpu_size"), r["key"]
+        if r["key"] in ("35b-a3b", "flash-next", "qwen4-35b-a3b", "qwen4-35b-a3b-nvfp4") or r["tab"] == "inkling":
+            assert own.get("routed_size") and own.get("bank_arrays"), r["key"]
+    assert facts["entries"]["35b-a3b"]["head_fp16"] is False
+    entry = next(r for r in models.RECOMMENDED if r["key"] == "35b-a3b")
+    cfg = models.parse_config(facts["configs"][facts["entries"]["35b-a3b"]["config"]])
+    chosen = models.catalog_drafter(entry, cfg)
+    raw = facts["configs"][facts["entries"]["dflash2-35b-a3b"]["config"]]
+    assert chosen["method"] == "DFlash2" and chosen["per_gpu"][1] == drafter_gpu_bytes(raw, cfg, 1, False)
+    assert chosen["per_gpu"][1] < drafter_gpu_bytes(raw, cfg, 1, True)

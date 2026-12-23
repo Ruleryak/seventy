@@ -1142,8 +1142,9 @@ def catalog_drafter(entry: dict, cfg) -> dict:
     {"method", "name", "drafts" (memory.draft_tokens)} and for MTP "mtp" (bytes) and "mtp_layer", for a DFlash2 or
     DSpark drafter "shape" (memory.DrafterShape), "per_gpu" (its GPU bytes on one GPU for each count of GPU_COUNTS:
     memory.drafter_gpu_bytes from its config, with the FP8 copy of the build's head when the build keeps it in FP16:
-    every safetensors build, and the GGUF builds of a family that keeps its head in FP16) and "bytes" (per_gpu on one
-    GPU; the catalog fact gpu_size of the drafter is what engine starts measured on one GPU)."""
+    the catalog fact head_fp16, memory.head_in_fp16 of a local copy, else every safetensors build and the GGUF builds
+    of a family that keeps its head in FP16) and "bytes" (per_gpu on one GPU; the catalog fact gpu_size of the drafter
+    is what engine starts measured on one GPU)."""
     facts = catalog_facts()
     own = facts["entries"].get(entry["key"]) or {}
     drafters = []
@@ -1153,7 +1154,7 @@ def catalog_drafter(entry: dict, cfg) -> dict:
         if d["model"] != entry["model"] or raw is None:
             continue
         drafters.append((d, drafter_method(raw) or "DFlash2", raw))
-    head = not entry.get("variant") or families.of(cfg).gguf_tables_on_gpu
+    head = own.get("head_fp16", not entry.get("variant") or families.of(cfg).gguf_tables_on_gpu)
 
     def chosen(d: dict, method: str, raw: dict) -> dict:
         per_gpu = {n: drafter_gpu_bytes(raw, cfg, n, head) for n in GPU_COUNTS}
