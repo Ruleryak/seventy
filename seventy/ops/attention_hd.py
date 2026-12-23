@@ -124,7 +124,7 @@ def decode_tokens(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_c
     hq, hkv = q.shape[1], k_cache.shape[2]
     tables, starts, lens = layout or token_layout(block_tables, query_start, context_lens, max_query_len)
     splits = decode_splits(1, hkv, hq // hkv, k_cache)
-    return decode(q, qkv, k_cache, v_cache, tables, starts, lens, 1, 0, scale, k_scale, v_scale, gated, splits)
+    return decode(q, qkv, k_cache, v_cache, tables, starts, lens, 1, 0, scale, k_scale, v_scale, gated, splits=splits)
 
 
 def _step_token_layout(step) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

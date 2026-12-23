@@ -198,3 +198,20 @@ def test_a_preempted_request_gets_the_rows_of_a_request_alone(host):
     assert y.preemptions >= 1
     assert cache.rows["y"] == alone(second, tokens=60)
     assert cache.rows["x"] == alone(first, tokens=60)
+
+
+def test_exact_reuse_with_many_entries():
+    """With many cache entries (more than a prefix index's scan limit after the merge with the indexed lookup), the
+    next turn of a conversation still reuses only exact entries: the rows of an empty cache."""
+    s = Scheduler(num_blocks=12000, block_size=BS, num_slots=48, max_model_len=16384, prefill_budget=BUDGET,
+                  cache_entries=40, single_prefill=True, exact_reuse=True)
+    cache = HistoryCache()
+    first = DOC + text(3, 40)
+    for i in range(12):
+        run(s, cache, [Request(f"o{i}", text(100 + i, 600) + text(200 + i, 30), SamplingParams(max_tokens=4))])
+    run(s, cache, [Request("x", first, SamplingParams(max_tokens=12))])
+    second = first + [7 + i for i in range(12)] + text(5, 50)
+    y = Request("y", second, SamplingParams(max_tokens=12))
+    run(s, cache, [y])
+    assert len(s.cache.entries) > 8
+    assert cache.rows["y"] == alone(second)
