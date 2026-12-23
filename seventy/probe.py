@@ -23,6 +23,7 @@ from pathlib import Path
 
 import torch
 
+from . import __version__
 from .memory import PROBE_VERSION
 from .parallel import Parallel
 
@@ -195,9 +196,9 @@ def probe(model_path: str, tp: int, vision: bool = True, mtp: bool = False, devi
                 del drafter
             finally:
                 moe.MTP_EXPERTS = kept
-    out = {"version": PROBE_VERSION, "tp": tp, "vision": vision_bytes, "base": base, "mtp": mtp_bytes,
-           "mtp_q2_0": mtp_q2_0, "layer": per_kind, "experts": experts, "alpha": alpha, "experts_per_rank": per_rank,
-           "count": {k: kinds.count(k) for k in first}, "layers_built": layers}
+    out = {"version": PROBE_VERSION, "seventy": __version__, "tp": tp, "vision": vision_bytes, "base": base,
+           "mtp": mtp_bytes, "mtp_q2_0": mtp_q2_0, "layer": per_kind, "experts": experts, "alpha": alpha,
+           "experts_per_rank": per_rank, "count": {k: kinds.count(k) for k in first}, "layers_built": layers}
     if cfg.text.is_moe:
         from .memory import bank_arrays
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -103,6 +104,12 @@ and of the allocator's blocks of all tensors: 8.0 MB measured (lmstudio Q4_K_M, 
 
 LOOP_INDEX = 1000
 """Cache index of layer l in pass p >= 1 of the loop core: p * LOOP_INDEX + l (as config.LoopSpec.visit_index)."""
+
+
+ATTENTION_PROJECTIONS = re.compile(r"(\.attn\.(wq_du|wk_dv|wv_dv|wo_ud|gate_attn|wr_du)\.weight|"
+                                   r"blk\.\d+\.attn_(q|k|v|output|gate|rel)\.weight)$")
+"""The names of the attention projections of a layer of the language model, in safetensors and GGUF files: the
+rows of a GPU's KV heads and their query heads (Inkling2Family.uneven_bytes)."""
 
 
 @dataclass(frozen=True)
@@ -461,7 +468,9 @@ class Inkling2Family(Family):
         per layer, each a down [gate_rank, 2 x hidden] and a forget and a gain [hidden, gate_rank]) in FP32 and the
         layer's stacked copies of them in FP32 and BF16 for the gate kernels (10 bytes per value), and each MoE
         layer's router in FP32 with its FP16 copy (moe.Inkling2MoE._fp16_router: 6 bytes per value); the files hold
-        both at 2 bytes per value (BF16, or GGUF F32 as memory.gguf_gpu_bytes counts it). Also the FP32 row factors
+        both at 2 bytes per value (BF16, or GGUF F32 as memory.gguf_gpu_bytes counts it). The embedding table
+        (model.inkling2.Inkling2TextModel.embed: FP16, whole on every GPU; the files count it at 2 bytes per value,
+        gguf_tables_on_gpu). Also the FP32 row factors
         of a GGUF folder's NVFP4 experts (gguf_nvfp4_factor_bytes, split with the experts: 47 MB for unsloth's
         UD-Q4_K_XL) and the small FP32 tensors (SMALL_FP32). lmstudio-community's Q4_K_M on one GPU without offload
         (a census of its GPU tensors): 18.911 GB allocated where the files count 18.605 GB; the gates 0.226 GB and
@@ -470,8 +479,70 @@ class Inkling2Family(Family):
         h = cfg.text.hidden_size
         gates = (ic.loop_end - ic.loop_start) * 16 * ic.gate_rank * h if ic.loop_passes > 1 else 0
         router = ic.num_layers * ic.num_experts * h
+        embed = 2 * cfg.text.vocab_size * h
         return (10 * gates - 2 * gates // tp + 6 * router - 2 * router // tp + gguf_nvfp4_factor_bytes(path) // tp
-                + SMALL_FP32)
+                + embed - embed // tp + self.uneven_bytes(cfg, path, tp) + SMALL_FP32)
+
+    def own_drafter_growth(self, cfg, path) -> int:
+        """Family.own_drafter_growth: the folded Markov head of the DSpark drafter (model.inkling2_dspark
+        DSparkDrafter._fold: the target's head times the file's hidden_out, [vocabulary, markov_rank] in FP16 and
+        the bias [vocabulary] in FP32, whole on every GPU), which mtp.safetensors and an unsloth GGUF drafter file do
+        not hold (a mainline GGUF drafter file holds it, gguf_drafter.InklingDraftGGUF.folded). 0.10 GB for the
+        official drafter: with it, the official build's start on one V100 measured 0.70 GB of drafter, the estimate
+        0.69 GB."""
+        import json
+
+        from ..config import GGUF_DRAFTER_SAFETENSORS
+        from ..gguf_drafter import InklingDraftGGUF, markov_context_file
+
+        p = Path(path)
+        try:
+            rank = int(json.loads((p / "config.json").read_text())["mtp_config"]["markov_rank"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0
+        own = any((p / name).is_file() for name in GGUF_DRAFTER_SAFETENSORS) or not any(p.glob("*.gguf"))
+        if not own:
+            f = markov_context_file(p)
+            if f is None or InklingDraftGGUF(f).folded:
+                return 0
+        vocab = cfg.text.vocab_size
+        return vocab * rank * 2 + vocab * 4
+
+    def uneven_bytes(self, cfg, path, tp: int) -> int:
+        """What the fullest of tp GPUs keeps beyond an equal share when the split is not even (3 GPUs): the
+        attention projections of its KV heads and their query heads (split.max_head_split: 3 of 8 KV heads) and its
+        routed experts (split.balanced: 43 of 128), each from the bytes of the files (ATTENTION_PROJECTIONS,
+        memory.routed_expert_bytes; without a folder, the catalog, from the shapes at 2 bytes per value); the output
+        head's rows (split.VOCAB_ALIGN units) and the vision tower's attention heads (6 of 16) and MLP columns, FP16
+        in every format. The official build on 3 GPUs: 0.12 GB."""
+        from ..memory import _tensor_bytes, routed_expert_bytes
+        from ..split import VOCAB_ALIGN, balanced, max_head_split
+
+        t, ic = cfg.text, cfg.text.family_config
+        kv, _ = max_head_split(t.num_heads, t.num_kv_heads, tp)
+        e0, e1 = balanced(ic.num_experts, tp, 0)
+        v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
+        head = 2 * t.vocab_size * t.hidden_size
+        out = int(head * (v1 - v0) / t.vocab_size) - head // tp
+        v = cfg.vision
+        if v is not None:
+            h0, h1 = balanced(v.num_heads, tp, 0)
+            i0, i1 = balanced(v.intermediate_size, tp, 0, 8 if v.intermediate_size % 8 == 0 else 1)
+            attn = 2 * v.depth * 4 * v.hidden_size * v.hidden_size
+            mlp = 2 * v.depth * 2 * v.hidden_size * v.intermediate_size
+            out += (int(attn * (h1 - h0) / v.num_heads) - attn // tp
+                    + int(mlp * (i1 - i0) / v.intermediate_size) - mlp // tp)
+        if kv * tp == t.num_kv_heads and (e1 - e0) * tp == ic.num_experts:
+            return out
+        if path is not None:
+            attention = _tensor_bytes(path, lambda name: ATTENTION_PROJECTIONS.search(name) is not None)
+            experts = routed_expert_bytes(path)
+        else:
+            h, d = t.hidden_size, t.head_dim
+            attention = 2 * ic.num_layers * h * d * (3 * t.num_heads + 2 * t.num_kv_heads)
+            experts = 2 * ic.num_layers * ic.num_experts * 3 * h * t.moe_intermediate_size
+        return (out + int(attention * kv / t.num_kv_heads) - attention // tp
+                + int(experts * (e1 - e0) / ic.num_experts) - experts // tp)
 
     def drafter_layers(self, cfg) -> tuple[int, int]:
         """(layer visits, layer visits): a drafter reads the inputs of layer visits (Inkling2Config.visits order) and

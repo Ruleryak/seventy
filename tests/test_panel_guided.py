@@ -5,7 +5,7 @@ The checkpoint folders are skeletons of the checkpoints in the Hugging Face cach
 test skips when its checkpoint is not in the cache."""
 
 import pytest
-from test_panel_families import INKLING, MINICPM5, fake_inventory, skeleton
+from test_panel_families import INKLING, MINICPM5, V100_CUDA, fake_inventory, skeleton
 
 from seventy.panel import guided, hardware, models
 
@@ -48,7 +48,7 @@ def test_each_use_and_priority_sets_its_settings(cache):
     an 8K reply limit, long documents a larger prompt step; exact takes the FP16 KV cache, speed 8-bit dense weights;
     on one GPU the context shrinks to what the KV cache holds."""
     cpm = skeleton(MINICPM5, cache)
-    m = models.check(cpm, 32 << 30, 4)
+    m = models.check(cpm, V100_CUDA, 4)
     d, inv = m.details, fake_inventory()
     agents = guided.derive(profile(cpm), d, inv)
     assert agents["max_num_seqs"] == 8 and agents["gpus"] == [0, 1, 2, 3] and agents["kv_cache_dtype"] == "int8"
@@ -72,7 +72,7 @@ def test_choices_say_why_a_choice_is_not_offered(cache, monkeypatch):
     monkeypatch.setattr(Inkling2Family, "split_problems",
                         lambda self, cfg, tp: ["8 KV heads do not split over 3 GPUs"] if tp == 3 else [])
     ink = skeleton(INKLING, cache)
-    d = models.check(ink, 32 << 30, 4).details
+    d = models.check(ink, V100_CUDA, 4).details
     out = guided.choices(profile(ink), d, fake_inventory())
     gpus = {r["key"]: r for r in out["slots"]["gpus"]}
     assert gpus[3]["blocked"] and "1, 2 or 4" in gpus[3]["blocked"]
@@ -118,7 +118,7 @@ def test_guided_takes_the_share_of_experts_in_host_memory_that_the_models_page_s
     from seventy.panel import planner
 
     cpm = skeleton(MINICPM5, cache)
-    d = models.check(cpm, 32 << 30, 4).details
+    d = models.check(cpm, V100_CUDA, 4).details
     real = planner.plan
 
     def plan(s, *a, **k):

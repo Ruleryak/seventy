@@ -746,7 +746,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         image = max(image, prompt + pixels // (v.patch_size * v.spatial_merge_size) ** 2 * 2 * t.hidden_size)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2) if graphs else 0
-    return activations + graph + max(512 << 20, activations // 10)
+    return activations + graph + max(RESERVE_MARGIN, activations // 10)
 
 
 def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
@@ -1655,6 +1655,25 @@ def checkpoint_bytes(path: str | Path) -> int:
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 
 
+def counted_bytes(path: str | Path, keep) -> int:
+    """The bytes that checkpoint_bytes counts for the tensors whose names keep(name) accepts (safetensors names;
+    GGUF names, of the model files and of the vision projector file): the files' bytes with their format terms
+    (fp8_growth), or gguf_gpu_bytes of a GGUF folder (a vision projector at two bytes a value). Used for the tensors
+    that a family's loader keeps whole on every GPU (Family.weight_growth)."""
+    files = _shard_files(Path(path))
+    if not files and any(Path(path).glob("*.gguf")):
+        from .gguf import header, model_files, vision_file
+
+        main, _ = model_files(path)
+        vision = vision_file(path)
+        tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors if keep(n)]
+        arch = header(main[0]).metadata.get("general.architecture") if main else None
+        tower = sum(2 * math.prod(dims) for n, dims, _, _ in header(vision).tensors if keep(n)) if vision else 0
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch),
+                              gguf_float_layers_whole(arch))[0] + tower
+    return _tensor_bytes(path, keep) + fp8_growth(path, keep)
+
+
 def tied_head_bytes(cfg: ModelConfig, tp: int = 1) -> int:
     """Bytes on one rank of the output head that the checkpoint files do not hold. With tied embeddings
     (tie_word_embeddings), the files store the embedding once, and the engine keeps the head as its own FP16 copy of
@@ -1677,17 +1696,77 @@ def weights_per_gpu(cfg: ModelConfig, total: int, tp: int, path: str | Path | No
     return total // tp + tied_head_bytes(cfg, tp) + families.of(cfg).weight_growth(cfg, path, tp, mtp)
 
 
-START_MINIMUM = 800 << 20
-"""GPU memory that every start needs besides the weights and the drafter: the CUDA context and libraries (about
-0.3 GiB on a V100) and the smallest margin of the activation reserve (512 MiB). A GPU that cannot hold the weights
-with this much more cannot start the model."""
+START_OVERHEADS = Path(__file__).with_name("start_overheads.json")
+"""The memory outside the weights, the drafter, the KV cache and the activation reserve that engine starts measured
+on the tightest GPU (CUDA context, libraries, NCCL buffers, allocator blocks and kept buffers), less the family's
+workspace (Family.workspace_bytes) and less memory that other programs held: the least and the most of each family,
+GPU count and drafter class (start_overhead). Each entry names the builds, GPUs and code of its starts."""
 
 
-def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:
+@functools.lru_cache(maxsize=1)
+def _start_overheads() -> dict[tuple[str, int, str], dict]:
+    return {(e["family"], e["gpus"], e["drafter"]): e for e in json.loads(START_OVERHEADS.read_text())["entries"]}
+
+
+def drafter_class(draft_model: str | None) -> str:
+    """The drafter class of start_overhead: "none", "mtp" (the model's MTP layer) or "draft" (a DFlash2 or DSpark
+    checkpoint)."""
+    return "none" if not draft_model else ("mtp" if draft_model == "mtp" else "draft")
+
+
+class StartOverhead(NamedTuple):
+    least: int
+    most: int
+    basis: str
+    """Which starts the figures come from, in plain words."""
+
+
+def start_overhead(family: str, tp: int, drafter: str) -> StartOverhead:
+    """The least and the most memory outside the weights of measured starts (START_OVERHEADS) for a model of family
+    on tp GPUs with a drafter of class drafter (drafter_class). Without starts of that key: the starts of the family
+    and drafter class on the other GPU counts (the most of them) when tp is within the counts measured for the
+    family, else those of all families with tp GPUs and the drafter class, else those of all families and GPU counts
+    with the drafter class (8 GPUs: no start measured); basis says which."""
+    table = _start_overheads()
+    got = table.get((family, tp, drafter))
+    if got is not None:
+        return StartOverhead(got["least"], got["most"], f"{got['starts']} measured starts of this family on {tp} "
+                                                        f"GPU{'s' if tp > 1 else ''} with this drafter class")
+    counts = [n for (f, n, d) in table if f == family and d == drafter]
+    within = bool(counts) and tp < max(counts)
+    rules = ((lambda f, n: within and f == family, f"no measured start of this family on {tp} "
+                                                   f"GPU{'s' if tp > 1 else ''}; the starts of this family on other "
+                                                   f"GPU counts"),
+             (lambda f, n: n == tp, f"no measured start of this family; the starts of the other families on {tp} "
+                                    f"GPU{'s' if tp > 1 else ''}"),
+             (lambda f, n: True, f"no measured start on {tp} GPU{'s' if tp > 1 else ''}; the starts of all families "
+                                 f"and GPU counts"))
+    for keep, basis in rules:
+        near = [e for (f, n, d), e in table.items() if d == drafter and keep(f, n)]
+        if near:
+            return StartOverhead(min(e["least"] for e in near), max(e["most"] for e in near), basis)
+    raise ValueError(f"start_overheads.json has no start with the drafter class {drafter}")
+
+
+RESERVE_MARGIN = 512 << 20
+"""The least margin of the activation reserve for the allocator (Engine._measure_reserve, activation_estimate)."""
+
+
+def start_minimum(reserve: int | None = None) -> int:
+    """GPU memory that every start needs besides the weights and the drafter: the least memory outside the weights
+    of all measured starts (START_OVERHEADS; MiniCPM5-1B on one V100 without a drafter: 438 MiB) and the least
+    activation reserve (RESERVE_MARGIN, or reserve: a reserve set by hand). A GPU that cannot hold the weights with
+    this much more cannot start the model."""
+    least = min(e["least"] for e in _start_overheads().values())
+    return least + (RESERVE_MARGIN if reserve is None else reserve)
+
+
+def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool,
+                     reserve: int | None = None) -> str:
     """Why the engine cannot start, beginning with "does not fit on N GPUs": the weights (with the drafter: drafter)
-    take per_gpu bytes on each of gpus GPUs, and with START_MINIMUM they need more than total, the memory of the
-    smallest GPU. offload: the model has routed experts that can stay in host memory (can_offload). The message names
-    the options that free GPU memory."""
+    take per_gpu bytes on each of gpus GPUs, and with start_minimum(reserve) they need more than total, the memory
+    of the smallest GPU (reserve: an activation reserve set by hand). offload: the model has routed experts that can
+    stay in host memory (can_offload). The message names the options that free GPU memory."""
     gib = 2**30
     what = "the model and the drafter do" if drafter else "the model does"
     need = "they need" if drafter else "it needs"
@@ -1697,9 +1776,8 @@ def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload
     if drafter:
         options.append("no drafter")
     return (f"{what} not fit on {gpus} GPU{'s' if gpus > 1 else ''}: {need} about {per_gpu / gib:.1f} GiB per GPU, "
-            f"and a start needs about "
-            f"{START_MINIMUM / gib:.1f} GiB more (the CUDA context and the activation memory), but the smallest GPU "
-            f"has {total / gib:.1f} GiB; use {_listed(options)}")
+            f"and a start needs about {start_minimum(reserve) / gib:.1f} GiB more (the CUDA context and the activation "
+            f"memory), but the smallest GPU has {total / gib:.1f} GiB; use {_listed(options)}")
 
 
 def load_shortage(part: str, used: int, total: int, gpus: int, drafter: bool, offload: bool) -> str:

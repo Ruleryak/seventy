@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+import seventy
+
 from seventy import memory
 from seventy.config import load_config
 from seventy.panel import hardware, planner, telemetry
@@ -152,8 +154,9 @@ def test_ngram_table_mode_preloads_only_a_table_that_fits():
 
 
 def fake_inventory(n=4, mem=32 << 30, cc=(7, 0)):
+    reserved = {32 << 30: 287_178_752, 16 << 30: 251_527_168}.get(mem, 0)
     gpus = [hardware.Gpu(i, "Tesla V100-SXM2-32GB", f"u{i}", f"00000000:{i:02x}:00.0", mem, cc,
-                         {j: 2 for j in range(n) if j != i}) for i in range(n)]
+                         {j: 2 for j in range(n) if j != i}, memory_reserved=reserved) for i in range(n)]
     return hardware.Inventory("580", gpus, "cpu", 32, 128 << 30, 100 << 30, 1 << 40, "/")
 
 
@@ -733,7 +736,8 @@ def test_probes_run_in_the_background_and_feed_the_plan(model_path, tmp_path, mo
     calls = []
     from seventy import memory
 
-    result = {"version": memory.PROBE_VERSION, "tp": 4, "vision": 0, "base": 1 << 30, "mtp": 0, "layer": {"x": 1 << 28},
+    result = {"version": memory.PROBE_VERSION, "seventy": seventy.__version__, "tp": 4, "vision": 0, "base": 1 << 30,
+              "mtp": 0, "layer": {"x": 1 << 28},
               "experts": {"x": 0}, "experts_per_rank": 0, "count": {"x": 64}}
 
     def fake_run(cmd, env, **kw):

@@ -1860,10 +1860,11 @@
   },
   "nano": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 61675741184,
+   "gpu_size": 60343612942,
    "mtp_size": 2371338240,
    "routed_size": 47915728896,
-   "size_growth": 88080384
+   "whole_size": 147816448,
+   "head_fp16": true
   },
   "nano-mxfp4": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
@@ -1871,7 +1872,8 @@
    "host_embed": 855638016,
    "mtp_size": 2271508992,
    "routed_size": 47915728896,
-   "size_growth": 88080384
+   "size_growth": 88080384,
+   "whole_size": 95289344
   },
   "nano-ud-iq2": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",

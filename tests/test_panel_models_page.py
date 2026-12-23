@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from test_panel_families import DSPARK, INKLING, MINICPM5, NANO, fake_inventory, skeleton
+from test_panel_families import (DSPARK, INKLING, MINICPM5, NANO, V100_16_CUDA, V100_CUDA, fake_inventory,
+                                 skeleton)
 
 from seventy.panel import hardware, models, planner
 
@@ -42,8 +43,8 @@ def hub_config(**text) -> dict:
 
 def test_the_token_estimate_of_each_gpu_count_gives_the_counts_that_fit():
     """fit_tokens has one estimate per GPU count of the machine; fits lists the counts with at least 1024 tokens."""
-    small = models.classify(hub_config(), "r", "r", 10 << 30, True, gpu_bytes=32 << 30, gpu_count=4)
-    big = models.classify(hub_config(), "r", "r", 52 << 30, True, gpu_bytes=32 << 30, gpu_count=4)
+    small = models.classify(hub_config(), "r", "r", 10 << 30, True, gpu_bytes=V100_CUDA, gpu_count=4)
+    big = models.classify(hub_config(), "r", "r", 52 << 30, True, gpu_bytes=V100_CUDA, gpu_count=4)
     assert sorted(small.details["fit_tokens"]) == ["1", "2", "3", "4"]
     assert big.details["fit_tokens"]["1"] < 1024 <= big.details["fit_tokens"]["2"]
     assert big.details["fits"] == [2, 3, 4]
@@ -229,7 +230,7 @@ def test_catalog_rows_count_host_memory():
     """The catalog rows of Qwen4 builds count their n-gram tables in host memory (catalog fact host_table), every
     row that runs a build counts the smallest prefix cache in host memory, and a share of experts in host memory that
     the free host memory does not hold leaves the count "no" with that reason."""
-    gpu16, gpu32, gib = 17179869184, 34359738368, 2**30
+    gpu16, gpu32, gib = V100_16_CUDA, V100_CUDA, 2**30
     radix = next(r for r in models.RECOMMENDED if r["key"] == "qwen4-35b-a3b-nvfp4")
     rows = models.catalog_rows(radix, gpu32, 4, 100 * gib)
     assert all(r["host_parts"]["tables"] == 20480458752 and r["host_parts"]["prefix_cache"] > 0
@@ -282,9 +283,9 @@ def test_a_tiny_kv_cache_shows_a_share_of_experts_in_host_memory(monkeypatch, ca
     monkeypatch.setattr(planner, "plan", lambda s, *a, **k: {**real(s, *a, **k), "kv_tokens": 14_784})
     assert planner.count_plans(str(cpm), None, fake_inventory(1))[0]["offload"] == 0.0
     gguf = next(r for r in models.RECOMMENDED if r.get("key") == "nano-mxfp4")
-    rows = models.catalog_rows(gguf, 34359738368, 4)
+    rows = models.catalog_rows(gguf, V100_CUDA, 4)
     assert rows[1]["state"] == "ram" and "without them the KV cache holds" in rows[1]["note"]
-    smallest_share_of(gguf, 34359738368, 2, rows[1])
+    smallest_share_of(gguf, V100_CUDA, 2, rows[1])
 
 
 def smallest_share_of(build: dict, gpu_bytes: int, gpus: int, row: dict) -> None:
@@ -301,7 +302,7 @@ def test_the_rows_find_the_share_of_experts_in_host_memory_that_the_needs_texts_
     slider: Mistral 5 Nano's checkpoint on one 32 GB GPU (its needs text: 1 GPU with --expert-offload 0.8) and
     unsloth's UD-Q3_K_XL on one (1 GPU with --expert-offload 0.55) run with a share above 0.5, and the row says so
     with the smallest share that gives a KV cache of planner.TINY_KV_TOKENS."""
-    gpu32 = 34359738368
+    gpu32 = V100_CUDA
     for key in ("nano", "nano-ud-q3"):
         build = next(r for r in models.RECOMMENDED if r.get("key") == key)
         row = models.catalog_rows(build, gpu32, 4)[0]
@@ -343,7 +344,7 @@ def test_catalog_banks_and_host_buffers_come_from_the_catalog_facts():
     cfg = models.parse_config(facts["configs"][own["config"]])
     logits = memory.host_logits_bytes(cfg)
     assert 0.24 * 2**30 < logits < 0.26 * 2**30 and own["host_embed"] == 150_405_120
-    rows = models.catalog_rows(cpm, 34359738368, 4, 100 * 2**30)
+    rows = models.catalog_rows(cpm, V100_CUDA, 4, 100 * 2**30)
     assert all(r["host_parts"]["buffers"] == logits + own["host_embed"] for r in rows if r["state"] != "no")
 
 
@@ -353,7 +354,7 @@ def test_catalog_rows_count_the_default_drafter():
     default_with that leaves them out, RadixArk's DFlash2 only with its NVFP4 build (unsloth's Qwen4 GGUF build takes
     its MTP file), the MTP layer of Flash-Next and Mistral 5 Nano, DSpark for MiniCPM5, none for MiniCPM5-1B. The
     drafter's bytes and context rings leave fewer KV tokens than the estimate without it."""
-    names = {r["key"]: models.catalog_rows(r, 34359738368, 4)[3]["drafter"] for r in models.RECOMMENDED}
+    names = {r["key"]: models.catalog_rows(r, V100_CUDA, 4)[3]["drafter"] for r in models.RECOMMENDED}
     assert names["inkling-2-mini"] == names["inkling-2-mini-q4km"] == "incoai/Inkling-2-Mini-DFlash2"
     assert names["qwen4-35b-a3b-nvfp4"] == "RadixArk/Qwen4-35B-A3B-Dflash2" and names["qwen4-35b-a3b"] == "MTP"
     assert names["27b"] == "incoai/Qwen3.8-27B-DFlash2" and names["35b-a3b-q4"] == "incoai/Qwen3.6-35B-A3B-DFlash2"
@@ -362,8 +363,8 @@ def test_catalog_rows_count_the_default_drafter():
     entry = next(r for r in models.RECOMMENDED if r["key"] == "inkling-2-mini-q4")
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][entry["key"]]["config"]])
-    plain = models.fit_tokens(cfg, facts["entries"][entry["key"]]["gpu_size"], 34359738368, 4, gguf=True)
-    rows = models.catalog_rows(entry, 34359738368, 4)
+    plain = models.fit_tokens(cfg, facts["entries"][entry["key"]]["gpu_size"], V100_CUDA, 4, gguf=True)
+    rows = models.catalog_rows(entry, V100_CUDA, 4)
     assert all(row["tokens"] < plain[row["gpus"]] for row in rows)
 
 
@@ -417,12 +418,13 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     """A recommended build with routed_size that 16 GB V100s do not hold without offload is "ram" with the smallest
     share that gives planner.TINY_KV_TOKENS, counting the MTP drafter (the default drafter of Mistral 5 Nano); the
     estimate at the shares of engine starts with MTP on four 16 GB V100s: official 0.25 left 7,504 KV tokens, 0.5 gave
-    500,816; GGUF MXFP4 refused without offload, 0.25 gave 150,016 (the catalog 109,536: each GPU keeps both router copies, memory.weights_per_gpu, and the overhead guess
-    of 1.25 GiB). On this machine (4 x 32 GB, NVLink) the catalog is within 10 % below to 5 % above the engine starts
-    (ENGINE_STARTS); a tight row (one GPU nearly full) within 25 % below and 6 % above, about 0.5 GB of a 32 GB GPU
-    (Inkling 2 Mini's official build with DFlash2: 19 % below; Qwen4 NVFP4 with DFlash2: 5.5 % above, its reserve is
-    0.23 GB more than the estimate). A build without routed_size stays "no"."""
-    gpu16, gpu32 = 17179869184, 34359738368
+    500,816; GGUF MXFP4 refused without offload, 0.25 gave 150,016 (the catalog 109,536: each GPU keeps both router
+    copies, memory.weights_per_gpu, and the overhead guess of 1.25 GiB). On this machine (4 x 32 GB, NVLink) the catalog
+    is within 10 % below to 5 % above the engine starts (ENGINE_STARTS); a tight row (one GPU nearly full) within 25 %
+    below and 6 % above, about 0.5 GB of a 32 GB GPU (Inkling 2 Mini's official build with DFlash2: 19 % below; Qwen4
+    NVFP4 with DFlash2: 5.5 % above, its reserve is 0.23 GB more than the estimate). A build without routed_size stays
+    "no"."""
+    gpu16, gpu32 = V100_16_CUDA, V100_CUDA
     nano = next(r for r in models.RECOMMENDED if r["repo"] == NANO and not r.get("variant"))
     rows = models.catalog_rows(nano, gpu16, 4)
     assert [r["state"] for r in rows] == ["no", "ram", "ram", "ram"]
@@ -540,10 +542,10 @@ def test_a_folder_is_checked_before_it_is_added(cache, tmp_path, monkeypatch):
     (shelf / "cpm").symlink_to(cpm, target_is_directory=True)
     (shelf / "spark").symlink_to(spark, target_is_directory=True)
     (shelf / "notes").mkdir()
-    one = models.check_folder(str(shelf), 32 << 30, 4)
+    one = models.check_folder(str(shelf), V100_CUDA, 4)
     assert one["state"] == "ok" and [m["kind"] for m in one["models"]] == ["target", "drafter"]
     assert one["models"][1]["details"]["targets"] == [str(shelf / "cpm")]
-    assert models.check_folder(str(shelf / "cpm"), 32 << 30, 4)["models"][0]["name"] == "cpm"
+    assert models.check_folder(str(shelf / "cpm"), V100_CUDA, 4)["models"][0]["name"] == "cpm"
     assert models.check_folder(str(shelf), 0, 0, [str(shelf)])["state"] == "added"
     assert models.check_folder(str(shelf / "cpm"), 0, 0, [str(shelf)])["state"] == "added"
     assert models.check_folder(str(cache), 0, 0)["state"] == "added"
@@ -724,7 +726,7 @@ def test_a_gguf_check_reads_no_header_until_one_variant_is_chosen(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "HfApi", Api)
     monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
     monkeypatch.setattr(models, "_remote_headers", headers)
-    listed = models.check_remote("o/m-GGUF", gpu_bytes=32 << 30, gpu_count=4)
+    listed = models.check_remote("o/m-GGUF", gpu_bytes=V100_CUDA, gpu_count=4)
     assert read == [] and {v["name"] for v in listed.details["variants"]} == {"Q4_K_M", "Q8_0"}
     q8 = next(v for v in listed.details["variants"] if v["name"] == "Q8_0")
     assert q8["size"] == 1000 and q8["fits"] and not q8["reasons"] and listed.details["revision"] == "f" * 40

@@ -155,16 +155,17 @@ def _plain_load_shortage(part: str, config: EngineConfig, tp: int, cfg, device: 
 
 
 def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
-    """Stop before loading when the checkpoint files divided over the GPUs, with memory.START_MINIMUM, are larger than
-    the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take about
-    the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of the
-    output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the rule
-    of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU.
-    With offload, host memory holds the offloaded experts and the ones that take turns in the GPU slots
-    (memory.expert_host_share; no GPU slots in the layers that the CPU computes, memory.cpu_expert_layers), and each
-    GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory check counts these experts,
-    the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory (memory.host_memory, the rule
-    of the panel's figure). An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
+    """Stop before loading when the checkpoint files divided over the GPUs, with memory.start_minimum (the least memory
+    outside the weights of measured starts and the least activation reserve, or the reserve set by hand), are larger
+    than the smallest GPU: the load or the first prompt step would end in a CUDA out-of-memory error. The weights take
+    about the size of the checkpoint files, less the experts kept in host memory (--expert-offload), plus the copy of
+    the output head of a model with tied embeddings and the parts that every GPU holds (memory.weights_per_gpu, the rule
+    of the panel's first plan); a DFlash2 or DSpark drafter takes memory.drafter_gpu_bytes on each GPU. With offload,
+    host memory holds the offloaded experts and the ones that take turns in the GPU slots (memory.expert_host_share; no
+    GPU slots in the layers that the CPU computes, memory.cpu_expert_layers), and each GPU keeps two banks of its host
+    experts for prefill (moe.PrefillStage). The host-memory check counts these experts, the n-gram tables, a GGUF
+    embedding table and the logits buffer in page-locked memory (memory.host_memory, the rule of the panel's figure). An
+    MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -197,9 +198,11 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     drafter = drafter or mtp_file > 0
     per_gpu = memory.weights_per_gpu(cfg, need, len(devices), config.model, config.draft_model == "mtp") + own
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
-    if per_gpu + memory.START_MINIMUM > total:
+    reserve = getattr(config, "activation_reserve_gib", None)
+    reserve = None if reserve is None else int(reserve * 2**30)
+    if per_gpu + memory.start_minimum(reserve) > total:
         offloadable = offload < 0.95 and memory.can_offload(cfg, config.model)
-        raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable))
+        raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable, reserve))
 
 
 class Engine:

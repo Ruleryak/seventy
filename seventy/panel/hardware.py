@@ -44,6 +44,9 @@ class Gpu:
     links: dict[int, int] = field(default_factory=dict)
     memory_held: int = 0
     """Memory that an engine of the panel cannot get (held_memory): other programs' and the driver's."""
+    memory_reserved: int = 0
+    """Memory that the driver reserves for itself (NVML's reserved memory, nvmlMemory_v2): CUDA reports memory_total
+    less this as the GPU's memory (274 MiB on a V100-SXM2-32GB and 240 MiB on a V100-PCIE-16GB with driver 580)."""
 
 
 @dataclass
@@ -100,11 +103,11 @@ def _session(pid: int) -> int | None:
 
 def held_memory(nv, h, engine_session: int | None = None) -> int:
     """The memory of a GPU (NVML handle h) that an engine of the panel cannot get: NVML's used memory (version 2,
-    without the driver's reserved memory, which planner.CUDA_HIDDEN counts) less that of the processes of the panel's
-    engine (engine_session: its process session, which a new start replaces). That is other programs' memory and the
-    memory that no process accounts for (about 4 MiB on an idle V100; 0.12 GiB on a V100 where the driver keeps
-    memory), which the engine then does not get either. 0 when NVML cannot tell (also when it lists the engine
-    without its memory)."""
+    without the driver's reserved memory, Gpu.memory_reserved) less that of the processes of the panel's engine
+    (engine_session: its process session, which a new start replaces). That is other programs' memory and the memory
+    that no process accounts for (0 to 4 MiB on an idle V100; a program in another process namespace, which NVML does
+    not list, shows here too), which the engine then does not get either. 0 when NVML cannot tell (also when it lists
+    the engine without its memory)."""
     try:
         used = int(nv.nvmlDeviceGetMemoryInfo(h, version=nv.nvmlMemory_v2).used)
         own = 0
@@ -144,7 +147,8 @@ def gpus(engine_session: int | None = None) -> list[Gpu]:
                 links[j] = links.get(j, 0) + 1
         out.append(Gpu(i, _text(nv.nvmlDeviceGetName(h)), _text(nv.nvmlDeviceGetUUID(h)), bus,
                        int(nv.nvmlDeviceGetMemoryInfo(h).total), tuple(nv.nvmlDeviceGetCudaComputeCapability(h)),
-                       links, held_memory(nv, h, engine_session)))
+                       links, held_memory(nv, h, engine_session),
+                       int(nv.nvmlDeviceGetMemoryInfo(h, version=nv.nvmlMemory_v2).reserved)))
     return out
 
 
@@ -185,10 +189,16 @@ def inventory(disk_path: str | None = None, engine_session: int | None = None) -
                      memory.available_host_bytes(), disk, str(probe), error, memory.cpu_has_expert_kernels())
 
 
+def cuda_memory(g: Gpu) -> int:
+    """The memory of GPU g as CUDA reports it (cudaMemGetInfo's total, the engine's budget base): NVML's total less
+    the driver's reserved memory."""
+    return g.memory_total - g.memory_reserved
+
+
 def usable_memory(gpus: list[Gpu]) -> int:
-    """The memory of the smallest GPU less what other programs and the driver hold on it (Gpu.memory_held), as NVML
-    reports it: what the Models page sizes the rows of every GPU count with. 0 without GPUs."""
-    return min((g.memory_total - g.memory_held for g in gpus), default=0)
+    """The memory of the smallest GPU as CUDA reports it (cuda_memory) less what other programs hold on it
+    (Gpu.memory_held): what the Models page sizes the rows of every GPU count with. 0 without GPUs."""
+    return min((cuda_memory(g) - g.memory_held for g in gpus), default=0)
 
 
 def gpu_set_problems(inv: Inventory, ids: list[int]) -> list[str]:

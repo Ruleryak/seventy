@@ -394,9 +394,11 @@ def test_kv_shortage_names_the_numbers_and_the_options():
 
 
 def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monkeypatch):
-    """Weights that fit the GPU's memory but leave less than memory.START_MINIMUM (a 16 GB V100 with MiniCPM5 GGUF
-    Q8_0 and its DSpark drafter: 15.7 GiB of 15.8 GiB) stop the start with the options that apply, instead of a CUDA
-    out-of-memory error while the drafter loads."""
+    """Weights that fit the GPU's memory but leave less than memory.start_minimum (a 16 GB V100 with MiniCPM5 GGUF Q8_0
+    and its DSpark drafter: 15.7 GiB of 15.8 GiB) stop the start with the options that apply, instead of a CUDA
+    out-of-memory error while the drafter loads. The minimum is the least memory outside the weights of the measured
+    starts (459,169,280 bytes: MiniCPM5-1B Q4 on one V100 without a drafter) and the reserve's least margin (512 MiB),
+    or a reserve set by hand."""
     from seventy.engine import engine
 
     sizes = {"m": int(14.9 * 2**30), "d": int(0.8 * 2**30)}
@@ -407,10 +409,17 @@ def test_weights_check_keeps_room_for_the_cuda_context_and_the_activations(monke
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda i: SimpleNamespace(total_memory=int(15.77 * 2**30)))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
+    assert memory.start_minimum() == 459_169_280 + memory.RESERVE_MARGIN
+    assert memory.start_minimum(256 << 20) == 459_169_280 + (256 << 20)
     plain = SimpleNamespace(model="m", draft_model=None)
+    with pytest.raises(RuntimeError, match=r"it needs about 14\.9 GiB per GPU, and a start needs about 0\.9 GiB more"):
+        engine._check_weights_fit(plain, [0], tiny_config(False))
+    engine._check_weights_fit(SimpleNamespace(model="m", draft_model=None, activation_reserve_gib=0.25), [0],
+                              tiny_config(False))
+    sizes["m"] = int(14.7 * 2**30)
     engine._check_weights_fit(plain, [0], tiny_config(False))
-    with pytest.raises(RuntimeError, match=r"the model and the drafter do not fit on 1 GPU: they need about 15\.7 GiB "
-                                           r"per GPU, and a start needs about 0\.8 GiB more") as e:
+    with pytest.raises(RuntimeError, match=r"the model and the drafter do not fit on 1 GPU: they need about 15\.5 GiB "
+                                           r"per GPU, and a start needs about 0\.9 GiB more") as e:
         engine._check_weights_fit(SimpleNamespace(model="m", draft_model="d"), [0], tiny_config(False))
     assert "--gpus" in str(e.value) and "--expert-offload" in str(e.value) and "no drafter" in str(e.value)
     sizes["m"] = int(15.2 * 2**30)

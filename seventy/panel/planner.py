@@ -5,9 +5,12 @@ an earlier start with the same model, drafter, GPU count, GPU memory size and KV
 the panel home, written when the engine is ready). Without one, the weights come from a probe (seventy.probe: the
 engine's loader builds one layer of each kind on one GPU, probes.json), scaled to the model and the share of experts
 in host memory by memory.probe_weights; until the probe has run, from the checkpoint sizes divided over the GPUs.
-The CUDA context and communication buffers are fixed guesses until a start measures them. Memory that other
-programs or the driver hold on a chosen GPU (hardware.held_memory, gpu_held) counts in the overhead: the engine
-does not get it either (with a measured start, only what is held beyond what it held then). The rest is
+Until a start measures it, the memory outside the weights (CUDA context, libraries, communication buffers, allocator
+blocks) is the most that measured starts of the family on as many GPUs with the same drafter class left
+(memory.start_overhead), and the plan also gives the KV cache with the least of them: the range of the estimate.
+Memory that other programs hold on a chosen GPU (hardware.held_memory, gpu_held) counts in the overhead: the engine
+does not get it either (with a measured start, only what is held beyond what it held then). The GPU's memory is
+what CUDA reports: NVML's total less the driver's reserved memory (hardware.cuda_memory). The rest is
 seventy.memory, the model the engine itself uses.
 A DFlash2 or DSpark drafter takes what memory.drafter_gpu_bytes models (FP8 weights, an FP8 copy of the target's
 head, its first context rings), not its file size.
@@ -28,35 +31,30 @@ import sys
 import threading
 from pathlib import Path
 
-from .. import families, memory
+from .. import __version__, families, memory
 from ..config import UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config
-from .hardware import Inventory, gpu_set_problems, nvlink_full
+from .hardware import Inventory, cuda_memory, gpu_set_problems, nvlink_full
 from .supervisor import Settings
 
-CUDA_HIDDEN = 288 << 20
-OVERHEAD_GUESS = {1: 640 << 20}
-OVERHEAD_GUESS_TP = 1280 << 20
-"""The memory outside the weights after loading (CUDA context, NCCL and peer-to-peer buffers, libraries) before a
-start measures it: the largest that starts on 4 V100s measured (0.82 to 1.25 GiB), so that a first plan does not
-promise memory the engine will not have."""
-OVERHEAD_GUESS_DRAFTER = {1: 1024 << 20}
-"""OVERHEAD_GUESS on one GPU with a drafter (DFlash2, DSpark or MTP): the drafter's profile and graph steps leave more
-free blocks in the allocator and more library memory. Starts on one V100 measured 0.85 to 1.2 GB with a drafter
-(Inkling 2 with DFlash2, MiniCPM5 with DSpark, Mistral 5 Nano with MTP less its selection workspace), 0.46 to 0.61 GB
-without one. On more GPUs, OVERHEAD_GUESS_TP holds both (1.0 to 1.3 GB with a drafter on 2 to 4 GPUs)."""
-
-
-def overhead_guess(cfg, tp: int, drafter: bool, max_len: int) -> int:
-    """The overhead of a plan before a start measures it: OVERHEAD_GUESS_DRAFTER (with a drafter) or OVERHEAD_GUESS
-    for tp, and the family's buffers for a context of max_len tokens (families.Family.workspace_bytes)."""
-    guess = (OVERHEAD_GUESS_DRAFTER if drafter else OVERHEAD_GUESS).get(tp, OVERHEAD_GUESS_TP)
-    return guess + families.of(cfg).workspace_bytes(cfg, max_len, tp)
+def overhead_guess(cfg, tp: int, draft_model: str | None, max_len: int) -> memory.StartOverhead:
+    """The memory outside the weights of a plan before a start measures it: the least and the most of the measured
+    starts of the model's family on tp GPUs with the drafter class of draft_model (memory.start_overhead), each with
+    the family's buffers for a context of max_len tokens (families.Family.workspace_bytes)."""
+    got = memory.start_overhead(families.of(cfg).name, tp, memory.drafter_class(draft_model))
+    work = families.of(cfg).workspace_bytes(cfg, max_len, tp)
+    return got._replace(least=got.least + work, most=got.most + work)
 
 
 def gpu_memory(inv: Inventory, ids: list[int]) -> int:
     """The memory size (NVML) of the smallest GPU in ids: the GPU that sets the KV cache size."""
     known = {g.id: g for g in inv.gpus}
     return min(known[i].memory_total for i in ids)
+
+
+def gpu_cuda_memory(inv: Inventory, ids: list[int]) -> int:
+    """The memory of the smallest GPU in ids as CUDA reports it (hardware.cuda_memory)."""
+    known = {g.id: g for g in inv.gpus}
+    return min(cuda_memory(known[i]) for i in ids)
 
 
 def gpu_held(inv: Inventory, ids: list[int]) -> int:
@@ -178,9 +176,11 @@ class Probes:
 
     def get(self, model: str, tp: int, dense_q8: bool = False) -> dict | None:
         """The stored measurement of model on tp GPUs (with --dense-q8: dense_q8) in the current format
-        (memory.PROBE_VERSION), else None."""
+        (memory.PROBE_VERSION) by this version of seventy (the loader of another version can keep other bytes, as
+        the vision tower that Inkling 2 Mini loads since 2.0.0), else None: the model is measured again."""
         got = self.load().get(self.key(model, tp, dense_q8))
-        return got if got and got.get("version") == memory.PROBE_VERSION else None
+        ok = got and got.get("version") == memory.PROBE_VERSION and got.get("seventy") == __version__
+        return got if ok else None
 
     def status(self, model: str, tp: int, dense_q8: bool = False) -> str:
         """"measured", "running", "failed: why" or "none"."""
@@ -353,15 +353,16 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     held = gpu_held(inv, s.gpus)
     measured = profiles.get(s, nvml_bytes) if profiles else None
     reserve = reserve_for(s, cfg, tp, drafter, measured)
+    guess = None
     if measured and "overhead" in measured:
-        gpu_bytes = int(measured.get("gpu_total", nvml_bytes - CUDA_HIDDEN))
+        gpu_bytes = int(measured.get("gpu_total", gpu_cuda_memory(inv, s.gpus)))
         weights = int(measured["weights"]) + int(measured.get("drafter", 0))
         overhead = (int(measured["overhead"]) - int(measured.get("workspace", 0))
                     + families.of(cfg).workspace_bytes(cfg, max_len, tp) + max(0, held - int(measured.get("held", 0))))
         graphs = int(measured.get("graphs", 0))
     else:
         measured = None
-        gpu_bytes = nvml_bytes - CUDA_HIDDEN
+        gpu_bytes = gpu_cuda_memory(inv, s.gpus)
         probe = probes.get(s.model, tp, s.dense_q8) if probes else None
         if probe:
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
@@ -375,7 +376,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             if not s.vision and cfg.vision is not None:
                 weights -= memory.vision_bytes(s.model, families.of(cfg).vision_prefixes) // tp
             if mtp:
-                weights += memory.own_drafter_bytes(s.model) // (1 if families.of(cfg).own_drafter_whole else tp)
+                weights += (memory.own_drafter_bytes(s.model) // (1 if families.of(cfg).own_drafter_whole else tp)
+                            + families.of(cfg).own_drafter_growth(cfg, s.model))
                 weights += families.of(cfg).gguf_mtp_bytes(s.model) // tp
             else:
                 weights -= memory.mtp_layer_bytes(cfg, s.model) // tp
@@ -383,7 +385,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
                                                 memory.head_in_fp16(cfg, s.model, s.dense_q8))
         weights += memory.loop_adapter_bytes(cfg)
-        overhead = overhead_guess(cfg, tp, bool(s.draft_model), max_len) + held
+        guess = overhead_guess(cfg, tp, s.draft_model, max_len)
+        overhead = guess.most + held
         graphs = None
     rings = families.of(cfg).mtp_ring_bytes(s.model, tp) if mtp else 0
     per_slot = memory.state_bytes_per_slot(cfg, tp, kv_dtype=s.kv_cache_dtype) + \
@@ -395,6 +398,11 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     slots = s.max_num_seqs + entries
     p = memory.plan(cfg, gpu_bytes, weights + overhead, tp, slots, 16, s.kv_cache_dtype, s.gpu_memory_utilization,
                     reserve, drafter, max_len, int(mtp), rings)
+    if guess is not None:
+        high = memory.plan(cfg, gpu_bytes, weights + guess.least + held, tp, slots, 16, s.kv_cache_dtype,
+                           s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
+        out.update({"overhead_least": guess.least + held, "kv_tokens_high": high.kv_tokens,
+                    "overhead_basis": guess.basis})
     out.update({
         "ok": p.blocks * 16 >= min(max_len, 1024),
         "measured": bool(measured),

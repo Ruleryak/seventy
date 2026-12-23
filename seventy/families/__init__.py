@@ -332,6 +332,11 @@ class Family:
     """The KV cache formats (--kv-cache-dtype) that the family's attention kernels read."""
     own_drafter_whole: bool = False
     """True when every GPU holds the whole drafter of the model's own drafter file (it does not split over GPUs)."""
+
+    def own_drafter_growth(self, cfg, path) -> int:
+        """GPU bytes on each GPU that the drafter in the model's own drafter file (memory.own_drafter_bytes) makes
+        at load beyond the file's tensors; 0 by default."""
+        return 0
     expert_offload: bool = True
     """True when the family's mixture of experts can keep a share of its routed experts in host memory
     (--expert-offload; memory.can_offload checks the expert format)."""

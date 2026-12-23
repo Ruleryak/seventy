@@ -433,8 +433,15 @@ The planner and the engine use one memory model. Per GPU:
   a drafter's speculative graphs add more (Mistral 5 Nano on 4 GPUs: 1.00 GB outside the allocator with MTP, 0.81 GB
   without; on 2 GPUs it grows from 0.57 to 0.82 GB in the first graph capture). Mistral 5 Nano keeps its
   sparse-attention selection workspace (0.32 GB at a context of 1,048,576 tokens). Before a first start, the plan
-  guesses the overhead (`planner.overhead_guess`: 0.67 GB on one GPU, 1.07 GB with a drafter, 1.34 GB on more GPUs)
-  and adds the family's buffers (`Family.workspace_bytes`). Nothing of it grows with the KV cache.
+  takes the most overhead that measured starts of the family on as many GPUs with the same drafter class left
+  (`seventy/start_overheads.json`, `memory.start_overhead`: the least and the most of each family, GPU count and
+  drafter class, less the family's buffers and the memory that other programs held), adds the family's buffers
+  (`Family.workspace_bytes`) and shows the KV cache with the least overhead as the other end of its estimate. A key
+  with no start takes the family's other GPU counts, else the other families on as many GPUs, else all starts (8
+  GPUs). Nothing of it grows with the KV cache. The engine refuses a start before loading when the weights leave less
+  than `memory.start_minimum`: the least overhead of all starts and the reserve's least margin (512 MiB).
+- GPU memory: the plan takes the memory that CUDA reports, NVML's total less the driver's reserved memory
+  (`nvmlMemory_v2`; 274 MiB of a V100-SXM2-32GB and 240 MiB of a V100-PCIE-16GB with driver 580).
 - Activations: the profile run at start (`engine.profile_prompts`) fills the largest prompt step that the scheduler
   can make: the prefill budget, or `--max-num-seqs` prompts of `--max-model-len` - 1 tokens when those take less.
   Each profile prompt fits the context. The vision tower runs on the family's probe images. The peak is the

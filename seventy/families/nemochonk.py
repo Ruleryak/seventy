@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import functools
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -566,6 +567,9 @@ class NemoChonkFamily(Family):
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False) -> int:
         """Family.weight_growth: each MoE layer's router [experts, hidden] on every GPU twice in FP16 (the router of
         latent_moe.LatentMoE._set_router and its DenseWeight for the decode product; the files hold it once, 88 MB),
+        its latent down projection [latent, hidden] whole on every GPU in FP16 (LatentMoE.down_proj; 132 MB in all),
+        and the other tensors that every GPU keeps whole (whole_bytes: 0.1 GB in Mistral's checkpoint), and on an
+        uneven split the larger share of the fullest GPU (uneven_bytes),
         and with mtp the MTP layer's router so, and the drafts' NVFP4 copy of the output head shard
         (nemochonk_mtp.draft_head: half a byte per value, a scale byte per 8 values in the product's layout and 8 bytes
         per row; 0.45 GB on one GPU). The official checkpoint on one GPU, --expert-offload 0.8: 22.06 GB of weights and
@@ -577,12 +581,62 @@ class NemoChonkFamily(Family):
         t, n = cfg.text, cfg.text.family_config
         router = n.num_experts * t.hidden_size * 2
         layers = sum(1 for b in n.blocks if b.ffn == "E") + (n.mtp_layers if mtp else 0)
-        out = layers * (2 * router - router // tp)
+        down = sum(1 for b in n.blocks if b.ffn == "E") * n.latent_dim * t.hidden_size * 2
+        whole = down + (self.whole_bytes(cfg, path) if path is not None else 0)
+        out = layers * (2 * router - router // tp) + whole - whole // tp + self.uneven_bytes(cfg, path, tp)
         if mtp and not self.gguf_mtp_bytes(path):
             v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
             values = (v1 - v0) * t.hidden_size
             out += values // 2 + values // 8 + 8 * (v1 - v0)
         return out
+
+    def whole_bytes(self, cfg, path) -> int:
+        """Bytes (as memory.counted_bytes counts them) of the tensors that every GPU keeps whole besides the routers
+        and the latent down projections: the K/V head and the lightning indexer of the sparse-attention layers
+        (model.nemochonk.SparseMQA) and the vision tower's patch merger and adapter (model.pixtral), in the names of
+        Mistral's files (layers.S: the mixer's sublayer) and of llama.cpp's GGUF files (blk.N: the block)."""
+        from ..memory import counted_bytes
+
+        blocks = cfg.text.family_config.blocks
+        dsa = "|".join(str(b.mixer_sublayer) for b in blocks if b.mixer == "*")
+        gguf = "|".join(str(i) for i, b in enumerate(blocks) if b.mixer == "*")
+        keep = re.compile(rf"(^layers\.({dsa})\.attention\.(wk|wv|indexer\.(wq_b|wk|weights_proj))\.|"
+                          rf"^blk\.({gguf})\.(attn_k|attn_v|indexer\.attn_q_b|indexer\.attn_k|indexer\.proj|"
+                          rf"idx_wq_b|idx_wk|idx_weights)\.|^patch_merger\.|^vision_language_adapter\.|"
+                          rf"^mm\.(patch_merger|1|2)\.)")
+        return counted_bytes(path, lambda name: keep.search(name) is not None) if dsa else 0
+
+    def uneven_bytes(self, cfg, path, tp: int) -> int:
+        """What the fullest of tp GPUs keeps beyond an equal share when the split is not even (3 GPUs): its routed
+        experts (split.balanced: 171 of 512; memory.routed_expert_bytes, without a folder from the shapes at the
+        MXFP4 size of 17 bytes per 32 values), the query and output projections of its sparse-attention heads (6 of
+        16) and its shared-expert columns (MLP_ALIGN units), counted from the files (memory.counted_bytes), and the
+        vision tower's attention heads (6 of 16, FP16). Mistral's checkpoint on 3 GPUs: 0.09 GB."""
+        from ..memory import counted_bytes, routed_expert_bytes
+        from ..split import MLP_ALIGN, balanced
+
+        t, n = cfg.text, cfg.text.family_config
+        share = lambda part, total: part / total - 1 / tp
+        e0, e1 = balanced(n.num_experts, tp, 0)
+        h0, h1 = balanced(t.num_heads, tp, 0)
+        s0, s1 = balanced(n.expert_hidden * n.shared_experts, tp, 0, MLP_ALIGN)
+        out = 0.0
+        v = cfg.vision
+        if v is not None:
+            v0, v1 = balanced(v.num_heads, tp, 0)
+            out += 2 * v.depth * 4 * v.hidden_size * v.hidden_size * share(v1 - v0, v.num_heads)
+        moe = sum(1 for b in n.blocks if b.ffn == "E")
+        if path is None:
+            experts = moe * n.num_experts * 2 * n.expert_hidden * n.latent_dim * 17 // 32
+            return int(out + experts * share(e1 - e0, n.num_experts))
+        dsa = "|".join(str(b.mixer_sublayer) for b in n.blocks if b.mixer == "*")
+        query = re.compile(rf"^layers\.({dsa})\.attention\.(wq|wo)\.")
+        shared = re.compile(r"^layers\.\d+\.shared_experts\.")
+        out += routed_expert_bytes(path) * share(e1 - e0, n.num_experts)
+        out += counted_bytes(path, lambda name: query.search(name) is not None) * share(h1 - h0, t.num_heads)
+        out += counted_bytes(path, lambda name: shared.search(name) is not None) * share(
+            s1 - s0, n.expert_hidden * n.shared_experts)
+        return int(out)
 
     def workspace_bytes(self, cfg, max_len: int, tp: int = 1) -> int:
         """The sparse-attention selection workspace of decode and verify steps (model.nemochonk.select_workspace, one

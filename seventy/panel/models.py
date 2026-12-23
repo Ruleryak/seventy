@@ -55,8 +55,9 @@ GPU_COUNTS = (1, 2, 3, 4, 8)
 
 def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, offload: float = 0.0,
                gguf: bool = False, mtp: int = 0, drafter: tuple[DrafterShape, dict[int, int]] | None = None,
-               mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None) -> dict[int, int]:
-    """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as NVML reports)
+               mtp_layer: bool = False, bank_arrays: dict[str, int] | None = None, whole: int = 0) -> dict[int, int]:
+    """The KV cache tokens of each GPU count of this machine (up to gpu_count GPUs of gpu_bytes, as CUDA reports:
+    hardware.usable_memory)
     that the code splits over, with the weights (size bytes of all GPUs together, per GPU as the plan counts them:
     memory.weights_per_gpu, with the head copy of tied embeddings and the parts that every GPU holds) and the default
     settings: the memory model and the guesses of the panel's plan before a first start. With offload, that share of
@@ -68,9 +69,11 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
     attention layer in the KV cache; mtp_layer, an MTP layer whose bytes
     size already holds (its attention layer in the KV cache); drafter, (shape, GPU bytes on one GPU for each GPU count:
     memory.drafter_gpu_bytes) of a DFlash2 or DSpark drafter: its weights, its context ring in each state slot and the
-    captured features of the prompt step. The overhead is the plan's guess (planner.overhead_guess). 0: the weights
-    leave no room for a KV cache."""
-    from .planner import CUDA_HIDDEN, overhead_guess
+    captured features of the prompt step. whole: bytes of size that every GPU keeps whole and that the family
+    counts from the files (the catalog fact whole_size: families.nemochonk.NemoChonkFamily.whole_bytes). The memory
+    outside the weights is the most of the measured starts, as the
+    plan's (planner.overhead_guess). 0: the weights leave no room for a KV cache."""
+    from .planner import overhead_guess
     from ..memory import activation_estimate, drafter_bytes_per_slot
 
     shape, drafter_bytes = drafter if drafter is not None else (None, {})
@@ -86,15 +89,15 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
                 banks = (catalog_bank_bytes(bank_arrays, cfg, n, offload) if bank_arrays
                          else 2 * host // max(1, cfg.text.num_layers))
             on_gpus = size - int(routed * offload) + banks + int(routed * loop_pool_share(cfg, n, offload))
-        drafted = bool(mtp or mtp_layer or shape is not None)
-        used = (weights_per_gpu(cfg, on_gpus, n) + overhead_guess(cfg, n, drafted, cfg.text.max_context)
-                + mtp // n + drafter_bytes.get(n, 0))
+        draft = "mtp" if mtp or mtp_layer else ("drafter" if shape is not None else None)
+        used = (weights_per_gpu(cfg, on_gpus, n) + whole - whole // n
+                + overhead_guess(cfg, n, draft, cfg.text.max_context).most + mtp // n + drafter_bytes.get(n, 0))
         reserve = activation_estimate(cfg, n, gguf=gguf, dflash2=shape is not None)
         extra = 1 if mtp or mtp_layer else 0
         floor = 64 * kv_bytes_per_block(cfg, 16, "int8", n, extra, kv_split(cfg, n, 16))
         per_slot = state_bytes_per_slot(cfg, n) + (drafter_bytes_per_slot(shape, n) if shape is not None else 0)
-        slots = 8 + prefix_entries(8, True, 0, gpu_bytes - CUDA_HIDDEN - used - reserve, per_slot, True, floor)
-        p = plan(cfg, gpu_bytes - CUDA_HIDDEN, used, n, slots, 16, "int8", 1.0, reserve, shape, cfg.text.max_context,
+        slots = 8 + prefix_entries(8, True, 0, gpu_bytes - used - reserve, per_slot, True, floor)
+        p = plan(cfg, gpu_bytes, used, n, slots, 16, "int8", 1.0, reserve, shape, cfg.text.max_context,
                  extra)
         out[n] = max(0, p.blocks * 16)
     return out
@@ -1189,12 +1192,14 @@ def _catalog_parts(entry: dict):
     drafter = (chosen["shape"], chosen["per_gpu"]) if "shape" in chosen else None
     routed = int(facts.get("routed_size") or 0)
 
+    whole = int(facts.get("whole_size") or 0)
+
     def tokens(gpu_bytes: int, gpu_count: int, share: float) -> dict[int, int]:
         if not share:
             return fit_tokens(cfg, size, gpu_bytes, gpu_count, gguf=gguf, mtp=mtp, drafter=drafter,
-                              mtp_layer=mtp_layer)
+                              mtp_layer=mtp_layer, whole=whole)
         return fit_tokens(cfg, size, gpu_bytes, gpu_count, routed, share, gguf, mtp, drafter, mtp_layer,
-                          facts.get("bank_arrays"))
+                          facts.get("bank_arrays"), whole)
 
     return facts, cfg, chosen, tokens
 
