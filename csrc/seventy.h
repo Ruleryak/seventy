@@ -696,6 +696,13 @@ SEVENTY_API int seventy_dense_gemm(void *out, int out_fp32, const void *x, const
                                    const float *row_scale, int out_ld, cudaStream_t stream);
 
 /*
+ * seventy_dense_gemm with one split and 8 warps for 17 to 64 rows, in row groups of 16 per block (the same sums per
+ * row): the row-invariant mode's launch for 17 to 64 rows of FP16 weights of at least 1000 column tiles.
+ */
+SEVENTY_API int seventy_dense_gemm_rows(void *out, int out_fp32, const void *x, const void *wpk, int m, int n,
+                                        int n_padded, int k, const float *row_scale, int out_ld, cudaStream_t stream);
+
+/*
  * The same GEMM on the warp-split kernel with up to three inputs (csrc/dense_gemm.cu): the 32-column tiles before
  * seg_end0 read x0, the tiles before seg_end1 read x1, the others x2 (each FP16 [m, k], 16-byte aligned). warps per
  * block: 2, 4 or 8; splits blocks per tile split k (with splits > 1: workspace of seventy_dense_gemm_wk_workspace

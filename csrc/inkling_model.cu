@@ -302,19 +302,20 @@ __global__ void gate_down_kernel(float *u, float *ssq, const uint16_t *down, con
 
 /*
  * Message gates, step 1 of 3, for rows of 16-byte vectors (dim a multiple of 8, at most 256 * V; x and m rows
- * 16-byte aligned): the same u as gate_down_kernel. One warp per row r of D (grid (gates, rank / 8), 8 warps): the
- * warp loads its row once (V vectors of 8 BF16 per lane for each half) and runs over the tokens; each warp sums the
- * squares of x and m itself. All loads of a token go out together, so a decode step waits for few round trips.
+ * 16-byte aligned): the same u as gate_down_kernel. One warp per row r of D (grid (gates, rank / 8, token groups of
+ * tpb), 8 warps): the warp loads its row once (V vectors of 8 BF16 per lane for each half) and runs over the tokens
+ * of its group; each warp sums the squares of x and m itself. All loads of a token go out together, so a decode step
+ * waits for few round trips. A token's sums do not depend on its group.
  */
 template <int V>
 __global__ void __launch_bounds__(256) gate_down_rows_kernel(float *u, float *ssq, const uint16_t *down, const float *x,
                                                              int64_t x_ld, int64_t x_gate_ld, const float *m,
                                                              int64_t m_ld, int64_t m_gate_ld, int tokens, int dim,
-                                                             int rank, float eps) {
+                                                             int rank, float eps, int tpb) {
   const int g = blockIdx.x;
   const int lane = threadIdx.x & 31;
   const int r = blockIdx.y * 8 + (threadIdx.x >> 5);
-  if (blockIdx.x == 0 && blockIdx.y == 0)
+  if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)
     for (int i = threadIdx.x; i < 2 * gridDim.x * tokens; i += blockDim.x) ssq[i] = 0.0f;
   if (r >= rank) return;
   const int vecs = dim / 8;
@@ -327,7 +328,8 @@ __global__ void __launch_bounds__(256) gate_down_rows_kernel(float *u, float *ss
     wx[i] = c < vecs ? row[c] : make_uint4(0, 0, 0, 0);
     wm[i] = c < vecs ? row[vecs + c] : make_uint4(0, 0, 0, 0);
   }
-  for (int t = 0; t < tokens; ++t) {
+  const int t_end = min(tokens, static_cast<int>(blockIdx.z + 1) * tpb);
+  for (int t = blockIdx.z * tpb; t < t_end; ++t) {
     const float4 *xr = reinterpret_cast<const float4 *>(x + g * x_gate_ld + t * x_ld);
     const float4 *mr = reinterpret_cast<const float4 *>(m + g * m_gate_ld + t * m_ld);
     float dx = 0.0f, dm = 0.0f, sx = 0.0f, sm = 0.0f;
@@ -418,6 +420,80 @@ __global__ void __launch_bounds__(256) gate_up_kernel(half *out, int64_t out_ld,
   for (int i = threadIdx.x; i < dim; i += blockDim.x) o[i] = __float2half_rn(__ldcg(yr + i) * inv * w[i]);
 }
 
+constexpr int kGateUpRank = 64;
+constexpr int kGateTokenGroup = 8;
+
+/*
+ * Message gates, steps 2 and 3, for steps of more than kGateTokens tokens with rank kGateUpRank (the row-invariant
+ * mode): the operations of gate_up_kernel for each (gate, token, channel), in the same order, with the tokens in a loop
+ * of the block. One block per (gate, 256 channels, group of tpb tokens); each thread keeps the forget and gain rows of
+ * its channel in registers, so a block reads them once for its tokens. The last block of a row to finish writes it,
+ * as in gate_up_kernel.
+ */
+__global__ void __launch_bounds__(256) gate_up_tokens_kernel(half *out, int64_t out_ld, int64_t out_gate_ld, float *y,
+                                                             float *ssq, const float *u, const uint16_t *fg,
+                                                             const float *x, int64_t x_ld, int64_t x_gate_ld,
+                                                             const float *m, int64_t m_ld, int64_t m_gate_ld,
+                                                             const float *weight, int64_t weight_ld, int tokens,
+                                                             int dim, float eps, int tpb) {
+  constexpr int rank = kGateUpRank;
+  __shared__ float uall[kGateTokenGroup * kGateUpRank];
+  __shared__ float scratch[32];
+  __shared__ int last;
+  const int g = blockIdx.x;
+  const int c = blockIdx.y * blockDim.x + threadIdx.x;
+  const int t0 = blockIdx.z * tpb, t1 = min(tokens, t0 + tpb);
+  for (int i = threadIdx.x; i < (t1 - t0) * rank; i += blockDim.x)
+    uall[i] = u[(static_cast<int64_t>(g) * tokens + t0) * rank + i];
+  uint4 fa[rank / 8], gb[rank / 8];
+  if (c < dim) {
+    const uint16_t *fr = fg + (static_cast<int64_t>(g) * 2 * dim + c) * rank;
+    const uint16_t *gr = fr + static_cast<int64_t>(dim) * rank;
+#pragma unroll
+    for (int k = 0; k < rank / 8; ++k) {
+      fa[k] = *reinterpret_cast<const uint4 *>(fr + 8 * k);
+      gb[k] = *reinterpret_cast<const uint4 *>(gr + 8 * k);
+    }
+  }
+  __syncthreads();
+  int *counters = reinterpret_cast<int *>(ssq + gridDim.x * tokens);
+  for (int t = t0; t < t1; ++t) {
+    const float *us = uall + (t - t0) * rank;
+    const int64_t row = static_cast<int64_t>(g) * tokens + t;
+    if (c < dim) {
+      float f = 0.0f, gn = 0.0f;
+#pragma unroll
+      for (int i = 0; i < rank; i += 8) {
+        const uint4 a = fa[i / 8];
+        const uint4 b = gb[i / 8];
+        const uint32_t aw[4] = {a.x, a.y, a.z, a.w}, bw[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          f += __uint_as_float(aw[j] << 16) * us[i + 2 * j] + __uint_as_float(aw[j] & 0xffff0000u) * us[i + 2 * j + 1];
+          gn += __uint_as_float(bw[j] << 16) * us[i + 2 * j] + __uint_as_float(bw[j] & 0xffff0000u) * us[i + 2 * j + 1];
+        }
+      }
+      const float v = (1.0f - tanhf(f)) * x[g * x_gate_ld + t * x_ld + c] + tanhf(gn) * m[g * m_gate_ld + t * m_ld + c];
+      y[row * dim + c] = v;
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counters + row, 1) == static_cast<int>(gridDim.y) - 1;
+    __syncthreads();
+    if (!last) continue;
+    __threadfence();
+    const float *yr = y + row * dim;
+    float sq = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+      const float yi = __ldcg(yr + i);
+      sq += yi * yi;
+    }
+    const float inv = rsqrtf(block_sum(sq, scratch) / dim + eps);
+    const float *w = weight + g * weight_ld;
+    half *o = out + g * out_gate_ld + t * out_ld;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) o[i] = __float2half_rn(__ldcg(yr + i) * inv * w[i]);
+  }
+}
 
 }  // namespace
 }  // namespace seventy
@@ -546,12 +622,21 @@ SEVENTY_API int seventy_inkling_gates_fused(void *out, int64_t out_ld, int64_t o
   const bool rows = dim % 8 == 0 && dim <= 256 * 9 && aligned(down, 16) && aligned(x, 16) && aligned(m, 16) &&
                     x_ld % 4 == 0 && x_gate_ld % 4 == 0 && m_ld % 4 == 0 && m_gate_ld % 4 == 0;
   if (!rows && tokens > kGateTokens) return SEVENTY_ERR_INVALID_ARGUMENT;
+  const bool many = tokens > kGateTokens;
+  const int tpb = many ? kGateTokenGroup : tokens;
+  const int groups = (tokens + tpb - 1) / tpb;
   if (rows) {
-    gate_down_rows_kernel<9><<<dim3(gates, (rank + 7) / 8), 256, 0, stream>>>(
-        u, ssq, down, x, x_ld, x_gate_ld, m, m_ld, m_gate_ld, tokens, dim, rank, eps);
+    gate_down_rows_kernel<9><<<dim3(gates, (rank + 7) / 8, groups), 256, 0, stream>>>(
+        u, ssq, down, x, x_ld, x_gate_ld, m, m_ld, m_gate_ld, tokens, dim, rank, eps, tpb);
   } else {
     gate_down_kernel<<<dim3(gates, rank), 256, 0, stream>>>(
         u, ssq, down, x, x_ld, x_gate_ld, m, m_ld, m_gate_ld, tokens, dim, rank, eps);
+  }
+  if (many && rank == kGateUpRank) {
+    gate_up_tokens_kernel<<<dim3(gates, (dim + 255) / 256, groups), 256, 0, stream>>>(
+        static_cast<half *>(out), out_ld, out_gate_ld, y, ssq, u, fg, x, x_ld, x_gate_ld, m, m_ld, m_gate_ld, weight,
+        weight_ld, tokens, dim, eps, tpb);
+    return launch_status();
   }
   gate_up_kernel<<<dim3(gates, tokens, (dim + 255) / 256), 256, rank * sizeof(float), stream>>>(
       static_cast<half *>(out), out_ld, out_gate_ld, y, ssq, u, fg, x, x_ld, x_gate_ld, m, m_ld, m_gate_ld, weight,

@@ -435,6 +435,27 @@ __global__ void __launch_bounds__(W * 32) dense_gemm_wk_kernel(void *out, int ou
                           gridDim.x, xld, dwk_smem);
 }
 
+/*
+ * dense_gemm_rows_kernel: the warp-split kernel for 17 to 64 rows in groups of 16 rows (MT = 2), block g of a tile
+ * (blockIdx.x = tile * groups + g) for rows 16 g .. 16 g + 15, so the blocks of a tile run next to each other and read
+ * its weights from L2. A row's sums are those of the warp-split kernel at any number of rows (the warps, their k
+ * ranges and their merge order do not depend on the m-tiles); the row-invariant mode takes it with 8 warps.
+ */
+template <int W>
+__global__ void __launch_bounds__(W * 32) dense_gemm_rows_kernel(void *out, int out_fp32, const half *x,
+                                                                 const uint4 *wpk, int m, int n, int k,
+                                                                 const float *row_scale, int ld, int xld,
+                                                                 int groups) {
+  extern __shared__ uint4 dwk_smem[];
+  const int tile = blockIdx.x / groups, g = blockIdx.x % groups;
+  const int r0 = 16 * g;
+  void *o = out_fp32 ? static_cast<void *>(static_cast<float *>(out) + static_cast<int64_t>(r0) * ld)
+                     : static_cast<void *>(static_cast<half *>(out) + static_cast<int64_t>(r0) * ld);
+  dense_wk_tile<2, W>(o, out_fp32, x + static_cast<int64_t>(r0) * xld, wpk, min(16, m - r0), n, k,
+                      row_scale != nullptr ? row_scale + r0 : nullptr, ld, nullptr, nullptr, tile, 0, 1,
+                      gridDim.x / groups, xld, dwk_smem);
+}
+
 constexpr int kGroupMax = 4;
 
 /* One product of a group launch: out = x w^T as seventy_dense_gemm_wk computes it with these splits. */
@@ -772,6 +793,24 @@ SEVENTY_API int seventy_dense_gemm_x(void *out, int out_fp32, const void *x, int
     dense_reduce_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(out, out_fp32, ws, m, n,
                                                                                        n_padded, got, row_scale, ld);
   }
+  return launch_status();
+}
+
+/* seventy_dense_gemm with one split and 8 warps for 17 to 64 rows, in row groups of 16 (dense_gemm_rows_kernel): the
+   sums of seventy_dense_gemm with 8 warps and one split for each row. */
+SEVENTY_API int seventy_dense_gemm_rows(void *out, int out_fp32, const void *x, const void *wpk, int m, int n,
+                                        int n_padded, int k, const float *row_scale, int out_ld, cudaStream_t stream) {
+  using namespace seventy;
+  const int ld = out_ld > 0 ? out_ld : n;
+  if (out == nullptr || x == nullptr || wpk == nullptr || m <= 16 || m > 64 || n <= 0 || n_padded < n ||
+      n_padded % 32 || k <= 0 || k % kStepK || k / kStepK < 8 || ld < n)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (!aligned(x, 16) || !aligned(wpk, 16)) return SEVENTY_ERR_MISALIGNED;
+  const int groups = (m + 15) / 16;
+  const int n_tiles = n_padded / 32;
+  constexpr int kBytes = 8 * 2 * 8 * kRowStride * static_cast<int>(sizeof(uint4));
+  dense_gemm_rows_kernel<8><<<n_tiles * groups, 256, kBytes, stream>>>(
+      out, out_fp32, static_cast<const half *>(x), static_cast<const uint4 *>(wpk), m, n, k, row_scale, ld, k, groups);
   return launch_status();
 }
 

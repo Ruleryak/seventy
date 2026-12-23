@@ -238,7 +238,9 @@ __device__ __forceinline__ bool last_split(const AttnParams &prm, int b, int kh,
  * order of their absolute index. A row's bits thus depend on its own position and keys only: not on the other rows of
  * the step, the other sequences or the step's kernel. When the rows of a step have two layouts (their chunk counts
  * cross a step of the ladder), the second half of the blocks (class 1) runs the layout of the first row for the rows
- * that have it, the first half (class 0) that of the last row for the others.
+ * that have it, the first half (class 0) that of the last row for the others. The group kernel's blocks of a class
+ * take several ranges in turn (canon_group_blocks); each range writes its own partial output, so the merge is the
+ * same for any number of blocks.
  */
 constexpr int kMKeys = 32;
 
@@ -554,19 +556,27 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
   const int splits = prm.splits;
   CanonSplit cs{};
   int used, c0, c_end;
+  int canon_sc = 0, canon_lo = 0, canon_nb = 1, quad_rel = 0;
+  auto canon_range = [&](int q, int &first, int &end) {
+    const int s_rel = q * hpb + local;
+    first = end = 0;
+    if (s_rel < used) {
+      const int sp = canon_lo + s_rel;
+      first = max(c_lo, sp * canon_sc);
+      end = min(c_lo + nchunks, (sp + 1) * canon_sc);
+      first += (first ^ sub) & 1;
+    }
+  };
   if constexpr (kCanon) {
     cs = canon_split(prm, ctx, tokens, hpb);
     if (!cs.works) return;
     used = cs.cls ? cs.used1 : cs.used0;
-    const int sc = cs.cls ? cs.sc_first : cs.sc_last;
-    const int s_rel = cs.block * hpb + local;
-    c0 = c_end = 0;
-    if (s_rel < used) {
-      const int sp = (cs.cls ? cs.s_lo1 : cs.s_lo0) + s_rel;
-      c0 = max(c_lo, sp * sc);
-      c_end = min(c_lo + nchunks, (sp + 1) * sc);
-      c0 += (c0 ^ sub) & 1;
-    }
+    canon_sc = cs.cls ? cs.sc_first : cs.sc_last;
+    canon_lo = cs.cls ? cs.s_lo1 : cs.s_lo0;
+    canon_nb = gridDim.x / 2;
+    cs.arrivals = min(canon_nb, (cs.used0 + hpb - 1) / hpb) + min(canon_nb, (cs.used1 + hpb - 1) / hpb);
+    quad_rel = cs.block;
+    canon_range(quad_rel, c0, c_end);
   } else {
     used = max(1, min(min(splits, nchunks), (total - kstart + prm.min_split_keys - 1) / prm.min_split_keys));
     const int all_rows = hpb * rows;
@@ -732,6 +742,7 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
   const int vk = lane & 3;
   const int vn = 8 * quad + 4 * (lane >> 4);
   const float qk_scale = prm.qk_scale;
+  for (;;) {
   float m[kRB][2], l[kRB][2];
   float o[kRB][kD / 32][8];
 #pragma unroll
@@ -905,6 +916,15 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
     __syncwarp();
   }
 
+  const bool next_quad = kCanon && !kF16 && (quad_rel + canon_nb) * hpb < used;
+  if (next_quad) {
+    canon_range(quad_rel + canon_nb, c0, c_end);
+    c = c0;
+    if (c < c_end) {
+      lookup(c);
+      load(c);
+    }
+  }
   if ((lane & 0xE) == 0) {
 #pragma unroll
     for (int rb = 0; rb < kRB; ++rb) {
@@ -958,9 +978,34 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
   };
   if constexpr (kCanon) {
     __syncthreads();
-    canon_end(prm, cs, b, kh, t0, rows, group, ctx, hpb, kR, s.row_m, s.row_l, osum,
-              reinterpret_cast<float *>(&s.u.w[0]), &s.last);
-    return;
+    if (cs.direct) {
+      canon_end(prm, cs, b, kh, t0, rows, group, ctx, hpb, kR, s.row_m, s.row_l, osum,
+                reinterpret_cast<float *>(&s.u.w[0]), &s.last);
+      return;
+    }
+    const int entries = prm.splits / 2;
+    for (int e = tid; e < hpb * rows * kD; e += kT) {
+      const int lo = e / (rows * kD), r = (e / kD) % rows, d = e % kD;
+      const int s_rel = quad_rel * hpb + lo;
+      if (s_rel >= used) continue;
+      const int64_t i = (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) * prm.splits +
+                        cs.cls * entries + s_rel;
+      prm.partial_o[i * kD + d] = osum(lo, r, d) * (1.f / 256.f);
+    }
+    for (int e = tid; e < hpb * rows; e += kT) {
+      const int lo = e / rows, r = e % rows;
+      const int s_rel = quad_rel * hpb + lo;
+      if (s_rel >= used) continue;
+      const int64_t i = (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) * prm.splits +
+                        cs.cls * entries + s_rel;
+      const float ll = s.row_l[lo * kR + r];
+      prm.partial_ml[i * 2] = ll > 0.0f ? s.row_m[lo * kR + r] : -FLT_MAX;
+      prm.partial_ml[i * 2 + 1] = ll;
+    }
+    if (!next_quad) break;
+    quad_rel += canon_nb;
+    __syncthreads();
+    continue;
   }
   constexpr float kInv256 = 1.f / 256.f;
   const bool direct = prm.partial_o == nullptr || (prm.counters != nullptr && used == 1);
@@ -997,6 +1042,12 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
   }
   if (prm.counters != nullptr && last_split(prm, b, blockIdx.z, used, &s.last))
     merge_splits(prm, kh0, hpb, t0, rows, group, used, s.u.o);
+  return;
+  }
+  if constexpr (kCanon) {
+    if (last_split(prm, b, kh, cs.arrivals, &s.last))
+      merge_canon(prm, cs, kh, t0, rows, group, ctx, reinterpret_cast<float *>(&s.u.w[0]));
+  }
 }
 
 /*
@@ -1079,15 +1130,23 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
   const int splits = prm.splits;
   CanonSplit cs{};
   int used, c0, c_end;
+  int canon_sc = 0, canon_lo = 0, canon_nb = 1, s_rel = 0;
+  auto canon_range = [&](int s, int &first, int &end) {
+    const int sp = canon_lo + s;
+    first = max(c_lo, sp * canon_sc);
+    end = min(c_lo + nchunks, (sp + 1) * canon_sc);
+    first += (first ^ sub) & 1;
+  };
   if constexpr (kCanon) {
     cs = canon_split(prm, ctx, tokens, 1);
     if (!cs.works) return;
     used = cs.cls ? cs.used1 : cs.used0;
-    const int sc = cs.cls ? cs.sc_first : cs.sc_last;
-    const int sp = (cs.cls ? cs.s_lo1 : cs.s_lo0) + cs.block;
-    c0 = max(c_lo, sp * sc);
-    c_end = min(c_lo + nchunks, (sp + 1) * sc);
-    c0 += (c0 ^ sub) & 1;
+    canon_sc = cs.cls ? cs.sc_first : cs.sc_last;
+    canon_lo = cs.cls ? cs.s_lo1 : cs.s_lo0;
+    canon_nb = gridDim.x / 2;
+    cs.arrivals = min(canon_nb, cs.used0) + min(canon_nb, cs.used1);
+    s_rel = cs.block;
+    canon_range(s_rel, c0, c_end);
   } else {
     used = max(1, min(min(splits, nchunks), (total - kstart + prm.min_split_keys - 1) / prm.min_split_keys));
     const int all_rows = hpb * rows;
@@ -1255,6 +1314,7 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
   const int vk = lane & 3;
   const int vn = 8 * quad + 4 * (lane >> 4);
   const float qk_scale = prm.qk_scale;
+  for (;;) {
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
   float o[kD / 32][8];
 #pragma unroll
@@ -1364,6 +1424,12 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
     __syncwarp();
   }
 
+  int next_c0 = 0, next_end = 0;
+  const bool next_range = kCanon && s_rel + canon_nb < used;
+  if (next_range) {
+    canon_range(s_rel + canon_nb, next_c0, next_end);
+    if (next_c0 < next_end) load(next_c0);
+  }
   if ((lane & 0xE) == 0) {
     s.ml[warp][r0][0] = m[0];
     s.ml[warp][r0][1] = l[0];
@@ -1410,9 +1476,36 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
   };
   if constexpr (kCanon) {
     __syncthreads();
-    canon_end(prm, cs, b, kh, t0, rows, group, ctx, 1, kR, s.row_m, s.row_l, osum,
-              reinterpret_cast<float *>(&s.u.buf[0][0]), &s.last);
-    return;
+    if (cs.direct) {
+      canon_end(prm, cs, b, kh, t0, rows, group, ctx, 1, kR, s.row_m, s.row_l, osum,
+                reinterpret_cast<float *>(&s.u.buf[0][0]), &s.last);
+      return;
+    }
+    const int entries = prm.splits / 2;
+    for (int e = tid; e < rows * kD; e += 256) {
+      const int r = e / kD, d = e % kD;
+      const int64_t i = (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) * prm.splits +
+                        cs.cls * entries + s_rel;
+      prm.partial_o[i * kD + d] = osum(0, r, d) * (1.f / 256.f);
+    }
+    for (int r = tid; r < rows; r += 256) {
+      const int64_t i = (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) * prm.splits +
+                        cs.cls * entries + s_rel;
+      const float ll = s.row_l[r];
+      prm.partial_ml[i * 2] = ll > 0.0f ? s.row_m[r] : -FLT_MAX;
+      prm.partial_ml[i * 2 + 1] = ll;
+    }
+    if (!next_range) break;
+    __syncthreads();
+    s_rel += canon_nb;
+    c = c0 = next_c0;
+    c_end = next_end;
+    if (c < c_end) {
+      store(s.u.buf[grp][0]);
+      if (c + nsub < c_end) load(c + nsub);
+    }
+    __syncthreads();
+    continue;
   }
   constexpr float kInv256 = 1.f / 256.f;
   const bool direct = prm.partial_o == nullptr || (prm.counters != nullptr && used == 1);
@@ -1449,6 +1542,12 @@ __global__ void __launch_bounds__(256, 1) inkling_group_kernel(const AttnParams 
   }
   if (prm.counters != nullptr && last_split(prm, b, blockIdx.z, used, &s.last))
     merge_splits(prm, kh0, hpb, t0, rows, group, used, s.u.o);
+  return;
+  }
+  if constexpr (kCanon) {
+    if (last_split(prm, b, kh, cs.arrivals, &s.last))
+      merge_canon(prm, cs, kh, t0, rows, group, ctx, reinterpret_cast<float *>(&s.u.buf[0][0]));
+  }
 }
 
 __global__ void __launch_bounds__(kD) inkling_combine_kernel(half *out, const float *partial_o,
@@ -1775,16 +1874,37 @@ int launch_mma_mode(const AttnParams &prm, int mode, int num_seqs, int splits, c
   return launch_mma<kRB, kModeChunk, kF16>(prm, num_seqs, splits, stream);
 }
 
+/*
+ * Blocks per class of the row-invariant group kernel for num_seqs sequences: about two blocks per SM over the
+ * sequences and KV heads, at most one per range (entries). Block j of a class takes the ranges j, j + blocks, ... of
+ * its (sequence, KV head) in turn; a range's sums do not depend on the block that computes it.
+ */
+int canon_group_blocks(int num_seqs, int hkv, int entries) {
+  constexpr int kDevices = 64;
+  static int sms[kDevices] = {0};
+  int dev = 0;
+  cudaGetDevice(&dev);
+  int n = 80;
+  if (dev >= 0 && dev < kDevices) {
+    if (!sms[dev]) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+    n = sms[dev];
+  }
+  const int per = max(1, num_seqs * hkv);
+  return max(1, min(entries, (2 * n + per - 1) / per));
+}
+
 template <bool kF16>
 int launch_canon(const AttnParams &prm, int rows, int mode, int num_seqs, cudaStream_t stream) {
   const int entries = prm.splits / 2;
   if (rows <= 8) {
-    const int grid = 2 * ((entries + MmaCfg<1>::kWarps / 2 - 1) / (MmaCfg<1>::kWarps / 2));
+    const int quads = (entries + MmaCfg<1>::kWarps / 2 - 1) / (MmaCfg<1>::kWarps / 2);
+    const int grid = 2 * (kF16 ? quads : canon_group_blocks(num_seqs, prm.hkv, quads));
     if (mode == kModePaged) return launch_mma<1, kModePaged, kF16, true>(prm, num_seqs, grid, stream);
     return launch_mma<1, kModeRing, kF16, true>(prm, num_seqs, grid, stream);
   }
-  if (mode == kModePaged) return launch_group<4, kModePaged, kF16, true>(prm, num_seqs, 2 * entries, stream);
-  return launch_group<4, kModeRing, kF16, true>(prm, num_seqs, 2 * entries, stream);
+  const int grid = 2 * canon_group_blocks(num_seqs, prm.hkv, entries);
+  if (mode == kModePaged) return launch_group<4, kModePaged, kF16, true>(prm, num_seqs, grid, stream);
+  return launch_group<4, kModeRing, kF16, true>(prm, num_seqs, grid, stream);
 }
 
 template <bool kF16>
