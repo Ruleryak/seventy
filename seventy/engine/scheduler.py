@@ -319,7 +319,7 @@ class PrefixIndex:
         """Index entry e (pending until catch_up)."""
         key = id(e)
         self.order[key] = next(self.count)
-        self.lengths.setdefault(len(e.tokens), {})[key] = e
+        self._length_add(key, e)
         self.pending[key] = e
 
     def insert(self, e: CacheEntry, path: list[_Node] | None = None) -> None:
@@ -332,7 +332,7 @@ class PrefixIndex:
             path = None
         key = id(e)
         self.order[key] = next(self.count)
-        self.lengths.setdefault(len(e.tokens), {})[key] = e
+        self._length_add(key, e)
         self._insert(e, path if path is not None and self._attached(path) else None)
 
     def _insert(self, e: CacheEntry, path: list[_Node] | None = None) -> None:
@@ -399,9 +399,24 @@ class PrefixIndex:
         out = [e for node in path if node.depth <= stop for e in node.ends.values()]
         return sorted(out, key=lambda e: self.order[id(e)])
 
+    def _length_add(self, key: int, e: CacheEntry) -> None:
+        same = self.lengths.get(len(e.tokens))
+        if same is None:
+            same = self.lengths[len(e.tokens)] = {}
+        same[key] = e
+
     def exact(self, tokens: list[int]) -> list[CacheEntry]:
         """The entries with exactly these tokens, in the order they were added."""
         return [e for e in self.lengths.get(len(tokens), {}).values() if e.tokens == tokens]
+
+    def first_exact(self, tokens: list[int]) -> CacheEntry | None:
+        """The first entry added with exactly these tokens, or None."""
+        same = self.lengths.get(len(tokens))
+        if same:
+            for e in same.values():
+                if e.tokens == tokens:
+                    return e
+        return None
 
     def extending(self, tokens: list[int], path: list[_Node]) -> list[CacheEntry]:
         """The entries whose tokens are longer than tokens and start with them. path: the path of tokens or of a
@@ -440,46 +455,61 @@ class PrefixIndex:
         return common_prefix(tokens, child.ref, min(child.depth, stop), node.depth)
 
 
-class HostTier:
+class _IndexedList:
+    """A list of prefix-cache entries (entries, oldest first) and its PrefixIndex (index). The index is made from
+    the list at its first use, so that a cache whose calls only scan never keeps one; after that the methods of
+    the subclass keep it current, and it is made again when code changed the list's length directly."""
+
+    def __init__(self):
+        self._entries: list[CacheEntry] = []
+        self._index: PrefixIndex | None = None
+
+    @property
+    def entries(self) -> list[CacheEntry]:
+        """The entries, oldest first (the methods of the subclass change them; see index)."""
+        return self._entries
+
+    @entries.setter
+    def entries(self, entries: list[CacheEntry]) -> None:
+        self._entries = list(entries)
+        self._index = None
+
+    @property
+    def index(self) -> PrefixIndex:
+        """The PrefixIndex of the entries (made now when there is none or the list's length changed directly)."""
+        if self._index is None or len(self._index.order) != len(self._entries):
+            self._index = PrefixIndex(self._entries)
+        return self._index
+
+    def made(self) -> PrefixIndex | None:
+        """index when it was made before (None: the calls so far only scanned the list)."""
+        return self.index if self._index is not None else None
+
+
+class HostTier(_IndexedList):
     """Host blocks and slots for prefix-cache entries off the GPU, and those entries. The spill copies collect in
     `spills` until the scheduler puts them at the start of a plan's copies (before anything reuses the GPU blocks
     and slots they read); entries in `busy` are being fetched by the plan in the making and stay."""
 
     def __init__(self, num_blocks: int, num_slots: int, block_size: int):
+        super().__init__()
         self.blocks = BlockAllocator(num_blocks)
         self.slots = SlotAllocator(num_slots)
         self.block_size = block_size
-        self._entries: list[CacheEntry] = []
-        self._index = PrefixIndex()
         self.spills: list[tuple] = []
         self.busy: set[int] = set()
         self.stored = 0
         self.hits = 0
         self.hit_tokens = 0
 
-    @property
-    def entries(self) -> list[CacheEntry]:
-        """The host entries, oldest first (changes go through store, _evict and clear; see index)."""
-        return self._entries
-
-    @entries.setter
-    def entries(self, entries: list[CacheEntry]) -> None:
-        self._entries = list(entries)
-        self._index = PrefixIndex(self._entries)
-
-    @property
-    def index(self) -> PrefixIndex:
-        """The PrefixIndex of the entries, made again from the list when code changed the list's length directly."""
-        if len(self._index.order) != len(self._entries):
-            self._index = PrefixIndex(self._entries)
-        return self._index
-
     def _evict(self) -> bool:
-        candidates = [e for e in self.entries if id(e) not in self.busy]
+        candidates = [e for e in self._entries if id(e) not in self.busy]
         if not candidates:
             return False
         e = min(candidates, key=lambda x: (not x.spare, x.used))
-        self.index.remove(e)
+        index = self.made()
+        if index is not None:
+            index.remove(e)
         self._entries.remove(e)
         self.blocks.give(e.host_blocks)
         self.slots.give(e.host_slot)
@@ -504,14 +534,16 @@ class HostTier:
         self.spills.append(("spill", list(e.blocks), got))
         self.spills.append(("spill_slot", e.slot, slot))
         entry = CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot, e.branch)
-        self.index.add(entry)
+        index = self.made()
+        if index is not None:
+            index.add(entry)
         self._entries.append(entry)
         self.stored += 1
         return True
 
     def clear(self) -> None:
         """Drop every host entry."""
-        for e in self.entries:
+        for e in self._entries:
             self.blocks.give(e.host_blocks)
             self.slots.give(e.host_slot)
         self.entries = []
@@ -530,7 +562,7 @@ more than INDEX_FACTOR * n tokens: a call through the indexes reads about n to 2
 spans), and each pending entry about as many as it shares with the tree when it goes in."""
 
 
-class PrefixCache:
+class PrefixCache(_IndexedList):
     """The prefix-cache entries on the GPU (and the host tier's, through host). A call scans the entry lists while
     that reads few tokens; when the scans would read more than INDEX_FACTOR times the request's tokens (many entries
     that start as the request does), it takes the PrefixIndex of each list, which costs about the request's length
@@ -538,37 +570,19 @@ class PrefixCache:
 
     def __init__(self, blocks: BlockAllocator, slots: SlotAllocator, max_entries: int,
                  host: HostTier | None = None):
+        super().__init__()
         self.blocks = blocks
         self.slots = slots
         self.max_entries = max_entries
         self.host = host
-        self._entries: list[CacheEntry] = []
-        self._index = PrefixIndex()
         self._walked: tuple | None = None
         self.clock = itertools.count()
         self.pinned: CacheEntry | None = None
         self.hits = 0
         self.hit_tokens = 0
 
-    @property
-    def entries(self) -> list[CacheEntry]:
-        """The GPU entries, oldest first (changes go through add, evict and clear; see index)."""
-        return self._entries
-
-    @entries.setter
-    def entries(self, entries: list[CacheEntry]) -> None:
-        self._entries = list(entries)
-        self._index = PrefixIndex(self._entries)
-
-    @property
-    def index(self) -> PrefixIndex:
-        """The PrefixIndex of the entries, made again from the list when code changed the list's length directly."""
-        if len(self._index.order) != len(self._entries):
-            self._index = PrefixIndex(self._entries)
-        return self._index
-
     def _all(self) -> list[CacheEntry]:
-        return self.entries + self.host.entries if self.host is not None else self.entries
+        return self._entries + self.host._entries if self.host is not None else self._entries
 
     def _catch_up(self) -> None:
         """Put the pending entries of both indexes into their trees."""
@@ -617,20 +631,26 @@ class PrefixCache:
             return None
         best.used = next(self.clock)
         m = len(best.tokens)
-        longer = [e for e in entries if len(e.tokens) > m and not e.diverged and not e.branch]
-        if m * len(longer) > limit:
+        if len(entries) > INDEX_FACTOR and m * sum(
+                1 for e in entries if len(e.tokens) > m and not e.diverged and not e.branch) > limit:
             self._catch_up()
-            extending = [e for index, path in self._paths(tokens) for e in index.extending(best.tokens, path)]
-            longer = [e for e in extending if not e.diverged and not e.branch]
+            for index, path in self._paths(tokens):
+                for e in index.extending(best.tokens, path):
+                    if not e.diverged and not e.branch:
+                        e.diverged = True
         else:
-            longer = [e for e in longer if e.tokens[:m] == best.tokens]
-        for e in longer:
-            e.diverged = True
+            for e in entries:
+                if len(e.tokens) > m and not e.diverged and not e.branch and e.tokens[:m] == best.tokens:
+                    e.diverged = True
         return best
 
     def find(self, tokens: list[int]) -> CacheEntry | None:
         """The entry with exactly these tokens."""
-        return next(iter(self.index.exact(tokens)), None)
+        index = self.made()
+        if index is None:
+            n = len(tokens)
+            return next((e for e in self._entries if len(e.tokens) == n and e.tokens == tokens), None)
+        return index.first_exact(tokens)
 
     def branch_point(self, tokens: list[int], matched: int, end: int) -> int | None:
         """Where a request with these key tokens keeps a branch snapshot: one token before the end of the longest
@@ -641,7 +661,8 @@ class PrefixCache:
         need = matched + SNAPSHOT_MIN + 1
         if need > end:
             return None
-        if not any(index.pending for index in self._indexes()):
+        gpu, host = self.made(), self.host.made() if self.host is not None else None
+        if gpu is not None and not gpu.pending and (self.host is None or (host is not None and not host.pending)):
             best = max(index.longest_common(tokens, end, path) for index, path in self._paths(tokens))
         else:
             best = 0
@@ -666,41 +687,53 @@ class PrefixCache:
             self.blocks.give(blocks)
             self.slots.give(slot)
             return
-        can = [e for e in self._all() if len(e.tokens) < n and not e.branch and (not e.snapshot or snapshot)]
-        walked = None
-        if len(can) > INDEX_FACTOR and sum(len(e.tokens) for e in can) > INDEX_FACTOR * n:
+        entries, walked = self._all(), None
+        if len(entries) > INDEX_FACTOR and sum(
+                len(e.tokens) for e in entries
+                if len(e.tokens) < n and not e.branch and (not e.snapshot or snapshot)) > INDEX_FACTOR * n:
             self._catch_up()
             paths = self._paths(tokens)
-            shorter = [e for index, path in paths for e in index.prefixes(tokens, n - 1, path)]
-            can = [e for e in shorter if not e.branch and (not e.snapshot or snapshot)]
+            for index, path in paths:
+                for e in index.prefixes(tokens, n - 1, path):
+                    if not e.branch and (not e.snapshot or snapshot):
+                        e.superseded = True
             walked = paths[0]
         else:
-            can = [e for e in can if tokens[: len(e.tokens)] == e.tokens]
-        for e in can:
-            e.superseded = True
+            for e in entries:
+                if (not e.branch and (not e.snapshot or snapshot) and len(e.tokens) < n
+                        and tokens[: len(e.tokens)] == e.tokens):
+                    e.superseded = True
         if self.host is not None:
-            for e in self.host.index.exact(tokens):
-                e.superseded = True
-        while len(self.entries) >= self.max_entries:
+            host = self.host.made()
+            if host is None:
+                for e in self.host._entries:
+                    if len(e.tokens) == n and e.tokens == tokens:
+                        e.superseded = True
+            else:
+                for e in host.exact(tokens):
+                    e.superseded = True
+        while len(self._entries) >= self.max_entries:
             self.evict()
         entry = CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch)
-        index = self.index
-        if walked is not None and walked[0] is index:
+        index = self.made()
+        if index is not None and walked is not None and walked[0] is index:
             index.insert(entry, walked[1])
-        else:
+        elif index is not None:
             index.add(entry)
         self._entries.append(entry)
 
     def evict(self) -> bool:
         """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
         not spare moves to the host tier if there is one."""
-        if not self.entries:
+        if not self._entries:
             return False
-        candidates = [x for x in self.entries if x is not self.pinned]
+        candidates = [x for x in self._entries if x is not self.pinned]
         if not candidates:
             return False
         e = min(candidates, key=lambda x: (not x.spare, x.used))
-        self.index.remove(e)
+        index = self.made()
+        if index is not None:
+            index.remove(e)
         self._entries.remove(e)
         if self.host is not None and not e.spare:
             self.host.store(e)

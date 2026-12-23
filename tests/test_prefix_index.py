@@ -240,8 +240,8 @@ def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, factor, alph
     branch points, evictions to the host tier and clears on the cache and on the 2.0.2 list scans: equal results and
     equal lists after every step, with tokens from alphabets of 2, 3 and 8 (many splits and joins of the tree). The
     same token list often goes to several calls in a row, with changes of the cache between them (the kept paths of
-    the last list). The cache takes its indexes always (factor -1), never (10**9), or when the scans would read more
-    (the default: both during the run; the indexes take their pending entries then)."""
+    the last list). The cache takes its indexes always (factor -1), never (10**9: it makes none), or when the scans
+    would read more (the default: both during the run; the indexes take their pending entries then)."""
     monkeypatch.setattr(scheduler, "SNAPSHOT_MIN", 4)
     monkeypatch.setattr(scheduler, "INDEX_FACTOR", factor)
     rng = random.Random(seed)
@@ -288,10 +288,17 @@ def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, factor, alph
             new.clear()
             old.clear()
         assert _state(new) == _state(old)
-        for index, entries in ((new.index, new.entries), (new.host.index, new.host.entries)):
+        for owner in (new, new.host):
+            index, entries = owner.made(), owner.entries
+            if index is None:
+                continue
             assert list(index.pending.values()) == [e for e in entries if id(e) in index.pending]
             assert len(index.order) == len(entries)
             _check_tree(index, [e for e in entries if id(e) not in index.pending])
+    if factor < 0:
+        assert new.made() is not None
+    elif factor > 10**6:
+        assert new.made() is None and new.host.made() is None
 
 
 class Counted(list):
@@ -383,3 +390,23 @@ def test_a_path_from_before_removals_is_used_only_while_its_nodes_stay_linked(mo
     for x in (a, f, d, e, h, g):
         index.remove(x)
     assert not walks and not index.root.children and not index.root.under and not index.nodes
+
+
+def test_a_cache_whose_calls_only_scan_makes_no_index():
+    """With at most INDEX_FACTOR entries every call scans the lists, so the cache and its host tier make no index;
+    the first call that takes the indexes makes them from the lists."""
+    cache = PrefixCache(BlockAllocator(100), SlotAllocator(20), 3, HostTier(100, 5, 16))
+    rng = random.Random(0)
+    for _ in range(40):
+        tokens = [rng.randrange(50) for _ in range(rng.randrange(1, 30))]
+        cache.lookup(tokens)
+        cache.branch_point(tokens, 0, len(tokens) - 1)
+        if cache.find(tokens) is None:
+            cache.add(tokens, cache.blocks.take(1), cache.slots.take())
+        cache.host.take_spills()
+    assert len(cache.entries) == 3 and len(cache.host.entries) == 5
+    assert cache.made() is None and cache.host.made() is None
+    extra = [CacheEntry([1] * 40 + [i], [], None, i, host_slot=100 + i) for i in range(10)]
+    cache.host.entries.extend(extra)
+    assert cache.lookup([1] * 40 + [3, 3]) is extra[3]
+    assert cache.made() is not None and cache.host.made() is not None

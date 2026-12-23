@@ -461,8 +461,8 @@ The planner and the engine use one memory model. Per GPU:
 - Prefix-cache lookup (`PrefixCache` and `PrefixIndex` in `seventy/engine/scheduler.py`): a call scans the entries
   of the GPU and of the host tier while that compares few tokens. When the scans would read more than 8 times the
   request's tokens, the call takes a radix tree of each list (edges are spans of the entries' own token lists, exact
-  comparisons), so the matches of a request cost about its own length, not the sum of the entries' lengths. New
-  entries go into the tree when a call first needs it; a removal compares no tokens.
+  comparisons), so the matches of a request cost about its own length, not the sum of the entries' lengths. The
+  first such call makes the trees; new entries go in when a call next needs them; a removal compares no tokens.
 
 ## Mixture-of-experts models
 
