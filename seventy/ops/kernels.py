@@ -2344,7 +2344,8 @@ QSA_STEP_ROWS = 8
 QSA_STEP_POSITIONS = 64
 """Steps of up to QSA_STEP_ROWS rows (decode, verify, MTP) split each row's selection into parts of
 QSA_STEP_POSITIONS entries whatever the number of rows, so that a row's attention sums are the same in any such step
-(a speculative verify then gives the tokens of plain greedy decoding)."""
+(a speculative verify then gives the tokens of plain greedy decoding); in the row-invariant mode (ROW_INVARIANT) steps
+of up to 64 rows."""
 
 
 def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale, v_scale, sel: torch.Tensor,
@@ -2362,7 +2363,7 @@ def qsa_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache, v_cache, k_scale,
     hkv = k_cache.shape[2]
     if splits is None:
         entries = -(-sel.shape[1] // kv_split)
-        if rows <= QSA_STEP_ROWS:
+        if rows <= QSA_STEP_ROWS or (ROW_INVARIANT and rows <= 64):
             splits = max(1, -(-entries // QSA_STEP_POSITIONS))
         else:
             splits = max(1, min(-(-entries // QSA_SPLIT_POSITIONS), -(-QSA_BLOCKS // (rows * hkv))))
