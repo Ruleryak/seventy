@@ -929,18 +929,33 @@ UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL and UD-Q3_K_XL)."""
 @pytest.mark.parametrize("tp, drafter, gguf, scaled, measured", INKLING_RESERVES)
 def test_the_inkling_estimate_holds_every_measured_reserve(tp, drafter, gguf, scaled, measured):
     """Before a first start, Inkling's activation reserve (memory.activation_estimate with Inkling2Family's peaks and
-    graphs) holds what every start measured: never less, and at most 0.07 GiB more on 2 to 4 GPUs, where the loop
-    core is the peak. On one GPU, where the MoE layer is the peak, it counts the padding of every expert's slots
-    (the profile with spread tokens can fill them: 0.12 GiB), five captured layers for the four that DFlash2 reads
-    (0.04 GiB) and the largest CUDA graphs of the 21 builds (up to 0.08 GiB more than a build's own): at most 0.3 GiB
-    more; with its own DSpark drafter (MTP) the graphs of DFlash2 (0.21 GiB), while the official build's start with it
-    captured none: at most 0.4 GiB more. Before, the estimate was the same on every GPU count (0.27 to 0.36 GiB more on
-    2 to 4 GPUs) and 0.17 to 0.25 GiB below the starts of the builds with .scale factors on one GPU."""
+    graphs) holds what every start measured: never less, and at most 0.07 GiB more (one GPU with DFlash2: 0.068 GiB,
+    of which 0.035 GiB are the five captured layers that it counts for the four that DFlash2 reads). With its own
+    DSpark drafter (MTP), the graphs of DFlash2 (0.21 GiB), while the official build's start with it captured none: at
+    most 0.26 GiB more. The MoE layer's buffers have no rows for the slots' padding (the
+    profile with spread tokens measured the same 65,536 pairs on one GPU as one token repeated). Before, the estimate
+    was the same on every GPU count (0.27 to 0.36 GiB more on 2 to 4 GPUs), 0.17 to 0.25 GiB below the starts of the
+    builds with .scale factors on one GPU, and then counted 0.12 GiB of slot padding on one GPU."""
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"]["thinkingmachines/Inkling-2-Mini"])
     estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf, scaled=scaled)
-    slack = 0.4 if drafter == "mtp" else 0.3 if tp == 1 else 0.07
+    slack = 0.26 if drafter == "mtp" else 0.07
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
+
+
+INKLING_TOWER_PEAKS = [(1, 657_393_152), (2, 496_745_984), (3, 441_101_824), (4, 390_960_640)]
+"""The largest-image peak (Engine._vision_peak: the 4120 x 4120 probe, 42,436 patches) of Inkling 2 Mini's vision
+tower that `seventy engine` starts of the official checkpoint measured on 1 to 4 GPUs (2026-12-23, no drafter)."""
+
+
+@pytest.mark.parametrize("tp, measured", INKLING_TOWER_PEAKS)
+def test_the_inkling_tower_peak_is_counted_from_its_tensors(tp, measured):
+    """Before a first start, the image term of Inkling's reserve counts the tensors of its vision tower at the peak
+    in whole allocation blocks (Inkling2Family.vision_peak_bytes): the engine's measured peak to the byte. Before,
+    the estimate took the Qwen towers' fit: 613 MiB for 627 measured on one GPU, 444 for 474 on two, 388 for 421 on
+    three."""
+    cfg = models.parse_config(models.catalog_facts()["configs"]["thinkingmachines/Inkling-2-Mini"])
+    assert families.of(cfg).vision_peak_bytes(cfg, None, tp) == measured
 
 
 def test_inkling_gguf_experts_with_scale_factors_are_found(tmp_path):
@@ -981,7 +996,8 @@ MINICPM5_RESERVES = [
     ("openbmb/MiniCPM5-15B-A2.5B", 1, "dspark", True, 2_616_662_528),
     ("openbmb/MiniCPM5-15B-A2.5B", 1, "none", True, 2_266_438_144),
     ("openbmb/MiniCPM5-15B-A2.5B", 2, "dspark", True, 2_060_915_712),
-    ("openbmb/MiniCPM5-2B", 1, "dspark", False, 1_288_088_576), ("openbmb/MiniCPM5-2B", 1, "dspark", True, 1_332_128_256),
+    ("openbmb/MiniCPM5-2B", 1, "dspark", False, 1_288_088_576),
+    ("openbmb/MiniCPM5-2B", 1, "dspark", True, 1_332_128_256),
     ("openbmb/MiniCPM5-1B", 1, "none", False, 923_184_128), ("openbmb/MiniCPM5-1B", 1, "none", True, 923_184_128)]
 """The largest reserve that engine starts of MiniCPM5 measured with the default settings (8 streams, 8192 prompt
 tokens per step), by (model, GPUs, drafter, GGUF): 2026-12-22 starts of the BF16 checkpoints and of 14 GGUF builds
@@ -1088,7 +1104,7 @@ def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured):
     family = families.of(cfg)
     pixels, tokens = family.largest_image(cfg, None)
     assert (pixels, tokens) == (1540 * 1540, 55 * 55 + 54)
-    assert family.vision_peak_bytes(cfg, pixels, tp) == measured
+    assert family.vision_peak_bytes(cfg, None, tp) == measured
 
 
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():

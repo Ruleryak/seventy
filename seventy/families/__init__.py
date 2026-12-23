@@ -39,6 +39,9 @@ VISION_CHUNK = 4096
 CUBLAS_WORKSPACE = 8_519_680
 """Bytes of the cuBLAS workspace that PyTorch takes from its allocator at the first GEMM of a stream (2 x 4 MiB and
 8 x 16 KiB: the default of CUBLAS_WORKSPACE_CONFIG); the vision towers' peaks hold it."""
+CUBLASLT_WORKSPACE = 1 << 20
+"""Bytes of the cuBLASLt workspace that PyTorch takes from its allocator for a GEMM with a bias (1 MiB, the default
+of CUBLASLT_WORKSPACE_SIZE); Inkling's vision tower's peak holds it."""
 ALLOCATION_BLOCK = 512
 """PyTorch's CUDA allocator gives each allocation a whole number of blocks of this many bytes (the memory that it
 counts as allocated)."""
@@ -451,13 +454,14 @@ class Family:
         checkpoint; scaled: its experts have .scale factors (gguf_scaled_experts). 0 by default."""
         return 0
 
-    def vision_peak_bytes(self, cfg, pixels: int, tp: int = 1) -> int:
-        """The vision tower's peak memory on the fullest of tp GPUs for an image of pixels (the largest image the
-        server takes: largest_image), for memory.activation_estimate. Default, fitted to the Qwen towers: about 0.062
-        GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more for
-        smaller patches), with its q, k, v and attention output (about 55 %) split over the GPUs and its residual
-        stream not."""
+    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
+        """The vision tower's peak memory on the fullest of tp GPUs for the largest image that the server takes
+        (largest_image, with max_image_pixels), for memory.activation_estimate. Default, fitted to the Qwen towers:
+        about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
+        for smaller patches), with its q, k, v and attention output (about 55 %) split over the GPUs and its residual
+        stream not. It holds the measured peaks of Qwen4-35B-A3B's tower: 0.98 GiB on one GPU, 0.54 on four."""
         v = cfg.vision
+        pixels = self.largest_image(cfg, max_image_pixels)[0]
         per_mp = 0.062 * 2**30 * v.hidden_size / 1152 * (16 / v.patch_size) ** 2
         return int(per_mp * pixels / 1e6 * (0.45 + 0.55 / tp))
 

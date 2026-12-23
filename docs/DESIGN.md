@@ -98,7 +98,7 @@ the memory model, the API process, the panel and the GGUF reader ask the family 
 | `cache_layout(...)`, `bind_cache(cache)` | The cache of each layer (below) and optional aliases on the engine cache. |
 | `names_have_mtp`, `mtp_drafter`, `mtp_tokens` | The MTP layer for `--draft-model mtp`. |
 | `chat(model_path, cfg)` | The API process's `ChatSetup`: tokenizer, prompt renderer, reply parser (reasoning, content, tool calls), thinking-budget closing tokens, and `images` for a model whose image tokens depend on the image size (Mistral 5 Nano). |
-| `vision_prefixes`, `vision_tower(cfg, ckpt, device, par)`, `vision_probes(cfg, model_path, max_image_pixels)`, `largest_image(cfg, max_image_pixels)`, `vision_peak_bytes(cfg, pixels, tp)` | The names of the vision tower's tensors (memory model, `--no-vision`); the tower on one rank; the images that measure the tower's peak memory at start; the largest image and the tower's peak on it before a first start (`memory.activation_estimate`). |
+| `vision_prefixes`, `vision_tower(cfg, ckpt, device, par)`, `vision_probes(cfg, model_path, max_image_pixels)`, `largest_image(cfg, max_image_pixels)`, `vision_peak_bytes(cfg, max_image_pixels, tp)` | The names of the vision tower's tensors (memory model, `--no-vision`); the tower on one rank; the images that measure the tower's peak memory at start; the largest image and the tower's peak on it before a first start (`memory.activation_estimate`). |
 | `expert_offload`, `cpu_experts`, `own_drafter_whole`, `kv_dtypes`, `max_gpus` | Whether the routed experts can stay in host memory (`memory.can_offload` also checks their format); whether decoding steps can compute them on the CPU (`--expert-compute cpu`, `memory.can_cpu_experts`); whether every GPU holds the whole own drafter; the KV formats of the attention kernels; the most GPUs of the model code. |
 | `panel_details(cfg)`, `tokenizer_file(path)` | The panel's model details and tokenizer check. |
 | `gguf_architectures`, `gguf_checkpoint(path)` | The GGUF `general.architecture` values of the family and their reader (`seventy/gguf.py`, or a subclass with its own name map, as `seventy/gguf_minicpm5.py`). |
@@ -456,13 +456,14 @@ The planner and the engine use one memory model. Per GPU:
   (`Family.layer_peak_bytes`: Qwen4-Exp on one GPU peaks in a Gated DeltaNet layer, on more GPUs in the n-gram
   embedding layer, which runs all rows of the step in FP32 while the streams are split by rows; Inkling 2 in the
   loop core on 2 to 4 GPUs and in the MoE layer on one, whose gate and up values are FP32 for GGUF experts with
-  .scale factors, `Family.gguf_scaled_experts`; MiniCPM5 per expert format and for its dense models; the pairs of a
-  GPU include the padding of its experts' slots that the profile with spread tokens can fill), and the family's CUDA
-  graphs (`Family.graph_bytes`: a quarter GiB by default; Qwen, Inkling 2 and MiniCPM5 by GPU count and drafter). The
-  image term takes the tower's peak (`Family.vision_peak_bytes`) on the family's largest image (`Family.largest_image`:
-  the engine's probe image): a fit to the Qwen towers by default; for Mistral 5 Nano the tensors of the Pixtral tower
-  at its peak, the down projection of a block's MLP, in whole allocation blocks of 512 bytes (the engine measured
-  exactly this count on 1 to 4 GPUs). The tests compare
+  .scale factors, `Family.gguf_scaled_experts`; MiniCPM5 per expert format and for its dense models; the expert
+  buffers hold one row per pair of the GPU, without rows for the slots of 64 pairs), and the family's CUDA graphs
+  (`Family.graph_bytes`: a quarter GiB by default; Qwen, Inkling 2 and MiniCPM5 by GPU count and drafter). The image
+  term takes the tower's peak on the family's largest image (`Family.vision_peak_bytes`, `Family.largest_image`: the
+  engine's probe image): a fit to the Qwen towers by default; for Mistral 5 Nano and Inkling 2 the tensors of the
+  tower at its peak (Nano: the down projection of a block's MLP; Inkling 2: the GELU of a block's MLP beside the next
+  block's q, k and v), in whole allocation blocks of 512 bytes (the engine measured exactly these counts on 1 to 4
+  GPUs). The tests compare
   the estimate with every measured start of Inkling 2 Mini and MiniCPM5 (never below) and with the catalog starts.
   Qwen4-35B-A3B NVFP4 with its DFlash2 drafter: 2.25 / 2.38 / 2.06 GiB estimated, 2.22 to 2.24 / 2.36 / 2.05 GiB
   measured on 1 / 2 / 4 GPUs.

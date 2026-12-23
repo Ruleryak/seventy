@@ -481,7 +481,7 @@ Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB and V100 16 GB, a
 Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 and UD-Q4_K_XL with its MTP file (FIRST_PLAN_STARTS of
 test_panel_families)."""
 
-RESERVE_SLACK = {"inkling2": (0.3, 0.07), "minicpm5": (0.04, 0.04), "nemochonk": (0.2, 0.2), "qwen": (0.1, 0.1)}
+RESERVE_SLACK = {"inkling2": (0.26, 0.07), "minicpm5": (0.04, 0.04), "nemochonk": (0.2, 0.2), "qwen": (0.1, 0.1)}
 """The most that the reserve estimate may exceed the measured reserve (GiB, on one GPU and on more), as the tests of
 test_panel_families hold it per family (MiniCPM5-2B: 0.11, its CUDA graphs are smaller than the 15B model's)."""
 

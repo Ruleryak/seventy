@@ -719,7 +719,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     DFlash2, the captured features of 5 layers (with a loop adapter, loop_activation_bytes), and the family's own
     buffers (Family.activation_bytes; gguf: a GGUF checkpoint), or the family's model of its largest layer when that
     is more (Family.layer_peak_bytes; scaled: GGUF experts with .scale factors, Family.gguf_scaled_experts); the
-    vision tower takes its peak on the largest image (Family.vision_peak_bytes of Family.largest_image), or the
+    vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image), or the
     prompt step with the embeddings of the image's tokens beside it when that is more; the CUDA graphs take the
     family's Family.graph_bytes (up to a quarter GiB); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
@@ -738,7 +738,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     image = 0
     if vision and cfg.vision is not None:
         pixels, tokens = families.of(cfg).largest_image(cfg, max_image_pixels)
-        image = families.of(cfg).vision_peak_bytes(cfg, pixels, tp)
+        image = families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp)
         image = max(image, prompt + tokens * 2 * t.hidden_size)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2) if graphs else 0

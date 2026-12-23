@@ -24,7 +24,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import ACTIVATION, KV_FORMAT, CacheLayout, ChatSetup, Family, KVSpec, LayerCache, StateSpec
+from . import (ACTIVATION, CUBLAS_WORKSPACE, CUBLASLT_WORKSPACE, KV_FORMAT, VISION_CHUNK, CacheLayout, ChatSetup,
+               Family, KVSpec, LayerCache, StateSpec, allocation_bytes)
 
 def mxfp8_expert_layers(path: str | Path) -> frozenset[int]:
     """The layers of a checkpoint folder whose routed experts are MXFP8: the experts of its safetensors index with no
@@ -509,16 +510,48 @@ class Inkling2Family(Family):
         experts in slots of 64 (moe.Inkling2MoE._large) the FP32 output of the down projection, the gate and up values
         (FP16, or FP32 when the experts have .scale factors: scaled) and their SwiGLU product (FP16): 2325 MiB measured
         on one GPU with 65,536 pairs (2611 with .scale factors), the peak there. The pairs of a GPU are its share of the
-        step's pairs plus the padding of its experts' slots (63 pairs each at most), which the profile with spread
-        tokens (Engine._measure_reserve) can fill."""
+        step's pairs: the buffers have no rows for the slots' padding (kernels.moe_plan_large counts the local pairs),
+        and the profile with spread tokens (Engine._measure_reserve) gave the same 65,536 pairs on one GPU."""
         t, fc = cfg.text, cfg.text.family_config
         h, inter = t.hidden_size, fc.moe_intermediate_size
         core = rows * h * LOOP_CORE_THIRDS // 3 + rows * STEP_ROW_BYTES
-        experts = -(-fc.num_experts // tp)
-        pairs = -(-rows * fc.experts_per_token // tp) + experts * 63
+        pairs = -(-rows * fc.experts_per_token // tp)
         pair = 4 * h + (8 if scaled else 4) * inter + 2 * inter
         moe = rows * (h * MOE_ROW_VALUE + h * 8 // 3 + MOE_ROW_BYTES + STEP_ROW_BYTES) + pairs * pair
         return max(core, moe) + (rows * h * 10 if captures else 0)
+
+    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
+        """Family.vision_peak_bytes: the tensors of Inkling's vision tower (model.inkling_vision.InklingVisionTower on
+        the fused kernels) alive at its peak, the GELU of a block's MLP on its first chunk of VISION_CHUNK rows, on
+        rank 0 (the most heads and MLP columns), for the engine's probe image (largest_image_size). For each row (the
+        patches and the class token): the FP32 residual stream, the rotary cos and sin (FP32, head size), and the
+        attention output and the next block's q, k and v of the rank's heads (FP16). For each row of the chunk: its
+        attention output (FP16), the FP32 out_proj output, the FP16 LayerNorm rows, and the fc1 output and its GELU
+        (FP16, the rank's MLP columns). The FP16 patches of the last band of the patch embedding, which stay
+        referenced until the image is encoded; the bilinear taps of the position table (two integer and two FP32
+        values per patch row and per patch column); cuBLAS's workspace (CUBLAS_WORKSPACE) and cuBLASLt's
+        (CUBLASLT_WORKSPACE, for the GEMMs with a bias). On more than one GPU, the image's pixels (uint8), which rank
+        0 broadcasts. Each tensor in whole allocation blocks (allocation_bytes). The engine's allocations at the peak
+        of the 4120 x 4120 probe hold exactly these tensors, and it measured exactly this count on 1 to 4 GPUs:
+        657,393,152, 496,745,984, 441,101,824 and 390,960,640 bytes."""
+        from ..split import balanced
+
+        v = cfg.vision
+        d, inter, head, p = v.hidden_size, v.intermediate_size, v.hidden_size // v.num_heads, v.patch_size
+        width, height = largest_image_size(p * v.spatial_merge_size, v.max_image_size, max_image_pixels)
+        h, w = height // p, width // p
+        total = h * w + 1
+        rows = min(total, VISION_CHUNK)
+        band = max(v.spatial_merge_size, VISION_CHUNK // w // v.spatial_merge_size * v.spatial_merge_size)
+        last_band = h - (h - 1) // band * band
+        h0, h1 = balanced(v.num_heads, tp, 0)
+        i0, i1 = balanced(inter, tp, 0, 8 if inter % 8 == 0 else 1)
+        heads, columns = (h1 - h0) * head, i1 - i0
+        tensors = [total * d * 4, total * head * 4, total * head * 4] + [total * heads * 2] * 4 + [
+            rows * heads * 2, rows * d * 4, rows * d * 2, rows * columns * 2, rows * columns * 2,
+            last_band * w * p * p * 3 * 2, CUBLAS_WORKSPACE, CUBLASLT_WORKSPACE]
+        tensors += [n * 8 for n in (h, h, w, w)] + [n * 4 for n in (h, h, w, w)]
+        return sum(allocation_bytes(n) for n in tensors) + (allocation_bytes(width * height * 3) if tp > 1 else 0)
 
     def largest_image(self, cfg, max_image_pixels: int | None) -> tuple[int, int]:
         """Family.largest_image: the engine's probe image (largest_image_size: 4120 x 4120 pixels, 10,609 tokens by

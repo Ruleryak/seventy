@@ -253,10 +253,10 @@ class MiniCPM5Family(Family):
         and up values and their SwiGLU product (memory.moe_gguf_pair_bytes' 4 and 6 bytes); the pairs of the GPU are
         its share of the step's pairs (GGUF_PAIR_SHARE). The buffers hold the GPU's pairs only: the slots of 64 pairs
         index them (kernels.moe_plan_large) and add no rows, so the profile with spread tokens gave the same buffers
-        (131,072 pairs on one GPU, Q4_K_M) as one token repeated. BF16 experts take a dense product per expert (moe.MoE._loop) and the
-        dense models (MiniCPM5-2B, MiniCPM5-1B) peak in their MLP: BF16_MOE_VALUE and DENSE_VALUE bytes per hidden
-        value of each row, the most that starts measured on 1 to 4 GPUs (413 MiB for MiniCPM5-15B-A2.5B, 456 and 344
-        MiB for the 2B and the 1B at 8192 rows without the drafter's features)."""
+        (131,072 pairs on one GPU, Q4_K_M) as one token repeated. BF16 experts take a dense product per expert
+        (moe.MoE._loop) and the dense models (MiniCPM5-2B, MiniCPM5-1B) peak in their MLP: BF16_MOE_VALUE and
+        DENSE_VALUE bytes per hidden value of each row, the most that starts measured on 1 to 4 GPUs (413 MiB for
+        MiniCPM5-15B-A2.5B, 456 and 344 MiB for the 2B and the 1B at 8192 rows without the drafter's features)."""
         t = cfg.text
         h = t.hidden_size
         if not t.is_moe:
