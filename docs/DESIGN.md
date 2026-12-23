@@ -383,14 +383,19 @@ Where the masks go:
 
 Cost (Qwen3.8 tokenizer, 248,320 logits, one CPU thread per request; `bench/bench_constrained.py`): requests without
 a constraint add two attribute checks per row per step (0.03 µs for 1 row, 2.1 µs for 64 rows); the speculative
-graphs read one int per row (the penalties kernel of 8 rows on a V100: 13.1 µs with mask_row -1, 12.2 µs without the
-mask input). A constrained row takes about 10 µs in the reasoning, 24 µs in JSON and 27 µs in an XML call (median).
+graphs read one int per row and wait for step 0 (the penalties kernel of 8 rows on a V100: 12.8 µs with mask_row -1,
+11.9 µs without the mask input; the wait 1.1 µs in a graph). Eight masked rows: 21.3 µs with the words in GPU
+memory, 33.6 µs on the board (a TP2 shard: +0.8 µs). A constrained row takes about 10 µs in the reasoning, 24 µs in
+JSON and 27 µs in an XML call (median).
 A free-text XML argument without the value cache: 3.1 ms per row (median; a 10-line code argument: 83 of 110 rows over
 1 ms, 259 ms in all); with it: 3.8 µs per row and 23.5 µs per 8-row verify block (median), 7.9 ms in all, the first
 row of each text state at about 3 ms. Eight requests in 8-row verify blocks of an XML call (cold matchers): 38.9 ms
-per step one after another, 21.9 ms at the same time (median). Host-step masks (`MaskStage`, V100): 34 µs of host time
-for 1 row and 39 µs for 8 rows, 55 / 90 µs until the GPU is done (before the staged call: 62 / 117 µs host,
-74 / 143 µs until done).
+per step one after another, 21.9 ms at the same time (median). Host-step masks (`MaskStage`, V100): 21 µs of host time
+for 1 row and 23 µs for 8 rows, 47 / 88 µs until the GPU is done (a copy and the kernel: 38 / 44 µs host, 51 / 87 µs
+until done). Speculative steps (Qwen3.8-27B + DFlash2 at TP2, the same 392-token write_file call, 62 steps): with
+the masks before the step and in the step message, 1.52 s with the call grammar against 1.44 s without (host masks
+57 ms, message and copies about 17 ms); with the board, 1.44 s against 1.43 to 1.44 s, and the steps take 2.3 to
+2.8 ms more in all (the matcher's advance after each step 1.4 ms).
 
 ## Images and videos
 

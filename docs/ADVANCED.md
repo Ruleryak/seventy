@@ -344,7 +344,9 @@ Limits:
   step compute their masks at the same time. In the free text of an XML string argument of the Qwen format,
   llguidance takes about 3 ms for most rows; the engine keeps the masks of the argument's text states and computes
   each state once per argument (a 10-line code argument: 24 µs per 8-row verify step, median).
-  Requests without these fields take no grammar work.
+  With a drafter, the host computes the masks of a step while the GPUs run its forward pass, so they add step time
+  only when they take longer than it (Qwen3.8-27B + DFlash2 on 2 GPUs: a 392-token tool call takes 1.44 s with the
+  call grammar and 1.43 to 1.44 s without). Requests without these fields take no grammar work.
 - The models of the four families have a reply format (Qwen, Mistral 5 Nano, Inkling 2, MiniCPM5). A tokenizer without
   the tag tokens of its format gets the check of the finished reply only (the server says so at the start), and then
   a stream holds the content back until the reply ends.
