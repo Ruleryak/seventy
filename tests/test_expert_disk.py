@@ -49,7 +49,7 @@ def test_raw_transform_and_refusals():
     with pytest.raises(ValueError, match="no layout"):
         expert_disk.gguf_desc("IQ9_X", "Q8_0", 4, raw.shape[1])
     bad = expert_disk.gguf_desc("Q4_KT", "Q4_K", 33, 144)
-    with pytest.raises(kernels.KernelError):
+    with pytest.raises(RuntimeError, match="expert_disk_transform failed"):
         expert_disk.transform(bad, np.zeros(33 * 144, dtype=np.uint8))
 
 

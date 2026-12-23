@@ -1,0 +1,100 @@
+"""Expert disk tier on the GPU (moe.MoE with GGUF experts, --expert-disk): a layer whose offloaded experts stay in
+their GGUF file gives the bits of the same layer with all offloaded experts in pinned host memory, step after step
+(the expert cache's slots change the same way), in decode steps (eager and replayed from a CUDA graph) and in prompt
+steps with and without the prefill stage, while it reads experts from the file."""
+
+import pytest
+import torch
+
+from seventy import gguf
+from seventy.model import moe
+from seventy.ops import cpu_experts
+from seventy.parallel import Parallel
+
+from test_gguf import write_gguf
+from test_moe_host_tiles import CFG, HIDDEN, PREFIX, _Checkpoint
+
+pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")]
+
+KINDS = [("Q4_K", "Q4_K", "Q6_K"), ("Q5_K", "Q5_K", "Q4_K"), ("Q8_0", "Q8_0", "Q6_K"), ("IQ4_NL", "IQ4_NL", "Q8_0")]
+
+
+class _FileCheckpoint(_Checkpoint):
+    """_Checkpoint with its routed experts in a GGUF file, read back memory-mapped (as gguf.GGUFCheckpoint)."""
+
+    def __init__(self, kinds: dict[str, str], seed: int, folder):
+        super().__init__(kinds, seed)
+        path = folder / "experts.gguf"
+        write_gguf(path, {"general.architecture": "test"},
+                   [(f"blk.0.ffn_{n}_exps.weight", t.dims, t.type, t.data.tobytes()) for n, t in self.blocks.items()])
+        self.file = gguf.GGUFFile(path)
+        self.blocks = {n: self.file.tensors[f"blk.0.ffn_{n}_exps.weight"] for n in self.blocks}
+
+
+def _layers(kinds, tmp_path, monkeypatch, disk: float, stage: bool):
+    """(host layer, disk layer) of the same weights with half of the experts offloaded."""
+    ckpt = _FileCheckpoint(dict(zip(("gate", "up", "down"), kinds)), 11, tmp_path)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(moe, "EXPERT_POOL", 3)
+    monkeypatch.setattr(moe, "DISK_TIERS", {})
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    host = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    on_disk = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    assert on_disk.disk_layer is not None and on_disk.disk_pending is not None
+    if stage:
+        assert moe.link_prefill_stage([host]) is not None and moe.link_prefill_stage([on_disk]) is not None
+    else:
+        moe.finish_disk_tiers([on_disk])
+    assert on_disk.disk_pending is None and on_disk.cache is not None
+    return host, on_disk
+
+
+def _x(t: int, seed: int) -> torch.Tensor:
+    return (torch.randn(t, HIDDEN, generator=torch.Generator().manual_seed(seed)) * 0.02).half().cuda()
+
+
+@pytest.mark.parametrize("kinds", KINDS)
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+@pytest.mark.parametrize("stage", [False, True])
+def test_disk_layer_steps_give_the_host_layer_bits(kinds, disk, stage, tmp_path, monkeypatch):
+    host, on_disk = _layers(kinds, tmp_path, monkeypatch, disk, stage)
+    tier = on_disk.disk_tier
+    for step, t in enumerate([1, 3, 8, 150, 2, 5, 64, 1, 7, 300, 4]):
+        x = _x(t, 100 + step)
+        want, got = host(x), on_disk(x)
+        assert torch.isfinite(got).all() and torch.equal(got, want), (step, t)
+        assert on_disk.cache.residents() == host.cache.residents(), step
+    tier.check()
+    stats = tier.stats()
+    assert stats["misses"] > 0 and stats["bytes"] > 0
+    if disk == 1.0:
+        assert all(s < 0 for s in tier.cached(on_disk.disk_layer))
+
+
+@pytest.mark.parametrize("kinds", KINDS[:2])
+def test_a_captured_decode_step_reads_the_disk_tier(kinds, tmp_path, monkeypatch):
+    """The stage of a decode step (copy of the ids, host function, plan) replays from a CUDA graph with new inputs."""
+    host, on_disk = _layers(kinds, tmp_path, monkeypatch, 0.75, False)
+    static = _x(4, 1)
+    on_disk(static)
+    host(static)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        on_disk(static)
+        host(static)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = on_disk(static)
+    before = on_disk.disk_tier.stats()["steps"]
+    for seed in range(20, 30):
+        static.copy_(_x(4, seed))
+        graph.replay()
+        want = host(static)
+        torch.cuda.synchronize()
+        assert torch.equal(out, want), seed
+    assert on_disk.disk_tier.stats()["steps"] == before + 10
+    on_disk.disk_tier.check()
