@@ -655,3 +655,32 @@ def test_layers_that_the_cpu_computes_keep_their_i_quants_in_rows(monkeypatch):
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
     assert not moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
+
+
+def cpu_gated_values(act: int, mode: int, caps: tuple[float, float], g, u, scale) -> np.ndarray:
+    """The CPU kernels' FP16 hidden value bits (seventy_cpu_experts_gated_values) of gate and up products g, u."""
+    lib = cpu_experts._library()
+    fn = lib.seventy_cpu_experts_gated_values
+    fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float] + [ctypes.c_void_p] * 3 + [
+        ctypes.c_int, ctypes.c_void_p]
+    fn.restype = None
+    g, u, scale = (np.ascontiguousarray(v, dtype=np.float32) for v in (g, u, scale))
+    out = np.empty(g.size, dtype=np.uint16)
+    fn(act, mode, caps[0], caps[1], g.ctypes.data, u.ctypes.data, scale.ctypes.data, g.size, out.ctypes.data)
+    return out
+
+
+@pytest.mark.parametrize("act,caps", [(cpu_experts.ACT_SWIGLU, (1.0, 1.0)), (cpu_experts.ACT_SITU, (4.0, 6.0))])
+@pytest.mark.parametrize("mode", [cpu_experts.MODE_GGUF, cpu_experts.MODE_NVFP4])
+def test_gated_values_follow_the_shared_exp_and_tanh(act, caps, mode):
+    """The CPU's hidden values of the gated forms are those of the shared exp and tanh (csrc/cpu/act_math.h, which the
+    GPU expert pool compiles too), bit for bit (tests/act_reference.py: the same operations in NumPy float32): every
+    finite FP16 gate value (mode 0) or random FP32 products (mode 1), with and without scale factors."""
+    import act_reference
+
+    g, u, scale = act_reference.gated_inputs(mode, seed=act * 2 + mode)
+    got = cpu_gated_values(act, mode, caps, g, u, scale)
+    want = act_reference.gated(g, u, scale, act, mode, *caps)
+    bad = np.flatnonzero(got != want)
+    assert bad.size == 0, (f"{bad.size} of {g.size} differ, first g={g[bad[0]]!r} u={u[bad[0]]!r} "
+                           f"scale={scale[bad[0]]!r}: {got[bad[0]]:#06x} vs {want[bad[0]]:#06x}")
