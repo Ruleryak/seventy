@@ -2,7 +2,9 @@
 seventy/ops/cpu_experts.py) against the same layer on the GPU path (the GPU reads the host experts over PCIe): decode
 steps with and without GPU-resident experts and with a share of the host experts read by the GPU, decode rows that
 do not depend on the step, prefill steps (the same GPU kernels on the same host copy), MXFP4 layers on the GGUF
-kernels, and decode in a CUDA graph."""
+kernels, the GPU's tiled and planar forms, and decode in a CUDA graph."""
+
+import gc
 
 import pytest
 import torch
@@ -70,6 +72,7 @@ def test_cpu_decode_runs_in_a_cuda_graph(monkeypatch):
     with torch.cuda.stream(s):
         cpu(r, f)
     torch.cuda.current_stream().wait_stream(s)
+    gc.collect()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = cpu(r, f)
@@ -89,15 +92,12 @@ def test_cpu_decode_counts_every_pick(monkeypatch):
     assert int(cpu.cache.uses.sum()) == 5 * SPEC.top_k
 
 
-@pytest.mark.parametrize("kinds", [("Q4_K", "Q6_K"), ("Q3_K", "Q4_K"), ("IQ4_NL", "Q8_0")])
-def test_tiled_types_stay_on_the_gpu_path(kinds, monkeypatch, capsys):
-    """Layers with an expert type outside memory.CPU_EXPERT_TYPES (tiles, planes) stay on the GPU path, with its
-    expert_pool slots, as the plan counts them."""
-    t, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 22)
-    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
-    monkeypatch.setattr(lm, "_NOTED_KINDS", set())
-    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
-    assert layer.cpu is None and f"{kinds[0]}/{kinds[1]} experts stay on the GPU path" in capsys.readouterr().out
-    assert layer.gate_up.pool > 0
-    r, f = (x.cuda() for x in _inputs(3, 7))
-    _close(layer(r, f), _reference(t, ckpt, r.cpu(), f.cpu()))
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q6_K"), ("Q5_K", "Q8_0"), ("Q6_K", "IQ4_NL")])
+def test_tiled_and_planar_types_run_on_the_cpu(kinds, monkeypatch):
+    t, ckpt, gpu, cpu = _pair(kinds, 0.5, monkeypatch)
+    assert cpu.cpu is not None and gpu.gguf["w1"][1].endswith(("T", "P"))
+    for tokens in (1, 6):
+        r, f = (x.cuda() for x in _inputs(tokens, tokens + 30))
+        got = cpu(r, f)
+        _close(got, _reference(t, ckpt, r.cpu(), f.cpu()))
+        _close(got, gpu(r, f).float().cpu(), rel=2e-3)

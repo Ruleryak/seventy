@@ -123,16 +123,19 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
         return "computes the experts that --expert-offload keeps in host memory: give --expert-offload (0 to 1)"
     if tp > 1:
         return "runs on one GPU: give one GPU (--gpus N)"
-    if not families.of(cfg).cpu_experts:
-        return f"is not available for {families.of(cfg).title} (Mistral 5 Nano has it)"
+    if not families.of(cfg).cpu_experts_model(cfg):
+        from .memory import CPU_EXPERT_MODELS
+
+        return f"is not available for this model (it is for {CPU_EXPERT_MODELS})"
     from pathlib import Path
 
     from .gguf import folder_files
 
     path = Path(model)
-    if not any(f.suffix == ".gguf" for f in (folder_files(path) if path.is_dir() else [path])):
-        return ("needs a GGUF build of the model (with Mistral's checkpoint the experts would be twice in host "
-                "memory; ggml-org's MXFP4 GGUF holds the same weights)")
+    gguf = any(f.suffix == ".gguf" for f in (folder_files(path) if path.is_dir() else [path]))
+    if not gguf and cfg.quant.method not in ("nvfp4", "modelopt"):
+        return ("needs a GGUF build or an NVFP4 checkpoint of the model (with other checkpoints the experts would be "
+                "twice in host memory)")
     if not cpu_experts.cpu_supported():
         return "needs a CPU with " + ", ".join(cpu_experts.CPU_FLAGS)
     from .memory import cpu_experts_type_problem

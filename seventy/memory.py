@@ -1103,12 +1103,25 @@ def cpu_has_expert_kernels() -> bool:
 
 def can_cpu_experts(cfg: ModelConfig, path: str | Path) -> bool:
     """Whether the CPU can compute the experts in host memory of a checkpoint in decode steps (--expert-compute cpu,
-    with --expert-offload above 0, on one GPU and a CPU with CPU_EXPERT_FLAGS): a GGUF build of a family that has it
-    (families.Family.cpu_experts). With a safetensors checkpoint the experts would be twice in host memory."""
+    with --expert-offload above 0, on one GPU and a CPU with CPU_EXPERT_FLAGS): a model of a family that has it
+    (families.Family.cpu_experts_model) as a GGUF build, or as an NVFP4 checkpoint (the CPU reads the GPU's GEMM
+    tiles: one host copy). With Mistral's MXFP4 checkpoint the experts would be twice in host memory."""
     from . import families
+
+    return can_offload(cfg, path) and families.of(cfg).cpu_experts_model(cfg) and cpu_expert_format(cfg, path)
+
+
+def cpu_expert_format(cfg: ModelConfig, path: str | Path) -> bool:
+    """Whether the experts of a checkpoint are in a format whose host copy the CPU reads (--expert-compute cpu): a
+    GGUF build, or an NVFP4 checkpoint (compressed-tensors or ModelOpt)."""
     from .config import is_gguf_folder
 
-    return can_offload(cfg, path) and families.of(cfg).cpu_experts and is_gguf_folder(path)
+    return is_gguf_folder(path) or cfg.quant.method in ("nvfp4", "modelopt")
+
+
+CPU_EXPERT_MODELS = ("GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, and NVFP4 "
+                     "checkpoints of the Qwen and Inkling 2 models")
+"""The models whose experts in host memory the CPU computes (--expert-compute cpu; can_cpu_experts), for messages."""
 
 
 def cpu_expert_families() -> list[str]:
@@ -1118,19 +1131,22 @@ def cpu_expert_families() -> list[str]:
     return [f.display_name for f in families.families() if f.cpu_experts]
 
 
-CPU_EXPERT_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "MXFP4", "Q2_K",
-                    "Q3_K")
-"""The GGUF types of routed experts that --expert-compute cpu computes on the CPU: the types of the CPU expert kernels
-(csrc/cpu/cpu_experts.cpp) that the exact GPU kernels read as stored, so that prefill steps on the GPU read the CPU's
-copy in host memory. The GPU kernels read Q4_K, Q5_K and Q6_K as 32-row tiles and Q8_0, IQ4_NL and Q2_0 as planes
-(ops.kernels.GGUF_TILED, GGUF_PLANAR): a MoE layer with experts of these types stays on the GPU path."""
+CPU_EXPERT_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_NL", "IQ4_XS", "MXFP4",
+                    "NVFP4", "Q2_0", "Q2_K", "Q3_K", "Q4_K", "Q5_0", "Q5_K", "Q6_K", "Q8_0")
+"""The GGUF types of routed experts that --expert-compute cpu computes on the CPU: every type of the exact GPU kernels
+and NVFP4 (csrc/cpu/cpu_experts.cpp). The CPU reads the experts in the form that the GPU kernels read (Q4_K, Q5_K and
+Q6_K as 32-row tiles, Q8_0, IQ4_NL and Q2_0 as planes: ops.kernels.GGUF_TILED, GGUF_PLANAR; NVFP4 as GEMM tiles), so
+that prefill steps on the GPU read the CPU's copy in host memory."""
+GPU_FORM_TYPES = {"Q4_KT": "Q4_K", "Q5_KT": "Q5_K", "Q6_KT": "Q6_K", "Q8_0P": "Q8_0", "Q6_KP": "Q6_K",
+                  "IQ4_NLP": "IQ4_NL", "Q2_0P": "Q2_0", "NVFP4G": "NVFP4"}
+"""The GGUF type of each form in which the GPU kernels keep experts (tiles, planes, NVFP4 GEMM tiles)."""
 
 
 def cpu_expert_types_ok(*kinds: str) -> bool:
     """Whether --expert-compute cpu computes on the CPU a MoE layer whose routed experts have these GGUF types (for
-    example up and down): all of them in CPU_EXPERT_TYPES. The engine keeps the other layers on the GPU path, with
-    their expert_pool GPU slots."""
-    return bool(kinds) and all(k in CPU_EXPERT_TYPES for k in kinds)
+    example up and down; a GPU form of GPU_FORM_TYPES counts as its GGUF type): all of them in CPU_EXPERT_TYPES. The
+    engine keeps the other layers on the GPU path, with their expert_pool GPU slots."""
+    return bool(kinds) and all(GPU_FORM_TYPES.get(k, k) in CPU_EXPERT_TYPES for k in kinds)
 
 
 class CpuExpertLayers(NamedTuple):
@@ -1144,13 +1160,32 @@ class CpuExpertLayers(NamedTuple):
     """The GGUF expert types (sorted) of the blocks that stay on the GPU path."""
 
 
-def cpu_expert_layers(path: str | Path) -> CpuExpertLayers:
-    """The MoE layers of a GGUF folder whose routed experts the CPU computes with --expert-compute cpu, from the
-    headers of its model files (gguf.model_files): blk.N.*_exps tensors, without the MTP layer (blocks from block_count
-    less nextn_predict_layers, or MTP files). Empty for a folder without GGUF files."""
+def _routed_layers(path: str | Path) -> frozenset[int]:
+    """The layer numbers of a safetensors checkpoint's routed expert tensors (ROUTED_EXPERT, without the MTP
+    layer's), from the headers of its files."""
+    layers: set[int] = set()
+
+    def note(name: str) -> bool:
+        layer = LAYER_NUMBER.search(name)
+        if layer is not None and ROUTED_EXPERT.search(name) is not None and not name.startswith("mtp."):
+            layers.add(int(layer.group(1)))
+        return False
+
+    _tensor_bytes(path, note)
+    return frozenset(layers)
+
+
+def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuExpertLayers:
+    """The MoE layers of a checkpoint whose routed experts the CPU computes with --expert-compute cpu. A GGUF folder:
+    from the headers of its model files (gguf.model_files), blk.N.*_exps weights, without the MTP layer (blocks from
+    block_count less nextn_predict_layers, or MTP files). An NVFP4 checkpoint (cfg's quantization nvfp4 or modelopt):
+    every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles). Empty for other checkpoints."""
     from .config import is_gguf_folder
 
     if not is_gguf_folder(path):
+        if cfg is not None and cfg.quant.method in ("nvfp4", "modelopt"):
+            layers = _routed_layers(path)
+            return CpuExpertLayers(layers, layers, ())
         return CpuExpertLayers(frozenset(), frozenset(), ())
     from .gguf import header, model_files
 
@@ -1165,7 +1200,7 @@ def cpu_expert_layers(path: str | Path) -> CpuExpertLayers:
     for f in files:
         for name, _, kind, _ in header(f).tensors:
             parts = name.split(".")
-            if parts[0] != "blk" or not parts[1].isdigit() or "_exps" not in parts[2]:
+            if parts[0] != "blk" or not parts[1].isdigit() or "_exps" not in parts[2] or parts[-1] != "weight":
                 continue
             if last is None or int(parts[1]) < last:
                 kinds.setdefault(int(parts[1]), set()).add(kind)

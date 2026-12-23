@@ -299,6 +299,8 @@ class Inkling2Family(Family):
 
     name = "inkling2"
     title = "Inkling 2"
+    cpu_experts = True
+    """--expert-compute cpu: GGUF experts (Inkling2MoE._cpu_layout) and NVFP4 experts (Inkling2MoE._cpu_nvfp4)."""
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
     model_types = ("inkling2_loop", "inkling2_loop_text")
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}

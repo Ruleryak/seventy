@@ -263,7 +263,7 @@ def test_offload_check_rejects_measured_zero_host_memory(monkeypatch):
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
     monkeypatch.setattr(memory, "available_host_memory", lambda: 0)
-    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path, cfg=None: memory.CpuExpertLayers(
         frozenset({3}), frozenset({3, 4}), ("Q4_K",)))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
     config = SimpleNamespace(model="m", draft_model=None, expert_offload=0.5, vision=True)

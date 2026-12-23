@@ -146,6 +146,8 @@ class MiniCPM5Family(Family):
 
     name = "minicpm5"
     title = "MiniCPM5"
+    cpu_experts = True
+    """--expert-compute cpu: the GGUF experts of the MiniCPM5 MoE models."""
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES
     gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}

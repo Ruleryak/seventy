@@ -243,18 +243,6 @@ def _fp16(w: torch.Tensor) -> torch.Tensor:
     return w.half()
 
 
-_NOTED_KINDS: set[tuple[str, ...]] = set()
-
-
-def _note_gpu_layout(kinds: tuple[str, ...]) -> None:
-    """Say once per pair of types that --expert-compute cpu leaves experts of these GGUF types to the GPU path
-    (memory.cpu_expert_types_ok)."""
-    if kinds not in _NOTED_KINDS:
-        _NOTED_KINDS.add(kinds)
-        print(f"seventy: --expert-compute cpu: the {'/'.join(kinds)} experts stay on the GPU path (the GPU reads "
-              "them from host memory over PCIe)", flush=True)
-
-
 def gguf_expert_kinds(ckpt, prefix: str) -> dict[str, str] | None:
     """{"w1": type, "w2": type} of a GGUF checkpoint's routed experts of a MoE sublayer when one of them is not
     MXFP4, or when they stay GGUF blocks for the CPU experts (cpu_experts.enabled) or MXFP4_GGUF (they then load as
@@ -390,12 +378,9 @@ class LatentMoE(moe.MoE):
         from ..ops import kernels
 
         self.gguf = {}
-        raws = {}
         parts = {proj: self.ckpt_experts(ckpt, proj) for proj in ("w1", "w2")}
         self.gguf_float = any(kind in gguf.FLOAT_TYPES for _, kind, _ in parts.values())
         for proj, (rows, kind, k) in parts.items():
-            if self.cpu_mode:
-                raws[proj] = (rows, kind, k)
             w = torch.from_numpy(rows)
             if self.device.type == "cuda" and kind in gguf.FLOAT_TYPES:
                 w = _to_dtype(gguf.float_values(rows, kind), torch.float16)
@@ -426,11 +411,11 @@ class LatentMoE(moe.MoE):
                 kinds = ", ".join(sorted({kind for _, kind, _ in self.gguf.values()}))
                 raise ValueError(f"{self.prefix}: experts of GGUF type {kinds} cannot stay in host memory "
                                  "(--expert-offload needs types of the exact GGUF kernel)")
-            if self.cpu_mode and self._cpu_layout(raws):
-                self._offload_gguf_cpu(hosted, raws)
+            if self.cpu_mode and self._cpu_layout():
+                self._offload_gguf_cpu(hosted)
             else:
                 if self.cpu_mode:
-                    _note_gpu_layout(tuple(kind for _, kind, _ in raws.values()))
+                    moe.note_gpu_layout(tuple(kind for _, kind, _ in self.gguf.values()))
                 self.cpu_mode = False
                 self._offload_gguf(hosted, (("w1", "pad"), ("w2", "pad")))
         torch.cuda.empty_cache()
@@ -441,18 +426,19 @@ class LatentMoE(moe.MoE):
         experts (gguf_float)."""
         return not self.gguf_float
 
-    def _cpu_layout(self, raws: dict) -> bool:
-        """Whether the CPU computes this layer's experts (memory.cpu_expert_types_ok of their GGUF types, the rule
-        that the panel's plan also follows): types of the CPU kernels that the GPU kernels read as stored, so that the
-        GPU can read the CPU store in prefill steps."""
-        return memory.cpu_expert_types_ok(*(kind for _, kind, _ in raws.values()))
+    def _cpu_layout(self) -> bool:
+        """Whether the CPU computes this layer's experts (memory.cpu_expert_types_ok of their types, the rule that the
+        panel's plan also follows), in the form that the exact GPU kernels read (GGUF rows, or the GPU's planes and
+        tiles of them), so that the GPU reads the CPU store in prefill steps."""
+        kinds = [kind for _, kind, _ in self.gguf.values()]
+        return memory.cpu_expert_types_ok(*kinds) and all(cpu_experts.has_type(kind) for kind in kinds)
 
-    def _offload_gguf_cpu(self, hosted: int, raws: dict) -> None:
+    def _offload_gguf_cpu(self, hosted: int) -> None:
         """Expert offload with the experts in host memory computed on the CPU in decode steps (--expert-compute cpu):
         the most used experts (_preference) stay in a GPU bank per projection, the others go to the CPU store
-        (cpu_experts.CpuExpertLayer: their GGUF rows, one copy, page-locked). The pointer tables (gguf_ptrs) lead to
-        the bank or to the CPU store, so that prefill steps read the host experts over PCIe as moe.MoE._offload_gguf
-        does. The stand-in stacks present the bank as there."""
+        (cpu_experts.CpuExpertLayer: their rows in the form of the exact GPU kernels, one copy, page-locked). The
+        pointer tables (gguf_ptrs) lead to the bank or to the CPU store, so that prefill steps read the host experts
+        over PCIe as moe.MoE._offload_gguf does. The stand-in stacks present the bank as there."""
         from types import SimpleNamespace
 
         local = self.e1 - self.e0
@@ -462,13 +448,14 @@ class LatentMoE(moe.MoE):
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
-        (rows1, kind1, _), (rows2, kind2, _) = raws["w1"], raws["w2"]
+        (rows1, kind1, _), (rows2, kind2, _) = self.gguf["w1"], self.gguf["w2"]
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, self.spec.latent, self.spec.expert_hidden,
                                               self.spec.clamp, mode=cpu_experts.MODE_GGUF, device=self.device,
                                               top_k=self.top_k, slots=len(off))
         for a in range(0, len(off), 64):
-            part = off[a : a + 64]
-            self.cpu.load(part, rows1[part], rows2[part])
+            part = torch.tensor(off[a : a + 64], device=rows1.device)
+            self.cpu.load(off[a : a + 64], rows1[part].cpu().numpy(), rows2[part].cpu().numpy())
+        del rows1, rows2
         self.cpu.pin()
         banks, ptrs = {}, {}
         first = self.gguf["w1"][0]

@@ -14,6 +14,7 @@
 
 #include <immintrin.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -166,6 +167,50 @@ struct Q8_0 {
     static constexpr int kValues = 32, kBytes = 34;
     static inline void decode(const uint8_t *b, int, Run &out) {
         out.q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 2));
+        const float d = f16(b);
+        set_scales(out, d, d);
+    }
+};
+
+/* Q5_0: 32 values in 22 bytes (d, 32 fifth bits, 16 bytes of 4-bit q: value j low nibble, j + 16 high). q is the
+   5-bit value minus 16. */
+struct Q5_0 {
+    static constexpr bool kOneScale = true;
+    static constexpr int kValues = 32, kBytes = 22;
+    static inline void decode(const uint8_t *b, int, Run &out) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + 6));
+        const __m128i lo = _mm_and_si128(raw, _mm_set1_epi8(0x0f));
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0f));
+        const __m256i fifth = _mm256_and_si256(byte_mask(u32(b + 2)), _mm256_set1_epi8(16));
+        out.q = _mm256_sub_epi8(_mm256_or_si256(_mm256_set_m128i(hi, lo), fifth), _mm256_set1_epi8(16));
+        const float d = f16(b);
+        set_scales(out, d, d);
+    }
+};
+
+/* Q2_0: 64 values in 18 bytes (d, 16 bytes of 2-bit codes: value 4 i + j in bits 2 j of byte i). q is the code
+   minus 1. */
+struct Q2_0 {
+    static constexpr bool kOneScale = true;
+    static constexpr int kValues = 64, kBytes = 18;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        uint64_t word;
+        memcpy(&word, b + 2 + 8 * r, 8);
+        const __m256i rep = _mm256_shuffle_epi8(
+            _mm256_set1_epi64x(static_cast<long long>(word)),
+            _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7,
+                             7, 7));
+        const __m256i low = _mm256_set1_epi8(0x0f);
+        const __m256i j23 = _mm256_set1_epi32(static_cast<int>(0xFFFF0000u));
+        const __m256i odd = _mm256_set1_epi16(static_cast<short>(0xFF00));
+        const __m256i nib = _mm256_blendv_epi8(_mm256_and_si256(rep, low),
+                                               _mm256_and_si256(_mm256_srli_epi16(rep, 4), low), j23);
+        const __m256i t_lo = _mm256_setr_epi8(0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0,
+                                              1, 2, 3, 0, 1, 2, 3);
+        const __m256i t_hi = _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 0, 0, 0, 0, 1, 1, 1, 1, 2,
+                                              2, 2, 2, 3, 3, 3, 3);
+        const __m256i code = _mm256_blendv_epi8(_mm256_shuffle_epi8(t_lo, nib), _mm256_shuffle_epi8(t_hi, nib), odd);
+        out.q = _mm256_sub_epi8(code, _mm256_set1_epi8(1));
         const float d = f16(b);
         set_scales(out, d, d);
     }
@@ -466,5 +511,207 @@ struct Weights {
         w1 = v16_fmsub(q1, v16_set1(run.s[1]), v16_set1(run.m[1]));
     }
 };
+
+/*
+ * The GPU's repacked forms of GGUF rows (seventy/ops/kernels.py: gguf_planar and gguf_tile_k), back to GGUF rows.
+ * The CPU store holds the experts in the form of the GPU kernels, so that both read one host copy; a work item first
+ * writes its rows as GGUF rows to a buffer of its thread.
+ *
+ * Planar rows (Q8_0P, IQ4_NLP, Q6_KP): the byte ranges (planes) of all blocks of a row one after the other, the row
+ * padded to a multiple of 16 bytes. Tiles (Q4_KT, Q5_KT, Q6_KT): per 32 rows and block, the 16-byte chunks of the
+ * block one after the other, each as the chunks of the 32 rows in lane order (row 8 qp + 4 h + j at lane
+ * 16 h + 4 qp + j); the bytes of each 4-byte word of the quant chunks in the order 0, 2, 1, 3. Q6_KT: the scales,
+ * then per unit u = 2 n + j its two ql chunks and one chunk of the high bit pairs, then the 2 bytes of d of the 32
+ * rows.
+ */
+
+/* The row in its tile of the lane that holds it. */
+inline int tile_row(int lane) { return 8 * ((lane >> 2) & 3) + 4 * (lane >> 4) + (lane & 3); }
+
+/* The bytes of each 4-byte word of v in the order 0, 2, 1, 3. */
+inline __m128i word_swap(__m128i v) {
+    return _mm_shuffle_epi8(v, _mm_setr_epi8(0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15));
+}
+
+/* Planar rows of blocks [head 2 bytes | Q bytes] (Q8_0P: Q 32; IQ4_NLP: Q 16): the Q plane, then the head plane. */
+template <int Q>
+inline void unplanar_head2(const uint8_t *src, int nb, uint8_t *dst) {
+    const uint8_t *qs = src, *d = src + static_cast<size_t>(nb) * Q;
+    for (int b = 0; b < nb; ++b) {
+        memcpy(dst + b * (Q + 2), d + 2 * b, 2);
+        memcpy(dst + b * (Q + 2) + 2, qs + b * Q, Q);
+    }
+}
+
+/* Planar Q6_K rows (Q6_KP): the planes ql (128 bytes per block), qh (64), scales (16), d (2). */
+inline void unplanar_q6_k(const uint8_t *src, int nb, uint8_t *dst) {
+    const size_t n = static_cast<size_t>(nb);
+    for (int b = 0; b < nb; ++b) {
+        uint8_t *out = dst + 210 * b;
+        memcpy(out, src + 128 * b, 128);
+        memcpy(out + 128, src + 128 * n + 64 * b, 64);
+        memcpy(out + 192, src + 192 * n + 16 * b, 16);
+        memcpy(out + 208, src + 208 * n + 2 * b, 2);
+    }
+}
+
+/* One tile (32 rows) of Q4_KT (C = 9) or Q5_KT (C = 11) as GGUF rows of row_bytes. */
+template <int C>
+inline void untile_k(const uint8_t *tile, int nb, size_t row_bytes, uint8_t *dst) {
+    for (int b = 0; b < nb; ++b)
+        for (int ch = 0; ch < C; ++ch)
+            for (int lane = 0; lane < 32; ++lane) {
+                const uint8_t *src = tile + ((static_cast<size_t>(b) * C + ch) * 32 + lane) * 16;
+                __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src));
+                if (ch) v = word_swap(v);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + tile_row(lane) * row_bytes + 16 * (C * b + ch)), v);
+            }
+}
+
+/* The 64 qh bytes of a Q6_K block from the high bit pair chunks of its units: chunk p[n][j] of unit 2 n + j holds,
+   at byte 4 w + 2 A + B, bits 2 (2 s + g) of qh[32 n + 8 w + 4 B + 2 s + A] in its bits 4 s + 2 g (g = 0: bits 0,
+   1 of qh, from j = 0, and bits 2, 3 from j = 1; g = 1: bits 4, 5 and 6, 7). */
+inline void q6_high_bits(const uint8_t *p00, const uint8_t *p01, const uint8_t *p10, const uint8_t *p11,
+                         uint8_t *qh) {
+    const __m256i gather = _mm256_setr_epi8(0, 2, 0, 2, 1, 3, 1, 3, 4, 6, 4, 6, 5, 7, 5, 7, 8, 10, 8, 10, 9, 11, 9, 11,
+                                            12, 14, 12, 14, 13, 15, 13, 15);
+    const __m256i high = _mm256_setr_epi8(0, 0, -1, -1, 0, 0, -1, -1, 0, 0, -1, -1, 0, 0, -1, -1, 0, 0, -1, -1, 0, 0,
+                                          -1, -1, 0, 0, -1, -1, 0, 0, -1, -1);
+    const __m256i three = _mm256_set1_epi8(3);
+    const uint8_t *chunks[2][2] = {{p00, p01}, {p10, p11}};
+    for (int n = 0; n < 2; ++n) {
+        __m256i x[2];
+        for (int j = 0; j < 2; ++j) {
+            const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i *>(chunks[n][j]));
+            const __m256i g = _mm256_shuffle_epi8(_mm256_set_m128i(c, c), gather);
+            x[j] = _mm256_blendv_epi8(g, _mm256_srli_epi16(g, 4), high);
+        }
+        const __m256i lo0 = _mm256_and_si256(x[0], three), lo1 = _mm256_and_si256(x[1], three);
+        const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(x[0], 2), three);
+        const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(x[1], 2), three);
+        const __m256i v = _mm256_or_si256(_mm256_or_si256(lo0, _mm256_slli_epi16(lo1, 2)),
+                                          _mm256_or_si256(_mm256_slli_epi16(hi0, 4), _mm256_slli_epi16(hi1, 6)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(qh + 32 * n), v);
+    }
+}
+
+/* Block b of 32 planar rows (stride stored_row) as 32 GGUF blocks dst [32][Q + 2] (heads of 2 bytes). */
+template <int Q>
+inline void gather_planar_head2(const uint8_t *rows, size_t stored_row, const uint8_t *, size_t, int nb, int b,
+                                uint8_t *dst) {
+    for (int r = 0; r < 32; ++r) {
+        const uint8_t *row = rows + r * stored_row;
+        memcpy(dst + r * (Q + 2), row + static_cast<size_t>(nb) * Q + 2 * b, 2);
+        memcpy(dst + r * (Q + 2) + 2, row + static_cast<size_t>(Q) * b, Q);
+    }
+}
+
+/* Block b of 32 planar Q6_K rows as 32 GGUF blocks dst [32][210]. */
+inline void gather_planar_q6_k(const uint8_t *rows, size_t stored_row, const uint8_t *, size_t, int nb, int b,
+                               uint8_t *dst) {
+    const size_t n = static_cast<size_t>(nb);
+    for (int r = 0; r < 32; ++r) {
+        const uint8_t *row = rows + r * stored_row;
+        uint8_t *out = dst + 210 * r;
+        memcpy(out, row + 128 * b, 128);
+        memcpy(out + 128, row + 128 * n + 64 * b, 64);
+        memcpy(out + 192, row + 192 * n + 16 * b, 16);
+        memcpy(out + 208, row + 208 * n + 2 * b, 2);
+    }
+}
+
+/* Block b of one tile of Q4_KT (C = 9) or Q5_KT (C = 11) as 32 GGUF blocks dst [32][16 C] in row order. */
+template <int C>
+inline void gather_tile_k(const uint8_t *tile, size_t, const uint8_t *, size_t, int, int b, uint8_t *dst) {
+    for (int ch = 0; ch < C; ++ch)
+        for (int lane = 0; lane < 32; ++lane) {
+            const uint8_t *src = tile + ((static_cast<size_t>(b) * C + ch) * 32 + lane) * 16;
+            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src));
+            if (ch) v = word_swap(v);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + tile_row(lane) * 16 * C + 16 * ch), v);
+        }
+}
+
+/* Block b of one tile of Q6_KT as 32 GGUF Q6_K blocks at dst + row * stride (row order). */
+inline void q6_tile_block(const uint8_t *tile, int b, size_t stride, uint8_t *dst) {
+    const uint8_t *base = tile + static_cast<size_t>(b) * 6720;
+    for (int lane = 0; lane < 32; ++lane) {
+        uint8_t *out = dst + tile_row(lane) * stride;
+        auto chunk = [&](int ch) { return base + (ch * 32 + lane) * 16; };
+        memcpy(out + 192, chunk(0), 16);
+        memcpy(out + 208, base + 13 * 512 + 2 * lane, 2);
+        for (int u = 0; u < 4; ++u)
+            for (int h = 0; h < 2; ++h) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(chunk(1 + 3 * u + h)));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(out + 32 * u + 16 * h), word_swap(v));
+            }
+        q6_high_bits(chunk(3), chunk(6), chunk(9), chunk(12), out + 128);
+    }
+}
+
+/* Block b of one tile of Q6_KT as 32 GGUF blocks dst [32][210]. */
+inline void gather_tile_q6_k(const uint8_t *tile, size_t, const uint8_t *, size_t, int, int b, uint8_t *dst) {
+    q6_tile_block(tile, b, 210, dst);
+}
+
+/* Half of each E4M3 value (the NVFP4 group scales; byte 0x7F, NaN, is refused when the weights load). */
+inline const float *e4m3_half() {
+    static const struct Table {
+        float v[256];
+        Table() {
+            for (int b = 0; b < 256; ++b) {
+                const int e = (b >> 3) & 15, m = b & 7;
+                const float mag = e ? ldexpf(1.0f + m / 8.0f, e - 7) : ldexpf(static_cast<float>(m), -9);
+                v[b] = (b & 0x80 ? -0.5f : 0.5f) * mag;
+            }
+        }
+    } table;
+    return table.v;
+}
+
+/* NVFP4 as gather_nvfp4g writes it from the GPU's GEMM tiles: 64 values in 68 bytes (the E4M3 scales of the 4 groups
+   of 16 values, then one E2M1 code per byte). q is ggml's doubled E2M1 value and s half the E4M3 scale, so that s q
+   is the weight e2m1 e4m3 exactly (the GPU kernel's weight times 2^7; csrc/nvfp4_gemm.cu). */
+struct NVFP4X {
+    static constexpr bool kOneScale = false;
+    static constexpr int kValues = 64, kBytes = 68;
+    static inline void decode(const uint8_t *b, int r, Run &out) {
+        const __m128i tab = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kValuesMxfp4));
+        out.q = _mm256_shuffle_epi8(_mm256_set_m128i(tab, tab),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 4 + 32 * r)));
+        const float *e = e4m3_half();
+        set_scales(out, e[b[2 * r]], e[b[2 * r + 1]]);
+    }
+};
+
+/* Block b (64 values) of one 32-row tile of an NVFP4 weight in the GPU's GEMM form (seventy/nvfp4.py pack_for_gemm:
+   codes [k / 32][32 lanes][16 bytes], 4-byte words of 8 codes at nibbles 3, 7, 2, 6, 1, 5, 0, 4; scales [k / 64][32
+   lanes][4 bytes]; lane l holds row 8 ((l >> 2) & 3) + (l & 3) + 4 (l >= 16)) as 32 NVFP4X blocks dst [32][68]. */
+inline void gather_nvfp4g(const uint8_t *codes, size_t, const uint8_t *scales, size_t, int, int b, uint8_t *dst) {
+    const __m256i from_hi = _mm256_setr_epi8(1, 3, -128, -128, 0, 2, -128, -128, 5, 7, -128, -128, 4, 6, -128, -128,
+                                             9, 11, -128, -128, 8, 10, -128, -128, 13, 15, -128, -128, 12, 14, -128,
+                                             -128);
+    const __m256i from_lo = _mm256_setr_epi8(-128, -128, 1, 3, -128, -128, 0, 2, -128, -128, 5, 7, -128, -128, 4, 6,
+                                             -128, -128, 9, 11, -128, -128, 8, 10, -128, -128, 13, 15, -128, -128, 12,
+                                             14);
+    const __m128i low = _mm_set1_epi8(0x0f);
+    for (int lane = 0; lane < 32; ++lane) {
+        uint8_t *out = dst + (8 * ((lane >> 2) & 3) + (lane & 3) + 4 * (lane >> 4)) * 68;
+        memcpy(out, scales + (static_cast<size_t>(b) * 32 + lane) * 4, 4);
+        for (int c = 0; c < 2; ++c) {
+            const __m128i raw = _mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(codes + ((static_cast<size_t>(2 * b + c)) * 32 + lane) * 16));
+            const __m128i lo = _mm_and_si128(raw, low), hi = _mm_and_si128(_mm_srli_epi16(raw, 4), low);
+            const __m256i v = _mm256_or_si256(_mm256_shuffle_epi8(_mm256_set_m128i(hi, hi), from_hi),
+                                              _mm256_shuffle_epi8(_mm256_set_m128i(lo, lo), from_lo));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + 4 + 32 * c), v);
+        }
+    }
+}
+
+/* One tile (32 rows) of Q6_KT as GGUF Q6_K rows of row_bytes. */
+inline void untile_q6_k(const uint8_t *tile, int nb, size_t row_bytes, uint8_t *dst) {
+    for (int b = 0; b < nb; ++b) q6_tile_block(tile, b, row_bytes, dst + 210 * b);
+}
 
 }  // namespace seventy_cpu

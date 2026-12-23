@@ -71,8 +71,8 @@ def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
     cpu_experts_type_problem: no layer whose GGUF expert types the CPU path takes, the engine's rule)."""
     out = []
     if not memory.can_cpu_experts(cfg, model):
-        out.append(f"the CPU computes the experts of GGUF builds of {' and '.join(memory.cpu_expert_families())} "
-                   "only; turn off CPU computes the host experts")
+        out.append(f"the CPU computes the experts of {memory.CPU_EXPERT_MODELS} only; turn off CPU computes the host "
+                   "experts")
     else:
         types = memory.cpu_experts_type_problem(model)
         if types:
@@ -294,7 +294,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if errors:
         return out
     pool = memory.expert_pool(cfg)
-    on_cpu = memory.cpu_expert_layers(s.model).cpu if s.expert_compute == "cpu" and offload else frozenset()
+    on_cpu = memory.cpu_expert_layers(s.model, cfg).cpu if s.expert_compute == "cpu" and offload else frozenset()
     known = {g.id: g for g in inv.gpus}
     nvml_bytes = gpu_memory(inv, s.gpus)
     held = gpu_held(inv, s.gpus)

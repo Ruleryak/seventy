@@ -28,6 +28,9 @@ class QwenFamily(Family):
 
     name = "qwen"
     title = "Qwen"
+    cpu_experts = True
+    """--expert-compute cpu: the GGUF and NVFP4 experts of Qwen3.6-35B-A3B and the Qwen4 MoE models
+    (cpu_experts_model)."""
     gguf_architectures = {"qwen35": "Qwen3_5ForConditionalGeneration",
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
                           "qwen4exp": "Qwen4ExpForConditionalGeneration"}
@@ -47,6 +50,11 @@ class QwenFamily(Family):
         (Flash-Next and its Coder build route the top 10: not measured)."""
         t = cfg.text
         return self.expert_pool if (t.num_experts, t.experts_per_token) == (256, 8) else 8
+
+    def cpu_experts_model(self, cfg) -> bool:
+        """Qwen3.6-35B-A3B (no ExpConfig) and the Qwen4 MoE models (model_type qwen4_moe: ExpConfig.mtp_full_norm);
+        not Flash-Next (its CPU path is not tested)."""
+        return cfg.text.exp is None or cfg.text.exp.mtp_full_norm
 
     @property
     def architectures(self) -> tuple[str, ...]:

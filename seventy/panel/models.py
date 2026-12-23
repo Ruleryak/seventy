@@ -254,7 +254,7 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["experts"] = cfg.text.num_experts if cfg.text.is_moe else 0
         info.details["offload"] = can_offload(cfg, p)
         info.details["cpu_experts"] = can_cpu_experts(cfg, p)
-        info.details["cpu_experts_family"] = family.cpu_experts
+        info.details["cpu_experts_family"] = family.cpu_experts_model(cfg)
         info.details["cpu_expert_layers"] = cpu_layers(p) if info.details["cpu_experts"] else None
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
         info.details["mtp_experts_q2"] = gguf and cfg.text.is_moe and family.name in MTP_Q2_FAMILIES

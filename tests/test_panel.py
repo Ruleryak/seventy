@@ -1094,8 +1094,11 @@ def test_the_cpu_experts_switch_keeps_its_place_and_says_why_it_is_off():
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0}, True,
          "On with experts in host memory (above)."),
         ({"cpu_experts_family": True, "cpu_experts": False}, {"gpus": [0], "expert_offload": 0.9}, True,
-         "Only the GGUF builds of this model have this option."),
-        ({}, {"gpus": [0], "expert_offload": 0.9}, True, "Only the GGUF builds of Mistral 5 Nano have this option."),
+         "Only GGUF builds and NVFP4 checkpoints of this model have this option (with other checkpoints the experts "
+         "would be twice in RAM)."),
+        ({}, {"gpus": [0], "expert_offload": 0.9}, True,
+         "Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 have this option; this model does "
+         "not."),
         ({"cpu_experts_family": True, "cpu_experts": True}, {"gpus": [0], "expert_offload": 0.9}, False,
          "This CPU does not have AVX2, FMA, F16C and BMI2."),
         ({"cpu_experts_family": True, "cpu_experts": True, "cpu_expert_layers": {"cpu": 0, "moe": 28,

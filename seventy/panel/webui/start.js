@@ -172,8 +172,8 @@ TIP_MAKERS.offload = () => {
 /* Why the CPU cannot compute the experts in host memory with settings s of the model with details d (--expert-compute
    cpu), or null when it can. */
 function cpuExpertsBlock(s, d) {
-  if (!d.cpu_experts_family) return "Only the GGUF builds of Mistral 5 Nano have this option.";
-  if (!d.cpu_experts) return "Only the GGUF builds of this model have this option.";
+  if (!d.cpu_experts_family) return "Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 have this option; this model does not.";
+  if (!d.cpu_experts) return "Only GGUF builds and NVFP4 checkpoints of this model have this option (with other checkpoints the experts would be twice in RAM).";
   const layers = d.cpu_expert_layers;
   if (layers && !layers.cpu) return `The experts of this build are ${listJoin(layers.refused)}: the CPU kernels do not take them, so they stay on the GPU path.`;
   if (!(START.inv && START.inv.cpu_experts)) return "This CPU does not have AVX2, FMA, F16C and BMI2.";

@@ -188,7 +188,8 @@ engine is stopped.
   With `--dense-q8`, the probe measures the weights in a run of its own (a measured start's numbers stay apart), so the
   plan shows the smaller weights and the larger KV cache. The switch CPU computes the host experts
   (`expert_compute`, `--expert-compute cpu`) follows Experts in host memory and is always shown. It is enabled only
-  when the model check gives `cpu_experts` (a GGUF build of a family with `Family.cpu_experts`), the inventory gives
+  when the model check gives `cpu_experts` (`memory.can_cpu_experts`: a GGUF build or NVFP4 checkpoint of a model
+  with `Family.cpu_experts_model`), the inventory gives
   `cpu_experts` (the CPU has `memory.CPU_EXPERT_FLAGS`), one GPU is selected and a share of the experts is in host
   memory; else it is disabled with the reason and the page sends `gpu`. The plan refuses the other cases
   (`planner.cpu_experts_problems`), counts no host copies for GPU slots and keeps a measured profile of its own. The
@@ -521,6 +522,45 @@ The planner and the engine use one memory model. Per GPU:
   node. The experts are page-locked with `cudaHostRegister` on ordinary memory (`seventy/pinned.py`), because
   PyTorch's pinned allocator rounds each allocation up to a power of two. The built-in profiles (Flash-Next, the
   Flash-Next Coder, Inkling 2 Mini) are in `seventy/profiles/`.
+- CPU experts (`--expert-compute cpu`, one GPU; `seventy/ops/cpu_experts.py`, `csrc/cpu/`): the experts in host
+  memory are in one page-locked store, in the form that the exact GPU kernels read: GGUF rows, the GPU's 32-row tiles
+  (Q4_K, Q5_K, Q6_K) and planes (Q8_0, IQ4_NL, Q2_0), and NVFP4 GEMM tiles (codes, E4M3 scales, and the row factors
+  alpha / 2^7 in the library). The GPU's pointer tables lead into the store and `PrefillStage` copies from it, so
+  prefill steps read the same copy (no GPU slots: `pool` 0). Each expert's rows are split in two halves, one per NUMA
+  node (loader threads bind to their node with `MPOL_BIND`, so the kernel frees page cache there; then a both-node
+  policy). Decoding steps of up to 64 rows (`MoE._gguf_cpu_step`, `MoE._nvfp4_cpu_step`, `Inkling2MoE._cpu_small`;
+  Nano: `LatentMoE._cpu_sums`): `cpu_mask` marks the host experts and their picks become id -1 for the GPU's plan;
+  the rows, picks and weights go to pinned buffers (one set per device and shape, shared by the layers, whose steps
+  never overlap), and a CUDA host function (`cudaLaunchHostFunc`, captured in the graphs) on side stream 5 runs the
+  CPU layer while the GPU computes its own picks. The CPU writes one FP32 row per host pick; `torch.where` puts them
+  among the GPU's rows, and `moe_finish` adds all picks in the order of the GPU path (Nano: sums per token, each
+  token's picks in the order of its own picks, added before the latent norm). A row's result does not depend on the
+  other rows of the call (its dot products are its own, and its picks add up in its own order), so a token gets the
+  same bits in a plain step and in a verify step. Activations: the clamped squared ReLU (Nano), SwiGLU (Qwen, MiniCPM5) and SiTU-GLU
+  (Inkling 2), the gate and up rows in one tensor (one after the other, or alternating in Inkling 2's NVFP4 tiles) or
+  in two. Numerics: each run of 32 values decodes to the FP32 weights of the exact GPU kernel (NVFP4: e2m1 times
+  e4m3, exact, and the row factor after the sum), the FP16 activations become FP32 and the sums are FP32; the gate
+  and up products (times the expert's `.scale` factor of unsloth's UD files) are rounded to FP16 where the GPU rounds
+  them (the GGUF kernels and the NVFP4 products of Qwen; not in the SiTU epilogue of the NVFP4 kernel), then the
+  activation (the host's `expf` and `tanhf`) is rounded to FP16 once. Only the order of the FP32 sums and the last bits
+  of `expf` and `tanhf` differ from the GPU. The GPU forms and the GGUF types with a short decoding (Q2_K to Q6_K,
+  Q8_0, Q5_0, Q2_0, IQ4_NL, IQ4_XS) are read 32 rows at a time, block by block (the block of the 32 rows gathered as
+  GGUF bytes in L1), with each row's sums in the order of one row at a time (the same bits): one call of a Qwen4
+  UD-Q4_K_XL layer (8 picks, one token) took 0.52 to 0.65 ms on the two 8-core Xeon Gold 6244 (26 to 30 GB/s, the
+  memory limit), 0.63 to 0.76 ms one row at a time. The IQ grid types and MXFP4 read one row at a time (32 rows were
+  2 to 4 % slower for Nano's IQ2 layers: their decoding is the limit). Work items: 64 hidden rows of one pick, then
+  32 (16) output rows of all picks; stealing across nodes; idle workers back off to sleeps of 2 ms. One worker per
+  physical core of each of the first two NUMA nodes with CPUs (`cpu_experts.worker_plan`;
+  `SEVENTY_CPU_EXPERT_THREADS`, 1 or more), pinned; with one such node its cores make both halves and the memory gets
+  no policy. The engine is not bound to the GPU's NUMA node in this mode: there its threads shared the workers' cores
+  (6.1 ms per layer call instead of 1.2). Expert use counts include the CPU's picks. The rule of the CPU layers is
+  `memory.cpu_expert_types_ok` (`CPU_EXPERT_TYPES`: every type of the exact GPU kernels, and NVFP4; `GPU_FORM_TYPES`
+  maps the GPU forms to them); `memory.cpu_expert_layers` applies it to the GGUF headers for the plan, the engine's
+  host memory check and the CLI. Models: `Family.cpu_experts_model` (Mistral 5 Nano, Qwen3.6-35B-A3B and the Qwen4
+  MoE models, not Flash-Next; MiniCPM5; Inkling 2), as GGUF builds or NVFP4 checkpoints (one host copy), not
+  Mistral's MXFP4 checkpoint of Nano (it would be twice in host memory). Tests: `test_cpu_experts.py` (row kernels,
+  GPU forms, NVFP4 tiles and layers against FP64), `test_moe_cpu.py`, `test_inkling2_cpu.py` and
+  `test_latent_moe_cpu.py` (each layer's CPU path against its GPU path, prefill bitwise, CUDA graphs).
 - Tests: `test_moe_reference.py` and `test_flash_next_reference.py` (first layers against transformers, FP32 on the
   CPU), `test_flash_next_verify.py` (verify and commit equal one-by-one decoding), `test_moe_kernels.py` (MoE kernels
   and expert slots), `test_qsa_kernels.py`, `test_rope.py`, `test_checkpoint_formats.py`, `test_fp8_linear.py` (kernels,
@@ -589,37 +629,13 @@ The planner and the engine use one memory model. Per GPU:
   applies the scales in FP32; IQ1_S and IQ1_M go in as 8 grid +- 1 with the scale d (2 sc + 1) / 8. Q2_K and Q3_K
   dense products of more than 16 rows (verify steps of 5 to 8 sequences) run in launches of 16 rows: the kernel
   variants for 17 to 32 rows of these types spill registers (`kernels.GGUF_SPLIT_ROWS`; the same bits).
-- CPU experts (`--expert-compute cpu`, one GPU, GGUF builds; `seventy/ops/cpu_experts.py`, `csrc/cpu/`): the
-  experts in host memory stay in their GGUF rows in one page-locked store. Each expert's rows are split in two
-  halves, one per NUMA node: loader threads bind to their node (`MPOL_BIND`, so the kernel frees page cache there),
-  then the regions get a both-node policy. The GPU's pointer tables point into the store, so prefill steps read the
-  same copy over PCIe (no GPU slots: `pool` 0, the bank holds the resident experts). Decoding steps of up to 64 rows
-  (`LatentMoE._cpu_sums`): `cpu_mask` marks the host experts, their picks become id -1 for the GPU's plan and sum,
-  the latent rows, picks and weights go to pinned buffers, and a CUDA host function (`cudaLaunchHostFunc`, captured
-  in the graphs) on side stream 5 runs the CPU layer; the FP32 sums come back and add to the GPU's before the latent
-  norm. The kernels decode each run of 32 values of 16 GGUF types (Q8_0, MXFP4, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M,
-  IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K to Q6_K) to the FP32 weights of the exact GPU kernel and multiply them
-  with the FP16 activations in FP32; the up product is rounded to FP16 before the squared ReLU where the GGUF kernel
-  rounds it. Only the order of the FP32 sums differs from the GPU (layer test: relative difference below 1e-5). A
-  row's result does not depend on the other rows of the call: the dot products of each row are its own, and the
-  weighted products of its picks add up in the order of its own picks (the order of the GPU's latent sum), so a
-  token gets the same bits in a plain step and in a verify step. One worker per physical core of each of the first
-  two NUMA nodes with CPUs (`cpu_experts.worker_plan`;
-  `SEVENTY_CPU_EXPERT_THREADS`, 1 or more), pinned; with one such node its cores make both halves and the memory gets
-  no policy. Work items of one pick and one row half, with stealing across nodes; idle workers back off to sleeps of
-  2 ms. The engine is not bound to the GPU's
-  NUMA node in this mode: there its threads shared the workers' cores (6.1 ms per layer call instead of 1.2). MXFP4
-  layers of GGUF files use the exact GGUF kernels in this mode (one host copy). The rule of the CPU layers is
-  `memory.cpu_expert_types_ok` (`CPU_EXPERT_TYPES`: the CPU kernels' types that the GPU reads as stored); layers of
-  other types stay on the GPU path with a note and their `pool` slots. `memory.cpu_expert_layers` applies the rule to
-  the GGUF headers for the plan (`cpu_layers` of `offload_split` and `probe_weights`), the engine's host memory check
-  and the CLI, which refuses a build without CPU layers. Expert use counts include the CPU's picks. One step of UD-IQ2_XXS on
-  the CPU above: 0.78 to 0.85 ms per layer for 10 picks (about 70 % of the 28 GB/s; the IQ grid decoding is
-  compute-bound) and 0.36 to 0.40 ms of GPU work between calls. `SEVENTY_CPU_EXPERT_GPU_SHARE` (experimental) lets
-  the GPU read a share of the host experts at the same time. Tests: `test_cpu_experts.py` (row kernels against FP64,
-  layers in both rounding modes, rows alone and in calls of more rows, real UD-IQ2_XXS blocks, the graph step, the
-  CPU layer against the GPU's GGUF kernels), `test_latent_moe_cpu.py` (the layer's CPU path against its GPU path,
-  decode rows alone and in steps of more rows).
+- CPU experts (`--expert-compute cpu`; the store, the step and the numerics are in Mixture-of-experts models):
+  `LatentMoE._cpu_sums` posts the latent rows; the CPU applies the clamped squared ReLU (the up product rounded to
+  FP16 before it where the GGUF kernel rounds it) and returns the sums per token, which add to the GPU's before the
+  latent norm. MXFP4 layers of GGUF files use the exact GGUF kernels in this mode (one host copy). One step of
+  UD-IQ2_XXS on the CPU above: 0.78 to 0.85 ms per layer for 10 picks (about 70 % of the 28 GB/s; the IQ grid
+  decoding is compute-bound) and 0.36 to 0.40 ms of GPU work between calls. `SEVENTY_CPU_EXPERT_GPU_SHARE`
+  (experimental) lets the GPU read a share of the host experts at the same time.
 - Tensor parallel: the Gated DeltaProduct heads, the query heads of the KV head (the KV head and the indexer are on
   every GPU), the shared expert, the dense FFN and the vocabulary are split; the routed experts are expert parallel
   (512 / N per GPU). A block costs one all-reduce, two with an FFN. In steps of up to 64 rows on the peer-to-peer

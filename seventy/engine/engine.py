@@ -172,7 +172,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         raise RuntimeError("--expert-offload keeps only the NVFP4, MXFP4 or GGUF routed experts of a "
                            "mixture-of-experts model in host memory, and this model has none that can stay there; "
                            "leave it out")
-    on_cpu = (memory.cpu_expert_layers(config.model).cpu
+    on_cpu = (memory.cpu_expert_layers(config.model, cfg).cpu
               if (getattr(config, "expert_compute", None) or cpu_experts.COMPUTE) == "cpu" else frozenset())
     need, host = memory.offload_split(config.model, cfg, len(devices), offload, cpu_layers=on_cpu)
     if not getattr(config, "vision", True):
