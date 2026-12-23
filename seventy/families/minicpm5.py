@@ -251,8 +251,9 @@ class MiniCPM5Family(Family):
         8192 rows): per row GGUF_ROW_VALUE bytes per hidden value (the normed rows, the residual and the gathered
         rows) and GGUF_ROW_BYTES, and per (token, expert) pair of the GPU's experts the FP32 down output, the FP16 gate
         and up values and their SwiGLU product (memory.moe_gguf_pair_bytes' 4 and 6 bytes); the pairs of the GPU are
-        its share of the step's pairs (GGUF_PAIR_SHARE) plus the padding of its experts' slots of 64, which the
-        profile with spread tokens can fill. BF16 experts take a dense product per expert (moe.MoE._loop) and the
+        its share of the step's pairs (GGUF_PAIR_SHARE). The buffers hold the GPU's pairs only: the slots of 64 pairs
+        index them (kernels.moe_plan_large) and add no rows, so the profile with spread tokens gave the same buffers
+        (131,072 pairs on one GPU, Q4_K_M) as one token repeated. BF16 experts take a dense product per expert (moe.MoE._loop) and the
         dense models (MiniCPM5-2B, MiniCPM5-1B) peak in their MLP: BF16_MOE_VALUE and DENSE_VALUE bytes per hidden
         value of each row, the most that starts measured on 1 to 4 GPUs (413 MiB for MiniCPM5-15B-A2.5B, 456 and 344
         MiB for the 2B and the 1B at 8192 rows without the drafter's features)."""
@@ -264,7 +265,7 @@ class MiniCPM5Family(Family):
             peak = rows * h * BF16_MOE_VALUE
         else:
             share = 1.0 if tp == 1 else min(1.0, GGUF_PAIR_SHARE[0] + GGUF_PAIR_SHARE[1] / tp)
-            pairs = int(rows * t.experts_per_token * share) + -(-t.num_experts // tp) * 63
+            pairs = int(rows * t.experts_per_token * share)
             peak = rows * (h * GGUF_ROW_VALUE + GGUF_ROW_BYTES) + pairs * (4 * h + 6 * t.moe_intermediate_size)
         return peak + (rows * h * 10 if captures else 0)
 

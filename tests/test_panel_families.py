@@ -991,14 +991,15 @@ tokens per step), by (model, GPUs, drafter, GGUF): 2026-12-22 starts of the BF16
 @pytest.mark.parametrize("config, tp, drafter, gguf, measured", MINICPM5_RESERVES)
 def test_the_minicpm5_estimate_holds_every_measured_reserve(config, tp, drafter, gguf, measured):
     """Before a first start, MiniCPM5's activation reserve (MiniCPM5Family's peaks and graphs) holds what every start
-    measured: never less, and at most 0.04 GiB more for BF16 experts and the 1B model; the 2B model's graphs are
-    smaller than the 15B model's (up to 0.11 GiB more); GGUF experts count the padding of every expert's slots (the
-    profile with spread tokens can fill them: 0.11 GiB on one GPU) and the measured share of the pairs on the
-    fullest of two GPUs (up to 0.11 GiB more). Before, the BF16 15B model was 0.09 GiB below on one GPU and 0.04 on
-    two, the 2B model up to 0.09 below, and the estimate's CUDA graphs were 256 MiB for each."""
+    measured: never less, and at most 0.04 GiB more, except the 2B model, whose graphs are smaller than the 15B
+    model's (up to 0.11 GiB more). GGUF experts count the pairs of the GPU only (their buffers have no rows for the
+    slots' padding; the profile with spread tokens measured the same 131,072 pairs as one token repeated) and the
+    measured share of the pairs on the fullest of two GPUs (0.014 GiB more). Before, the BF16 15B model was 0.09 GiB
+    below on one GPU and 0.04 on two, the 2B model up to 0.09 below, the estimate's CUDA graphs were 256 MiB for
+    each, and the GGUF builds counted 0.11 GiB of padding on one GPU."""
     cfg = models.parse_config(models.catalog_facts()["configs"][config])
     estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf)
-    slack = 0.04 if config.endswith("1B") or (cfg.text.is_moe and not gguf) else 0.11
+    slack = 0.11 if config.endswith("2B") else 0.04
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
 
 

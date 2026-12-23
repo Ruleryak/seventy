@@ -481,9 +481,9 @@ Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB and V100 16 GB, a
 Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 and UD-Q4_K_XL with its MTP file (FIRST_PLAN_STARTS of
 test_panel_families)."""
 
-RESERVE_SLACK = {"inkling2": (0.3, 0.07), "minicpm5": (0.11, 0.11), "nemochonk": (0.2, 0.2), "qwen": (0.1, 0.1)}
+RESERVE_SLACK = {"inkling2": (0.3, 0.07), "minicpm5": (0.04, 0.04), "nemochonk": (0.2, 0.2), "qwen": (0.1, 0.1)}
 """The most that the reserve estimate may exceed the measured reserve (GiB, on one GPU and on more), as the tests of
-test_panel_families hold it per family (MiniCPM5: 0.04 for BF16 experts and the 1B model)."""
+test_panel_families hold it per family (MiniCPM5-2B: 0.11, its CUDA graphs are smaller than the 15B model's)."""
 
 
 def catalog_gap(build: dict, gpus: int, offload: float, gpu_bytes: int, tokens: int, held: int,
@@ -514,9 +514,8 @@ def catalog_gap(build: dict, gpus: int, offload: float, gpu_bytes: int, tokens: 
     family = families.of(cfg)
     spread = memory.start_overhead(family.name, gpus, kind)
     slack = RESERVE_SLACK.get(family.name, RESERVE_SLACK["minicpm5"])[gpus > 1]
-    if family.name in ("minicpm5", "llama") and (not build.get("variant") and cfg.text.is_moe
-                                                  or cfg.text.hidden_size < 2048):
-        slack = 0.04
+    if family.name in ("minicpm5", "llama") and not cfg.text.is_moe and cfg.text.hidden_size >= 2048:
+        slack = 0.11
     return gap, (spread.most - spread.least) / 2**20 + slack * 1024 + 64
 
 
