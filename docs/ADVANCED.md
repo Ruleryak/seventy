@@ -595,8 +595,10 @@ F16 and BF16.
   Nano, it holds `tekken.json` of the Mistral checkpoint instead.
 
 In the panel, open **Models** and then **Find and import**. Enter the repository under **Check a Hub repository**
-and select **Check**. The result lists the variants with their size on the GPUs and in host memory, and on how many of
-your GPUs each one fits. Select **Download** next to a variant. The panel downloads the variant, the configuration and
+and select **Check**. The result lists the variants with their file sizes. A variant that the **Recommended** tab
+lists shows on how many of your GPUs it fits, with its default drafter; for another variant this is not known before
+the download reads the headers of its files, and the **Installed** tab then shows it. Select **Download** next to a
+variant. The panel downloads the variant, the configuration and
 tokenizer files of the base model, an MTP file when the variant has no MTP layer, and the vision projector file when
 the repository has one. Then it makes the model folder. When the model card names no base model, the check uses the
 repository of the same owner and name without the GGUF ending (for example `openbmb/MiniCPM5-15B-A2.5B` for

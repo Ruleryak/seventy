@@ -23,16 +23,16 @@ function gpuCount() { return Math.max(1, Math.min(8, (MODELS.inv && MODELS.inv.g
 /* One cell of a GPU column, from a row of /api/models/plans or of the catalog (shipped facts). */
 function fitCell(row) {
   if (!row) return el("span", { class: "cell na" }, "…");
-  const kind = row.state === "split" ? "na" : row.state;
+  const kind = ["split", "unknown"].includes(row.state) ? "na" : row.state;
   const tokens = row.tokens ? `${fmt.short(row.tokens)} tokens` : "";
-  const text = ["yes", "tight", "ram"].includes(row.state) ? tokens || "fits" : row.state === "no" ? "no" : "–";
-  const words = { yes: "Fits", tight: "Fits, with little room", ram: "Fits", no: "Does not fit", split: "Does not run on this count", na: "" }[row.state] || "";
+  const text = ["yes", "tight", "ram"].includes(row.state) ? tokens || "fits" : row.state === "no" ? "no" : row.state === "unknown" ? "?" : "–";
+  const words = { yes: "Fits", tight: "Fits, with little room", ram: "Fits", no: "Does not fit", split: "Does not run on this count", unknown: "Not known yet", na: "" }[row.state] || "";
   const title = [words + (row.tokens ? `: ${fmt.int(row.tokens)} tokens of conversation memory` : ""), row.note, row.source ? SOURCE_WORDS[row.source] : ""].filter(Boolean).join(". ");
   return el("span", { class: `cell ${kind}`, title }, text);
 }
 function fitPips(rows) {
   return el("span", { class: "pips", role: "img", "aria-label": rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""}: ${r.state}`).join(". ") },
-    ...rows.map((r) => el("span", { class: `pip ${r.state === "split" ? "na" : r.state}`, title: r.note || "" }, String(r.gpus))));
+    ...rows.map((r) => el("span", { class: `pip ${["split", "unknown"].includes(r.state) ? "na" : r.state}`, title: r.note || "" }, String(r.gpus))));
 }
 
 /* The host-memory cell of a build: what the GPU counts that run it need in host memory (n-gram tables, experts in
@@ -55,22 +55,6 @@ function hostCell(h) {
   const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""}: ${fmt.gib(r.host)} (${hostParts(r.host_parts)})`);
   const head = h.state ? `${HOST_WORDS[h.state]}: ${fmt.gib(h.ram_available)} free` : "";
   return el("span", { class: `cell ${h.state || "na"}`, title: [head, ...counts].filter(Boolean).join(". ") }, text);
-}
-
-/* The rows of a build that is not on this machine, from the details of a Hub check (models.remote_counts). */
-function estimateRows(tokens, splits, longest, reasons) {
-  const out = [];
-  for (let n = 1; n <= gpuCount(); n++) {
-    const got = tokens ? tokens[String(n)] : undefined;
-    const row = { gpus: n, tokens: null, source: "estimate" };
-    if (reasons && reasons.length) Object.assign(row, { state: "no", note: reasons[0] });
-    else if (splits && splits.length && !splits.includes(n)) Object.assign(row, { state: "split", note: `the model does not split over ${n} GPUs` });
-    else if (got === undefined || got < 1024) Object.assign(row, { state: "no", note: "the weights leave no room for conversations" });
-    else if (longest && got < longest) Object.assign(row, { state: "tight", tokens: got, note: `less than one request at the full context (${fmt.int(longest)} tokens)` });
-    else Object.assign(row, { state: "yes", tokens: got });
-    out.push(row);
-  }
-  return out;
 }
 
 /* The Recommended and Installed tabs show a host-memory column after the GPU columns; renderModels sets it. */
@@ -244,7 +228,6 @@ function recommendedRow(e, list) {
   const plan = m ? MODELS.plans[m.path] : null;
   let rows = null;
   if (m && m.ok) rows = plan && plan.rows ? plan.rows : Array.from({ length: gpuCount() }, (_, i) => ({ gpus: i + 1 }));
-  else if (m && !m.ok) rows = estimateRows(null, null, 0, m.reasons.length ? m.reasons : ["cannot serve"]);
   else if (e.rows) rows = e.rows.slice(0, gpuCount());
   const tags = [];
   if (e.installed) tags.push(e.ok ? el("span", { class: "badge ok" }, "On this machine") : el("span", { class: "badge bad" }, "Cannot serve"));
@@ -380,13 +363,18 @@ function confirmRow(m, short) {
     el("p", { class: "strong ink" }, freed ? `Frees ${fmt.gb(freed)}.${free !== null ? ` The disk then has ${fmt.gb(free + freed)} free.` : ""}` : "Frees no disk space."),
     el("div", { class: "row" }, confirm, close));
 }
+/* " The plan uses the <drafter>." for a plan's draft_model (the MTP layer or a drafter folder of list), else "". */
+function planDrafter(draft, d, list) {
+  if (!draft) return "";
+  const name = draft === "mtp" ? (d.mtp_name || "MTP layer") : `${((list.find((x) => x.path === draft) || {}).details || {}).method || "DFlash2"} drafter`;
+  return ` The plan uses the ${name}.`;
+}
 function readyRow(m, list, short, repo, saved) {
   const d = m.details || {};
   const plan = MODELS.plans[m.path];
   const rows = plan && plan.rows ? plan.rows : Array.from({ length: gpuCount() }, (_, i) => ({ gpus: i + 1 }));
-  const drafter = plan && plan.draft_model ? (plan.draft_model === "mtp" ? (d.mtp_name || "MTP layer") : `${((list.find((x) => x.path === plan.draft_model) || {}).details || {}).method || "DFlash2"} drafter`) : null;
   return itemRow({ name: short, tags: [el("span", { class: "badge ok" }, "Ready"), saved], repo: repo || m.path,
-    about: `${aboutTarget(d)} ${whereText(m.path)}${drafter ? ` The plan uses the ${drafter}.` : ""}`, size: fmt.gb(m.size), rows,
+    about: `${aboutTarget(d)} ${whereText(m.path)}${planDrafter(plan && plan.draft_model, d, list)}`, size: fmt.gb(m.size), rows,
     host: plan && plan.rows ? plan.host || null : "loading", action: el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)) });
 }
 
@@ -454,8 +442,8 @@ function checkRows(c) {
       const key = `${c.name}|${v.name}`;
       rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "tested") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
         about: (v.gpu_bytes !== undefined ? `${fmt.gib(v.gpu_bytes)} on the GPUs${v.host_bytes ? `, ${fmt.gib(v.host_bytes)} in host memory` : ""}.`
-          : "The GPU columns take the file size; Download reads this file's header first.") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
-        size: fmt.gb(v.size), rows: estimateRows(v.fit_tokens, d.gpu_counts, d.max_context, []),
+          : tested ? "The GPU columns come from the tested build, with its drafter." : "Download reads this variant's headers; then the Installed tab shows its GPU columns.") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
+        size: fmt.gb(v.size), rows: v.rows || undefined, span: v.rows ? undefined : "not known before Download",
         action: downloadAction(key, { repo: c.name, variant: v.name }, v.size, { repo: c.name, variant: v.name, mtp: true }) }));
     }
     if (bad.length) {
@@ -465,14 +453,15 @@ function checkRows(c) {
     return rows;
   }
   const key = c.name;
-  const facts = c.kind === "drafter" ? aboutDrafter(d, MODELS.list) : c.kind === "target" && d.architecture ? aboutTarget(d) : "";
+  const counted = d.drafter ? ` The GPU columns count the ${d.drafter === "MTP" ? "MTP drafter" : `drafter ${d.drafter.split("/").pop()}`}, as Start picks it.` : "";
+  const facts = c.kind === "drafter" ? aboutDrafter(d, MODELS.list) : c.kind === "target" && d.architecture ? aboutTarget(d) + counted : "";
   const action = installed ? el("span", { class: "badge ok" }, "On this machine")
     : c.ok ? downloadAction(key, { repo: c.name }, c.size, { repo: c.name })
       : el("button", { class: "btn small quiet", type: "button", title: "Downloads the repository although it fails the checks", onclick: (e) => startDownload(key, { repo: c.name, force: true }, e.currentTarget) }, "Download anyway");
   rows.push(itemRow({ name: c.name.split("/").pop(), repo: c.name, bad: !c.ok,
     about: (c.ok ? facts : sentence(c.reasons.join("; "))) + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
-    size: c.size ? fmt.gb(c.size) : "", rows: c.kind === "target" && c.ok ? estimateRows(d.fit_tokens, d.gpu_counts, d.max_context, []) : undefined,
-    span: c.kind === "drafter" ? "used with its model, on the model's GPUs" : c.ok ? undefined : "cannot start", action }));
+    size: c.size ? fmt.gb(c.size) : "", rows: c.kind === "target" && c.ok && d.rows ? d.rows : undefined,
+    span: c.kind === "drafter" ? "used with its model, on the model's GPUs" : !c.ok ? "cannot start" : d.rows ? undefined : "not known before a check", action }));
   return rows;
 }
 function folderRows(f) {
@@ -487,9 +476,9 @@ function folderRows(f) {
     const d = m.details || {};
     rows.push(itemRow({ name: m.name.split("/").pop(), tags: [m.ok ? el("span", { class: "badge ok" }, m.kind === "drafter" ? "Drafter" : "Ready") : el("span", { class: "badge bad" }, "Cannot serve")],
       repo: m.path, bad: !m.ok, size: fmt.gb(m.size),
-      about: m.ok ? (m.kind === "drafter" ? aboutDrafter(d, f.models) : aboutTarget(d)) + " Nothing is copied: seventy reads the folder where it is." : sentence(m.reasons.join("; ")),
-      rows: m.kind === "target" && m.ok ? estimateRows(d.fit_tokens, d.gpu_counts, d.max_context, []) : undefined,
-      span: m.kind === "drafter" ? "used with its model, on the model's GPUs" : m.ok ? undefined : "cannot start", action: i === 0 ? add : "" }));
+      about: m.ok ? (m.kind === "drafter" ? aboutDrafter(d, f.models) : aboutTarget(d) + planDrafter(d.default_drafter, d, [...f.models, ...MODELS.list])) + " Nothing is copied: seventy reads the folder where it is." : sentence(m.reasons.join("; ")),
+      rows: m.kind === "target" && m.ok && d.rows ? d.rows : undefined,
+      span: m.kind === "drafter" ? "used with its model, on the model's GPUs" : !m.ok ? "cannot start" : d.rows ? undefined : "not planned", action: i === 0 ? add : "" }));
   });
   return rows;
 }

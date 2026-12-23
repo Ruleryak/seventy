@@ -12,6 +12,7 @@ import pytest
 from test_panel_families import (DSPARK, INKLING, MINICPM5, NANO, V100_16_CUDA, V100_CUDA, fake_inventory,
                                  skeleton)
 
+from seventy import families
 from seventy.panel import hardware, models, planner
 
 LOCAL = "http://127.0.0.1:8270"
@@ -478,6 +479,110 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     assert models.catalog_rows(bf16, gpu16, 2)[1]["state"] == "no"
 
 
+class SizedHub:
+    """HfApi and HfFileSystem stand-ins for check_remote: file sizes (name -> bytes) and the text of the small files
+    (name -> str); nothing is written anywhere."""
+
+    def __init__(self, sizes: dict, texts: dict):
+        self.sizes, self.texts = sizes, texts
+
+    def api(self, **kw):
+        sizes = self.sizes
+
+        class Api:
+            def model_info(self, repo, revision=None, files_metadata=False):
+                sib = [type("S", (), {"rfilename": k, "size": v})() for k, v in sizes.items()]
+                return type("I", (), {"siblings": sib, "card_data": None, "sha": "a" * 40})()
+        return Api()
+
+    def fs(self, **kw):
+        texts = self.texts
+
+        class Fs:
+            def read_text(self, path):
+                return texts[path.split("/", 2)[2]]
+        return Fs()
+
+
+def hub_repo(monkeypatch, config: dict, names: dict, shards: int, shard_bytes: int, extra: dict = ()) -> None:
+    """A Hub repository of config with an index of names (tensor -> file) over shards files of shard_bytes each,
+    tokenizer.json and extra files (name -> bytes)."""
+    import huggingface_hub
+
+    sizes = {f"model-{i:05d}.safetensors": shard_bytes for i in range(1, shards + 1)}
+    sizes.update({"config.json": 10, "tokenizer.json": 10, "model.safetensors.index.json": 10, **dict(extra)})
+    hub = SizedHub(sizes, {"config.json": json.dumps(config), "tokenizer.json": "{}",
+                           "model.safetensors.index.json": json.dumps({"weight_map": names})})
+    monkeypatch.setattr(huggingface_hub, "HfApi", hub.api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", hub.fs)
+
+
+def test_a_hub_check_counts_the_drafter_that_start_picks(monkeypatch, tmp_path):
+    """The GPU columns of a Hub check count the drafter that the Start page picks once the repository is on this
+    machine (models.remote_drafter, the rule of default_drafter): a recommended build gives its catalog rows (openbmb's
+    MiniCPM5-15B-A2.5B with its DSpark drafter); a repository with an MTP layer in its weights counts the MTP drafter
+    (its attention layer in the KV cache, the overhead of a start with a drafter); one without counts a DFlash2
+    drafter of this machine that fits it (its bytes on each GPU and its context ring per state slot). Each takes fewer
+    KV tokens than the estimate without a drafter."""
+    facts = models.catalog_facts()
+    config = lambda key: facts["configs"][facts["entries"][key]["config"]]
+    entry = next(r for r in models.RECOMMENDED if r["key"] == "minicpm5-15b")
+    hub_repo(monkeypatch, config("minicpm5-15b"), {"model.layers.0.mlp.gate_proj.weight": "model-00001.safetensors"},
+             2, facts["entries"]["minicpm5-15b"]["gpu_size"] // 2)
+    known = models.check_remote(entry["repo"], gpu_bytes=V100_CUDA, gpu_count=4)
+    rows = models.catalog_rows(entry, V100_CUDA, 4)
+    assert [r["tokens"] for r in known.details["rows"]] == [r["tokens"] for r in rows]
+    assert known.details["drafter"] == "openbmb/MiniCPM5-15B-A2.5B-DSpark"
+    qwen = config("35b-a3b-q4")
+    cfg = models.parse_config(qwen)
+    size = 2 * (17 << 30)
+    plain = models.fit_tokens(cfg, size, V100_CUDA, 4)
+    names = {"model.language_model.layers.0.mlp.gate.weight": "model-00001.safetensors",
+             "model.language_model.layers.1.mlp.gate.weight": "model-00002.safetensors",
+             "mtp.fc.weight": "model-00002.safetensors", "mtp.layers.0.mlp.down_proj.weight": "model-00002.safetensors"}
+    hub_repo(monkeypatch, qwen, names, 2, 17 << 30)
+    with_mtp = models.check_remote("o/qwen-mtp", gpu_bytes=V100_CUDA, gpu_count=4).details
+    assert with_mtp["drafter"] == "MTP" and with_mtp["rows"][1]["tokens"] < plain[2]
+    assert with_mtp["rows"][1]["tokens"] == models.fit_tokens(cfg, size, V100_CUDA, 4, mtp_layer=True)[2]
+    draft = tmp_path / "dflash2"
+    draft.mkdir()
+    (draft / "config.json").write_text(json.dumps(facts["configs"]["incoai/Qwen3.6-35B-A3B-DFlash2"]))
+    found = [models.ModelInfo(str(draft), "dflash2", "drafter", True, 1, [], {"method": "DFlash2", "drafts": 15})]
+    names = {k: v for k, v in names.items() if not k.startswith("mtp.")}
+    hub_repo(monkeypatch, qwen, names, 2, 17 << 30)
+    drafted = models.check_remote("o/qwen", gpu_bytes=V100_CUDA, gpu_count=4, drafters=found).details
+    assert drafted["drafter"] == str(draft) and drafted["rows"][1]["tokens"] < plain[2]
+    assert models.check_remote("o/qwen", gpu_bytes=V100_CUDA, gpu_count=4).details["rows"][1]["tokens"] == plain[2]
+    ink = config("inkling-2-mini")
+    own = 700 << 20
+    hub_repo(monkeypatch, ink, {"model.language_model.layers.0.mlp.gate.weight": "model-00001.safetensors"}, 1,
+             23 << 30, {"mtp.safetensors": own})
+    mtp = models.check_remote("o/inkling", gpu_bytes=V100_CUDA, gpu_count=4).details
+    icfg = models.parse_config(ink)
+    folder = tmp_path / "ink"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps(ink))
+    (folder / "mtp.safetensors").touch()
+    family = families.of(icfg)
+    want = models.fit_tokens(icfg, 23 << 30, V100_CUDA, 4, mtp=own + family.own_drafter_growth(icfg, folder),
+                             rings=family.mtp_ring_bytes(folder), mtp_whole=True)
+    assert mtp["drafter"] == "MTP" and family.mtp_ring_bytes(folder) > 0
+    assert [r["tokens"] for r in mtp["rows"][1:]] == [want[n] for n in (2, 3, 4)]
+
+
+def test_the_page_shows_the_rows_that_the_server_gives():
+    """The rows of every GPU column come from the server (models.count_rows, planner.count_plans): the Models page's
+    script has no row rule of its own (no 1024-token threshold, no notes of the states), and an installed
+    recommended build that seventy cannot serve gets rows that say why (models.recommended)."""
+    js = (Path(models.__file__).with_name("webui") / "models.js").read_text()
+    assert "1024" not in js and "leave no room" not in js and "less than one request" not in js
+    broken = models.ModelInfo("/c/models--openbmb--MiniCPM5-15B-A2.5B/snapshots/a", "openbmb/MiniCPM5-15B-A2.5B",
+                              "target", False, 1, ["3 weight files of the index are missing"], {})
+    got = next(e for e in models.recommended([broken], None, V100_CUDA, 2) if e.get("key") == "minicpm5-15b")
+    assert got["installed"] and [(r["state"], r["note"]) for r in got["rows"]] == [
+        ("no", "3 weight files of the index are missing")] * 2
+
+
 def test_remote_rows_say_why_a_count_does_not_fit():
     """remote_counts: a GGUF variant's estimate per GPU count; a missing variant and a failed check say why."""
     info = models.ModelInfo("o/g", "o/g", "gguf", True, 1, [], {
@@ -592,6 +697,30 @@ def test_a_folder_is_checked_before_it_is_added(cache, tmp_path, monkeypatch):
         assert r["state"] == "ok" and 2 in r["models"][0]["details"]["fits"]
         c.post("/api/prefs", json={"model_dirs": [str(shelf)]})
         assert c.post("/api/models/check-folder", json={"path": str(shelf)}).json()["state"] == "added"
+
+
+def test_a_folder_check_shows_the_rows_that_the_installed_tab_shows(cache, tmp_path, monkeypatch):
+    """The check of a folder before Add gives each model that seventy can serve the drafter that the Start page picks
+    (models.default_drafter among the folder's drafters and this machine's: here the folder's DSpark drafter) and
+    the GPU columns of planner.count_plans with it: after Add, POST /api/models/plans gives the same rows."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    store = tmp_path / "store"
+    shelf = tmp_path / "shelf"
+    shelf.mkdir()
+    (shelf / "cpm").symlink_to(skeleton(MINICPM5, store), target_is_directory=True)
+    (shelf / "spark").symlink_to(skeleton(DSPARK, store), target_is_directory=True)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
+        checked = c.post("/api/models/check-folder", json={"path": str(shelf)}).json()["models"][0]["details"]
+        assert checked["default_drafter"] == str(shelf / "spark")
+        c.post("/api/prefs", json={"model_dirs": [str(shelf)]})
+        plans = c.post("/api/models/plans", json={"paths": [str(shelf / "cpm")]}).json()[str(shelf / "cpm")]
+        assert plans["draft_model"] == checked["default_drafter"] and plans["rows"] == checked["rows"]
+        assert [r["state"] for r in checked["rows"]] != [] and checked["rows"][0]["source"] != "catalog"
 
 
 def test_the_models_page_api_gives_the_catalog_and_the_plans(cache, tmp_path, monkeypatch):
@@ -717,7 +846,8 @@ def test_hub_errors_read_as_plain_words():
 def test_a_gguf_check_reads_no_header_until_one_variant_is_chosen(monkeypatch):
     """A check of a GGUF repository with no variant chosen lists the variants from the file names and sizes and
     reads no file header (a caching mirror turns each range read into a full download); with one variant chosen it
-    reads the headers of that variant's shards only."""
+    reads the headers of that variant's shards only. A variant that is not a recommended build has GPU columns
+    "unknown" until Download reads its headers: its file size is not its size on the GPUs."""
     import huggingface_hub
 
     names = {"m-Q4_K_M.gguf": 400, "Q8_0/m-Q8_0-00001-of-00002.gguf": 500, "Q8_0/m-Q8_0-00002-of-00002.gguf": 500,
@@ -756,7 +886,9 @@ def test_a_gguf_check_reads_no_header_until_one_variant_is_chosen(monkeypatch):
     listed = models.check_remote("o/m-GGUF", gpu_bytes=V100_CUDA, gpu_count=4)
     assert read == [] and {v["name"] for v in listed.details["variants"]} == {"Q4_K_M", "Q8_0"}
     q8 = next(v for v in listed.details["variants"] if v["name"] == "Q8_0")
-    assert q8["size"] == 1000 and q8["fits"] and not q8["reasons"] and listed.details["revision"] == "f" * 40
+    assert q8["size"] == 1000 and not q8["reasons"] and listed.details["revision"] == "f" * 40
+    assert [r["state"] for r in q8["rows"]] == ["unknown"] * 4 and "1000" not in q8["rows"][0]["note"]
+    assert "not known before Download reads the headers" in q8["rows"][0]["note"] and "fits" not in q8
     models.check_remote("o/m-GGUF", only="Q8_0")
     assert sorted(read) == ["o/m-GGUF/Q8_0/m-Q8_0-00001-of-00002.gguf", "o/m-GGUF/Q8_0/m-Q8_0-00002-of-00002.gguf"]
 

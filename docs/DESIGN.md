@@ -255,9 +255,14 @@ engine is stopped.
 - Check of a repository: the panel reads `config.json` (or `params.json`), the file list and, for the MTP layer, the
   safetensors index, and no weight file (a caching mirror turns a range read of a large file into a full download).
   It applies the checks of a local folder (`seventy.config`, the kernel head sizes, the split over 1, 2, 3, 4 and 8
-  GPUs) and estimates the GPU counts of the machine whose memory holds the weights with the memory model of the plan.
-  A GGUF repository lists its variants from the file names and sizes (and the Hub's GGUF facts for the
-  architecture); Download reads the header of the chosen variant only. Its base model comes from the model card,
+  GPUs) and gives the GPU columns with the rules of the plan (`models.fit_tokens` on `planner.kv_plan`) and the
+  drafter that Start picks once the repository is on the machine (`models.remote_drafter`: its MTP layer or MTP
+  file, else a drafter of the machine that fits it); a recommended build gives its catalog rows. A GGUF repository
+  lists its variants from the file names and sizes (and the Hub's GGUF facts for the architecture); the GPU columns
+  of a variant that is not a recommended build are "unknown" (its GPU bytes need the headers of its files), and
+  Download reads the header of the chosen variant only. The check of a folder before Add gives the rows of
+  `planner.count_plans` with the folder's default drafter, as the Installed tab shows them after Add. The server
+  gives every row (`models.count_rows`); the page only shows them. Its base model comes from the model card,
   else from its catalog entry (`base`), else from the repository of the same owner and name without the GGUF ending
   (`models.gguf_twin`). A download of a checkpoint that fails the checks starts only on request (**Download
   anyway**). Compatible means that the checkpoint passes the checks; the README lists the tested models.

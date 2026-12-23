@@ -485,10 +485,14 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
 
     @app.post("/api/models/check-folder")
     async def model_check_folder(body: dict):
-        gpus = (await asyncio.to_thread(machine)).gpus
+        """models.check_folder with the GPU columns of each model that seventy can serve: planner.count_plans with
+        its default drafter, the rows that the Installed tab shows once the folder is added."""
+        inv = await asyncio.to_thread(machine)
+        found = await asyncio.to_thread(recent_scan)
+        plans = lambda path, draft: planner.count_plans(path, draft, inv, profiles, probes)
         return await asyncio.to_thread(models.check_folder, str(body.get("path", "")),
-                                       hardware.usable_memory(gpus), len(gpus),
-                                       prefs.load()["model_dirs"] + [str(home / "models")])
+                                       hardware.usable_memory(inv.gpus), len(inv.gpus),
+                                       prefs.load()["model_dirs"] + [str(home / "models")], found, plans)
 
     @app.post("/api/expert_profile")
     async def expert_profile_check(body: dict):
@@ -513,7 +517,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         """models.check_remote of body["repo"]. Its progress is in checking[body["check_id"]] while it runs. A full
         check is kept for CHECK_REUSE seconds; reuse: give the kept check if there is one, unless only names a GGUF
         variant whose header the kept check did not read (a full check reads none). only: if no kept check is given,
-        check only this GGUF variant, with the header of its files (such a check is not kept)."""
+        check only this GGUF variant, with the header of its files (such a check is not kept). The GPU columns count
+        the drafter that the Start page would pick among this machine's drafters (the last scan)."""
         endpoint, hf_token = hub_access(body)
         repo, revision = str(body.get("repo", "")).strip(), body.get("revision") or None
         key = (repo, revision, endpoint, hf_token)
@@ -524,6 +529,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 return kept[1]
         inv = await asyncio.to_thread(machine)
         gpu_bytes = hardware.usable_memory(inv.gpus)
+        drafters = [m for m in await asyncio.to_thread(recent_scan) if m.kind == "drafter" and m.ok]
         cid = str(body.get("check_id") or "")[:64]
 
         def tell(step: str, done: int, total: int) -> None:
@@ -533,7 +539,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         try:
             async with hub_gate:
                 info = await asyncio.to_thread(models.check_remote, repo, revision, endpoint, hf_token, gpu_bytes,
-                                               len(inv.gpus), tell, only)
+                                               len(inv.gpus), tell, only, drafters)
         except json.JSONDecodeError as e:
             raise HTTPException(502, f"the repository cannot be checked: {models.hub_error(e)}")
         except ValueError as e:
