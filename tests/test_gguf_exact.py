@@ -174,12 +174,14 @@ def test_linear_rows_past_one_launch_match_single_rows():
             close(y.float(), x.double().cpu() @ dense[0].T, rtol=2e-3)
 
 
-@pytest.mark.parametrize("n,k", [(96, 320), (64, 64), (2048, 512), (256, 8192), (5120, 512), (6144, 1024)])
+@pytest.mark.parametrize("n,k", [(96, 320), (64, 64), (2048, 512), (256, 8192), (5120, 512), (6144, 1024),
+                                 (12288, 512)])
 def test_q8_0_tiles_match_fp64_in_any_rows(n, k):
     """Dense Q8_0 in tiles (Q8_0T): the FP64 product of the dequantized weight for 64 rows, and each row bit for bit
     the same alone and in 2 to 63 rows (the staged kernel up to 6 rows; from 9 rows the kernel of one warp per 8
-    rows on weights of 160 tiles or more, else the 32-row kernel, two launches above 32 rows; k 8192 does not fit
-    the staged kernel); an FP16 output is the FP32 output rounded."""
+    rows on weights of 160 tiles or more and above 32 rows on any weight, else the 32-row kernel; its half-step
+    variant where that takes fewer waves, e.g. 384 tiles at 25 to 32 rows; k 8192 does not fit the staged kernel);
+    an FP16 output is the FP32 output rounded."""
     from seventy.ops import kernels
 
     w, _, dense = weights("Q8_0", False, 1, n, k, n + k)

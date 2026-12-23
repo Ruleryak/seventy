@@ -2088,12 +2088,53 @@ bool q8t_staged(void *out, int out_ld, const half *x, int k, int n, int cols, co
 }
 
 
+/* tot[t] += the two blocks of a step for RG groups of activation rows, one block at a time: decode block r, then its
+   8 products and the add of its d for each group. Per group the same chains and the same order of adds as q8t_mma
+   (block 0 first), with half of the decoded values live. */
+template <int RG>
+__device__ __forceinline__ void q8t_half_steps(float (&tot)[RG][8], const uint4 (&q)[4], const half *x,
+                                               const int (&xo)[RG], int s, uint32_t e0, uint32_t e1) {
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    uint32_t a[16];
+    const uint32_t wv[8] = {q[2 * r].x, q[2 * r].y, q[2 * r].z, q[2 * r].w,
+                            q[2 * r + 1].x, q[2 * r + 1].y, q[2 * r + 1].z, q[2 * r + 1].w};
+#pragma unroll
+    for (int u = 0; u < 8; ++u) i8x4_h2(wv[u], a[2 * u], a[2 * u + 1]);
+    const float s0 = h2f(e0 >> (16 * r)), s1 = h2f(e1 >> (16 * r));
+#pragma unroll
+    for (int t = 0; t < RG; ++t) {
+      uint32_t b[16];
+      const uint4 *xp = reinterpret_cast<const uint4 *>(x + (xo[t] + 64 * s + 32 * r));
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const uint4 v = __ldg(xp + u);
+        b[4 * u] = v.x;
+        b[4 * u + 1] = v.y;
+        b[4 * u + 2] = v.z;
+        b[4 * u + 3] = v.w;
+      }
+      float c[8];
+      mma_zero(c, a[0], a[1], b[0], b[1]);
+#pragma unroll
+      for (int u = 1; u < 8; ++u) mma_m8n8k4(c, a[2 * u], a[2 * u + 1], b[2 * u], b[2 * u + 1]);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) tot[t][j] = fmaf((j & 2) ? s1 : s0, c[j], tot[t][j]);
+    }
+  }
+}
+
 /* Most activation rows of one Q8_0T launch (gguf_q8t_rows_kernel); gguf_q8t_kernel and the staged kernel take up to
    32. */
 constexpr int kQ8tMaxRows = 64;
 /* Threads of the largest gguf_q8t_rows_kernel block (one warp per 8 activation rows of kQ8tMaxRows): its launch
    bound. A block of more threads than the bound does not launch. */
 constexpr int kQ8tRowsThreads = 32 * ((kQ8tMaxRows + 7) / 8);
+/* Launch bound of the half-step gguf_q8t_rows_kernel: 20 warps, so that the compiler keeps a thread at 96 registers
+   with no spills (21 warps of 96 registers fit in the 64 K registers of an SM, 5 blocks of 4 warps; without the
+   bound it takes 98 registers: 19 warps, 4 blocks; a bound of 21 warps gives 80 registers and spills). Larger than
+   kQ8tRowsThreads, so it also holds the largest block. */
+constexpr int kQ8tHalfThreads = 20 * 32;
 
 /*
  * gguf_q8t_rows_kernel (9 to 64 activation rows on weights of many tiles): one block per tile, one warp per RG groups
@@ -2102,10 +2143,12 @@ constexpr int kQ8tRowsThreads = 32 * ((kQ8tMaxRows + 7) / 8);
  * each next one added to it): the same sums as gguf_q8t_kernel, bit for bit, for each activation row. The warps of a
  * block read the same weight steps (one tile, through L1) and different activation rows; with every warp busy for
  * the whole k range and no block-wide barrier, many more warps stay resident than in gguf_q8t_kernel (178
- * registers at 32 rows, one 8-warp block per SM, each warp 1/splits of k).
+ * registers at 32 rows, one 8-warp block per SM, each warp 1/splits of k). kHalf: each block of a step is decoded
+ * and multiplied in turn (q8t_half_steps: fewer live registers, more warps per SM; the same products, chains and
+ * sums, so the same bits); q8t_rows picks the variant that takes fewer waves. Its launch bound is kQ8tHalfThreads.
  */
-template <int RG>
-__global__ void __launch_bounds__(kQ8tRowsThreads)
+template <int RG, bool kHalf>
+__global__ void __launch_bounds__(kHalf ? kQ8tHalfThreads : kQ8tRowsThreads)
     gguf_q8t_rows_kernel(void *out, int out_ld, const half *x, int k, int n, int cols, const uint8_t *w, int splits,
                          int fp32) {
   const int lane = threadIdx.x & 31, t0 = (threadIdx.x >> 5) * RG;
@@ -2139,24 +2182,28 @@ __global__ void __launch_bounds__(kQ8tRowsThreads)
       uint32_t nd = 0;
       if (!last) load(s + splits < steps ? s + splits : sp + 1, nq, nd);
       const uint32_t e0 = __shfl_sync(0xffffffffu, d, src0), e1 = __shfl_sync(0xffffffffu, d, src1);
-      uint32_t a[2][16];
-      q8t_decode(q, a);
+      if constexpr (kHalf) {
+        q8t_half_steps<RG>(tot, q, x, xo, s, e0, e1);
+      } else {
+        uint32_t a[2][16];
+        q8t_decode(q, a);
 #pragma unroll
-      for (int t = 0; t < RG; ++t) {
-        uint32_t b[2][16];
+        for (int t = 0; t < RG; ++t) {
+          uint32_t b[2][16];
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-          const uint4 *xp = reinterpret_cast<const uint4 *>(x + (xo[t] + 64 * s + 32 * r));
+          for (int r = 0; r < 2; ++r) {
+            const uint4 *xp = reinterpret_cast<const uint4 *>(x + (xo[t] + 64 * s + 32 * r));
 #pragma unroll
-          for (int u = 0; u < 4; ++u) {
-            const uint4 v = __ldg(xp + u);
-            b[r][4 * u] = v.x;
-            b[r][4 * u + 1] = v.y;
-            b[r][4 * u + 2] = v.z;
-            b[r][4 * u + 3] = v.w;
+            for (int u = 0; u < 4; ++u) {
+              const uint4 v = __ldg(xp + u);
+              b[r][4 * u] = v.x;
+              b[r][4 * u + 1] = v.y;
+              b[r][4 * u + 2] = v.z;
+              b[r][4 * u + 3] = v.w;
+            }
           }
+          q8t_mma(tot[t], a, b, e0, e1);
         }
-        q8t_mma(tot[t], a, b, e0, e1);
       }
 #pragma unroll
       for (int v = 0; v < 4; ++v) q[v] = nq[v];
@@ -2173,15 +2220,41 @@ __global__ void __launch_bounds__(kQ8tRowsThreads)
     for (int j = 0; j < 8; ++j) q8t_put(out, out_ld, fp32, tiles, cols, tile, lane, j, t0 + t, run[t][j]);
 }
 
-/* Fewest weight tiles for gguf_q8t_rows_kernel (one block per tile): below, too few blocks fill the GPU. */
+/* Fewest weight tiles for gguf_q8t_rows_kernel at 9 to 32 rows (one block per tile): below, gguf_q8t_kernel is
+   faster (measured on V100 for 32 and 64 tiles at k 512 to 4096). Above 32 rows the rows kernel is faster at any
+   tile count (one launch in place of two). */
 constexpr int kQ8tRowsTiles = 160;
 
-/* gguf_q8t_rows_kernel for 9 to 64 rows when the weight has at least kQ8tRowsTiles tiles; false otherwise. */
+/* Devices that q8t_rows keeps an occupancy table for. */
+constexpr int kQ8tRowsDevices = 64;
+
+/* gguf_q8t_rows_kernel for 9 to 64 rows when the weight has at least kQ8tRowsTiles tiles or there are more than 32
+   rows; false otherwise. The half-step variant when it takes fewer waves of resident blocks than the full-step one
+   (fewer registers per warp: more blocks per SM); the full-step one otherwise (faster per step). */
 bool q8t_rows(void *out, int out_ld, const half *x, int k, int n, int cols, const uint8_t *w, int splits, int fp32,
               cudaStream_t stream) {
-  if (cols <= 8 || cols > kQ8tMaxRows || n / 32 < kQ8tRowsTiles) return false;
-  const int groups = (cols + 7) / 8;
-  gguf_q8t_rows_kernel<1><<<n / 32, 32 * groups, 0, stream>>>(out, out_ld, x, k, n, cols, w, splits, fp32);
+  if (cols <= 8 || cols > kQ8tMaxRows || (n / 32 < kQ8tRowsTiles && cols <= 32)) return false;
+  constexpr int kGroups = kQ8tMaxRows / 8;
+  static int sms[kQ8tRowsDevices] = {0};
+  static int resident[kQ8tRowsDevices][2][kGroups + 1] = {{{0}}};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kQ8tRowsDevices) return false;
+  const int groups = (cols + 7) / 8, tiles = n / 32;
+  if (!sms[dev]) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+  if (!resident[dev][0][groups]) {
+    int full = 0, half_steps = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&full, gguf_q8t_rows_kernel<1, false>, 32 * groups, 0);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&half_steps, gguf_q8t_rows_kernel<1, true>, 32 * groups, 0);
+    resident[dev][1][groups] = half_steps > 0 ? half_steps : 1;
+    resident[dev][0][groups] = full > 0 ? full : 1;
+  }
+  const int sm = sms[dev] > 0 ? sms[dev] : 1;
+  const int full_waves = (tiles + sm * resident[dev][0][groups] - 1) / (sm * resident[dev][0][groups]);
+  const int half_waves = (tiles + sm * resident[dev][1][groups] - 1) / (sm * resident[dev][1][groups]);
+  if (half_waves < full_waves)
+    gguf_q8t_rows_kernel<1, true><<<tiles, 32 * groups, 0, stream>>>(out, out_ld, x, k, n, cols, w, splits, fp32);
+  else
+    gguf_q8t_rows_kernel<1, false><<<tiles, 32 * groups, 0, stream>>>(out, out_ld, x, k, n, cols, w, splits, fp32);
   return true;
 }
 
