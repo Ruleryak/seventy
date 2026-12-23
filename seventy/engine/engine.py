@@ -658,6 +658,10 @@ class Engine:
         outputs: dict[str, RequestOutput] = {}
         if plan.copies:
             self.runner.copy(plan.copies)
+        if plan.replay:
+            self.runner.run_decode(plan.replay)
+            for w in plan.replay:
+                w.request.computed = w.start + w.count
         if plan.decode:
             if self.drafter is not None:
                 self._spec_decode(plan.decode, outputs)

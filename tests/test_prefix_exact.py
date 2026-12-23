@@ -60,6 +60,9 @@ class HistoryCache:
 def step(s: Scheduler, cache: HistoryCache):
     plan = s.schedule()
     cache.apply(plan.copies)
+    for w in getattr(plan, "replay", []):
+        cache.compute(w.request, w.start, w.count, False)
+        w.request.computed = w.start + w.count
     for works, prefill in ((plan.decode, False), (plan.prefill, True)):
         for w in works:
             r = w.request
@@ -177,3 +180,21 @@ def test_a_request_with_prompt_logprobs_leaves_no_entry_for_others():
     y = Request("y", list(prompt), SamplingParams(max_tokens=12))
     run(s, cache, [y])
     assert cache.rows["y"] == alone(prompt, budget=1024)
+
+
+@pytest.mark.parametrize("host", [False, True], ids=["no-host-tier", "host-tier"])
+def test_a_preempted_request_gets_the_rows_of_a_request_alone(host):
+    """A request that is preempted (newer than the one that needs its KV blocks) goes on from rows that it computes
+    as it did before: its own host-tier entry, or its prompt again on the grid and its output positions as decode
+    rows (replay); never its output positions as prefill rows."""
+    first, second = DOC + text(8, 40), text(9, 1700) + text(10, 40)
+    s = Scheduler(num_blocks=226, block_size=BS, num_slots=16, max_model_len=16384, prefill_budget=BUDGET,
+                  cache_entries=4, single_prefill=True, exact_reuse=True, host_blocks=400 if host else 0,
+                  host_slots=4 if host else 0)
+    cache = HistoryCache()
+    x = Request("x", list(first), SamplingParams(max_tokens=60))
+    y = Request("y", list(second), SamplingParams(max_tokens=60))
+    run(s, cache, [x, y])
+    assert y.preemptions >= 1
+    assert cache.rows["y"] == alone(second, tokens=60)
+    assert cache.rows["x"] == alone(first, tokens=60)

@@ -237,6 +237,8 @@ class CacheEntry:
     host_blocks: list[int] = field(default_factory=list)
     host_slot: int | None = None
     branch: bool = False
+    owner: str | None = None
+    """The id of the preempted request whose computed tokens this entry keeps (Scheduler._keep_as_entry)."""
 
     @property
     def on_host(self) -> bool:
@@ -292,7 +294,7 @@ class HostTier:
         self.spills.append(("spill", list(e.blocks), got))
         self.spills.append(("spill_slot", e.slot, slot))
         self.entries.append(CacheEntry(e.tokens, [], None, e.used, e.snapshot, e.superseded, e.diverged, got, slot,
-                                       e.branch))
+                                       e.branch, e.owner))
         self.stored += 1
         return True
 
@@ -321,6 +323,9 @@ class PrefixCache:
         self.entries: list[CacheEntry] = []
         self.clock = itertools.count()
         self.pinned: CacheEntry | None = None
+        self.fresh: set[int] = set()
+        """ids of the snapshots made in the current schedule pass: their slot copies come later in the plan than the
+        spill copies, so evict() keeps them until the next pass."""
         self.hits = 0
         self.hit_tokens = 0
 
@@ -365,7 +370,7 @@ class PrefixCache:
         return best - 1 if need <= best < end else None
 
     def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
-            branch: bool = False) -> None:
+            branch: bool = False, owner: str | None = None) -> None:
         if not self.max_entries:
             self.blocks.give(blocks)
             self.slots.give(slot)
@@ -389,14 +394,14 @@ class PrefixCache:
                     e.superseded = True
         while len(self.entries) >= self.max_entries:
             self.evict()
-        self.entries.append(CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch))
+        self.entries.append(CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch, owner=owner))
 
     def evict(self) -> bool:
         """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
         not spare moves to the host tier if there is one."""
         if not self.entries:
             return False
-        candidates = [x for x in self.entries if x is not self.pinned]
+        candidates = [x for x in self.entries if x is not self.pinned and id(x) not in self.fresh]
         if not candidates:
             return False
         e = min(candidates, key=lambda x: (not x.spare, x.used))
@@ -431,11 +436,13 @@ class Work:
 class Plan:
     decode: list[Work] = field(default_factory=list)
     prefill: list[Work] = field(default_factory=list)
+    replay: list[Work] = field(default_factory=list)
+    """exact_reuse: rows of preempted requests' output positions, computed again as decode rows (no new token)."""
     finished: list[Request] = field(default_factory=list)
     copies: list[tuple[str, int, int]] = field(default_factory=list)
 
     def empty(self) -> bool:
-        return not self.decode and not self.prefill
+        return not self.decode and not self.prefill and not self.replay
 
 
 class Scheduler:
@@ -570,7 +577,7 @@ class Scheduler:
             return False
         keep = -(-r.computed // self.block_size)
         self.blocks.give(r.blocks[keep:])
-        self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot)
+        self.cache.add(r.key_tokens[: r.computed], r.blocks[:keep], r.slot, owner=r.id)
         r.blocks, r.slot = [], None
         return True
 
@@ -587,12 +594,24 @@ class Scheduler:
 
     def schedule(self) -> Plan:
         plan = Plan()
-        decoders = [r for r in self.running if r.computed == r.length - 1]
+        self.cache.fresh.clear()
+        decoders = [r for r in self.running if r.computed == r.length - 1 or self._replays(r)]
         for r in sorted(decoders, key=lambda x: x.arrival):
             if r.status is not Status.RUNNING:
                 continue
             if self._snapshot_point(r) == r.computed:
                 self._take_snapshot(plan, r)
+            if self._replays(r):
+                while not self._grow(r, r.computed + 1):
+                    victim = max((x for x in self.running if x is not r), key=lambda x: x.arrival, default=None)
+                    if victim is None or victim.arrival < r.arrival:
+                        victim = r
+                    self._preempt(victim)
+                    if victim is r:
+                        break
+                if r.status is Status.RUNNING:
+                    plan.replay.append(Work(r, r.computed, 1, "none"))
+                continue
             if r.draft and r.computed + 1 + len(r.draft) > self.max_model_len:
                 r.draft, r.draft_q, r.draft_cand = [], None, None
             count = 1 + len(r.draft)
@@ -657,9 +676,21 @@ class Scheduler:
 
     def exact_entry(self, e: CacheEntry, r: Request) -> bool:
         """With exact_reuse: whether entry e holds the rows that r computes itself from token 0 (a snapshot at a
-        grid point, or the prompt snapshot of a prompt as long as r's)."""
+        grid point, the prompt snapshot of a prompt as long as r's, or r's own rows kept when it was preempted)."""
         n = len(e.tokens)
-        return e.snapshot and (n % self.prefill_budget == 0 or (not e.branch and n == len(r.prompt) - 1))
+        return e.owner == r.id or (e.snapshot and (n % self.prefill_budget == 0
+                                                  or (not e.branch and n == len(r.prompt) - 1)))
+
+    def _prompt_end(self, r: Request) -> int:
+        """With exact_reuse: where r's prefill steps end: one token before the end of the prompt when the prompt has
+        a prompt snapshot (the last prompt token is then a decode row), else the end of the prompt."""
+        snap = self.cache.max_entries and r.cacheable and len(r.prompt) >= SNAPSHOT_MIN
+        return len(r.prompt) - 1 if snap else len(r.prompt)
+
+    def _replays(self, r: Request) -> bool:
+        """With exact_reuse: whether r (preempted and resumed) computes an output position again as a decode row
+        (its prefill ended at _prompt_end; output positions were decode rows when r computed them first)."""
+        return self.exact_reuse and self._prompt_end(r) <= r.computed < r.length - 1
 
     def _on_grid(self, r: Request, point: int | None) -> int | None:
         """point rounded down to a multiple of prefill_budget, when that is past r's computed tokens and at least
@@ -707,6 +738,9 @@ class Scheduler:
         self.blocks.share(r.blocks[:keep])
         plan.copies.append(("slot", r.slot, slot))
         self.cache.add(key, list(r.blocks[:keep]), slot, snapshot=True, branch=branch)
+        made = self.cache.find(key)
+        if made is not None:
+            self.cache.fresh.add(id(made))
 
     def _plan_prefill(self, plan: Plan, r: Request, budget: int) -> int:
         point = self._snapshot_point(r)
@@ -716,6 +750,8 @@ class Scheduler:
         remaining = r.length - r.computed
         if point is not None and r.computed < point:
             remaining = point - r.computed
+        if self.exact_reuse:
+            remaining = min(remaining, self._prompt_end(r) - r.computed)
         count = min(remaining, budget)
         if r.params.prompt_logprobs is not None:
             count = min(count, PROMPT_LOGPROBS_CHUNK - sum(w.count for w in plan.prefill if w.logits == "all"))

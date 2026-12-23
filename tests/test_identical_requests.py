@@ -263,3 +263,93 @@ def test_graph_steps_and_host_steps_give_the_same_tokens(model):
         for i, (a, b) in enumerate(zip(graph[key], host[key])):
             first = next((j for j, (x, y) in enumerate(zip(a, b)) if x != y), None)
             assert a == b, f"{key} request {i + 1}: host steps differ from graph steps from token {first} on"
+
+
+def preempt_start(path: str, gpus: int, pressure: bool, queue) -> None:
+    """One engine start in the row-invariant mode (prefix cache on, no host tier): request B (another question on
+    the document) alone, or (pressure) after request A, with so few free KV blocks that B (the newer one) is
+    preempted while both decode and goes on after A ends. Puts {"b": reply, "preemptions": n} or ("skip", reason)."""
+    from seventy.engine.engine import Engine, EngineConfig
+    from seventy.engine.sampling import SamplingParams
+    from seventy.ops import kernels
+
+    kernels.ROW_INVARIANT = os.environ.get("SEVENTY_TEST_IDENTICAL_DEFAULT_MODE") != "1"
+    try:
+        chat, first, other = prompts(path)
+        try:
+            eng = Engine(EngineConfig(model=str(path), max_num_seqs=2, max_model_len=8192, tensor_parallel=gpus,
+                                      prefill_budget=PREFILL_BUDGET, vision=False))
+        except ValueError as e:
+            if "does not cover" in str(e) or "fit" in str(e) or "memory" in str(e):
+                queue.put(("skip", str(e)))
+                return
+            raise
+        try:
+            a_ids, _ = chat.prompt(first, None, {}, False)
+            b_ids, _ = chat.prompt(other, None, {}, False)
+            s, bs = eng.scheduler, eng.scheduler.block_size
+            params = dict(max_tokens=PATH_TOKENS, ignore_eos=True, **PARAMS)
+            if pressure:
+                keep = -(-(len(a_ids) + PATH_TOKENS) // bs) + -(-len(b_ids) // bs) + 2
+                held = s.blocks.take(len(s.blocks.free) - keep)
+                a = eng.add_request(list(a_ids), SamplingParams(**params))
+                while not eng.requests[a].output:
+                    eng.step()
+            b = eng.add_request(list(b_ids), SamplingParams(**params))
+            out = []
+            while eng.has_work():
+                for o in eng.step():
+                    if o.id == b:
+                        out += o.new_tokens
+            if pressure:
+                s.blocks.give(held)
+            queue.put({"b": out, "preemptions": s.preempted})
+        finally:
+            eng.close()
+    except Exception as e:
+        queue.put(("error", f"{type(e).__name__}: {e}"))
+
+
+def _group_preempt_start(path, gpus, pressure, queue):
+    os.setpgrp()
+    preempt_start(path, gpus, pressure, queue)
+
+
+@pytest.mark.parametrize("model", sorted(MODELS))
+def test_a_preempted_request_gives_the_reply_of_a_request_alone(model):
+    """A seeded request that is preempted under a full KV cache and goes on later gives the reply that it gives
+    alone in an empty engine."""
+    path = os.environ.get(MODELS[model])
+    if not path:
+        pytest.skip(f"set {MODELS[model]} to the {model} checkpoint")
+    gpus = int(os.environ.get("SEVENTY_TEST_IDENTICAL_GPUS", "1"))
+    if torch.cuda.device_count() < gpus:
+        pytest.skip(f"needs {gpus} GPUs")
+    import torch.multiprocessing as mp
+
+    results = []
+    for pressure in (True, False):
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        proc = ctx.Process(target=_group_preempt_start, args=(path, gpus, pressure, queue))
+        proc.start()
+        try:
+            result = queue.get(timeout=3600.0)
+        except Empty:
+            result = ("error", "no result within 3600 s")
+        proc.join(60)
+        if proc.is_alive():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.join(10)
+        if isinstance(result, tuple):
+            if result[0] == "skip":
+                pytest.skip(result[1])
+            pytest.fail(result[1])
+        results.append(result)
+    loaded, alone = results
+    assert loaded["preemptions"] >= 1, "the full KV cache did not preempt the newer request"
+    first = next((j for j, (x, y) in enumerate(zip(loaded["b"], alone["b"])) if x != y), None)
+    assert loaded["b"] == alone["b"], f"the preempted request differs from token {first} on"
