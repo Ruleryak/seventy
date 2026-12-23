@@ -390,6 +390,81 @@ def test_iq_decode_kernel_keeps_the_bits_of_the_general_kernel(k):
             assert torch.equal(h, want16), (kind, wk)
 
 
+def _swiglu_alone(kernels, x, w, u, kind, k, ids, top):
+    """Each pair's fused gate, up and SwiGLU on the general kernel without a plan (seventy_gguf_gemv_swiglu with one
+    activation row: the block shape of the planned kernel), FP16 [pairs, n]."""
+    from seventy.ops._lib import check, lib
+
+    n = w.shape[1]
+    out = torch.full((ids.numel(), n), float("nan"), dtype=torch.float16, device="cuda")
+    stream = torch.cuda.current_stream().cuda_stream
+    for p, e in enumerate(ids.reshape(-1).tolist()):
+        row = x[p // top : p // top + 1].contiguous()
+        check("gguf_gemv_swiglu", lib().seventy_gguf_gemv_swiglu(
+            out[p].data_ptr(), n, row.data_ptr(), 1, k, n, 1, kernels.GGUF_TYPE_IDS[kind], None, w[e].data_ptr(),
+            None, u[e].data_ptr(), 0, None, None, None, None, None, 1, 0, stream))
+    return out
+
+
+@pytest.mark.parametrize("k", [512, 1024, 2048, 2560, 2304])
+def test_iq_swiglu_keeps_the_bits_of_the_general_kernel(k):
+    """Planned fused gate, up and SwiGLU of the i-quant types (gguf_gemv_swiglu on gguf_iq_kernel: 1 to 4 steps on one
+    warp, more on two warps when 2 divides the steps; k 2304 with 9 steps stays on the general kernel) on GGUF rows and
+    on 8-row tiles, directly and from pointer tables: each pair bit for bit what the general kernel gives the gate and
+    up rows of its expert for that activation row alone, for slots of 1 to 8 pairs."""
+    from seventy.ops import kernels
+
+    for kind in IQ:
+        experts, n, top, tokens = 5, 64, 3, 13
+        w, _, _ = weights(kind, False, experts, n, k, k + 3 * len(kind))
+        u, _, _ = weights(kind, False, experts, n, k, k + 5 * len(kind))
+        tk = kernels.GGUF_IQ_TILED[kind]
+        tw, tu = kernels.gguf_tile_k(w, kind), kernels.gguf_tile_k(u, kind)
+        g = torch.Generator().manual_seed(k + 1)
+        x = (torch.randn(tokens, k, generator=g) * 0.1).half().cuda()
+        ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int()
+        ids[:4] = torch.tensor([0, 1, 2], dtype=torch.int32)
+        plan = kernels.moe_plan(ids.reshape(-1).cuda(), 0, experts, 8)
+        want = _swiglu_alone(kernels, x, w, u, kind, k, ids, top)
+        assert torch.equal(_swiglu_alone(kernels, x, tw, tu, tk, k, ids, top), want), kind
+        for gw, uw, wk in ((w, u, kind), (tw, tu, tk)):
+            h = torch.full((tokens * top, n), float("nan"), dtype=torch.float16, device="cuda")
+            kernels.gguf_gemv_swiglu(x, gw, uw, wk, k, h, plan, row_div=top)
+            assert torch.equal(h, want), (kind, wk)
+            gp = torch.tensor([gw[e].data_ptr() for e in range(experts)], dtype=torch.int64, device="cuda")
+            up = torch.tensor([uw[e].data_ptr() for e in range(experts)], dtype=torch.int64, device="cuda")
+            hp = torch.full_like(h, float("nan"))
+            kernels.gguf_gemv_swiglu(x, gw, uw, wk, k, hp, plan, row_div=top, gate_ptrs=gp, up_ptrs=up)
+            assert torch.equal(hp, want), (kind, wk)
+
+
+def test_iq_decode_blocks_that_take_several_slots():
+    """A plan with more live slots than the grid has block rows (4096 rows: 32 or 64 block rows; 96 experts of about
+    7 pairs: each block of gguf_iq_kernel takes several slots, and loads the next slot during the last step of the
+    current one): every pair bit for bit the general kernel's product for its activation row alone, with pair weights
+    (FP32), and FP16 rows for the fused SwiGLU."""
+    from seventy.ops import kernels
+
+    for kind in IQ:
+        experts, n, k, top, tokens = 96, 4096, 512, 4, 160
+        w, _, _ = weights(kind, False, experts, n, k, 31 + len(kind))
+        tw, tk = kernels.gguf_tile_k(w, kind), kernels.GGUF_IQ_TILED[kind]
+        g = torch.Generator().manual_seed(len(kind))
+        x = (torch.randn(tokens, k, generator=g) * 0.3).half().cuda()
+        ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int()
+        pw = torch.rand(tokens * top, generator=g).cuda()
+        plan = kernels.moe_plan(ids.reshape(-1).cuda(), 0, experts, 8)
+        assert int(plan[4].item()) > 64
+        want = _pairs_alone(kernels, x, w, kind, k, ids, top, pw)
+        y = torch.full((tokens * top, n), float("nan"), dtype=torch.float32, device="cuda")
+        kernels.gguf_gemv(x, tw, tk, k, y, plan, row_div=top, pair_weight=pw)
+        assert torch.equal(y, want), kind
+        u = kernels.gguf_tile_k(weights(kind, False, experts, n, k, 37 + len(kind))[0], kind)
+        h = torch.full((tokens * top, n), float("nan"), dtype=torch.float16, device="cuda")
+        kernels.gguf_gemv_swiglu(x, tw, u, tk, k, h, plan, row_div=top)
+        assert torch.equal(h, _swiglu_alone(kernels, x, tw, u, tk, k, ids, top)), kind
+
+
 @pytest.mark.parametrize("k", [512, 2048])
 def test_iq_tiles_read_bit_for_bit_as_the_rows(k):
     """The 8-row i-quant tiles (GGUF_IQ_TILED) give the GGUF rows' bits on the general kernel without a plan (1 to

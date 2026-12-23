@@ -1861,20 +1861,29 @@ __host__ __device__ __forceinline__ int iq_pitch(int ch) { return 36 * ch + ((2 
 
 /*
  * gguf_iq_kernel: gguf_gemv_body<F, 1, 1, false, false, W, false, G> with a plan (slots of up to 8 pairs), the same
- * products and sums bit for bit, for the i-quant decode steps. The activation rows of the slot wait in shared memory
- * (all steps at once when ch = steps; else chunks of ch = W steps, double buffered, the next one loading while the
- * current one computes), and each warp loads its next weight step while it computes the current one: the products
- * read no global memory, so the loads of the next step are in flight during them (they stay in their own branch, so
- * the compiler does not move them to their use). Held to 128 registers (16 warps per SM).
+ * products and sums bit for bit, for the i-quant decode steps; with kDual the fused gate, up and SwiGLU of
+ * gguf_gemv_body<F, 1, 2, .., W, .., kDual> (rows of wbase / wptrs and wbase2 / wptrs2). The activation rows of the slot
+ * wait in shared memory (kWhole: all steps at once; else chunks of W steps, double buffered, the next one loading
+ * while the current one computes), and each warp loads its next weight step while it computes the current one: the
+ * products read no global memory, so the loads of the next step are in flight during them (they stay in their own
+ * branch, so the compiler does not move them to their use). The first weight step and the x row of each staged row
+ * (lane c of each warp) load before the staging. kPipe (kWhole only): a block that takes several slots (slot +
+ * gridDim.y) loads the next slot's entries at the start of the current one, and its first weight step and x rows
+ * during the last step. MINB blocks per SM bound the registers (__launch_bounds__).
  */
-template <class F, int W, int G>
-__global__ void __launch_bounds__(W * G * 32, 512 / (W * G * 32)) gguf_iq_kernel(
+template <class F, int W, int G, int MINB, bool kWhole, bool kPipe, bool kDual>
+__global__ void __launch_bounds__(W * G * 32, MINB) gguf_iq_kernel(
     void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
-    const uint8_t *wbase, int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
-    const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots, const float *pair_weight,
-    int compact, int ch) {
-  constexpr int S = F::kSubs, kQ = 8 / S, kThreads = W * G * 32, kPer = (8 * W * 32 + kThreads - 1) / kThreads;
-  __shared__ float part[G][W > 1 ? W - 1 : 1][8][8];
+    const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
+    const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
+    const int32_t *num_slots, const float *pair_weight, int compact, int ch) {
+  constexpr int S = F::kSubs, kQ = 8 / S, kThreads = W * G * 32, D = kDual ? 2 : 1;
+  constexpr int kPer = kWhole ? 1 : (8 * W * 32 + kThreads - 1) / kThreads;
+  static_assert(!kPipe || kWhole, "kPipe needs kWhole");
+  struct Raws {
+    typename F::Raw v[D];
+  };
+  __shared__ float part[G][W > 1 ? W - 1 : 1][8][8 * D];
   __shared__ __align__(16) uint32_t grid_s[F::kGrid > 0 ? F::kGrid : 1];
   extern __shared__ uint4 iq_xs[];
   const int live = *num_slots;
@@ -1885,52 +1894,89 @@ __global__ void __launch_bounds__(W * G * 32, 512 / (W * G * 32)) gguf_iq_kernel
   const int src0 = (ra & 3) + 4 * p + 16 * (ra >> 2), src1 = ((ra + 2) & 3) + 4 * p + 16 * ((ra + 2) >> 2);
   if constexpr (F::kGrid > 0) stage_grid<kThreads, (F::kGrid > 0 ? F::kGrid : 4)>(grid_s, F::grid_src(), tid);
   const typename F::Lane L = F::lane(p);
-  const bool chunked = ch == W;
   const int steps = k / 256, nsw = steps / W, pitch = iq_pitch(ch), buf = 8 * pitch, cw = ch * 32;
   const int row0 = (blockIdx.x * G + gi) * 8;
   const uint4 *xg = reinterpret_cast<const uint4 *>(x);
-  for (int slot = blockIdx.y; slot < live; slot += gridDim.y) {
-    const int e = slot_expert[slot], start = slot_start[slot], m = min(slot_count[slot], 8);
-    const uint8_t *w = wptrs != nullptr ? wptrs[e] : wbase + static_cast<int64_t>(e) * w_stride;
-    const uint8_t *row = format_row<F>(w, min(row0 + i, n - 1), k);
+  auto expert_rows = [&](int e, const uint8_t *(&rows)[D]) {
+    const int r = min(row0 + i, n - 1);
+    rows[0] = format_row<F>(wptrs != nullptr ? wptrs[e] : wbase + static_cast<int64_t>(e) * w_stride, r, k);
+    if constexpr (kDual)
+      rows[1] = format_row<F>(wptrs2 != nullptr ? wptrs2[e] : wbase2 + static_cast<int64_t>(e) * w_stride, r, k);
+  };
+  auto load = [&](const uint8_t *const (&rows)[D], int b, Raws &raw) {
+#pragma unroll
+    for (int d = 0; d < D; ++d) raw.v[d] = format_load<F>(rows[d], b, L, k);
+  };
+  auto x_row = [&](int first, int cnt) {
+    return lane < cnt ? ((compact & 1) ? first + lane : order[first + lane] / row_div) : 0;
+  };
+  int slot = blockIdx.y;
+  int start = slot_start[slot], m = min(slot_count[slot], 8);
+  const uint8_t *row[D];
+  expert_rows(slot_expert[slot], row);
+  int xl = x_row(start, m);
+  Raws raw0, raw1;
+  load(row, warp, raw0);
+  for (;;) {
+    const int nslot = slot + gridDim.y;
+    const bool next_slot = kPipe && nslot < live;
+    int ne = 0, nstart = 0, nm = 0, nxl = 0;
+    const uint8_t *nrow[D];
+#pragma unroll
+    for (int d = 0; d < D; ++d) nrow[d] = row[d];
+    if (next_slot) {
+      ne = slot_expert[nslot];
+      nstart = slot_start[nslot];
+      nm = min(slot_count[nslot], 8);
+    }
     const int units = m * cw;
-    for (int q = tid; q < units; q += kThreads) {
-      const int cr = q / cw, j = q % cw;
-      const int xrow = (compact & 1) ? start + cr : order[start + cr] / row_div;
-      iq_xs[cr * pitch + (j >> 5) * 36 + ((j & 31) >> 3) * 9 + (j & 7)] =
-          __ldg(xg + static_cast<int64_t>(xrow) * (k / 8) + j);
+    for (int q0 = tid - lane; q0 < units; q0 += kThreads) {
+      const int q = q0 + lane;
+      const int xrow = __shfl_sync(0xffffffffu, xl, min(q / cw, 7));
+      if (q < units) {
+        const int cr = q / cw, j = q % cw;
+        iq_xs[cr * pitch + (j >> 5) * 36 + ((j & 31) >> 3) * 9 + (j & 7)] =
+            __ldg(xg + static_cast<int64_t>(xrow) * (k / 8) + j);
+      }
     }
-    int64_t xoff[kPer];
-    int soff[kPer];
+    int xoff[kPer];
     bool xok[kPer];
+    if constexpr (!kWhole) {
 #pragma unroll
-    for (int l = 0; l < kPer; ++l) {
-      const int q = tid + l * kThreads;
-      xok[l] = chunked && q < units;
-      const int cr = q / cw, j = q % cw;
-      const int xrow = xok[l] ? ((compact & 1) ? start + cr : order[start + cr] / row_div) : 0;
-      xoff[l] = static_cast<int64_t>(xrow) * (k / 8) + j;
-      soff[l] = cr * pitch + (j >> 5) * 36 + ((j & 31) >> 3) * 9 + (j & 7);
+      for (int l = 0; l < kPer; ++l) {
+        const int q = tid + l * kThreads;
+        xok[l] = q < units;
+        const int xrow = __shfl_sync(0xffffffffu, xl, min(q / cw, 7));
+        xoff[l] = (xok[l] ? xrow : 0) * (k / 8) + q % cw;
+      }
     }
-    typename F::Raw raw0 = format_load<F>(row, warp, L, k), raw1;
     __syncthreads();
-    float tot[8];
+    float tot[D][8];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) tot[j] = 0.0f;
+    for (int d = 0; d < D; ++d)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) tot[d][j] = 0.0f;
     const int xrow_s = (i % m) * pitch + p * 9;
     uint4 xr[kPer];
-    auto step = [&](const typename F::Raw &raw, typename F::Raw &next, int js) {
-      const int b = js * W + warp, c = chunked ? js : 0;
-      const bool more = js + 1 < nsw, xnext = more && chunked;
+    auto step = [&](const Raws &raw, Raws &next, int js) {
+      const int b = js * W + warp, c = kWhole ? 0 : js;
+      const bool more = js + 1 < nsw;
       if (more) {
+        if constexpr (!kWhole) {
 #pragma unroll
-        for (int l = 0; l < kPer; ++l)
-          if (xok[l]) xr[l] = __ldg(xg + xoff[l] + static_cast<int64_t>(c + 1) * cw);
-        next = format_load<F>(row, b + W, L, k);
+          for (int l = 0; l < kPer; ++l)
+            if (xok[l]) xr[l] = __ldg(xg + xoff[l] + (c + 1) * cw);
+        }
+        load(row, b + W, next);
+      } else if (next_slot) {
+        expert_rows(ne, nrow);
+        nxl = x_row(nstart, nm);
+        load(nrow, warp, next);
       }
-      float s[2][S], mn[2][S];
-      F::scales(raw, L, s, mn);
-      const uint4 *xb = iq_xs + (c & 1) * buf + xrow_s + (chunked ? warp : b) * 36;
+      float s[D][2][S], mn[D][2][S];
+#pragma unroll
+      for (int d = 0; d < D; ++d) F::scales(raw.v[d], L, s[d], mn[d]);
+      const uint4 *xb = iq_xs + (c & 1) * buf + xrow_s + (kWhole ? b : warp) * 36;
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         uint32_t bx[16];
@@ -1942,27 +1988,35 @@ __global__ void __launch_bounds__(W * G * 32, 512 / (W * G * 32)) gguf_iq_kernel
           bx[4 * v + 2] = q.z;
           bx[4 * v + 3] = q.w;
         }
-        float s0[S], s1[S];
 #pragma unroll
-        for (int h = 0; h < S; ++h) {
-          s0[h] = __shfl_sync(0xffffffffu, s[r][h], src0);
-          s1[h] = __shfl_sync(0xffffffffu, s[r][h], src1);
-        }
-        uint32_t a[16];
-        F::decode(raw, L, r, a, grid_s);
+        for (int d = 0; d < D; ++d) {
+          float s0[S], s1[S];
 #pragma unroll
-        for (int h = 0; h < S; ++h) {
-          float c8[8];
-          mma_run<kQ>(c8, a + 2 * kQ * h, bx + 2 * kQ * h);
+          for (int h = 0; h < S; ++h) {
+            s0[h] = __shfl_sync(0xffffffffu, s[d][r][h], src0);
+            s1[h] = __shfl_sync(0xffffffffu, s[d][r][h], src1);
+          }
+          uint32_t a[16];
+          F::decode(raw.v[d], L, r, a, grid_s);
 #pragma unroll
-          for (int j = 0; j < 8; ++j) tot[j] = fmaf((j & 2) ? s1[h] : s0[h], c8[j], tot[j]);
+          for (int h = 0; h < S; ++h) {
+            float c8[8];
+            mma_run<kQ>(c8, a + 2 * kQ * h, bx + 2 * kQ * h);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) tot[d][j] = fmaf((j & 2) ? s1[h] : s0[h], c8[j], tot[d][j]);
+          }
         }
       }
-      if (xnext) {
+      if constexpr (!kWhole) {
+        if (more) {
 #pragma unroll
-        for (int l = 0; l < kPer; ++l)
-          if (xok[l]) iq_xs[((c + 1) & 1) * buf + soff[l]] = xr[l];
-        __syncthreads();
+          for (int l = 0; l < kPer; ++l) {
+            const int q = tid + l * kThreads, cr = q / cw, j = q % cw;
+            if (xok[l])
+              iq_xs[((c + 1) & 1) * buf + cr * pitch + (j >> 5) * 36 + ((j & 31) >> 3) * 9 + (j & 7)] = xr[l];
+          }
+          __syncthreads();
+        }
       }
     };
     for (int js = 0; js < nsw; js += 2) {
@@ -1970,35 +2024,65 @@ __global__ void __launch_bounds__(W * G * 32, 512 / (W * G * 32)) gguf_iq_kernel
       if (js + 1 < nsw) step(raw1, raw0, js + 1);
     }
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      tot[j] += __shfl_xor_sync(0xffffffffu, tot[j], 4);
-      tot[j] += __shfl_xor_sync(0xffffffffu, tot[j], 8);
-    }
+    for (int d = 0; d < D; ++d)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        tot[d][j] += __shfl_xor_sync(0xffffffffu, tot[d][j], 4);
+        tot[d][j] += __shfl_xor_sync(0xffffffffu, tot[d][j], 8);
+      }
     if (W > 1 && warp > 0 && p == 0) {
 #pragma unroll
-      for (int j = 0; j < 8; ++j) part[gi][warp - 1][i][j] = tot[j];
+      for (int d = 0; d < D; ++d)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) part[gi][warp - 1][i][8 * d + j] = tot[d][j];
     }
     if (W > 1) __syncthreads();
     if (warp == 0 && p == 0) {
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        float v = tot[j];
+        float v[D];
 #pragma unroll
-        for (int q = 0; q < W - 1; ++q) v += part[gi][q][i][j];
+        for (int d = 0; d < D; ++d) {
+          v[d] = tot[d][j];
+#pragma unroll
+          for (int q = 0; q < W - 1; ++q) v[d] += part[gi][q][i][8 * d + j];
+        }
         const int wr = row0 + ra + 2 * ((j >> 1) & 1);
         const int c = (j & 1) + 2 * ((i >> 1) & 1) + 4 * (j >> 2);
         if (wr >= n || c >= m) continue;
         const int pr = order[start + c];
         const int64_t orow = (compact & 2) ? start + c : pr;
-        if (pair_weight != nullptr)
-          static_cast<float *>(out)[orow * n + wr] = v * pair_weight[pr];
-        else if (compact & 4)
-          static_cast<float *>(out)[orow * out_ld + wr] = v;
-        else
-          static_cast<half *>(out)[orow * out_ld + wr] = __float2half_rn(v);
+        if constexpr (kDual) {
+          const float g16 = __half2float(__float2half_rn(v[0])), u16 = __half2float(__float2half_rn(v[D - 1]));
+          static_cast<half *>(out)[orow * out_ld + wr] = __float2half_rn(g16 / (1.0f + expf(-g16)) * u16);
+        } else if (pair_weight != nullptr) {
+          static_cast<float *>(out)[orow * n + wr] = v[0] * pair_weight[pr];
+        } else if (compact & 4) {
+          static_cast<float *>(out)[orow * out_ld + wr] = v[0];
+        } else {
+          static_cast<half *>(out)[orow * out_ld + wr] = __float2half_rn(v[0]);
+        }
       }
     }
     __syncthreads();
+    if constexpr (kPipe) {
+      if (!next_slot) break;
+      slot = nslot;
+      start = nstart;
+      m = nm;
+#pragma unroll
+      for (int d = 0; d < D; ++d) row[d] = nrow[d];
+      xl = nxl;
+      if (nsw & 1) raw0 = raw1;
+    } else {
+      slot = nslot;
+      if (slot >= live) break;
+      start = slot_start[slot];
+      m = min(slot_count[slot], 8);
+      expert_rows(slot_expert[slot], row);
+      xl = x_row(start, m);
+      load(row, warp, raw0);
+    }
   }
 }
 
@@ -2863,22 +2947,54 @@ constexpr bool iq_kernel_type() {
          std::is_base_of<GIQ1_M, F>::value || std::is_base_of<GIQ4_XS, F>::value;
 }
 
-/* Launches gguf_iq_kernel<F, W, G> for a plan; ch: all steps when the activation rows of a slot fit kIqWhole bytes,
-   else W (chunks). */
-constexpr int kIqWhole = 16384;
-template <class F, int W, int G>
+/* Launches gguf_iq_kernel<F, W, G, MINB, kWhole, kPipe, kDual> for a plan (ch: all steps with kWhole, else W). */
+template <class F, int W, int G, int MINB, bool kWhole, bool kPipe, bool kDual>
 void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
-               const uint8_t *wbase, int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
-               const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots, int max_slots,
-               const float *pair_weight, int compact, cudaStream_t stream) {
-  const int steps = k / 256;
-  const int ch = 8 * iq_pitch(steps) * 16 <= kIqWhole ? steps : W;
-  const size_t smem = static_cast<size_t>(ch == steps ? 1 : 2) * 8 * iq_pitch(ch) * sizeof(uint4);
+               const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2, int64_t w_stride,
+               const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
+               const int32_t *num_slots, int max_slots, const float *pair_weight, int compact, cudaStream_t stream) {
+  const int ch = kWhole ? k / 256 : W;
+  const size_t smem = static_cast<size_t>(kWhole ? 1 : 2) * 8 * iq_pitch(ch) * sizeof(uint4);
   const int columns = ((n + 7) / 8 + G - 1) / G;
   const dim3 grid(columns, planned_rows(max_slots, columns));
-  gguf_iq_kernel<F, W, G><<<grid, W * G * 32, smem, stream>>>(out, out_ld, x, row_div, k, n, wptrs, wbase, w_stride,
-                                                               order, slot_expert, slot_start, slot_count, num_slots,
-                                                               pair_weight, compact, ch);
+  gguf_iq_kernel<F, W, G, MINB, kWhole, kPipe, kDual><<<grid, W * G * 32, smem, stream>>>(
+      out, out_ld, x, row_div, k, n, wptrs, wbase, wptrs2, wbase2, w_stride, order, slot_expert, slot_start,
+      slot_count, num_slots, pair_weight, compact, ch);
+}
+
+/*
+ * The planned decode products of an i-quant type F on gguf_iq_kernel (slots of up to 8 pairs), with the W of the
+ * general kernels so that the sums are the same: 1 to 4 steps on one warp (all steps staged at once); more on 2 warps
+ * (the kMid types, and the fused SwiGLU of any type) or 4 (IQ4_XS), in chunks, when W divides the steps. dual: the
+ * fused gate, up and SwiGLU (wptrs2 / wbase2: up). Returns false when the general kernel takes the products.
+ */
+template <class F>
+bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int k, int n,
+               const uint8_t *const *wptrs, const uint8_t *wbase, const uint8_t *const *wptrs2, const uint8_t *wbase2,
+               int64_t w_stride, const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start,
+               const int32_t *slot_count, const int32_t *num_slots, int max_slots, const float *pair_weight,
+               int compact, cudaStream_t stream) {
+  const int steps = k / 256;
+  const int w = steps <= 4 ? 1 : (dual || F::kMid) ? 2 : 4;
+  if (k % 256 || steps % w) return false;
+#define SEVENTY_IQ(WW, GG, MB, WH, PI, DU)                                                                           \
+  iq_launch<F, WW, GG, MB, WH, PI, DU>(out, out_ld, x, row_div, k, n, wptrs, wbase, wptrs2, wbase2, w_stride, order, \
+                                       slot_expert, slot_start, slot_count, num_slots, max_slots, pair_weight,      \
+                                       compact, stream)
+  if (dual) {
+    if (w == 1)
+      SEVENTY_IQ(1, 4, 4, true, false, true);
+    else
+      SEVENTY_IQ(2, 4, 2, false, false, true);
+  } else if (w == 1) {
+    SEVENTY_IQ(1, 4, 4, true, false, false);
+  } else if (w == 2) {
+    SEVENTY_IQ(2, 4, 2, false, false, false);
+  } else {
+    SEVENTY_IQ(4, 2, 2, false, false, false);
+  }
+#undef SEVENTY_IQ
+  return true;
 }
 
 /* The tiled types of gguf_kt_kernel: Q4_KT 212, Q5_KT 213, Q6_KT 214. */
@@ -3038,20 +3154,10 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
     const auto *wb = static_cast<const uint8_t *>(wbase);
     const auto *xh = static_cast<const half *>(x);
     if constexpr (iq_kernel_type<F>()) {
-      const int steps = k / 256;
-      if (planned && !(compact & 8) && (steps <= 4 || steps % (F::kMid ? 2 : 4) == 0)) {
-        if (steps <= 4) {
-          iq_launch<F, 1, 4>(out, out_ld, xh, row_div, k, n, wp, wb, w_stride, order, slot_expert, slot_start,
-                             slot_count, num_slots, max_slots, pair_weight, compact, stream);
-        } else if constexpr (F::kMid) {
-          iq_launch<F, 2, 4>(out, out_ld, xh, row_div, k, n, wp, wb, w_stride, order, slot_expert, slot_start,
-                             slot_count, num_slots, max_slots, pair_weight, compact, stream);
-        } else {
-          iq_launch<F, 4, 2>(out, out_ld, xh, row_div, k, n, wp, wb, w_stride, order, slot_expert, slot_start,
-                             slot_count, num_slots, max_slots, pair_weight, compact, stream);
-        }
+      if (planned && !(compact & 8) &&
+          iq_decode<F>(false, out, out_ld, xh, row_div, k, n, wp, wb, nullptr, nullptr, w_stride, order, slot_expert,
+                       slot_start, slot_count, num_slots, max_slots, pair_weight, compact, stream))
         return;
-      }
     }
     const int c = planned ? ((compact & 8) ? 32 : 8) : cols;
     const size_t stage_bytes = static_cast<size_t>(cols) * (k + 8) * 2;
@@ -3160,6 +3266,12 @@ SEVENTY_API int seventy_gguf_gemv_swiglu(void *out, int out_ld, const void *x, i
     const auto *up = static_cast<const uint8_t *const *>(uptrs);
     const auto *ub = static_cast<const uint8_t *>(ubase);
     const auto *xh = static_cast<const half *>(x);
+    if constexpr (iq_kernel_type<F>()) {
+      if (planned && !(compact & 8) &&
+          iq_decode<F>(true, out, out_ld, xh, row_div, k, n, gp, gb, up, ub, w_stride, order, slot_expert, slot_start,
+                       slot_count, num_slots, max_slots, nullptr, compact, stream))
+        return;
+    }
     const bool tail = F::kValues < 256 && k % 256;
     const bool short_rows = (k + 255) / 256 <= 4;
     const int groups = short_rows ? 4 : 2;
