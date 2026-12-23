@@ -13,8 +13,8 @@
  *     to fresh FP32 accumulators, which add to the sums times the step's scale (fmaf).
  *   SCALE 0, FP8 with a scale per row: one FP32 factor per column (the row scale times 2^8), times the sum.
  *
- * seventy_moe_fp8: the grouped expert product of csrc/moe.cu (seventy_moe_plan's slots of up to 8 or 16 pairs of one
- * expert, compact rows) with the structure of moe_mma_wk_kernel (csrc/nvfp4_gemm.cu): one block of 8 warps per
+ * seventy_moe_fp8: the grouped expert product of csrc/moe.cu (seventy_moe_plan's slots of up to 8, 16 or 32 pairs of
+ * one expert, compact rows) with the structure of moe_mma_wk_kernel (csrc/nvfp4_gemm.cu): one block of 8 warps per
  * (32-column tile, slot); the warps split the 64-k steps into contiguous ranges (fixed by k), each warp stages its
  * own activation rows (gathered through the slot's rows) one step ahead, and warp 0 adds the partial tiles in warp
  * order. A row's sums do not depend on the other rows of its slot or of the step. Weights are read at e * w_stride
@@ -232,7 +232,8 @@ SEVENTY_API int seventy_moe_fp8(void *out, const void *x, int row_div, const voi
       slot_count == nullptr || num_slots == nullptr || ((w_all == nullptr || s_all == nullptr) &&
                                                         (wptrs == nullptr || sptrs == nullptr)) ||
       n <= 0 || n_padded < n || n_padded % 32 || k <= 0 || k % kF8StepK || max_slots < 1 || row_div < 1 ||
-      (rows != 8 && rows != 16) || (scale_kind != 0 && scale_kind != 1) || w_stride < 0 || s_stride < 0)
+      (rows != 8 && rows != 16 && rows != 32) || (scale_kind != 0 && scale_kind != 1) || w_stride < 0 ||
+      s_stride < 0)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (!aligned(x, 16) || !aligned(w_all, 16) || !aligned(s_all, 4) || !aligned(out, 4))
     return SEVENTY_ERR_MISALIGNED;
@@ -249,9 +250,12 @@ SEVENTY_API int seventy_moe_fp8(void *out, const void *x, int row_div, const voi
   if (rows == 8) {
     if (scale_kind == 1) SEVENTY_MOE_FP8(1, 1);
     else SEVENTY_MOE_FP8(1, 0);
-  } else {
+  } else if (rows == 16) {
     if (scale_kind == 1) SEVENTY_MOE_FP8(2, 1);
     else SEVENTY_MOE_FP8(2, 0);
+  } else {
+    if (scale_kind == 1) SEVENTY_MOE_FP8(4, 1);
+    else SEVENTY_MOE_FP8(4, 0);
   }
 #undef SEVENTY_MOE_FP8
   return launch_status();

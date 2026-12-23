@@ -1570,7 +1570,7 @@ def fp8_expert_pack(values: torch.Tensor) -> torch.Tensor:
 def moe_fp8(x: torch.Tensor, row_div: int, experts, plan: tuple, out: torch.Tensor, rows: int,
             pair_weight: torch.Tensor | None = None, compact: int = 0, ptrs=None) -> torch.Tensor:
     """The grouped product of FP8 experts (seventy_moe_fp8; experts: moe.Fp8Experts) for the plan's slots of up to
-    rows pairs (8 or 16), into out (FP16 [rows of out, n], or FP32 times pair_weight); compact as in moe_gemm. ptrs:
+    rows pairs (8, 16 or 32), into out (FP16 [rows of out, n], or FP32 times pair_weight); compact as in moe_gemm. ptrs:
     the (values, scales) pointer tables to read the experts through (default: the stacked arrays of experts, or its
     own tables when its experts are offloaded)."""
     _expect(x, "x", torch.float16)

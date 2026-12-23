@@ -158,7 +158,7 @@ def _reference(x: torch.Tensor, v: torch.Tensor, step_scale: torch.Tensor) -> to
 @gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("kind", ["fp8-block", "fp8"])
-@pytest.mark.parametrize("per", [8, 16])
+@pytest.mark.parametrize("per", [8, 16, 32])
 def test_the_grouped_fp8_product(kind, per):
     """seventy_moe_fp8 against a float64 reference; each row gives the same bits alone and in a full slot; the
     experts read through pointer tables give the same bits; FP32 output times the pair weights."""
@@ -209,8 +209,8 @@ def test_the_grouped_fp8_product(kind, per):
 @gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("kind", ["fp8-block", "fp8"])
-def test_slots_of_8_and_16_pairs_give_the_same_bits(kind):
-    """Each row gets the same bits in a slot of 8 pairs (decode) and of 16 pairs (prompt steps, FP8_PREFILL
+def test_slots_of_8_16_and_32_pairs_give_the_same_bits(kind):
+    """Each row gets the same bits in a slot of 8 pairs (decode) and of 16 or 32 pairs (prompt steps, FP8_PREFILL
     grouped): the m-tiles of a slot run the same products in the same order."""
     ckpt = _Fp8Checkpoint(PREFIXES[:1], 12, kind)
     p = PREFIXES[0]
@@ -224,11 +224,11 @@ def test_slots_of_8_and_16_pairs_give_the_same_bits(kind):
     x = (torch.randn(tokens, HIDDEN, generator=g) * 0.5).half().cuda()
     ids = torch.randint(0, EXPERTS, (tokens * TOP_K,), generator=g).int()
     outs = []
-    for per in (8, 16):
+    for per in (8, 16, 32):
         out = torch.zeros(tokens * TOP_K, 2 * WIDTH, dtype=torch.float16, device="cuda")
         kernels.moe_fp8(x, TOP_K, f8, _plan_rows(ids, 0, EXPERTS, per), out, per)
         outs.append(out)
-    assert torch.equal(outs[0], outs[1])
+    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
 
 
 def _layers(ckpt, par: Parallel, offload: float, pool: int, monkeypatch, fp8: bool = True,
