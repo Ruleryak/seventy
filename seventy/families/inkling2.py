@@ -303,6 +303,10 @@ class Inkling2Family(Family):
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
         """None: the row-invariant attention (seventy.ops.inkling canon) takes INT8 and FP16 caches."""
         return None
+
+    def row_invariant_tokens(self, cfg) -> int | None:
+        """seventy.ops.inkling's canon attention covers 32 rows per KV head."""
+        return 32 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")
     model_types = ("inkling2_loop", "inkling2_loop_text")
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}

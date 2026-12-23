@@ -449,7 +449,7 @@ class Scheduler:
     def __init__(self, num_blocks: int, block_size: int, num_slots: int, max_model_len: int,
                  prefill_budget: int = 4096, max_running: int | None = None, cache_entries: int = 0,
                  host_blocks: int = 0, host_slots: int = 0, single_prefill: bool = False,
-                 exact_reuse: bool = False):
+                 exact_reuse: bool = False, max_step_rows: int = 0):
         """single_prefill: a prefill step takes the prompt chunk of one request only (the row-invariant mode,
         kernels.ROW_INVARIANT): the bits of a prompt's prefill then do not depend on the other requests.
 
@@ -460,10 +460,16 @@ class Scheduler:
         snapshot of a prompt of the same length (exact_entry); its branch snapshots go to grid points, and a prompt
         keeps one more snapshot at its last grid point (the next turn of a conversation starts there); the last
         token of the prompt is a decode row also after a cache hit. A request with prompt_logprobs (prefill steps of
-        PROMPT_LOGPROBS_CHUNK rows) leaves no entry."""
+        PROMPT_LOGPROBS_CHUNK rows) leaves no entry.
+
+        max_step_rows (the row-invariant mode: 64): a decode step holds at most this many rows; sequences that would
+        go beyond it verify no drafts in that step (a plain row; with keyed sampling the drafts change only how many
+        tokens a step gives). The CUDA graphs of speculative steps stay within it by their buckets; this covers the
+        host verify steps."""
         self.blocks = BlockAllocator(num_blocks)
         self.single_prefill = single_prefill
         self.exact_reuse = exact_reuse
+        self.max_step_rows = max_step_rows
         self.slots = SlotAllocator(num_slots)
         self.block_size = block_size
         self.max_model_len = max_model_len
@@ -596,9 +602,15 @@ class Scheduler:
         plan = Plan()
         self.cache.fresh.clear()
         decoders = [r for r in self.running if r.computed == r.length - 1 or self._replays(r)]
+        draft_room = self.max_step_rows - len(decoders) if self.max_step_rows else None
         for r in sorted(decoders, key=lambda x: x.arrival):
             if r.status is not Status.RUNNING:
                 continue
+            if draft_room is not None and r.draft:
+                if len(r.draft) > draft_room:
+                    r.draft, r.draft_q, r.draft_cand = [], None, None
+                else:
+                    draft_room -= len(r.draft)
             if self._snapshot_point(r) == r.computed:
                 self._take_snapshot(plan, r)
             if self._replays(r):

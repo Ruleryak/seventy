@@ -144,3 +144,47 @@ def test_by_token_count_runs_each_number_of_new_tokens_as_one_step():
                              (3, [13], [0, 3], [400])]
     count = [2, 2, 1, 2, 2, 3, 3, 3]
     assert out[:, 0].tolist() == [r + 100 * c for r, c in enumerate(count)]
+
+
+def test_settings_beyond_the_mode_are_refused_at_start_with_the_reason():
+    """engine.row_invariant_scope: more than 64 sequences (plain steps of more rows) and a drafter block beyond the
+    rows that the family's row-invariant attention covers are refused; the families give their limits."""
+    from seventy.engine.engine import row_invariant_scope
+
+    assert row_invariant_scope(64, 10, 8) is None
+    assert row_invariant_scope(8, None, 16) is None
+    assert "--max-num-seqs 80" in row_invariant_scope(80, 10, 8)
+    assert "16 tokens" in row_invariant_scope(8, 10, 16)
+
+    def cfg(heads, kv):
+        return SimpleNamespace(text=SimpleNamespace(num_heads=heads, num_kv_heads=kv))
+
+    assert families.named("inkling2").row_invariant_tokens(cfg(24, 8)) == 10
+    assert families.named("qwen").row_invariant_tokens(cfg(24, 4)) == 10
+    assert families.named("minicpm5").row_invariant_tokens(cfg(32, 2)) == 32
+
+
+def test_host_verify_steps_keep_to_the_row_limit():
+    """Scheduler max_step_rows: a decode step of sequences with drafts holds at most that many rows; the sequences
+    beyond it verify no drafts in that step."""
+    from seventy.engine.sampling import SamplingParams
+    from seventy.engine.scheduler import Request, Scheduler
+
+    s = Scheduler(num_blocks=400, block_size=16, num_slots=12, max_model_len=4096, prefill_budget=4096,
+                  max_step_rows=64)
+    rs = [Request(f"r{i}", [5 + i] * 40, SamplingParams(max_tokens=50)) for i in range(10)]
+    for r in rs:
+        s.add(r)
+    for _ in range(12):
+        plan = s.schedule()
+        for w in plan.prefill:
+            w.request.computed = w.start + w.count
+            if w.request.computed == w.request.length:
+                w.request.output.append(9)
+        if any(r.computed == r.length - 1 for r in rs):
+            break
+    for r in rs:
+        r.draft = [1] * 7
+    plan = s.schedule()
+    assert len(plan.decode) == 10 and sum(w.count for w in plan.decode) <= 64
+    assert sorted(w.count for w in plan.decode) == [1, 1, 1, 8, 8, 8, 8, 8, 8, 8]

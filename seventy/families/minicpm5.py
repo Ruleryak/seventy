@@ -152,6 +152,12 @@ class MiniCPM5Family(Family):
         if kv_dtype != "int8":
             return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
         return None
+
+    def row_invariant_tokens(self, cfg) -> int | None:
+        """attention_hd's decode path (decode_canon, decode_tokens) covers DECODE_ROWS rows per KV head."""
+        from ..ops.attention_hd import DECODE_ROWS
+
+        return DECODE_ROWS // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES
     gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}

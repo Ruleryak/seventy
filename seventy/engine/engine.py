@@ -73,6 +73,24 @@ class RequestOutput:
     output_tokens: int = 0
 
 
+ROW_INVARIANT_ROWS = 64
+"""Most rows of a decode or verify step that the row-invariant mode covers (kernels.ROW_INVARIANT_ROWS)."""
+
+
+def row_invariant_scope(max_num_seqs: int, tokens: int | None, block: int | None) -> str | None:
+    """Why the row-invariant mode cannot cover an engine with these settings, or None: a plain step holds one row
+    per sequence (at most ROW_INVARIANT_ROWS); a verify step holds up to the drafter's block of rows per sequence,
+    which the family's row-invariant attention covers up to `tokens` (Family.row_invariant_tokens; None: no
+    limit)."""
+    if max_num_seqs > ROW_INVARIANT_ROWS:
+        return (f"it covers steps of at most {ROW_INVARIANT_ROWS} rows, and --max-num-seqs {max_num_seqs} makes "
+                "plain steps of more rows")
+    if block is not None and tokens is not None and block > tokens:
+        return (f"the drafter verifies up to {block} tokens of a sequence in one step, and the model's "
+                f"row-invariant attention covers {tokens}")
+    return None
+
+
 def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int,
                     single: bool = False) -> list[int]:
     """The prompt lengths of the engine's profile run: together the largest prompt step that the scheduler makes
@@ -304,6 +322,12 @@ class Engine:
             with _plain_load_shortage("the drafter", config, tp, self.model_config, self.device):
                 self.drafter = make_drafter(self._draft_spec(config), str(path), self.model, self.device,
                                             torch.float16, self.model.par)
+        if kernels.ROW_INVARIANT:
+            why = row_invariant_scope(config.max_num_seqs, family.row_invariant_tokens(self.model_config),
+                                      self.drafter.cfg.block if self.drafter is not None else None)
+            if why is not None:
+                raise ValueError(f"SEVENTY_ROW_INVARIANT=1 does not cover these settings: {why}. Unset it or "
+                                 "change them.")
         torch.cuda.synchronize()
         drafter_bytes = torch.cuda.memory_allocated(self.device) - weights
         upload.release()
@@ -401,7 +425,8 @@ class Engine:
         self.scheduler = Scheduler(num_blocks, config.block_size, total_slots, config.max_model_len,
                                    prefill_budget=config.prefill_budget, max_running=min(slots, total_slots),
                                    cache_entries=entries, host_blocks=host[0], host_slots=host[1],
-                                   single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT)
+                                   single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
+                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT else 0)
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}

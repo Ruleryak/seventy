@@ -473,6 +473,11 @@ class Family:
         bits."""
         return f"{self.display_name} models have no row-invariant kernels"
 
+    def row_invariant_tokens(self, cfg) -> int | None:
+        """Most new tokens of one sequence in a step that the row-invariant attention of the family covers (its
+        rows per KV head limit divided by the query heads per KV head), or None for no limit below 64 rows."""
+        return None
+
 
 _FAMILIES: list[Family] = []
 
