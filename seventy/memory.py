@@ -125,11 +125,12 @@ def _read_cgroup_stat(stat_path: Path, key: str) -> int:
     return 0
 
 
-def _walk_cgroup_v2_memory(root: Path, rel: str) -> int | None:
+def _walk_cgroup_v2_memory(root: Path, rel: str, notes: list[str] | None = None) -> int | None:
     """Return the tightest remaining cgroup v2 memory headroom along rel..root, or None when unlimited.
 
     Subtracts memory.stat inactive_file from memory.current via limit - max(0, current - inactive_file) because
-    the kernel counts reclaimable file pages in memory.current and reclaims them before an OOM kill.
+    the kernel counts reclaimable file pages in memory.current and reclaims them before an OOM kill. A finite limit
+    whose memory.current cannot be read counts as wholly free (the limit stays an upper bound), with a line in notes.
     """
     best: int | None = None
     cur = root / rel if rel else root
@@ -140,8 +141,9 @@ def _walk_cgroup_v2_memory(root: Path, rel: str) -> int | None:
                 limit = int(raw_max)
                 try:
                     used = int((cur / "memory.current").read_text().strip())
-                except (OSError, ValueError):
+                except (OSError, ValueError) as e:
                     used = 0
+                    _note(notes, cur / "memory.current", e)
                 reclaimable = _read_cgroup_stat(cur / "memory.stat", "inactive_file")
                 avail = max(0, limit - max(0, used - reclaimable))
                 best = avail if best is None else min(best, avail)
@@ -153,11 +155,12 @@ def _walk_cgroup_v2_memory(root: Path, rel: str) -> int | None:
     return best
 
 
-def _walk_cgroup_v1_memory(mem_root: Path, rel: str) -> int | None:
+def _walk_cgroup_v1_memory(mem_root: Path, rel: str, notes: list[str] | None = None) -> int | None:
     """Return the tightest remaining cgroup v1 memory headroom along rel..mem_root, or None when unlimited.
 
     Subtracts memory.stat total_inactive_file from memory.usage_in_bytes via
     limit - max(0, current - total_inactive_file) to match kernel working-set / reclaimable page-cache semantics.
+    A finite limit whose usage cannot be read counts as wholly free, with a line in notes (as the v2 walk).
     """
     best: int | None = None
     cur = mem_root / rel if rel else mem_root
@@ -167,8 +170,9 @@ def _walk_cgroup_v1_memory(mem_root: Path, rel: str) -> int | None:
             if 0 <= limit < (1 << 60):
                 try:
                     used = int((cur / "memory.usage_in_bytes").read_text().strip())
-                except (OSError, ValueError):
+                except (OSError, ValueError) as e:
                     used = 0
+                    _note(notes, cur / "memory.usage_in_bytes", e)
                 reclaimable = _read_cgroup_stat(cur / "memory.stat", "total_inactive_file")
                 avail = max(0, limit - max(0, used - reclaimable))
                 best = avail if best is None else min(best, avail)
@@ -180,11 +184,18 @@ def _walk_cgroup_v1_memory(mem_root: Path, rel: str) -> int | None:
     return best
 
 
+def _note(notes: list[str] | None, f: Path, e: Exception) -> None:
+    """Add to notes that the memory in use of a cgroup with a limit (file f) cannot be read."""
+    if notes is not None:
+        notes.append(f"the memory in use of a cgroup with a memory limit cannot be read ({f}: {e}); the plan counts "
+                     f"that whole limit as free")
+
+
 def _cgroup_memory_available(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup",
-                             mountinfo: str | None = None) -> int | None:
+                             mountinfo: str | None = None, notes: list[str] | None = None) -> int | None:
     """Remaining host memory (bytes) allowed by this process's cgroup v2 or v1 memory limit, or None when unlimited.
     Resolves subtree mounts via mountinfo when present; if a finite limit is readable but current usage cannot be read,
-    usage defaults to 0 so the finite limit itself still acts as an upper bound."""
+    usage defaults to 0 so the finite limit itself still acts as an upper bound, and notes gets the reason."""
     root = Path(cgroup)
     v2_rel = ""
     v1_rel = ""
@@ -208,38 +219,42 @@ def _cgroup_memory_available(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = 
         for mpoint, mroot in v2_mounts:
             vis = _strip_mount_root(v2_rel, mroot)
             if vis is not None:
-                cand = _walk_cgroup_v2_memory(mpoint, vis)
+                cand = _walk_cgroup_v2_memory(mpoint, vis, notes)
                 if cand is not None:
                     best = cand if best is None else min(best, cand)
     else:
-        best = _walk_cgroup_v2_memory(root, v2_rel)
+        best = _walk_cgroup_v2_memory(root, v2_rel, notes)
     if best is not None:
         return best
     if v1_mounts:
         for mpoint, mroot in v1_mounts:
             vis = _strip_mount_root(v1_rel, mroot)
             if vis is not None:
-                cand = _walk_cgroup_v1_memory(mpoint, vis)
+                cand = _walk_cgroup_v1_memory(mpoint, vis, notes)
                 if cand is not None:
                     best = cand if best is None else min(best, cand)
         return best
-    return _walk_cgroup_v1_memory(root / "memory", v1_rel)
+    return _walk_cgroup_v1_memory(root / "memory", v1_rel, notes)
 
 
 def available_host_memory(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup",
                           meminfo: str = "/proc/meminfo",
-                          mountinfo: str | None = None) -> int | None:
+                          mountinfo: str | None = None, notes: list[str] | None = None) -> int | None:
     """Host memory available to this process in bytes: MemAvailable of /proc/meminfo, capped by any cgroup v2 or v1
     memory limit (as distributed.usable_cpus caps CPU threads to a cgroup quota). Returns None only when neither
-    /proc/meminfo nor a cgroup limit can be read; a measured zero returns 0."""
+    /proc/meminfo nor a cgroup limit can be read; a measured zero returns 0. notes: gets a line for each figure that
+    cannot be read (the plan shows them as warnings)."""
     host: int | None = None
     try:
         raw_meminfo = Path(meminfo).read_text(encoding="utf-8", errors="surrogateescape")
         fields = dict(row.split(":", 1) for row in raw_meminfo.splitlines() if ":" in row)
         host = max(0, int(fields["MemAvailable"].split()[0]) * 1024)
-    except (OSError, KeyError, ValueError):
-        pass
-    cg = _cgroup_memory_available(cgroup, proc_cgroup, mountinfo)
+    except (OSError, KeyError, ValueError) as e:
+        if notes is not None:
+            notes.append(f"MemAvailable of {meminfo} cannot be read ({type(e).__name__}: {e})")
+    cg = _cgroup_memory_available(cgroup, proc_cgroup, mountinfo, notes)
+    if host is None and cg is None and notes is not None:
+        notes.append("the free host memory is not known; the plan does not check host memory")
     if host is None:
         return cg
     if cg is None:
@@ -249,9 +264,10 @@ def available_host_memory(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/p
 
 def available_host_bytes(cgroup: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup",
                          meminfo: str = "/proc/meminfo",
-                         mountinfo: str | None = None) -> int:
-    """Host memory available to this process in bytes (0 when unknown or exhausted)."""
-    avail = available_host_memory(cgroup, proc_cgroup, meminfo, mountinfo)
+                         mountinfo: str | None = None, notes: list[str] | None = None) -> int:
+    """Host memory available to this process in bytes (0 when unknown or exhausted; notes as for
+    available_host_memory)."""
+    avail = available_host_memory(cgroup, proc_cgroup, meminfo, mountinfo, notes)
     return 0 if avail is None else avail
 
 
@@ -408,11 +424,15 @@ EXP_BASES = ("qwen4", "flash-next")
 
 
 def drafter_base(path: str | Path) -> str | None:
-    """The first base_model of a drafter's model card (the front matter of its README.md), or None."""
+    """The first base_model of a drafter's model card (the front matter of its README.md), or None when it has no
+    card or the card names none. UnreadableFile when the card is there but cannot be read."""
+    card = Path(path) / "README.md"
     try:
-        lines = (Path(path) / "README.md").read_text(errors="replace").splitlines()
-    except OSError:
+        lines = card.read_text(errors="replace").splitlines()
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise UnreadableFile(f"{card} cannot be read ({e})") from e
     if not lines or lines[0].strip() != "---":
         return None
     for k, line in enumerate(lines[1:], 1):
@@ -600,7 +620,7 @@ def head_in_fp16(cfg: ModelConfig, path: str | Path, dense_q8: bool = False) -> 
 
         main = model_files(path)[0]
         if not main:
-            return True
+            raise UnreadableFile(f"{path} has no GGUF model file")
         h = header(main[0])
         if gguf_tables_on_gpu(h.metadata.get("general.architecture")):
             return True
@@ -668,6 +688,23 @@ def _gguf_tensors(path: Path) -> list[tuple[str, int, int]]:
     return out
 
 
+class UnreadableFile(ValueError):
+    """A model, drafter or adapter file that cannot be read: the plan, the folder check and the engine's checks name
+    the file instead of counting 0 bytes for it."""
+
+
+def shard_header(f: Path, reader=None):
+    """reader(path, size, mtime) of the safetensors file f (default _shard_sizes); UnreadableFile with the file and the
+    reason when the file is missing or its header cannot be read."""
+    import struct
+
+    try:
+        st = f.stat()
+        return (reader or _shard_sizes)(str(f), st.st_size, st.st_mtime_ns)
+    except (OSError, ValueError, KeyError, TypeError, struct.error) as e:
+        raise UnreadableFile(f"{f} cannot be read ({type(e).__name__}: {e})") from e
+
+
 def _tensor_bytes(path: str | Path, keep) -> int:
     """Bytes of the tensors whose names keep(name) accepts, from the headers of the checkpoint's files (GGUF files:
     _gguf_tensors)."""
@@ -675,7 +712,7 @@ def _tensor_bytes(path: str | Path, keep) -> int:
         return sum(size for name, _, size in _gguf_tensors(Path(path)) if keep(name))
     total = 0
     for f in _shard_files(Path(path)):
-        total += sum(b for name, _, _, b in shard_meta(f) if keep(name))
+        total += sum(b for name, b in shard_header(f) if keep(name))
     return total
 
 
@@ -687,25 +724,16 @@ def _shard_meta(path: str, size: int, mtime: int) -> tuple[tuple[str, str, tuple
 
     with open(path, "rb") as fh:
         n = struct.unpack("<Q", fh.read(8))[0]
+        if n > size - 8:
+            raise ValueError(f"the header length {n} is beyond the end of the file ({size} bytes)")
         header = json.loads(fh.read(n))
     return tuple((name, m["dtype"], tuple(m["shape"]), m["data_offsets"][1] - m["data_offsets"][0])
                  for name, m in header.items() if name != "__metadata__")
 
 
-class UnreadableShard(OSError):
-    """A safetensors file of a checkpoint whose header cannot be read (a damaged or partial download). The byte
-    counts of the memory model raise it: a file counted as 0 bytes would make plans and the start's checks too
-    small."""
-
-
-def shard_meta(f: Path) -> tuple[tuple[str, str, tuple[int, ...], int], ...]:
-    """_shard_meta of the safetensors file f; UnreadableShard (with the file and the reason) when its header cannot
-    be read."""
-    try:
-        st = f.stat()
-        return _shard_meta(str(f), st.st_size, st.st_mtime_ns)
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        raise UnreadableShard(f"the checkpoint file {f} cannot be read ({type(e).__name__}: {e})") from e
+def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...]:
+    """(tensor name, bytes) of one safetensors file (_shard_meta)."""
+    return tuple((name, nbytes) for name, _, _, nbytes in _shard_meta(path, size, mtime))
 
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
@@ -831,7 +859,7 @@ def loop_activation_bytes(cfg: ModelConfig, rows: int) -> int:
     from .model.loop import CHUNK_ROWS
 
     hidden = cfg.text.hidden_size
-    sizes = [(name, b) for name, _, _, b in shard_meta(Path(lp.adapter))]
+    sizes = shard_header(Path(lp.adapter))
     mixer_row = sum(b for name, b in sizes if name.endswith(".mixer.mix_a")) // hidden
     return rows * (hidden * 2 * 4 + mixer_row) + min(rows, CHUNK_ROWS) * hidden * 4 * 8
 
@@ -844,7 +872,7 @@ def loop_adapter_bytes(cfg: ModelConfig) -> int:
     lp = cfg.text.loop
     if lp is None:
         return 0
-    sizes = [(name, b) for name, _, _, b in shard_meta(Path(lp.adapter))]
+    sizes = shard_header(Path(lp.adapter))
     if Path(lp.adapter).name == "adapter_model.safetensors":
         return sum(b for _, b in sizes) // 2
     total = 0
@@ -906,7 +934,7 @@ def host_logits_bytes(cfg: ModelConfig, max_num_seqs: int = 8, drafts: int = 0) 
 def draft_tokens(cfg: ModelConfig, draft_model: str | None, mtp_tokens: int | None = None) -> int:
     """Most drafts per stream of a verify step: for the MTP drafter (draft_model "mtp") mtp_tokens or the model's
     default (config.mtp_tokens_default); for a DFlash2 drafter its block less one, for a DSpark drafter its block
-    (drafter_config); 0 without a drafter or when its config cannot be read."""
+    (drafter_config); 0 without a drafter. UnreadableFile when its config cannot be read."""
     if not draft_model:
         return 0
     if draft_model == "mtp":
@@ -916,8 +944,8 @@ def draft_tokens(cfg: ModelConfig, draft_model: str | None, mtp_tokens: int | No
     try:
         raw = drafter_config(draft_model)
         _, block, _ = _drafter_block(raw)
-    except (OSError, ValueError, KeyError, TypeError):
-        return 0
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise UnreadableFile(f"the drafter {draft_model} cannot be read ({type(e).__name__}: {e})") from e
     return block - 1 if drafter_method(raw) == "DFlash2" else block
 
 
@@ -1267,7 +1295,7 @@ def _bank_arrays(path: str | Path, cfg: ModelConfig, padding: bool = False) -> d
     if padding:
         return out
     for f in _shard_files(Path(path)):
-        for name, _, _, nbytes in shard_meta(f):
+        for name, nbytes in shard_header(f):
             layer = LAYER_NUMBER.search(name)
             if layer is None or name.startswith("mtp.") or ROUTED_EXPERT.search(name) is None:
                 continue
@@ -1582,7 +1610,7 @@ def fp8_growth(path: str | Path, keep=None) -> int:
     (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
     meta: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for f in _shard_files(Path(path)):
-        meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes in shard_meta(f)
+        meta.update({name: (dtype, dims, nbytes) for name, dtype, dims, nbytes in shard_header(f, _shard_meta)
                      if keep is None or keep(name)})
     return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + mxfp8_stack_growth_of(meta)
             + qscale_growth_of(meta) + expert_factor_bytes_of(meta))
@@ -1718,6 +1746,39 @@ def _listed(options: list[str]) -> str:
 SMALL_KV_TOKENS = 32768
 """A KV cache of fewer tokens per GPU than this (or than the longest context, when that is shorter) gets a warning at
 start: one long request does not fit it."""
+
+
+def kv_blocks(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
+              prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> tuple[int, int]:
+    """(KV blocks, prefix-cache entries) of one GPU whose KV budget is budget bytes with streams state slots, as the
+    engine sizes them (Engine.__init__): the entries of prefix_entries, one scratch slot, and at most the blocks that
+    all slots at the full context take."""
+    need = -(-max_model_len // block_size)
+    entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host, min(need, 64) * per_block)
+    total = streams + entries
+    blocks = (budget - (total + 1) * per_slot) // per_block
+    return max(0, min(blocks, need * total)), entries
+
+
+AUTO_STREAMS = 8
+"""The most streams of a start without --max-num-seqs (auto_streams)."""
+
+
+def auto_streams(budget: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
+                 prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> int:
+    """The streams of a start without --max-num-seqs: the most, up to AUTO_STREAMS, whose state slots leave a KV
+    cache of at least SMALL_KV_TOKENS tokens per GPU (or max_model_len, when that is shorter: small_kv_warning), else
+    the most that leave the engine's smallest KV cache (64 blocks, or max_model_len), else 1 (the engine then refuses
+    with kv_shortage). On two 16 GB V100s, Inkling 2 Mini NVFP4 gets 2 streams (55,872 KV tokens) instead of 8
+    (5,216)."""
+    need = -(-max_model_len // block_size)
+    for least in (min(SMALL_KV_TOKENS, max_model_len), min(need, 64) * block_size):
+        for streams in range(AUTO_STREAMS, 0, -1):
+            blocks, _ = kv_blocks(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache,
+                                  cache_entries, host)
+            if blocks * block_size >= least:
+                return streams
+    return 1
 
 
 def small_kv_warning(tokens: int, max_model_len: int, streams: int, per_slot: int) -> str | None:

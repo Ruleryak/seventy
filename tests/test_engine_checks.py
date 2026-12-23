@@ -303,7 +303,8 @@ def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_pa
         (tmp_path / method / "config.json").write_text(json.dumps(raw))
     assert memory.draft_tokens(cfg, str(tmp_path / "DFlash2")) == 15
     assert memory.draft_tokens(cfg, str(tmp_path / "DSpark")) == 8
-    assert memory.draft_tokens(cfg, str(tmp_path / "none")) == 0
+    with pytest.raises(memory.UnreadableFile, match="the drafter .*none cannot be read"):
+        memory.draft_tokens(cfg, str(tmp_path / "none"))
     table = bytes(68 * 32)
     for arch, host in (("qwen35", 68 * 32), ("inkling2_loop", 0)):
         folder = tmp_path / arch
@@ -497,7 +498,7 @@ def test_out_of_memory_while_loading_says_does_not_fit(monkeypatch):
 
 def test_an_unreadable_checkpoint_file_stops_the_byte_counts(tmp_path):
     """The memory model's byte counts read every safetensors header of a checkpoint: a file whose header cannot be
-    read (a partial download) raises UnreadableShard with its name (it counted 0 bytes, so plans and the start's
+    read (a partial download) raises UnreadableFile with its name (it counted 0 bytes, so plans and the start's
     checks were too small)."""
     import struct
 
@@ -509,6 +510,5 @@ def test_an_unreadable_checkpoint_file_stops_the_byte_counts(tmp_path):
     (tmp_path / "model-00002-of-00002.safetensors").write_bytes(struct.pack("<Q", 4096) + b'{"model.lay')
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
         "model.layers.0.mlp.weight": good.name, "model.layers.1.mlp.weight": "model-00002-of-00002.safetensors"}}))
-    with pytest.raises(memory.UnreadableShard, match="model-00002-of-00002.safetensors cannot be read"):
+    with pytest.raises(memory.UnreadableFile, match="model-00002-of-00002.safetensors cannot be read"):
         memory._tensor_bytes(tmp_path, lambda name: True)
-    assert issubclass(memory.UnreadableShard, OSError)

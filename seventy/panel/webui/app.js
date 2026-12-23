@@ -43,8 +43,9 @@ async function api(path, opts = {}) {
     signal: opts.signal,
   });
   if (!r.ok) {
-    let msg = `${r.status} ${r.statusText}`;
-    try { const j = await r.json(); msg = j.detail || j.error || msg; } catch (_) { }
+    const body = await r.text().catch((e) => `the answer cannot be read (${e.message})`);
+    let msg = `${r.status} ${r.statusText}${body ? ": " + body.slice(0, 300) : ""}`;
+    try { const j = JSON.parse(body); msg = j.detail || j.error || msg; } catch (_) { /* not JSON: the status and the text stay the message */ }
     throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
   }
   const type = r.headers.get("content-type") || "";
@@ -127,7 +128,7 @@ function pillsEl(options, value, onPick, label, attrs = {}) {
   const row = el("div", { class: "pills", role: "radiogroup", "aria-label": label, ...attrs });
   for (const [v, text, blocked] of options) {
     row.append(el("button", { type: "button", class: "pill" + (v === value ? " on" : "") + (blocked ? " blocked" : ""), role: "radio",
-      "aria-checked": String(v === value), "aria-disabled": blocked ? "true" : null, title: blocked || null, "data-value": String(v),
+      "aria-checked": String(v === value), "aria-disabled": blocked ? "true" : null, title: blocked || null, "data-value": String(v), "data-label": typeof text === "string" ? text : null,
       onclick: () => { if (!blocked && v !== value) onPick(v); } }, text));
   }
   return row;
@@ -135,12 +136,12 @@ function pillsEl(options, value, onPick, label, attrs = {}) {
 
 function segEl(options, value, onPick, label, small) {
   return el("div", { class: "seg" + (small ? " small" : ""), role: "group", "aria-label": label },
-    ...options.map(([k, text]) => el("button", { type: "button", "aria-pressed": String(k === value), onclick: () => onPick(k) }, text)));
+    ...options.map(([k, text]) => el("button", { type: "button", "aria-pressed": String(k === value), "data-label": typeof text === "string" ? text : null, onclick: () => onPick(k) }, text)));
 }
 
 /* Sections are the boxes of every page; each one can collapse, and the panel keeps that choice in this browser. */
 const COLLAPSED_KEY = "seventy-collapsed";
-const collapsed = (() => { try { return JSON.parse(localStorage.getItem(COLLAPSED_KEY)) || {}; } catch (_) { return {}; } })();
+const collapsed = (() => { try { return JSON.parse(localStorage.getItem(COLLAPSED_KEY)) || {}; } catch (e) { console.warn(`the saved open and closed sections cannot be read (${e.message}); the defaults apply`); return {}; } })();
 function isCollapsed(id, byDefault) { return id in collapsed ? collapsed[id] : !!byDefault; }
 function setCollapsed(id, on) { collapsed[id] = on; localStorage.setItem(COLLAPSED_KEY, JSON.stringify(collapsed)); }
 function sectionEl(id, title, body, opts = {}) {
@@ -277,6 +278,8 @@ const STAGES = [
 const STATE_LABEL = { cold: "Stopped", starting: "Starting", ready: "Serving", stopping: "Stopping", crashed: "Crashed" };
 
 function engineUrl(s) { return s ? `http://${s.host === "0.0.0.0" ? location.hostname : s.host}:${s.port}/v1` : ""; }
+/* The name of a drafter from its details (method from its config.json): "DSpark drafter"; never a guessed method. */
+function drafterLabel(details) { return details && details.method ? `${details.method} drafter` : "drafter (method not known)"; }
 function modelName(path) { const parts = (path || "").split("/"); const i = parts.findIndex((p) => p.startsWith("models--")); return i >= 0 ? parts[i].slice(8).replace(/--/g, "/") : parts.pop() || ""; }
 
 async function refreshState() {
@@ -304,7 +307,25 @@ async function refreshState() {
         state.last_good ? el("span", {}, " or ", el("a", { href: "#", onclick: (e) => { e.preventDefault(); restart(); } }, "start the last good settings")) : "", "."));
     } else banner.hidden = true;
   }
+  renderProblems(state.problems || []);
   renderStarting(st);
+}
+
+/* The panel's own problems (a damaged settings file kept aside, a failed automatic start, a history that is not
+   stored), each with a button that removes it from the list. */
+function renderProblems(list) {
+  const box = $("problems");
+  const key = JSON.stringify(list.map((p) => [p.key, p.text]));
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.hidden = !list.length;
+  box.replaceChildren(...list.map((p) => el("div", { class: "row", "data-problem": p.key },
+    el("span", { class: "grow" }, el("b", {}, "Panel problem: "), p.text),
+    el("button", { type: "button", class: "btn small", onclick: async () => {
+      try { await api("/api/problems/dismiss", { body: { key: p.key } }); }
+      catch (e) { alert(e.message); }
+      refreshState();
+    } }, "Dismiss"))));
 }
 
 function setChip(kind, label, title) {
@@ -333,11 +354,9 @@ async function renderStarting(st) {
       i === at && st.detail ? el("span", { class: "muted" }, " — " + st.detail) : "")));
   }
   if (view !== "dashboard") return;
-  try {
-    const text = await api("/api/log?lines=40");
-    const pre = $("start-log");
-    if (pre.textContent !== text) { pre.textContent = text; pre.scrollTop = pre.scrollHeight; }
-  } catch (_) { }
+  const text = await api("/api/log?lines=40").catch((e) => `The engine log cannot be read: ${e.message}`);
+  const pre = $("start-log");
+  if (pre.textContent !== text) { pre.textContent = text; pre.scrollTop = pre.scrollHeight; }
 }
 
 $("btn-stop").addEventListener("click", async () => {
@@ -345,7 +364,7 @@ $("btn-stop").addEventListener("click", async () => {
   await api("/api/stop", { method: "POST" }).catch((e) => alert(e.message));
   refreshState();
 });
-$("btn-cancel").addEventListener("click", async () => { await api("/api/stop", { method: "POST" }).catch(() => { }); refreshState(); });
+$("btn-cancel").addEventListener("click", async () => { await api("/api/stop", { method: "POST" }).catch((e) => alert(`The start was not cancelled: ${e.message}`)); refreshState(); });
 $("btn-restart").addEventListener("click", () => restart());
 async function restart() {
   try { await api("/api/restart", { method: "POST" }); go("dashboard"); } catch (e) { alert(e.message); }
@@ -534,7 +553,7 @@ class LineChart {
 const RANGES = [["5 min", 300], ["15 min", 900], ["1 h", 3600], ["6 h", 21600], ["24 h", 86400], ["7 days", 604800]];
 let range = +(localStorage.getItem("seventy-range") || 900);
 function renderRanges() {
-  $("ranges").replaceChildren(...RANGES.map(([label, secs]) => el("button", { type: "button", "aria-pressed": String(secs === range),
+  $("ranges").replaceChildren(...RANGES.map(([label, secs]) => el("button", { type: "button", "aria-pressed": String(secs === range), "data-label": label,
     onclick: () => { range = secs; localStorage.setItem("seventy-range", secs); renderRanges(); refreshDashboard(true); } }, label)));
 }
 renderRanges();
@@ -585,34 +604,44 @@ function redrawCharts() {
 }
 
 let lastHistory = 0;
+let histError = null;
 async function refreshDashboard(force) {
   if (view !== "dashboard") return;
   const now = Date.now();
   if (!force && range > 3600 && now - lastHistory < 30000) return;
   lastHistory = now;
   const dim = force ? setTimeout(() => { for (const c of Object.values(charts)) c.card.classList.add("loading"); }, 250) : null;
-  try { hist = await api(`/api/history?seconds=${range}&points=${range <= 900 ? 450 : 600}`); } catch (_) { }
+  try { hist = await api(`/api/history?seconds=${range}&points=${range <= 900 ? 450 : 600}`); histError = null; }
+  catch (e) { histError = e.message; }
   clearTimeout(dim);
+  const box = $("dash-error");
+  box.hidden = !histError;
+  box.textContent = histError ? `The history cannot be read: ${histError}. The charts show the last reading that worked.` : "";
   for (const c of Object.values(charts)) c.card.classList.remove("loading");
   redrawCharts();
 }
 
+/* The dashboard tiles from the last reading. A reading that failed (last.errors) shows "not read" with no value,
+   never "no engine" or 0; a GPU value that NVML cannot give is null and leaves the sum of the others unknown. */
 function renderTiles() {
   const last = hist.length ? hist[hist.length - 1] : null;
+  const errs = (last && last.errors) || {};
   const e = last && last.engine;
   const gpus = (last && last.gpus) || [];
-  const power = gpus.reduce((a, g) => a + (g.power || 0), 0);
+  const watts = gpus.map((g) => g.power);
+  const power = watts.length && watts.every((w) => typeof w === "number") ? watts.reduce((a, w) => a + w, 0) : null;
   const info = state && state.engine;
-  const drafter = state && state.status.settings ? state.status.settings.draft_model : null;
+  const noEngine = histError && !last ? "not read" : errs.engine ? "metrics not read" : "no engine";
+  const verify = info && info.draft ? `${info.draft_method || "drafter"} verify` : "no drafter";
   fillTiles($("tiles"), [
-    ["Tokens per second", e ? fmt.num(e.gen_tps, 1) : "–", e ? `generated · prompt ${fmt.num(e.prompt_tps, 0)}` : "no engine"],
+    ["Tokens per second", e ? fmt.num(e.gen_tps, 1) : "–", e ? `generated · prompt ${fmt.num(e.prompt_tps, 0)}` : noEngine],
     ["Requests running", e ? fmt.int(e.running) : "–", e ? `${fmt.int(e.waiting)} waiting` : ""],
     ["Time to first token", e && e.ttft_p50 !== null && e.ttft_p50 !== undefined ? fmt.secs(e.ttft_p50) : "–", e && e.ttft_p95 ? `p95 ${fmt.secs(e.ttft_p95)}` : "p50, last interval"],
     ["KV cache in use", e ? fmt.pct(e.kv_usage) : "–", info ? `${fmt.num(info.kv_tokens)} tokens per GPU` : ""],
-    ["Tokens per step", e && e.tokens_per_step ? e.tokens_per_step.toFixed(2) : "–", info && info.draft ? (drafter === "mtp" ? "MTP verify" : "DFlash2 verify") : "no drafter"],
+    ["Tokens per step", e && e.tokens_per_step ? e.tokens_per_step.toFixed(2) : "–", verify],
     ["Prefix cache reuse", e && e.cache_hit !== null && e.cache_hit !== undefined ? fmt.pct(e.cache_hit) : "–", "of prompt tokens"],
-    ["GPU power", gpus.length ? Math.round(power) + " W" : "–", gpus.length ? `${gpus.length} GPUs` : ""],
-    ["System memory", last && last.seventy_ram ? fmt.gib(last.seventy_ram) : "–", "used by seventy"],
+    ["GPU power", power !== null ? Math.round(power) + " W" : "–", errs.gpus ? "GPU readings not read" : gpus.length ? (power === null ? "not available from NVML" : `${gpus.length} GPUs`) : ""],
+    ["System memory", last && typeof last.seventy_ram === "number" ? fmt.gib(last.seventy_ram) : "–", errs.seventy_ram ? "not read" : "used by seventy"],
   ]);
   renderFallbacks(info && info.fallbacks ? info.fallbacks : []);
 }
@@ -635,6 +664,7 @@ function fillTiles(box, tiles) {
 
 /* ---------- Dashboard: totals, the engine's counters since it started or since the last reset ---------- */
 let totals = null;
+let totalsError = null;
 function showTotals(on) {
   $("show-totals").checked = on;
   $("totals-box").hidden = !on;
@@ -647,13 +677,13 @@ $("show-totals").addEventListener("change", () => {
   refreshTotals();
 });
 $("btn-totals-reset").addEventListener("click", async () => {
-  try { totals = await api("/api/totals/reset", { method: "POST" }); } catch (_) { return; }
+  try { totals = await api("/api/totals/reset", { method: "POST" }); totalsError = null; } catch (e) { alert(`The totals were not reset: ${e.message}`); return; }
   renderTotals();
   refreshDashboard(true);
 });
 async function refreshTotals() {
   if (!$("show-totals").checked) return;
-  try { totals = await api("/api/totals"); } catch (_) { totals = null; }
+  try { totals = await api("/api/totals"); totalsError = null; } catch (e) { totals = null; totalsError = e.message; }
   renderTotals();
 }
 function renderTotals() {
@@ -668,7 +698,7 @@ function renderTotals() {
   const watts = c && c.energy !== null && t.energy_from && t.t > t.energy_from ? c.energy / (t.t - t.energy_from) : null;
   const wh = c && c.energy !== null ? c.energy / 3600 : null;
   fillTiles($("totals"), [
-    ["Tokens generated", c ? fmt.num(c.generated) : "–", c ? `${fmt.int(c.generated)} tokens` : "no engine"],
+    ["Tokens generated", c ? fmt.num(c.generated) : "–", c ? `${fmt.int(c.generated)} tokens` : totalsError ? `not read: ${totalsError}` : "no engine"],
     ["Requests", c ? fmt.int(c.requests) : "–", c ? `${fmt.int(c.aborted)} cancelled` : ""],
     ["Uptime", t ? fmt.span(t.t - t.since) : "–",
       restarts ? `${restarts} automatic restart${restarts === 1 ? "" : "s"}` : t ? `since ${when(t.since)}` : ""],
@@ -689,7 +719,7 @@ PAGES.dashboard = {
 
 /* ---------- Log ---------- */
 async function loadLog() {
-  const text = await api("/api/log?lines=1000").catch((e) => e.message);
+  const text = await api("/api/log?lines=1000").catch((e) => `The engine log cannot be read: ${e.message}`);
   const pre = $("log");
   const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
   if (pre.textContent === (text || "No engine log yet.")) return;
@@ -703,18 +733,26 @@ PAGES.log = {
 
 /* ---------- Error reports ---------- */
 async function loadReports(open) {
-  const list = await api("/api/reports").catch(() => []);
+  let list;
+  try { list = await api("/api/reports"); }
+  catch (e) { $("reports").replaceChildren(el("div", { class: "msg bad" }, `The error reports cannot be read: ${e.message}`)); $("report-card").hidden = true; return; }
   $("reports").replaceChildren(list.length ? el("table", { class: "dtable auto list" },
     el("thead", {}, el("tr", {}, el("th", {}, "Time"), el("th", {}, "Reason"), el("th", {}, "Stage"))),
-    el("tbody", {}, ...list.map((r) => el("tr", {}, el("td", {}, el("a", { href: `#reports/${encodeURIComponent(r.name)}` }, new Date(r.time * 1000).toLocaleString())),
-      el("td", {}, r.reason || ""), el("td", {}, r.stage || ""))))) : el("div", { class: "field-note" }, "No error reports."));
+    el("tbody", {}, ...list.map((r) => el("tr", {}, el("td", {}, el("a", { href: `#reports/${encodeURIComponent(r.name)}` }, r.time ? new Date(r.time * 1000).toLocaleString() : r.name)),
+      el("td", { class: r.error ? "bad-ink" : null }, r.error || r.reason || ""), el("td", {}, r.stage || ""))))) : el("div", { class: "field-note" }, "No error reports."));
   if (open) openReport(open);
   else $("report-card").hidden = true;
 }
 async function openReport(name) {
   let r;
-  try { r = await api("/api/reports/" + encodeURIComponent(name)); } catch (e) { $("report-card").hidden = true; return; }
+  try { r = await api("/api/reports/" + encodeURIComponent(name)); } catch (e) { r = { name, error: e.message }; }
   $("report-card").hidden = false;
+  if (r.error) {
+    $("report-title").textContent = name;
+    $("report-meta").textContent = `This report cannot be read: ${r.error}`;
+    $("report-log").textContent = "";
+    return;
+  }
   $("report-title").textContent = r.reason || name;
   $("report-meta").textContent = `${new Date(r.time * 1000).toLocaleString()} · run ${r.run} · stage ${r.stage || "?"} · exit code ${r.exit_code ?? "?"}`;
   $("report-log").textContent = r.log_tail || "";
@@ -734,8 +772,10 @@ function renderMachine(inv) {
   const ids = inv.gpus.map((g) => g.id);
   const links = ids.length > 1 ? el("table", { class: "dtable auto links" },
     el("thead", {}, el("tr", {}, el("th", {}, "NVLink"), ...ids.map((i) => el("th", { class: "num" }, "GPU " + i)))),
-    el("tbody", {}, ...inv.gpus.map((g) => el("tr", {}, el("th", {}, "GPU " + g.id), ...ids.map((j) => el("td", { class: "num" }, j === g.id ? "–" : String(g.links[j] || 0))))))) : "";
-  $("machine").replaceChildren(facts, links, ids.length > 1 ? el("div", { class: "field-note" }, "Links between each pair of GPUs.") : "");
+    el("tbody", {}, ...inv.gpus.map((g) => el("tr", {}, el("th", {}, "GPU " + g.id), ...ids.map((j) => el("td", { class: "num" }, j === g.id ? "–" : g.links ? String(g.links[j] || 0) : "?")))))) : "";
+  const unknown = inv.gpus.filter((g) => !g.links).map((g) => g.id);
+  const note = unknown.length ? `Links between each pair of GPUs. NVML could not read the links of GPU ${unknown.join(", ")} (?).` : "Links between each pair of GPUs.";
+  $("machine").replaceChildren(facts, links, ids.length > 1 ? el("div", { class: unknown.length ? "field-note bad-ink" : "field-note" }, note) : "");
 }
 /* The download source: two pills and the address field, always shown; the field is disabled unless "Custom mirror" is
    selected, so that no click moves the page. A click selects at once; Save keeps the choice. */
@@ -756,7 +796,10 @@ function renderSource() {
   $("s-endpoint").disabled = downloadSource !== "custom";
 }
 async function loadSettings() {
-  const [p, inv] = await Promise.all([api("/api/prefs"), api("/api/inventory").catch(() => null)]);
+  let p;
+  try { p = await api("/api/prefs"); }
+  catch (e) { $("s-saved").classList.add("bad-ink"); $("s-saved").textContent = `The settings cannot be read: ${e.message}.`; return; }
+  const inv = await api("/api/inventory").catch((e) => ({ error: `The machine cannot be read: ${e.message}` }));
   $("s-name").value = p.instance_name || "";
   $("s-endpoint").value = p.hf_endpoint || "";
   downloadSource = p.download_source === "custom" ? "custom" : "huggingface";
@@ -792,6 +835,6 @@ async function tick() {
 document.addEventListener("DOMContentLoaded", async () => {
   await refreshState();
   showPage();
-  if (view !== "start" && view !== "models") api("/api/models").then((list) => setNoModel(!list.some((m) => m.kind === "target" && m.ok))).catch(() => { });
+  if (view !== "start" && view !== "models") api("/api/models").then((list) => setNoModel(!list.some((m) => m.kind === "target" && m.ok))).catch((e) => console.warn(`the model list cannot be read (${e.message}); the Start tab shows no "no model" mark`));
   setInterval(tick, 2000);
 });

@@ -40,6 +40,9 @@ class EngineConfig:
     model: str
     device: str = "cuda"
     max_num_seqs: int = 8
+    streams_auto: bool = False
+    """True when the user did not set --max-num-seqs: the engine takes memory.auto_streams of the measured budget,
+    at most max_num_seqs."""
     max_model_len: int = 262144
     block_size: int = 16
     gpu_memory_utilization: float = 1.0
@@ -162,8 +165,20 @@ def _plain_load_shortage(part: str, config: EngineConfig, tp: int, cfg, device: 
     except torch.OutOfMemoryError:
         used = torch.cuda.memory_allocated(device)
         total = torch.cuda.get_device_properties(device).total_memory
-        offload = config.expert_offload < 0.95 and memory.can_offload(cfg, config.model)
+        offload = config.expert_offload < 1.0 and memory.can_offload(cfg, config.model)
         raise RuntimeError(memory.load_shortage(part, used, total, tp, bool(config.draft_model), offload)) from None
+
+
+def _check_expert_profile(config: EngineConfig, cfg) -> None:
+    """Stop before loading when --expert-profile names a file that cannot be this model's profile
+    (expert_profiles.profile_problem): the engine would not use it and would replace it when it stops."""
+    if getattr(config, "expert_profile", None):
+        from ..expert_profiles import profile_problem
+
+        why = profile_problem(config.expert_profile, cfg.text)
+        if why:
+            raise ValueError(f"--expert-profile {config.expert_profile}: {why}; give a profile of this model or the "
+                             f"path of a new file")
 
 
 def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
@@ -210,7 +225,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     per_gpu = memory.weights_per_gpu(cfg, need, len(devices), config.model, config.draft_model == "mtp") + own
     total = min(torch.cuda.get_device_properties(i).total_memory for i in devices)
     if per_gpu + memory.START_MINIMUM > total:
-        offloadable = offload < 0.95 and memory.can_offload(cfg, config.model)
+        offloadable = offload < 1.0 and memory.can_offload(cfg, config.model)
         raise RuntimeError(memory.weights_shortage(per_gpu, total, len(devices), drafter, offloadable))
 
 
@@ -240,6 +255,7 @@ class Engine:
         if config.kv_dtype not in family.kv_dtypes:
             raise ValueError(f"{family.display_name} models take only the KV cache format "
                              f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")
+        _check_expert_profile(config, self.model_config)
         if self.device.type == "cuda":
             devices = [self.device.index] if tp == 1 else list(range(tp))
             _check_gpus(devices)
@@ -306,7 +322,6 @@ class Engine:
             conn.send(("budget", reserve))
             budgets.append(tuple(_expect(conn, "budget", proc)))
         budget_min, tightest_total = min(budgets)
-        slots = config.max_num_seqs
         mtp = config.draft_model == "mtp"
         split = memory.kv_split(self.model_config, tp, config.block_size)
         per_block = memory.kv_bytes_per_block(self.model_config, config.block_size, config.kv_dtype, tp,
@@ -315,6 +330,14 @@ class Engine:
         per_slot = memory.state_bytes_per_slot(self.model_config, tp, extra_layers=int(mtp),
                                                kv_dtype=config.kv_dtype) + ring
         has_host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot, 1)[1] > 0
+        if getattr(config, "streams_auto", False):
+            streams = min(config.max_num_seqs, memory.auto_streams(
+                budget_min, per_slot, per_block, config.max_model_len, config.block_size, config.prefix_cache,
+                config.cache_entries, has_host))
+            _stage("cache", f"{streams} streams: the most of {config.max_num_seqs} that leave a KV cache of at least "
+                            f"{min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens (--max-num-seqs sets them)")
+            config.max_num_seqs = streams
+        slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
         entries = memory.prefix_entries(config.max_num_seqs, config.prefix_cache, config.cache_entries, budget_min,
                                         per_slot, has_host, min(need, 64) * per_block)
@@ -322,7 +345,7 @@ class Engine:
         state = (total_slots + 1) * per_slot
         num_blocks = (budget_min - state) // per_block
         if num_blocks < min(need, 64):
-            offload = getattr(config, "expert_offload", 0.0) < 0.95 and memory.can_offload(self.model_config,
+            offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
             raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries, offload))
         num_blocks = min(num_blocks, need * total_slots)
@@ -469,7 +492,7 @@ class Engine:
             while self.has_work():
                 self.step()
         except torch.OutOfMemoryError:
-            offload = getattr(config, "expert_offload", 0.0) < 0.95 and memory.can_offload(self.model_config,
+            offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
             raise RuntimeError(memory.activation_shortage(total - free, total, config.prefill_budget,
                                                           self.drafter is not None, offload, self.vision)) from None

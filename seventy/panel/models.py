@@ -14,6 +14,8 @@ from __future__ import annotations
 import functools
 import json
 import os
+import struct
+import sys
 import tempfile
 import threading
 import time
@@ -25,10 +27,11 @@ from .. import families
 from ..api.qwen4_chat import tokenizer_path
 from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_folder, kernel_problems, load_config,
                       mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
-from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, _drafter_block, can_cpu_experts, can_offload,
-                      catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp, drafter_gpu_bytes,
-                      drafter_method, drafter_problems, drafter_quant_problem, expert_host_share, index_files,
-                      kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
+from ..expert_profiles import has_builtin_profile
+from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, UnreadableFile, _drafter_block, can_cpu_experts,
+                      can_offload, catalog_bank_bytes, checkpoint_bytes, drafter_base, drafter_for_exp,
+                      drafter_gpu_bytes, drafter_method, drafter_problems, drafter_quant_problem, expert_host_share,
+                      index_files, kv_bytes_per_block, kv_split, loop_pool_share, plan, prefix_entries, split_problems,
                       state_bytes_per_slot, unloaded_bytes, vision_bytes, weights_per_gpu)
 
 
@@ -195,6 +198,7 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "fits": [n for n, t in tokens.items() if t >= 1024] if tokens is not None else None,
         "fit_tokens": {str(n): t for n, t in tokens.items()} if tokens is not None else None,
         "sampling": sampling, "sampling_source": source,
+        "builtin_profile": bool(t.is_moe) and has_builtin_profile(t),
     })
 
 
@@ -204,27 +208,28 @@ def check(path: str | Path, gpu_bytes: int = 0, gpu_count: int = 0) -> ModelInfo
     return _check(Path(path), gpu_bytes, gpu_count)[0]
 
 
-def _check(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
-    """(check of folder p, its ModelConfig or None). A folder whose files cannot be read (a damaged weight file:
-    the readers' OSError, ValueError, EOFError, struct.error) is a model that seventy cannot serve, with the reason.
-    Any other exception is a defect of the check: its reason says so and the traceback goes to the panel's log. In
-    both cases the other folders of a scan stay unaffected."""
-    import struct
+FILE_ERRORS = (OSError, ValueError, KeyError, EOFError, struct.error)
+"""The errors of reading a damaged or missing model file (headers, JSON, GGUF metadata); other errors of a folder
+check are defects of seventy."""
 
+
+def _check(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
+    """(check of folder p, its ModelConfig or None). A folder whose files cannot be read (a damaged weight file,
+    FILE_ERRORS) is a model that seventy cannot serve, with the reason. Another error is a defect of seventy: the
+    folder says so (not "cannot be read") and the panel log gets the traceback. The other folders of a scan stay
+    unaffected."""
     try:
         return _check_folder(p, gpu_bytes, gpu_count)
-    except (OSError, ValueError, EOFError, struct.error) as e:
+    except FILE_ERRORS as e:
         return ModelInfo(str(p), _name(p), "unknown", False, 0,
                          [f"the folder cannot be read ({type(e).__name__}: {str(e)[:200] or 'damaged file'})"]), None
     except Exception as e:
-        import sys
         import traceback
 
-        print(f"seventy panel: the check of {p} failed:", file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
+        print(f"seventy panel: the check of {p} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
         return ModelInfo(str(p), _name(p), "unknown", False, 0,
-                         [f"the check of this folder failed with a program error ({type(e).__name__}: "
-                          f"{str(e)[:200]}); the panel's log has the traceback"]), None
+                         [f"seventy failed to check this folder ({type(e).__name__}: {str(e)[:200]}); this is a "
+                          f"defect of seventy (the panel log has the details), not of the files"]), None
 
 
 def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
@@ -250,11 +255,12 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
             cfg = load_config(p)
         except UnsupportedModel as e:
             load_reasons = list(e.reasons)
-        except (OSError, ValueError, KeyError):
-            cfg = None
+        except (OSError, ValueError, KeyError) as e:
+            load_reasons = [f"the configuration cannot be read ({type(e).__name__}: {e})"]
     size = checkpoint_bytes(p)
+    base = drafter_base(p) if drafter_method(raw) is not None else None
     info = classify(raw, str(p), name, size, tokenizer, has_mtp(p), generation, gpu_bytes, gpu_count,
-                    base=drafter_base(p), gpu_size=size - unloaded_bytes(cfg, p) if cfg is not None else None,
+                    base=base, gpu_size=size - unloaded_bytes(cfg, p) if cfg is not None else None,
                     path=p)
     if gguf and info.details:
         from ..gguf import vision_file
@@ -303,26 +309,27 @@ def cpu_layers(p: Path) -> dict:
 
 def yarn_problem(raw: dict, p: Path, generation: dict | None) -> str | None:
     """Why the engine refuses --yarn-factor for the checkpoint of folder p (raw configuration raw, which parses
-    without YaRN), or None: the family's own reason, from parse_config with a factor of 2."""
+    without YaRN), or None: the family's own reason, from parse_config with a factor of 2; a parse that fails
+    otherwise gives its error (the engine would refuse the start with it)."""
     try:
         parse_config(raw, path=p, generation=generation, yarn_factor=2.0)
     except UnsupportedModel as e:
         return e.reasons[0] if e.reasons else "the model does not take YaRN"
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return f"the configuration with YaRN cannot be read ({type(e).__name__}: {e})"
     return None
 
 
 def missing_files(p: Path) -> list[str]:
     """The weight files that the safetensors index of folder p (memory.INDEX_FILES) names and the folder does not
-    have."""
+    have. An index that cannot be read raises UnreadableFile (the check then names it)."""
     index = next((p / n for n in INDEX_FILES if (p / n).is_file()), None)
     if index is None:
         return []
     try:
         names = index_files(index)
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise UnreadableFile(f"the index {index.name} cannot be read ({type(e).__name__}: {e})") from e
     return [n for n in names if not (p / n).is_file()]
 
 
@@ -331,7 +338,7 @@ def check_expert_profile(path: str, model: str) -> dict:
     the experts, and each run adds its counts), or a new file in a folder that can be written (the engine makes it
     with the run's counts when it stops). A file that is not a profile would stop the engine at start, and a profile of
     another model would be replaced. Returns {"ok", "message", "path" (absolute, as the engine takes it)}."""
-    from ..model.moe import PROFILE_VERSION, profile_key
+    from ..expert_profiles import PROFILE_VERSION, profile_key
 
     if not path.strip():
         return {"ok": False, "message": "enter the path of a profile file", "path": ""}
@@ -798,6 +805,24 @@ def _check_gguf_drafter_remote(repo: str, fs, path: str, size: int, tell) -> Mod
     return out
 
 
+def ggml_org_repo(base: str) -> str:
+    """The name of ggml-org's GGUF repository of the base model (where ggml_org_mtp looks for its MTP file)."""
+    return "ggml-org/" + base.split("/")[-1] + "-GGUF"
+
+
+def ggml_org_mtp(base: str, endpoint: str | None = None, token: str | None = None) -> dict | None:
+    """The MTP file of ggml-org's GGUF repository of the base model ({"repo", "file"}, Q8_0 first), for builds of
+    the architectures of MTP_FROM_GGML_ORG without an MTP layer; None when that repository has none. Raises the
+    Hub's error when its file list cannot be read."""
+    from huggingface_hub import HfApi
+
+    guess = ggml_org_repo(base)
+    names = [x.rfilename for x in HfApi(endpoint=endpoint or None, token=token or None).model_info(guess).siblings
+             or []]
+    found = sorted(n for n in names if n.startswith("mtp-") and n.endswith(".gguf"))
+    return {"repo": guess, "file": next((n for n in found if "Q8_0" in n), found[0])} if found else None
+
+
 def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, gpu_bytes: int = 0,
                       gpu_count: int = 0, tell=None, only: str | None = None) -> ModelInfo:
     """A GGUF repository (llama.cpp files, no config.json) before its download: its variants with their files and
@@ -825,7 +850,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     base, raw = None, None
     tell("Reading the configuration of the base model", 0, 0)
     tried: set[str] = set()
-    failed: list[str] = []
+    base_errors: list[str] = []
     while bases and len(tried) < 6:
         b = bases.pop(0)
         if b in tried:
@@ -837,15 +862,15 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             break
         except hub_errors() as e:
             if not hub_missing(e):
-                failed.append(f"{b}: {hub_error(e)}")
+                base_errors.append(f"{b}: {type(e).__name__}: {str(e)[:160]}")
+            try:
+                up = getattr(HfApi(endpoint=endpoint or None, token=token or None).model_info(b), "card_data", None)
+                more = getattr(up, "base_model", None) if up is not None else None
+                bases += [more] if isinstance(more, str) else list(more or [])
+            except hub_errors() as e2:
+                if not hub_missing(e2):
+                    base_errors.append(f"{b} (model card): {type(e2).__name__}: {str(e2)[:160]}")
                 continue
-        try:
-            up = getattr(HfApi(endpoint=endpoint or None, token=token or None).model_info(b), "card_data", None)
-            more = getattr(up, "base_model", None) if up is not None else None
-            bases += [more] if isinstance(more, str) else list(more or [])
-        except hub_errors() as e:
-            if not hub_missing(e):
-                failed.append(f"{b}: {hub_error(e)}")
     by_variant = gguf_variants(files, files)
     if not by_variant:
         drafters = sorted(f for f in files if f.endswith(".gguf") and any(w in f.lower() for w in ("dspark", "dflash")))
@@ -887,25 +912,20 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     if own:
         mtp = {"repo": repo, "file": next((f for f in own if "Q8_0" in f), own[0])}
     elif base and any(v.get("arch") in MTP_FROM_GGML_ORG for v in variants):
-        guess = "ggml-org/" + base.split("/")[-1] + "-GGUF"
         try:
-            api = HfApi(endpoint=endpoint or None, token=token or None)
-            names = [x.rfilename for x in api.model_info(guess).siblings or []]
-            found = sorted(n for n in names if n.startswith("mtp-") and n.endswith(".gguf"))
-            if found:
-                mtp = {"repo": guess, "file": next((n for n in found if "Q8_0" in n), found[0])}
+            mtp = ggml_org_mtp(base, endpoint, token)
         except hub_errors() as e:
             if not hub_missing(e):
-                mtp_problem = f"the MTP file of {guess} was not looked up ({hub_error(e)})"
+                mtp_problem = f"the MTP file of {ggml_org_repo(base)} was not looked up ({hub_error(e)})"
     hub_arch = (getattr(info, "gguf", None) or {}).get("architecture")
     if mtp is None and any(a in INKLING_GGUF for a in [hub_arch] + [v.get("arch") for v in variants]):
         drafter = inkling_drafter_file(files)
         if drafter:
             mtp = {"repo": repo, "file": drafter, "kind": "DSpark drafter"}
     twin = gguf_twin(repo)
-    reasons = [] if base else [f"the configuration of the base model was not read ({'; '.join(failed)})"] if failed \
-        else [f"the model card names no base model with a config.json (for the configuration and the tokenizer)"
-              f"{f', and {twin} has none' if twin else ''}"]
+    reasons = [] if base else [f"the model card names no base model with a config.json (for the configuration and "
+                               f"the tokenizer){f', and {twin} has none' if twin else ''}"
+                               + (f" (tried {'; '.join(base_errors)})" if base_errors else "")]
     projectors = sorted(f for f in files if Path(f).name.startswith("mmproj") and f.endswith(".gguf"))
     projector = next((f for end in ("-F16.gguf", "-BF16.gguf", "-F32.gguf") for f in projectors if f.endswith(end)),
                      projectors[0] if projectors else None)
@@ -927,8 +947,8 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                     tokens = fit_tokens(cfg, v.get("gpu_bytes", v["size"]), gpu_bytes, gpu_count, gguf=True)
                     v["fits"] = [n for n, t in tokens.items() if t >= 1024]
                     v["fit_tokens"] = {str(n): t for n, t in tokens.items()}
-        except UnsupportedModel:
-            pass
+        except UnsupportedModel as e:
+            reasons += [r for r in e.reasons if r not in reasons]
     ok = not reasons and any(not v["reasons"] for v in variants)
     if not any(not v["reasons"] for v in variants) and variants:
         reasons.append("no variant of this repository can be read")
@@ -1179,11 +1199,12 @@ the Hub."""
 
 @functools.lru_cache(maxsize=1)
 def catalog_facts() -> dict:
-    """CATALOG_FACTS, read once."""
+    """CATALOG_FACTS, read once. A file that cannot be read is a defect of the package: the error names it."""
     try:
         return json.loads(CATALOG_FACTS.read_text())
-    except (OSError, ValueError):
-        return {"configs": {}, "entries": {}}
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"the catalog facts that ship with seventy ({CATALOG_FACTS}) cannot be read "
+                           f"({type(e).__name__}: {e}); install seventy again") from e
 
 
 def catalog_drafter(entry: dict, cfg) -> dict:
@@ -1205,7 +1226,10 @@ def catalog_drafter(entry: dict, cfg) -> dict:
         raw = facts["configs"].get(known.get("config"))
         if d["model"] != entry["model"] or raw is None:
             continue
-        drafters.append((d, drafter_method(raw) or "DFlash2", raw))
+        method = drafter_method(raw)
+        if method is None:
+            raise ValueError(f"the catalog facts of {d['repo']} name no drafter architecture (a packaging defect)")
+        drafters.append((d, method, raw))
     head = not entry.get("variant") or families.of(cfg).gguf_tables_on_gpu
 
     def chosen(d: dict, method: str, raw: dict) -> dict:
@@ -1395,7 +1419,7 @@ def default_drafter(target: ModelInfo, found: list[ModelInfo]) -> str | None:
             if details.get("mtp"):
                 return "mtp"
             continue
-        hit = next((d for d in drafters if pairs(d) and d.details.get("method", "DFlash2") == method), None)
+        hit = next((d for d in drafters if pairs(d) and d.details.get("method") == method), None)
         if hit is not None:
             return hit.path
     return drafters[0].path if drafters else None
@@ -1575,6 +1599,8 @@ class Download:
     gguf: dict | None = None
     after: str | None = None
     """The id of the download of the same repository that this one waits for while it is queued, or None."""
+    progress_error: str | None = None
+    """Why the progress (done) cannot be read from the Hugging Face cache, or None."""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1603,6 +1629,43 @@ def gguf_folder(gguf_dir: Path, repo: str, variant: str) -> Path:
     if src.is_file() and src.read_text().split("\n")[0] != repo:
         return gguf_dir / f"{owner}-{name}-{v}"
     return plain
+
+
+def gguf_fetch(repo: str, g: dict, revision: str | None = None, endpoint: str | None = None,
+               token: str | None = None) -> dict[str, Path]:
+    """The files of the model folder of a GGUF variant, downloaded into the Hugging Face cache when it does not hold
+    them: {name in the folder: cached file}. g: {"variant": name, "files": [repository paths], "base": the base
+    model repository, "mtp" and "mmproj": {"repo", "file"} or None (an MTP or drafter file, a vision projector
+    file)}. The base model gives the files of GGUF_BASE_FILES that it has."""
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+    api = HfApi(endpoint=endpoint or None, token=token or None)
+    base_files = [s.rfilename for s in api.model_info(g["base"]).siblings if s.rfilename in GGUF_BASE_FILES]
+    snap = Path(snapshot_download(repo, revision=revision, endpoint=endpoint or None, token=token or None,
+                                  allow_patterns=list(g["files"])))
+    links = {Path(f).name: snap / f for f in g["files"]}
+    for f in base_files:
+        links[f] = Path(hf_hub_download(g["base"], f, endpoint=endpoint or None, token=token or None))
+    for x in (g.get("mtp"), g.get("mmproj")):
+        if x:
+            links[Path(x["file"]).name] = Path(hf_hub_download(x["repo"], x["file"], endpoint=endpoint or None,
+                                                               token=token or None))
+    return links
+
+
+def gguf_link(gguf_dir: Path, repo: str, variant: str, links: dict[str, Path]) -> Path:
+    """Make (or update) the model folder of repo's GGUF variant in gguf_dir (gguf_folder): its GGUF_SOURCE file and a
+    link to each file of links (gguf_fetch). Returns the folder."""
+    folder = gguf_folder(gguf_dir, repo, variant)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / GGUF_SOURCE).write_text(f"{repo}\n{variant}\n")
+    for name, target in links.items():
+        link = folder / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target.resolve())
+    return folder
 
 
 class Downloads:
@@ -1653,7 +1716,7 @@ class Downloads:
     def _run_gguf(self, d: Download, token: str | None) -> None:
         """gguf: {"variant": name, "files": [repo paths], "base": base model repo, "mtp" and "mmproj": {"repo", "file"}
         or None (an MTP file, a vision projector file)}."""
-        from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+        from huggingface_hub import HfApi
 
         d.state = "running"
         g = d.gguf
@@ -1661,7 +1724,6 @@ class Downloads:
             api = HfApi(endpoint=d.endpoint or None, token=token or None)
             sizes = {s.rfilename: s.size or 0 for s in api.model_info(d.repo, revision=d.revision,
                                                                       files_metadata=True).siblings}
-            base_files = [s.rfilename for s in api.model_info(g["base"]).siblings if s.rfilename in GGUF_BASE_FILES]
             d.total = sum(sizes.get(f, 0) for f in g["files"])
             extra = [x for x in (g.get("mtp"), g.get("mmproj")) if x]
             for x in extra:
@@ -1672,27 +1734,10 @@ class Downloads:
             watcher = threading.Thread(target=self._watch, args=(d, stop, repos), daemon=True)
             watcher.start()
             try:
-                snap = Path(snapshot_download(d.repo, revision=d.revision, endpoint=d.endpoint or None,
-                                              token=token or None, allow_patterns=list(g["files"])))
-                links = {Path(f).name: snap / f for f in g["files"]}
-                for f in base_files:
-                    links[f] = Path(hf_hub_download(g["base"], f, endpoint=d.endpoint or None, token=token or None))
-                for x in extra:
-                    links[Path(x["file"]).name] = Path(hf_hub_download(x["repo"], x["file"],
-                                                                       endpoint=d.endpoint or None,
-                                                                       token=token or None))
+                links = gguf_fetch(d.repo, g, d.revision, d.endpoint, token)
             finally:
                 stop.set()
-            folder = gguf_folder(self.gguf_dir, d.repo, g["variant"])
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / GGUF_SOURCE).write_text(f"{d.repo}\n{g['variant']}\n")
-            for name, target in links.items():
-                link = folder / name
-                link.parent.mkdir(parents=True, exist_ok=True)
-                if link.is_symlink() or link.exists():
-                    link.unlink()
-                link.symlink_to(target.resolve())
-            d.path = str(folder)
+            d.path = str(gguf_link(self.gguf_dir, d.repo, g["variant"], links))
             d.done = d.total
             d.state = "done"
         except Exception as e:
@@ -1734,11 +1779,14 @@ class Downloads:
         while not stop.wait(1.0):
             total = 0
             for blobs in dirs:
-                for f in blobs.glob("*") if blobs.is_dir() else ():
-                    try:
-                        total += f.stat().st_size
-                    except OSError:
-                        pass
+                try:
+                    for f in blobs.glob("*") if blobs.is_dir() else ():
+                        try:
+                            total += f.stat().st_size
+                        except FileNotFoundError:
+                            continue
+                except OSError as e:
+                    d.progress_error = f"the progress cannot be read ({e})"
             if repos:
                 start = total if start is None else start
                 total -= start

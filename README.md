@@ -369,7 +369,8 @@ docker run -d --name seventy --gpus all --ipc host -p 8270:8270 -p 8000:8000 \
 ```
 
 Open [http://127.0.0.1:8270/](http://127.0.0.1:8270/), or the address of the computer that runs seventy on port 8270.
-The address in the container log (`docker logs seventy`) is the address inside the container.
+The container log (`docker logs seventy`) says the same: inside a container the panel does not know the address of
+the computer.
 
 - The image ([cr.hf.co/ruleryak/seventy](https://huggingface.co/containers/Ruleryak/seventy)) holds seventy,
   Python and PyTorch. [docker/Dockerfile](docker/Dockerfile) builds it.

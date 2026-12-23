@@ -157,6 +157,9 @@ class DSparkDrafter:
     """The DSpark drafter with the interface of the DFlash2 Drafter (write_context, propose, draft and the per-slot
     rings), so the engine and the speculative CUDA graphs run it the same way."""
 
+    method = "DSpark"
+    """The drafter method that /info reports (draft_method)."""
+
     def __init__(self, path: str | Path, target, device, dtype=torch.float16, par: Parallel = SINGLE,
                  num_slots: int = 1):
         self.cfg = cfg = DSparkConfig.load(path)

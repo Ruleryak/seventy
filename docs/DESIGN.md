@@ -69,6 +69,7 @@ assume one architecture.
 | `seventy/multimodal.py` | The image and video rules of each family: fetch, decode, resize, token grid, prompt spans and positions. |
 | `seventy/engine/` | Scheduler, KV and state cache, model runner, sampler, speculative decoding, workers. |
 | `seventy/api/` | HTTP server, chat encodings (the checkpoint's chat template, Qwen4's encoder, the Mistral encoding with its Tekken tokenizer, the Inkling 2 and MiniCPM5 templates), tool-call and reasoning parsers. |
+| `seventy/hub.py` | Model names on the command line: a folder, a model ID (`snapshot_download`), or a GGUF variant `OWNER/NAME:VARIANT` (also `OWNER/NAME/SUBFOLDER`, `OWNER/NAME/FILE.gguf`). A GGUF variant becomes the same folder of links in `<home>/models` that the panel's Download makes (`panel.models.check_gguf_remote` without header reads, `gguf_fetch`, `gguf_link`, `.seventy-source`). With `--draft-model mtp`, the MTP file is added after the download when the model file has no nextn layer. Without the Hub, the folder made before is used. |
 | `seventy/panel/` | Control panel server and web UI ([Control panel](#control-panel)). |
 | `tests/` | Unit tests (CPU), kernel tests (GPU, small memory), model tests (slow). |
 | `bench/` | Speed sweeps and charts, kernel benchmarks, a logprob comparison against a server. |
@@ -256,6 +257,15 @@ engine is stopped.
   sends its own origin, and clients without a browser (curl, scripts) send neither header. The engine's API key goes to
   the engine in its environment, never on the command line; the last good settings keep it in `api_key` in the home
   (mode 0600), not in `last_good.json`.
+- Files of the home (`prefs.json`, `profiles.json`, `probes.json`, `last_good.json`, `api_key`): each write goes to a
+  temporary file in the home, then replaces the file in one step (`seventy.panel.store`), so a crash or a full disk
+  leaves the earlier file. A file that cannot be read or is not valid JSON is kept as `NAME.damaged-TIME`, the panel
+  uses the defaults for it, and the dashboard lists it under Panel problem until the user dismisses it. With a damaged
+  `prefs.json` the panel makes no automatic start.
+- Panel problems (`GET /api/state` "problems", the dashboard): a damaged home file, a failed automatic start, start
+  measurements that cannot be read or stored, an engine log that cannot be read, a history that is not stored (with
+  the time since when), and a reading (GPUs, memory, `/metrics`) that fails 3 times in a row. A value that cannot be
+  read is shown as not read or "–", never as 0 or as "no engine"; NVLink links that NVML cannot read are unknown.
 - Download source (Settings): Hugging Face (huggingface.co, also when `HF_ENDPOINT` is set) or a custom mirror at
   an http or https address (`prefs.json`: `download_source`, `hf_endpoint`). Settings of 1.10 and 2.0 have no
   `download_source`: a saved address or `HF_ENDPOINT` means the custom mirror. Checks, searches and downloads use it.

@@ -38,7 +38,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from .. import __version__
-from . import guided, hardware, models, planner, removal
+from ..hub import default_home
+from . import guided, hardware, models, planner, removal, store
 from .supervisor import Settings, Supervisor
 from .telemetry import Telemetry
 
@@ -54,6 +55,10 @@ PLAN_REUSE = 15.0
 probes and profiles stay the same: the Start page asks again at each click."""
 HUB_REQUESTS = 2
 """Hub checks and searches that run at the same time at most (the others wait)."""
+REQUEST_KEYS = ("guided", "probe", "ladder", "check_id")
+"""Keys of POST /api/plan, /api/start and /api/probe bodies that are not settings: the Guided state that the Start
+page saves with the last settings, whether a plan may start a probe, the stream counts of the Ladder, the id of a
+check's progress."""
 HUB_URL = "https://huggingface.co"
 """The public Hugging Face Hub: the address of the download source "huggingface"."""
 DOWNLOAD_SOURCES = ("huggingface", "custom")
@@ -141,26 +146,29 @@ def normal_address(address: str) -> str:
     return a if not a or "://" in a else "http://" + a
 
 
-def default_home() -> Path:
-    if os.environ.get("SEVENTY_HOME"):
-        return Path(os.environ["SEVENTY_HOME"])
-    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(state) / "seventy"
-
-
 class Prefs:
     DEFAULTS = {"hf_endpoint": "", "download_source": None, "model_dirs": [], "instance_name": "", "autostart": True,
                 "auto_restart": True, "last_settings": None}
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = home / "prefs.json"
+        self.problems = problems
+        self.damaged = False
         self.lock = threading.Lock()
 
     def load(self) -> dict:
-        """The saved settings over DEFAULTS; a mirror address of 2.0.1 without a scheme gets one (normal_address)."""
+        """The saved settings over DEFAULTS; a mirror address of 2.0.1 without a scheme gets one (normal_address).
+        A prefs.json that cannot be read or holds no settings is kept aside and reported (store.read_json), and
+        damaged becomes True: the panel then makes no automatic start, whose choice that file held."""
         try:
             data = json.loads(self.path.read_text())
-        except (OSError, ValueError):
+            if not isinstance(data, dict):
+                raise ValueError("the file holds no settings")
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError) as e:
+            store.keep_aside(self.path, e, self.problems)
+            self.damaged = True
             data = {}
         out = {**self.DEFAULTS, **data}
         out["hf_endpoint"] = normal_address(out["hf_endpoint"])
@@ -170,7 +178,7 @@ class Prefs:
         with self.lock:
             data = self.load()
             data.update({k: v for k, v in changes.items() if k in self.DEFAULTS})
-            self.path.write_text(json.dumps(data, indent=1))
+            store.write_json(self.path, data)
             return data
 
 
@@ -225,11 +233,12 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             token_file.write_text(secrets.token_urlsafe(24))
             token_file.chmod(0o600)
         token = token_file.read_text().strip()
-    prefs = Prefs(home)
-    sup = Supervisor(home, gpu_snapshot=lambda: [vars(g) for g in hardware.sample()])
+    problems = store.Problems()
+    prefs = Prefs(home, problems)
+    sup = Supervisor(home, gpu_snapshot=lambda: [vars(g) for g in hardware.sample()], problems=problems)
     sup.auto_restart = bool(prefs.load()["auto_restart"])
-    profiles = planner.Profiles(home)
-    probes = planner.Probes(home)
+    profiles = planner.Profiles(home, problems)
+    probes = planner.Probes(home, problems)
     downloads = models.Downloads(home / "models")
     engine_info: dict = {}
 
@@ -244,7 +253,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return hardware.inventory()
 
     tele = Telemetry(home, engine_url, engine_pid=lambda: sup.status.pid if sup.status.state != "cold" else None,
-                     engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None)
+                     engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None, problems=problems)
 
     watch_stop = threading.Event()
 
@@ -275,8 +284,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                             "reserve": int(mem["reserve"]),
                             "reserve_for": planner.reserve_settings(sup.settings)})
                     seen = st.run
-                except Exception:
-                    pass
+                    problems.clear("measure")
+                except Exception as e:
+                    problems.add("measure", f"the panel cannot read or store what the engine measured at its start "
+                                 f"({type(e).__name__}: {e}); the plans of these settings stay estimates")
             elif st.state != "ready":
                 seen = None if st.state in ("cold", "crashed") else seen
 
@@ -288,11 +299,16 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         watcher.start()
         p = prefs.load()
         good = sup.last_good()
-        if p["autostart"] and good is not None:
+        if prefs.damaged and good is not None:
+            problems.add("autostart", "no automatic start: the panel settings file was damaged, so the choice of "
+                         "automatic starts is not known; check the Settings page and start the engine")
+        elif p["autostart"] and good is not None:
             try:
                 sup.start(good)
             except Exception as e:
                 sup.start_failed(good, e)
+                problems.add("autostart", f"the automatic start of the last good settings failed ({type(e).__name__}: "
+                             f"{e}); start the engine from the Start page")
         yield
         watch_stop.set()
         tele.stop()
@@ -313,8 +329,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         return await call_next(request)
 
     def settings_from(body: dict) -> Settings:
+        """The Settings of a request body; 400 for a key that is neither a setting nor one of REQUEST_KEYS."""
         try:
-            s = Settings.from_dict(body)
+            s = Settings.from_dict(body, strict=True, extra=REQUEST_KEYS)
         except (TypeError, ValueError) as e:
             raise HTTPException(400, f"bad settings: {e}")
         if not s.model or not s.gpus:
@@ -341,7 +358,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 "auto_restart": sup.auto_restart, "autostart": p["autostart"],
                 "last_good": good.public() if good else None, "last_settings": p["last_settings"],
                 "engine": dict(engine_info) if st.state == "ready" else None, "token_required": need_token,
-                "network": not is_loopback(host),
+                "network": not is_loopback(host), "problems": problems.items(),
                 "hf_endpoint_env": os.environ.get("HF_ENDPOINT") or None,
                 "download_source": download_source(p)[0], "download_endpoint": download_endpoint(p)}
 
@@ -403,7 +420,9 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             else:
                 draft = m.details.get("default_drafter")
                 rows = await asyncio.to_thread(planner.count_plans, path, draft, inv, profiles, probes)
-                out[path] = {"draft_model": draft, "rows": rows, "host": planner.host_fit(rows, inv.ram_available)}
+                error = next((r["drafter_error"] for r in rows if r.get("drafter_error")), None)
+                out[path] = {"draft_model": None if error else draft, "drafter_error": error, "rows": rows,
+                             "host": planner.host_fit(rows, inv.ram_available)}
         return out
 
     @app.post("/api/guided")
@@ -414,7 +433,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         if m is None or m.kind != "target" or not m.ok:
             raise HTTPException(400, "choose a model of this machine that seventy can serve")
         inv = await asyncio.to_thread(machine)
-        profile = guided.normalize({**profile, "model": m.path}, m.details, len(inv.gpus))
+        profile = guided.normalize({**profile, "model": m.path}, m.details, inv, lambda: planner.count_plans(
+            m.path, m.details.get("default_drafter"), inv, profiles, probes))
         return await asyncio.to_thread(kept_answer, "guided", profile,
                                        lambda: guided.choices(profile, m.details, inv, profiles, probes))
 
@@ -604,7 +624,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         def make():
             out = planner.plan(s, inv, profiles, probes)
             if steps and out.get("ok") and not out.get("errors"):
-                out["ladder"] = ladder_of(s, inv, steps)
+                out["ladder"] = ladder_of(dataclasses.replace(s, max_num_seqs=out["streams"]), inv, steps)
             return out
 
         p = dict(await asyncio.to_thread(kept_answer, "plan", {k: v for k, v in body.items() if k != "probe"}, make))
@@ -688,6 +708,15 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     @app.get("/api/prefs")
     async def get_prefs():
         return prefs_view(prefs.load())
+
+    @app.post("/api/problems/dismiss")
+    async def dismiss_problem(body: dict):
+        """Remove a problem of the panel (GET /api/state "problems") from the list after the user read it."""
+        key = body.get("key")
+        if not isinstance(key, str) or not any(p["key"] == key for p in problems.items()):
+            raise HTTPException(404, "no such problem")
+        problems.clear(key)
+        return {"problems": problems.items()}
 
     @app.post("/api/api_key")
     async def new_api_key():
@@ -786,15 +815,45 @@ def run(host: str, port: int, home: Path | None = None, require_token: bool = Fa
     import uvicorn
 
     app = create_app(host, home, require_token)
-    shown = host if host not in WILDCARD_HOSTS else _lan_address()
-    url = f"http://{shown}:{port}/" + (f"?token={app.state.token}" if app.state.need_token else "")
-    print(f"seventy panel {__version__}: {url}", flush=True)
+    query = f"?token={app.state.token}" if app.state.need_token else ""
+    print(f"seventy panel {__version__}: {panel_address(host, port, query)}", flush=True)
     if app.state.need_token:
         print("seventy panel: every request needs the UI token, which is in the URL above", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=10)
 
 
-def _lan_address() -> str:
+CONTAINER_MARKERS = ("/.dockerenv", "/run/.containerenv")
+"""Files that Docker and Podman put in a container."""
+
+
+def in_container() -> bool:
+    """Whether the panel runs in a container (CONTAINER_MARKERS): its own addresses are then not those of the
+    machine, and its port may be published as another one."""
+    return any(Path(m).exists() for m in CONTAINER_MARKERS)
+
+
+def panel_address(host: str, port: int, query: str = "") -> str:
+    """What the panel prints at start: the URL to open. On one address, that address. On every address
+    (WILDCARD_HOSTS): in a container, the way to the published port (the container's own address does not open from
+    the machine or the network); else the machine's network address (_lan_address), or when it is not known, the
+    loopback URL for this machine and the form of the URL for others."""
+    if host not in WILDCARD_HOSTS:
+        shown = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        return f"http://{shown}:{port}/{query}"
+    if in_container():
+        return (f"listening on port {port} in a container: open the port that `docker run -p` publishes for it; "
+                f"with -p {port}:{port}, http://127.0.0.1:{port}/{query} on the machine that runs the container, or "
+                f"http://ADDRESS:{port}/{query} with that machine's address from other computers")
+    lan = _lan_address()
+    if lan is None:
+        return (f"http://127.0.0.1:{port}/{query} on this machine; the network address of this machine is not known: "
+                f"from other computers open http://ADDRESS:{port}/{query} with its address")
+    return f"http://{lan}:{port}/{query}"
+
+
+def _lan_address() -> str | None:
+    """The machine's address on the network that a packet to the outside leaves from (no packet is sent), or None
+    when there is no such route."""
     import socket
 
     try:
@@ -802,4 +861,4 @@ def _lan_address() -> str:
             s.connect(("192.0.2.1", 9))
             return s.getsockname()[0]
     except OSError:
-        return "127.0.0.1"
+        return None

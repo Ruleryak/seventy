@@ -179,7 +179,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
     from .config import (ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems,
                          load_config, loop_default_passes)
     from .engine.engine import EngineConfig
-    from .hub import ModelNotFound, resolve, resolve_loop_adapter, served_name
+    from .hub import ModelNotFound, models_dir, resolve, resolve_loop_adapter, served_name
 
     tp = args.tensor_parallel or (len(args.gpus.split(",")) if args.gpus else 1)
     problems = _gpu_problems(tp)
@@ -187,7 +187,9 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print("seventy cannot start on these GPUs:\n" + "\n".join(f"  - {p}" for p in problems), file=sys.stderr)
         return 1
     try:
-        model = resolve(args.model)
+        model = resolve(args.model, draft_mtp=args.draft_model == "mtp", vision=not args.no_vision)
+        if model != args.model and Path(model).parent == models_dir():
+            print(f"seventy: the model folder of {args.model}: {model}", file=sys.stderr)
         draft_model = (resolve(args.draft_model, "drafter") if args.draft_model and args.draft_model != "mtp"
                        else args.draft_model)
         loop_adapter = resolve_loop_adapter(args.loop_adapter) if args.loop_adapter else None
@@ -241,7 +243,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print(f"seventy: no generation_config.json in {args.generation_config}", file=sys.stderr)
         return 1
     engine = EngineConfig(
-        model=model, max_num_seqs=args.max_num_seqs,
+        model=model, max_num_seqs=args.max_num_seqs or memory.AUTO_STREAMS, streams_auto=args.max_num_seqs is None,
         max_model_len=min(args.max_model_len or cfg.text.max_context, cfg.text.max_context),
         gpu_memory_utilization=args.gpu_memory_utilization, prefill_budget=args.prefill_budget,
         activation_reserve_gib=args.activation_reserve,
@@ -290,7 +292,10 @@ def main(argv: list[str] | None = None) -> int:
     check.set_defaults(fn=cmd_check_model)
     eng = sub.add_parser("engine", help="serve a model with an OpenAI-compatible API")
     eng.add_argument("--model", required=True,
-                     help="checkpoint folder, or a Hugging Face model ID (downloaded into the Hugging Face cache)")
+                     help="checkpoint folder, or a Hugging Face model ID (downloaded into the Hugging Face cache); a "
+                          "GGUF model as OWNER/NAME:VARIANT (or OWNER/NAME/SUBFOLDER, OWNER/NAME/FILE.gguf): the "
+                          "engine downloads that variant with the base model's configuration and tokenizer into a "
+                          "model folder of the panel home")
     eng.add_argument("--draft-model", help="drafter for speculative decoding: a DFlash2 folder or model ID, or mtp "
                      "(the model's own MTP layer)")
     eng.add_argument("--mtp-tokens", type=int, default=None,
@@ -318,12 +323,15 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--loop-passes", type=int,
                      help="passes of the core layers with --loop-adapter (default: the adapter's own, 3 for "
                           "Looped-Qwen3.8-27B and 2 for Looped-Qwen3.8-Flash-Next; 1: the model as it is)")
-    eng.add_argument("--max-num-seqs", type=int, default=8)
+    eng.add_argument("--max-num-seqs", type=int, default=None,
+                     help="requests that run at once (default: up to 8, the most whose state leaves a KV cache of at "
+                          "least 32,768 tokens per GPU, as the engine measures it at start)")
     eng.add_argument("--expert-offload", type=float, default=0.0,
                      help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models with NVFP4, MXFP4 or "
                           "GGUF experts; not with --gguf-int8) kept in pinned host memory: frees GPU memory for the KV "
-                          "cache or for a model that does not fit. The most used experts stay on the GPU, and a few GPU slots per layer take turns holding "
-                          "the others; decoding is slower when the router picks experts that are in host memory")
+                          "cache or for a model that does not fit. The most used experts stay on the GPU, and a few "
+                          "GPU slots per layer take turns holding the others; decoding is slower when the router picks "
+                          "experts that are in host memory")
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "

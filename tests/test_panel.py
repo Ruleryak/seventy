@@ -94,7 +94,7 @@ def test_seventy_memory_counts_this_process_and_the_engine_session():
 
 def test_inventory_gives_the_free_host_memory_that_the_engine_sizes_from(monkeypatch):
     """The panel's free RAM is the engine's (less under a cgroup memory limit), so its plan matches the engine."""
-    monkeypatch.setattr(memory, "available_host_bytes", lambda: 5 << 30)
+    monkeypatch.setattr(memory, "available_host_bytes", lambda notes=None: 5 << 30)
     assert hardware.inventory().ram_available == 5 << 30
 
 
@@ -521,21 +521,21 @@ def _status(code: int):
 
 
 def test_gguf_check_tells_a_failed_hub_request_from_a_missing_base_model(monkeypatch):
-    """The base model of a GGUF repository: a base that is not there gives the "names no base model" reason; a
-    request that fails (no network, a status that is not 404) gives the failure with the repository's name; a
-    program error is not caught."""
+    """The base model of a GGUF repository: a base that is not there gives the "names no base model" reason alone; a
+    request that fails (no network, a status that is not 404) adds the failure with the repository's name ("tried");
+    a program error is not caught."""
     def no_network(*a, **k):
         raise ConnectionError("no route")
 
     gone = _gguf_check(monkeypatch, _missing, _missing)
     assert not gone.ok and "names no base model with a config.json" in gone.reasons[0]
-    for fail, words in ((no_network, "the download source cannot be reached"),
-                        (_status(503), "the download source answered 503")):
+    assert "tried" not in gone.reasons[0]
+    for fail, words in ((no_network, "ConnectionError: no route"), (_status(503), "HfHubHTTPError: status 503")):
         got = _gguf_check(monkeypatch, fail, _missing)
-        assert got.reasons[0] == f"the configuration of the base model was not read (o/base: {words}; o/m: {words})"
+        assert got.reasons[0] == f"{gone.reasons[0]} (tried o/base: {words}; o/m: {words})"
         got = _gguf_check(monkeypatch, _missing, fail)
-        assert got.reasons[0].startswith("the configuration of the base model was not read (o/base: " + words)
-    assert "names no base model" in _gguf_check(monkeypatch, _status(404), _status(404)).reasons[0]
+        assert got.reasons[0].startswith(f"{gone.reasons[0]} (tried o/base: {words}")
+    assert _gguf_check(monkeypatch, _status(404), _status(404)).reasons[0] == gone.reasons[0]
 
     def bug(*a, **k):
         raise AttributeError("a program error")
@@ -1434,7 +1434,8 @@ def test_start_page_fields_stay_in_place_and_say_why_they_are_off():
     assert ".note-stack > .ghost { visibility: hidden; }" in css and "height: 40px" in css
     assert 'if (tag && opts.na) { tag.style.visibility = "hidden";' in js and "samp-chip" not in js
     assert "Leave the box clear" not in js and "Empty uses" not in js and "TIPS.pixels[2]" not in js
-    assert 'pillsEl([["builtin", "Built-in profile"], ["mine", "My profile file", why]]' in js
+    assert ('pillsEl([["builtin", d.builtin_profile ? "Built-in profile" : "Expert number order"], '
+            '["mine", "My profile file", why]]') in js
     assert 'pillsEl([["none", "None"], ["mine", "My options"]]' in js
     assert 'await api("/api/api_key"' not in js and "newApiKey()" in js
     rules = start_rule(js, "listJoin", "mtpTokensBlock", "mtpExpertsBlock", "int8Block", "newApiKey")
@@ -1491,3 +1492,406 @@ def test_dashboard_shows_the_slower_paths_of_the_engine():
               "console.log(JSON.stringify(out));")
     got = run_rules(script)
     assert got == [[False, ["Slower path: every all-reduce uses NCCL without peer-to-peer transfers"]], [True, []]]
+
+
+FULL_DISK_WRITE = """
+import resource, signal, sys
+from pathlib import Path
+from seventy.panel import app, planner
+from seventy.panel.supervisor import Settings, Supervisor
+
+home = Path(sys.argv[1])
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+big = "x" * 20000
+writers = {
+    "profiles": lambda: planner.Profiles(home).put(Settings(model="/m", gpus=[0]), 1, {"note": big}),
+    "prefs": lambda: app.Prefs(home).update(instance_name=big),
+    "last_good": lambda: Supervisor(home)._save_good(Settings(model="/m" + big, gpus=[0])),
+}
+try:
+    writers[sys.argv[2]]()
+except OSError as e:
+    print("refused", e.errno)
+"""
+
+
+@pytest.mark.parametrize("name", ["profiles", "prefs", "last_good"])
+def test_a_write_that_fails_halfway_keeps_the_earlier_file(tmp_path, name):
+    """The panel's JSON files are replaced in one step (store.write_json): a write that fails halfway (here a full
+    file system: the process may write only 4 KiB per file) leaves the earlier file as it was, so that the measured
+    profiles, the settings and the last good settings survive a crash or a full disk."""
+    import subprocess
+
+    from seventy.panel import app as panel
+    from seventy.panel.supervisor import Supervisor
+
+    home = tmp_path / "home"
+    home.mkdir()
+    first = Settings(model="/first", gpus=[0])
+    planner.Profiles(home).put(first, 1, {"weights": 7})
+    panel.Prefs(home).update(instance_name="lab", autostart=False)
+    Supervisor(home)._save_good(first)
+    files = {"profiles": "profiles.json", "prefs": "prefs.json", "last_good": "last_good.json"}
+    before = (home / files[name]).read_text()
+    r = subprocess.run([sys.executable, "-c", FULL_DISK_WRITE, str(home), name], capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 0 and r.stdout.startswith("refused"), r.stderr[-2000:]
+    assert (home / files[name]).read_text() == before
+    assert planner.Profiles(home).get(first, 1) == {"weights": 7}
+    assert panel.Prefs(home).load()["autostart"] is False and Supervisor(home).last_good().model == "/first"
+    assert not [p for p in home.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_a_damaged_file_is_kept_aside_reported_and_stops_the_automatic_start(tmp_path, monkeypatch):
+    """A prefs.json, profiles.json, probes.json or last_good.json that is not valid JSON is not read as empty and then
+    replaced: the panel keeps it as NAME.damaged-TIME with its bytes, lists the problem in GET /api/state (the
+    dashboard shows it until the user dismisses it) and, with damaged settings, makes no automatic start (the file
+    held that choice)."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel.supervisor import Supervisor
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    started = []
+    monkeypatch.setattr(Supervisor, "start", lambda self, s: started.append(s))
+    home = tmp_path / "home"
+    home.mkdir()
+    Supervisor(home)._save_good(Settings(model="/m", gpus=[0]))
+    prefs = '{"autostart": false, "model_dirs": ["/data/mod'
+    (home / "prefs.json").write_text(prefs)
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
+        assert started == []
+        problems = c.get("/api/state").json()["problems"]
+        assert [p["key"] for p in problems] == ["file:prefs.json", "autostart"]
+        kept = [p for p in home.iterdir() if p.name.startswith("prefs.json.damaged-")]
+        assert len(kept) == 1 and kept[0].read_text() == prefs and str(kept[0]) in problems[0]["text"]
+        r = c.post("/api/problems/dismiss", json={"key": "autostart"})
+        assert r.status_code == 200 and [p["key"] for p in r.json()["problems"]] == ["file:prefs.json"]
+        assert c.post("/api/problems/dismiss", json={"key": "autostart"}).status_code == 404
+    damaged = {"profiles.json": '{"[\\"/m\\"', "probes.json": "\x00\x00\x00",
+               "last_good.json": '{"model": "/m", "gpus": [0'}
+    for name, text in damaged.items():
+        (home / name).write_text(text)
+    problems = panel.store.Problems()
+    profiles, probes = planner.Profiles(home, problems), planner.Probes(home, problems)
+    assert profiles.get(Settings(model="/m", gpus=[0]), 1) is None and probes.get("/m", 1) is None
+    assert Supervisor(home, problems=problems).last_good() is None
+    profiles.put(Settings(model="/m", gpus=[0]), 1, {"weights": 7})
+    assert [p["key"] for p in problems.items()] == ["file:profiles.json", "file:probes.json", "file:last_good.json"]
+    for name, text in damaged.items():
+        kept = [p for p in home.iterdir() if p.name.startswith(name + ".damaged-")]
+        assert len(kept) == 1 and kept[0].read_text() == text, name
+    assert profiles.get(Settings(model="/m", gpus=[0]), 1) == {"weights": 7}
+
+
+def test_failed_readings_show_as_not_read_never_as_zero_or_no_engine(tmp_path, monkeypatch):
+    """A reading that fails is None with its error (sample["errors"]): the GPUs, the memory in use, the engine's
+    /metrics (which then keeps the energy baseline of the run instead of reading as "no engine") and seventy's
+    memory. From the third failure in a row the panel's problems list it, and the next good reading clears it."""
+    from seventy.panel import store
+
+    problems = store.Problems()
+    url = ["http://127.0.0.1:9"]
+    tele = telemetry.Telemetry(tmp_path, lambda: url[0], problems=problems)
+
+    def broken():
+        raise RuntimeError("NVML: GPU is lost")
+
+    monkeypatch.setattr(hardware, "sample", broken)
+    monkeypatch.setattr(hardware, "ram_used", lambda: (_ for _ in ()).throw(OSError("meminfo")))
+    monkeypatch.setattr(hardware, "seventy_memory", lambda pid: (_ for _ in ()).throw(PermissionError("proc")))
+    tele._run_energy = (100.0, 5.0, 101.0)
+    tele._energy = 9.0
+    s = tele.read()
+    assert s["gpus"] is None and s["ram_used"] is None and s["engine"] is None and s["seventy_ram"] is None
+    assert set(s["errors"]) == {"gpus", "ram_used", "engine", "seventy_ram"} and "GPU is lost" in s["errors"]["gpus"]
+    assert tele._energy == 9.0 and tele._run_energy == (100.0, 5.0, 101.0)
+    assert problems.items() == []
+    tele.read()
+    tele.read()
+    assert {p["key"] for p in problems.items()} == {"reading:gpus", "reading:ram_used", "reading:engine",
+                                                     "reading:seventy_ram"}
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    url[0] = None
+    s = tele.read()
+    assert s["gpus"] == [] and s["engine"] is None and "gpus" not in s["errors"] and "engine" not in s["errors"]
+    assert {p["key"] for p in problems.items()} == {"reading:ram_used", "reading:seventy_ram"}
+    rows = [{"t": 1.0, "engine": {"ttft_p95": None}}, {"t": 2.0, "engine": {"ttft_p95": None}}]
+    assert telemetry.Telemetry._mean(rows)["engine"]["ttft_p95"] is None
+
+
+def test_a_history_that_cannot_be_stored_is_reported_with_its_time(tmp_path, monkeypatch):
+    """The telemetry loop does not drop a failed store of the history: the panel's problems say since when the
+    history is not stored, and the problem goes when a store works again."""
+    from seventy.panel import store
+
+    problems = store.Problems()
+    tele = telemetry.Telemetry(tmp_path, lambda: None, problems=problems)
+    monkeypatch.setattr(tele, "read", lambda: {"t": time.time(), "cpu": 1.0, "engine": None, "gpus": []})
+    real = tele._store
+    monkeypatch.setattr(tele, "_store", lambda rows: (_ for _ in ()).throw(__import__("sqlite3").OperationalError(
+        "database or disk is full")))
+    for _ in range(telemetry.STORE_EVERY):
+        tele.step(time.time(), time.time())
+    assert [p["key"] for p in problems.items()] == ["history"]
+    assert "not stored since" in problems.items()[0]["text"] and "disk is full" in problems.items()[0]["text"]
+    monkeypatch.setattr(tele, "_store", real)
+    tele.step(time.time(), time.time())
+    assert problems.items() == []
+
+
+class FakeNvmlError(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+def fake_nvml(link_error=None, missing=()):
+    """A stand-in pynvml with 2 GPUs joined by one NVLink link; link_error: the NVML error code of every link query
+    of GPU 0 after its first link; missing: the readings that raise "not supported"."""
+    from types import SimpleNamespace
+
+    def maybe(name, value):
+        def get(h, *a):
+            if name in missing:
+                raise FakeNvmlError(3)
+            return value
+        return get
+
+    def state(h, link):
+        if link == 0:
+            return 1
+        raise FakeNvmlError(link_error if h == 0 and link_error is not None else 3)
+
+    return SimpleNamespace(
+        NVMLError=FakeNvmlError, NVML_ERROR_NOT_SUPPORTED=3, NVML_ERROR_INVALID_ARGUMENT=2, NVML_TEMPERATURE_GPU=0,
+        NVML_CLOCK_SM=1, nvmlDeviceGetCount=lambda: 2, nvmlDeviceGetHandleByIndex=lambda i: i,
+        nvmlDeviceGetPciInfo=lambda h: SimpleNamespace(busId=f"0000:0{h}:00.0"),
+        nvmlDeviceGetNvLinkState=state,
+        nvmlDeviceGetNvLinkRemotePciInfo=lambda h, link: SimpleNamespace(busId=f"0000:0{1 - h}:00.0"),
+        nvmlDeviceGetUtilizationRates=maybe("util", SimpleNamespace(gpu=50)),
+        nvmlDeviceGetMemoryInfo=maybe("memory", SimpleNamespace(used=1 << 30, total=32 << 30)),
+        nvmlDeviceGetTemperature=maybe("temperature", 40), nvmlDeviceGetPowerUsage=maybe("power", 100_000),
+        nvmlDeviceGetEnforcedPowerLimit=maybe("limit", 250_000), nvmlDeviceGetClockInfo=maybe("clock", 1380),
+        nvmlDeviceGetTotalEnergyConsumption=maybe("energy", 5_000_000))
+
+
+def test_gpu_readings_and_nvlink_links_that_nvml_cannot_give_are_unknown(monkeypatch):
+    """A GPU reading that NVML cannot give is None (the dashboard shows "–", never 0 W or 0 °C); an NVLink query
+    that fails with another error than "not supported" makes the links unknown, and the plan says that it could
+    not read them instead of "not every GPU pair has NVLink"."""
+    nv = fake_nvml(missing=("power", "temperature"))
+    monkeypatch.setattr(hardware, "_nvml", lambda: nv)
+    g = hardware.sample()[0]
+    assert g.power is None and g.temperature is None and g.util == 50 and g.power_limit == 250.0
+    assert g.energy == 5000.0 and g.memory_used == 1 << 30
+    assert hardware.nvlinks(nv, 0, {"0000:01:00.0": 1}) == {1: 1}
+    lost = fake_nvml(link_error=15)
+    assert hardware.nvlinks(lost, 0, {"0000:01:00.0": 1}) is None
+    inv = fake_inventory(2)
+    inv.gpus[0].links = None
+    assert hardware.nvlink_full(inv, [0, 1]) is None
+    assert inv.to_dict()["gpus"][0]["links"] is None
+    inv.gpus[0].links = {}
+    assert hardware.nvlink_full(inv, [0, 1]) is False
+
+
+def test_the_disk_free_is_that_of_the_hub_cache_with_hf_home(tmp_path, monkeypatch):
+    """With HF_HOME set and HF_HUB_CACHE not set, the disk figure is that of $HF_HOME/hub, where downloads go."""
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    (tmp_path / "hf" / "hub").mkdir(parents=True)
+    monkeypatch.setattr(hardware, "driver_version", lambda: (_ for _ in ()).throw(RuntimeError("no NVML")))
+    assert hardware.inventory().disk_path == str(tmp_path / "hf" / "hub")
+
+
+def test_unreadable_reports_logs_and_a_failed_autostart_are_shown(tmp_path, monkeypatch):
+    """An error report that cannot be read is listed with its error (not left out, so the page does not say "No
+    error reports"), and opening it gives the error; an engine log that cannot be read and an automatic start that
+    fails are panel problems."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+    from seventy.panel import store
+    from seventy.panel.supervisor import Supervisor
+
+    home = tmp_path / "home"
+    sup = Supervisor(home, problems=(problems := store.Problems()))
+    (home / "reports" / "20261222-1.json").write_text('{"time": 1')
+    (home / "reports" / "20261222-2.json").write_text(json.dumps({"time": 2.0, "reason": "crash", "stage": "cache"}))
+    listed = sup.reports()
+    assert [r["name"] for r in listed] == ["20261222-2.json", "20261222-1.json"]
+    assert listed[1]["error"].startswith("the report cannot be read") and listed[0]["reason"] == "crash"
+    assert sup.report("20261222-1.json")["error"].startswith("the report cannot be read")
+    assert sup.report("none.json") is None
+    log = home / "a-folder"
+    log.mkdir()
+    assert sup._follow(home / "missing.log", 0) == 0 and problems.items() == []
+    assert sup._follow(log, 7) == 7 and [p["key"] for p in problems.items()] == ["engine-log"]
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+
+    def fails(self, s):
+        raise RuntimeError("GPU 3 is gone")
+
+    monkeypatch.setattr(Supervisor, "start", fails)
+    Supervisor(home)._save_good(Settings(model="/m", gpus=[0]))
+    with TestClient(panel.create_app("127.0.0.1", home), base_url=LOCAL) as c:
+        got = c.get("/api/state").json()["problems"]
+        assert [p["key"] for p in got] == ["autostart"] and "GPU 3 is gone" in got[0]["text"]
+        assert c.get("/api/reports/20261222-1.json").json()["error"].startswith("the report cannot be read")
+
+
+def test_the_dashboard_names_the_drafter_method_and_the_held_memory():
+    """The dashboard's verify tile takes the drafter method from the engine (/info draft_method of the drafter
+    class), never a fixed "DFlash2"; the GPUs field warns about the memory that other programs hold
+    (Gpu.memory_held, which the plan leaves out)."""
+    from seventy.model.dflash2 import Drafter
+    from seventy.model.dspark import DSparkDrafter
+    from seventy.model.inkling2_dspark import Inkling2Drafter
+    from seventy.model.mtp import MtpDrafter
+    from seventy.model.nemochonk_mtp import NanoMtpDrafter
+
+    assert (Drafter.method, DSparkDrafter.method, Inkling2Drafter.method, MtpDrafter.method,
+            NanoMtpDrafter.method) == ("DFlash2", "DSpark", "DSpark", "MTP", "MTP")
+    core = (Path(planner.__file__).parent.parent / "api" / "core.py").read_text()
+    assert '"draft_method": engine.drafter.method' in core
+    web = Path(planner.__file__).parent / "webui"
+    js = "".join((web / f).read_text() for f in ("app.js", "models.js", "start.js"))
+    assert '"DFlash2 verify"' not in js and '|| "DFlash2"' not in js and "info.draft_method" in js
+    assert "g.memory_used > 1 << 30" not in js and "g.memory_held > 1 << 30" in js
+    assert "the plan counts the whole GPU" not in js
+
+
+def test_unknown_settings_keys_are_refused_with_their_names(tmp_path, monkeypatch):
+    """POST /api/plan, /api/start and /api/probe refuse a key that is no setting (a misspelled or newer setting would
+    start with the default) with its name; the request keys of the Start page (guided, probe, ladder, check_id) pass.
+    Saved settings of an older version still load without their old keys."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    monkeypatch.setattr(Supervisor, "start", lambda self, s: None)
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
+        for path in ("/api/plan", "/api/start", "/api/probe"):
+            r = c.post(path, json={"model": "/m", "gpus": [0], "max_num_seq": 4, "kv_dtype": "int8"})
+            assert r.status_code == 400
+            assert r.json()["detail"] == "bad settings: unknown settings: kv_dtype, max_num_seq"
+        r = c.post("/api/plan", json={"model": "/m", "gpus": [0], "guided": {}, "probe": False, "ladder": [4],
+                                      "check_id": "x"})
+        assert r.status_code == 200
+    s = Settings.from_dict({"model": "/m", "gpus": [0], "an_old_setting": 1})
+    assert s.model == "/m"
+    with pytest.raises(ValueError, match="unknown settings: an_old_setting"):
+        Settings.from_dict({"model": "/m", "gpus": [0], "an_old_setting": 1}, strict=True)
+
+
+def test_unknown_host_memory_figures_are_plan_warnings(tmp_path, monkeypatch):
+    """A cgroup with a memory limit whose memory in use cannot be read counts its whole limit as free (an upper
+    bound, as before), and says so: the notes go to the inventory and the plan's warnings. /proc/meminfo that
+    cannot be read is a note too."""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       524288000 kB\nMemAvailable:   419430400 kB\n")
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/job\n")
+    leaf = tmp_path / "cgroup" / "job"
+    leaf.mkdir(parents=True)
+    (leaf / "memory.max").write_text(f"{48 << 30}\n")
+    (leaf / "memory.current").write_text("not a number\n")
+    notes: list[str] = []
+    assert memory.available_host_bytes(str(tmp_path / "cgroup"), str(proc_cg), str(meminfo), notes=notes) == 48 << 30
+    assert len(notes) == 1 and "memory.current" in notes[0] and "counts that whole limit as free" in notes[0]
+    notes = []
+    assert memory.available_host_memory(str(tmp_path / "none"), str(proc_cg), str(tmp_path / "none"),
+                                        notes=notes) is None
+    assert notes[0].startswith("MemAvailable of") and notes[-1].startswith("the free host memory is not known")
+    monkeypatch.setattr(memory, "available_host_bytes", lambda notes=None: notes.append("a note") or 7)
+    inv = hardware.inventory()
+    assert inv.ram_available == 7 and inv.ram_notes == ["a note"]
+
+
+def test_files_that_cannot_be_read_are_errors_not_zero_bytes(tmp_path):
+    """A loop adapter, a drafter configuration, Inkling's DSpark drafter configuration and the files of a GGUF folder
+    that cannot be read raise memory.UnreadableFile with the file named (the plan shows it as its error), instead of
+    counting 0 bytes; a drafter card that is there but cannot be read too. A drafter without a card has no base."""
+    from types import SimpleNamespace
+
+    from seventy.families.inkling2 import Inkling2Family
+
+    bad = tmp_path / "adapter.safetensors"
+    bad.write_bytes(b"\x10\x00\x00\x00\x00\x00\x00\x00{not json}")
+    cfg = SimpleNamespace(text=SimpleNamespace(loop=SimpleNamespace(adapter=str(bad)), hidden_size=8))
+    for fn in (memory.loop_adapter_bytes, lambda c: memory.loop_activation_bytes(c, 16)):
+        with pytest.raises(memory.UnreadableFile, match="adapter.safetensors cannot be read"):
+            fn(cfg)
+    (tmp_path / "ink").mkdir()
+    (tmp_path / "ink" / "config.json").write_text(json.dumps({"mtp_config": {"block_size": 8}}))
+    with pytest.raises(memory.UnreadableFile, match="mtp_config of .*config.json"):
+        Inkling2Family().mtp_ring_bytes(tmp_path / "ink")
+    gguf = tmp_path / "gguf"
+    gguf.mkdir()
+    (gguf / "mmproj-F16.gguf").write_bytes(b"")
+    with pytest.raises(memory.UnreadableFile, match="has no GGUF model file"):
+        memory.head_in_fp16(None, gguf)
+    drafter = tmp_path / "drafter"
+    drafter.mkdir()
+    assert memory.drafter_base(drafter) is None
+    (drafter / "README.md").mkdir()
+    with pytest.raises(memory.UnreadableFile, match="README.md cannot be read"):
+        memory.drafter_base(drafter)
+
+
+def test_the_printed_address_opens_from_where_the_user_is(tmp_path, monkeypatch, capsys):
+    """At start the panel prints an address that opens: on one listen address, that address; on every address, the
+    machine's network address; in a container (Docker, Podman), not the container's own address (on Docker's bridge
+    network, which neither the machine nor the network opens) but the published port; when the machine's address is
+    not known, the loopback URL for this machine and the form for other computers, not a loopback URL as if for
+    everyone."""
+    import socket
+
+    import uvicorn
+
+    from seventy.panel import app as panel
+
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    monkeypatch.setattr(hardware, "inventory", lambda *a, **k: fake_inventory())
+    monkeypatch.setattr(panel, "CONTAINER_MARKERS", (str(tmp_path / "none"),), raising=False)
+
+    class Route:
+        def __init__(self, address):
+            self.address = address
+
+        def __call__(self, *a, **k):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def connect(self, target):
+            if self.address is None:
+                raise OSError("Network is unreachable")
+
+        def getsockname(self):
+            return (self.address, 40000)
+
+    def printed(host, address):
+        monkeypatch.setattr(socket, "socket", Route(address))
+        panel.run(host, 8270, tmp_path / "home")
+        return capsys.readouterr().out.splitlines()[0]
+
+    assert printed("127.0.0.1", "203.0.113.5").endswith(": http://127.0.0.1:8270/")
+    assert printed("0.0.0.0", "203.0.113.5").endswith(": http://203.0.113.5:8270/")
+    unknown = printed("0.0.0.0", None)
+    assert "not known" in unknown and "http://ADDRESS:8270/" in unknown
+    (tmp_path / "dockerenv").touch()
+    monkeypatch.setattr(panel, "CONTAINER_MARKERS", (str(tmp_path / "dockerenv"),), raising=False)
+    docker = printed("0.0.0.0", "198.51.100.7")
+    assert "198.51.100.7" not in docker and "in a container" in docker and "docker run -p" in docker

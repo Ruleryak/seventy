@@ -20,6 +20,8 @@ shows that GPU.
 from __future__ import annotations
 
 import dataclasses
+import functools
+import itertools
 import json
 import os
 import subprocess
@@ -29,6 +31,8 @@ from pathlib import Path
 
 from .. import families, memory
 from ..config import UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config
+from ..expert_profiles import has_builtin_profile
+from . import store
 from .hardware import Inventory, gpu_set_problems, nvlink_full
 from .supervisor import Settings
 
@@ -114,14 +118,15 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
 
 
 class Profiles:
-    def __init__(self, home: Path):
+    """What starts measured, in profiles.json of the panel home (store.write_json; a damaged file is kept aside and
+    reported to problems)."""
+
+    def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = Path(home) / "profiles.json"
+        self.problems = problems
 
     def load(self) -> dict:
-        try:
-            return json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {}
+        return store.read_json(self.path, {}, self.problems)
 
     def get(self, s: Settings, gpu_bytes: int) -> dict | None:
         """What a start of s measured on GPUs whose smallest has gpu_bytes of memory (NVML)."""
@@ -130,7 +135,7 @@ class Profiles:
     def put(self, s: Settings, gpu_bytes: int, measured: dict) -> None:
         data = self.load()
         data[profile_key(s, gpu_bytes)] = measured
-        self.path.write_text(json.dumps(data, indent=1))
+        store.write_json(self.path, data)
 
 
 class Probes:
@@ -138,8 +143,9 @@ class Probes:
     measures in the background, in a process of its own on one GPU (it takes a few seconds to a minute and up to a few
     GiB of that GPU's memory, which the process gives back when it ends)."""
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = Path(home) / "probes.json"
+        self.problems = problems
         self.running: set[str] = set()
         self.failed: dict[str, str] = {}
         self.lock = threading.Lock()
@@ -150,10 +156,7 @@ class Probes:
         return json.dumps([str(Path(model).resolve()), tp] + (["dense q8"] if dense_q8 else []))
 
     def load(self) -> dict:
-        try:
-            return json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {}
+        return store.read_json(self.path, {}, self.problems)
 
     def get(self, model: str, tp: int, dense_q8: bool = False) -> dict | None:
         """The stored measurement of model on tp GPUs (with --dense-q8: dense_q8) in the current format
@@ -197,7 +200,7 @@ class Probes:
             with self.lock:
                 data = self.load()
                 data[k] = result
-                self.path.write_text(json.dumps(data, indent=1))
+                store.write_json(self.path, data)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
             self.failed[k] = str(e)
         finally:
@@ -236,6 +239,19 @@ def captures(s: Settings, cfg, drafter) -> bool:
     return drafter is not None or (s.draft_model == "mtp" and families.of(cfg).mtp_ring_bytes(s.model) > 0)
 
 
+def _named_read_errors(fn):
+    """plan with a file that cannot be read (memory.UnreadableFile: a weight shard, a loop adapter, a drafter
+    configuration) as the plan's error that names the file, instead of a plan that counts 0 bytes for it."""
+    @functools.wraps(fn)
+    def checked(s: Settings, inv: Inventory, *args, **kwargs) -> dict:
+        try:
+            return fn(s, inv, *args, **kwargs)
+        except memory.UnreadableFile as e:
+            return {"ok": False, "errors": [str(e)], "warnings": [], "tp": max(1, len(s.gpus))}
+    return checked
+
+
+@_named_read_errors
 def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None) -> dict:
     errors, warnings = list(gpu_set_problems(inv, s.gpus)), []
     tp = max(1, len(s.gpus))
@@ -291,8 +307,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if offload and not memory.can_offload(cfg, s.model):
         errors.append("only the NVFP4, MXFP4 or GGUF routed experts of a mixture-of-experts model can stay in host "
                       "memory; set Experts in host memory to 0")
-    if not 0 <= offload <= 0.95:
-        errors.append("Experts in host memory is a share from 0 to 95 %")
+    if not 0 <= offload <= 1:
+        errors.append("Experts in host memory is a share from 0 to 100 %")
     if offload and s.gguf_int8:
         errors.append("Experts in host memory work with the exact GGUF products only; turn off GGUF products with "
                       "8-bit activations")
@@ -345,6 +361,11 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         (memory.drafter_bytes_per_slot(drafter, tp) if drafter else 0) + rings
     room = int(gpu_bytes * s.gpu_memory_utilization) - weights - overhead - reserve
     per_block = memory.kv_bytes_per_block(cfg, 16, s.kv_cache_dtype, tp, int(mtp), memory.kv_split(cfg, tp, 16))
+    auto = s.max_num_seqs is None
+    if auto:
+        s = dataclasses.replace(s, max_num_seqs=memory.auto_streams(room, per_slot, per_block, max_len, 16,
+                                                                    s.prefix_cache, s.cache_entries,
+                                                                    s.host_cache_gib != 0))
     entries = memory.prefix_entries(s.max_num_seqs, s.prefix_cache, s.cache_entries, room, per_slot,
                                     s.host_cache_gib != 0, -(-min(max_len, 1024) // 16) * per_block)
     slots = s.max_num_seqs + entries
@@ -365,6 +386,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         "reserve_measured": bool(measured and measured.get("reserve_for") == reserve_settings(s)),
         "state": p.state,
         "cache_entries": entries,
+        "streams": s.max_num_seqs,
+        "streams_auto": auto,
         "kv": p.blocks * p.kv_per_block,
         "kv_tokens": p.kv_tokens,
         "max_model_len": max_len,
@@ -430,11 +453,22 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         listed = " and ".join(f"{b / 2**30:.0f} GiB" for b in sizes)
         warnings.append(f"the GPUs have different memory sizes ({listed}); every GPU gets the KV cache of the smallest "
                         f"one, so the larger GPUs keep memory unused (this plan shows the smallest GPU)")
-    if tp > 1 and not out["nvlink_full"]:
+    if offload and not s.expert_profile and not has_builtin_profile(cfg.text):
+        warnings.append("this model has no built-in expert profile: with experts in host memory the GPUs keep the "
+                        "experts with the lowest numbers, not the most used ones; a profile file of your own prompts "
+                        "(Expert profile) keeps the most used")
+    if tp > memory.UNEVEN_MAX_GPUS:
+        warnings.append(f"{tp} GPUs in tensor parallel are not tested; the plan's figures for {tp} GPUs are "
+                        f"estimates of the 4-GPU rules")
+    if tp > 1 and out["nvlink_full"] is None:
+        warnings.append("NVML could not read the NVLink links of these GPUs; without NVLink between every pair, "
+                        "tensor parallel is slower")
+    elif tp > 1 and not out["nvlink_full"]:
         warnings.append("not every GPU pair has NVLink; tensor parallel will be slower")
     if inv.ram_available and inv.ram_available < 16 << 30:
         warnings.append(f"only {inv.ram_available / 2**30:.0f} GiB of RAM is available; loading may be slow")
     warnings.extend(gpu_held_problems(inv, s.gpus))
+    warnings.extend(inv.ram_notes)
     return out
 
 
@@ -448,9 +482,32 @@ engine refuses some of these starts, for example Mistral 5 Nano GGUF with MTP on
 
 
 def count_gpus(inv: Inventory, n: int) -> list[int]:
-    """The n GPUs of the machine with the most memory (the lowest ids among equals): the GPUs of a plan for n GPUs."""
+    """The GPUs of a plan for n GPUs: the n GPUs with the most memory (the lowest ids among equals). When NVLink does
+    not join every pair of them, the first set of n GPUs (lowest ids first) of the same memory sizes whose every pair
+    has NVLink, if there is one (each all-reduce then stays on NVLink)."""
     ranked = sorted(inv.gpus, key=lambda g: (-g.memory_total, g.id))
-    return sorted(g.id for g in ranked[:n])
+    first = sorted(g.id for g in ranked[:n])
+    if n < 2 or nvlink_full(inv, first) is not False:
+        return first
+    sizes = sorted(g.memory_total for g in ranked[:n])
+    by_id = {g.id: g for g in inv.gpus}
+    for ids in itertools.combinations(sorted(by_id), n):
+        if sorted(by_id[i].memory_total for i in ids) == sizes and nvlink_full(inv, list(ids)):
+            return list(ids)
+    return first
+
+
+def default_gpu_count(inv: Inventory, counts: list[int], rows=None) -> int:
+    """The GPU count of a model when the user chose none (counts: those that the model splits over, at most the
+    machine's): the most of them, except when NVLink does not join every pair of those GPUs (count_gpus). Over PCIe
+    each all-reduce crosses PCIe and more GPUs can decode slower (docs/ADVANCED.md, 16 GB GPUs), so there it is the
+    fewest count whose row of count_plans (rows(), computed only then) holds one request at the full context (state
+    "yes"), else the most. NVLink links that NVML cannot read count as NVLink."""
+    most = max(counts)
+    if most < 2 or nvlink_full(inv, count_gpus(inv, most)) is not False:
+        return most
+    states = {r["gpus"]: r.get("state") for r in (rows() if rows else [])}
+    return next((n for n in sorted(counts) if states.get(n) == "yes"), most)
 
 
 def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None,
@@ -479,6 +536,18 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
     return 0.0, p
 
 
+def _rows_name_read_errors(fn):
+    """count_plans with a file that cannot be read (memory.UnreadableFile) as the note of every row ("no")."""
+    @functools.wraps(fn)
+    def checked(model: str, draft_model: str | None, inv: Inventory, *args, **kwargs) -> list[dict]:
+        try:
+            return fn(model, draft_model, inv, *args, **kwargs)
+        except memory.UnreadableFile as e:
+            return [{"gpus": n, "state": "no", "note": str(e)} for n in range(1, min(8, len(inv.gpus)) + 1)]
+    return checked
+
+
+@_rows_name_read_errors
 def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: Profiles | None = None,
                 probes: Probes | None = None, **settings) -> list[dict]:
     """The plan of model with its default drafter and the default settings (plus settings) on 1 GPU, 2 GPUs and so
@@ -493,11 +562,13 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
     except (OSError, ValueError, KeyError) as e:
         reasons = e.reasons if isinstance(e, UnsupportedModel) else [str(e)]
         return [{"gpus": n, "state": "no", "note": "; ".join(reasons)} for n in range(1, min(8, len(inv.gpus)) + 1)]
-    drafter = None
+    drafter, drafter_error = None, None
     if draft_model and draft_model != "mtp":
         try:
             drafter = memory.DrafterShape.from_checkpoint(draft_model)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError) as e:
+            drafter_error = (f"the default drafter {draft_model} cannot be read ({type(e).__name__}: {e}); this row is "
+                             f"planned without it")
             draft_model = None
     host_table = memory.host_table_bytes(model)
     for n in range(1, min(8, len(inv.gpus)) + 1):
@@ -536,6 +607,8 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
                                  "prefix_cache": int(p.get("host_tier_min") or 0)}
             row["host"] = sum(row["host_parts"].values())
         out.append(row)
+    for row in out if drafter_error else ():
+        row.update(drafter_error=drafter_error, note=drafter_error + (f"; {row['note']}" if row.get("note") else ""))
     return out
 
 

@@ -179,7 +179,8 @@ def test_a_gguf_model_folder_without_config_json_says_so_with_a_drafter_beside_t
     with pytest.raises(UnsupportedModel) as e:
         load_config(folder)
     assert e.value.reasons == [f"no config.json in {folder} (a GGUF folder also needs the base model's config.json "
-                               f"and tokenizer.json)"]
+                               f"and tokenizer.json: --model OWNER/NAME:VARIANT, or Download on the panel's Models "
+                               f"page, makes the folder of a GGUF model on the Hugging Face Hub with them)"]
     monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
     assert cli.main(["engine", "--model", str(folder)]) == 1
     out = capsys.readouterr().out

@@ -41,7 +41,8 @@ class Gpu:
     bus_id: str
     memory_total: int
     compute_capability: tuple[int, int]
-    links: dict[int, int] = field(default_factory=dict)
+    links: dict[int, int] | None = field(default_factory=dict)
+    """NVLink link counts to each other GPU id; None when NVML could not tell (nvlinks)."""
     memory_held: int = 0
     """Memory that an engine of the panel cannot get (held_memory): other programs' and the driver's."""
     memory_held_problem: str = ""
@@ -54,22 +55,25 @@ class Inventory:
     gpus: list[Gpu]
     cpu: str
     cpu_threads: int
-    ram_total: int
+    ram_total: int | None
     ram_available: int
     disk_free: int
     disk_path: str
     error: str | None = None
     cpu_experts: bool = False
     """Whether the CPU has the features of the CPU expert kernels (memory.CPU_EXPERT_FLAGS)."""
+    ram_notes: list[str] = field(default_factory=list)
+    """Why the free host memory (ram_available) is not fully known (memory.available_host_memory notes)."""
 
     def to_dict(self) -> dict:
         d = asdict(self)
         for g in d["gpus"]:
-            g["links"] = {str(k): v for k, v in g["links"].items()}
+            g["links"] = None if g["links"] is None else {str(k): v for k, v in g["links"].items()}
         return d
 
 
 def _meminfo() -> dict[str, int]:
+    """The fields of /proc/meminfo in bytes (empty when the file cannot be read)."""
     out = {}
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -80,6 +84,18 @@ def _meminfo() -> dict[str, int]:
     except OSError:
         pass
     return out
+
+
+def ram_used() -> int:
+    """The host memory in use (MemTotal less MemAvailable of /proc/meminfo) in bytes; raises an error (OSError,
+    KeyError) when the file or a field cannot be read, so that no reading of 0 stands for an unknown value."""
+    mem: dict[str, int] = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts:
+            mem[key] = int(parts[0]) * 1024
+    return mem["MemTotal"] - mem["MemAvailable"]
 
 
 def _cpu_name() -> str:
@@ -121,6 +137,26 @@ def held_memory(nv, h, engine_session: int | None = None) -> tuple[int, str]:
         return 0, f"NVML cannot read the GPU memory in use ({type(e).__name__}: {e})"
 
 
+def nvlinks(nv, h, bus_to_id: dict[str, int]) -> dict[int, int] | None:
+    """The NVLink link counts of the GPU with NVML handle h to each other GPU (bus_to_id: the ids by PCI bus id).
+    NVML's "not supported" or "invalid argument" for a link means that the link does not exist; any other NVML error
+    makes the links unknown (None), so that no plan reads a failed query as a GPU without NVLink."""
+    links: dict[int, int] = {}
+    for link in range(18):
+        try:
+            if nv.nvmlDeviceGetNvLinkState(h, link) != 1:
+                continue
+            remote = _text(nv.nvmlDeviceGetNvLinkRemotePciInfo(h, link).busId).lower()
+        except nv.NVMLError as e:
+            if getattr(e, "value", None) in (nv.NVML_ERROR_NOT_SUPPORTED, nv.NVML_ERROR_INVALID_ARGUMENT):
+                continue
+            return None
+        j = bus_to_id.get(remote)
+        if j is not None:
+            links[j] = links.get(j, 0) + 1
+    return links
+
+
 def gpus(engine_session: int | None = None) -> list[Gpu]:
     """The GPUs in PCI bus order, with NVLink link counts to each other GPU and the memory that an engine of the
     panel cannot get (held_memory; engine_session: the process session of the panel's engine)."""
@@ -133,17 +169,7 @@ def gpus(engine_session: int | None = None) -> list[Gpu]:
     bus_to_id = {bus.lower(): i for i, (bus, _) in enumerate(found)}
     out = []
     for i, (bus, h) in enumerate(found):
-        links: dict[int, int] = {}
-        for link in range(18):
-            try:
-                if nv.nvmlDeviceGetNvLinkState(h, link) != 1:
-                    continue
-                remote = _text(nv.nvmlDeviceGetNvLinkRemotePciInfo(h, link).busId).lower()
-            except nv.NVMLError:
-                continue
-            j = bus_to_id.get(remote)
-            if j is not None:
-                links[j] = links.get(j, 0) + 1
+        links = nvlinks(nv, h, bus_to_id)
         held, problem = held_memory(nv, h, engine_session)
         out.append(Gpu(i, _text(nv.nvmlDeviceGetName(h)), _text(nv.nvmlDeviceGetUUID(h)), bus,
                        int(nv.nvmlDeviceGetMemoryInfo(h).total), tuple(nv.nvmlDeviceGetCudaComputeCapability(h)),
@@ -181,8 +207,10 @@ def driver_version() -> str:
 def inventory(disk_path: str | None = None, engine_session: int | None = None) -> Inventory:
     """The machine; engine_session: the process session of the panel's engine, whose GPU memory a new start frees
     (gpus)."""
+    from .models import hub_cache
+
     mem = _meminfo()
-    path = disk_path or os.environ.get("HF_HUB_CACHE") or str(Path.home() / ".cache" / "huggingface")
+    path = disk_path or str(hub_cache())
     probe = Path(path)
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
@@ -191,8 +219,10 @@ def inventory(disk_path: str | None = None, engine_session: int | None = None) -
         driver, found, error = driver_version(), gpus(engine_session), None
     except Exception as e:
         driver, found, error = "", [], f"NVML is not available: {e}"
-    return Inventory(driver, found, _cpu_name(), os.cpu_count() or 0, mem.get("MemTotal", 0),
-                     memory.available_host_bytes(), disk, str(probe), error, memory.cpu_has_expert_kernels())
+    notes: list[str] = []
+    free = memory.available_host_bytes(notes=notes)
+    return Inventory(driver, found, _cpu_name(), os.cpu_count() or 0, mem.get("MemTotal"), free, disk, str(probe),
+                     error, memory.cpu_has_expert_kernels(), notes)
 
 
 def usable_memory(gpus: list[Gpu]) -> int:
@@ -221,26 +251,30 @@ def gpu_set_problems(inv: Inventory, ids: list[int]) -> list[str]:
     return problems
 
 
-def nvlink_full(inv: Inventory, ids: list[int]) -> bool:
-    """Whether every pair of the GPUs has a direct NVLink link."""
+def nvlink_full(inv: Inventory, ids: list[int]) -> bool | None:
+    """Whether every pair of the GPUs has a direct NVLink link; None when the links of one of them are unknown
+    (nvlinks)."""
     known = {g.id: g for g in inv.gpus}
+    if any(known[i].links is None for i in ids if i in known):
+        return None
     return all(known[a].links.get(b, 0) > 0 for a in ids for b in ids if a != b and a in known and b in known)
 
 
 @dataclass
 class GpuSample:
+    """Live readings of one GPU; a value that NVML cannot give is None (shown as not available, never as 0)."""
     id: int
-    util: int
-    memory_used: int
-    temperature: int
-    power: float
-    power_limit: float
-    sm_clock: int
+    util: int | None
+    memory_used: int | None
+    temperature: int | None
+    power: float | None
+    power_limit: float | None
+    sm_clock: int | None
     energy: float | None = None
 
 
 def sample() -> list[GpuSample]:
-    """Live GPU readings in PCI bus order."""
+    """Live GPU readings in PCI bus order (GpuSample)."""
     nv = _nvml()
     handles = []
     for i in range(nv.nvmlDeviceGetCount()):
@@ -249,26 +283,21 @@ def sample() -> list[GpuSample]:
     handles.sort(key=lambda x: x[0])
     out = []
     for i, (_, h) in enumerate(handles):
-        def read(fn, *args, default=0):
+        def read(fn, *args, scale=None):
             try:
-                return fn(h, *args)
+                v = fn(h, *args)
             except nv.NVMLError:
-                return default
+                return None
+            return v / scale if scale else int(v)
 
-        util = read(nv.nvmlDeviceGetUtilizationRates, default=None)
-        mem = read(nv.nvmlDeviceGetMemoryInfo, default=None)
-        out.append(GpuSample(i, int(util.gpu) if util else 0, int(mem.used) if mem else 0,
-                             int(read(nv.nvmlDeviceGetTemperature, nv.NVML_TEMPERATURE_GPU)),
-                             read(nv.nvmlDeviceGetPowerUsage) / 1000.0,
-                             read(nv.nvmlDeviceGetEnforcedPowerLimit) / 1000.0,
-                             int(read(nv.nvmlDeviceGetClockInfo, nv.NVML_CLOCK_SM)),
-                             _joules(read(nv.nvmlDeviceGetTotalEnergyConsumption, default=None))))
+        util = read(lambda h: nv.nvmlDeviceGetUtilizationRates(h).gpu)
+        mem = read(lambda h: nv.nvmlDeviceGetMemoryInfo(h).used)
+        out.append(GpuSample(i, util, mem, read(nv.nvmlDeviceGetTemperature, nv.NVML_TEMPERATURE_GPU),
+                             read(nv.nvmlDeviceGetPowerUsage, scale=1000.0),
+                             read(nv.nvmlDeviceGetEnforcedPowerLimit, scale=1000.0),
+                             read(nv.nvmlDeviceGetClockInfo, nv.NVML_CLOCK_SM),
+                             read(nv.nvmlDeviceGetTotalEnergyConsumption, scale=1000.0)))
     return out
-
-
-def _joules(millijoules) -> float | None:
-    """NVML's energy counter (millijoules since the driver loaded) in joules; None where the GPU has no counter."""
-    return None if millijoules is None else millijoules / 1000.0
 
 
 def seventy_memory(session: int | None) -> int:

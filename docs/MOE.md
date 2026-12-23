@@ -93,36 +93,15 @@ With `mapped` or `stream`, keep the model on a local disk. A network disk makes 
 
 ### The GGUF model of Qwen4-35B-A3B without the panel
 
-Make the model folder (`./qwen4-gguf/UD-Q4_K_XL`, 37.2 GB; the model files hold the MTP layer):
+Start the engine on one GPU with the MTP drafter. The engine downloads the UD-Q4_K_XL files (36.2 GB; they hold the
+MTP layer), the vision projector file (0.9 GB), and the configuration, the chat encoding, the tokenizer and the image
+settings of `Qwen/Qwen4-35B-A3B` into one model folder ([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)):
 
-1. Download the UD-Q4_K_XL files (36.2 GB) into the `UD-Q4_K_XL` folder:
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --gpus 0 --draft-model mtp
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir ./qwen4-gguf
-   ```
-
-2. Download the vision projector file (0.9 GB) into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir ./qwen4-gguf/UD-Q4_K_XL
-   ```
-
-3. Download the configuration, the chat encoding, the tokenizer and the image settings of the Hugging Face model
-   into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download Qwen/Qwen4-35B-A3B config.json generation_config.json encoding_qwen4.py \
-     tokenizer-compat/tokenizer.json tokenizer-compat/tokenizer_config.json preprocessor_config.json \
-     video_preprocessor_config.json --local-dir ./qwen4-gguf/UD-Q4_K_XL
-   ```
-
-4. Start the engine on one GPU with the MTP drafter:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./qwen4-gguf/UD-Q4_K_XL --gpus 0 --draft-model mtp
-   ```
-
-You can run each download again: `hf download` skips the files that it has.
+You can run the command again: the engine does not download again the files that it has.
 
 ### DFlash2 or MTP
 
@@ -173,54 +152,25 @@ tokens. `SEVENTY_KV_SPLIT=0` turns this off.
 
 ### The GGUF model of Flash-Next without the panel
 
-The ISTA files have no MTP layer. For `--draft-model mtp`, put the MTP file of `ggml-org/Qwen3.8-Flash-Next-GGUF`
-(`mtp-Qwen3.8-Flash-Next-Q8_0.gguf`, 4.1 GB) in the model folder. The panel's **Check** of an ISTA repository offers
-this file.
+Start the engine on 4 GPUs with MTP. The engine downloads the IQ3_XXS files (75.8 GB), the vision projector file
+(0.9 GB), and the configuration, the tokenizer and the image settings of `Qwen/Qwen3.8-Flash-Next` into one model
+folder ([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)). The ISTA files have no MTP layer: with
+`--draft-model mtp`, the engine also downloads the MTP file of `ggml-org/Qwen3.8-Flash-Next-GGUF`
+(`mtp-Qwen3.8-Flash-Next-Q8_0.gguf`, 4.1 GB).
 
-Make the model folder (`./flash-next-gguf/IQ3_XXS`, about 81 GB):
+```bash
+~/seventy-env/bin/seventy engine --model ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS --gpus 0,1,2,3 \
+  --draft-model mtp
+```
 
-1. Download the IQ3_XXS files (75.8 GB) into the `IQ3_XXS` folder:
+Or without MTP (the engine does not download the MTP file):
 
-   ```bash
-   ~/seventy-env/bin/hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include "IQ3_XXS/*" \
-     --local-dir ./flash-next-gguf
-   ```
+```bash
+~/seventy-env/bin/seventy engine --model ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS --gpus 0,1,2,3
+```
 
-2. Download the vision projector file (0.9 GB) and the configuration, the tokenizer and the image settings of the
-   Hugging Face model into the same folder (without the projector file, the model reads text only):
-
-   ```bash
-   ~/seventy-env/bin/hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF mmproj-Qwen3.8-Flash-Next-BF16.gguf \
-     --local-dir ./flash-next-gguf/IQ3_XXS
-   ```
-
-   ```bash
-   ~/seventy-env/bin/hf download nvidia/Qwen3.8-Flash-Next-FP4-Local config.json generation_config.json \
-     tokenizer.json tokenizer_config.json chat_template.jinja preprocessor_config.json \
-     video_preprocessor_config.json --local-dir ./flash-next-gguf/IQ3_XXS
-   ```
-
-3. For MTP, download the MTP file into the same folder (4.1 GB):
-
-   ```bash
-   ~/seventy-env/bin/hf download ggml-org/Qwen3.8-Flash-Next-GGUF mtp-Qwen3.8-Flash-Next-Q8_0.gguf \
-     --local-dir ./flash-next-gguf/IQ3_XXS
-   ```
-
-4. Start the engine on 4 GPUs with MTP:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./flash-next-gguf/IQ3_XXS --gpus 0,1,2,3 --draft-model mtp
-   ```
-
-   Or without MTP (step 3 not needed):
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./flash-next-gguf/IQ3_XXS --gpus 0,1,2,3
-   ```
-
-You can run each download again: `hf download` skips the files that it has. The engine reads all GGUF files (about
-80 GB) at each start; from the page cache, loading takes about 2 minutes.
+You can run each command again: the engine does not download again the files that it has. The engine reads all GGUF
+files (about 80 GB) at each start; from the page cache, loading takes about 2 minutes.
 
 ## Mistral 5 Nano
 
@@ -263,108 +213,97 @@ K-quants (Q2_K to Q8_0) or in i-quants (IQ1_S to IQ4_XS), often a different type
 A model split into several files (`-00001-of-0000n.gguf`) is read from all of them. It also reads the `mistral5`
 files of DwarfStar (`antirez/mistral-5-nano-gguf`), which keep the layout of the Mistral checkpoint.
 
-Make the model folder:
+Start the engine on 3 GPUs with MTP. The engine downloads the model file, the vision projector file of the repository,
+the MTP file when the model file has no MTP layer, and `params.json` and `tekken.json` of the Mistral checkpoint into
+one model folder ([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)). Do one of these:
 
-1. Download the model file, the MTP file and the vision projector file. Do one of these:
+- ggml-org's MXFP4 build (58.7 GB: experts MXFP4, the rest Q8_0):
 
-   - ggml-org's MXFP4 build (`./nano-gguf`, 58.7 GB: experts MXFP4, the rest Q8_0):
+  ```bash
+  ~/seventy-env/bin/seventy engine --model ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF:MXFP4 --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-       mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
-     ```
+- unsloth's UD-Q3_K_XL build (56.8 GB: experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and BF16):
 
-   - unsloth's UD-Q3_K_XL build (`./nano-gguf`, 56.8 GB: experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and
-     BF16):
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q3_K_XL --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
-       mmproj-BF16.gguf --local-dir ./nano-gguf
-     ```
+- unsloth's UD-IQ2_XXS build (33.7 GB: experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0 and K-quants):
 
-   - unsloth's UD-IQ2_XXS build (`./nano-gguf`, 33.7 GB: experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0
-     and K-quants):
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
-       mmproj-BF16.gguf --local-dir ./nano-gguf
-     ```
+- AtomicChat's Q3_K_M build (54.5 GB: experts Q3_K and Q4_K, the rest K-quants). It has no MTP layer: the engine
+  downloads the MTP file of ggml-org's build:
 
-   - AtomicChat's Q3_K_M build (`./nano-gguf`, 54.5 GB: experts Q3_K and Q4_K, the rest K-quants). It has no MTP
-     layer: take the MTP file of ggml-org's build. Then move the model file to the top of the folder:
+  ```bash
+  ~/seventy-env/bin/seventy engine --model AtomicChat/NemoChonk-Nano-95B-A7B-GGUF:Q3_K_M --gpus 0,1,2 --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download AtomicChat/NemoChonk-Nano-95B-A7B-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-Q3_K_M/NemoChonk-Nano-95B-A7B-Preview-Q3_K_M.gguf \
-       mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --local-dir ./nano-gguf
-     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --local-dir ./nano-gguf
-     mv ./nano-gguf/NemoChonk-Nano-95B-A7B-Preview-Q3_K_M/*.gguf ./nano-gguf/
-     ```
+- grokked-it's IQ3_M build (48.5 GB: experts IQ3_S and Q4_K, the rest Q8_0, the MTP layer in the model file), with
+  its own vision projector file:
 
-   - antirez's DwarfStar build Q8_0-IQ2_XXS-Q2_K (`./nano-gguf`, 39.6 GB: experts IQ2_XXS and Q2_K, the rest Q8_0,
-     the MTP layer in the model file). Its repository has no vision projector file: unsloth's works with it:
+  ```bash
+  ~/seventy-env/bin/seventy engine --model grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF:IQ3_M --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download antirez/mistral-5-nano-gguf \
-       NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf --local-dir ./nano-gguf
-     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
-       --local-dir ./nano-gguf
-     ```
+- antirez's DwarfStar build Q8_0-IQ2_XXS-Q2_K (39.6 GB: experts IQ2_XXS and Q2_K, the rest Q8_0, the MTP layer in the
+  model file). Its repository has no vision projector file, so the model reads text only. For images, first download
+  unsloth's projector file into the model folder:
 
-   - grokked-it's IQ3_M build (`./nano-gguf`, 48.5 GB: experts IQ3_S and Q4_K, the rest Q8_0, the MTP layer in the
-     model file), with its own vision projector file:
+  ```bash
+  ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
+    --local-dir ~/.local/state/seventy/models/mistral-5-nano-gguf-IQ2_XXS-Q2_K
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF \
-       Mistral-5-Nano-95B-A7B-IQ3_M.gguf mmproj-Mistral-5-Nano-95B-A7B-F16.gguf --local-dir ./nano-gguf
-     ```
+  Then start the engine:
 
-   - foobarbif's B70 build MXFP4_MOE (`./nano-gguf`, 57.0 GB: two files, experts MXFP4 as released, the rest Q8_0,
-     the MTP layer in the model file). Its repository has no vision projector file: ggml-org's works with it:
+  ```bash
+  ~/seventy-env/bin/seventy engine --model antirez/mistral-5-nano-gguf:Q8_0-IQ2_XXS-Q2_K --gpus 0,1,2 --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf \
-       NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf --local-dir ./nano-gguf
-     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
-     ```
+- foobarbif's B70 build MXFP4_MOE (57.0 GB: two files, experts MXFP4 as released, the rest Q8_0, the MTP layer in the
+  model file). Its repository has no vision projector file, so the model reads text only. For images, first download
+  ggml-org's projector file into the model folder:
 
-   - detectivevoke's Concise v2 IQ1_M build (`./nano-gguf`, 30.4 GB: a fine-tune that thinks less; experts IQ1_M,
-     the rest Q8_0, the MTP layer in the model file). Its repository has no vision projector file: unsloth's works
-     with it. Then move the model file to the top of the folder:
+  ```bash
+  ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+    mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+    --local-dir ~/.local/state/seventy/models/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF-MXFP4_MOE
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download detectivevoke/Mistral-5-Nano-Concise-GGUF \
-       IQ1_M/Mistral-5-Nano-Concise-v2-IQ1_M-00001-of-00001.gguf --local-dir ./nano-gguf
-     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
-       --local-dir ./nano-gguf
-     mv ./nano-gguf/IQ1_M/*.gguf ./nano-gguf/
-     ```
+  Then start the engine:
 
-   For text only, leave out the vision projector file (`mmproj-*.gguf`).
+  ```bash
+  ~/seventy-env/bin/seventy engine --model foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF:MXFP4_MOE --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-2. Download the tokenizer file of the Mistral checkpoint into the same folder:
+- detectivevoke's Concise v2 IQ1_M build (30.4 GB: a fine-tune that thinks less; experts IQ1_M, the rest Q8_0, the
+  MTP layer in the model file). Its repository has no vision projector file, so the model reads text only. For
+  images, first download unsloth's projector file into the model folder:
 
-   ```bash
-   ~/seventy-env/bin/hf download mistralai/NemoChonk-Nano-95B-A7B-Preview tekken.json --local-dir ./nano-gguf
-   ```
+  ```bash
+  ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
+    --local-dir ~/.local/state/seventy/models/Mistral-5-Nano-Concise-GGUF-IQ1_M
+  ```
 
-3. Start the engine on 3 GPUs with MTP:
+  Then start the engine:
 
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0,1,2 --draft-model mtp
-   ```
+  ```bash
+  ~/seventy-env/bin/seventy engine --model detectivevoke/Mistral-5-Nano-Concise-GGUF:IQ1_M --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-   Or on 4 GPUs with MTP:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0,1,2,3 --draft-model mtp
-   ```
+The model folder is in `~/.local/state/seventy/models` (with `SEVENTY_HOME` set: in `$SEVENTY_HOME/models`); the
+engine prints its path. On 4 GPUs, give `--gpus 0,1,2,3`. For text only, add `--no-vision`: the engine does not
+download the vision projector file.
 
 Speed on 3 GPUs (250 W) with MTP: 1, 4 and 8 streams of 256 tokens (greedy) after the same 305-token prompt,
 tokens per second of all streams together; llama.cpp (sm_70 build, `-fa on -np 8`) on the same file and GPUs:
@@ -404,10 +343,11 @@ call and an image (B70 with ggml-org's projector file, Concise with unsloth's, I
 IQ1_M, which its author marks as "emergency only", the tool call came without its arguments and a code request spent
 all its tokens on thinking. The checksums of the downloaded files are those of their repositories.
 
-You can run each download again: `hf download` skips the files that it has. Put one model in a folder: the engine
-reads the first model file of the folder. Without the vision projector file, the KV cache of each GPU holds about
-1.8 million tokens on 3 GPUs with ggml-org's build (with MTP). From a network disk, the GGUF model on 3 GPUs took
-610 s to start.
+You can run each command again: the engine and `hf download` do not download again the files that they have. A model
+folder holds one model: the engine refuses a folder with the files of more than one model, and names them. Without
+the vision projector file, the KV
+cache of each GPU holds about 1.8 million tokens on 3 GPUs with ggml-org's build (with MTP). From a network disk,
+the GGUF model on 3 GPUs took 610 s to start.
 
 ## Inkling 2 Mini
 
@@ -465,38 +405,24 @@ task).
 
 ### The GGUF model of Inkling 2 Mini without the panel
 
-Make the model folder (`./inkling-gguf`, 18.3 GB):
+Start the engine on one GPU with the DFlash2 drafter. The engine downloads the UD-Q4_K_XL file (17.6 GB), the vision
+projector file (0.64 GB), and the configuration, the chat template and the tokenizer of
+`thinkingmachines/Inkling-2-Mini` into one model folder ([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)):
 
-1. Download the UD-Q4_K_XL file and the vision projector file (0.64 GB):
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL --gpus 0 \
+  --draft-model incoai/Inkling-2-Mini-DFlash2
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf mmproj-BF16.gguf \
-     --local-dir ./inkling-gguf
-   ```
+Or, for text only, without the vision projector file:
 
-   Or, for text only, without the vision projector file:
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL --gpus 0 \
+  --draft-model incoai/Inkling-2-Mini-DFlash2 --no-vision
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf --local-dir ./inkling-gguf
-   ```
-
-   The same projector file gives images to the other GGUF builds of Inkling 2 Mini (for example ggml-org's NVFP4):
-   put it in their model folder.
-
-2. Download the configuration, the chat template and the tokenizer of the Hugging Face model into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download thinkingmachines/Inkling-2-Mini config.json generation_config.json \
-     chat_template.jinja tokenizer.json tokenizer_config.json --local-dir ./inkling-gguf
-   ```
-
-3. Start the engine on one GPU with the DFlash2 drafter:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./inkling-gguf --gpus 0 --draft-model incoai/Inkling-2-Mini-DFlash2
-   ```
-
-You can run each download again: `hf download` skips the files that it has.
+The same projector file gives images to the GGUF builds of Inkling 2 Mini whose repository has none: download it
+into their model folder. You can run each command again: the engine does not download again the files that it has.
 
 ## MiniCPM5
 
@@ -526,50 +452,23 @@ same drafts, accepted drafts and steps on each of 6 greedy chat requests (GGUF Q
 
 ### The GGUF model of MiniCPM5 without the panel
 
-1. Download one GGUF file into its own folder. Q4_K_M (9.1 GB):
+Start the engine on one GPU with the DSpark drafter. The engine downloads the GGUF file and the configuration, the
+tokenizer and the chat template of `openbmb/MiniCPM5-15B-A2.5B` into one model folder
+([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)). Q4_K_M (9.1 GB):
 
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
-     --local-dir ./minicpm5-q4km
-   ```
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M --gpus 0 \
+  --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
+```
 
-   Q8_0 (16.0 GB):
+Q8_0 (16.0 GB):
 
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q8_0.gguf \
-     --local-dir ./minicpm5-q8
-   ```
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-15B-A2.5B-GGUF:Q8_0 --gpus 0 \
+  --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
+```
 
-2. Download the configuration, the tokenizer and the chat template of the Hugging Face model into the same folder.
-   For Q4_K_M:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-q4km
-   ```
-
-   For Q8_0:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-q8
-   ```
-
-3. Start the engine on one GPU with the DSpark drafter. For Q4_K_M:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./minicpm5-q4km --gpus 0 \
-     --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
-   ```
-
-   For Q8_0:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./minicpm5-q8 --gpus 0 \
-     --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
-   ```
-
-You can run each download again: `hf download` skips the files that it has.
+You can run each command again: the engine does not download again the files that it has.
 
 ### MiniCPM5-2B and MiniCPM5-1B
 
@@ -577,47 +476,17 @@ The dense MiniCPM5-2B and MiniCPM5-1B take the same steps with their own reposit
 
 MiniCPM5-2B Q8_0 with its DSpark drafter:
 
-1. Download the GGUF file:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-2B-GGUF MiniCPM5-2B-Q8_0.gguf --local-dir ./minicpm5-2b-q8
-   ```
-
-2. Download the configuration, the tokenizer and the chat template into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-2B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-2b-q8
-   ```
-
-3. Start the engine:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./minicpm5-2b-q8 --gpus 0 --draft-model openbmb/MiniCPM5-2B-DSpark
-   ```
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-2B-GGUF:Q8_0 --gpus 0 --draft-model openbmb/MiniCPM5-2B-DSpark
+```
 
 MiniCPM5-1B Q8_0 without a drafter:
 
-1. Download the GGUF file:
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-1B-GGUF:Q8_0 --gpus 0
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-1B-GGUF MiniCPM5-1B-Q8_0.gguf --local-dir ./minicpm5-1b-q8
-   ```
-
-2. Download the configuration, the tokenizer and the chat template into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-1B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-1b-q8
-   ```
-
-3. Start the engine:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./minicpm5-1b-q8 --gpus 0
-   ```
-
-You can run each download again: `hf download` skips the files that it has.
+You can run each command again: the engine does not download again the files that it has.
 
 ## Experts in host memory
 
@@ -663,13 +532,14 @@ on the GPUs.
   | Qwen3.6-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 48.1 | 50.7 | 56.7 |
 
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
-  have built-in profiles.
+  have built-in profiles. The other models (Mistral 5 Nano, Qwen4, Qwen3.6-35B-A3B, MiniCPM5) have none: without
+  `--expert-profile` the experts with the lowest numbers stay on the GPUs, and the panel's plan says so.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the
   most misses. Decoding gets slower as the share grows. Flash-Next on four 16 GB GPUs needs about 60 % of its experts
   in host memory.
 - `--expert-profile FILE` places the experts by FILE and adds the counts of the run to FILE when the engine stops.
-  Run once without offload to learn the profile of your work, then use it with offload (GGUF experts: the counts
-  come only from runs with offload):
+  A FILE of another model or version, or a file that is not a profile, stops the start with the reason.
+  Run once without offload to learn the profile of your work, then use it with offload:
 
   ```bash
   ~/seventy-env/bin/seventy engine --model nvidia/Qwen3.8-Flash-Next-FP4-Local --gpus 0,1,2,3 \
@@ -688,23 +558,23 @@ With a GGUF build of Mistral 5 Nano on one GPU, the CPU can compute the experts 
 same time. Prompt steps still read the experts in host memory over PCIe. On the panel, the switch is **CPU computes
 the host experts** under **Experts in host memory** (**Start**, **Advanced**, **GPUs and memory**; off by default).
 
-1. Make the GGUF model folder, as in
-   [The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel).
-2. Start the engine on one GPU. Do one of these:
+Start the engine on one GPU, for example with unsloth's UD-IQ2_XXS build (the engine makes the model folder as in
+[The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel)). Do one of
+these:
 
-   - All experts in host memory (the least GPU memory; the panel keeps at most 95 %):
+- All experts in host memory (the least GPU memory):
 
-     ```bash
-     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 \
-       --expert-offload 1 --expert-compute cpu
-     ```
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
+    --expert-offload 1 --expert-compute cpu
+  ```
 
-   - The same, with less GPU memory (7.4 GB of a 32 GB V100 in use, a KV cache of 597,152 tokens; the same speed):
+- The same, with less GPU memory (7.4 GB of a 32 GB V100 in use, a KV cache of 597,152 tokens; the same speed):
 
-     ```bash
-     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 \
-       --expert-offload 1 --expert-compute cpu --gpu-memory-utilization 0.3
-     ```
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
+    --expert-offload 1 --expert-compute cpu --gpu-memory-utilization 0.3
+  ```
 
 Speed on one V100 32 GB with two Xeon Gold 6244 (8 cores each, one memory channel each: 28 GB/s read together), no
 MTP, no images, one stream: four short prompts and one prompt of 3,947 tokens (`--max-num-seqs 4 --no-vision
@@ -716,7 +586,7 @@ prompts of 3,600 to 3,900 tokens with `-ngl 99 -t 16 -lm none`.
 |---|---|---:|---:|
 | UD-IQ2_XXS | `--expert-offload 1 --expert-compute cpu` | 30.3 to 31.3 | 268 |
 | UD-IQ2_XXS | `--expert-offload 1` | 15.2 to 15.4 | 264 |
-| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu` (the panel's largest share) | 30.9 to 31.4 | 299 |
+| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu` | 30.9 to 31.4 | 299 |
 | UD-IQ2_XXS | `--expert-offload 0.95` | 24.1 to 27.8 | 292 |
 | UD-IQ2_XXS | `--expert-offload 0.5 --expert-compute cpu` | 45.9 to 53.3 | 457 |
 | UD-IQ2_XXS | `--expert-offload 0.5` | 41.5 to 47.2 | 494 |

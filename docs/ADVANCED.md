@@ -8,6 +8,9 @@ model downloads, network access, and the panel as a service.
 - Linux x86_64 with glibc 2.28 or later, for example Ubuntu 20.04, Debian 11 or RHEL 8, or later. The release notes
   list the systems that each release was tested on.
 - 1, 2, 3 or 4 NVIDIA V100 or V100S GPUs (16 GB or 32 GB), or 8 (not tested). Other GPUs are not supported.
+  - 8 GPUs: only Inkling 2 Mini splits over 8 GPUs. On more than 4 GPUs every count of heads must divide evenly,
+    and the KV heads of the Qwen models (Qwen3.8-27B: 4; Qwen4, Qwen3.6-35B-A3B and Flash-Next: 2), MiniCPM5 (2)
+    and Mistral 5 Nano (1) do not. The panel shows these counts as "does not run on this count".
   - On a machine with more GPUs, choose the GPUs with `--gpus`. For 3 GPUs, see [Three GPUs](#three-gpus).
   - With more than one GPU, NVLink is recommended. Without NVLink or PCIe peer-to-peer access, every all-reduce goes
     through NCCL, which is slower. `seventy info` shows the peer access that the driver reports. The engine checks
@@ -99,7 +102,9 @@ Settings, logs and history are in `~/.local/state/seventy`. Use `--home` to choo
 ## Start without the panel
 
 `--model` and `--draft-model` take a Hugging Face model ID or a local model folder. With a model ID, the engine
-downloads missing files into the Hugging Face cache.
+downloads missing files into the Hugging Face cache. For a GGUF model, `--model` also takes the repository and the
+variant, `OWNER/NAME:VARIANT` ([GGUF checkpoints](#gguf-checkpoints)). A model ID of GGUF files with more than one
+model and no variant is refused before the download, with the variants that it has.
 
 The commands below start Qwen3.8-27B. For the other model families, see
 [Run Mistral 5 Nano](../README.md#run-mistral-5-nano), [Run Inkling 2 Mini](../README.md#run-inkling-2-mini) and
@@ -148,8 +153,9 @@ The 27B model does not fit on one 16 GB GPU. Two 16 GB GPUs run it with the defa
   --gpus 0,1
 ```
 
-With the DFlash2 drafter on two 16 GB GPUs, use 2 streams. With 8 streams there is no memory left for the KV cache,
-and the engine stops with a message that names the options to change:
+With the DFlash2 drafter on two 16 GB GPUs, 8 streams leave no memory for the KV cache. Without `--max-num-seqs` the
+engine takes fewer streams by itself; `--max-num-seqs 8` stops with a message that names the options to change. With
+2 streams:
 
 ```bash
 ~/seventy-env/bin/seventy engine \
@@ -213,13 +219,16 @@ Mistral 5 Nano on four 16 GB GPUs:
   --expert-offload 0.5
 ```
 
-- With 8 streams (the default), Inkling 2 Mini on two 16 GB GPUs keeps only about 5,500 KV tokens (NVFP4). The engine
-  prints a warning that names `--max-num-seqs`.
+- Without `--max-num-seqs`, the engine takes the most streams, up to 8, whose states leave a KV cache of at least
+  32,768 tokens on each GPU, and prints the count. With `--max-num-seqs 8`, Inkling 2 Mini on two 16 GB GPUs keeps
+  only about 5,200 KV tokens (NVFP4), and the engine prints a warning that names `--max-num-seqs`.
 - A start that does not fit stops before it serves, with a message that names the options to change. For example:
   MiniCPM5 Q8_0 with DSpark on one GPU, BF16 with DSpark on two GPUs.
 - Without NVLink, each all-reduce crosses PCIe, so more GPUs can decode slower. MiniCPM5 Q4_K_M with DSpark and 4
   streams gives 934 tokens per second on 2 GPUs, 492 on 3 and 435 on 4. Use the fewest GPUs that hold the model and
-  the KV cache that you need.
+  the KV cache that you need. When NVLink does not join all the GPUs, the panel (Start, Guided) selects by default
+  the fewest GPUs that hold one request at the full context, and for a GPU count it takes GPUs that NVLink joins when
+  there are such.
 
 ### Three GPUs
 
@@ -257,12 +266,12 @@ A GGUF build of Mistral 5 Nano runs on one GPU with all its experts in host memo
 
 | Option | Default | Effect |
 |---|---|---|
-| `--max-num-seqs` | `8` | The requests that run at the same time (streams). Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
+| `--max-num-seqs` | up to `8` | The requests that run at the same time (streams). Without it, the engine takes the most streams, up to 8, that leave a KV cache of at least 32,768 tokens on each GPU. Each stream keeps a state in GPU memory, and the prefix cache keeps up to 3 more for each stream. Fewer streams give a larger KV cache. |
 | `--max-model-len` | the model's limit (for example 262,144 tokens for Qwen3.8-27B) | The maximum length of one request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context with YaRN by this factor, for example `2`: 262,144 to 524,288 tokens. Answers at short contexts can change a little. Not needed if the model's configuration already has YaRN. |
-| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1; the panel: up to 0.95) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
+| `--expert-offload` | `0` | Mixture-of-experts models with NVFP4, MXFP4 (Mistral 5 Nano) or GGUF experts: the share (0 to 1) of each GPU's routed experts that stays in host memory. Not with `--gguf-int8`. Inkling 2 Mini keeps the experts of layers 20 to 23 on the GPUs. With other models, the engine stops before it loads the model. See [docs/MOE.md](MOE.md). |
 | `--expert-compute` | `gpu` | With `--expert-offload` above 0: `cpu` makes the CPU compute the experts in host memory in decoding steps; the GPU does not copy them over PCIe. Only GGUF builds of Mistral 5 Nano on one GPU, and a CPU with AVX2, FMA, F16C and BMI2. Mistral 5 Nano UD-IQ2_XXS with all experts in host memory on one V100: 30.3 to 31.3 tokens per second instead of 15.2 to 15.4. See [docs/MOE.md](MOE.md#the-cpu-computes-the-experts-in-host-memory). |
-| `--expert-profile` | the model's built-in profile | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. |
+| `--expert-profile` | the model's built-in profile (Inkling 2 Mini, Qwen3.8-Flash-Next and its Coder), else expert number order (the lowest numbers stay on the GPU) | With `--expert-offload`: a file of expert use counts. The most used experts stay on the GPU. The engine adds the counts of each run to the file when it stops. A file of another model or version, or a file that is not a profile, stops the start with the reason. |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. Lower it only to leave memory for other programs. |
 | `--activation-reserve` | measured at start | GPU memory (GiB) kept free for activations and CUDA graphs. The log shows the measured value (`keeping ... GiB free on each GPU`). A smaller `--prefill-budget` or `--max-image-pixels`, or `--no-vision`, makes it smaller. |
 | `--kv-cache-dtype` | `int8` | `fp16` keeps the KV cache in FP16, at twice the memory per token. For Inkling 2, it sets the format of the global layers; the local layers always keep their 1,024-token windows in FP16. |
@@ -604,7 +613,8 @@ F16 and BF16.
   NVFP4 build). Without a projector file, the model reads text only.
 - A GGUF model folder holds all shards of one variant, plus the `config.json` and the tokenizer files of the Hugging
   Face model. For Qwen4 models, it also holds `encoding_qwen4.py` and the `tokenizer-compat` folder. For Mistral 5
-  Nano, it holds `tekken.json` of the Mistral checkpoint instead.
+  Nano, it holds `params.json` and `tekken.json` of the Mistral checkpoint instead. The panel's **Download** and
+  `--model OWNER/NAME:VARIANT` make this folder.
 
 In the panel, open **Models** and then **Find and import**. Enter the repository under **Check a Hub repository**
 and select **Check**. The result lists the variants with their size on the GPUs and in host memory, and on how many of
@@ -614,35 +624,30 @@ the repository has one. Then it makes the model folder. When the model card name
 repository of the same owner and name without the GGUF ending (for example `openbmb/MiniCPM5-15B-A2.5B` for
 `openbmb/MiniCPM5-15B-A2.5B-GGUF`). The **Recommended** tab has GGUF builds with a one-click download.
 
-Without the panel, for example `unsloth/Qwen3.8-27B-GGUF` (variant UD-Q4_K_M, 16.6 GB, with its MTP layer):
+Without the panel, give the repository and the variant to `--model`. For example, `unsloth/Qwen3.8-27B-GGUF`, variant
+UD-Q4_K_M (16.6 GB, with its MTP layer), on one GPU with the MTP layer as the drafter:
 
-1. Download the GGUF file and its vision projector file into a new folder (without `mmproj-F16.gguf`, the model reads
-   text only):
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M --gpus 0 --draft-model mtp
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-UD-Q4_K_M.gguf mmproj-F16.gguf \
-     --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
-   ```
+- The engine finds the base model as the panel's **Check** does. It downloads the variant's files, the configuration
+  and tokenizer files of the base model and the vision projector file of the repository into the Hugging Face cache.
+  Then it makes the model folder in the `models` folder of the panel home (`~/.local/state/seventy/models`, or
+  `$SEVENTY_HOME/models`), the same folder that the panel's **Download** makes, and prints its path.
+- The variant is one of these names: a name from the panel's **Check** list; the end of the file names after a dash
+  (`UD-Q4_K_M` for `Qwen3.8-27B-UD-Q4_K_M.gguf`); a subfolder of the repository (`OWNER/NAME/UD-Q4_K_XL`); or a file
+  (`OWNER/NAME/FILE.gguf`). Upper and lower case are the same. For a name that fits no variant, or more than one, the
+  engine stops and lists the variants.
+- A repository with one GGUF model needs no variant: `--model OWNER/NAME`.
+- `--no-vision`: the engine does not download the vision projector file.
+- `--draft-model mtp`: when the model file has no MTP layer, the engine downloads the MTP file of the repository, or
+  for Flash-Next, Qwen4 and Mistral 5 Nano the MTP file of ggml-org's GGUF repository of the base model.
+- You can run the command again: the engine does not download again the files that the Hugging Face cache holds.
+  Without network access, it uses the model folder that it made before.
 
-2. Download the configuration, the tokenizer and the image settings of the Hugging Face model into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download Qwen/Qwen3.8-27B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja preprocessor_config.json \
-     video_preprocessor_config.json --local-dir "$HOME/models/seventy/qwen3.8-27b-gguf"
-   ```
-
-3. Start the engine on one GPU with the MTP layer as the drafter:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine \
-     --model "$HOME/models/seventy/qwen3.8-27b-gguf" \
-     --gpus 0 \
-     --draft-model mtp
-   ```
-
-You can run each download again: `hf download` skips the files that it has. For the GGUF files of Flash-Next,
-Qwen4-35B-A3B, Mistral 5 Nano, Inkling 2 Mini and MiniCPM5, see [docs/MOE.md](MOE.md).
+For the GGUF files of Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano, Inkling 2 Mini and MiniCPM5, see
+[docs/MOE.md](MOE.md).
 
 ## Use a Hugging Face mirror
 

@@ -454,6 +454,30 @@ def test_the_cpu_computes_the_host_experts_of_nano_gguf_builds_on_one_gpu(cache,
                                                                V100)
 
 
+
+def test_all_experts_in_host_memory_as_the_docs_start_them(cache, monkeypatch):
+    """The panel plans the documented start with every expert in host memory (--expert-offload 1, with and without
+    --expert-compute cpu), as the engine accepts it (0 to 1); a share above 1 is refused. With every expert in host
+    memory a layer has no GPU slots (moe.MoE: pool 0), so host memory keeps each expert once."""
+    nano = skeleton(NANO, cache)
+    cfg = load_config(nano)
+    inv = fake_inventory()
+    inv.cpu_experts = True
+    monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: True)
+    moe = frozenset(i for i in range(100) if memory.routed_expert_bytes(nano, only={i}))
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(moe, moe, ()))
+    routed, per_gpu = memory.routed_expert_bytes(nano), cfg.text.num_experts
+    cpu = Settings(model=str(nano), gpus=[0], expert_offload=1.0, expert_compute="cpu")
+    p = planner.plan(cpu, inv)
+    assert p["errors"] == [] and p["host_experts"] == routed
+    cmd = cpu.command()
+    assert cmd[cmd.index("--expert-offload") + 1] == "1" and cmd[cmd.index("--expert-compute") + 1] == "cpu"
+    gpu_path = planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=1.0), inv)
+    assert gpu_path["errors"] == [] and gpu_path["host_experts"] == routed
+    assert memory.expert_host_share(cfg, 1, 0.95) == (round(per_gpu * 0.95) + 16) / per_gpu
+    assert planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=1.05), inv)["errors"] == [
+        "Experts in host memory is a share from 0 to 100 %"]
+
 def test_inkling_nvfp4_experts_can_stay_in_host_memory(cache, monkeypatch):
     """Inkling's NVFP4 routed experts (layers 0 to 19) can stay in host memory: the model check offers it, the
     estimate moves the offloaded share of those experts off the GPUs (less the extra slots of the loop core) and
@@ -1277,3 +1301,128 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
     inv.cpu_experts = True
     p = planner.plan(Settings(model=str(nano), gpus=[0], expert_offload=0.9, expert_compute="cpu"), inv)
     assert p["errors"] == [f"--expert-compute cpu {why}; turn off CPU computes the host experts"]
+
+
+def test_without_max_num_seqs_a_start_takes_the_streams_that_leave_a_usable_kv_cache(cache, monkeypatch):
+    """memory.kv_blocks sizes the KV cache of a measured budget as the engine does: Inkling 2 Mini on two 16 GB V100s
+    (seventy 2.0.2 starts) kept 326 blocks (5,216 tokens) with 8 streams and 3,492 (55,872 tokens) with 2 streams, each
+    from its own budget. Without --max-num-seqs the engine takes memory.auto_streams of its budget: the most streams
+    up to 8 that leave at least 32,768 KV tokens, here 3 (37,616 tokens) instead of the 8 that left 5,216. The command
+    line passes that choice to the engine; --max-num-seqs still sets the streams."""
+    from seventy import __main__ as cli
+    from seventy.api import server
+
+    inkling = skeleton(INKLING, cache)
+    cfg = load_config(inkling)
+    per_slot = memory.state_bytes_per_slot(cfg, 2)
+    per_block = memory.kv_bytes_per_block(cfg, 16, "int8", 2, 0, memory.kv_split(cfg, 2, 16))
+    size = dict(max_model_len=1_048_576, block_size=16, prefix_cache=True, host=True)
+    assert memory.kv_blocks(865_395_712, 8, per_slot, per_block, **size)[0] * 16 == 5_216
+    assert memory.kv_blocks(928_310_272, 2, per_slot, per_block, **size)[0] * 16 == 55_872
+    assert memory.auto_streams(865_395_712, per_slot, per_block, **size) == 3
+    assert memory.kv_blocks(865_395_712, 3, per_slot, per_block, **size)[0] * 16 == 37_616
+    assert memory.auto_streams(40 << 30, per_slot, per_block, **size) == memory.AUTO_STREAMS == 8
+    seen = []
+    monkeypatch.setattr(cli, "_gpu_problems", lambda tp: [])
+    monkeypatch.setattr(server, "run", lambda config, host, port: seen.append(config.engine))
+    assert cli.main(["engine", "--model", str(inkling), "--gpus", "0,1"]) in (0, None)
+    assert cli.main(["engine", "--model", str(inkling), "--gpus", "0,1", "--max-num-seqs", "4"]) in (0, None)
+    assert [(c.max_num_seqs, c.streams_auto) for c in seen] == [(8, True), (4, False)]
+
+
+def test_the_start_page_leaves_the_stream_count_to_the_engine(cache):
+    """The Start page sets no stream count by default (Settings.max_num_seqs None, the pill Automatic): the engine
+    then takes memory.auto_streams of its measured budget (its command line has no --max-num-seqs), and the plan shows
+    the count that the same rule gives for the plan's budget. With Inkling 2 Mini on two GPUs of 17 GiB, 8 streams
+    leave fewer than 32,768 KV tokens: the automatic count is the most that leave at least that many, and the plan of
+    that count set by hand is the same; one stream more leaves fewer. On 16 GiB no count leaves 32,768 tokens and 8
+    streams leave none: the automatic count is the most that leave a cache. On 32 GiB it is 8. A count set by hand
+    goes to the engine and to the plan as it is. The slider of "Set by hand" shows the plan's count, and the Start
+    page's limits are those of the engine."""
+    import re
+
+    assert Settings(model="m", gpus=[0]).max_num_seqs is None
+    assert "--max-num-seqs" not in Settings(model="m", gpus=[0]).command()
+    cmd = Settings(model="m", gpus=[0], max_num_seqs=4).command()
+    assert cmd[cmd.index("--max-num-seqs") + 1] == "4"
+    ink = skeleton(INKLING, cache)
+    least = min(memory.SMALL_KV_TOKENS, load_config(ink).text.max_context)
+
+    def plans(gib: float, n=None) -> dict:
+        return planner.plan(Settings(model=str(ink), gpus=[0, 1], max_num_seqs=n), fake_inventory(2, int(gib * 2**30)))
+
+    for gib in (16.5, 17):
+        auto, eight = plans(gib), plans(gib, 8)
+        n = auto["streams"]
+        assert auto["streams_auto"] and auto["ok"] and 1 < n < memory.AUTO_STREAMS and auto["kv_tokens"] >= least
+        assert not eight["streams_auto"] and eight["streams"] == 8 and eight["kv_tokens"] < least
+        assert plans(gib, n)["kv_tokens"] == auto["kv_tokens"] and plans(gib, n + 1)["kv_tokens"] < least
+    small, small8 = plans(16), plans(16, 8)
+    assert small["ok"] and small["streams"] >= 1 and 0 < small["kv_tokens"] < least and not small8["ok"]
+    assert plans(16, small["streams"] + 1)["kv_tokens"] == 0
+    full = plans(V100 / 2**30)
+    assert full["streams"] == memory.AUTO_STREAMS and full["kv_tokens"] == plans(V100 / 2**30, 8)["kv_tokens"]
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    assert "max_model_len: null, max_num_seqs: null," in js
+    assert 'pillsEl([["auto", "Automatic"], ["hand", "Set by hand"]], hand ? "hand" : "auto"' in js
+    assert "value: now, disabled: !hand" in js and "planned || AUTO_STREAMS" in js
+    limits = re.search(r"const AUTO_STREAMS = (\d+), AUTO_KV_TOKENS = (\d+);", js).groups()
+    assert tuple(map(int, limits)) == (memory.AUTO_STREAMS, memory.SMALL_KV_TOKENS)
+
+
+def test_plans_name_the_files_they_cannot_read(cache, monkeypatch):
+    """A weight file whose header cannot be read is the plan's error, with the file named (the plan counted 0 bytes for
+    it before); the Models page rows of a model whose default drafter cannot be read carry that error and are
+    planned without it; a host-memory figure that is not known is a warning of the plan."""
+    folder = skeleton(MINICPM5, cache)
+    inv = fake_inventory()
+    inv.ram_notes = ["the free host memory is not known; the plan does not check host memory"]
+    ok = planner.plan(Settings(model=str(folder), gpus=[0, 1]), inv)
+    assert ok["errors"] == [] and inv.ram_notes[0] in ok["warnings"]
+    drafter = folder.parent / "gone-drafter"
+    rows = planner.count_plans(str(folder), str(drafter), fake_inventory(2))
+    assert rows and all(r["drafter_error"].startswith(f"the default drafter {drafter} cannot be read") for r in rows)
+    assert all(r["note"].startswith("the default drafter") for r in rows)
+    shard = sorted(folder.glob("*.safetensors"))[0]
+    with open(shard, "r+b") as f:
+        f.seek(8)
+        f.write(b"{{{{")
+    bad = planner.plan(Settings(model=str(folder), gpus=[0, 1]), fake_inventory())
+    assert bad["ok"] is False and len(bad["errors"]) == 1 and str(shard) in bad["errors"][0]
+    assert "cannot be read" in bad["errors"][0]
+    rows = planner.count_plans(str(folder), None, fake_inventory(2))
+    assert [r["state"] for r in rows] == ["no", "no"] and str(shard) in rows[0]["note"]
+
+
+def test_eight_gpu_plans_say_that_8_gpus_are_not_tested(cache):
+    """Only Inkling 2 Mini splits over 8 GPUs (docs/ADVANCED.md requirements: the other families' KV heads do not
+    divide by 8); its 8-GPU plan warns that 8 GPUs are not tested, a 4-GPU plan does not."""
+    from seventy.config import parse_config
+
+    facts = models.catalog_facts()
+    for r in models.RECOMMENDED:
+        cfg = parse_config(facts["configs"][facts["entries"][r["key"]]["config"]])
+        assert (not memory.split_problems(cfg, 8)) == (r["tab"] == "inkling"), r["key"]
+    ink = skeleton(INKLING, cache)
+    eight = planner.plan(Settings(model=str(ink), gpus=list(range(8))), fake_inventory(8))
+    assert eight["errors"] == [] and any("8 GPUs in tensor parallel are not tested" in w for w in eight["warnings"])
+    four = planner.plan(Settings(model=str(ink), gpus=[0, 1, 2, 3]), fake_inventory(8))
+    assert not any("not tested" in w for w in four["warnings"])
+    text = (Path(models.__file__).parents[2] / "docs" / "ADVANCED.md").read_text()
+    assert "8 GPUs: only Inkling 2 Mini splits over 8 GPUs" in text
+
+
+def test_models_without_a_built_in_profile_say_expert_number_order(cache):
+    """The panel shows "Built-in profile" only for models that have one (Inkling 2 Mini here; Flash-Next and its
+    Coder too); for Mistral 5 Nano the details say none, and a plan with experts in host memory and no profile file
+    warns that the GPUs keep the experts with the lowest numbers."""
+    nano, ink = skeleton(NANO, cache), skeleton(INKLING, cache)
+    assert models.check(ink).details["builtin_profile"] is True
+    assert models.check(nano).details["builtin_profile"] is False
+    p = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2], expert_offload=0.25), fake_inventory())
+    assert any("no built-in expert profile" in w for w in p["warnings"])
+    mine = planner.plan(Settings(model=str(nano), gpus=[0, 1, 2], expert_offload=0.25, expert_profile="/p.json"),
+                        fake_inventory())
+    assert not any("no built-in expert profile" in w for w in mine["warnings"])
+    q = planner.plan(Settings(model=str(ink), gpus=[0], expert_offload=0.5), fake_inventory())
+    assert not any("no built-in expert profile" in w for w in q["warnings"])

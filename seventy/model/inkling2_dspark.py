@@ -163,6 +163,9 @@ class Inkling2Drafter:
     """The DSpark drafter (module docstring), with the interface of seventy/model/dflash2.py's Drafter for the
     engine: write_context, draft, the per-slot rings."""
 
+    method = "DSpark"
+    """The drafter method that /info reports (draft_method)."""
+
     def __init__(self, path: str | Path, target, device, dtype=torch.float16, par: Parallel = SINGLE,
                  num_slots: int = 1, drafts: int = 0):
         self.cfg = cfg = Inkling2DraftConfig.load(path, drafts)
