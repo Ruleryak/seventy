@@ -319,7 +319,9 @@ def test_offloaded_fp8_experts_give_the_bits_of_the_gpu_layer(kind, offload, poo
     got = _layers(ckpt, par, offload, pool, monkeypatch, prefill=prefill)
     local = got[0].e1 - got[0].e0
     hosted = int(round(local * offload))
-    assert got[0].gate_up.fp8.ptrs is not None and got[0].gate_up.host[0].shape[0] == hosted
+    slots = max(0, min(pool, local - hosted - 1))
+    assert got[0].gate_up.fp8.ptrs is not None and got[0].gate_up.host[0].shape[0] == hosted + slots
+    assert got[0].gate_up.on_gpu == local - hosted - slots and got[0].gate_up.fp8.values.shape[0] == local - hosted
     assert got[0].stage is not None
     g = torch.Generator().manual_seed(7)
     for step, tokens in enumerate((1, 3, 8, 1, 64, 2, 5, 150, 1, 33, 300, 4)):
