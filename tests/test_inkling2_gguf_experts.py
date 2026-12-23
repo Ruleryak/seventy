@@ -158,9 +158,9 @@ def test_gguf_experts_of_any_type_stay_in_their_blocks(gate_up, down, scaled):
 
 
 def test_the_offload_rule_takes_the_types_of_the_gguf_kernels():
-    """Every GGUF type that families.inkling2.gguf_expert_offloads moves to host memory, other than NVFP4 (an NVFP4
-    stack), is a type of the GGUF kernels (kernels.GGUF_TYPE_IDS): the loader keeps those experts in their blocks.
-    Float types stay on the GPU."""
+    """Every GGUF type that families.inkling2.gguf_expert_offloads keeps in blocks, other than NVFP4 (an NVFP4 stack),
+    is a type of the GGUF kernels (kernels.GGUF_TYPE_IDS): the loader keeps those experts in their blocks. Float types
+    load as FP16 stacks."""
     from seventy.families.inkling2 import gguf_expert_offloads
     from seventy.ops import kernels
 
@@ -173,9 +173,9 @@ def test_the_offload_rule_takes_the_types_of_the_gguf_kernels():
 @pytest.mark.parametrize("kind", sorted(gguf.BLOCKS))
 def test_the_loader_offloads_what_the_estimate_offloads(kind):
     """For each GGUF type that seventy reads, an Inkling 2 MoE layer on the GPU can keep its experts in host memory
-    (Inkling2MoE.offloadable) exactly when the memory estimate before a start moves them
-    (families.inkling2.gguf_expert_offloads, gguf_gpu_expert_layers): the engine's check before the load and the
-    load agree."""
+    (Inkling2MoE.offloadable), as the memory estimate before a start moves them (no layer stays:
+    Family.gpu_expert_layers): blocks for the GGUF kernels (families.inkling2.gguf_expert_offloads) or FP16 stacks
+    (float types)."""
     from seventy.families.inkling2 import gguf_expert_offloads
 
     rng = np.random.default_rng(6)
@@ -198,7 +198,8 @@ def test_the_loader_offloads_what_the_estimate_offloads(kind):
             data = _blocks(rng, kind, rows, k)
         experts[which] = gguf.Tensor(name=which, dims=(k, n, EXPERTS), type=kind, data=data)
     moe = Inkling2MoE(cfg, _Checkpoint(experts, router, bias), PREFIX, torch.float16, "cuda", False)
-    assert moe.offloadable == gguf_expert_offloads(kind)
+    assert moe.offloadable
+    assert (moe.gate_up.weight is not None) == (not gguf_expert_offloads(kind) and kind != "NVFP4")
 
 
 def test_the_memory_model_pads_the_rows_that_the_loader_pads():

@@ -621,14 +621,13 @@ You can run each download again: `hf download` skips the files that it has.
 
 ## Experts in host memory
 
-`--expert-offload F` keeps the share F of each GPU's routed experts (NVFP4, MXFP4 or GGUF) in host memory. This frees
-GPU memory for the KV cache, or runs a model on GPUs that cannot hold all of its experts. The MTP layer's experts stay
-on the GPUs.
+`--expert-offload F` keeps the share F of each GPU's routed experts in host memory. This frees GPU memory for the KV
+cache, or runs a model on GPUs that cannot hold all of its experts. The MTP layer's experts stay on the GPUs.
 
-- It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
-  GGUF experts in F32, F16 or BF16 stay on the GPUs.
-- Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs), and
-  so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
+- It works for experts in every format: NVFP4, MXFP4, FP8, BF16, FP16, MXFP8 (Inkling 2 Mini) and GGUF, also with
+  `--gguf-int8`. The experts move in the form that the GPU keeps them: FP8 experts in FP8, BF16, MXFP8 and GGUF float
+  experts in FP16. The replies are the same as with all experts on the GPUs.
+- Inkling 2 Mini: layers 6 to 17 run 3 times
   for each token, and each pass can pick other experts. These layers get 16 GPU slots for each pass (48), so the
   experts of all three passes stay on the GPU for the next token. The extra slots take at most half of the GPU memory
   that the share frees in a layer: on one GPU 1.6 GiB at `--expert-offload 0.5`, 1.2 GiB at 0.9. The replies are the

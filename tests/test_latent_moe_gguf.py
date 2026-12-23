@@ -135,16 +135,27 @@ def test_gguf_experts_in_host_memory(kind):
         moe.EXPERT_POOL = saved
 
 
-def test_float_experts_stay_on_the_gpu_with_experts_in_host_memory():
-    """--expert-offload keeps a layer with float experts on the GPU (LatentMoE.offloadable; the memory estimate keeps
-    the layer too: memory.gguf_float_expert_layers)."""
+@pytest.mark.parametrize("pool", [4, 0])
+def test_float_experts_move_to_host_memory_with_the_bits_of_the_gpu_layer(pool):
+    """--expert-offload moves float experts (FP16 values on the GPU) as it moves blocks (moe.MoE._offload_gguf): the
+    GPU bank holds FP16 values, decode steps read the experts through the pointer tables (seventy_moe_gemm_ptrs, with
+    the expert cache when there are slots) and prompt steps read the experts in host memory there (Nano links no
+    prefill stage); every step gives the bits of the layer with all experts on the GPU."""
     t, ckpt = _layer({"w1": "BF16", "w2": "F16"}, 17)
-    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
-    assert not layer.offloadable and layer.cache is None and not layer.gguf_ptrs
-    assert all(w.dtype == torch.float16 and w.shape[0] == SPEC.experts for w, _, _ in layer.gguf.values())
-    for tokens in (9, 150):
-        r, f = _inputs(tokens, 7)
-        _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
+    want = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.0)
+    saved = moe.EXPERT_POOL
+    try:
+        moe.EXPERT_POOL = pool
+        layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    finally:
+        moe.EXPERT_POOL = saved
+    assert layer.offloadable and set(layer.gguf_ptrs) == {"w1", "w2"} and (layer.cache is not None) == bool(pool)
+    assert all(w.dtype == torch.float16 and w.shape[0] == SPEC.experts // 2 for w, _, _ in layer.gguf.values())
+    for tokens in (9, 150, 1, 3, 150, 8):
+        r, f = (x.cuda() for x in _inputs(tokens, 7 + tokens))
+        got = layer(r, f)
+        assert torch.equal(got, want(r, f)), tokens
+        _close(got, _reference(t, ckpt, r.cpu(), f.cpu()))
 
 
 def test_host_memory_needs_the_exact_kernel():

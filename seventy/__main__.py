@@ -318,11 +318,11 @@ def main(argv: list[str] | None = None) -> int:
                           "Looped-Qwen3.8-27B and 2 for Looped-Qwen3.8-Flash-Next; 1: the model as it is)")
     eng.add_argument("--max-num-seqs", type=int, default=8)
     eng.add_argument("--expert-offload", type=float, default=0.0,
-                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models; NVFP4, MXFP4, FP8, "
-                          "BF16, FP16 or GGUF experts) kept in pinned host memory: frees GPU memory for the KV cache or "
-                          "for a model that does not fit. The most used experts stay on the GPU, and a few GPU slots "
-                          "per layer take turns holding the others; decoding is slower when the router picks experts "
-                          "that are in host memory")
+                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models; NVFP4, MXFP4, "
+                          "FP8, BF16, FP16 or GGUF experts) kept in pinned host memory: frees GPU memory for the KV "
+                          "cache or for a model that does not fit. The most used experts stay on the GPU, and a few "
+                          "GPU slots per layer take turns holding the others; decoding is slower when the router picks "
+                          "experts that are in host memory")
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "

@@ -1007,8 +1007,8 @@ def fp8_experts_stay() -> bool:
 def fp8_expert_scale_bytes(shape: tuple[int, ...], scale_shape: tuple[int, ...], block: bool) -> int | None:
     """GPU bytes of the scales of one FP8 routed expert module (weight [n, k]) as moe.Fp8Experts keeps them: block
     FP8 (block: weight_scale_inv [n / bn, k / bk]) one FP32 scale per (32-row tile, 64-k step); FP8 with a scale per
-    row one FP32 factor per row of the 32-row tiles. None when the loader cannot keep the module in FP8 (moe.fp8_experts:
-    k or the k blocks not a multiple of 64, row blocks not a multiple of 32)."""
+    row one FP32 factor per row of the 32-row tiles. None when the loader cannot keep the module in FP8
+    (moe.fp8_experts: k or the k blocks not a multiple of 64, row blocks not a multiple of 32)."""
     n, k = shape
     tiles = -(-n // 32)
     if k % 64:
@@ -1647,7 +1647,8 @@ def fp8_growth(path: str | Path, keep=None) -> int:
     """Bytes that the GPUs hold beyond the files for the formats that the engine keeps in another size: the
     block-scaled FP8 weights of a checkpoint other than routed experts (the weights with a weight_scale_inv tensor)
     and its stacked MXFP8 experts (mxfp8_stack_growth_of), which it keeps in FP16, at two bytes a value, and not their
-    scales; FP8 routed experts with their scales as the FP8 kernel reads them (fp8_expert_growth_of); the BF16 weights with
+    scales; FP8 routed experts with their scales as the FP8 kernel reads them (fp8_expert_growth_of); the BF16 weights
+    with
     FP8 scales of Mistral's format, which it keeps in FP8 (qscale_growth_of, negative); and the FP32 row factors of
     NVFP4 and MXFP4 routed experts (expert_factor_bytes_of). keep(name): the tensors to count (default all)."""
     meta: dict[str, tuple[str, tuple[int, ...], int]] = {}

@@ -265,7 +265,8 @@ def test_offloaded_fp8_experts_give_the_bits_of_the_gpu_layer(kind, offload, poo
 
 
 def _sparse_safetensors(path, tensors: dict[str, tuple[str, tuple[int, ...]]]) -> int:
-    """A safetensors file with the header of tensors (name: (dtype, shape)) and a hole for the data; returns the size."""
+    """A safetensors file with the header of tensors (name: (dtype, shape)) and a hole for the data; returns its
+    size."""
     import json
     import struct
 
