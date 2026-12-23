@@ -818,8 +818,8 @@ SEVENTY_API int seventy_moe_gemm_ptrs(void *out, const void *x, int row_div, con
                                       const int32_t *num_slots, int max_slots, int rows, const float *pair_weight,
                                       int compact, const void *wptrs, cudaStream_t stream) {
   using namespace seventy;
-  if (out == nullptr || x == nullptr || weight == nullptr || order == nullptr || n <= 0 || k <= 0 || k % 16 ||
-      row_div < 1 || max_slots < 1 || (nvfp4 && (scales == nullptr || alpha == nullptr)) ||
+  if (out == nullptr || x == nullptr || (weight == nullptr && wptrs == nullptr) || order == nullptr || n <= 0 ||
+      k <= 0 || k % 16 || row_div < 1 || max_slots < 1 || (nvfp4 && (scales == nullptr || alpha == nullptr)) ||
       (nvfp4 && wptrs != nullptr))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   const auto *wp = static_cast<const int64_t *>(wptrs);

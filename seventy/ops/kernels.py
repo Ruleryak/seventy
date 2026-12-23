@@ -1510,8 +1510,9 @@ def moe_gemm(x: torch.Tensor, row_div: int, weight: torch.Tensor, scales: torch.
     if ptrs is not None:
         if nvfp4 or ptrs.dtype != torch.int64:
             raise ValueError("moe_gemm reads FP16 experts through an int64 pointer table only")
-        code = lib().seventy_moe_gemm_ptrs(out.data_ptr(), x.data_ptr(), row_div, weight.data_ptr(), None, None, 0, n,
-                                           k, order.data_ptr(), slot_expert.data_ptr(), slot_start.data_ptr(),
+        code = lib().seventy_moe_gemm_ptrs(out.data_ptr(), x.data_ptr(), row_div,
+                                           weight.data_ptr() if weight.numel() else None, None, None, 0, n, k,
+                                           order.data_ptr(), slot_expert.data_ptr(), slot_start.data_ptr(),
                                            slot_count.data_ptr(), num.data_ptr(), max_slots,
                                            rows or MOE_ROWS_PER_SLOT,
                                            pair_weight.data_ptr() if pair_weight is not None else None, compact,

@@ -278,7 +278,7 @@ def test_fp8_layers_take_half_the_memory_and_prompt_steps_keep_the_fp16_bits(kin
 @gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("kind", ["fp8-block", "fp8"])
-@pytest.mark.parametrize("offload,pool", [(0.25, 4), (0.5, 2), (0.9, 0)])
+@pytest.mark.parametrize("offload,pool", [(0.25, 4), (0.5, 2), (0.9, 0), (1.0, 4)])
 @pytest.mark.parametrize("rank,size", [(0, 1), (1, 3)])
 @pytest.mark.parametrize("prefill", ["grouped", "dequant"])
 def test_offloaded_fp8_experts_give_the_bits_of_the_gpu_layer(kind, offload, pool, rank, size, prefill, monkeypatch):

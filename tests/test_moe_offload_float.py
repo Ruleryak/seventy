@@ -96,7 +96,7 @@ def _run(layers: list, x: torch.Tensor) -> list[torch.Tensor]:
 @gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("offload,pool", [(0.25, 4), (0.5, 2), (0.9, 0), (0.5, 0)])
+@pytest.mark.parametrize("offload,pool", [(0.25, 4), (0.5, 2), (0.9, 0), (0.5, 0), (1.0, 4)])
 @pytest.mark.parametrize("rank,size", [(0, 1), (1, 3)])
 def test_offloaded_16_bit_experts_give_the_bits_of_the_gpu_layer(fused, offload, pool, rank, size, monkeypatch):
     ckpt = _Checkpoint(PREFIXES, 11, fused)
