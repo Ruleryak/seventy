@@ -331,19 +331,34 @@ parameters (`SamplingParams.constraint`).
 
 The engine (`seventy/engine/constrain.py`) builds the llguidance tokenizer of the model at the first constrained
 request and compiles each request's grammar into a matcher, both on worker threads (llguidance drops the GIL), so steps
-go on; a request waits for its matcher at its first mask. Before a step, `Constrained.masks` gives the bit mask of
-each row of the request: row j of a verify block predicts the token after the drafts before it, so the matcher takes
-the drafts, gives each row's mask, and rolls back. The first draft that the grammar refuses ends the masks of the block
-(the rows after it take none): its row gives it probability zero, so greedy, keyed and rejection-sampled acceptance
-all stop there, which cuts the draft at that token. After the step, the matcher takes the kept tokens. Rows in a free
-part (before a trigger) take no mask and do not touch the matcher.
+go on; a request waits for its matcher at its first mask. Before a step, `constrain.fill` gives the bit masks of the
+rows of all constrained requests of the step at the same time: it hands their matchers to an llguidance executor
+(`LLExecutor`, its own threads, without the GIL), so the step waits for its slowest request, not for the sum. Row j of
+a verify block predicts the token after the drafts before it, so the executor takes a request's drafts in turn, writes
+each row's mask, and rolls back (an end token among the drafts ends the rows: llguidance keeps no history entry for
+it). The first draft that the grammar refuses ends the masks of the block (the rows after it take none): its row
+gives it probability zero, so greedy, keyed and rejection-sampled acceptance all stop there, which cuts the draft at
+that token. After the step, the matcher takes the kept tokens. Rows in a free part (before a trigger) take no mask and
+do not touch the matcher.
+
+Free-text values of XML calls: in the free text of a Qwen XML string argument, llguidance walks the vocabulary trie
+again for most rows (it keeps no mask of a lexer state), about 3 ms each. Inside such a value the grammar is one
+lexeme and the parser does not move, so the mask of a row is a function of the lexeme's automaton state: the longest
+suffix of the value that is a prefix of `\n</parameter>\n` and of `</parameter>`, and the bytes of an incomplete
+UTF-8 character at its end (a lead byte allows only continuation bytes). `TextValues` follows the calls of the kept
+reply and of the drafts from the bytes of their tokens (function and parameter heads, the free-text parameters that
+the API names in `Constraint.texts`), and each request keeps the masks of its current value by state; `fill` copies
+the rows whose state it has and gives the others to the executor. A value that only drafts have reached is not kept:
+the value that the reply opens next can be another one.
 
 Where the masks go:
 
 - Steps outside the graphs (prefill, decode graphs, verify steps on the host): rank 0 has the whole logits; the masks
-  set the refused tokens to -inf before the sampler (`constrain.apply_masks`: one kernel, `seventy_apply_token_mask`,
-  for FP32 rows on the GPU; PyTorch for other rows). The forward passes give inference tensors, so the write runs in
-  `torch.inference_mode`. The logprobs come from the logits before the masks.
+  set the refused tokens to -inf before the sampler. `constrain.MaskStage` holds one pinned host buffer that the
+  executor fills, with the mask row of each logits row after the masks; for FP32 rows on the GPU one library call
+  (`seventy_apply_token_mask_staged`) copies it to the GPU, runs the kernel and records an event, and the next step
+  waits for that event before it writes the buffer again; PyTorch for other rows. The forward passes give inference
+  tensors, so the write runs in `torch.inference_mode`. The logprobs come from the logits before the masks.
 - Speculative graphs: the penalties kernel (`csrc/penalties.cu`) takes a mask row index per logits row (`mask_row` in
   the packed inputs, -1: none) and the mask words of the step (one static buffer of the largest graph's rows); it sets
   the refused tokens of each rank's vocabulary shard to -inf after the penalties, before the top-k and the
@@ -351,11 +366,16 @@ Where the masks go:
   that have a mask and sends them to the other ranks with the step's inputs. A forced closing token of a thinking
   budget takes no mask (the grammars allow the reasoning's end tag).
 
-Cost (Qwen3.8 tokenizer, 248,320 logits, one CPU thread; `bench/bench_constrained.py`): requests without a constraint
-add two attribute checks per row per step (0.03 µs for 1 row, 2.1 µs for 64 rows); the speculative graphs read one int
-per row (the penalties kernel of 8 rows on a V100: 13.1 µs with mask_row -1, 12.1 µs without the mask input). A constrained row takes about
-10 µs in the reasoning, 30 µs in JSON, 70 µs in an XML call (median); llguidance walks the vocabulary trie for each
-new lexer state (about 3.5 ms), which the free text of an XML string argument reaches about 7 times.
+Cost (Qwen3.8 tokenizer, 248,320 logits, one CPU thread per request; `bench/bench_constrained.py`): requests without
+a constraint add two attribute checks per row per step (0.03 µs for 1 row, 2.1 µs for 64 rows); the speculative
+graphs read one int per row (the penalties kernel of 8 rows on a V100: 13.1 µs with mask_row -1, 12.2 µs without the
+mask input). A constrained row takes about 10 µs in the reasoning, 24 µs in JSON and 27 µs in an XML call (median).
+A free-text XML argument without the value cache: 3.1 ms per row (median; a 10-line code argument: 83 of 110 rows over
+1 ms, 259 ms in all); with it: 3.8 µs per row and 23.5 µs per 8-row verify block (median), 7.9 ms in all, the first
+row of each text state at about 3 ms. Eight requests in 8-row verify blocks of an XML call (cold matchers): 38.9 ms
+per step one after another, 21.9 ms at the same time (median). Host-step masks (`MaskStage`, V100): 34 µs of host time
+for 1 row and 39 µs for 8 rows, 55 / 90 µs until the GPU is done (before the staged call: 62 / 117 µs host,
+74 / 143 µs until done).
 
 ## Images and videos
 
