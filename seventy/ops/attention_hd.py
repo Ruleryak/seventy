@@ -89,6 +89,31 @@ def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     return out
 
 
+def canon_fits(k_cache: torch.Tensor, k_scale: torch.Tensor | None) -> bool:
+    """True if decode_canon takes this cache: INT8 with blocks of a power of 2 tokens, 8 or more."""
+    bs = k_cache.shape[1]
+    return k_scale is not None and k_cache.dtype == torch.int8 and bs >= 8 and bs & (bs - 1) == 0
+
+
+def decode_canon(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+                 block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor, max_query_len: int,
+                 scale: float, k_scale: torch.Tensor, v_scale: torch.Tensor, gated: bool = True) -> torch.Tensor:
+    """decode in the row-invariant mode (kernels.ROW_INVARIANT; seventy_decode_attention_hd_canon): a row gets the
+    same bits in a step of any number of rows and sequences (plain and verify steps), at most kernels.VERIFY_CANON
+    key ranges per row. INT8 caches only (canon_fits)."""
+    t, hq, d = q.shape
+    hkv, block_size = k_cache.shape[2], k_cache.shape[1]
+    canon = kernels.VERIFY_CANON
+    ws = torch.empty(t * hq * canon * 130, dtype=torch.float32, device=q.device)
+    out = torch.empty(t, hq * d, dtype=torch.float16, device=q.device)
+    check("decode_attention_hd_canon", lib().seventy_decode_attention_hd_canon(
+        out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), k_scale.data_ptr(), v_scale.data_ptr(),
+        qkv.data_ptr(), qkv.shape[1], block_tables.data_ptr(), block_tables.shape[1], query_start.data_ptr(),
+        context_lens.data_ptr(), context_lens.numel(), t, max_query_len, block_size, hq, hkv, canon, scale,
+        int(gated), ws.data_ptr(), ws.numel() * 4, kernels._stream(q)))
+    return out
+
+
 def prefill(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
             block_tables: torch.Tensor, query_start: list[int], query_start_t: torch.Tensor,
             context_lens_t: torch.Tensor, scale: float, k_scale: torch.Tensor | None = None,
@@ -194,6 +219,10 @@ def attend(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     """The attention of a step (seventy.engine.step.StepInput): decode when its query rows per sequence and KV head
     fit DECODE_ROWS, else prefill."""
     if (q.shape[1] // k_cache.shape[2]) * step.max_query_len <= DECODE_ROWS:
+        if (kernels.ROW_INVARIANT and canon_fits(k_cache, k_scale) and step.query_start
+                and step.query_start[-1] == step.max_query_len * (len(step.query_start) - 1)):
+            return decode_canon(q, qkv, k_cache, v_cache, step.block_tables, step.query_start_t, step.context_lens_t,
+                                step.max_query_len, scale, k_scale, v_scale, gated)
         return decode(q, qkv, k_cache, v_cache, step.block_tables, step.query_start_t, step.context_lens_t,
                       step.max_query_len, step.max_blocks, scale, k_scale, v_scale, gated)
     return prefill(q, qkv, k_cache, v_cache, step.block_tables, step.query_start, step.query_start_t,

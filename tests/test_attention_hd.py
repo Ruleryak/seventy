@@ -166,3 +166,77 @@ def test_decode_warp_and_verify_kernels(block_size, hq, hkv, new, ctx):
                               True).float()
     assert torch.isfinite(got).all()
     assert (got - want).abs().max().item() < 5e-3 * max(1.0, want.abs().max().item())
+
+
+HD_CANON_CASES = [
+    (32, 2, 16, [5000, 40], 8),
+    (32, 2, 16, [5116, 1], 8),
+    (32, 2, 8, [10230, 300, 2047], 3),
+    (8, 2, 16, [2556, 9], 6),
+    (32, 2, 16, [81911], 1),
+]
+"""Steps of the row-invariant tests: MiniCPM5's 32/2 heads (128 rows per KV head at 8 tokens), a head group that does
+not fill 16 rows per token, rows that cross a step of the range ladder (5,120 and 10,240 keys), a plain step."""
+
+
+def _hd_canon_case(hq, hkv, block_size, ctx, n, seed):
+    """INT8 caches with shuffled block tables, queries and qkv rows for len(ctx) sequences of n new tokens."""
+    dev = torch.device("cuda")
+    torch.manual_seed(seed)
+    per = max(ctx) // block_size + n // block_size + 2
+    gen = torch.Generator().manual_seed(seed)
+    tables = torch.randperm(len(ctx) * per, generator=gen).int().view(len(ctx), per).to(dev)
+    nb = len(ctx) * per
+    k_cache = torch.randint(-127, 128, (nb, block_size, hkv, D), dtype=torch.int8, device=dev)
+    v_cache = torch.randint(-127, 128, (nb, block_size, hkv, D), dtype=torch.int8, device=dev)
+    ks = torch.rand(nb, block_size, hkv, device=dev) * 0.02
+    vs = torch.rand(nb, block_size, hkv, device=dev) * 0.02
+    t = n * len(ctx)
+    q = (torch.randn(t, hq, D, device=dev) * 2).half()
+    qkv = torch.randn(t, 2 * D * hq + 2 * hkv * D, device=dev).half()
+    return q, qkv, k_cache, v_cache, tables, ks, vs
+
+
+@pytest.mark.parametrize("hq, hkv, block_size, ctx, n", HD_CANON_CASES)
+def test_decode_canon_matches_reference(hq, hkv, block_size, ctx, n):
+    """The row-invariant mode (decode_canon) computes the gated attention of the reference, also with NaN in the
+    reused workspace memory."""
+    needs_gpu()
+    from seventy.ops import kernels
+
+    dev = torch.device("cuda")
+    q, qkv, k_cache, v_cache, tables, ks, vs = _hd_canon_case(hq, hkv, block_size, ctx, n, 21)
+    t = q.shape[0]
+    qs = [b * n for b in range(len(ctx) + 1)]
+    gate = qkv[:, : 2 * D * hq].view(t, hq, 2, D)[:, :, 1].reshape(t, hq * D)
+    want = reference.paged_attention(q, k_cache, v_cache, qs, ctx, tables, D ** -0.5, ks, vs).reshape(t, hq * D)
+    want = reference.sigmoid_gate(want, gate).float()
+    poison = torch.full((t * hq * kernels.VERIFY_CANON * 130,), float("nan"), device=dev)
+    del poison
+    got = attention_hd.decode_canon(q, qkv, k_cache, v_cache, tables, torch.tensor(qs, dtype=torch.int32, device=dev),
+                                    torch.tensor(ctx, dtype=torch.int32, device=dev), n, D ** -0.5, ks, vs).float()
+    assert torch.isfinite(got).all()
+    assert (got - want).abs().max().item() < 5e-3 * max(1.0, want.abs().max().item())
+
+
+@pytest.mark.parametrize("hq, hkv, block_size, ctx, n", HD_CANON_CASES)
+def test_decode_canon_rows_do_not_depend_on_the_step(hq, hkv, block_size, ctx, n):
+    """Each row of a verify step (n tokens per sequence) gets the bits of a plain step at its position and of a step
+    of its sequence alone in the row-invariant mode."""
+    needs_gpu()
+    dev = torch.device("cuda")
+    q, qkv, k_cache, v_cache, tables, ks, vs = _hd_canon_case(hq, hkv, block_size, ctx, n, 22)
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device=dev)  # noqa: E731
+    seqs = len(ctx)
+    full = attention_hd.decode_canon(q, qkv, k_cache, v_cache, tables, i32([b * n for b in range(seqs + 1)]), i32(ctx),
+                                     n, D ** -0.5, ks, vs)
+    for j in range(n):
+        rows = torch.tensor([b * n + j for b in range(seqs)], device=dev)
+        plain = attention_hd.decode_canon(q[rows], qkv[rows], k_cache, v_cache, tables, i32(list(range(seqs + 1))),
+                                          i32([c + j for c in ctx]), 1, D ** -0.5, ks, vs)
+        assert torch.equal(plain, full[rows]), f"token {j}"
+    for b, c in enumerate(ctx):
+        part = slice(b * n, (b + 1) * n)
+        alone = attention_hd.decode_canon(q[part], qkv[part], k_cache, v_cache, tables[b : b + 1], i32([0, n]),
+                                          i32([c]), n, D ** -0.5, ks, vs)
+        assert torch.equal(alone, full[part]), f"sequence {b}"

@@ -33,7 +33,8 @@ int decode_i8w_hd_launch(float *partial_o, float *partial_ml, const half *q, con
 int verify_i8_hd_launch(float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache,
                         const int8_t *v_cache, const float *k_scale, const float *v_scale, const int *block_tables,
                         int table_width, const int *query_start, const int *context_lens, int num_seqs, int rows,
-                        int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream);
+                        int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream,
+                        int canon = 0);
 
 /*
  * Merge of the splits of decode_i8w_hd_launch or verify_i8_hd_launch into out [tokens, hq * 128] FP16, times sigmoid(gate) when gated (the

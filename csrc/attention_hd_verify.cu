@@ -2,6 +2,7 @@
 
 #include "attention_hd_warp.cuh"
 #include "common.cuh"
+#include "verify_int8.cuh"
 
 /*
  * verify_i8_hd: attention of a few new tokens per sequence (speculative verify, short chunks) over an INT8 paged
@@ -22,6 +23,12 @@
  * of seventy_decode_attention_hd; combine_w_kernel merges the splits. The 16-byte pieces of the shared-memory rows
  * are XOR-swizzled as in csrc/dense_attention.cu. Precision: FP16 Q, K, V and P operands, FP32 accumulation, FP32
  * key scales on the scores and softmax statistics.
+ *
+ * Row-invariant mode (canon > 0, seventy_decode_attention_hd_canon): the key ranges of csrc/verify_int8.cu's mode (a
+ * row's keys in aligned ranges of verify_canon_tiles(its own 64-key tiles, canon) tiles; class 0 blocks take the
+ * ranges of the block's last row, class 1 those of its first row when they differ). A block writes the rows of its
+ * class at canon entries per row. Each warp's rows do not depend on the other warps, and tiles past a row's keys leave
+ * its state unchanged, so plain steps (16 rows) and verify steps give a row the same bits.
  */
 
 namespace seventy {
@@ -100,7 +107,7 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
     float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache, const int8_t *v_cache,
     const float *k_scale, const float *v_scale, const int *block_tables, int table_width, const int *query_start,
     const int *context_lens, int block_shift, int hq, int hkv, int group, unsigned group_magic, int max_splits,
-    float scale, int row_groups) {
+    float scale, int row_groups, int canon) {
   extern __shared__ __align__(16) unsigned char vf_smem[];
   VfSmem &s = *reinterpret_cast<VfSmem *>(vf_smem);
   const int split = blockIdx.x, b = blockIdx.y;
@@ -114,7 +121,6 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
   const int ctx = context_lens[b];
   const int total = ctx + tokens;
   const int ntiles = (total + kVfKeys - 1) / kVfKeys;
-  const int used = max(1, min(max_splits, ntiles));
   auto token_of = [&](int r) {
     return group == 1 ? r0 + r : static_cast<int>(__umulhi(static_cast<unsigned>(r0 + r), group_magic));
   };
@@ -122,16 +128,38 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
     const int tok = token_of(r);
     return (t0 + tok) * hq + kh * group + (r0 + r - tok * group);
   };
-  if (split >= used) {
-    for (int r = tid; r < rows; r += kVfThreads) {
-      const int64_t i = static_cast<int64_t>(q_row(r)) * max_splits + split;
-      partial_ml[i * 2] = -FLT_MAX;
-      partial_ml[i * 2 + 1] = 0.0f;
+  auto row_tiles = [&](int r) { return (ctx + token_of(r) + 1 + kVfKeys - 1) / kVfKeys; };
+  int tile_begin, tile_end, slot = split, stride = max_splits, cls = 0, level0 = 0;
+  if (canon > 0) {
+    stride = canon;
+    cls = split >= canon ? 1 : 0;
+    slot = split - cls * canon;
+    level0 = verify_canon_tiles(row_tiles(rows - 1), canon);
+    const int level1 = verify_canon_tiles(row_tiles(0), canon);
+    if (cls == 1 && level1 == level0) return;
+    int last_tiles = row_tiles(rows - 1);
+    if (cls == 1)
+      for (int r = 0; r < rows; r += group) {
+        const int tr = row_tiles(r);
+        if (verify_canon_tiles(tr, canon) == level1) last_tiles = tr;
+      }
+    const int level = cls ? level1 : level0;
+    if (slot * level >= last_tiles) return;
+    tile_begin = slot * level;
+    tile_end = min(tile_begin + level, last_tiles);
+  } else {
+    const int used = max(1, min(max_splits, ntiles));
+    if (split >= used) {
+      for (int r = tid; r < rows; r += kVfThreads) {
+        const int64_t i = static_cast<int64_t>(q_row(r)) * max_splits + split;
+        partial_ml[i * 2] = -FLT_MAX;
+        partial_ml[i * 2 + 1] = 0.0f;
+      }
+      return;
     }
-    return;
+    tile_begin = static_cast<int>(static_cast<int64_t>(ntiles) * split / used);
+    tile_end = static_cast<int>(static_cast<int64_t>(ntiles) * (split + 1) / used);
   }
-  const int tile_begin = static_cast<int>(static_cast<int64_t>(ntiles) * split / used);
-  const int tile_end = static_cast<int>(static_cast<int64_t>(ntiles) * (split + 1) / used);
 
   const int *table = block_tables + static_cast<int64_t>(b) * table_width;
   const int last_block = (total - 1) >> block_shift;
@@ -353,7 +381,8 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
       l += __shfl_xor_sync(0xffffffffu, l, 8);
       const int row = 16 * warp + (idx & 1) + 2 * h + 4 * (idx >> 2) + 8 * t;
       if (row >= rows) continue;
-      const int64_t i = static_cast<int64_t>(q_row(row)) * max_splits + split;
+      if (canon > 0 && (verify_canon_tiles(row_tiles(row), canon) == level0 ? 0 : 1) != cls) continue;
+      const int64_t i = static_cast<int64_t>(q_row(row)) * stride + slot;
       float *po = partial_o + i * kVfD;
 #pragma unroll
       for (int u = 0; u < 4; ++u)
@@ -375,7 +404,7 @@ __global__ void __launch_bounds__(kVfThreads, 1) verify_i8_hd_kernel(
 int verify_i8_hd_launch(float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache,
                         const int8_t *v_cache, const float *k_scale, const float *v_scale, const int *block_tables,
                         int table_width, const int *query_start, const int *context_lens, int num_seqs, int rows,
-                        int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream) {
+                        int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream, int canon) {
   constexpr int smem = static_cast<int>(sizeof(VfSmem));
   static const cudaError_t attr =
       cudaFuncSetAttribute(verify_i8_hd_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -383,9 +412,10 @@ int verify_i8_hd_launch(float *partial_o, float *partial_ml, const half *q, cons
   const int group = hq / hkv;
   const unsigned magic = group > 1 ? static_cast<unsigned>((0x100000000ull + group - 1) / group) : 0u;
   const int row_groups = (rows + kVfRows - 1) / kVfRows;
-  verify_i8_hd_kernel<<<dim3(splits, num_seqs, hkv * row_groups), kVfThreads, smem, stream>>>(
-      partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables, table_width, query_start,
-      context_lens, block_shift, hq, hkv, group, magic, splits, scale, row_groups);
+  verify_i8_hd_kernel<<<dim3(canon > 0 ? 2 * canon : splits, num_seqs, hkv * row_groups), kVfThreads, smem,
+                        stream>>>(partial_o, partial_ml, q, k_cache, v_cache, k_scale, v_scale, block_tables,
+                                  table_width, query_start, context_lens, block_shift, hq, hkv, group, magic, splits,
+                                  scale, row_groups, canon);
   return SEVENTY_OK;
 }
 
