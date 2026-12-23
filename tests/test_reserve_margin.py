@@ -213,12 +213,16 @@ def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
     finally:
         _stop(proc)
         log.close()
-    assert not failed, f"requests that failed (round, words, image, status): {failed[:8]}"
-    assert _metric(metrics, "gpu_alloc_ooms_total") == 0
     memory = info["memory"]
     activations = memory["reserve"] - memory["graphs_measured"] - memory["margin"]
     peak = _metric(metrics, "gpu_activation_peak_bytes")
-    assert peak <= activations, f"steps allocated {peak / 2**20:.1f} MiB, measured activations {activations >> 20} MiB"
     growth = [m - r for m, r in zip(most, ready)]
+    print(json.dumps({"reserve": memory["reserve"], "activations": activations, "margin": memory["margin"],
+                      "activation_peak": peak, "retries": _metric(metrics, "gpu_alloc_retries_total"),
+                      "ooms": _metric(metrics, "gpu_alloc_ooms_total"), "nvml_growth": growth,
+                      "failed": failed[:8]}))
+    assert not failed, f"requests that failed (round, words, image, status): {failed[:8]}"
+    assert _metric(metrics, "gpu_alloc_ooms_total") == 0
+    assert peak <= activations, f"steps allocated {peak / 2**20:.1f} MiB, measured activations {activations >> 20} MiB"
     assert max(growth) <= reserve, (f"device memory used beyond the ready state {[g >> 20 for g in growth]} MiB, "
                                     f"reserve {reserve >> 20} MiB")
