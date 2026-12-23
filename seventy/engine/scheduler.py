@@ -609,8 +609,8 @@ CATCH_UP_SHARE = 4
 """The calls through the indexes put pending entries into the trees with the tokens that they read less than the
 list scans would, divided by CATCH_UP_SHARE (an entry that goes in reads up to about 4 times its length: slices of
 its tokens and of the node spans, and the steps of common_prefix), so that they read no more than the list scans
-would. lookup keeps its part for the next add (_credit; the next lookup drops it), so that the walks that lookup
-leaves for branch_point stay valid."""
+would. lookup keeps its part for the next add (_credit; the next lookup through the indexes replaces it), so that the
+walks that lookup leaves for branch_point stay valid."""
 
 
 def _starts(entries, tokens: list[int], floor: int, accept=None) -> tuple[list[CacheEntry], int]:
@@ -698,9 +698,8 @@ class PrefixCache(_IndexedList):
         (_starts)."""
         n, entries = len(tokens), self._all()
         many = len(entries) > INDEX_FACTOR
-        saved = self._credit = 0
-        scans = sum(len(e.tokens) for e in entries if len(e.tokens) < n) if many else 0
-        if scans > INDEX_FACTOR * max(n, 1):
+        saved = 0
+        if many and (scans := sum(len(e.tokens) for e in entries if len(e.tokens) < n)) > INDEX_FACTOR * max(n, 1):
             best = None
             for index, path, _ in self._walks(tokens):
                 found = index.prefixes(tokens, n - 1, path)
@@ -713,7 +712,7 @@ class PrefixCache(_IndexedList):
                 for e in found:
                     if (best is None or len(e.tokens) > len(best.tokens)) and (accept is None or accept(e)):
                         best = e
-            saved = scans
+            saved = max(1, scans)
         else:
             best = None
             for e in entries:
@@ -722,12 +721,13 @@ class PrefixCache(_IndexedList):
                         and tokens[:m] == e.tokens):
                     best = e
         if best is None:
-            self._credit = max(0, saved) // CATCH_UP_SHARE
+            if saved:
+                self._credit = saved // CATCH_UP_SHARE
             return None
         best.used = next(self.clock)
         m = len(best.tokens)
-        scans = m * sum(1 for e in entries if len(e.tokens) > m and not e.diverged and not e.branch) if many else 0
-        if scans > INDEX_FACTOR * max(n, 1):
+        if many and (scans := m * sum(1 for e in entries if len(e.tokens) > m and not e.diverged
+                                      and not e.branch)) > INDEX_FACTOR * max(n, 1):
             last = best.tokens[m - 1] if m else None
             for index, path, _ in self._walks(tokens):
                 for e in index.extending(best.tokens, path):
@@ -739,12 +739,13 @@ class PrefixCache(_IndexedList):
                         scans -= m
                         if t[:m] == best.tokens:
                             e.diverged = True
-            saved += scans
+            saved += max(1, scans)
         else:
             for e in entries:
                 if len(e.tokens) > m and not e.diverged and not e.branch and e.tokens[:m] == best.tokens:
                     e.diverged = True
-        self._credit = max(0, saved) // CATCH_UP_SHARE
+        if saved:
+            self._credit = saved // CATCH_UP_SHARE
         return best
 
     def find(self, tokens: list[int]) -> CacheEntry | None:
@@ -764,17 +765,15 @@ class PrefixCache(_IndexedList):
         if need > end:
             return None
         host = self.host
-        walks = None
+        best, rest = 0, None
         if self._index is not None and (host is None or host._index is not None):
             walks = self._kept(tokens)
             if walks is None and not any(index.pending for index in self._indexes()):
                 walks = self._walks(tokens)
-        if walks is not None:
-            best = min(end, max(reach for _, _, reach in walks))
-            rest = [e for index, _, _ in walks for e in index.pending.values()]
-        else:
-            best, rest = 0, self._all()
-        for e in rest:
+            if walks is not None:
+                best = min(end, max(reach for _, _, reach in walks))
+                rest = [e for index, _, _ in walks for e in index.pending.values()]
+        for e in self._all() if rest is None else rest:
             m = max(need, best + 1)
             if m <= end and len(e.tokens) >= m and e.tokens[m - 1] == tokens[m - 1]:
                 best = max(best, common_prefix(tokens, e.tokens, end))
@@ -802,10 +801,10 @@ class PrefixCache(_IndexedList):
             self.blocks.give(blocks)
             self.slots.give(slot)
             return
-        entries, walked, saved = self._all(), None, 0
-        scans = sum(len(e.tokens) for e in entries if len(e.tokens) < n and not e.branch
-                    and (not e.snapshot or snapshot)) if len(entries) > INDEX_FACTOR else 0
-        if scans > INDEX_FACTOR * n:
+        entries, walked, budget = self._all(), None, self._credit
+        if len(entries) > INDEX_FACTOR and (scans := sum(
+                len(e.tokens) for e in entries
+                if len(e.tokens) < n and not e.branch and (not e.snapshot or snapshot))) > INDEX_FACTOR * n:
             walks = self._walks(tokens)
             for index, path, _ in walks:
                 for e in index.prefixes(tokens, n - 1, path):
@@ -817,7 +816,8 @@ class PrefixCache(_IndexedList):
                     scans -= read
                     for e in more:
                         e.superseded = True
-            walked, saved = walks[0], scans
+            walked = walks[0]
+            budget += max(0, scans) // CATCH_UP_SHARE
         else:
             for e in entries:
                 if (not e.branch and (not e.snapshot or snapshot) and len(e.tokens) < n
@@ -841,8 +841,8 @@ class PrefixCache(_IndexedList):
             else:
                 index.add(entry)
         self._entries.append(entry)
-        budget, self._credit = self._credit + max(0, saved) // CATCH_UP_SHARE, 0
-        if budget > 0:
+        if budget:
+            self._credit = 0
             self._catch_up(budget)
 
     def evict(self) -> bool:
