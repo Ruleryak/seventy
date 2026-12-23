@@ -382,22 +382,33 @@ def create_app(config: ServerConfig) -> FastAPI:
             return {"id": rid, "object": "chat.completion", "created": created, "model": config.served_model_name,
                     "choices": [choice], "usage": usage(ptok, ctok)}
 
-        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        stream_options = body.get("stream_options") or {}
+        include_usage = bool(stream_options.get("include_usage"))
+        every_event = include_usage and bool(stream_options.get("continuous_usage_stats"))
 
         async def events():
+            """The stream. With stream_options include_usage and continuous_usage_stats (the names that vLLM uses),
+            every chunk has the usage counts at that moment, and each engine step sends at least one chunk (with an
+            empty delta when the step gave no text), so a client can count the tokens of every step exactly."""
+            n_calls, ptok, ctok = 0, len(prompt), 0
+
             def chunk(delta: dict, reason=None, lp=None):
                 ch = {"index": 0, "delta": delta, "finish_reason": reason}
                 if want_lp:
                     ch["logprobs"] = {"content": [logprob_entry(x) for x in (lp or [])]}
-                return "data: " + json.dumps({"id": rid, "object": "chat.completion.chunk", "created": created,
-                                              "model": config.served_model_name, "choices": [ch]},
-                                             ensure_ascii=False) + "\n\n"
+                data = {"id": rid, "object": "chat.completion.chunk", "created": created,
+                        "model": config.served_model_name, "choices": [ch]}
+                if every_event:
+                    data["usage"] = usage(ptok, ctok)
+                return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
 
             yield chunk({"role": "assistant", "content": ""})
-            n_calls, ptok, ctok = 0, len(prompt), 0
             try:
                 async for r, c, tc, lp, done, why, pt, ct in run():
                     ptok, ctok = pt or ptok, ct
+                    if every_event and not (r or c or tc or done):
+                        yield chunk({}, lp=lp)
+                        lp = None
                     if r:
                         yield chunk({"reasoning_content": r, "reasoning": r}, lp=lp)
                         lp = None

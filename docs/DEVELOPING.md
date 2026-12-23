@@ -333,7 +333,8 @@ its first sweep. The docstring of `bench/report.py` gives the format.
 
 To measure a running server and write a results file (2K, 32K and 100K tokens of context with 1, 4 and 8 streams;
 four runs of each cell, with the four tasks and the fixed sampling seeds of the sweep, 1,024 tokens per request and the
-model's own sampling settings; about an hour on 4 GPUs):
+model's own sampling settings; about an hour on 4 GPUs). The sweep counts the tokens of each stream from the usage
+counts that the server sends in every stream chunk, and stops when a reply cannot be counted:
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --release 2.0.1 --key 27b \
@@ -341,8 +342,10 @@ model's own sampling settings; about an hour on 4 GPUs):
 ```
 
 To measure longer contexts too, give the context lengths. The sweep does not measure a cell whose streams do not fit
-in the KV cache, or a context length that does not fit in the server's context length. The results file lists them
-under `omitted`. The charts extend the context axis past 256K when a context is longer:
+in the KV cache or exceed the server's `--max-num-seqs`, or a context length that does not fit in the server's context
+length. The results file lists them under `omitted` with the reason, together with runs that have no total (streams
+that did not all run at the same time); the charts name them under the axis and the README tables show "not
+measured". The sweep then exits with code 3. The charts extend the context axis past 256K when a context is longer:
 
 ```
 .venv/bin/python bench/sweep.py --url http://127.0.0.1:8000 --contexts 2000,32000,100000,128000,192000,256000 \
@@ -366,4 +369,11 @@ To make a page that shows each release over the release before it:
 
 ```
 python bench/report.py --html speed-sheet.html
+```
+
+To compare two sweeps of the same cells run by run (the speed ratio of each run, and whether the run made the same
+text; a run with other text also had other drafts accepted):
+
+```
+python bench/report.py --repeat bench/results/A.json bench/results/B.json
 ```
