@@ -517,6 +517,9 @@ def create_app(config: ServerConfig) -> FastAPI:
           "full or in pieces too small).")
         m("gpu_alloc_ooms_total", "counter", s.get("alloc_ooms", 0),
           "Allocations on the first GPU that failed: out of memory.")
+        m("gpu_activation_peak_bytes", "gauge", s.get("activation_peak", 0),
+          "The most memory that the steps allocated on the first GPU beyond the memory allocated at ready (the "
+          "activation reserve's measured activations hold it).")
         m("uptime_seconds", "gauge", round(s.get("uptime_s", 0.0), 1), "Seconds since the engine started.")
         lines.extend(client.ttft.lines("seventy:time_to_first_token_seconds",
                                        "Time from the HTTP request to its first token."))

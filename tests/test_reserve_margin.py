@@ -2,10 +2,12 @@
 up to the prefill budget and beyond, prompt log probabilities, one long prompt beside short ones, and images of
 mixed sizes (vision models), three times over, so that the allocator's cached blocks are freed and taken again in
 other sizes. Every request succeeds, the allocator of the first GPU has no failed allocation
-(seventy:gpu_alloc_ooms_total), and on every GPU the device memory used during the load (NVML) stays within the
-activation reserve that the engine measured at its start (/info memory.reserve) above the memory used at ready.
-The long prompt follows the start that ran out of memory with a margin of 256 MiB (a 32K-token prompt after a few
-requests, 406 MiB free in pieces of 18 MiB at most).
+(seventy:gpu_alloc_ooms_total), the steps allocate on the first GPU at most the activations that the engine
+measured at its start (seventy:gpu_activation_peak_bytes against /info memory: the reserve less the CUDA graphs
+and the margin), and on every GPU the device memory used during the load (NVML) stays within the reserve above the
+memory used at ready. The long prompt follows the start that ran out of memory with a margin of 256 MiB (a
+32K-token prompt after a few requests, 406 MiB free in pieces of 18 MiB at most); this load took Inkling 2 Mini with
+DFlash2 on one GPU out of memory while a prompt step kept the drafter features of the step before.
 
 Needs the model (SEVENTY_TEST_RESERVE_MODEL: a folder or a model ID in the Hugging Face cache) and its GPUs
 (CUDA_VISIBLE_DEVICES, physical ids); SEVENTY_TEST_RESERVE_ARGS adds engine arguments, for example
@@ -213,6 +215,10 @@ def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
         log.close()
     assert not failed, f"requests that failed (round, words, image, status): {failed[:8]}"
     assert _metric(metrics, "gpu_alloc_ooms_total") == 0
+    memory = info["memory"]
+    activations = memory["reserve"] - memory["graphs_measured"] - memory["margin"]
+    peak = _metric(metrics, "gpu_activation_peak_bytes")
+    assert peak <= activations, f"steps allocated {peak / 2**20:.1f} MiB, measured activations {activations >> 20} MiB"
     growth = [m - r for m, r in zip(most, ready)]
     assert max(growth) <= reserve, (f"device memory used beyond the ready state {[g >> 20 for g in growth]} MiB, "
                                     f"reserve {reserve >> 20} MiB")

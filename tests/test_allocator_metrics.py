@@ -1,5 +1,6 @@
 """The PyTorch allocator counters in the engine's stats (seventy.api.core.AllocatorCounters) and their lines in
-/metrics: allocations retried after the allocator freed its cached memory, and allocations that failed. The test of
+/metrics: allocations retried after the allocator freed its cached memory, allocations that failed, and the most
+memory that the steps allocated beyond the memory allocated at ready. The test of
 the activation reserve under a long mixed load (tests/test_reserve_margin.py) reads them from a real server."""
 
 import types
@@ -9,22 +10,32 @@ from seventy.engine.engine import EngineConfig
 
 
 def test_the_allocator_counters_are_read_at_most_once_per_period(monkeypatch):
-    """The counters come from torch.cuda.memory_stats (num_alloc_retries, num_ooms) of the engine's first GPU and are
-    read again only when the period has passed: the engine builds its stats after every step."""
+    """The counters come from torch.cuda.memory_stats (num_alloc_retries, num_ooms, and the peak of allocated memory
+    since the engine was ready, less what was allocated then) of the engine's first GPU and are read again only when
+    the period has passed: the engine builds its stats after every step."""
     import torch
 
     calls = []
 
     def stats(device):
         calls.append(device)
-        return {"num_alloc_retries": len(calls), "num_ooms": 2 * len(calls)}
+        return {"num_alloc_retries": len(calls), "num_ooms": 2 * len(calls),
+                "allocated_bytes.all.peak": 1000 + 100 * len(calls)}
 
     monkeypatch.setattr(torch.cuda, "memory_stats", stats)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 900)
+    resets = []
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device=None: resets.append(device))
     counters = core.AllocatorCounters("cuda:0", period=1.0)
-    assert counters.read(100.0) == {"alloc_retries": 1, "alloc_ooms": 2}
-    assert counters.read(100.9) == {"alloc_retries": 1, "alloc_ooms": 2}
-    assert counters.read(101.0) == {"alloc_retries": 2, "alloc_ooms": 4}
-    assert calls == ["cuda:0", "cuda:0"]
+    assert counters.read(99.0)["activation_peak"] == 0
+    counters.at = None
+    counters.mark_ready()
+    assert resets == ["cuda:0"]
+    assert counters.read(100.0) == {"alloc_retries": 2, "alloc_ooms": 4, "activation_peak": 300}
+    assert counters.read(100.9) == {"alloc_retries": 2, "alloc_ooms": 4, "activation_peak": 300}
+    assert counters.read(101.0) == {"alloc_retries": 3, "alloc_ooms": 6, "activation_peak": 400}
+    assert calls == ["cuda:0"] * 3
 
 
 def test_metrics_show_the_allocator_counters(tmp_path, monkeypatch):
@@ -59,7 +70,9 @@ def test_metrics_show_the_allocator_counters(tmp_path, monkeypatch):
     with TestClient(app) as client:
         lines = client.get("/metrics").text.splitlines()
         assert "seventy:gpu_alloc_retries_total 0" in lines and "seventy:gpu_alloc_ooms_total 0" in lines
-        app.state.client.stats = {"alloc_retries": 3, "alloc_ooms": 1}
+        app.state.client.stats = {"alloc_retries": 3, "alloc_ooms": 1, "activation_peak": 2_000_000}
         lines = client.get("/metrics").text.splitlines()
     assert "# TYPE seventy:gpu_alloc_retries_total counter" in lines
     assert "seventy:gpu_alloc_retries_total 3" in lines and "seventy:gpu_alloc_ooms_total 1" in lines
+    assert "# TYPE seventy:gpu_activation_peak_bytes gauge" in lines
+    assert "seventy:gpu_activation_peak_bytes 2000000" in lines
