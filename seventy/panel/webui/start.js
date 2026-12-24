@@ -654,7 +654,7 @@ const FIELDS = [
   } },
   { id: "expert_prefetch", g: "gpus", label: "Expert prefetch", tip: "prefetch", render(s, d, set) {
     const why = prefetchBlock(s, d), v = why ? 0 : s.expert_prefetch || 0;
-    const on = (n) => `Copies the ${n} host expert${n > 1 ? "s" : ""} per layer that the router predicts, ahead of each decoding step. The same replies.`;
+    const on = (n) => `Copies the ${n} host expert${n > 1 ? "s" : ""} per layer that the router predicts, ahead of each decoding step. Each step keeps its bits.`;
     const off = "Off: each decoding step copies the host experts it needs when it needs them.";
     const pills = pillsEl([[0, "Off"], [1, "1"], [2, "2"], [4, "4"]].map(([x, t]) => [x, t, x && why ? why : null]), v, (x) => set("expert_prefetch", x),
       "Expert prefetch", { "data-key": "expert_prefetch" });
