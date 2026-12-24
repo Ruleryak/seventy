@@ -320,3 +320,39 @@ def test_one_gpu_keeps_one_graph_per_key(monkeypatch):
     assert g._sets() == (False, True)
     monkeypatch.setattr(spec_graphs, "FULL_VOCAB", False)
     assert g._sets() == (False,)
+
+
+def test_without_narrow_tensor_parallel_ranks_keep_one_graph_per_key(monkeypatch):
+    """narrow False (a start whose second set would cost planned capacity, and the profile run) gives tensor
+    parallel ranks only the whole-vocabulary graph of each key, as one GPU."""
+    g = _graphs(monkeypatch, 0)
+    g.model.par = types.SimpleNamespace(size=3)
+    g.narrow = False
+    assert g._sets() == (True,)
+    assert spec_graphs.second_set(g.model)
+    monkeypatch.setattr(spec_graphs, "FULL_VOCAB", False)
+    assert not spec_graphs.second_set(g.model)
+
+
+def test_key_count_is_the_number_of_graph_keys(monkeypatch):
+    """key_count gives the keys of SpecGraphs for the same buckets, also with plain buckets above them and with
+    plain steps off."""
+    for plain in ("1", "0"):
+        monkeypatch.setenv("SEVENTY_SPEC_PLAIN", plain)
+        for buckets, larger in (((1, 2), ()), ((1, 2, 4, 8, 16), (24, 32)), ((1,), (2, 4))):
+            cache = types.SimpleNamespace(penalties=lambda span: Penalties(), block_size=16, scratch_block=0,
+                                          scratch_slot=7)
+            g = SpecGraphs(Target(0), Drafter(), cache, torch.device("cpu"), 4, buckets, larger)
+            assert spec_graphs.key_count(Drafter(), buckets, larger) == len(g.keys()), (plain, buckets, larger)
+
+
+def test_narrow_bytes_counts_the_memory_beyond_the_profile_graphs():
+    """The second set's memory beyond the profile's: keys x (2 wide + 1 lp) graphs at the profile's measured bytes
+    per graph, less the profile's (CUDA gives freed graph memory to later graphs). A start with fewer keys than the
+    profile can fit both sets into the profile's memory."""
+    mib = 2**20
+    driver = {"wide": (24 * 8 * mib, 24), "lp": (24 * mib, 24)}
+    assert spec_graphs.narrow_bytes(driver, 24) == 24 * 8 * mib
+    assert spec_graphs.narrow_bytes(driver, 12) == 0
+    assert spec_graphs.narrow_bytes(driver, 16) == 16 * 17 * mib - 24 * 9 * mib
+    assert spec_graphs.narrow_bytes({}, 24) == 0

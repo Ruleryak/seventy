@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import (ACTIVATION, CUBLAS_WORKSPACE, CUBLASLT_WORKSPACE, KV_FORMAT, VISION_CHUNK, CacheLayout, ChatSetup,
-               Family, KVSpec, LayerCache, StateSpec, allocation_bytes, ordered_reduce_bytes)
+               Family, KVSpec, LayerCache, StateSpec, allocation_bytes, all_reduce_bytes)
 
 def mxfp8_expert_layers(path: str | Path) -> frozenset[int]:
     """The layers of a checkpoint folder whose routed experts are MXFP8: the experts of its safetensors index with no
@@ -572,11 +572,12 @@ class Inkling2Family(Family):
         (FP16, the rank's MLP columns). cuBLAS's workspace (CUBLAS_WORKSPACE) and cuBLASLt's
         (CUBLASLT_WORKSPACE, for the GEMMs with a bias). On more than one GPU, the image's pixels (uint8), which rank
         0 broadcasts, and the sum of the fc2 output over the GPUs when it holds more: for each row of the chunk its
-        attention output and GELU (FP16), the out_proj and fc2 outputs (FP32) and the temporaries of the ordered
-        all-reduce (ordered_reduce_bytes). Each tensor in whole allocation blocks (allocation_bytes). The tower code on
+        attention output and GELU (FP16), the out_proj and fc2 outputs (FP32) and the temporaries of the
+        all-reduce (all_reduce_bytes). Each tensor in whole allocation blocks (allocation_bytes). The tower code on
         the engine's allocator (expandable segments) measured exactly this count for the 4120 x 4120 probe on 1 to 4
-        GPUs: 653,425,664, 526,332,928, 490,242,048 and 424,741,888 bytes (the old code's peaks with this method equal
-        those of engine starts with DFlash2 on 1, 2 and 4 GPUs)."""
+        GPUs: 653,425,664, 492,778,496, 437,134,336 and 386,993,152 bytes (row-invariant mode: 653,425,664,
+        526,332,928, 490,242,048 and 424,741,888; the old code's peaks with this method equal those of engine starts
+        with DFlash2 on 1, 2 and 4 GPUs)."""
         from ..split import balanced
 
         v = cfg.vision
@@ -593,7 +594,7 @@ class Inkling2Family(Family):
         gelu = [rows * d * 4, rows * d * 2, rows * columns * 2, rows * columns * 2]
         peak = sum(allocation_bytes(n) for n in base + gelu)
         if tp > 1:
-            summed = [rows * columns * 2, rows * d * 4, rows * d * 4] + ordered_reduce_bytes(rows * d, tp)
+            summed = [rows * columns * 2, rows * d * 4, rows * d * 4] + all_reduce_bytes(rows * d, tp)
             peak = max(peak, sum(allocation_bytes(n) for n in base + summed))
         return peak
 

@@ -460,6 +460,8 @@ class Engine:
         per_slot = memory.state_bytes_per_slot(self.model_config, tp, extra_layers=int(mtp),
                                                kv_dtype=config.kv_dtype) + ring
         has_host = memory.host_tier(config.host_cache_gib, config.prefix_cache, tp, per_block, per_slot, 1)[1] > 0
+        narrow, extra = self._narrow_set(budget_min, per_slot, per_block, has_host)
+        budget_min -= extra
         auto = config.max_num_seqs is None
         config.max_num_seqs = memory.engine_streams(config.max_num_seqs, budget_min, per_slot, per_block,
                                                     config.max_model_len, config.block_size, config.prefix_cache,
@@ -495,33 +497,36 @@ class Engine:
         if host[0]:
             _stage("cache", f"{host[0] * config.block_size} KV tokens and {host[1]} states in host memory "
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
-        graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host)
+        graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host, narrow)
         self.fallbacks = self._fallbacks()
         in_use = self._hold_cap()
         self.memory = {"gpu_total": tightest_total, "cap": self._cap, "in_use": in_use,
                        "start_peak": getattr(self, "_start_peak", 0),
                        "host_cache": (host[0] * per_block + host[1] * per_slot) * tp,
                        "weights": weights, "drafter": drafter_bytes, "kv": num_blocks * per_block, "state": state,
-                       "graphs": graphs, "budget_min": budget_min, "reserve": reserve, **measured}
+                       "graphs": graphs, "budget_min": budget_min, "reserve": reserve, "second_graph_set": extra,
+                       **measured}
 
     def _build(self, num_blocks: int, total_slots: int, entries: int, graphs: bool,
-               host: tuple[int, int] = (0, 0)) -> int:
+               host: tuple[int, int] = (0, 0), narrow: bool = False) -> int:
         """The KV cache, state slots, runner, CUDA graphs and scheduler on every rank, for num_blocks blocks and
         total_slots slots (entries of them prefix-cache entries). The graphs have the buckets of the configured
         streams (start_streams of max_num_seqs: the profile run's small cache comes before the automatic count),
-        also on a small cache. Returns the memory the graphs took on this GPU: the allocator gives its cached free
-        blocks back first, because the capture gives them back at its end (torch.cuda.empty_cache in graphs.py and
-        spec_graphs.py), which hid the graphs' growth (Inkling 2 Mini with its DSpark drafter on one GPU: 0 bytes
-        measured, 186 MiB built)."""
+        also on a small cache; narrow: the speculative graphs' second set too (_narrow_set). Returns the memory the
+        graphs took on this GPU: the allocator gives its cached free blocks back first, because the capture gives them
+        back at its end (torch.cuda.empty_cache in graphs.py and spec_graphs.py), which hid the graphs' growth
+        (Inkling 2 Mini with its DSpark drafter on one GPU: 0 bytes measured, 186 MiB built)."""
         config, tp = self.config, self.config.tensor_parallel
         kv_name = "int8" if self._kv_dtype == torch.int8 else "float16"
         for conn in self._peers:
-            conn.send_bytes(pickle.dumps(("init", num_blocks, config.block_size, total_slots, kv_name, host)))
+            conn.send_bytes(pickle.dumps(("init", num_blocks, config.block_size, total_slots, kv_name, host,
+                                          config.max_model_len)))
         mtp = config.draft_model == "mtp"
         self.cache = ModelCache(self.model_config.text, num_blocks, config.block_size, total_slots, torch.float16,
                                 self.device, par=Parallel(0, tp), kv_dtype=self._kv_dtype,
                                 extra_attention_layers=(self.model_config.text.num_layers,) if mtp else (),
-                                kv_split=memory.kv_split(self.model_config, tp, config.block_size))
+                                kv_split=memory.kv_split(self.model_config, tp, config.block_size),
+                                max_context=config.max_model_len)
         if self.drafter is not None:
             self.drafter.allocate(total_slots)
             self.cache.slot_peers.append(self.drafter)
@@ -539,12 +544,9 @@ class Engine:
         if graphs:
             _stage("graphs", "capturing CUDA graphs")
         if graphs and self.drafter is not None:
-            from .graphs import decode_buckets, spec_buckets
-
-            limit = max(1, min(slots, 64 // self.drafter.cfg.block))
             margin = self.drafter.table_margin(config.block_size) if self.runner.mtp else 0
-            self.runner.capture_spec(need + margin, spec_buckets(limit),
-                                     tuple(b for b in decode_buckets(slots) if b > limit))
+            self.runner.capture_spec(need + margin, *self._spec_buckets(slots), narrow)
+            self._spec_driver = self.runner.spec_graphs.driver
         if graphs and self.drafter is None:
             from .graphs import decode_buckets
 
@@ -564,6 +566,49 @@ class Engine:
                       "verify_steps": 0, "drafted_tokens": 0, "accepted_tokens": 0,
                       "images": 0, "accepted_at": [0] * (self.drafter.cfg.block - 1 if self.drafter else 0)}
         return graph_bytes
+
+    def _spec_buckets(self, slots: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """(speculative buckets, plain buckets) of the speculative graphs of slots streams."""
+        from .graphs import decode_buckets, spec_buckets
+
+        limit = max(1, min(slots, 64 // self.drafter.cfg.block))
+        return spec_buckets(limit), tuple(b for b in decode_buckets(slots) if b > limit)
+
+    def _narrow_set(self, budget: int, per_slot: int, per_block: int, host: bool) -> tuple[bool, int]:
+        """(whether the start captures the speculative graphs' second set, the bytes of the KV budget that it
+        takes). The second set (graphs without the whole-vocabulary work, on tensor parallel ranks only: 0.10 to
+        0.20 ms less per step on 2 and 4 GPUs) is captured only when it costs no planned capacity: the streams
+        and the KV target that the start meets with budget (memory.capacity) stay the same with budget less its
+        memory (spec_graphs.narrow_bytes of the profile's graph memory, the driver measure of SpecGraphs.capture).
+        Flash-Next with its MTP drafter on three 32 GB GPUs: the second set took 278 MiB on each GPU, and the start
+        held one full-context request with 2 streams instead of 8. With --activation-reserve the KV budget does not
+        depend on the graphs (they take the set reserve), so the second set is captured."""
+        from . import spec_graphs
+
+        config = self.config
+        if self.drafter is None or not config.cuda_graphs or not spec_graphs.second_set(self.model):
+            return False, 0
+        if config.activation_reserve_gib is not None:
+            return True, 0
+        driver = getattr(self, "_spec_driver", None)
+        if not driver:
+            return False, 0
+        args = (per_slot, per_block, config.max_model_len, config.block_size, config.prefix_cache,
+                config.cache_entries, host)
+        streams = memory.engine_streams(config.max_num_seqs, budget, *args)
+        extra = spec_graphs.narrow_bytes(driver, spec_graphs.key_count(self.drafter, *self._spec_buckets(streams)))
+        now = memory.capacity(config.max_num_seqs, budget, *args)
+        less = memory.capacity(config.max_num_seqs, budget - extra, *args)
+        mib = extra / 2**20
+        what = "the second set of speculative graphs (steps without the whole-vocabulary work)"
+        if now == less:
+            _stage("graphs", f"{what} takes {mib:,.0f} MiB more of each GPU and keeps "
+                             f"{memory.capacity_text(now, config.max_model_len)}: captured")
+            return True, extra
+        _stage("graphs", f"{what} would take {mib:,.0f} MiB more of each GPU and leave "
+                         f"{memory.capacity_text(less, config.max_model_len)} instead of "
+                         f"{memory.capacity_text(now, config.max_model_len)}: not captured")
+        return False, 0
 
     def _hold_cap(self) -> int:
         """Hold the memory cap again on every rank once the KV cache and the CUDA graphs are in place (the memory
@@ -658,13 +703,14 @@ class Engine:
         rows with logits for every token, the drafter), twice: once with one token repeated (a mixture of experts
         routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
-        the larger peak counts; and the vision tower on the largest image the server takes (_vision_peak). The CUDA
-        graphs of the configured buckets are captured once to measure them, less the memory that the profile made and
-        keeps after it (kept: buffers that the model makes once and keeps, such as Mistral 5 Nano's sparse-attention
-        selection workspace of the graphs' longest block table, 304 MiB at a context of 1,048,576 tokens, which the
-        graphs' warm-up makes; the KV budget already leaves it out). Reserve = the larger of the vision peak
-        with the image embeddings that can wait meanwhile and the prompt step with the image embeddings that it can
-        hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
+        the larger peak counts, plus the block tables of a step at the longest context (memory.table_bytes: the
+        profile's prompts are short); and the vision tower on the largest image the server takes (_vision_peak). The
+        CUDA graphs of the configured buckets are captured once to measure them, less the memory that the profile made
+        and keeps after it (kept: buffers that the model makes once and keeps, such as Mistral 5 Nano's
+        sparse-attention selection workspace of the graphs' longest block table, 304 MiB at a context of 1,048,576
+        tokens, which the graphs' warm-up makes; the KV budget already leaves it out). Reserve = the larger of the
+        vision peak with the image embeddings that can wait meanwhile and the prompt step with the image embeddings
+        that it can hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
         memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
         full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN)."""
         from .sampling import SamplingParams
@@ -697,7 +743,8 @@ class Engine:
             raise RuntimeError(memory.activation_shortage(total - free, cap, config.prefill_budget,
                                                           self.drafter is not None, offload, self.vision,
                                                           cap < total)) from None
-        prompt = max(peaks)
+        prompt = max(peaks) + memory.table_bytes(start_streams(config.max_num_seqs), config.max_model_len,
+                                                 config.block_size)
         self._teardown()
         torch.cuda.synchronize(self.device)
         kept = max(0, torch.cuda.memory_allocated(self.device) - before)

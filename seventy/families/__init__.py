@@ -52,18 +52,24 @@ def allocation_bytes(nbytes: int) -> int:
     return -(-nbytes // ALLOCATION_BLOCK) * ALLOCATION_BLOCK
 
 
-def ordered_reduce_bytes(values: int, world: int) -> list[int]:
-    """The tensors that parallel.ordered_all_reduce of an FP32 tensor of values values on world GPUs holds at its
-    peak: up to split.GATHER_SUM_BYTES every rank's tensor and their FP32 sum; above, the padded copy when the values
-    do not split evenly over the GPUs, the exchanged shards, this rank's FP32 sum of its shard and the gathered
-    sums."""
+def all_reduce_bytes(values: int, world: int) -> list[int]:
+    """The tensors that parallel.all_reduce_sum of a contiguous FP32 tensor of values values on world GPUs holds at
+    its peak: none in the default mode (NCCL's all-reduce sums in place); in the row-invariant mode
+    (kernels.ROW_INVARIANT) those of parallel.ordered_all_reduce: up to split.GATHER_SUM_BYTES every rank's tensor
+    and their FP32 sum; above, the padded copy when the values do not fill world shards of whole
+    parallel.SHARD_ALIGN multiples, the exchanged shards, this rank's FP32 sum of its shard and the gathered sums."""
+    from ..ops import kernels
+    from ..parallel import SHARD_ALIGN
     from ..split import GATHER_SUM_BYTES
 
+    if not kernels.ROW_INVARIANT:
+        return []
     if values * 4 <= GATHER_SUM_BYTES:
         return [world * values * 4, values * 4]
-    shard = -(-values // world)
+    shard = -(-values // (world * SHARD_ALIGN)) * SHARD_ALIGN
     padded = [shard * world * 4] if shard * world != values else []
     return padded + [world * shard * 4, shard * 4, world * shard * 4]
+
 
 DTYPE_BYTES = {"act": 2, "float16": 2, "bfloat16": 2, "float32": 4, "int32": 4, "int64": 8, "int8": 1, "uint8": 1}
 

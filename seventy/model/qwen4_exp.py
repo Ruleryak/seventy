@@ -880,17 +880,24 @@ class ExpAttention:
         ld = select_blocks(cache, step, e.indexer_compress)
         parts = []
         if t > PREFILL_ROWS and step.query_start and len(step.query_start) == len(step.context_lens) + 1:
+            most = prefill_key_blocks(cache, step, e.indexer_compress)
+            pooled = cache.pooled[layer]
+            pool = torch.empty(most, pooled.shape[-1], dtype=pooled.dtype, device=x.device)
+            room = select_score_values(most)
             for b in range(len(step.context_lens)):
                 q0, q1 = step.query_start[b], step.query_start[b + 1]
                 if q1 == q0:
                     continue
-                keys = self._pooled_keys(cache, layer, step, b, (step.context_lens[b] + q1 - q0) // e.indexer_compress)
-                rows = select_prefill_rows(keys.shape[0])
+                blocks = (step.context_lens[b] + q1 - q0) // e.indexer_compress
+                keys = self._pooled_keys(cache, layer, step, b, blocks, pool[:blocks])
+                rows = select_prefill_rows(blocks)
                 for r0 in range(q0, q1, SELECT_ROWS):
                     r1 = min(q1, r0 + SELECT_ROWS)
+                    ws = torch.empty(room, dtype=torch.float32, device=x.device)
                     sels = [kernels.qsa_select_prefill(iq16[s0:min(r1, s0 + rows)], keys, step.query_start_t,
-                                                       step.context_lens_t, e.indexer_compress, top, s0)
+                                                       step.context_lens_t, e.indexer_compress, top, s0, scores=ws)
                             for s0 in range(r0, r1, rows)]
+                    del ws
                     sel = sels[0] if len(sels) == 1 else torch.cat(sels)
                     parts.append(kernels.qsa_attention(q[r0:r1], qkv[r0:r1], cache.k[layer], cache.v[layer], ks, vs,
                                                        sel, step.block_tables, step.query_start_t, a.scale, row0=r0,
@@ -906,14 +913,16 @@ class ExpAttention:
         o = parts[0] if len(parts) == 1 else torch.cat(parts)
         return a.o_proj(o if g > 1 else a._owned(o))
 
-    def _pooled_keys(self, cache: ModelCache, layer: int, step: StepInput, b: int, blocks: int) -> torch.Tensor:
-        """The pooled block keys FP16 [blocks, dim] of blocks 0 .. blocks - 1 of sequence b, from the paged cache."""
-        c, bs = self.cfg.exp.indexer_compress, cache.block_size
+    def _pooled_keys(self, cache: ModelCache, layer: int, step: StepInput, b: int, blocks: int,
+                     out: torch.Tensor) -> torch.Tensor:
+        """The pooled block keys [blocks, dim] of blocks 0 .. blocks - 1 of sequence b, from the paged cache, written
+        to out (a tensor of that shape). Each cache block holds block_size // compress pooled keys, so key i is row
+        i % per of the pooled keys of table block i // per (per = block_size // compress)."""
         pooled = cache.pooled[layer]
-        pos = torch.arange(blocks, device=pooled.device) * c
-        table = step.block_tables[b].to(pooled.device).long()
-        idx = table[pos // bs] * (bs // c) + (pos % bs) // c
-        return pooled.view(-1, pooled.shape[-1])[idx]
+        per = cache.block_size // self.cfg.exp.indexer_compress
+        table = step.block_tables[b, : -(-blocks // per)].to(pooled.device).long()
+        idx = (table[:, None] * per + torch.arange(per, device=pooled.device)).view(-1)[:blocks]
+        return torch.index_select(pooled.view(-1, pooled.shape[-1]), 0, idx, out=out)
 
     def dense(self, step: StepInput) -> bool:
         """Whether every query of the step attends to all its visible tokens (each sequence has no more than
@@ -981,8 +990,8 @@ QUERY_CHUNK = 64
 SELECT_ROWS = 256
 SELECT_SCORE_BYTES = 64 << 20
 """The most bytes of block scores that one prefill selection call holds (select_prefill_rows). Up to 262,144 tokens
-of context, SELECT_ROWS rows fit; at 1,048,576 tokens, 64 rows (64 MiB instead of 256 MiB for 256 rows). The engine's
-profile reads short prompts, so this buffer of a long context is not in its measured prompt step."""
+of context, SELECT_ROWS rows fit; at 1,048,576 tokens, 64 rows (64 MiB instead of 256 MiB for 256 rows). The score
+workspace of a prompt step has the size of the longest context (select_score_values, prefill_key_blocks)."""
 PREFILL_ROWS = 64
 INDEXER_SIDE = os.environ.get("SEVENTY_INDEXER_SIDE", "1") == "1"
 """Steps of up to PREFILL_ROWS rows run each attention layer's indexer (its queries and pooled keys) on a side stream
@@ -997,6 +1006,23 @@ def select_blocks(cache: ModelCache, step: StepInput, compress: int) -> int:
     of millions of tokens, the whole cache as the row length took hundreds of MiB per step and tens of thousands of
     empty thread blocks per row."""
     return max(1, min(cache.num_blocks, step.block_tables.shape[1]) * cache.block_size // compress)
+
+
+def prefill_key_blocks(cache: ModelCache, step: StepInput, compress: int) -> int:
+    """The pooled key blocks that the buffers of a prefill selection (ExpAttention._kernels) hold: the blocks of the
+    longest context of the cache (cache.max_context), or of the step's longest sequence when that is more. Every
+    prompt step then holds the buffers of a prompt at the longest context: the engine's profile reads short prompts
+    and measures them as they are at the longest context (FP16 keys and FP32 scores: 128 MiB at 1,048,576 tokens)."""
+    step_blocks = max(((step.context_lens[b] + step.query_start[b + 1] - step.query_start[b]) // compress
+                       for b in range(len(step.context_lens))), default=0)
+    return max(1, step_blocks, cache.max_context // compress)
+
+
+def select_score_values(blocks: int) -> int:
+    """The FP32 values of a score workspace for kernels.qsa_select_prefill calls of select_prefill_rows(n) rows on n
+    <= blocks pooled key blocks: the most values that such a call scores."""
+    edge = SELECT_SCORE_BYTES // (4 * SELECT_ROWS)
+    return max(SELECT_ROWS * min(blocks, edge), select_prefill_rows(blocks) * blocks)
 
 
 def select_prefill_rows(blocks: int) -> int:

@@ -169,15 +169,21 @@ API server process ──requests/tokens──────┘
 - The speculative graphs take rows of top_k 1 to 64 and rows of top_k 0 over the whole vocabulary (`FullVocab`,
   `csrc/vocab_sample.cu`): the step keeps the target distribution exactly. top_p becomes a min_p floor at the last token
   of the nucleus (`nucleus_floor`; radix passes in `csrc/nucleus.cu` when the top 64 do not hold it). On tensor-parallel
-  ranks, a second graph without this work runs when no row needs it; one GPU keeps one graph. Logprobs come from a
-  logprob graph that computes the raw logits again.
+  ranks, a second graph without this work runs when no row needs it (0.10 to 0.20 ms less per step on 2 and 4 GPUs);
+  one GPU keeps one graph. CUDA keeps the memory of a graph's nodes after the graph is freed and gives it to later
+  graphs, so the profile run captures one graph per key and measures it, and the start captures the second set only
+  when its memory leaves the same streams and KV target (`Engine._narrow_set`; Flash-Next with MTP on three 32 GB
+  GPUs: 278 MiB, 2 streams at the full context instead of 8). Logprobs come from a logprob graph that computes the
+  raw logits again.
 - Host-path requests (`sampling.host_only`: llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words`,
   `logprob_token_ids`) take the host sampler and the host verify path. `seventy/engine/chain.py` ports llama.cpp's
   sampler chain; mirostat and adaptive_p state lives in `Request.sampler_state`.
 - `seventy/api/fields.py` lists the fields each endpoint takes or refuses, with the neutral value and the reason.
 - Small all-gathers on several GPUs use the peer buffers (`seventy_ar_gather`) instead of NCCL.
-- Every all-reduce sums the GPUs' values in GPU order in FP32 and rounds once. Through NCCL, it moves bytes and adds
-  on each GPU (`ordered_all_reduce` in `seventy/parallel.py`).
+- The peer-to-peer all-reduce sums the GPUs' values in GPU order in FP32 and rounds once. Other all-reduces
+  (`all_reduce_sum` in `seventy/parallel.py`) take NCCL's: the same sums on every GPU and for the same steps, about
+  half the time of an ordered form on prompt steps. In the row-invariant mode NCCL only moves bytes and each GPU adds
+  as the peer-to-peer kernels do (`ordered_all_reduce`), so a row's sum does not depend on the other rows.
 
 ## Constrained decoding
 
@@ -256,8 +262,9 @@ The planner and the engine use one memory model. Per GPU:
 - Overhead (CUDA context, NCCL, allocator, graphs): measured at each start and stored; before a first start the plan
   takes the most that measured starts of the family left (`seventy/start_overheads.json`).
 - GPU memory: NVML's total less the driver's reserved memory.
-- Activations: the profile run fills the largest prompt step; its peak is the activation reserve. Before a first
-  start, `memory.activation_estimate` gives it from shared terms and the family's model of its largest layer.
+- Activations: the profile run fills the largest prompt step; its peak, plus the block tables of a step at the
+  longest context (`memory.table_bytes`), is the activation reserve. Before a first start,
+  `memory.activation_estimate` gives it from shared terms and the family's model of its largest layer.
 - Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight, never so many
   that one request at the full context does not fit (`memory.entry_floor`).
 - Host tier: `--host-cache-gib` of page-locked memory; each rank keeps its share in its GPU layout.

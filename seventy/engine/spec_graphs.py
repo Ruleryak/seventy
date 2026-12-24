@@ -58,6 +58,11 @@ step get the same tokens from both graphs: the whole-vocabulary work changes onl
 GPU each (bucket, option) has only the graph with the work (_sets): Inkling 2 Mini with DFlash2, greedy requests,
 the same steps in both: without the work a step took 0.10 to 0.20 ms less on 2 and 4 GPUs (0.13 to 1.0 % more
 tokens per second), and no less on one GPU, where the second graph set cost 92 MiB of GPU memory (4 sequences).
+The second set is also left out (narrow False) when its memory would cost the start planned capacity
+(Engine._narrow_set): CUDA keeps the memory of an instantiated graph's nodes outside PyTorch's pool after the graph
+is freed and gives it to later graphs (2 sets of 24 graphs of 3,000 kernels: 518 MiB per set, none back when they
+were freed, none more for a new set), so the engine's profile captures one set only, and capture measures that
+memory for each kind of graph (driver).
 
 Logprobs: a step with a sequence that asks for logprobs replays the whole-vocabulary graph, which keeps the LM head's
 input of the step (FullVocab.hidden), and then the key's logprob graph (lp_graphs): spec.graph_logprobs computes the
@@ -146,6 +151,53 @@ def row_options(batch: int, block: int, adaptive: bool, plain: bool = False) -> 
     return tuple(sorted(out))
 
 
+def bucket_options(block: int, adaptive: bool, plain: bool, buckets: tuple[int, ...],
+                   plain_buckets: tuple[int, ...] = ()) -> dict[int, tuple[int, ...]]:
+    """The verify-row options of each bucket of SpecGraphs (in bucket order): row_options for buckets, (PLAIN,) for
+    the plain_buckets above them when plain steps are on."""
+    speculative = tuple(sorted(buckets))
+    larger = tuple(sorted({b for b in plain_buckets if b > max(speculative, default=0)})) if plain else ()
+    return {b: row_options(b, block, adaptive, plain) for b in speculative} | {b: (PLAIN,) for b in larger}
+
+
+def adaptive_rows(drafter) -> bool:
+    """Whether the drafter's speculative graphs have adaptive verify rows: a drafter with confidences, unless
+    SEVENTY_SPEC_ADAPTIVE=0."""
+    return bool(getattr(drafter, "conf_w", None) is not None) and os.environ.get("SEVENTY_SPEC_ADAPTIVE", "1") != "0"
+
+
+def key_count(drafter, buckets: tuple[int, ...], plain_buckets: tuple[int, ...] = ()) -> int:
+    """The number of (bucket, option) keys of SpecGraphs(drafter, buckets, plain_buckets): the graphs of one set."""
+    options = bucket_options(drafter.cfg.block, adaptive_rows(drafter), plain_steps(), buckets, plain_buckets)
+    return sum(len(v) for v in options.values())
+
+
+def second_set(model) -> bool:
+    """Whether capture can make the second graph set (the graphs without the whole-vocabulary work): with
+    SEVENTY_SPEC_FULL_VOCAB on tensor parallel ranks (_sets)."""
+    return FULL_VOCAB and getattr(getattr(model, "par", None), "size", 1) > 1
+
+
+def narrow_bytes(driver: dict[str, tuple[int, int]], keys: int) -> int:
+    """The GPU memory beyond that of the profile's graphs that a capture of both sets of keys keys takes: driver
+    holds (bytes, graphs) of the profile's capture outside PyTorch's pool for "wide" (the graphs with the
+    whole-vocabulary work) and "lp" (the logprob graphs). CUDA gives the freed graphs' memory to later graphs, so the
+    capture needs keys x (2 wide + 1 lp) graphs of memory less the profile's; a graph without the work counts as one
+    with it (it has the same kernels less those of the work)."""
+    wide, n_wide = driver.get("wide", (0, 0))
+    lp, n_lp = driver.get("lp", (0, 0))
+    if not n_wide:
+        return 0
+    need = keys * (2 * wide / n_wide + (lp / n_lp if n_lp else 0))
+    return max(0, int(need) - wide - lp)
+
+
+def _outside(device: torch.device) -> int:
+    """The memory in use on device outside PyTorch's pool."""
+    free, total = torch.cuda.mem_get_info(device)
+    return total - free - torch.cuda.memory_reserved(device)
+
+
 def plain_steps() -> bool:
     """Whether the speculative graphs have plain steps (SEVENTY_SPEC_PLAIN, default on)."""
     return os.environ.get("SEVENTY_SPEC_PLAIN", "1") != "0"
@@ -167,9 +219,10 @@ def expected_tokens(conf: np.ndarray, rows: int) -> float:
 
 class SpecGraphs:
     def __init__(self, model, drafter, cache: ModelCache, device: torch.device, max_blocks_per_seq: int,
-                 buckets: tuple[int, ...], plain_buckets: tuple[int, ...] = ()):
+                 buckets: tuple[int, ...], plain_buckets: tuple[int, ...] = (), narrow: bool = True):
         """buckets: the batch sizes of the speculative graphs; plain_buckets: larger batch sizes that get only a
-        PLAIN graph when plain steps are on (their steps would else verify their drafts outside the graphs)."""
+        PLAIN graph when plain steps are on (their steps would else verify their drafts outside the graphs); narrow:
+        capture the second set on tensor parallel ranks (_sets)."""
         self.model, self.drafter, self.cache, self.device = model, drafter, cache, device
         self.penalties = cache.penalties(model.vocab_span)
         self.width = max_blocks_per_seq
@@ -177,15 +230,13 @@ class SpecGraphs:
         self.top = drafter.cfg.top_k
         self.layers = drafter.cfg.target_layers
         self.mtp = hasattr(drafter, "after_verify")
-        self.adaptive = (bool(getattr(drafter, "conf_w", None) is not None)
-                         and os.environ.get("SEVENTY_SPEC_ADAPTIVE", "1") != "0")
+        self.adaptive = adaptive_rows(drafter)
         self.plain = plain_steps()
-        speculative = tuple(sorted(buckets))
-        larger = tuple(sorted({b for b in plain_buckets if b > max(speculative, default=0)})) if self.plain else ()
-        self.buckets = speculative + larger
-        self.rows = {b: verify_rows(b, self.block) for b in speculative} | {b: PLAIN for b in larger}
-        self.options = ({b: row_options(b, self.block, self.adaptive, self.plain) for b in speculative}
-                        | {b: (PLAIN,) for b in larger})
+        self.narrow = narrow
+        self.options = bucket_options(self.block, self.adaptive, self.plain, buckets, plain_buckets)
+        self.buckets = tuple(self.options)
+        self.rows = {b: verify_rows(b, self.block) if b in buckets else PLAIN for b in self.buckets}
+        self.driver: dict[str, tuple[int, int]] = {}
         self.costs: dict[tuple[int, int], float] = {}
         self.yields: dict[int, float] = {}
         self.samples: dict[int, int] = {}
@@ -398,8 +449,10 @@ class SpecGraphs:
                         self._body(key, x, wide)
                 torch.cuda.current_stream(self.device).wait_stream(side)
                 graph = torch.cuda.CUDAGraph()
+                before = _outside(self.device)
                 with torch.cuda.graph(graph, pool=pool):
                     out = self._body(key, x, wide)
+                self._count("wide" if wide else "narrow", _outside(self.device) - before)
                 (self.wide_graphs if wide else self.graphs)[key] = (graph, x, out)
                 if wide:
                     side.wait_stream(torch.cuda.current_stream(self.device))
@@ -408,8 +461,10 @@ class SpecGraphs:
                             self._lp_body(out)
                     torch.cuda.current_stream(self.device).wait_stream(side)
                     graph = torch.cuda.CUDAGraph()
+                    before = _outside(self.device)
                     with torch.cuda.graph(graph, pool=pool):
                         lp = self._lp_body(out)
+                    self._count("lp", _outside(self.device) - before)
                     self.lp_graphs[key] = (graph, lp)
             if key not in self.graphs:
                 self.graphs[key] = self.wide_graphs[key]
@@ -420,11 +475,17 @@ class SpecGraphs:
 
     def _sets(self) -> tuple[bool, ...]:
         """The graphs that capture makes for each (bucket, option), by their wide flag: without and with the
-        whole-vocabulary work on tensor parallel ranks (FULL_VOCAB), only with it on one GPU (steps of the graph
-        without it then replay the one with it), only without it when FULL_VOCAB is off (module docstring)."""
+        whole-vocabulary work on tensor parallel ranks (FULL_VOCAB) when narrow is set, else only with it (steps of
+        the graph without it then replay the one with it), only without it when FULL_VOCAB is off (module
+        docstring)."""
         if not FULL_VOCAB:
             return (False,)
-        return (False, True) if getattr(getattr(self.model, "par", None), "size", 1) > 1 else (True,)
+        return (False, True) if self.narrow and second_set(self.model) else (True,)
+
+    def _count(self, kind: str, grown: int) -> None:
+        """Add one graph of kind ("wide", "narrow" or "lp") that took grown bytes outside PyTorch's pool to driver."""
+        total, graphs = self.driver.get(kind, (0, 0))
+        self.driver[kind] = (total + max(0, grown), graphs + 1)
 
     def _time_graphs(self, replays: int = 3) -> None:
         """The first costs: each graph's replay time with random tokens (the same on every rank) on the scratch block

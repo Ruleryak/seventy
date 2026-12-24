@@ -52,7 +52,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from ..checkpoint import Checkpoint
 from ..config import VisionConfig
 from ..ops import dense_attention, vit_fused
-from ..parallel import SINGLE, Parallel, ordered_all_reduce
+from ..parallel import SINGLE, Parallel, all_reduce_sum
 from ..upload import to_device
 from .vision import CHUNK, _f16, _f32, block_major
 
@@ -152,7 +152,7 @@ class PixtralTower:
 
     def _reduce(self, x: torch.Tensor) -> torch.Tensor:
         if self.par.size > 1:
-            ordered_all_reduce(x)
+            all_reduce_sum(x)
         return x
 
     @staticmethod
