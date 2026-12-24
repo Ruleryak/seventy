@@ -34,7 +34,7 @@ from ..checkpoint import Checkpoint
 from ..config import ModelConfig, TextConfig
 from ..engine.cache import ModelCache
 from ..engine.step import StepInput
-from ..parallel import SINGLE, VOCAB_ALIGN, Parallel, ordered_reduce_scatter
+from ..parallel import SINGLE, VOCAB_ALIGN, Parallel, reduce_scatter_sum
 from ..rope import frequencies
 from ..upload import to_device
 from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
@@ -1167,9 +1167,10 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         keeps the streams of rows r S .. (r + 1) S - 1 (S = ceil(rows / ranks); rows past the step are zeros) and runs
         the hyper-connections, the injections and the PLE gates only for them, which every rank ran for all rows
         before (about a third of a prefill step). Each block input is all-gathered for the block, and the block's
-        partial sums go back with a reduce-scatter instead of an all-reduce (the same NCCL traffic), with the sums of
-        the all-reduce (parallel.ordered_reduce_scatter: FP32 in rank order, rounded once). The PLE layer gathers its
-        gates and runs the rest for all rows; captured streams are gathered."""
+        partial sums go back with a reduce-scatter instead of an all-reduce (the same NCCL traffic;
+        parallel.reduce_scatter_sum: in the row-invariant mode the sums of that mode's all-reduce, FP32 in rank order,
+        rounded once). The PLE layer gathers its gates and runs the rest for all rows; captured streams are
+        gathered."""
         par, e = self.par, self.cfg.exp
         rows = x0.shape[0]
         share = -(-rows // par.size)
@@ -1184,7 +1185,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             if y.shape[0] != share * par.size:
                 y = torch.cat((y, y.new_zeros(share * par.size - y.shape[0], *y.shape[1:])))
             out = torch.empty(share, *y.shape[1:], dtype=y.dtype, device=y.device)
-            return ordered_reduce_scatter(out, y)
+            return reduce_scatter_sum(out, y)
 
         h = torch.zeros(share, e.hc_count * x0.shape[1], dtype=torch.float32, device=x0.device)
         h[: r1 - r0] = x0[r0:r1].repeat(1, e.hc_count)
