@@ -367,3 +367,15 @@ def test_a_gguf_drafter_repository_is_not_a_model(gguf_hub):
         hub.resolve("owner/Big-DSpark-GGUF:Q8_0")
     with pytest.raises(hub.ModelNotFound, match="owner/Big has no GGUF files"):
         hub.resolve("owner/Big:Q8_0")
+
+
+def test_the_panel_home_defaults_to_the_state_folder_of_the_user(monkeypatch, tmp_path):
+    """Without SEVENTY_HOME, the panel home is $XDG_STATE_HOME/seventy, else ~/.local/state/seventy."""
+    monkeypatch.delenv("SEVENTY_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert hub.default_home() == tmp_path / ".local" / "state" / "seventy"
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert hub.default_home() == tmp_path / "state" / "seventy"
+    monkeypatch.setenv("SEVENTY_HOME", str(tmp_path / "own"))
+    assert hub.default_home() == tmp_path / "own"

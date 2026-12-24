@@ -255,13 +255,17 @@ def test_load_config_without_config_json_raises_unsupported_model(tmp_path, caps
 
 
 def test_mtp_tokens_default_per_architecture():
-    """Qwen4 MoE models draft 3 tokens per step with their MTP layer by default; the others 4."""
+    """Qwen4 MoE models and Mistral 5 Nano draft 3 tokens per step with their MTP layer by default, Inkling 2 Mini 2
+    with its DSpark drafter, the others 4."""
     from seventy.config import mtp_tokens_default
+    from seventy.families import nemochonk
 
     assert mtp_tokens_default("Qwen4MoeForConditionalGeneration") == 3
     assert mtp_tokens_default("Qwen4MoeForCausalLM") == 3
     assert mtp_tokens_default("Qwen4ExpForConditionalGeneration") == 4
     assert mtp_tokens_default("Qwen3_5MoeForConditionalGeneration") == 4
+    assert mtp_tokens_default(nemochonk.ARCHITECTURE) == 3
+    assert mtp_tokens_default("Inkling2LoopForConditionalGeneration") == 2
 
 
 def test_mtp_input_norm_per_architecture(qwen4_path, flash_next_path):

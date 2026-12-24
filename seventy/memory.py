@@ -985,6 +985,28 @@ def host_logits_bytes(cfg: ModelConfig, max_num_seqs: int = 8, drafts: int = 0) 
     return rows * cfg.text.vocab_size * 4
 
 
+ROW_INVARIANT_ROWS = 64
+"""Most rows of a decode or verify step that the row-invariant mode covers (kernels.ROW_INVARIANT_ROWS)."""
+
+HD_DECODE_ROWS = 512
+"""Most query rows of a step that the decode path of seventy.ops.attention_hd covers (its DECODE_ROWS; here without
+the kernel module, so that the control panel reads it without PyTorch)."""
+
+
+def row_invariant_scope(max_num_seqs: int, tokens: int | None, block: int | None) -> str | None:
+    """Why the row-invariant mode cannot cover an engine with these settings, or None: a plain step holds one row
+    per sequence (at most ROW_INVARIANT_ROWS); a verify step holds up to the drafter's block of rows per sequence,
+    which the family's row-invariant attention covers up to `tokens` (Family.row_invariant_tokens; None: no
+    limit)."""
+    if max_num_seqs > ROW_INVARIANT_ROWS:
+        return (f"it covers steps of at most {ROW_INVARIANT_ROWS} rows, and --max-num-seqs {max_num_seqs} makes "
+                "plain steps of more rows")
+    if block is not None and tokens is not None and block > tokens:
+        return (f"the drafter verifies up to {block} tokens of a sequence in one step, and the model's "
+                f"row-invariant attention covers {tokens}")
+    return None
+
+
 def draft_tokens(cfg: ModelConfig, draft_model: str | None, mtp_tokens: int | None = None) -> int:
     """Most drafts per stream of a verify step: for the MTP drafter (draft_model "mtp") mtp_tokens or the model's
     default (config.mtp_tokens_default); for a DFlash2 drafter its block less one, for a DSpark drafter its block
@@ -1194,6 +1216,40 @@ def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]], fp8: boo
         values = weight[2] // 2
         out += (values + values // 32 + 4 * weight[1][0] - weight[2] - nbytes) if fp8 else -nbytes
     return out
+
+
+def has_fp8_masters(path: str | Path) -> bool:
+    """Whether a checkpoint folder holds BF16 weights with an FP8 scale tensor of Mistral's format (the weights that
+    --nano-fp8 rounds to FP8: qscale_growth_of). False for a GGUF folder."""
+    meta = _header_meta(path, lambda name: name.endswith((".qscale_weight", ".weight")))
+    suffix = ".qscale_weight"
+    for name in meta:
+        if name.endswith(suffix):
+            weight = meta.get(name[: -len(suffix)] + ".weight")
+            if weight is not None and weight[0] == "BF16" and len(weight[1]) == 2:
+                return True
+    return False
+
+
+def has_mxfp8_values(path: str | Path) -> bool:
+    """Whether a checkpoint folder holds linear modules of MXFP8 values: a two-dimensional FP8 E4M3 weight with a U8
+    power-of-two scale per 32 columns (Checkpoint.kind "mxfp8" without master weights), which --mxfp8-rows changes
+    to one scale per row. False for a GGUF folder."""
+    meta = _header_meta(path, lambda name: name.endswith((".weight", ".weight_scale")))
+    suffix = ".weight_scale"
+    for name, (dtype, _, _) in meta.items():
+        if name.endswith(suffix) and dtype == "U8":
+            weight = meta.get(name[: -len(suffix)] + ".weight")
+            if weight is not None and weight[0] == "F8_E4M3" and len(weight[1]) == 2:
+                return True
+    return False
+
+
+def nano_fp8_change(path: str | Path) -> int:
+    """Bytes that --nano-fp8 adds to the GPUs (negative: it saves them) against the default 16-bit masters, for all
+    GPUs together (qscale_growth_of with and without fp8)."""
+    meta = _header_meta(path, lambda name: name.endswith((".qscale_weight", ".weight")))
+    return qscale_growth_of(meta, fp8=True) - qscale_growth_of(meta, fp8=False)
 
 
 CSF_FIXED = ".weight_scale.nvfp4_csf_fixed"

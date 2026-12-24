@@ -44,6 +44,9 @@ class Settings:
     mtp_experts: str = "model"
     gguf_int8: bool = False
     dense_q8: bool = False
+    nano_fp8: bool = False
+    mxfp8_rows: bool = False
+    repeatable: bool = False
     ngram_table: str = "auto"
     max_model_len: int | None = None
     max_num_seqs: int | None = None
@@ -131,6 +134,12 @@ class Settings:
             cmd += ["--gguf-int8"]
         if self.dense_q8:
             cmd += ["--dense-q8"]
+        if self.nano_fp8:
+            cmd += ["--nano-fp8"]
+        if self.mxfp8_rows:
+            cmd += ["--mxfp8-rows"]
+        if self.repeatable:
+            cmd += ["--repeatable"]
         if self.ngram_table != "auto":
             cmd += ["--ngram-table", self.ngram_table]
         if self.served_model_name:

@@ -11,12 +11,13 @@ import os
 
 import torch
 
+from ..memory import HD_DECODE_ROWS
 from . import kernels
 from ._lib import available, check, lib
 
 HEAD_DIMS = (128,)
 """The head sizes that the kernels take."""
-DECODE_ROWS = 512
+DECODE_ROWS = HD_DECODE_ROWS
 """Most query rows (group x new tokens of a sequence) of a step that takes the decode kernel (in groups of 64 rows);
 larger steps take the prefill kernel (64-token query tiles per head), which reads each KV head once per query head."""
 

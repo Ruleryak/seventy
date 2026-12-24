@@ -63,6 +63,16 @@ Object.assign(TIPS, {
   q8: ["Dense weights in 8-bit blocks",
     "The projections that a checkpoint keeps in BF16 or FP16 (attention, Gated DeltaNet, shared experts) become Q8_0 blocks when the model loads: one 16-bit scale per 32 values, as in a GGUF Q8_0 file. They take half the GPU memory, which goes to the KV cache, and decoding reads half the bytes.",
     "Turn it on when the model barely fits, or for faster decoding of one or a few streams. The answers are slightly different (as with a GGUF Q8_0 file). It does nothing for GGUF models and for weights that are already 4-bit."],
+  nanofp8: ["Nano's 16-bit weights in FP8",
+    "Mistral's checkpoint of Mistral 5 Nano stores its FP8 layers (attention, indexer, dense FFN, shared experts, MTP input) as 16-bit weights with an FP8 scale per 32 values. By default seventy keeps the 16-bit values: exact.",
+    "On: the engine rounds them to FP8 when the model loads, as Mistral's reference server does. The model takes about 1.3 GB less GPU memory, which goes to the KV cache, and decoding reads fewer bytes. 94 % of these values change, by about 2.8 % of each weight's norm, so the answers are not exact."],
+  mxfp8rows: ["MXFP8 weights with one scale per row",
+    "MXFP8 weights (in Qwen3.8 Flash-Next: attention, Gated DeltaNet and shared experts) have one power-of-two scale per 32 values. By default seventy multiplies them with these scales: exact.",
+    "On: each row gets one scale, its largest, for the per-row FP8 product. The values of the blocks with smaller scales move down, and the smallest of them round to FP8 subnormals, so the answers are not exact."],
+  repeatable: ["Repeatable replies",
+    "On: a request with a seed, or a greedy one, gets the same reply whatever runs beside it. Off (default): such a reply can change after some tokens with the other requests of a step, the step kind (plain or verify), CUDA graphs or the prefix cache.",
+    "The cost, measured per engine step on one V100: Qwen3.8-27B +0.2 % at 2K with one stream, +4 % (plain) and +12 % (verify) with 4 streams at 32K; MiniCPM5 up to +32 % at 128K. A prompt step holds one request, and the next turn of a conversation computes up to one prompt step (8,192 tokens) of the previous prompt again, and the previous reply.",
+    "The engine refuses models that the mode does not cover, more than 64 streams, and drafters that verify more tokens per stream than the model's repeatable attention covers. The plan says which."],
   int8: ["GGUF products with 8-bit activations",
     "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, the activations are rounded to 8 bits first, as llama.cpp does: faster on some shapes, with slightly different answers.",
     "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
@@ -248,6 +258,18 @@ function int8Block(s, d) {
   if (d.weights !== "gguf") return "Only GGUF models have this option.";
   return null;
 }
+const NANO_FP8_NA = "Only Mistral's checkpoint of Mistral 5 Nano has 16-bit weights with FP8 scales.";
+function nanoFp8Block(s, d) { return d.fp8_masters ? null : NANO_FP8_NA; }
+const MXFP8_NA = "Only checkpoints with MXFP8 weights (for example Qwen3.8 Flash-Next) have this option.";
+function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
+/* Why Repeatable replies cannot be on: the model's family has no row-invariant kernels for the chosen KV cache format
+   (details.repeatable, Family.row_invariant_gap). The streams and drafter limits are plan errors. */
+function repeatableBlock(s, d) {
+  const gaps = d.repeatable;
+  if (!gaps || !(s.kv_cache_dtype in gaps)) return "This model has no repeatable mode.";
+  const gap = gaps[s.kv_cache_dtype];
+  return gap ? `Not with the ${String(s.kv_cache_dtype).toUpperCase()} KV cache of this model: ${gap}.` : null;
+}
 /* Why Draft tokens per step does not apply to settings s of the model with details d, or null. */
 function mtpTokensBlock(s, d) {
   if (!d.mtp) return "This model has no MTP layer.";
@@ -366,7 +388,7 @@ function modelDefaults(m) {
   const counts = (d.gpu_counts || []).filter((n) => n <= all);
   const n = counts.length ? defaultCount(m, counts) : Math.max(1, all);
   return {
-    model: m ? m.path : "", draft_model: d.default_drafter || null, mtp_tokens: null, mtp_experts: "model", gguf_int8: false, dense_q8: false,
+    model: m ? m.path : "", draft_model: d.default_drafter || null, mtp_tokens: null, mtp_experts: "model", gguf_int8: false, dense_q8: false, nano_fp8: false, mxfp8_rows: false, repeatable: false,
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
@@ -378,7 +400,7 @@ function modelDefaults(m) {
 }
 /* The settings that stay when the model changes (access, and what the user set for the engine as a whole). */
 const KEEP_ON_MODEL_CHANGE = ["host", "port", "api_key", "gpu_memory_utilization", "cuda_graphs", "prefix_cache", "cache_entries",
-  "host_cache_gib", "max_num_seqs", "prefill_budget", "max_tokens_default", "thinking_budget", "penalty_window"];
+  "host_cache_gib", "max_num_seqs", "prefill_budget", "max_tokens_default", "thinking_budget", "penalty_window", "repeatable"];
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 function setModel(path) {
@@ -552,6 +574,16 @@ const FIELDS = [
     return [switchEl({ "aria-labelledby": "lbl-gguf_int8", "data-key": "gguf_int8", disabled: why ? true : null }, s.gguf_int8 && !why, (v) => set("gguf_int8", v)),
       why || "Faster on some shapes; answers are not exact.", { na: !!why, alts: ["Only GGUF models have this option.", "Faster on some shapes; answers are not exact."] }];
   } },
+  { id: "nano_fp8", g: "model", label: "Nano's 16-bit weights in FP8", tip: "nanofp8", render(s, d, set) {
+    const why = nanoFp8Block(s, d), on = "About 1.3 GB less GPU memory; answers are not exact.";
+    return [switchEl({ "aria-labelledby": "lbl-nano_fp8", "data-key": "nano_fp8", disabled: why ? true : null }, s.nano_fp8 && !why, (v) => set("nano_fp8", v)),
+      why || (s.nano_fp8 ? on : "The 16-bit weights stay as stored: exact."), { na: !!why, alts: [NANO_FP8_NA, on, "The 16-bit weights stay as stored: exact."] }];
+  } },
+  { id: "mxfp8_rows", g: "model", label: "MXFP8 weights with one scale per row", tip: "mxfp8rows", render(s, d, set) {
+    const why = mxfp8Block(s, d), on = "One scale per row; answers are not exact.";
+    return [switchEl({ "aria-labelledby": "lbl-mxfp8_rows", "data-key": "mxfp8_rows", disabled: why ? true : null }, s.mxfp8_rows && !why, (v) => set("mxfp8_rows", v)),
+      why || (s.mxfp8_rows ? on : "One scale per 32 values, as stored: exact."), { na: !!why, alts: [MXFP8_NA, on, "One scale per 32 values, as stored: exact."] }];
+  } },
   { id: "ngram_table", g: "model", label: "N-gram table", tip: "ngram", render(s, d, set) {
     const has = (d.streams || 1) > 1;
     const why = has ? null : "Only Qwen4 models have an n-gram table.";
@@ -713,6 +745,12 @@ const FIELDS = [
   { id: "cuda_graphs", g: "conv", label: "CUDA graphs", tip: "graphs", render(s, d, set) {
     return [switchEl({ "aria-labelledby": "lbl-cuda_graphs", "data-key": "cuda_graphs" }, s.cuda_graphs, (v) => set("cuda_graphs", v)), s.cuda_graphs ? "" : "Decoding is much slower without them.",
       { alts: ["Decoding is much slower without them."] }];
+  } },
+  { id: "repeatable", g: "conv", label: "Repeatable replies", tip: "repeatable", render(s, d, set) {
+    const why = repeatableBlock(s, d), on = "Seeded and greedy replies stay the same whatever runs beside them; slower.";
+    const off = "Seeded and greedy replies can change with the other requests.";
+    return [switchEl({ "aria-labelledby": "lbl-repeatable", "data-key": "repeatable", disabled: why ? true : null }, s.repeatable && !why, (v) => set("repeatable", v)),
+      why || (s.repeatable ? on : off), { na: !!why, alts: [on, off, ...Object.keys(d.repeatable || {}).map((kv) => repeatableBlock({ ...s, kv_cache_dtype: kv }, d))] }];
   } },
   { id: "thinking", g: "think", label: "Thinking", tip: "thinking", render(s, d, set) {
     const mode = thinkingMode();
@@ -887,6 +925,9 @@ function body() {
   if (out.expert_prefetch && prefetchBlock(out, d)) out.expert_prefetch = 0;
   if (out.expert_rebalance && rebalanceBlock(out, d)) out.expert_rebalance = 0;
   if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;
+  if (out.nano_fp8 && nanoFp8Block(out, d)) out.nano_fp8 = false;
+  if (out.mxfp8_rows && mxfp8Block(out, d)) out.mxfp8_rows = false;
+  if (out.repeatable && repeatableBlock(out, d)) out.repeatable = false;
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
   if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";

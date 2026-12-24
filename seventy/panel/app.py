@@ -64,7 +64,7 @@ HUB_URL = "https://huggingface.co"
 DOWNLOAD_SOURCES = ("huggingface", "custom")
 """The download sources of the Settings page: the public Hub, or a custom mirror at the address hf_endpoint."""
 PREFS_KEYS = ("hf_endpoint", "download_source", "model_dirs", "instance_name", "autostart", "auto_restart",
-              "last_settings")
+              "last_settings", "gpu_size")
 """The panel settings that POST /api/prefs changes (Prefs.DEFAULTS)."""
 WILDCARD_HOSTS = ("0.0.0.0", "::", "")
 """Listen addresses that take every address of the machine."""
@@ -148,7 +148,7 @@ def normal_address(address: str) -> str:
 
 class Prefs:
     DEFAULTS = {"hf_endpoint": "", "download_source": None, "model_dirs": [], "instance_name": "", "autostart": True,
-                "auto_restart": True, "last_settings": None}
+                "auto_restart": True, "last_settings": None, "gpu_size": None}
 
     def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = home / "prefs.json"
@@ -234,13 +234,14 @@ def move_saved_model(prefs: Prefs, sup: Supervisor, old: str, new: str) -> None:
 
 def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token: bool = False,
                gpu_memory: float | None = None) -> FastAPI:
-    """The panel. gpu_memory (seventy panel --gpu-memory): every GPU counts as a GPU of at most this many GiB (the
-    size that NVML reports): the plans, the Models page and every engine start, which gets the size less the memory
-    that CUDA does not show (planner.CUDA_HIDDEN) as its --gpu-memory. ValueError when that leaves no memory
-    (planner.engine_gpu_memory)."""
+    """The panel. gpu_memory (seventy panel --gpu-memory; else the GPU size of the Settings page, the setting
+    gpu_size): every GPU counts as a GPU of at most this many GiB (the size that NVML reports): the plans, the Models
+    page and every engine start, which gets the size less the memory that CUDA does not show (planner.CUDA_HIDDEN) as
+    its --gpu-memory. ValueError when that leaves no memory (planner.engine_gpu_memory)."""
     home = Path(home or default_home())
-    memory_cap = int(gpu_memory * 2**30) if gpu_memory is not None else None
-    engine_memory = planner.engine_gpu_memory(memory_cap) if memory_cap is not None else None
+    fixed_cap = int(gpu_memory * 2**30) if gpu_memory is not None else None
+    if fixed_cap is not None:
+        planner.engine_gpu_memory(fixed_cap)
     home.mkdir(parents=True, exist_ok=True)
     home.chmod(0o700)
     token, need_token = "", require_token
@@ -255,6 +256,15 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     sup = Supervisor(home, gpu_snapshot=lambda: [vars(g) for g in hardware.sample()], problems=problems)
     sup.auto_restart = bool(prefs.load()["auto_restart"])
     profiles = planner.Profiles(home, problems)
+
+    def memory_cap() -> int | None:
+        """The GPU memory size in bytes as NVML reports it: seventy panel --gpu-memory, else the saved GPU size of
+        the Settings page (gpu_size, GiB), else None (each GPU's own size)."""
+        if fixed_cap is not None:
+            return fixed_cap
+        size = prefs.load().get("gpu_size")
+        return int(size * 2**30) if size else None
+
     probes = planner.Probes(home, problems)
     downloads = models.Downloads(home / "models")
     engine_info: dict = {}
@@ -266,8 +276,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         """hardware.inventory with the process session of the panel's engine, whose GPU memory a new start frees (the
         engine leads its own session: supervisor)."""
         if sup.status.state != "cold" and sup.status.pid:
-            return hardware.inventory(engine_session=sup.status.pid, memory_cap=memory_cap)
-        return hardware.inventory(memory_cap=memory_cap)
+            return hardware.inventory(engine_session=sup.status.pid, memory_cap=memory_cap())
+        return hardware.inventory(memory_cap=memory_cap())
 
     tele = Telemetry(home, engine_url, engine_pid=lambda: sup.status.pid if sup.status.state != "cold" else None,
                      engine_gpus=lambda: list(sup.settings.gpus) if sup.settings else None, problems=problems)
@@ -339,7 +349,8 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     def capped(s: Settings) -> Settings:
         """s with the engine's --gpu-memory of the panel's GPU memory size (none without one): the size less the
         memory that CUDA does not show, so that the engine has the memory of the plan."""
-        s.gpu_memory = engine_memory
+        cap = memory_cap()
+        s.gpu_memory = planner.engine_gpu_memory(cap) if cap is not None else None
         return s
 
     def settings_from(body: dict) -> Settings:
@@ -465,7 +476,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
         free = next((g for g in s.gpus if g not in busy), None)
         if free is None:
             return {"probe": "waiting"}
-        probes.run(s.model, len(s.gpus), free, s.dense_q8, retry=True)
+        probes.run(s.model, len(s.gpus), free, planner.weight_options(s), retry=True)
         return {"probe": "running"}
 
     def model_users() -> list[tuple[str, str]]:
@@ -692,9 +703,10 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
     answers: dict[str, tuple[float, dict]] = {}
 
     def stores_version() -> tuple:
-        """What a kept plan depends on besides its request: the stored profiles and probes, and the running probes."""
+        """What a kept plan depends on besides its request: the stored profiles and probes, the running probes and
+        the GPU memory size."""
         files = [home / "profiles.json", home / "probes.json"]
-        return tuple(f.stat().st_mtime_ns if f.exists() else 0 for f in files) + (len(probes.running),)
+        return tuple(f.stat().st_mtime_ns if f.exists() else 0 for f in files) + (len(probes.running), memory_cap())
 
     def kept_answer(kind: str, body: dict, make):
         """make() once per request body for PLAN_REUSE seconds (no new answer while nothing it depends on changes)."""
@@ -742,7 +754,7 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
             elif free is None:
                 p["probe"] = "waiting"
             else:
-                probes.run(s.model, len(s.gpus), free, s.dense_q8)
+                probes.run(s.model, len(s.gpus), free, planner.weight_options(s))
                 p["probe"] = "running"
         return p
 
@@ -802,6 +814,16 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 raise HTTPException(400, f"{key} is a text")
         if body.get("last_settings") is not None and not isinstance(body["last_settings"], dict):
             raise HTTPException(400, "last_settings is an object of start settings")
+        if body.get("gpu_size") is not None:
+            size = body["gpu_size"]
+            if fixed_cap is not None:
+                raise HTTPException(400, f"the panel runs with --gpu-memory {gpu_memory:g}, which sets the GPU size")
+            if isinstance(size, bool) or not isinstance(size, (int, float)):
+                raise HTTPException(400, "gpu_size is a GPU memory size in GiB")
+            try:
+                planner.engine_gpu_memory(int(size * 2**30))
+            except ValueError as e:
+                raise HTTPException(400, str(e).replace("--gpu-memory", "the GPU size"))
         saved = prefs.load()
         checked_source(body, saved)
         if "hf_endpoint" in body:
@@ -813,11 +835,13 @@ def create_app(host: str = "127.0.0.1", home: Path | None = None, require_token:
                 raise HTTPException(400, str(e))
         data = prefs.update(**body)
         sup.auto_restart = bool(data["auto_restart"])
-        return prefs_view(data)
+        return {**prefs_view(data), "gpu_size_fixed": gpu_memory}
 
     @app.get("/api/prefs")
     async def get_prefs():
-        return prefs_view(prefs.load())
+        """The panel settings (prefs_view) and gpu_size_fixed: the GPU size of seventy panel --gpu-memory (None
+        without it), which the Settings page cannot change."""
+        return {**prefs_view(prefs.load()), "gpu_size_fixed": gpu_memory}
 
     @app.post("/api/problems/dismiss")
     async def dismiss_problem(body: dict):
