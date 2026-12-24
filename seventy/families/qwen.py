@@ -51,9 +51,9 @@ class QwenFamily(Family):
     (unsloth's Qwen4-35B-A3B UD-Q4_K_XL stores 356 M of their values in Q8_0 and Q5_K: 0.32 GB more on the GPU)."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """The Qwen3.5 family and Qwen4-Exp with an INT8 KV cache (kernels.canon_attention)."""
-        if kv_dtype != "int8":
-            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
+        """None: the Qwen3.5 family and Qwen4-Exp with an INT8 KV cache (kernels.canon_attention) or an FP16 KV cache
+        (each new token as a plain decode row with the split count of one sequence: AttentionLayer._tokens_attention;
+        Qwen4-Exp's sparse attention in fixed parts)."""
         return None
 
     def row_invariant_tokens(self, cfg) -> int | None:

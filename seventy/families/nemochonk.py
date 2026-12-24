@@ -375,11 +375,10 @@ class NemoChonkFamily(Family):
     0.12 GB more on the GPU, measured)."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """Mistral 5 Nano with an INT8 KV cache: the FP8 block GEMM in the configuration of 8 rows, the GDP decode
-        kernel with a fixed split count and the DSA attention in fixed parts give each row the same bits (token
-        identity across step choices and batches proven at 1 and 4 streams on 4 GPUs with the MTP layer)."""
-        if kv_dtype != "int8":
-            return f"the row-invariant runs were proven with the INT8 KV cache, not {kv_dtype}"
+        """None: Mistral 5 Nano with an INT8 or FP16 KV cache. The FP8 block GEMM in the configuration of 8 rows, the
+        GDP decode kernel with a fixed split count and the DSA attention in fixed parts of SPLIT_POSITIONS selected
+        positions per row (INT8 and FP16 caches, ops.dsa.attention) give each row the same bits (token identity across
+        step choices and batches at 1 and 4 streams on 4 GPUs with the MTP layer)."""
         return None
 
     def folder_config(self, path: Path) -> dict | None:

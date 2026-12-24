@@ -332,11 +332,15 @@ VERIFY_MIN_SPLIT_KEYS = 128
 def decode_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
                      block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor,
                      max_query_len: int, max_blocks: int, scale: float, k_scale: torch.Tensor | None = None,
-                     v_scale: torch.Tensor | None = None, min_split_keys: int | None = None) -> torch.Tensor:
-    """Gated attention output [T, hq * 256] for steps with few new tokens per sequence."""
+                     v_scale: torch.Tensor | None = None, min_split_keys: int | None = None, *,
+                     splits: int | None = None) -> torch.Tensor:
+    """Gated attention output [T, hq * 256] for steps with few new tokens per sequence. splits: this split count
+    instead of the one from the step's sequences (max_blocks then does not change it)."""
     t, hq, _ = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
-    if max_query_len > 1:
+    if splits is not None:
+        max_blocks = 0
+    elif max_query_len > 1:
         splits = max(1, min(256, round(_sm_count(q.device) / max(1, context_lens.numel() * hkv))))
     else:
         splits = decode_attention_splits(context_lens.numel(), hkv, q.device)
