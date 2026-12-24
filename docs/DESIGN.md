@@ -394,9 +394,10 @@ Every all-reduce has one arithmetic: each value is the sum of the GPUs' values i
 The peer-to-peer kernels add so; the all-reduces that go through NCCL (prompt steps, more than 64 rows, GPUs without
 peer-to-peer access, vision towers) only move bytes on NCCL and add on each GPU (`ordered_all_reduce` in
 `seventy/parallel.py`): up to 1 MiB, one all-gather of every GPU's values; above, an exchange of shards
-(`all_to_all`), the sum of this GPU's shard and an all-gather of the sums (the bytes of a ring all-reduce). NCCL's
-own all-reduce adds in an order that depends on the value's place in the message and rounds FP16 sums at each step,
-so two equal rows of one step could get different sums.
+(`all_to_all`; shards of whole 64-value multiples, so 3-GPU shards stay 128-byte aligned), the sum of this GPU's
+shard and an all-gather of the sums (the bytes of a ring all-reduce). NCCL's own all-reduce adds in an order that
+depends on the value's place in the message and rounds FP16 sums at each step, so two equal rows of one step could
+get different sums.
 
 ## Constrained decoding
 

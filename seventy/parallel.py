@@ -73,6 +73,12 @@ exchanges shards (all_to_all), adds this rank's shard and gathers the sums, whic
 all-reduce."""
 
 
+SHARD_ALIGN = 64
+"""The exchange form of ordered_all_reduce cuts the message into shards of whole multiples of this many values (128
+bytes of FP16), padding the end: on 3 V100s, shards of n / 3 values (not 128-byte aligned) made NCCL and the sum
+kernels take slow paths (8192 x 2048 FP16: 2.39 ms, aligned 1.34 ms, the same bits; 2 and 4 GPUs: the same times)."""
+
+
 def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
     """The sum of x over the ranks of group (default: all ranks), in place in x, with the arithmetic of the
     peer-to-peer all-reduce (csrc/allreduce.cu): each value is the sum of the ranks' values in rank order in FP32
@@ -96,7 +102,7 @@ def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
         torch.distributed.all_gather_into_tensor(parts, flat, group=group)
         total = rank_order_sum(parts.view(world, n), wide).to(x.dtype)
     else:
-        shard = -(-n // world)
+        shard = -(-n // (world * SHARD_ALIGN)) * SHARD_ALIGN
         if shard * world != n:
             flat = torch.nn.functional.pad(flat, (0, shard * world - n))
         mine = torch.empty(world * shard, dtype=x.dtype, device=x.device)
