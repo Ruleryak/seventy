@@ -140,6 +140,26 @@ def test_int8_config_follows_the_table(monkeypatch):
     assert kernels.local_pairs(1, 10, 171, 512) == 4 and kernels.local_pairs(1, 8, 1, 256) == 1
 
 
+def test_the_repeatable_mode_keeps_the_gguf_products_exact(monkeypatch):
+    """--repeatable (kernels.ROW_INVARIANT) with --gguf-int8: the int8 tables pick a config by the step size (local
+    pairs, rows of a dense product), so a row would take int8 products in one step and exact ones in another. In the
+    mode every int8 lookup gives 0 (the exact products); the SwiGLU variants (the same bits) stay."""
+    from seventy.ops import kernels
+
+    entry = (1, 5, 9, 13, 17, 21, 3, 7, 11)
+    monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {("Q4_KT", 4096, 768): entry})
+    monkeypatch.setattr(kernels, "GGUF_INT8_SWIGLU_TABLE", {("Q4_KT", 4096, 768): entry})
+    monkeypatch.setattr(kernels, "GGUF_SWIGLU_TABLE", {("IQ2_XST", 640, 2560): (0, 0, 3, 3, 3, 3, 3, 3, 3)})
+    monkeypatch.setattr(kernels, "GGUF_INT8_DENSE_TABLE", {("Q6_KT", 3072, 512): (13, 13, 13, 13)})
+    lookups = (lambda: kernels.gguf_int8_config("Q4_KT", 4096, 768, 4),
+               lambda: kernels.gguf_int8_swiglu_config("Q4_KT", 4096, 768, 4),
+               lambda: kernels.gguf_int8_dense_config("Q6_KT", 3072, 512, 2))
+    assert [f() for f in lookups] == [5, 5, 13]
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    assert [f() for f in lookups] == [0, 0, 0]
+    assert kernels.gguf_swiglu_variant("IQ2_XST", 640, 2560, 8) == 3
+
+
 @pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("IQ2_XXS", "IQ3_S", "Q4_K"), ("Q4_0", "Q4_0", "Q4_0")])
 def test_qwen_moe_int8_takes_the_table_on_the_exact_layouts(kinds, monkeypatch):
     """--gguf-int8 (moe.GGUF_INT8) on moe.MoE (the Qwen family, MiniCPM5, MTP layers): the experts keep the exact
