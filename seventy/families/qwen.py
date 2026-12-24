@@ -5,7 +5,6 @@ the rotary positions of each token and the n-gram embedding (PLE) states."""
 
 from __future__ import annotations
 
-import math
 import os
 import re
 from pathlib import Path
