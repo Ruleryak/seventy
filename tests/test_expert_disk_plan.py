@@ -74,7 +74,7 @@ def test_the_disk_tier_refusals(minicpm5_q4km, tmp_path):
     assert memory.disk_problem(cfg, folder, 0.5, 0.5) is None
     assert "from 0 to 1" in memory.disk_problem(cfg, folder, 0.5, 1.5)
     assert "--expert-offload too" in memory.disk_problem(cfg, folder, 0.0, 0.5)
-    assert "--expert-compute cpu" in memory.disk_problem(cfg, folder, 0.5, 0.5, "cpu")
+    assert memory.disk_problem(cfg, folder, 0.5, 0.5, "cpu") is None
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "config.json").write_text((folder / "config.json").read_text())
@@ -122,9 +122,11 @@ def test_the_panel_plans_and_starts_the_disk_tier(minicpm5_q4km):
     assert not disk.get("errors") and disk["host_experts"] == ram < base["host_experts"]
     assert disk["disk_experts"] == in_files and disk["host_staging"] == staging and base["disk_experts"] == 0
     assert disk["weights"] == base["weights"]
-    cpu = planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.5,
+    cpu = planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.75,
                                 expert_compute="cpu"), inv)
-    assert any("Experts on disk" in e for e in cpu["errors"])
+    assert not any("Experts on disk" in e for e in cpu.get("errors") or [])
+    if not cpu.get("errors"):
+        assert cpu["disk_experts"] == in_files and cpu["host_staging"] == staging
     s = Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.75)
     assert s.command()[-2:] == ["--expert-disk", "0.75"]
     assert "--expert-disk" not in Settings(model=str(folder), gpus=[0], expert_disk=0.75).command()
@@ -235,7 +237,7 @@ def _disk_block(*cases) -> list:
 
 def test_the_start_page_names_the_expert_types_that_block_experts_on_disk():
     """Experts on disk is disabled with the reason: the family, the expert types that load converted, a checkpoint
-    that is not GGUF, no experts in host memory, the CPU computing them; open otherwise."""
+    that is not GGUF, no experts in host memory; open otherwise, also with the CPU computing the host experts."""
     on = {"expert_offload": 0.5}
     family, types, plain, ram, cpu, ok = _disk_block(
         (on, {"expert_disk_family": False}),
@@ -247,5 +249,4 @@ def test_the_start_page_names_the_expert_types_that_block_experts_on_disk():
     assert family.startswith("Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2")
     assert types.startswith("The BF16 and MXFP4 experts of this build load converted")
     assert plain == "Only the GGUF builds of this model have this option."
-    assert ram.startswith("On with experts in host memory") and cpu.startswith("Off while the CPU")
-    assert ok is None
+    assert ram.startswith("On with experts in host memory") and cpu is None and ok is None

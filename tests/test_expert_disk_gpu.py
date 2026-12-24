@@ -32,10 +32,11 @@ class _FileCheckpoint(_Checkpoint):
         self.blocks = {n: self.file.tensors[f"blk.0.ffn_{n}_exps.weight"] for n in self.blocks}
 
 
-def _layers(kinds, tmp_path, monkeypatch, disk: float, stage: bool):
-    """(host layer, disk layer) of the same weights with half of the experts offloaded."""
+def _layers(kinds, tmp_path, monkeypatch, disk: float, stage: bool, compute: str = "gpu"):
+    """(host layer, disk layer) of the same weights with half of the experts offloaded; compute "cpu": the CPU
+    computes the host experts in decode steps (--expert-compute cpu)."""
     ckpt = _FileCheckpoint(dict(zip(("gate", "up", "down"), kinds)), 11, tmp_path)
-    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(cpu_experts, "COMPUTE", compute)
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
     monkeypatch.setattr(moe, "EXPERT_POOL", 3)
     monkeypatch.setattr(moe, "DISK_TIERS", {})
@@ -48,7 +49,7 @@ def _layers(kinds, tmp_path, monkeypatch, disk: float, stage: bool):
         assert moe.link_prefill_stage([host]) is not None and moe.link_prefill_stage([on_disk]) is not None
     else:
         moe.finish_disk_tiers([on_disk])
-    assert on_disk.disk_pending is None and on_disk.cache is not None
+    assert on_disk.disk_pending is None and (on_disk.cache is not None or compute == "cpu")
     return host, on_disk
 
 
@@ -204,3 +205,31 @@ def test_int8_steps_of_a_disk_layer_give_the_host_layer_bits(stage, tmp_path, mo
         assert torch.isfinite(got).all() and torch.equal(got, want), (step, t)
     on_disk.disk_tier.check()
     assert on_disk.disk_tier.stats()["misses"] > 0
+
+
+@pytest.mark.parametrize("kinds", [KINDS[0], KINDS[2], KINDS[4]])
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+@pytest.mark.parametrize("stage", [False, True])
+def test_a_cpu_disk_layer_gives_the_bits_of_the_cpu_store_in_host_memory(kinds, disk, stage, tmp_path, monkeypatch):
+    """--expert-compute cpu with --expert-disk: decode steps stage the host experts that they use into the staging
+    bank (poison bytes before each step) and the CPU computes them from there (CpuExpertLayer.attach), the GPU reads
+    the others; prompt steps read the staging bank as the GPU path does. The bits of the same layer with its CPU store
+    in host memory, step after step."""
+    if not cpu_experts.cpu_supported():
+        pytest.skip("needs a CPU with the CPU expert kernels")
+    host, on_disk = _layers(kinds, tmp_path, monkeypatch, disk, stage, compute="cpu")
+    assert host.cpu is not None and on_disk.cpu is not None and on_disk.cpu.slots == len(host.cpu.held)
+    tier = on_disk.disk_tier
+    for step, t in enumerate([1, 3, 8, 150, 2, 5, 64, 1, 7, 300, 4]):
+        x = _x(t, 100 + step)
+        want = host(x)
+        torch.cuda.synchronize()
+        for s in tier.staging:
+            s.fill_(255)
+        got = on_disk(x)
+        assert torch.isfinite(want).all() and torch.equal(got, want), (step, t)
+    tier.check()
+    torch.cuda.synchronize()
+    assert tier.jobs() == 0
+    stats = tier.stats()
+    assert stats["misses"] > 0 and stats["bytes"] > 0

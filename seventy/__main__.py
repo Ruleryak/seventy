@@ -491,7 +491,9 @@ def main(argv: list[str] | None = None) -> int:
                           "mixture-of-experts models, experts of block types): host memory keeps the rest and a "
                           "buffer of one layer, and the engine reads the others from the disk as the router picks "
                           "them (no page cache, nothing written). For models larger than host memory; decoding is "
-                          "as fast as the disk reads them. Replies are the same as with all of them in host memory")
+                          "as fast as the disk reads them. Replies are the same as with all of them in host memory "
+                          "(with --expert-compute cpu the CPU reads them from that buffer; Mistral 5 Nano then has no "
+                          "GPU expert pool: the replies of SEVENTY_CPU_EXPERT_POOL=off)")
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "

@@ -1265,7 +1265,9 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
                  ) -> str | None:
     """Why --expert-disk share cannot run with this model and options (the end of a sentence after "--expert-disk"),
     or None: a share from 0 to 1 of the experts that --expert-offload moves to host memory, of a GGUF build of a
-    family with the disk tier (families.Family.expert_disk), without --expert-compute cpu."""
+    family with the disk tier (families.Family.expert_disk) whose routed experts load as stored (disk_refused_types).
+    With --expert-compute cpu the CPU computes from the staging bank that the tier fills for each step, and a layer
+    has no GPU expert pool (memory.CpuExpertLayers.pool does not apply)."""
     from . import families
     from .config import is_gguf_folder
 
@@ -1282,8 +1284,6 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
                 f"{', '.join(expert_disk_families())} have it)")
     if not is_gguf_folder(path):
         return "reads the experts from GGUF files: give a GGUF build of the model"
-    if compute == "cpu":
-        return "does not work with --expert-compute cpu (the CPU computes the experts in host memory where they are)"
     refused = disk_refused_types(cfg, path)
     if refused:
         return (f"reads GGUF experts as stored, and the {' and '.join(refused)} experts of this build load converted: "

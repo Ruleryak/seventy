@@ -1252,7 +1252,10 @@ class MoE:
         the others go to the CPU store (cpu_experts.CpuExpertLayer, SwiGLU, gate and up in two regions) in the form
         that the exact GPU kernels read (GGUF rows, planes or tiles): one host copy, page-locked. The pointer tables
         (gguf_ptrs) lead to the bank or to the CPU store, and the stand-in stacks present the store's regions as the
-        host arrays of _offload_gguf, so that prefill steps read the experts in host memory as there (PrefillStage)."""
+        host arrays of _offload_gguf, so that prefill steps read the experts in host memory as there (PrefillStage).
+        With the expert disk tier (--expert-disk) the host experts stay in the model files: the store computes from
+        the tier's staging bank (CpuExpertLayer.attach in _disk_finish), which each step fills with the experts that
+        it uses before the CPU and the GPU read them (_cpu_side, PrefillStage)."""
         from types import SimpleNamespace
 
         from ..ops import cpu_experts
@@ -1264,34 +1267,51 @@ class MoE:
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
+        disk = EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
+        cached = [e for e in prefer if e not in keep]
+        first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
         (gw, gkind, dim), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
         self.cpu = cpu_experts.CpuExpertLayer(ukind, dkind, local, dim, width, 0.0, device=self.device,
                                               top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SWIGLU,
                                               gate_type=gkind, pairs=True)
-        for a in range(0, len(off), 64):
-            part = torch.tensor(off[a : a + 64], device=gw.device)
-            self.cpu.load(off[a : a + 64], gw[part].cpu().numpy(), dw[part].cpu().numpy(), uw[part].cpu().numpy())
-        self.cpu.pin()
+        if not disk:
+            for a in range(0, len(off), 64):
+                part = torch.tensor(off[a : a + 64], device=gw.device)
+                self.cpu.load(off[a : a + 64], gw[part].cpu().numpy(), dw[part].cpu().numpy(),
+                              uw[part].cpu().numpy())
+            self.cpu.pin()
         del gw, uw, dw
         regions = {"gate": 0, "up": 2, "down": 1}
-        banks, hosts, ptrs = {}, {}, {}
+        banks, hosts, ptrs, arrays = {}, {}, {}, {}
         for name, region in regions.items():
             w = self.gguf[name][0]
             bank = torch.empty((len(resident), *w.shape[1:]), dtype=torch.uint8, device=w.device)
             if resident:
                 bank[:] = w[torch.tensor(resident, device=w.device)]
-            host = self.cpu.expert_pointers(region)
-            table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
-            banks[name], hosts[name] = bank, self.cpu.host_view(region)
-            ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
+            if disk:
+                arrays[name] = w[torch.tensor(first or [0], device=w.device)].cpu()
+                hosts[name] = None
+                ptrs[name] = expert_table([bank[bank_index[e]] if e in keep else None for e in range(local)],
+                                          w.device)
+            else:
+                host = self.cpu.expert_pointers(region)
+                table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
+                hosts[name] = self.cpu.host_view(region)
+                ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
+            banks[name] = bank
             self.gguf[name] = (bank, *self.gguf[name][1:])
             del w
         banks["pad"] = torch.zeros(len(resident), 1, 16, dtype=torch.uint8, device=self.device)
-        hosts["pad"] = pinned.empty((len(off), 1, 16))
-        hosts["pad"].zero_()
-        ptrs["pad"] = torch.tensor([banks["pad"][bank_index[e]].data_ptr() if e in keep
-                                    else hosts["pad"][host_index[e]].data_ptr() for e in range(local)],
-                                   dtype=torch.int64, device=self.device)
+        if disk:
+            hosts["pad"] = None
+            ptrs["pad"] = expert_table([banks["pad"][bank_index[e]] if e in keep else None for e in range(local)],
+                                       self.device, PAD_ALIGN)
+        else:
+            hosts["pad"] = pinned.empty((len(off), 1, 16))
+            hosts["pad"].zero_()
+            ptrs["pad"] = torch.tensor([banks["pad"][bank_index[e]].data_ptr() if e in keep
+                                        else hosts["pad"][host_index[e]].data_ptr() for e in range(local)],
+                                       dtype=torch.int64, device=self.device)
         torch.cuda.empty_cache()
 
         def stack(a, b):
@@ -1302,6 +1322,11 @@ class MoE:
         self.gate_up, self.down = stack("gate", "up"), stack("down", "pad")
         self.gguf_ptrs = {name: ptrs[name] for name in regions}
         self._set_cpu_mask(off, [e for e in prefer if e not in keep])
+        if disk:
+            arrays["pad"] = torch.zeros(max(1, len(first)), 1, 16, dtype=torch.uint8)
+            self.disk_cpu_regions = regions
+            self._disk_register(["gate", "up", "down", "pad"], host_index, banks, ptrs, arrays, cached, 0)
+            return
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 
@@ -1339,7 +1364,11 @@ class MoE:
                   scales: torch.Tensor | None = None) -> tuple:
         """(host [t, k]: the picks of cpu_mask, y_cpu, current stream, side stream): the CPU computes the host picks
         of a step (cpu_experts step, one row per pick, local expert ids: _host_picks) on side stream 5 while the
-        current stream goes on."""
+        current stream goes on. A layer of the expert disk tier first gets the host experts that the step uses into
+        the staging bank (_stage_disk, on the current stream, which the side stream and the GPU's picks wait for);
+        the next layer's stage comes after _cpu_join."""
+        if getattr(self, "disk_layer", None) is not None:
+            self._stage_disk(ids.reshape(-1).to(torch.int32).contiguous())
         host, cpu_ids = MoE._host_picks(self, ids)
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 5)
@@ -1481,8 +1510,8 @@ class MoE:
                 continue
             t = self._gguf_raw[name]
             if getattr(self, "gguf_float", False) and t.type in gguf.FLOAT_TYPES and t.type != "F16":
-                raise ValueError(f"{self.prefix} {name}: the expert disk tier reads the experts as stored, and {t.type} "
-                                 "experts load as FP16 values (F16 and the quantized types can stay on disk)")
+                raise ValueError(f"{self.prefix} {name}: the expert disk tier reads the experts as stored, and "
+                                 f"{t.type} experts load as FP16 values (F16 and the quantized types can stay on disk)")
             desc = expert_disk.gguf_tensor_desc(t, self.gguf[name][1], self.e0, tier.file)
             if desc[1] != banks[name][0].numel():
                 raise ValueError(f"the disk tier's layout of {self.prefix} {name} ({t.type}) has {desc[1]} bytes "
@@ -1511,6 +1540,14 @@ class MoE:
                     table[e] = view[h].data_ptr()
             ptrs[name].copy_(table)
         self.gate_up.host, self.down.host = (views[0], views[1]), (views[2], views[3])
+        if getattr(self, "cpu", None) is not None:
+            held = sorted((h, e) for e, h in enumerate(layer.host_index) if h >= 0)
+            self.cpu.attach({r: views[names.index(name)] for name, r in self.disk_cpu_regions.items()},
+                            [e for _, e in held])
+            if EXPERT_COUNT and self.cache is None:
+                self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
+            self.disk_pending = None
+            return
         warm = cached[:pool]
         if warm:
             tier.fill(layer, [self.e0 + e for e in warm])
@@ -2224,7 +2261,9 @@ class Inkling2MoE:
         CPU store (cpu_experts.CpuExpertLayer, SiTU-GLU, the gate and up rows of one tensor) in the form that the exact
         GPU kernels read: one host copy, page-locked. The pointer tables (gguf_ptrs) lead to the bank or to the store,
         and the stand-in stacks of _host_gguf present the store's regions as host arrays, so that prefill steps read
-        the experts in host memory as there (PrefillStage)."""
+        the experts in host memory as there (PrefillStage).
+        With the expert disk tier (--expert-disk) the host experts stay in the model files and the store computes from
+        the tier's staging bank (MoE._offload_gguf_cpu)."""
         from types import SimpleNamespace
 
         from ..ops import cpu_experts
@@ -2236,41 +2275,64 @@ class Inkling2MoE:
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
+        disk = EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
+        cached = [e for e in prefer if e not in keep]
+        first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
         (w1, kind1, dim), (w2, kind2, width) = self.gguf["gate_up"], self.gguf["down"]
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, dim, width, 0.0, device=self.device,
                                               top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SITU,
                                               gate_type=kind1, fused=cpu_experts.FUSED_ROWS, caps=self.caps, pairs=True,
                                               scaled="gate_up" in self.gguf_scale)
-        for a in range(0, len(off), 64):
-            part = torch.tensor(off[a : a + 64], device=w1.device)
-            self.cpu.load(off[a : a + 64], w1[part].cpu().numpy(), w2[part].cpu().numpy())
-        self.cpu.pin()
+        if not disk:
+            for a in range(0, len(off), 64):
+                part = torch.tensor(off[a : a + 64], device=w1.device)
+                self.cpu.load(off[a : a + 64], w1[part].cpu().numpy(), w2[part].cpu().numpy())
+            self.cpu.pin()
         del w1, w2
         stacks = []
+        banks, ptrs, arrays = {}, {}, {}
         pad_bank = torch.zeros(len(resident), 1, 16, dtype=torch.uint8, device=self.device)
-        pad_host = pinned.empty((len(off), 1, 16))
-        pad_host.zero_()
-        pad_table = torch.tensor([pad_bank[bank_index[e]].data_ptr() if e in keep
-                                  else pad_host[host_index[e]].data_ptr() for e in range(local)],
-                                 dtype=torch.int64, device=self.device)
+        if disk:
+            pad_host = None
+            pad_table = expert_table([pad_bank[bank_index[e]] if e in keep else None for e in range(local)],
+                                     self.device, PAD_ALIGN)
+        else:
+            pad_host = pinned.empty((len(off), 1, 16))
+            pad_host.zero_()
+            pad_table = torch.tensor([pad_bank[bank_index[e]].data_ptr() if e in keep
+                                      else pad_host[host_index[e]].data_ptr() for e in range(local)],
+                                     dtype=torch.int64, device=self.device)
+        banks["pad"], ptrs["pad"] = pad_bank, pad_table
         for which, region in (("gate_up", 0), ("down", 1)):
             w, kind, k = self.gguf[which]
             bank = torch.empty((len(resident), *w.shape[1:]), dtype=torch.uint8, device=w.device)
             if resident:
                 bank[:] = w[torch.tensor(resident, device=w.device)]
-            host = self.cpu.expert_pointers(region)
-            table = torch.tensor([bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)],
-                                 dtype=torch.int64, device=w.device)
+            if disk:
+                arrays[which] = w[torch.tensor(first or [0], device=w.device)].cpu()
+                table = expert_table([bank[bank_index[e]] if e in keep else None for e in range(local)], w.device)
+                host = None
+            else:
+                where = self.cpu.expert_pointers(region)
+                table = torch.tensor([bank[bank_index[e]].data_ptr() if e in keep else where[e]
+                                      for e in range(local)], dtype=torch.int64, device=w.device)
+                host = self.cpu.host_view(region)
             self.gguf[which] = (bank, kind, k)
             self.gguf_ptrs[which] = table
+            banks[which], ptrs[which] = bank, table
             stacks.append(SimpleNamespace(gemm=SimpleNamespace(wpk=bank, wsc=pad_bank), gemm_ptrs=(table, pad_table),
-                                          host=(self.cpu.host_view(region), pad_host), host_index=host_index,
+                                          host=(host, pad_host), host_index=host_index,
                                           bank_index=bank_index, gemm_experts=local, pool=0, on_gpu=len(resident),
                                           nvfp4=False, packed=None))
             del w
         torch.cuda.empty_cache()
         self.gate_up, self.down = stacks
         MoE._set_cpu_mask(self, off, [e for e in prefer if e not in keep])
+        if disk:
+            arrays["pad"] = torch.zeros(max(1, len(first)), 1, 16, dtype=torch.uint8)
+            self.disk_cpu_regions = {"gate_up": 0, "down": 1}
+            MoE._disk_register(self, ["gate_up", "pad", "down", "pad"], host_index, banks, ptrs, arrays, cached, 0)
+            return
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 

@@ -188,3 +188,79 @@ def test_inkling_nvfp4_experts_stop_the_disk_tier(tmp_path, monkeypatch):
     monkeypatch.setattr(moe, "EXPERT_DISK", 0.5)
     with pytest.raises(ValueError, match="NVFP4 experts"):
         Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False)
+
+
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q6_K"), ("IQ2_XXS", "IQ3_S")])
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+def test_a_nano_cpu_disk_layer_gives_the_bits_of_the_cpu_store_without_a_pool(kinds, disk, tmp_path, monkeypatch):
+    """--expert-compute cpu with --expert-disk on Nano: the layer has no GPU expert pool (its filler copies experts
+    after their step), so it gives the bits of the CPU store in host memory with SEVENTY_CPU_EXPERT_POOL=off; the CPU
+    computes from the staging bank (poisoned before each step)."""
+    from seventy import memory
+
+    if not cpu_experts.cpu_supported():
+        pytest.skip("needs a CPU with the CPU expert kernels")
+    t, _ = _layer({"w1": kinds[0], "w2": kinds[1]}, 33)
+    ckpt = _NanoFileCheckpoint(t, {"w1": kinds[0], "w2": kinds[1]}, 33, tmp_path)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    monkeypatch.setattr(moe, "DISK_TIERS", {})
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")
+    host = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    assert host.cpu is not None and host.pool is None and layer.pool is None and layer.disk_layer is not None
+    moe.finish_disk_tiers([layer])
+    tier = layer.disk_tier
+    for step, n in enumerate(STEPS):
+        r, f = _inputs(n, 400 + step)
+        r, f = r.cuda(), f.cuda()
+        want = host(r, f)
+        _poison(tier)
+        got = layer(r, f)
+        assert torch.isfinite(want).all() and torch.equal(got, want), (step, n)
+    tier.check()
+    torch.cuda.synchronize()
+    assert tier.jobs() == 0 and tier.stats()["misses"] > 0
+
+
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q5_0"), ("IQ2_XXS", "Q8_0")])
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+@pytest.mark.parametrize("visits, stage", [(1, False), (3, True)])
+def test_an_inkling_cpu_disk_layer_gives_the_bits_of_the_cpu_store(kinds, disk, visits, stage, tmp_path,
+                                                                     monkeypatch):
+    """--expert-compute cpu with --expert-disk on Inkling 2: the CPU computes the host picks of decode steps from the
+    staging bank (poisoned before each run), with the bits of the CPU store in host memory."""
+    from seventy.model.moe import Inkling2MoE
+
+    if not cpu_experts.cpu_supported():
+        pytest.skip("needs a CPU with the CPU expert kernels")
+    cfg = SimpleNamespace(experts_per_token=INK_TOP_K, num_experts=INK_EXPERTS, route_scale=8.0, gate_softcap=4.0,
+                          up_softcap=25.0, moe_intermediate_size=INK_WIDTH)
+    ckpt = _InklingFileCheckpoint({"gate_up": kinds[0], "down": kinds[1]}, 44, tmp_path)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(moe, "DISK_TIERS", {})
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    host = Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False, visits=visits)
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    layer = Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False, visits=visits)
+    assert host.cpu is not None and layer.cpu is not None and layer.disk_layer is not None
+    if stage:
+        order = [0] * visits
+        assert moe.link_prefill_stage([host], order) is not None and moe.link_prefill_stage([layer], order) is not None
+    else:
+        moe.finish_disk_tiers([layer])
+    tier = layer.disk_tier
+    for step, n in enumerate(STEPS):
+        for v in range(visits):
+            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(500 + 7 * step + v)) * 0.5)
+            x = x.half().cuda()
+            want = host(x)
+            _poison(tier)
+            got = layer(x)
+            assert torch.isfinite(want).all() and torch.equal(got, want), (step, v, n)
+    tier.check()
+    torch.cuda.synchronize()
+    assert tier.jobs() == 0 and tier.stats()["misses"] > 0

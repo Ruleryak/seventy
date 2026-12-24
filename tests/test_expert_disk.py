@@ -259,3 +259,49 @@ def test_reads_ahead_have_top_k_host_cache_slots_with_every_expert_on_disk(monke
     tier.share = 0.2
     assert tier.slots(10, 4) == 8
     tier.close()
+
+
+@pytest.mark.parametrize("kinds,forms", [(("Q4_K", "Q4_K", "Q6_K"), ("Q4_KT", "Q4_KT", "Q6_KT")),
+                                         (("IQ2_XXS", "IQ2_XXS", "Q8_0"), ("IQ2_XXS", "IQ2_XXS", "Q8_0P"))])
+def test_a_cpu_layer_on_given_host_memory_computes_the_bits_of_a_loaded_layer(kinds, forms):
+    """--expert-compute cpu with --expert-disk: the CPU store computes from the disk tier's staging bank
+    (CpuExpertLayer.attach: expert i of the list at index i of each region) and gives the bits of a store that loaded
+    the same experts; picks of experts not in the list give no rows; a region of another size per expert is
+    refused."""
+    from seventy.ops import cpu_experts
+
+    if not cpu_experts.cpu_supported():
+        pytest.skip("needs a CPU with the CPU expert kernels")
+    from test_cpu_experts import gpu_form, random_rows
+
+    dim, width, experts, k, tokens = 512, 1024, 8, 4, 5
+    rows = {}
+    for e in range(experts):
+        g = gpu_form(random_rows(kinds[0], width, dim, 40 + 3 * e), forms[0])
+        u = gpu_form(random_rows(kinds[1], width, dim, 41 + 3 * e), forms[1])
+        d = gpu_form(random_rows(kinds[2], dim, width, 42 + 3 * e), forms[2])
+        rows[e] = (g, d, u)
+
+    def layer():
+        return cpu_experts.CpuExpertLayer(forms[1], forms[2], experts, dim, width, 0.0, act=cpu_experts.ACT_SWIGLU,
+                                          gate_type=forms[0], pairs=True, slots=experts - 2)
+
+    held = [5, 0, 3, 7, 1, 6]
+    loaded = layer()
+    for e in held:
+        loaded.load([e], *rows[e])
+    attached = layer()
+    staging = {r: torch.from_numpy(np.stack([rows[e][r] for e in held])) for r in range(3)}
+    attached.attach({0: staging[0], 1: staging[1], 2: staging[2]}, held)
+    assert attached.held == held and attached.host_view(1).data_ptr() == staging[1].data_ptr()
+    gen = torch.Generator().manual_seed(9)
+    x = (torch.randn(tokens, dim, generator=gen) * 0.05).half()
+    ids = torch.stack([torch.randperm(experts, generator=gen)[:k] for _ in range(tokens)]).int()
+    weights = torch.rand(tokens, k, generator=gen)
+    want, got = loaded.run(x, ids, weights), attached.run(x, ids, weights)
+    assert torch.equal(got, want) and torch.isfinite(got).all()
+    missing = ~torch.isin(ids.reshape(-1), torch.tensor(held, dtype=torch.int32))
+    assert missing.any() and (got[missing] == 0).all() and (got[~missing] != 0).any(dim=1).all()
+    other = layer()
+    with pytest.raises(RuntimeError, match="cannot compute from the given host memory"):
+        other.attach({0: staging[0][:, :-1], 1: staging[1], 2: staging[2]}, held)

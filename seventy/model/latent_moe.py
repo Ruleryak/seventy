@@ -505,15 +505,20 @@ class LatentMoE(moe.MoE):
         all others go to the CPU store (cpu_experts.CpuExpertLayer: their rows in the form of the exact GPU kernels,
         one copy, page-locked). The pointer tables (gguf_ptrs) lead to the bank or to the CPU store, so that prefill
         steps read the host experts over PCIe as moe.MoE._offload_gguf does (or from their slot,
-        ExpertPool.prefill_pointers). The stand-in stacks present the bank as there."""
+        ExpertPool.prefill_pointers). The stand-in stacks present the bank as there. With the expert disk tier
+        (--expert-disk) the host experts stay in the model files and the store computes from the tier's staging bank
+        (moe.MoE._offload_gguf_cpu); the layer has no pool then (its filler copies experts from host memory after
+        their step, when the staging bank holds another layer's experts), so the whole GPU share stays in the bank:
+        the bits of SEVENTY_CPU_EXPERT_POOL=off."""
         from types import SimpleNamespace
 
         local = self.e1 - self.e0
         prefer = self._preference(self.prefix)
         (rows1, kind1, _), (rows2, kind2, _) = self.gguf["w1"], self.gguf["w2"]
         row_bytes = (rows1.shape[-1], rows2.shape[-1])
-        pooled = expert_pool.enabled() and expert_pool.has_types(kind1, kind2)
-        if expert_pool.enabled() and not pooled and hosted < local:
+        disk = moe.EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
+        pooled = expert_pool.enabled() and expert_pool.has_types(kind1, kind2) and not disk
+        if expert_pool.enabled() and not disk and not pooled and hosted < local:
             expert_pool.note_no_pool((kind1, kind2))
         slots = expert_pool.slots_for(local - hosted) if pooled else 0
         pooled = slots > 0
@@ -522,32 +527,40 @@ class LatentMoE(moe.MoE):
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
+        cached = [e for e in prefer if e not in keep]
+        first = cached[: moe.disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, self.spec.latent, self.spec.expert_hidden,
                                               self.spec.clamp, mode=cpu_experts.MODE_GGUF, device=self.device,
                                               top_k=self.top_k, slots=len(off), pairs=pooled)
-        for a in range(0, len(off), 64):
-            part = torch.tensor(off[a : a + 64], device=rows1.device)
-            self.cpu.load(off[a : a + 64], rows1[part].cpu().numpy(), rows2[part].cpu().numpy())
+        if not disk:
+            for a in range(0, len(off), 64):
+                part = torch.tensor(off[a : a + 64], device=rows1.device)
+                self.cpu.load(off[a : a + 64], rows1[part].cpu().numpy(), rows2[part].cpu().numpy())
+            self.cpu.pin()
         del rows1, rows2
-        self.cpu.pin()
-        banks, ptrs = {}, {}
-        first = self.gguf["w1"][0]
-        placeholder = torch.zeros(local, 1, 16, dtype=torch.uint8, device=first.device)
+        banks, ptrs, arrays = {}, {}, {}
+        first_w = self.gguf["w1"][0]
+        placeholder = torch.zeros(local, 1, 16, dtype=torch.uint8, device=first_w.device)
         for proj, name in enumerate(("w1", "w2")):
             w = self.gguf[name][0]
             bank = torch.empty((len(resident), *w.shape[1:]), dtype=torch.uint8, device=w.device)
             if resident:
                 bank[:] = w[torch.tensor(resident, device=w.device)]
-            host = self.cpu.expert_pointers(proj)
-            table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
+            if disk:
+                arrays[name] = w[torch.tensor(first or [0], device=w.device)].cpu()
+                ptrs[name] = moe.expert_table([bank[bank_index[e]] if e in keep else None for e in range(local)],
+                                              w.device)
+            else:
+                host = self.cpu.expert_pointers(proj)
+                table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
+                ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
             banks[name] = bank
-            ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
             self.gguf[name] = (bank, *self.gguf[name][1:])
             del w
         banks["pad"] = placeholder
         ptrs["pad"] = torch.tensor([placeholder[e].data_ptr() for e in range(local)], dtype=torch.int64,
-                                   device=first.device)
-        del first
+                                   device=first_w.device)
+        del first_w
         torch.cuda.empty_cache()
 
         def stack(a, b):
@@ -559,6 +572,11 @@ class LatentMoE(moe.MoE):
         self.gguf_ptrs = {"w1": ptrs["w1"], "w2": ptrs["w2"]}
         self._set_cpu_mask(off, [e for e in prefer if e not in keep])
         self.gpu_resident = bool(resident)
+        if disk:
+            arrays["pad"] = torch.zeros(max(1, len(first)), 1, 16, dtype=torch.uint8)
+            self.disk_cpu_regions = {"w1": 0, "w2": 1}
+            self._disk_register(["w1", "pad", "w2", "pad"], host_index, banks, ptrs, arrays, cached, 0)
+            return
         if pooled:
             self.pool = expert_pool.ExpertPool(self.cpu, off, slots, (kind1, kind2), row_bytes, self.spec.clamp,
                                                self.device, [e for e in prefer if e not in keep], e0=self.e0)
@@ -675,9 +693,12 @@ class LatentMoE(moe.MoE):
         """The FP32 latent sums [T, latent] of a decode step with experts on the CPU: the picks of cpu_mask run on the
         CPU (cpu_experts, on side stream 5), the others on the GPU at the same time (the plan and the sum skip the
         CPU picks, whose id becomes -1 there). With expert use counts (--expert-profile), every pick counts (the
-        layer has no GPU slots, so the plan needs no cache)."""
+        layer has no GPU slots, so the plan needs no cache). A layer of the expert disk tier first gets the host
+        experts that the step uses into the staging bank (_stage_disk), before the CPU and the GPU read them."""
         t, k, s = r.shape[0], self.top_k, self.spec
         ids, weights = self.route(r)
+        if self.disk_layer is not None:
+            self._stage_disk(ids.reshape(-1).to(torch.int32).contiguous())
         lat = self.latent(r)
         if self.cache is not None and self.cache.uses is not None:
             local = ids.reshape(-1).long() - self.e0
