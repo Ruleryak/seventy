@@ -158,3 +158,94 @@ def test_expert_prefetch_and_the_disk_tier_exclude_each_other(capsys, monkeypatc
     plain, on_disk = layer(None), layer(object())
     assert moe.link_prefetch(before + [plain]) == 1 and before[0].prefetch_next is plain
     assert moe.link_prefetch(before + [on_disk]) == 0
+
+
+DISK_FAMILIES = [("openbmb/MiniCPM5-15B-A2.5B", "minicpm5_moe", ("Q4_K", "IQ2_XXS", "MXFP4"), ("BF16", "F16")),
+                 ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "nemochonk", ("Q4_K", "IQ3_S", "F16"), ("MXFP4", "BF16")),
+                 ("thinkingmachines/Inkling-2-Mini", "inkling2_loop", ("Q4_K", "IQ3_S", "Q8_0"), ("NVFP4", "F16"))]
+
+
+def _expert_folder(path, arch: str, kinds: tuple, mtp_kind: str | None = None):
+    """A sparse GGUF folder (no weights) whose layer i has routed gate and down experts of kinds[i], with an MTP layer
+    of mtp_kind after them in the same file (100 norm tensors so that the file is not an MTP file)."""
+    from test_panel_families import sparse_gguf
+
+    path.mkdir()
+    meta = {"general.architecture": arch, f"{arch}.block_count": len(kinds) + (mtp_kind is not None)}
+    tensors = [(f"blk.{i}.ffn_{w}_exps.weight", (256, 64, 4), kind) for i, kind in enumerate(kinds)
+               for w in ("gate", "down")]
+    if mtp_kind is not None:
+        meta[f"{arch}.nextn_predict_layers"] = 1
+        tensors.append((f"blk.{len(kinds)}.ffn_up_exps.weight", (256, 64, 4), mtp_kind))
+    tensors += [(f"blk.0.norm_{i}.weight", (256,), "F32") for i in range(100)]
+    sparse_gguf(path / "model.gguf", meta, tensors)
+    return path
+
+
+@pytest.mark.parametrize("repo, arch, stored, converted", DISK_FAMILIES)
+def test_the_disk_tier_takes_gguf_builds_whose_experts_load_as_stored(repo, arch, stored, converted, tmp_path):
+    """--expert-disk takes a GGUF build of MiniCPM5, Mistral 5 Nano or Inkling 2 whose routed experts the family's
+    loader keeps as stored (block types; Nano's F16 too) and refuses a build with experts that load converted (float
+    types to 16-bit stacks, Nano's MXFP4 and Inkling's NVFP4 to GEMM tiles), with the types in the reason; the MTP
+    layer's experts do not count."""
+    from seventy import memory
+    from seventy.panel import models
+
+    cfg = models.parse_config(models.catalog_facts()["configs"][repo])
+    good = _expert_folder(tmp_path / "good", arch, stored, mtp_kind=converted[0])
+    assert memory.gguf_expert_types(good) == frozenset(stored)
+    assert memory.disk_refused_types(cfg, good) == [] and memory.disk_problem(cfg, good, 0.5, 0.5) is None
+    for kind in converted:
+        bad = _expert_folder(tmp_path / kind, arch, stored[:1] + (kind,))
+        assert memory.disk_refused_types(cfg, bad) == [kind]
+        why = memory.disk_problem(cfg, bad, 0.5, 1.0)
+        assert why.startswith(f"reads GGUF experts as stored, and the {kind} experts of this build load converted")
+
+
+def test_the_disk_tier_names_the_families_that_have_it():
+    """A model of a family without the disk tier gets the families that have it; dense families are not named."""
+    from seventy import memory
+    from seventy.panel import models
+
+    assert memory.expert_disk_families() == ["Qwen", "Mistral 5 Nano", "MiniCPM5", "Inkling 2"]
+    cfg = models.parse_config(models.catalog_facts()["configs"]["openbmb/MiniCPM5-2B"])
+    assert "Qwen, Mistral 5 Nano, MiniCPM5, Inkling 2" in memory.disk_problem(cfg, "/path/to/model", 0.5, 0.5)
+
+
+def _disk_block(*cases) -> list:
+    """diskBlock of the Start page (start.js) for (settings, details) cases, run with node."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from seventy.panel import planner
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    rule = re.search(r"\nfunction diskBlock\(s, d\) \{.*?\n\}\n", js, re.S).group(0)
+    join = re.search(r"\nfunction listJoin\(items\) \{.*?\}\n", js).group(0)
+    calls = "".join(f"out.push(diskBlock({json.dumps(s)}, {json.dumps(d)}));\n" for s, d in cases)
+    script = join + rule + "const out = [];\n" + calls + "console.log(JSON.stringify(out));\n"
+    return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+
+
+def test_the_start_page_names_the_expert_types_that_block_experts_on_disk():
+    """Experts on disk is disabled with the reason: the family, the expert types that load converted, a checkpoint
+    that is not GGUF, no experts in host memory, the CPU computing them; open otherwise."""
+    on = {"expert_offload": 0.5}
+    family, types, plain, ram, cpu, ok = _disk_block(
+        (on, {"expert_disk_family": False}),
+        (on, {"expert_disk_family": True, "expert_disk": False, "expert_disk_types": ["BF16", "MXFP4"]}),
+        (on, {"expert_disk_family": True, "expert_disk": False, "expert_disk_types": []}),
+        ({}, {"expert_disk_family": True, "expert_disk": True}),
+        ({**on, "expert_compute": "cpu"}, {"expert_disk_family": True, "expert_disk": True}),
+        (on, {"expert_disk_family": True, "expert_disk": True}))
+    assert family.startswith("Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2")
+    assert types.startswith("The BF16 and MXFP4 experts of this build load converted")
+    assert plain == "Only the GGUF builds of this model have this option."
+    assert ram.startswith("On with experts in host memory") and cpu.startswith("Off while the CPU")
+    assert ok is None

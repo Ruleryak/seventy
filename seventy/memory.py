@@ -1278,12 +1278,54 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
                "--expert-offload too"
     family = families.of(cfg)
     if not cfg.text.is_moe or not family.expert_disk:
-        return f"is not available for {family.title} models (Qwen and MiniCPM5 GGUF builds have it)"
+        return (f"is not available for {family.title} models (the GGUF builds of the mixture-of-experts models of "
+                f"{', '.join(expert_disk_families())} have it)")
     if not is_gguf_folder(path):
         return "reads the experts from GGUF files: give a GGUF build of the model"
     if compute == "cpu":
         return "does not work with --expert-compute cpu (the CPU computes the experts in host memory where they are)"
+    refused = disk_refused_types(cfg, path)
+    if refused:
+        return (f"reads GGUF experts as stored, and the {' and '.join(refused)} experts of this build load converted: "
+                "use --expert-offload without --expert-disk")
     return None
+
+
+def disk_refused_types(cfg: ModelConfig, path: str | Path) -> list[str]:
+    """The GGUF types of the routed experts of a folder that the expert disk tier cannot read as stored for the
+    model's family (families.Family.disk_refused_types), sorted; empty for a folder without GGUF model files."""
+    from . import families
+
+    return sorted(gguf_expert_types(path) & set(families.of(cfg).disk_refused_types))
+
+
+def expert_disk_families() -> list[str]:
+    """The titles of the families whose GGUF builds can keep experts in the model files (--expert-disk)."""
+    from . import families
+
+    return [f.display_name for f in families.families() if f.expert_disk]
+
+
+def gguf_expert_types(path: str | Path) -> frozenset[str]:
+    """The GGUF types of the routed expert weights (blk.N.*_exps.weight) of a folder's model files (gguf.model_files),
+    without the MTP layer (blocks from block_count less nextn_predict_layers); empty for a folder without them."""
+    from .gguf import header, model_files
+
+    files = model_files(path)[0]
+    if not files:
+        return frozenset()
+    meta = header(files[0]).metadata
+    arch = meta.get("general.architecture")
+    blocks = meta.get(f"{arch}.block_count")
+    last = int(blocks) - int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) if blocks is not None else None
+    kinds = set()
+    for f in files:
+        for name, _, kind, _ in header(f).tensors:
+            parts = name.split(".")
+            if (parts[0] == "blk" and parts[1].isdigit() and "_exps" in parts[2] and parts[-1] == "weight"
+                    and (last is None or int(parts[1]) < last)):
+                kinds.add(kind)
+    return frozenset(kinds)
 
 
 def expert_disk_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, share: float,

@@ -487,7 +487,8 @@ def main(argv: list[str] | None = None) -> int:
                           "experts that are in host memory")
     eng.add_argument("--expert-disk", type=float, default=0.0, metavar="SHARE",
                      help="share (0 to 1) of the experts that --expert-offload moves off the GPUs that stays in the "
-                          "model files (GGUF builds of Qwen and MiniCPM5 models): host memory keeps the rest and a "
+                          "model files (GGUF builds of the Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 "
+                          "mixture-of-experts models, experts of block types): host memory keeps the rest and a "
                           "buffer of one layer, and the engine reads the others from the disk as the router picks "
                           "them (no page cache, nothing written). For models larger than host memory; decoding is "
                           "as fast as the disk reads them. Replies are the same as with all of them in host memory")

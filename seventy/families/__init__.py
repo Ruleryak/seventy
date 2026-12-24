@@ -379,7 +379,10 @@ class Family:
     share of the experts as LRU slots that the GPU computes with the CPU's numerics; memory.CPU_POOL_TYPES)."""
     expert_disk: bool = False
     """True when a GGUF build of the family's models can keep a share of its offloaded experts in the model files
-    (--expert-disk: moe.MoE layers, the GGUF experts of the exact products)."""
+    (--expert-disk: the GGUF experts of the exact products, read as stored)."""
+    disk_refused_types: tuple[str, ...] = ("F32", "F16", "BF16")
+    """The GGUF types of routed experts that the family's loader converts (to 16-bit stacks or GEMM tiles): the expert
+    disk tier reads experts as stored, so --expert-disk refuses a build with them (memory.disk_problem)."""
     expert_prefetch: bool = False
     """True when the family's MoE layers (moe.MoE decode steps with the hooks of moe.link_prefetch) can copy predicted
     host experts ahead of their step (--expert-prefetch; memory.can_prefetch)."""

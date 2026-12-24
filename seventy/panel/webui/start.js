@@ -212,7 +212,8 @@ function cpuExpertsBlock(s, d) {
 
 /* Why Experts on disk does not apply to settings s of the model with details d (--expert-disk), or null. */
 function diskBlock(s, d) {
-  if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen and MiniCPM5 have this option.";
+  if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 have this option.";
+  if (d.expert_disk_types && d.expert_disk_types.length) return `The ${listJoin(d.expert_disk_types)} experts of this build load converted, and this option reads the experts from the model files as stored.`;
   if (!d.expert_disk) return "Only the GGUF builds of this model have this option.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
   if (s.expert_compute === "cpu") return "Off while the CPU computes the host experts (above).";

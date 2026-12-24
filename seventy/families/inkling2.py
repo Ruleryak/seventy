@@ -365,6 +365,9 @@ class Inkling2Family(Family):
     model_types = ("inkling2_loop", "inkling2_loop_text")
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
     gguf_tables_on_gpu = True
+    expert_disk = True
+    disk_refused_types = ("F32", "F16", "BF16", "NVFP4")
+    """Float experts load as FP16 stacks, NVFP4 experts as the NVFP4 stack (Inkling2MoE._load_gguf)."""
     own_drafter_whole = True
     """The DSpark drafter of mtp.safetensors runs whole on every GPU (seventy/model/inkling2_dspark.py)."""
     expert_offload = True

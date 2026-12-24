@@ -367,6 +367,10 @@ class NemoChonkFamily(Family):
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     cpu_expert_pool = True
     """With --expert-compute cpu the GPU share of the latent MoE's GGUF experts is a GPU expert pool."""
+    expert_disk = True
+    disk_refused_types = ("F32", "BF16", "MXFP4")
+    """F16 experts stay F16 in the latent MoE (the disk tier reads them as stored); F32 and BF16 experts load as FP16
+    values, MXFP4 experts as MXFP4 GEMM tiles."""
     mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
     """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
     gguf_fp16_names = ("ffn_latent_", "moe_down_proj", "moe_up_proj")
