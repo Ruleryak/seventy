@@ -83,7 +83,6 @@
 "seventy_expert_pool_merge": "float *, const float *, const int32_t *, int, int, cudaStream_t",
 "seventy_expert_pool_relu2": "void *, const float *, int, int, const int32_t *, int, float, float, int, cudaStream_t",
 "seventy_expert_pool_rows": "int, void *, const void *, int, int, int, int64_t, int, const int64_t *, int64_t, int64_t, int, const int32_t *, const int32_t *, const int32_t *, const int32_t *, const int32_t *, int, const uint16_t *, const float *, const float *, int, cudaStream_t",
-"seventy_expert_pool_stage": "const int32_t *, int, int, const int32_t *, const int32_t *, int, int32_t *, int32_t *, int8_t *, const int64_t *, void *, int64_t, const int64_t *, void *, int64_t, const int64_t *, void *, int64_t, const int64_t *, void *, int64_t, cudaStream_t",
 "seventy_expert_pool_start": "int, int32_t *, int, int64_t *, int64_t *, int",
 "seventy_expert_prefetch": "const float *, int64_t, int, int, int, int, int, int, const void *, cudaStream_t",
 "seventy_expert_prefetch_request": "const void *, cudaStream_t",

@@ -209,8 +209,6 @@ class ExpertPool:
         banks = (self.up_bank, self.down_bank)
         self.first = [e for e in warm if mask[e]][:slots]
         """The experts that the slots hold at the start (in slot order)."""
-        self.order = torch.tensor(cpu.held, dtype=torch.int32, device=dev)
-        """The expert of each position of the CPU store (cpu.held)."""
         for s, e in enumerate(self.first):
             owner[s], slot_of[e], valid[s] = e, s, 1
             for r, bank, off, size in self.parts:
@@ -383,28 +381,6 @@ class ExpertPool:
             if start <= value < start + size:
                 return region, value - start
         return None
-
-    def stage(self, arrays: list[tuple[torch.Tensor, torch.Tensor, int]], staged: int, pos: torch.Tensor,
-              held: torch.Tensor, gather: torch.Tensor) -> None:
-        """The prefill stage of this layer on the current stream, after the copy of the first `staged` experts of the
-        CPU store into the banks (seventy_expert_pool_stage): each later expert of the store (the pool's first
-        experts) without a valid slot takes the bank position of a staged expert in a valid slot and its bytes of each
-        array (src: pointer table int64 [experts], dst: bank, bytes per expert) are copied there from host memory.
-        pos (int32 [experts]): each expert's bank position; -1: in a valid slot (held: its number) and not in the
-        bank; -2: no bank position left; -3: not in the store. gather: int8 [experts]."""
-        from ._lib import lib
-        from .kernels import _stream, check
-
-        args = []
-        for k in range(4):
-            if k < len(arrays):
-                src, dst, per = arrays[k]
-                args += [ctypes.c_void_p(src.data_ptr()), ctypes.c_void_p(dst.data_ptr()), per]
-            else:
-                args += [None, None, 0]
-        check("expert_pool_stage", lib().seventy_expert_pool_stage(
-            self.order.data_ptr(), self.order.numel(), staged, self.slot_of.data_ptr(), self.valid.data_ptr(),
-            self.experts, pos.data_ptr(), held.data_ptr(), gather.data_ptr(), *args, _stream(pos)))
 
     def prefill_table(self, base: torch.Tensor, place: tuple[int, int] | None, pos: torch.Tensor,
                       held: torch.Tensor, bank: int, per: int) -> torch.Tensor:

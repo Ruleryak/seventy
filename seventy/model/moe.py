@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 import os
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -539,8 +540,9 @@ def store_order(local: int, keep: set, prefer: list[int], slots: int) -> tuple[l
 
 def staged_part(stack, count: int) -> None:
     """Make the host arrays and host_index of stack (its experts in host memory, in store order) cover only the
-    first `count` experts: the experts that the prefill stage copies (store_order). Without any (count 0) the stack
-    has no host arrays, and the layer no stage."""
+    first `count` experts: the size of the prefill stage's banks (store_order). store keeps the arrays of the whole
+    store. Without any (count 0) the stack has no host arrays, and the layer no stage."""
+    stack.store = stack.host
     stack.host = tuple(h[:count] for h in stack.host) if count > 0 else None
     stack.host_index = {e: i for e, i in stack.host_index.items() if i < count}
 
@@ -652,11 +654,11 @@ class PrefillStage:
     """Two GPU banks for the offloaded experts of the MoE layers in prefill steps (MoE._large): before a layer's
     expert products, its experts in host memory are in one bank (bank = the layer's index among the offloaded
     layers % 2), copied on a copy stream (cudaMemcpyAsync of each host bank) while the layer before computes; after
-    them the next layer's copy starts into the other bank. A layer with a GPU expert pool (pool_of) stages the part
-    of its store before the pool's first experts (store_order), and then copies each of these first experts that
-    has no valid slot at that time into the bank position of a staged expert that has one (ExpertPool.stage); at
-    acquire its pointer tables send each expert to its bank copy, or to its slot when that slot is still valid, else
-    to host memory (ExpertPool.prefill_table).
+    them the next layer's copy starts into the other bank. A layer with a GPU expert pool (pool_of) copies the experts
+    of its store without a valid slot (read at the first layer of each forward pass, _snapshot; the next pass does
+    not start its copy early), as many as the bank holds (the store less the pool's first experts, store_order); at
+    acquire its pointer tables send each expert to its bank copy, or to its slot when that slot is still the same
+    valid slot, else to host memory (ExpertPool.prefill_table).
     The products then read every offloaded expert from the bank (pointer tables per layer and bank, stage_ptrs),
     not from host memory once per 64-row slot. The banks are
     allocated with the model, so the KV cache budget counts them. order: the layers' indices in the order a forward
@@ -695,27 +697,67 @@ class PrefillStage:
             pool = pool_of(m)
             if pool is not None:
                 stacks = (m.gate_up, m.down)
-                self.pooled[i] = (pool, [(a, stacks[a // 2].gemm_ptrs[a % 2], stacks[a // 2].host[a % 2][0].numel(),
-                                          pool.slot_place(stacks[a // 2].gemm_ptrs[a % 2])) for a in range(4)])
+                arrays = [(a, s.gemm_ptrs[a % 2], s.host[a % 2][0].numel(), pool.slot_place(s.gemm_ptrs[a % 2]),
+                           s.store[a % 2].view(-1)) for a in range(4) for s in (stacks[a // 2],)]
+                self.pooled[i] = (pool, arrays, np.array(pool.cpu.held, dtype=np.int64), m.gate_up.host[0].shape[0])
         experts = max((m.e1 - m.e0 for i, m in enumerate(layers) if i in self.pooled), default=0)
         self.plans = [(torch.empty(experts, dtype=torch.int32, device=dev), torch.empty(experts, dtype=torch.int32,
-                       device=dev), torch.empty(experts, dtype=torch.int8, device=dev)) for _ in range(2)]
+                       device=dev)) for _ in range(2)]
+        self.slots: dict[int, np.ndarray] = {}
+        """The valid slot of each expert (-1: none) of every pool layer at the start of the forward pass."""
+        self.start = self.order[0] if self.order else 0
 
     def _copy(self, i: int, b: int) -> None:
         m = self.layers[i]
         if self.free[b] is not None:
             self.stream.wait_event(self.free[b])
         with torch.cuda.stream(self.stream):
-            for a in range(4):
-                src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
-                self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
             if i in self.pooled:
-                pool, arrays = self.pooled[i]
-                pool.stage([(src, self.banks[b][a], per) for a, src, per, _ in arrays], m.gate_up.host[0].shape[0],
-                           *self.plans[b])
+                self._pool_copy(i, b)
+            else:
+                for a in range(4):
+                    src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
+                    self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record(self.stream)
         self.ready[b], self.held[b] = ev, i
+
+    def _snapshot(self) -> None:
+        """The valid slot of each expert of every pool layer (slots), read once per forward pass (a wait for the
+        GPU): slots change only in decode steps, so the copies of the pass can plan with it."""
+        torch.cuda.synchronize(self.layers[0].device)
+        for i, (pool, *_) in self.pooled.items():
+            slot = pool.slot_of.cpu().numpy()
+            valid = pool.valid.cpu().numpy()
+            self.slots[i] = np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot, -1).astype(np.int32)
+
+    def _pool_copy(self, i: int, b: int) -> None:
+        """The copy of pool layer i into bank b on the current stream (the copy stream): the experts of the CPU store
+        without a valid slot (slots), in store order, to bank positions 0, 1, ... (as many as the bank holds; one
+        cudaMemcpyAsync per run of neighbours in the store and array), and the plan of acquire (plans[b]: each
+        expert's bank position; -1 in a slot, whose number goes to the second array; -2 left in host memory; -3 not
+        in the store)."""
+        pool, arrays, order, capacity = self.pooled[i]
+        if i not in self.slots:
+            self._snapshot()
+        held = self.slots[i]
+        in_slot = held[order] >= 0
+        need = np.flatnonzero(~in_slot)
+        take = need[:capacity]
+        pos = np.full(held.shape[0], -3, dtype=np.int32)
+        pos[order[in_slot]] = -1
+        pos[order[take]] = np.arange(take.size, dtype=np.int32)
+        pos[order[need[capacity:]]] = -2
+        n = held.shape[0]
+        self.plans[b][0][:n].copy_(torch.from_numpy(pos), non_blocking=True)
+        self.plans[b][1][:n].copy_(torch.from_numpy(held), non_blocking=True)
+        at = 0
+        for run in np.split(take, np.flatnonzero(np.diff(take) != 1) + 1) if take.size else []:
+            first, count = int(run[0]), run.size
+            for a, _, per, _, store in arrays:
+                self.banks[b][a][at * per : (at + count) * per].copy_(store[first * per : (first + count) * per],
+                                                                     non_blocking=True)
+            at += count
 
     def acquire(self, m: "MoE", ids: torch.Tensor | None = None) -> int:
         """The bank with m's offloaded experts, once the current stream waits for their copy. A layer of the expert
@@ -739,13 +781,15 @@ class PrefillStage:
                 self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
             self.held[b] = None
             return b
+        if self.pooled and i == self.start and (not self.order or self.visit == 0):
+            self._snapshot()
         if self.held[b] != i:
             self._copy(i, b)
         torch.cuda.current_stream(m.device).wait_event(self.ready[b])
         if i in self.pooled:
-            pool, arrays = self.pooled[i]
-            pos, held = (t[: m.e1 - m.e0] for t in self.plans[b][:2])
-            for a, base, per, place in arrays:
+            pool, arrays, _, _ = self.pooled[i]
+            pos, held = (t[: m.e1 - m.e0] for t in self.plans[b])
+            for a, base, per, place, _ in arrays:
                 table = pool.prefill_table(base, place, pos, held, self.banks[b][a].data_ptr(), per)
                 m.stage_ptrs[b][a // 2][a % 2].copy_(table)
         return b
@@ -758,6 +802,8 @@ class PrefillStage:
         j = (m.stage_index + 1) % len(self.layers)
         if self.order:
             j = self.order[(self.visit + 1) % len(self.order)]
+        if j == self.start and self.pooled:
+            return
         if j % 2 != b and self.held[j % 2] != j and getattr(self.layers[j], "disk_layer", None) is None:
             self._copy(j, j % 2)
 
