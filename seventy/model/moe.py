@@ -680,6 +680,8 @@ class PrefillStage:
         self.stream = torch.cuda.Stream(dev)
         self.pooled: dict[int, list] = {}
         self.host_tables: dict[int, list] = {}
+        self.staging: list[torch.Tensor | None] = [None, None]
+        self.staged: list[torch.cuda.Event | None] = [None, None]
         """Per pool layer and array: the base pointer table (int64 [experts]: the CPU store, or the resident bank) and
         the rows of slot 0 and bytes per slot (ExpertPool.slot_rows), for the tables of each copy (_tables)."""
         for i, m in enumerate(layers):
@@ -707,7 +709,9 @@ class PrefillStage:
                 self.host_tables[i] = [(base.cpu().numpy().astype(np.int64), pool.slot_rows(place))
                                        for _, base, _, place, _ in arrays]
         self.slots: dict[int, np.ndarray] = {}
-        """The valid slot of each expert (-1: none) of every pool layer at the start of the forward pass."""
+        """The valid slot of each expert (-1: none) of the pool layers at the start of the forward pass (_held)."""
+        self.raw: np.ndarray | None = None
+        """The slot_of and valid arrays of every pool layer at the last snapshot, one after the other."""
         self.passes = 0
         """The snapshots so far (_snapshot)."""
         self.planned: list[tuple[int, int, np.ndarray] | None] = [None, None]
@@ -741,13 +745,25 @@ class PrefillStage:
             torch.cuda.synchronize(dev)
         self.passes += 1
         pools = list(self.pooled.items())
-        both = torch.cat([torch.cat((pool.slot_of, pool.valid)) for _, (pool, *_) in pools]).cpu().numpy()
-        at = 0
-        for i, (pool, *_) in pools:
-            n, k = pool.slot_of.numel(), pool.valid.numel()
-            slot, valid = both[at : at + n], both[at + n : at + n + k]
-            at += n + k
-            self.slots[i] = np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot, -1).astype(np.int32)
+        self.raw = torch.cat([torch.cat((pool.slot_of, pool.valid)) for _, (pool, *_) in pools]).cpu().numpy()
+        self.slots = {}
+
+    def _held(self, i: int) -> np.ndarray:
+        """The valid slot of each expert of pool layer i (-1: none) at the last snapshot (slots; made from the raw
+        copy of the snapshot when a layer's copy needs it, off the path between the host sync and the products)."""
+        if self.raw is None:
+            self._snapshot()
+        if i not in self.slots:
+            at = 0
+            for j, (pool, *_) in self.pooled.items():
+                n, k = pool.slot_of.numel(), pool.valid.numel()
+                if j == i:
+                    slot, valid = self.raw[at : at + n], self.raw[at + n : at + n + k]
+                    self.slots[i] = np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot,
+                                             -1).astype(np.int32)
+                    break
+                at += n + k
+        return self.slots[i]
 
     def _pool_copy(self, i: int, b: int) -> None:
         """The copy of pool layer i into bank b on the current stream (the copy stream): the experts of the CPU store
@@ -755,9 +771,7 @@ class PrefillStage:
         and the layer's pointer tables for bank b (_tables; the plan: each expert's bank position, -1 in a slot, -2
         left in host memory, -3 not in the store)."""
         pool, arrays, order, capacity = self.pooled[i]
-        if i not in self.slots:
-            self._snapshot()
-        held = self.slots[i]
+        held = self._held(i)
         in_slot = held[order] >= 0
         need = np.flatnonzero(~in_slot)
         take = need[:capacity]
@@ -773,22 +787,35 @@ class PrefillStage:
         """The pointer tables of pool layer i in bank b (stage_ptrs) for the plan pos with the valid slots held, from
         the host, on the current stream (the copy stream; acquire waits for it): an expert with a bank position at
         its copy in the bank, one in a valid slot at its rows in the slot, every other expert at its entry of the
-        base table (host memory). The slots that held gives stay valid until the next decode step."""
+        base table (host memory). The slots that held gives stay valid until the next decode step. The tables go
+        through page-locked host memory of the bank (staging; a copy from pageable memory can stall the copy
+        stream), reused once its last copy is done (staged)."""
+        from .. import pinned
+
         m = self.layers[i]
         _, arrays, _, _ = self.pooled[i]
+        n = pos.shape[0]
+        if self.staging[b] is None or self.staging[b].shape[1] < n:
+            self.staging[b] = pinned.empty((4, n), torch.int64)
+        elif self.staged[b] is not None:
+            self.staged[b].synchronize()
+        host = self.staging[b].numpy()
         banked, slotted = pos >= 0, (pos == -1) & (held >= 0)
         for (a, _, per, _, _), (base, slot) in zip(arrays, self.host_tables[i]):
-            table = base.copy()
+            table = host[a, :n]
+            table[:] = base
             table[banked] = self.banks[b][a].data_ptr() + pos[banked].astype(np.int64) * per
             if slot is not None:
                 table[slotted] = slot[0] + held[slotted].astype(np.int64) * slot[1]
-            m.stage_ptrs[b][a // 2][a % 2].copy_(torch.from_numpy(table), non_blocking=True)
+            m.stage_ptrs[b][a // 2][a % 2].copy_(self.staging[b][a, :n], non_blocking=True)
+        self.staged[b] = torch.cuda.Event()
+        self.staged[b].record(torch.cuda.current_stream(m.device))
 
     def _restage(self, i: int, b: int) -> None:
         """On the copy stream: the plan of pool layer i in bank b, copied at an older snapshot, again with the slots of
         this pass (restage_plan): the new pointer tables (_tables), the patch copies and a new ready event."""
         pool, arrays, order, _ = self.pooled[i]
-        held = self.slots[i]
+        held = self._held(i)
         pos, src, dst = restage_plan(order, self.planned[b][2], held)
         with torch.cuda.stream(self.stream):
             self._tables(i, b, pos, held)

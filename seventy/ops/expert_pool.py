@@ -37,8 +37,11 @@ INFLIGHT = int(os.environ.get("SEVENTY_CPU_EXPERT_INFLIGHT", "4"))
 STATS = os.environ.get("SEVENTY_EXPERT_POOL_STATS", "0") == "1"
 """SEVENTY_EXPERT_POOL_STATS=1: count host picks, pool hits, fills and skipped fills per layer (stats(); the filler
 prints their sums every 10 s). The counts go to host memory from each decode step (a few microseconds per layer)."""
-RING = 4096
-"""Fill requests the ring holds."""
+RING = 16
+"""Fill requests the ring holds: the most fills that wait for the filler (a decode step that finds the ring full
+skips its fills). A filling slot holds neither its old nor its new expert, and a prompt step waits for the
+waiting fills (moe.PrefillStage._snapshot), so a deep ring keeps slots out of use and delays prompts.
+"""
 
 
 POOL_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_0", "MXFP4", "IQ4_NL", "IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ2_S",
