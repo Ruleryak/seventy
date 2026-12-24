@@ -205,24 +205,29 @@ class ExpertStack:
     def nvfp4(self) -> bool:
         return self.packed is not None or self.gemm is not None
 
-    def to_bank(self, resident: list[int], pool: int, device) -> None:
+    def to_bank(self, resident: list[int], pool: int, device, disk: list[int] | None = None
+                ) -> dict[int, list[torch.Tensor]]:
         """Expert offload of a 16-bit stack (weight [E, n, k], on the CPU or the GPU): the resident experts and `pool`
         slots go to a GPU bank (bank, FP16 [resident + pool, n, k]), the other experts to pinned host memory as bytes
         (host), and a pointer table gives the address of every expert's weight in the bank or in host memory
         (gemm_ptrs, with a second table of a BANK_PLACEHOLDER-byte array per expert): bank_split. ExpertCache and
         PrefillStage then handle the stack as an NVFP4 stack (cache_banks), and seventy_moe_gemm_ptrs reads the
-        experts through the table: the same values in the same order as from the stack, so the same bits."""
+        experts through the table: the same values in the same order as from the stack, so the same bits.
+        disk: with the expert disk tier, the offloaded experts get no host copy (bank_split); returns {e: [weight
+        bytes, placeholder] on the CPU} of the offloaded experts in disk. Else returns {}."""
         w = self.weight
         experts, n, k = w.shape
         place = torch.zeros(experts, BANK_PLACEHOLDER, dtype=torch.uint8, device=w.device)
+        kept: dict[int, list[torch.Tensor]] = {}
         banks, self.host, self.gemm_ptrs = bank_split([w.reshape(experts, -1).view(torch.uint8), place], resident,
-                                                      pool, device)
+                                                      pool, device, disk, kept)
         self.bank_index = {e: i for i, e in enumerate(sorted(resident))}
         self.host_index = {e: i for i, e in enumerate(e for e in range(experts) if e not in self.bank_index)}
         self.weight = None
         self.bank = banks[0].view(torch.float16).view(-1, n, k)
         self.banks = tuple(banks)
         self.gemm_experts, self.pool, self.on_gpu = experts, pool, len(resident)
+        return kept
 
     def fp8_bank(self, resident: list[int] | None, pool: int, device) -> None:
         """Place the FP8 experts (fp8: values and scales of all experts) on the device; with resident, expert offload
@@ -501,11 +506,14 @@ BANK_CHUNK = 16
 """Experts per copy when bank_split fills a bank or host memory (the size of the extra memory while loading)."""
 
 
-def bank_split(arrays: list[torch.Tensor], resident: list[int], pool: int, device) -> tuple[list, tuple, tuple]:
+def bank_split(arrays: list[torch.Tensor], resident: list[int], pool: int, device, disk: list[int] | None = None,
+               kept: dict | None = None) -> tuple[list, tuple, tuple]:
     """Expert offload of per-expert arrays (uint8 [experts, bytes], on the CPU or the GPU, bytes a multiple of 16):
     (GPU banks [resident + pool, bytes] with the resident experts first in index order, pinned host copies [the other
     experts in index order, bytes], pointer tables int64 [experts] to each expert's bytes in its bank row or in host
-    memory), one of each per array."""
+    memory), one of each per array. disk: with the expert disk tier, the other experts get no host copy (None per
+    array, their table entries 0 until MoE._disk_finish points them into the staging bank), and kept gets {e: [its
+    arrays on the CPU]} of the experts in disk (those that start in the tier's host cache)."""
     dev = torch.device(device)
     resident = sorted(resident)
     keep = set(resident)
@@ -515,15 +523,19 @@ def bank_split(arrays: list[torch.Tensor], resident: list[int], pool: int, devic
         if a.shape[1] % 16:
             raise ValueError("expert arrays must be a multiple of 16 bytes")
         bank = torch.empty((len(resident) + pool, a.shape[1]), dtype=torch.uint8, device=dev)
-        host = pinned.empty((len(hosted), a.shape[1]))
+        host = pinned.empty((len(hosted), a.shape[1])) if disk is None else None
         for dst, ids in ((bank, resident), (host, hosted)):
-            for i in range(0, len(ids), BANK_CHUNK):
+            for i in range(0, len(ids) if dst is not None else 0, BANK_CHUNK):
                 part = a[torch.tensor(ids[i : i + BANK_CHUNK], device=a.device)]
                 dst[i : i + part.shape[0]].copy_(part)
-        where = {e: bank[i] for i, e in enumerate(resident)} | {e: host[i] for i, e in enumerate(hosted)}
+        for e in disk or ():
+            kept.setdefault(e, []).append(a[e].cpu())
+        where = {e: bank[i].data_ptr() for i, e in enumerate(resident)}
+        if host is not None:
+            where |= {e: host[i].data_ptr() for i, e in enumerate(hosted)}
         banks.append(bank)
         hosts.append(host)
-        tables.append(torch.tensor([where[e].data_ptr() for e in range(a.shape[0])], dtype=torch.int64, device=dev))
+        tables.append(torch.tensor([where.get(e, 0) for e in range(a.shape[0])], dtype=torch.int64, device=dev))
     return banks, tuple(hosts), tuple(tables)
 
 
@@ -1605,15 +1617,7 @@ class MoE:
         stacks = (self.gate_up, self.gate_up, self.down, self.down)
         descs, spans = [], {}
         for a, (stack, part) in enumerate(zip(stacks, parts)):
-            spans[a] = []
-            for of in sources[a]:
-                at, rows, width = [], 0, 0
-                for e in range(local):
-                    path, offset, nbytes = ckpt.tensor_span(of(e))
-                    at.append((tier.file(path), offset))
-                    rows = ckpt.shape(of(e))[0]
-                    width = nbytes // rows
-                spans[a].append((rows, width, at))
+            spans[a] = [MoE._expert_rows(ckpt, of, local, tier) for of in sources[a]]
             rows = spans[a][0][0] if part == "mxfp4_scales" else sum(r for r, _, _ in spans[a])
             bank = stack.gemm.wpk if a % 2 == 0 else stack.gemm.wsc
             desc = expert_disk.nvfp4_desc(part, rows, stack.gemm.k, stack.scale_group, spans[a][0][2][0][0])
@@ -1630,6 +1634,28 @@ class MoE:
             self.cpu = cpu_layer(len(hosted))
             self.disk_cpu_regions = dict(zip(names, (0, 3, 1, 4)))
             MoE._set_cpu_mask(self, hosted, [e for e in prefer if e in set(hosted)])
+
+    @staticmethod
+    def _expert_rows(ckpt, of, local: int, tier) -> tuple[int, int, list[tuple[int, int]]]:
+        """(rows, bytes per row, [(file index of the tier, file offset) per local expert]) of one source of the expert
+        disk tier in a safetensors checkpoint: of(e) gives local expert e's tensor name (experts as separate tensors)
+        or (name, index) of its rows in a stacked tensor [experts, rows, ...] (Inkling 2)."""
+        at, rows, width = [], 0, 0
+        for e in range(local):
+            source = of(e)
+            if isinstance(source, tuple):
+                name, index = source
+                path, offset, nbytes = ckpt.tensor_span(name)
+                shape = ckpt.shape(name)
+                nbytes //= shape[0]
+                offset += index * nbytes
+                rows = shape[1]
+            else:
+                path, offset, nbytes = ckpt.tensor_span(source)
+                rows = ckpt.shape(source)[0]
+            at.append((tier.file(path), offset))
+            width = nbytes // rows
+        return rows, width, at
 
     def _prompt_bank(self, ids: torch.Tensor) -> int | None:
         """The prefill stage bank of a prompt step with these picks (PrefillStage.acquire), or None without a stage;
@@ -2232,6 +2258,9 @@ class Inkling2MoE:
     disk_next = None
     _disk_ahead = None
     _gguf_raw = None
+    disk_src = None
+    """(checkpoint, experts prefix) of safetensors experts with the expert disk tier: where _disk_safetensors finds
+    each expert's rows in the stacked tensors (until the layer registers with the tier)."""
 
     def __init__(self, cfg, ckpt: Checkpoint, p: str, dtype, device, keep_dense: bool, par: Parallel | None = None,
                  visits: int = 1):
@@ -2285,6 +2314,8 @@ class Inkling2MoE:
                     del dense
                 stacks.append(mx)
         self.gate_up, self.down = stacks
+        if EXPERT_DISK > 0 and not hasattr(ckpt, "experts"):
+            self.disk_src = (ckpt, ep)
         self.gates = None
         self.counter = None
         self.cache = None
@@ -2334,6 +2365,9 @@ class Inkling2MoE:
         prefer = MoE._preference(self, self.prefix)
         resident = sorted(prefer[: max(0, local - hosted - pool)])
         pool += min(pool * (self.visits - 1), hosted // 2)
+        if EXPERT_DISK > 0 and self.disk_src is not None:
+            self._disk_safetensors(resident, pool, prefer, cpu)
+            return
         if EXPERT_DISK > 0:
             self._disk_gguf(resident, pool, prefer)
             return
@@ -2507,6 +2541,71 @@ class Inkling2MoE:
 
         self.gate_up, self.down = stack("gate_up"), stack("down")
         MoE._disk_register(self, ["gate_up", "pad", "down", "pad"], host_index, banks, ptrs, arrays, cached, pool)
+
+    def _disk_safetensors(self, resident: list[int], pool: int, prefer: list[int], cpu: bool) -> None:
+        """Expert offload of the checkpoint's experts with the expert disk tier (--expert-disk): the offloaded experts
+        stay in the stacked tensors of the safetensors files (experts.w13_weight [E, 2 x width, ...], w2_weight and
+        their scales), and the tier reads each one into the layout of the host banks as the router picks it.
+        NVFP4 layers (MoE._disk_gemm): codes and E4M3 scales into the GEMM tiles of the repacked stacks, the gate and
+        up rows alternating as stored (interleaved); with cpu (--expert-compute cpu) the CPU store computes from the
+        staging bank. MXFP8 layers (FP16 stacks): _disk_mxfp8. ValueError for other layers."""
+        from ..ops import cpu_experts
+
+        ckpt, ep = self.disk_src
+        stacks = (self.gate_up, self.down)
+        if self.interleaved and all(stack.packed is not None for stack in stacks):
+            def at(name: str):
+                return lambda e: (f"{ep}.{name}", self.e0 + e)
+
+            def store(slots: int):
+                return MoE._nvfp4_cpu_layer(self, slots, True, cpu_experts.ACT_SITU)
+
+            sources = [[at("w13_weight")], [at("w13_weight_scale")], [at("w2_weight")], [at("w2_weight_scale")]]
+            MoE._disk_gemm(self, resident, pool, prefer, ckpt, sources, ["codes", "scales", "codes", "scales"],
+                           store if cpu else None)
+        elif all(stack.weight is not None and stack.weight.is_cuda for stack in stacks):
+            self._disk_mxfp8(resident, pool, prefer)
+        else:
+            raise ValueError(f"{self.prefix}: --expert-disk reads NVFP4 experts with alternating gate and up rows or "
+                             "MXFP8 experts from the checkpoint; this layer has other experts (use --expert-offload "
+                             "without --expert-disk)")
+        self.disk_src = None
+
+    def _disk_mxfp8(self, resident: list[int], pool: int, prefer: list[int]) -> None:
+        """Expert offload of the MXFP8 experts of the checkpoint (FP16 stacks, ExpertStack.to_bank) with the expert
+        disk tier: the stacks go to their GPU banks without host copies of the offloaded experts, and the tier reads
+        each offloaded expert's E4M3 codes and UE8M0 exponents from the safetensors files into the FP16 rows of the
+        host banks (transform MXFP8_FP16: the values of the load, the gate rows of w13 first, then its up rows), the
+        most used offloaded experts first in its host cache."""
+        from . import expert_disk
+
+        ckpt, ep = self.disk_src
+        tier = disk_tier(self.device, self.par.rank)
+        local = self.e1 - self.e0
+        keep = set(resident)
+        cached = [e for e in prefer if e not in keep]
+        first = cached[: tier.slots(local - len(keep), self.top_k)]
+        kept = [stack.to_bank(resident, pool, self.device, disk=first) for stack in (self.gate_up, self.down)]
+        names = ["gate_up", "gate_up_pad", "down", "down_pad"]
+        descs, spans = [], {}
+
+        def rows_of(name: str):
+            return lambda e: (name, self.e0 + e)
+
+        for a, (stack, proj) in enumerate(((self.gate_up, "w13"), (self.down, "w2"))):
+            n, k = stack.bank.shape[1:]
+            parts = [MoE._expert_rows(ckpt, rows_of(f"{ep}.{proj}_{part}"), local, tier)
+                     for part in ("weight", "weight_scale")]
+            if parts[0][:2] != (n, k) or parts[1][:2] != (n, k // 32):
+                raise ValueError(f"{self.prefix} {proj}: the MXFP8 experts in the files have rows of {parts[0][:2]} "
+                                 f"and {parts[1][:2]} bytes, the FP16 stack [{n}, {k}]")
+            spans[2 * a] = parts
+            descs += [expert_disk.mxfp8_desc(n, k, proj == "w13", parts[0][2][0][0]),
+                      expert_disk.zero_desc(BANK_PLACEHOLDER)]
+        shapes = [(d[1],) for d in descs]
+        initial = [(e, [*kept[0][e], *kept[1][e]]) for e in first]
+        ptrs = dict(zip(names, (*self.gate_up.gemm_ptrs, *self.down.gemm_ptrs)))
+        MoE._disk_add(self, names, self.gate_up.host_index, descs, shapes, initial, ptrs, cached, pool, spans)
 
     def _disk_finish(self) -> None:
         """MoE._disk_finish: the host banks in the staging bank, the tables, the expert cache."""

@@ -372,6 +372,9 @@ class Inkling2Family(Family):
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
     gguf_tables_on_gpu = True
     expert_disk = True
+    disk_nvfp4 = True
+    """The NVFP4 checkpoints keep offloaded experts in their stacked tensors, the MXFP8 layers too (read as FP16
+    values: Inkling2MoE._disk_safetensors)."""
     disk_refused_types = ("F32", "F16", "BF16", "NVFP4")
     """Float experts load as FP16 stacks, NVFP4 experts as the NVFP4 stack (Inkling2MoE._load_gguf)."""
     own_drafter_whole = True

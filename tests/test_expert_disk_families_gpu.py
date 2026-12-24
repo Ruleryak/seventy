@@ -327,3 +327,83 @@ def test_a_nano_mxfp4_disk_layer_gives_the_host_layer_bits(disk, compute, tmp_pa
     tier.check()
     torch.cuda.synchronize()
     assert tier.jobs() == 0 and tier.stats()["misses"] > 0
+
+
+def _inkling_safetensors(fmt: str, seed: int, folder):
+    """An Inkling 2 MoE layer in a safetensors file as the checkpoint stores it (seventy.checkpoint.Checkpoint):
+    the router, and the routed experts stacked per projection with the gate and up rows of w13 alternating: NVFP4
+    (uint8 codes, E4M3 scales per 16 values, _amax and _outer_scale_denominator) or MXFP8 (E4M3 values, UE8M0
+    exponents per 32 values). Small scales keep the FP16 products finite."""
+    from safetensors.torch import save_file
+
+    from seventy.checkpoint import Checkpoint
+
+    rng = np.random.default_rng(seed)
+    ep = f"{INK_PREFIX}.experts"
+    t = {f"{INK_PREFIX}.gate.weight": torch.from_numpy(rng.standard_normal((INK_EXPERTS, INK_HIDDEN)).astype(
+             np.float32)) * 0.1,
+         f"{INK_PREFIX}.gate.bias": torch.from_numpy(rng.standard_normal(INK_EXPERTS).astype(np.float32)) * 0.01}
+    for proj, (n, k) in (("w13", (2 * INK_WIDTH, INK_HIDDEN)), ("w2", (INK_HIDDEN, INK_WIDTH))):
+        if fmt == "nvfp4":
+            t[f"{ep}.{proj}_weight"] = torch.from_numpy(rng.integers(0, 256, (INK_EXPERTS, n, k // 2), dtype=np.uint8))
+            t[f"{ep}.{proj}_weight_scale"] = torch.from_numpy(
+                rng.integers(0x28, 0x38, (INK_EXPERTS, n, k // 16), dtype=np.uint8)).view(torch.float8_e4m3fn)
+            t[f"{ep}.{proj}_weight_amax"] = torch.from_numpy(rng.uniform(0.5, 1.5, INK_EXPERTS).astype(np.float32))
+            t[f"{ep}.{proj}_weight_outer_scale_denominator"] = torch.tensor([24.0])
+        else:
+            codes = rng.integers(0, 256, (INK_EXPERTS, n, k), dtype=np.uint8)
+            codes[(codes & 0x7F) == 0x7F] = 0x30
+            t[f"{ep}.{proj}_weight"] = torch.from_numpy(codes).view(torch.float8_e4m3fn)
+            t[f"{ep}.{proj}_weight_scale"] = torch.from_numpy(
+                rng.integers(127 - 12, 127 - 7, (INK_EXPERTS, n, k // 32), dtype=np.uint8))
+    folder.mkdir(exist_ok=True)
+    save_file(t, str(folder / "model.safetensors"))
+    return Checkpoint(folder)
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+@pytest.mark.parametrize("visits, stage", [(1, False), (3, True)])
+@pytest.mark.parametrize("compute", ["gpu", "cpu"])
+def test_an_inkling_checkpoint_disk_layer_gives_the_host_layer_bits(fmt, disk, visits, stage, compute, tmp_path,
+                                                                    monkeypatch):
+    """The Inkling 2 checkpoint with --expert-disk: an NVFP4 layer (stacked codes and scales read into the GEMM tiles,
+    gate and up rows alternating as stored; with --expert-compute cpu the CPU store computes from the staging bank)
+    and an MXFP8 layer (codes and exponents read into the FP16 rows of the load, gate rows first; the GPU path also
+    with --expert-compute cpu) give the bits of the same layer with all offloaded experts in host memory, with the
+    staging bank poisoned before each run."""
+    from seventy.model.moe import Inkling2MoE
+
+    if compute == "cpu" and not cpu_experts.cpu_supported():
+        pytest.skip("needs a CPU with the CPU expert kernels")
+    cfg = SimpleNamespace(experts_per_token=INK_TOP_K, num_experts=INK_EXPERTS, route_scale=8.0, gate_softcap=4.0,
+                          up_softcap=25.0, moe_intermediate_size=INK_WIDTH)
+    ckpt = _inkling_safetensors(fmt, 61, tmp_path / "ckpt")
+    monkeypatch.setattr(cpu_experts, "COMPUTE", compute)
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(moe, "EXPERT_POOL", 2)
+    monkeypatch.setattr(moe, "DISK_TIERS", {})
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    host = Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False, visits=visits)
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    layer = Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False, visits=visits)
+    assert layer.disk_layer is not None and layer.disk_src is None
+    assert (layer.cpu is not None) == (compute == "cpu" and fmt == "nvfp4") == (host.cpu is not None)
+    if stage:
+        order = [0] * visits
+        assert moe.link_prefill_stage([host], order) is not None and moe.link_prefill_stage([layer], order) is not None
+    else:
+        moe.finish_disk_tiers([layer])
+    assert layer.disk_pending is None
+    tier = layer.disk_tier
+    for step, n in enumerate(STEPS):
+        for v in range(visits):
+            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(700 + 7 * step + v)) * 0.1)
+            x = x.half().cuda()
+            want = host(x)
+            _poison(tier)
+            got = layer(x)
+            assert torch.isfinite(want).all() and torch.equal(got, want), (step, v, n)
+    tier.check()
+    torch.cuda.synchronize()
+    assert tier.jobs() == 0 and tier.stats()["misses"] > 0

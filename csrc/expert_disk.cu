@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -65,6 +66,11 @@
  *     (rows of k / 32 bytes) and then the codes (rows of k / 2 bytes) of the expert, the E4M3 power of two of each
  *     32-value group relative to the largest scale of the row's groups with a value other than zero (the codes 0 and 8
  *     are +0 and -0; a group of zeros gets 0), as the wsc of pack_for_gemm with one byte per 32 values.
+ *  10 MXFP8_FP16: MXFP8 experts as FP16 values (the 16-bit stacks of the MXFP8 layers of Inkling 2): from the E4M3
+ *     codes (rows of k bytes) and then the UE8M0 exponents (rows of k / 32 bytes) of the expert, FP16(FP32(e4m3) x
+ *     2^(e - 127)) of each value, rounded to the nearest even as the float to half conversion of the load (NaN gives
+ *     the quiet NaN 0x7E00 with its sign). block 1: the output rows are the even rows of the source and then its odd
+ *     rows (the gate rows, then the up rows, of a checkpoint whose gate and up rows alternate).
  *   0 ZERO: zero bytes (the GGUF pad array).
  */
 
@@ -73,8 +79,12 @@ namespace {
 
 enum DiskKind {
   kZero = 0, kRaw = 1, kTileQ4K = 2, kTileQ5K = 3, kTileQ6K = 4, kPlanar = 5, kIqTile = 6, kNvfp4Codes = 7,
-  kNvfp4Scales = 8, kMxfp4Scales = 9
+  kNvfp4Scales = 8, kMxfp4Scales = 9, kMxfp8Fp16 = 10
 };
+
+/* Whether an array of this kind reads two parts of each expert (seventy_expert_disk_sources: the second source has
+   another width): MXFP4_SCALES (scales, then codes) and MXFP8_FP16 (codes, then exponents). */
+bool two_part_kind(int kind) { return kind == kMxfp4Scales || kind == kMxfp8Fp16; }
 
 constexpr int64_t kAlign = 4096;
 
@@ -265,6 +275,64 @@ bool mxfp4_scales(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
   return true;
 }
 
+/* FP16 bits of an FP32 value, rounded to the nearest even; NaN gives the quiet NaN 0x7E00 with its sign. */
+uint16_t half_bits(float f) {
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
+  const uint32_t a = x & 0x7FFFFFFFu;
+  if (a > 0x7F800000u) return sign | 0x7E00u;
+  if (a >= 0x477FF000u) return sign | 0x7C00u;
+  if (a >= 0x38800000u) {
+    const uint32_t m = a - 0x38000000u, rest = m & 0x1FFFu;
+    uint32_t h = m >> 13;
+    if (rest > 0x1000u || (rest == 0x1000u && (h & 1u))) ++h;
+    return static_cast<uint16_t>(sign | h);
+  }
+  if (a < 0x33000000u) return sign;
+  const int shift = 126 - static_cast<int>(a >> 23);
+  const uint32_t mant = (a & 0x7FFFFFu) | 0x800000u, half = 1u << (shift - 1), rest = mant & ((1u << shift) - 1u);
+  uint32_t h = mant >> shift;
+  if (rest > half || (rest == half && (h & 1u))) ++h;
+  return static_cast<uint16_t>(sign | h);
+}
+
+/* The FP32 value of each E4M3 (fn) byte: 4 exponent bits (bias 7), 3 mantissa bits, 0x7F and 0xFF NaN. */
+const float *e4m3_values() {
+  static const std::vector<float> table = [] {
+    std::vector<float> t(256);
+    for (int b = 0; b < 256; ++b) {
+      const int e = (b >> 3) & 15, m = b & 7;
+      float v = e == 15 && m == 7 ? std::nanf("")
+                                  : e ? std::ldexp(static_cast<float>(8 + m), e - 10)
+                                      : std::ldexp(static_cast<float>(m), -9);
+      t[b] = b & 0x80 ? -v : v;
+    }
+    return t;
+  }();
+  return table.data();
+}
+
+/* MXFP8_FP16: d.rows rows of d.width = k E4M3 bytes, then d.rows rows of k / 32 UE8M0 bytes, to d.rows FP16 rows of k
+   values; d.block 1 takes the even source rows first, then the odd ones. */
+bool mxfp8_fp16(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
+  const int64_t n = d.rows, k = d.width, groups = k / 32;
+  if (n < 1 || k % 32 || d.bytes != n * k * 2 || d.block < 0 || d.block > 1 || (d.block == 1 && n % 2)) return false;
+  const float *value = e4m3_values();
+  const uint8_t *exps = src + n * k;
+  uint16_t *out = reinterpret_cast<uint16_t *>(dst);
+  for (int64_t r = 0; r < n; ++r) {
+    const int64_t s = d.block == 1 ? (r < n / 2 ? 2 * r : 2 * (r - n / 2) + 1) : r;
+    const uint8_t *c = src + s * k, *x = exps + s * groups;
+    uint16_t *o = out + r * k;
+    for (int64_t g = 0; g < groups; ++g) {
+      const float scale = std::ldexp(1.0f, static_cast<int>(x[g]) - 127);
+      for (int j = 0; j < 32; ++j) o[32 * g + j] = half_bits(value[c[32 * g + j]] * scale);
+    }
+  }
+  return true;
+}
+
 bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
   const int64_t n = d.rows, width = d.width;
   switch (d.kind) {
@@ -335,6 +403,8 @@ bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
       return nvfp4_scales(d, src, dst);
     case kMxfp4Scales:
       return mxfp4_scales(d, src, dst);
+    case kMxfp8Fp16:
+      return mxfp8_fp16(d, src, dst);
     default:
       return false;
   }
@@ -474,6 +544,12 @@ bool convert(DiskTier &t, const DiskArray &d, int e, uint8_t *scratch, uint8_t *
   if (d.kind == kZero) {
     std::memset(dst, 0, d.bytes);
     return true;
+  }
+  if (two_part_kind(d.kind) && d.nsrc != 2) {
+    int expected = 0;
+    if (t.failed.compare_exchange_strong(expected, 1))
+      std::snprintf(t.reason, sizeof(t.reason), "the expert layout of kind %d has no sources of its two parts", d.kind);
+    return false;
   }
   const uint8_t *raw = nullptr;
   if (!read_raw(t, d, e, scratch, &raw)) return false;
@@ -888,10 +964,12 @@ SEVENTY_API int seventy_expert_disk_sources(void *tier, int layer, int array, in
     }
     total += rows[s];
   }
-  const bool two_parts = d.kind == kMxfp4Scales;
-  if (d.kind == kZero || total != (two_parts ? 2 * d.rows : d.rows)) return SEVENTY_ERR_INVALID_ARGUMENT;
+  const bool two_parts = two_part_kind(d.kind);
+  if (d.kind == kZero || total != (two_parts ? 2 * d.rows : d.rows) || (two_parts && nsrc != 2))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  const int64_t second = d.kind == kMxfp4Scales ? 16 * d.width : d.kind == kMxfp8Fp16 ? d.width / 32 : d.width;
   for (int s = 0; s < nsrc; ++s)
-    if (widths[s] != (two_parts && s == 1 ? 16 * d.width : d.width)) return SEVENTY_ERR_INVALID_ARGUMENT;
+    if (widths[s] != (s == 1 ? second : d.width)) return SEVENTY_ERR_INVALID_ARGUMENT;
   d.nsrc = nsrc;
   for (int s = 0; s < nsrc; ++s) {
     d.src_rows[s] = rows[s];

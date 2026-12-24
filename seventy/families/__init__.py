@@ -396,7 +396,8 @@ class Family:
     (--expert-disk: the GGUF experts of the exact products, read as stored)."""
     disk_nvfp4: bool = False
     """True when the family's NVFP4 checkpoints (ModelOpt or compressed-tensors, E4M3 block scales as stored) can keep
-    offloaded experts in the safetensors files (--expert-disk: moe.MoE._disk_nvfp4)."""
+    offloaded experts in the safetensors files (--expert-disk: moe.MoE._disk_nvfp4, moe.Inkling2MoE._disk_safetensors
+    for stacked experts)."""
     disk_mxfp4: bool = False
     """True when the family's MXFP4 checkpoints (experts per tensor with UE8M0 scales, read in NVFP4 form) can keep
     offloaded experts in the safetensors files (--expert-disk: latent_moe.LatentMoE._disk_mxfp4)."""

@@ -27,7 +27,7 @@ import torch
 from .. import memory, pinned
 
 KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5, "iq_tile": 6, "nvfp4_codes": 7,
-         "nvfp4_scales": 8, "mxfp4_scales": 9}
+         "nvfp4_scales": 8, "mxfp4_scales": 9, "mxfp8_fp16": 10}
 """Transform kinds of csrc/expert_disk.cu by the type a host bank holds."""
 
 DESC = 16
@@ -114,6 +114,16 @@ def nvfp4_desc(part: str, rows: int, k: int, group: int = 16, file: int = -1, of
         desc[0], desc[1], desc[3] = KINDS["nvfp4_scales"], tiles * (k // 64) * 32 * (4 if group == 16 else 2), k // 16
         desc[4] = group
     desc[2], desc[14], desc[15] = rows, file, offset0
+    return desc
+
+
+def mxfp8_desc(rows: int, k: int, alternate: bool = False, file: int = -1, offset0: int = 0) -> list[int]:
+    """The descriptor of one host array of MXFP8 experts kept as FP16 values (the 16-bit stacks of ExpertStack.to_bank):
+    rows rows of k values per expert, from their rows of k E4M3 bytes and then their rows of k / 32 UE8M0 exponents
+    (two sources). alternate: the source rows alternate gate and up rows, and the array holds the gate rows first."""
+    desc = [0] * DESC
+    desc[0], desc[1], desc[2], desc[3], desc[4] = KINDS["mxfp8_fp16"], rows * k * 2, rows, k, int(alternate)
+    desc[14], desc[15] = file, offset0
     return desc
 
 

@@ -307,3 +307,29 @@ def test_the_disk_tier_takes_mistral_mxfp4_checkpoints_of_nano(tmp_path):
     qwen = models.parse_config(configs["RadixArk/Qwen4-35B-A3B-NVFP4"])
     qwen = dataclasses.replace(qwen, quant=dataclasses.replace(qwen.quant, method="mxfp4"))
     assert "GGUF builds and NVFP4 checkpoints" in memory.disk_problem(qwen, folder, 0.5, 0.5)
+
+
+def test_the_disk_tier_takes_inkling_nvfp4_checkpoints_with_mxfp8_layers(tmp_path):
+    """The Inkling 2 checkpoint (ModelOpt NVFP4 experts stacked per layer with _weight_amax, MXFP8 experts in some
+    layers) can keep its offloaded experts in the safetensors files, also with --expert-compute cpu, and the panel
+    then shows Experts on disk for it."""
+    import dataclasses
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+    from seventy.panel import models
+
+    cfg = models.parse_config(models.catalog_facts()["configs"]["thinkingmachines/Inkling-2-Mini"])
+    cfg = dataclasses.replace(cfg, quant=dataclasses.replace(cfg.quant, method="modelopt"))
+    folder = tmp_path / "inkling"
+    folder.mkdir()
+    nv, mx = "model.llm.layers.0.mlp.experts", "model.llm.layers.21.mlp.experts"
+    tensors = {f"{nv}.w13_weight": torch.zeros(2, 2, dtype=torch.uint8),
+               f"{nv}.w13_weight_amax": torch.zeros(2), f"{nv}.w13_weight_outer_scale_denominator": torch.ones(1),
+               f"{mx}.w13_weight": torch.zeros(2, 2, dtype=torch.uint8),
+               f"{mx}.w13_weight_scale": torch.zeros(2, 1, dtype=torch.uint8)}
+    save_file(tensors, str(folder / "model.safetensors"))
+    assert memory.nvfp4_experts(folder)
+    assert memory.disk_problem(cfg, folder, 0.5, 0.5) is None
+    assert memory.disk_problem(cfg, folder, 0.5, 1.0, "cpu") is None

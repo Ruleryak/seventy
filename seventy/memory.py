@@ -1383,11 +1383,12 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
 
 def nvfp4_experts(path: str | Path) -> bool:
     """Whether the routed experts of a safetensors checkpoint are NVFP4 (ModelOpt weight_scale_2 or
-    compressed-tensors weight_global_scale tensors among them, from the file headers)."""
+    compressed-tensors weight_global_scale tensors among them, or the _weight_amax tensors of stacked NVFP4 experts
+    as Inkling 2 stores them, from the file headers)."""
     found = []
 
     def note(name: str) -> bool:
-        if ROUTED_EXPERT.search(name) and name.endswith((".weight_scale_2", ".weight_global_scale")):
+        if ROUTED_EXPERT.search(name) and name.endswith((".weight_scale_2", ".weight_global_scale", "_weight_amax")):
             found.append(name)
         return False
 
