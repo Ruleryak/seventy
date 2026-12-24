@@ -21,6 +21,7 @@ product per picked expert.
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 
@@ -677,6 +678,7 @@ class PrefillStage:
         self.ready: list[torch.cuda.Event | None] = [None, None]
         self.free: list[torch.cuda.Event | None] = [None, None]
         self.stream = torch.cuda.Stream(dev)
+        self.streams = (self.stream, torch.cuda.Stream(dev))
         self.pooled: dict[int, list] = {}
         for i, m in enumerate(layers):
             m.stage, m.stage_index = self, i
@@ -736,7 +738,10 @@ class PrefillStage:
         without a valid slot (slots), in store order, to bank positions 0, 1, ... (as many as the bank holds; one
         cudaMemcpyAsync per run of neighbours in the store and array), and the plan of acquire (plans[b]: each
         expert's bank position; -1 in a slot, whose number goes to the second array; -2 left in host memory; -3 not
-        in the store)."""
+        in the store). The runs of the copy alternate between two copy streams (two copy engines)."""
+        from ..ops._lib import lib
+        from ..ops.kernels import check
+
         pool, arrays, order, capacity = self.pooled[i]
         if i not in self.slots:
             self._snapshot()
@@ -751,13 +756,24 @@ class PrefillStage:
         n = held.shape[0]
         self.plans[b][0][:n].copy_(torch.from_numpy(pos), non_blocking=True)
         self.plans[b][1][:n].copy_(torch.from_numpy(held), non_blocking=True)
-        at = 0
-        for run in np.split(take, np.flatnonzero(np.diff(take) != 1) + 1) if take.size else []:
-            first, count = int(run[0]), run.size
-            for a, _, per, _, store in arrays:
-                self.banks[b][a][at * per : (at + count) * per].copy_(store[first * per : (first + count) * per],
-                                                                     non_blocking=True)
-            at += count
+        if not take.size:
+            return
+        starts = np.concatenate(([0], np.flatnonzero(np.diff(take) != 1) + 1))
+        counts = np.diff(np.concatenate((starts, [take.size])))
+        src_first, dst_first = take[starts].astype(np.int64), starts.astype(np.int64)
+        dst = (ctypes.c_void_p * 4)(*[self.banks[b][a].data_ptr() for a, *_ in arrays])
+        src = (ctypes.c_void_p * 4)(*[store.data_ptr() for *_, store in arrays])
+        per = (ctypes.c_int64 * 4)(*[size for _, _, size, _, _ in arrays])
+        side = self.streams[1]
+        side.wait_stream(self.stream)
+        for half, stream in ((0, self.stream), (1, side)):
+            pick = slice(half, None, 2)
+            first, at, count = (np.ascontiguousarray(v[pick]) for v in (src_first, dst_first, counts.astype(np.int64)))
+            check("copy_runs", lib().seventy_copy_runs(
+                4, ctypes.cast(dst, ctypes.c_void_p), ctypes.cast(src, ctypes.c_void_p),
+                ctypes.cast(per, ctypes.c_void_p), first.size, first.ctypes.data, at.ctypes.data, count.ctypes.data,
+                stream.cuda_stream))
+        self.stream.wait_stream(side)
 
     def acquire(self, m: "MoE", ids: torch.Tensor | None = None) -> int:
         """The bank with m's offloaded experts, once the current stream waits for their copy. A layer of the expert

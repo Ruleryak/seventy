@@ -1750,6 +1750,27 @@ SEVENTY_API int seventy_expert_pool_relu2(void *h, const float *s, int ld, int w
   return launch_status();
 }
 
+/*
+ * Copies of runs of experts into a prefill stage bank on stream: for each run r (src_first[r], dst_first[r] and
+ * count[r] experts) and each of the `arrays` arrays a, count[r] * per[a] bytes from src[a] + src_first[r] * per[a]
+ * to dst[a] + dst_first[r] * per[a] (one cudaMemcpyAsync each, in run order).
+ */
+SEVENTY_API int seventy_copy_runs(int arrays, void *const *dst, const void *const *src, const int64_t *per, int runs,
+                                  const int64_t *src_first, const int64_t *dst_first, const int64_t *count,
+                                  cudaStream_t stream) {
+  if (arrays < 0 || runs < 0 || (arrays && (dst == nullptr || src == nullptr || per == nullptr)) ||
+      (runs && (src_first == nullptr || dst_first == nullptr || count == nullptr)))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  for (int r = 0; r < runs; ++r)
+    for (int a = 0; a < arrays; ++a) {
+      const cudaError_t err = cudaMemcpyAsync(static_cast<uint8_t *>(dst[a]) + dst_first[r] * per[a],
+                                              static_cast<const uint8_t *>(src[a]) + src_first[r] * per[a],
+                                              static_cast<size_t>(count[r] * per[a]), cudaMemcpyDefault, stream);
+      if (err != cudaSuccess) return static_cast<int>(err);
+    }
+  return 0;
+}
+
 /* pool_merge_kernel on stream: the CPU's rows of the picks with cpu_ids >= 0 into y FP32 [pairs, dim]. */
 SEVENTY_API int seventy_expert_pool_merge(float *y, const float *cpu_out, const int32_t *cpu_ids, int pairs, int dim,
                                           cudaStream_t stream) {
