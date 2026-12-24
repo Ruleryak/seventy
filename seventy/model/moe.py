@@ -281,13 +281,17 @@ class ExpertStack:
 
     scale_group = 16
 
-    def to_gemm(self, resident: list[int] | None = None, pool: int = 0, scale_group: int = 16) -> None:
+    def to_gemm(self, resident: list[int] | None = None, pool: int = 0, scale_group: int = 16,
+                pin: bool = True) -> None:
         """Repack the NVFP4 experts for seventy_moe_mma (each expert like a GemmWeight: wpk, wsc, alpha with the
         experts first) and drop the plain packed form. resident: the experts that stay in GPU memory (default all);
         the others go to pinned host memory (expert offload), and `pool` more GPU slots after the resident ones take
         copies of host experts (ExpertCache). With host experts, the kernel finds every expert's weights through the
         pointer tables gemm_ptrs, which point into the GPU bank or into host memory. scale_group 32 (experts whose
-        scales repeat in pairs, as repacked MXFP4) keeps one scale byte per 32 values (seventy_moe_mma_act)."""
+        scales repeat in pairs, as repacked MXFP4) keeps one scale byte per 32 values (seventy_moe_mma_act). pin:
+        False when the host experts go into the CPU store next (MoE._nvfp4_to_cpu, which page-locks the store):
+        the host arrays are then plain host memory, because page-locking new memory costs about as much as the
+        repack itself."""
         experts, n, half_k = self.packed.shape
         k = half_k * 2
         dev = self.packed.device
@@ -311,7 +315,8 @@ class ExpertStack:
         self.bank_index = {e: i for i, e in enumerate(resident)}
         self.host_index = {e: i for i, e in enumerate(hosted)}
         if hosted:
-            self.host = (pinned.empty((len(hosted), *first.wpk.shape)), pinned.empty((len(hosted), *first.wsc.shape)))
+            alloc = pinned.empty if pin else (lambda shape: torch.empty(shape, dtype=torch.uint8))
+            self.host = (alloc((len(hosted), *first.wpk.shape)), alloc((len(hosted), *first.wsc.shape)))
         alpha = torch.zeros(experts, first.alpha.numel(), dtype=torch.float32, device=dev)
         for e in range(experts):
             g = first if e == 0 else packed_for_gemm(e)
@@ -926,7 +931,7 @@ class MoE:
                 prefer = self._preference(p)
                 resident = prefer[: max(0, n - hosted - pool - slots)]
                 for stack in (self.gate_up, self.down):
-                    stack.to_gemm(resident, pool)
+                    stack.to_gemm(resident, pool, pin=not cpu)
                 if cpu:
                     self.cpu_pool = self._nvfp4_to_cpu(prefer, slots=slots)
                 if pool or EXPERT_COUNT:
@@ -1517,9 +1522,8 @@ class MoE:
         shift = nvfp4.GEMM_ALPHA_SHIFT
         for a in range(0, len(hosted), 64):
             part = hosted[a : a + 64]
-            idx = [gu.host_index[e] for e in part]
-            self.cpu.load(part, gu.host[0][idx].numpy(), dn.host[0][idx].numpy(), None, gu.host[1][idx].numpy(),
-                          dn.host[1][idx].numpy())
+            self.cpu.load(part, gu.host[0][a : a + 64].numpy(), dn.host[0][a : a + 64].numpy(), None,
+                          gu.host[1][a : a + 64].numpy(), dn.host[1][a : a + 64].numpy())
             for proj, stack in ((0, gu), (1, dn)):
                 alpha = stack.gemm.alpha.view(local, -1)[torch.tensor(part, device=stack.gemm.alpha.device)]
                 self.cpu.set_alpha(proj, part, (alpha[:, : stack.gemm.n] / shift).cpu().numpy())
@@ -2260,7 +2264,7 @@ class Inkling2MoE:
                 stack.to_bank(resident, pool, self.device)
                 stacks.append(stack)
             else:
-                stack.to_gemm(resident, pool)
+                stack.to_gemm(resident, pool, pin=not cpu)
                 stacks.append(stack)
         self.gate_up, self.down = stacks
         if cpu:

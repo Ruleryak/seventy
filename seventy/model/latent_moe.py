@@ -597,7 +597,7 @@ class LatentMoE(moe.MoE):
             prefer = self._preference(self.prefix)
             resident = prefer[: max(0, n - hosted - pool - self._pool_slots)]
             for stack in (self.gate_up, self.down):
-                stack.to_gemm(resident, pool, scale_group=SCALE_GROUP)
+                stack.to_gemm(resident, pool, scale_group=SCALE_GROUP, pin=not self.cpu_mode)
             if pool or moe.EXPERT_COUNT:
                 self.cache = moe.ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
                                              count=moe.EXPERT_COUNT)
