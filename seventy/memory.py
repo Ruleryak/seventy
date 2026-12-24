@@ -306,16 +306,18 @@ def host_tier_minimum(per_slot: int, per_block: int, tp: int) -> int:
 
 
 def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0, room: int = 0, per_slot: int = 0,
-                   host: bool = False, kv_floor: int = 0) -> int:
+                   host: bool = False, kv_floor: int = 0, kv_want: int = 0) -> int:
     """State slots the prefix cache keeps on the GPUs besides the running streams: cache_entries, or by default three
     per stream. room: each GPU's bytes for the KV cache and all states; per_slot: the bytes of one state slot;
-    kv_floor: the bytes of the smallest KV cache that the engine starts with. With the host tier (host), the default
-    is smaller, down to one per stream (fewer when they take more than ENTRY_FLOOR_SHARE of room, at least one), when
-    those states would take more than ENTRY_SHARE of room: the other entries wait in host memory, and one that comes
-    back costs a copy of a few milliseconds, while the KV cache gets the memory for longer contexts. Without the host
-    tier, the default gets smaller in the same way, down to one per stream, only when three per stream leave less than
-    kv_floor for the KV cache. In both cases, the default is never more than what leaves kv_floor for the KV cache
-    (0 when the states of the streams do not fit). Without room or per_slot: three per stream."""
+    kv_floor: the bytes of the smallest KV cache that the engine starts with; kv_want: the bytes of the KV cache that
+    one request of SMALL_KV_TOKENS needs (entry_floors). With the host tier (host), the default is smaller, down to
+    one per stream (fewer when they take more than ENTRY_FLOOR_SHARE of room, at least one), when those states would
+    take more than ENTRY_SHARE of room: the other entries wait in host memory, and one that comes back costs a copy
+    of a few milliseconds, while the KV cache gets the memory for longer contexts. Without the host tier, the default
+    gets smaller in the same way, down to one per stream, only when three per stream leave less than kv_want (at
+    least kv_floor) for the KV cache: so fewer streams never leave a smaller KV cache than more streams. In both
+    cases, the default is never more than what leaves kv_floor for the KV cache (0 when the states of the streams do
+    not fit). Without room or per_slot: three per stream."""
     if not prefix_cache:
         return 0
     if cache_entries:
@@ -324,7 +326,7 @@ def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0
     if room <= 0 or per_slot <= 0:
         return n
     fit = max(0, (room - kv_floor) // per_slot - max_num_seqs - 1)
-    if host or n > fit:
+    if host or n > (room - max(kv_floor, kv_want)) // per_slot - max_num_seqs - 1:
         least = min(max_num_seqs, max(1, int(room * ENTRY_FLOOR_SHARE) // per_slot)) if host else max_num_seqs
         n = max(least, min(n, int(room * ENTRY_SHARE) // per_slot))
     return min(n, fit)
@@ -2238,13 +2240,21 @@ SMALL_KV_TOKENS = 32768
 start: one long request does not fit it."""
 
 
+def entry_floors(max_model_len: int, block_size: int, per_block: int) -> tuple[int, int]:
+    """(kv_floor, kv_want) of prefix_entries in bytes: the engine's smallest KV cache (64 blocks, or max_model_len
+    when that is shorter) and the KV cache of one request of SMALL_KV_TOKENS (or max_model_len)."""
+    need = -(-max_model_len // block_size)
+    return min(need, 64) * per_block, -(-min(SMALL_KV_TOKENS, max_model_len) // block_size) * per_block
+
+
 def kv_blocks(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
               prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> tuple[int, int]:
     """(KV blocks, prefix-cache entries) of one GPU whose KV budget is budget bytes with streams state slots, as the
-    engine sizes them (Engine.__init__): the entries of prefix_entries, one scratch slot, and at most the blocks that
-    all slots at the full context take."""
+    engine sizes them (Engine.__init__): the entries of prefix_entries (with entry_floors), one scratch slot, and at
+    most the blocks that all slots at the full context take."""
     need = -(-max_model_len // block_size)
-    entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host, min(need, 64) * per_block)
+    entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host,
+                             *entry_floors(max_model_len, block_size, per_block))
     total = streams + entries
     blocks = (budget - (total + 1) * per_slot) // per_block
     return max(0, min(blocks, need * total)), entries

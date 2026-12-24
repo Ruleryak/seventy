@@ -476,7 +476,8 @@ class Engine:
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
         entries = memory.prefix_entries(config.max_num_seqs, config.prefix_cache, config.cache_entries, budget_min,
-                                        per_slot, has_host, min(need, 64) * per_block)
+                                        per_slot, has_host,
+                                        *memory.entry_floors(config.max_model_len, config.block_size, per_block))
         total_slots = slots + entries
         state = (total_slots + 1) * per_slot
         num_blocks = (budget_min - state) // per_block
