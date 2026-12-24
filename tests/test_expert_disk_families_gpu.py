@@ -101,10 +101,11 @@ INK_PREFIX = "model.llm.layers.0.mlp"
 
 class _InklingFileCheckpoint:
     """The router of an Inkling 2 MoE layer and its routed experts as GGUF tensors read back memory-mapped from a
-    GGUF file (as gguf_inkling2.Inkling2GGUFCheckpoint.experts gives them)."""
+    GGUF file (as gguf_inkling2.Inkling2GGUFCheckpoint.experts gives them), blocks with small finite scales
+    (test_gguf.random_blocks: random bytes would give Q6_K, whose scale is at the end of a block, any FP16 value)."""
 
     def __init__(self, kinds: dict[str, str], seed: int, folder):
-        from test_inkling2_gguf_experts import _blocks
+        from test_gguf import random_blocks
 
         rng = np.random.default_rng(seed)
         self.router = torch.from_numpy(rng.standard_normal((INK_EXPERTS, INK_HIDDEN)).astype(np.float32)) * 0.1
@@ -113,7 +114,8 @@ class _InklingFileCheckpoint:
         path = folder / "experts.gguf"
         write_gguf(path, {"general.architecture": "test"},
                    [(f"blk.0.ffn_{w}_exps.weight", (k, n, INK_EXPERTS), kinds[w],
-                     _blocks(rng, kinds[w], INK_EXPERTS * n, k).tobytes()) for w, (k, n) in shapes.items()])
+                     random_blocks(kinds[w], INK_EXPERTS * n * k // gguf.BLOCKS[kinds[w]][0], seed + i).tobytes())
+                    for i, (w, (k, n)) in enumerate(shapes.items())])
         self.file = gguf.GGUFFile(path)
         self.mapped = {w: self.file.tensors[f"blk.0.ffn_{w}_exps.weight"] for w in shapes}
 
@@ -154,7 +156,7 @@ def test_an_inkling_disk_layer_gives_the_host_layer_bits(kinds, disk, visits, st
     tier = layer.disk_tier
     for step, n in enumerate(STEPS):
         for v in range(visits):
-            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(300 + 7 * step + v)) * 0.5)
+            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(300 + 7 * step + v)) * 0.1)
             x = x.half().cuda()
             want = host(x)
             _poison(tier)
@@ -255,7 +257,7 @@ def test_an_inkling_cpu_disk_layer_gives_the_bits_of_the_cpu_store(kinds, disk, 
     tier = layer.disk_tier
     for step, n in enumerate(STEPS):
         for v in range(visits):
-            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(500 + 7 * step + v)) * 0.5)
+            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(500 + 7 * step + v)) * 0.1)
             x = x.half().cuda()
             want = host(x)
             _poison(tier)
