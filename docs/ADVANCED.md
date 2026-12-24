@@ -79,7 +79,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--expert-compute` | `gpu` | `cpu`: the CPU computes the experts in host memory in decode steps. |
 | `--expert-disk` | `0` | MoE models ([MOE.md](MOE.md#experts-on-disk)): the share of the host-memory experts that stays in the files. |
 | `--expert-profile` | built-in, else expert order | A file of expert use counts: the most used experts stay on the GPU. |
-| `--expert-prefetch N` | off | With `--expert-offload`: decode steps of up to 16 rows copy N predicted host experts per layer ahead (the same bits). Qwen4-35B-A3B NVFP4, 1 V100, MTP: 0.3 to 3.4 % faster with half of the experts in host memory, 1 to 5 % slower with 75 %. |
+| `--expert-prefetch N` | off | With `--expert-offload`: decode steps of up to 16 rows copy N predicted host experts per layer ahead (the same bits). N = 2, MTP, 2K to 240K: Qwen4-35B-A3B NVFP4 (1 V100) 1.7 % slower to 1.9 % faster with 25 or 50 % of the experts in host memory, 5 % slower to 1.3 % faster with 75 %; Qwen4-35B-A3B UD-Q4_K_XL (1 V100) 5 to 11 % slower; Qwen3.8 Flash-Next NVFP4 (4 V100s) 9 to 19 % slower. |
 | `--ngram-table` | `auto` | Qwen4 and Flash-Next: how the GPUs read the n-gram table ([MOE.md](MOE.md#the-n-gram-table)). |
 | `--dense-q8` | off | Dense BF16 and FP16 weights in Q8_0: half their memory goes to the KV cache. The output can change a little. |
 | `--gguf-int8` | off | GGUF models: int8 decode products (activations in 8 bits, as llama.cpp) where they are faster; off with `--repeatable`. The output can change a little. |

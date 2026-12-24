@@ -205,7 +205,7 @@ function placeTip() {
   if (!tipFor.isConnected) { hideTip(true); return; }
   const r = tipFor.getBoundingClientRect(), w = tipPop.offsetWidth, h = tipPop.offsetHeight;
   let top = r.bottom + 8;
-  if (top + h > innerHeight - 8 && r.top - h - 8 > 8) top = r.top - h - 8;
+  if (top + h > innerHeight - 8) top = r.top - h - 8 > 8 ? r.top - h - 8 : innerHeight - h - 8;
   tipPop.style.top = `${Math.max(8, top)}px`;
   tipPop.style.left = `${Math.min(Math.max(8, r.left - 12), innerWidth - w - 8)}px`;
 }

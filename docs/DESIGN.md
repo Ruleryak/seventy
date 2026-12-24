@@ -317,7 +317,8 @@ The planner and the engine use one memory model. Per GPU:
 - Expert disk tier (`--expert-disk`, `seventy/model/expert_disk.py`): a share of the offloaded experts stays in the
   GGUF files; a host cache holds the rest. Before each step a host function writes the needed experts into a shared
   pinned staging bank, from the cache or by `O_DIRECT` reads, so the kernels read the same bytes as with the experts
-  in host memory.
+  in host memory. Each rank keeps 16 reads in flight (`SEVENTY_EXPERT_DISK_THREADS`; MiniCPM5-15B-A2.5B Q4_K_M, one
+  V100: 1.5 to 3.7 % faster decoding than with 8).
 - Decode prefetch (`--expert-prefetch`, off by default) keeps the outputs bit for bit.
 - KV split (Flash-Next on 4 GPUs): the two GPUs of a KV head keep its even and odd slots and merge the halves
   (`seventy_ar_attn_merge`).

@@ -67,6 +67,24 @@ def test_reads_ahead_keep_top_k_experts_per_layer_in_host_memory(minicpm5_q4km, 
     assert memory.expert_disk_split(folder, cfg, 1, 0.5, 0.25) == quarter
 
 
+def test_the_disk_tier_reads_with_16_threads_by_default():
+    """Without SEVENTY_EXPERT_DISK_THREADS, each rank of the disk tier keeps 16 reads in flight (faster decoding than
+    8 on MiniCPM5 Q4_K_M with the experts on disk), and the disk tier object takes that number."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {k: v for k, v in os.environ.items() if k != "SEVENTY_EXPERT_DISK_THREADS"}
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    code = "from seventy import memory; from seventy.model import expert_disk; print(memory.EXPERT_DISK_THREADS, " \
+           "expert_disk.THREADS)"
+    root = Path(__file__).resolve().parents[1]
+    out = subprocess.run([sys.executable, "-c", code], env=env, cwd=root, capture_output=True, text=True,
+                         check=True).stdout
+    assert out.split() == ["16", "16"]
+
+
 def test_the_disk_tier_refusals(minicpm5_q4km, tmp_path):
     from seventy import memory
 

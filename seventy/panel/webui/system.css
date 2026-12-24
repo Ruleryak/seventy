@@ -206,7 +206,7 @@ input[type=text], input[type=number], select { border: 1px solid var(--line-2); 
 .slider-val.special { color: var(--accent-strong); border-color: var(--accent-soft); background: var(--accent-soft); }
 .tip { width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--line-2); background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 700; line-height: 1; padding: 0; cursor: pointer; flex: none; }
 .tip:hover, .tip[aria-expanded=true] { color: var(--accent); border-color: var(--accent); }
-.tip-pop { position: absolute; z-index: 50; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r-1); padding: 10px 12px; box-shadow: var(--shadow); font-size: var(--fs-s); }
+.tip-pop { position: fixed; z-index: 50; max-width: min(340px, calc(100vw - 24px)); line-height: 1.5; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--r-1); padding: 10px 12px; box-shadow: var(--shadow); font-size: var(--fs-s); }
 .tip-pop p { margin: 4px 0 0; color: var(--ink-2); }
 
 /* ---------- the one table (models, results, reports) ---------- */
