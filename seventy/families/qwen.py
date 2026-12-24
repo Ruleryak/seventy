@@ -10,11 +10,12 @@ from pathlib import Path
 
 from . import ACTIVATION, CacheLayout, ChatSetup, Family, KVSpec, LayerCache, StateSpec
 
-HC_Q8 = os.environ.get("SEVENTY_HC_Q8", "0") == "1"
-"""With SEVENTY_HC_Q8=1, Qwen4-Exp hyper-connection weights that a GGUF file stores in Q8_0 stay in Q8_0 on the GPU
+HC_Q8 = os.environ.get("SEVENTY_HC_Q8", "1") == "1"
+"""Qwen4-Exp hyper-connection weights that a GGUF file stores in Q8_0 stay in Q8_0 on the GPU
 (model.qwen4_exp.HyperConnection): half the bytes of an FP16 copy, and the products use the exact values of the
-file. Off by default: on V100 it is faster up to 64 rows per step and slower from 65 rows (prompt steps) than the
-FP16 copies."""
+file. SEVENTY_HC_Q8=0: FP16 copies. Qwen4-35B-A3B UD-Q4_K_XL with the MTP drafter on one V100, Q8_0 against FP16
+copies: 6.6 % more KV tokens, the same step time at 1 and 2 streams and 3.8 to 6.7 % less at 4 to 16 streams, the
+same prompt time."""
 
 IDX_RING = 32
 """The raw indexer keys of the last IDX_RING tokens that each attention layer of a Qwen4-Exp model keeps per state

@@ -389,7 +389,7 @@ def test_the_estimate_counts_an_mtp_layer_inside_the_model_files_once(tmp_path):
     builds do), gguf.GGUFCheckpoint loads it and leaves a separate MTP file unread: the qwen family counts that block
     (in memory.checkpoint_bytes, and as gguf_mtp_layer_bytes, which plans without the MTP drafter leave out) and the
     separate file as 0 (gguf_mtp_bytes). Hyper-connection weights count at two bytes a value (gguf_fp16_names:
-    model.qwen4_exp.HyperConnection keeps them in FP16), Q8_0 ones with SEVENTY_HC_Q8=1 as Q8_0P rows padded to 16
+    model.qwen4_exp.HyperConnection keeps them in FP16), Q8_0 ones (without SEVENTY_HC_Q8=0) as Q8_0P rows padded to 16
     bytes (gguf_fp16_keep: it keeps them in Q8_0), and expert rows of the planar types with their padding to 16 bytes
     (memory.gguf_stack_bytes). Without the block inside, the separate file counts."""
     from seventy import memory
