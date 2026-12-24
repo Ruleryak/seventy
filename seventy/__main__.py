@@ -435,7 +435,9 @@ def cmd_panel(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line of seventy: its subcommands and their options (the control panel's tests compare the engine
+    options with the panel's settings)."""
     from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES
 
     parser = argparse.ArgumentParser(prog="seventy", description=__doc__)
@@ -624,7 +626,11 @@ def main(argv: list[str] | None = None) -> int:
     pan.add_argument("--home", help="settings, logs and history (default: $SEVENTY_HOME, else "
                      "$XDG_STATE_HOME/seventy, else ~/.local/state/seventy)")
     pan.set_defaults(fn=cmd_panel)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     return args.fn(args)
 
 

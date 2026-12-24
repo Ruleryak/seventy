@@ -790,7 +790,20 @@ Object.assign(TIPS, {
     "Both switches start the last good engine: the last settings that became ready. Each switch works without the other.",
     "When the panel starts: the panel starts that engine when the panel itself starts.",
     "After a crash: the panel starts that engine 5 seconds after a crash, also after a crash of an engine that you started yourself. When the engine that crashed never became ready, the last good engine starts in its place."],
+  gpusize: ["GPU size",
+    "Each GPU counts as a GPU of this size, as nvidia-smi shows it: the plans, the Models page and every engine start. The engine gets the size less 288 MiB, the memory that CUDA does not show, as its limit (the engine option --gpu-memory), and never uses more.",
+    "Whole GPU (the right end): each GPU's own size. A smaller size leaves the rest of each GPU to other programs, or shows how a model runs on smaller GPUs. The next start uses the saved size; a running engine keeps its own.",
+    "When the panel starts with seventy panel --gpu-memory, that size applies and this slider is off."],
 });
+/* The GPU size of the Settings page: a slider from 2 GiB to the smallest GPU's own size (its right end: the whole
+   GPU, saved as none). seventy panel --gpu-memory sets it instead: the slider is then off and shows that size. */
+let gpuSize = null, gpuSizeFixed = null, gpuSizeMax = 32;
+function renderGpuSize() {
+  const fixed = gpuSizeFixed !== null && gpuSizeFixed !== undefined;
+  $("s-gpusize").replaceChildren(sliderEl({ key: "gpusize", label: "GPU size", min: 2, max: gpuSizeMax, step: 1, value: fixed ? Math.min(gpuSizeFixed, gpuSizeMax) : gpuSize,
+    ends: { max: "Whole GPU" }, format: (v) => `${v} GiB`, disabled: fixed, onInput: (v) => { gpuSize = v; } }));
+  $("s-gpusize-note").textContent = fixed ? `Set to ${gpuSizeFixed} GiB by seventy panel --gpu-memory.` : "The plans and the next engine start use the saved size.";
+}
 function renderSource() {
   $("s-source").replaceChildren(pillsEl(SOURCE_PILLS, downloadSource, (v) => { downloadSource = v; renderSource(); if (v === "custom") $("s-endpoint").focus(); }, "Download source", { "aria-labelledby": "s-source-label" }));
   $("s-endpoint").disabled = downloadSource !== "custom";
@@ -806,6 +819,11 @@ async function loadSettings() {
   renderSource();
   $("s-autostart").checked = !!p.autostart;
   $("s-restart").checked = !!p.auto_restart;
+  const sizes = ((inv && inv.gpus) || []).map((g) => (g.memory_physical || g.memory_total) / 2 ** 30);
+  gpuSizeMax = sizes.length ? Math.max(3, Math.floor(Math.min(...sizes))) : 32;
+  gpuSize = p.gpu_size && p.gpu_size < gpuSizeMax ? p.gpu_size : null;
+  gpuSizeFixed = p.gpu_size_fixed ?? null;
+  renderGpuSize();
   $("about").textContent = `seventy ${state ? state.version : ""} · control panel${!state ? "" : !state.network ? " · this machine only" : state.token_required ? " · open to the network (UI token required)" : " · open to the network"}`;
   renderMachine(inv);
 }
@@ -813,7 +831,8 @@ $("btn-save").addEventListener("click", async () => {
   const saved = $("s-saved");
   saved.classList.remove("bad-ink");
   try {
-    await api("/api/prefs", { body: { instance_name: $("s-name").value, download_source: downloadSource, hf_endpoint: $("s-endpoint").value.trim(), autostart: $("s-autostart").checked, auto_restart: $("s-restart").checked } });
+    await api("/api/prefs", { body: { instance_name: $("s-name").value, download_source: downloadSource, hf_endpoint: $("s-endpoint").value.trim(), autostart: $("s-autostart").checked, auto_restart: $("s-restart").checked,
+      ...(gpuSizeFixed === null ? { gpu_size: gpuSize } : {}) } });
   } catch (e) {
     saved.classList.add("bad-ink");
     saved.textContent = `Not saved: ${e.message}.`;

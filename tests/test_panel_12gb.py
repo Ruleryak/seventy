@@ -133,6 +133,43 @@ def test_the_panel_cap_takes_each_gpu_as_a_smaller_gpu(monkeypatch, tmp_path):
     assert "--gpu-memory" not in starts[-1]
 
 
+def test_the_gpu_size_of_the_settings_page_caps_like_the_panel_option(monkeypatch, tmp_path):
+    """The GPU size of the Settings page (gpu_size, GiB) takes each GPU as a GPU of that size, as seventy panel
+    --gpu-memory does: the inventory, and the start's --gpu-memory (the size less planner.CUDA_HIDDEN). None gives the
+    GPUs their own size again. A size that leaves no memory gets 400; with --gpu-memory the page cannot change it."""
+    from fastapi.testclient import TestClient
+
+    from seventy.panel import app as panel
+
+    v100 = 32 * GIB
+    monkeypatch.setattr(hardware, "driver_version", lambda: "580")
+    monkeypatch.setattr(hardware, "gpus", lambda session=None: [
+        hardware.Gpu(i, "Tesla V100-SXM2-32GB", f"u{i}", f"00000000:{i:02x}:00.0", v100, (7, 0)) for i in range(2)])
+    monkeypatch.setattr(hardware, "sample", lambda: [])
+    starts = []
+    monkeypatch.setattr(panel.Supervisor, "start", lambda self, s: starts.append(s.command()))
+    monkeypatch.setattr(planner, "plan", lambda s, inv, *a, **k: {"errors": [], "ok": True})
+    with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url="http://127.0.0.1:8270") as c:
+        assert c.get("/api/prefs").json()["gpu_size"] is None and c.get("/api/prefs").json()["gpu_size_fixed"] is None
+        assert c.post("/api/prefs", json={"gpu_size": 12}).status_code == 200
+        assert [g["memory_total"] for g in c.get("/api/inventory").json()["gpus"]] == [TWELVE] * 2
+        assert c.post("/api/start", json={"model": "/m", "gpus": [0]}).status_code == 200
+        cmd = starts[-1]
+        assert float(cmd[cmd.index("--gpu-memory") + 1]) == pytest.approx((TWELVE - planner.CUDA_HIDDEN) / GIB,
+                                                                          abs=1e-4)
+        assert c.post("/api/prefs", json={"gpu_size": 0.25}).status_code == 400
+        assert c.post("/api/prefs", json={"gpu_size": True}).status_code == 400
+        assert c.post("/api/prefs", json={"gpu_size": None}).status_code == 200
+        assert [g["memory_total"] for g in c.get("/api/inventory").json()["gpus"]] == [v100] * 2
+        assert c.post("/api/start", json={"model": "/m", "gpus": [0]}).status_code == 200
+        assert "--gpu-memory" not in starts[-1]
+    app = panel.create_app("127.0.0.1", tmp_path / "fixed", gpu_memory=16)
+    with TestClient(app, base_url="http://127.0.0.1:8270") as c:
+        assert c.get("/api/prefs").json()["gpu_size_fixed"] == 16
+        assert c.post("/api/prefs", json={"gpu_size": 12}).status_code == 400
+        assert [g["memory_total"] for g in c.get("/api/inventory").json()["gpus"]] == [16 * GIB] * 2
+
+
 def test_the_smallest_share_is_found_by_bisection():
     """planner.smallest_share: the smallest of planner.OFFLOAD_SHARES for which the GPU test passes, with at most 6
     tests for the 19 shares, and None after one test when the largest share does not pass. offload_share checks host

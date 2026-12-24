@@ -27,7 +27,7 @@ python3.12 -m venv ~/seventy-env &&
 |---|---|
 | `--host 0.0.0.0` | Opens the panel (not the engine API) to other computers, by IP address or a local name such as `myhost.lan`; other names get 403. |
 | `--home DIR` | Folder of settings, logs and history (default `~/.local/state/seventy`). |
-| `--gpu-memory GIB` | Plans and starts each GPU as a GPU of this size, as `nvidia-smi` shows it. |
+| `--gpu-memory GIB` | Plans and starts each GPU as a GPU of this size, as `nvidia-smi` shows it. Without it, **GPU size** on the **Settings** page sets the size. |
 | `--require-token` | Each request needs the token of the printed URL. |
 
 ## GPU counts
@@ -55,7 +55,8 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 
 ## Engine options
 
-**Advanced** on the panel's **Start** page has these options too.
+**Advanced** on the panel's **Start** page has these options too; `--gpu-memory` is **GPU size** on the
+**Settings** page.
 
 | Option | Default | Effect |
 |---|---|---|
