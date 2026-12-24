@@ -96,7 +96,6 @@ MODELS = {
     "mistral-5-nano": Model("Mistral 5 Nano", "Mixture of experts", "mistralai/NemoChonk-Nano-95B-A7B-Preview"),
     "inkling-2-mini": Model("Inkling 2 Mini", "Mixture of experts", "thinkingmachines/Inkling-2-Mini"),
     "minicpm5-15b-a2.5b": Model("MiniCPM5-15B-A2.5B", "Mixture of experts", "openbmb/MiniCPM5-15B-A2.5B"),
-    "35b-a3b": Model("Qwen3.6-35B-A3B", "Mixture of experts", "nvidia/Qwen3.6-35B-A3B-NVFP4"),
 }
 """Every model key of the results files, in the order of the README speed section. bench/sweep.py accepts only these
 keys: add a model here before its first sweep."""

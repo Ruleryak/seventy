@@ -28,7 +28,6 @@ def test_groups_do_not_overlap():
 
 @pytest.mark.parametrize("name,value,reason", [
     ("use_beam_search", True, "beam search"),
-    ("priority", 3, "order they arrive"),
     ("lora", [{"id": 0, "scale": 0.5}], "LoRA"),
     ("n_keep", 12, "context"),
     ("id_slot", 2, "slots"),
@@ -570,6 +569,36 @@ def test_repetition_finish_reason_passes(app):
     r = client.post("/v1/completions", json={**CMPL, "repetition_detection": {"max_pattern_size": 2,
                                                                              "min_count": 3}}).json()
     assert r["choices"][0]["finish_reason"] == "repetition"
+
+
+def test_service_tier_and_priority_set_the_order_and_the_tier_comes_back(app):
+    """OpenAI's service_tier (auto and default are normal; the reply gives the tier that served the request, auto as
+    default) and vLLM's integer priority go to the scheduler (SamplingParams.tier and priority)."""
+    client, engine = app
+    for path, body in (("/v1/chat/completions", CHAT), ("/v1/completions", CMPL)):
+        for tier, value, echo in (("priority", -1, "priority"), ("flex", 1, "flex"), ("auto", 0, "default"),
+                                  ("default", 0, "default")):
+            r = client.post(path, json={**body, "service_tier": tier, "priority": -3})
+            assert r.status_code == 200 and r.json()["service_tier"] == echo, (path, tier)
+            assert (engine.params[-1].tier, engine.params[-1].priority) == (value, -3)
+            events = _events(client.post(path, json={**body, "service_tier": tier, "stream": True,
+                                                     "stream_options": {"include_usage": True}}))
+            assert events and all(e["service_tier"] == echo for e in events), (path, tier)
+        for bad in ({"service_tier": "scale"}, {"service_tier": 5}, {"service_tier": ["flex"]}, {"priority": 1.5},
+                    {"priority": "high"}, {"priority": True}):
+            assert client.post(path, json={**body, **bad}).status_code == 400, (path, bad)
+
+
+def test_requests_without_the_fields_are_as_before(app):
+    """No service_tier and no priority: the default order (tier 0, priority 0) and no service_tier in the reply."""
+    client, engine = app
+    for path, body in (("/v1/chat/completions", CHAT), ("/v1/completions", CMPL)):
+        for extra in ({}, {"priority": 0}, {"service_tier": None}):
+            r = client.post(path, json={**body, **extra})
+            assert r.status_code == 200 and "service_tier" not in r.json(), (path, extra)
+            assert (engine.params[-1].tier, engine.params[-1].priority) == (0, 0)
+        events = _events(client.post(path, json={**body, "stream": True, "stream_options": {"include_usage": True}}))
+        assert events and not any("service_tier" in e for e in events)
 
 
 def test_cache_fields(app):

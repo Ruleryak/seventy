@@ -40,7 +40,8 @@ FP8_BLOCK = 128
 
 
 class MtpReference:
-    """The MTP layer of a Qwen4-Exp checkpoint in FP32 from its BF16 (or block-FP8) weights."""
+    """The MTP layer of a Qwen4-Exp checkpoint in FP32 from its BF16 (or block-FP8) weights. With int8_kv set, the
+    cached keys and values get the rounding of an int8 key/value cache (cached)."""
 
     def __init__(self, path: Path, max_pos: int = 256):
         raw = json.loads((path / "config.json").read_text())
@@ -68,6 +69,17 @@ class MtpReference:
         self.embed = self.w.pop(embed)
         self.K = torch.zeros(max_pos, self.nkv, self.hd)
         self.V = torch.zeros(max_pos, self.nkv, self.hd)
+        self.int8_kv = False
+
+    def cached(self, x: torch.Tensor) -> torch.Tensor:
+        """Key or value rows [tokens, heads, head_dim] as the MTP key/value cache keeps them: unchanged, or with
+        int8_kv rounded to FP16 and then to int8 per token and head (scale = the largest magnitude / 127, round to the
+        nearest value, the rule of the engine's int8 cache)."""
+        if not self.int8_kv:
+            return x
+        x = x.half().float()
+        scale = x.abs().amax(-1, keepdim=True) / 127.0
+        return torch.where(scale > 0, torch.clamp(torch.round(x / scale), -127, 127) * scale, torch.zeros_like(x))
 
     def W(self, name: str) -> torch.Tensor:
         w = self.w[name]
@@ -119,8 +131,8 @@ class MtpReference:
         k = F.linear(x, self.W(f"{p}.k_proj.weight")).view(t, self.nkv, self.hd)
         v = F.linear(x, self.W(f"{p}.v_proj.weight")).view(t, self.nkv, self.hd)
         q = self.rope(self.rms(q, f"{p}.q_norm.weight"), pos)
-        self.K[pos] = self.rope(self.rms(k, f"{p}.k_norm.weight"), pos)
-        self.V[pos] = v
+        self.K[pos] = self.cached(self.rope(self.rms(k, f"{p}.k_norm.weight"), pos))
+        self.V[pos] = self.cached(v)
         rep = self.nh // self.nkv
         out = torch.empty(t, self.nh, self.hd)
         for i in range(t):
@@ -216,15 +228,21 @@ def _passes(cfg, path, device, dtype, tokens, streams, kv_dtype=None):
     return out
 
 
-def _reference_passes(ref: MtpReference, tokens, streams):
+def _reference_passes(ref: MtpReference, tokens, streams, int8_kv: bool = False):
+    """The reference's (final mix, streams) of each pass, the passes of _passes; int8_kv: with the int8 cache's
+    rounding of the cached keys and values."""
     out = []
-    with torch.inference_mode():
-        x, h = ref.run(tokens[1 : ROWS + 1], streams, torch.arange(ROWS))
-        out.append((x, h))
-        h = h[-1:]
-        for j in range(1, CHAINED + 1):
-            x, h = ref.run(tokens[ROWS + j : ROWS + j + 1], h, torch.tensor([ROWS - 1 + j]))
+    ref.int8_kv = int8_kv
+    try:
+        with torch.inference_mode():
+            x, h = ref.run(tokens[1 : ROWS + 1], streams, torch.arange(ROWS))
             out.append((x, h))
+            h = h[-1:]
+            for j in range(1, CHAINED + 1):
+                x, h = ref.run(tokens[ROWS + j : ROWS + j + 1], h, torch.tensor([ROWS - 1 + j]))
+                out.append((x, h))
+    finally:
+        ref.int8_kv = False
     return out
 
 
@@ -247,16 +265,28 @@ def test_mtp_passes_match_the_reference_on_the_cpu(mtp_case, qwen4_path):
 @pytest.mark.parametrize("kv", ["fp16", "int8"])
 def test_mtp_passes_match_the_reference_on_the_gpu(mtp_case, qwen4_path, kv):
     """FP16 on the GPU (the engine's kernels, FP32 streams) with an FP16 or int8 MTP key/value cache: each pass's
-    streams within 1e-2 and its final mix within 2e-2 of the reference's largest value; the draft of each pass is the
-    reference's wherever the reference's top two logits are more than 0.5 apart."""
+    streams within the bound and its final mix within two times the bound of the reference's largest value; the draft
+    of each pass is the reference's (FP32 cache) wherever the reference's top two logits are more than 0.5 apart.
+
+    FP16 cache: bound 1e-2 against the reference. int8 cache: bound 3e-2 against the reference with the int8 cache's
+    rounding of its keys and values (MtpReference.cached). The int8 bound comes from measured int8 rounding, one V100,
+    BF16 MTP layers of 2026-12-03 and 2026-12-07: on the inputs of this test, the GPU int8 path was 0.5 % to 2.7 %
+    (streams) and 0.7 % to 3.2 % (final mix) from the rounded reference, and the rounding alone moved the reference's
+    final mix by 1.2 % to 9.1 %. On real streams of Qwen4-35B-A3B (a code prompt), the rounding alone moved streams and
+    final mix by 0.8 % to 2.6 %. In the engine (Qwen4-35B-A3B NVFP4, copy, code and math prompts, 4 drafts,
+    teacher-forced), the share of accepted drafts per draft position with the int8 cache was within 0.008 of the FP16
+    cache for both MTP layers."""
     cfg, ref, tokens, streams = mtp_case
-    kv_dtype = torch.float16 if kv == "fp16" else torch.int8
+    int8 = kv == "int8"
+    bound = 3e-2 if int8 else 1e-2
+    kv_dtype = torch.int8 if int8 else torch.float16
     ours = _passes(cfg, qwen4_path, "cuda", torch.float16, tokens, streams, kv_dtype=kv_dtype)
     want = _reference_passes(ref, tokens, streams)
+    near = _reference_passes(ref, tokens, streams, int8_kv=True) if int8 else want
     head = ref.w["lm_head.weight"].float()
-    for i, ((x, h), (rx, rh)) in enumerate(zip(ours, want)):
-        assert _rel(h, rh) < 1e-2, f"pass {i}: streams differ by {_rel(h, rh):.2e}"
-        assert _rel(x, rx) < 2e-2, f"pass {i}: final mix differs by {_rel(x, rx):.2e}"
+    for i, ((x, h), (rx, rh), (nx, nh)) in enumerate(zip(ours, want, near)):
+        assert _rel(h, nh) < bound, f"pass {i}: streams differ by {_rel(h, nh):.2e}"
+        assert _rel(x, nx) < 2 * bound, f"pass {i}: final mix differs by {_rel(x, nx):.2e}"
         top = F.linear(rx[-1:], head)[0].topk(2).values
         if float(top[0] - top[1]) > 0.5:
             assert ref.draft(x) == ref.draft(rx), f"pass {i}: other draft"

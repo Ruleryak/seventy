@@ -47,10 +47,11 @@ TAKEN_BOTH = {
     "logprob_token_ids", "repetition_detection", "repeat_last_n", "typical_p", "top_n_sigma", "xtc_probability",
     "xtc_threshold", "dynatemp_range", "dynatemp_exponent", "min_keep", "dry_multiplier", "dry_base",
     "dry_allowed_length", "dry_penalty_last_n", "dry_sequence_breakers", "mirostat", "mirostat_tau", "mirostat_eta",
-    "adaptive_target", "adaptive_decay", "samplers", "cache_salt", "cache_prompt",
+    "adaptive_target", "adaptive_decay", "samplers", "cache_salt", "cache_prompt", "service_tier", "priority",
 }
 """Fields that both endpoints apply. user, session_id: ids for the client's own records, which vLLM takes without
-effect on the reply. return_tokens: llama.cpp's field, which gives the ids as vLLM's return_token_ids."""
+effect on the reply. return_tokens: llama.cpp's field, which gives the ids as vLLM's return_token_ids. service_tier
+(OpenAI) and priority (vLLM): the order in which waiting requests start (SERVICE_TIERS)."""
 TAKEN_CHAT = {
     "messages", "top_logprobs", "tools", "tool_choice", "parallel_tool_calls",
     "response_format", "reasoning_effort", "chat_template_kwargs", "include_reasoning", "return_prompt_text",
@@ -80,7 +81,6 @@ REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
     "mm_processor_kwargs": (_off, "seventy prepares images and videos with the server's settings "
                                   "(--max-image-pixels)"),
     "chat_template": (_off, "seventy uses the model's own chat template (a template from a request is not run)"),
-    "priority": (_off, "seventy serves requests in the order they arrive (no priority scheduling)"),
     "prompt_embeds": (_off, "seventy takes prompts as text or token ids, not as embeddings"),
     "suffix": (_off, "seventy has no fill-in-the-middle completion"),
     "best_of": (_one_of(1), "seventy has no best_of (vLLM and llama.cpp refuse it too)"),
@@ -122,6 +122,28 @@ REFUSED_COMPLETIONS = {
     "continue_final_message": (_off, "continue_final_message applies to chat requests"),
     "reasoning_format": (_one_of("none", "auto"), "a completion reply is plain text (no reasoning field)"),
 }
+
+SERVICE_TIERS = {"auto": ("default", 0), "default": ("default", 0), "priority": ("priority", -1), "flex": ("flex", 1)}
+"""OpenAI's service_tier values -> (the tier in the reply, SamplingParams.tier). auto is the normal tier, which the
+reply gives as default, as the OpenAI API does."""
+
+
+def service_tier(body: dict) -> tuple[str | None, int]:
+    """The request's service_tier as (the value for the reply, or None when the request has no service_tier; the
+    scheduler tier). Raises ValueError for other values."""
+    value = body.get("service_tier")
+    if value is None:
+        return None, 0
+    if not isinstance(value, str) or value not in SERVICE_TIERS:
+        raise ValueError("service_tier must be auto, default, flex or priority")
+    return SERVICE_TIERS[value]
+
+
+def tier_reply(body: dict) -> dict:
+    """The service_tier entry of a reply and of each stream chunk: empty when the request has no service_tier."""
+    value = service_tier(body)[0]
+    return {} if value is None else {"service_tier": value}
+
 
 STREAM_TAKEN = {"include_usage", "continuous_usage_stats"}
 """The stream_options fields that the server applies (chat and completion replies)."""

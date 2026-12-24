@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import (ACTIVATION, CUBLAS_WORKSPACE, VISION_CHUNK, CacheLayout, Family, KVSpec, LayerCache, StateSpec,
-               allocation_bytes)
+               allocation_bytes, ordered_reduce_bytes)
 
 NAME = "nemochonk"
 ARCHITECTURE = "NemoChonkForCausalLM"
@@ -359,13 +359,15 @@ class NemoChonkFamily(Family):
     prefill_banks = False
     """The latent MoE reads its offloaded experts from host memory in prefill too (no PrefillStage banks)."""
     expert_pool = 16
-    """16 expert cache slots per layer and GPU (8 by default): top 10 of 512 experts. The official checkpoint on 3 GPUs,
-    decode at 1 / 4 / 8 streams with --expert-offload 0.25: 70.2 / 93.8 / 111.0 tok/s with 8 slots, 81.5 / 125.5 /
-    151.6 with 16; with 0.5: 46.8 / 57.7 / 66.6 and 55.4 / 67.4 / 76.5 (the same tokens and log probabilities). GGUF
-    builds on 1 GPU, decode at 1 / 4 / 8 streams with 8 and 16 slots: unsloth's UD-IQ2_XXS with 0.5 45.3 / 51.9 / 60.3
-    and 50.9 / 59.6 / 66.1 tok/s, Q4_K_M with 0.8 16.4 / 15.4 / 17.6 and 19.2 / 16.8 / 18.7; 16 slots also decode
-    faster after 32K and 128K prompts and fill a 128K prompt 7 % faster (the same greedy tokens). The slots come out of
-    the experts that stay on the GPU: the same GPU memory."""
+    """16 expert cache slots per layer and GPU (8 by default): top 10 of 512 experts. The official checkpoint, decode at
+    1 / 4 / 8 streams, 8 -> 16 slots: 3 GPUs with --expert-offload 0.25 70.2 / 93.8 / 111.0 -> 81.5 / 125.5 / 151.6
+    tok/s, with 0.5 46.8 / 57.7 / 66.6 -> 55.4 / 67.4 / 76.5 (the same tokens and log probabilities); 2 GPUs with 0.25
+    63.1 / 90.5 / 108.2 -> 71.4 / 110.6 / 134.2, prefill of 32K / 128K tokens 9.84 / 34.61 -> 8.92 / 29.26 s; 1 GPU
+    with 0.8 18.1 / 18.1 / 20.8 -> 20.9 / 19.9 / 22.0, prefill 38.28 / 144.22 -> 37.70 / 135.23 s (the same greedy
+    replies). GGUF builds on 1 GPU, 8 -> 16 slots: unsloth's UD-IQ2_XXS with 0.5 45.3 / 51.9 / 60.3 -> 50.9 / 59.6 /
+    66.1 tok/s, Q4_K_M with 0.8 16.4 / 15.4 / 17.6 -> 19.2 / 16.8 / 18.7; 16 slots also decode faster after 32K and
+    128K prompts and fill a 128K prompt 7 % faster (the same greedy tokens). The slots come out of the experts that stay
+    on the GPU: the same GPU memory."""
     cpu_experts = True
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     cpu_expert_pool = True
@@ -530,16 +532,17 @@ class NemoChonkFamily(Family):
     vision_precisions = ("fp16", "fp32")
 
     def vision_fp32_activation(self, cfg, pixels: int, tp: int = 1) -> int:
-        """Family.vision_fp32_activation: the FP32 copies of one encoder block's projections (4 bytes a value) and 8
-        bytes more per patch and hidden value (q, k, v and the attention output in FP32, not FP16), split over the
-        GPUs. Measured for a 1540 x 1540 image (12,100 patches): 0.372 GiB more on one GPU (the tower alone), 0.18,
-        0.12 and 0.08 GiB more in the engine's largest-image peak on 2, 3 and 4 GPUs; this count: 0.388, 0.194, 0.129
-        and 0.097 GiB. On one GPU for 1,656 and 8,800 patches: 0.218 and 0.322 GiB measured, 0.228 and 0.337 GiB
-        counted."""
+        """Family.vision_fp32_activation: both towers peak in a block's MLP on its first chunk; the FP32 tower holds
+        there the FP32 copies of the block's output and MLP projections (4 bytes a value), 2 bytes more per patch and
+        hidden value (the attention output in FP32, not FP16) and 16 more per row of the chunk and hidden value (the
+        chunk's MLP values in FP32), split over the GPUs. The tower code on the engine's allocator measured for a
+        1540 x 1540 image (12,100 patches) 0.3273, 0.1558, 0.0954 and 0.0701 GiB more on 1 to 4 GPUs (this count:
+        0.3274, 0.1637, 0.1091 and 0.0819), and on one GPU for 1,656 and 8,800 patches 0.2004 and 0.3147 GiB (0.2131
+        and 0.3148)."""
         v = cfg.vision
         d = v.hidden_size
         patches = pixels // v.patch_size ** 2
-        return (4 * (4 * d * d + 3 * d * v.intermediate_size) + 8 * patches * d) // tp
+        return (4 * (d * d + 3 * d * v.intermediate_size) + 2 * patches * d + min(patches, VISION_CHUNK) * d * 16) // tp
 
     def vision_tower(self, cfg, ckpt, device, par, precision: str = "fp16"):
         """The Pixtral tower (seventy.model.pixtral.PixtralTower) with the [IMG_BREAK] row of the token embeddings (a
@@ -578,17 +581,19 @@ class NemoChonkFamily(Family):
         return rows * unit * cols * unit, rows * cols + rows - 1
 
     def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
-        """Family.vision_peak_bytes: the tensors of the Pixtral tower (model.pixtral.PixtralTower) alive at its peak,
-        in the down projection of a block's MLP on its first chunk of VISION_CHUNK rows, on rank 0 (the most heads and
-        MLP columns). For each patch: the FP32 residual stream, the rotary cos and sin (FP32, head size) and the
-        attention output of the rank's heads (FP16). The q, k, v projection of the last chunk (FP16, the rank's
-        heads), which stays referenced until the block ends. For each row of the chunk: its attention output (FP16),
-        the gate and up values (FP16), their SwiGLU product (FP32), the FP32 down projection output and the larger of
-        the product's FP16 copy and the output scaled back (FP32), and three FP32 row scales. cuBLAS's workspace
-        (CUBLAS_WORKSPACE). On more than one GPU, the image's FP32 pixels, which rank 0 broadcasts. Each tensor takes
-        whole allocation blocks (allocation_bytes). The engine's allocations at the peak of a 1540 x 1540 image (12,100
-        patches) hold exactly these tensors, and the engine measured exactly this count on 1 to 4 GPUs: 519,655,424,
-        373,494,272, 325,644,800 and 294,572,544 bytes."""
+        """Family.vision_peak_bytes: the tensors of the Pixtral tower (model.pixtral.PixtralTower) alive at its peak on
+        rank 0 (the most heads and MLP columns), the larger of two points of a block's MLP on its first chunk of
+        VISION_CHUNK rows. For each patch: the FP32 residual stream, the rotary cos and sin (FP32, head size) and the
+        attention output of the rank's heads (FP16); cuBLAS's workspace (CUBLAS_WORKSPACE); on more than one GPU, the
+        image's FP32 pixels, which rank 0 broadcasts. In the down projection: for each row of the chunk its attention
+        output (FP16), the gate and up values (FP16), their SwiGLU product (FP32), the FP32 down projection output and
+        the larger of the product's FP16 copy and the output scaled back (FP32), and three FP32 row scales. On more
+        than one GPU, in the sum of the down projection's output over the GPUs: the chunk's attention output, gate and
+        up values and FP32 output and the temporaries of the ordered all-reduce (ordered_reduce_bytes). Each tensor
+        takes whole allocation blocks (allocation_bytes). The tower code on the engine's allocator (expandable
+        segments) measured exactly this count for the largest image (1540 x 1540 pixels, 12,100 patches) on 1 to 4
+        GPUs: 471,633,920, 349,483,520, 352,328,704 and 299,295,232 bytes (the old code's peaks with this method equal
+        those of engine starts)."""
         from ..split import balanced
 
         v = cfg.vision
@@ -596,14 +601,18 @@ class NemoChonkFamily(Family):
         pixels = self.largest_image(cfg, max_image_pixels)[0]
         patches = pixels // v.patch_size ** 2
         rows = min(patches, VISION_CHUNK)
-        last = patches - (patches - 1) // VISION_CHUNK * VISION_CHUNK
         h0, h1 = balanced(v.num_heads, tp, 0)
         i0, i1 = balanced(inter, tp, 0, 8 if inter % 8 == 0 else 1)
         width, columns = (h1 - h0) * head, i1 - i0
-        tensors = [patches * d * 4, patches * head * 4, patches * head * 4, patches * width * 2, last * 3 * width * 2,
-                   rows * width * 2, rows * columns * 4, rows * columns * 4, rows * d * 4, max(rows * columns * 2,
-                   rows * d * 4), rows * 4, rows * 4, rows * 4, CUBLAS_WORKSPACE] + ([pixels * 3 * 4] if tp > 1 else [])
-        return sum(allocation_bytes(n) for n in tensors)
+        base = [patches * d * 4, patches * head * 4, patches * head * 4, patches * width * 2, rows * width * 2,
+                CUBLAS_WORKSPACE] + ([pixels * 3 * 4] if tp > 1 else [])
+        down = [rows * columns * 4, rows * columns * 4, rows * d * 4, max(rows * columns * 2, rows * d * 4), rows * 4,
+                rows * 4, rows * 4]
+        peak = sum(allocation_bytes(n) for n in base + down)
+        if tp > 1:
+            summed = [rows * 2 * columns * 2, rows * d * 4] + ordered_reduce_bytes(rows * d, tp)
+            peak = max(peak, sum(allocation_bytes(n) for n in base + summed))
+        return peak
 
     def tokenizer_file(self, path: Path) -> Path:
         """tekken.json."""
@@ -622,22 +631,32 @@ class NemoChonkFamily(Family):
                 "preserve": False}
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
-        """48 bytes per hidden value of each prompt row (the GDP, sparse-attention and MoE buffers of a prompt step,
-        and the CUDA graphs beyond the shared quarter GiB): fitted to starts of the official checkpoint on 2, 3 and 4
-        GPUs with and without MTP (prompt step of 8192 rows: 1.35 GiB, of which the shared terms of
-        memory.activation_estimate are 0.41 GiB; CUDA graphs 0.37 to 0.41 GiB). On one GPU, ONE_GPU_GRAPHS more. A
-        GGUF build's dense layers (`-` in the layer pattern) run their up projection through Linear, then
-        clamped_relu2 in FP32: the FP16 product and two FP32 temporaries of the rank's dense_hidden columns
-        (10 bytes per value); the fit holds the MoE layer's pair buffers (the FP16 expert_hidden and FP32 latent
-        values of each of the experts_per_token pairs of a row), so the dense layer adds what it holds beyond them.
+        """42 bytes per hidden value of each prompt row (the GDP, sparse-attention and MoE buffers of a prompt step)
+        and cuBLAS's workspace (CUBLAS_WORKSPACE, which a start without the vision tower makes in its first prompt
+        step): the prompt steps of 8192 rows of the official checkpoint measured 1.349 GiB on 1 to 4 GPUs with and
+        without MTP, of which the shared terms of memory.activation_estimate are 0.41 GiB (this count: 1.42 GiB with
+        the workspace). The CUDA graphs are graph_bytes. A GGUF build's dense layers (`-` in the layer pattern) run
+        their up projection through Linear, then clamped_relu2 in FP32: the FP16 product and two FP32 temporaries of
+        the rank's dense_hidden columns (10 bytes per value); the fit holds the MoE layer's pair buffers (the FP16
+        expert_hidden and FP32 latent values of each of the experts_per_token pairs of a row), so the dense layer adds
+        what it holds beyond them.
         UD-IQ2_XXS on one GPU (--expert-offload 0.25, 8192 rows): the prompt step peaks in a dense layer at
         1.46 GiB (two FP32 temporaries of 384 MiB). The official checkpoint has no such temporaries: with the 16-bit
         masters (the default) and with --nano-fp8, the GEMM gives an FP32 product to latent_moe.scale_act_f16 (one
-        launch, one rounding to FP16); one GPU, --expert-offload 0.8, MTP: 1.35 GiB measured with each."""
+        launch, one rounding to FP16); one GPU, --expert-offload 0.8, MTP: 1.35 GiB measured with each. Without the
+        vision tower, UD-IQ2_XXS on one GPU measured 1,577,626,112 bytes (this count: 1,585,577,984)."""
         fc = cfg.text.family_config
         dense = rows * (-(-fc.dense_hidden // tp)) * 10 if gguf else 0
         pairs = rows * fc.experts_per_token * (2 * fc.expert_hidden + 4 * fc.latent_dim)
-        return rows * cfg.text.hidden_size * 48 + max(0, dense - pairs) + (ONE_GPU_GRAPHS if tp == 1 else 0)
+        return rows * cfg.text.hidden_size * 42 + max(0, dense - pairs) + CUBLAS_WORKSPACE
+
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
+        """Family.graph_bytes: the most that the CUDA graphs of starts took with 8 streams (graphs_measured, less the
+        sparse-attention selection workspace that their warm-up makes: workspace_bytes, which the plan counts in the
+        overhead and the engine's reserve leaves out since it stays allocated): GRAPHS_MTP with the MTP layer
+        (drafter "MTP"), else GRAPHS_PLAIN, by one GPU and more."""
+        table = GRAPHS_MTP if drafter == "MTP" or captures else GRAPHS_PLAIN
+        return table[0 if tp == 1 else 1]
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth: each MoE layer's router [experts, hidden] on every GPU twice in FP16 (the router of
@@ -658,12 +677,43 @@ class NemoChonkFamily(Family):
         down = sum(1 for b in n.blocks if b.ffn == "E") * n.latent_dim * t.hidden_size * 2
         whole = down + (self.whole_bytes(cfg, path) if path is not None else 0)
         out = (layers * (2 * router - router // tp) + whole - whole // tp + self.uneven_bytes(cfg, path, tp)
-               + self.gguf_split_bytes(cfg, path, tp))
+               + self.gguf_split_bytes(cfg, path, tp) + (self.small_fp32_bytes(path, mtp) if path is not None else 0))
         if mtp:
             v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
             values = (v1 - v0) * t.hidden_size
             out += values // 2 + values // 8 + 8 * (v1 - v0)
         return out
+
+    def small_fp32_bytes(self, path, mtp: bool = False) -> int:
+        """Bytes that the loader keeps beyond the plan's count of the files for small tensors: the one-dimensional
+        tensors (norms, biases, gates, the residual connections' logits) and the Gated DeltaProduct convolutions in
+        FP32, 2 bytes a value more than the files count them (BF16 in Mistral's files, F32 at 2 bytes a value in a GGUF
+        folder: memory.gguf_gpu_bytes), and in a GGUF folder the rows of each indexer's weights_proj (F32), which the
+        loader keeps as an FP16 dense weight of rows padded to 32 (kernels.DenseWeight). Not the vision tower's, not
+        the MTP layer's without mtp. A load census of unsloth's UD-IQ2_XXS on one GPU: 4.1 MiB of convolutions, 0.8 MiB
+        of norms and 1.3 MiB of padded rows (this count: 6.2 MiB)."""
+        from ..config import is_gguf_folder
+        from ..memory import _header_meta
+
+        def small(name: str, dims) -> bool:
+            return "conv1d" in name or sum(1 for d in dims if d > 1) <= 1
+
+        if is_gguf_folder(path):
+            from ..gguf import header, model_files
+
+            main, extra = model_files(path)
+            out = 0
+            for f in main + (extra if mtp else []):
+                for name, dims, kind, _ in header(f).tensors:
+                    if kind == "F32" and small(name, dims):
+                        out += 2 * math.prod(dims)
+                    elif kind == "F32" and name.endswith("indexer.proj.weight"):
+                        cols, rows = dims[0], math.prod(dims[1:])
+                        out += (-(-rows // 32) * 32 - rows) * cols * 2
+            return out
+        skip = self.vision_prefixes + (() if mtp else self.mtp_prefixes)
+        return sum(2 * math.prod(shape) for name, (dtype, shape, _) in _header_meta(path).items()
+                   if dtype in ("BF16", "F16") and not name.startswith(skip) and small(name, shape))
 
     def whole_bytes(self, cfg, path) -> int:
         """Bytes (as memory.counted_bytes counts them) of the tensors that every GPU keeps whole besides the routers
@@ -807,10 +857,14 @@ def pixtral_largest(unit: int, max_image_size: int, max_pixels: int | None) -> t
     return cols, min(side, -(-limit // cols))
 
 
-ONE_GPU_GRAPHS = 100 << 20
-"""The CUDA graphs of Mistral 5 Nano on one GPU beyond those on 2 to 4: starts on one GPU measured 0.463 GiB (official
-checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB: up to
-0.1 GiB more. With 64 MiB the estimate of the UD-IQ2_XXS start was 9 MiB below its measured reserve."""
+GRAPHS_PLAIN = (72 << 20, 96 << 20)
+"""The CUDA graphs of Mistral 5 Nano without a drafter on one GPU and on more (8 streams): UD-IQ2_XXS on one GPU
+measured 69.5 MiB (8 streams; 49.5 with 4, 38.0 with 4 at a context of 159,744 tokens), on 2 and 4 GPUs 91.5 and
+71.5 MiB (graphs_measured less workspace_bytes)."""
+GRAPHS_MTP = (184 << 20, 120 << 20)
+"""The CUDA graphs of Mistral 5 Nano with its MTP layer (8 streams) on one GPU and on more: the official checkpoint
+and UD-IQ2_XXS on one GPU measured 169.5 to 175.5 MiB, on 2 to 4 GPUs 91.5 to 113.5 MiB (graphs_measured less
+workspace_bytes)."""
 SELECT_ROWS = 64
 """model.nemochonk.SELECT_ROWS (the family module does not import PyTorch)."""
 SELECT_TOP = 2048
