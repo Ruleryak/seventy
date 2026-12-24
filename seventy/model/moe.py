@@ -1561,59 +1561,75 @@ class MoE:
         self.disk_layer = tier.add_layer(self, hi, descs, shapes, initial, sources)
 
     def _disk_nvfp4(self, resident: list[int], pool: int, prefer: list[int], cpu: bool = False) -> None:
-        """Expert offload of NVFP4 checkpoint experts with the expert disk tier (--expert-disk): the stacks repack
-        as ExpertStack.to_gemm does, without host copies of the offloaded experts; the tier reads each offloaded
-        expert's codes and E4M3 scales from the safetensors files (the gate rows, then the up rows, of their own
-        tensors: seventy_expert_disk_sources) into the GEMM tiles of the host banks (transforms NVFP4_CODES and
-        NVFP4_SCALES), the most used first in its host cache. ValueError for scales that the files do not hold as
-        E4M3 bytes (CSF-coded). cpu (--expert-compute cpu): the CPU store of _nvfp4_to_cpu computes from the staging
-        bank (attached in _disk_finish, with the row factors of the GPU's alpha)."""
+        """Expert offload of NVFP4 checkpoint experts with the expert disk tier (--expert-disk; _disk_gemm): the tier
+        reads each offloaded expert's codes and E4M3 scales from the safetensors files (the gate rows, then the up
+        rows, of their own tensors) into the GEMM tiles of the host banks. ValueError for scales that the files do
+        not hold as E4M3 bytes (CSF-coded). cpu (--expert-compute cpu): the CPU store of _nvfp4_to_cpu computes from
+        the staging bank."""
+        ckpt, ep = self.nvfp4_src
+
+        def name(proj: str, part: str):
+            def at(e: int) -> str:
+                module = f"{ep}.{self.e0 + e}.{proj}_proj"
+                if part == "scales":
+                    if f"{module}.weight_scale" not in ckpt:
+                        raise ValueError(f"{module}: --expert-disk reads the E4M3 block scales of NVFP4 experts as "
+                                         "stored; this checkpoint keeps them CSF-coded")
+                    return f"{module}.weight_scale"
+                return f"{module}.weight" if ckpt.kind(module) == "modelopt-nvfp4" else f"{module}.weight_packed"
+            return at
+
+        sources = [[name("gate", "codes"), name("up", "codes")], [name("gate", "scales"), name("up", "scales")],
+                   [name("down", "codes")], [name("down", "scales")]]
+        self._disk_gemm(resident, pool, prefer, ckpt, sources, ["codes", "scales", "codes", "scales"],
+                        self._nvfp4_cpu_layer if cpu else None)
+        self.nvfp4_src = None
+
+    def _disk_gemm(self, resident: list[int], pool: int, prefer: list[int], ckpt, sources: list, parts: list[str],
+                   cpu_layer=None, group: int = 16) -> None:
+        """Expert offload of repacked NVFP4 stacks (ExpertStack.to_gemm) with the expert disk tier: the stacks repack
+        without host copies of the offloaded experts, and the tier reads each offloaded expert from the safetensors
+        files into the GEMM tiles of the host banks (seventy_expert_disk_sources; transforms NVFP4_CODES,
+        NVFP4_SCALES or MXFP4_SCALES, expert_disk.nvfp4_desc), the most used first in its host cache. sources: per
+        host array (gate_up codes and scales, down codes and scales) the tensor name of each source for a local
+        expert (functions e -> name), in row order; parts: the nvfp4_desc part of each array (an "mxfp4_scales"
+        array reads its scale rows, then the code rows of its stack). cpu_layer (--expert-compute cpu): makes the CPU
+        store (slots) that _disk_finish attaches to the staging bank. group: ExpertStack.to_gemm scale_group."""
         from . import expert_disk
 
-        ckpt, ep = self.nvfp4_src
         tier = disk_tier(self.device, self.par.rank)
         local = self.e1 - self.e0
         keep = set(resident)
         cached = [e for e in prefer if e not in keep]
         first = cached[: tier.slots(local - len(keep), self.top_k)]
-        kept = [stack.to_gemm(resident, pool, disk=first) for stack in (self.gate_up, self.down)]
+        kept = [stack.to_gemm(resident, pool, scale_group=group, disk=first) for stack in (self.gate_up, self.down)]
         names = ["gate_up_codes", "gate_up_scales", "down_codes", "down_scales"]
-        arrays = ((self.gate_up, ("gate", "up"), "codes"), (self.gate_up, ("gate", "up"), "scales"),
-                  (self.down, ("down",), "codes"), (self.down, ("down",), "scales"))
-        descs, sources = [], {}
-        for a, (stack, projs, part) in enumerate(arrays):
-            parts = []
-            for proj in projs:
-                at, rows = [], 0
+        stacks = (self.gate_up, self.gate_up, self.down, self.down)
+        descs, spans = [], {}
+        for a, (stack, part) in enumerate(zip(stacks, parts)):
+            spans[a] = []
+            for of in sources[a]:
+                at, rows, width = [], 0, 0
                 for e in range(local):
-                    module = f"{ep}.{self.e0 + e}.{proj}_proj"
-                    modelopt = ckpt.kind(module) == "modelopt-nvfp4"
-                    name = (f"{module}.weight" if modelopt else f"{module}.weight_packed") if part == "codes" \
-                        else f"{module}.weight_scale"
-                    if name not in ckpt:
-                        raise ValueError(f"{module}: --expert-disk reads the E4M3 block scales of NVFP4 experts as "
-                                         "stored; this checkpoint keeps them CSF-coded")
-                    path, offset, _ = ckpt.tensor_span(name)
+                    path, offset, nbytes = ckpt.tensor_span(of(e))
                     at.append((tier.file(path), offset))
-                    rows = ckpt.shape(name)[0]
-                parts.append((rows, at))
-            sources[a] = parts
-            bank = stack.gemm.wpk if part == "codes" else stack.gemm.wsc
-            desc = expert_disk.nvfp4_desc(part, sum(r for r, _ in parts), stack.gemm.k, stack.scale_group,
-                                          parts[0][1][0][0])
+                    rows = ckpt.shape(of(e))[0]
+                    width = nbytes // rows
+                spans[a].append((rows, width, at))
+            rows = spans[a][0][0] if part == "mxfp4_scales" else sum(r for r, _, _ in spans[a])
+            bank = stack.gemm.wpk if a % 2 == 0 else stack.gemm.wsc
+            desc = expert_disk.nvfp4_desc(part, rows, stack.gemm.k, stack.scale_group, spans[a][0][2][0][0])
             if desc[1] != bank[0].numel():
                 raise ValueError(f"the disk tier's layout of {self.prefix} {names[a]} has {desc[1]} bytes per expert, "
                                  f"the GPU bank {bank[0].numel()}")
             descs.append(desc)
-        shapes = [tuple(stack.gemm.wpk.shape[1:]) if part == "codes" else tuple(stack.gemm.wsc.shape[1:])
-                  for stack, _, part in arrays]
+        shapes = [tuple((s.gemm.wpk if a % 2 == 0 else s.gemm.wsc).shape[1:]) for a, s in enumerate(stacks)]
         initial = [(e, [kept[0][e][0], kept[0][e][1], kept[1][e][0], kept[1][e][1]]) for e in first]
         ptrs = dict(zip(names, (*self.gate_up.gemm_ptrs, *self.down.gemm_ptrs)))
-        MoE._disk_add(self, names, self.gate_up.host_index, descs, shapes, initial, ptrs, cached, pool, sources)
-        self.nvfp4_src = None
-        if cpu:
+        MoE._disk_add(self, names, self.gate_up.host_index, descs, shapes, initial, ptrs, cached, pool, spans)
+        if cpu_layer is not None:
             hosted = sorted(self.gate_up.host_index, key=self.gate_up.host_index.get)
-            self.cpu = self._nvfp4_cpu_layer(len(hosted))
+            self.cpu = cpu_layer(len(hosted))
             self.disk_cpu_regions = dict(zip(names, (0, 3, 1, 4)))
             MoE._set_cpu_mask(self, hosted, [e for e in prefer if e in set(hosted)])
 

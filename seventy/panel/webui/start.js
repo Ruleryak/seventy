@@ -214,7 +214,7 @@ function cpuExpertsBlock(s, d) {
 function diskBlock(s, d) {
   if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 have this option.";
   if (d.expert_disk_types && d.expert_disk_types.length) return `The ${listJoin(d.expert_disk_types)} experts of this build load converted, and this option reads the experts from the model files as stored.`;
-  if (!d.expert_disk) return d.expert_disk_nvfp4 ? "Only GGUF builds and NVFP4 checkpoints of this model have this option." : "Only the GGUF builds of this model have this option.";
+  if (!d.expert_disk) return d.expert_disk_nvfp4 ? `Only GGUF builds and ${d.expert_disk_nvfp4} checkpoints of this model have this option.` : "Only the GGUF builds of this model have this option.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
   return null;
 }

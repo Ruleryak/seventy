@@ -383,6 +383,9 @@ class Family:
     disk_nvfp4: bool = False
     """True when the family's NVFP4 checkpoints (ModelOpt or compressed-tensors, E4M3 block scales as stored) can keep
     offloaded experts in the safetensors files (--expert-disk: moe.MoE._disk_nvfp4)."""
+    disk_mxfp4: bool = False
+    """True when the family's MXFP4 checkpoints (experts per tensor with UE8M0 scales, read in NVFP4 form) can keep
+    offloaded experts in the safetensors files (--expert-disk: latent_moe.LatentMoE._disk_mxfp4)."""
     disk_refused_types: tuple[str, ...] = ("F32", "F16", "BF16")
     """The GGUF types of routed experts that the family's loader converts (to 16-bit stacks or GEMM tiles): the expert
     disk tier reads experts as stored, so --expert-disk refuses a build with them (memory.disk_problem)."""

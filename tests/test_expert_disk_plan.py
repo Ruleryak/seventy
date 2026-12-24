@@ -284,3 +284,26 @@ def test_the_disk_tier_takes_nvfp4_checkpoints_of_qwen_models(tmp_path):
     cpm = models.parse_config(models.catalog_facts()["configs"]["openbmb/MiniCPM5-15B-A2.5B"])
     cpm = dataclasses.replace(cpm, quant=dataclasses.replace(cpm.quant, method="modelopt"))
     assert memory.disk_problem(cpm, nvfp4, 0.5, 0.5).endswith("model files of GGUF builds: give one of them")
+
+
+def test_the_disk_tier_takes_mistral_mxfp4_checkpoints_of_nano(tmp_path):
+    """Mistral's MXFP4 checkpoint of Mistral 5 Nano can keep its offloaded experts in the safetensors files; a Qwen
+    model with MXFP4 experts in safetensors cannot (GGUF builds and NVFP4 checkpoints only)."""
+    import dataclasses
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+    from seventy.panel import models
+
+    configs = models.catalog_facts()["configs"]
+    nano = models.parse_config(configs["mistralai/NemoChonk-Nano-95B-A7B-Preview"])
+    nano = dataclasses.replace(nano, quant=dataclasses.replace(nano.quant, method="mxfp4"))
+    folder = tmp_path / "nano"
+    folder.mkdir()
+    save_file({"layers.1.experts.0.w1.weight": torch.zeros(2, 2, dtype=torch.uint8)}, str(folder / "model.safetensors"))
+    assert memory.disk_problem(nano, folder, 0.5, 0.5) is None
+    assert memory.disk_problem(nano, folder, 0.5, 0.5, "cpu") is None
+    qwen = models.parse_config(configs["RadixArk/Qwen4-35B-A3B-NVFP4"])
+    qwen = dataclasses.replace(qwen, quant=dataclasses.replace(qwen.quant, method="mxfp4"))
+    assert "GGUF builds and NVFP4 checkpoints" in memory.disk_problem(qwen, folder, 0.5, 0.5)

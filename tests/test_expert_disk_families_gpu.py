@@ -266,3 +266,64 @@ def test_an_inkling_cpu_disk_layer_gives_the_bits_of_the_cpu_store(kinds, disk, 
     tier.check()
     torch.cuda.synchronize()
     assert tier.jobs() == 0 and tier.stats()["misses"] > 0
+
+
+def _mxfp4_file_checkpoint(seed: int, folder):
+    """The random Nano layer of tests/test_latent_moe_layer.py (Mistral's MXFP4 experts per tensor: .weight codes and
+    .weight_scale UE8M0 bytes) with its tensors in a safetensors file: tensor_span gives their place there."""
+    import json
+
+    from safetensors.torch import save_file
+    from test_latent_moe_layer import SPEC as MX_SPEC
+    from test_latent_moe_layer import DictCheckpoint, random_layer
+
+    class FileCheckpoint(DictCheckpoint):
+        def __init__(self, tensors, path):
+            super().__init__(tensors)
+            save_file({k: v.contiguous() for k, v in tensors.items()}, str(path))
+            with open(path, "rb") as f:
+                size = int.from_bytes(f.read(8), "little")
+                self.header = (str(path), 8 + size, json.loads(f.read(size)))
+
+        def shape(self, name):
+            return tuple(self.t[name].shape)
+
+        def tensor_span(self, name):
+            a, z = self.header[2][name]["data_offsets"]
+            return self.header[0], self.header[1] + a, z - a
+
+    return MX_SPEC, FileCheckpoint(random_layer(MX_SPEC, seed), folder / "layer.safetensors")
+
+
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+@pytest.mark.parametrize("compute", ["gpu", "cpu"])
+def test_a_nano_mxfp4_disk_layer_gives_the_host_layer_bits(disk, compute, tmp_path, monkeypatch):
+    """Mistral's MXFP4 experts of Nano with the disk tier (LatentMoE._disk_mxfp4): the tier reads each offloaded
+    expert's codes and UE8M0 scales from the safetensors file into the NVFP4 GEMM tiles of the staging bank (poisoned
+    before each step); decode and prompt steps, on the GPU or the CPU store, give the host layer's bits."""
+    from test_latent_moe_layer import _inputs as mx_inputs
+
+    if compute == "cpu" and not cpu_experts.cpu_supported():
+        pytest.skip("needs a CPU with the CPU expert kernels")
+    spec, ckpt = _mxfp4_file_checkpoint(4, tmp_path)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", compute)
+    monkeypatch.setattr(moe, "EXPERT_POOL", 4)
+    monkeypatch.setattr(moe, "DISK_TIERS", {})
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    host = lm.LatentMoE(spec, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    layer = lm.LatentMoE(spec, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    assert layer.disk_layer is not None and layer.gate_up.gemm is not None and layer.gate_up.host is None
+    assert (layer.cpu is not None) == (host.cpu is not None) == (compute == "cpu")
+    moe.finish_disk_tiers([layer])
+    tier = layer.disk_tier
+    for step, n in enumerate(STEPS):
+        r, f = mx_inputs(n, 600 + step)
+        r, f = r.cuda(), f.cuda()
+        want = host(r, f)
+        _poison(tier)
+        got = layer(r, f)
+        assert torch.isfinite(want).all() and torch.equal(got, want), (step, n)
+    tier.check()
+    torch.cuda.synchronize()
+    assert tier.jobs() == 0 and tier.stats()["misses"] > 0

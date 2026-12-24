@@ -318,7 +318,8 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["expert_disk"] = info.details["offload"] and disk_problem(cfg, p, 0.5, 0.5) is None
         info.details["expert_disk_types"] = disk_refused_types(cfg, p) if gguf and family.expert_disk else []
         info.details["expert_disk_family"] = family.expert_disk and cfg.text.is_moe
-        info.details["expert_disk_nvfp4"] = family.disk_nvfp4
+        info.details["expert_disk_nvfp4"] = ("NVFP4" if family.disk_nvfp4 else "MXFP4" if family.disk_mxfp4
+                                             else None)
         info.details["cpu_expert_layers"] = cpu_layers(p, cfg) if info.details["cpu_experts"] else None
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
         info.details["mtp_experts_q2"] = gguf and cfg.text.is_moe and family.name in MTP_Q2_FAMILIES

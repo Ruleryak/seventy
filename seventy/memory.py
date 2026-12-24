@@ -1283,8 +1283,11 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
         return (f"is not available for {family.title} models (the GGUF builds of the mixture-of-experts models of "
                 f"{', '.join(expert_disk_families())} have it)")
     if not is_gguf_folder(path):
-        if not (family.disk_nvfp4 and cfg.quant.method in ("nvfp4", "modelopt") and nvfp4_experts(path)):
-            what = "GGUF builds and NVFP4 checkpoints" if family.disk_nvfp4 else "GGUF builds"
+        nvfp4 = family.disk_nvfp4 and cfg.quant.method in ("nvfp4", "modelopt") and nvfp4_experts(path)
+        mx = family.disk_mxfp4 and cfg.quant.method == "mxfp4"
+        if not (nvfp4 or mx):
+            what = ("GGUF builds and NVFP4 checkpoints" if family.disk_nvfp4 else
+                    "GGUF builds and MXFP4 checkpoints" if family.disk_mxfp4 else "GGUF builds")
             return f"reads the experts from the model files of {what}: give one of them"
         if nvfp4_csf_scales(path):
             return "reads the E4M3 block scales of NVFP4 experts as stored; this checkpoint keeps them CSF-coded"

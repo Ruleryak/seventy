@@ -368,6 +368,7 @@ class NemoChonkFamily(Family):
     cpu_expert_pool = True
     """With --expert-compute cpu the GPU share of the latent MoE's GGUF experts is a GPU expert pool."""
     expert_disk = True
+    disk_mxfp4 = True
     disk_refused_types = ("F32", "BF16", "MXFP4")
     """F16 experts stay F16 in the latent MoE (the disk tier reads them as stored); F32 and BF16 experts load as FP16
     values, MXFP4 experts as MXFP4 GEMM tiles."""
