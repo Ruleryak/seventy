@@ -80,6 +80,10 @@ Whole calls on one V100 (hidden 2048 and 2560, all variants interleaved): the fa
 of it at both hidden sizes (16-row blocks up to 112 rows, 32-row blocks above; 24-row blocks were slower at 161 to
 168 rows). Against the FP16 copies the whole call is faster at every measured row count but 161 to 176 rows at
 hidden 2048 (+0.1 to +2.3 %: one row block more than at 160 rows in both products)."""
+HC_Q8_DOWN_PLANS_K = {10240: ((112, (2, 0, 0, 2)), (768, (2, 0, 0, 4)))}
+"""HC_Q8_DOWN_PLANS for the first product's width k (hc x hidden) where the measured plans differ: at hidden 2560
+(k 10240) the 32-row blocks beat the dequantized weights up to 768 rows (321 to 768 rows: 2 to 8 % faster whole
+calls), at hidden 2048 the dequantized weights win from 321 rows."""
 HC_Q8_UP_ROWS = 32
 """Most rows of the second product of a Q8_0 hyper-connection on hc_up_q8_mma; more rows take hc_up_q8_rows (4
 streams, rank 256 or 320; else cuBLAS on dequantized values and seventy_hc_combine)."""
@@ -144,10 +148,10 @@ class HyperConnection:
         (seventy_hc_down_split_q8, seventy_hc_up_combine_q8). More rows: seventy_hc_norm, then the first product with
         the act step on tensor cores: seventy_hc_down_q8_mma (in launches of up to kernels.HC_MMA_ROWS rows of nearly
         equal size: each row's sums do not depend on the others) up to HC_Q8_ROWS rows, the GEMM-shaped
-        seventy_hc_down_q8_rows (HC_Q8_DOWN_PLANS) above, and above the last plan cuBLAS with the FP16 values of the
-        weight (kernels.hc_q8_dequant, the rows padded with zero rows to a multiple of 32) and seventy_hc_act; the
-        second product with the combine step on tensor cores: seventy_hc_up_q8_mma up to HC_Q8_UP_ROWS rows,
-        seventy_hc_up_q8_rows above."""
+        seventy_hc_down_q8_rows (HC_Q8_DOWN_PLANS, HC_Q8_DOWN_PLANS_K) above, and above the last plan cuBLAS with the
+        FP16 values of the weight (kernels.hc_q8_dequant, the rows padded with zero rows to a multiple of 32) and
+        seventy_hc_act; the second product with the combine step on tensor cores: seventy_hc_up_q8_mma up to
+        HC_Q8_UP_ROWS rows, seventy_hc_up_q8_rows above."""
         from ..ops import kernels
 
         first, up = self.q8
@@ -156,7 +160,7 @@ class HyperConnection:
             s, inject, rs = kernels.hc_down_q8(h, self.norm, first, self.used, self.rank, self.hc, self.eps, self.work)
             return kernels.hc_up_combine_q8(s, up, h, self.norm, rs, self.hc), inject
         n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
-        plan = next((p for most, p in HC_Q8_DOWN_PLANS if rows <= most), None)
+        plan = next((p for most, p in HC_Q8_DOWN_PLANS_K.get(self.k, HC_Q8_DOWN_PLANS) if rows <= most), None)
         if rows <= HC_Q8_ROWS or plan is not None:
             s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
             inject = (torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank

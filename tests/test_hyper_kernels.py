@@ -116,14 +116,14 @@ class _Q8Checkpoint:
 @pytest.mark.parametrize("hidden,rank", [(HIDDEN, RANK), (2048, 256)])
 def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
     """model.qwen4_exp.HyperConnection on GGUF Q8_0 weights (HC_Q8: Q8_0P rows, no FP16 copy) at 1 to 8 rows (fused
-    kernels, FP32 activations), 9 to HC_Q8_ROWS rows (hc_norm, then the tensor-core kernels; 33 rows: one row block)
-    and more rows (hc_down_q8_rows on the plans of HC_Q8_DOWN_PLANS, 65 to 200 rows, then cuBLAS on the dequantized
-    weights, 700 rows; hc_up_q8_rows): against FP64 from the exact weights d q, the block input x and the injection
-    weights; and against the same streams through the FP16 copy of the weights (the path without HC_Q8): the
-    injection weights of the Q8_0 path are closer to FP64 at every row count of its own first-product kernels, and
-    those of the dequantized weights equal the FP16 copy's up to the order of cuBLAS's sums. The tensor-core rows do
-    not depend on the other rows of the launch (bits of rows 5 to 30 alone = the same rows in a launch of 64). The
-    dequantized weights are the FP16 copy bit for bit."""
+    kernels, FP32 activations), 9 to HC_Q8_ROWS rows (hc_norm, then the tensor-core kernels) and more rows
+    (hc_down_q8_rows on the plans of HC_Q8_DOWN_PLANS / HC_Q8_DOWN_PLANS_K for the width, then cuBLAS on the
+    dequantized weights: 700 rows at hidden 2048; hc_up_q8_rows): against FP64 from the exact weights d q, the block
+    input x and the injection weights; and against the same streams through the FP16 copy of the weights (the path
+    without HC_Q8): the injection weights of the Q8_0 path are closer to FP64 at every row count of its own
+    first-product kernels, and those of the dequantized weights equal the FP16 copy's up to the order of cuBLAS's
+    sums. The tensor-core rows do not depend on the other rows of the launch (bits of rows 5 to 30 alone = the same
+    rows in a launch of 64). The dequantized weights are the FP16 copy bit for bit."""
     from seventy.model import qwen4_exp
     from seventy.ops import kernels
 
@@ -164,7 +164,7 @@ def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
             _, w16r = kernels.hc_act(torch.mm(nn, f16.T, out_dtype=torch.float32), rank, HC, True)
         err_q8 = float((w.double().cpu() - want_w).abs().max())
         err_16 = float((w16r.double().cpu() - want_w).abs().max())
-        if rows <= qwen4_exp.HC_Q8_DOWN_PLANS[-1][0]:
+        if rows <= qwen4_exp.HC_Q8_DOWN_PLANS_K.get(hc.k, qwen4_exp.HC_Q8_DOWN_PLANS)[-1][0]:
             assert err_q8 < err_16, (rows, err_q8, err_16)
         else:
             torch.testing.assert_close(w, w16r, rtol=1e-4, atol=1e-6)
