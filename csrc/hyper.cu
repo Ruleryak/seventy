@@ -1652,9 +1652,23 @@ static int hc_rows_nt(int rows, int nt) {
 
 /* The launch of seventy_hc_down_q8_rows: kind 1 = hc_down_q8_rows_kernel (warps per block, 0: 3; n-tiles per row
    block, 0: hc_rows_nt), kind 2 = hc_down_q8_rows2_kernel (all tiles in one block of (tiles + 1) / 2 warps, 5 or 6;
-   n-tiles 2 or 4, 0: 4), kind 0 = 2 where it applies, else 1; slices of the k steps (0: kind 1, enough blocks for 4
-   per SM on 80 SMs; kind 2, at most the blocks that fit at once, 1 per SM at 4 n-tiles and 2 at 2 n-tiles; at most
-   one slice per 2 steps). */
+   n-tiles 2, 3 or 4, 0: 4), kind 0 = 2 where it applies, else 1; slices of the k steps (0: kind 1, enough blocks for
+   4 per SM on 80 SMs; kind 2, at most the blocks that fit at once, hc_rows2_resident; at most one slice per 2
+   steps). */
+/* Blocks of hc_down_q8_rows2_kernel<nt, warps> that one SM holds at once (CUDA occupancy). */
+static int hc_rows2_resident(int nt, int warps) {
+  using namespace seventy;
+  int n = 1;
+  auto occ = [&](auto f) { cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, f, warps * 32, 0); };
+  if (warps == 5)
+    nt == 2 ? occ(hc_down_q8_rows2_kernel<2, 5>) : nt == 3 ? occ(hc_down_q8_rows2_kernel<3, 5>)
+                                                       : occ(hc_down_q8_rows2_kernel<4, 5>);
+  else
+    nt == 2 ? occ(hc_down_q8_rows2_kernel<2, 6>) : nt == 3 ? occ(hc_down_q8_rows2_kernel<3, 6>)
+                                                       : occ(hc_down_q8_rows2_kernel<4, 6>);
+  return std::max(1, n);
+}
+
 struct HcDownRows {
   int kind, warps, nt, blocks, groups, slices;
 };
@@ -1665,7 +1679,7 @@ static HcDownRows hc_down_rows_plan(int rows, int k, int c_used, int kind, int w
   p.kind = kind != 1 && (pairs == 5 || pairs == 6) ? 2 : 1;
   if (p.kind == 2) {
     p.warps = pairs;
-    p.nt = nt == 2 ? 2 : 4;
+    p.nt = nt == 2 || nt == 3 ? nt : 4;
     p.groups = 1;
   } else {
     p.warps = warps >= 1 && warps <= 12 ? warps : 3;
@@ -1678,7 +1692,7 @@ static HcDownRows hc_down_rows_plan(int rows, int k, int c_used, int kind, int w
     int dev = 0, sms = 80;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    slices = std::max(1, std::min(steps / 2, (p.nt == 2 ? 2 : 1) * sms / p.blocks));
+    slices = std::max(1, std::min(steps / 2, hc_rows2_resident(p.nt, p.warps) * sms / p.blocks));
   }
   if (slices < 1) slices = std::max(1, std::min(steps / 2, (320 + p.groups * p.blocks - 1) / (p.groups * p.blocks)));
   p.slices = std::min(slices, steps);
@@ -1722,7 +1736,7 @@ SEVENTY_API int seventy_hc_down_q8_rows(void *s, float *inject, const void *n, c
     if (p.kind == 2) {
       auto launch = [&](auto w) {
         constexpr int W = decltype(w)::value;
-        if constexpr (NT == 2 || NT == 4)
+        if constexpr (NT >= 2 && NT <= 4)
           hc_down_q8_rows2_kernel<NT, W><<<dim3(p.blocks, p.slices), W * 32, 0, stream>>>(
               part, static_cast<half *>(s), inject, static_cast<const half *>(n), rows,
               static_cast<const uint8_t *>(first), row_bytes, k, c_used, rank, hc, p.slices);

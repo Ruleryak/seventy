@@ -70,15 +70,16 @@ HC_SPLIT = os.environ.get("SEVENTY_HC_SPLIT", "1") == "1"
 HC_Q8_FUSED_ROWS = 8
 """Most rows of a Q8_0 hyper-connection on the fused kernels with FP32 activations (seventy_hc_down_split_q8,
 seventy_hc_up_combine_q8; at most 8)."""
-HC_Q8_ROWS = 64
+HC_Q8_ROWS = 32
 """Most rows of the first product of a Q8_0 hyper-connection on hc_down_q8_mma (launches of kernels.HC_MMA_ROWS rows);
 more rows take HC_Q8_DOWN_PLANS."""
-HC_Q8_DOWN_PLANS = ((96, (1, 4, 32, 0)), (160, (2, 0, 16, 4)), (256, (1, 3, 0, 4)))
+HC_Q8_DOWN_PLANS = ((112, (2, 0, 0, 2)), (160, (2, 0, 0, 4)), (168, (2, 0, 0, 3)), (320, (2, 0, 0, 4)))
 """The first product of a Q8_0 hyper-connection above HC_Q8_ROWS rows: (most rows, (kind, warps, slices, n-tiles)
 of kernels.hc_down_q8_rows); above the last, cuBLAS on FP16 values that the call dequantizes (kernels.hc_q8_dequant).
-The fastest plans at 65 to 256 rows on one V100 (hidden 2048 and 2560), and the dequantized weights above, where the
-GEMM-shaped kernels lose to cuBLAS."""
-HC_Q8_UP_ROWS = 64
+Whole calls on one V100 (hidden 2048 and 2560, all variants interleaved): the fastest plan per range or within 4 %
+of it at both hidden sizes; 16-row blocks up to 112 rows, 32-row blocks above, 24-row blocks at 161 to 168 rows
+(fewer padded rows)."""
+HC_Q8_UP_ROWS = 32
 """Most rows of the second product of a Q8_0 hyper-connection on hc_up_q8_mma; more rows take hc_up_q8_rows (4
 streams, rank 256 or 320; else cuBLAS on dequantized values and seventy_hc_combine)."""
 HC_Q8_UP_LANES = 0
