@@ -1505,7 +1505,7 @@ class MoE:
         gu, dn = self.gate_up, self.down
         hosted = sorted(gu.host_index, key=gu.host_index.get)
         local = self.e1 - self.e0
-        self.cpu = self._nvfp4_cpu_layer(len(hosted), interleaved, act, clamp)
+        self.cpu = MoE._nvfp4_cpu_layer(self, len(hosted), interleaved, act, clamp)
         shift = nvfp4.GEMM_ALPHA_SHIFT
         for a in range(0, len(hosted), 64):
             part = hosted[a : a + 64]

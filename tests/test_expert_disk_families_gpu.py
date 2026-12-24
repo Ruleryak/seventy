@@ -134,6 +134,9 @@ def test_nano_float_experts_of_a_converted_type_stop_the_disk_tier(tmp_path, mon
 
 
 INK_HIDDEN, INK_WIDTH, INK_EXPERTS, INK_TOP_K = 256, 256, 16, 4
+INK_NV_HIDDEN = 512
+"""The hidden size of the NVFP4 layers: the SiTU-GLU expert kernel (seventy_moe_mma_situ) takes inputs of at least
+8 steps of 64 values."""
 INK_PREFIX = "model.llm.layers.0.mlp"
 
 
@@ -215,9 +218,9 @@ class _InklingNvfp4FileCheckpoint(_InklingFileCheckpoint):
         from test_inkling2_gguf_experts import _nvfp4
 
         rng = np.random.default_rng(seed)
-        self.router = torch.from_numpy(rng.standard_normal((INK_EXPERTS, INK_HIDDEN)).astype(np.float32)) * 0.1
+        self.router = torch.from_numpy(rng.standard_normal((INK_EXPERTS, INK_NV_HIDDEN)).astype(np.float32)) * 0.1
         self.bias = torch.from_numpy(rng.standard_normal(INK_EXPERTS).astype(np.float32)) * 0.01
-        shapes = {"gate_up": (INK_HIDDEN, 2 * INK_WIDTH), "down": (INK_WIDTH, INK_HIDDEN)}
+        shapes = {"gate_up": (INK_NV_HIDDEN, 2 * INK_WIDTH), "down": (INK_WIDTH, INK_NV_HIDDEN)}
         tensors = []
         for w, (k, n) in shapes.items():
             tensors.append((f"blk.0.ffn_{w}_exps.weight", (k, n, INK_EXPERTS), "NVFP4",
@@ -265,7 +268,7 @@ def test_an_inkling_nvfp4_gguf_disk_layer_gives_the_host_layer_bits(disk, visits
     tier = layer.disk_tier
     for step, n in enumerate(STEPS):
         for v in range(visits):
-            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(900 + 7 * step + v)) * 0.1)
+            x = (torch.randn(n, INK_NV_HIDDEN, generator=torch.Generator().manual_seed(900 + 7 * step + v)) * 0.1)
             x = x.half().cuda()
             want = host(x)
             _poison(tier)
@@ -420,17 +423,17 @@ def _inkling_safetensors(fmt: str, seed: int, folder):
     """An Inkling 2 MoE layer in a safetensors file as the checkpoint stores it (seventy.checkpoint.Checkpoint):
     the router, and the routed experts stacked per projection with the gate and up rows of w13 alternating: NVFP4
     (uint8 codes, E4M3 scales per 16 values, _amax and _outer_scale_denominator) or MXFP8 (E4M3 values, UE8M0
-    exponents per 32 values). Small scales keep the FP16 products finite."""
+    exponents per 32 values). Small scales keep the FP16 products finite. Hidden size INK_NV_HIDDEN."""
     from safetensors.torch import save_file
 
     from seventy.checkpoint import Checkpoint
 
     rng = np.random.default_rng(seed)
     ep = f"{INK_PREFIX}.experts"
-    t = {f"{INK_PREFIX}.gate.weight": torch.from_numpy(rng.standard_normal((INK_EXPERTS, INK_HIDDEN)).astype(
+    t = {f"{INK_PREFIX}.gate.weight": torch.from_numpy(rng.standard_normal((INK_EXPERTS, INK_NV_HIDDEN)).astype(
              np.float32)) * 0.1,
          f"{INK_PREFIX}.gate.bias": torch.from_numpy(rng.standard_normal(INK_EXPERTS).astype(np.float32)) * 0.01}
-    for proj, (n, k) in (("w13", (2 * INK_WIDTH, INK_HIDDEN)), ("w2", (INK_HIDDEN, INK_WIDTH))):
+    for proj, (n, k) in (("w13", (2 * INK_WIDTH, INK_NV_HIDDEN)), ("w2", (INK_NV_HIDDEN, INK_WIDTH))):
         if fmt == "nvfp4":
             t[f"{ep}.{proj}_weight"] = torch.from_numpy(rng.integers(0, 256, (INK_EXPERTS, n, k // 2), dtype=np.uint8))
             t[f"{ep}.{proj}_weight_scale"] = torch.from_numpy(
@@ -485,7 +488,7 @@ def test_an_inkling_checkpoint_disk_layer_gives_the_host_layer_bits(fmt, disk, v
     tier = layer.disk_tier
     for step, n in enumerate(STEPS):
         for v in range(visits):
-            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(700 + 7 * step + v)) * 0.1)
+            x = (torch.randn(n, INK_NV_HIDDEN, generator=torch.Generator().manual_seed(700 + 7 * step + v)) * 0.1)
             x = x.half().cuda()
             want = host(x)
             _poison(tier)
