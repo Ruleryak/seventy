@@ -526,3 +526,59 @@ def test_pool_relu2_kernel_gives_the_cpu_hidden_values(clamp, mode):
     got = h.cpu().numpy().view(np.uint16).reshape(-1)
     bad = np.flatnonzero(got != want)
     assert bad.size == 0, f"{bad.size} of {got.size} differ, first v={v[bad[0]]!r}"
+
+
+def test_a_new_plan_of_an_early_bank_copy_gives_each_expert_one_valid_copy():
+    """moe.restage_plan: a bank copy made with the slots of one prompt step, planned again with the slots after
+    decode steps. Each expert of the store is then at its bank position (which its old copy or a patch copy holds,
+    no position twice), in a valid slot, or in host memory; the experts without a valid slot and without a copy (they
+    left their slot, or stayed in host memory) take the bank positions of experts that now have a slot, while there
+    are such positions."""
+    from seventy.model import moe
+
+    rng = np.random.default_rng(3)
+    for case in range(200):
+        experts = int(rng.integers(4, 40))
+        resident = set(rng.choice(experts, int(rng.integers(0, experts // 2)), replace=False).tolist())
+        order = np.array([e for e in rng.permutation(experts) if e not in resident], dtype=np.int64)
+        slots = int(rng.integers(0, order.size + 1))
+
+        def slotted() -> np.ndarray:
+            held = np.full(experts, -1, dtype=np.int32)
+            picked = rng.choice(order, int(rng.integers(0, slots + 1)), replace=False) if slots else []
+            for s, e in enumerate(picked):
+                held[e] = s
+            return held
+
+        old_held = slotted()
+        capacity = int(rng.integers(0, order.size + 1))
+        need = np.flatnonzero(old_held[order] < 0)
+        old = np.full(experts, -3, dtype=np.int32)
+        old[order[old_held[order] >= 0]] = -1
+        old[order[need[:capacity]]] = np.arange(min(capacity, need.size))
+        old[order[need[capacity:]]] = -2
+        bank = {int(q): int(e) for e, q in enumerate(old) if q >= 0}
+        held = slotted()
+        pos, src, dst = moe.restage_plan(order, old, held)
+        assert np.all(np.diff(src) > 0) if src.size else True
+        for p, q in zip(src.tolist(), dst.tolist()):
+            bank[q] = int(order[p])
+        used = [int(q) for q in pos if q >= 0]
+        assert len(used) == len(set(used)), case
+        for e in range(experts):
+            if e in resident:
+                assert pos[e] == -3
+            elif pos[e] >= 0:
+                assert bank[int(pos[e])] == e, (case, e)
+            elif pos[e] == -1:
+                assert held[e] >= 0, (case, e)
+            else:
+                assert pos[e] == -2 and held[e] < 0, (case, e)
+        want = [e for e in range(experts) if old[e] in (-1, -2) and held[e] < 0]
+        spare = [e for e in range(experts) if old[e] >= 0 and held[e] >= 0]
+        assert sum(pos[e] >= 0 for e in want) == min(len(want), len(spare)), case
+    order = np.array([3, 0, 5, 1, 7, 2])
+    old = np.array([1, 3, -1, 0, -3, 2, -3, -1], dtype=np.int32)
+    held = np.array([-1, -1, 1, -1, -1, 0, -1, -1], dtype=np.int32)
+    pos, src, dst = moe.restage_plan(order, old, held)
+    assert pos.tolist() == [1, 3, -1, 0, -3, -1, -3, 2] and src.tolist() == [4] and dst.tolist() == [2]

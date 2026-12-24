@@ -356,3 +356,38 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     pool.owner[s], pool.slot_of[moved], pool.slot_of[held[0]], pool.valid[s] = moved, s, -1, 1
     stage.held = [None, None]
     assert torch.equal(cpu(x), want)
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, monkeypatch):
+    """Four pool layers share the prefill stage. The copy of the first layer for the next prompt step starts while
+    the last layer computes, with the slots of this step. When a decode step then moves an expert of the first
+    layer out of its slot (and a staged expert into it), the next prompt step plans that copy again with the new
+    slots (moe.restage_plan): the expert that left its slot comes from the bank, not from host memory once per
+    64-row slot, and the step gives the GPU path's bits."""
+    from seventy import memory
+    from seventy.ops import expert_pool
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    pairs = [_nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+             for _ in range(4)]
+    stage = moe.link_prefill_stage([cpu for _, cpu in pairs])
+    x = _inputs(150, 3) * (50 if nvfp4 else 1)
+    wants = [gpu(x) for gpu, _ in pairs]
+    for (_, cpu), want in zip(pairs, wants):
+        assert torch.equal(cpu(x), want)
+    assert stage.held[0] == 0, "the copy of the first layer starts during the step before"
+    first = pairs[0][1]
+    pool = first.cpu_pool
+    out = [e for e in pool.owner.tolist() if e >= 0][0]
+    s = int(pool.slot_of[out])
+    moved = first.cpu.held[0]
+    for (region, bank, offset, size), hosts in zip(pool.parts, pool.host_parts):
+        rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
+        rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
+    pool.owner[s], pool.slot_of[moved], pool.slot_of[out], pool.valid[s] = moved, s, -1, 1
+    assert torch.equal(first(x), wants[0])
+    for a in range(4):
+        table, bank = first.stage_ptrs[0][a // 2][a % 2], stage.banks[0][a]
+        assert bank.data_ptr() <= int(table[out]) < bank.data_ptr() + bank.numel(), f"array {a}"

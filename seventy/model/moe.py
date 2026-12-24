@@ -654,10 +654,13 @@ class PrefillStage:
     expert products, its experts in host memory are in one bank (bank = the layer's index among the offloaded
     layers % 2), copied on a copy stream (cudaMemcpyAsync of each host bank) while the layer before computes; after
     them the next layer's copy starts into the other bank. A layer with a GPU expert pool (pool_of) copies the experts
-    of its store without a valid slot (read at the first layer of each forward pass, _snapshot; the next pass does
-    not start its copy early), as many as the bank holds (the store less the pool's first experts, store_order); at
-    acquire its pointer tables send each expert to its bank copy, or to its slot when that slot is still the same
-    valid slot, else to host memory (ExpertPool.prefill_table).
+    of its store without a valid slot (read at the first layer of each forward pass, _snapshot), as many as the bank
+    holds (the store less the pool's first experts, store_order); at acquire its pointer tables send each expert to
+    its bank copy, or to its slot when that slot is still the same valid slot, else to host memory
+    (ExpertPool.prefill_table). The copy of the first layer of the next pass starts early too, with the slots of the
+    pass before: its acquire plans it again with the new slots (restage_plan; decode steps between the passes can
+    move experts out of their slots) and copies the experts that lost their slot into the bank positions of experts
+    that now have one.
     The products then read every offloaded expert from the bank (pointer tables per layer and bank, stage_ptrs),
     not from host memory once per 64-row slot. The banks are
     allocated with the model, so the KV cache budget counts them. order: the layers' indices in the order a forward
@@ -705,6 +708,10 @@ class PrefillStage:
                        device=dev)) for _ in range(2)]
         self.slots: dict[int, np.ndarray] = {}
         """The valid slot of each expert (-1: none) of every pool layer at the start of the forward pass."""
+        self.passes = 0
+        """The snapshots so far (_snapshot)."""
+        self.planned: list[tuple[int, int, np.ndarray] | None] = [None, None]
+        """Per bank: (layer, snapshot, bank position of each expert) of the plan of its last pool copy."""
         self.start = self.order[0] if self.order else 0
 
     def _copy(self, i: int, b: int) -> None:
@@ -726,6 +733,7 @@ class PrefillStage:
         """The valid slot of each expert of every pool layer (slots), read once per forward pass (a wait for the
         GPU): slots change only in decode steps, so the copies of the pass can plan with it."""
         torch.cuda.synchronize(self.layers[0].device)
+        self.passes += 1
         for i, (pool, *_) in self.pooled.items():
             slot = pool.slot_of.cpu().numpy()
             valid = pool.valid.cpu().numpy()
@@ -733,13 +741,9 @@ class PrefillStage:
 
     def _pool_copy(self, i: int, b: int) -> None:
         """The copy of pool layer i into bank b on the current stream (the copy stream): the experts of the CPU store
-        without a valid slot (slots), in store order, to bank positions 0, 1, ... (as many as the bank holds; one
-        cudaMemcpyAsync per run of neighbours in the store and array), and the plan of acquire (plans[b]: each
-        expert's bank position; -1 in a slot, whose number goes to the second array; -2 left in host memory; -3 not
-        in the store). The runs of the copy alternate between two copy streams (two copy engines)."""
-        from ..ops._lib import lib
-        from ..ops.kernels import check
-
+        without a valid slot (slots), in store order, to bank positions 0, 1, ... (as many as the bank holds; _runs),
+        and the plan of acquire (plans[b]: each expert's bank position; -1 in a slot, whose number goes to the second
+        array; -2 left in host memory; -3 not in the store)."""
         pool, arrays, order, capacity = self.pooled[i]
         if i not in self.slots:
             self._snapshot()
@@ -754,11 +758,38 @@ class PrefillStage:
         n = held.shape[0]
         self.plans[b][0][:n].copy_(torch.from_numpy(pos), non_blocking=True)
         self.plans[b][1][:n].copy_(torch.from_numpy(held), non_blocking=True)
-        if not take.size:
+        self.planned[b] = (i, self.passes, pos)
+        self._runs(b, arrays, take, np.arange(take.size))
+
+    def _restage(self, i: int, b: int) -> None:
+        """On the copy stream: the plan of pool layer i in bank b, copied at an older snapshot, again with the slots of
+        this pass (restage_plan): the patch copies, the new plan (plans[b]) and a new ready event."""
+        pool, arrays, order, _ = self.pooled[i]
+        held = self.slots[i]
+        pos, src, dst = restage_plan(order, self.planned[b][2], held)
+        n = held.shape[0]
+        with torch.cuda.stream(self.stream):
+            self.plans[b][0][:n].copy_(torch.from_numpy(pos), non_blocking=True)
+            self.plans[b][1][:n].copy_(torch.from_numpy(held), non_blocking=True)
+            self._runs(b, arrays, src, dst)
+        self.planned[b] = (i, self.passes, pos)
+        ev = torch.cuda.Event()
+        ev.record(self.stream)
+        self.ready[b] = ev
+
+    def _runs(self, b: int, arrays: list, src_pos: np.ndarray, dst_pos: np.ndarray) -> None:
+        """Copies of the store positions src_pos (ascending) to the bank positions dst_pos of bank b, every array:
+        one cudaMemcpyAsync per run of neighbours in both and array, the runs alternating between two copy streams
+        (two copy engines), after the work queued so far on the copy stream (stream)."""
+        from ..ops._lib import lib
+        from ..ops.kernels import check
+
+        if not src_pos.size:
             return
-        starts = np.concatenate(([0], np.flatnonzero(np.diff(take) != 1) + 1))
-        counts = np.diff(np.concatenate((starts, [take.size])))
-        src_first, dst_first = take[starts].astype(np.int64), starts.astype(np.int64)
+        breaks = (np.diff(src_pos) != 1) | (np.diff(dst_pos) != 1)
+        starts = np.concatenate(([0], np.flatnonzero(breaks) + 1))
+        counts = np.diff(np.concatenate((starts, [src_pos.size])))
+        src_first, dst_first = src_pos[starts].astype(np.int64), dst_pos[starts].astype(np.int64)
         dst = (ctypes.c_void_p * 4)(*[self.banks[b][a].data_ptr() for a, *_ in arrays])
         src = (ctypes.c_void_p * 4)(*[store.data_ptr() for *_, store in arrays])
         per = (ctypes.c_int64 * 4)(*[size for _, _, size, _, _ in arrays])
@@ -799,6 +830,9 @@ class PrefillStage:
             self._snapshot()
         if self.held[b] != i:
             self._copy(i, b)
+        elif (i in self.pooled and self.planned[b] is not None and self.planned[b][0] == i
+              and self.planned[b][1] != self.passes):
+            self._restage(i, b)
         torch.cuda.current_stream(m.device).wait_event(self.ready[b])
         if i in self.pooled:
             pool, arrays, _, _ = self.pooled[i]
@@ -816,10 +850,30 @@ class PrefillStage:
         j = (m.stage_index + 1) % len(self.layers)
         if self.order:
             j = self.order[(self.visit + 1) % len(self.order)]
-        if j == self.start and self.pooled:
-            return
         if j % 2 != b and self.held[j % 2] != j and getattr(self.layers[j], "disk_layer", None) is None:
             self._copy(j, j % 2)
+
+
+def restage_plan(order: np.ndarray, old: np.ndarray, held: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(pos, src, dst) for a pool layer's bank copy made with the plan old (PrefillStage._pool_copy: each expert's
+    bank position, -1 in a slot, -2 in host memory, -3 not in the store) when its experts now have the valid slots
+    held (-1: none): pos, the plan for held; the experts that lost their slot (and those left in host memory) take
+    the bank positions of experts that now have a valid slot (those go to their slot), as far as there are such
+    positions, else stay in host memory; src and dst, the store positions (order: the experts in store order) and
+    bank positions of their copies, by store position."""
+    pos = old.copy()
+    slotted = held >= 0
+    pos[(old == -2) & slotted] = -1
+    want = np.flatnonzero(((old == -1) | (old == -2)) & ~slotted)
+    spare = np.flatnonzero((old >= 0) & slotted)
+    where = np.empty(old.shape[0], dtype=np.int64)
+    where[order] = np.arange(order.shape[0])
+    want = want[np.argsort(where[want], kind="stable")]
+    k = min(want.size, spare.size)
+    pos[want[k:]] = -2
+    pos[want[:k]] = old[spare[:k]]
+    pos[spare[:k]] = -1
+    return pos, where[want[:k]], old[spare[:k]].astype(np.int64)
 
 
 def finish_disk_tiers(mlps: list) -> None:
