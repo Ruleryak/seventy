@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .split import MLP_ALIGN, VOCAB_ALIGN, HeadSplit, balanced, head_split
+from .split import GATHER_SUM_BYTES, MLP_ALIGN, VOCAB_ALIGN, HeadSplit, balanced, head_split
 
 
 @dataclass(frozen=True)
@@ -67,10 +67,6 @@ class Parallel:
 SINGLE = Parallel()
 
 
-GATHER_SUM_BYTES = 1 << 20
-"""ordered_all_reduce of up to this many bytes gathers every rank's whole tensor (one collective); a larger one
-exchanges shards (all_to_all), adds this rank's shard and gathers the sums, which moves as many bytes as a ring
-all-reduce."""
 
 
 def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:

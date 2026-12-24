@@ -1044,17 +1044,20 @@ def test_the_inkling_graph_estimate_takes_the_drafter_kind(drafter, tp, measured
     assert planner.drafter_kind(Settings(model=str(tmp_path), gpus=[0]), cfg, shape) == "DFlash2"
 
 
-INKLING_TOWER_PEAKS = [(1, 657_393_152), (2, 496_745_984), (3, 441_101_824), (4, 390_960_640)]
+INKLING_TOWER_PEAKS = [(1, 653_425_664), (2, 526_332_928), (3, 490_242_048), (4, 424_741_888)]
 """The largest-image peak (Engine._vision_peak: the 4120 x 4120 probe, 42,436 patches) of Inkling 2 Mini's vision
-tower that `seventy engine` starts of the official checkpoint measured on 1 to 4 GPUs (2026-12-23, no drafter)."""
+tower on 1 to 4 V100s (2026-12-23): the tower code on random weights of the real shapes on the engine's allocator,
+measured as Engine._vision_peak measures it. With this method the code before the last patch band was freed gave
+657,393,152, 530,300,416, 494,209,536 and 428,709,376 bytes, the peaks of `seventy engine` starts with DFlash2 on 1, 2
+and 4 GPUs to the byte."""
 
 
 @pytest.mark.parametrize("tp, measured", INKLING_TOWER_PEAKS)
 def test_the_inkling_tower_peak_is_counted_from_its_tensors(tp, measured):
     """Before a first start, the image term of Inkling's reserve counts the tensors of its vision tower at the peak
-    in whole allocation blocks (Inkling2Family.vision_peak_bytes): the engine's measured peak to the byte. Before,
-    the estimate took the Qwen towers' fit: 613 MiB for 627 measured on one GPU, 444 for 474 on two, 388 for 421 on
-    three."""
+    in whole allocation blocks (Inkling2Family.vision_peak_bytes), with the ordered all-reduce's temporaries on more
+    than one GPU: the measured peak to the byte. Before, the count without the all-reduce was 33 to 53 MiB below the
+    engine on 2 to 4 GPUs."""
     cfg = models.parse_config(models.catalog_facts()["configs"]["thinkingmachines/Inkling-2-Mini"])
     assert families.of(cfg).vision_peak_bytes(cfg, None, tp) == measured
 
@@ -1194,18 +1197,20 @@ def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memor
     assert reserve <= estimate <= reserve + 0.2 * 2**30
 
 
-NANO_TOWER_PEAKS = [(1, 519_655_424), (2, 373_494_272), (3, 325_644_800), (4, 294_572_544)]
+NANO_TOWER_PEAKS = [(1, 471_633_920), (2, 349_483_520), (3, 352_328_704), (4, 299_295_232)]
 """The largest-image peak (Engine._vision_peak: 1540 x 1540 pixels, 12,100 patches) of Mistral 5 Nano's FP16 vision
-tower that engine starts measured, by GPU count: `seventy engine` starts of 2026-12-22, the same for every build,
-drafter and expert share (one GPU: 1 start of UD-IQ2_XXS; two: 4 starts of 4 builds; three: 12 starts of 10 builds;
-four: 8 starts of 4 builds)."""
+tower on 1 to 4 V100s (2026-12-23): the tower code on random weights of the real shapes on the engine's allocator,
+measured as Engine._vision_peak measures it, the same for every build, drafter and expert share. With this method the
+code that kept the last q, k, v chunk gave 519,655,424 and 373,494,272 bytes on 1 and 2 GPUs, the peaks of `seventy
+engine` starts to the byte."""
 
 
 @pytest.mark.parametrize("tp, measured", NANO_TOWER_PEAKS)
 def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured):
     """Before a first start, the image term of Nano's reserve counts the tensors of the Pixtral tower at its peak in
-    whole allocation blocks (NemoChonkFamily.vision_peak_bytes): the engine's measured peak to the byte. Before, the
-    estimate took the Qwen towers' fit: 0.341 GiB for 0.484 measured on one GPU, 0.216 for 0.303 on three."""
+    whole allocation blocks (NemoChonkFamily.vision_peak_bytes), with the ordered all-reduce's temporaries on more
+    than one GPU: the measured peak to the byte. Before, the count without the all-reduce was 43 and 16 MiB below
+    on 3 and 4 GPUs."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     family = families.of(cfg)
     pixels, tokens = family.largest_image(cfg, None)
@@ -1215,13 +1220,13 @@ def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured):
 
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():
     """With a small prefill budget, the largest image is the reserve's largest activation: the estimate keeps the
-    tower's peak on one GPU (519,655,424 bytes measured) with the embeddings that can wait meanwhile
+    tower's peak on one GPU (471,633,920 bytes measured) with the embeddings that can wait meanwhile
     (memory.pending_image_bytes), its CUDA graphs and the least margin."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     family = families.of(cfg)
     graphs = family.graph_bytes(cfg, 1, False)
     waiting = memory.pending_image_bytes(2 * cfg.text.hidden_size, family.largest_image(cfg, None)[1], 1024)[1]
-    assert memory.activation_estimate(cfg, 1, 1024) == 519_655_424 + waiting + graphs + memory.RESERVE_MARGIN
+    assert memory.activation_estimate(cfg, 1, 1024) == 471_633_920 + waiting + graphs + memory.RESERVE_MARGIN
 
 
 @pytest.mark.parametrize("limit", [None, 4_000_000, 1_000_000, 250_000, 500])

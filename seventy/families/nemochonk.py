@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import (ACTIVATION, CUBLAS_WORKSPACE, VISION_CHUNK, CacheLayout, Family, KVSpec, LayerCache, StateSpec,
-               allocation_bytes)
+               allocation_bytes, ordered_reduce_bytes)
 
 NAME = "nemochonk"
 ARCHITECTURE = "NemoChonkForCausalLM"
@@ -576,16 +576,19 @@ class NemoChonkFamily(Family):
         return rows * unit * cols * unit, rows * cols + rows - 1
 
     def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
-        """Family.vision_peak_bytes: the tensors of the Pixtral tower (model.pixtral.PixtralTower) alive at its peak,
-        in the down projection of a block's MLP on its first chunk of VISION_CHUNK rows, on rank 0 (the most heads and
-        MLP columns). For each patch: the FP32 residual stream, the rotary cos and sin (FP32, head size) and the
-        attention output of the rank's heads (FP16). For each row of the chunk: its attention output (FP16),
-        the gate and up values (FP16), their SwiGLU product (FP32), the FP32 down projection output and the larger of
-        the product's FP16 copy and the output scaled back (FP32), and three FP32 row scales. cuBLAS's workspace
-        (CUBLAS_WORKSPACE). On more than one GPU, the image's FP32 pixels, which rank 0 broadcasts. Each tensor takes
-        whole allocation blocks (allocation_bytes). The engine's allocations at the peak of a 1540 x 1540 image (12,100
-        patches) hold exactly these tensors, and the engine measured exactly this count on 1 to 4 GPUs: 519,655,424,
-        373,494,272, 325,644,800 and 294,572,544 bytes."""
+        """Family.vision_peak_bytes: the tensors of the Pixtral tower (model.pixtral.PixtralTower) alive at its peak on
+        rank 0 (the most heads and MLP columns), the larger of two points of a block's MLP on its first chunk of
+        VISION_CHUNK rows. For each patch: the FP32 residual stream, the rotary cos and sin (FP32, head size) and the
+        attention output of the rank's heads (FP16); cuBLAS's workspace (CUBLAS_WORKSPACE); on more than one GPU, the
+        image's FP32 pixels, which rank 0 broadcasts. In the down projection: for each row of the chunk its attention
+        output (FP16), the gate and up values (FP16), their SwiGLU product (FP32), the FP32 down projection output and
+        the larger of the product's FP16 copy and the output scaled back (FP32), and three FP32 row scales. On more
+        than one GPU, in the sum of the down projection's output over the GPUs: the chunk's attention output, gate and
+        up values and FP32 output and the temporaries of the ordered all-reduce (ordered_reduce_bytes). Each tensor
+        takes whole allocation blocks (allocation_bytes). The tower code on the engine's allocator (expandable
+        segments) measured exactly this count for the largest image (1540 x 1540 pixels, 12,100 patches) on 1 to 4
+        GPUs: 471,633,920, 349,483,520, 352,328,704 and 299,295,232 bytes (the old code's peaks with this method equal
+        those of engine starts)."""
         from ..split import balanced
 
         v = cfg.vision
@@ -596,9 +599,15 @@ class NemoChonkFamily(Family):
         h0, h1 = balanced(v.num_heads, tp, 0)
         i0, i1 = balanced(inter, tp, 0, 8 if inter % 8 == 0 else 1)
         width, columns = (h1 - h0) * head, i1 - i0
-        tensors = [patches * d * 4, patches * head * 4, patches * head * 4, patches * width * 2, rows * width * 2, rows * columns * 4, rows * columns * 4, rows * d * 4, max(rows * columns * 2,
-                   rows * d * 4), rows * 4, rows * 4, rows * 4, CUBLAS_WORKSPACE] + ([pixels * 3 * 4] if tp > 1 else [])
-        return sum(allocation_bytes(n) for n in tensors)
+        base = [patches * d * 4, patches * head * 4, patches * head * 4, patches * width * 2, rows * width * 2,
+                CUBLAS_WORKSPACE] + ([pixels * 3 * 4] if tp > 1 else [])
+        down = [rows * columns * 4, rows * columns * 4, rows * d * 4, max(rows * columns * 2, rows * d * 4), rows * 4,
+                rows * 4, rows * 4]
+        peak = sum(allocation_bytes(n) for n in base + down)
+        if tp > 1:
+            summed = [rows * 2 * columns * 2, rows * d * 4] + ordered_reduce_bytes(rows * d, tp)
+            peak = max(peak, sum(allocation_bytes(n) for n in base + summed))
+        return peak
 
     def tokenizer_file(self, path: Path) -> Path:
         """tekken.json."""
