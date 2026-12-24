@@ -213,7 +213,8 @@ shape, and rows that other steps computed (the prefix cache).
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
     (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`).
   - GEMMs take launch shapes that do not depend on the rows; cuBLAS products get 64 rows (`kernels.pad_rows`),
-    and Qwen4's hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`).
+    and Qwen4's hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`); on Q8_0
+    weights, steps of up to 64 rows take the tensor-core kernels.
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).

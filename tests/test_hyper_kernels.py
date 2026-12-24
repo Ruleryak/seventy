@@ -207,6 +207,51 @@ def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
 
 
 @pytest.mark.parametrize("hidden,rank", [(HIDDEN, RANK), (2048, 256)])
+def test_q8_hyper_connection_rows_do_not_depend_on_the_step_in_row_invariant_mode(monkeypatch, hidden, rank):
+    """model.qwen4_exp.HyperConnection on GGUF Q8_0 weights in the row-invariant mode (kernels.ROW_INVARIANT): each
+    row gets the same bits (block input and injection weights) alone and in steps of 2 to 64 rows; the rows of
+    prompt steps of 65 to 599 rows are the bits of the same rows in a step of 600 rows; and the values match FP64
+    from the exact weights as closely as the default path's."""
+    from seventy.model import qwen4_exp
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    g = torch.Generator().manual_seed(rank + 1)
+    d = HC * hidden
+    down_raw, down = _q8_rows(rank, d, g)
+    inj_raw, inj = _q8_rows(HC, d, g)
+    up_raw, up = _q8_rows(d, rank, g)
+    norm_w = torch.randn(d, generator=g) * 0.1
+    ckpt = _Q8Checkpoint({"input_mix_weight_down": down_raw, "block_inject_weight": inj_raw,
+                          "input_mix_weight_up": up_raw}, norm_w)
+    hc = qwen4_exp.HyperConnection.__new__(qwen4_exp.HyperConnection)
+    hc.hc, hc.hidden, hc.eps = HC, hidden, 1e-6
+    hc.norm = (norm_w + 1.0).cuda()
+    assert hc._q8(ckpt, "p", "cuda", True)
+    h = (torch.randn(600, d, generator=g) * 3).cuda()
+    alone = [hc(h[j : j + 1]) for j in range(64)]
+    for rows in (2, 3, 5, 8, 9, 16, 17, 31, 32, 33, 40, 63, 64):
+        x, w = hc(h[:rows])
+        for j in range(rows):
+            assert torch.equal(x[j : j + 1], alone[j][0]) and torch.equal(w[j : j + 1], alone[j][1]), (rows, j)
+    x_all, w_all = hc(h)
+    for rows in (65, 100, 255, 256, 257, 512, 599):
+        x, w = hc(h[:rows])
+        assert torch.equal(x, x_all[:rows]) and torch.equal(w, w_all[:rows]), rows
+    first = torch.cat((down, inj))
+    for x, w, part in ((torch.cat([a[0] for a in alone]), torch.cat([a[1] for a in alone]), h[:64]),
+                       (x_all, w_all, h)):
+        h64 = part.double().cpu().view(part.shape[0], HC, hidden)
+        n = (h64 * torch.rsqrt(h64.pow(2).mean(-1, keepdim=True) + 1e-6)).reshape(part.shape[0], d)
+        n = n * (norm_w.double() + 1)
+        dd = n @ first.T / HC
+        s = dd[:, :rank] * torch.sigmoid(dd[:, :rank])
+        want_x = (torch.sigmoid(s @ up.T) * n).view(part.shape[0], HC, hidden).mean(1)
+        torch.testing.assert_close(x.double().cpu(), want_x, rtol=4e-3, atol=4e-3 * float(want_x.abs().max()))
+        torch.testing.assert_close(w.double().cpu(), 2 * torch.sigmoid(dd[:, rank:]), rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("hidden,rank", [(HIDDEN, RANK), (2048, 256)])
 def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
     """kernels.hc_down_q8_rows and hc_up_q8_rows (GGUF Q8_0 weights, any number of rows) write every value of their
     outputs (s, inject and x filled with NaN first, the workspace of the slice sums too) at 9 to 700 rows and with
