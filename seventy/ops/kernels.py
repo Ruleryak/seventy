@@ -567,7 +567,9 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
                     tokens: torch.Tensor | None, rows_per_seq: int, vocab_lo: int, presence: torch.Tensor,
                     frequency: torch.Tensor, repetition: torch.Tensor, leaving: torch.Tensor | None = None,
                     force: tuple[torch.Tensor, ...] | None = None,
-                    mask: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
+                    mask: tuple[torch.Tensor, torch.Tensor] | None = None,
+                    bias: tuple[torch.Tensor, torch.Tensor] | None = None,
+                    ban: tuple[torch.Tensor, torch.Tensor] | None = None) -> None:
     """Repetition, frequency and presence penalties on FP32 logits [rows, width] of the vocabulary shard from
     vocab_lo, in place (seventy.engine.penalties.reference_penalties is the reference). counts int32 and prompt uint8
     [slots, >= width]: per state slot, the times each token is in the output and whether it is in the prompt. slots
@@ -577,7 +579,10 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
     (force_off int32 [B], close int64 [B, C], close_len int32 [B], think_end int64 [B]) or None: forced tokens. mask:
     (mask_bits int32 [M, words], mask_row int32 [rows]) or None: grammar masks of the whole vocabulary, row mask_row[r]
     for logits row r (-1: none; seventy.engine.constrain). mask_bits may be a CPU tensor in mapped host memory (the
-    mask board of the speculative graphs, constrain.MaskBoard)."""
+    mask board of the speculative graphs, constrain.MaskBoard). bias: (tokens int64, values FP32 [rows / rows_per_seq,
+    S <= 32]) or None: logit bias slots (-1: empty), added before the penalties. ban: (tokens int64 [rows /
+    rows_per_seq, L], rows int32 [rows / rows_per_seq]) or None: min_tokens, -inf for the tokens on the first rows of
+    each sequence."""
     rows, width = logits.shape
     if (logits.dtype != torch.float32 or logits.stride(1) != 1 or counts.dtype != torch.int32
             or prompt.dtype != torch.uint8 or counts.stride() != prompt.stride() or counts.stride(1) != 1
@@ -598,6 +603,18 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
         if (bits.dtype != torch.int32 or bits.stride(1) != 1 or row.dtype != torch.int32 or not row.is_contiguous()
                 or row.numel() != rows):
             raise ValueError("apply_penalties takes int32 mask words and one int32 mask row per logits row")
+    bias_tok = bias_val = ban_tok = ban_rows = None
+    if bias is not None:
+        bias_tok, bias_val = bias
+        if (bias_tok.dtype != torch.long or bias_val.dtype != torch.float32 or not bias_tok.is_contiguous()
+                or not bias_val.is_contiguous() or bias_tok.shape != bias_val.shape
+                or not 1 <= bias_tok.shape[1] <= 32):
+            raise ValueError("apply_penalties takes int64 bias tokens and FP32 values, 1 to 32 slots")
+    if ban is not None:
+        ban_tok, ban_rows = ban
+        if (ban_tok.dtype != torch.long or ban_rows.dtype != torch.int32 or not ban_tok.is_contiguous()
+                or ban_tok.shape[1] < 1):
+            raise ValueError("apply_penalties takes int64 ban tokens and int32 ban rows")
     ptr = lambda t: t.data_ptr() if t is not None else None
     code = lib().seventy_apply_penalties(logits.data_ptr(), logits.stride(0), rows, width, counts.data_ptr(),
                                          prompt.data_ptr(), counts.stride(0), slots.data_ptr(), ptr(tokens),
@@ -605,7 +622,10 @@ def apply_penalties(logits: torch.Tensor, counts: torch.Tensor, prompt: torch.Te
                                          repetition.data_ptr(), ptr(leaving), ptr(off), ptr(close),
                                          close.stride(0) if close is not None else 1, ptr(close_len),
                                          ptr(think_end), ptr(bits), bits.stride(0) if bits is not None else 0,
-                                         ptr(row), _stream(logits))
+                                         ptr(row), ptr(bias_tok), ptr(bias_val),
+                                         bias_tok.shape[1] if bias_tok is not None else 0, ptr(ban_tok),
+                                         ban_tok.shape[1] if ban_tok is not None else 0, ptr(ban_rows),
+                                         _stream(logits))
     check("apply_penalties", code)
 
 
@@ -1885,7 +1905,7 @@ def fp8_expert_pack(values: torch.Tensor) -> torch.Tensor:
 def moe_fp8(x: torch.Tensor, row_div: int, experts, plan: tuple, out: torch.Tensor, rows: int,
             pair_weight: torch.Tensor | None = None, compact: int = 0, ptrs=None) -> torch.Tensor:
     """The grouped product of FP8 experts (seventy_moe_fp8; experts: moe.Fp8Experts) for the plan's slots of up to
-    rows pairs (8, 16 or 32), into out (FP16 [rows of out, n], or FP32 times pair_weight); compact as in moe_gemm. ptrs:
+    rows pairs (8 or 16), into out (FP16 [rows of out, n], or FP32 times pair_weight); compact as in moe_gemm. ptrs:
     the (values, scales) pointer tables to read the experts through (default: the stacked arrays of experts, or its
     own tables when its experts are offloaded)."""
     _expect(x, "x", torch.float16)

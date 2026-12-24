@@ -14,14 +14,14 @@ FLASH_NEXT_TP4 = {"tp": 4, "vision": 237581656, "base": 658495984, "mtp": 570987
                  "experts_per_rank": 128, "count": {"linear_attention": 35, "linear_attention+ple": 1,
                  "full_attention": 12}}
 FLASH_NEXT_POOL = 8
-"""The expert cache slots of Flash-Next (memory.expert_pool: families.qwen keeps 8 for its top 10 of 512 experts),
-which the engine had when it measured the numbers of FLASH_NEXT_TP4."""
+"""The expert cache slots of Flash-Next (top 10 of 512 experts) that the engine had when it measured the numbers of
+FLASH_NEXT_TP4 (the default is now QwenFamily.expert_pool)."""
 
 
 def test_probe_weights_match_what_the_engine_measured_for_flash_next():
     """The probe of Flash-Next on 4 GPUs (seventy.probe, rank 0) scaled to the model: the engine measured 19.19 GiB of
     weights without offload and 10.06 GiB with 60 % of the experts in host memory, and the MTP layer 0.53 GiB. Pool:
-    Flash-Next's 8 expert slots per layer (QwenFamily.model_expert_pool for top 10 of 512 experts)."""
+    the 8 expert slots per layer of those starts (FLASH_NEXT_POOL)."""
     gib = 2**30
 
     def weights(*args, **kwargs):
@@ -46,8 +46,8 @@ def test_probe_weights_match_what_the_engine_measured_for_flash_next():
 
 def test_the_expert_slots_are_always_the_models():
     """memory.expert_pool, memory.extra_pool_slots and memory.probe_weights have no default of 8 expert slots per
-    layer: the families give 16 to Mistral 5 Nano, Inkling 2 Mini, MiniCPM5 and the Qwen models of 256 experts and top
-    8 (Family.model_expert_pool), and a caller that took the default counted 8 slots per MoE layer fewer than the
+    layer: the families give 16 to Mistral 5 Nano, Inkling 2 Mini, MiniCPM5 and the Qwen mixture-of-experts models
+    (Family.model_expert_pool), and a caller that took the default counted 8 slots per MoE layer fewer than the
     engine keeps with --expert-offload."""
     with pytest.raises(TypeError):
         memory.expert_pool()
@@ -79,7 +79,8 @@ def test_gpu_path_layers_beside_cpu_layers_keep_their_slots_on_the_gpu():
     """--expert-compute cpu at share 1: a layer that stays on the GPU path keeps expert_pool slots
     (memory.gpu_path_slots) in GPU memory of its own, and host memory keeps each of its experts once; the CPU layers
     keep no slots. probe_weights (the plan with a probe) and offload_terms (the engine's memory check and the plan
-    without one) count the same slot bytes."""
+    without one) count the same slot bytes; offload_terms also counts the pointer tables of each layer
+    (memory.OFFLOAD_TABLE_BYTES)."""
     probe_dict = {"tp": 1, "vision": 0, "base": 0, "mtp": 0, "layer": {"x": 64 << 20}, "experts": {"x": 64 << 20},
                   "experts_per_rank": 64, "count": {"x": 2}, "kinds": ["x", "x"]}
     per = 1 << 20
@@ -87,11 +88,11 @@ def test_gpu_path_layers_beside_cpu_layers_keep_their_slots_on_the_gpu():
     assert (gpu, host) == (16 * per, 128 * per)
     gpu_only, host_only = memory.probe_weights(probe_dict, 1.0, banks=False, pool=16)
     assert (gpu_only, host_only) == (0, 128 * per)
-    cfg = SimpleNamespace(text=SimpleNamespace(num_experts=64, is_moe=True))
-    total, routed = 128 * per, 128 * per
+    cfg = SimpleNamespace(text=SimpleNamespace(num_experts=64, is_moe=True, num_layers=2))
+    total, routed, tables = 128 * per, 128 * per, 2 * memory.OFFLOAD_TABLE_BYTES
     keep, held = memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16, on_cpu=64 * per)
-    assert (keep, held) == (16 * per, 128 * per)
-    assert memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16) == (0, 128 * per)
+    assert (keep, held) == (16 * per + tables, 128 * per)
+    assert memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16) == (tables, 128 * per)
     assert memory.extra_pool_slots(64, 1.0, 3, 16) == 0 and memory.extra_pool_slots(64, 1.0, 3, 16, True) == 32
 
 

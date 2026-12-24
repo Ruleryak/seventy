@@ -10,6 +10,7 @@ import torch
 
 from seventy.engine import spec_graphs
 from seventy.engine.engine import Engine, _graph_logprobs
+from seventy.engine.penalties import BAN_SLOTS, BIAS_SLOTS
 from seventy.engine.sampling import SamplingParams
 from seventy.engine.scheduler import Request, Work
 from seventy.engine.spec import STOP_SLOTS, cut_at_stops, cut_host
@@ -75,11 +76,15 @@ def test_the_graph_cuts_new_tokens_at_any_of_32_stops_as_the_host_does():
 
 
 def test_host_steps_are_counted_by_reason(monkeypatch):
+    """A logit bias of more than BIAS_SLOTS entries and a min_tokens ban of more than BAN_SLOTS end and stop tokens
+    take host steps; smaller ones stay in the graphs (test_bias_and_min_tokens_stay_in_the_graphs)."""
     monkeypatch.setattr(spec_graphs, "FULL_VOCAB", False)
+    many = tuple((t, 1.0) for t in range(BIAS_SLOTS + 1))
+    stops = tuple(range(100, 100 + BAN_SLOTS))
     cases = [(SamplingParams(temperature=0.0, logprobs=2), (), "logprobs"),
-             (SamplingParams(temperature=0.7, top_k=20, logit_bias=((5, 1.0),)), (), "logit_bias"),
+             (SamplingParams(temperature=0.7, top_k=20, logit_bias=many), (), "logit_bias"),
              (SamplingParams(temperature=0.7, top_k=200), (), "sampling"),
-             (SamplingParams(temperature=0.0, min_tokens=4), (7,), "min_tokens")]
+             (SamplingParams(temperature=0.0, min_tokens=4, stop_token_ids=stops), (7,), "min_tokens")]
     eng = _engine()
     for params, output, reason in cases:
         assert not_eligible(params) == (None if reason == "min_tokens" else reason)
@@ -92,6 +97,22 @@ def test_host_steps_are_counted_by_reason(monkeypatch):
     assert big.stats["host_steps"] == {"no_graph": 1}
     assert eng._spec_rows([_work(SamplingParams(temperature=0.0, min_tokens=1), (7,))]) is not None
     assert not_eligible(SamplingParams(temperature=0.7, top_k=0)) is None
+
+
+def test_bias_and_min_tokens_stay_in_the_graphs(monkeypatch):
+    """A request with up to BIAS_SLOTS logit bias entries (also -inf) and min_tokens with up to BAN_SLOTS end and stop
+    tokens takes the graph steps: its rows carry the bias pairs, the ban list (end tokens, then the stop tokens) and
+    the rows that may not take them (min_tokens less the output so far; 0 once the output is long enough)."""
+    monkeypatch.setattr(spec_graphs, "FULL_VOCAB", False)
+    eng = _engine()
+    bias = tuple((t, -float("inf") if t % 2 else 2.5) for t in range(BIAS_SLOTS))
+    params = SamplingParams(temperature=0.7, top_k=20, logit_bias=bias, min_tokens=5, stop_token_ids=(40, 41))
+    assert not_eligible(params) is None
+    rows, _, _ = eng._spec_rows([_work(params, (7, 8))])
+    assert rows[0]["bias"] == bias and rows[0]["ban"] == [2, 40, 41] and rows[0]["ban_rows"] == 3
+    rows, _, _ = eng._spec_rows([_work(params, (7, 8, 9, 10, 11))])
+    assert rows[0]["ban"] == [] and rows[0]["ban_rows"] == 0
+    assert eng.stats.get("host_steps", {}) == {}
 
 
 def _keyed_accept(logits, drafts, params):

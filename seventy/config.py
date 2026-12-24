@@ -223,8 +223,9 @@ class VisionConfig:
 
 @dataclass(frozen=True)
 class QuantConfig:
-    """method: bf16, fp16, nvfp4 (compressed-tensors), modelopt (NVFP4 and FP8 weights per module, read from the
-    tensors of each module) or fp8 (Hugging Face fine-grained FP8: E4M3 weights with one scale per block of
+    """method: bf16, fp16, nvfp4 (compressed-tensors NVFP4; also mixed precision of NVFP4 and FP8 per-channel groups,
+    whose loader reads the format of each module from its tensors), modelopt (NVFP4 and FP8 weights per module, read
+    from the tensors of each module) or fp8 (Hugging Face fine-grained FP8: E4M3 weights with one scale per block of
     block x block values, weight_scale_inv, on the modules that are not in ignore)."""
 
     method: str
@@ -830,27 +831,29 @@ def _parse_quant(raw: dict | None, dtype: str | None, reasons: list[str]) -> Qua
             reasons.append(f"FP8 activation scheme {raw.get('activation_scheme')!r} is not supported (only dynamic)")
         return QuantConfig(method="fp8", block=int(block[0]) if block else 0,
                            ignore=tuple(raw.get("modules_to_not_convert") or ()))
-    if method != "compressed-tensors" or fmt != "nvfp4-pack-quantized":
+    mixed = method == "compressed-tensors" and fmt == "mixed-precision"
+    if method != "compressed-tensors" or fmt not in ("nvfp4-pack-quantized", "mixed-precision"):
         reasons.append(unsupported_quant_reason(method, fmt))
         return QuantConfig(method="unsupported")
     group_size = 0
     for name, group in (raw.get("config_groups") or {}).items():
         weights = group.get("weights") or {}
-        problems = []
-        if weights.get("num_bits") != 4 or weights.get("type") != "float":
-            problems.append("4-bit float weights")
-        if weights.get("strategy") != "tensor_group" or not weights.get("symmetric", False):
-            problems.append("symmetric tensor_group strategy")
-        if weights.get("scale_dtype") not in (None, "torch.float8_e4m3fn"):
-            problems.append("FP8 E4M3 scales")
-        size = weights.get("group_size")
-        if size != 16:
-            problems.append("group size 16")
+        kind = group.get("format") if mixed else "nvfp4-pack-quantized"
+        if kind == "float-quantized":
+            problems = _fp8_channel_problems(weights)
+        elif kind == "nvfp4-pack-quantized":
+            problems = _nvfp4_problems(weights)
+            group_size = weights.get("group_size") or group_size
+        else:
+            reasons.append(f"quantization group {name} ({kind}) is not supported: in mixed precision seventy reads "
+                           f"groups of NVFP4 (nvfp4-pack-quantized) and of FP8 with one scale per output channel "
+                           f"(float-quantized)")
+            continue
         if problems:
             reasons.append(f"quantization group {name} needs {', '.join(problems)}")
-        group_size = size or group_size
     if not group_size:
-        reasons.append("quantization config has no weight groups")
+        reasons.append("quantization config has no weight groups" if not raw.get("config_groups") else
+                       "quantization config has no NVFP4 weight group")
     ignore = tuple(raw.get("ignore") or ())
     for pattern in ignore:
         if pattern.startswith("re:"):
@@ -861,12 +864,42 @@ def _parse_quant(raw: dict | None, dtype: str | None, reasons: list[str]) -> Qua
     return QuantConfig(method="nvfp4", group_size=group_size, ignore=ignore)
 
 
+def _nvfp4_problems(weights: dict) -> list[str]:
+    """What a compressed-tensors NVFP4 weight group (nvfp4-pack-quantized) has other than seventy reads."""
+    problems = []
+    if weights.get("num_bits") != 4 or weights.get("type") != "float":
+        problems.append("4-bit float weights")
+    if weights.get("strategy") != "tensor_group" or not weights.get("symmetric", False):
+        problems.append("symmetric tensor_group strategy")
+    if weights.get("scale_dtype") not in (None, "torch.float8_e4m3fn"):
+        problems.append("FP8 E4M3 scales")
+    if weights.get("group_size") != 16:
+        problems.append("group size 16")
+    return problems
+
+
+def _fp8_channel_problems(weights: dict) -> list[str]:
+    """What a compressed-tensors FP8 weight group (float-quantized) of a mixed-precision checkpoint has other than
+    seventy reads: E4M3 weights with one scale per output channel, which the loader keeps as a ModelOpt FP8 module
+    (Checkpoint.kind "fp8")."""
+    problems = []
+    if weights.get("num_bits") != 8 or weights.get("type") != "float":
+        problems.append("8-bit float weights")
+    if weights.get("strategy") != "channel" or weights.get("group_size") or weights.get("block_structure"):
+        problems.append("one scale per output channel (strategy channel)")
+    if not weights.get("symmetric", False):
+        problems.append("symmetric weights")
+    if weights.get("dynamic", False):
+        problems.append("static weight scales")
+    return problems
+
+
 def unsupported_quant_reason(method, fmt=None) -> str:
     """The reason to refuse a quantization method (and its format) that seventy does not read, with the formats that
     it reads."""
     return (f"quantization {method}{f' ({fmt})' if fmt else ''} is not supported: seventy reads BF16 and FP16 "
-            f"weights, ModelOpt NVFP4, FP8 and MXFP8, compressed-tensors NVFP4 (nvfp4-pack-quantized), block-scaled "
-            f"FP8 and GGUF files")
+            f"weights, ModelOpt NVFP4, FP8 and MXFP8, compressed-tensors NVFP4 (nvfp4-pack-quantized, or "
+            f"mixed-precision of NVFP4 and FP8 per channel), block-scaled FP8 and GGUF files")
 
 
 def packed_integer_reason(names) -> str | None:
