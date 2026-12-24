@@ -29,7 +29,7 @@ from .runner import ModelRunner
 def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None, yarn_factor: float | None = None,
                expert_offload: float = 0.0, expert_profile: str | None = None, vision: bool = True,
                loop: tuple[str, int] | None = None, expert_compute: str | None = None, vision_precision: str = "fp16",
-               expert_disk: float = 0.0):
+               expert_disk: float = 0.0, expert_prefetch: int | None = None):
     """This rank's shard of the model, with the peer-to-peer all-reduce when the start check passes on every rank
     (peer_check, before the model loads).
     expert_offload: the share of each rank's routed experts kept in pinned host memory (moe.EXPERT_OFFLOAD),
@@ -39,7 +39,8 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     passes) for recurrent depth (config.loop_spec).
     expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE). expert_disk: the share of the offloaded experts
-    that stays in the model files (moe.EXPERT_DISK, the expert disk tier).
+    that stays in the model files (moe.EXPERT_DISK, the expert disk tier). expert_prefetch: experts per MoE layer of
+    the decode prefetch (moe.EXPERT_PREFETCH; None keeps SEVENTY_EXPERT_PREFETCH).
     With tensor parallel, it ends with a first NCCL all-reduce (in the row-invariant mode also an all_to_all:
     parallel.ordered_all_reduce): NCCL then makes its communicator and its peer connections (and their buffers in GPU
     memory: the all_to_all's take 48, 96 and 144 MiB on each of 2, 3 and 4 V100s) before the caller measures the
@@ -48,6 +49,8 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
     moe.EXPERT_DISK = expert_disk
+    if expert_prefetch is not None:
+        moe.EXPERT_PREFETCH = max(0, min(8, expert_prefetch))
     moe.DISK_TIERS = {}
     if expert_compute is not None:
         cpu_experts.COMPUTE = expert_compute
@@ -125,7 +128,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 yarn_factor: float | None = None, expert_offload: float = 0.0,
                 expert_profile: str | None = None, vision: bool = True, loop: tuple[str, int] | None = None, *,
                 vision_precision: str = "fp16", expert_compute: str | None = None, expert_disk: float = 0.0,
-                memory_limit: int | None = None) -> None:
+                expert_prefetch: int | None = None, memory_limit: int | None = None) -> None:
     """A tensor-parallel worker: rank of size, on device_name. utilization and memory_limit
     (--gpu-memory-utilization, --gpu-memory) set the memory cap of its GPU (distributed.memory_cap), which it holds
     from the start (distributed.hold_cap) and again before the KV cache and after the CUDA graphs (the "budget" and
@@ -153,7 +156,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
         cfg, model = load_shard(model_path, rank, size, device, dtype, layers, yarn_factor=yarn_factor,
                                 expert_offload=expert_offload, expert_profile=expert_profile, vision=vision, loop=loop,
                                 vision_precision=vision_precision, expert_compute=expert_compute,
-                                expert_disk=expert_disk)
+                                expert_disk=expert_disk, expert_prefetch=expert_prefetch)
         drafter = None
         if draft_path:
             from .engine import make_drafter

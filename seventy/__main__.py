@@ -215,7 +215,6 @@ def cmd_engine(args: argparse.Namespace) -> int:
                   "reads them from the model files in the step that needs them; leave out one of them",
                   file=sys.stderr)
             return 1
-        os.environ["SEVENTY_EXPERT_PREFETCH"] = str(args.expert_prefetch)
     from . import memory
     from .api.server import ServerConfig, SettingsError, run
     from .config import (ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems,
@@ -317,7 +316,7 @@ def cmd_engine(args: argparse.Namespace) -> int:
         draft_model=draft_model, mtp_tokens=args.mtp_tokens, prefix_cache=not args.no_prefix_cache,
         cache_entries=args.cache_entries, host_cache_gib=args.host_cache_gib, yarn_factor=args.yarn_factor,
         expert_offload=args.expert_offload, expert_profile=args.expert_profile, expert_compute=args.expert_compute,
-        expert_disk=args.expert_disk, vision=not args.no_vision, vision_precision=args.vision_precision,
+        expert_disk=args.expert_disk, expert_prefetch=args.expert_prefetch, vision=not args.no_vision, vision_precision=args.vision_precision,
         max_image_pixels=args.max_image_pixels,
         loop_adapter=loop_adapter, loop_passes=passes,
     )
@@ -427,7 +426,7 @@ def cmd_panel(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """The command line of seventy: its subcommands and their options (the control panel's tests compare the engine
     options with the panel's settings)."""
-    from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES
+    from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES, PREFETCH_DEFAULT, PREFETCH_DEFAULT_SHARE
 
     parser = argparse.ArgumentParser(prog="seventy", description=__doc__)
     parser.add_argument("--version", action="version", version=f"seventy {__version__}")
@@ -497,11 +496,14 @@ def build_parser() -> argparse.ArgumentParser:
                           "more GPUs, a CPU with "
                           f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
                           f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
-    eng.add_argument("--expert-prefetch", type=int, default=0, metavar="N",
+    eng.add_argument("--expert-prefetch", type=int, default=None, metavar="N",
                      help="with --expert-offload: before each decode step of up to 16 rows, copy the N (1 to 8) host "
                           "experts per MoE layer that the router of the layer two MoE layers before predicts into "
                           "GPU slots on a side stream; a step uses a copy only when it is complete (the slots come "
-                          "from the expert cache; replies are the same bits as without; off by default)")
+                          "from the expert cache; replies are the same bits as without); 0 turns it off. Default: "
+                          f"{PREFETCH_DEFAULT} for the Qwen MoE models with at most "
+                          f"{round(PREFETCH_DEFAULT_SHARE * 100)} %% of the experts in host memory (measured faster), "
+                          "without --expert-disk and --expert-compute cpu; else off")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "

@@ -31,9 +31,9 @@ from ..config import (UnsupportedModel, generation_sampling, has_mtp, is_gguf_fo
                       mtp_tokens_default, names_have_mtp, packed_integer_reason, parse_config)
 from ..expert_profiles import has_builtin_profile
 from ..hub import hub_cache
-from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, UnreadableFile, _drafter_block, can_cpu_experts,
-                      can_offload, can_prefetch, catalog_bank_bytes, checkpoint_bytes, disk_problem,
-                      disk_refused_types,
+from ..memory import (HOST_TABLE, INDEX_FILES, PREFETCH_DEFAULT, PREFETCH_DEFAULT_SHARE, DrafterShape, UnreadableFile,
+                      _drafter_block, can_cpu_experts, can_offload, can_prefetch, catalog_bank_bytes, checkpoint_bytes,
+                      disk_problem, disk_refused_types,
                       drafter_base, drafter_for_exp, drafter_gpu_bytes, drafter_method, drafter_problems,
                       drafter_quant_problem, expert_host_share, has_fp8_masters, has_mxfp8_values, index_files,
                       kv_bytes_per_block, kv_split,
@@ -317,6 +317,7 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["experts"] = cfg.text.num_experts if cfg.text.is_moe else 0
         info.details["offload"] = can_offload(cfg, p)
         info.details["prefetch"] = can_prefetch(cfg, p)
+        info.details["prefetch_default"] = [PREFETCH_DEFAULT, PREFETCH_DEFAULT_SHARE]
         info.details["cpu_experts"] = can_cpu_experts(cfg, p)
         info.details["cpu_experts_family"] = family.cpu_experts_model(cfg)
         info.details["expert_disk"] = info.details["offload"] and disk_problem(cfg, p, 0.5, 0.5) is None

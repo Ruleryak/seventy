@@ -233,6 +233,13 @@ TIP_MAKERS.disk = () => {
     "Decoding is as fast as the disk reads the experts: an NVMe SSD reads several GB/s, a SATA SSD about 0.5 GB/s (two SATA SSDs in RAID 1 read 0.70 to 0.78 GB/s with several reads in flight, measured). Prompt steps read every expert of a layer that is not in RAM. Use the smallest share that fits the RAM; keep the model on a local SSD, not on a network share."];
 };
 
+/* Whether the engine's default turns the expert prefetch on for settings s of the model with details d
+   (memory.prefetch_default). */
+function prefetchDefault(s, d) {
+  const [n, share] = d.prefetch_default || [0, 0];
+  return !!(d.prefetch && n && s.expert_offload > 0 && s.expert_offload <= share && !(s.expert_disk > 0) && s.expert_compute !== "cpu");
+}
+
 /* Why expert prefetch does not apply to settings s of the model with details d, or null. */
 function prefetchBlock(s, d) {
   if (!d.moe) return "This model is dense: it has no experts.";
@@ -381,7 +388,7 @@ function modelDefaults(m) {
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
-    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_disk: 0, expert_prefetch: 0, yarn_factor: null,
+    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_disk: 0, expert_prefetch: null, yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
@@ -630,12 +637,14 @@ const FIELDS = [
     return [pillsEl(opts, v, (x) => set("expert_disk", x), "Experts on disk", { "data-key": "expert_disk" }), why || ok, { na: !!why, alts }];
   } },
   { id: "expert_prefetch", g: "gpus", label: "Expert prefetch", tip: "prefetch", render(s, d, set) {
-    const why = prefetchBlock(s, d), v = why ? 0 : s.expert_prefetch || 0;
+    const why = prefetchBlock(s, d), v = why ? 0 : (s.expert_prefetch ?? null);
     const on = (n) => `Copies the ${n} host expert${n > 1 ? "s" : ""} per layer that the router predicts, ahead of each decoding step. The same replies.`;
     const off = "Off: each decoding step copies the host experts it needs when it needs them.";
-    const pills = pillsEl([[0, "Off"], [1, "1"], [2, "2"], [4, "4"]].map(([x, t]) => [x, t, x && why ? why : null]), v, (x) => set("expert_prefetch", x),
+    const [n, share] = d.prefetch_default || [0, 0];
+    const auto = (x) => prefetchDefault(x, d) ? `Default: ${n} experts per layer (measured faster with at most ${Math.round(share * 100)} % of the experts in host memory). The same replies.` : `Default: off (measured slower with more than ${Math.round(share * 100)} % of the experts in host memory, or with experts on disk or computed by the CPU).`;
+    const pills = pillsEl([[null, "Default"], [0, "Off"], [1, "1"], [2, "2"], [4, "4"]].map(([x, t]) => [x, t, x && why ? why : null]), v, (x) => set("expert_prefetch", x),
       "Expert prefetch", { "data-key": "expert_prefetch" });
-    return [pills, why || (v ? on(v) : off), { na: !!why, alts: [off, on(1), on(2), on(4), prefetchBlock({ ...s, expert_offload: 0 }, d), prefetchBlock({ ...s, expert_offload: 0.5, expert_disk: 0.5 }, d)] }];
+    return [pills, why || (v === null ? auto(s) : v ? on(v) : off), { na: !!why, alts: [off, on(1), on(2), on(4), auto({ ...s, expert_offload: share }), auto({ ...s, expert_offload: 1 }), prefetchBlock({ ...s, expert_offload: 0 }, d), prefetchBlock({ ...s, expert_offload: 0.5, expert_disk: 0.5 }, d)] }];
   } },
   { id: "expert_profile", g: "gpus", label: "Expert profile", tip: "profile", render(s, d) {
     const why = !d.offload ? "Only models whose experts can stay in host memory have a profile." : !(s.expert_offload > 0) ? "On with experts in host memory (above)." : null;
@@ -903,7 +912,7 @@ function body() {
   const d = details();
   if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";
   if (out.expert_disk > 0 && diskBlock(out, d)) out.expert_disk = 0;
-  if (out.expert_prefetch && prefetchBlock(out, d)) out.expert_prefetch = 0;
+  if (out.expert_prefetch && prefetchBlock(out, d)) out.expert_prefetch = null;
   if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;
   if (out.nano_fp8 && nanoFp8Block(out, d)) out.nano_fp8 = false;
   if (out.mxfp8_rows && mxfp8Block(out, d)) out.mxfp8_rows = false;

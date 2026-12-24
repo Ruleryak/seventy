@@ -1533,6 +1533,24 @@ def can_prefetch(cfg: ModelConfig, path: str | Path) -> bool:
     return can_offload(cfg, path) and families.of(cfg).expert_prefetch
 
 
+PREFETCH_DEFAULT = 2
+"""Experts per MoE layer and step that the decode prefetch copies when --expert-prefetch is not given and
+prefetch_default turns it on."""
+PREFETCH_DEFAULT_SHARE = 0.5
+"""The largest --expert-offload share at which the decode prefetch is on when --expert-prefetch is not given:
+MEASURED_TEXT."""
+
+
+def prefetch_default(cfg: ModelConfig, path: str | Path, offload: float, disk: float = 0.0,
+                     compute: str = "gpu") -> int:
+    """Experts per MoE layer of the decode prefetch when --expert-prefetch is not given: PREFETCH_DEFAULT for a model
+    that can prefetch (can_prefetch) with 0 < offload <= PREFETCH_DEFAULT_SHARE, no expert disk tier and the GPU
+    computing the host experts (compute "gpu"); else 0 (off)."""
+    if not 0 < offload <= PREFETCH_DEFAULT_SHARE or disk > 0 or compute == "cpu":
+        return 0
+    return PREFETCH_DEFAULT if can_prefetch(cfg, path) else 0
+
+
 CPU_EXPERT_FLAGS = ("avx2", "bmi2", "fma", "f16c")
 """The x86 features that the CPU expert kernels need (--expert-compute cpu: libseventy_cpu_avx2.so)."""
 
