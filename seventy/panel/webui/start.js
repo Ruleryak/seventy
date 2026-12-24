@@ -72,7 +72,7 @@ Object.assign(TIPS, {
   repeatable: ["Repeatable replies",
     "On: a request with a seed, or a greedy one, gets the same reply whatever runs beside it. Off (default): such a reply can change after some tokens with the other requests of a step, the step kind (plain or verify), CUDA graphs or the prefix cache.",
     "The cost, measured per engine step on one V100: Qwen3.8-27B +0.2 % at 2K with one stream, +4 % (plain) and +12 % (verify) with 4 streams at 32K; MiniCPM5 up to +32 % at 128K. A prompt step holds one request, and the next turn of a conversation computes up to one prompt step (8,192 tokens) of the previous prompt again, and the previous reply.",
-    "The engine refuses models that the mode does not cover, more than 64 streams, and drafters that verify more tokens per stream than the model's repeatable attention covers. The plan says which."],
+    "The engine refuses models that the mode does not cover and drafters that verify more tokens per stream than the model's repeatable attention covers. The plan says which. With more than 64 streams, a decode step runs in parts of up to 64 streams, and the drafter's drafts are not verified in it."],
   int8: ["GGUF products with 8-bit activations",
     "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, the activations are rounded to 8 bits first, as llama.cpp does: faster on some shapes, with slightly different answers.",
     "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
