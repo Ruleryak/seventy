@@ -29,7 +29,8 @@ def qwen_exp() -> dict:
     """A small Qwen4-Exp text config: hyper-connections, PLE at layers 1 and 4, the QSA indexer."""
     t = copy.deepcopy(qwen_dense()["text_config"])
     t.update(model_type="qwen4_exp_text", hc_count=4, hc_lowrank=8, ple_layer_ids=[2, 5], ple_embed_dim=32,
-             ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, indexer_n_heads=4, indexer_kv_heads=1,
+             ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=20_000_000,
+             make_ngram_vocab_size_divisible_by=128, indexer_n_heads=4, indexer_kv_heads=1,
              indexer_head_dim=64, indexer_budget=64, indexer_compress_ratio=4, output_gate_type="sigmoid",
              layer_types=["linear_attention", "indexed_attention", "linear_attention", "full_attention",
                           "linear_attention", "indexed_attention"])

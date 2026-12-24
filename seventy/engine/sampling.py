@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 
 import torch
 
+from . import chain
+from .constrain import Constraint
+from .noise import NO_KEY, key_of, pick, pick_vocab, scaled
 from .penalties import CLOSE_MAX, forced_token, windowed
 
 KMAX = 64
@@ -20,7 +23,10 @@ class SamplingParams:
     penalty_window: the presence, frequency and repetition penalties count only the last this many output tokens (0:
     all of them; llama.cpp's penalty_last_n). thinking_budget: when the first this many output tokens do not hold
     think_end (the request's thinking is still open), the next tokens are thinking_close, whose last token is
-    think_end (0: no budget; the server sets thinking_close and think_end for requests whose thinking is on)."""
+    think_end (0: no budget; the server sets thinking_close and think_end for requests whose thinking is on).
+
+    tier and priority set when the request starts (seventy.engine.scheduler): tier -1 (OpenAI's service_tier
+    priority), 0 (normal) or 1 (flex) first, then priority (vLLM's priority field, lower first), then arrival."""
 
     max_tokens: int = 256
     temperature: float = 1.0
@@ -41,6 +47,37 @@ class SamplingParams:
     thinking_budget: int = 0
     thinking_close: tuple[int, ...] = ()
     think_end: int = -1
+    allowed_token_ids: tuple[int, ...] = ()
+    bad_words: tuple[tuple[int, ...], ...] = ()
+    logprob_token_ids: tuple[int, ...] = ()
+    penalty_last_n: int = 0
+    typical_p: float = 1.0
+    top_n_sigma: float = -1.0
+    xtc_probability: float = 0.0
+    xtc_threshold: float = 0.1
+    dynatemp_range: float = 0.0
+    dynatemp_exponent: float = 1.0
+    min_keep: int = 0
+    dry_multiplier: float = 0.0
+    dry_base: float = 1.75
+    dry_allowed_length: int = 2
+    dry_penalty_last_n: int = 64
+    dry_breakers: tuple[tuple[int, tuple[int, ...]], ...] = ()
+    mirostat: int = 0
+    mirostat_tau: float = 5.0
+    mirostat_eta: float = 0.1
+    adaptive_target: float = -1.0
+    adaptive_decay: float = 0.9
+    samplers: tuple[str, ...] = ()
+    repetition_detection: tuple[int, int, int] = ()
+    cache_prompt: bool = True
+    cache_salt: str = ""
+    constraint: Constraint | None = None
+    tier: int = 0
+    priority: int = 0
+
+    def __post_init__(self):
+        self.constraint = Constraint.of(self.constraint)
 
     def check(self) -> None:
         if self.max_tokens < 1:
@@ -58,8 +95,8 @@ class SamplingParams:
         for name in ("presence_penalty", "frequency_penalty"):
             if not -2.0 <= getattr(self, name) <= 2.0:
                 raise ValueError(f"{name} must be in [-2, 2]")
-        if any(not -100.0 <= b <= 100.0 for _, b in self.logit_bias):
-            raise ValueError("logit_bias values must be in [-100, 100]")
+        if any(not (-100.0 <= b <= 100.0 or b == float("-inf")) for _, b in self.logit_bias):
+            raise ValueError("logit_bias values must be in [-100, 100] (or -inf: the token never comes)")
         if self.penalty_window < 0:
             raise ValueError("penalty_window must not be negative")
         if self.thinking_budget < 0:
@@ -70,6 +107,33 @@ class SamplingParams:
         for n in (self.logprobs, self.prompt_logprobs):
             if n is not None and not 0 <= n <= 20:
                 raise ValueError("logprobs and prompt_logprobs must be between 0 and 20")
+        if self.tier not in (-1, 0, 1):
+            raise ValueError("tier must be -1 (priority), 0 (normal) or 1 (flex)")
+        if self.constraint is not None and (self.min_tokens or self.ignore_eos):
+            raise ValueError("min_tokens and ignore_eos cannot be used with response_format or tool calls that the "
+                             "grammar enforces: a complete reply allows only its end token")
+        if self.logprob_token_ids and self.logprobs is None:
+            raise ValueError("logprob_token_ids needs logprobs")
+        if self.penalty_last_n < -1:
+            raise ValueError("repeat_last_n must be -1 or at least 0")
+        if not 0.0 <= self.xtc_probability <= 1.0:
+            raise ValueError("xtc_probability must be in [0, 1]")
+        if self.typical_p <= 0.0:
+            raise ValueError("typical_p must be positive")
+        if self.dynatemp_range < 0 or self.min_keep < 0:
+            raise ValueError("dynatemp_range and min_keep must not be negative")
+        if self.dry_multiplier < 0 or self.dry_allowed_length < 0 or self.dry_penalty_last_n < -1:
+            raise ValueError("dry_multiplier and dry_allowed_length must not be negative; dry_penalty_last_n must "
+                             "be -1 or at least 0")
+        if self.mirostat not in (0, 1, 2):
+            raise ValueError("mirostat must be 0, 1 or 2")
+        if not 0.0 <= self.adaptive_decay <= 0.99:
+            raise ValueError("adaptive_decay must be in [0, 0.99]")
+        if self.repetition_detection:
+            big, small, count = self.repetition_detection
+            if big < 0 or small < 0 or small > big or (big > 0 and count < 2):
+                raise ValueError("repetition_detection: max_pattern_size and min_pattern_size must be at least 0 "
+                                 "with min_pattern_size <= max_pattern_size, and min_count at least 2")
 
 
 @dataclass
@@ -85,18 +149,75 @@ class TokenLogprobs:
 @dataclass
 class RowState:
     """What the sampler needs to know about one row: its parameters, earlier tokens, and its random generator.
-    penalized: its logits already have its penalties (a decode graph applied them, seventy.engine.penalties)."""
+    penalized: its logits already have its penalties (a decode graph applied them, seventy.engine.penalties). state:
+    the request's sampler state (mirostat, adaptive_p: seventy.engine.chain), kept from step to step."""
 
     params: SamplingParams
     prompt: list[int]
     output: list[int]
     generator: torch.Generator | None
     penalized: bool = False
+    state: dict | None = None
+
+    @property
+    def key(self) -> int | None:
+        """The key of keyed sampling (seventy.engine.noise): sampled rows with a seed; None for the others and for
+        rows of llama.cpp's sampler chain (seventy.engine.chain), which draw from their seeded generator in every
+        step, as sample() does."""
+        p = self.params
+        return key_of(p.seed) if p.seed is not None and p.temperature > 0 and not chain.uses_chain(p) else None
+
+    @property
+    def position(self) -> int:
+        """The position of the row's next token in its sequence (prompt and output)."""
+        return len(self.prompt) + len(self.output)
 
 
-def _apply_penalties(logits: torch.Tensor, row: RowState) -> torch.Tensor:
-    """A forced token (thinking budget: only that token stays possible), else the logit bias, then the repetition,
-    frequency and presence penalties of a row (vLLM's order) over its penalty window, in place."""
+def host_only(p: SamplingParams) -> str | None:
+    """Why a request's sampling takes the host path in every step (None: it does not): llama.cpp's sampler chain
+    (seventy.engine.chain), llama.cpp's penalty window over the prompt and the output (penalty_last_n), vLLM's
+    allowed_token_ids, bad_words and logprob_token_ids."""
+    if chain.uses_chain(p):
+        return "llama.cpp samplers"
+    if p.penalty_last_n:
+        return "repeat_last_n"
+    if p.allowed_token_ids:
+        return "allowed_token_ids"
+    if p.bad_words:
+        return "bad_words"
+    if p.logprob_token_ids:
+        return "logprob_token_ids"
+    return None
+
+
+def repeats(output: list[int], longest: int, shortest: int, count: int) -> bool:
+    """vLLM's repetition_detection (check_sequence_repetition): whether the output ends with a pattern of shortest
+    (0: 1) to longest tokens that repeats count times in a row."""
+    shortest = max(shortest, 1)
+    if longest <= 0 or count < 2 or shortest > longest:
+        return False
+    for size in range(shortest, longest + 1):
+        if size * count > len(output):
+            return False
+        if all(output[-(size * m + n)] == output[-n] for n in range(1, size + 1) for m in range(1, count)):
+            return True
+    return False
+
+
+def bad_word_bans(p: SamplingParams, output: list[int]) -> list[int]:
+    """The tokens that would complete one of the request's bad words after its output (vLLM: the last token of a
+    bad word whose other tokens end the output)."""
+    out = []
+    for word in p.bad_words:
+        k = len(word) - 1
+        if k <= len(output) and (k == 0 or list(output[-k:]) == list(word[:-1])):
+            out.append(word[-1])
+    return out
+
+
+def prepare(logits: torch.Tensor, row: RowState) -> torch.Tensor:
+    """A forced token (thinking budget: only that token stays possible), else the logit bias, vLLM's
+    allowed_token_ids and bad_words of a row, in place."""
     p = row.params
     forced = forced_token(p, row.output)
     if forced is not None:
@@ -105,6 +226,24 @@ def _apply_penalties(logits: torch.Tensor, row: RowState) -> torch.Tensor:
         return logits
     for t, b in p.logit_bias:
         logits[t] += b
+    if p.allowed_token_ids:
+        keep = torch.full_like(logits, float("-inf"))
+        ids = torch.tensor(p.allowed_token_ids, device=logits.device)
+        keep[ids] = 0.0
+        logits += keep
+    for t in bad_word_bans(p, row.output):
+        logits[t] = float("-inf")
+    return logits
+
+
+def penalize(logits: torch.Tensor, row: RowState) -> torch.Tensor:
+    """The repetition, frequency and presence penalties of a row (vLLM's order) over its penalty window, in place;
+    with penalty_last_n (llama.cpp's repeat_last_n) over the last tokens of the prompt and the output instead."""
+    p = row.params
+    if forced_token(p, row.output) is not None:
+        return logits
+    if p.penalty_last_n:
+        return chain.penalties_llama(logits, p, list(row.prompt) + list(row.output))
     out = windowed(p, row.output)
     if p.repetition_penalty != 1.0:
         seen = torch.tensor(sorted(set(row.prompt) | set(out)), dtype=torch.long, device=logits.device)
@@ -115,6 +254,32 @@ def _apply_penalties(logits: torch.Tensor, row: RowState) -> torch.Tensor:
         ids, counts = torch.tensor(out, device=logits.device).unique(return_counts=True)
         logits[ids] -= p.presence_penalty + p.frequency_penalty * counts.to(logits.dtype)
     return logits
+
+
+def _apply_penalties(logits: torch.Tensor, row: RowState) -> torch.Tensor:
+    """A forced token (thinking budget: only that token stays possible), else the logit bias and token masks
+    (prepare), then the repetition, frequency and presence penalties of a row (penalize), in place."""
+    if forced_token(row.params, row.output) is not None:
+        return prepare(logits, row)
+    return penalize(prepare(logits, row), row)
+
+
+def ban_early_stops(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> torch.Tensor:
+    """min_tokens: the end tokens and the stop tokens get -inf while the output is shorter, in place."""
+    p = row.params
+    if len(row.output) < p.min_tokens:
+        for t in (*eos_ids, *p.stop_token_ids):
+            logits[t] = float("-inf")
+    return logits
+
+
+def chain_target(logits: torch.Tensor, row: RowState, eos_ids: tuple[int, ...]) -> chain.Target:
+    """llama.cpp's chain of a row (seventy.engine.chain) on a copy of its FP32 logits: the bias and token masks and
+    min_tokens first; a forced token is the only possible one."""
+    x = ban_early_stops(prepare(logits.float().clone(), row), row, eos_ids)
+    if forced_token(row.params, row.output) is not None:
+        return chain.Target(torch.softmax(x, -1))
+    return chain.target(x, row, penalize)
 
 
 def _filter(logits: torch.Tensor, p: SamplingParams) -> torch.Tensor:
@@ -168,7 +333,7 @@ def on_device(row: RowState) -> bool:
     1 .. KMAX, min_p alone (min_p_only) or top_p without top_k (top_p_only); for the last two, sample_top tells
     whether its top logits hold every kept token."""
     p = row.params
-    if len(row.output) < p.min_tokens or p.logit_bias:
+    if len(row.output) < p.min_tokens or p.logit_bias or host_only(p):
         return False
     if not row.penalized and (p.repetition_penalty != 1.0 or p.presence_penalty or p.frequency_penalty
                               or forced_token(p, row.output) is not None):
@@ -184,18 +349,19 @@ TOP_P_MARGIN = 1e-4
 """The probability margin by which the top KMAX tokens must exceed top_p for sample_top to hold the whole nucleus."""
 
 
-def sample_top(logits: torch.Tensor, settings: torch.Tensor,
-               whole_vocab: bool | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+def sample_top(logits: torch.Tensor, settings: torch.Tensor, whole_vocab: bool | None = None,
+               keys: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """The next token of each row of FP32 logits [B, V], on their device, for all rows at once, and whether the token
     is exact. settings: FP32 [5, B] of temperature, top_k, top_p, min_p and a uniform random number u per row. A
     greedy row (temperature 0) takes the argmax. A sampled row takes the top KMAX logits divided by the temperature,
     keeps the top_k of them (all of them for top_k 0), then the smallest set whose probability reaches top_p and the
     tokens of at least min_p times the top probability (as _filter), and returns the token where the cumulative
-    probability passes u. A row of top_k 0 and top_p 1 (min_p_only) is exact only when the last of its top KMAX
-    logits misses min_p, so that no other token of the vocabulary passes it. A row of top_k 0 and top_p below 1
-    (top_p_only) measures top_p over the whole vocabulary (its log-sum-exp), and is exact only when its top KMAX
-    tokens hold more than top_p of the probability. The caller samples the inexact rows again. whole_vocab: whether
-    any row is top_p_only (None: read it from settings, which waits for the device)."""
+    probability passes u; a keyed row (keys: int64 [3, B] of keyed flag, key and position, seventy.engine.noise)
+    returns the keyed token of the kept tokens instead. A row of top_k 0 and top_p 1 (min_p_only) is exact only when
+    the last of its top KMAX logits misses min_p, so that no other token of the vocabulary passes it. A row of top_k 0
+    and top_p below 1 (top_p_only) measures top_p over the whole vocabulary (its log-sum-exp), and is exact only when
+    its top KMAX tokens hold more than top_p of the probability. The caller samples the inexact rows again.
+    whole_vocab: whether any row is top_p_only (None: read it from settings, which waits for the device)."""
     temp, top_k, top_p, min_p, u = settings
     k = min(KMAX, logits.shape[-1])
     vals, idx = torch.topk(logits, k, dim=-1)
@@ -218,8 +384,12 @@ def sample_top(logits: torch.Tensor, settings: torch.Tensor,
     keep[:, 0] = True
     probs = probs * keep
     cdf = torch.cumsum(probs / probs.sum(-1, keepdim=True), -1)
-    pick = (cdf < u[:, None]).sum(-1).clamp(max=k - 1)
-    return torch.where(temp > 0, idx.gather(1, pick[:, None])[:, 0], logits.argmax(-1)), exact
+    last = torch.where(probs > 0, ranks, torch.zeros_like(ranks)).amax(-1)
+    at = torch.minimum((cdf < u[:, None]).sum(-1), last)
+    token = idx.gather(1, at[:, None])[:, 0]
+    if keys is not None:
+        token = torch.where(keys[0] > 0, pick(vals, idx, keep, keys[1], keys[2]), token)
+    return torch.where(temp > 0, token, logits.argmax(-1)), exact
 
 
 def draw(logits: torch.Tensor, generator: torch.Generator | None) -> int:
@@ -229,7 +399,8 @@ def draw(logits: torch.Tensor, generator: torch.Generator | None) -> int:
     cdf = torch.cumsum(torch.softmax(logits.float(), dim=-1), dim=-1)
     u = float(torch.rand((), generator=generator))
     target = torch.full((1,), u, dtype=cdf.dtype, device=cdf.device) * cdf[-1:]
-    return int(torch.searchsorted(cdf, target, right=True).clamp(max=cdf.numel() - 1))
+    last = torch.searchsorted(cdf, cdf[-1:])
+    return int(torch.minimum(torch.searchsorted(cdf, target, right=True), last))
 
 
 def greedy_ids(logits: torch.Tensor) -> torch.Tensor:
@@ -243,11 +414,14 @@ def greedy_ids(logits: torch.Tensor) -> torch.Tensor:
     return logits.argmax(-1)
 
 
-def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] = ()) -> tuple[list[int], list]:
+def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] = (),
+           raw: torch.Tensor | None = None) -> tuple[list[int], list]:
     """The next token of each row, and its logprobs (None for rows that did not ask for them). The rows that
     on_device accepts take sample_top together (greedy ones only: the argmax), with one random number each from their
-    generator; the others, and the min_p_only and top_p_only rows whose top logits do not hold every kept token, take
-    the host path (penalties, min_tokens, any top_k) one at a time."""
+    generator (keyed rows: none, seventy.engine.noise); the others, and the min_p_only and top_p_only rows whose top
+    logits do not hold every kept token, take the host path (penalties, min_tokens, any top_k) one at a time. raw:
+    the logits of the logprobs, when logits have grammar masks (the logprobs are those of the model's own
+    distribution); None: logits."""
     tokens = [0] * len(rows)
     fast = [i for i, r in enumerate(rows) if on_device(r)]
     done = set()
@@ -257,12 +431,19 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
         if all(p.temperature == 0 for p in params):
             got, exact = greedy_ids(sel).tolist(), [True] * len(fast)
         else:
+            keyed = [rows[i].key for i in fast]
             settings = torch.tensor([[p.temperature for p in params], [p.top_k for p in params],
                                      [p.top_p for p in params], [p.min_p for p in params],
-                                     [float(torch.rand((), generator=rows[i].generator)) if p.temperature > 0
-                                      else 0.0 for i, p in zip(fast, params, strict=True)]], dtype=torch.float32)
+                                     [float(torch.rand((), generator=rows[i].generator))
+                                      if p.temperature > 0 and key is None else 0.0
+                                      for i, p, key in zip(fast, params, keyed, strict=True)]], dtype=torch.float32)
+            keys = None
+            if any(key is not None for key in keyed):
+                keys = torch.tensor([[int(key is not None) for key in keyed], [NO_KEY if key is None else key
+                                     for key in keyed], [rows[i].position for i in fast]], dtype=torch.long)
+                keys = keys.to(logits.device, non_blocking=True)
             got, exact = sample_top(sel, settings.to(logits.device, non_blocking=True),
-                                    whole_vocab=any(top_p_only(p) for p in params))
+                                    whole_vocab=any(top_p_only(p) for p in params), keys=keys)
             got, exact = got.tolist(), exact.tolist()
         for i, t, ok in zip(fast, got, exact, strict=True):
             if ok:
@@ -272,22 +453,52 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
         if i in done:
             continue
         p = row.params
+        if chain.uses_chain(p):
+            t = chain_target(logits[i], row, eos_ids)
+            tokens[i] = draw_probs(t.probs, row.generator)
+            t.take(tokens[i])
+            continue
         x = logits[i].clone()
         if not row.penalized:
             x = _apply_penalties(x, row)
-        if len(row.output) < p.min_tokens:
-            for t in (*eos_ids, *p.stop_token_ids):
-                x[t] = float("-inf")
+        x = ban_early_stops(x, row, eos_ids)
         if p.temperature == 0:
             tokens[i] = int(x.argmax())
             continue
-        tokens[i] = draw(_filter(x / p.temperature, p), row.generator)
+        if row.key is not None:
+            tokens[i] = pick_vocab(_filter(scaled(x, p.temperature), p), row.key, row.position)
+        else:
+            tokens[i] = draw(_filter(x / p.temperature, p), row.generator)
     lps = [None] * len(rows)
     want = [i for i, r in enumerate(rows) if r.params.logprobs is not None]
     if want:
         n = max(rows[i].params.logprobs for i in want)
-        got = logprobs_of(logits[want], torch.tensor([tokens[i] for i in want], device=logits.device), n)
+        got = logprobs_of((logits if raw is None else raw)[want],
+                          torch.tensor([tokens[i] for i in want], device=logits.device), n)
         for i, lp in zip(want, got):
-            lp.top = lp.top[: rows[i].params.logprobs]
-            lps[i] = lp
+            lps[i] = chosen_top(lp, (logits if raw is None else raw)[i], rows[i].params)
     return tokens, lps
+
+
+def chosen_top(lp: TokenLogprobs, logits: torch.Tensor, p: SamplingParams) -> TokenLogprobs:
+    """A token's logprobs with the top list of the request: its top logprobs, or with vLLM's logprob_token_ids the
+    log probabilities of those tokens, in their order."""
+    if p.logprob_token_ids:
+        lsm = torch.log_softmax(logits.float(), dim=-1)
+        ids = torch.tensor(p.logprob_token_ids, device=logits.device)
+        lp.top = list(zip(p.logprob_token_ids, lsm[ids].tolist()))
+    else:
+        lp.top = lp.top[: p.logprobs]
+    return lp
+
+
+def draw_probs(probs: torch.Tensor, generator: torch.Generator | None) -> int:
+    """A token drawn from probabilities (one row; zero for tokens that cannot come), by the inverse of the
+    cumulative distribution at one uniform number of the generator."""
+    cdf = torch.cumsum(probs.float(), dim=-1)
+    u = float(torch.rand((), generator=generator))
+    target = torch.full((1,), u, dtype=cdf.dtype, device=cdf.device) * cdf[-1:]
+    i = int(torch.searchsorted(cdf, target, right=True).clamp(max=cdf.numel() - 1))
+    while probs[i] <= 0 and i > 0:
+        i -= 1
+    return i

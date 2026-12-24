@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.api.inkling2_chat import Inkling2Parser, template_options
 
@@ -63,7 +64,7 @@ def inkling_folder():
 
         return Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True,
                                       allow_patterns=["*.json", "*.jinja"]))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("thinkingmachines/Inkling-2-Mini is not in the Hugging Face cache")
 
 

@@ -39,7 +39,8 @@ def setup(lengths, ctx, hq=6, hkv=2, bs=16, seed=0):
 
 
 @pytest.mark.parametrize("kv", ["fp16", "int8"])
-@pytest.mark.parametrize("lengths, ctx, hkv", [([1, 1, 1], [0, 37, 250], 2), ([8, 8, 8, 8], [5000, 3001, 70, 9000], 1),
+@pytest.mark.parametrize("lengths, ctx, hkv", [([1], [100], 2), ([1, 1, 1], [0, 37, 250], 2), ([9, 4], [600, 17], 2),
+                                              ([8, 8, 8, 8], [5000, 3001, 70, 9000], 1), ([8, 3], [12345, 40], 1),
                                               ([8, 3, 1, 5], [1, 63, 64, 120], 1)])
 def test_prep_and_attention_match_reference(lengths, ctx, hkv, kv):
     hq, d, bs, eps = 6, 256, 16, 1e-6
@@ -75,8 +76,7 @@ def test_prep_and_attention_match_reference(lengths, ctx, hkv, kv):
                            slots.int().to(dev), kk, kvv, hq, hkv, eps, dks, dvs)
     torch.testing.assert_close(qd.cpu().float(), q.float(), rtol=0, atol=2e-3)
     if kv == "int8":
-        mism = (kk.cpu() != rk).sum().item()
-        assert mism <= kk.numel() * 1e-4, mism
+        assert torch.equal(kk.cpu(), rk)
         torch.testing.assert_close(dks.cpu(), rks, rtol=1e-3, atol=0)
         assert torch.equal(kvv.cpu(), rv) and torch.equal(dvs.cpu(), rvs)
     else:
@@ -89,7 +89,8 @@ def test_prep_and_attention_match_reference(lengths, ctx, hkv, kv):
 
 
 @pytest.mark.parametrize("kv", ["fp16", "int8", "int8-grouped", "int8-splitd"])
-@pytest.mark.parametrize("lengths, ctx, hkv", [([100, 37], [0, 130], 2), ([700, 9, 300], [5000, 0, 63], 1)])
+@pytest.mark.parametrize("lengths, ctx, hkv", [([64], [0], 2), ([100, 37], [0, 130], 2), ([200], [70], 2),
+                                              ([700, 9, 300], [5000, 0, 63], 1), ([1000], [20000], 1)])
 def test_flash_attention_matches_reference(lengths, ctx, hkv, kv):
     hq, d, bs = 6, 256, 16
     qkv, starts, bt, k_cache, v_cache, positions = setup(lengths, ctx, hq, hkv, bs, seed=3)
@@ -114,9 +115,11 @@ def test_flash_attention_matches_reference(lengths, ctx, hkv, kv):
     assert err < 4e-3, err
 
 
-@pytest.mark.parametrize("splits", [1, 5])
-@pytest.mark.parametrize("lengths, ctx, hkv", [([130, 1], [3000, 900], 1), ([700, 9, 300], [5000, 0, 63], 1),
-                                              ([8, 3, 1, 5], [1, 63, 64, 120], 1)])
+@pytest.mark.parametrize("splits", [1, 2, 5, 64])
+@pytest.mark.parametrize("lengths, ctx, hkv", [([64], [0], 2), ([100, 37], [0, 130], 2), ([130, 1], [3000, 900], 1),
+                                              ([700, 9, 300], [5000, 0, 63], 1), ([1], [100], 2),
+                                              ([8, 3, 1, 5], [1, 63, 64, 120], 1), ([9, 4, 59], [600, 17, 0], 2),
+                                              ([75, 10], [40, 2000], 1)])
 def test_prefill_attention_splits_match_reference(lengths, ctx, hkv, splits):
     hq, d, bs = 6, 256, 16
     qkv, starts, bt, k_cache, v_cache, positions = setup(lengths, ctx, hq, hkv, bs, seed=5)
@@ -162,8 +165,8 @@ def test_prep_multimodal_positions_match_reference():
     torch.testing.assert_close(kk.cpu()[blocks, offs].float(), k.float(), rtol=0, atol=2e-3)
 
 
-@pytest.mark.parametrize("split_context", [0, 4096])
-@pytest.mark.parametrize("seqs, tokens", [(1, 8), (3, 5), (8, 1)])
+@pytest.mark.parametrize("split_context", [0, 4096, 1 << 30])
+@pytest.mark.parametrize("seqs, tokens", [(1, 8), (4, 8), (3, 5), (8, 2), (1, 1), (8, 1)])
 def test_verify_attention_splitd_matches_verify_kernel(seqs, tokens, split_context, monkeypatch):
     """The hybrid verify path (split-D kernel from split_context cached keys, the verify kernel below; fixed grid,
     splits chosen per tile on the GPU) gives the verify kernel's output for short and long contexts in one batch,
@@ -192,3 +195,69 @@ def test_verify_attention_splitd_matches_verify_kernel(seqs, tokens, split_conte
     del poison
     got = kernels.verify_attention(q, qkv, k, v, bt, qs, cl, tokens, scale, ks, vs)
     torch.testing.assert_close(got.float(), ref.float(), rtol=2e-3, atol=2e-3)
+
+
+def _int8_case(hq, hkv, ctxs, tokens, seed):
+    """Random INT8 caches with shuffled block tables, queries and qkv rows for len(ctxs) sequences of `tokens` new
+    tokens each (block size 16, head size 256)."""
+    torch.manual_seed(seed)
+    seqs, d, bs = len(ctxs), 256, 16
+    per = -(-(max(ctxs) + tokens) // bs)
+    blocks = per * seqs + 1
+    k = torch.randint(-127, 127, (blocks, bs, hkv, d), dtype=torch.int8, device="cuda")
+    v = torch.randint(-127, 127, (blocks, bs, hkv, d), dtype=torch.int8, device="cuda")
+    ks = torch.rand(blocks, bs, hkv, device="cuda") * 0.02
+    vs = torch.rand(blocks, bs, hkv, device="cuda") * 0.02
+    q = torch.randn(tokens * seqs, hq, d, device="cuda").half()
+    qkv = torch.randn(tokens * seqs, 2 * hq * d + 2 * hkv * d, device="cuda").half()
+    bt = torch.randperm(blocks - 1, device="cuda")[: per * seqs].int().view(seqs, per)
+    return q, qkv, k, v, bt, ks, vs
+
+
+CANON_CASES = [
+    (24, 4, [5, 700, 4093], 8),
+    (24, 4, [5117, 30011], 8),
+    (16, 2, [2556, 64, 9000], 8),
+    (16, 2, [10235], 5),
+    (24, 4, [1, 81911], 1),
+]
+"""Steps of the row-invariant attention tests: 27B and 35B-A3B head shapes (48 and 64 rows per KV head at 8 tokens),
+rows that cross a step of the range ladder (5,120 and 10,240 keys at 40 ranges), plain steps."""
+
+
+@pytest.mark.parametrize("hq, hkv, ctxs, tokens", CANON_CASES)
+def test_canon_attention_matches_decode_attention(hq, hkv, ctxs, tokens):
+    """The row-invariant attention (canon_attention) computes the attention of the other kernels, also with NaN in the
+    reused workspace memory."""
+    q, qkv, k, v, bt, ks, vs = _int8_case(hq, hkv, ctxs, tokens, 11)
+    seqs = len(ctxs)
+    qs = torch.arange(seqs + 1, dtype=torch.int32, device="cuda") * tokens
+    cl = torch.tensor(ctxs, dtype=torch.int32, device="cuda")
+    scale = 1 / math.sqrt(256)
+    ref = kernels.decode_attention(q, qkv, k, v, bt, qs, cl, tokens, 0, scale, ks, vs)
+    poison = torch.full((tokens * seqs * hq * kernels.VERIFY_CANON * 258,), float("nan"), device="cuda")
+    del poison
+    got = kernels.canon_attention(q, qkv, k, v, bt, qs, cl, tokens, scale, ks, vs)
+    torch.testing.assert_close(got.float(), ref.float(), rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("hq, hkv, ctxs, tokens", CANON_CASES)
+def test_canon_attention_rows_do_not_depend_on_the_step(hq, hkv, ctxs, tokens):
+    """Each row of a verify step (tokens per sequence) gets the bits of a plain step at its position (one token per
+    sequence) and of a step of its sequence alone; the default kernels give some of these rows other bits."""
+    q, qkv, k, v, bt, ks, vs = _int8_case(hq, hkv, ctxs, tokens, 12)
+    seqs = len(ctxs)
+    i32 = lambda xs: torch.tensor(xs, dtype=torch.int32, device="cuda")  # noqa: E731
+    scale = 1 / math.sqrt(256)
+    full = kernels.canon_attention(q, qkv, k, v, bt, i32([b * tokens for b in range(seqs + 1)]), i32(ctxs), tokens,
+                                   scale, ks, vs)
+    for j in range(tokens):
+        rows = torch.tensor([b * tokens + j for b in range(seqs)], device="cuda")
+        plain = kernels.canon_attention(q[rows], qkv[rows], k, v, bt, i32(list(range(seqs + 1))),
+                                        i32([c + j for c in ctxs]), 1, scale, ks, vs)
+        assert torch.equal(plain, full[rows]), f"token {j}"
+    for b, c in enumerate(ctxs):
+        part = slice(b * tokens, (b + 1) * tokens)
+        alone = kernels.canon_attention(q[part], qkv[part], k, v, bt[b : b + 1], i32([0, tokens]), i32([c]), tokens,
+                                        scale, ks, vs)
+        assert torch.equal(alone, full[part]), f"sequence {b}"

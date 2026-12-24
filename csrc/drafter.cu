@@ -15,14 +15,18 @@
  *                    query heads (to q_out) and key heads (into the K ring), and V into the V ring, at ring index
  *                    position % ring.
  *   drafter_attention the block attention: each block row (token t of sequence b, at position start + t) sees the
- *                    keys at positions [max(0, start + t - window + 1), start + block) of its ring, so a block of
- *                    queries reads at most window + block - 1 keys. Splits of 64 keys run on the tensor cores
- *                    (WMMA 16 x 16 x 16, FP16 in, FP32 accumulation), one block of 4 warps each, with an exact
- *                    softmax per split. A block issues all its loads before the first store to shared memory, and
- *                    its 43.5 KB of shared memory (the scores take the place of q, P the place of K) let two
- *                    blocks share an SM. Each split writes its unnormalized output, row maximum and row sum; a
- *                    combine kernel merges the splits. (A version with several tiles per block and an online
- *                    softmax needs 74 KB of shared memory, one block of 4 warps per SM, and was no faster.)
+ *                    keys at positions [max(0, start + row_step * t - window + 1), start + block) of its ring, so a
+ *                    block of queries reads at most window + block - 1 keys. row_step 1 (seventy_drafter_attention):
+ *                    each row its own sliding window; row_step 0 (seventy_drafter_attention_step, window W + 1):
+ *                    every row of the block sees the W positions before the block and the block (the DSpark
+ *                    drafter of Inkling 2, as the block decode attention of Mistral's vLLM fork). Splits of 64
+ *                    keys run on the tensor cores (WMMA 16 x 16 x 16, FP16 in, FP32 accumulation), one block of 4
+ *                    warps each, with an exact softmax per split. A block issues all its loads before the first
+ *                    store to shared memory, and its 43.5 KB of shared memory (the scores take the place of q, P
+ *                    the place of K) let two blocks share an SM. Each split writes its unnormalized output, row
+ *                    maximum and row sum; a combine kernel merges the splits. (A version with several tiles per
+ *                    block and an online softmax needs 74 KB of shared memory, one block of 4 warps per SM, and was
+ *                    no faster.)
  *   silu_mul_scale   p = silu(gate) * up in FP32, rows scaled into the FP16 range (scale = max(1, max|p| / 16384)).
  */
 
@@ -172,7 +176,7 @@ __global__ void __launch_bounds__(kAttnThreads) drafter_attention_kernel(float *
                                                                          const int64_t *slots, const int64_t *starts,
                                                                          int heads, int kv_heads, int block,
                                                                          int window, int ring, int splits,
-                                                                         float scale, int kv_div) {
+                                                                         float scale, int kv_div, int row_step) {
   __shared__ __align__(32) half qs[kRows * kLd];
   __shared__ __align__(32) half ks[kKeys * kLd];
   __shared__ __align__(32) half vs[kKeys * kLd];
@@ -264,7 +268,7 @@ __global__ void __launch_bounds__(kAttnThreads) drafter_attention_kernel(float *
 
   for (int r = warp; r < kRows; r += kAttnThreads / 32) {
     const int t = r / rep;
-    const int64_t lo = start + t - (window - 1);
+    const int64_t lo = start + static_cast<int64_t>(row_step) * t - (window - 1);
     float v[2];
     float m = -INFINITY;
 #pragma unroll
@@ -466,9 +470,20 @@ SEVENTY_API int seventy_drafter_attention(void *out, const void *q, const void *
                                           const int64_t *slots, const int64_t *starts, int seqs, int heads,
                                           int kv_heads, int head_dim, int block, int window, int ring, float scale,
                                           void *workspace, int64_t workspace_bytes, cudaStream_t stream) {
+  if (window + block > ring) return SEVENTY_ERR_INVALID_ARGUMENT;
+  return seventy_drafter_attention_step(out, q, k_ring, v_ring, slots, starts, seqs, heads, kv_heads, head_dim, block,
+                                        window, ring, scale, 1, workspace, workspace_bytes, stream);
+}
+
+SEVENTY_API int seventy_drafter_attention_step(void *out, const void *q, const void *k_ring, const void *v_ring,
+                                               const int64_t *slots, const int64_t *starts, int seqs, int heads,
+                                               int kv_heads, int head_dim, int block, int window, int ring,
+                                               float scale, int row_step, void *workspace, int64_t workspace_bytes,
+                                               cudaStream_t stream) {
   using namespace seventy;
   if (out == nullptr || q == nullptr || k_ring == nullptr || v_ring == nullptr || slots == nullptr ||
-      starts == nullptr || head_dim != kD || seqs < 0 || window + block > ring)
+      starts == nullptr || head_dim != kD || seqs < 0 || window < 1 || window - 1 + block > ring ||
+      (row_step != 0 && row_step != 1))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   const int groups = seventy_drafter_attention_groups(heads, kv_heads, block);
   if (groups == 0) return SEVENTY_ERR_INVALID_ARGUMENT;
@@ -482,7 +497,7 @@ SEVENTY_API int seventy_drafter_attention(void *out, const void *q, const void *
   float *ws_ml = ws_o + entries * kD;
   drafter_attention_kernel<<<dim3(splits, groups, seqs), kAttnThreads, 0, stream>>>(
       ws_o, ws_ml, static_cast<const half *>(q), static_cast<const half *>(k_ring), static_cast<const half *>(v_ring),
-      slots, starts, heads, kv_heads, block, window, ring, splits, scale, groups / kv_heads);
+      slots, starts, heads, kv_heads, block, window, ring, splits, scale, groups / kv_heads, row_step);
   const int rows = block * (heads / groups);
   drafter_combine_kernel<<<dim3(rows, groups, seqs), kD, 0, stream>>>(static_cast<half *>(out), ws_o, ws_ml, heads,
                                                                      groups, block, splits, entries);

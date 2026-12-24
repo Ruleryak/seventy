@@ -1,6 +1,8 @@
 import copy
+import re
 
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.config import UnsupportedModel, load_config, parse_config
 
@@ -136,6 +138,55 @@ def test_nvfp4_wrong_group():
         parse_config(raw)
 
 
+def mixed_quant() -> dict:
+    """A compressed-tensors mixed-precision config as Unsloth's NVFP4 builds of Qwen3.8 have it: FP8 with one scale
+    per output channel on the attention projections, NVFP4 on the MLP, the vision blocks in ignore."""
+    fp8 = {"num_bits": 8, "type": "float", "strategy": "channel", "symmetric": True, "dynamic": False,
+           "group_size": None}
+    nv = nvfp4_quant()["config_groups"]["group_0"]
+    return {"quant_method": "compressed-tensors", "format": "mixed-precision", "config_groups": {
+        "group_0": {"format": "float-quantized", "targets": ["re:.*self_attn\\.(q|k|v|o)_proj$"], "weights": fp8,
+                    "input_activations": {"num_bits": 8, "type": "float", "strategy": "token", "dynamic": True}},
+        "group_1": {"format": "nvfp4-pack-quantized", "targets": ["re:.*mlp\\.(gate|up|down)_proj$"], **nv}},
+        "ignore": ["model.visual.blocks.0.attn.qkv", "re:^mtp.*"]}
+
+
+def test_compressed_tensors_mixed_precision_of_fp8_channel_and_nvfp4_groups():
+    raw = small_config()
+    raw["quantization_config"] = mixed_quant()
+    cfg = parse_config(raw)
+    assert cfg.quant.method == "nvfp4" and cfg.quant.group_size == 16
+    assert cfg.quant.ignore == ("model.visual.blocks.0.attn.qkv", "re:^mtp.*")
+
+
+@pytest.mark.parametrize("change,reason", [
+    (("group_0", "weights", "strategy", "block"), "one scale per output channel"),
+    (("group_0", "weights", "strategy", "tensor"), "one scale per output channel"),
+    (("group_0", "weights", "type", "int"), "8-bit float weights"),
+    (("group_0", "weights", "symmetric", False), "symmetric"),
+    (("group_0", "format", None, "int-quantized"), "group_0 (int-quantized) is not supported"),
+    (("group_1", "format", None, "pack-quantized"), "group_1 (pack-quantized) is not supported"),
+    (("group_1", "weights", "group_size", 32), "group size 16"),
+])
+def test_compressed_tensors_mixed_precision_refuses_other_groups(change, reason):
+    raw = small_config()
+    raw["quantization_config"] = q = mixed_quant()
+    group, part, key, value = change
+    if key is None:
+        q["config_groups"][group][part] = value
+    else:
+        q["config_groups"][group][part] = {**q["config_groups"][group][part], key: value}
+    with pytest.raises(UnsupportedModel, match=re.escape(reason)):
+        parse_config(raw)
+
+
+def test_compressed_tensors_mixed_precision_needs_groups():
+    raw = small_config()
+    raw["quantization_config"] = {**mixed_quant(), "config_groups": {}}
+    with pytest.raises(UnsupportedModel, match="no weight groups"):
+        parse_config(raw)
+
+
 @pytest.mark.model
 def test_real_model_config(model_path):
     cfg = load_config(model_path)
@@ -172,10 +223,12 @@ def test_gguf_folder_ignores_the_quantization_config(tmp_path):
     files, not the GGUF files, and does not count. In a safetensors folder it does."""
     import json
 
+    from test_gguf import write_gguf
+
     raw = small_config()
     raw["quantization_config"] = nvfp4_quant()
     (tmp_path / "config.json").write_text(json.dumps(raw))
-    (tmp_path / "m.gguf").write_bytes(b"GGUF")
+    write_gguf(tmp_path / "m.gguf", {"general.architecture": "qwen35"}, [])
     assert load_config(tmp_path).quant.method == "bf16"
     (tmp_path / "model.safetensors").write_bytes(b"")
     assert load_config(tmp_path).quant.method == "nvfp4"
@@ -189,7 +242,9 @@ def test_load_config_without_config_json_raises_unsupported_model(tmp_path, caps
         load_config(tmp_path)
     assert any("no config.json" in r for r in e.value.reasons)
 
-    (tmp_path / "model.gguf").write_bytes(b"GGUF")
+    from test_gguf import write_gguf
+
+    write_gguf(tmp_path / "model.gguf", {"general.architecture": "qwen35"}, [])
     with pytest.raises(UnsupportedModel) as e:
         load_config(tmp_path)
     assert any("GGUF folder" in r and "config.json" in r for r in e.value.reasons)
@@ -268,7 +323,7 @@ def test_a_nano_params_json_with_a_quantization_config_is_refused():
 
     try:
         snap = Path(snapshot_download("mistralai/NemoChonk-Nano-95B-A7B-Preview", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("the Nano checkpoint is not in the Hugging Face cache")
     params = json.loads((snap / "params.json").read_text())
     problems: list[str] = []

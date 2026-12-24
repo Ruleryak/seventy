@@ -48,7 +48,7 @@ from ..memory import dspark_window
 from ..ops import reference as R
 from ..parallel import MLP_ALIGN, SINGLE, Parallel
 from ..upload import to_device
-from .dflash2 import Draft, Drafter
+from .dflash2 import Draft, Drafter, walk_on_kernel
 from .layers import _to_dtype
 
 ARCHITECTURES = ("Qwen3DSparkModel",)
@@ -62,8 +62,8 @@ def is_dspark(path: str | Path) -> bool:
 
     try:
         raw = drafter_config(path)
-    except (OSError, ValueError, KeyError):
-        return False
+    except (OSError, ValueError, KeyError) as e:
+        raise ValueError(f"the drafter configuration of {path} cannot be read ({type(e).__name__}: {e})") from None
     return any(a in ARCHITECTURES for a in raw.get("architectures") or [])
 
 
@@ -156,6 +156,9 @@ class DSparkLayer:
 class DSparkDrafter:
     """The DSpark drafter with the interface of the DFlash2 Drafter (write_context, propose, draft and the per-slot
     rings), so the engine and the speculative CUDA graphs run it the same way."""
+
+    method = "DSpark"
+    """The drafter method that /info reports (draft_method)."""
 
     def __init__(self, path: str | Path, target, device, dtype=torch.float16, par: Parallel = SINGLE,
                  num_slots: int = 1):
@@ -408,8 +411,7 @@ class DSparkDrafter:
         tokens of each row and their ids; gumbel: [B, N, C] noise (or None: greedy)."""
         b, n, kk = ids.shape
         rank = self.w1.shape[1]
-        if (ids.is_cuda and kk <= 32 and self.w1.dtype == torch.float16 and rank % 2 == 0 and rank <= 256
-                and os.environ.get("SEVENTY_DRAFTER_WALK") != "torch"):
+        if ids.is_cuda and walk_on_kernel("DSpark", kk, self.w1.dtype, rank, 2, 256):
             from ..ops import kernels
 
             tokens, probs = kernels.dspark_walk(anchors, values, ids, self.w1, self.w2, temps, gumbel)
@@ -433,11 +435,13 @@ class DSparkDrafter:
     def propose(self, anchors: torch.Tensor, starts: torch.Tensor, slots: torch.Tensor, temps: torch.Tensor,
                 gumbel: torch.Tensor | None) -> Draft:
         """N drafts of each sequence on the device (CUDA-graph safe): the block pass from the anchor at position
-        start, the candidates and the Markov walk. gumbel: [B, N, C] noise for the sampled rows (or None)."""
+        start, the candidates and the Markov walk. gumbel: [B, N, C] noise for the sampled rows, a function of the
+        candidate ids [B, N, C] that gives it (seventy.engine.noise.draft_noise), or None."""
         b, n = anchors.numel(), self.cfg.query
         h = self.hidden(anchors, starts, slots)
         values, ids = self._candidates(h)
-        d = self.walk(anchors, values.view(b, n, -1), ids.view(b, n, -1), temps, gumbel)
+        ids = ids.view(b, n, -1)
+        d = self.walk(anchors, values.view(b, n, -1), ids, temps, gumbel(ids) if callable(gumbel) else gumbel)
         if self.conf_w is not None:
             prev = torch.cat((anchors.view(b, 1).long(), d.tokens[:, :-1]), dim=1)
             d.confidence = self.confidence(h, prev).view(b, n)

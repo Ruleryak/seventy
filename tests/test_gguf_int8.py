@@ -146,8 +146,9 @@ def test_qwen_moe_int8_takes_the_table_on_the_exact_layouts(kinds, monkeypatch):
     kernel's layouts; decode steps take the int8 configs of kernels.GGUF_INT8_TABLE (here an entry for each
     projection: within 3e-2 of the exact layer's largest value and not its bits; with an empty table the exact bits);
     gate and up of one type stay on the fused exact kernel unless kernels.GGUF_INT8_SWIGLU_TABLE has their shape;
-    prompt steps keep the exact products (the same bits). Types that only the FP32 kernel takes (Q4_0) keep
-    llama.cpp's int8 products of the GGUF rows (gguf_int8)."""
+    prompt steps keep the exact products (the same bits). Rows that the exact kernel does not take (here Q4_0 with
+    kernels.gguf_gemv_fits false for it, as for rows of 32 values that are not a multiple of 64) keep llama.cpp's int8
+    products of the GGUF rows (gguf_int8)."""
     from seventy.model import moe
     from seventy.ops import cpu_experts, kernels
     from seventy.parallel import Parallel
@@ -156,6 +157,8 @@ def test_qwen_moe_int8_takes_the_table_on_the_exact_layouts(kinds, monkeypatch):
     ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5)
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    fits = kernels.gguf_gemv_fits
+    monkeypatch.setattr(kernels, "gguf_gemv_fits", lambda kind, k: kind != "Q4_0" and fits(kind, k))
     exact = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
     monkeypatch.setattr(moe, "GGUF_INT8", True)
     layer = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)

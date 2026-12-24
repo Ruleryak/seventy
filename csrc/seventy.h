@@ -10,7 +10,7 @@
 #endif
 #define SEVENTY_API SEVENTY_EXTERN __attribute__((visibility("default")))
 
-#define SEVENTY_ABI_VERSION 2
+#define SEVENTY_ABI_VERSION 3
 
 /*
  * Every function returns 0 on success. A value below 10000 is a cudaError_t from the launch. A value from
@@ -71,6 +71,14 @@ SEVENTY_API int seventy_nvfp4_gemm(void *out, const void *x, const void *wpk, co
                                    int64_t workspace_bytes, cudaStream_t stream);
 
 /*
+ * seventy_nvfp4_gemm in the row-invariant mode (at most 64 rows, no workspace): the same k ranges and order for every
+ * batch, so a row gets the same bits in a call of any number of rows; share (1, 2 or 4) column tiles per block, the
+ * same bits for each.
+ */
+SEVENTY_API int seventy_nvfp4_gemm_rows(void *out, const void *x, const void *wpk, const void *wsc, const float *alpha,
+                                        int m, int n, int n_padded, int k, int share, cudaStream_t stream);
+
+/*
  * The dense FP16 weight [n, k] of a weight repacked for seventy_nvfp4_gemm: e2m1 * e4m3 * alpha / 2^7, rounded once.
  */
 SEVENTY_API int seventy_nvfp4_gemm_dequantize(void *out, const void *wpk, const void *wsc, const float *alpha, int n,
@@ -87,14 +95,15 @@ SEVENTY_API int seventy_nvfp4_gemm_dequantize(void *out, const void *wpk, const 
  * commit = 0 leaves the state and history unchanged (speculative verify). commit_lens (int32 [num_seqs], may be
  * null) limits each sequence to its first commit_lens[b] rows (the commit pass after acceptance; out may be null).
  * tiled > 0 (hv a multiple of it): value head h goes out at head position (h % tiled) * (hv / tiled) + h / tiled, the
- * input order of a GGUF output projection kept in its blocks; 0: in order.
+ * input order of a GGUF output projection kept in its blocks; 0: in order. rows: the rows of y and out (T). split: the
+ * value columns of a head in 1, 2 or 4 blocks (the same results; 0: chosen by the number of sequences and heads).
  */
 SEVENTY_API int seventy_gdn_recurrent(void *out, void *conv_state, float *state, const void *y, int ld,
                                       const float *conv_w, const float *a_log, const float *dt_bias,
                                       const float *norm_w, const int *query_start, const int *context_lens,
                                       const int *state_slots, const int *commit_lens, int commit, int num_seqs,
                                       int hk, int hv, int dk, int dv, int taps, float eps, int sigmoid_gate,
-                                      int tiled, cudaStream_t stream);
+                                      int tiled, int rows, int split, cudaStream_t stream);
 
 /*
  * The commit pass of seventy_gdn_recurrent for `layers` layers in one launch. The arrays of layer l start at a fixed
@@ -107,7 +116,7 @@ SEVENTY_API int seventy_gdn_commit_layers(void *conv_state, float *state, const 
                                           const float *dt_bias, const float *norm_w, const int *query_start,
                                           const int *context_lens, const int *state_slots, const int *commit_lens,
                                           int num_seqs, int layers, int hk, int hv, int dk, int dv, int taps,
-                                          float eps, cudaStream_t stream);
+                                          float eps, int split, cudaStream_t stream);
 
 /*
  * Attention prep for full-attention layers (head size 256), one launch per layer step: RMS norm of each query and
@@ -326,6 +335,34 @@ SEVENTY_API int seventy_verify_attention_hybrid(void *out, const void *q, const 
                                                 int64_t workspace_bytes, cudaStream_t stream);
 
 /*
+ * The row-invariant decode and verify attention of seventy_verify_attention_canon for heads of 128 over INT8 caches
+ * with blocks of a power of 2 tokens (at least 8), on verify_i8_hd's row-invariant mode (csrc/attention_hd_verify.cu),
+ * times sigmoid(gate) when gated. The workspace holds tokens * hq * canon * 130 floats.
+ */
+SEVENTY_API int seventy_decode_attention_hd_canon(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                                  const float *k_scale, const float *v_scale, const void *qkv, int ld,
+                                                  const int *block_tables, int table_width, const int *query_start,
+                                                  const int *context_lens, int num_seqs, int tokens,
+                                                  int max_query_len, int block_size, int hq, int hkv, int canon,
+                                                  float scale, int gated, void *workspace, int64_t workspace_bytes,
+                                                  cudaStream_t stream);
+
+/*
+ * Row-invariant decode and verify attention over INT8 caches (head size 256) on the verify kernel's row-invariant mode
+ * (csrc/verify_int8.cu): each row's keys split into aligned ranges of its own (at most canon ranges per row), and a
+ * combine merges the row's ranges in order, so a row gets the same bits in a step of any number of rows and sequences.
+ * Sequence b (at most 48 rows per KV head) uses block-table row table_rows[b] (table_rows may be null: row b). The
+ * workspace holds tokens * hq * canon * 258 floats.
+ */
+SEVENTY_API int seventy_verify_attention_canon(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                               const float *k_scale, const float *v_scale, const void *qkv, int ld,
+                                               const int *block_tables, int table_width, const int *table_rows,
+                                               const int *query_start, const int *context_lens, int num_seqs,
+                                               int tokens, int max_query_len, int block_size, int hq, int hkv,
+                                               int canon, float scale, void *workspace, int64_t workspace_bytes,
+                                               cudaStream_t stream);
+
+/*
  * Prefill attention over the INT8 caches on the verify kernel (csrc/verify_int8.cu): the new tokens of each
  * sequence are cut into groups of at most max_group_tokens (with (hq / hkv) * max_group_tokens <= 48), and every
  * group runs as a verify sequence of its own. Group g owns token rows [group_start[g], group_start[g + 1]), sees
@@ -394,7 +431,11 @@ SEVENTY_API int seventy_prefill_attention(void *out, const void *q, const void *
  * num_seqs * hkv, zero, may be null): the last split of each sequence and KV head merges the splits and sets its
  * counter to zero again; without counters a second kernel merges them. splits is at most 128. heads_per_block: KV
  * heads per block, a divisor of hkv (0 or more than the kernel takes: the largest it takes; 8 up to 8 rows, else 2,
- * 1 above 32 rows). No host synchronization.
+ * 1 above 32 rows). No host synchronization. canon > 0 (row-invariant mode; at most 32 rows per sequence and KV head,
+ * heads_per_block 1, counters, not with chunk caches): each row's keys split into aligned ranges of its own (at most
+ * canon ranges, see csrc/inkling.cu), so that a row gets the same bits in a step of any rows and sequences; splits
+ * (at least 2 * (canon + 2), even) is then the number of partial outputs per row and query head that the workspace
+ * holds.
  *
  * seventy_inkling_short_conv: out [T, channels] (FP32 with out_fp32, else FP16; row stride out_ld) =
  * (sum_j weight[c, j] x[t - j] + x[t]) / divisor (+ add, of the out type, may be null or alias out) for FP16 x (row
@@ -421,7 +462,7 @@ SEVENTY_API int seventy_inkling_attention(
     const int *block_tables, int table_width, const int *table_rows, int block_size, const int *ring_slots,
     int ring_rows, const int *chunk_start, const int *chunk_row, const int *query_start, const int *context_lens,
     int num_seqs, int tokens, int max_query_len, int hq, int hkv, int window, float scale, int splits,
-    int min_split_keys, int heads_per_block, int *counters, void *workspace, int64_t workspace_bytes,
+    int min_split_keys, int heads_per_block, int canon, int *counters, void *workspace, int64_t workspace_bytes,
     cudaStream_t stream);
 SEVENTY_API int seventy_inkling_short_conv(void *out, int out_ld, int out_fp32, const void *add, int add_ld,
                                            const void *x, int x_ld, const float *weight, void *state,
@@ -441,7 +482,13 @@ SEVENTY_API int seventy_inkling_conv_commit(const int64_t *entries, int num_entr
  * leaving int64 [rows / rows_per_seq, rows_per_seq] or null: per sequence with a penalty window, the tokens that
  * leave its window as the drafts join it (-1: none). force_off int32 [rows / rows_per_seq] or null: the row of each
  * verify block that takes close[b, 0] (forced tokens of the thinking budget; close int64 [rows / rows_per_seq,
- * close_ld], close_len int32 and think_end int64 [rows / rows_per_seq]).
+ * close_ld], close_len int32 and think_end int64 [rows / rows_per_seq]). mask_row int32 [rows] or null: the row of
+ * mask_bits (int32 [*, mask_ld], bit t % 32 of word t / 32 allows token t of the whole vocabulary) that each logits
+ * row takes (-1: none; grammars of constrained decoding): the tokens that it refuses get -inf. bias_tok int64 and
+ * bias_val FP32 [rows / rows_per_seq, bias_ld] (bias_ld <= 32) or null: logit bias slots of each sequence (-1: an
+ * empty slot), added before the penalties on the rows without a forced token. ban int64 [rows / rows_per_seq, ban_ld]
+ * and ban_rows int32 [rows / rows_per_seq] or null: min_tokens, the first ban_rows[b] rows of sequence b give -inf
+ * to the tokens of ban[b] (-1: an empty slot) after the penalties, the masks and a forced token.
  */
 SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int width, const int *counts,
                                         const uint8_t *prompt, int64_t counts_ld, const int *slots,
@@ -449,6 +496,28 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
                                         const float *presence, const float *frequency, const float *repetition,
                                         const int64_t *leaving, const int *force_off, const int64_t *close,
                                         int close_ld, const int *close_len, const int64_t *think_end,
+                                        const int *mask_bits, int64_t mask_ld, const int *mask_row,
+                                        const int64_t *bias_tok, const float *bias_val, int bias_ld,
+                                        const int64_t *ban, int ban_ld, const int *ban_rows, cudaStream_t stream);
+
+/*
+ * Grammar masks on whole FP32 logits rows [rows, width] (row stride ld), in place (csrc/penalties.cu): row r takes
+ * the mask bits[mask_row[r], :] (int32 words of row stride bits_ld; bit t % 32 of word t / 32 allows token t) and its
+ * refused tokens get -inf; mask_row -1: the row stays (constrained decoding outside the speculative graphs). bits and
+ * mask_row may be in mapped host memory (page-locked; the kernel reads each word once).
+ */
+SEVENTY_API int seventy_apply_token_mask(float *logits, int64_t ld, int rows, int width, const int *bits,
+                                         int64_t bits_ld, const int *mask_row, cudaStream_t stream);
+
+/*
+ * Wait on the stream until the host value *value (int64, mapped host memory) is at least *want (int64 on the device,
+ * a graph input); *want <= 0: no wait (csrc/penalties.cu). One thread reads the value with system-scope acquire
+ * loads, about every 0.3 us: what the host wrote before the value is then visible to the next kernels of the stream.
+ * After timeout_ns it writes 1 to *abort (int32, mapped host memory) and the stream goes on; the host reads abort
+ * after the step. The speculative graphs wait so for the grammar masks of their step, which the host computes while
+ * the GPUs run the forward pass.
+ */
+SEVENTY_API int seventy_wait_host_value(const int64_t *value, int *abort, const int64_t *want, int64_t timeout_ns,
                                         cudaStream_t stream);
 
 /*
@@ -517,8 +586,8 @@ SEVENTY_API int seventy_nucleus_select(int64_t *prefix, float *above, float *flo
  * full_vocab_accept: from the stats summed over the ranks, n_out int64 [rows], totals FP32 [rows, 2] (this rank's
  * residual and plain sums), corr FP32 and corr_col int64 [rows, c]. full_vocab_pick: from every FP32 [size, rows, 2]
  * (the totals of every rank), pick int64 [rows] (this rank's token) and owner int64 [rows]. full_vocab_finish: for rows
- * with wide_temp > 0, writes the drafts, the owner's token (picks int64 [size, rows]) and the cut count over n_io int64
- * [rows] and new_io int64 [rows, k + 1]. c <= 64; chunks <= 4096; size <= 8.
+ * with wide_temp > 0, writes the drafts, the token of the rank in owner (picks int64 [size, rows]) and the cut count
+ * over n_io int64 [rows] and new_io int64 [rows, k + 1]. c <= 64; chunks <= 4096; size <= 8.
  */
 SEVENTY_API int seventy_vocab_row_stats(float *stats, const float *sums, int chunks, const float *x, int64_t ld,
                                         int rows, int n, int64_t lo, const int64_t *probe, const float *top,
@@ -540,19 +609,38 @@ SEVENTY_API int seventy_full_vocab_finish(int64_t *n_io, int64_t *new_io, const 
                                           const float *wide_temp, int rows, int k, cudaStream_t stream);
 
 /*
+ * Keyed sampling over this rank's vocabulary span (csrc/vocab_sample.cu; reference: keyed_vocab_best in
+ * seventy/engine/spec.py). x: FP32 logits [rows, n] (row stride ld) of the vocabulary from lo; top, temp, min_p FP32
+ * [rows] (the kept weights of FullVocab); keys int64 [rows, 3] = (keyed flag, key, position). For each keyed row with
+ * temp > 0: best FP32 [rows] = the largest x / temp + Gumbel number (csrc/keyed.cuh) of the kept tokens and best_id
+ * int64 [rows] its token (the smallest of equal values); other rows get (-inf, 2^62).
+ */
+SEVENTY_API int seventy_keyed_vocab_best(float *best, int64_t *best_id, const float *x, int64_t ld, int rows, int n,
+                                         int64_t lo, const float *top, const float *temp, const float *min_p,
+                                         const int64_t *keys, cudaStream_t stream);
+
+/*
  * Speculative acceptance on the device (csrc/spec.cu): device_accept_top and cut_at_stops of seventy/engine/spec.py
  * in one kernel. pred int64 [rows, k + 1]; vals FP32 and idx int64 [rows, k + 1, top] (top = 64, descending);
  * drafts int64 [rows, k] (row stride drafts_ld); q FP32 and cand int64 [rows, k, c]; temp, top_p, min_p FP32 [rows];
  * top_k int64 [rows]; u_accept FP32 [rows, k]; u_residual FP32 [rows, k + 1]; stop int64 [rows, stops] (-1 pads);
- * limit int64 [rows]. Writes n_out int64 [rows] (accepted drafts after the cut) and new_out int64 [rows, k + 1].
- * k = 0 (a step without drafts) samples each row's token; drafts, q, cand and u_accept may then be null.
+ * limit int64 [rows]; keys int64 [rows, 3] = (keyed flag, key, position of the token of row 0) or null (no keyed
+ * rows). Writes n_out int64 [rows] (accepted drafts after the cut) and new_out int64 [rows, k + 1]. k = 0 (a step
+ * without drafts) samples each row's token; drafts, q, cand and u_accept may then be null.
  */
+/*
+ * Gumbel noise of a drafter's candidates after a speculative step (csrc/spec.cu; reference: draft_noise in
+ * seventy/engine/noise.py): out FP32 and ids int64 [b, n, c]; keys int64 [b, 3]; accepted int64 [b]; u FP32 [b, *]
+ * (row stride u_ld >= n * c).
+ */
+SEVENTY_API int seventy_draft_noise(float *out, const int64_t *ids, const int64_t *keys, const int64_t *accepted,
+                                    const float *u, int64_t u_ld, int b, int n, int c, cudaStream_t stream);
 SEVENTY_API int seventy_spec_accept(int64_t *n_out, int64_t *new_out, const int64_t *pred, const float *vals,
                                     const int64_t *idx, const int64_t *drafts, int64_t drafts_ld, const float *q,
                                     const int64_t *cand, const float *temp, const int64_t *top_k, const float *top_p,
                                     const float *min_p, const float *u_accept, const float *u_residual,
-                                    const int64_t *stop, int stops, const int64_t *limit, int rows, int k, int top,
-                                    int c, cudaStream_t stream);
+                                    const int64_t *keys, const int64_t *stop, int stops, const int64_t *limit,
+                                    int rows, int k, int top, int c, cudaStream_t stream);
 
 /*
  * The DFlash2 selector walk on the device (csrc/spec.cu): tokens int64 [rows, n] and probs FP32 [rows, n, k] from
@@ -759,6 +847,11 @@ SEVENTY_API int seventy_drafter_attention(void *out, const void *q, const void *
                                           const int64_t *slots, const int64_t *starts, int seqs, int heads,
                                           int kv_heads, int head_dim, int block, int window, int ring, float scale,
                                           void *workspace, int64_t workspace_bytes, cudaStream_t stream);
+SEVENTY_API int seventy_drafter_attention_step(void *out, const void *q, const void *k_ring, const void *v_ring,
+                                               const int64_t *slots, const int64_t *starts, int seqs, int heads,
+                                               int kv_heads, int head_dim, int block, int window, int ring,
+                                               float scale, int row_step, void *workspace, int64_t workspace_bytes,
+                                               cudaStream_t stream);
 SEVENTY_API int seventy_silu_mul_scale(void *out, float *scale, const float *gate_up, int rows, int inter,
                                        cudaStream_t stream);
 
@@ -773,6 +866,18 @@ SEVENTY_API int seventy_silu_mul(void *out, const void *gate_up, int64_t rows, i
 SEVENTY_API int seventy_lora_add(void *y, int64_t y_ld, const void *u, int64_t u_ld, const void *const *b,
                                  const int *cols, const int *ns, const int *r0s, const int *rs, int parts, int rows,
                                  cudaStream_t stream);
+
+/*
+ * seventy_lora_add with each b[i] in lane order (kernels.LoraParts): KS = seventy_lora_slices(rs, parts) (16, 4 or 1)
+ * slices of L = rs[i] / KS ranks; b[i] uint4 [groups][L / 4][32], groups of 32 / KS column pairs (the last one padded
+ * with zeros), lane l = KS c + s of group g holding ranks s L + 4 q .. + 3 of column pair (32 / KS) g + c at
+ * (g L / 4 + q) 32 + l, each rank a pair of FP16 values. u 16-byte aligned, u_ld and r0s[i] multiples of 8. The same
+ * sums as seventy_lora_add, bit for bit.
+ */
+SEVENTY_API int seventy_lora_slices(const int *rs, int parts);
+SEVENTY_API int seventy_lora_add_lanes(void *y, int64_t y_ld, const void *u, int64_t u_ld, const void *const *b,
+                                       const int *cols, const int *ns, const int *r0s, const int *rs, int parts,
+                                       int rows, cudaStream_t stream);
 
 /*
  * Routed experts in GGUF block formats (csrc/gguf.cu; type: the GGML type id: Q4_0 2, Q4_1 3, Q5_0 6, Q5_1 7,
@@ -852,15 +957,48 @@ SEVENTY_API int seventy_gguf_gather(void *out, const int64_t *ids, int ids_ld, i
 /*
  * PLE n-gram tables that stay in their files (csrc/ple_stage.cu): a stager reads the step's rows into a pinned
  * staging buffer from a host function on the stream (mode 1: from the file mappings, mode 2: pread, no page cache),
- * so that the gather kernels read the staging buffer. Capturable in CUDA graphs.
+ * so that the gather kernels read the staging buffer. Capturable in CUDA graphs. seventy_ple_stager_error: 1 and the
+ * reason (at most len bytes with the zero) when a row was outside the table or a read failed since the last call;
+ * seventy_ple_stager_exit_on_failure: end the process with code 70 at a failure instead.
  */
 SEVENTY_API void *seventy_ple_stager_new(int mode, int nseg, const int64_t *first, const int64_t *rows,
                                          const uint64_t *maps, const int64_t *offsets, const char *paths,
                                          int64_t row_bytes);
 SEVENTY_API int seventy_ple_stage(void *stager, const int64_t *ids, int64_t *ids_host, int ids_ld, int h0, int h1,
                                   int tokens, void *staging, int copy_ids, cudaStream_t stream);
-SEVENTY_API int seventy_ple_stager_failed(void *stager);
+SEVENTY_API int seventy_ple_stager_error(void *stager, char *reason, int len);
+SEVENTY_API void seventy_ple_stager_exit_on_failure(void *stager, int on);
 SEVENTY_API void seventy_ple_stager_free(void *stager);
+
+/*
+ * Expert disk tier (csrc/expert_disk.cu): offloaded experts that are not in host memory are read from the model files
+ * into a pinned staging bank (the host banks of the expert products) by a host function on the stream, through a
+ * host cache per layer. Capturable in CUDA graphs. Order: new, file (each model file), layer (each layer; put fills
+ * its host cache), staging (the bank, at least each layer's offloaded experts per array), then fill or stage.
+ * desc: per array (4) 16 int64: kind, bytes per expert, rows, row bytes, block bytes, planes, 4 (lo, hi) plane
+ * ranges, file index, file offset of expert 0. ahead_*: the predicted experts of another layer (ahead_layer >= 0),
+ * read into its host cache in the same parallel batch. stats: hits, misses, bytes read, read ns, filled steps,
+ * experts read ahead, of them used.
+ */
+SEVENTY_API int seventy_expert_disk_transform(const int64_t *desc, const void *src, void *dst);
+SEVENTY_API void *seventy_expert_disk_new(int threads, int direct, int exit_on_failure);
+SEVENTY_API int seventy_expert_disk_file(void *tier, const char *path);
+SEVENTY_API int seventy_expert_disk_staging(void *tier, const uint64_t *staging, const int64_t *staging_bytes);
+SEVENTY_API int seventy_expert_disk_layer(void *tier, int experts, const int32_t *host_index, const int64_t *desc,
+                                          int slots);
+SEVENTY_API int seventy_expert_disk_put(void *tier, int layer, int expert, const uint64_t *src);
+SEVENTY_API int seventy_expert_disk_fill(void *tier, int layer, const int32_t *ids, int pairs, int e0,
+                                         const int32_t *slot_of, int ahead_layer, const int32_t *ahead_ids,
+                                         int ahead_pairs, const int32_t *ahead_slot_of);
+SEVENTY_API int seventy_expert_disk_stage(void *tier, int layer, const int32_t *ids, int32_t *ids_host, int pairs,
+                                          int e0, const int32_t *slot_of, int32_t *slot_host, int ahead_layer,
+                                          const int32_t *ahead_ids, int32_t *ahead_host, int ahead_pairs,
+                                          const int32_t *ahead_slot_of, int32_t *ahead_slot_host,
+                                          cudaStream_t stream);
+SEVENTY_API int seventy_expert_disk_failed(void *tier, char *reason, int size);
+SEVENTY_API void seventy_expert_disk_stats(void *tier, int64_t *out);
+SEVENTY_API int seventy_expert_disk_cached(void *tier, int layer, int32_t *out);
+SEVENTY_API void seventy_expert_disk_free(void *tier);
 
 /*
  * Sigmoid-routed and latent mixture-of-experts layers (csrc/latent_moe.cu; Mistral 5 Nano, and the router of other
@@ -1016,7 +1154,11 @@ SEVENTY_API int seventy_dsa_attention(void *out, float *workspace, const void *q
  * positions int64 [3, tokens]); no query or key norm. seventy_attn_prep_hd writes the rotated queries to q_out
  * [tokens, hq, head_dim] and the keys and values to the caches at slots. seventy_decode_attention_hd takes steps of
  * up to 4096 query rows (group x new tokens) per sequence and KV head, the arguments and workspace of
- * seventy_decode_attention; seventy_prefill_attention_hd those of seventy_flash_attention.
+ * seventy_decode_attention. On INT8 caches with blocks of a power of 2 tokens (8 or more), steps with more than 16
+ * rows per KV head and verify_from > 0: sequences with fewer context keys than verify_from (INT_MAX: all) run on
+ * per-token decode blocks with split_cap splits (at most splits), the others on the verify kernel with splits splits;
+ * verify_from 0: all on the verify kernel. Other steps ignore split_cap and verify_from.
+ * seventy_prefill_attention_hd takes the arguments of seventy_flash_attention.
  */
 SEVENTY_API int seventy_attn_prep_hd(void *q_out, void *k_cache, void *v_cache, float *k_scale, float *v_scale,
                                      int kv_type, const void *qkv, int ld, const int64_t *positions,
@@ -1028,8 +1170,8 @@ SEVENTY_API int seventy_decode_attention_hd(void *out, const void *q, const void
                                             int ld, const int *block_tables, int table_width,
                                             const int *query_start, const int *context_lens, int num_seqs,
                                             int tokens, int max_query_len, int block_size, int hq, int hkv,
-                                            int head_dim, int splits, float scale, int gated, void *workspace,
-                                            int64_t workspace_bytes, cudaStream_t stream);
+                                            int head_dim, int splits, int split_cap, int verify_from, float scale,
+                                            int gated, void *workspace, int64_t workspace_bytes, cudaStream_t stream);
 SEVENTY_API int seventy_prefill_attention_hd(void *out, const void *q, const void *k_cache, const void *v_cache,
                                              const float *k_scale, const float *v_scale, int kv_type, const void *qkv,
                                              int ld, const int *tiles, int num_tiles, const int *block_tables,
@@ -1048,6 +1190,10 @@ SEVENTY_API int seventy_prefill_attention_hd(void *out, const void *q, const voi
  * weight), row stride normed_ld, query q at q * normed_q_ld. cur_normed (may be null): the normed cur, FP32
  * [tokens, dim].
  *
+ * seventy_inkling_rms: RMS norms of FP32 rows x [tokens, dim] (row stride x_ld): out32 (FP32, may be null)
+ * x * rsqrt(mean(x^2) + eps32) times w32 (may be null), out16 (FP16, may be null) the same with eps16 and w16. A row
+ * gets the same bits in a launch of any number of rows.
+ *
  * seventy_inkling_situ: FP16 [rows, inter] = gate_cap tanh(g / gate_cap) sigmoid(g) * up_cap tanh(u / up_cap) of
  * FP16 [rows, 2 * inter] = [g | u], in FP32.
  *
@@ -1063,6 +1209,9 @@ SEVENTY_API int seventy_inkling_mix(float *mixed, int64_t mixed_ld, int64_t mixe
                                     const float *cur, const float *query, int num_queries, const float *weight,
                                     int weight_ld, int tokens, int dim, float mix_eps, float norm_eps,
                                     cudaStream_t stream);
+SEVENTY_API int seventy_inkling_rms(float *out32, void *out16, const float *x, int64_t x_ld, const float *w32,
+                                    const float *w16, int tokens, int dim, float eps32, float eps16,
+                                    cudaStream_t stream);
 SEVENTY_API int seventy_inkling_situ(void *out, const void *gate_up, int64_t rows, int inter, float gate_cap,
                                      float up_cap, cudaStream_t stream);
 SEVENTY_API int seventy_inkling_gate_prep(float *z, const float *x, int64_t x_ld, int64_t x_gate_ld, const float *m,
@@ -1075,7 +1224,8 @@ SEVENTY_API int seventy_inkling_gate_out(void *out, int64_t out_ld, int64_t out_
 
 /*
  * seventy_inkling_gates_fused: the message gates of seventy_inkling_gate_prep / _gate_out for steps of at most 16
- * tokens, in two launches and with BF16 weights: down (BF16 bits [gates, rank, 2 dim]) and fg (BF16 bits
+ * tokens (with dim a multiple of 8 up to 2304 and 16-byte aligned rows: up to 256 / gates), in two launches and with
+ * BF16 weights: down (BF16 bits [gates, rank, 2 dim]) and fg (BF16 bits
  * [gates, 2, dim, rank]: the forget rows, then the gain rows; 16-byte aligned, rank a multiple of 8). u (FP32
  * [gates, tokens, rank]), y (FP32 [gates, tokens, dim]) and ssq (FP32 [2, gates, tokens]) are workspace. out as
  * seventy_inkling_gate_out.

@@ -219,3 +219,28 @@ def test_gdp_prefill_matches_reference(lengths, ctx):
     torch.testing.assert_close(out.cpu().float(), ref.float(), rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(k_state.cpu()[slots], ref_state[slots], rtol=1e-2, atol=2e-3)
     torch.testing.assert_close(k_conv.cpu()[slots].float(), ref_conv[slots].float(), rtol=0, atol=0)
+
+
+@gpu
+def test_gdp_rows_do_not_depend_on_the_batch_in_row_invariant_mode(monkeypatch):
+    """With kernels.ROW_INVARIANT, a sequence's outputs of gdp_recurrent (decode and verify) get the same bits alone and
+    in a batch of other sequences: the split count no longer follows the number of (sequence, head) pairs (the blocks
+    of a head add their parts of the output norm), and many sequences do not take the two-kernel path. Without the
+    mode, a sequence alone and in a batch of 9 sequences take other split counts at 8 heads."""
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    heads, eps = 8, 1e-5
+    for n in (1, 4):
+        seqs = 9
+        lengths, ctx = [n] * seqs, [5 + 3 * b for b in range(seqs)]
+        lo, p, conv_state, state = make_layer(heads, 4, seqs, 20 + n)
+        y = (torch.randn(n * seqs, lo.width) * 0.5).half()
+        d = {k: to_dev(v) for k, v in p.items()}
+        common = (d["a_log"], d["dt_bias"], d["norm_weight"])
+        full = G.gdp_recurrent(to_dev(y), lo, d["conv_weight"], to_dev(conv_state), to_dev(state), *common,
+                               i32(starts_of(lengths)), i32(ctx), i32(list(range(seqs))), eps, commit=False)
+        for b in (0, 4, 8):
+            alone = G.gdp_recurrent(to_dev(y[b * n : (b + 1) * n]), lo, d["conv_weight"], to_dev(conv_state),
+                                    to_dev(state), *common, i32([0, n]), i32([ctx[b]]), i32([b]), eps, commit=False)
+            assert torch.equal(alone, full[b * n : (b + 1) * n]), f"{n} rows, sequence {b}"

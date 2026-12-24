@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime
 import itertools
+import mmap
 import os
 import socket
+import tempfile
+import threading
+import time
 
 import torch
 import torch.distributed as dist
@@ -33,18 +38,196 @@ def master_store(size: int) -> dist.TCPStore:
 
 _store: dist.Store | None = None
 _keys = itertools.count()
+_failure: FailureWord | None = None
 
 
 def init(rank: int, size: int, port: int, backend: str, store: dist.TCPStore | None = None) -> None:
     """Join the process group: with the store of rank 0 (master_store), else with a TCP store at port. NCCL makes
     its communicator at the first collective, so environment settings for NCCL still take effect until then. The
-    count of store_key starts again at 0."""
-    global _store, _keys
+    count of store_key starts again at 0. With more than one rank, every rank also maps the group's failure word
+    (FailureWord). NCCL takes the settings of nccl_environment."""
+    global _store, _keys, _failure
+    if backend == "nccl":
+        nccl_environment()
     if store is None:
         store = dist.TCPStore("127.0.0.1", port, size, is_master=rank == 0, timeout=TIMEOUT, wait_for_workers=False)
     dist.init_process_group(backend=backend, store=store, rank=rank, world_size=size, timeout=TIMEOUT)
     _store = store
     _keys = itertools.count()
+    _failure = FailureWord(store, store_key("seventy/failure"), rank, size) if size > 1 else None
+
+
+def expandable_segments() -> bool:
+    """Whether PyTorch's CUDA allocator uses expandable segments (PYTORCH_CUDA_ALLOC_CONF, else PYTORCH_ALLOC_CONF,
+    as PyTorch reads them)."""
+    import re
+
+    conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", ""))
+    return re.search(r"(?:^|,)\s*expandable_segments\s*:\s*True\s*(?:,|$)", conf) is not None
+
+
+def nccl_environment() -> None:
+    """NCCL settings that every NCCL process group of the engine needs (set before NCCL makes its communicator).
+
+    With expandable segments, NCCL_GRAPH_REGISTER=0: NCCL 2.27.5 (PyTorch 2.10) registers the buffers of the
+    collectives that a CUDA graph captures, and a registered all-gather into a buffer of an expandable segment writes
+    the wrong memory. On 2 V100s, an all-gather of FP32 logit shards [16, 124160] captured in a graph gave a wrong
+    own part at every replay (8 rows and fewer were right); without the registration, or without expandable
+    segments, every replay was right. A value that the user set is replaced, with a message."""
+    if not expandable_segments():
+        return
+    given = os.environ.get("NCCL_GRAPH_REGISTER")
+    if given not in (None, "0"):
+        print(f"seventy: NCCL_GRAPH_REGISTER={given} is replaced by 0: with expandable segments, NCCL's registered "
+              "all-gathers in CUDA graphs write the wrong memory", flush=True)
+    os.environ["NCCL_GRAPH_REGISTER"] = "0"
+
+
+class SharedPage:
+    """Host memory that all ranks map (4096 bytes, or size rounded up to whole pages): a file in /dev/shm (else the
+    temporary directory), removed once every rank has mapped it. Every rank must make it at the same time (store
+    rendezvous under key). The file's pages are allocated at once (posix_fallocate): a full /dev/shm gives an
+    OSError here, not a bus error at the first write."""
+
+    def __init__(self, store, key: str, rank: int, world: int, size: int = mmap.PAGESIZE, prefix: str = "seventy-ar-"):
+        self.size = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE
+        if rank == 0:
+            folder = "/dev/shm" if os.access("/dev/shm", os.W_OK) else tempfile.gettempdir()
+            fd, path = tempfile.mkstemp(prefix=prefix, dir=folder)
+            try:
+                os.posix_fallocate(fd, 0, self.size)
+            except OSError:
+                os.close(fd)
+                os.unlink(path)
+                raise
+            store.set(f"{key}/page", path)
+        else:
+            path = store.get(f"{key}/page").decode()
+            fd = os.open(path, os.O_RDWR)
+        try:
+            self.map = mmap.mmap(fd, self.size)
+        finally:
+            os.close(fd)
+        self._view = ctypes.c_char.from_buffer(self.map)
+        self.address = ctypes.addressof(self._view)
+        store.set(f"{key}/mapped/{rank}", "1")
+        if rank == 0:
+            store.wait([f"{key}/mapped/{r}" for r in range(world)])
+            os.unlink(path)
+
+    def word(self) -> int:
+        return int.from_bytes(self.map[0:4], "little")
+
+
+SITES = {1: "FP16 push data", 2: "FP32 push data", 3: "one-shot flags", 4: "two-shot flags", 5: "two-shot gather",
+         6: "FP32 flags", 7: "split attention parts", 8: "all-gather flags"}
+"""The waits of the peer-to-peer all-reduce kernels (csrc/allreduce.cu) by the site number they write."""
+FAILED = 0xff
+"""The site of a rank that stopped with an error (FailureWord.fail)."""
+REASON_AT = 64
+"""The first byte of the ranks' reasons in the failure page: rank r's reason is at REASON_AT + r * reason_bytes."""
+WATCH_S = 0.05
+"""Seconds between two reads of the failure word by each rank's watch thread."""
+ABORT_WAIT_S = 30.0
+"""Seconds that shutdown waits for the abort of the NCCL communicators after a failure."""
+
+
+def describe(word: int) -> str:
+    """The failure that a nonzero failure word (site << 8 | rank + 1) records."""
+    site, rank = word >> 8, (word & 0xff) - 1
+    return f"rank {rank} waited more than the time limit for {SITES.get(site, f'site {site}')}"
+
+
+class FailureWord:
+    """The failure word of a tensor-parallel group: word 0 of a SharedPage that every rank maps. It is nonzero once
+    any rank failed: the peer-to-peer all-reduce kernels write site << 8 | rank + 1 when a wait gives up (they read the
+    word as their abort flag, seventy_ar_guard), and fail() writes FAILED << 8 | rank + 1 with the reason in the
+    rank's part of the page. A thread on each rank reads the word every WATCH_S seconds; once it is nonzero, the
+    thread aborts this rank's NCCL communicators (abort_collectives). A rank that waits in a collective for a rank
+    that failed then leaves the collective at once (its result is not used: the engine checks the word after each
+    step), instead of waiting until NCCL's time limit."""
+
+    def __init__(self, store, key: str, rank: int, world: int, abort=None):
+        self.page = SharedPage(store, key, rank, world)
+        self.rank, self.world = rank, world
+        self.reason_bytes = (mmap.PAGESIZE - REASON_AT) // world
+        self.abort_collectives = abort or abort_collectives
+        self.aborted = threading.Event()
+        self.abort_thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        threading.Thread(target=self._watch, daemon=True, name="seventy-failure-watch").start()
+
+    def word(self) -> int:
+        return self.page.word()
+
+    def reason(self) -> str | None:
+        """Why the group stopped (the first rank that failed), or None."""
+        word = self.word()
+        if not word:
+            return None
+        site, rank = word >> 8, (word & 0xff) - 1
+        if site != FAILED:
+            return describe(word)
+        at = REASON_AT + rank * self.reason_bytes
+        text = bytes(self.page.map[at : at + self.reason_bytes]).split(b"\0", 1)[0].decode(errors="replace")
+        return f"rank {rank} stopped: {text}"
+
+    def fail(self, reason: str) -> None:
+        """Record that this rank stopped with an error (the first rank's word stays), then abort this rank's NCCL
+        communicators. The other ranks abort theirs when their watch thread reads the word."""
+        at = REASON_AT + self.rank * self.reason_bytes
+        data = reason.encode(errors="replace")[: self.reason_bytes - 1]
+        self.page.map[at : at + len(data) + 1] = data + b"\0"
+        if not self.word():
+            self.page.map[0:4] = ((FAILED << 8) | (self.rank + 1)).to_bytes(4, "little")
+        self._abort()
+
+    def close(self) -> None:
+        self._stop.set()
+
+    def _abort(self) -> None:
+        """abort_collectives in a thread of its own: NCCL ends the kernels of the communicators at once, but the
+        abort itself returns only when no CUDA graph that holds their work is left, so the caller goes on and drops
+        its graphs (Engine.close, worker_main) while it waits."""
+        with self._lock:
+            if self.abort_thread is not None:
+                return
+            thread = threading.Thread(target=self.abort_collectives, daemon=True, name="seventy-nccl-abort")
+            thread.start()
+            self.abort_thread = thread
+            self.aborted.set()
+
+    def _watch(self) -> None:
+        while not self._stop.is_set() and not self.aborted.is_set():
+            if self.word():
+                self._abort()
+                return
+            time.sleep(WATCH_S)
+
+
+def abort_collectives() -> None:
+    """Abort every NCCL communicator of this process: their kernels end and their waits return an error. A CPU
+    (gloo) group cannot abort and keeps its own time limit."""
+    if dist.is_initialized() and dist.get_backend() == "nccl":
+        dist.distributed_c10d._abort_process_group()
+
+
+def failure() -> FailureWord | None:
+    """The failure word of the process group (init), or None with one rank."""
+    return _failure
+
+
+def failure_reason() -> str | None:
+    """Why the tensor-parallel group stopped (FailureWord.reason), or None."""
+    return _failure.reason() if _failure is not None else None
+
+
+def fail(reason: str) -> None:
+    """Record that this rank stopped with an error and abort its collectives (FailureWord.fail); nothing with one
+    rank."""
+    if _failure is not None:
+        _failure.fail(reason)
 
 
 def store_key(prefix: str) -> str:
@@ -63,14 +246,25 @@ def store() -> dist.Store:
 
 
 def shutdown() -> None:
-    """Tear the process group down. Call it on every rank, after dropping CUDA graphs that contain collectives. Only
-    an NCCL group waits for the GPU first: a CPU (gloo) group does not touch CUDA, also when an earlier user of the
-    process left CUDA in an error state."""
-    global _store
+    """Tear the process group down. Call it on every rank, after dropping CUDA graphs that contain collectives (NCCL
+    waits until they are gone). Only an NCCL group waits for the GPU first: a CPU (gloo) group does not touch CUDA,
+    also when an earlier user of the process left CUDA in an error state. After a failure, the abort of the
+    collectives (FailureWord) ends first."""
+    global _store, _failure
     _store = None
-    if dist.is_initialized():
-        import gc
+    import gc
 
+    gc.collect()
+    if _failure is not None:
+        failure, _failure = _failure, None
+        failure.close()
+        if failure.abort_thread is not None:
+            failure.abort_thread.join(ABORT_WAIT_S)
+            if failure.abort_thread.is_alive():
+                print(f"seventy: the abort of the NCCL communicators did not end in {ABORT_WAIT_S:.0f} s (a CUDA "
+                      "graph with NCCL work is still referenced); the process group is left as it is", flush=True)
+                return
+    if dist.is_initialized():
         gc.collect()
         if dist.get_backend() == "nccl" and torch.cuda.is_available() and torch.cuda.is_initialized():
             torch.cuda.synchronize()
@@ -103,7 +297,7 @@ def share_cpus(size: int) -> None:
     """Give each of the size engine processes an equal share of the usable CPUs for PyTorch's CPU threads (unless
     OMP_NUM_THREADS is set). PyTorch's default counts the cores of the machine and ignores a CPU quota; the
     tensor-parallel processes then run many more threads than CPUs, and on a busy host each multithreaded CPU
-    operation (weight conversions at load time) waits for its slowest thread. On a rented 4-GPU machine with 80
+    operation (weight conversions at load time) waits for its slowest thread. On one 4-GPU machine with 80
     cores, a quota of 38 CPUs and other load, small CPU operations took minutes."""
     if "OMP_NUM_THREADS" not in os.environ:
         torch.set_num_threads(max(1, usable_cpus() // size))
@@ -166,8 +360,64 @@ def peer_access(size: int) -> bool:
     return all(torch.cuda.can_device_access_peer(a, b) for a in range(size) for b in range(size) if a != b)
 
 
-def memory_budget(device: torch.device, utilization: float, reserve_bytes: int) -> tuple[int, int]:
-    """(bytes this GPU can still give to the KV cache and state slots, its total memory). Every rank gets the KV
-    cache of the rank with the smallest budget; on GPUs with different memory sizes, that is the smallest GPU."""
+def memory_size(device: torch.device, limit: int | None = None) -> int:
+    """The memory size that the engine plans with on device: the GPU's total memory, at most limit bytes
+    (--gpu-memory). With a limit, the engine runs as on a GPU of that size."""
+    total = torch.cuda.get_device_properties(device).total_memory
+    return min(total, int(limit)) if limit else total
+
+
+def memory_cap(device: torch.device, utilization: float, limit: int | None = None) -> int:
+    """The most memory in use on device that the engine allows: utilization (--gpu-memory-utilization) of
+    memory_size."""
+    return int(memory_size(device, limit) * utilization)
+
+
+EXPANDABLE_PASS = (20 << 20) - (2 << 20)
+"""The most that one allocation can take above PyTorch's memory fraction with expandable segments (PyTorch 2.10,
+c10/cuda/CUDACachingAllocator.cpp): alloc_block compares the fraction with the allocation's size, a multiple of 2 MiB
+(kRoundLarge) in the large pool, but the segment maps whole pages of 20 MiB (kLargeBuffer); the small pool's
+allocations are whole pages. On one V100 under an 11.72 GiB cap, Mistral 5 Nano UD-IQ2_XXS with the CPU computing
+the experts had 5.3 MiB more in use than the cap in the first step of a 31,701-token prompt: the pool held 11,484
+MiB with a limit of 11,478.7 MiB, while the memory outside the pool stayed at 521.4 MiB."""
+
+
+def hold_cap(device: torch.device, cap: int) -> None:
+    """Keep the memory in use on device at cap bytes or less: PyTorch's allocator may then hold cap less the memory
+    in use outside its pool (the CUDA context, NCCL and library buffers, other programs on the GPU), less
+    EXPANDABLE_PASS with expandable segments, and a request for more raises a CUDA out-of-memory error (as on a GPU
+    of that size, which has no page to map). The pool holds the weights, the KV cache, the activations and the CUDA
+    graphs' memory. The memory outside the pool can grow (NCCL connections, library workspaces): call it again after
+    each start stage. No limit when cap is the GPU's total memory or more."""
     free, total = torch.cuda.mem_get_info(device)
-    return int(total * utilization) - (total - free) - reserve_bytes, total
+    if cap >= total:
+        return
+    outside = total - free - torch.cuda.memory_reserved(device)
+    limit = cap - outside - (EXPANDABLE_PASS if expandable_segments() else 0)
+    if limit <= 0:
+        raise RuntimeError(f"GPU memory cap of {cap / 2**30:.2f} GiB: {outside / 2**30:.2f} GiB of the GPU is already "
+                           f"in use outside seventy's tensors (the CUDA context, other programs); use a larger cap")
+    torch.cuda.set_per_process_memory_fraction(limit / total, device)
+
+
+def memory_in_use(device: torch.device) -> int:
+    """The memory in use on device (by every program, as cudaMemGetInfo counts it)."""
+    free, total = torch.cuda.mem_get_info(device)
+    return total - free
+
+
+def start_peak(device: torch.device, pool_peak: int) -> int:
+    """An upper bound of the memory in use on device at any time of the start so far: the memory in use now outside
+    PyTorch's pool (it only grows during a start) plus the largest that the pool held (pool_peak: the peaks before
+    the last resets of the peak statistics, and max_memory_reserved since)."""
+    free, total = torch.cuda.mem_get_info(device)
+    outside = total - free - torch.cuda.memory_reserved(device)
+    return outside + max(pool_peak, torch.cuda.max_memory_reserved(device))
+
+
+def memory_budget(device: torch.device, utilization: float, reserve_bytes: int,
+                  limit: int | None = None) -> tuple[int, int]:
+    """(bytes this GPU can still give to the KV cache and state slots, the memory size the engine plans with:
+    memory_size). Every rank gets the KV cache of the rank with the smallest budget; on GPUs with different memory
+    sizes, that is the smallest GPU. The memory in use counts that of other programs on the GPU too."""
+    return memory_cap(device, utilization, limit) - memory_in_use(device) - reserve_bytes, memory_size(device, limit)

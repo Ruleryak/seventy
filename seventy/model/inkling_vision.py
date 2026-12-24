@@ -50,7 +50,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from ..checkpoint import Checkpoint
 from ..config import VisionConfig
 from ..ops import dense_attention, vit_fused
-from ..parallel import SINGLE, Parallel
+from ..parallel import SINGLE, Parallel, ordered_all_reduce
 from .vision import CHUNK, _f16, _f32, block_major
 
 PREFIX = "model.visual."
@@ -163,7 +163,7 @@ class InklingVisionTower:
 
     def _reduce(self, x: torch.Tensor) -> torch.Tensor:
         if self.par.size > 1:
-            torch.distributed.all_reduce(x)
+            ordered_all_reduce(x)
         return x
 
     @staticmethod
@@ -289,7 +289,7 @@ class InklingVisionTower:
             patches = self._patches(image, a * p, (b - a) * p, w * p)
             torch.mm(patches, self.patch_w.T, out_dtype=torch.float32, out=xa)
             xa += self._positions(table_rows, col_taps, a, b, w)
-        del table_rows, image
+        del table_rows, image, patches, row_table, r0, r1, rw0, rw1, col_taps
         x[n] = self.cls_row
         for a in range(0, n + 1, CHUNK):
             b = min(n + 1, a + CHUNK)

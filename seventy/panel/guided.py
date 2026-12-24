@@ -10,7 +10,7 @@ Advanced, where a value set by hand overrides the Guided value of its slot.
 from __future__ import annotations
 
 from .hardware import Inventory
-from .planner import Profiles, Probes, count_gpus, offload_share, plan
+from .planner import Profiles, Probes, count_gpus, default_gpu_count, offload_share, plan
 from .supervisor import Settings
 
 USES = ("chat", "agents", "docs", "jobs")
@@ -73,8 +73,9 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
            probes: Probes | None = None) -> dict:
     """The settings that the profile decides (SLOT_KEYS, and the model): its GPUs (the GPU count with the most
     memory), the share of experts in host memory that the GPU count needs (planner.offload_share, the rule of the
-    Models page's rows, with the fewest streams of the use), the stream count of its use that leaves each stream enough room by the plan, the context and the reply
-    limit of many short jobs, the KV cache format, the 8-bit options of "speed" (--gguf-int8 for the GGUF models of
+    Models page's rows, with the fewest streams of the use; no drafter when the start fits only without it), the
+    stream count of its use that leaves each stream enough room by the plan, the context and the reply limit of many
+    short jobs, the KV cache format, the 8-bit options of "speed" (--gguf-int8 for the GGUF models of
     GGUF_INT8_FAMILIES only) and the thinking of its choice. The maximum context shrinks to what the KV cache holds
     when one full request does not fit."""
     model, n = profile["model"], int(profile["gpus"])
@@ -91,8 +92,10 @@ def derive(profile: dict, details: dict, inv: Inventory, profiles: Profiles | No
            **thinking_values(details, profile["think"])}
     longest = details.get("max_context") or 0
     fewest = STREAM_STEPS[use][0][-1] if use in STREAM_STEPS else out["max_num_seqs"]
-    share, _ = offload_share(_settings(model, gpus, {**out, "max_num_seqs": fewest}), inv, profiles, probes)
+    share, first = offload_share(_settings(model, gpus, {**out, "max_num_seqs": fewest}), inv, profiles, probes)
     out["expert_offload"] = share
+    if first.get("drafter_left_out"):
+        out["draft_model"] = None
     if use in STREAM_STEPS:
         steps, least = STREAM_STEPS[use]
         out["max_num_seqs"] = steps[-1]
@@ -153,18 +156,21 @@ def choices(profile: dict, details: dict, inv: Inventory, profiles: Profiles | N
             derived = mine if other == profile else derive(other, details, inv, profiles, probes)
             p = _summary(plan(_settings(other["model"], derived["gpus"], derived), inv, profiles, probes))
             if not p["ok"]:
-                blocked = "no room for conversations" if not p["error"] or "no room" in p["error"] else p["error"]
+                blocked = ("no room for conversations" if p["error"] and "no room" in p["error"] else
+                           p["error"] or "the plan gives no KV cache and names no reason")
             rows.append({"key": key, "derived": derived, "plan": p, "blocked": blocked})
         out["slots"][slot] = rows
     return out
 
 
-def normalize(profile: dict, details: dict, gpu_total: int) -> dict:
+def normalize(profile: dict, details: dict, inv: Inventory, rows=None) -> dict:
     """A profile with every slot set to a choice that exists: a GPU count from 1 to the machine's GPUs (one that the
-    model does not run on stays chosen, and its plan says why it cannot start; no count: the most GPUs that it runs
-    on), the default choice for an unknown one."""
+    model does not run on stays chosen, and its plan says why it cannot start; no count: planner.default_gpu_count,
+    the most GPUs that it runs on, or over PCIe the fewest that hold a full request by rows(), the model's
+    count_plans), the default choice for an unknown one."""
+    gpu_total = len(inv.gpus)
     counts = [n for n in details.get("gpu_counts") or range(1, gpu_total + 1) if n <= gpu_total] or [1]
-    n = int(profile.get("gpus") or max(counts))
+    n = int(profile.get("gpus") or default_gpu_count(inv, counts, rows))
     return {"model": profile["model"], "gpus": n if 1 <= n <= gpu_total else max(counts),
             "use": profile.get("use") if profile.get("use") in USES else "agents",
             "priority": profile.get("priority") if profile.get("priority") in PRIORITIES else "balanced",

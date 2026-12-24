@@ -33,7 +33,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from ..checkpoint import Checkpoint
 from ..config import VisionConfig
-from ..parallel import SINGLE, Parallel
+from ..parallel import SINGLE, Parallel, ordered_all_reduce
 from ..upload import to_device
 
 _EPS = 1e-6
@@ -170,7 +170,7 @@ class VisionTower:
 
     def _reduce(self, x: torch.Tensor) -> torch.Tensor:
         if self.par.size > 1:
-            torch.distributed.all_reduce(x)
+            ordered_all_reduce(x)
         return x
 
     @staticmethod
@@ -192,6 +192,7 @@ class VisionTower:
             q[0, :, a:b] = self._rotate(qkv[:, 0], cos[a:b], sin[a:b]).transpose(0, 1)
             k[0, :, a:b] = self._rotate(qkv[:, 1], cos[a:b], sin[a:b]).transpose(0, 1)
             v[0, :, a:b] = qkv[:, 2].transpose(0, 1)
+        h = qkv = None
         with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
             o = F.scaled_dot_product_attention(q, k, v)
         del q, k, v
@@ -229,7 +230,7 @@ class VisionTower:
             xa = x[a * w : b * w]
             xa.copy_(torch.mm(patches, self.patch_w.T, out_dtype=torch.float32) + self.patch_b)
             xa += self._positions(rows, cols, a, b, w)
-        del rows
+        del rows, cols, patches, image
         cos, sin = self._rotary(h, w)
         for blk in self.blocks:
             x = self._block(blk, x, cos, sin)

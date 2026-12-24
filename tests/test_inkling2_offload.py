@@ -9,6 +9,7 @@ import os
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.ops import kernels_available
 
@@ -31,7 +32,7 @@ def checkpoint_path():
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
 
 

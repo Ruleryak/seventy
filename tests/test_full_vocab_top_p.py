@@ -151,7 +151,7 @@ def test_acceptance_matches_the_float64_reference(seed):
     got = run_device(*case)
     want = run_reference(*case)
     assert [int(x) for x in got[0]] == want[0]
-    assert _agree(got, want, case[0].shape[0]) >= 0.98
+    assert _agree(got, want, case[0].shape[0]) == 1.0
 
 
 def _exact(logits, drafts, q, cand, temp, min_p, top_p):
@@ -250,7 +250,7 @@ def test_shards_give_the_single_rank_result(size):
     full.measure(local, (0, local.shape[1]), local.max(-1).values, None, vals=torch.topk(local, 64).values)
     assert torch.allclose(torch.from_numpy(floor), full.min_p, rtol=1e-5, atol=0)
     assert (torch.from_numpy(n) == single[0]).all()
-    assert (torch.from_numpy(new) == single[1]).all(-1).float().mean() >= 0.98
+    assert (torch.from_numpy(new) == single[1]).all()
 
 
 @pytest.mark.gpu
@@ -264,7 +264,7 @@ def test_gpu_radix_kernel_and_graph_match_the_cpu():
     gpu_case = tuple(t.cuda() for t in case)
     eager = run_device(*gpu_case)
     assert torch.equal(eager[0].cpu(), want[0])
-    assert (eager[1].cpu() == want[1]).all(-1).float().mean() >= 0.98
+    assert (eager[1].cpu() == want[1]).all()
     static = tuple(t.clone() for t in gpu_case)
     run_device(*static)
     torch.cuda.synchronize()

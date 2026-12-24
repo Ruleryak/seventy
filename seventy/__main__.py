@@ -113,6 +113,23 @@ def _gpu_problems(tp: int) -> list[str]:
     return gpu_set_problems(inv, ids)
 
 
+def _vision_precision_problem(args: argparse.Namespace, cfg, model) -> str | None:
+    """Why --vision-precision fp32 cannot apply to this model (resolved path model; the end of a sentence), or None
+    (also for fp16, the default)."""
+    if args.vision_precision == "fp16":
+        return None
+    from . import families, memory
+
+    family = families.of(cfg)
+    if args.vision_precision not in family.vision_precisions:
+        return f"is not available for {family.display_name} (Mistral 5 Nano has it)"
+    if args.no_vision:
+        return "sets the precision of the vision tower, which --no-vision leaves out: give only one of them"
+    if cfg.vision is None or not memory.vision_bytes(model, family.vision_prefixes):
+        return "needs the vision tower, and this model folder has none (a GGUF build: add its vision projector file)"
+    return None
+
+
 def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str | None:
     """Why --expert-compute cpu cannot run with these options and this model (resolved path model; the end of a
     sentence), or None."""
@@ -121,18 +138,21 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
 
     if not args.expert_offload:
         return "computes the experts that --expert-offload keeps in host memory: give --expert-offload (0 to 1)"
-    if tp > 1:
-        return "runs on one GPU: give one GPU (--gpus N)"
-    if not families.of(cfg).cpu_experts:
-        return f"is not available for {families.of(cfg).title} (Mistral 5 Nano has it)"
+    if not families.of(cfg).cpu_experts_model(cfg):
+        from .memory import CPU_EXPERT_MODELS
+
+        return f"is not available for this model (it is for {CPU_EXPERT_MODELS})"
     from pathlib import Path
 
     from .gguf import folder_files
 
     path = Path(model)
-    if not any(f.suffix == ".gguf" for f in (folder_files(path) if path.is_dir() else [path])):
-        return ("needs a GGUF build of the model (with Mistral's checkpoint the experts would be twice in host "
-                "memory; ggml-org's MXFP4 GGUF holds the same weights)")
+    gguf = any(f.suffix == ".gguf" for f in (folder_files(path) if path.is_dir() else [path]))
+    from .memory import cpu_expert_quant
+
+    if not gguf and not cpu_expert_quant(cfg):
+        return ("needs a GGUF build, an NVFP4 checkpoint or Mistral's MXFP4 checkpoint of the model (with other "
+                "checkpoints the experts would be twice in host memory)")
     if not cpu_experts.cpu_supported():
         return "needs a CPU with " + ", ".join(cpu_experts.CPU_FLAGS)
     from .memory import cpu_experts_type_problem
@@ -143,11 +163,14 @@ def _cpu_experts_problem(args: argparse.Namespace, tp: int, cfg, model) -> str |
     return cpu_experts.load_problem()
 
 
+_HELD: list[int] = []
+"""The in-use locks that the engine holds for its life (seventy.inuse.hold_engine)."""
+
+
 def cmd_engine(args: argparse.Namespace) -> int:
     """Start the engine and its API server. The PyTorch allocator uses expandable segments (less fragmentation, so the
-    measured activation reserve holds), and NCCL does not register the buffers of collectives in CUDA graphs
-    (NCCL_GRAPH_REGISTER=0): with expandable segments, the registered all-gather of a replayed decode graph on 2 GPUs
-    wrote past its buffer (compute-sanitizer memcheck, Flash-Next GGUF without a drafter)."""
+    measured activation reserve holds); the process groups then keep NCCL from registering the buffers of collectives
+    in CUDA graphs (distributed.nccl_environment)."""
     import json
     import os
     from pathlib import Path
@@ -156,25 +179,52 @@ def cmd_engine(args: argparse.Namespace) -> int:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
     os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
     if args.gguf_int8:
         os.environ["SEVENTY_GGUF_INT8"] = "1"
     if args.mtp_tokens is not None and not 1 <= args.mtp_tokens <= 7:
         print(f"seventy: the MTP drafter drafts 1 to 7 tokens per step, not {args.mtp_tokens} (--mtp-tokens)",
               file=sys.stderr)
         return 1
+    if not 0 < args.gpu_memory_utilization <= 1:
+        print("seventy: --gpu-memory-utilization is a share from 0 to 1", file=sys.stderr)
+        return 1
+    if args.gpu_memory is not None and args.gpu_memory <= 0:
+        print("seventy: --gpu-memory is a memory size in GiB above 0", file=sys.stderr)
+        return 1
     if args.dense_q8:
         os.environ["SEVENTY_DENSE_Q8"] = "1"
+    if args.nano_fp8:
+        os.environ["SEVENTY_NANO_FP8"] = "1"
+    if args.mxfp8_rows:
+        os.environ["SEVENTY_MXFP8_ROWS"] = "1"
+    if args.repeatable:
+        os.environ["SEVENTY_ROW_INVARIANT"] = "1"
     os.environ["SEVENTY_NGRAM_TABLE"] = args.ngram_table
     if args.mtp_experts != "model":
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
+    if args.expert_prefetch:
+        if not 1 <= args.expert_prefetch <= 8 or not args.expert_offload:
+            print("seventy: --expert-prefetch takes 1 to 8 experts per layer and needs --expert-offload (it copies "
+                  "experts from host memory)", file=sys.stderr)
+            return 1
+        if args.expert_disk:
+            print("seventy: --expert-prefetch copies experts from host memory ahead of their step, and --expert-disk "
+                  "reads them from the model files in the step that needs them; leave out one of them",
+                  file=sys.stderr)
+            return 1
+        os.environ["SEVENTY_EXPERT_PREFETCH"] = str(args.expert_prefetch)
+    if args.expert_rebalance:
+        if args.expert_rebalance < 0:
+            print("seventy: --expert-rebalance takes a number of experts per GPU and layer (1 or more)",
+                  file=sys.stderr)
+            return 1
+        os.environ["SEVENTY_EXPERT_REBALANCE"] = str(args.expert_rebalance)
     from . import memory
-    from .api.server import ServerConfig, run
+    from .api.server import ServerConfig, SettingsError, run
     from .config import (ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems,
                          load_config, loop_default_passes)
     from .engine.engine import EngineConfig
-    from .engine.sampling import SamplingParams
-    from .hub import ModelNotFound, resolve, resolve_loop_adapter, served_name
+    from .hub import ModelNotFound, models_dir, resolve, resolve_loop_adapter, served_name
 
     tp = args.tensor_parallel or (len(args.gpus.split(",")) if args.gpus else 1)
     problems = _gpu_problems(tp)
@@ -182,13 +232,26 @@ def cmd_engine(args: argparse.Namespace) -> int:
         print("seventy cannot start on these GPUs:\n" + "\n".join(f"  - {p}" for p in problems), file=sys.stderr)
         return 1
     try:
-        model = resolve(args.model)
+        model = resolve(args.model, draft_mtp=args.draft_model == "mtp", vision=not args.no_vision)
+        if model != args.model and Path(model).parent == models_dir():
+            print(f"seventy: the model folder of {args.model}: {model}", file=sys.stderr)
         draft_model = (resolve(args.draft_model, "drafter") if args.draft_model and args.draft_model != "mtp"
                        else args.draft_model)
         loop_adapter = resolve_loop_adapter(args.loop_adapter) if args.loop_adapter else None
     except ModelNotFound as e:
         print(f"seventy: {e}", file=sys.stderr)
         return 1
+    from .inuse import InUse, hold_engine
+
+    try:
+        _HELD.extend(hold_engine([model, draft_model, loop_adapter]))
+    except InUse as e:
+        print(f"seventy: {e}", file=sys.stderr)
+        return 1
+    for name, path in (("model", model), ("drafter", draft_model), ("loop adapter", loop_adapter)):
+        if path and path != "mtp" and not Path(path).exists():
+            print(f"seventy: the {name} {path} is gone (an update moved it?); start the engine again", file=sys.stderr)
+            return 1
     passes = args.loop_passes or (loop_default_passes(loop_adapter) if loop_adapter else 1)
     loop = (loop_adapter, passes) if loop_adapter and passes > 1 else None
     try:
@@ -209,11 +272,31 @@ def cmd_engine(args: argparse.Namespace) -> int:
     if reasons:
         print("seventy cannot serve this model:\n" + "\n".join(f"  - {r}" for r in reasons))
         return 1
+    if args.expert_rebalance and tp < 2:
+        print("seventy: --expert-rebalance moves expert products between GPUs: give several GPUs (--gpus)",
+              file=sys.stderr)
+        return 1
+    if args.expert_rebalance and not memory.can_rebalance(cfg, model):
+        print("seventy: --expert-rebalance needs a mixture-of-experts model of the Qwen family with NVFP4 experts",
+              file=sys.stderr)
+        return 1
+    if args.expert_prefetch and not memory.can_prefetch(cfg, model):
+        print("seventy: --expert-prefetch needs a mixture-of-experts model of the Qwen family whose experts can stay "
+              "in host memory (NVFP4 or GGUF experts)", file=sys.stderr)
+        return 1
     if args.expert_compute == "cpu":
         problem = _cpu_experts_problem(args, tp, cfg, model)
         if problem:
             print(f"seventy: --expert-compute cpu {problem}", file=sys.stderr)
             return 1
+    problem = _vision_precision_problem(args, cfg, model)
+    if problem:
+        print(f"seventy: --vision-precision {args.vision_precision} {problem}", file=sys.stderr)
+        return 1
+    problem = memory.disk_problem(cfg, model, args.expert_offload, args.expert_disk, args.expert_compute)
+    if problem:
+        print(f"seventy: --expert-disk {problem}", file=sys.stderr)
+        return 1
     if draft_model == "mtp":
         if not has_mtp(model):
             print("seventy: --draft-model mtp needs a checkpoint with an MTP layer (mtp.* tensors)", file=sys.stderr)
@@ -235,23 +318,17 @@ def cmd_engine(args: argparse.Namespace) -> int:
                                                               / "generation_config.json").is_file():
         print(f"seventy: no generation_config.json in {args.generation_config}", file=sys.stderr)
         return 1
-    try:
-        if (sampling.get("thinking_budget") or 0) < 0:
-            raise ValueError("thinking_budget must not be negative")
-        SamplingParams(**{k: v for k, v in sampling.items() if k != "thinking_budget"}).check()
-    except ValueError as e:
-        print(f"seventy: {e}", file=sys.stderr)
-        return 1
     engine = EngineConfig(
         model=model, max_num_seqs=args.max_num_seqs,
         max_model_len=min(args.max_model_len or cfg.text.max_context, cfg.text.max_context),
         gpu_memory_utilization=args.gpu_memory_utilization, prefill_budget=args.prefill_budget,
+        gpu_memory_limit=int(args.gpu_memory * 2**30) if args.gpu_memory else None,
         activation_reserve_gib=args.activation_reserve,
         kv_dtype=args.kv_cache_dtype, tensor_parallel=tp, cuda_graphs=not args.no_cuda_graphs,
         draft_model=draft_model, mtp_tokens=args.mtp_tokens, prefix_cache=not args.no_prefix_cache,
         cache_entries=args.cache_entries, host_cache_gib=args.host_cache_gib, yarn_factor=args.yarn_factor,
         expert_offload=args.expert_offload, expert_profile=args.expert_profile, expert_compute=args.expert_compute,
-        vision=not args.no_vision,
+        expert_disk=args.expert_disk, vision=not args.no_vision, vision_precision=args.vision_precision,
         max_image_pixels=args.max_image_pixels,
         loop_adapter=loop_adapter, loop_passes=passes,
     )
@@ -263,7 +340,82 @@ def cmd_engine(args: argparse.Namespace) -> int:
         max_images_per_request=args.max_images_per_request, max_videos_per_request=args.max_videos_per_request,
         sampling=sampling, generation_config=args.generation_config,
     )
-    run(server, args.host, args.port)
+    try:
+        run(server, args.host, args.port)
+    except SettingsError as e:
+        print(f"seventy: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_update_model(args: argparse.Namespace) -> int:
+    """Check a model of the Hugging Face cache (a snapshot folder or a model ID) or a GGUF folder that the panel made
+    for files that changed on the Hub (seventy.panel.updates.check); with --fetch, download only these files."""
+    from pathlib import Path
+
+    from .hub import hub_cache, is_model_id
+    from .inuse import InUse
+    from .panel import updates
+    from .panel.models import cache_snapshot
+
+    path = Path(args.model).expanduser()
+    if not path.is_dir() and is_model_id(args.model):
+        found = cache_snapshot(hub_cache() / ("models--" + args.model.replace("/", "--")))
+        if found is None:
+            print(f"the Hugging Face cache has no snapshot of {args.model}")
+            return 1
+        path = found
+    try:
+        result = updates.check(path, args.endpoint)
+    except updates.NoSource as e:
+        print(f"seventy cannot check {path}: {e}")
+        return 1
+    except Exception as e:
+        print(f"the update check failed: {type(e).__name__}: {e}")
+        return 1
+    size = lambda b: f"{b / 1e9:.2f} GB" if b >= 1e8 else f"{b / 1e6:.1f} MB" if b >= 1e5 else f"{b / 1e3:.1f} kB"
+    print(path)
+    for r in result["repos"]:
+        print(f"  {r['repo']}: Hub revision {(r['hub'] or 'unknown')[:7]}, this machine "
+              f"{', '.join(x[:7] for x in r['local'])}; {r['same']} files the same")
+        for f in r["changed"] + r["added"]:
+            print(f"    {'changed' if f in r['changed'] else 'new':8s}{size(f['bytes']):>10s}  {f['file']}")
+        for name in r["gone"]:
+            print(f"    gone (kept)         {name}")
+        if r["note"]:
+            print(f"    note: {r['note']}")
+    if result["state"] == "incomplete":
+        print(f"incomplete: the folder lacks {len(result['missing'])} files that it names, for example "
+              f"{result['missing'][0]}; download the model again")
+        return 1
+    if result["state"] == "current":
+        print("up to date")
+        return 0
+    print(f"{result['files']} files to fetch, {size(result['bytes'])}")
+    if not args.fetch:
+        print("seventy update-model --fetch downloads them")
+        return 0
+    from .panel.app import Prefs, default_home, move_saved_model
+    from .panel.supervisor import Supervisor
+
+    home = Path(args.home) if args.home else default_home()
+    prefs = Prefs(home)
+    dirs = prefs.load()["model_dirs"] + [str(home / "models")]
+    try:
+        out = updates.fetch(path, result, args.endpoint, None, dirs)
+    except InUse as e:
+        print(f"the update cannot run now: {e}")
+        return 1
+    except Exception as e:
+        print(f"the update failed, the model stays as it was: {type(e).__name__}: {e}")
+        return 1
+    print(f"fetched {len(out['fetched'])} files; {len(out['removed'])} old files left the cache")
+    if out["kept"]:
+        print(f"the old revision stays: {out['kept']}")
+    if out["path"] != str(path):
+        print(f"the model is now in {out['path']}")
+        if home.is_dir():
+            move_saved_model(prefs, Supervisor(home), str(path), out["path"])
     return 0
 
 
@@ -271,8 +423,15 @@ def cmd_panel(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from .panel.app import run
+    from .panel.planner import engine_gpu_memory
 
-    run(args.host, args.port, Path(args.home) if args.home else None, args.require_token)
+    if args.gpu_memory is not None:
+        try:
+            engine_gpu_memory(int(args.gpu_memory * 2**30))
+        except ValueError as e:
+            print(f"seventy: {e}", file=sys.stderr)
+            return 1
+    run(args.host, args.port, Path(args.home) if args.home else None, args.require_token, args.gpu_memory)
     return 0
 
 
@@ -288,7 +447,10 @@ def main(argv: list[str] | None = None) -> int:
     check.set_defaults(fn=cmd_check_model)
     eng = sub.add_parser("engine", help="serve a model with an OpenAI-compatible API")
     eng.add_argument("--model", required=True,
-                     help="checkpoint folder, or a Hugging Face model ID (downloaded into the Hugging Face cache)")
+                     help="checkpoint folder, or a Hugging Face model ID (downloaded into the Hugging Face cache); a "
+                          "GGUF model as OWNER/NAME:VARIANT (or OWNER/NAME/SUBFOLDER, OWNER/NAME/FILE.gguf): the "
+                          "engine downloads that variant with the base model's configuration and tokenizer into a "
+                          "model folder of the panel home")
     eng.add_argument("--draft-model", help="drafter for speculative decoding: a DFlash2 folder or model ID, or mtp "
                      "(the model's own MTP layer)")
     eng.add_argument("--mtp-tokens", type=int, default=None,
@@ -316,18 +478,39 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--loop-passes", type=int,
                      help="passes of the core layers with --loop-adapter (default: the adapter's own, 3 for "
                           "Looped-Qwen3.8-27B and 2 for Looped-Qwen3.8-Flash-Next; 1: the model as it is)")
-    eng.add_argument("--max-num-seqs", type=int, default=8)
+    eng.add_argument("--max-num-seqs", type=int, default=None,
+                     help="requests that run at once (default: up to 8, the most whose state leaves a KV cache of at "
+                          "least 32,768 tokens per GPU, as the engine measures it at start)")
     eng.add_argument("--expert-offload", type=float, default=0.0,
-                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models with NVFP4, MXFP4 or "
-                          "GGUF experts) kept in pinned host memory: frees GPU memory for the KV "
-                          "cache or for a model that does not fit. The most used experts stay on the GPU, and a few GPU slots per layer take turns holding "
-                          "the others; decoding is slower when the router picks experts that are in host memory")
+                     help="share (0 to 1) of each GPU's routed experts (mixture-of-experts models; NVFP4, MXFP4, "
+                          "FP8, BF16, FP16 or GGUF experts) kept in pinned host memory: frees GPU memory for the KV "
+                          "cache or for a model that does not fit. The most used experts stay on the GPU, and a few "
+                          "GPU slots per layer take turns holding the others; decoding is slower when the router picks "
+                          "experts that are in host memory")
+    eng.add_argument("--expert-disk", type=float, default=0.0, metavar="SHARE",
+                     help="share (0 to 1) of the experts that --expert-offload moves off the GPUs that stays in the "
+                          "model files (GGUF builds of Qwen and MiniCPM5 models): host memory keeps the rest and a "
+                          "buffer of one layer, and the engine reads the others from the disk as the router picks "
+                          "them (no page cache, nothing written). For models larger than host memory; decoding is "
+                          "as fast as the disk reads them. Replies are the same as with all of them in host memory")
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "
-                          "with the GPU's numerics; one GPU, a GGUF build of Mistral 5 Nano, a CPU with "
+                          "with the GPU's numerics; a GGUF build of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, "
+                          "MiniCPM5 or Inkling 2, or an NVFP4 checkpoint of the Qwen and Inkling 2 models, on one or "
+                          "more GPUs, a CPU with "
                           f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
                           f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
+    eng.add_argument("--expert-prefetch", type=int, default=0, metavar="N",
+                     help="with --expert-offload: before each decode step of up to 16 rows, copy the N (1 to 8) host "
+                          "experts per MoE layer that the router of the layer two MoE layers before predicts into "
+                          "GPU slots on a side stream; a step uses a copy only when it is complete (the slots come "
+                          "from the expert cache; replies are the same bits as without; off by default)")
+    eng.add_argument("--expert-rebalance", type=int, default=0, metavar="N",
+                     help="several GPUs: each GPU keeps copies of the gate and up weights of N experts of every other "
+                          "GPU per MoE layer (the most used of the expert profile) and takes over gate and up "
+                          "products of the busiest GPU in prompt steps of 2,048 tokens or more (NVFP4 experts; "
+                          "replies are the same bits as without; off by default)")
     eng.add_argument("--expert-profile", default=None, metavar="FILE",
                      help="expert use counts: with --expert-offload, the most used experts in FILE stay on the GPU "
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "
@@ -339,6 +522,16 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--dense-q8", action="store_true",
                      help="keep the dense BF16 and FP16 weights in 8-bit blocks (Q8_0, as GGUF Q8_0 files): half "
                           "their memory and faster decoding, slightly less exact")
+    eng.add_argument("--nano-fp8", action="store_true",
+                     help="Mistral 5 Nano from Mistral's checkpoint: round the 16-bit master weights of its FP8 layers "
+                          "to FP8 at load, as Mistral's reference server does: half the memory of these layers and "
+                          "faster decoding, less exact; by default they stay 16-bit (exact)")
+    eng.add_argument("--mxfp8-rows", action="store_true",
+                     help="MXFP8 weights (Flash-Next): FP8 with one scale per row instead of a scale per 32 values, "
+                          "which rounds the smallest values; by default the products are exact")
+    eng.add_argument("--repeatable", action="store_true",
+                     help="the same reply to a seeded or greedy request whatever runs beside it (slower; off by "
+                          "default)")
     eng.add_argument("--ngram-table", choices=["auto", "preload", "mapped", "stream"], default="auto",
                      help="Qwen4-Exp models: how the GPUs reach the n-gram table: preload (a copy in pinned host "
                           "memory, fastest), mapped (rows read from the model file as used; the page cache keeps "
@@ -346,9 +539,14 @@ def main(argv: list[str] | None = None) -> int:
                           "memory); auto (default): preload when the table takes at most half of the free host "
                           "memory, else mapped")
     eng.add_argument("--gpu-memory-utilization", type=float, default=1.0,
-                     help="share of each GPU's memory that seventy may use (default 1.0: all of it; the engine keeps "
-                          "the activation memory it measured at start free). Lower it only to leave memory to other "
-                          "programs on the same GPUs")
+                     help="share of each GPU's memory (of --gpu-memory, when given) that seventy may use (default "
+                          "1.0: all of it; the engine keeps the activation memory it measured at start free). Lower "
+                          "it only to leave memory to other programs on the same GPUs")
+    eng.add_argument("--gpu-memory", type=float, default=None, metavar="GIB",
+                     help="the most memory in use on each GPU, in GiB (default: all of the GPU's memory): the engine "
+                          "runs as on GPUs of this size. The weights check, the activation reserve and the KV cache "
+                          "use it, and PyTorch's allocator refuses more (the CUDA graphs too); the memory outside "
+                          "PyTorch (the CUDA context, NCCL and library buffers, other programs) counts against it")
     eng.add_argument("--prefill-budget", type=int, default=8192, help="prompt tokens per engine step")
     eng.add_argument("--activation-reserve", type=float, default=None,
                      help="GiB of each GPU kept free for activations and CUDA graphs (default: measured at start with "
@@ -359,6 +557,11 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--no-vision", action="store_true",
                      help="do not load the vision tower: text only (requests with images or videos are refused), and "
                           "its GPU memory goes to the KV cache")
+    eng.add_argument("--vision-precision", choices=("fp16", "fp32"), default="fp16",
+                     help="the numbers of the vision tower: fp16 (default; FP16 products with FP32 sums) or fp32 "
+                          "(Mistral 5 Nano only: every product in FP32, image embeddings 0.02 %% off the exact ones "
+                          "instead of about 3 %%; 4.5 to 5.3 times the time to read an image and up to 0.4 GiB more "
+                          "memory per GPU)")
     eng.add_argument("--cache-entries", type=int, default=0,
                      help="prefix-cache entries (state slots) besides the running streams (default: three per stream, "
                           "down to one when they would take more than a tenth of the memory and the host tier is on, "
@@ -398,12 +601,27 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--max-images-per-request", type=int, default=20)
     eng.add_argument("--max-videos-per-request", type=int, default=1)
     eng.set_defaults(fn=cmd_engine)
+    upd = sub.add_parser("update-model", help="check a downloaded model for files that changed on the Hub; --fetch "
+                         "downloads only these files")
+    upd.add_argument("model", help="a snapshot folder of the Hugging Face cache, a model ID in it, or a GGUF folder "
+                     "that the panel made")
+    upd.add_argument("--fetch", action="store_true",
+                     help="download the changed files; the old files leave the cache. It refuses a model that an "
+                          "engine uses, and engines refuse the model while it runs. The panel's saved start settings "
+                          "follow a model to its new folder")
+    upd.add_argument("--endpoint", help="the Hub or a mirror (default: HF_ENDPOINT, else the public Hub)")
+    upd.add_argument("--home", help="the panel's folder, for its settings and its model folders (default: as panel)")
+    upd.set_defaults(fn=cmd_update_model)
     pan = sub.add_parser("panel", help="the control panel: start, watch and stop the engine from a browser")
     pan.add_argument("--host", default="127.0.0.1", help="0.0.0.0 opens the panel to the network")
     pan.add_argument("--require-token", action="store_true",
                      help="every API request needs the UI token, which the panel prints in its URL (for a network that "
                           "other people use)")
     pan.add_argument("--port", type=int, default=8270)
+    pan.add_argument("--gpu-memory", type=float, default=None, metavar="GIB",
+                     help="take each GPU as a GPU with at most this much memory, in GiB as nvidia-smi shows it "
+                          "(default: the GPU's own memory): the plans, the Models page and every engine start use "
+                          "it, and the engine gets it as its --gpu-memory, less the memory that CUDA does not show")
     pan.add_argument("--home", help="settings, logs and history (default: $SEVENTY_HOME, else "
                      "$XDG_STATE_HOME/seventy, else ~/.local/state/seventy)")
     pan.set_defaults(fn=cmd_panel)

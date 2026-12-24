@@ -1,14 +1,16 @@
 """The NVLink all-reduce kernels (csrc/allreduce.cu) on 2, 3 or 4 GPUs: one-shot against a reference, two-shot
 against one-shot, and 400 calls in a row with changing row counts mixed with the FP32 all-reduce (slot reuse). Also
 the bounded waits (a rank that calls alone gives up and every rank sees it) and the start check (a failure on one
-rank turns the kernels off on every rank, and NCCL then runs without peer-to-peer transfers)."""
+rank turns the kernels off on every rank, and NCCL then runs without peer-to-peer transfers). The kernel tests skip
+only on GPUs without peer access; on GPUs that report it, a failed start check fails them with its reason (no rank
+waits and no worker keeps running)."""
 
 import os
 
 import pytest
 import torch
 import torch.multiprocessing as mp
-from conftest import from_ranks
+from conftest import from_ranks, start_check_outcome
 
 pytestmark = pytest.mark.gpu
 
@@ -22,7 +24,11 @@ def run_rank(rank, world, port, queue):
     distributed.init(rank, world, port, "nccl")
     dev = torch.device("cuda", rank)
     ar = CustomAllReduce(rank, world, dev)
-    errors = [] if ar.usable else [f"the start check failed: {ar.problem}"]
+    if not ar.usable:
+        queue.put((rank, f"check: {ar.problem}"))
+        distributed.shutdown()
+        return
+    errors = []
     for rows in (1, 3, 8, 13, 32, 64):
         g = torch.Generator().manual_seed(rows)
         xs = [(torch.randn(rows, 5120, generator=g) * 2).half() for _ in range(world)]
@@ -115,7 +121,10 @@ def test_one_shot_and_two_shot_all_reduce(world):
     results = dict(from_ranks(queue, procs, 300) for _ in range(world))
     for p in procs:
         p.join(timeout=60)
+    checks = {r: e for r, e in results.items() if isinstance(e, str)}
+    start_check_outcome(checks, world, distributed.peer_access(world))
     assert all(not e for e in results.values()), results
+
 
 
 def run_lone_rank(rank, world, port, queue):

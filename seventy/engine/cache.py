@@ -41,8 +41,8 @@ __all__ = ["IDX_RING", "HOST_COPY_BYTES", "KVGroup", "StateGroup", "ModelCache"]
 class KVGroup:
     """The stacked tensors of one KV cache name: k (keys), v (values or None), k_scale and v_scale (the FP32 scales
     of the INT8 KV format, or None), with the layer (index 0) first, then the block (or for a windowed cache the
-    slot), the row, and the vector. index: the stack position of each cache index (readers of a shared cache map to
-    the owner's position)."""
+    slot), the row, and the vector. index: the stack position of each cache index (a layer that reads another
+    layer's cache maps to the position of that cache)."""
 
     spec: KVSpec
     k: torch.Tensor

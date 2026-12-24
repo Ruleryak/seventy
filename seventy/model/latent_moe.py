@@ -15,9 +15,10 @@ The routed experts are MXFP4 (seventy.mxfp4), repacked without rounding for the 
 seventy/model/moe.py (expert offload and expert profiles included). GGUF files with other expert types (K-quants,
 i-quants: unsloth's UD files and the other requantized builds) keep their blocks as stored, on the exact GGUF kernels
 of the Qwen GGUF experts (kernels.gguf_gemv for decode, kernels.gguf_moe_gemm for prefill, csrc/gguf_gemv.cu), with
-relu2_clamp between the two products; a type without the exact kernel runs on the FP32 GGUF kernel (gguf_moe). The
-shared expert keeps the FP8 block-32 weights of Mistral's serving (Fp8BlockWeight), or FP16 (fp8_shared=False). The
-router, the latent projections and the norm stay FP16 and FP32.
+relu2_clamp between the two products; rows that the exact kernel does not take run on the FP32 GGUF kernel (gguf_moe,
+reported: kernels.gguf_exact). The shared expert keeps the checkpoint's master weights in FP16, or with fp8_shared
+their FP8 block-32 form of Mistral's serving (Fp8BlockWeight: lossy). The router, the latent projections and the norm
+stay FP16 and FP32.
 
 Expert and tensor parallel: each rank keeps the experts [e0, e1) (split.balanced), and computes the router and l for
 all tokens. The latent norm needs the whole y: routed_sums gives this rank's FP32 part for an all-reduce, normalize
@@ -38,9 +39,9 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from .. import memory, mxfp4
-from ..ops import cpu_experts, kernels, latent_moe
-from ..parallel import MLP_ALIGN, Parallel
+from .. import fallbacks, memory, mxfp4
+from ..ops import cpu_experts, expert_pool, kernels, latent_moe
+from ..parallel import MLP_ALIGN, Parallel, ordered_all_reduce
 from ..split import balanced
 from ..upload import to_device
 from . import moe
@@ -78,9 +79,10 @@ and the latent input (up to 64 tokens, kernels.dense_gemm_group), the sparse att
 FUSED_ADD = os.environ.get("SEVENTY_NANO_FUSED_ADD", "1") != "0"
 """Steps of up to 64 tokens add the routed output to the shared expert's FP8 down projection in its own launch
 (latent_moe.fp8_block_gemm addend, the same bits as the FP16 sum); SEVENTY_NANO_FUSED_ADD=0: a separate add."""
-FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "1") != "0"
-"""The shared expert in FP8 with block-32 scales, as Mistral's reference serves it (SEVENTY_NANO_FP8=1), or the
-checkpoint's BF16 master weights in FP16 (0: twice the memory and the bytes per step)."""
+FP8_SHARED = os.environ.get("SEVENTY_NANO_FP8", "0") == "1"
+"""The shared expert's 16-bit master weights in FP16 (exact; default), or with SEVENTY_NANO_FP8=1 (engine option
+--nano-fp8) rounded to FP8 with block-32 scales as Mistral's reference serves them (lossy, half the memory and the
+bytes per step; seventy.model.nemochonk.FP8_MASTERS)."""
 MXFP4_GGUF = os.environ.get("SEVENTY_NANO_MXFP4_GGUF", "0") == "1"
 """A GGUF file's MXFP4 experts stay GGUF blocks on the exact GGUF kernel (SEVENTY_NANO_MXFP4_GGUF=1; always with the
 CPU experts, which then keep one copy in host memory) instead of NVFP4 stacks: the GPU path with the CPU path's
@@ -167,7 +169,7 @@ class DenseFP16:
 
 class BlockLinear:
     """A linear layer of an FP8 block-32 weight (latent_moe.Fp8BlockWeight) or an FP16 one (DenseFP16), with an
-    optional clamped squared ReLU on the output."""
+    optional clamped squared ReLU on the output (FP32 math and one rounding to FP16 in both forms)."""
 
     def __init__(self, weight):
         self.weight = weight
@@ -184,7 +186,9 @@ class BlockLinear:
             y = latent_moe.fp8_block_linear(x, self.weight, out_fp32=out_fp32, act=act, clamp=clamp)
             return y if addend is None else y + addend
         y = self.weight(x, out_fp32=act == 1 or out_fp32)
-        if act == 1:
+        if act == 1 and not out_fp32 and y.is_cuda:
+            y = latent_moe.scale_act_f16(y, None, act=1, clamp=clamp)
+        elif act == 1:
             y = latent_moe.relu2_clamp_reference(y, clamp)
         y = y if out_fp32 else y.half()
         return y if addend is None else y + addend
@@ -214,17 +218,22 @@ def gguf_q8_weight(ckpt, parts: list[tuple[str, tuple[int, int] | None]], cols: 
 
 def block_linear(ckpt, module: str, device, rows: tuple[int, int] | None = None, cols: tuple[int, int] | None = None,
                  fp8: bool = True) -> BlockLinear:
-    """The BlockLinear of a checkpoint module ([rows) x [cols) of its weight): FP8 block-32 when the module has
-    block scales (ckpt.mxfp8_blocks) and fp8, the Q8_0 blocks of a GGUF weight (gguf_q8_weight), the blocks of a GGUF
-    weight of another type (gguf_shared_linear), else FP16."""
-    if fp8 and hasattr(ckpt, "mxfp8_blocks") and ckpt.kind(module) == "mxfp8":
+    """The BlockLinear of a checkpoint module ([rows) x [cols) of its weight): FP8 block-32 when the module stores
+    FP8 values with block scales (ckpt.mxfp8_blocks), or holds 16-bit masters (ckpt.has_masters) and fp8 (their FP8
+    serving form: lossy); the Q8_0 blocks of a GGUF weight (gguf_q8_weight), the blocks of a GGUF weight of another
+    type (gguf_shared_linear); else FP16 (the masters as stored). FP8 rows that the block GEMM refuses load in FP16
+    and are reported (MXFP8_IN_FP16)."""
+    refused = ""
+    masters = getattr(ckpt, "has_masters", lambda m: False)(module)
+    if (fp8 or not masters) and hasattr(ckpt, "mxfp8_blocks") and ckpt.kind(module) == "mxfp8":
         codes, exps = ckpt.mxfp8_blocks(module, rows=rows, cols=cols)
         try:
             return BlockLinear(latent_moe.Fp8BlockWeight.from_fp8(to_device(codes, device),
                                                                     to_device(exps.to(torch.int32) - 127, device)))
         except ValueError:
-            pass
-    if fp8 and torch.device(device).type == "cuda":
+            refused = module
+            fallbacks.report(MXFP8_IN_FP16, module)
+    if torch.device(device).type == "cuda":
         q8 = gguf_q8_weight(ckpt, [(module, rows)], cols, device)
         if q8 is not None:
             return BlockLinear(q8)
@@ -233,26 +242,27 @@ def block_linear(ckpt, module: str, device, rows: tuple[int, int] | None = None,
         if lin is not None:
             return BlockLinear(GGUFLinearWeight(lin))
     w = ckpt.linear_part(module, rows=rows, cols=cols)
-    return BlockLinear(DenseFP16(to_device(_fp16(w), device)))
+    return BlockLinear(DenseFP16(to_device(_fp16(w, refused), device)))
 
 
-def _fp16(w: torch.Tensor) -> torch.Tensor:
+MXFP8_IN_FP16 = ("MXFP8 weights outside the FP8 block GEMM (it takes rows of a multiple of 64 values whose nonzero "
+                 "blocks are at most 14 binades apart) load in FP16: twice the GPU memory that the plan counts for "
+                 "them")
+"""The reason of block_linear (and nemochonk.Projection) for MXFP8 weights in FP16 (seventy.fallbacks)."""
+FP16_ROUNDS = "MXFP8 weights in FP16 have values that FP16 does not hold exactly (below its range): they round"
+"""The reason of _fp16 for a weight that FP16 rounds (seventy.fallbacks)."""
+
+
+def _fp16(w: torch.Tensor, module: str = "") -> torch.Tensor:
+    """w in FP16; ValueError beyond the FP16 range. With module (an MXFP8 weight that the FP8 block form refused),
+    values that FP16 rounds are reported (FP16_ROUNDS)."""
     peak = w.float().abs().max().item() if w.numel() else 0.0
     if peak > 65504.0:
         raise ValueError(f"a weight has values up to {peak:g}, beyond the FP16 range")
-    return w.half()
-
-
-_NOTED_KINDS: set[tuple[str, ...]] = set()
-
-
-def _note_gpu_layout(kinds: tuple[str, ...]) -> None:
-    """Say once per pair of types that --expert-compute cpu leaves experts of these GGUF types to the GPU path
-    (memory.cpu_expert_types_ok)."""
-    if kinds not in _NOTED_KINDS:
-        _NOTED_KINDS.add(kinds)
-        print(f"seventy: --expert-compute cpu: the {'/'.join(kinds)} experts stay on the GPU path (the GPU reads "
-              "them from host memory over PCIe)", flush=True)
+    half = w.half()
+    if module and not torch.equal(half.float(), w.float()):
+        fallbacks.report(FP16_ROUNDS, module)
+    return half
 
 
 def gguf_expert_kinds(ckpt, prefix: str) -> dict[str, str] | None:
@@ -268,7 +278,7 @@ def gguf_expert_kinds(ckpt, prefix: str) -> dict[str, str] | None:
 
 def gguf_shared_linear(ckpt, module: str, device, rows: tuple[int, int] | None, cols: tuple[int, int] | None):
     """A GGUF weight of a type other than Q8_0 kept in its blocks (layers.Linear on the exact GGUF kernel, or
-    llama.cpp's int8 product for the types that kernel does not have), or None for other weights."""
+    llama.cpp's int8 product for rows that kernel does not take: reported), or None for other weights."""
     from .layers import Linear, Source
 
     if not hasattr(ckpt, "gguf_part") or ckpt.gguf_type(module) in (None, "Q8_0"):
@@ -310,14 +320,27 @@ def raw_mxfp4_experts(ckpt, prefix: str, proj: str, e0: int, e1: int,
 
 
 def load_mxfp4_experts(ckpt, prefix: str, proj: str, e0: int, e1: int, device,
-                       raw: tuple[torch.Tensor, torch.Tensor] | None = None) -> moe.ExpertStack:
+                       raw: tuple[torch.Tensor, torch.Tensor] | None = None) -> moe.ExpertStack | None:
     """Experts e0 .. e1 - 1 of one projection as an NVFP4 ExpertStack (packed codes, E4M3 scales, alpha per row:
-    mxfp4.nvfp4_scales, exact but for flushed groups), on device, from raw (raw_mxfp4_experts, read when None)."""
+    mxfp4.nvfp4_scales, every value as stored), on device, from raw (raw_mxfp4_experts, read when None). None when
+    a row has no NVFP4 form (mxfp4.fits_nvfp4): the experts then stay MXFP4 blocks (mxfp4_block_experts)."""
     packed, scales = raw if raw is not None else raw_mxfp4_experts(ckpt, prefix, proj, e0, e1, device=device)
-    dev_scales = to_device(scales, device)
-    e4m3, alpha = mxfp4.nvfp4_scales(dev_scales)
+    dev_scales, dev_packed = to_device(scales, device), to_device(packed, device)
+    if not mxfp4.fits_nvfp4(dev_scales, dev_packed):
+        return None
+    e4m3, alpha = mxfp4.nvfp4_scales(dev_scales, dev_packed)
     del dev_scales
-    return moe.ExpertStack(packed=to_device(packed, device), scales=e4m3, alpha=alpha)
+    return moe.ExpertStack(packed=dev_packed, scales=e4m3, alpha=alpha)
+
+
+def mxfp4_block_experts(ckpt, prefix: str, proj: str, e0: int, e1: int) -> tuple[np.ndarray, str, int]:
+    """Experts e0 .. e1 - 1 of an MXFP4 projection as ggml block_mxfp4 rows, every code and scale byte as stored:
+    (uint8 [experts, rows, k / 32 * 17], "MXFP4", k), the form of ckpt.gguf_experts. A GGUF file gives its blocks;
+    Mistral's packed experts convert without a change of value (cpu_experts.mxfp4_to_ggml)."""
+    if hasattr(ckpt, "gguf_experts"):
+        return ckpt.gguf_experts(prefix, proj, e0, e1)
+    packed, scales = raw_mxfp4_experts(ckpt, prefix, proj, e0, e1)
+    return cpu_experts.mxfp4_to_ggml(packed, scales), "MXFP4", 2 * packed.shape[-1]
 
 
 class LatentMoE(moe.MoE):
@@ -333,6 +356,7 @@ class LatentMoE(moe.MoE):
         self.cache = None
         self.gguf = None
         self.gguf_float = False
+        self.mxfp4_blocks = False
         self.gguf_int8 = self.gguf_int8_rows = False
         self.e0, self.e1 = balanced(spec.experts, par.size, par.rank)
         self.c0, self.c1 = par.span(spec.latent, MLP_ALIGN)
@@ -363,18 +387,26 @@ class LatentMoE(moe.MoE):
             self.shared_w2_w = ckpt.linear_part(f"{p}.shared_experts.w2", cols=(s0, s1)).float()
         share = moe.EXPERT_OFFLOAD if offload is None else offload
         self.cpu = None
-        self.cpu_mode = cuda and cpu_experts.enabled() and share > 0 and not p.startswith("mtp") and par.size == 1
+        self.pool = None
+        self.cpu_mode = cuda and cpu_experts.enabled() and share > 0 and not p.startswith("mtp")
         if gguf_expert_kinds(ckpt, p) is not None:
             self._load_gguf_experts(ckpt, device, share)
             return
         raw_up = raw_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1) if self.cpu_mode else None
         raw_down = raw_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1) if self.cpu_mode else None
         self.gate_up = load_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1, device, raw=raw_up)
-        self.down = load_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1, device, raw=raw_down)
+        self.down = (load_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1, device, raw=raw_down)
+                     if self.gate_up is not None else None)
+        if self.down is None:
+            del raw_up, raw_down
+            self.gate_up = None
+            self.mxfp4_blocks = True
+            self._load_gguf_experts(ckpt, device, share)
+            return
         if cuda:
             self._to_gemm(share)
             if self.cpu_mode:
-                self._to_cpu(raw_up, raw_down)
+                self._to_cpu()
             torch.cuda.empty_cache()
         del raw_up, raw_down
 
@@ -389,18 +421,15 @@ class LatentMoE(moe.MoE):
         moe.MoE._offload_gguf does not keep in the GPU bank go to pinned host memory. On the CPU the
         blocks stay in host memory for the reference. A projection of a float type (gguf.FLOAT_TYPES) holds FP16
         values [experts, rows, values per row] on the GPU instead (gguf_float: kernels.moe_gemm in decode steps,
-        cuBLAS in prefill steps, as moe.MoE computes the experts of BF16 checkpoints), and a layer with one keeps all
-        its experts on the GPU (offloadable; memory.gguf_float_expert_layers, the rule of the memory estimate)."""
+        cuBLAS in prefill steps, as moe.MoE computes the experts of BF16 checkpoints); with offload their bytes move as
+        the blocks do (moe.MoE._offload_gguf), and the GPU keeps the bank as FP16 values."""
         from .. import gguf
         from ..ops import kernels
 
         self.gguf = {}
-        raws = {}
         parts = {proj: self.ckpt_experts(ckpt, proj) for proj in ("w1", "w2")}
         self.gguf_float = any(kind in gguf.FLOAT_TYPES for _, kind, _ in parts.values())
         for proj, (rows, kind, k) in parts.items():
-            if self.cpu_mode:
-                raws[proj] = (rows, kind, k)
             w = torch.from_numpy(rows)
             if self.device.type == "cuda" and kind in gguf.FLOAT_TYPES:
                 w = _to_dtype(gguf.float_values(rows, kind), torch.float16)
@@ -411,12 +440,13 @@ class LatentMoE(moe.MoE):
         if self.device.type != "cuda":
             self.gguf_exact = False
             return
-        self.gguf_exact = all(kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf.values())
+        self.gguf_exact = all([kernels.gguf_exact(kind, k, "routed experts", moe.EXPERT_PATH)
+                               for _, kind, k in self.gguf.values()])
         self.gguf_int8 = moe.GGUF_INT8 and self.gguf_exact and not self.gguf_float
         self.gguf_int8_rows = (moe.GGUF_INT8 and not self.gguf_exact and not offload and not self.gguf_float
                                and all(moe.gguf_int8_takes(kind, k) for _, kind, k in self.gguf.values()))
         if self.gguf_exact:
-            cpu_store = self.cpu_mode and self._cpu_layout(raws)
+            cpu_store = self.cpu_mode and self._cpu_layout()
             for proj, (w, kind, k) in list(self.gguf.items()):
                 if (kind in kernels.GGUF_EXPERT_TILED and not (cpu_store and kind in kernels.GGUF_IQ_TILED)
                         and w.shape[1] % 32 == 0 and kernels.gguf_gemv_fits(kernels.GGUF_EXPERT_TILED[kind], k)):
@@ -427,57 +457,77 @@ class LatentMoE(moe.MoE):
                     self.gguf[proj] = (kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind], k)
                     del w
         n = self.e1 - self.e0
-        hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") and not self.gguf_float else 0
+        hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
         if self.gguf_float:
             self.cpu_mode = False
-        if hosted:
+        if hosted and self.gguf_float:
+            for proj, (w, kind, k) in list(self.gguf.items()):
+                self.gguf[proj] = (w.view(torch.uint8) if w.dtype == torch.float16 else w, kind, k)
+            self._offload_gguf(hosted, (("w1", "pad"), ("w2", "pad")))
+            for proj, (w, kind, k) in list(self.gguf.items()):
+                if kind in gguf.FLOAT_TYPES:
+                    self.gguf[proj] = (w.view(torch.float16), kind, k)
+        elif hosted:
             if not self.gguf_exact:
                 kinds = ", ".join(sorted({kind for _, kind, _ in self.gguf.values()}))
                 raise ValueError(f"{self.prefix}: experts of GGUF type {kinds} cannot stay in host memory "
                                  "(--expert-offload needs types of the exact GGUF kernel)")
-            if self.cpu_mode and self._cpu_layout(raws):
-                self._offload_gguf_cpu(hosted, raws)
+            if self.cpu_mode and self._cpu_layout():
+                self._offload_gguf_cpu(hosted)
             else:
                 if self.cpu_mode:
-                    _note_gpu_layout(tuple(kind for _, kind, _ in raws.values()))
+                    moe.note_gpu_layout(tuple(kind for _, kind, _ in self.gguf.values()))
                 self.cpu_mode = False
                 self._offload_gguf(hosted, (("w1", "pad"), ("w2", "pad")))
+        if self.cache is None and moe.EXPERT_COUNT and not self.prefix.startswith("mtp"):
+            self.cache = moe.ExpertCache.counting(n, self.device)
         torch.cuda.empty_cache()
 
     @property
     def offloadable(self) -> bool:
-        """Whether --expert-offload can keep a share of this layer's experts in host memory: not with float GGUF
-        experts (gguf_float)."""
-        return not self.gguf_float
+        """Whether --expert-offload can keep a share of this layer's experts in host memory: on the GPU, NVFP4
+        experts, GGUF blocks of the exact kernel and float GGUF experts (gguf_float)."""
+        return self.device.type == "cuda" and (self.gguf is None or self.gguf_exact or self.gguf_float)
 
-    def _cpu_layout(self, raws: dict) -> bool:
-        """Whether the CPU computes this layer's experts (memory.cpu_expert_types_ok of their GGUF types, the rule
-        that the panel's plan also follows): types of the CPU kernels that the GPU kernels read as stored, so that the
-        GPU can read the CPU store in prefill steps."""
-        return memory.cpu_expert_types_ok(*(kind for _, kind, _ in raws.values()))
+    def _cpu_layout(self) -> bool:
+        """Whether the CPU computes this layer's experts (memory.cpu_expert_types_ok of their types, the rule that the
+        panel's plan also follows), in the form that the exact GPU kernels read (GGUF rows, or the GPU's planes and
+        tiles of them), so that the GPU reads the CPU store in prefill steps."""
+        kinds = [kind for _, kind, _ in self.gguf.values()]
+        return memory.cpu_expert_types_ok(*kinds) and all(cpu_experts.has_type(kind) for kind in kinds)
 
-    def _offload_gguf_cpu(self, hosted: int, raws: dict) -> None:
+    def _offload_gguf_cpu(self, hosted: int) -> None:
         """Expert offload with the experts in host memory computed on the CPU in decode steps (--expert-compute cpu):
-        the most used experts (_preference) stay in a GPU bank per projection, the others go to the CPU store
-        (cpu_experts.CpuExpertLayer: their GGUF rows, one copy, page-locked). The pointer tables (gguf_ptrs) lead to
-        the bank or to the CPU store, so that prefill steps read the host experts over PCIe as moe.MoE._offload_gguf
-        does. The stand-in stacks present the bank as there."""
+        the GPU share of the experts (local - hosted) is a pool of expert_pool.slots_for of it (expert_pool.ExpertPool,
+        the LRU slots that the GPU computes with the CPU's numerics; only for the types that the pool kernels read,
+        expert_pool.has_types), and the most used experts (_preference) of the rest stay in a GPU bank per projection;
+        all others go to the CPU store (cpu_experts.CpuExpertLayer: their rows in the form of the exact GPU kernels,
+        one copy, page-locked). The pointer tables (gguf_ptrs) lead to the bank or to the CPU store, so that prefill
+        steps read the host experts over PCIe as moe.MoE._offload_gguf does (or from their slot,
+        ExpertPool.prefill_pointers). The stand-in stacks present the bank as there."""
         from types import SimpleNamespace
 
         local = self.e1 - self.e0
         prefer = self._preference(self.prefix)
-        resident = sorted(prefer[: local - hosted])
+        (rows1, kind1, _), (rows2, kind2, _) = self.gguf["w1"], self.gguf["w2"]
+        row_bytes = (rows1.shape[-1], rows2.shape[-1])
+        pooled = expert_pool.enabled() and expert_pool.has_types(kind1, kind2)
+        if expert_pool.enabled() and not pooled and hosted < local:
+            expert_pool.note_no_pool((kind1, kind2))
+        slots = expert_pool.slots_for(local - hosted) if pooled else 0
+        pooled = slots > 0
+        resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
-        (rows1, kind1, _), (rows2, kind2, _) = raws["w1"], raws["w2"]
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, self.spec.latent, self.spec.expert_hidden,
                                               self.spec.clamp, mode=cpu_experts.MODE_GGUF, device=self.device,
-                                              top_k=self.top_k, slots=len(off))
+                                              top_k=self.top_k, slots=len(off), pairs=pooled)
         for a in range(0, len(off), 64):
-            part = off[a : a + 64]
-            self.cpu.load(part, rows1[part], rows2[part])
+            part = torch.tensor(off[a : a + 64], device=rows1.device)
+            self.cpu.load(off[a : a + 64], rows1[part].cpu().numpy(), rows2[part].cpu().numpy())
+        del rows1, rows2
         self.cpu.pin()
         banks, ptrs = {}, {}
         first = self.gguf["w1"][0]
@@ -507,11 +557,19 @@ class LatentMoE(moe.MoE):
         self.gate_up, self.down = stack("w1", "pad"), stack("w2", "pad")
         self.gguf_ptrs = {"w1": ptrs["w1"], "w2": ptrs["w2"]}
         self._set_cpu_mask(off, [e for e in prefer if e not in keep])
+        self.gpu_resident = bool(resident)
+        if pooled:
+            self.pool = expert_pool.ExpertPool(self.cpu, off, slots, (kind1, kind2), row_bytes, self.spec.clamp,
+                                               self.device, [e for e in prefer if e not in keep], e0=self.e0)
         if moe.EXPERT_COUNT:
             self.cache = moe.ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=True)
 
     def ckpt_experts(self, ckpt, proj: str) -> tuple:
-        """(uint8 [experts, rows, bytes per row], type, values per row) of this rank's experts of proj."""
+        """(uint8 [experts, rows, bytes per row], type, values per row) of this rank's experts of proj: the GGUF
+        blocks as stored, or the MXFP4 blocks of a layer with a row that has no NVFP4 form (mxfp4_blocks,
+        mxfp4_block_experts)."""
+        if self.mxfp4_blocks:
+            return mxfp4_block_experts(ckpt, self.prefix, proj, self.e0, self.e1)
         return ckpt.gguf_experts(self.prefix, proj, self.e0, self.e1)
 
     def _set_router(self, router: torch.Tensor) -> None:
@@ -533,9 +591,9 @@ class LatentMoE(moe.MoE):
         n = self.e1 - self.e0
         hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
         if hosted:
-            pool = 0 if self.cpu_mode else max(0, min(moe.EXPERT_POOL, n - hosted - 1))
+            pool = 0 if self.cpu_mode else moe.gpu_path_slots(n, hosted)
             prefer = self._preference(self.prefix)
-            resident = prefer[: n - hosted - pool]
+            resident = prefer[: max(0, n - hosted - pool)]
             for stack in (self.gate_up, self.down):
                 stack.to_gemm(resident, pool, scale_group=SCALE_GROUP)
             if pool or moe.EXPERT_COUNT:
@@ -547,24 +605,14 @@ class LatentMoE(moe.MoE):
             if moe.EXPERT_COUNT and not self.prefix.startswith("mtp"):
                 self.cache = moe.ExpertCache(self.gate_up, self.down, [], count=True)
 
-    def _to_cpu(self, raw_up: tuple[torch.Tensor, torch.Tensor], raw_down: tuple[torch.Tensor, torch.Tensor]) -> None:
-        """Put the experts in host memory (the stacks' host_index) into the CPU store (cpu_experts.CpuExpertLayer),
-        as ggml block_mxfp4 rows with the NVFP4 form's flushed groups, for the decode steps (_cpu_sums). The stacks
-        keep their host arrays for the prefill stage, so these experts are twice in host memory."""
-        hosted = sorted(self.gate_up.host_index) if self.gate_up.host_index else []
-        if not hosted:
+    def _to_cpu(self) -> None:
+        """Move the experts in host memory of the repacked NVFP4 stacks (Mistral's MXFP4 checkpoint: GEMM tiles with
+        one scale per 32 values) into the CPU store (moe.MoE._nvfp4_to_cpu with the clamped squared ReLU), for the
+        decode steps (_cpu_sums): one host copy, which the prefill stage reads too."""
+        if not self.gate_up.host_index:
             self.cpu_mode = False
             return
-        n = self.e1 - self.e0
-        self.cpu = cpu_experts.CpuExpertLayer("MXFP4", "MXFP4", n, self.spec.latent, self.spec.expert_hidden,
-                                              self.spec.clamp, mode=cpu_experts.MODE_NVFP4, device=self.device,
-                                              top_k=self.top_k, slots=len(hosted))
-        for e in hosted:
-            up = cpu_experts.mxfp4_to_ggml(raw_up[0][e], raw_up[1][e], flush=True)
-            down = cpu_experts.mxfp4_to_ggml(raw_down[0][e], raw_down[1][e], flush=True)
-            self.cpu.load([e], up, down)
-        prefer = [e for e in self._preference(self.prefix) if e in set(hosted)]
-        self._set_cpu_mask(hosted, prefer)
+        moe.MoE._nvfp4_to_cpu(self, self._preference(self.prefix), act=cpu_experts.ACT_RELU2, clamp=self.spec.clamp)
 
     def _set_cpu_mask(self, hosted: list[int], prefer: list[int]) -> None:
         """cpu_mask (bool [local experts] on the GPU): the host experts that the CPU computes in decode steps, all
@@ -576,6 +624,51 @@ class LatentMoE(moe.MoE):
         mask[[e for e in hosted if e not in read]] = True
         self.cpu_mask = mask.to(self.device)
         self.gpu_any = len(hosted) - int(mask.sum()) + (local - len(hosted)) > 0
+
+    def _pool_normed(self, r: torch.Tensor) -> torch.Tensor:
+        """routed_normed of a decode step with the GPU expert pool on one GPU (_pool_rows): moe_latent_norm adds the
+        rows of the picks in pick order (as the GPU path) and applies the norm."""
+        y, flat = self._pool_rows(r)
+        return latent_moe.moe_latent_norm(y, flat, self.top_k, self.e0, self.e1, self.norm, self.spec.eps)
+
+    def _pool_rows(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(y FP32 [T * k, latent]: the weighted output of each pick of this rank's experts, ids int32 [T * k]) of a
+        decode step with the GPU expert pool (expert_pool.ExpertPool): the pool sorts the picks into resident ones
+        (the GPU's own kernels), ones in a valid slot (the pool kernels, the CPU's numerics) and misses (the CPU, on
+        side stream 5, at the same time; the pool requests fills for some of them). At one pool setting the same bits
+        whatever the pool holds (not across settings: resident experts compute with the GPU's own kernels, and a
+        layer without a pool takes _cpu_sums). Rows of other ranks' picks are not written."""
+        t, k, s = r.shape[0], self.top_k, self.spec
+        ids, weights = self.route(r)
+        lat = self.latent(r)
+        if self.cache is not None and self.cache.uses is not None:
+            local = ids.reshape(-1).long() - self.e0
+            inside = (local >= 0) & (local < self.cache.uses.numel())
+            self.cache.uses.index_add_(0, local.clamp(0, self.cache.uses.numel() - 1), inside.int())
+        flat = ids.reshape(-1).contiguous()
+        gw = weights.reshape(-1).contiguous()
+        cpu_ids = self.cpu.pick_ids(t, k)
+        gids, pool_ids, pplan = self.pool.classify(flat, cpu_ids)
+        cur = torch.cuda.current_stream(r.device)
+        side = side_stream(r.device, 5)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            y_cpu = self.cpu.step_picks(lat, weights)
+        y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
+        if self.gpu_resident:
+            plan = kernels.moe_plan(gids, self.e0, self.e1, 8)
+            (w1, kind1, k1), (w2, kind2, k2) = self.gguf["w1"], self.gguf["w2"]
+            gp = self.gguf_ptrs
+            a = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
+            kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
+            latent_moe.relu2_clamp(a, s.clamp, out=a)
+            kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
+        h = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
+        self.pool.rows(True, lat, pplan, h, row_div=k, tokens=t)
+        self.pool.rows(False, h, pplan, y, row_div=1, pair_weight=gw, tokens=t)
+        cur.wait_stream(side)
+        self.pool.merge(y, y_cpu, cpu_ids)
+        return y, flat
 
     def _cpu_sums(self, r: torch.Tensor) -> torch.Tensor:
         """The FP32 latent sums [T, latent] of a decode step with experts on the CPU: the picks of cpu_mask run on the
@@ -589,8 +682,7 @@ class LatentMoE(moe.MoE):
             local = ids.reshape(-1).long() - self.e0
             inside = (local >= 0) & (local < self.cache.uses.numel())
             self.cache.uses.index_add_(0, local.clamp(0, self.cache.uses.numel() - 1), inside.int())
-        host = self.cpu_mask[ids.long()]
-        cpu_ids = torch.where(host, ids, -1).int()
+        host, cpu_ids = self._host_picks(ids)
         cur = torch.cuda.current_stream(r.device)
         side = side_stream(r.device, 5)
         side.wait_stream(cur)
@@ -751,6 +843,8 @@ class LatentMoE(moe.MoE):
         bank = self.stage.acquire(self) if self.stage is not None else None
         ptrs = ((self.stage_ptrs[bank][0][0], self.stage_ptrs[bank][1][0]) if bank is not None
                 else (gp.get("w1"), gp.get("w2")))
+        if bank is None and self.pool is not None:
+            ptrs = self.pool.prefill_pointers(gp["w1"], gp["w2"])
         a = torch.empty(m, w1.shape[1], dtype=torch.float16, device=r.device)
         kernels.gguf_moe_gemm(lat, w1, kind1, k1, a, plan, row_div=k, compact=2, ptrs=ptrs[0])
         latent_moe.relu2_clamp(a, s.clamp, out=a)
@@ -764,65 +858,89 @@ class LatentMoE(moe.MoE):
                   pair_weight: torch.Tensor | None = None) -> None:
         """One projection of the plan's pairs (slots of up to per pairs) into out, for experts that the exact GGUF
         kernel does not take: FP16 values of float experts on kernels.moe_gemm, other GGUF blocks on
-        kernels.gguf_moe."""
+        kernels.gguf_moe; both read offloaded experts through the projection's pointer table (gguf_ptrs)."""
         w, kind, k = self.gguf[proj]
         if w.dtype == torch.float16:
-            kernels.moe_gemm(x, row_div, w, None, None, plan, out.shape[0], pair_weight=pair_weight, out=out, rows=per)
+            kernels.moe_gemm(x, row_div, w, None, None, plan, out.shape[0], pair_weight=pair_weight, out=out, rows=per,
+                             ptrs=self.gguf_ptrs.get(proj))
         else:
-            kernels.gguf_moe(x, row_div, w, kind, k, plan, out, pair_weight=pair_weight)
+            kernels.gguf_moe(x, row_div, w, kind, k, plan, out, pair_weight=pair_weight, ptrs=self.gguf_ptrs.get(proj))
 
-    def _expert_fp16(self, proj: str, e: int) -> torch.Tensor:
+    def _expert_fp16(self, proj: str, e: int, arrays: list | None = None) -> torch.Tensor:
         """FP16 weight [rows, values per row] of local expert e of a projection that the exact GGUF kernel does not
-        take: the FP16 values of float experts, else its blocks dequantized (kernels.gguf_dequant)."""
+        take: the FP16 values of float experts, else its blocks dequantized (kernels.gguf_dequant). Offloaded experts
+        (moe.MoE._offload_gguf; in a layer with a float projection the other projection's blocks move too): the bank
+        row, or for an expert in host memory its copy in arrays (the four arrays of the layer's PrefillStage bank: w1,
+        a placeholder, w2, a placeholder) when given, else in host memory; blocks are then dequantized as above."""
         w, kind, k = self.gguf[proj]
+        if proj in self.gguf_ptrs:
+            stack = self.gate_up if proj == "w1" else self.down
+            if e in stack.bank_index:
+                raw = w[stack.bank_index[e]]
+            else:
+                i = stack.host_index[e]
+                if arrays is not None:
+                    per = math.prod(w.shape[1:]) * w.element_size()
+                    a = arrays[0 if proj == "w1" else 2]
+                    raw = a[i * per : (i + 1) * per].view(w.dtype).view(w.shape[1:])
+                else:
+                    raw = stack.host[0][i].view(w.dtype).view(w.shape[1:]).to(w.device)
+            return raw if w.dtype == torch.float16 else kernels.gguf_dequant(raw, kind, k)
         return w[e] if w.dtype == torch.float16 else kernels.gguf_dequant(w[e], kind, k)
 
     def _gguf_pairs_dequantized(self, lat: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """y FP32 [pairs, latent] (row = pair) of GGUF experts of types without the exact kernel: each local
         expert's weights in FP16 (_expert_fp16), its pairs on cuBLAS."""
         k, s = self.top_k, self.spec
-        w1 = self.gguf["w1"][0]
+        experts = self.e1 - self.e0
         y = torch.zeros(ids.numel(), s.latent, dtype=torch.float32, device=lat.device)
         local = ids.long() - self.e0
-        mine = torch.nonzero((local >= 0) & (local < w1.shape[0])).reshape(-1)
+        mine = torch.nonzero((local >= 0) & (local < experts)).reshape(-1)
         order = mine[torch.argsort(local[mine], stable=True)]
-        counts = torch.bincount(local[order], minlength=w1.shape[0]).tolist()
+        counts = torch.bincount(local[order], minlength=experts).tolist()
+        bank = self.stage.acquire(self) if self.stage is not None else None
+        arrays = self.stage.banks[bank] if bank is not None else None
         start = 0
         for e, c in enumerate(counts):
             if not c:
                 continue
             pairs = order[start : start + c]
             start += c
-            h = mm_fp16(lat[pairs // k], self._expert_fp16("w1", e))
+            h = mm_fp16(lat[pairs // k], self._expert_fp16("w1", e, arrays))
             h = latent_moe.relu2_clamp(h.contiguous(), s.clamp)
-            out = torch.mm(h, self._expert_fp16("w2", e).T, out_dtype=torch.float32)
+            out = torch.mm(h, self._expert_fp16("w2", e, arrays).T, out_dtype=torch.float32)
             y[pairs] = out * weights[pairs, None]
+        if bank is not None:
+            self.stage.release(self, bank)
         return y
 
     def routed_sums(self, r: torch.Tensor) -> torch.Tensor:
         """This rank's FP32 part [T, latent] of y (the sum over the token's picks of its local experts), for an
         all-reduce over the ranks (reduce_sums) before normalize. On the GPU, for up to SMALL_TOKENS tokens, the sums
         are a view of the device's sums buffer, which reduce_sums sends without a copy."""
-        y, ids, rows = self._expert_pairs(r)
         out = _sums_view(r.shape[0], self.spec.latent, r.device) if r.is_cuda else None
+        if r.is_cuda and r.shape[0] <= SMALL_TOKENS and self.pool is not None:
+            y, ids = self._pool_rows(r)
+            return latent_moe.moe_latent_sum(y, ids, self.top_k, self.e0, self.e1, out=out)
+        if r.is_cuda and r.shape[0] <= SMALL_TOKENS and self.cpu is not None:
+            return self._cpu_sums(r)
+        y, ids, rows = self._expert_pairs(r)
         return latent_moe.moe_latent_sum(y, ids, self.top_k, self.e0, self.e1, rows=rows, out=out)
 
     def reduce_sums(self, sums: torch.Tensor, par: Parallel | None = None) -> torch.Tensor:
         """The all-reduce of the FP32 latent sums [T, latent] over the ranks of par (default: the layer's). With the
         peer-to-peer all-reduce (par.custom), the sums travel as whole rows of its width: the flat sums cut into rows,
         the tail of the last row unused (the sums buffer holds them so, see _sums_view; other sums are copied
-        there). Else NCCL."""
+        there). Else NCCL in rank order (ordered_all_reduce)."""
         par = par or self.par
         t, width = sums.shape
         custom = par.custom
         if custom is None or not sums.is_cuda or not LATENT_CUSTOM_AR:
-            torch.distributed.all_reduce(sums)
-            return sums
+            return ordered_all_reduce(sums)
         rows = -(-t * width // custom.dim)
         buf = _SUMS_BUFFERS.get(sums.device.index)
         if rows > custom.max_rows or buf is None or rows * custom.dim > buf.numel():
-            torch.distributed.all_reduce(sums)
-            return sums
+            return ordered_all_reduce(sums)
         if sums.data_ptr() != buf.data_ptr() or not sums.is_contiguous():
             buf[: t * width].view(t, width).copy_(sums)
         out = custom.reduce(buf[: rows * custom.dim].view(rows, custom.dim))
@@ -837,6 +955,8 @@ class LatentMoE(moe.MoE):
         GPUs, routed_sums, par.all_reduce and normalize."""
         if self.par.size > 1:
             return self.normalize(self.reduce_sums(self.routed_sums(r)))
+        if self.pool is not None and r.is_cuda and r.shape[0] <= SMALL_TOKENS:
+            return self._pool_normed(r)
         if self.cpu is not None and r.is_cuda and r.shape[0] <= SMALL_TOKENS:
             return self.normalize(self._cpu_sums(r))
         y, ids, rows = self._expert_pairs(r)
@@ -938,12 +1058,13 @@ class LatentMoE(moe.MoE):
 
 
 def reference(spec: LatentMoESpec, tensors, r: torch.Tensor, f: torch.Tensor,
-              shared_fp8: bool = True, expert_weight=None) -> torch.Tensor:
+              shared_fp8: bool | None = None, expert_weight=None) -> torch.Tensor:
     """The FP32 reference of the whole layer (one rank holding everything): tensors(name) gives a checkpoint tensor
     of the layer by its name after the prefix ("gate.weight", "experts.7.w1.weight", ...). The experts are the
     exact MXFP4 values, or expert_weight(e, "w1" or "w2") (FP32, for example dequantized GGUF blocks); the shared
-    expert the FP8 block-32 values (shared_fp8, Mistral's serving) or the BF16 master weights. r, f: [T, H] (any
-    float dtype)."""
+    expert the FP8 block-32 values (shared_fp8 true: Mistral's serving) or the BF16 master weights (false); None
+    follows the layer's default (FP8_SHARED). r, f: [T, H] (any float dtype)."""
+    shared_fp8 = FP8_SHARED if shared_fp8 is None else shared_fp8
     rf, ff = r.float(), f.float()
     logits = rf @ tensors("gate.weight").float().T
     bias = tensors("router_biases").float() if spec.router_bias else None

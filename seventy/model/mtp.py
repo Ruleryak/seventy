@@ -12,7 +12,10 @@ over all k + 1 rows (row i: the token at P + i + 1, hidden: the target's output 
 values at P .. P + k. Rows past n are written again by the next step before anything reads them. The output of row
 n gives d1 (the token at P + n + 2), and k - 1 one-row passes at P + n + 1 .. P + n + k - 1 give d2 .. dk. After a
 prefill, one pass over the prompt rows (token: the next prompt token) writes the MTP keys and values of the
-prompt; the first draft is one pass over the last prompt row with the sampled token, then k - 1 one-row passes.
+prompt. When the prefill stops one token before the end of the prompt (the prompt snapshot: the last prompt token runs
+in the next step), that pass already took the last prompt token at the last prefill row, and its output there gives
+the first draft; else the first draft is one pass over the last prompt row with the sampled token. Then k - 1 one-row
+passes.
 
 The MTP layer's dense weights are rounded to NVFP4 for the NVFP4 GEMM (a quarter of the FP16 weight traffic of each
 draft pass; SEVENTY_MTP_NVFP4=0 keeps them FP16), and the drafts take the argmax of an NVFP4 copy of the target's LM
@@ -83,6 +86,9 @@ def _nvfp4_head(w, rows: int = 1024):
 
 
 class MtpDrafter:
+    method = "MTP"
+    """The drafter method that /info reports (draft_method)."""
+
     def __init__(self, path: str | Path, target, device, dtype=torch.float16, par: Parallel = SINGLE,
                  tokens: int = 4):
         t = target.cfg
@@ -234,11 +240,24 @@ class MtpDrafter:
         self.run(new.reshape(-1), hidden, step, cache)
 
     def first(self, hidden: torch.Tensor, tokens: torch.Tensor, positions: torch.Tensor, tables: torch.Tensor,
-              delta: torch.Tensor, slots: torch.Tensor, cache) -> Draft:
-        """The first drafts after a prefill: hidden [b, H] (the target's output at the last prompt row),
-        tokens [b] (the sampled tokens), positions [b] (of the last prompt rows)."""
-        step = self.one_row_step(tables, positions, delta, cache, slots)
-        h = self.run(tokens, hidden, step, cache)
+              delta: torch.Tensor, slots: torch.Tensor, cache, outputs: torch.Tensor | None = None,
+              ready: list[bool] | None = None) -> Draft:
+        """The first drafts after a prefill: hidden [b, H] (the target's output at the last prefill row),
+        tokens [b] (the token after that row), positions [b] (of the last prefill rows). ready (b flags, optional)
+        marks the rows whose prefill pass already took that token (the prompt's last token, which runs in the next
+        step); their MTP outputs come from outputs [b, H] (that pass's rows). A one-row pass over such a row would
+        write its MTP keys and values again with the sums of another step size, so that the state of the prompt
+        snapshot would differ from a prefill of the same tokens that goes on past that row."""
+        redo = [i for i in range(tokens.shape[0]) if not (ready and ready[i])]
+        if len(redo) == tokens.shape[0]:
+            step = self.one_row_step(tables, positions, delta, cache, slots)
+            h = self.run(tokens, hidden, step, cache)
+        else:
+            h = outputs.clone()
+            if redo:
+                i = torch.tensor(redo, device=tokens.device)
+                step = self.one_row_step(tables[i], positions[i], delta[i], cache, slots[i])
+                h[i] = self.run(tokens[i], hidden[i], step, cache)
         d = self.chain(h, self.argmax(h), positions + 1, tables, delta, slots, cache)
         return self.one_hot(d)
 

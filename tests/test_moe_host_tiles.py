@@ -129,3 +129,62 @@ def test_a_nano_prompt_step_reads_tiles_in_host_memory_without_a_prefill_stage(k
     assert layer.cache is not None and layer.gate_up.host is not None
     got = layer(r, f)
     assert torch.isfinite(got).all() and torch.equal(got, want)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("kinds", [("Q6_K", "Q6_K", "Q6_K"), ("Q4_K", "Q4_K", "Q6_K"), ("Q5_K", "Q5_K", "Q5_K")])
+def test_steps_of_every_size_give_the_bits_of_experts_on_the_gpu(kinds, staged, monkeypatch):
+    """Steps of 1 to 150 tokens (decode steps, steps with more experts in host memory than GPU slots, prompt steps)
+    without and with a prefill stage: each gives the bits of the layer with all experts on the GPU. Seventy 2.0.1
+    gave infinities for the Q6_K steps of more than 64 tokens without a stage (host memory 16 bytes after a multiple
+    of 64)."""
+    ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    tokens = (1, 4, 16, 32, 64, 65, 150)
+    xs = {t: (torch.randn(t, HIDDEN, generator=torch.Generator().manual_seed(3 + t)) * 0.02).half().cuda()
+          for t in tokens}
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    base = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    want = {t: base(xs[t]).clone() for t in tokens}
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    layer = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    if staged:
+        assert moe.link_prefill_stage([layer]) is not None
+    assert (layer.stage is not None) == staged
+    assert layer.gate_up.pool < len(layer.gate_up.host_index)
+    for name in ("gate", "up", "down"):
+        assert all(ptr % moe.TILE_ALIGN == 0 for ptr in layer.gguf_ptrs[name].tolist())
+    for t in tokens:
+        got = layer(xs[t])
+        assert torch.isfinite(got).all() and torch.equal(got, want[t]), t
+
+
+@pytest.mark.parametrize("share", [0.5, 1.0])
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("Q8_0", "Q8_0", "Q8_0")])
+def test_int8_prompt_steps_read_offloaded_blocks_through_a_prefill_stage(kinds, share, monkeypatch):
+    """--gguf-int8 with --expert-offload up to 1 (at 1 the GPU bank has no row: every expert is in host memory, no
+    slots): two layers that share a moe.PrefillStage (as a Qwen model links them) give in prompt steps (the
+    per-expert dequantization of MoE._gguf_blocks from the stage bank) and in decode steps (the int8 configs of the
+    exact layouts through the pointer tables, every projection on an int8 config here) the bits of the same layers
+    with every expert on the GPU."""
+    from seventy.ops import kernels
+
+    ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 9)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "GGUF_INT8", True)
+    g = torch.Generator().manual_seed(4)
+    xs = [(torch.randn(t, HIDDEN, generator=g) * 0.02).half().cuda() for t in (150, 4, 300, 1)]
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    base = [moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False) for _ in range(2)]
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", share)
+    layers = [moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False) for _ in range(2)]
+    assert all(m.int8_configs for m in base + layers)
+    monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1, 9, 3)
+                                                     for w, kind, k in base[0].gguf.values()})
+    assert moe.link_prefill_stage(layers) is not None
+    if share == 1.0:
+        assert all(m.gate_up.on_gpu == 0 and m.gguf["gate"][0].shape[0] == 0 for m in layers)
+    for x in xs:
+        for m, b in zip(layers, base):
+            got, want = m(x), b(x)
+            assert torch.isfinite(got).all() and torch.equal(got, want), (x.shape[0], share)

@@ -1,0 +1,81 @@
+"""The verify thresholds of the head-128 attention (seventy.ops.attention_hd.VERIFY_FROM and its developer setting
+SEVENTY_HD_VERIFY_FROM), without a GPU."""
+
+from seventy.ops import attention_hd
+
+
+def test_verify_from_setting_reads_token_counts_and_inf():
+    """SEVENTY_HD_VERIFY_FROM="T:keys,..." gives a context threshold per token count; "inf" keeps the per-token
+    blocks at every context; no setting keeps the table."""
+    got = attention_hd._parse_verify_from("2:inf,8:16384, 16:0")
+    assert got == {2: attention_hd.INT_MAX, 8: 16384, 16: 0}
+    assert attention_hd._parse_verify_from("") is None
+    assert attention_hd._parse_verify_from(None) is None
+
+
+def test_token_counts_without_an_entry_take_the_verify_kernel(monkeypatch):
+    """A token count missing from VERIFY_FROM sends every sequence to the verify kernel (threshold 0)."""
+    monkeypatch.setattr(attention_hd, "VERIFY_FROM", {8: 4096})
+    assert attention_hd.verify_tokens_from(8) == 4096
+    assert attention_hd.verify_tokens_from(5) == 0
+
+
+def test_the_decode_options_are_keyword_only():
+    """attention_hd.decode takes splits, verify_from and token_splits by name only: a caller that passes one of them
+    by position (in the place of another) gets a TypeError instead of a wrong split layout."""
+    import inspect
+
+    import pytest
+
+    params = inspect.signature(attention_hd.decode).parameters
+    assert [n for n, p in params.items() if p.kind is inspect.Parameter.KEYWORD_ONLY] == [
+        "splits", "verify_from", "token_splits"]
+    with pytest.raises(TypeError):
+        attention_hd.decode(*range(13), 40)
+
+
+def test_the_token_variant_names_its_split_count(monkeypatch):
+    """decode_tokens (the "tokens" row-invariant attention) runs each token as a plain step with the split count of
+    one sequence and passes that count by name (splits=), not by position."""
+    import torch
+
+    from seventy.ops import kernels
+
+    seen = []
+    monkeypatch.setattr(kernels, "_sm_count", lambda device: 80)
+    monkeypatch.setattr(attention_hd, "decode", lambda *args, **kwargs: seen.append((args, kwargs)))
+    seqs, n, hq, hkv = 2, 3, 32, 2
+    k_cache = torch.zeros(8, 16, hkv, 128, dtype=torch.int8)
+    q = torch.zeros(seqs * n, hq, 128, dtype=torch.float16)
+    tables = torch.zeros(seqs, 4, dtype=torch.int32)
+    starts = torch.arange(0, seqs * n + 1, n, dtype=torch.int32)
+    lens = torch.tensor([40, 7], dtype=torch.int32)
+    attention_hd.decode_tokens(q, q, k_cache, k_cache, tables, starts, lens, n, 0.1)
+    (args, kwargs), = seen
+    assert len(args) == 13 and args[7:9] == (1, 0)
+    assert kwargs == {"splits": attention_hd.decode_splits(1, hkv, hq // hkv, k_cache)}
+
+
+def test_every_call_of_the_verify_launch_names_both_options():
+    """csrc: verify_i8_hd_launch takes its two options as VerifyCanon and VerifyShortBelow (types that no int and
+    neither other option converts to: static_assert in csrc/attention_hd_warp.cuh), and every call names both, in
+    that order."""
+    import re
+    from pathlib import Path
+
+    csrc = Path(__file__).resolve().parents[1] / "csrc"
+    text = "\n".join(p.read_text() for p in sorted(csrc.glob("*.cu")) + sorted(csrc.glob("*.cuh")))
+    found = 0
+    for m in re.finditer(r"\bverify_i8_hd_launch\(", text):
+        depth, i = 1, m.end()
+        while depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        args = " ".join(text[m.end():i - 1].split())
+        tail = args.rsplit(",", 2)[1:]
+        if "cudaStream_t" in args:
+            assert [t.split()[0] for t in tail] == ["VerifyCanon", "VerifyShortBelow"], args
+        else:
+            found += 1
+            assert tail[0].strip().startswith("VerifyCanon{") and tail[1].strip().startswith("VerifyShortBelow{"), args
+    assert found >= 3

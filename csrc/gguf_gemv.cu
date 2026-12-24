@@ -585,6 +585,158 @@ struct GQ5_0 {
   }
 };
 
+/* Four unsigned bytes u as two FP16 pairs u - bias (exact for bytes and bias up to 255): bytes 0, 1 and bytes 2, 3.
+   b2 is the FP16 pair 1024 + bias. */
+__device__ __forceinline__ void ubytes_h2(uint32_t u, uint32_t b2, uint32_t &a, uint32_t &b) {
+  a = hsub2_bits(__byte_perm(u, 0x64646464u, 0x5140), b2);
+  b = hsub2_bits(__byte_perm(u, 0x64646464u, 0x5342), b2);
+}
+
+/* Q4_0: 32 values in 18 bytes (d, 16 bytes of 4-bit qs: values 0 .. 15 the low halves, 16 .. 31 the high halves).
+   Value j = d (((qs[j % 16] >> 4 (j / 16)) & 15) - 8), as ggml's dequantize_row_q4_0. Unit p: blocks 8 b + 2 p + r
+   (run r); 2-byte aligned. */
+struct GQ4_0 {
+  static constexpr int kValues = 32, kBytes = 18, kSubs = 1;
+  static constexpr bool kMin = false;
+  static constexpr int kGrid = 0;
+  static constexpr bool kMid = false;
+  static constexpr bool kPlanar = false;
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[2][4];
+    uint32_t d[2];
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    Raw raw;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint8_t *blk = row + (8 * b + 2 * l.p + r) * kBytes;
+      raw.d[r] = __ldg(reinterpret_cast<const uint16_t *>(blk));
+      load_words<4>(blk + 2, raw.q[r]);
+    }
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &, float (&s)[2][1], float (&mn)[2][1]) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = h2f(raw.d[r]);
+      mn[r][0] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t q = raw.q[r][w];
+      ubytes_h2(q & 0x0F0F0F0Fu, 0x64086408u, a[2 * w], a[2 * w + 1]);
+      ubytes_h2((q >> 4) & 0x0F0F0F0Fu, 0x64086408u, a[8 + 2 * w], a[8 + 2 * w + 1]);
+    }
+  }
+};
+
+/* Q4_1: 32 values in 20 bytes (d, m, 16 bytes of 4-bit qs as in Q4_0). Value j = d q_j + m, as ggml's
+   dequantize_row_q4_1: the kernel adds d (sum of q x) - (-m) (sum of x) (kMin). Unit p: blocks 8 b + 2 p + r (run
+   r); 2-byte aligned. */
+struct GQ4_1 {
+  static constexpr int kValues = 32, kBytes = 20, kSubs = 1;
+  static constexpr bool kMin = true;
+  static constexpr int kGrid = 0;
+  static constexpr bool kMid = false;
+  static constexpr bool kPlanar = false;
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[2][4];
+    uint32_t d[2], m[2];
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    Raw raw;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint8_t *blk = row + (8 * b + 2 * l.p + r) * kBytes;
+      const uint16_t *h = reinterpret_cast<const uint16_t *>(blk);
+      raw.d[r] = __ldg(h);
+      raw.m[r] = __ldg(h + 1);
+      load_words<4>(blk + 4, raw.q[r]);
+    }
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &, float (&s)[2][1], float (&mn)[2][1]) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = h2f(raw.d[r]);
+      mn[r][0] = -h2f(raw.m[r]);
+    }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t q = raw.q[r][w];
+      ubytes_h2(q & 0x0F0F0F0Fu, kMagic, a[2 * w], a[2 * w + 1]);
+      ubytes_h2((q >> 4) & 0x0F0F0F0Fu, kMagic, a[8 + 2 * w], a[8 + 2 * w + 1]);
+    }
+  }
+};
+
+/* Q5_1: 32 values in 24 bytes (d, m, 4 bytes qh of the fifth bits, 16 bytes of 4-bit qs as in Q5_0). Value j =
+   d (((qs[j % 16] >> 4 (j / 16)) & 15) + 16 ((qh >> j) & 1)) + m, as ggml's dequantize_row_q5_1 (kMin as in Q4_1).
+   Unit p: blocks 8 b + 2 p + r (run r); 2-byte aligned. */
+struct GQ5_1 {
+  static constexpr int kValues = 32, kBytes = 24, kSubs = 1;
+  static constexpr bool kMin = true;
+  static constexpr int kGrid = 0;
+  static constexpr bool kMid = false;
+  static constexpr bool kPlanar = false;
+  struct Lane {
+    int p;
+  };
+  struct Raw {
+    uint32_t q[2][4];
+    uint32_t qh[2], d[2], m[2];
+  };
+  static __device__ __forceinline__ Lane lane(int p) { return {p}; }
+  static __device__ __forceinline__ int koff(int b, int r, const Lane &l) { return 256 * b + 64 * l.p + 32 * r; }
+  static __device__ __forceinline__ Raw load(const uint8_t *row, int b, const Lane &l) {
+    Raw raw;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint8_t *blk = row + (8 * b + 2 * l.p + r) * kBytes;
+      const uint16_t *h = reinterpret_cast<const uint16_t *>(blk);
+      raw.d[r] = __ldg(h);
+      raw.m[r] = __ldg(h + 1);
+      raw.qh[r] = static_cast<uint32_t>(__ldg(h + 2)) | (static_cast<uint32_t>(__ldg(h + 3)) << 16);
+      load_words<4>(blk + 8, raw.q[r]);
+    }
+    return raw;
+  }
+  static __device__ __forceinline__ void scales(const Raw &raw, const Lane &, float (&s)[2][1], float (&mn)[2][1]) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = h2f(raw.d[r]);
+      mn[r][0] = -h2f(raw.m[r]);
+    }
+  }
+  static __device__ __forceinline__ void decode(const Raw &raw, const Lane &, int r, uint32_t (&a)[16],
+                                                const uint32_t *grid) {
+    const uint32_t qh = raw.qh[r];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t q = raw.q[r][w];
+      ubytes_h2((q & 0x0F0F0F0Fu) | GQ5_0::spread4((qh >> (4 * w)) & 15u), kMagic, a[2 * w], a[2 * w + 1]);
+      ubytes_h2(((q >> 4) & 0x0F0F0F0Fu) | GQ5_0::spread4((qh >> (16 + 4 * w)) & 15u), kMagic, a[8 + 2 * w],
+                a[8 + 2 * w + 1]);
+    }
+  }
+};
+
 /* IQ4_NL: 32 values in 18 bytes (d, 16 bytes of 4-bit indices into the 16 values of IQ4_NL: values 0 .. 15 the low
    halves, 16 .. 31 the high halves). Unit p: blocks 8 b + 2 p + r (run r); 2-byte aligned. */
 struct GIQ4_NL {
@@ -2551,6 +2703,103 @@ bool q8t_staged(void *out, int out_ld, const half *x, int k, int n, int cols, co
 }
 
 
+/* Most activation rows of one Q8_0T launch (gguf_q8t_rows_kernel); gguf_q8t_kernel and the staged kernel take up to
+   32. */
+constexpr int kQ8tMaxRows = 64;
+/* Threads of the largest gguf_q8t_rows_kernel block (one warp per 8 activation rows of kQ8tMaxRows): its launch
+   bound. A block of more threads than the bound does not launch. */
+constexpr int kQ8tRowsThreads = 32 * ((kQ8tMaxRows + 7) / 8);
+
+/*
+ * gguf_q8t_rows_kernel (9 to 64 activation rows on weights of many tiles): one block per tile, one warp per RG groups
+ * of 8 activation rows. A warp runs all splits of the tile in order (split sp: steps sp, sp + splits, ...) with the
+ * chains of q8t_mma, and adds the split sums in registers in the order of q8t_finish (the first split's sum, then
+ * each next one added to it): the same sums as gguf_q8t_kernel, bit for bit, for each activation row. The warps of a
+ * block read the same weight steps (one tile, through L1) and different activation rows; with every warp busy for
+ * the whole k range and no block-wide barrier, many more warps stay resident than in gguf_q8t_kernel (178
+ * registers at 32 rows, one 8-warp block per SM, each warp 1/splits of k).
+ */
+template <int RG>
+__global__ void __launch_bounds__(kQ8tRowsThreads)
+    gguf_q8t_rows_kernel(void *out, int out_ld, const half *x, int k, int n, int cols, const uint8_t *w, int splits,
+                         int fp32) {
+  const int lane = threadIdx.x & 31, t0 = (threadIdx.x >> 5) * RG;
+  const int tiles = n / 32, steps = k / 64, tile = blockIdx.x;
+  const int qp = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
+  const int ra = (i & 1) + 4 * (i >> 2);
+  const int src0 = (ra & 3) + 4 * qp + 16 * (ra >> 2), src1 = ((ra + 2) & 3) + 4 * qp + 16 * ((ra + 2) >> 2);
+  int xo[RG];
+#pragma unroll
+  for (int t = 0; t < RG; ++t) xo[t] = ((8 * (t0 + t) + i) % cols) * k;
+  const uint8_t *tw = w + static_cast<int64_t>(tile) * steps * kQ8tStep;
+  auto load = [&](int st, uint4 (&q)[4], uint32_t &d) {
+    const uint8_t *p = tw + static_cast<int64_t>(st) * kQ8tStep;
+#pragma unroll
+    for (int v = 0; v < 4; ++v) q[v] = __ldg(reinterpret_cast<const uint4 *>(p) + lane + 32 * v);
+    d = __ldg(reinterpret_cast<const uint32_t *>(p + 2048) + lane);
+  };
+  uint4 q[4];
+  uint32_t d;
+  load(0, q, d);
+  float run[RG][8];
+  for (int sp = 0; sp < splits; ++sp) {
+    float tot[RG][8];
+#pragma unroll
+    for (int t = 0; t < RG; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) tot[t][j] = 0.0f;
+    for (int s = sp; s < steps; s += splits) {
+      const bool last = s + splits >= steps && sp + 1 >= splits;
+      uint4 nq[4];
+      uint32_t nd = 0;
+      if (!last) load(s + splits < steps ? s + splits : sp + 1, nq, nd);
+      const uint32_t e0 = __shfl_sync(0xffffffffu, d, src0), e1 = __shfl_sync(0xffffffffu, d, src1);
+      uint32_t a[2][16];
+      q8t_decode(q, a);
+#pragma unroll
+      for (int t = 0; t < RG; ++t) {
+        uint32_t b[2][16];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const uint4 *xp = reinterpret_cast<const uint4 *>(x + (xo[t] + 64 * s + 32 * r));
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            const uint4 v = __ldg(xp + u);
+            b[r][4 * u] = v.x;
+            b[r][4 * u + 1] = v.y;
+            b[r][4 * u + 2] = v.z;
+            b[r][4 * u + 3] = v.w;
+          }
+        }
+        q8t_mma(tot[t], a, b, e0, e1);
+      }
+#pragma unroll
+      for (int v = 0; v < 4; ++v) q[v] = nq[v];
+      d = nd;
+    }
+#pragma unroll
+    for (int t = 0; t < RG; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) run[t][j] = sp == 0 ? tot[t][j] : run[t][j] + tot[t][j];
+  }
+#pragma unroll
+  for (int t = 0; t < RG; ++t)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) q8t_put(out, out_ld, fp32, tiles, cols, tile, lane, j, t0 + t, run[t][j]);
+}
+
+/* Fewest weight tiles for gguf_q8t_rows_kernel (one block per tile): below, too few blocks fill the GPU. */
+constexpr int kQ8tRowsTiles = 160;
+
+/* gguf_q8t_rows_kernel for 9 to 64 rows when the weight has at least kQ8tRowsTiles tiles; false otherwise. */
+bool q8t_rows(void *out, int out_ld, const half *x, int k, int n, int cols, const uint8_t *w, int splits, int fp32,
+              cudaStream_t stream) {
+  if (cols <= 8 || cols > kQ8tMaxRows || n / 32 < kQ8tRowsTiles) return false;
+  const int groups = (cols + 7) / 8;
+  gguf_q8t_rows_kernel<1><<<n / 32, 32 * groups, 0, stream>>>(out, out_ld, x, k, n, cols, w, splits, fp32);
+  return true;
+}
+
 /* Warps of a gguf_kt_kernel block. */
 constexpr int kKtWarps = 8;
 
@@ -3929,6 +4178,9 @@ int gemv_dispatch(int type, Fn &&f) {
     case 19: f(GIQ1_S{}); return SEVENTY_OK;
     case 29: f(GIQ1_M{}); return SEVENTY_OK;
     case 6: f(GQ5_0{}); return SEVENTY_OK;
+    case 2: f(GQ4_0{}); return SEVENTY_OK;
+    case 3: f(GQ4_1{}); return SEVENTY_OK;
+    case 7: f(GQ5_1{}); return SEVENTY_OK;
     default: return SEVENTY_ERR_INVALID_ARGUMENT;
   }
 }
@@ -3974,7 +4226,8 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
   const bool planned = order != nullptr;
   if (out == nullptr || x == nullptr || (wptrs == nullptr && wbase == nullptr) || k <= 0 || n <= 0 || row_div < 1 ||
       (pair_weight == nullptr && out_ld < n) || (planned && max_slots < 1) ||
-      (!planned && (cols < 1 || cols > 32 || wbase == nullptr || pair_weight != nullptr)))
+      (!planned && (cols < 1 || cols > (type == 208 ? kQ8tMaxRows : 32) || wbase == nullptr ||
+                    pair_weight != nullptr)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (!aligned(x, 16) || (k % 8)) return SEVENTY_ERR_MISALIGNED;
   if ((compact >> 16) && planned && !(compact & 8) && (wbase == nullptr || aligned(wbase, 16))) {
@@ -3996,13 +4249,19 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
     const int splits = q8t_splits(n, k), fp32 = (compact & 4) ? 1 : 0;
     if (cols >= 2 && cols <= kQ8tStagedRows && q8t_staged(out, out_ld, xh, k, n, cols, wb, splits, fp32, stream))
       return launch_status();
+    if (q8t_rows(out, out_ld, xh, k, n, cols, wb, splits, fp32, stream)) return launch_status();
     const dim3 grid((n / 32 + kQ8tWarps / splits - 1) / (kQ8tWarps / splits));
-    const auto kernel = cols <= 8    ? gguf_q8t_kernel<1>
-                        : cols <= 16 ? gguf_q8t_kernel<2>
-                        : cols <= 24 ? gguf_q8t_kernel<3>
-                                     : gguf_q8t_kernel<4>;
-    kernel<<<grid, 32 * kQ8tWarps, splits > 1 ? kQ8tWarps * 1024 : 0, stream>>>(out, out_ld, xh, k, n, cols, wb,
-                                                                               splits, fp32);
+    for (int c0 = 0; c0 < cols; c0 += 32) {
+      const int c = min(32, cols - c0);
+      const auto kernel = c <= 8    ? gguf_q8t_kernel<1>
+                          : c <= 16 ? gguf_q8t_kernel<2>
+                          : c <= 24 ? gguf_q8t_kernel<3>
+                                    : gguf_q8t_kernel<4>;
+      void *o = fp32 ? static_cast<void *>(static_cast<float *>(out) + static_cast<int64_t>(c0) * out_ld)
+                     : static_cast<void *>(static_cast<half *>(out) + static_cast<int64_t>(c0) * out_ld);
+      kernel<<<grid, 32 * kQ8tWarps, splits > 1 ? kQ8tWarps * 1024 : 0, stream>>>(
+          o, out_ld, xh + static_cast<int64_t>(c0) * k, k, n, c, wb, splits, fp32);
+    }
     return launch_status();
   }
   if (kt_type(type) && !planned) {

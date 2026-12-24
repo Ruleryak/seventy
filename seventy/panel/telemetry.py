@@ -23,8 +23,12 @@ from collections import deque
 from pathlib import Path
 
 from . import hardware
+from .store import Problems
 
 INTERVAL = 2.0
+FAILS_REPORTED = 3
+"""Failures in a row of one part of a reading (Telemetry._part) after which the panel's problems list it: a single
+failed /metrics read of a busy engine shows only as "not read" in its tile."""
 KEEP_S = 3600
 STORE_EVERY = 5
 RETENTION_S = 30 * 86400
@@ -77,10 +81,13 @@ def quantile(prev: list[tuple[float, float]] | None, cur: list[tuple[float, floa
 
 
 class Telemetry:
-    def __init__(self, home: Path, engine_url, engine_pid=lambda: None, engine_gpus=lambda: None):
+    def __init__(self, home: Path, engine_url, engine_pid=lambda: None, engine_gpus=lambda: None,
+                 problems: Problems | None = None):
         """engine_url, engine_pid and engine_gpus give the URL of the ready engine, the process id of the engine (its
-        process session) and its GPU ids, or None (engine_gpus: None for all GPUs)."""
+        process session) and its GPU ids, or None (engine_gpus: None for all GPUs). problems: where the readings and
+        the history that fail are reported (a new Problems without)."""
         self.home = Path(home)
+        self.problems = problems if problems is not None else Problems()
         self.engine_url = engine_url
         self.engine_pid = engine_pid
         self.engine_gpus = engine_gpus
@@ -98,6 +105,8 @@ class Telemetry:
         self._run_energy: tuple[float, float | None, float] | None = None
         self._prev_cpu: tuple[int, int] | None = None
         self._pending: list[dict] = []
+        self._history_failed: float | None = None
+        self._fails: dict[str, int] = {}
         self._stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True, name="telemetry")
 
@@ -127,11 +136,8 @@ class Telemetry:
         if not url:
             self._prev_metrics = None
             return None
-        try:
-            with urllib.request.urlopen(url + "/metrics", timeout=2) as r:
-                values, buckets = parse_metrics(r.read().decode())
-        except Exception:
-            return None
+        with urllib.request.urlopen(url + "/metrics", timeout=2) as r:
+            values, buckets = parse_metrics(r.read().decode())
         prev, self._prev_metrics = self._prev_metrics, (now, values, buckets)
         g = lambda k: values.get(f"seventy:{k}", 0.0)
         out = {"running": g("num_requests_running"), "waiting": g("num_requests_waiting"),
@@ -155,29 +161,43 @@ class Telemetry:
                 out["ttft_p95"] = quantile(prev[2].get(name), buckets[name], 0.95)
         return out
 
+    def _part(self, key: str, what: str, read, sample: dict):
+        """read() for the reading `what`; on a failure None and the error in sample["errors"][key] (the dashboard
+        shows "not read"). From the FAILS_REPORTED-th failure in a row the panel's problems list it too, until a
+        reading works again."""
+        try:
+            value = read()
+        except Exception as e:
+            text = f"{type(e).__name__}: {e}"
+            sample.setdefault("errors", {})[key] = text
+            self._fails[key] = self._fails.get(key, 0) + 1
+            if self._fails[key] >= FAILS_REPORTED:
+                self.problems.add(f"reading:{key}", f"the panel cannot read {what} ({text}); the dashboard shows it "
+                                  "as not read")
+            return None
+        self._fails.pop(key, None)
+        self.problems.clear(f"reading:{key}")
+        return value
+
     def read(self) -> dict:
+        """One reading of the machine and the engine. A part that cannot be read is None (not 0), with its error in
+        "errors" (ram_used, gpus, engine, seventy_ram)."""
         now = time.time()
         sample: dict = {"t": now, "cpu": self._cpu()}
-        try:
-            mem = hardware._meminfo()
-            sample["ram_used"] = mem.get("MemTotal", 0) - mem.get("MemAvailable", 0)
-        except Exception:
-            pass
-        try:
-            sample["gpus"] = [vars(g) for g in hardware.sample()]
-        except Exception:
-            sample["gpus"] = []
-        sample["engine"] = self._engine(now)
-        try:
-            sample["seventy_ram"] = hardware.seventy_memory(self.engine_pid())
-        except Exception:
-            pass
+        sample["ram_used"] = self._part("ram_used", "the memory in use (/proc/meminfo)", hardware.ram_used, sample)
+        gpus = self._part("gpus", "the GPU readings (NVML)", hardware.sample, sample)
+        sample["gpus"] = [vars(g) for g in gpus] if gpus is not None else None
+        sample["engine"] = self._part("engine", "the engine's /metrics", lambda: self._engine(now), sample)
+        sample["seventy_ram"] = self._part("seventy_ram", "the memory in use by seventy",
+                                           lambda: hardware.seventy_memory(self.engine_pid()), sample)
         self._track_energy(sample)
         return sample
 
     def _track_energy(self, sample: dict) -> None:
         """Keep the energy counter of the engine's GPUs: now, and at the first reading of the engine run."""
         cur = self._prev_metrics
+        if "engine" in sample.get("errors", {}):
+            return
         if sample.get("engine") is None or cur is None:
             self._energy = None
             return
@@ -193,27 +213,53 @@ class Telemetry:
         last_prune = 0.0
         while not self._stop.is_set():
             started = time.time()
-            try:
-                s = self.read()
-                with self.lock:
-                    self.samples.append(s)
-                self._pending.append(s)
-                if len(self._pending) >= STORE_EVERY:
-                    self._store(self._pending)
-                    self._pending = []
-                if started - last_prune > 3600:
-                    with self._db() as db:
-                        db.execute("DELETE FROM samples WHERE t < ?", (started - RETENTION_S,))
-                    last_prune = started
-            except Exception:
-                pass
+            self.step(started, last_prune)
+            if started - last_prune > 3600:
+                last_prune = started
             self._stop.wait(max(0.1, INTERVAL - (time.time() - started)))
+
+    def step(self, now: float, last_prune: float = 0.0) -> None:
+        """One turn of the loop: a reading, and every STORE_EVERY readings their mean in the history (old rows go
+        once an hour). A failure is reported in the panel's problems ("reading" for the reading, "history" with the
+        time since when the history is not stored) and cleared when the next turn works."""
+        try:
+            s = self.read()
+        except Exception as e:
+            self.problems.add("reading", f"the panel cannot read the machine ({type(e).__name__}: {e}); the dashboard "
+                              "does not change")
+            return
+        self.problems.clear("reading")
+        with self.lock:
+            self.samples.append(s)
+        self._pending.append(s)
+        try:
+            if len(self._pending) >= STORE_EVERY:
+                self._store(self._pending)
+                self._pending = []
+            if now - last_prune > 3600:
+                with self._db() as db:
+                    db.execute("DELETE FROM samples WHERE t < ?", (now - RETENTION_S,))
+        except Exception as e:
+            if self._history_failed is None:
+                self._history_failed = self._pending[0]["t"]
+            self._pending = self._pending[-STORE_EVERY:]
+            since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._history_failed))
+            self.problems.add("history", f"the dashboard history is not stored since {since} ({type(e).__name__}: "
+                              f"{e}); the last {KEEP_S // 60:.0f} minutes stay in memory")
+            return
+        if self._history_failed is not None:
+            self._history_failed = None
+            self.problems.clear("history")
 
     @staticmethod
     def _mean(samples: list[dict]) -> dict:
         def avg(values):
             vals = [v for v in values if isinstance(v, (int, float))]
             return sum(vals) / len(vals) if vals else None
+
+        def most(values):
+            vals = [v for v in values if isinstance(v, (int, float))]
+            return max(vals) if vals else None
 
         out = {"t": samples[-1]["t"], "cpu": avg(s.get("cpu") for s in samples),
                "ram_used": avg(s.get("ram_used") for s in samples),
@@ -226,7 +272,7 @@ class Telemetry:
         engines = [s["engine"] for s in samples if s.get("engine")]
         if engines:
             keys = set().union(*engines)
-            out["engine"] = {k: (max(e.get(k) or 0 for e in engines) if k in ("ttft_p95",) else
+            out["engine"] = {k: (most(e.get(k) for e in engines) if k in ("ttft_p95",) else
                                  avg(e.get(k) for e in engines)) for k in keys}
         else:
             out["engine"] = None

@@ -1716,8 +1716,70 @@ __global__ void verify_combine_kernel(half *out, const float *partial_o, const f
   const float g = __half2float(qkv[static_cast<int64_t>(t) * ld + head * 2 * kHead + kHead + d]);
   out[(static_cast<int64_t>(t) * hq + head) * kHead + d] = __float2half_rn(a / (1.0f + expf(-g)));
 }
+
+/*
+ * verify_combine_kernel for the row-invariant mode: row t reads the ranges of its own keys (its sequence's context
+ * plus its place in the step plus one) at canon entries per row, in range order.
+ */
+__global__ void verify_combine_canon_kernel(half *out, const float *partial_o, const float *partial_ml,
+                                            const half *qkv, int ld, int hq, const int *query_start,
+                                            const int *context_lens, int num_seqs, int canon) {
+  const int t = blockIdx.x;
+  const int head = blockIdx.y;
+  const int d = threadIdx.x;
+  int b = 0;
+  while (b + 1 < num_seqs && query_start[b + 1] <= t) ++b;
+  const int tiles = (context_lens[b] + (t - query_start[b]) + 1 + 63) / 64;
+  const int level = verify_canon_tiles(tiles, canon);
+  const int used = (tiles + level - 1) / level;
+  const int64_t base = (static_cast<int64_t>(t) * hq + head) * canon;
+  float m = -FLT_MAX;
+  for (int s = 0; s < used; ++s) m = fmaxf(m, partial_ml[(base + s) * 2]);
+  float l = 0.0f, o = 0.0f;
+  for (int s = 0; s < used; ++s) {
+    const float2 ml = *reinterpret_cast<const float2 *>(partial_ml + (base + s) * 2);
+    if (ml.x != -FLT_MAX) {
+      const float w = expf(ml.x - m);
+      l += ml.y * w;
+      o += partial_o[(base + s) * kHead + d] * w;
+    }
+  }
+  const float a = __half2float(__float2half_rn(o / l));
+  const float g = __half2float(qkv[static_cast<int64_t>(t) * ld + head * 2 * kHead + kHead + d]);
+  out[(static_cast<int64_t>(t) * hq + head) * kHead + d] = __float2half_rn(a / (1.0f + expf(-g)));
+}
 }  // namespace
 }  // namespace seventy
+
+SEVENTY_API int seventy_verify_attention_canon(void *out, const void *q, const void *k_cache, const void *v_cache,
+                                               const float *k_scale, const float *v_scale, const void *qkv, int ld,
+                                               const int *block_tables, int table_width, const int *table_rows,
+                                               const int *query_start, const int *context_lens, int num_seqs,
+                                               int tokens, int max_query_len, int block_size, int hq, int hkv,
+                                               int canon, float scale, void *workspace, int64_t workspace_bytes,
+                                               cudaStream_t stream) {
+  using namespace seventy;
+  if (out == nullptr || q == nullptr || k_cache == nullptr || v_cache == nullptr || k_scale == nullptr ||
+      v_scale == nullptr || qkv == nullptr || block_tables == nullptr || query_start == nullptr ||
+      context_lens == nullptr || workspace == nullptr)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (canon < 1 || canon > 1024 || !verify_int8_supported(hq, hkv, max_query_len, block_size))
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  const int64_t need = static_cast<int64_t>(tokens) * hq * canon * (kHead + 2) * static_cast<int64_t>(sizeof(float));
+  if (workspace_bytes < need) return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (num_seqs == 0 || tokens == 0) return SEVENTY_OK;
+  auto *po = static_cast<float *>(workspace);
+  auto *pml = po + static_cast<int64_t>(tokens) * hq * canon * kHead;
+  const int code = launch_verify_int8(po, pml, static_cast<const half *>(q), static_cast<const int8_t *>(k_cache),
+                                      static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables,
+                                      table_width, table_rows, query_start, context_lens, num_seqs, block_size, hq,
+                                      hkv, canon, 1, scale, stream, 0x7fffffff, canon);
+  if (code != 0) return code;
+  verify_combine_canon_kernel<<<dim3(tokens, hq), kHead, 0, stream>>>(
+      static_cast<half *>(out), po, pml, static_cast<const half *>(qkv), ld, hq, query_start, context_lens, num_seqs,
+      canon);
+  return launch_status();
+}
 
 SEVENTY_API int seventy_verify_attention(void *out, const void *q, const void *k_cache, const void *v_cache,
                                          const float *k_scale, const float *v_scale, int kv_type, const void *qkv,

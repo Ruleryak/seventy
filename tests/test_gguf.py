@@ -23,11 +23,21 @@ def _string(s: str) -> bytes:
     return struct.pack("<Q", len(b)) + b
 
 
+def _value(v) -> bytes:
+    """A metadata value: a string, a list of strings (a tokenizer vocabulary) or a uint32."""
+    if isinstance(v, str):
+        return struct.pack("<I", 8) + _string(v)
+    if isinstance(v, list):
+        return struct.pack("<IIQ", 9, 8, len(v)) + b"".join(_string(s) for s in v)
+    return struct.pack("<II", 4, v)
+
+
 def write_gguf(path, metadata: dict, tensors: list[tuple[str, tuple[int, ...], str, bytes]]):
-    """A GGUF v3 file: string and uint32 metadata, tensors (name, dims fastest first, type, raw bytes)."""
+    """A GGUF v3 file: string, string-list and uint32 metadata, tensors (name, dims fastest first, type, raw
+    bytes)."""
     head = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(metadata))
     for k, v in metadata.items():
-        head += _string(k) + (struct.pack("<I", 8) + _string(v) if isinstance(v, str) else struct.pack("<II", 4, v))
+        head += _string(k) + _value(v)
     offset = 0
     for name, dims, kind, raw in tensors:
         head += _string(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
@@ -125,42 +135,42 @@ def test_nvfp4_blocks_in_the_modelopt_layout():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
-def test_gpu_dequantization_matches_the_cpu():
+@pytest.mark.parametrize("kind", KINDS)
+def test_gpu_dequantization_matches_the_cpu(kind):
     from seventy.ops import kernels
 
-    for kind in KINDS:
-        values, size = gguf.BLOCKS[kind]
-        k = values * 4 if values < 256 else 512
-        rows = random_blocks(kind, 37 * (k // values), hash(kind) % 1000).reshape(37, -1)
-        want = gguf.dequantize(rows, kind)
-        got = kernels.gguf_dequant(torch.from_numpy(rows).cuda(), kind, k).float().cpu().numpy()
-        np.testing.assert_allclose(got, want.astype(np.float16).astype(np.float32), rtol=0, atol=0)
+    values, size = gguf.BLOCKS[kind]
+    k = values * 4 if values < 256 else 512
+    rows = random_blocks(kind, 37 * (k // values), hash(kind) % 1000).reshape(37, -1)
+    want = gguf.dequantize(rows, kind)
+    got = kernels.gguf_dequant(torch.from_numpy(rows).cuda(), kind, k).float().cpu().numpy()
+    np.testing.assert_allclose(got, want.astype(np.float16).astype(np.float32), rtol=0, atol=0)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
-@pytest.mark.parametrize("tokens", [1, 40])
-def test_grouped_expert_product_matches_dense(tokens):
+@pytest.mark.parametrize("kind", ["IQ3_XXS", "IQ3_S", "IQ2_XS", "IQ4_NL", "Q2_0", "Q4_K", "Q6_K"])
+@pytest.mark.parametrize("tokens", [1, 5, 40])
+def test_grouped_expert_product_matches_dense(kind, tokens):
     from seventy.ops import kernels
 
-    for kind in ("IQ3_XXS", "Q4_K", "Q2_0"):
-        values, size = gguf.BLOCKS[kind]
-        experts, n, k, top = 6, 96, 512, 2
-        blocks = random_blocks(kind, experts * n * (k // values), tokens + len(kind)).reshape(experts, n, -1)
-        w = torch.from_numpy(blocks).cuda()
-        dense = torch.from_numpy(gguf.dequantize(blocks.reshape(experts * n, -1), kind).reshape(experts, n, k)).cuda()
-        g = torch.Generator().manual_seed(tokens)
-        x = torch.randn(tokens, k, generator=g).half().cuda()
-        ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int().cuda()
-        pw = torch.rand(tokens * top, generator=g).cuda()
-        plan = kernels.moe_plan(ids.reshape(-1), 0, experts, 8)
-        out = torch.zeros(tokens * top, n + 8, dtype=torch.float16, device="cuda")
-        kernels.gguf_moe(x, top, w, kind, k, plan, out)
-        y = torch.zeros(tokens * top, n, dtype=torch.float32, device="cuda")
-        kernels.gguf_moe(x, top, w, kind, k, plan, y, pair_weight=pw)
-        want = torch.stack([dense[int(ids.reshape(-1)[p])].float() @ x[p // top].float() for p in range(tokens * top)])
-        torch.testing.assert_close(out[:, :n].float(), want, rtol=2e-2, atol=2e-2 * float(want.abs().max()))
-        torch.testing.assert_close(y, want * pw[:, None], rtol=2e-2, atol=2e-2 * float(want.abs().max()))
+    values, size = gguf.BLOCKS[kind]
+    experts, n, k, top = 6, 96, 512, 2
+    blocks = random_blocks(kind, experts * n * (k // values), tokens + len(kind)).reshape(experts, n, -1)
+    w = torch.from_numpy(blocks).cuda()
+    dense = torch.from_numpy(gguf.dequantize(blocks.reshape(experts * n, -1), kind).reshape(experts, n, k)).cuda()
+    g = torch.Generator().manual_seed(tokens)
+    x = torch.randn(tokens, k, generator=g).half().cuda()
+    ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int().cuda()
+    pw = torch.rand(tokens * top, generator=g).cuda()
+    plan = kernels.moe_plan(ids.reshape(-1), 0, experts, 8)
+    out = torch.zeros(tokens * top, n + 8, dtype=torch.float16, device="cuda")
+    kernels.gguf_moe(x, top, w, kind, k, plan, out)
+    y = torch.zeros(tokens * top, n, dtype=torch.float32, device="cuda")
+    kernels.gguf_moe(x, top, w, kind, k, plan, y, pair_weight=pw)
+    want = torch.stack([dense[int(ids.reshape(-1)[p])].float() @ x[p // top].float() for p in range(tokens * top)])
+    torch.testing.assert_close(out[:, :n].float(), want, rtol=2e-2, atol=2e-2 * float(want.abs().max()))
+    torch.testing.assert_close(y, want * pw[:, None], rtol=2e-2, atol=2e-2 * float(want.abs().max()))
 
 
 def test_the_loader_rule_of_the_fused_iq_swiglu_kernel():
@@ -178,49 +188,50 @@ def test_the_loader_rule_of_the_fused_iq_swiglu_kernel():
         assert got == {1024: False, 1536: kind in grid, 2048: kind in grid, 2304: False, 2560: False, 4096: False}, kind
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
-@pytest.mark.parametrize("cols", [1, 8])
-def test_int8_product_matches_the_dequantized_weight(cols):
+@pytest.mark.parametrize("kind", [k for k in KINDS if k not in ("F32", "F16", "BF16")])
+@pytest.mark.parametrize("cols", [1, 3, 8])
+def test_int8_product_matches_the_dequantized_weight(kind, cols):
     from seventy.ops import kernels
 
-    for kind in [k for k in KINDS if k not in ("F32", "F16", "BF16")]:
-        values, size = gguf.BLOCKS[kind]
-        n, k = 70, 1024
-        rows = random_blocks(kind, n * (k // values), cols + len(kind)).reshape(n, -1)
-        dense = torch.from_numpy(gguf.dequantize(rows, kind)).cuda()
-        g = torch.Generator().manual_seed(cols)
-        x = torch.randn(cols, k, generator=g).half().cuda()
-        out = torch.zeros(cols, n + 5, dtype=torch.float16, device="cuda")
-        kernels.gguf_mmvq(kernels.gguf_q8_1(x), torch.from_numpy(rows).cuda(), kind, k, out)
-        want = x.float() @ dense.float().T
-        torch.testing.assert_close(out[:, :n].float(), want, rtol=3e-2, atol=3e-2 * float(want.abs().max()))
+    values, size = gguf.BLOCKS[kind]
+    n, k = 70, 1024
+    rows = random_blocks(kind, n * (k // values), cols + len(kind)).reshape(n, -1)
+    dense = torch.from_numpy(gguf.dequantize(rows, kind)).cuda()
+    g = torch.Generator().manual_seed(cols)
+    x = torch.randn(cols, k, generator=g).half().cuda()
+    out = torch.zeros(cols, n + 5, dtype=torch.float16, device="cuda")
+    kernels.gguf_mmvq(kernels.gguf_q8_1(x), torch.from_numpy(rows).cuda(), kind, k, out)
+    want = x.float() @ dense.float().T
+    torch.testing.assert_close(out[:, :n].float(), want, rtol=3e-2, atol=3e-2 * float(want.abs().max()))
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
+@pytest.mark.parametrize("kind", ["IQ3_XXS", "IQ3_S", "IQ2_S", "IQ4_NL", "Q2_0", "Q4_K", "Q6_K"])
 @pytest.mark.parametrize("tokens", [1, 5])
-def test_int8_expert_product_matches_dense(tokens):
+def test_int8_expert_product_matches_dense(kind, tokens):
     from seventy.ops import kernels
 
-    for kind in ("IQ3_XXS", "Q4_K", "Q2_0"):
-        values, size = gguf.BLOCKS[kind]
-        experts, n, k, top = 6, 96, 512, 2
-        blocks = random_blocks(kind, experts * n * (k // values), tokens + len(kind)).reshape(experts, n, -1)
-        w = torch.from_numpy(blocks).cuda()
-        dense = torch.from_numpy(gguf.dequantize(blocks.reshape(experts * n, -1), kind).reshape(experts, n, k)).cuda()
-        g = torch.Generator().manual_seed(tokens)
-        x = torch.randn(tokens, k, generator=g).half().cuda()
-        ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int().cuda()
-        pw = torch.rand(tokens * top, generator=g).cuda()
-        plan = kernels.moe_plan(ids.reshape(-1), 0, experts, 8)
-        xq = kernels.gguf_q8_1(x)
-        out = torch.zeros(tokens * top, n + 8, dtype=torch.float16, device="cuda")
-        kernels.gguf_mmvq(xq, w, kind, k, out, plan, row_div=top)
-        y = torch.zeros(tokens * top, n, dtype=torch.float32, device="cuda")
-        kernels.gguf_mmvq(xq, w, kind, k, y, plan, row_div=top, pair_weight=pw)
-        want = torch.stack([dense[int(ids.reshape(-1)[p])].float() @ x[p // top].float() for p in range(tokens * top)])
-        torch.testing.assert_close(out[:, :n].float(), want, rtol=3e-2, atol=3e-2 * float(want.abs().max()))
-        torch.testing.assert_close(y, want * pw[:, None], rtol=3e-2, atol=3e-2 * float(want.abs().max()))
+    values, size = gguf.BLOCKS[kind]
+    experts, n, k, top = 6, 96, 512, 2
+    blocks = random_blocks(kind, experts * n * (k // values), tokens + len(kind)).reshape(experts, n, -1)
+    w = torch.from_numpy(blocks).cuda()
+    dense = torch.from_numpy(gguf.dequantize(blocks.reshape(experts * n, -1), kind).reshape(experts, n, k)).cuda()
+    g = torch.Generator().manual_seed(tokens)
+    x = torch.randn(tokens, k, generator=g).half().cuda()
+    ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int().cuda()
+    pw = torch.rand(tokens * top, generator=g).cuda()
+    plan = kernels.moe_plan(ids.reshape(-1), 0, experts, 8)
+    xq = kernels.gguf_q8_1(x)
+    out = torch.zeros(tokens * top, n + 8, dtype=torch.float16, device="cuda")
+    kernels.gguf_mmvq(xq, w, kind, k, out, plan, row_div=top)
+    y = torch.zeros(tokens * top, n, dtype=torch.float32, device="cuda")
+    kernels.gguf_mmvq(xq, w, kind, k, y, plan, row_div=top, pair_weight=pw)
+    want = torch.stack([dense[int(ids.reshape(-1)[p])].float() @ x[p // top].float() for p in range(tokens * top)])
+    torch.testing.assert_close(out[:, :n].float(), want, rtol=3e-2, atol=3e-2 * float(want.abs().max()))
+    torch.testing.assert_close(y, want * pw[:, None], rtol=3e-2, atol=3e-2 * float(want.abs().max()))
 
 
 def _write_meta(path, metadata: dict, tensors):
@@ -316,6 +327,7 @@ def _q8_0(x: np.ndarray) -> np.ndarray:
     return out.reshape(rows, -1)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not GPU, reason="needs a CUDA GPU and the kernel library")
 def test_dense_weights_stay_in_blocks(tmp_path):
     """A qwen35 (dense) GGUF model: its Q8_0 projections stay in their blocks on the GPU (gguf_part), with the value

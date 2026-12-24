@@ -34,9 +34,13 @@ _PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 
 @dataclass
 class ToolCall:
+    """A tool call of a reply. error: why the call is not valid (arguments that are not JSON, a value that is not of
+    its schema's type), "" when it is; the server sends it to the client with the call."""
+
     name: str
     arguments: str
     id: str = field(default_factory=lambda: f"call_{uuid.uuid4().hex[:24]}")
+    error: str = ""
 
 
 @dataclass
@@ -55,14 +59,24 @@ def _schemas(tools: list[dict] | None) -> dict[str, dict]:
     return out
 
 
-def _convert(value: str, schema: dict | None):
+def convert(value: str, schema: dict | None) -> tuple[object, str]:
+    """(a parameter's text as the type of its schema, "" or why it is not of that type). A string parameter stays
+    text; another is parsed as JSON; a parameter without a known type is JSON when it parses, else text. Text that
+    a typed, non-string parameter cannot parse stays text, and the reason names the type."""
     kind = (schema or {}).get("type")
-    if kind == "string" or (isinstance(kind, list) and "string" in kind and len(kind) == 1):
-        return value
+    kinds = set(kind) if isinstance(kind, list) else {kind} if kind else set()
+    if "string" in kinds and len(kinds) == 1:
+        return value, ""
     try:
-        return json.loads(value)
+        return json.loads(value), ""
     except (json.JSONDecodeError, ValueError):
-        return value
+        if not kinds or "string" in kinds:
+            return value, ""
+        return value, f"{value!r} is not JSON of type {'/'.join(sorted(kinds))}"
+
+
+def _convert(value: str, schema: dict | None):
+    return convert(value, schema)[0]
 
 
 def parse_tool_call(block: str, schemas: dict[str, dict]) -> ToolCall | None:
@@ -71,8 +85,12 @@ def parse_tool_call(block: str, schemas: dict[str, dict]) -> ToolCall | None:
         return None
     name = m.group(1).strip()
     props = schemas.get(name, {})
-    args = {p.strip(): _convert(v, props.get(p.strip())) for p, v in _PARAM.findall(m.group(2))}
-    return ToolCall(name=name, arguments=json.dumps(args, ensure_ascii=False))
+    args, problems = {}, []
+    for p, v in _PARAM.findall(m.group(2)):
+        args[p.strip()], problem = convert(v, props.get(p.strip()))
+        if problem:
+            problems.append(f"parameter {p.strip()}: {problem}")
+    return ToolCall(name=name, arguments=json.dumps(args, ensure_ascii=False), error="; ".join(problems))
 
 
 class OutputParser:
