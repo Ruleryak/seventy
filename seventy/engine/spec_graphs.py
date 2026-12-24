@@ -33,11 +33,15 @@ choose() takes the plausible option that was measured longest ago, so costs that
 plain steps, speculation turns itself off at the batch sizes where it does not pay: on one V100, Inkling 2 Mini with
 DFlash2 verifies 8 rows of a mixture of experts per sequence, and at 4 to 6 sequences of chat prompts those steps gave
 fewer tokens per second than plain decode steps.
-The choices follow measured times, so two runs of the same requests can take different steps (the same tokens, a
-few other drafter counts). The tokens stay the same because the target gives each row the same bits in a step of any
-number of rows: its GPU kernels, and the CPU experts of --expert-compute cpu (csrc/cpu/cpu_experts.cpp), which add
-up each row's picks in the order of that row's own picks. With SEVENTY_SPEC_PLAIN=0 and SEVENTY_SPEC_ADAPTIVE=0 the
-steps depend on the requests alone (repeatable counters).
+The choices follow measured times, so two runs of the same requests can take different steps (a few other drafter
+counts). By default this can also change tokens where two candidates are almost equal: the target's GPU kernels give
+a row bits that depend on the number of rows of its step (the launch shapes of the GEMMs, the key splits of the
+attention), so a plain step and a verify step of the same position can pick different tokens. The CPU experts of
+--expert-compute cpu (csrc/cpu/cpu_experts.cpp) add no such difference: they add up each row's picks in the order of
+that row's own picks. In the row-invariant mode (SEVENTY_ROW_INVARIANT=1, kernels.ROW_INVARIANT) the kernels give a
+row the same bits in a step of 1 to 64 rows, so that greedy rows and rows with a seed get the same tokens from any
+step choice. With SEVENTY_SPEC_PLAIN=0 and SEVENTY_SPEC_ADAPTIVE=0 the steps depend on the requests alone
+(repeatable counters).
 
 Batches larger than the speculative buckets (64 / block sequences) get only a PLAIN graph (plain_buckets, the decode
 buckets above them): their steps would else verify all their drafts outside the graphs.

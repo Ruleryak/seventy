@@ -503,10 +503,11 @@ sequences than the graphs hold).
 | `SEVENTY_SPEC_PLAIN=0` | plain steps on | Every step verifies drafts. |
 
 Plain steps and adaptive verify rows choose from the measured times of the steps. Thus two runs of the same requests
-can take different steps: the tokens are the same, but the drafter counters of `/metrics` (drafts, accepted drafts,
-plain steps) can change by a few. For repeatable counters, for example to compare two builds, set
-`SEVENTY_SPEC_PLAIN=0`, and with a drafter with confidences also `SEVENTY_SPEC_ADAPTIVE=0`. The steps then depend
-only on the requests.
+can take different steps: the drafter counters of `/metrics` (drafts, accepted drafts, plain steps) can change by a
+few, and a token can change where two candidates are almost equal (a plain step and a verify step can give a row
+other bits). For the same tokens from any steps, set `SEVENTY_ROW_INVARIANT=1` (slower). For repeatable counters, for
+example to compare two builds, set `SEVENTY_SPEC_PLAIN=0`, and with a drafter with confidences also
+`SEVENTY_SPEC_ADAPTIVE=0`. The steps then depend only on the requests.
 
 ## Images
 
