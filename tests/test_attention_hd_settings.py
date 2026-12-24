@@ -21,15 +21,15 @@ def test_token_counts_without_an_entry_take_the_verify_kernel(monkeypatch):
 
 
 def test_the_decode_options_are_keyword_only():
-    """attention_hd.decode takes splits, verify_from and token_splits by name only: a caller that passes one of them
-    by position (in the place of another) gets a TypeError instead of a wrong split layout."""
+    """attention_hd.decode takes splits, verify_from, token_splits and workspace by name only: a caller that passes
+    one of them by position (in the place of another) gets a TypeError instead of a wrong split layout."""
     import inspect
 
     import pytest
 
     params = inspect.signature(attention_hd.decode).parameters
     assert [n for n, p in params.items() if p.kind is inspect.Parameter.KEYWORD_ONLY] == [
-        "splits", "verify_from", "token_splits"]
+        "splits", "verify_from", "token_splits", "workspace"]
     with pytest.raises(TypeError):
         attention_hd.decode(*range(13), 40)
 

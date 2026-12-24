@@ -365,12 +365,15 @@ def test_verify_per_token_blocks_match_reference(hq, hkv, block_size, new, ctx, 
                                                            (32, 2, 16, [16], [3000]), (16, 2, 16, [6, 6], [700, 9000])])
 def test_verify_long_sequences_keep_the_bits_of_the_verify_kernel(hq, hkv, block_size, new, ctx):
     """Sequences at or above verify_from run on the verify kernel and keep its bits next to per-token sequences in
-    the same step."""
+    the same step. Each call gets its own workspace filled with NaN: the second call cannot read the partials of the
+    first."""
     needs_gpu()
     q, qkv, k_cache, v_cache, tables, ks, vs, qs_t, ctx_t, per = _warp_case(hq, hkv, block_size, ctx, new, 34)
     args = (q, qkv, k_cache, v_cache, tables, qs_t, ctx_t, max(new), per, D ** -0.5, ks, vs, True)
-    want = attention_hd.decode(*args, verify_from=0)
-    got = attention_hd.decode(*args, verify_from=1)
+    need = 1 << 22
+    want = attention_hd.decode(*args, verify_from=0, workspace=torch.full((need,), float("nan"), device="cuda"))
+    got = attention_hd.decode(*args, verify_from=1, workspace=torch.full((need,), float("nan"), device="cuda"))
+    assert torch.isfinite(want.float()).all()
     assert torch.equal(got, want)
 
 

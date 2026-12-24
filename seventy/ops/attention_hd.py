@@ -69,14 +69,16 @@ def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
            block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor, max_query_len: int,
            max_blocks: int, scale: float, k_scale: torch.Tensor | None = None,
            v_scale: torch.Tensor | None = None, gated: bool = True, *, splits: int | None = None,
-           verify_from: int | None = None, token_splits: int | None = None) -> torch.Tensor:
+           verify_from: int | None = None, token_splits: int | None = None,
+           workspace: torch.Tensor | None = None) -> torch.Tensor:
     """Attention FP16 [T, hq * D] (times sigmoid(gate) when gated) of steps with up to DECODE_ROWS query rows per
     sequence and KV head, over the context splits of decode_splits (a sequence uses one split per 128 keys at most
     on INT8 caches with blocks of a power of 2 tokens, else one split per 64 keys). splits: this split count
     instead (max_blocks then does not change it). On INT8 caches with blocks of a power of 2 tokens (8 or more), in
     steps of more than 16 rows per KV head the sequences with fewer context keys than verify_from (default:
     VERIFY_FROM for max_query_len tokens) run on per-token decode blocks with token_splits splits each (default: about
-    one block per SM over the step). splits, verify_from and token_splits are keyword-only: each caller names them."""
+    one block per SM over the step). workspace: an FP32 tensor for the split partials (default: a new one of the
+    caching allocator). splits, verify_from, token_splits and workspace are keyword-only: each caller names them."""
     t, hq, d = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
     num_seqs = context_lens.numel()
@@ -88,7 +90,7 @@ def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     if max_blocks:
         splits = max(1, min(splits, max_blocks // 2))
     need = lib().seventy_decode_attention_hd_workspace(t, hq, d, splits)
-    ws = torch.empty(need // 4 + 1, dtype=torch.float32, device=q.device)
+    ws = workspace if workspace is not None else torch.empty(need // 4 + 1, dtype=torch.float32, device=q.device)
     out = torch.empty(t, hq * d, dtype=torch.float16, device=q.device)
     ks, vs, kind = kernels._kv_args(k_cache, v_cache, k_scale, v_scale)
     split_cap, vfrom = splits, 0
