@@ -361,8 +361,11 @@ class NemoChonkFamily(Family):
     expert_pool = 16
     """16 expert cache slots per layer and GPU (8 by default): top 10 of 512 experts. The official checkpoint on 3 GPUs,
     decode at 1 / 4 / 8 streams with --expert-offload 0.25: 70.2 / 93.8 / 111.0 tok/s with 8 slots, 81.5 / 125.5 /
-    151.6 with 16; with 0.5: 46.8 / 57.7 / 66.6 and 55.4 / 67.4 / 76.5 (the same tokens and log probabilities). The
-    slots come out of the experts that stay on the GPU: the same GPU memory."""
+    151.6 with 16; with 0.5: 46.8 / 57.7 / 66.6 and 55.4 / 67.4 / 76.5 (the same tokens and log probabilities). GGUF
+    builds on 1 GPU, decode at 1 / 4 / 8 streams with 8 and 16 slots: unsloth's UD-IQ2_XXS with 0.5 45.3 / 51.9 / 60.3
+    and 50.9 / 59.6 / 66.1 tok/s, Q4_K_M with 0.8 16.4 / 15.4 / 17.6 and 19.2 / 16.8 / 18.7; 16 slots also decode
+    faster after 32K and 128K prompts and fill a 128K prompt 7 % faster (the same greedy tokens). The slots come out of
+    the experts that stay on the GPU: the same GPU memory."""
     cpu_experts = True
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     cpu_expert_pool = True
