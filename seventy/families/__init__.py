@@ -223,8 +223,10 @@ class Family:
     (Inkling 2), not a block-quantized embedding table in host memory and the head in its blocks
     (memory.gguf_gpu_bytes)."""
     gguf_fp16_names: tuple[str, ...] = ()
-    """Name parts of GGUF tensors that the family's model keeps in FP16 on the GPUs whatever their type
-    (memory.gguf_gpu_bytes)."""
+    """Name parts of GGUF tensors that the family's model keeps in FP16 on the GPUs whatever their type, except the
+    types of gguf_fp16_keep (memory.gguf_gpu_bytes)."""
+    gguf_fp16_keep: tuple[str, ...] = ()
+    """GGUF types that the tensors of gguf_fp16_names keep on the GPUs (as Q8_0P rows: memory.gguf_gpu_bytes)."""
     mtp_tokens = 4
     """Drafts per step of the family's MTP drafter when --mtp-tokens is not given."""
     sampling_defaults: dict = {}
@@ -441,7 +443,8 @@ class Family:
         block = f"blk.{int(h.metadata[f'{arch}.block_count']) - 1}."
         own = ("nextn.embed_tokens.weight", "nextn.shared_head_head.weight")
         return gguf_gpu_bytes([(name, dims, kind) for name, dims, kind, _ in h.tensors
-                               if name.startswith(block) and not name.endswith(own)], False, self.gguf_fp16_names)[0]
+                               if name.startswith(block) and not name.endswith(own)], False, self.gguf_fp16_names,
+                              self.gguf_fp16_keep)[0]
 
     def gguf_mtp_layer_bytes(self, path) -> int:
         """GPU bytes on all GPUs together of an MTP layer inside the model files of a GGUF folder, which

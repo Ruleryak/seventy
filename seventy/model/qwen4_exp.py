@@ -34,6 +34,7 @@ from ..checkpoint import Checkpoint
 from ..config import ModelConfig, TextConfig
 from ..engine.cache import ModelCache
 from ..engine.step import StepInput
+from ..families.qwen import HC_Q8
 from ..parallel import SINGLE, VOCAB_ALIGN, Parallel
 from ..rope import frequencies
 from ..upload import to_device
@@ -66,6 +67,9 @@ def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: flo
 HC_SPLIT = os.environ.get("SEVENTY_HC_SPLIT", "1") == "1"
 """Hyper-connections of 1 to 8 rows on the fused kernels with the sliced first product (seventy_hc_down_split);
 0: the unsliced one up to kernels.HC_ROWS rows, cuBLAS above (SEVENTY_HC_SPLIT)."""
+HC_Q8_ROWS = 128
+"""Most rows of the Q8_0 hyper-connection kernels (in launches of kernels.HC_MMA_ROWS rows); more rows (prefill)
+take cuBLAS on FP16 weights that the step dequantizes."""
 
 
 class HyperConnection:
@@ -73,6 +77,10 @@ class HyperConnection:
         e = cfg.exp
         self.hc, self.hidden, self.eps = e.hc_count, cfg.hidden_size, cfg.rms_norm_eps
         self.norm = _grouped_norm_weight(ckpt, f"{p}.hc_norm.weight", device)
+        self.q8 = None
+        on_gpu = torch.device(device).type == "cuda" and dtype == torch.float16
+        if on_gpu and HC_Q8 and hasattr(ckpt, "gguf_part") and self._q8(ckpt, p, device, combine):
+            return
         self.down = Linear(ckpt, [Source(f"{p}.input_mix_weight_down")], torch.float32, device, keep_dense=True)
         self.up = Linear(ckpt, [Source(f"{p}.input_mix_weight_up")], torch.float32, device, keep_dense=True)
         self.inject = (Linear(ckpt, [Source(f"{p}.block_inject_weight")], torch.float32, device, keep_dense=True)
@@ -96,6 +104,62 @@ class HyperConnection:
                 self.inject.dense = None
             torch.cuda.empty_cache()
 
+    def _q8(self, ckpt: Checkpoint, p: str, device, combine: bool) -> bool:
+        """Keep the weights in their GGUF Q8_0 blocks (HC_Q8) when the file stores all of them in Q8_0: the first
+        product's rows (the mix rows, then the injection rows) and the up rows, each in Q8_0P (kernels.gguf_planar).
+        False, and nothing kept, otherwise."""
+        names = [f"{p}.input_mix_weight_down"] + ([f"{p}.block_inject_weight"] if combine else [])
+        parts = [ckpt.gguf_part(name) for name in names + [f"{p}.input_mix_weight_up"]]
+        if any(part is None or part[1] != "Q8_0" for part in parts):
+            return False
+        from ..ops import kernels
+
+        k = parts[0][2]
+        first = np.concatenate([part[0] for part in parts[:-1]])
+        self.rank, self.used = parts[0][0].shape[0], first.shape[0]
+        self.q8 = (kernels.gguf_planar(to_device(torch.from_numpy(first), device), "Q8_0"),
+                   kernels.gguf_planar(to_device(torch.from_numpy(parts[-1][0]), device), "Q8_0"))
+        self.k, self.combine = k, combine
+        self.work = kernels.hc_split_work(device, self.used, k)
+        self.packed = self.down = self.up = self.inject = None
+        return True
+
+    def _call_q8(self, h: torch.Tensor):
+        """__call__ on the Q8_0 weights: 1 to 8 rows on the fused kernels with FP32 activations
+        (seventy_hc_down_split_q8, seventy_hc_up_combine_q8); up to HC_Q8_ROWS rows seventy_hc_norm, then the tensor-core kernels
+        (seventy_hc_down_q8_mma with the act step, seventy_hc_up_q8_mma with the combine step) in launches of up to
+        kernels.HC_MMA_ROWS rows of nearly equal size (each row's sums do not depend on the others); more rows the
+        FP16 path on weights dequantized for the step (kernels.hc_q8_dequant: the values of the FP16 copy), the
+        first product's rows padded with zero rows to a multiple of 32."""
+        from ..ops import kernels
+
+        first, up = self.q8
+        rows = h.shape[0]
+        if rows <= 8:
+            s, inject, rs = kernels.hc_down_q8(h, self.norm, first, self.used, self.rank, self.hc, self.eps, self.work)
+            return kernels.hc_up_combine_q8(s, up, h, self.norm, rs, self.hc), inject
+        n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
+        if rows <= HC_Q8_ROWS:
+            s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
+            inject = (torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank
+                      else None)
+            x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
+            parts = -(-rows // kernels.HC_MMA_ROWS)
+            for i in range(parts):
+                a, b = rows * i // parts, rows * (i + 1) // parts
+                kernels.hc_down_q8_mma(n[a:b], first, self.used, self.rank, self.hc, self.work, s[a:b],
+                                       inject[a:b] if inject is not None else None)
+            for i in range(parts):
+                a, b = rows * i // parts, rows * (i + 1) // parts
+                kernels.hc_up_q8_mma(s[a:b], up, n[a:b], self.hc, x[a:b])
+            return x, inject
+        w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
+        d = torch.mm(n, w1.T, out_dtype=torch.float32)
+        del w1
+        s, inject = kernels.hc_act(d, self.rank, self.hc, self.used > self.rank)
+        u = torch.mm(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T, out_dtype=torch.float32)
+        return kernels.hc_combine(u, n, self.hc), inject
+
     def __call__(self, h: torch.Tensor):
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
         streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (HC_SPLIT;
@@ -103,7 +167,9 @@ class HyperConnection:
         seventy_hc_up_combine); else seventy_hc_norm,
         then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine.
         The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS
-        takes its aligned kernels."""
+        takes its aligned kernels. GGUF Q8_0 weights: _call_q8."""
+        if self.q8 is not None:
+            return self._call_q8(h)
         if self.packed is not None and 0 < h.shape[0] <= (8 if self.work is not None else kernels_hc_rows()):
             from ..ops import kernels
 

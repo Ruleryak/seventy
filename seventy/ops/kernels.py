@@ -2113,11 +2113,11 @@ _HC_WORK: dict = {}
 
 
 def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """The workspace and zeroed counters of the sliced hc_down (seventy_hc_down_split) on device, shared by the
-    hyper-connections of the device (one stream at a time) and grown to fit c_used rows of k values. Call it when
-    the model loads: a CUDA graph capture must not make it."""
+    """The workspace and zeroed counters of the sliced hc_down (seventy_hc_down_split, seventy_hc_down_split_q8) and of
+    hc_down_q8_mma on device, shared by the hyper-connections of the device (one stream at a time) and grown to fit
+    c_used rows of k values. Call it when the model loads: a CUDA graph capture must not make it."""
     device = torch.device(device)
-    need = lib().seventy_hc_split_workspace(c_used, k)
+    need = max(lib().seventy_hc_split_workspace(c_used, k), lib().seventy_hc_q8_mma_workspace(c_used))
     groups = (c_used + 7) // 8
     have = _HC_WORK.get(device)
     if have is None or have[0].numel() * 4 < need or have[1].numel() < groups:
@@ -2169,6 +2169,79 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
                                                        h.contiguous().data_ptr(), norm.data_ptr(), rs.data_ptr(), rows,
                                                        rank, hc, hidden, _stream(s)))
     return x
+
+
+HC_MMA_ROWS = 64
+"""Most rows of one launch of hc_down_q8_mma and hc_up_q8_mma (they take 9 or more)."""
+
+
+def hc_down_q8(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int, eps: float,
+               work: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """hc_down with work on GGUF Q8_0 weights (seventy_hc_down_split_q8): first holds the c_used rows in Q8_0P
+    (gguf_planar: uint8 [c_used, bytes per row]); each weight is d q in FP32."""
+    _expect(h, "h", torch.float32)
+    _expect(first, "first", torch.uint8)
+    h = h.contiguous()
+    rows, k = h.shape
+    rs = torch.empty(rows, hc, dtype=torch.float32, device=h.device)
+    s = torch.empty(rows, rank, dtype=torch.float32, device=h.device)
+    w = torch.empty(rows, hc, dtype=torch.float32, device=h.device) if c_used > rank else None
+    ws, counters = work
+    check("hc_down_split_q8", lib().seventy_hc_down_split_q8(
+        rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None, h.data_ptr(), norm.data_ptr(),
+        first.data_ptr(), first.stride(0), rows, k, k // hc, c_used, rank, hc, eps, ws.data_ptr(), ws.numel() * 4,
+        counters.data_ptr(), _stream(h)))
+    return s, w, rs
+
+
+def hc_up_combine_q8(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torch.Tensor, rs: torch.Tensor,
+                     hc: int) -> torch.Tensor:
+    """hc_up_combine on GGUF Q8_0 weights (seventy_hc_up_combine_q8): up holds the hc x hidden rows in Q8_0P."""
+    _expect(s, "s", torch.float32)
+    _expect(up, "up", torch.uint8)
+    rows, rank = s.shape
+    hidden = up.shape[0] // hc
+    x = torch.empty(rows, hidden, dtype=torch.float16, device=s.device)
+    check("hc_up_combine_q8", lib().seventy_hc_up_combine_q8(
+        x.data_ptr(), s.contiguous().data_ptr(), up.data_ptr(), up.stride(0), h.contiguous().data_ptr(),
+        norm.data_ptr(), rs.data_ptr(), rows, rank, hc, hidden, _stream(s)))
+    return x
+
+
+def hc_down_q8_mma(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
+                   work: tuple[torch.Tensor, torch.Tensor], s: torch.Tensor, inject: torch.Tensor | None) -> None:
+    """The first product and the act step of a hyper-connection for 9 to HC_MMA_ROWS rows of the normed streams n
+    (FP16 [rows, hc x hidden], hc_norm) on GGUF Q8_0 weights first (c_used Q8_0P rows) with tensor cores
+    (seventy_hc_down_q8_mma): writes s = silu(d / hc) (FP16 [rows, rank]) and, when c_used > rank, inject =
+    2 sigmoid(d / hc) (FP32 [rows, hc])."""
+    _expect(n, "n", torch.float16)
+    rows, k = n.shape
+    ws, counters = work
+    check("hc_down_q8_mma", lib().seventy_hc_down_q8_mma(
+        s.data_ptr(), inject.data_ptr() if inject is not None else None, n.data_ptr(), first.data_ptr(),
+        first.stride(0), rows, k, c_used, rank, hc, ws.data_ptr(), ws.numel() * 4, counters.data_ptr(), _stream(n)))
+
+
+def hc_up_q8_mma(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor) -> None:
+    """The second product and the combine step of a hyper-connection for 9 to HC_MMA_ROWS rows on GGUF Q8_0 weights
+    up (hc x hidden Q8_0P rows) with tensor cores (seventy_hc_up_q8_mma): x (FP16 [rows, hidden]) = the mean over
+    streams of sigmoid(up s) n, for s FP16 [rows, rank] and the normed streams n."""
+    _expect(s, "s", torch.float16)
+    _expect(n, "n", torch.float16)
+    rows, rank = s.shape
+    hidden = up.shape[0] // hc
+    check("hc_up_q8_mma", lib().seventy_hc_up_q8_mma(x.data_ptr(), s.data_ptr(), up.data_ptr(), up.stride(0),
+                                                     n.data_ptr(), rows, rank, hc, hidden, _stream(s)))
+
+
+def hc_q8_dequant(rows: torch.Tensor, k: int, out_rows: int) -> torch.Tensor:
+    """FP16 [out_rows, k] of GGUF Q8_0 weight rows in Q8_0P (uint8 [nrows, bytes per row]): d q rounded to FP16 (the
+    FP16 copy of the weight), the rows past nrows zero (seventy_hc_q8_dequant)."""
+    _expect(rows, "rows", torch.uint8)
+    out = torch.empty(out_rows, k, dtype=torch.float16, device=rows.device)
+    check("hc_q8_dequant", lib().seventy_hc_q8_dequant(out.data_ptr(), rows.data_ptr(), rows.stride(0),
+                                                       rows.shape[0], out_rows, k, _stream(rows)))
+    return out
 
 
 def hc_inject(h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, hc: int) -> torch.Tensor:

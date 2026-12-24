@@ -1514,6 +1514,14 @@ def gguf_tables_on_gpu(arch: str | None) -> bool:
     return any(arch in f.gguf_architectures and f.gguf_tables_on_gpu for f in families.families())
 
 
+def gguf_fp16_keep(arch: str | None) -> tuple[str, ...]:
+    """The GGUF types that the gguf_fp16_names tensors of a GGUF architecture's family keep on the GPUs
+    (families.Family.gguf_fp16_keep)."""
+    from . import families
+
+    return next((f.gguf_fp16_keep for f in families.families() if arch in f.gguf_architectures), ())
+
+
 def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
     """The name parts of GGUF tensors that the family of a GGUF architecture keeps in FP16 on the GPUs whatever their
     type (families.Family.gguf_fp16_names)."""
@@ -1530,7 +1538,8 @@ file's blocks with the latent projections in FP16 (Family.gguf_fp16_names) and t
 (0.28 GB in the official checkpoint's layout)."""
 
 
-def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = ()) -> tuple[int, int]:
+def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = (),
+                   fp16_keep: tuple[str, ...] = ()) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts in their
     blocks with the rows of GGUF_PLANES padded (gguf_stack_bytes), or in FP16 when their type is a float type
     (gguf.FLOAT_TYPES: the loaders keep them as FP16 values), the output head and the block-quantized
@@ -1538,7 +1547,8 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
     1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
-    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs."""
+    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs, except
+    those of a type in fp16_keep (gguf_fp16_keep: Q8_0, kept as Q8_0P rows of k + k / 16 bytes padded to 16)."""
     from .gguf import BLOCKS, FLOAT_TYPES
 
     gpu = host = 0
@@ -1554,7 +1564,9 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
             rank -= 1
         per, size = BLOCKS.get(kind, (1, 2))
         stored = values // per * size
-        if (fp16_tables and name in tables) or any(part in name for part in fp16_names):
+        if kind in fp16_keep and kind == "Q8_0" and rank == 2 and any(part in name for part in fp16_names):
+            gpu += values // dims[0] * -(-(dims[0] + dims[0] // 16) // 16) * 16
+        elif (fp16_tables and name in tables) or any(part in name for part in fp16_names):
             gpu += 2 * values
         elif name.startswith("per_layer_token_embd") or _host_embedding(name, dims, kind):
             host += stored
@@ -1626,7 +1638,7 @@ def checkpoint_bytes(path: str | Path) -> int:
         tensors = [(n, dims, kind) for f in main for n, dims, kind, _ in header(f).tensors]
         arch = header(main[0]).metadata.get("general.architecture") if main else None
         tower = sum(2 * math.prod(dims) for _, dims, _, _ in header(vision).tensors) if vision else 0
-        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch))[0] + tower
+        return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch), gguf_fp16_keep(arch))[0] + tower
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 
