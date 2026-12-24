@@ -31,7 +31,8 @@ from .cache import ModelCache
 from .placement import say as say_placement
 from .noise import key_of
 from .runner import ModelRunner
-from .sampling import RowState, SamplingParams, TokenLogprobs, chosen_top, logprobs_of, repeats, sample
+from .sampling import (RowState, SamplingParams, TokenLogprobs, chosen_top, logprobs_of, repeats, sample,
+                       sample_start)
 from .scheduler import Plan, Request, Scheduler, Status, Work
 
 
@@ -952,6 +953,13 @@ class Engine:
                 penalized: list[bool] | None = None) -> None:
         """Sample the next token of each work item that asked for logits. penalized[i]: work item i's logits
         already have its sampling penalties (a decode graph applied them)."""
+        self._sample_finish(self._sample_start(work, logits, penalized), outputs)
+
+    def _sample_start(self, work: list[Work], logits: torch.Tensor, penalized: list[bool] | None = None,
+                      keep: bool = False) -> tuple | None:
+        """The first part of _sample: the grammar masks and the device work of the sampler (sampling.sample_start;
+        keep: work queued after this call can write logits). Returns what _sample_finish takes (None: no work item
+        asked for logits)."""
         rows, owners, done, bound, row = [], [], [], [], 0
         for i, w in enumerate(work):
             r = w.request
@@ -974,7 +982,7 @@ class Engine:
                 done.append(bool(penalized and penalized[i]))
             row += n
         if not owners:
-            return
+            return None
         states = [RowState(r.params, r.prompt, r.output, r.generator, pen, r.sampler_state)
                   for r, pen in zip(owners, done)]
         picked = logits if rows == list(range(logits.shape[0])) else logits[rows]
@@ -984,7 +992,14 @@ class Engine:
             if any(owners[i].params.logprobs is not None for i in bound):
                 raw = picked.clone()
             self._masks(picked, bound, [owners[i] for i in bound])
-        tokens, lps = sample(picked, states, self.eos, raw=raw)
+        return owners, sample_start(picked, states, self.eos, raw=raw, keep=keep)
+
+    def _sample_finish(self, started: tuple | None, outputs: dict[str, RequestOutput]) -> None:
+        """The second part of _sample: the tokens of _sample_start into their requests and outputs."""
+        if started is None:
+            return
+        owners, sampled = started
+        tokens, lps = sampled.finish()
         for r, t, lp in zip(owners, tokens, lps):
             r.output.append(t)
             if r.grammar is not None:
@@ -1021,12 +1036,7 @@ class Engine:
             self.runner.run_decode(part)
             for w in part:
                 w.request.computed = w.start + w.count
-        for part in step_parts(plan.decode, on_graphs):
-            if self.drafter is not None:
-                self._spec_decode(part, outputs)
-            else:
-                logits = self.runner.run_decode(part)
-                self._sample(part, logits, outputs, self.runner.penalized)
+        self._decode_parts(step_parts(plan.decode, on_graphs), outputs)
         if plan.prefill:
             self.stats["prompt_tokens"] += sum(w.count for w in plan.prefill)
             self._encode_images(plan.prefill)
@@ -1265,73 +1275,130 @@ class Engine:
         steps = self.stats.setdefault("host_steps", {})
         steps[reason] = steps.get(reason, 0) + 1
 
-    def _spec_decode(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
-        from .spec import accept, cut_host
-        from .spec_graphs import PLAIN
+    def _decode_parts(self, parts: list[list[Work]], outputs: dict[str, RequestOutput]) -> None:
+        """The decode work of a step in its parts (step_parts), pipelined: the step queues the graph of each part
+        before it reads the tokens of the parts before it, so the host work of one part (its inputs, then its
+        tokens) runs while the GPU computes another. The device work of a part's sampler is queued before the next
+        part (sampling.sample_start; the graph path of speculative steps samples in its graph and copies its outputs
+        to the part's own host tensors). Before a part that runs outside the graphs (a host verify step), and before
+        a speculative part with grammar masks while a part with masks is queued (they share the mask board), the
+        queued parts finish. One part: as one step without parts."""
+        queued = []
+        for k, part in enumerate(parts):
+            if self.drafter is None:
+                logits = self.runner.run_decode(part)
+                queued.append((self._sample_start(part, logits, self.runner.penalized, keep=k + 1 < len(parts)),
+                               None))
+                continue
+            spec = self._spec_rows(part)
+            if spec is None or (spec[2] and any(s is not None and s[2] for _, s in queued)):
+                self._finish_parts(queued, outputs)
+            if spec is None:
+                self._spec_host(part, outputs)
+            else:
+                queued.append((None, self._spec_start(part, spec, k)))
+        self._finish_parts(queued, outputs)
 
+    def _finish_parts(self, queued: list[tuple], outputs: dict[str, RequestOutput]) -> None:
+        """The tokens of the queued parts of _decode_parts, in their order; empties queued. A part's step time for
+        SpecGraphs.observe starts when the part was queued or when the part before it was done, whichever is
+        later."""
+        ready = 0.0
+        for sampled, spec in queued:
+            if spec is None:
+                self._sample_finish(sampled, outputs)
+            else:
+                ready = self._spec_finish(spec, outputs, ready)
+        queued.clear()
+
+    def _spec_decode(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
         spec = self._spec_rows(work)
         if spec is not None:
-            rows, verify, jobs = spec
-            g = self.runner.spec_graphs
-            step = g.board.next() if jobs else 0
-            overlap = bool(jobs) and all(c.compiled for c, _, _ in jobs)
-            if jobs and not overlap:
-                self._post_masks(g.board, jobs, step)
-            started = time.perf_counter()
-            try:
-                launched = self.runner.spec_step(rows, verify, step)
-            except BaseException:
-                if overlap:
-                    g.board.rows[: sum(len(d) + 1 for _, d, _ in jobs)] = -1
-                    g.board.post(step)
-                raise
-            if overlap:
-                self._post_masks(g.board, jobs, step)
-            out = g.to_host(launched)
-            problem = g.board.failure() if jobs else None
-            if problem:
-                raise RuntimeError(f"constrained decoding: {problem}; the step's tokens are not returned")
-            ns, news = out["n"].tolist(), out["new"].tolist()
-            g.observe(len(work), verify, time.perf_counter() - started, sum(ns) + len(ns))
-            plain = verify == PLAIN
-            if plain:
-                drafts, probs, cands, conf = [[]] * len(work), [None] * len(work), [None] * len(work), \
-                    [None] * len(work)
-                self.stats["plain_steps"] = self.stats.get("plain_steps", 0) + len(work)
-            else:
-                drafts, probs, cands = out["drafts"].tolist(), out["probs"].clone(), out["cand"].clone()
-                conf = out["conf"].numpy().copy() if "conf" in out else [None] * len(work)
-            if verify > 1:
-                self.stats["verify_steps"] += len(work)
-            lps = _graph_logprobs(out, news, [w.request.params.logprobs for w in work])
-            for i, w in enumerate(work):
-                r, n = w.request, ns[i]
-                if verify > 1:
-                    self._count_accepted(n)
-                r.computed = w.start + n + 1
-                r.draft, r.draft_q, r.draft_cand, r.draft_conf = drafts[i], probs[i], cands[i], conf[i]
-                o = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
-                reason, before = None, len(r.output)
-                for j, t in enumerate(news[i][: n + 1]):
-                    r.output.append(t)
-                    o.new_tokens.append(t)
-                    if lps[i] is not None:
-                        r.logprobs.append(lps[i][j])
-                        o.new_logprobs.append(lps[i][j])
-                    reason = self._stop_reason(r, t)
-                    if reason:
-                        if j < n:
-                            r.cacheable = False
-                        break
-                if r.grammar is not None:
-                    r.grammar.advance(r.output[before:])
-                if reason:
-                    self.scheduler.finish(r, reason)
-                r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
-            if verify > 1:
-                self.stats["drafted_tokens"] += sum(min(len(d), verify - 1) for d in drafts)
-                self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)
+            self._spec_finish(self._spec_start(work, spec), outputs)
             return
+        self._spec_host(work, outputs)
+
+    def _spec_start(self, work: list[Work], spec: tuple, part: int = 0) -> tuple:
+        """Queue the speculative graph step of work (spec: what _spec_rows gave) and the copy of its outputs to the
+        host tensors of part (SpecGraphs.to_host_start). Returns what _spec_finish takes."""
+        rows, verify, jobs = spec
+        g = self.runner.spec_graphs
+        step = g.board.next() if jobs else 0
+        overlap = bool(jobs) and all(c.compiled for c, _, _ in jobs)
+        if jobs and not overlap:
+            self._post_masks(g.board, jobs, step)
+        started = time.perf_counter()
+        try:
+            launched = self.runner.spec_step(rows, verify, step)
+        except BaseException:
+            if overlap:
+                g.board.rows[: sum(len(d) + 1 for _, d, _ in jobs)] = -1
+                g.board.post(step)
+            raise
+        if overlap:
+            self._post_masks(g.board, jobs, step)
+        out, copied = g.to_host_start(launched, part)
+        return work, verify, jobs, out, copied, started
+
+    def _spec_finish(self, launched: tuple, outputs: dict[str, RequestOutput], ready: float = 0.0) -> float:
+        """The tokens and drafts of a speculative graph step of _spec_start into their requests and outputs. ready:
+        when the part before it was done (0: none). Returns when this step was done."""
+        from .spec_graphs import PLAIN
+
+        work, verify, jobs, out, copied, started = launched
+        g = self.runner.spec_graphs
+        if copied is not None:
+            copied.synchronize()
+        done = time.perf_counter()
+        problem = g.board.failure() if jobs else None
+        if problem:
+            raise RuntimeError(f"constrained decoding: {problem}; the step's tokens are not returned")
+        ns, news = out["n"].tolist(), out["new"].tolist()
+        g.observe(len(work), verify, done - max(started, ready), sum(ns) + len(ns))
+        plain = verify == PLAIN
+        if plain:
+            drafts, probs, cands, conf = [[]] * len(work), [None] * len(work), [None] * len(work), \
+                [None] * len(work)
+            self.stats["plain_steps"] = self.stats.get("plain_steps", 0) + len(work)
+        else:
+            drafts, probs, cands = out["drafts"].tolist(), out["probs"].clone(), out["cand"].clone()
+            conf = out["conf"].numpy().copy() if "conf" in out else [None] * len(work)
+        if verify > 1:
+            self.stats["verify_steps"] += len(work)
+        lps = _graph_logprobs(out, news, [w.request.params.logprobs for w in work])
+        for i, w in enumerate(work):
+            r, n = w.request, ns[i]
+            if verify > 1:
+                self._count_accepted(n)
+            r.computed = w.start + n + 1
+            r.draft, r.draft_q, r.draft_cand, r.draft_conf = drafts[i], probs[i], cands[i], conf[i]
+            o = outputs.setdefault(r.id, RequestOutput(r.id, [], False, None))
+            reason, before = None, len(r.output)
+            for j, t in enumerate(news[i][: n + 1]):
+                r.output.append(t)
+                o.new_tokens.append(t)
+                if lps[i] is not None:
+                    r.logprobs.append(lps[i][j])
+                    o.new_logprobs.append(lps[i][j])
+                reason = self._stop_reason(r, t)
+                if reason:
+                    if j < n:
+                        r.cacheable = False
+                    break
+            if r.grammar is not None:
+                r.grammar.advance(r.output[before:])
+            if reason:
+                self.scheduler.finish(r, reason)
+            r.pen_slot, r.pen_len = (r.slot, len(r.output)) if penalties.has_penalty(r.params) else (None, -1)
+        if verify > 1:
+            self.stats["drafted_tokens"] += sum(min(len(d), verify - 1) for d in drafts)
+            self.stats["verify_rows"] = self.stats.get("verify_rows", 0) + verify * len(work)
+        return done
+
+    def _spec_host(self, work: list[Work], outputs: dict[str, RequestOutput]) -> None:
+        """A speculative decode step outside the graphs: the host verify path."""
+        from .spec import accept, cut_host
+
         logits = self.runner.verify(work)
         spans, raws, bound, row = [], {}, ([], [], []), 0
         for i, w in enumerate(work):

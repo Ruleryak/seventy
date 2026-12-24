@@ -249,6 +249,7 @@ class SpecGraphs:
         self.wide_graphs: dict[tuple[int, int], tuple] = {}
         self.lp_graphs: dict[tuple[int, int], tuple] = {}
         self.packed: dict[tuple[int, int], tuple] = {}
+        self.host_copied: dict[tuple[int, int], torch.cuda.Event] = {}
         self.host_out: dict[tuple, torch.Tensor] = {}
         self.sent: dict[int, tuple] = {}
         self.slot_tables: dict[int, np.ndarray] = {}
@@ -618,6 +619,7 @@ class SpecGraphs:
         option = self.rows[b] if verify is None else verify
         v = step_rows(option)
         _, host_buf, views, defaults = self.packed[(b, option)]
+        self._host_free((b, option))
         flat = host_buf.numpy()
         flat[:] = defaults
         for i, r in enumerate(rows):
@@ -706,9 +708,12 @@ class SpecGraphs:
                    rebuilds: list = ()) -> dict[str, torch.Tensor]:
         dev_buf, host_buf, views, _ = self.packed[key]
         b = key[0]
+        self._host_free(key)
         host_buf.numpy()[:] = np.frombuffer(data, dtype=np.uint8)
         graph, x, out = self.graph_of(key, views, n)
         dev_buf.copy_(host_buf, non_blocking=True)
+        if dev_buf.is_cuda:
+            self.host_copied.setdefault(key, torch.cuda.Event()).record(torch.cuda.current_stream(self.device))
         self._apply_tables(updates)
         for slot, prompt, output in rebuilds:
             self.penalties.rebuild(slot, prompt, output)
@@ -730,6 +735,13 @@ class SpecGraphs:
             result.update({k: t.view(b, v, *t.shape[1:])[:n] for k, t in lp.items()})
         return result
 
+    def _host_free(self, key: tuple[int, int]) -> None:
+        """Wait until the last copy from the packed host buffer of key has run (a step of several parts writes the
+        buffer again while the copy of the part before can still wait in the stream)."""
+        copied = self.host_copied.get(key)
+        if copied is not None:
+            copied.synchronize()
+
     def graph_of(self, key: tuple[int, int], views: dict, n: int) -> tuple:
         """(graph, inputs, outputs) that a step of key replays: the whole-vocabulary graph when one of its n rows
         samples from the whole vocabulary (wide_temp > 0 in the packed views) or asks for logprobs, else the graph
@@ -741,20 +753,33 @@ class SpecGraphs:
     def to_host(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """The outputs of a step in pinned host memory: one asynchronous copy for each and one wait for all (not one
         wait for each). The host tensors are reused by the next step: copy what must outlive it."""
+        host, copied = self.to_host_start(out)
+        if copied is not None:
+            copied.synchronize()
+        return host
+
+    def to_host_start(self, out: dict[str, torch.Tensor], part: int = 0) -> tuple[dict, torch.cuda.Event | None]:
+        """(the host tensors of to_host, an event after their copies; None on the CPU), without the wait: work queued
+        after this call (the next part of a decode step, which writes the same output buffers) runs while the host
+        waits for the event. Each part of a step has its own host tensors; the same part of the next step reuses
+        them."""
         host = {}
         for name, t in out.items():
             if not isinstance(t, torch.Tensor):
                 host[name] = t
                 continue
-            key = (name, tuple(t.shape), t.dtype)
+            key = (part, name, tuple(t.shape), t.dtype)
             buf = self.host_out.get(key)
             if buf is None:
-                buf = torch.empty(t.shape, dtype=t.dtype).pin_memory()
+                buf = torch.empty(t.shape, dtype=t.dtype, pin_memory=self.device.type == "cuda")
                 self.host_out[key] = buf
             buf.copy_(t, non_blocking=True)
             host[name] = buf
-        torch.cuda.current_stream(self.device).synchronize()
-        return host
+        if self.device.type != "cuda":
+            return host, None
+        copied = torch.cuda.Event()
+        copied.record(torch.cuda.current_stream(self.device))
+        return host, copied
 
     def run(self, rows: list[dict], verify: int | None = None, mask_step: int = 0) -> dict[str, torch.Tensor]:
         return self.run_packed(*self.pack(rows, verify, mask_step))

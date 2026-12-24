@@ -236,7 +236,11 @@ shape, and rows that other steps computed (the prefix cache).
   more rows runs as whole parts of 64 rows on the graphs, the streams beyond the last whole part wait, and the ones
   that ran longest ago go first in the next step (`engine.step_parts`, `Request.ran`). Each part reads every weight,
   so a part of fewer rows would give fewer tokens for much of a part's time. Drafts are not verified in such steps
-  (`Scheduler.max_step_rows`).
+  (`Scheduler.max_step_rows`). The parts are pipelined (`Engine._decode_parts`): the step queues the graph of each
+  part before it reads the tokens of the part before it, so the host work of one part runs while the GPU computes
+  the next. The sampler's device work of a part runs before the next part (`sampling.sample_start`), and the rows
+  that the host sampler reads later are copied out of the graph's output buffer first; the speculative graphs copy
+  each part's outputs to host tensors of that part (`SpecGraphs.to_host_start`).
 
 ## Images and videos
 

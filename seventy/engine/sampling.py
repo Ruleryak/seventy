@@ -422,14 +422,23 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
     logits do not hold every kept token, take the host path (penalties, min_tokens, any top_k) one at a time. raw:
     the logits of the logprobs, when logits have grammar masks (the logprobs are those of the model's own
     distribution); None: logits."""
-    tokens = [0] * len(rows)
+    return sample_start(logits, rows, eos_ids, raw).finish()
+
+
+def sample_start(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] = (),
+                 raw: torch.Tensor | None = None, keep: bool = False) -> Sampled:
+    """sample() in two parts: this one queues the device work of the rows that on_device accepts and the copy of
+    their tokens to pinned host memory; Sampled.finish waits for that copy only and gives what sample() gives. Work
+    queued on the device after this call (the next part of a decode step) then runs while the host finishes.
+    keep: that work can write logits or raw (a CUDA graph's output buffer): the rows that finish reads (the host
+    path rows, the min_p_only and top_p_only rows, the logprobs rows) are copied first."""
     fast = [i for i, r in enumerate(rows) if on_device(r)]
-    done = set()
+    got = exact = event = None
     if fast:
         sel = logits if len(fast) == len(rows) else logits[torch.tensor(fast, device=logits.device)]
         params = [rows[i].params for i in fast]
         if all(p.temperature == 0 for p in params):
-            got, exact = greedy_ids(sel).tolist(), [True] * len(fast)
+            got = greedy_ids(sel)
         else:
             keyed = [rows[i].key for i in fast]
             settings = torch.tensor([[p.temperature for p in params], [p.top_k for p in params],
@@ -444,40 +453,90 @@ def sample(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int, ...] 
                 keys = keys.to(logits.device, non_blocking=True)
             got, exact = sample_top(sel, settings.to(logits.device, non_blocking=True),
                                     whole_vocab=any(top_p_only(p) for p in params), keys=keys)
-            got, exact = got.tolist(), exact.tolist()
-        for i, t, ok in zip(fast, got, exact, strict=True):
-            if ok:
-                tokens[i] = t
-                done.add(i)
-    for i, row in enumerate(rows):
-        if i in done:
-            continue
-        p = row.params
-        if chain.uses_chain(p):
-            t = chain_target(logits[i], row, eos_ids)
-            tokens[i] = draw_probs(t.probs, row.generator)
-            t.take(tokens[i])
-            continue
-        x = logits[i].clone()
-        if not row.penalized:
-            x = _apply_penalties(x, row)
-        x = ban_early_stops(x, row, eos_ids)
-        if p.temperature == 0:
-            tokens[i] = int(x.argmax())
-            continue
-        if row.key is not None:
-            tokens[i] = pick_vocab(_filter(scaled(x, p.temperature), p), row.key, row.position)
-        else:
-            tokens[i] = draw(_filter(x / p.temperature, p), row.generator)
-    lps = [None] * len(rows)
+        if got.is_cuda:
+            got = torch.empty(got.shape, dtype=got.dtype, pin_memory=True).copy_(got, non_blocking=True)
+            if exact is not None:
+                exact = torch.empty(exact.shape, dtype=exact.dtype, pin_memory=True).copy_(exact, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(logits.device))
     want = [i for i, r in enumerate(rows) if r.params.logprobs is not None]
-    if want:
-        n = max(rows[i].params.logprobs for i in want)
-        got = logprobs_of((logits if raw is None else raw)[want],
-                          torch.tensor([tokens[i] for i in want], device=logits.device), n)
-        for i, lp in zip(want, got):
-            lps[i] = chosen_top(lp, (logits if raw is None else raw)[i], rows[i].params)
-    return tokens, lps
+    kept = None
+    if keep:
+        on = set(fast)
+        need = sorted(set(want) | {i for i, r in enumerate(rows)
+                                   if i not in on or min_p_only(r.params) or top_p_only(r.params)})
+        kept = {i: k for k, i in enumerate(need)}
+        if need:
+            index = torch.tensor(need, device=logits.device)
+            logits = logits[index]
+            raw = raw[index] if raw is not None else None
+    return Sampled(rows, eos_ids, logits, raw, kept, fast, got, exact, event, want)
+
+
+@dataclass
+class Sampled:
+    """A sample_start call: finish gives its tokens and logprobs. kept: the row of logits (and raw) that holds each
+    row that finish reads, when sample_start copied those rows (None: logits holds every row)."""
+
+    rows: list[RowState]
+    eos_ids: tuple[int, ...]
+    logits: torch.Tensor
+    raw: torch.Tensor | None
+    kept: dict[int, int] | None
+    fast: list[int]
+    got: torch.Tensor | None
+    exact: torch.Tensor | None
+    event: torch.cuda.Event | None
+    want: list[int]
+
+    def _row(self, i: int, raw: bool = False) -> torch.Tensor:
+        """Row i of the logits (raw: of the logits of the logprobs)."""
+        source = self.raw if raw and self.raw is not None else self.logits
+        return source[i if self.kept is None else self.kept[i]]
+
+    def finish(self) -> tuple[list[int], list]:
+        """The next token of each row and its logprobs (as sample())."""
+        rows, eos_ids = self.rows, self.eos_ids
+        tokens = [0] * len(rows)
+        done = set()
+        if self.fast:
+            if self.event is not None:
+                self.event.synchronize()
+            got = self.got.tolist()
+            exact = self.exact.tolist() if self.exact is not None else [True] * len(self.fast)
+            for i, t, ok in zip(self.fast, got, exact, strict=True):
+                if ok:
+                    tokens[i] = t
+                    done.add(i)
+        for i, row in enumerate(rows):
+            if i in done:
+                continue
+            p = row.params
+            if chain.uses_chain(p):
+                t = chain_target(self._row(i), row, eos_ids)
+                tokens[i] = draw_probs(t.probs, row.generator)
+                t.take(tokens[i])
+                continue
+            x = self._row(i).clone()
+            if not row.penalized:
+                x = _apply_penalties(x, row)
+            x = ban_early_stops(x, row, eos_ids)
+            if p.temperature == 0:
+                tokens[i] = int(x.argmax())
+                continue
+            if row.key is not None:
+                tokens[i] = pick_vocab(_filter(scaled(x, p.temperature), p), row.key, row.position)
+            else:
+                tokens[i] = draw(_filter(x / p.temperature, p), row.generator)
+        lps = [None] * len(rows)
+        want = self.want
+        if want:
+            n = max(rows[i].params.logprobs for i in want)
+            source = torch.stack([self._row(i, raw=True) for i in want])
+            got = logprobs_of(source, torch.tensor([tokens[i] for i in want], device=source.device), n)
+            for i, lp in zip(want, got):
+                lps[i] = chosen_top(lp, self._row(i, raw=True), rows[i].params)
+        return tokens, lps
 
 
 def chosen_top(lp: TokenLogprobs, logits: torch.Tensor, p: SamplingParams) -> TokenLogprobs:

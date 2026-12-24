@@ -663,8 +663,9 @@ def test_a_step_computes_the_masks_of_its_requests_together(setup, monkeypatch):
 
 class GraphStand:
     """The speculative graphs of a stand-in engine step (Engine._spec_decode with spec_graphs): a MaskBoard in plain
-    memory; spec_step and to_host check where the host is with the masks of the step when the step starts and when it
-    ends (launches: the board's step number at each start; check: called at the end with the board)."""
+    memory; spec_step and to_host (to_host_start) check where the host is with the masks of the step when the step
+    starts and when it ends (launches: the board's step number at each start; check: called at the end with the
+    board)."""
 
     def __init__(self, rows: int, words: int, check):
         self.board = constrain.MaskBoard(rows, words, register=False)
@@ -688,6 +689,9 @@ class GraphStand:
         assert launched == "launched"
         self.check(self.board)
         return self.out
+
+    def to_host_start(self, launched, part=0):
+        return self.to_host(launched), None
 
 
 def graph_step(setup, monkeypatch, reqs, check):
