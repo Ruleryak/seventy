@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import (ACTIVATION, CUBLAS_WORKSPACE, VISION_CHUNK, CacheLayout, Family, KVSpec, LayerCache, StateSpec,
-               allocation_bytes, ordered_reduce_bytes)
+               allocation_bytes, all_reduce_bytes)
 
 NAME = "nemochonk"
 ARCHITECTURE = "NemoChonkForCausalLM"
@@ -587,11 +587,11 @@ class NemoChonkFamily(Family):
         output (FP16), the gate and up values (FP16), their SwiGLU product (FP32), the FP32 down projection output and
         the larger of the product's FP16 copy and the output scaled back (FP32), and three FP32 row scales. On more
         than one GPU, in the sum of the down projection's output over the GPUs: the chunk's attention output, gate and
-        up values and FP32 output and the temporaries of the ordered all-reduce (ordered_reduce_bytes). Each tensor
+        up values and FP32 output and the temporaries of the all-reduce (all_reduce_bytes). Each tensor
         takes whole allocation blocks (allocation_bytes). The tower code on the engine's allocator (expandable
         segments) measured exactly this count for the largest image (1540 x 1540 pixels, 12,100 patches) on 1 to 4
-        GPUs: 471,633,920, 349,483,520, 352,328,704 and 299,295,232 bytes (the old code's peaks with this method equal
-        those of engine starts)."""
+        GPUs: 471,633,920, 349,483,520, 307,636,736 and 282,567,168 bytes (row-invariant mode: 352,328,704 and
+        299,295,232 on 3 and 4; the old code's peaks with this method equal those of engine starts)."""
         from ..split import balanced
 
         v = cfg.vision
@@ -608,7 +608,7 @@ class NemoChonkFamily(Family):
                 rows * 4, rows * 4]
         peak = sum(allocation_bytes(n) for n in base + down)
         if tp > 1:
-            summed = [rows * 2 * columns * 2, rows * d * 4] + ordered_reduce_bytes(rows * d, tp)
+            summed = [rows * 2 * columns * 2, rows * d * 4] + all_reduce_bytes(rows * d, tp)
             peak = max(peak, sum(allocation_bytes(n) for n in base + summed))
         return peak
 
