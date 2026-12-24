@@ -129,6 +129,7 @@ The chat and completion endpoints take the request fields of vLLM's and llama.cp
 | `typical_p`, `top_n_sigma`, `xtc_*`, `dynatemp_*`, `dry_*`, `mirostat*`, `samplers`, `repeat_last_n` | llama.cpp's sampler chain. |
 | `thinking_token_budget`, `reasoning_budget_tokens`, `cache_salt`, `cache_prompt` | Thinking budget; prefix cache. |
 | `priority` (vLLM), `service_tier` (OpenAI) | Waiting requests start by tier (`priority`, `auto`, `flex`), then `priority` (lower first). |
+| `add_generation_prompt`, `continue_final_message`, `echo` | As vLLM, for every model. A continued assistant message that ends in its reasoning (Qwen4: reasoning and no content; Mistral 5 Nano: an open `thinking` part) continues the reasoning. |
 
 Format fields (chat and completion requests): the engine enforces the format while it samples.
 
