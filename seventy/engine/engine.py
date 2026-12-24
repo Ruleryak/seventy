@@ -9,6 +9,7 @@ from __future__ import annotations
 import faulthandler
 import gc
 import itertools
+import operator
 import os
 import pickle
 import signal
@@ -107,21 +108,30 @@ def step_parts(work: list, graphs: bool = True, rows: int = 0) -> list[list]:
     rows = rows or ROW_INVARIANT_ROWS
     if not work:
         return []
-    if sum(w.count for w in work) <= rows or not (kernels.ROW_INVARIANT or graphs):
+    total = sum(w.count for w in work)
+    if total <= rows or not (kernels.ROW_INVARIANT or graphs):
         return [work]
-    parts, part, used = [], [], 0
-    for w in sorted(work, key=lambda w: w.request.ran):
-        if part and used + w.count > rows:
+    order = sorted(work, key=_RAN)
+    if total == len(order):
+        whole = len(order) // rows * rows
+        parts = [order[i : i + rows] for i in range(0, whole, rows)]
+    else:
+        parts, part, used = [], [], 0
+        for w in order:
+            if part and used + w.count > rows:
+                parts.append(part)
+                part, used = [], 0
+            part.append(w)
+            used += w.count
+        if used == rows or not parts:
             parts.append(part)
-            part, used = [], 0
-        part.append(w)
-        used += w.count
-    if used == rows or not parts:
-        parts.append(part)
     for p in parts:
         for w in p:
             w.request.ran = next(RUNS)
     return parts
+
+
+_RAN = operator.attrgetter("request.ran")
 
 
 RUNS = itertools.count(1)
