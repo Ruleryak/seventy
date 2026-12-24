@@ -281,6 +281,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_MXFP8_ROWS` | `0` | MXFP8 modules load as FP16 (exact), not as FP8 with one scale per row |
 | `SEVENTY_SPEC_ROW_BUDGET` | a number of rows | Rows of a speculative step before each sequence verifies fewer drafts (default 32; `0`: every sequence verifies the whole drafter block) |
 | `SEVENTY_HC_SPLIT` | `0` | Hyper-connections without the sliced first product |
+| `SEVENTY_HC_Q8` | `1` | Hyper-connection weights that a GGUF file stores in Q8_0 stay Q8_0 on the GPUs (half the bytes of FP16 copies; faster up to 64 rows per step, slower from 65 rows) |
 | `SEVENTY_DENSE_WK_SPLIT` | `0` | Narrow FP16 GEMMs (fewer than 3200 columns, at most 64 rows) without the k split over blocks |
 | `SEVENTY_INDEXER_SIDE` | `0` | The indexer of each attention layer on the main stream (not beside the QKV product) |
 | `SEVENTY_SIDE_STREAM` | `0` | The shared expert of each MoE layer on the main stream (not beside the routed experts) |
