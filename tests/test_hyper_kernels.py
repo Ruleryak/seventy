@@ -117,12 +117,13 @@ class _Q8Checkpoint:
 def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
     """model.qwen4_exp.HyperConnection on GGUF Q8_0 weights (HC_Q8: Q8_0P rows, no FP16 copy) at 1 to 8 rows (fused
     kernels, FP32 activations), 9 to HC_Q8_ROWS rows (hc_norm, then the tensor-core kernels; 33 rows: one row block)
-    and more rows (the GEMM-shaped kernels hc_down_q8_rows and hc_up_q8_rows; 700 rows: several row blocks and a
-    partial one): against FP64 from the exact weights d q, the block input x and the injection weights; and against
-    the same streams through the FP16 copy of the weights (the path without HC_Q8): the injection weights of the Q8_0
-    path are closer to FP64 at every row count. The tensor-core rows do not depend on the other rows of the launch
-    (bits of rows 5 to 30 alone = the same rows in a launch of 64). The dequantized weights are the FP16 copy bit for
-    bit."""
+    and more rows (hc_down_q8_rows on the plans of HC_Q8_DOWN_PLANS, 65 to 200 rows, then cuBLAS on the dequantized
+    weights, 700 rows; hc_up_q8_rows): against FP64 from the exact weights d q, the block input x and the injection
+    weights; and against the same streams through the FP16 copy of the weights (the path without HC_Q8): the
+    injection weights of the Q8_0 path are closer to FP64 at every row count of its own first-product kernels, and
+    those of the dequantized weights equal the FP16 copy's up to the order of cuBLAS's sums. The tensor-core rows do
+    not depend on the other rows of the launch (bits of rows 5 to 30 alone = the same rows in a launch of 64). The
+    dequantized weights are the FP16 copy bit for bit."""
     from seventy.model import qwen4_exp
     from seventy.ops import kernels
 
@@ -163,7 +164,10 @@ def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
             _, w16r = kernels.hc_act(torch.mm(nn, f16.T, out_dtype=torch.float32), rank, HC, True)
         err_q8 = float((w.double().cpu() - want_w).abs().max())
         err_16 = float((w16r.double().cpu() - want_w).abs().max())
-        assert err_q8 < err_16, (rows, err_q8, err_16)
+        if rows <= qwen4_exp.HC_Q8_DOWN_PLANS[-1][0]:
+            assert err_q8 < err_16, (rows, err_q8, err_16)
+        else:
+            torch.testing.assert_close(w, w16r, rtol=1e-4, atol=1e-6)
     n64 = kernels.hc_norm((torch.randn(64, d, generator=g) * 3).cuda(), hc.norm, HC, 1e-6)
     s_all = torch.full((64, rank), float("nan"), dtype=torch.float16, device="cuda")
     s_one = torch.full((26, rank), float("nan"), dtype=torch.float16, device="cuda")
@@ -185,8 +189,8 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
     outputs (s, inject and x filled with NaN first, the workspace of the slice sums too) at 9 to 700 rows and with
     several launch plans: first product kinds 1 and 2 (the library's plan, one slice: the act step in the product
     kernel, 3 slices, 2 n-tiles per row block, 4 and 11 warps per block of kind 1: a block with no weight rows for
-    some warps); second product kinds 1, 2 (1 and 2 column groups per block) and 3 (weights in registers, 1 to 3
-    blocks per column group walking the row blocks). Against FP64 of the exact weights d q: the injection weights
+    some warps); the second product (weights in registers) with the library's count of blocks per column group and
+    1, 3 and 64 (more than the row blocks). Against FP64 of the exact weights d q: the injection weights
     closer than the FP16 copy of the weights through cuBLAS, s and the block input x within the FP16 output
     rounding."""
     from seventy.model import qwen4_exp
@@ -208,7 +212,7 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
     f16 = torch.cat((first.half(), torch.zeros(4, d, dtype=torch.float16))).cuda()
     plans = [(1, 0, 0, 0), (1, 0, 1, 0), (1, 0, 3, 0), (1, 0, 0, 2), (1, 4, 0, 0), (1, 11, 2, 0), (2, 0, 0, 0),
              (2, 4, 1, 4), (2, 2, 3, 2)]
-    up_plans = [(1, 0, 0), (1, 0, 2), (2, 0, 0), (2, 4, 4), (2, 2, 2), (3, 0, 0), (3, 1, 0), (3, 3, 0)]
+    up_lanes = [0, 1, 3, 64]
     for rows in (9, 64, 65, 129, 700):
         h = (torch.randn(rows, d, generator=g) * 3).cuda()
         n = kernels.hc_norm(h, hc.norm, HC, 1e-6)
@@ -228,7 +232,7 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
             assert err_q8 < err_16, (rows, kind, warps, slices, nt, err_q8, err_16)
             torch.testing.assert_close(s.double().cpu(), want_s, rtol=2e-3, atol=2e-3 * float(want_s.abs().max()))
         want_x = (torch.sigmoid(s.double().cpu() @ up.T) * n64).view(rows, HC, hidden).mean(1)
-        for kind, warps, nt in up_plans:
+        for lanes in up_lanes:
             x = torch.full((rows, hidden), float("nan"), dtype=torch.float16, device="cuda")
-            kernels.hc_up_q8_rows(s, hc.q8[1], n, HC, x, nt, kind=kind, warps=warps)
+            kernels.hc_up_q8_rows(s, hc.q8[1], n, HC, x, lanes)
             torch.testing.assert_close(x.double().cpu(), want_x, rtol=2e-3, atol=2e-3 * float(want_x.abs().max()))

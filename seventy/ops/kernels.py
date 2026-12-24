@@ -2253,18 +2253,17 @@ def hc_down_q8_rows(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int
         _stream(n)))
 
 
-def hc_up_q8_rows(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor, nt: int = 0,
-                  kind: int = 0, warps: int = 0) -> None:
-    """hc_up_q8_mma for any number of rows, in the shape of a GEMM (seventy_hc_up_q8_rows): a block takes 32 columns of
-    x (kind 2 with 4 warps: 64), the hc weight tiles of their streams and 8 nt rows; kind 1: one tile per warp, 2 (hc
-    4): two tiles per warp, the next step loaded during the current one (0: chosen by the library, as nt)."""
+def hc_up_q8_rows(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor,
+                  lanes: int = 0) -> None:
+    """hc_up_q8_mma for any number of rows with the weights in registers (seventy_hc_up_q8_rows; hc 4, rank 256 or
+    320): each block holds the weight rows of 32 columns of x for its 4 streams and walks row blocks of 16 rows;
+    lanes: the blocks per column group (0: chosen by the library)."""
     _expect(s, "s", torch.float16)
     _expect(n, "n", torch.float16)
     rows, rank = s.shape
     hidden = up.shape[0] // hc
     check("hc_up_q8_rows", lib().seventy_hc_up_q8_rows(x.data_ptr(), s.data_ptr(), up.data_ptr(), up.stride(0),
-                                                       n.data_ptr(), rows, rank, hc, hidden, kind, warps, nt,
-                                                       _stream(s)))
+                                                       n.data_ptr(), rows, rank, hc, hidden, lanes, _stream(s)))
 
 
 def hc_q8_dequant(rows: torch.Tensor, k: int, out_rows: int) -> torch.Tensor:

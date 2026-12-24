@@ -69,9 +69,15 @@ HC_SPLIT = os.environ.get("SEVENTY_HC_SPLIT", "1") == "1"
 0: the unsliced one up to kernels.HC_ROWS rows, cuBLAS above (SEVENTY_HC_SPLIT)."""
 HC_Q8_ROWS = 64
 """Most rows of the first product of a Q8_0 hyper-connection on hc_down_q8_mma (launches of kernels.HC_MMA_ROWS rows);
-more rows take hc_down_q8_rows."""
+more rows take HC_Q8_DOWN_PLANS."""
+HC_Q8_DOWN_PLANS = ((96, (1, 4, 32, 0)), (160, (2, 0, 16, 4)), (256, (1, 3, 0, 4)))
+"""The first product of a Q8_0 hyper-connection above HC_Q8_ROWS rows: (most rows, (kind, warps, slices, n-tiles)
+of kernels.hc_down_q8_rows); above the last, cuBLAS on FP16 values that the call dequantizes (kernels.hc_q8_dequant).
+The fastest plans at 65 to 256 rows on one V100 (hidden 2048 and 2560), and the dequantized weights above, where the
+GEMM-shaped kernels lose to cuBLAS."""
 HC_Q8_UP_ROWS = 64
-"""Most rows of the second product of a Q8_0 hyper-connection on hc_up_q8_mma; more rows take hc_up_q8_rows."""
+"""Most rows of the second product of a Q8_0 hyper-connection on hc_up_q8_mma; more rows take hc_up_q8_rows (4
+streams, rank 256 or 320; else cuBLAS on dequantized values and seventy_hc_combine)."""
 
 
 class HyperConnection:
@@ -129,11 +135,12 @@ class HyperConnection:
     def _call_q8(self, h: torch.Tensor):
         """__call__ on the Q8_0 weights. 1 to 8 rows: the fused kernels with FP32 activations
         (seventy_hc_down_split_q8, seventy_hc_up_combine_q8). More rows: seventy_hc_norm, then the first product with
-        the act step on tensor cores (seventy_hc_down_q8_mma, in launches of up to kernels.HC_MMA_ROWS rows of nearly
-        equal size: each row's sums do not depend on the others) up to HC_Q8_ROWS rows, above on cuBLAS with the FP16
-        values of the weight (kernels.hc_q8_dequant, the rows padded with zero rows to a multiple of 32) and
-        seventy_hc_act; the second product with the combine step on tensor cores (seventy_hc_up_q8_mma) up to
-        HC_Q8_UP_ROWS rows, above on cuBLAS with the FP16 values and seventy_hc_combine."""
+        the act step on tensor cores: seventy_hc_down_q8_mma (in launches of up to kernels.HC_MMA_ROWS rows of nearly
+        equal size: each row's sums do not depend on the others) up to HC_Q8_ROWS rows, the GEMM-shaped
+        seventy_hc_down_q8_rows (HC_Q8_DOWN_PLANS) above, and above the last plan cuBLAS with the FP16 values of the
+        weight (kernels.hc_q8_dequant, the rows padded with zero rows to a multiple of 32) and seventy_hc_act; the
+        second product with the combine step on tensor cores: seventy_hc_up_q8_mma up to HC_Q8_UP_ROWS rows,
+        seventy_hc_up_q8_rows above."""
         from ..ops import kernels
 
         first, up = self.q8
@@ -142,22 +149,36 @@ class HyperConnection:
             s, inject, rs = kernels.hc_down_q8(h, self.norm, first, self.used, self.rank, self.hc, self.eps, self.work)
             return kernels.hc_up_combine_q8(s, up, h, self.norm, rs, self.hc), inject
         n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
-        s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
-        inject = torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank else None
-        if rows <= HC_Q8_ROWS:
-            parts = -(-rows // kernels.HC_MMA_ROWS)
-            for i in range(parts):
-                a, b = rows * i // parts, rows * (i + 1) // parts
-                kernels.hc_down_q8_mma(n[a:b], first, self.used, self.rank, self.hc, self.work, s[a:b],
-                                       inject[a:b] if inject is not None else None)
+        plan = next((p for most, p in HC_Q8_DOWN_PLANS if rows <= most), None)
+        if rows <= HC_Q8_ROWS or plan is not None:
+            s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
+            inject = (torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank
+                      else None)
+            if rows <= HC_Q8_ROWS:
+                parts = -(-rows // kernels.HC_MMA_ROWS)
+                for i in range(parts):
+                    a, b = rows * i // parts, rows * (i + 1) // parts
+                    kernels.hc_down_q8_mma(n[a:b], first, self.used, self.rank, self.hc, self.work, s[a:b],
+                                           inject[a:b] if inject is not None else None)
+            else:
+                kind, warps, slices, nt = plan
+                kernels.hc_down_q8_rows(n, first, self.used, self.rank, self.hc, s, inject, warps, slices, nt,
+                                        kind=kind)
         else:
-            kernels.hc_down_q8_rows(n, first, self.used, self.rank, self.hc, s, inject)
-        x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
+            w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
+            s, inject = kernels.hc_act(torch.mm(n, w1.T, out_dtype=torch.float32), self.rank, self.hc,
+                                       self.used > self.rank)
+            del w1
         if rows <= HC_Q8_UP_ROWS:
+            x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
             kernels.hc_up_q8_mma(s, up, n, self.hc, x)
-        else:
+            return x, inject
+        if self.hc == 4 and self.rank in (256, 320):
+            x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
             kernels.hc_up_q8_rows(s, up, n, self.hc, x)
-        return x, inject
+            return x, inject
+        u = torch.mm(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T, out_dtype=torch.float32)
+        return kernels.hc_combine(u, n, self.hc), inject
 
     def __call__(self, h: torch.Tensor):
         """(block input [T, hidden] (FP16 on the GPU, FP32 on the CPU), injection weights [T, hc] FP32 or None) of the
