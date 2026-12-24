@@ -415,11 +415,12 @@ def test_the_estimate_counts_an_mtp_layer_inside_the_model_files_once(tmp_path):
     """When the model files hold llama.cpp's nextn block (nextn_predict_layers, as unsloth's Qwen4-35B-A3B GGUF
     builds do), gguf.GGUFCheckpoint loads it and leaves a separate MTP file unread: the qwen family counts that block
     (in memory.checkpoint_bytes, and as gguf_mtp_layer_bytes, which plans without the MTP drafter leave out) and the
-    separate file as 0 (gguf_mtp_bytes). Hyper-connection weights count at two bytes a value in any type
-    (gguf_fp16_names: model.qwen4_exp.HyperConnection keeps them in FP16), and expert rows of the planar types with
-    their padding to 16 bytes (memory.gguf_stack_bytes). Without the block inside, the separate file counts."""
+    separate file as 0 (gguf_mtp_bytes). Hyper-connection weights count at two bytes a value (gguf_fp16_names:
+    model.qwen4_exp.HyperConnection keeps them in FP16), Q8_0 ones (without SEVENTY_HC_Q8=0) as Q8_0P rows padded to 16
+    bytes (gguf_fp16_keep: it keeps them in Q8_0), and expert rows of the planar types with their padding to 16 bytes
+    (memory.gguf_stack_bytes). Without the block inside, the separate file counts."""
     from seventy import memory
-    from seventy.families.qwen import FAMILY
+    from seventy.families.qwen import FAMILY, HC_Q8
 
     h = 8
     q8 = lambda rows, seed: random_blocks("Q8_0", rows, seed).tobytes()
@@ -433,11 +434,15 @@ def test_the_estimate_counts_an_mtp_layer_inside_the_model_files_once(tmp_path):
     _write_meta(tmp_path / "m-00002-of-00002.gguf", {"split.count": 2}, inside)
     separate = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 2, "qwen4exp.nextn_predict_layers": 1}
     _write_meta(tmp_path / "mtp-m.gguf", separate, [("blk.1.ffn_gate_exps.weight", (32, h, 3), "Q8_0", q8(3 * h, 4))])
-    block = memory.gguf_stack_bytes("Q8_0", (32, h, 3)) + 2 * 32 * h
-    assert block == 3 * h * 48 + 2 * 32 * h
+    hc_bytes = h * 48 if HC_Q8 else 2 * 32 * h
+    block = memory.gguf_stack_bytes("Q8_0", (32, h, 3)) + hc_bytes
+    assert block == 3 * h * 48 + hc_bytes
     assert FAMILY.gguf_mtp_bytes(tmp_path) == 0 and FAMILY.gguf_mtp_layer_bytes(tmp_path) == block
-    assert memory.checkpoint_bytes(tmp_path) == 4 * 2 + 2 * 32 * h + block
+    assert memory.checkpoint_bytes(tmp_path) == 4 * 2 + hc_bytes + block
     assert memory.gguf_gpu_bytes([("blk.0.hc_attn_up.weight", (32, h), "Q8_0")])[0] == h * 34
+    hc = [("blk.0.hc_attn_up.weight", (256, h), "Q5_K"), ("blk.0.hc_attn_down_inject.weight", (8192, h), "Q8_0")]
+    assert memory.gguf_gpu_bytes(hc, False, ("hc_",), fp16_keep=("Q8_0",))[0] == 2 * 256 * h + h * 8704
+    assert memory.gguf_gpu_bytes(hc, False, ("hc_",))[0] == 2 * 256 * h + 2 * 8192 * h
     (tmp_path / "m-00002-of-00002.gguf").unlink()
     _write_meta(tmp_path / "m-00001-of-00002.gguf", {**meta, "split.count": 1, "qwen4exp.nextn_predict_layers": 0},
                 [("blk.0.ssm_norm.weight", (4,), "F32", np.ones(4, np.float32).tobytes())] * 101)

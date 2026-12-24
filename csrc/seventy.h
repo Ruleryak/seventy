@@ -933,7 +933,11 @@ SEVENTY_API int seventy_gguf_gate_up(void *hq, const void *xq, int row_div, int 
 /*
  * Exact GGUF products at memory speed (csrc/gguf_gemv.cu): the arguments of seventy_gguf_mmvq with FP16 activations x
  * [*, k] instead of Q8_1 blocks (FP32 sums of the decoded weights). seventy_gguf_gemv_type: 1 when the kernel takes
- * the type and k.
+ * the type and k. compact >> 16 (with a plan of slots of up to 8 pairs): an int8 config, the products of the layouts
+ * Q5_0, Q8_0P, Q4_KT, Q5_KT, Q6_KT and the i-quant tiles on int8 dot products with each run of 32 activations rounded
+ * to Q8_1 (bit 1: the 8-row tile kernel, else one weight row per lane; bits 2 .. 3: log2 of its tiles or warps per
+ * row group; bit 4: two units in flight); other layouts, and k or staged rows that do not fit, take the exact
+ * products.
  */
 SEVENTY_API int seventy_gguf_gemv_type(int type, int k);
 SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_div, int k, int n, int cols, int type,

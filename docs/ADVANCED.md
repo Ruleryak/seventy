@@ -77,11 +77,13 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--mtp-experts` | `model` | GGUF MoE models: `q2_0` keeps the MTP layer's experts in 2 bits (~a quarter of the memory). |
 | `--expert-offload` | `0` | MoE models: the share of routed experts in host memory ([MOE.md](MOE.md#experts-in-host-memory)). |
 | `--expert-compute` | `gpu` | `cpu`: the CPU computes the experts in host memory in decode steps. |
-| `--expert-disk` | `0` | GGUF Qwen and MiniCPM5 MoE models: the share of the host-memory experts that stays in the files. |
+| `--expert-disk` | `0` | MoE models ([MOE.md](MOE.md#experts-on-disk)): the share of the host-memory experts that stays in the files. |
 | `--expert-profile` | built-in, else expert order | A file of expert use counts: the most used experts stay on the GPU. |
+| `--expert-prefetch N` | off | With `--expert-offload`: decode steps of up to 16 rows copy N predicted host experts per layer ahead (the same bits). Qwen4-35B-A3B NVFP4, 1 V100, MTP: 0.3 to 3.4 % faster with half of the experts in host memory, 1 to 5 % slower with 75 %. |
+| `--expert-rebalance N` | off | Several GPUs, NVFP4 experts: prompt steps of 2,048 tokens or more move gate and up products of the busiest GPU to copies on the others (the same bits). Qwen4-35B-A3B NVFP4, 4 V100s: prompts 3 to 6 % slower from 8K to 240K tokens, 19 % slower at 2K. |
 | `--ngram-table` | `auto` | Qwen4 and Flash-Next: how the GPUs read the n-gram table ([MOE.md](MOE.md#the-n-gram-table)). |
 | `--dense-q8` | off | Dense BF16 and FP16 weights in Q8_0: half their memory goes to the KV cache. The output can change a little. |
-| `--gguf-int8` | off | GGUF models: activations rounded to 8 bits, as llama.cpp does. The output can change a little. |
+| `--gguf-int8` | off | GGUF models: int8 decode products (activations in 8 bits, as llama.cpp) where they are faster; off with `--repeatable`. The output can change a little. |
 | `--nano-fp8` | off | Mistral's Nano checkpoint: BF16 masters in FP8 (~1.3 GB less). The output changes. |
 | `--mxfp8-rows` | off | MXFP8 weights with one scale per row. The output can change a little. |
 | `--no-vision` | | No vision tower: text only, and its memory goes to the KV cache. |
@@ -109,6 +111,8 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 - The engine takes plain decode steps when they are faster than verify steps (`SEVENTY_SPEC_PLAIN=0`: never).
 - MiniCPM5's DSpark drafters verify 2 to 8 rows by their confidences (`SEVENTY_SPEC_ADAPTIVE=0`: always 8).
 - Both choose by measured step times: to compare drafter counters of two runs, set both to `0`.
+- A plain step and a verify step can give a row other bits, so a token can change where two candidates are almost
+  equal. `--repeatable` gives the same tokens from any steps.
 - Requests with more than 32 `logit_bias` entries, more than 32 stop tokens, `min_tokens` with more than 32 end
   and stop tokens, or host-sampled fields step outside the CUDA graphs, which is slower
   (`seventy:spec_host_steps_total`).
@@ -125,6 +129,7 @@ The chat and completion endpoints take the request fields of vLLM's and llama.cp
 | `typical_p`, `top_n_sigma`, `xtc_*`, `dynatemp_*`, `dry_*`, `mirostat*`, `samplers`, `repeat_last_n` | llama.cpp's sampler chain. |
 | `thinking_token_budget`, `reasoning_budget_tokens`, `cache_salt`, `cache_prompt` | Thinking budget; prefix cache. |
 | `priority` (vLLM), `service_tier` (OpenAI) | Waiting requests start by tier (`priority`, `auto`, `flex`), then `priority` (lower first). |
+| `add_generation_prompt`, `continue_final_message`, `echo` | As vLLM, for every model. A continued assistant message that ends in its reasoning (Qwen4: reasoning and no content; Mistral 5 Nano: an open `thinking` part) continues the reasoning. |
 
 Format fields: the engine enforces the format while it samples.
 

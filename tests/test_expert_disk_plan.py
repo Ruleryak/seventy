@@ -2,6 +2,7 @@
 plan and start command, on a sparse GGUF folder of MiniCPM5 (no kernel library needed)."""
 
 import pytest
+import torch
 
 @pytest.fixture
 def minicpm5_q4km(tmp_path, monkeypatch):
@@ -48,6 +49,24 @@ def test_the_memory_model_keeps_the_disk_share_in_the_model_files(minicpm5_q4km)
     assert memory.expert_disk_split(folder, cfg, 1, 0.5, 1.0)[0] < host / 8
 
 
+def test_reads_ahead_keep_top_k_experts_per_layer_in_host_memory(minicpm5_q4km, monkeypatch):
+    """With reads ahead (memory.EXPERT_DISK_AHEAD) each layer keeps at least top k experts in its host cache, also
+    at share 1: expert_disk_split counts them in host memory, not in the files."""
+    from seventy import memory
+
+    folder, cfg = minicpm5_q4km
+    _, host = memory.offload_split(folder, cfg, 1, 0.5)
+    off = round(cfg.text.num_experts * memory.expert_host_share(cfg, 1, 0.5))
+    base = memory.expert_disk_split(folder, cfg, 1, 0.5, 1.0)
+    quarter = memory.expert_disk_split(folder, cfg, 1, 0.5, 0.25)
+    assert base[2] == host
+    monkeypatch.setattr(memory, "EXPERT_DISK_AHEAD", True)
+    ram, staging, in_files = memory.expert_disk_split(folder, cfg, 1, 0.5, 1.0)
+    kept = int(host * cfg.text.experts_per_token / off)
+    assert in_files == host - kept and ram == base[0] + kept and staging == base[1]
+    assert memory.expert_disk_split(folder, cfg, 1, 0.5, 0.25) == quarter
+
+
 def test_the_disk_tier_refusals(minicpm5_q4km, tmp_path):
     from seventy import memory
 
@@ -56,7 +75,7 @@ def test_the_disk_tier_refusals(minicpm5_q4km, tmp_path):
     assert memory.disk_problem(cfg, folder, 0.5, 0.5) is None
     assert "from 0 to 1" in memory.disk_problem(cfg, folder, 0.5, 1.5)
     assert "--expert-offload too" in memory.disk_problem(cfg, folder, 0.0, 0.5)
-    assert "--expert-compute cpu" in memory.disk_problem(cfg, folder, 0.5, 0.5, "cpu")
+    assert memory.disk_problem(cfg, folder, 0.5, 0.5, "cpu") is None
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "config.json").write_text((folder / "config.json").read_text())
@@ -104,9 +123,11 @@ def test_the_panel_plans_and_starts_the_disk_tier(minicpm5_q4km):
     assert not disk.get("errors") and disk["host_experts"] == ram < base["host_experts"]
     assert disk["disk_experts"] == in_files and disk["host_staging"] == staging and base["disk_experts"] == 0
     assert disk["weights"] == base["weights"]
-    cpu = planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.5,
+    cpu = planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.75,
                                 expert_compute="cpu"), inv)
-    assert any("Experts on disk" in e for e in cpu["errors"])
+    assert not any("Experts on disk" in e for e in cpu.get("errors") or [])
+    if not cpu.get("errors"):
+        assert cpu["disk_experts"] == in_files and cpu["host_staging"] == staging
     s = Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_disk=0.75)
     assert s.command()[-2:] == ["--expert-disk", "0.75"]
     assert "--expert-disk" not in Settings(model=str(folder), gpus=[0], expert_disk=0.75).command()
@@ -140,3 +161,176 @@ def test_expert_prefetch_and_the_disk_tier_exclude_each_other(capsys, monkeypatc
     plain, on_disk = layer(None), layer(object())
     assert moe.link_prefetch(before + [plain]) == 1 and before[0].prefetch_next is plain
     assert moe.link_prefetch(before + [on_disk]) == 0
+
+
+DISK_FAMILIES = [("openbmb/MiniCPM5-15B-A2.5B", "minicpm5_moe", ("Q4_K", "IQ2_XXS", "MXFP4"), ("BF16", "F16")),
+                 ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "nemochonk", ("Q4_K", "IQ3_S", "F16", "MXFP4"),
+                  ("BF16",)),
+                 ("thinkingmachines/Inkling-2-Mini", "inkling2_loop", ("Q4_K", "IQ3_S", "Q8_0", "NVFP4"), ("F16",))]
+
+
+def _expert_folder(path, arch: str, kinds: tuple, mtp_kind: str | None = None):
+    """A sparse GGUF folder (no weights) whose layer i has routed gate and down experts of kinds[i], with an MTP layer
+    of mtp_kind after them in the same file (100 norm tensors so that the file is not an MTP file)."""
+    from test_panel_families import sparse_gguf
+
+    path.mkdir()
+    meta = {"general.architecture": arch, f"{arch}.block_count": len(kinds) + (mtp_kind is not None)}
+    tensors = [(f"blk.{i}.ffn_{w}_exps.weight", (256, 64, 4), kind) for i, kind in enumerate(kinds)
+               for w in ("gate", "down")]
+    if mtp_kind is not None:
+        meta[f"{arch}.nextn_predict_layers"] = 1
+        tensors.append((f"blk.{len(kinds)}.ffn_up_exps.weight", (256, 64, 4), mtp_kind))
+    tensors += [(f"blk.0.norm_{i}.weight", (256,), "F32") for i in range(100)]
+    sparse_gguf(path / "model.gguf", meta, tensors)
+    return path
+
+
+@pytest.mark.parametrize("repo, arch, stored, converted", DISK_FAMILIES)
+def test_the_disk_tier_takes_gguf_builds_whose_experts_load_as_stored(repo, arch, stored, converted, tmp_path):
+    """--expert-disk takes a GGUF build of MiniCPM5, Mistral 5 Nano or Inkling 2 whose routed experts the family's
+    loader keeps as stored (block types; Nano's F16 too) or whose GEMM tiles the disk tier makes from the blocks
+    (Nano's MXFP4, Inkling's NVFP4), and refuses a build with experts that load converted (float types to 16-bit
+    stacks), with the types in the reason; the MTP layer's experts do not count."""
+    from seventy import memory
+    from seventy.panel import models
+
+    cfg = models.parse_config(models.catalog_facts()["configs"][repo])
+    good = _expert_folder(tmp_path / "good", arch, stored, mtp_kind=converted[0])
+    assert memory.gguf_expert_types(good) == frozenset(stored)
+    assert memory.disk_refused_types(cfg, good) == [] and memory.disk_problem(cfg, good, 0.5, 0.5) is None
+    for kind in converted:
+        bad = _expert_folder(tmp_path / kind, arch, stored[:1] + (kind,))
+        assert memory.disk_refused_types(cfg, bad) == [kind]
+        why = memory.disk_problem(cfg, bad, 0.5, 1.0)
+        assert why.startswith(f"reads GGUF experts as stored, and the {kind} experts of this build load converted")
+
+
+def test_the_disk_tier_names_the_families_that_have_it():
+    """A model of a family without the disk tier gets the families that have it; dense families are not named."""
+    from seventy import memory
+    from seventy.panel import models
+
+    assert memory.expert_disk_families() == ["Qwen", "Mistral 5 Nano", "MiniCPM5", "Inkling 2"]
+    cfg = models.parse_config(models.catalog_facts()["configs"]["openbmb/MiniCPM5-2B"])
+    assert "Qwen, Mistral 5 Nano, MiniCPM5, Inkling 2" in memory.disk_problem(cfg, "/path/to/model", 0.5, 0.5)
+
+
+def _disk_block(*cases) -> list:
+    """diskBlock of the Start page (start.js) for (settings, details) cases, run with node."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from seventy.panel import planner
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    js = (Path(planner.__file__).parent / "webui" / "start.js").read_text()
+    rule = re.search(r"\nfunction diskBlock\(s, d\) \{.*?\n\}\n", js, re.S).group(0)
+    join = re.search(r"\nfunction listJoin\(items\) \{.*?\}\n", js).group(0)
+    calls = "".join(f"out.push(diskBlock({json.dumps(s)}, {json.dumps(d)}));\n" for s, d in cases)
+    script = join + rule + "const out = [];\n" + calls + "console.log(JSON.stringify(out));\n"
+    return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+
+
+def test_the_start_page_names_the_expert_types_that_block_experts_on_disk():
+    """Experts on disk is disabled with the reason: the family, the expert types that load converted, a checkpoint
+    that is not GGUF, no experts in host memory; open otherwise, also with the CPU computing the host experts."""
+    on = {"expert_offload": 0.5}
+    family, types, plain, ram, cpu, ok = _disk_block(
+        (on, {"expert_disk_family": False}),
+        (on, {"expert_disk_family": True, "expert_disk": False, "expert_disk_types": ["BF16", "MXFP4"]}),
+        (on, {"expert_disk_family": True, "expert_disk": False, "expert_disk_types": []}),
+        ({}, {"expert_disk_family": True, "expert_disk": True}),
+        ({**on, "expert_compute": "cpu"}, {"expert_disk_family": True, "expert_disk": True}),
+        (on, {"expert_disk_family": True, "expert_disk": True}))
+    assert family.startswith("Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2")
+    assert types.startswith("The BF16 and MXFP4 experts of this build load converted")
+    assert plain == "Only the GGUF builds of this model have this option."
+    assert ram.startswith("On with experts in host memory") and cpu is None and ok is None
+
+
+def test_the_disk_tier_takes_nvfp4_checkpoints_of_qwen_models(tmp_path):
+    """A Qwen NVFP4 checkpoint (ModelOpt: experts with weight, weight_scale and weight_scale_2) can keep its offloaded
+    experts in the safetensors files, also with --expert-compute cpu; not with CSF-coded scales, not for experts of
+    another form (FP8 ModelOpt experts) and not for a family without NVFP4 disk reads (MiniCPM5)."""
+    import dataclasses
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+    from seventy.panel import models
+
+    cfg = models.parse_config(models.catalog_facts()["configs"]["RadixArk/Qwen4-35B-A3B-NVFP4"])
+    cfg = dataclasses.replace(cfg, quant=dataclasses.replace(cfg.quant, method="modelopt"))
+    e = "model.language_model.layers.0.mlp.experts.0.gate_proj"
+
+    def folder(name, tensors):
+        f = tmp_path / name
+        f.mkdir()
+        save_file({k: torch.zeros(2, 2, dtype=torch.uint8) for k in tensors}, str(f / "model.safetensors"))
+        return f
+
+    nvfp4 = folder("nvfp4", [f"{e}.weight", f"{e}.weight_scale", f"{e}.weight_scale_2"])
+    assert memory.disk_problem(cfg, nvfp4, 0.5, 0.5) is None
+    assert memory.disk_problem(cfg, nvfp4, 0.5, 0.5, "cpu") is None
+    csf = folder("csf", [f"{e}.weight", f"{e}.weight_scale.nvfp4_csf_fixed", f"{e}.weight_scale_2"])
+    assert "CSF-coded" in memory.disk_problem(cfg, csf, 0.5, 0.5)
+    fp8 = folder("fp8", [f"{e}.weight", f"{e}.weight_scale", f"{e}.input_scale"])
+    assert "GGUF builds and NVFP4 checkpoints" in memory.disk_problem(cfg, fp8, 0.5, 0.5)
+    cpm = models.parse_config(models.catalog_facts()["configs"]["openbmb/MiniCPM5-15B-A2.5B"])
+    cpm = dataclasses.replace(cpm, quant=dataclasses.replace(cpm.quant, method="modelopt"))
+    assert memory.disk_problem(cpm, nvfp4, 0.5, 0.5).endswith("model files of GGUF builds: give one of them")
+
+
+def test_the_disk_tier_takes_mistral_mxfp4_checkpoints_of_nano(tmp_path):
+    """Mistral's MXFP4 checkpoint of Mistral 5 Nano can keep its offloaded experts in the safetensors files; a Qwen
+    model with MXFP4 experts in safetensors cannot (GGUF builds and NVFP4 checkpoints only)."""
+    import dataclasses
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+    from seventy.panel import models
+
+    configs = models.catalog_facts()["configs"]
+    nano = models.parse_config(configs["mistralai/NemoChonk-Nano-95B-A7B-Preview"])
+    nano = dataclasses.replace(nano, quant=dataclasses.replace(nano.quant, method="mxfp4"))
+    folder = tmp_path / "nano"
+    folder.mkdir()
+    save_file({"layers.1.experts.0.w1.weight": torch.zeros(2, 2, dtype=torch.uint8)}, str(folder / "model.safetensors"))
+    assert memory.disk_problem(nano, folder, 0.5, 0.5) is None
+    assert memory.disk_problem(nano, folder, 0.5, 0.5, "cpu") is None
+    qwen = models.parse_config(configs["RadixArk/Qwen4-35B-A3B-NVFP4"])
+    qwen = dataclasses.replace(qwen, quant=dataclasses.replace(qwen.quant, method="mxfp4"))
+    assert "GGUF builds and NVFP4 checkpoints" in memory.disk_problem(qwen, folder, 0.5, 0.5)
+
+
+def test_the_disk_tier_takes_inkling_nvfp4_checkpoints_with_mxfp8_layers(tmp_path):
+    """The Inkling 2 checkpoint (ModelOpt NVFP4 experts stacked per layer with _weight_amax, MXFP8 experts in some
+    layers) can keep its offloaded experts in the safetensors files, also with --expert-compute cpu, and the panel
+    then shows Experts on disk for it."""
+    import dataclasses
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+    from seventy.panel import models
+
+    cfg = models.parse_config(models.catalog_facts()["configs"]["thinkingmachines/Inkling-2-Mini"])
+    cfg = dataclasses.replace(cfg, quant=dataclasses.replace(cfg.quant, method="modelopt"))
+    folder = tmp_path / "inkling"
+    folder.mkdir()
+    nv, mx = "model.llm.layers.0.mlp.experts", "model.llm.layers.21.mlp.experts"
+    tensors = {f"{nv}.w13_weight": torch.zeros(2, 2, dtype=torch.uint8),
+               f"{nv}.w13_weight_amax": torch.zeros(2), f"{nv}.w13_weight_outer_scale_denominator": torch.ones(1),
+               f"{mx}.w13_weight": torch.zeros(2, 2, dtype=torch.uint8),
+               f"{mx}.w13_weight_scale": torch.zeros(2, 1, dtype=torch.uint8)}
+    save_file(tensors, str(folder / "model.safetensors"))
+    assert memory.nvfp4_experts(folder)
+    assert memory.disk_problem(cfg, folder, 0.5, 0.5) is None
+    assert memory.disk_problem(cfg, folder, 0.5, 1.0, "cpu") is None

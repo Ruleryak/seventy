@@ -186,9 +186,20 @@ def test_chat_setup(tekken, tmp_path):
     assert close[-1] == end == 35 and len(close) <= 32
     tok = setup.tokenizer
     ids = [tok.special("[THINK]")] + tok.ids("a") + [tok.special("[/THINK]")] + tok.ids("b")
-    d = setup.parser(True, None).feed(setup.reply_tokenizer.decode(ids), final=True)
+    d = setup.parser(False, None).feed(setup.reply_tokenizer.decode(ids), final=True)
     assert (d.reasoning, d.content) == ("a", "b")
-    assert setup.parser(True, None).feed("[THINK]a[/THINK]b", final=True).content == "[THINK]a[/THINK]b"
+    assert setup.parser(False, None).feed("[THINK]a[/THINK]b", final=True).content == "[THINK]a[/THINK]b"
+    d = setup.parser(True, None).feed(setup.reply_tokenizer.decode(ids[1:]), final=True)
+    assert (d.reasoning, d.content) == ("a", "b")
+    user = [{"role": "user", "content": "hi"}]
+    part = {"type": "thinking", "thinking": "a", "closed": False}
+    continued = setup.prompt(user + [{"role": "assistant", "content": [part]}], None,
+                             {"continue_final_message": True}, False)[0]
+    closed = setup.prompt(user + [{"role": "assistant", "content": [{**part, "closed": True}]}], None,
+                          {"continue_final_message": True}, False)[0]
+    assert setup.continues_reasoning(continued) and not setup.continues_reasoning(continued + [end])
+    assert not setup.continues_reasoning(closed) and not setup.continues_reasoning(setup.prompt(user, None, {},
+                                                                                                False)[0])
 
 
 def tekken_path_of(tekken):

@@ -70,6 +70,7 @@ class LlamaFamily(MiniCPM5Family):
     title = "Llama"
     cpu_experts = False
     """Dense models: no experts."""
+    expert_disk = False
 
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES

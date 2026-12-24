@@ -9,7 +9,7 @@ concatenation of the segments' ids.
 Differences from Qwen3.x templates that the encoder makes: the reasoning effort is a first system message
 ("Reasoning effort is set to high."), each earlier assistant turn holds one tight think block before its content
 (<think>reasoning</think>content), tool results are tool turns without <tool_response> wrappers, and the generation
-prompt ends with <think> (and </think> when thinking is off).
+prompt ends with <think> (and </think> when thinking is off). One addition: continue_final_message (Encoder.encode).
 """
 
 from __future__ import annotations
@@ -228,7 +228,15 @@ class Encoder:
         return out
 
     def encode(self, messages: list[dict], tools=None, *, add_generation_prompt: bool = True,
-               enable_thinking=None, reasoning_effort=None, preserve_thinking=True) -> list[Segment]:
+               enable_thinking=None, reasoning_effort=None, preserve_thinking=True,
+               continue_final_message: bool = False) -> list[Segment]:
+        """The segments of a conversation. continue_final_message (vLLM's chat field; the reference encoder does not
+        have it): the final message, a user or assistant message, is continued in the form of an earlier turn
+        without the end of the turn (no <|im_end|>, no generation prompt). An assistant message with content or tool
+        calls keeps its closed think block; one with reasoning only stays inside the reasoning (<think>reasoning,
+        no </think>), except with thinking off, which closes it. ValueError for a final message without text."""
+        if continue_final_message and add_generation_prompt:
+            raise ValueError("continue_final_message and add_generation_prompt cannot both be true")
         level = effort(enable_thinking, reasoning_effort)
         msgs = _normalize(messages, preserve_thinking)
         tools = _tools(tools)
@@ -253,12 +261,40 @@ class Encoder:
                 self._sp(segs, f"{IM_START}tool\n")
                 self._content(segs, m.get("content"))
                 self._sp(segs, f"\n{IM_END}\n")
+        if continue_final_message:
+            self._continue(segs, msgs[-1]["role"], level == "off")
         if add_generation_prompt:
             self._sp(segs, f"{IM_START}assistant\n")
             self._sp(segs, THINK_O)
             if level == "off":
                 self._sp(segs, THINK_C)
         return segs
+
+    @staticmethod
+    def _continue(segs: list[Segment], role, thinking_off: bool) -> None:
+        """Removes the end of the final turn of segs (role: its role), so that the reply continues that message."""
+        if role not in ("user", "assistant"):
+            raise ValueError("continue_final_message: Qwen4's chat encoding continues a final user or assistant "
+                             "message only")
+        end = 2 if role == "assistant" else 1
+        body = segs[len(segs) - end - 1]
+        if role == "assistant" and body.special and body.text == THINK_C:
+            reasoning = segs[len(segs) - end - 2]
+            if reasoning.special:
+                raise ValueError("continue_final_message: the final message has no text to continue")
+            end += 0 if thinking_off else 1
+        elif body.text.startswith(IM_START) if body.special else not body.text.strip():
+            raise ValueError("continue_final_message: the final message has no text to continue")
+        del segs[len(segs) - end:]
+
+    @staticmethod
+    def thinking_open(segments: list[Segment]) -> bool:
+        """Whether segments end inside a think block (its last think tag is <think>), so that the reply is reasoning
+        first."""
+        for s in reversed(segments):
+            if s.special and s.text in (THINK_O, THINK_C):
+                return s.text == THINK_O
+        return False
 
     def render(self, messages: list[dict], tools=None, **kwargs) -> str:
         """The encoded conversation as text (for inspection)."""

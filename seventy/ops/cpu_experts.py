@@ -127,6 +127,9 @@ def _library() -> ctypes.CDLL:
     handle.seventy_cpu_experts_region.restype = None
     handle.seventy_cpu_experts_seal.argtypes = [ctypes.c_int]
     handle.seventy_cpu_experts_seal.restype = None
+    handle.seventy_cpu_experts_attach.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p),
+                                                  ctypes.POINTER(ctypes.c_size_t), ctypes.c_int,
+                                                  ctypes.POINTER(ctypes.c_int)]
     handle.seventy_cpu_dot.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_int,
                                        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
     handle.seventy_cpu_experts_load.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
@@ -415,6 +418,25 @@ class CpuExpertLayer:
             buf = (ctypes.c_uint8 * size).from_address(ptr)
             self._views[proj] = torch.from_numpy(np.ctypeslib.as_array(buf)).view(self.slots, rows, -1)
         return self._views[proj]
+
+    def attach(self, regions: dict[int, torch.Tensor], experts: list[int]) -> None:
+        """Compute from host memory that the caller owns instead of the store's own (the staging bank of the expert
+        disk tier, page-locked already, which holds a step's experts when the step runs): regions {region: uint8 CPU
+        tensor [len(experts), ...] in the store's form of that region}, expert experts[i] at index i. Replaces load
+        and pin; the caller keeps the tensors alive while the layer runs."""
+        ptrs = (ctypes.c_void_p * REGIONS)(*[regions[r].data_ptr() if r in regions else None for r in range(REGIONS)])
+        sizes = (ctypes.c_size_t * REGIONS)(*[regions[r][0].numel() if r in regions and len(experts) else 0
+                                              for r in range(REGIONS)])
+        ids = (ctypes.c_int * max(1, len(experts)))(*experts)
+        if self.lib.seventy_cpu_experts_attach(self.id, ptrs, sizes, len(experts), ids) != 0:
+            have = {r: self.region(r)[1] // max(1, self.slots) for r in range(REGIONS)}
+            raise RuntimeError(f"the CPU expert store cannot compute from the given host memory (bytes per expert "
+                               f"{ {r: sizes[r] for r in range(REGIONS)} }, the store's {have})")
+        self.slots = len(experts)
+        self.held = list(experts)
+        self._views = {}
+        self._pinned = [ptrs[r] for r in range(REGIONS) if ptrs[r]]
+        self._attached = regions
 
     def pin(self) -> None:
         """After the last load: page-lock the experts' host memory (cudaHostRegister), so that the GPU kernels can

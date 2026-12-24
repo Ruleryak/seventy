@@ -291,8 +291,9 @@ def _content_json(g: Builder, schema) -> str:
 
 def _reasoning(g: Builder, thinking: bool, calls_only: bool) -> str:
     """The grammar item of the reasoning before the content or the calls. thinking: the prompt ends inside the
-    reasoning (Qwen, MiniCPM5). Mistral may open it with [THINK] and end it with [/THINK] (or with [TOOL_CALLS] when
-    the reply is calls); Inkling writes it as thinking messages."""
+    reasoning (Qwen, MiniCPM5; Mistral when the prompt continues an open thinking part). Mistral may open it with
+    [THINK] and end it with [/THINK] (or with [TOOL_CALLS] when the reply is calls); Inkling writes it as thinking
+    messages."""
     f = g.fmt
     if f.kind == "inkling":
         text = g.rule(f.free("end"), "f")
@@ -301,6 +302,8 @@ def _reasoning(g: Builder, thinking: bool, calls_only: bool) -> str:
     if f.kind == "mistral":
         text = g.rule(f.free("think_end", "calls"), "f")
         close = f"{close_tag}?" if calls_only else close_tag
+        if thinking:
+            return f"{text} {close}"
         return g.rule(f"{open_tag} {text} {close}", "h") + "?"
     text = g.rule(f.free("think_end"), "f")
     if thinking:
@@ -352,7 +355,7 @@ def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_sche
         body = f"WS? {g.json(json_schema)}" if json_schema is not None else "@user"
         if fmt.kind == "inkling":
             body = f"{body} {fmt.tag('end')}"
-        after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()
+        after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5", "mistral") else ()
         out = Constraint(_with_user(g.text(body), grammar), triggers=triggers.tokens, after=after,
                          patterns=triggers.patterns)
         check_grammar(out.grammar)

@@ -371,6 +371,13 @@ class Inkling2Family(Family):
     model_types = ("inkling2_loop", "inkling2_loop_text")
     gguf_architectures = {"inkling2_loop": "Inkling2LoopForConditionalGeneration"}
     gguf_tables_on_gpu = True
+    expert_disk = True
+    disk_nvfp4 = True
+    """The NVFP4 checkpoints keep offloaded experts in their stacked tensors, the MXFP8 layers too (read as FP16
+    values: Inkling2MoE._disk_safetensors)."""
+    disk_refused_types = ("F32", "F16", "BF16")
+    """Float experts load as FP16 stacks (Inkling2MoE._load_gguf). NVFP4 experts load as the NVFP4 stack, whose GEMM
+    tiles the disk tier makes from the blocks as it reads them."""
     own_drafter_whole = True
     """The DSpark drafter of mtp.safetensors runs whole on every GPU (seventy/model/inkling2_dspark.py)."""
     expert_offload = True

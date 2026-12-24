@@ -80,6 +80,7 @@ class Checkpoint:
                                     f"in {self.path}")
         self._handles: dict[Path, object] = {}
         self._aliases: dict[str, str] = {}
+        self._headers: dict[Path, tuple[int, dict]] = {}
 
     def add_alias(self, alias: str, name: str) -> None:
         """Make tensor `name` readable as `alias` too (for example a weight stored without the ".weight" suffix that
@@ -114,6 +115,19 @@ class Checkpoint:
 
     def shape(self, name: str) -> tuple[int, ...]:
         return tuple(self._handle(name).get_slice(name).get_shape())
+
+    def tensor_span(self, name: str) -> tuple[str, int, int]:
+        """(file path, byte offset in the file, bytes) of a tensor's data, from the safetensors header of its file:
+        where the expert disk tier reads an expert (seventy.model.expert_disk)."""
+        real = self._aliases.get(name, name)
+        file = self._files[name]
+        if file not in self._headers:
+            with open(file, "rb") as f:
+                size = int.from_bytes(f.read(8), "little")
+                self._headers[file] = (8 + size, json.loads(f.read(size)))
+        start, meta = self._headers[file]
+        a, z = meta[real]["data_offsets"]
+        return str(file), start + a, z - a
 
     def tensor(self, name: str) -> torch.Tensor:
         return self._handle(name).get_tensor(name)

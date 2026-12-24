@@ -11,7 +11,8 @@ tokens is text, as in the reference, which matches the tags by token id. The rul
 reasoning and tool-call parser (`--reasoning-parser mistral`, `--tool-call-parser mistral`: vllm/parser/mistral.py and
 the parser engine of Mistral's vLLM fork, Apache-2.0, Copyright the vLLM project):
 
-- The reply starts as content. [THINK] starts reasoning; [/THINK] ends it. A second [THINK] inside reasoning and a
+- The reply starts as content (as reasoning when the prompt continues an open thinking part, which the reference
+  does not do). [THINK] starts reasoning; [/THINK] ends it. A second [THINK] inside reasoning and a
   [/THINK] outside it are dropped. [TOOL_CALLS] also ends reasoning.
 - [TOOL_CALLS] starts a tool call. The text up to [ARGS] (or up to a "{") is the name; the text after it holds the
   arguments: the first complete JSON value of it, or the text itself when it is not JSON, or {} when it is empty.
@@ -269,17 +270,19 @@ class _Call:
 
 class MistralParser:
     """The reply parser of a Mistral model: feed(text, final) -> Delta (module docstring). reasoning: not used (a
-    Mistral reply opens its own reasoning with [THINK]); tools: the request's tools (None: tool calls stay text).
+    Mistral reply opens its own reasoning with [THINK]); tools: the request's tools (None: tool calls stay text);
+    inside: the reply starts inside the reasoning (the prompt continues an open thinking part), else as content.
 
     The same deltas serve streamed and whole replies: trailing white space of the reasoning and of the content is
     held back until more text shows whether it is inside the text (then it is sent) or at its end (then the
     reasoning drops it, and the content drops it when a tool call follows)."""
 
-    def __init__(self, reasoning: bool = True, tools: list[dict] | None = None, marks: bool = False):
+    def __init__(self, reasoning: bool = True, tools: list[dict] | None = None, marks: bool = False,
+                 inside: bool = False):
         self.tags = {TAG_MARKS[t]: t for t in TAGS} if marks else {t: t for t in TAGS}
         self.tools_enabled = bool(tools)
         self.properties = tool_properties(tools)
-        self.state = "content"
+        self.state = "reasoning" if inside else "content"
         self.buffer = ""
         self.held_reasoning = ""
         self.held_content = ""

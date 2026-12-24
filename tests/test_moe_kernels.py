@@ -433,8 +433,9 @@ def test_prefetch_keeps_the_bits_of_steps_without_it(wait, ahead, delay, monkeyp
     """Four MoE layers with offloaded experts, linked for the decode prefetch, give over 40 decode steps of 1 to 16
     rows the same bits as the same layers without prefetch (a cache of more slots): whether the plan waits for the
     copies (wait) or takes only complete ones, and whether the side stream starts late (its copies are never complete
-    in time: no expert is adopted) or the main stream is slow (every copy is complete in time). Each pass ends with
-    join_prefetch, as a forward pass does."""
+    in time: no expert is adopted; the side stream sleeps about 14 ms per step, longer than the host takes to issue
+    the four layers) or the main stream is slow (every copy is complete in time). Each pass ends with join_prefetch,
+    as a forward pass does."""
     from seventy.model import moe
 
     monkeypatch.setattr(moe, "PREFETCH_AHEAD", ahead)
@@ -453,7 +454,7 @@ def test_prefetch_keeps_the_bits_of_steps_without_it(wait, ahead, delay, monkeyp
         for i, (m, x) in enumerate(zip(layers, xs)):
             if delay == "side" and i == 0:
                 with torch.cuda.stream(side):
-                    torch.cuda._sleep(2_000_000)
+                    torch.cuda._sleep(20_000_000)
             got.append(m(x))
             if delay == "main":
                 torch.cuda._sleep(2_000_000)

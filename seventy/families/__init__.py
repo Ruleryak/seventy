@@ -236,7 +236,8 @@ class ChatSetup:
     tokenizer: the tokenizers.Tokenizer that decodes replies and encodes plain text. prompt(messages, tools,
     template_options, has_media): (token ids of the chat prompt, whether thinking is on); with has_media, the prompt
     keeps the image and video placeholders that seventy.multimodal.expand fills in. parser(reasoning, tools): a new
-    reply parser (seventy.api.parsing.OutputParser's feed(text, final) -> Delta). closing: (the tokens that a
+    reply parser (seventy.api.parsing.OutputParser's feed(text, final) -> Delta); reasoning: the reply starts inside
+    the reasoning (the thinking flag, or continues_reasoning). closing: (the tokens that a
     thinking budget forces, the token that ends the thinking) or ((), -1) without a thinking budget."""
 
     tokenizer: object
@@ -259,6 +260,11 @@ class ChatSetup:
     close_with: object = None
     """close_with(text): the closing tokens of a thinking budget with text before the end of the thinking, as
     closing (llama.cpp's reasoning_budget_message); None: the model's thinking budget closes with `closing` only."""
+    continues_reasoning: object = None
+    """continues_reasoning(ids): whether the reply to the prompt ids continues a reasoning block that the prompt
+    leaves open, for a model whose thinking flag (prompt) does not say it (Mistral: the flag says that the reply can
+    think, so that a thinking budget applies, and a continued open thinking part leaves the reasoning open); None:
+    the thinking flag says it. The reply parser and the reply grammar start inside the reasoning when it is true."""
 
 
 class Family:
@@ -275,8 +281,10 @@ class Family:
     (Inkling 2), not a block-quantized embedding table in host memory and the head in its blocks
     (memory.gguf_gpu_bytes)."""
     gguf_fp16_names: tuple[str, ...] = ()
-    """Name parts of GGUF tensors that the family's model keeps in FP16 on the GPUs whatever their type
-    (memory.gguf_gpu_bytes)."""
+    """Name parts of GGUF tensors that the family's model keeps in FP16 on the GPUs whatever their type, except the
+    types of gguf_fp16_keep (memory.gguf_gpu_bytes)."""
+    gguf_fp16_keep: tuple[str, ...] = ()
+    """GGUF types that the tensors of gguf_fp16_names keep on the GPUs (as Q8_0P rows: memory.gguf_gpu_bytes)."""
     gguf_float_layers_whole: bool = False
     """True when a MoE layer of a GGUF file with a routed-expert projection of a float type loads all its experts as
     FP16 values, the block types dequantized (moe.MoE._load_gguf_float; memory.gguf_gpu_bytes counts them so)."""
@@ -403,7 +411,17 @@ class Family:
     share of the experts as LRU slots that the GPU computes with the CPU's numerics; memory.CPU_POOL_TYPES)."""
     expert_disk: bool = False
     """True when a GGUF build of the family's models can keep a share of its offloaded experts in the model files
-    (--expert-disk: moe.MoE layers, the GGUF experts of the exact products)."""
+    (--expert-disk: the GGUF experts of the exact products, read as stored)."""
+    disk_nvfp4: bool = False
+    """True when the family's NVFP4 checkpoints (ModelOpt or compressed-tensors, E4M3 block scales as stored) can keep
+    offloaded experts in the safetensors files (--expert-disk: moe.MoE._disk_nvfp4, moe.Inkling2MoE._disk_safetensors
+    for stacked experts)."""
+    disk_mxfp4: bool = False
+    """True when the family's MXFP4 checkpoints (experts per tensor with UE8M0 scales, read in NVFP4 form) can keep
+    offloaded experts in the safetensors files (--expert-disk: latent_moe.LatentMoE._disk_mxfp4)."""
+    disk_refused_types: tuple[str, ...] = ("F32", "F16", "BF16")
+    """The GGUF types of routed experts that the family's loader converts (to 16-bit stacks or GEMM tiles): the expert
+    disk tier reads experts as stored, so --expert-disk refuses a build with them (memory.disk_problem)."""
     expert_prefetch: bool = False
     """True when the family's MoE layers (moe.MoE decode steps with the hooks of moe.link_prefetch) can copy predicted
     host experts ahead of their step (--expert-prefetch; memory.can_prefetch)."""
@@ -571,7 +589,8 @@ class Family:
         block = f"blk.{int(h.metadata[f'{arch}.block_count']) - 1}."
         own = ("nextn.embed_tokens.weight", "nextn.shared_head_head.weight")
         return gguf_gpu_bytes([(name, dims, kind) for name, dims, kind, _ in h.tensors
-                               if name.startswith(block) and not name.endswith(own)], False, self.gguf_fp16_names)[0]
+                               if name.startswith(block) and not name.endswith(own)], False, self.gguf_fp16_names,
+                              fp16_keep=self.gguf_fp16_keep)[0]
 
     def gguf_mtp_layer_bytes(self, path) -> int:
         """GPU bytes on all GPUs together of an MTP layer inside the model files of a GGUF folder, which

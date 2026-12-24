@@ -391,3 +391,56 @@ def test_a_json_reply_that_the_request_cut_is_returned_as_it_is(app_and_engine, 
     engine.reply, engine.finish = _reply(enc, '{"city": "Paris"'), "stop"
     status, got, _ = _chat(client, body, stream)
     assert status == 500 and "not valid JSON" in got
+
+
+def test_prompt_fields_of_vllm_clients(app_and_engine):
+    """add_generation_prompt does not change the prompt (the encoding ends after the last message and the model opens
+    its reply, as mistral_common's): false passes, alone or with continue_final_message (vLLM clients send both);
+    true with continue_final_message is refused. The continued message is the prefix of its turn (no </s>)."""
+    client, engine, enc = app_and_engine
+    engine.reply = _reply(enc, " 4.")
+    user = [{"role": "user", "content": "What is 2+2?"}]
+    _chat(client, {"messages": user})
+    plain = engine.prompts[-1]
+    assert _chat(client, {"messages": user, "add_generation_prompt": False})[0] == 200
+    assert engine.prompts[-1] == plain == enc.encode(user)
+    msgs = user + [{"role": "assistant", "content": "It is"}]
+    for extra in ({}, {"add_generation_prompt": False}):
+        status, msg, _ = _chat(client, {"messages": msgs, "continue_final_message": True, **extra})
+        assert status == 200 and msg["content"] == " 4."
+        assert engine.prompts[-1] == enc.encode(msgs, continue_final_message=True) == plain + enc.tok.ids("It is")
+    status, why, _ = _chat(client, {"messages": msgs, "continue_final_message": True, "add_generation_prompt": True})
+    assert status == 400 and "continue_final_message" in why
+    r = client.post("/tokenize", json={"messages": msgs, "continue_final_message": True,
+                                       "add_generation_prompt": False})
+    assert r.status_code == 200 and r.json()["tokens"] == engine.prompts[-1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_continued_open_thinking_part_is_continued_as_reasoning(app_and_engine, stream):
+    """A final assistant message that ends with an open thinking part (mistral_common's ThinkChunk with closed false)
+    leaves the prompt inside the reasoning: the reply is reasoning until [/THINK], then content. A closed part and
+    reasoning_content close the reasoning: the reply is content."""
+    client, engine, enc = app_and_engine
+    user = [{"role": "user", "content": "What is 2+2?"}]
+    cont = {"model": "nano", "continue_final_message": True, "add_generation_prompt": False}
+    engine.reply = _reply(enc, " so it is 4.", enc.think_end, "4")
+    part = {"type": "thinking", "thinking": "Two plus two", "closed": False}
+    body = {**cont, "messages": user + [{"role": "assistant", "content": [part]}], "stream": stream}
+    r = client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 200, r.text
+    assert engine.prompts[-1] == enc.encode(user) + [enc.think, *enc.tok.ids("Two plus two")]
+    if stream:
+        deltas = [json.loads(line[6:])["choices"] for line in r.text.splitlines() if line.startswith("data: {")]
+        deltas = [c[0]["delta"] for c in deltas if c]
+        got = {k: "".join(d.get(k) or "" for d in deltas) for k in ("reasoning_content", "content")}
+    else:
+        got = r.json()["choices"][0]["message"]
+    assert got["reasoning_content"] == " so it is 4." and got["content"] == "4"
+    engine.reply = _reply(enc, " 4.")
+    for last in ({"role": "assistant", "content": [{**part, "closed": True}, {"type": "text", "text": "It is"}]},
+                 {"role": "assistant", "content": "It is", "reasoning_content": "Two plus two"}):
+        status, msg, _ = _chat(client, {**cont, "messages": user + [last]}, stream)
+        assert status == 200 and msg["content"] == " 4." and not msg.get("reasoning_content")
+        assert engine.prompts[-1] == enc.encode(user) + [enc.think, *enc.tok.ids("Two plus two"), enc.think_end,
+                                                         *enc.tok.ids("It is")]

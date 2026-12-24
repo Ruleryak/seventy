@@ -516,7 +516,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     pool = memory.expert_pool(cfg)
     cpu_layers = memory.cpu_expert_layers(s.model, cfg) if s.expert_compute == "cpu" and offload else None
     on_cpu = cpu_layers.cpu if cpu_layers else frozenset()
-    on_pool = cpu_layers.pool if cpu_layers else frozenset()
+    on_pool = cpu_layers.pool if cpu_layers and not disk else frozenset()
     known = {g.id: g for g in inv.gpus}
     nvml_bytes = gpu_memory(inv, s.gpus)
     held = gpu_held(inv, s.gpus)

@@ -17,6 +17,8 @@ The start commands are in the [README](../README.md#without-the-panel). The engi
   (NVFP4) or ~12 GB (GGUF) of free host memory for the n-gram table.
 - `Qwen/Qwen4-35B-A3B` (BF16) needs 3 or 4 GPUs; `Qwen/Qwen4-35B-A3B-FP8` 2 to 4, or 1 with `--expert-offload 0.6`.
   FP8 experts stay FP8 on the GPUs.
+- Context of 1,048,576 tokens without YaRN. On 3 GPUs (NVFP4 + DFlash2, defaults) a 1,044,837-token prompt took
+  274 s, and the model found facts at 10, 50 and 90 % of it.
 - `--dense-q8` on one GPU: NVFP4 without a drafter holds ~600K KV tokens instead of ~455K.
 - `RadixArk/Qwen4-35B-A3B-Dflash2` is faster for code and math; the MTP layer is faster for chat, tool calls and other
   languages. The panel selects DFlash2 only for `RadixArk/Qwen4-35B-A3B-NVFP4`.
@@ -202,10 +204,10 @@ cache, or runs a model on fewer GPUs.
 
 ### Experts on disk
 
-`--expert-disk S` keeps the share S of the experts in host memory in the GGUF files, for a model larger than the GPUs
-and the host memory together. Panel: **Experts on disk** (**Advanced**, **GPUs and memory**).
+`--expert-disk S` keeps the share S of the experts in host memory in the model files, for a model larger than the
+GPUs and the host memory together. Panel: **Experts on disk** (**Advanced**, **GPUs and memory**).
 
-1. Keep the GGUF files on a local SSD.
+1. Keep the model files on a local SSD.
 2. Start the engine. Do one of these:
 
    ```bash
@@ -218,7 +220,13 @@ and the host memory together. Panel: **Experts on disk** (**Advanced**, **GPUs a
 
 Limits:
 
-- GGUF builds of the Qwen and MiniCPM5 MoE models only; not with `--expert-compute cpu`.
+- GGUF builds of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 with experts in block types (also the i-quants, Nano's
+  F16, ggml MXFP4 and NVFP4 blocks); NVFP4 checkpoints of the Qwen models and Inkling 2; Mistral's MXFP4 checkpoint
+  of Nano. Also with `--expert-compute cpu`.
+- Refused: GGUF float experts that load converted (F32, BF16; Qwen, MiniCPM5 and Inkling 2 also F16), NVFP4
+  checkpoints with CSF-coded scales.
+- One V100, `--expert-offload 0.5`, tokens/s in host memory / `--expert-disk 0.5` / `1`: Inkling 2 Mini NVFP4
+  22.2 / 2.6 / 1.4; Mistral 5 Nano UD-IQ2_XXS 36.8 / 3.4 / 1.15 (an SSD mirror that reads 0.6 to 0.75 GB/s).
 - The replies are the same; decoding is as fast as the disk reads (`seventy:expert_disk_read_bytes_total`).
 - A read that fails stops the engine with the reason.
 

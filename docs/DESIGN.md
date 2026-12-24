@@ -222,7 +222,8 @@ shape, and rows that other steps computed (the prefix cache).
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
     (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`).
   - GEMMs take launch shapes that do not depend on the rows; cuBLAS products get 64 rows (`kernels.pad_rows`),
-    and Qwen4's hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`).
+    and Qwen4's hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`); on Q8_0
+    weights, steps of up to 64 rows take the tensor-core kernels.
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).
@@ -322,6 +323,8 @@ The planner and the engine use one memory model. Per GPU:
   reduce-scatters with NCCL (`parallel.reduce_scatter_sum`); its streams differ from the replicated path's by sum
   order. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
 - GGUF `qwen4exp`: the loader undoes llama.cpp's converter; the n-gram table stays in its blocks in host memory.
+  Q8_0 hyper-connection weights stay Q8_0 on the GPU (half the bytes of FP16 copies; `SEVENTY_HC_Q8=0` keeps FP16
+  copies): fused kernels up to 8 rows, tensor-core kernels up to 32 rows, GEMM-shaped kernels or cuBLAS above.
 
 ## Mistral 5 Nano
 

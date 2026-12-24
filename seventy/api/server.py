@@ -882,9 +882,11 @@ def create_app(config: ServerConfig) -> FastAPI:
             open_thinking = thinking
             if thinking and fields.thinking_budget(body)[1]:
                 prompt, open_thinking = prompt + list(closing(body)[0]), False
+            inside = open_thinking if chat_setup.continues_reasoning is None else \
+                chat_setup.continues_reasoning(prompt)
             await warm(body)
             params = sampling(body, len(prompt), open_thinking)
-            params.constraint = await asyncio.to_thread(rules.constraint, reply_format, tools, open_thinking,
+            params.constraint = await asyncio.to_thread(rules.constraint, reply_format, tools, inside,
                                                         not (params.min_tokens or params.ignore_eos), tokenizer)
             params.check()
         except (ValueError, TemplateError) as e:
@@ -922,7 +924,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             stops = StopFilter(stop_list, keep_stop)
             reply_tokenizer = tokenizer if raw_reply else chat_setup.reply_tokenizer or tokenizer
             dec = IncrementalDecoder(reply_tokenizer, skip_special_tokens=skip_special)
-            parser = chat_setup.parser(open_thinking, tools)
+            parser = chat_setup.parser(inside, tools)
             indent, clock = IndentLimit(limits.indent), limits.clock()
             out_tokens, held, made = 0, "", []
             async for out in client.generate(prompt, choice_params(params, i), sub, images=images, arrival=arrival):

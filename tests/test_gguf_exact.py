@@ -174,12 +174,16 @@ def test_linear_rows_past_one_launch_match_single_rows():
             close(y.float(), x.double().cpu() @ dense[0].T, rtol=2e-3)
 
 
-@pytest.mark.parametrize("n,k", [(96, 320), (64, 64), (2048, 512), (256, 8192), (5120, 512), (6144, 1024)])
+@pytest.mark.parametrize("n,k", [(96, 320), (64, 64), (2048, 512), (256, 8192), (5120, 512), (6144, 1024),
+                                 (12288, 512)])
 def test_q8_0_tiles_match_fp64_in_any_rows(n, k):
     """Dense Q8_0 in tiles (Q8_0T): the FP64 product of the dequantized weight for 64 rows, and each row bit for bit
     the same alone and in 2 to 63 rows (the staged kernel up to 6 rows; from 9 rows the kernel of one warp per 8
-    rows on weights of 160 tiles or more, else the 32-row kernel, two launches above 32 rows; k 8192 does not fit
-    the staged kernel); an FP16 output is the FP32 output rounded."""
+    rows on weights of 160 tiles or more and above 32 rows on any weight, else the 32-row kernel; its half-step
+    variant where that takes fewer waves, e.g. 384 tiles at 25 to 32 rows, and two groups of 8 rows per warp at 41 to
+    48 rows on 384 tiles; on fewer than 160 tiles of at least 32 steps (256 x 8192) the 32-row kernel in half steps
+    at 9 to 16, 17 to 24 (64 steps or more) and 33 to 40 rows; k 8192 does not fit the staged kernel); an FP16 output
+    is the FP32 output rounded."""
     from seventy.ops import kernels
 
     w, _, dense = weights("Q8_0", False, 1, n, k, n + k)
@@ -189,7 +193,7 @@ def test_q8_0_tiles_match_fp64_in_any_rows(n, k):
     full = torch.zeros(64, n, dtype=torch.float32, device="cuda")
     kernels.gguf_gemv(x, t, "Q8_0T", k, full)
     close(full, x.double().cpu() @ dense[0].T)
-    for rows in (1, 2, 5, 6, 7, 8, 9, 16, 17, 31, 32, 33, 40, 63):
+    for rows in (1, 2, 5, 6, 7, 8, 9, 16, 17, 31, 32, 33, 40, 41, 48, 63):
         part = torch.zeros(rows, n, dtype=torch.float32, device="cuda")
         kernels.gguf_gemv(x[:rows], t, "Q8_0T", k, part)
         assert torch.equal(part, full[:rows]), rows
@@ -438,6 +442,49 @@ def test_iq_swiglu_keeps_the_bits_of_the_general_kernel(k):
             hp = torch.full_like(h, float("nan"))
             kernels.gguf_gemv_swiglu(x, gw, uw, wk, k, hp, plan, row_div=top, gate_ptrs=gp, up_ptrs=up)
             assert torch.equal(hp, want), (kind, wk)
+
+
+@pytest.mark.parametrize("k", [2048, 2560])
+def test_swiglu_variants_keep_the_bits_of_the_general_kernel(k):
+    """Every variant of gguf_gemv_swiglu on the 8-row tiles of the grid i-quant types (kernels.GGUF_SWIGLU_TABLE: 0
+    the default rule, 1 the general kernel, 2 all steps staged, 3 steps staged in chunks; 2 at k 2560 does not fit
+    and takes the general kernel), directly and from pointer tables: each pair bit for bit what the general kernel
+    gives the gate and up rows of its expert for that activation row alone, for slots of 1 to 8 pairs."""
+    from seventy.ops import kernels
+
+    for kind in [kind for kind in IQ if kind != "IQ4_XS"]:
+        experts, n, top, tokens = 5, 64, 3, 13
+        w, _, _ = weights(kind, False, experts, n, k, k + 7 * len(kind))
+        u, _, _ = weights(kind, False, experts, n, k, k + 9 * len(kind))
+        tk = kernels.GGUF_IQ_TILED[kind]
+        tw, tu = kernels.gguf_tile_k(w, kind), kernels.gguf_tile_k(u, kind)
+        g = torch.Generator().manual_seed(k + 2)
+        x = (torch.randn(tokens, k, generator=g) * 0.1).half().cuda()
+        ids = torch.stack([torch.randperm(experts, generator=g)[:top] for _ in range(tokens)]).int()
+        ids[:4] = torch.tensor([0, 1, 2], dtype=torch.int32)
+        plan = kernels.moe_plan(ids.reshape(-1).cuda(), 0, experts, 8)
+        want = _swiglu_alone(kernels, x, w, u, kind, k, ids, top)
+        gp = torch.tensor([tw[e].data_ptr() for e in range(experts)], dtype=torch.int64, device="cuda")
+        up = torch.tensor([tu[e].data_ptr() for e in range(experts)], dtype=torch.int64, device="cuda")
+        for variant in range(4):
+            h = torch.full((tokens * top, n), float("nan"), dtype=torch.float16, device="cuda")
+            kernels.gguf_gemv_swiglu(x, tw, tu, tk, k, h, plan, row_div=top, variant=variant)
+            assert torch.equal(h, want), (kind, variant)
+            hp = torch.full_like(h, float("nan"))
+            kernels.gguf_gemv_swiglu(x, tw, tu, tk, k, hp, plan, row_div=top, gate_ptrs=gp, up_ptrs=up,
+                                     variant=variant)
+            assert torch.equal(hp, want), (kind, variant)
+
+
+def test_swiglu_variant_follows_the_table(monkeypatch):
+    """gguf_swiglu_variant: the entry of the least step of GGUF_PAIR_STEPS that holds the local pairs, 0 past 512
+    pairs and for a shape outside the table."""
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "GGUF_SWIGLU_TABLE", {("IQ1_MT", 512, 2048): (0, 1, 2, 3, 2, 1, 3, 2, 1)})
+    got = [kernels.gguf_swiglu_variant("IQ1_MT", 512, 2048, p) for p in (1, 2, 3, 4, 5, 8, 9, 33, 512, 513)]
+    assert got == [0, 0, 1, 1, 2, 2, 3, 1, 1, 0]
+    assert kernels.gguf_swiglu_variant("IQ1_MT", 512, 2560, 4) == 0
 
 
 @pytest.mark.parametrize("k", [512, 2048])

@@ -74,7 +74,7 @@ Object.assign(TIPS, {
     "The cost, measured per engine step on one V100: Qwen3.8-27B +0.2 % at 2K with one stream, +4 % (plain) and +12 % (verify) with 4 streams at 32K; MiniCPM5 up to +32 % at 128K. A prompt step holds one request, and the next turn of a conversation computes up to one prompt step (8,192 tokens) of the previous prompt again, and the previous reply.",
     "The engine refuses models that the mode does not cover and drafters that verify more tokens per stream than the model's repeatable attention covers. The plan says which. With more than 64 streams, each decode step runs 64 of them in turn, without drafts, also when this is off: MiniCPM5-15B Q4_K_M on one V100, 100 streams, 2,212 tokens per second (off: 2,283; 64 streams: 2,230 and 2,316), with DSpark 2,177 (off: 2,232)."],
   int8: ["GGUF products with 8-bit activations",
-    "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, the activations are rounded to 8 bits first, as llama.cpp does: faster on some shapes, with slightly different answers.",
+    "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, decode steps round the activations of the routed experts to 8 bits first, as llama.cpp does, for the quant types, expert shapes and token counts where that measured faster; the other products stay exact. The answers change slightly.",
     "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
   yarn: ["Longer context with YaRN",
     "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens); for a configuration that has YaRN, it replaces the configuration's factor over its original length. At the left end of the slider it is off.",
@@ -129,10 +129,10 @@ Object.assign(TIPS, {
     "My profile file: the path of a profile file with your own counts (select Check). The engine adds the counts of each run to the file when it stops, so the profile learns from your own prompts."],
   prefetch: ["Expert prefetch",
     "With experts in host memory, a decoding step copies each host expert that it needs over PCIe before it computes it. With prefetch, each MoE layer predicts the experts of the layer two layers later (that layer's router on its own input) and copies the most likely host experts into spare GPU slots on a side stream, while the layers in between compute. A step uses a copy only when it is complete and needed; it never waits for one. The replies are the same as without prefetch, bit for bit.",
-    "The spare slots come from the expert cache (no extra GPU memory), so fewer experts stay cached between steps. Steps of up to 16 rows only."],
+    "The spare slots come from the expert cache (no extra GPU memory), so fewer experts stay cached between steps. Steps of up to 16 rows only. Measured on Qwen4-35B-A3B NVFP4 on one V100 with MTP: with half of the experts in host memory, decoding is 0.3 to 3.4 % faster from 2K to 240K tokens of context; with 75 % in host memory, 5 % slower at 2K and 1 % slower at 240K."],
   rebalance: ["Expert rebalancing",
     "On several GPUs, each GPU holds its own share of the experts, and in a prompt step every GPU waits for the GPU whose experts the prompt uses most. With rebalancing, each GPU also keeps copies of the gate and up weights of the most used experts of every other GPU (by the expert profile) and computes part of the busiest GPU's work for it. The replies are the same as without, bit for bit.",
-    "The copies take GPU memory, which the KV cache loses. Prompt steps of 2,048 tokens or more, NVFP4 experts only."],
+    "The copies take GPU memory, which the KV cache loses. Prompt steps of 2,048 tokens or more, NVFP4 experts only. Measured on Qwen4-35B-A3B NVFP4 on four V100s with 3 copies per GPU: prompt steps 3 to 6 % slower from 8K to 240K tokens and 19 % slower at 2K (the exchange between the GPUs costs more than the wait that it saves)."],
   images: ["Images per request",
     "The most images that one request can contain. Each image adds hundreds to thousands of prompt tokens.",
     "0 refuses requests with images."],
@@ -222,17 +222,17 @@ function cpuExpertsBlock(s, d) {
 
 /* Why Experts on disk does not apply to settings s of the model with details d (--expert-disk), or null. */
 function diskBlock(s, d) {
-  if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen and MiniCPM5 have this option.";
-  if (!d.expert_disk) return "Only the GGUF builds of this model have this option.";
+  if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 have this option.";
+  if (d.expert_disk_types && d.expert_disk_types.length) return `The ${listJoin(d.expert_disk_types)} experts of this build load converted, and this option reads the experts from the model files as stored.`;
+  if (!d.expert_disk) return d.expert_disk_nvfp4 ? `Only GGUF builds and ${d.expert_disk_nvfp4} checkpoints of this model have this option.` : "Only the GGUF builds of this model have this option.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
-  if (s.expert_compute === "cpu") return "Off while the CPU computes the host experts (above).";
   return null;
 }
 TIP_MAKERS.disk = () => {
   const p = START.plan || {}, s = S();
   const now = s.expert_disk > 0 && p.disk_experts ? ` With these settings: ${fmt.gib(p.host_experts)} of experts in RAM (${fmt.gib(p.host_staging)} of it the buffer of one layer), ${fmt.gib(p.disk_experts)} read from the model files.` : "";
   return ["Experts on disk",
-    "For models larger than the computer's RAM. Of the experts in host memory (above), this share stays in the model files: the RAM keeps the rest, the most used first, and a buffer of one layer. When a token needs an expert that is not in RAM, seventy reads it from the disk, without the page cache and without writing to the disk. The replies are the same as with all of these experts in RAM." + now,
+    "For models larger than the computer's RAM. Of the experts in host memory (above), this share stays in the model files: the RAM keeps the rest, the most used first, and a buffer of one layer. When a token needs an expert that is not in RAM, seventy reads it from the disk, without the page cache and without writing to the disk. The replies are the same as with all of these experts in RAM. When the CPU computes the experts in host memory (above), it reads them from the buffer of the layer; Mistral 5 Nano then keeps its whole GPU share of the experts on the GPU, without the GPU expert pool." + now,
     "Decoding is as fast as the disk reads the experts: an NVMe SSD reads several GB/s, a SATA SSD about 0.5 GB/s (two SATA SSDs in RAID 1 read 0.70 to 0.78 GB/s with several reads in flight, measured). Prompt steps read every expert of a layer that is not in RAM. Use the smallest share that fits the RAM; keep the model on a local SSD, not on a network share."];
 };
 
@@ -637,7 +637,7 @@ const FIELDS = [
     const ok = v > 0 ? "This share of the experts in host memory stays in the model files and is read from the disk as used."
       : "All experts in host memory stay in RAM.";
     const alts = ["This share of the experts in host memory stays in the model files and is read from the disk as used.", "All experts in host memory stay in RAM.",
-      ...[{ ...s, expert_offload: 0 }, { ...s, expert_offload: 0.5, expert_compute: "cpu" }].map((x) => diskBlock(x, d))];
+      diskBlock({ ...s, expert_offload: 0 }, d)];
     return [pillsEl(opts, v, (x) => set("expert_disk", x), "Experts on disk", { "data-key": "expert_disk" }), why || ok, { na: !!why, alts }];
   } },
   { id: "expert_prefetch", g: "gpus", label: "Expert prefetch", tip: "prefetch", render(s, d, set) {

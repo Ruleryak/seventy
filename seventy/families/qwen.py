@@ -11,6 +11,13 @@ from pathlib import Path
 
 from . import ACTIVATION, CacheLayout, ChatSetup, Family, KVSpec, LayerCache, StateSpec
 
+HC_Q8 = os.environ.get("SEVENTY_HC_Q8", "1") == "1"
+"""Qwen4-Exp hyper-connection weights that a GGUF file stores in Q8_0 stay in Q8_0 on the GPU
+(model.qwen4_exp.HyperConnection): half the bytes of an FP16 copy, and the products use the exact values of the
+file. SEVENTY_HC_Q8=0: FP16 copies. Qwen4-35B-A3B UD-Q4_K_XL with the MTP drafter on one V100, Q8_0 against FP16
+copies: 6.6 % more KV tokens, the same step time at 1 and 2 streams and 3.8 to 6.7 % less at 4 to 16 streams, the
+same prompt time."""
+
 IDX_RING = 32
 """The raw indexer keys of the last IDX_RING tokens that each attention layer of a Qwen4-Exp model keeps per state
 slot (csrc/qsa.cu, qsa_pool)."""
@@ -55,6 +62,7 @@ class QwenFamily(Family):
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
                           "qwen4exp": "Qwen4ExpForConditionalGeneration"}
     expert_disk = True
+    disk_nvfp4 = True
     expert_pool = 16
     """16 expert cache slots per layer and GPU (8 by default) for the mixture-of-experts models, with the same tokens
     in both. Qwen4-35B-A3B (top 8 of 256 experts) on one GPU with --expert-offload 0.5, decode at 1 / 4 / 8 streams,
@@ -65,8 +73,10 @@ class QwenFamily(Family):
     expert_prefetch = True
     expert_rebalance = True
     gguf_fp16_names = ("hc_",)
-    """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16
-    (unsloth's Qwen4-35B-A3B UD-Q4_K_XL stores 356 M of their values in Q8_0 and Q5_K: 0.32 GB more on the GPU)."""
+    """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16,
+    except Q8_0 ones (gguf_fp16_keep)."""
+    gguf_fp16_keep = ("Q8_0",) if HC_Q8 else ()
+    """model.qwen4_exp.HyperConnection keeps Q8_0 hyper-connection weights in Q8_0 (HC_Q8)."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
         """None: the Qwen3.5 family and Qwen4-Exp with an INT8 KV cache (kernels.canon_attention) or an FP16 KV cache
@@ -265,16 +275,16 @@ class QwenFamily(Family):
             if encoder is not None:
                 options = {k: kwargs[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
                            if k in kwargs}
-                thinking = qwen4_chat.effort(options.get("enable_thinking"), options.get("reasoning_effort")) != "off"
-                return encoder.ids(encoder.encode(messages, tools, add_generation_prompt=gen, **options)), \
-                    thinking and gen
+                segments = encoder.encode(messages, tools, add_generation_prompt=gen, continue_final_message=cont,
+                                          **options)
+                return encoder.ids(segments), encoder.thinking_open(segments)
             text = template.render(multimodal.template_messages(messages) if has_media else messages, tools=tools,
                                    add_generation_prompt=gen, continue_final_message=cont, **kwargs)
             return prompt_tokens.encode(text), gen and kwargs.get("enable_thinking", True) is not False
 
         return ChatSetup(tokenizer=tokenizer, prompt=prompt,
                          prompt_options=template.prompt_options() if template is not None
-                         else frozenset({"add_generation_prompt"}),
+                         else frozenset({"add_generation_prompt", "continue_final_message"}),
                          parser=lambda reasoning, tools: OutputParser(reasoning=reasoning, tools=tools),
                          closing=closing_tokens(encoder, tokenizer), reply_format="qwen",
                          close_with=lambda text: closing_tokens(encoder, tokenizer, text))
@@ -323,7 +333,7 @@ class QwenFamily(Family):
         from ..memory import gguf_gpu_bytes
 
         inside = self._nextn_inside(path)
-        return gguf_gpu_bytes(inside, False, self.gguf_fp16_names)[0] if inside else 0
+        return gguf_gpu_bytes(inside, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0] if inside else 0
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
         """The buffers of the tiled GGUF expert kernel of a mixture-of-experts model with GGUF experts

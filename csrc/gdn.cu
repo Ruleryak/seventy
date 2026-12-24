@@ -534,8 +534,11 @@ __global__ void __launch_bounds__(256) gdn_qk_history_kernel(half *conv_state, c
 }
 
 /* Column parts per head (1: gdn_recurrent_kernel, 2 or 4: gdn_cols_kernel) for a launch of `blocks` (sequence,
-   head) pairs. */
-int gdn_split(int blocks) { return blocks > 0 ? 1 : 1; }
+   head) pairs: 1. Measured on V100 with the 35B-A3B and 27B (1 and 4 GPUs) head counts at 1 to 8 sequences and 1 to 8
+   rows: the recurrent launch is not faster with 2 or 4 parts at any shape (up to 40 % slower at 8 rows); the commit
+   of one layer is faster with 2 parts only below about 100 blocks (up to 15 % at 12 blocks) and slower above (up to
+   12 % at 8 rows). A commit of all layers in one launch has hundreds of blocks. */
+int gdn_split(int) { return 1; }
 
 template <int kTaps>
 void launch_recurrent(dim3 grid, half *out, half *conv_state, float *state, const half *y, int ld, const float *conv_w,

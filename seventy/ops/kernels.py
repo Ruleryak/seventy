@@ -2392,13 +2392,15 @@ def gguf_moe_gemm(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out:
 
 def gguf_gemv_swiglu(x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, kind: str, k: int, out: torch.Tensor,
                      plan: tuple, row_div: int = 1, compact: int = 0, gate_ptrs: torch.Tensor | None = None,
-                     up_ptrs: torch.Tensor | None = None) -> torch.Tensor:
+                     up_ptrs: torch.Tensor | None = None, variant: int = 0) -> torch.Tensor:
     """silu(x gate^T) * (x up^T) of a plan's experts in one launch of the exact kernel (seventy_gguf_gemv_swiglu):
     gate and up uint8 [experts, n, bytes per row] of one GGUF type, out FP16 [pairs, n] (as gguf_gemv into the two
-    halves of one row, then silu_mul, bit for bit)."""
+    halves of one row, then silu_mul, bit for bit). variant: the kernel of the i-quant tiles (gguf_swiglu_variant;
+    every variant gives the same bits)."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     n = gate.shape[-2]
+    compact |= variant << 16
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
     check("gguf_gemv_swiglu", lib().seventy_gguf_gemv_swiglu(
         out.data_ptr(), out.stride(0), x.data_ptr(), row_div, k, n, 0, GGUF_TYPE_IDS[kind],
@@ -2432,14 +2434,195 @@ kernel variants for 17 to 32 rows of these types spill registers (Q2_K at 32 row
 two). Each row keeps its bits. SEVENTY_GGUF_SPLIT_ROWS=0: one launch."""
 
 
+GGUF_PAIR_STEPS = (2, 4, 8, 16, 32, 64, 128, 256, 512)
+"""Local pairs of a decode step (local_pairs: tokens x experts per token x the rank's share of the experts) of the
+entries of GGUF_INT8_TABLE, GGUF_INT8_SWIGLU_TABLE and GGUF_SWIGLU_TABLE: a step takes the entry of the least of these
+that holds its local pairs (0, the exact or default kernel, past the last). The speed of the planned kernels follows
+the pairs of a launch, not the tokens: the same best config and gain at 8 local pairs from 1 token over all 256 experts
+of a rank and from 2 tokens over 128 of 256 (one V100, Qwen4 35B-A3B down, Q4_K, Q5_K and Q6_K)."""
+
+
+def local_pairs(tokens: int, top_k: int, local: int, experts: int) -> int:
+    """The expected token-expert pairs of a decode step of tokens tokens on this rank's local of experts experts (top_k
+    experts per token), at least 1; 0 without tokens."""
+    return max(1, math.ceil(tokens * top_k * local / experts)) if tokens > 0 else 0
+
+
+def _pair_entry(table: dict, kind: str, n: int, k: int, pairs: int) -> int:
+    """The entry of table for layout kind (n rows of k values) and a step of pairs local pairs (GGUF_PAIR_STEPS); 0 for
+    a shape outside the table, no pairs or more than the last step."""
+    entries = table.get((kind, n, k))
+    if entries is None or not 0 < pairs <= GGUF_PAIR_STEPS[-1]:
+        return 0
+    return entries[next(i for i, p in enumerate(GGUF_PAIR_STEPS) if p >= pairs)]
+
+
+GGUF_INT8_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 768, 4096): (0, 0, 0, 3, 3, 3, 7, 11, 11),
+    ('IQ1_MT', 2048, 512): (25, 21, 21, 17, 17, 17, 17, 17, 1),
+    ('IQ1_MT', 2304, 2304): (29, 25, 21, 17, 21, 17, 17, 17, 1),
+    ('IQ1_MT', 4096, 768): (0, 25, 21, 17, 17, 17, 17, 17, 17),
+    ('IQ1_ST', 768, 4096): (0, 0, 0, 0, 0, 3, 7, 11, 11),
+    ('IQ1_ST', 2048, 512): (9, 21, 21, 17, 17, 17, 17, 17, 17),
+    ('IQ1_ST', 2304, 2304): (29, 25, 5, 17, 17, 17, 17, 17, 1),
+    ('IQ1_ST', 4096, 768): (0, 25, 17, 17, 17, 17, 17, 17, 17),
+    ('IQ2_ST', 768, 4096): (0, 0, 0, 3, 3, 3, 7, 11, 11),
+    ('IQ2_ST', 2048, 512): (9, 9, 5, 1, 1, 1, 1, 1, 1),
+    ('IQ2_ST', 2304, 2304): (13, 9, 5, 1, 1, 1, 1, 1, 1),
+    ('IQ2_ST', 4096, 768): (0, 9, 7, 1, 1, 1, 1, 1, 1),
+    ('IQ2_XST', 768, 4096): (0, 0, 0, 3, 5, 3, 5, 17, 5),
+    ('IQ2_XST', 2048, 512): (9, 9, 5, 17, 17, 17, 17, 17, 17),
+    ('IQ2_XST', 2304, 2304): (29, 9, 5, 17, 17, 17, 17, 17, 17),
+    ('IQ2_XST', 4096, 768): (0, 0, 17, 17, 17, 17, 17, 17, 17),
+    ('IQ2_XXST', 768, 4096): (0, 0, 9, 9, 5, 9, 5, 5, 5),
+    ('IQ2_XXST', 2048, 512): (9, 5, 5, 1, 1, 1, 1, 1, 1),
+    ('IQ2_XXST', 2304, 2304): (9, 9, 5, 5, 5, 5, 5, 1, 1),
+    ('IQ2_XXST', 4096, 768): (0, 5, 1, 1, 1, 1, 17, 17, 17),
+    ('IQ3_ST', 768, 4096): (0, 0, 0, 0, 0, 0, 7, 11, 11),
+    ('IQ3_ST', 2048, 512): (25, 0, 7, 1, 0, 1, 1, 1, 0),
+    ('IQ3_ST', 2304, 2304): (0, 0, 0, 1, 11, 11, 11, 11, 1),
+    ('IQ3_ST', 4096, 768): (0, 0, 0, 0, 0, 0, 0, 11, 1),
+    ('IQ3_XXST', 768, 4096): (0, 0, 0, 0, 0, 0, 7, 11, 11),
+    ('IQ3_XXST', 2048, 512): (0, 0, 5, 17, 17, 17, 17, 17, 17),
+    ('IQ3_XXST', 2304, 2304): (0, 0, 0, 17, 17, 17, 1, 1, 1),
+    ('IQ3_XXST', 4096, 768): (0, 0, 0, 0, 17, 17, 17, 17, 17),
+    ('IQ4_XST', 768, 4096): (0, 0, 0, 0, 0, 0, 7, 11, 11),
+    ('IQ4_XST', 2048, 512): (0, 0, 7, 0, 0, 0, 0, 0, 11),
+    ('IQ4_XST', 2304, 2304): (0, 0, 0, 11, 11, 11, 11, 11, 11),
+    ('Q4_KT', 768, 4096): (0, 13, 0, 9, 5, 1, 1, 1, 1),
+    ('Q4_KT', 2048, 512): (9, 5, 1, 1, 0, 0, 0, 0, 0),
+    ('Q4_KT', 2304, 2304): (13, 9, 1, 1, 1, 1, 1, 1, 1),
+    ('Q4_KT', 4096, 768): (0, 5, 0, 0, 0, 0, 0, 0, 0),
+    ('Q5_0', 2304, 1152): (3, 3, 7, 11, 11, 11, 11, 11, 11),
+    ('Q5_0', 2560, 640): (0, 0, 0, 0, 0, 0, 0, 11, 11),
+    ('Q5_KT', 768, 4096): (0, 0, 0, 9, 5, 0, 0, 0, 0),
+    ('Q5_KT', 2048, 512): (9, 9, 0, 0, 0, 0, 0, 0, 0),
+    ('Q5_KT', 2304, 2304): (9, 0, 5, 1, 0, 0, 0, 0, 0),
+    ('Q5_KT', 4096, 768): (0, 5, 0, 0, 0, 0, 0, 0, 0),
+    ('Q6_KT', 768, 4096): (0, 0, 0, 9, 0, 0, 0, 0, 0),
+    ('Q6_KT', 2048, 512): (9, 9, 5, 0, 0, 0, 0, 0, 0),
+    ('Q6_KT', 2304, 2304): (13, 9, 9, 5, 0, 0, 0, 5, 5),
+    ('Q6_KT', 4096, 768): (0, 5, 0, 0, 0, 0, 0, 0, 0),
+    ('Q8_0P', 2048, 512): (0, 0, 7, 11, 0, 0, 0, 0, 0),
+    ('Q8_0P', 2304, 1152): (3, 3, 11, 13, 13, 13, 13, 7, 7),
+    ('Q8_0P', 2560, 640): (0, 0, 3, 9, 9, 0, 0, 0, 0),
+}
+"""The int8 configs of gguf_gemv (its int8 argument) per expert layout, rows n and values per row k, one per entry of
+GGUF_PAIR_STEPS: the fastest of the 11 configs of the int8 kernels where it measured at least 2 % faster than the
+exact kernel (5 % for a step that one run alone measured: single runs vary up to 5 %), else 0 (the exact products).
+Kernel benchmarks on one V100 (CUDA graphs of 16 routings, median of 3 rounds), synthetic weights of each layout,
+with all experts local (1 to 64 tokens) and with a quarter, a third or half of them (1 to 8 tokens): the routed
+experts of Mistral 5 Nano (4096 x 768, 768 x 4096), Inkling 2 Mini (2304 x 2304; 2304 x 1152 down in Q5_0 and
+Q8_0), the down projection of Qwen4 35B-A3B (2048 x 512) and of Qwen3.8 Flash-Next (2560 x 640 in Q8_0 and Q5_0).
+The gate and up of the Qwen-family MoE: see GGUF_INT8_SWIGLU_TABLE. A layout and shape that is not in the table keeps
+the exact products."""
+
+
+GGUF_SWIGLU_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 512, 2048): (0, 0, 0, 0, 2, 2, 2, 2, 2),
+    ('IQ2_ST', 512, 2048): (1, 0, 0, 0, 0, 0, 0, 0, 0),
+    ('IQ2_XST', 640, 2560): (0, 0, 0, 0, 3, 3, 3, 3, 3),
+    ('IQ3_ST', 512, 2048): (1, 0, 1, 1, 1, 1, 1, 0, 0),
+    ('IQ3_XXST', 512, 2048): (1, 0, 0, 0, 0, 0, 0, 0, 0),
+}
+"""The kernel of gguf_gemv_swiglu (its variant argument) per i-quant tile layout, rows n and values per row k, one per
+entry of GGUF_PAIR_STEPS: 0 the default rule of iq_decode in csrc/gguf_gemv.cu; 1 the general kernel; 2
+gguf_iq_kernel with all steps staged; 3 gguf_iq_kernel with the steps staged in chunks of 2. Every variant adds the
+same sums as the general kernel (the same bits in any step). Entries where a variant measured at least 5 % faster
+than the default (the spread of single runs), with all experts local and with a quarter of them, as GGUF_INT8_TABLE:
+the gate and up of Qwen4 35B-A3B (512 x 2048: IQ1_M -6 to -11 % from 32 pairs; IQ3_S -5 to -9 % on the general
+kernel; IQ2_S and IQ3_XXS -8 to -9 % on it at 2 pairs) and Qwen3.8 Flash-Next (640 x 2560: IQ2_XS -5 to -8 % from 32
+pairs)."""
+
+
+GGUF_INT8_SWIGLU_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 512, 2048): (0, 0, 0, 0, 0, 0, 21, 21, 17),
+    ('IQ1_MT', 640, 2560): (0, 0, 0, 0, 0, 0, 21, 21, 21),
+    ('IQ1_ST', 512, 2048): (0, 0, 0, 0, 0, 0, 0, 17, 17),
+    ('IQ1_ST', 640, 2560): (0, 0, 0, 0, 0, 0, 21, 21, 21),
+    ('IQ2_ST', 512, 2048): (0, 0, 0, 0, 0, 0, 7, 7, 1),
+    ('IQ2_ST', 640, 2560): (0, 0, 0, 0, 0, 0, 7, 7, 7),
+    ('IQ2_XST', 512, 2048): (0, 0, 0, 0, 0, 0, 0, 17, 17),
+    ('IQ2_XST', 640, 2560): (0, 0, 0, 0, 0, 0, 9, 7, 5),
+    ('IQ2_XXST', 512, 2048): (0, 0, 0, 0, 0, 9, 5, 5, 1),
+    ('IQ2_XXST', 640, 2560): (0, 0, 0, 0, 0, 0, 5, 5, 5),
+    ('IQ3_XXST', 640, 2560): (0, 0, 0, 0, 0, 0, 0, 0, 7),
+}
+"""The int8 configs of gguf_gemv for gate and up of the Qwen-family MoE (moe.MoE, one GGUF type) per layout, rows n
+and values per row k, one per entry of GGUF_PAIR_STEPS: gate and up each on the int8 kernel, then SwiGLU, where that
+measured faster than the fastest exact variant (2 %, 5 % for a step of one run), else 0 (the fused exact kernel).
+Same benchmarks as GGUF_SWIGLU_TABLE: faster only from 64 local pairs (8 to 27 %), slower below for every layout of
+the two shapes."""
+
+
+def gguf_int8_swiglu_config(kind: str, n: int, k: int, pairs: int) -> int:
+    """The int8 config of gate and up (GGUF_INT8_SWIGLU_TABLE) for a decode step of pairs local pairs (local_pairs); 0:
+    the fused exact kernel (also in the row-invariant mode, as gguf_int8_config)."""
+    return 0 if ROW_INVARIANT else _pair_entry(GGUF_INT8_SWIGLU_TABLE, kind, n, k, pairs)
+
+
+def gguf_swiglu_variant(kind: str, n: int, k: int, pairs: int) -> int:
+    """The variant of gguf_gemv_swiglu (GGUF_SWIGLU_TABLE) for a decode step of pairs local pairs (local_pairs) on gate
+    and up of layout kind (n rows of k values); 0: the default rule."""
+    return _pair_entry(GGUF_SWIGLU_TABLE, kind, n, k, pairs)
+
+
+GGUF_DENSE_ROWS = (1, 2, 4, 8)
+"""Rows of x of the entries of GGUF_INT8_DENSE_TABLE (a product takes the entry of the least of these that holds its
+rows; more than 8 rows stay exact)."""
+GGUF_INT8_DENSE_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+}
+"""The int8 configs of gguf_gemv for dense GGUF products (layers.Linear, the plan of one slot: gguf_row_plan) per
+layout, rows n and values per row k, one per entry of GGUF_DENSE_ROWS, where they decode faster than the exact kernel
+in the engine; else 0. Empty: on the per-GPU dense products of Mistral 5 Nano UD-IQ2_XXS on 3 GPUs the int8 configs
+were 7 to 52 % faster in a kernel benchmark (each product alone), but the engine with them decoded 5.6 % slower at 1
+stream and the same within the spread between starts at 4 and 8 streams (two starts of each setting)."""
+_ROW_PLANS: dict = {}
+
+
+def gguf_row_plan(rows: int, device: torch.device) -> tuple:
+    """The plan of one slot of rows rows of x in order (1 to 8; compact 3 in gguf_gemv) for the dense int8 products,
+    made once per device (the first call: when a layer loads, outside CUDA graph capture)."""
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    if key not in _ROW_PLANS:
+        order = torch.arange(8, dtype=torch.int32, device=device)
+        zero = torch.zeros(1, dtype=torch.int32, device=device)
+        one = torch.ones(1, dtype=torch.int32, device=device)
+        _ROW_PLANS[key] = [(order, zero, zero, torch.full((1,), r, dtype=torch.int32, device=device), one, 1)
+                           for r in range(1, 9)]
+    return _ROW_PLANS[key][rows - 1]
+
+
+def gguf_int8_dense_config(kind: str, n: int, k: int, rows: int) -> int:
+    """The int8 config of a dense product of rows rows of x on layout kind (n rows of k values):
+    GGUF_INT8_DENSE_TABLE, 0 (exact) for a shape outside it, more than 8 rows or the row-invariant mode (as
+    gguf_int8_config)."""
+    entries = GGUF_INT8_DENSE_TABLE.get((kind, n, k))
+    if ROW_INVARIANT or entries is None or not 0 < rows <= GGUF_DENSE_ROWS[-1]:
+        return 0
+    return entries[next(i for i, r in enumerate(GGUF_DENSE_ROWS) if r >= rows)]
+
+
+def gguf_int8_config(kind: str, n: int, k: int, pairs: int) -> int:
+    """The int8 config of gguf_gemv (GGUF_INT8_TABLE) for the decode products of a plan of pairs local pairs
+    (local_pairs) on experts of layout kind (n rows of k values); 0: the exact products. Always 0 in the row-invariant
+    mode (ROW_INVARIANT, --repeatable): the tables pick by the step size, so a row would change its products with the
+    batch."""
+    return 0 if ROW_INVARIANT else _pair_entry(GGUF_INT8_TABLE, kind, n, k, pairs)
+
+
 def gguf_gemv(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out: torch.Tensor, plan: tuple | None = None,
               row_div: int = 1, pair_weight: torch.Tensor | None = None, compact: int = 0,
-              ptrs: torch.Tensor | None = None, rows: int = 8) -> torch.Tensor:
+              ptrs: torch.Tensor | None = None, rows: int = 8, int8: int = 0) -> torch.Tensor:
     """GGUF weights times FP16 activation rows x [*, k], exact (seventy_gguf_gemv): the arguments and the output of
     gguf_mmvq, with x itself instead of its Q8_1 blocks; without a plan, out may also be FP32 (logits). rows: pairs per
-    slot of the plan, 8 or 32 (prefill, moe_plan_large)."""
+    slot of the plan, 8 or 32 (prefill, moe_plan_large). int8: an int8 config (gguf_int8_config) for a plan of slots of
+    up to 8 pairs: the products of the layouts of the int8 kernels on int8 dot products, the activations rounded to
+    Q8_1 per 32 values (as gguf_q8_1); 0 or another layout: exact."""
     if rows > 8:
         compact |= 8
+    elif plan is not None and int8:
+        compact |= int8 << 16
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     n = weight.shape[-2] if plan is not None else weight.shape[0]
@@ -2583,11 +2766,11 @@ _HC_WORK: dict = {}
 
 
 def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """The workspace and zeroed counters of the sliced hc_down (seventy_hc_down_split) on device, shared by the
-    hyper-connections of the device (one stream at a time) and grown to fit c_used rows of k values. Call it when
-    the model loads: a CUDA graph capture must not make it."""
+    """The workspace and zeroed counters of the sliced hc_down (seventy_hc_down_split, seventy_hc_down_split_q8) and of
+    hc_down_q8_mma on device, shared by the hyper-connections of the device (one stream at a time) and grown to fit
+    c_used rows of k values. Call it when the model loads: a CUDA graph capture must not make it."""
     device = torch.device(device)
-    need = lib().seventy_hc_split_workspace(c_used, k)
+    need = max(lib().seventy_hc_split_workspace(c_used, k), lib().seventy_hc_q8_mma_workspace(c_used, k))
     groups = (c_used + 7) // 8
     have = _HC_WORK.get(device)
     if have is None or have[0].numel() * 4 < need or have[1].numel() < groups:
@@ -2597,16 +2780,14 @@ def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tens
 
 
 def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
-            eps: float, work: tuple[torch.Tensor, torch.Tensor] | None = None,
-            injection: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            eps: float, work: tuple[torch.Tensor, torch.Tensor] | None = None
             ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """The norm, the first product and the act step of a hyper-connection in one launch (seventy_hc_down): of the
     streams h FP32 [rows, hc * hidden] (1 to HC_ROWS rows) with the norm weight FP32 [hc * hidden] (already 1 + w) and
     the first c_used rows of first (FP16 [>= c_used, hc * hidden], row-major), (s = silu(d / hc) FP32 [rows, rank],
     2 sigmoid(d / hc) FP32 [rows, hc] or None, the stream scales rs FP32 [rows, hc]). work (hc_split_work, up to 8
     rows): the weight rows in slices over more blocks (seventy_hc_down_split), the same values up to the order of
-    the FP32 sums. injection (y FP16 [rows, hidden], w FP32 [rows, hc], out FP32 like h; with work only): the
-    streams are h + y w per stream (hc_inject's sums), written to out, which the caller then uses as the streams."""
+    the FP32 sums."""
     _expect(h, "h", torch.float32)
     _expect(first, "first", torch.float16)
     h = h.contiguous()
@@ -2614,19 +2795,12 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
     rs = torch.empty(rows, hc, dtype=torch.float32, device=h.device)
     s = torch.empty(rows, rank, dtype=torch.float32, device=h.device)
     w = torch.empty(rows, hc, dtype=torch.float32, device=h.device) if c_used > rank else None
-    if injection is not None and work is None:
-        raise ValueError("hc_down: an injection needs the sliced kernel (work)")
-    y, wi, hout = injection if injection is not None else (None, None, None)
-    if y is not None:
-        _expect(y, "y", torch.float16)
-        y, wi = y.contiguous(), wi.contiguous()
     if work is not None:
         ws, counters = work
         check("hc_down_split", lib().seventy_hc_down_split(
             rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None, h.data_ptr(), norm.data_ptr(),
             first.data_ptr(), rows, k, k // hc, c_used, rank, hc, eps, ws.data_ptr(), ws.numel() * 4,
-            counters.data_ptr(), y.data_ptr() if y is not None else None, wi.data_ptr() if wi is not None else None,
-            hout.data_ptr() if hout is not None else None, _stream(h)))
+            counters.data_ptr(), _stream(h)))
         return s, w, rs
     check("hc_down", lib().seventy_hc_down(rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None,
                                            h.data_ptr(), norm.data_ptr(), first.data_ptr(), rows, k, k // hc, c_used,
@@ -2635,11 +2809,10 @@ def hc_down(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: in
 
 
 def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torch.Tensor, rs: torch.Tensor,
-                  hc: int, lanes: bool = False) -> torch.Tensor:
+                  hc: int) -> torch.Tensor:
     """The second product and the combine step of a hyper-connection in one launch (seventy_hc_up_combine): the mean
     over streams of sigmoid(up s) times the normalized streams (h rs norm, FP32), FP16 [rows, hidden], for s FP32
-    [rows, rank], up FP16 [hc * hidden, rank] (row-major; with lanes, each row in the lane order of hc_up_lanes) and
-    rs from hc_down."""
+    [rows, rank], up FP16 [hc * hidden, rank] (row-major) and rs from hc_down."""
     _expect(s, "s", torch.float32)
     _expect(up, "up", torch.float16)
     rows, rank = s.shape
@@ -2647,28 +2820,113 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
     x = torch.empty(rows, hidden, dtype=torch.float16, device=s.device)
     check("hc_up_combine", lib().seventy_hc_up_combine(x.data_ptr(), s.contiguous().data_ptr(), up.data_ptr(),
                                                        h.contiguous().data_ptr(), norm.data_ptr(), rs.data_ptr(), rows,
-                                                       rank, hc, hidden, int(lanes), _stream(s)))
+                                                       rank, hc, hidden, _stream(s)))
     return x
 
 
-HC_LANE_RANKS = (256, 320)
-"""Ranks whose up weight hc_up_combine reads in lane order (hc_up_lanes)."""
+HC_MMA_ROWS = 128
+"""Most rows of one launch of hc_down_q8_mma (hc_up_q8_mma takes any number of rows)."""
 
 
-def hc_up_lanes(up: torch.Tensor) -> torch.Tensor:
-    """The rows of up [rows, rank] (rank 256 or 320) in the lane order of seventy_hc_up_combine: lane l's pairs of
-    ranks 2 l + 64 i, 2 l + 64 i + 1 for i < 4 at 8 l .. 8 l + 7, then (rank 320) ranks 256 + 2 l, + 1 at 256 + 2 l."""
-    rows, rank = up.shape
-    head = up[:, :256].reshape(rows, 4, 32, 2).transpose(1, 2).reshape(rows, 256)
-    return torch.cat((head, up[:, 256:]), dim=1).contiguous()
+def hc_down_q8(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int, eps: float,
+               work: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """hc_down with work on GGUF Q8_0 weights (seventy_hc_down_split_q8): first holds the c_used rows in Q8_0P
+    (gguf_planar: uint8 [c_used, bytes per row]); each weight is d q in FP32."""
+    _expect(h, "h", torch.float32)
+    _expect(first, "first", torch.uint8)
+    h = h.contiguous()
+    rows, k = h.shape
+    rs = torch.empty(rows, hc, dtype=torch.float32, device=h.device)
+    s = torch.empty(rows, rank, dtype=torch.float32, device=h.device)
+    w = torch.empty(rows, hc, dtype=torch.float32, device=h.device) if c_used > rank else None
+    ws, counters = work
+    check("hc_down_split_q8", lib().seventy_hc_down_split_q8(
+        rs.data_ptr(), s.data_ptr(), w.data_ptr() if w is not None else None, h.data_ptr(), norm.data_ptr(),
+        first.data_ptr(), first.stride(0), rows, k, k // hc, c_used, rank, hc, eps, ws.data_ptr(), ws.numel() * 4,
+        counters.data_ptr(), _stream(h)))
+    return s, w, rs
 
 
-def hc_up_order(rank: int) -> torch.Tensor:
-    """For hc_up_lanes' layout: the lane-order column of each rank (up = lanes[:, hc_up_order(rank)])."""
-    r = torch.arange(rank)
-    i, rem = r // 64, r % 64
-    lane, e = rem // 2, rem % 2
-    return torch.where(r < 256, lane * 8 + i * 2 + e, r)
+def hc_up_combine_q8(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torch.Tensor, rs: torch.Tensor,
+                     hc: int) -> torch.Tensor:
+    """hc_up_combine on GGUF Q8_0 weights (seventy_hc_up_combine_q8): up holds the hc x hidden rows in Q8_0P."""
+    _expect(s, "s", torch.float32)
+    _expect(up, "up", torch.uint8)
+    rows, rank = s.shape
+    hidden = up.shape[0] // hc
+    x = torch.empty(rows, hidden, dtype=torch.float16, device=s.device)
+    check("hc_up_combine_q8", lib().seventy_hc_up_combine_q8(
+        x.data_ptr(), s.contiguous().data_ptr(), up.data_ptr(), up.stride(0), h.contiguous().data_ptr(),
+        norm.data_ptr(), rs.data_ptr(), rows, rank, hc, hidden, _stream(s)))
+    return x
+
+
+def hc_down_q8_mma(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
+                   work: tuple[torch.Tensor, torch.Tensor], s: torch.Tensor, inject: torch.Tensor | None) -> None:
+    """The first product and the act step of a hyper-connection for 1 to HC_MMA_ROWS rows of the normed streams n
+    (FP16 [rows, hc x hidden], hc_norm) on GGUF Q8_0 weights first (c_used Q8_0P rows) with tensor cores
+    (seventy_hc_down_q8_mma): writes s = silu(d / hc) (FP16 [rows, rank]) and, when c_used > rank, inject =
+    2 sigmoid(d / hc) (FP32 [rows, hc])."""
+    _expect(n, "n", torch.float16)
+    rows, k = n.shape
+    ws = work[0]
+    check("hc_down_q8_mma", lib().seventy_hc_down_q8_mma(
+        s.data_ptr(), inject.data_ptr() if inject is not None else None, n.data_ptr(), first.data_ptr(),
+        first.stride(0), rows, k, c_used, rank, hc, ws.data_ptr(), ws.numel() * 4, _stream(n)))
+
+
+def hc_up_q8_mma(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor) -> None:
+    """The second product and the combine step of a hyper-connection on GGUF Q8_0 weights up
+    (hc x hidden Q8_0P rows) with tensor cores (seventy_hc_up_q8_mma): x (FP16 [rows, hidden]) = the mean over
+    streams of sigmoid(up s) n, for s FP16 [rows, rank] and the normed streams n."""
+    _expect(s, "s", torch.float16)
+    _expect(n, "n", torch.float16)
+    rows, rank = s.shape
+    hidden = up.shape[0] // hc
+    check("hc_up_q8_mma", lib().seventy_hc_up_q8_mma(x.data_ptr(), s.data_ptr(), up.data_ptr(), up.stride(0),
+                                                     n.data_ptr(), rows, rank, hc, hidden, _stream(s)))
+
+
+def hc_down_q8_rows(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int, s: torch.Tensor,
+                    inject: torch.Tensor | None, warps: int = 0, slices: int = 0, nt: int = 0,
+                    work: torch.Tensor | None = None, kind: int = 0) -> None:
+    """hc_down_q8_mma for any number of rows, in the shape of a GEMM (seventy_hc_down_q8_rows): a block takes weight
+    tiles of 32 rows and 8 nt rows of n over a slice of the k steps; kind 1: one tile per warp (warps per block), 2:
+    two tiles per warp, the next step loaded during the current one (0: chosen by the library, as warps, slices and
+    nt). The workspace of the slice sums: work (FP32, large enough) or a new tensor of the caching allocator."""
+    _expect(n, "n", torch.float16)
+    rows, k = n.shape
+    need = lib().seventy_hc_down_q8_rows_workspace(rows, k, c_used, kind, warps, slices, nt)
+    ws = work if work is not None else torch.empty(need // 4, dtype=torch.float32, device=n.device)
+    if ws.numel() * 4 < need:
+        raise ValueError(f"hc_down_q8_rows: the workspace holds {ws.numel() * 4} bytes, the launch needs {need}")
+    check("hc_down_q8_rows", lib().seventy_hc_down_q8_rows(
+        s.data_ptr(), inject.data_ptr() if inject is not None else None, n.data_ptr(), first.data_ptr(),
+        first.stride(0), rows, k, c_used, rank, hc, kind, warps, slices, nt, ws.data_ptr(), ws.numel() * 4,
+        _stream(n)))
+
+
+def hc_up_q8_rows(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor,
+                  lanes: int = 0) -> None:
+    """hc_up_q8_mma for any number of rows with the weights in registers (seventy_hc_up_q8_rows; hc 4, rank 256 or
+    320): each block holds the weight rows of 32 columns of x for its 4 streams and walks row blocks of 16 rows;
+    lanes: the blocks per column group (0: chosen by the library)."""
+    _expect(s, "s", torch.float16)
+    _expect(n, "n", torch.float16)
+    rows, rank = s.shape
+    hidden = up.shape[0] // hc
+    check("hc_up_q8_rows", lib().seventy_hc_up_q8_rows(x.data_ptr(), s.data_ptr(), up.data_ptr(), up.stride(0),
+                                                       n.data_ptr(), rows, rank, hc, hidden, lanes, _stream(s)))
+
+
+def hc_q8_dequant(rows: torch.Tensor, k: int, out_rows: int) -> torch.Tensor:
+    """FP16 [out_rows, k] of GGUF Q8_0 weight rows in Q8_0P (uint8 [nrows, bytes per row]): d q rounded to FP16 (the
+    FP16 copy of the weight), the rows past nrows zero (seventy_hc_q8_dequant)."""
+    _expect(rows, "rows", torch.uint8)
+    out = torch.empty(out_rows, k, dtype=torch.float16, device=rows.device)
+    check("hc_q8_dequant", lib().seventy_hc_q8_dequant(out.data_ptr(), rows.data_ptr(), rows.stride(0),
+                                                       rows.shape[0], out_rows, k, _stream(rows)))
+    return out
 
 
 def hc_inject(h: torch.Tensor, y: torch.Tensor, w: torch.Tensor, hc: int) -> torch.Tensor:

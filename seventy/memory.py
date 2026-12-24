@@ -1390,6 +1390,10 @@ def can_offload(cfg: ModelConfig, path: str | Path) -> bool:
     return bool(cfg.text.is_moe and families.of(cfg).expert_offload)
 
 
+EXPERT_DISK_AHEAD = os.environ.get("SEVENTY_EXPERT_DISK_AHEAD", "0") == "1"
+"""Reads ahead of the expert disk tier (model/expert_disk.py AHEAD): each disk layer keeps at least top k experts in
+its host cache."""
+
 EXPERT_DISK_THREADS = int(os.environ.get("SEVENTY_EXPERT_DISK_THREADS", "8"))
 """Reads in parallel of the expert disk tier per rank (model/expert_disk.py; a disk reads faster with several
 requests in flight), each with a read buffer of one expert array."""
@@ -1399,7 +1403,9 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
                  ) -> str | None:
     """Why --expert-disk share cannot run with this model and options (the end of a sentence after "--expert-disk"),
     or None: a share from 0 to 1 of the experts that --expert-offload moves to host memory, of a GGUF build of a
-    family with the disk tier (families.Family.expert_disk), without --expert-compute cpu."""
+    family with the disk tier (families.Family.expert_disk) whose routed experts load as stored (disk_refused_types).
+    With --expert-compute cpu the CPU computes from the staging bank that the tier fills for each step, and a layer
+    has no GPU expert pool (memory.CpuExpertLayers.pool does not apply)."""
     from . import families
     from .config import is_gguf_folder
 
@@ -1412,12 +1418,83 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
                "--expert-offload too"
     family = families.of(cfg)
     if not cfg.text.is_moe or not family.expert_disk:
-        return f"is not available for {family.title} models (Qwen and MiniCPM5 GGUF builds have it)"
+        return (f"is not available for {family.title} models (the GGUF builds of the mixture-of-experts models of "
+                f"{', '.join(expert_disk_families())} have it)")
     if not is_gguf_folder(path):
-        return "reads the experts from GGUF files: give a GGUF build of the model"
-    if compute == "cpu":
-        return "does not work with --expert-compute cpu (the CPU computes the experts in host memory where they are)"
+        nvfp4 = family.disk_nvfp4 and cfg.quant.method in ("nvfp4", "modelopt") and nvfp4_experts(path)
+        mx = family.disk_mxfp4 and cfg.quant.method == "mxfp4"
+        if not (nvfp4 or mx):
+            what = ("GGUF builds and NVFP4 checkpoints" if family.disk_nvfp4 else
+                    "GGUF builds and MXFP4 checkpoints" if family.disk_mxfp4 else "GGUF builds")
+            return f"reads the experts from the model files of {what}: give one of them"
+        if nvfp4_csf_scales(path):
+            return "reads the E4M3 block scales of NVFP4 experts as stored; this checkpoint keeps them CSF-coded"
+        return None
+    refused = disk_refused_types(cfg, path)
+    if refused:
+        return (f"reads GGUF experts as stored, and the {' and '.join(refused)} experts of this build load converted: "
+                "use --expert-offload without --expert-disk")
     return None
+
+
+def nvfp4_experts(path: str | Path) -> bool:
+    """Whether the routed experts of a safetensors checkpoint are NVFP4 (ModelOpt weight_scale_2 or
+    compressed-tensors weight_global_scale tensors among them, or the _weight_amax tensors of stacked NVFP4 experts
+    as Inkling 2 stores them, from the file headers)."""
+    found = []
+
+    def note(name: str) -> bool:
+        if ROUTED_EXPERT.search(name) and name.endswith((".weight_scale_2", ".weight_global_scale", "_weight_amax")):
+            found.append(name)
+        return False
+
+    _tensor_bytes(path, note)
+    return bool(found)
+
+
+def nvfp4_csf_scales(path: str | Path) -> bool:
+    """Whether a safetensors checkpoint keeps NVFP4 block scales CSF-coded (weight_scale.nvfp4_csf_fixed tensors in
+    its file headers), which the expert disk tier cannot read as stored."""
+    found = []
+    _tensor_bytes(path, lambda name: found.append(name) if name.endswith(".nvfp4_csf_fixed") else False)
+    return bool(found)
+
+
+def disk_refused_types(cfg: ModelConfig, path: str | Path) -> list[str]:
+    """The GGUF types of the routed experts of a folder that the expert disk tier cannot read as stored for the
+    model's family (families.Family.disk_refused_types), sorted; empty for a folder without GGUF model files."""
+    from . import families
+
+    return sorted(gguf_expert_types(path) & set(families.of(cfg).disk_refused_types))
+
+
+def expert_disk_families() -> list[str]:
+    """The titles of the families whose GGUF builds can keep experts in the model files (--expert-disk)."""
+    from . import families
+
+    return [f.display_name for f in families.families() if f.expert_disk]
+
+
+def gguf_expert_types(path: str | Path) -> frozenset[str]:
+    """The GGUF types of the routed expert weights (blk.N.*_exps.weight) of a folder's model files (gguf.model_files),
+    without the MTP layer (blocks from block_count less nextn_predict_layers); empty for a folder without them."""
+    from .gguf import header, model_files
+
+    files = model_files(path)[0]
+    if not files:
+        return frozenset()
+    meta = header(files[0]).metadata
+    arch = meta.get("general.architecture")
+    blocks = meta.get(f"{arch}.block_count")
+    last = int(blocks) - int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) if blocks is not None else None
+    kinds = set()
+    for f in files:
+        for name, _, kind, _ in header(f).tensors:
+            parts = name.split(".")
+            if (parts[0] == "blk" and parts[1].isdigit() and "_exps" in parts[2] and parts[-1] == "weight"
+                    and (last is None or int(parts[1]) < last)):
+                kinds.add(kind)
+    return frozenset(kinds)
 
 
 def expert_disk_split(path: str | Path, cfg: ModelConfig, tp: int, offload: float, share: float,
@@ -1437,6 +1514,8 @@ def expert_disk_split(path: str | Path, cfg: ModelConfig, tp: int, offload: floa
     per_gpu = max(1, cfg.text.num_experts // tp)
     off = round(per_gpu * hshare)
     kept = (off - round(off * share)) / off if off else 0.0
+    if EXPERT_DISK_AHEAD and off:
+        kept = max(kept, min(off, cfg.text.experts_per_token) / off)
     largest: dict[str, int] = {}
     for (_, array), nbytes in _bank_arrays(path, cfg).items():
         largest[array] = max(largest.get(array, 0), nbytes)
@@ -2023,6 +2102,14 @@ def gguf_float_layers_whole(arch: str | None) -> bool:
     return any(arch in f.gguf_architectures and f.gguf_float_layers_whole for f in families.families())
 
 
+def gguf_fp16_keep(arch: str | None) -> tuple[str, ...]:
+    """The GGUF types that the gguf_fp16_names tensors of a GGUF architecture's family keep on the GPUs
+    (families.Family.gguf_fp16_keep)."""
+    from . import families
+
+    return next((f.gguf_fp16_keep for f in families.families() if arch in f.gguf_architectures), ())
+
+
 def gguf_fp16_names(arch: str | None) -> tuple[str, ...]:
     """The name parts of GGUF tensors that the family of a GGUF architecture keeps in FP16 on the GPUs whatever their
     type (families.Family.gguf_fp16_names)."""
@@ -2038,7 +2125,7 @@ factor per row (latent_moe.load_mxfp4_experts: alpha), for every expert, also wi
 
 
 def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ...] = (),
-                   float_layers_whole: bool = False) -> tuple[int, int]:
+                   float_layers_whole: bool = False, fp16_keep: tuple[str, ...] = ()) -> tuple[int, int]:
     """(GPU bytes, host bytes) of GGUF tensors (name, dims, type) as the engine keeps them: routed experts in their
     blocks with the rows of GGUF_PLANES padded (gguf_stack_bytes), or in FP16 when their type is a float type
     (gguf.FLOAT_TYPES: the loaders keep them as FP16 values), the output head and the block-quantized
@@ -2046,7 +2133,8 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
     embedding table in host memory, and the rest at FP16 (norms and F32, F16 or BF16 tensors). Trailing dimensions of
     1 (Nano files store matrices as [k, n, 1, 1]) do not count. Without an output head (tied embeddings) the head is a
     second copy of the embedding table. fp16_tables (gguf_tables_on_gpu): the embedding table and the head are FP16 on
-    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs.
+    the GPUs. fp16_names (gguf_fp16_names): tensors with one of these parts in their names are FP16 on the GPUs, except
+    those of a type in fp16_keep (gguf_fp16_keep: Q8_0, kept as Q8_0P rows of k + k / 16 bytes padded to 16).
     float_layers_whole (gguf_float_layers_whole): all routed experts of a layer with a float-type expert tensor are
     FP16, also those of a block type."""
     from .gguf import BLOCKS, FLOAT_TYPES
@@ -2066,7 +2154,9 @@ def gguf_gpu_bytes(tensors, fp16_tables: bool = False, fp16_names: tuple[str, ..
             rank -= 1
         per, size = BLOCKS.get(kind, (1, 2))
         stored = values // per * size
-        if (fp16_tables and name in tables) or any(part in name for part in fp16_names) or (
+        if kind in fp16_keep and kind == "Q8_0" and rank == 2 and any(part in name for part in fp16_names):
+            gpu += values // dims[0] * -(-(dims[0] + dims[0] // 16) // 16) * 16
+        elif (fp16_tables and name in tables) or any(part in name for part in fp16_names) or (
                 "_exps" in name and layer(name) in whole):
             gpu += 2 * values
         elif name.startswith("per_layer_token_embd") or _host_embedding(name, dims, kind):
@@ -2148,7 +2238,7 @@ def checkpoint_bytes(path: str | Path) -> int:
         arch = header(main[0]).metadata.get("general.architecture") if main else None
         tower = sum(2 * math.prod(dims) for _, dims, _, _ in header(vision).tensors) if vision else 0
         return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch),
-                              gguf_float_layers_whole(arch))[0] + tower
+                              gguf_float_layers_whole(arch), gguf_fp16_keep(arch))[0] + tower
     total = sum(f.stat().st_size for f in files if f.is_file())
     return total - host_table_bytes(path) + fp8_growth(path) if total else total
 
@@ -2168,7 +2258,7 @@ def counted_bytes(path: str | Path, keep) -> int:
         arch = header(main[0]).metadata.get("general.architecture") if main else None
         tower = sum(2 * math.prod(dims) for n, dims, _, _ in header(vision).tensors if keep(n)) if vision else 0
         return gguf_gpu_bytes(tensors, gguf_tables_on_gpu(arch), gguf_fp16_names(arch),
-                              gguf_float_layers_whole(arch))[0] + tower
+                              gguf_float_layers_whole(arch), gguf_fp16_keep(arch))[0] + tower
     return _tensor_bytes(path, keep) + fp8_growth(path, keep)
 
 

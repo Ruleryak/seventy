@@ -366,12 +366,18 @@ class NemoChonkFamily(Family):
     with 0.8 18.1 / 18.1 / 20.8 -> 20.9 / 19.9 / 22.0, prefill 38.28 / 144.22 -> 37.70 / 135.23 s (the same greedy
     replies). GGUF builds on 1 GPU, 8 -> 16 slots: unsloth's UD-IQ2_XXS with 0.5 45.3 / 51.9 / 60.3 -> 50.9 / 59.6 /
     66.1 tok/s, Q4_K_M with 0.8 16.4 / 15.4 / 17.6 -> 19.2 / 16.8 / 18.7; 16 slots also decode faster after 32K and
-    128K prompts and fill a 128K prompt 7 % faster (the same greedy tokens). The slots come out of the experts that stay
-    on the GPU: the same GPU memory."""
+    128K prompts and fill a 128K prompt 7 % faster (the same greedy tokens). The slots come out of the experts that
+    stay on the GPU: the same GPU memory."""
     cpu_experts = True
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     cpu_expert_pool = True
     """With --expert-compute cpu the GPU share of the latent MoE's GGUF experts is a GPU expert pool."""
+    expert_disk = True
+    disk_mxfp4 = True
+    disk_refused_types = ("F32", "BF16")
+    """F16 experts stay F16 in the latent MoE (the disk tier reads them as stored); F32 and BF16 experts load as FP16
+    values. MXFP4 experts load as GEMM tiles of their NVFP4 form, which the disk tier makes from the blocks as it
+    reads them (or stay MXFP4 blocks: rows without an NVFP4 form, --expert-compute cpu)."""
     mtp_prefixes = ("mtp_layers.", "mtp_linear.", "mtp_norm")
     """The MTP layer of Mistral's checkpoint (model.nemochonk_mtp)."""
     gguf_fp16_names = ("ffn_latent_", "moe_down_proj", "moe_up_proj")
