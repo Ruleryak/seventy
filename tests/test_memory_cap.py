@@ -148,6 +148,27 @@ def test_the_cap_is_held_again_while_the_engine_serves(gpu, capsys):
     assert len(gpu["fractions"]) == 3 and e.memory["in_use"] == 13 * GIB
 
 
+def test_a_step_of_the_start_does_not_recheck_the_cap(gpu):
+    """Engine._start sets the time of the last cap check to infinity and _hold_cap (at the end of the start) to now:
+    a step during the start (the profile run, a graph warm-up), also more than engine.CAP_CHECK_SECONDS after the
+    engine began, rechecks nothing and needs no memory attribute yet (it is set at the end of the start)."""
+    import inspect
+    import math
+
+    from seventy.engine import engine as eng
+
+    assert "self._cap_checked = math.inf" in inspect.getsource(eng.Engine._start)
+    e = object.__new__(eng.Engine)
+    e.device, e._cap, e._capped, e._cap_checked = torch.device("cuda", 0), 12 * GIB, True, math.inf
+    e._peers, e.workers, e.requests = [], [], {}
+    e.stats = {"steps": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
+    e.model, e.config = SimpleNamespace(par=SimpleNamespace(custom=None)), SimpleNamespace(expert_disk=0.0)
+    e.scheduler = SimpleNamespace(schedule=lambda: SimpleNamespace(copies=[], decode=[], prefill=[], replay=[]),
+                                  cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
+    e.step()
+    assert not hasattr(e, "memory") and gpu["fractions"] == [] and e.stats["steps"] == 1
+
+
 def test_info_has_the_memory_in_use_of_the_latest_check():
     """/info's memory.in_use is the value of the engine's latest cap check (sent with its counters), not the value
     at the start."""
