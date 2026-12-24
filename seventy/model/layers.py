@@ -59,9 +59,16 @@ PARALLEL_ROWS = 16
 _SIDE: dict = {}
 
 
+def device_index(device) -> int:
+    """The index of a CUDA device; a device without an index ("cuda") is the current device."""
+    index = torch.device(device).index
+    return torch.cuda.current_device() if index is None else index
+
+
 def side_stream(device, i: int = 0) -> "torch.cuda.Stream":
-    """Side stream i of a CUDA device (made on first use)."""
-    key = (torch.device(device).index, i)
+    """Side stream i of a CUDA device (made on first use); "cuda" and "cuda:N" of the current device N give the same
+    stream."""
+    key = (device_index(device), i)
     if key not in _SIDE:
         _SIDE[key] = torch.cuda.Stream(device=device)
     return _SIDE[key]
