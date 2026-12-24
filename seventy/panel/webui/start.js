@@ -457,12 +457,22 @@ function startWithModel(path) {
 }
 
 /* ---------- controls ---------- */
+/* The index of the value of a sorted list nearest to v (the first of two that are as near). */
+function nearestIndex(values, v) {
+  let best = 0;
+  values.forEach((x, i) => { if (Math.abs(x - v) < Math.abs(values[best] - v)) best = i; });
+  return best;
+}
 /* A slider with its value in a box. ends: {min: "Off"} or {max: "Model limit"} names the value at that end (sent as
-   null). The box takes a typed number too. */
+   null). The box takes a typed number too. values: the sorted values that the slider steps through (from o.min to
+   o.max); the box takes any number between them. */
 function sliderEl(o) {
+  const vals = o.values || null;
+  const at = (v) => (vals ? nearestIndex(vals, v) : v);
+  const of = (p) => (vals ? vals[p] : p);
   const special = (v) => (o.ends && o.ends.min && v <= o.min ? o.ends.min : o.ends && o.ends.max && v >= o.max ? o.ends.max : null);
   const pos = o.value === null || o.value === undefined ? (o.ends && o.ends.max ? o.max : o.min) : Math.min(o.max, Math.max(o.min, o.value));
-  const range = el("input", { type: "range", min: o.min, max: o.max, step: o.step || 1, value: pos, "aria-label": o.label, disabled: o.disabled || null, "data-key": `${o.key}-range` });
+  const range = el("input", { type: "range", min: vals ? 0 : o.min, max: vals ? vals.length - 1 : o.max, step: vals ? 1 : o.step || 1, value: at(pos), "aria-label": o.label, disabled: o.disabled || null, "data-key": `${o.key}-range` });
   const box = el("input", { type: "text", class: "slider-val", inputmode: "decimal", "aria-label": `${o.label}, value`, disabled: o.disabled || null, "data-key": `${o.key}-box` });
   const show = (v) => {
     const sp = special(v);
@@ -471,19 +481,31 @@ function sliderEl(o) {
   };
   const valueOf = (v) => (special(v) ? null : v);
   show(pos);
-  range.addEventListener("input", () => { show(+range.value); o.onInput(valueOf(+range.value), true); });
-  range.addEventListener("change", () => o.onInput(valueOf(+range.value), false));
+  range.addEventListener("input", () => { show(of(+range.value)); o.onInput(valueOf(of(+range.value)), true); });
+  range.addEventListener("change", () => o.onInput(valueOf(of(+range.value)), false));
   box.addEventListener("focus", () => box.select());
   box.addEventListener("keydown", (e) => { if (e.key === "Enter") box.blur(); });
   box.addEventListener("change", () => {
     const n = parseFloat(box.value.replace(/[, _]/g, ""));
-    if (Number.isNaN(n)) { show(+range.value); return; }
+    if (Number.isNaN(n)) { show(of(+range.value)); return; }
     const v = Math.min(o.max, Math.max(o.min, o.parse ? o.parse(n) : n));
-    range.value = v;
+    range.value = at(v);
     show(v);
     o.onInput(valueOf(v), false);
   });
   return el("div", { class: "slider" + (o.disabled ? " is-na" : "") }, range, box);
+}
+/* The stream counts that the Concurrent streams slider steps through up to most (plan.streams_max: the most streams
+   whose state leaves the engine's smallest KV cache with these settings): every count up to 16, then four steps for
+   each doubling (20, 24, 28, 32, 40, ...), and most. */
+function streamSteps(most) {
+  const out = [];
+  for (let n = 1; n <= Math.min(16, most); n++) out.push(n);
+  for (let base = 16; base < most; base *= 2) {
+    for (const k of [1.25, 1.5, 1.75, 2]) if (base * k < most) out.push(base * k);
+  }
+  if (out[out.length - 1] !== most) out.push(most);
+  return out;
 }
 /* A field: its head (label, tip, Guided tag), its control and its notes. opts.alts: the other texts that the first
    note takes in other states of the page; they hold its room (hidden), so that no click changes the field's height. */
@@ -712,8 +734,10 @@ const FIELDS = [
     const now = hand ? s.max_num_seqs : planned || AUTO_STREAMS;
     const ctl = pillsEl([["auto", "Automatic"], ["hand", "Set by hand"]], hand ? "hand" : "auto",
       (v) => set("max_num_seqs", v === "hand" ? now : null), "Concurrent streams", { "data-key": "max_num_seqs" });
-    const extra = sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: now, disabled: !hand,
-      onInput: (v, live) => set("max_num_seqs", v, live) });
+    const fits = START.plan && START.plan.streams_max !== undefined ? START.plan.streams_max : 64;
+    const most = Math.max(1, fits, now);
+    const extra = sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: most, values: streamSteps(most),
+      value: now, disabled: !hand, onInput: (v, live) => set("max_num_seqs", Math.round(v), live) });
     const auto = (n) => `The engine starts the most streams, up to ${AUTO_STREAMS}, that leave a KV cache of at least ${fmt.int(AUTO_KV_TOKENS)} tokens on each GPU${n ? `: ${n} with these settings` : ""}.`;
     const notes = ["Each stream keeps a state in GPU memory: more streams leave a smaller KV cache.", auto(planned)];
     return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: [notes[0], auto(AUTO_STREAMS)] }];
