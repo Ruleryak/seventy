@@ -277,7 +277,7 @@ class ExpertStack:
         if stage is not None:
             per = 2 * n * k
             return stage[i * per : (i + 1) * per].view(torch.float16).view(n, k)
-        return self.host[0][i].view(torch.float16).to(self.bank.device)
+        return self.host[0][i].view(torch.float16).view(n, k).to(self.bank.device)
 
     scale_group = 16
 
