@@ -67,11 +67,12 @@ class ModelRunner:
         self.images: dict[str, torch.Tensor] = {}
 
     def capture_spec(self, max_blocks_per_seq: int, buckets: tuple[int, ...],
-                     plain_buckets: tuple[int, ...] = ()) -> None:
-        """The speculative graphs (SpecGraphs) of buckets, and PLAIN graphs of plain_buckets, on every rank."""
-        self._send(("capture_spec", max_blocks_per_seq, list(buckets), list(plain_buckets)))
+                     plain_buckets: tuple[int, ...] = (), narrow: bool = True) -> None:
+        """The speculative graphs (SpecGraphs) of buckets, and PLAIN graphs of plain_buckets, on every rank; narrow:
+        also the second set on tensor parallel ranks."""
+        self._send(("capture_spec", max_blocks_per_seq, list(buckets), list(plain_buckets), narrow))
         self.spec_graphs = SpecGraphs(self.model, self.drafter, self.cache, self.device, max_blocks_per_seq, buckets,
-                                      plain_buckets)
+                                      plain_buckets, narrow)
         self.spec_graphs.capture()
         for p in self.peers:
             if not p.poll(900):

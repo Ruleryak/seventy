@@ -2244,6 +2244,30 @@ def engine_streams(max_num_seqs: int | None, budget: int, per_slot: int, per_blo
     return auto_streams(budget, per_slot, per_block, max_model_len, block_size, prefix_cache, cache_entries, host)
 
 
+def capacity(max_num_seqs: int | None, budget: int, per_slot: int, per_block: int, max_model_len: int,
+             block_size: int, prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> tuple[int, int]:
+    """(streams, KV target) of a start with budget bytes of KV budget per GPU: engine_streams, and the first of the
+    targets of auto_streams that the KV blocks of kv_blocks hold (capacity_text): 0 one request at max_model_len,
+    1 SMALL_KV_TOKENS (or max_model_len when shorter), 2 the engine's smallest cache (64 blocks, or max_model_len),
+    3 none. Two budgets with the same capacity give a start the same planned capacity (Engine._narrow_set)."""
+    streams = engine_streams(max_num_seqs, budget, per_slot, per_block, max_model_len, block_size, prefix_cache,
+                             cache_entries, host)
+    blocks, _ = kv_blocks(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache,
+                          cache_entries, host)
+    need = -(-max_model_len // block_size)
+    tokens = blocks * block_size
+    targets = (max_model_len, min(SMALL_KV_TOKENS, max_model_len), min(need, 64) * block_size)
+    return streams, next((i for i, t in enumerate(targets) if tokens >= t), len(targets))
+
+
+def capacity_text(cap: tuple[int, int], max_model_len: int) -> str:
+    """A capacity (streams, KV target) in words."""
+    target = (f"one request at the full context ({max_model_len:,} tokens)",
+              f"a KV cache of at least {min(SMALL_KV_TOKENS, max_model_len):,} tokens", "the smallest KV cache",
+              "less than the smallest KV cache")[cap[1]]
+    return f"{cap[0]} streams with {target}"
+
+
 def small_kv_warning(tokens: int, max_model_len: int, streams: int, per_slot: int) -> str | None:
     """The warning of a start whose KV cache holds fewer than SMALL_KV_TOKENS tokens per GPU (or fewer than
     max_model_len, when that is shorter), else None. per_slot: the bytes of one stream's state on one GPU. On two

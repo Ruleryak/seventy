@@ -357,13 +357,17 @@ the sum over every kept token, so the step keeps the target's distribution exact
 `FullVocab.measure` raises the row's min_p to the weight of the last token of its nucleus
 (`seventy.engine.spec.nucleus_floor`): from the merged top 64 logits when they hold the nucleus, else four radix
 passes over order-preserving keys of the logits (`csrc/nucleus.cu`; one kernel launch on one GPU, histograms summed
-over the ranks on more). The min_p path then samples the nucleus exactly. Each speculative graph has a second graph
-on the same inputs without this work: a step replays it when no row samples from the whole vocabulary, so batches of
-greedy and top-k rows do not pay for the sums and their all-gathers. The second graph of each key costs GPU memory
-outside the PyTorch allocator (the driver's memory for an instantiated graph, which the "CUDA graphs" figure of the
-reserve does not show): Inkling 2 Mini with DFlash2 on one GPU at 4 streams used 122 MiB for its 12 graphs and
-214 MiB for 24. The profile run's capture takes it before the KV budget is measured and the start's capture uses
-it again, so the KV budget counts it. A step with a sequence that asks for logprobs
+over the ranks on more). The min_p path then samples the nucleus exactly. On several GPUs each speculative graph can
+have a second graph on the same inputs without this work: a step replays it when no row samples from the whole
+vocabulary, so batches of greedy and top-k rows do not pay for the sums and their all-gathers (0.10 to 0.20 ms less
+per step on 2 and 4 GPUs; on one GPU no gain, so no second graph). Graphs cost GPU memory outside the PyTorch
+allocator (the driver's memory for the nodes of an instantiated graph, which the "CUDA graphs" figure of the reserve
+does not show; Inkling 2 Mini with DFlash2 on one GPU at 4 streams: 122 MiB for 12 graphs), and CUDA keeps that
+memory after the graphs are freed and gives it to later graphs. So the profile run captures one graph per key and
+measures that memory, the KV budget counts it, and the start captures the second set only when its memory beyond
+the profile's leaves the same streams and KV target (`Engine._narrow_set`; Flash-Next with MTP on three 32 GB GPUs:
+the second set took 278 MiB and would have left 2 streams at the full context instead of 8). A step with a
+sequence that asks for logprobs
 also replays the graph with this work, which keeps the LM head's input, and then the logprob graph of its option
 (`graph_logprobs` in `seventy/engine/spec.py`): it computes the raw logits again with the same product and gives the
 log probability, rank and top 20 of each row's new token as `sampling.logprobs_of` does on the host (the values can

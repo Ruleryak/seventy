@@ -602,3 +602,39 @@ def test_a_start_without_max_num_seqs_plans_for_the_most_automatic_streams(monke
             eng._measure_reserve()
         eng._build(64, 20, 0, False)
         assert seen[-1] == want and eng.scheduler.max_running == want
+
+
+def test_the_second_speculative_graph_set_is_captured_only_when_it_costs_no_capacity(monkeypatch, capsys):
+    """Engine._narrow_set: on tensor parallel ranks the second set's memory beyond the profile's graphs
+    (spec_graphs.narrow_bytes of the profile's driver measure) is taken from the KV budget only when the streams and
+    the KV target stay the same; else the set is not captured and the budget stays. One GPU, no drafter, no graphs:
+    never. A set reserve (--activation-reserve): always, at no budget cost."""
+    from seventy.engine import engine as E
+    from seventy.engine import spec_graphs
+
+    monkeypatch.setattr(spec_graphs, "FULL_VOCAB", True)
+    monkeypatch.delenv("SEVENTY_SPEC_PLAIN", raising=False)
+    eng = E.Engine.__new__(E.Engine)
+    eng.config = SimpleNamespace(cuda_graphs=True, activation_reserve_gib=None, max_num_seqs=None,
+                                 max_model_len=262144, block_size=16, prefix_cache=True, cache_entries=0)
+    eng.drafter = SimpleNamespace(cfg=SimpleNamespace(block=8), conf_w=None)
+    eng.model = SimpleNamespace(par=SimpleNamespace(size=3))
+    mib = 2**20
+    keys = spec_graphs.key_count(eng.drafter, *eng._spec_buckets(8))
+    eng._spec_driver = {"wide": (keys * 25 * mib, keys), "lp": (keys * mib, keys)}
+    extra = spec_graphs.narrow_bytes(eng._spec_driver, keys)
+    per_slot, per_block = 42 * mib, 7604 * 16
+    edge = 262144 // 16 * per_block + 10 * per_slot
+    assert extra > 0
+    assert eng._narrow_set(edge, per_slot, per_block, True) == (False, 0)
+    assert "not captured" in capsys.readouterr().out
+    assert eng._narrow_set(edge + (2 << 30), per_slot, per_block, True) == (True, extra)
+    assert "captured" in capsys.readouterr().out
+    eng.config.activation_reserve_gib = 2.5
+    assert eng._narrow_set(edge, per_slot, per_block, True) == (True, 0)
+    eng.config.activation_reserve_gib = None
+    eng.model.par.size = 1
+    assert eng._narrow_set(edge + (2 << 30), per_slot, per_block, True) == (False, 0)
+    eng.model.par.size = 3
+    eng.drafter = None
+    assert eng._narrow_set(edge + (2 << 30), per_slot, per_block, True) == (False, 0)

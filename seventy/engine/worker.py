@@ -259,7 +259,8 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
             elif msg[0] == "capture_spec":
                 from .spec_graphs import SpecGraphs
 
-                runner.spec_graphs = SpecGraphs(model, drafter, cache, device, msg[1], tuple(msg[2]), tuple(msg[3]))
+                runner.spec_graphs = SpecGraphs(model, drafter, cache, device, msg[1], tuple(msg[2]), tuple(msg[3]),
+                                                msg[4])
                 runner.spec_graphs.capture()
                 conn.send(("captured", None))
             elif msg[0] == "capture":
