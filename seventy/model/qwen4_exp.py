@@ -67,6 +67,9 @@ def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: flo
 HC_SPLIT = os.environ.get("SEVENTY_HC_SPLIT", "1") == "1"
 """Hyper-connections of 1 to 8 rows on the fused kernels with the sliced first product (seventy_hc_down_split);
 0: the unsliced one up to kernels.HC_ROWS rows, cuBLAS above (SEVENTY_HC_SPLIT)."""
+HC_Q8_FUSED_ROWS = 8
+"""Most rows of a Q8_0 hyper-connection on the fused kernels with FP32 activations (seventy_hc_down_split_q8,
+seventy_hc_up_combine_q8; at most 8)."""
 HC_Q8_ROWS = 64
 """Most rows of the first product of a Q8_0 hyper-connection on hc_down_q8_mma (launches of kernels.HC_MMA_ROWS rows);
 more rows take HC_Q8_DOWN_PLANS."""
@@ -78,6 +81,8 @@ GEMM-shaped kernels lose to cuBLAS."""
 HC_Q8_UP_ROWS = 64
 """Most rows of the second product of a Q8_0 hyper-connection on hc_up_q8_mma; more rows take hc_up_q8_rows (4
 streams, rank 256 or 320; else cuBLAS on dequantized values and seventy_hc_combine)."""
+HC_Q8_UP_LANES = 0
+"""The blocks per column group of hc_up_q8_rows (0: chosen by the library)."""
 
 
 class HyperConnection:
@@ -133,7 +138,7 @@ class HyperConnection:
         return True
 
     def _call_q8(self, h: torch.Tensor):
-        """__call__ on the Q8_0 weights. 1 to 8 rows: the fused kernels with FP32 activations
+        """__call__ on the Q8_0 weights. Up to HC_Q8_FUSED_ROWS rows: the fused kernels with FP32 activations
         (seventy_hc_down_split_q8, seventy_hc_up_combine_q8). More rows: seventy_hc_norm, then the first product with
         the act step on tensor cores: seventy_hc_down_q8_mma (in launches of up to kernels.HC_MMA_ROWS rows of nearly
         equal size: each row's sums do not depend on the others) up to HC_Q8_ROWS rows, the GEMM-shaped
@@ -145,7 +150,7 @@ class HyperConnection:
 
         first, up = self.q8
         rows = h.shape[0]
-        if rows <= 8:
+        if rows <= HC_Q8_FUSED_ROWS:
             s, inject, rs = kernels.hc_down_q8(h, self.norm, first, self.used, self.rank, self.hc, self.eps, self.work)
             return kernels.hc_up_combine_q8(s, up, h, self.norm, rs, self.hc), inject
         n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
@@ -175,7 +180,7 @@ class HyperConnection:
             return x, inject
         if self.hc == 4 and self.rank in (256, 320):
             x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
-            kernels.hc_up_q8_rows(s, up, n, self.hc, x)
+            kernels.hc_up_q8_rows(s, up, n, self.hc, x, HC_Q8_UP_LANES)
             return x, inject
         u = torch.mm(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T, out_dtype=torch.float32)
         return kernels.hc_combine(u, n, self.hc), inject

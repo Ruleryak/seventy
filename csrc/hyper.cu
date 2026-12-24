@@ -1581,7 +1581,7 @@ SEVENTY_API int64_t seventy_hc_q8_mma_workspace(int c_used, int k) {
          static_cast<int64_t>(sizeof(float));
 }
 
-/* The first product and the act step of a hyper-connection for 9 to kHcMmaRows rows on GGUF Q8_0 weights
+/* The first product and the act step of a hyper-connection for 1 to kHcMmaRows rows on GGUF Q8_0 weights
    (hc_down_q8_mma_kernel, then hc_down_q8_finish_kernel): n FP16 [rows, k] (seventy_hc_norm), first c_used Q8_0P rows
    of k values (row_bytes apart, k a multiple of kHcMmaSlice); s FP16 [rows, rank], inject FP32 [rows, hc] (when
    c_used > rank). */
@@ -1589,7 +1589,7 @@ SEVENTY_API int seventy_hc_down_q8_mma(void *s, float *inject, const void *n, co
                                        int rows, int k, int c_used, int rank, int hc, void *workspace,
                                        int64_t workspace_bytes, cudaStream_t stream) {
   using namespace seventy;
-  if (s == nullptr || n == nullptr || first == nullptr || rows <= 8 || rows > kHcMmaRows || k % kHcMmaSlice ||
+  if (s == nullptr || n == nullptr || first == nullptr || rows < 1 || rows > kHcMmaRows || k % kHcMmaSlice ||
       k < kHcMmaSlice || rank < 1 || c_used < rank || (c_used > rank && inject == nullptr) || hc < 1 ||
       row_bytes < k + k / 16 || row_bytes % 16 || !aligned(first, 16) || !aligned(n, 16) || workspace == nullptr ||
       !aligned(workspace, 16) || workspace_bytes < seventy_hc_q8_mma_workspace(c_used, k))
@@ -1604,13 +1604,13 @@ SEVENTY_API int seventy_hc_down_q8_mma(void *s, float *inject, const void *n, co
   return launch_status();
 }
 
-/* The second product and the combine step of a hyper-connection for more than 8 rows on GGUF Q8_0 weights
+/* The second product and the combine step of a hyper-connection on GGUF Q8_0 weights
    (hc_up_q8_mma_kernel, blocks of up to 64 rows): s FP16 [rows, rank], up hc x hidden Q8_0P rows of rank values
    (row_bytes apart), n FP16 [rows, hc x hidden] (seventy_hc_norm); x FP16 [rows, hidden]. */
 SEVENTY_API int seventy_hc_up_q8_mma(void *x, const void *s, const void *up, int64_t row_bytes, const void *n,
                                      int rows, int rank, int hc, int hidden, cudaStream_t stream) {
   using namespace seventy;
-  if (x == nullptr || s == nullptr || up == nullptr || n == nullptr || rows <= 8 ||
+  if (x == nullptr || s == nullptr || up == nullptr || n == nullptr || rows < 1 ||
       rank % 64 || rank < 64 || rank > kHcUpStride - 8 || hc < 1 || hc > kUpStreams || hidden % 32 || hidden < 32 ||
       row_bytes < rank + rank / 16 || row_bytes % 16 || !aligned(up, 16) || !aligned(s, 16))
     return SEVENTY_ERR_INVALID_ARGUMENT;
@@ -1652,8 +1652,9 @@ static int hc_rows_nt(int rows, int nt) {
 
 /* The launch of seventy_hc_down_q8_rows: kind 1 = hc_down_q8_rows_kernel (warps per block, 0: 3; n-tiles per row
    block, 0: hc_rows_nt), kind 2 = hc_down_q8_rows2_kernel (all tiles in one block of (tiles + 1) / 2 warps, 5 or 6;
-   n-tiles 2 or 4, 0: 4), kind 0 = 2 where it applies, else 1; slices of the k steps (0: enough blocks for 4 per SM on
-   80 SMs, at most one slice per 2 steps). */
+   n-tiles 2 or 4, 0: 4), kind 0 = 2 where it applies, else 1; slices of the k steps (0: kind 1, enough blocks for 4
+   per SM on 80 SMs; kind 2, at most the blocks that fit at once, 1 per SM at 4 n-tiles and 2 at 2 n-tiles; at most
+   one slice per 2 steps). */
 struct HcDownRows {
   int kind, warps, nt, blocks, groups, slices;
 };
@@ -1673,6 +1674,12 @@ static HcDownRows hc_down_rows_plan(int rows, int k, int c_used, int kind, int w
   }
   p.blocks = (rows + 8 * p.nt - 1) / (8 * p.nt);
   const int steps = k / 64;
+  if (slices < 1 && p.kind == 2) {
+    int dev = 0, sms = 80;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    slices = std::max(1, std::min(steps / 2, (p.nt == 2 ? 2 : 1) * sms / p.blocks));
+  }
   if (slices < 1) slices = std::max(1, std::min(steps / 2, (320 + p.groups * p.blocks - 1) / (p.groups * p.blocks)));
   p.slices = std::min(slices, steps);
   return p;

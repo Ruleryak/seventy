@@ -2172,7 +2172,7 @@ def hc_up_combine(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: torc
 
 
 HC_MMA_ROWS = 128
-"""Most rows of one launch of hc_down_q8_mma (it takes 9 or more; hc_up_q8_mma takes any number above 8)."""
+"""Most rows of one launch of hc_down_q8_mma (hc_up_q8_mma takes any number of rows)."""
 
 
 def hc_down_q8(h: torch.Tensor, norm: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int, eps: float,
@@ -2210,7 +2210,7 @@ def hc_up_combine_q8(s: torch.Tensor, up: torch.Tensor, h: torch.Tensor, norm: t
 
 def hc_down_q8_mma(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int,
                    work: tuple[torch.Tensor, torch.Tensor], s: torch.Tensor, inject: torch.Tensor | None) -> None:
-    """The first product and the act step of a hyper-connection for 9 to HC_MMA_ROWS rows of the normed streams n
+    """The first product and the act step of a hyper-connection for 1 to HC_MMA_ROWS rows of the normed streams n
     (FP16 [rows, hc x hidden], hc_norm) on GGUF Q8_0 weights first (c_used Q8_0P rows) with tensor cores
     (seventy_hc_down_q8_mma): writes s = silu(d / hc) (FP16 [rows, rank]) and, when c_used > rank, inject =
     2 sigmoid(d / hc) (FP32 [rows, hc])."""
@@ -2223,7 +2223,7 @@ def hc_down_q8_mma(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int,
 
 
 def hc_up_q8_mma(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor) -> None:
-    """The second product and the combine step of a hyper-connection for more than 8 rows on GGUF Q8_0 weights up
+    """The second product and the combine step of a hyper-connection on GGUF Q8_0 weights up
     (hc x hidden Q8_0P rows) with tensor cores (seventy_hc_up_q8_mma): x (FP16 [rows, hidden]) = the mean over
     streams of sigmoid(up s) n, for s FP16 [rows, rank] and the normed streams n."""
     _expect(s, "s", torch.float16)
