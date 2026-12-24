@@ -2307,6 +2307,8 @@ class Inkling2MoE:
             for stack in (self.gate_up, self.down):
                 if stack.packed is not None:
                     stack.to_gemm()
+            if EXPERT_COUNT and self.offloadable and not self.gguf:
+                self.cache = ExpertCache.counting(local, self.device)
             return
         if self._cpu_layout():
             self._host_gguf_cpu(hosted)
