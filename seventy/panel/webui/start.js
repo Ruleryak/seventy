@@ -28,7 +28,8 @@ Object.assign(TIPS, {
   seqs: ["Concurrent streams",
     "How many requests the engine works on at the same time. Other requests wait in a queue. More streams give more tokens per second in total, but each one gets a little slower.",
     "Automatic: when it starts, the engine measures its memory and takes the most streams, up to 8, that leave a KV cache of at least 32,768 tokens on each GPU (or one request at the context limit, when that is shorter). The plan shows the count. Set by hand to choose the count yourself.",
-    "Each stream keeps a state in GPU memory, so more streams leave a smaller KV cache. Use 1 or 2 for one person, 8 for several users or agents."],
+    "Each stream keeps a state in GPU memory, so more streams leave a smaller KV cache. Use 1 or 2 for one person, 8 for several users or agents. The slider ends at the most streams that these settings can start.",
+    "Above 64 streams, each decode step runs 64 of them in turn on the CUDA graphs, without drafts, so the total speed stays at that of 64 streams: MiniCPM5-15B Q4_K_M on one V100, greedy decode, 2,326 tokens per second with 64 streams, 2,311 with 100 and 2,315 with 128 (Repeatable replies: 2,248, 2,239 and 2,250; with DSpark 2,264, 2,252 and 2,270)."],
   util: ["GPU memory budget",
     "The part of each GPU's memory that seventy may use: 1.00 is all of it. When the engine starts, it measures the memory that its largest steps need (a full prompt step, the largest image, the CUDA graphs) and keeps exactly that free, so 1.00 is safe.",
     "Lower it only if another program must use these GPUs while seventy runs."],
@@ -72,7 +73,7 @@ Object.assign(TIPS, {
   repeatable: ["Repeatable replies",
     "On: a request with a seed, or a greedy one, gets the same reply whatever runs beside it. Off (default): such a reply can change after some tokens with the other requests of a step, the step kind (plain or verify), CUDA graphs or the prefix cache.",
     "The cost, measured per engine step on one V100: Qwen3.8-27B +0.2 % at 2K with one stream, +4 % (plain) and +12 % (verify) with 4 streams at 32K; MiniCPM5 up to +32 % at 128K. A prompt step holds one request, and the next turn of a conversation computes up to one prompt step (8,192 tokens) of the previous prompt again, and the previous reply.",
-    "The engine refuses models that the mode does not cover, more than 64 streams, and drafters that verify more tokens per stream than the model's repeatable attention covers. The plan says which."],
+    "The engine refuses models that the mode does not cover and drafters that verify more tokens per stream than the model's repeatable attention covers. The plan says which. With more than 64 streams, each decode step runs 64 of them in turn, without drafts, also when this is off: MiniCPM5-15B Q4_K_M on one V100, 100 streams, 2,239 tokens per second (off: 2,311; 64 streams: 2,248 and 2,326), with DSpark 2,196 (off: 2,252)."],
   int8: ["GGUF products with 8-bit activations",
     "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, decode steps round the activations of the routed experts to 8 bits first, as llama.cpp does, for the quant types, expert shapes and token counts where that measured faster; the other products stay exact. The answers change slightly.",
     "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
@@ -457,12 +458,22 @@ function startWithModel(path) {
 }
 
 /* ---------- controls ---------- */
+/* The index of the value of a sorted list nearest to v (the first of two that are as near). */
+function nearestIndex(values, v) {
+  let best = 0;
+  values.forEach((x, i) => { if (Math.abs(x - v) < Math.abs(values[best] - v)) best = i; });
+  return best;
+}
 /* A slider with its value in a box. ends: {min: "Off"} or {max: "Model limit"} names the value at that end (sent as
-   null). The box takes a typed number too. */
+   null). The box takes a typed number too. values: the sorted values that the slider steps through (from o.min to
+   o.max); the box takes any number between them. */
 function sliderEl(o) {
+  const vals = o.values || null;
+  const at = (v) => (vals ? nearestIndex(vals, v) : v);
+  const of = (p) => (vals ? vals[p] : p);
   const special = (v) => (o.ends && o.ends.min && v <= o.min ? o.ends.min : o.ends && o.ends.max && v >= o.max ? o.ends.max : null);
   const pos = o.value === null || o.value === undefined ? (o.ends && o.ends.max ? o.max : o.min) : Math.min(o.max, Math.max(o.min, o.value));
-  const range = el("input", { type: "range", min: o.min, max: o.max, step: o.step || 1, value: pos, "aria-label": o.label, disabled: o.disabled || null, "data-key": `${o.key}-range` });
+  const range = el("input", { type: "range", min: vals ? 0 : o.min, max: vals ? vals.length - 1 : o.max, step: vals ? 1 : o.step || 1, value: at(pos), "aria-label": o.label, disabled: o.disabled || null, "data-key": `${o.key}-range` });
   const box = el("input", { type: "text", class: "slider-val", inputmode: "decimal", "aria-label": `${o.label}, value`, disabled: o.disabled || null, "data-key": `${o.key}-box` });
   const show = (v) => {
     const sp = special(v);
@@ -471,19 +482,31 @@ function sliderEl(o) {
   };
   const valueOf = (v) => (special(v) ? null : v);
   show(pos);
-  range.addEventListener("input", () => { show(+range.value); o.onInput(valueOf(+range.value), true); });
-  range.addEventListener("change", () => o.onInput(valueOf(+range.value), false));
+  range.addEventListener("input", () => { show(of(+range.value)); o.onInput(valueOf(of(+range.value)), true); });
+  range.addEventListener("change", () => o.onInput(valueOf(of(+range.value)), false));
   box.addEventListener("focus", () => box.select());
   box.addEventListener("keydown", (e) => { if (e.key === "Enter") box.blur(); });
   box.addEventListener("change", () => {
     const n = parseFloat(box.value.replace(/[, _]/g, ""));
-    if (Number.isNaN(n)) { show(+range.value); return; }
+    if (Number.isNaN(n)) { show(of(+range.value)); return; }
     const v = Math.min(o.max, Math.max(o.min, o.parse ? o.parse(n) : n));
-    range.value = v;
+    range.value = at(v);
     show(v);
     o.onInput(valueOf(v), false);
   });
   return el("div", { class: "slider" + (o.disabled ? " is-na" : "") }, range, box);
+}
+/* The stream counts that the Concurrent streams slider steps through up to most (plan.streams_max: the most streams
+   whose state leaves the engine's smallest KV cache with these settings): every count up to 16, then four steps for
+   each doubling (20, 24, 28, 32, 40, ...), and most. */
+function streamSteps(most) {
+  const out = [];
+  for (let n = 1; n <= Math.min(16, most); n++) out.push(n);
+  for (let base = 16; base < most; base *= 2) {
+    for (const k of [1.25, 1.5, 1.75, 2]) if (base * k < most) out.push(base * k);
+  }
+  if (out[out.length - 1] !== most) out.push(most);
+  return out;
 }
 /* A field: its head (label, tip, Guided tag), its control and its notes. opts.alts: the other texts that the first
    note takes in other states of the page; they hold its room (hidden), so that no click changes the field's height. */
@@ -712,8 +735,10 @@ const FIELDS = [
     const now = hand ? s.max_num_seqs : planned || AUTO_STREAMS;
     const ctl = pillsEl([["auto", "Automatic"], ["hand", "Set by hand"]], hand ? "hand" : "auto",
       (v) => set("max_num_seqs", v === "hand" ? now : null), "Concurrent streams", { "data-key": "max_num_seqs" });
-    const extra = sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: now, disabled: !hand,
-      onInput: (v, live) => set("max_num_seqs", v, live) });
+    const fits = START.plan && START.plan.streams_max !== undefined ? START.plan.streams_max : 64;
+    const most = Math.max(1, fits, now);
+    const extra = sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: most, values: streamSteps(most),
+      value: now, disabled: !hand, onInput: (v, live) => set("max_num_seqs", Math.round(v), live) });
     const auto = (n) => `The engine starts the most streams, up to ${AUTO_STREAMS}, that leave a KV cache of at least ${fmt.int(AUTO_KV_TOKENS)} tokens on each GPU${n ? `: ${n} with these settings` : ""}.`;
     const notes = ["Each stream keeps a state in GPU memory: more streams leave a smaller KV cache.", auto(planned)];
     return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: [notes[0], auto(AUTO_STREAMS)] }];

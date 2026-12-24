@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 
 import torch
@@ -68,6 +69,30 @@ class Parallel:
 SINGLE = Parallel()
 
 
+PROMPT_SUMS = False
+"""True inside the forward pass of a prompt step of the row-invariant mode (prompt_step): its all-reduces and
+reduce-scatters outside the peer-to-peer kernels take NCCL's sums."""
+
+
+@contextlib.contextmanager
+def prompt_step(step):
+    """The forward pass of step: in the row-invariant mode (kernels.ROW_INVARIANT), a step of one sequence with more
+    than kernels.ROW_INVARIANT_ROWS rows is a prompt step (decode and verify steps of the mode hold at most that many
+    rows), whose all_reduce_sum and reduce_scatter_sum take NCCL's sums (PROMPT_SUMS). A prompt step holds one
+    request's chunk, and the scheduler cuts a prompt into chunks by its length and the prefill budget only
+    (Scheduler single_prefill, exact_reuse), so the same request on the same engine settings gets the same sums. NCCL
+    adds in an order that depends on the size of the message; the ordered sums are needed only where a step holds
+    rows of several sequences (decode and verify steps). The sums of a prompt step then differ from those of the
+    replicated path when the step splits by rows (qwen4_exp._forward_sp)."""
+    global PROMPT_SUMS
+    on = kernels.ROW_INVARIANT and step.num_seqs == 1 and step.num_tokens > kernels.ROW_INVARIANT_ROWS
+    saved, PROMPT_SUMS = PROMPT_SUMS, on
+    try:
+        yield
+    finally:
+        PROMPT_SUMS = saved
+
+
 SHARD_ALIGN = 64
 """The exchange form of ordered_all_reduce cuts the message into shards of whole multiples of this many values (128
 bytes of FP16), padding the end: on 3 V100s, shards of n / 3 values (not 128-byte aligned) made NCCL and the sum
@@ -76,13 +101,14 @@ kernels take slow paths (8192 x 2048 FP16: 2.39 ms, aligned 1.34 ms, the same bi
 
 def all_reduce_sum(x: torch.Tensor, group=None) -> torch.Tensor:
     """The sum of x over the ranks of group (default: all ranks), in place in x, for the all-reduces that the
-    peer-to-peer kernels do not take. In the row-invariant mode (kernels.ROW_INVARIANT, --repeatable):
-    ordered_all_reduce, whose sums do not depend on a value's place in the message, so a row's sum does not depend
-    on the other rows of the step and equals that of the peer-to-peer kernels. Else NCCL's all-reduce: every rank
+    peer-to-peer kernels do not take. In the row-invariant mode (kernels.ROW_INVARIANT, --repeatable), outside its
+    prompt steps (prompt_step): ordered_all_reduce, whose sums do not depend on a value's place in the message, so a
+    row's sum does not depend on the other rows of the step and equals that of the peer-to-peer kernels. Else NCCL's
+    all-reduce: every rank
     gets the same sums, and two runs of the same steps get the same bits, which is all that the default mode gives;
     on prompt steps it takes about half the time (8192 x 2048 FP16 on 2, 3 and 4 V100s: 0.99, 0.68 and 0.51 ms
     against 1.68, 1.34 and 0.95 ms). Returns x."""
-    if kernels.ROW_INVARIANT:
+    if kernels.ROW_INVARIANT and not PROMPT_SUMS:
         return ordered_all_reduce(x, group)
     if torch.distributed.get_world_size(group) == 1:
         return x
@@ -133,10 +159,10 @@ def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
 
 def reduce_scatter_sum(out: torch.Tensor, x: torch.Tensor, group=None) -> torch.Tensor:
     """This rank's part of the sum of x over the ranks of group into out (x [world * n, ...], out [n, ...]). In the
-    row-invariant mode (kernels.ROW_INVARIANT): ordered_reduce_scatter, the arithmetic of the all-reduce of that
-    mode, so a sequence-parallel prefill gives the bits of the replicated path. Else NCCL's reduce-scatter (the
-    default mode's all-reduce is NCCL's too; their sums can differ in the last bits). Returns out."""
-    if kernels.ROW_INVARIANT:
+    row-invariant mode (kernels.ROW_INVARIANT) outside its prompt steps (prompt_step): ordered_reduce_scatter, the
+    arithmetic of the all-reduce of that mode. Else NCCL's reduce-scatter (the all-reduce there is NCCL's too; their
+    sums can differ in the last bits). Returns out."""
+    if kernels.ROW_INVARIANT and not PROMPT_SUMS:
         return ordered_reduce_scatter(out, x, group)
     if torch.distributed.get_world_size(group) == 1:
         out.copy_(x)

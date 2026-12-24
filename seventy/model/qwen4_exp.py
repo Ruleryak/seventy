@@ -1162,9 +1162,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         else:
             slots = ops.kv_slots(step.query_start, step.context_lens, step.block_tables, step.block_size)
         cache.positions.view(-1, 3)[slots] = step.positions.T.to(cache.positions.dtype)
-        if (x0.is_cuda and stash is None and self.loop is None and self.par.size > 1 and 0 < SP_ROWS <= x0.shape[0]
-                and (not kernels.ROW_INVARIANT or -(-x0.shape[0] // self.par.size) > kernels.ROW_INVARIANT_ROWS)
-                and all(layer.ple is None or layer.ple.gpu is not None for layer in self.layers)):
+        if x0.is_cuda and stash is None and self.splits(x0.shape[0]):
             return self._forward_sp(step, cache, capture, top, x0, rope, slots)
         h = x0.repeat(1, e.hc_count)
         captured = {}
@@ -1286,6 +1284,18 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             ACTIVE_LORA.clear()
         return h
 
+    def splits(self, rows: int) -> bool:
+        """Whether a step of rows rows without a stash (a prompt step, or a decode step outside the row-invariant
+        mode) splits its streams by rows (_forward_sp): several GPUs, no loop adapter, at least SP_ROWS rows (in the
+        row-invariant mode more than kernels.ROW_INVARIANT_ROWS rows per GPU) and the PLE tables on the GPUs. Only
+        the rows and the engine's settings decide it; in the row-invariant mode the rows of a prompt step follow
+        from the prompt's length and the prefill budget (Scheduler single_prefill, exact_reuse)."""
+        from ..ops import kernels
+
+        return (self.loop is None and self.par.size > 1 and 0 < SP_ROWS <= rows
+                and (not kernels.ROW_INVARIANT or -(-rows // self.par.size) > kernels.ROW_INVARIANT_ROWS)
+                and all(layer.ple is None or layer.ple.gpu is not None for layer in self.layers))
+
     def _forward_sp(self, step: StepInput, cache: ModelCache, capture: tuple[int, ...], top: int, x0: torch.Tensor,
                     rope, slots):
         """forward for a prefill step on several GPUs with the streams split by rows (sequence parallel): rank r
@@ -1293,9 +1303,8 @@ class Qwen4ExpTextModel(Qwen35TextModel):
         the hyper-connections, the injections and the PLE gates only for them, which every rank ran for all rows
         before (about a third of a prefill step). Each block input is all-gathered for the block, and the block's
         partial sums go back with a reduce-scatter instead of an all-reduce (the same NCCL traffic;
-        parallel.reduce_scatter_sum: in the row-invariant mode the sums of that mode's all-reduce, FP32 in rank order,
-        rounded once). The PLE layer gathers its gates and runs the rest for all rows; captured streams are
-        gathered."""
+        parallel.reduce_scatter_sum, NCCL's sums also in the prompt steps of the row-invariant mode). The PLE layer
+        gathers its gates and runs the rest for all rows; captured streams are gathered."""
         par, e = self.par, self.cfg.exp
         rows = x0.shape[0]
         share = -(-rows // par.size)

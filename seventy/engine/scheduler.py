@@ -107,6 +107,9 @@ class Request:
     """The request's seventy.engine.constrain.Constrained (the grammar of its reply), or None."""
     sampler_state: dict = field(default_factory=dict)
     prompt_logprobs_sent: bool = False
+    ran: int = 0
+    """engine.RUNS when a part of a decode step last held this sequence (engine.step_parts: in steps of more rows
+    than one part, the sequences that ran longest ago go first; 0: never)."""
 
     def __setattr__(self, name, value):
         """A new blocks list (not an append to the current one) bumps blocks_epoch, so that the spec graphs know
@@ -920,8 +923,9 @@ class Scheduler:
         token of the prompt is a decode row also after a cache hit. A request with prompt_logprobs (prefill steps of
         PROMPT_LOGPROBS_CHUNK rows) leaves no entry.
 
-        max_step_rows (the row-invariant mode: 64): a decode step holds at most this many rows; sequences that would
-        go beyond it verify no drafts in that step (a plain row; with keyed sampling the drafts change only how many
+        max_step_rows (64 in the row-invariant mode and with CUDA graphs, the rows of the largest decode graph): a
+        decode step holds at most this many rows of drafts; sequences that would go beyond it verify no drafts in
+        that step (a plain row; with keyed sampling the drafts change only how many
         tokens a step gives). The CUDA graphs of speculative steps stay within it by their buckets; this covers the
         host verify steps."""
         self.blocks = BlockAllocator(num_blocks)

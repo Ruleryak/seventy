@@ -205,3 +205,74 @@ def test_the_default_mode_reduce_scatter_is_nccls(monkeypatch):
     monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
     parallel.reduce_scatter_sum(out, x)
     assert calls == ["reduce_scatter", "all_to_all"]
+
+
+def test_prompt_steps_of_the_row_invariant_mode_take_nccls_sums(monkeypatch):
+    """parallel.prompt_step: in the row-invariant mode, a forward pass of one sequence with more than 64 rows (a
+    prompt step: decode and verify steps of the mode hold at most 64 rows) sums with NCCL's all-reduce and
+    reduce-scatter; a step of one sequence with at most 64 rows, a step of several sequences (decode, verify) and the
+    vision towers outside a step keep the rank-order sums; the default mode always takes NCCL's."""
+    from types import SimpleNamespace
+
+    from seventy import parallel
+    from seventy.ops import kernels
+
+    calls = []
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 3)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda x, group=None: calls.append("nccl"))
+    monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor",
+                        lambda out, x, group=None: calls.append("nccl") or out.copy_(x[: out.shape[0]]))
+    monkeypatch.setattr(parallel, "ordered_all_reduce", lambda x, group=None: calls.append("ordered") or x)
+    monkeypatch.setattr(parallel, "ordered_reduce_scatter", lambda out, x, group=None: calls.append("ordered") or out)
+
+    def step(seqs, rows):
+        return SimpleNamespace(num_seqs=seqs, num_tokens=rows)
+
+    def sums(s):
+        calls.clear()
+        x = torch.ones(3 * SCATTER_ROWS, DIM, dtype=torch.float16)
+        if s is None:
+            parallel.all_reduce_sum(x)
+            parallel.reduce_scatter_sum(torch.empty(SCATTER_ROWS, DIM, dtype=torch.float16), x)
+        else:
+            with parallel.prompt_step(s):
+                parallel.all_reduce_sum(x)
+                parallel.reduce_scatter_sum(torch.empty(SCATTER_ROWS, DIM, dtype=torch.float16), x)
+        return list(calls)
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    assert sums(step(1, 1500)) == ["nccl", "nccl"] and sums(step(1, 65)) == ["nccl", "nccl"]
+    for other in (step(1, 64), step(1, 1), step(2, 1500), step(64, 64), None):
+        assert sums(other) == ["ordered", "ordered"], other
+    assert not parallel.PROMPT_SUMS
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    for any_step in (step(1, 1500), step(8, 8), None):
+        assert sums(any_step) == ["nccl", "nccl"], any_step
+
+
+def test_the_split_of_a_prompt_step_follows_its_rows_and_the_settings(monkeypatch):
+    """Qwen4ExpTextModel.splits: whether a prompt step splits its streams by rows depends on the step's rows and the
+    engine's settings only (GPUs, loop adapter, SP_ROWS, the PLE tables on the GPUs); in the row-invariant mode more
+    than 64 rows per GPU (a prompt step there; the rows follow from the prompt's length and the prefill budget)."""
+    from types import SimpleNamespace
+
+    from seventy.model import qwen4_exp
+    from seventy.ops import kernels
+
+    def model(size=4, loop=None, ple_on_gpu=True):
+        ple = SimpleNamespace(gpu=object() if ple_on_gpu else None)
+        return SimpleNamespace(loop=loop, par=SimpleNamespace(size=size), layers=[SimpleNamespace(ple=None),
+                                                                                  SimpleNamespace(ple=ple)])
+
+    splits = qwen4_exp.Qwen4ExpTextModel.splits
+    monkeypatch.setattr(qwen4_exp, "SP_ROWS", 256)
+    for mode, rows, want in ((False, 255, False), (False, 256, True), (True, 256, False), (True, 257, True),
+                             (True, 8192, True), (False, 8192, True)):
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", mode)
+        assert splits(model(), rows) is want, (mode, rows)
+        assert splits(model(), rows) is splits(model(), rows)
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    assert not splits(model(size=1), 8192) and not splits(model(loop=object()), 8192)
+    assert not splits(model(ple_on_gpu=False), 8192)
+    monkeypatch.setattr(qwen4_exp, "SP_ROWS", 0)
+    assert not splits(model(), 8192)

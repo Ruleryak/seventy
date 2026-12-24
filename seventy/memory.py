@@ -750,7 +750,8 @@ def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
                         vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False,
-                        scaled: bool = False, vision_fp32: bool = False, drafter: str | None = None) -> int:
+                        scaled: bool = False, vision_fp32: bool = False, drafter: str | None = None,
+                        repeatable: bool | None = None) -> int:
     """An estimate, before a first start, of the memory the engine keeps free on each GPU (the engine measures it
     when it starts: Engine._measure_reserve). Fitted to measured starts with a margin: the prompt step holds the
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
@@ -762,7 +763,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image; vision_fp32:
     the FP32 tower of --vision-precision fp32, which adds Family.vision_fp32_activation) beside the embeddings that
     wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes), when that is
-    more; the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
+    more (repeatable: the engine's mode, which sets the tower's all-reduce temporaries; None: the mode of this
+    process); the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
     drafter_method); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
@@ -781,7 +783,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     if vision and cfg.vision is not None:
         pixels, tokens = families.of(cfg).largest_image(cfg, max_image_pixels)
         held, waiting = pending_image_bytes(2 * t.hidden_size, tokens, prefill_budget)
-        image = families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp) + waiting
+        image = families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp, repeatable) + waiting
         if vision_fp32:
             image += families.of(cfg).vision_fp32_activation(cfg, pixels, tp)
         image = max(image, prompt + held)
@@ -986,7 +988,8 @@ def host_logits_bytes(cfg: ModelConfig, max_num_seqs: int = 8, drafts: int = 0) 
 
 
 ROW_INVARIANT_ROWS = 64
-"""Most rows of a decode or verify step that the row-invariant mode covers (kernels.ROW_INVARIANT_ROWS)."""
+"""Most rows of one forward pass of a decode or verify step in the row-invariant mode (kernels.ROW_INVARIANT_ROWS):
+a step of more rows runs as parts of at most this many rows (engine.step_parts)."""
 
 HD_DECODE_ROWS = 512
 """Most query rows of a step that the decode path of seventy.ops.attention_hd covers (its DECODE_ROWS; here without
@@ -994,13 +997,10 @@ the kernel module, so that the control panel reads it without PyTorch)."""
 
 
 def row_invariant_scope(max_num_seqs: int, tokens: int | None, block: int | None) -> str | None:
-    """Why the row-invariant mode cannot cover an engine with these settings, or None: a plain step holds one row
-    per sequence (at most ROW_INVARIANT_ROWS); a verify step holds up to the drafter's block of rows per sequence,
-    which the family's row-invariant attention covers up to `tokens` (Family.row_invariant_tokens; None: no
-    limit)."""
-    if max_num_seqs > ROW_INVARIANT_ROWS:
-        return (f"it covers steps of at most {ROW_INVARIANT_ROWS} rows, and --max-num-seqs {max_num_seqs} makes "
-                "plain steps of more rows")
+    """Why the row-invariant mode cannot cover an engine with these settings, or None: a verify step holds up to the
+    drafter's block of rows per sequence, which the family's row-invariant attention covers up to `tokens`
+    (Family.row_invariant_tokens; None: no limit). Any number of sequences is covered: a decode step of more than
+    ROW_INVARIANT_ROWS rows runs in parts (engine.step_parts). max_num_seqs stays for the callers."""
     if block is not None and tokens is not None and block > tokens:
         return (f"the drafter verifies up to {block} tokens of a sequence in one step, and the model's "
                 f"row-invariant attention covers {tokens}")

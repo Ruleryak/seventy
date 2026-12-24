@@ -569,7 +569,8 @@ class Inkling2Family(Family):
         moe = rows * (h * MOE_ROW_VALUE + h * 8 // 3 + MOE_ROW_BYTES + STEP_ROW_BYTES) + pairs * pair
         return max(core, moe) + (rows * h * 10 if captures else 0)
 
-    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
+    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1, row_invariant: bool | None = None
+                          ) -> int:
         """Family.vision_peak_bytes: the tensors of Inkling's vision tower (model.inkling_vision.InklingVisionTower on
         the fused kernels) alive at its peak, the GELU of a block's MLP on its first chunk of VISION_CHUNK rows, on
         rank 0 (the most heads and MLP columns), for the engine's probe image (largest_image_size). For each row (the
@@ -601,7 +602,7 @@ class Inkling2Family(Family):
         gelu = [rows * d * 4, rows * d * 2, rows * columns * 2, rows * columns * 2]
         peak = sum(allocation_bytes(n) for n in base + gelu)
         if tp > 1:
-            summed = [rows * columns * 2, rows * d * 4, rows * d * 4] + all_reduce_bytes(rows * d, tp)
+            summed = [rows * columns * 2, rows * d * 4, rows * d * 4] + all_reduce_bytes(rows * d, tp, row_invariant)
             peak = max(peak, sum(allocation_bytes(n) for n in base + summed))
         return peak
 

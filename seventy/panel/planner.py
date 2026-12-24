@@ -351,12 +351,14 @@ def reserve_for(s: Settings, cfg, tp: int, drafter, measured: dict | None) -> in
 
 def estimated_reserve(s: Settings, cfg, tp: int, drafter) -> int:
     """memory.activation_estimate of settings s: a GGUF folder's experts with .scale factors
-    (Family.gguf_scaled_experts) count their FP32 prefill buffers."""
+    (Family.gguf_scaled_experts) count their FP32 prefill buffers; the vision tower's all-reduce takes the
+    temporaries of the mode that Repeatable replies set (--repeatable)."""
     gguf = is_gguf_folder(s.model)
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
                                       dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
                                       scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model),
-                                      vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter))
+                                      vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter),
+                                      repeatable=s.repeatable)
 
 
 def vision_fp32(s: Settings) -> bool:
@@ -404,6 +406,30 @@ def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, 
     p = memory.plan(cfg, gpu_bytes, used, tp, streams + entries, 16, s.kv_cache_dtype,
                     s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
     return p, entries, per_slot, per_block, streams
+
+
+def most_streams(s: Settings, room: int, per_slot: int, per_block: int, max_len: int) -> int:
+    """The most streams (--max-num-seqs) whose start the engine accepts with room bytes of KV budget on each GPU:
+    their state slots and prefix-cache entries leave the engine's smallest KV cache, 64 blocks or max_len
+    (Engine.__init__ refuses fewer: memory.kv_shortage); 0 when one stream does not."""
+    least = min(-(-max_len // 16), 64)
+
+    def fits(n: int) -> bool:
+        return memory.kv_blocks(room, n, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
+                                s.host_cache_gib != 0)[0] >= least
+
+    if not fits(1):
+        return 0
+    top = max(2, room // max(1, per_slot) + 1)
+    low, high = 1, 2
+    while high < top and fits(high):
+        low, high = high, min(top, 2 * high)
+    if fits(high):
+        return high
+    while high - low > 1:
+        mid = (low + high) // 2
+        low, high = (mid, high) if fits(mid) else (low, mid)
+    return low
 
 
 def _named_read_errors(fn):
@@ -568,6 +594,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     auto = s.max_num_seqs is None
     p, entries, per_slot, per_block, streams = kv_plan(s, cfg, tp, gpu_bytes, weights + overhead, reserve, drafter,
                                                        rings, mtp)
+    room = int(gpu_bytes * s.gpu_memory_utilization) - weights - overhead - reserve
+    out["streams_max"] = most_streams(s, room, per_slot, per_block, max_len)
     if auto:
         s = dataclasses.replace(s, max_num_seqs=streams)
     slots = s.max_num_seqs + entries

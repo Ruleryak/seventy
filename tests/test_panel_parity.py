@@ -124,10 +124,11 @@ def qwen_config():
 
 
 def test_repeatable_problems_follow_the_engine_checks(tmp_path, monkeypatch):
-    """The plan refuses Repeatable replies as the engine start does: a family gap for the KV cache format
-    (Family.row_invariant_gap; a Qwen model takes the INT8 and the FP16 KV cache), more than 64 streams, and a drafter
-    whose verify rows per stream (its drafts and one) pass the 64 // 2 = 32 rows that the attention covers for 2 query
-    heads per KV head: a DFlash2 block of 40 rows, not 7 MTP drafts (8 rows)."""
+    """The plan refuses Repeatable replies as the engine start does: a model whose family has a gap for the KV cache
+    format (Family.row_invariant_gap; a stand-in gap for FP16 here, as the Qwen families cover both caches), and a
+    drafter whose verify rows per stream (its drafts and one) pass the 64 // 2 = 32 rows that the attention covers for
+    2 query heads per KV head: a DFlash2 block of 40 rows, not 7 MTP drafts (8 rows). Any number of streams is covered
+    (decode steps of more than 64 rows run in parts)."""
     cfg = qwen_config()
     wide = tmp_path / "dflash2"
     wide.mkdir()
@@ -135,15 +136,15 @@ def test_repeatable_problems_follow_the_engine_checks(tmp_path, monkeypatch):
                                                   "dflash_config": {"block_size": 40}}))
     s = Settings(model="/m", gpus=[0], repeatable=True)
     assert planner.repeatable_problems(s, cfg) == []
-    fp16 = Settings(model="/m", gpus=[0], repeatable=True, kv_cache_dtype="fp16")
-    assert planner.repeatable_problems(fp16, cfg) == []
-    family = type(families.of(cfg))
-    monkeypatch.setattr(family, "row_invariant_gap", lambda self, c, kv: f"no kernels for {kv}")
-    gap = planner.repeatable_problems(fp16, cfg)
-    assert len(gap) == 1 and "FP16 KV cache" in gap[0] and "no kernels for fp16" in gap[0]
+    assert planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, kv_cache_dtype="fp16"),
+                                       cfg) == []
+    fam = type(families.of(cfg))
+    monkeypatch.setattr(fam, "row_invariant_gap",
+                        lambda self, c, kv: "its row-invariant attention takes INT8" if kv == "fp16" else None)
+    fp16 = planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, kv_cache_dtype="fp16"), cfg)
+    assert len(fp16) == 1 and "FP16 KV cache" in fp16[0] and "INT8" in fp16[0]
     monkeypatch.undo()
-    many = planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, max_num_seqs=80), cfg)
-    assert len(many) == 1 and "Concurrent streams 80" in many[0]
+    assert planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, max_num_seqs=256), cfg) == []
     assert planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, draft_model="mtp",
                                                 mtp_tokens=7), cfg) == []
     block = planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, draft_model=str(wide)), cfg)
@@ -179,3 +180,45 @@ def test_weight_options_key_the_probes_and_their_environment(tmp_path, monkeypat
     keys = {planner.profile_key(Settings(model="/m", gpus=[0], **{k: True}), 1)
             for k in ("nano_fp8", "mxfp8_rows", "repeatable", "dense_q8")}
     assert len(keys) == 4 and planner.profile_key(Settings(model="/m", gpus=[0]), 1) not in keys
+
+
+def test_the_streams_slider_reaches_the_most_streams_that_the_engine_starts():
+    """--max-num-seqs takes any count whose start fits; the panel's Concurrent streams slider ends at plan.streams_max
+    (planner.most_streams): the most streams whose state slots and prefix-cache entries leave the engine's smallest
+    KV cache (64 blocks, or max_model_len), which Engine.__init__ refuses below. Per stream and per block bytes of a
+    MiniCPM5-like state (0.6 MiB, a large maximum), a Qwen-like one (63 MiB) and a tiny budget (one stream fits, two
+    do not); with and without the prefix cache. The slider steps through every count up to 16, then four steps per
+    doubling, and ends at the maximum (streamSteps; its box takes any count between)."""
+    import shutil
+
+    import pytest
+
+    cases = [(20 << 30, 650_000, 236_000, 262144), (20 << 30, 66_000_000, 177_000, 262144),
+             (66_000_000 + 64 * 177_000 + 66_000_000, 66_000_000, 177_000, 262144), (1 << 30, 650_000, 236_000, 512)]
+    for room, per_slot, per_block, max_len in cases:
+        for prefix in (False, True):
+            s = Settings(model="/m", gpus=[0], prefix_cache=prefix)
+            least = min(-(-max_len // 16), 64)
+
+            def fits(n, s=s, room=room, per_slot=per_slot, per_block=per_block, max_len=max_len):
+                return memory.kv_blocks(room, n, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
+                                        s.host_cache_gib != 0)[0] >= least
+
+            most = planner.most_streams(s, room, per_slot, per_block, max_len)
+            assert most >= 1 and fits(most) and not fits(most + 1), (room, per_slot, prefix, most)
+            assert all(fits(n) for n in range(1, min(most, 300) + 1))
+    assert planner.most_streams(Settings(model="/m", gpus=[0]), 1 << 20, 66_000_000, 177_000, 262144) == 0
+    js = (WEBUI / "start.js").read_text()
+    block = re.search(r'\{ id: "max_num_seqs".*?\n  \} \},', js, re.S).group(0)
+    assert "START.plan.streams_max" in block and "values: streamSteps(most)" in block and "max: 64" not in block
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node to run the page's rule")
+    steps = re.search(r"function streamSteps\(most\) \{.*?\n\}\n", js, re.S).group(0)
+    near = re.search(r"function nearestIndex\(values, v\) \{.*?\n\}\n", js, re.S).group(0)
+    script = steps + near + "console.log(JSON.stringify([streamSteps(1), streamSteps(16), streamSteps(100), " \
+        "streamSteps(4000).length, nearestIndex(streamSteps(100), 100), nearestIndex(streamSteps(100), 90)]));"
+    got = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert got[0] == [1] and got[1] == list(range(1, 17))
+    assert got[2] == list(range(1, 17)) + [20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 100]
+    assert got[3] < 60 and got[4] == len(got[2]) - 1 and got[2][got[5]] == 96

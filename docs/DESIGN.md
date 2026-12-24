@@ -182,8 +182,11 @@ API server process ──requests/tokens──────┘
 - Small all-gathers on several GPUs use the peer buffers (`seventy_ar_gather`) instead of NCCL.
 - The peer-to-peer all-reduce sums the GPUs' values in GPU order in FP32 and rounds once. Other all-reduces
   (`all_reduce_sum` in `seventy/parallel.py`) take NCCL's: the same sums on every GPU and for the same steps, about
-  half the time of an ordered form on prompt steps. In the row-invariant mode NCCL only moves bytes and each GPU adds
-  as the peer-to-peer kernels do (`ordered_all_reduce`), so a row's sum does not depend on the other rows.
+  half the time of an ordered form on prompt steps. In the row-invariant mode's decode and verify steps NCCL only
+  moves bytes and each GPU adds as the peer-to-peer kernels do (`ordered_all_reduce`), so a row's sum does not
+  depend on the other rows. Its prompt steps hold one request's chunk, cut by the prompt's length and the prefill
+  budget only, and take NCCL's sums (`parallel.prompt_step`): the same request on the same settings gets the same
+  bits.
 
 ## Constrained decoding
 
@@ -224,8 +227,20 @@ shape, and rows that other steps computed (the prefix cache).
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).
-  - A step holds at most 64 rows; the engine refuses `--max-num-seqs` above 64 and models that the mode does not
-    cover (`Family.row_invariant_gap`).
+  - A forward pass holds at most 64 rows: a decode step of more rows runs as parts of 64 rows each
+    (`engine.step_parts`, also without CUDA graphs). The sequences of a decode step do not depend on each other, so
+    a sequence gets its bits at any number of streams. Drafts are verified only in steps of at most 64 rows
+    (`Scheduler.max_step_rows`). The engine refuses models that the mode does not cover
+    (`Family.row_invariant_gap`).
+- More than 64 streams (both modes, with CUDA graphs): the largest decode graph holds 64 rows, so a decode step of
+  more rows runs as whole parts of 64 rows on the graphs, the streams beyond the last whole part wait, and the ones
+  that ran longest ago go first in the next step (`engine.step_parts`, `Request.ran`). Each part reads every weight,
+  so a part of fewer rows would give fewer tokens for much of a part's time. Drafts are not verified in such steps
+  (`Scheduler.max_step_rows`). The parts are pipelined (`Engine._decode_parts`): the step queues the graph of each
+  part before it reads the tokens of the part before it, so the host work of one part runs while the GPU computes
+  the next. The sampler's device work of a part runs before the next part (`sampling.sample_start`), and the rows
+  that the host sampler reads later are copied out of the graph's output buffer first; the speculative graphs copy
+  each part's outputs to host tensors of that part (`SpecGraphs.to_host_start`).
 
 ## Images and videos
 
@@ -308,9 +323,9 @@ The planner and the engine use one memory model. Per GPU:
   MTP layer and the engine writes a notice.
 - Qwen4-Exp (`seventy/model/qwen4_exp.py`): hyper-connections (`csrc/hyper.cu`), n-gram embeddings read from pinned
   host memory (`csrc/ple.cu`), the QSA indexer and sparse attention (`csrc/qsa.cu`). Multi-GPU prefill splits the
-  hyper-connection streams by rows (`_forward_sp`) and reduce-scatters the sums (`parallel.reduce_scatter_sum`: NCCL,
-  or the all-reduce's ordered sums in the row-invariant mode); its streams differ from the replicated path's by sum
-  order, and are the same bits in the row-invariant mode. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
+  hyper-connection streams by rows (`_forward_sp`, `splits`: the step's rows and the settings decide) and
+  reduce-scatters with NCCL (`parallel.reduce_scatter_sum`); its streams differ from the replicated path's by sum
+  order. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
 - GGUF `qwen4exp`: the loader undoes llama.cpp's converter; the n-gram table stays in its blocks in host memory.
   Q8_0 hyper-connection weights stay Q8_0 on the GPU (half the bytes of FP16 copies; `SEVENTY_HC_Q8=0` keeps FP16
   copies): fused kernels up to 8 rows, tensor-core kernels up to 32 rows, GEMM-shaped kernels or cuBLAS above.

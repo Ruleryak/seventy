@@ -60,7 +60,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 
 | Option | Default | Effect |
 |---|---|---|
-| `--max-num-seqs` | up to `8` | Requests that run at the same time (streams). Fewer streams give a larger KV cache. |
+| `--max-num-seqs` | up to `8` | Requests that run at the same time (streams). Fewer streams give a larger KV cache. Above 64, each decode step runs 64 streams in turn on the CUDA graphs, without drafts. |
 | `--max-model-len` | the model's limit | The longest request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context by this factor with YaRN. Short replies can change a little. |
 | `--kv-cache-dtype` | `int8` | `fp16`: twice the memory per token. |
@@ -129,21 +129,34 @@ The chat and completion endpoints take the request fields of vLLM's and llama.cp
 | `typical_p`, `top_n_sigma`, `xtc_*`, `dynatemp_*`, `dry_*`, `mirostat*`, `samplers`, `repeat_last_n` | llama.cpp's sampler chain. |
 | `thinking_token_budget`, `reasoning_budget_tokens`, `cache_salt`, `cache_prompt` | Thinking budget; prefix cache. |
 | `priority` (vLLM), `service_tier` (OpenAI) | Waiting requests start by tier (`priority`, `auto`, `flex`), then `priority` (lower first). |
+| `add_generation_prompt`, `continue_final_message`, `echo` | As vLLM, for every model. A continued assistant message that ends in its reasoning (Qwen4: reasoning and no content; Mistral 5 Nano: an open `thinking` part) continues the reasoning. |
 
-Format fields (chat and completion requests): the engine enforces the format while it samples.
+Format fields: the engine enforces the format while it samples.
 
-- `response_format` (`json_object`, `json_schema`, `structural_tag`); llama.cpp's `json_schema` and `grammar` (GBNF
-  or Lark); vLLM's `structured_outputs` (`json`, `json_object`, `regex`, `choice`, `grammar`, `structural_tag`).
-- llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`): the format starts at the first trigger.
-- Several format fields: `response_format` replaces the format of its kind; fields with different formats get HTTP
-  400.
+- `response_format` (`json_object`, `json_schema`, `structural_tag`); llama.cpp's `json_schema` and `grammar` (GBNF or
+  Lark); vLLM's `structured_outputs` (`json`, `json_object`, `regex`, `choice`, `grammar`, `structural_tag`). Chat
+  and completion requests. A GBNF literal with the text of a control token (for example `<tool_call>`) also takes
+  that token, as in llama.cpp.
+- `structural_tag`: `structures` (each with `begin`, `schema`, `end`) and `triggers`. The text is free; at a trigger,
+  a structure starts with its `begin`, then a JSON value of its `schema`, then its `end`. Also XGrammar's form with
+  `format` (every format type of XGrammar's structural tags, as vLLM's xgrammar backend). Free text ends at the first
+  string that follows it unless that string ends the output, and takes no control tokens other than those that the
+  format names. HTTP 400: free text before a JSON value, a regular expression, a grammar or a repetition; free
+  tokens before a string; a string `format` in the XML styles.
+- llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`, `preserved_tokens`): the grammar starts at the first
+  trigger. In chat replies the triggers count in the content, not in the reasoning; a lazy grammar with the tool calls
+  of `auto` gets HTTP 400.
+- More than one format field: `response_format` replaces the format of its kind in `structured_outputs` (as vLLM)
+  and the schema of `json_schema` (as llama.cpp). Fields that give different formats get HTTP 400.
 - `tool_choice` (`none`, `auto`, `required`, a named function) and `parallel_tool_calls: false`: the calls match the
   tool's `parameters` schema.
 
 Limits:
 
-- HTTP 400: beam search, `best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, the `format` form of
-  `structural_tag`, a lazy grammar with the tool calls of `auto`, schema keywords that the grammar cannot apply.
+- HTTP 400: beam search, `best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, schema keywords that the
+  grammar cannot apply.
+- JSON strings take no `\/` escape (write `/`). Outside `structural_tag` formats, `\u` escapes are only for
+  control characters (write the character).
 - Qwen and MiniCPM5 XML tool calls enforce only `enum` and `const` on string arguments.
 - A finished reply that does not match its format gets HTTP 500 (a stream: an error event). Replies cut by
   `max_tokens`, `stop` or `repetition_detection` come back as they are.

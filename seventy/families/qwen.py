@@ -275,16 +275,16 @@ class QwenFamily(Family):
             if encoder is not None:
                 options = {k: kwargs[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
                            if k in kwargs}
-                thinking = qwen4_chat.effort(options.get("enable_thinking"), options.get("reasoning_effort")) != "off"
-                return encoder.ids(encoder.encode(messages, tools, add_generation_prompt=gen, **options)), \
-                    thinking and gen
+                segments = encoder.encode(messages, tools, add_generation_prompt=gen, continue_final_message=cont,
+                                          **options)
+                return encoder.ids(segments), encoder.thinking_open(segments)
             text = template.render(multimodal.template_messages(messages) if has_media else messages, tools=tools,
                                    add_generation_prompt=gen, continue_final_message=cont, **kwargs)
             return prompt_tokens.encode(text), gen and kwargs.get("enable_thinking", True) is not False
 
         return ChatSetup(tokenizer=tokenizer, prompt=prompt,
                          prompt_options=template.prompt_options() if template is not None
-                         else frozenset({"add_generation_prompt"}),
+                         else frozenset({"add_generation_prompt", "continue_final_message"}),
                          parser=lambda reasoning, tools: OutputParser(reasoning=reasoning, tools=tools),
                          closing=closing_tokens(encoder, tokenizer), reply_format="qwen",
                          close_with=lambda text: closing_tokens(encoder, tokenizer, text))

@@ -131,7 +131,7 @@ class DecodeGraphs:
         self.table_version = 0
         self.penalties = cache.penalties(model.vocab_span)
         self.sent: dict[int, tuple] = {}
-        self.slot_tables: dict[int, np.ndarray] = {}
+        self.tables = np.zeros((0, 0), dtype=np.int32)
         self.slot_len: dict[int, int] = {}
 
     def _static_step(self, b: int) -> StepInput:
@@ -217,17 +217,20 @@ class DecodeGraphs:
         return updates
 
     def _apply_tables(self, updates: list) -> None:
+        """Take table_updates into the block tables of the slots: row s of self.tables is the table of slot s, with
+        the scratch block after its slot_len[s] blocks, so that a step's table is one gather of its slots' rows."""
         if updates:
             self.table_version += 1
         for slot, first, total, ids in updates:
-            t = self.slot_tables.get(slot)
-            if t is None or len(t) < total:
-                grown = np.full(max(total, 64, 2 * (len(t) if t is not None else 0)), self.cache.scratch_block,
-                                dtype=np.int32)
-                if t is not None:
-                    grown[:first] = t[:first]
-                t = self.slot_tables[slot] = grown
-            t[first:total] = ids
+            rows, width = self.tables.shape
+            if slot >= rows or total > width:
+                grown = np.full((max(rows, slot + 1), max(width, total, 64, 2 * width if total > width else 0)),
+                                self.cache.scratch_block, dtype=np.int32)
+                grown[:rows, :width] = self.tables
+                self.tables = grown
+            row = self.tables[slot]
+            row[first:total] = ids
+            row[total : self.slot_len.get(slot, 0)] = self.cache.scratch_block
             self.slot_len[slot] = total
 
     def _send_config(self, b: int, st: StepInput, payload: list[tuple], width: int, slots_changed: bool | None,
@@ -245,9 +248,8 @@ class DecodeGraphs:
             inputs.send(0, slots)
         if table_changed is not False:
             table = np.full((b, width), self.cache.scratch_block, dtype=np.int32)
-            for i, p in enumerate(payload):
-                used = self.slot_len[p[2]]
-                table[i, :used] = self.slot_tables[p[2]][:used]
+            ids = np.fromiter((p[2] for p in payload), dtype=np.intp, count=len(payload))
+            np.take(self.tables[:, :width], ids, axis=0, out=table[: len(payload)])
             inputs.send(1, table)
         if penalties_changed is not False:
             pen = np.array([NEUTRAL] * b, dtype=np.float32)
@@ -284,7 +286,7 @@ class DecodeGraphs:
         packed = self.packed[b]
         ids, pos, ctx, kv = packed.next_host()
         for i, (tok, c, slot, delta, *_) in enumerate(payload):
-            t = self.slot_tables[slot]
+            t = self.tables[slot]
             ids[i], ctx[i] = tok, c
             pos[:, i] = c + delta
             kv[i] = t[c // bs] * bs + c % bs

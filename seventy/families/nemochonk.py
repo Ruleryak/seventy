@@ -586,7 +586,8 @@ class NemoChonkFamily(Family):
         cols, rows = pixtral_largest(unit, v.max_image_size, max_image_pixels)
         return rows * unit * cols * unit, rows * cols + rows - 1
 
-    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
+    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1, row_invariant: bool | None = None
+                          ) -> int:
         """Family.vision_peak_bytes: the tensors of the Pixtral tower (model.pixtral.PixtralTower) alive at its peak on
         rank 0 (the most heads and MLP columns), the larger of two points of a block's MLP on its first chunk of
         VISION_CHUNK rows. For each patch: the FP32 residual stream, the rotary cos and sin (FP32, head size) and the
@@ -616,7 +617,7 @@ class NemoChonkFamily(Family):
                 rows * 4, rows * 4]
         peak = sum(allocation_bytes(n) for n in base + down)
         if tp > 1:
-            summed = [rows * 2 * columns * 2, rows * d * 4] + all_reduce_bytes(rows * d, tp)
+            summed = [rows * 2 * columns * 2, rows * d * 4] + all_reduce_bytes(rows * d, tp, row_invariant)
             peak = max(peak, sum(allocation_bytes(n) for n in base + summed))
         return peak
 

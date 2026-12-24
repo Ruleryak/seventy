@@ -291,8 +291,9 @@ def _content_json(g: Builder, schema) -> str:
 
 def _reasoning(g: Builder, thinking: bool, calls_only: bool) -> str:
     """The grammar item of the reasoning before the content or the calls. thinking: the prompt ends inside the
-    reasoning (Qwen, MiniCPM5). Mistral may open it with [THINK] and end it with [/THINK] (or with [TOOL_CALLS] when
-    the reply is calls); Inkling writes it as thinking messages."""
+    reasoning (Qwen, MiniCPM5; Mistral when the prompt continues an open thinking part). Mistral may open it with
+    [THINK] and end it with [/THINK] (or with [TOOL_CALLS] when the reply is calls); Inkling writes it as thinking
+    messages."""
     f = g.fmt
     if f.kind == "inkling":
         text = g.rule(f.free("end"), "f")
@@ -301,11 +302,30 @@ def _reasoning(g: Builder, thinking: bool, calls_only: bool) -> str:
     if f.kind == "mistral":
         text = g.rule(f.free("think_end", "calls"), "f")
         close = f"{close_tag}?" if calls_only else close_tag
+        if thinking:
+            return f"{text} {close}"
         return g.rule(f"{open_tag} {text} {close}", "h") + "?"
     text = g.rule(f.free("think_end"), "f")
     if thinking:
         return f"{text} {close_tag}"
     return g.rule(f"{open_tag} {text} {close_tag}", "h") + "?"
+
+
+def reasoning_gate(fmt: ReplyFormat, thinking: bool, calls: bool) -> dict:
+    """The fields of Constraint (after, pause, resume, pause_lead) that keep the triggers of a lazy grammar out of
+    the reasoning, as the family's reply parser finds the reasoning. thinking: the prompt ends inside the reasoning
+    (after: its end tag). The reply opens reasoning itself: Qwen and MiniCPM5 with <think> as the first token that is
+    not white space, up to </think> (seventy.api.parsing); Mistral with [THINK] anywhere in the content, up to
+    [/THINK] (mistral_parsing); Inkling with a thinking message, up to <|end_message|> (inkling2_chat). calls: the
+    trigger is the start of a tool call (tool_choice auto); Mistral's [TOOL_CALLS] also ends the reasoning (a call
+    there is a call), so its calls take no gate."""
+    ids = fmt.ids
+    if fmt.kind == "inkling":
+        return {"after": (ids["end"],) if thinking else (), "pause": (ids["thinking"],), "resume": (ids["end"],)}
+    if fmt.kind == "mistral" and calls:
+        return {}
+    gate = {"after": (ids["think_end"],) if thinking else (), "pause": (ids["think"],), "resume": (ids["think_end"],)}
+    return gate if fmt.kind == "mistral" else {**gate, "pause_lead": True}
 
 
 def _content_grammar(g: Builder) -> str:
@@ -317,10 +337,15 @@ def _content_grammar(g: Builder) -> str:
 
 
 def _with_user(text: str, grammar: str | None) -> str:
-    """The grammar text, with the request's own grammar as the sub-grammar @user of an llguidance grammar list."""
+    """The grammar text, with the request's own grammar as the sub-grammar @user of an llguidance grammar list (a
+    grammar that is itself a grammar list as JSON text gives its first grammar as @user and keeps the others)."""
     if grammar is None:
         return text
-    return json.dumps({"grammars": [{"lark_grammar": text}, {"name": "user", "lark_grammar": grammar}]},
+    sides = []
+    if grammar.lstrip().startswith("{"):
+        sides = json.loads(grammar)["grammars"]
+        grammar, sides = sides[0]["lark_grammar"], sides[1:]
+    return json.dumps({"grammars": [{"lark_grammar": text}, {"name": "user", "lark_grammar": grammar}, *sides]},
                       ensure_ascii=False)
 
 
@@ -347,9 +372,8 @@ def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_sche
         body = f"WS? {g.json(json_schema)}" if json_schema is not None else "@user"
         if fmt.kind == "inkling":
             body = f"{body} {fmt.tag('end')}"
-        after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()
-        out = Constraint(_with_user(g.text(body), grammar), triggers=triggers.tokens, after=after,
-                         patterns=triggers.patterns)
+        out = Constraint(_with_user(g.text(body), grammar), triggers=triggers.tokens, patterns=triggers.patterns,
+                         **reasoning_gate(fmt, thinking, calls=False))
         check_grammar(out.grammar)
         return out
     if forced and funcs:
@@ -362,8 +386,8 @@ def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_sche
         out = Constraint(_with_user(g.text(f"{_reasoning(g, thinking, False)} {body}"), grammar))
     else:
         trigger = {"qwen": "call", "minicpm5": "function", "mistral": "calls", "inkling": "tool"}[fmt.kind]
-        after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()
-        out = Constraint(g.text(_calls(g, funcs, single, True)), triggers=(fmt.ids[trigger],), after=after)
+        out = Constraint(g.text(_calls(g, funcs, single, True)), triggers=(fmt.ids[trigger],),
+                         **reasoning_gate(fmt, thinking, calls=True))
     texts = tuple((name, tuple(params)) for name, params in g.texts.items() if params)
     if texts and fmt.kind == "qwen":
         out = dataclasses.replace(out, texts=(fmt.ids["call"], fmt.ids["call_end"], texts))
@@ -384,13 +408,18 @@ def text_constraint(*, json_schema, grammar: str | None, triggers: Lazy | None =
     return out
 
 
-def structural_tag(spec: dict, specials: dict[str, int]) -> str:
-    """The grammar (llguidance Lark text) of vLLM's structural_tag (seventy.api.fields: structures and triggers):
-    free text in which each structure starts at its trigger, its begin text, a JSON value of its schema and its end
-    text (llguidance.StructTag, as vLLM's llguidance backend). The schema goes to the grammar as it is: vLLM's
-    backend wraps it in a grammar of the schema first, which the %json of StructTag does not check. specials: the
-    control tokens of the tokenizer by text; triggers of the form <...> stay control tokens when every such trigger
-    is one."""
+def structural_tag(spec: dict, specials: dict[str, int], token=None) -> str:
+    """The grammar (llguidance Lark text, or a grammar list as JSON text) of vLLM's structural_tag (seventy.api.
+    fields). XGrammar's form with format: seventy.api.structural_tags (token: the id of a token text, None without a
+    tokenizer). The form with structures and triggers: free text in which each structure starts at its trigger, its
+    begin text, a JSON value of its schema and its end text (llguidance.StructTag, as vLLM's llguidance backend). The
+    schema goes to the grammar as it is: vLLM's backend wraps it in a grammar of the schema first, which the %json of
+    StructTag does not check. specials: the control tokens of the tokenizer by text; triggers of the form <...> stay
+    control tokens when every such trigger is one."""
+    if "format" in spec:
+        from .structural_tags import to_lark
+
+        return to_lark(spec["format"], specials, token)
     import llguidance
 
     tags = []
