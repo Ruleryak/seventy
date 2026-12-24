@@ -305,3 +305,25 @@ def test_a_cpu_layer_on_given_host_memory_computes_the_bits_of_a_loaded_layer(ki
     other = layer()
     with pytest.raises(RuntimeError, match="cannot compute from the given host memory"):
         other.attach({0: staging[0][:, :-1], 1: staging[1], 2: staging[2]}, held)
+
+
+@pytest.mark.parametrize("rows,k", [(32, 64), (64, 512), (48, 128), (1, 192)])
+@pytest.mark.parametrize("group", [16, 32])
+def test_nvfp4_transforms_are_the_gemm_repack(rows, k, group):
+    """NVFP4 experts (codes and E4M3 scales of the checkpoint rows) become the wpk and wsc of nvfp4.pack_for_gemm
+    (ExpertStack.to_gemm; rows past the last are zero up to a whole 32-row tile; group 32: the scale bytes of
+    scale_group 32)."""
+    from seventy import nvfp4
+
+    rng = np.random.default_rng(rows + k + group)
+    packed = rng.integers(0, 256, (rows, k // 2), dtype=np.uint8)
+    scales = rng.integers(0, 0x7F, (rows, k // 16), dtype=np.uint8)
+    if group == 32:
+        scales[:, 1::2] = scales[:, 0::2]
+    g = nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(torch.from_numpy(packed), torch.from_numpy(scales), 1.0)])
+    wsc = g.wsc[..., 0::2] if group == 32 else g.wsc
+    codes = expert_disk.nvfp4_desc("codes", rows, k)
+    sc = expert_disk.nvfp4_desc("scales", rows, k, group)
+    assert codes[1] == g.wpk.numel() and sc[1] == wsc.numel()
+    assert np.array_equal(expert_disk.transform(codes, packed), g.wpk.numpy().reshape(-1))
+    assert np.array_equal(expert_disk.transform(sc, scales), wsc.contiguous().numpy().reshape(-1))

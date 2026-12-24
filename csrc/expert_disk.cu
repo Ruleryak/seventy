@@ -55,13 +55,22 @@
  *     plane; a lane plane holds for each of the 32 lanes the byte ranges of unit (lane >> 2) & 3 of row
  *     (lane & 3) + 4 (lane >> 4), a row plane the byte ranges of each of the 8 rows. Up to 8 ranges, each one value:
  *     start | z << 16 | u << 32 | lane plane << 48 | first range of a plane << 49.
+ *   7 NVFP4_CODES: NVFP4 codes (rows of k / 2 bytes, two E2M1 codes a byte, low nibble first) to the wpk of
+ *     seventy.nvfp4.pack_for_gemm: per 32-row tile (rows past the last one are zero), 32-k chunk and lane (the row of
+ *     row_of_lane), 4 little-endian words of 8 codes at the nibbles 3, 7, 2, 6, 1, 5, 0, 4.
+ *   8 NVFP4_SCALES: E4M3 scales (rows of k / 16 bytes) to the wsc of pack_for_gemm: per tile, 64-k block and lane, the
+ *     4 scales of the block (block 16), or the first and third of them (block 32: MXFP4 experts in NVFP4 form, whose
+ *     scales repeat in pairs; ExpertStack.to_gemm scale_group 32).
  *   0 ZERO: zero bytes (the GGUF pad array).
  */
 
 namespace seventy {
 namespace {
 
-enum DiskKind { kZero = 0, kRaw = 1, kTileQ4K = 2, kTileQ5K = 3, kTileQ6K = 4, kPlanar = 5, kIqTile = 6 };
+enum DiskKind {
+  kZero = 0, kRaw = 1, kTileQ4K = 2, kTileQ5K = 3, kTileQ6K = 4, kPlanar = 5, kIqTile = 6, kNvfp4Codes = 7,
+  kNvfp4Scales = 8
+};
 
 constexpr int64_t kAlign = 4096;
 
@@ -171,6 +180,46 @@ int64_t row_of_lane(int64_t tile, int lane) {
   return 32 * tile + 8 * a + 4 * h + jj;
 }
 
+/* NVFP4_CODES: d.rows rows of d.width = k / 2 bytes to n_padded / 32 tiles x k / 32 chunks x 32 lanes x 16 bytes. */
+bool nvfp4_codes(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
+  static const int kNibble[8] = {3, 7, 2, 6, 1, 5, 0, 4};
+  const int64_t n = d.rows, half = d.width, k = 2 * half, tiles = (n + 31) / 32, chunks = k / 32;
+  if (n < 1 || k % 64 || d.bytes != tiles * 32 * half) return false;
+  for (int64_t t = 0; t < tiles; ++t)
+    for (int64_t c = 0; c < chunks; ++c)
+      for (int lane = 0; lane < 32; ++lane) {
+        const int64_t row = row_of_lane(t, lane);
+        uint8_t *o = dst + ((t * chunks + c) * 32 + lane) * 16;
+        for (int j = 0; j < 4; ++j) {
+          uint32_t word = 0;
+          if (row < n)
+            for (int q = 0; q < 8; ++q) {
+              const int64_t i = c * 32 + 8 * j + q;
+              const uint8_t b = src[row * half + i / 2];
+              word |= static_cast<uint32_t>(i & 1 ? b >> 4 : b & 0x0F) << (4 * kNibble[q]);
+            }
+          for (int y = 0; y < 4; ++y) o[4 * j + y] = static_cast<uint8_t>(word >> (8 * y));
+        }
+      }
+  return true;
+}
+
+/* NVFP4_SCALES: d.rows rows of d.width = k / 16 bytes to n_padded / 32 tiles x k / 64 blocks x 32 lanes x 4 bytes
+   (d.block 16) or 2 bytes (d.block 32). */
+bool nvfp4_scales(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
+  const int64_t n = d.rows, w = d.width, k = 16 * w, tiles = (n + 31) / 32, blocks = k / 64;
+  const int per = d.block == 16 ? 4 : d.block == 32 ? 2 : 0;
+  if (n < 1 || per == 0 || k % 64 || d.bytes != tiles * blocks * 32 * per) return false;
+  for (int64_t t = 0; t < tiles; ++t)
+    for (int64_t b = 0; b < blocks; ++b)
+      for (int lane = 0; lane < 32; ++lane) {
+        const int64_t row = row_of_lane(t, lane);
+        uint8_t *o = dst + ((t * blocks + b) * 32 + lane) * per;
+        for (int g = 0; g < per; ++g) o[g] = row < n ? src[row * w + 4 * b + g * (4 / per)] : 0;
+      }
+  return true;
+}
+
 bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
   const int64_t n = d.rows, width = d.width;
   switch (d.kind) {
@@ -235,6 +284,10 @@ bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
     }
     case kIqTile:
       return iq_tile(d, src, dst);
+    case kNvfp4Codes:
+      return nvfp4_codes(d, src, dst);
+    case kNvfp4Scales:
+      return nvfp4_scales(d, src, dst);
     default:
       return false;
   }

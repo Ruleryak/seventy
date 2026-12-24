@@ -26,7 +26,8 @@ import torch
 
 from .. import memory, pinned
 
-KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5, "iq_tile": 6}
+KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5, "iq_tile": 6, "nvfp4_codes": 7,
+         "nvfp4_scales": 8}
 """Transform kinds of csrc/expert_disk.cu by the type a host bank holds."""
 
 DESC = 16
@@ -96,6 +97,21 @@ def gguf_tensor_desc(t, loaded: str, e0: int, file_index) -> list[int]:
     rows, width = t.data.shape[0] // t.dims[2], t.data.shape[1]
     path, offset = file_span(t.data)
     return gguf_desc(loaded, t.type, rows, width, file_index(path), offset + e0 * rows * width)
+
+
+def nvfp4_desc(part: str, rows: int, k: int, group: int = 16, file: int = -1, offset0: int = 0) -> list[int]:
+    """The descriptor of one host array of NVFP4 experts after ExpertStack.to_gemm: part "codes" (wpk, from rows of
+    k / 2 code bytes) or "scales" (wsc, from rows of k / 16 E4M3 bytes; group 32 keeps one scale byte per 32 values,
+    as scale_group 32), rows the rows per expert (padded to whole 32-row tiles in the output)."""
+    desc = [0] * DESC
+    tiles = -(-rows // 32)
+    if part == "codes":
+        desc[0], desc[1], desc[3] = KINDS["nvfp4_codes"], tiles * 32 * k // 2, k // 2
+    else:
+        desc[0], desc[1], desc[3] = KINDS["nvfp4_scales"], tiles * (k // 64) * 32 * (4 if group == 16 else 2), k // 16
+        desc[4] = group
+    desc[2], desc[14], desc[15] = rows, file, offset0
+    return desc
 
 
 def zero_desc(size: int) -> list[int]:
