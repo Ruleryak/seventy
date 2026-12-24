@@ -131,6 +131,20 @@ def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
     return x
 
 
+def reduce_scatter_sum(out: torch.Tensor, x: torch.Tensor, group=None) -> torch.Tensor:
+    """This rank's part of the sum of x over the ranks of group into out (x [world * n, ...], out [n, ...]). In the
+    row-invariant mode (kernels.ROW_INVARIANT): ordered_reduce_scatter, the arithmetic of the all-reduce of that
+    mode, so a sequence-parallel prefill gives the bits of the replicated path. Else NCCL's reduce-scatter (the
+    default mode's all-reduce is NCCL's too; their sums can differ in the last bits). Returns out."""
+    if kernels.ROW_INVARIANT:
+        return ordered_reduce_scatter(out, x, group)
+    if torch.distributed.get_world_size(group) == 1:
+        out.copy_(x)
+        return out
+    torch.distributed.reduce_scatter_tensor(out, x.contiguous(), group=group)
+    return out
+
+
 def ordered_reduce_scatter(out: torch.Tensor, x: torch.Tensor, group=None) -> torch.Tensor:
     """This rank's part of the sum of x over the ranks of group (default: all ranks) into out: x [world * n, ...]
     holds this rank's partial sums of all rows, out [n, ...] gets the sums of rows rank * n .. (rank + 1) * n - 1.

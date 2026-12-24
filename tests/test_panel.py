@@ -164,13 +164,20 @@ def fake_inventory(n=4, mem=32 << 30, cc=(7, 0)):
     return hardware.Inventory("580", gpus, "cpu", 32, 128 << 30, 100 << 30, 1 << 40, "/")
 
 
+MEASURED_KV_4_GPUS = 3_048_240
+"""KV tokens on each GPU of a real start of test_plan_for_the_real_checkpoint's settings (Qwen3.8-27B QUASAR NVFP4,
+four 32 GB V100s, max_model_len 262,144, no drafter, automatic streams: 8)."""
+
+
 @pytest.mark.model
 def test_plan_for_the_real_checkpoint(model_path, tmp_path):
+    """The first plan (no measured start of the family) never promises more KV cache than the real start holds, and
+    its high end (the least start overhead) holds it: MEASURED_KV_4_GPUS lies in [kv_tokens, kv_tokens_high]."""
     inv = fake_inventory()
     s = Settings(model=str(model_path), gpus=[0, 1, 2, 3], max_model_len=262144)
     p = planner.plan(s, inv, planner.Profiles(tmp_path))
     assert p["errors"] == [] and p["ok"] and not p["measured"]
-    assert 1_500_000 < p["kv_tokens"] < 3_000_000
+    assert p["kv_tokens"] <= MEASURED_KV_4_GPUS <= p["kv_tokens_high"], (p["kv_tokens"], p["kv_tokens_high"])
     planner.Profiles(tmp_path).put(s, 32 << 30, {"gpu_total": 31 << 30, "weights": 5 << 30, "drafter": 0,
                                                  "graphs": 1 << 28, "overhead": 1 << 30})
     q = planner.plan(s, inv, planner.Profiles(tmp_path))

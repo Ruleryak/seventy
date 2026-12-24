@@ -144,14 +144,16 @@ SCATTER_ROWS = 7
 def run_scatter_rank(rank: int, size: int, port: int, queue) -> None:
     torch.set_num_threads(2)
     from seventy.engine import distributed
-    from seventy.parallel import ordered_reduce_scatter
+    from seventy.ops import kernels
+    from seventy.parallel import reduce_scatter_sum
 
+    kernels.ROW_INVARIANT = True
     distributed.init(rank, size, port, "gloo")
     results = []
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
         x = inputs(rank, size * SCATTER_ROWS, dtype)
         out = torch.empty(SCATTER_ROWS, DIM, dtype=dtype)
-        got = ordered_reduce_scatter(out, x)
+        got = reduce_scatter_sum(out, x)
         results.append((str(dtype), got.data_ptr() == out.data_ptr(), got.clone()))
     buf = io.BytesIO()
     torch.save(results, buf)
@@ -161,9 +163,9 @@ def run_scatter_rank(rank: int, size: int, port: int, queue) -> None:
 
 @pytest.mark.parametrize("size", [2, 3])
 def test_the_reduce_scatter_has_the_sums_of_the_all_reduce(size):
-    """The sequence-parallel prefill (qwen4_exp._forward_sp) returns the blocks' partial sums with
-    parallel.ordered_reduce_scatter: each rank's rows must be those of the all-reduce of the replicated path, bit for
-    bit (the FP32 sum in rank order, rounded once)."""
+    """In the row-invariant mode the sequence-parallel prefill (qwen4_exp._forward_sp) returns the blocks' partial
+    sums with parallel.reduce_scatter_sum: each rank's rows must be those of that mode's all-reduce of the replicated
+    path, bit for bit (the FP32 sum in rank order, rounded once)."""
     from seventy.engine import distributed
 
     ctx = mp.get_context("spawn")
@@ -182,3 +184,24 @@ def test_the_reduce_scatter_has_the_sums_of_the_all_reduce(size):
         for (name, in_out, out), dtype in zip(got[rank], (torch.float16, torch.bfloat16, torch.float32)):
             assert in_out, (rank, name)
             assert torch.equal(out, want(size, size * SCATTER_ROWS, dtype)[rows]), (rank, name)
+
+
+def test_the_default_mode_reduce_scatter_is_nccls(monkeypatch):
+    """Without the row-invariant mode, reduce_scatter_sum takes NCCL's reduce-scatter (the default mode's all-reduce
+    is NCCL's too); in that mode, the all_to_all and the rank-order sum."""
+    from seventy import parallel
+    from seventy.ops import kernels
+
+    calls = []
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 3)
+    monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor",
+                        lambda out, x, group=None: calls.append("reduce_scatter") or out.copy_(x[: out.shape[0]]))
+    monkeypatch.setattr(torch.distributed, "all_to_all_single",
+                        lambda out, x, group=None: calls.append("all_to_all") or out.copy_(x))
+    x = torch.ones(3 * SCATTER_ROWS, DIM, dtype=torch.float16)
+    out = torch.empty(SCATTER_ROWS, DIM, dtype=torch.float16)
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    parallel.reduce_scatter_sum(out, x)
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    parallel.reduce_scatter_sum(out, x)
+    assert calls == ["reduce_scatter", "all_to_all"]
