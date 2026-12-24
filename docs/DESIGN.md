@@ -304,6 +304,8 @@ The planner and the engine use one memory model. Per GPU:
   (`parallel.ordered_reduce_scatter`); its streams differ from the replicated path's by sum order, and are the same
   bits in the row-invariant mode. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
 - GGUF `qwen4exp`: the loader undoes llama.cpp's converter; the n-gram table stays in its blocks in host memory.
+  Q8_0 hyper-connection weights stay Q8_0 on the GPU (half the bytes of FP16 copies; `SEVENTY_HC_Q8=0` keeps FP16
+  copies): fused kernels up to 8 rows, tensor-core kernels up to 32 rows, GEMM-shaped kernels or cuBLAS above.
 
 ## Mistral 5 Nano
 

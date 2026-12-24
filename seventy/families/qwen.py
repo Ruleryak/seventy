@@ -11,6 +11,13 @@ from pathlib import Path
 
 from . import ACTIVATION, CacheLayout, ChatSetup, Family, KVSpec, LayerCache, StateSpec
 
+HC_Q8 = os.environ.get("SEVENTY_HC_Q8", "1") == "1"
+"""Qwen4-Exp hyper-connection weights that a GGUF file stores in Q8_0 stay in Q8_0 on the GPU
+(model.qwen4_exp.HyperConnection): half the bytes of an FP16 copy, and the products use the exact values of the
+file. SEVENTY_HC_Q8=0: FP16 copies. Qwen4-35B-A3B UD-Q4_K_XL with the MTP drafter on one V100, Q8_0 against FP16
+copies: 6.6 % more KV tokens, the same step time at 1 and 2 streams and 3.8 to 6.7 % less at 4 to 16 streams, the
+same prompt time."""
+
 IDX_RING = 32
 """The raw indexer keys of the last IDX_RING tokens that each attention layer of a Qwen4-Exp model keeps per state
 slot (csrc/qsa.cu, qsa_pool)."""
@@ -65,8 +72,10 @@ class QwenFamily(Family):
     expert_prefetch = True
     expert_rebalance = True
     gguf_fp16_names = ("hc_",)
-    """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16
-    (unsloth's Qwen4-35B-A3B UD-Q4_K_XL stores 356 M of their values in Q8_0 and Q5_K: 0.32 GB more on the GPU)."""
+    """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16,
+    except Q8_0 ones (gguf_fp16_keep)."""
+    gguf_fp16_keep = ("Q8_0",) if HC_Q8 else ()
+    """model.qwen4_exp.HyperConnection keeps Q8_0 hyper-connection weights in Q8_0 (HC_Q8)."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
         """The Qwen3.5 family and Qwen4-Exp with an INT8 KV cache (kernels.canon_attention)."""
@@ -323,7 +332,7 @@ class QwenFamily(Family):
         from ..memory import gguf_gpu_bytes
 
         inside = self._nextn_inside(path)
-        return gguf_gpu_bytes(inside, False, self.gguf_fp16_names)[0] if inside else 0
+        return gguf_gpu_bytes(inside, False, self.gguf_fp16_names, fp16_keep=self.gguf_fp16_keep)[0] if inside else 0
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
         """The buffers of the tiled GGUF expert kernel of a mixture-of-experts model with GGUF experts

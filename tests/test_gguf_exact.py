@@ -174,12 +174,16 @@ def test_linear_rows_past_one_launch_match_single_rows():
             close(y.float(), x.double().cpu() @ dense[0].T, rtol=2e-3)
 
 
-@pytest.mark.parametrize("n,k", [(96, 320), (64, 64), (2048, 512), (256, 8192), (5120, 512), (6144, 1024)])
+@pytest.mark.parametrize("n,k", [(96, 320), (64, 64), (2048, 512), (256, 8192), (5120, 512), (6144, 1024),
+                                 (12288, 512)])
 def test_q8_0_tiles_match_fp64_in_any_rows(n, k):
     """Dense Q8_0 in tiles (Q8_0T): the FP64 product of the dequantized weight for 64 rows, and each row bit for bit
     the same alone and in 2 to 63 rows (the staged kernel up to 6 rows; from 9 rows the kernel of one warp per 8
-    rows on weights of 160 tiles or more, else the 32-row kernel, two launches above 32 rows; k 8192 does not fit
-    the staged kernel); an FP16 output is the FP32 output rounded."""
+    rows on weights of 160 tiles or more and above 32 rows on any weight, else the 32-row kernel; its half-step
+    variant where that takes fewer waves, e.g. 384 tiles at 25 to 32 rows, and two groups of 8 rows per warp at 41 to
+    48 rows on 384 tiles; on fewer than 160 tiles of at least 32 steps (256 x 8192) the 32-row kernel in half steps
+    at 9 to 16, 17 to 24 (64 steps or more) and 33 to 40 rows; k 8192 does not fit the staged kernel); an FP16 output
+    is the FP32 output rounded."""
     from seventy.ops import kernels
 
     w, _, dense = weights("Q8_0", False, 1, n, k, n + k)
@@ -189,7 +193,7 @@ def test_q8_0_tiles_match_fp64_in_any_rows(n, k):
     full = torch.zeros(64, n, dtype=torch.float32, device="cuda")
     kernels.gguf_gemv(x, t, "Q8_0T", k, full)
     close(full, x.double().cpu() @ dense[0].T)
-    for rows in (1, 2, 5, 6, 7, 8, 9, 16, 17, 31, 32, 33, 40, 63):
+    for rows in (1, 2, 5, 6, 7, 8, 9, 16, 17, 31, 32, 33, 40, 41, 48, 63):
         part = torch.zeros(rows, n, dtype=torch.float32, device="cuda")
         kernels.gguf_gemv(x[:rows], t, "Q8_0T", k, part)
         assert torch.equal(part, full[:rows]), rows
