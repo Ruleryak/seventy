@@ -986,7 +986,7 @@ def test_recommended_models_are_found_installed(tmp_path):
     assert rec[models.RECOMMENDED[0]["key"]]["installed"] and rec[models.RECOMMENDED[0]["key"]]["ok"]
     assert rec[gguf["key"]]["installed"] and not rec[gguf["key"]]["ok"]
     assert not any(r["installed"] for r in rec.values() if r["drafter"])
-    assert {r["key"] for r in models.RECOMMENDED} == {"27b", "35b-a3b", "35b-a3b-q4", "qwen4-35b-a3b-nvfp4",
+    assert {r["key"] for r in models.RECOMMENDED} == {"27b", "qwen4-35b-a3b-nvfp4",
                                                       "qwen4-35b-a3b", "flash-next", "flash-next-coder", "nano",
                                                       "nano-mxfp4", "nano-ud-q3", "nano-ud-iq2", "inkling-2-mini",
                                                       "inkling-2-mini-q4",
@@ -1038,7 +1038,7 @@ def test_gguf_gpu_bytes_of_inkling_count_the_embedding_and_the_head_in_fp16():
     assert not any(memory.gguf_tables_on_gpu(a) for a in ("minicpm5_moe", "llama", "qwen35moe", "nemochonk", None))
 
 
-def test_expert_profile_check_takes_only_a_profile_of_the_model_or_a_new_file(moe_model_path, model_path, tmp_path):
+def test_expert_profile_check_takes_only_a_profile_of_the_model_or_a_new_file(qwen4_path, model_path, tmp_path):
     """The panel uses an expert profile file only after this check: a profile of the selected model, or a new file in
     a folder that can be written; not a folder, a file that is not a profile (it would stop the engine at start), a
     profile of another model (it would be replaced), or a path in a missing folder."""
@@ -1046,7 +1046,7 @@ def test_expert_profile_check_takes_only_a_profile_of_the_model_or_a_new_file(mo
     from seventy.model.moe import PROFILE_VERSION, profile_key
     from seventy.panel import models
 
-    cfg = load_config(moe_model_path).text
+    cfg = load_config(qwen4_path).text
     key = profile_key(cfg)
     good = tmp_path / "good.json"
     good.write_text(json.dumps({"version": PROFILE_VERSION, "key": key,
@@ -1056,7 +1056,7 @@ def test_expert_profile_check_takes_only_a_profile_of_the_model_or_a_new_file(mo
                                  "counts": {}}))
     broken = tmp_path / "broken.json"
     broken.write_text("{not json")
-    check = lambda p, m=moe_model_path: models.check_expert_profile(str(p), str(m))
+    check = lambda p, m=qwen4_path: models.check_expert_profile(str(p), str(m))
     assert check(good)["ok"] and check(good)["path"] == str(good)
     assert check(tmp_path / "new.json")["ok"]
     assert not check(other)["ok"] and "another model" in check(other)["message"]

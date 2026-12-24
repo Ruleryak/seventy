@@ -149,10 +149,11 @@ def test_the_slots_hold_the_most_used_experts_first(monkeypatch):
 
 
 @pytest.mark.parametrize("gguf_int8", [False, True])
-def test_bf16_moe_checkpoints_and_int8_gguf_products_take_expert_offload(moe_model_path, gguf_int8):
+def test_bf16_moe_checkpoints_and_int8_gguf_products_take_expert_offload(qwen4_bf16_path, gguf_int8):
     """A BF16 MoE checkpoint can keep experts in host memory (memory.can_offload), and the plan takes a share of them
-    with or without the 8-bit GGUF products (the int8 kernels read experts through the pointer tables too): the
-    35B-A3B in BF16 (67 GB) fits one 32 GB GPU with 90 % of its experts in host memory, not with 50 %."""
+    with or without the 8-bit GGUF products (the int8 kernels read experts through the pointer tables too):
+    Qwen4-35B-A3B in BF16 fits one 32 GB GPU with 80 % of its experts in host memory, not with 50 % (its weights then
+    take 37.9 GiB of the GPU)."""
     from seventy import memory
     from seventy.config import load_config
     from seventy.panel import planner
@@ -160,11 +161,11 @@ def test_bf16_moe_checkpoints_and_int8_gguf_products_take_expert_offload(moe_mod
 
     from test_panel import fake_inventory
 
-    cfg = load_config(moe_model_path)
-    assert cfg.quant.method in ("bf16", "fp16") and memory.can_offload(cfg, moe_model_path)
-    plans = {share: planner.plan(Settings(model=str(moe_model_path), gpus=[0], expert_offload=share,
-                                          gguf_int8=gguf_int8), fake_inventory()) for share in (0.5, 0.9)}
-    assert plans[0.9]["errors"] == [] and plans[0.9]["kv_tokens"] > 0
+    cfg = load_config(qwen4_bf16_path)
+    assert cfg.quant.method in ("bf16", "fp16") and memory.can_offload(cfg, qwen4_bf16_path)
+    plans = {share: planner.plan(Settings(model=str(qwen4_bf16_path), gpus=[0], expert_offload=share,
+                                          gguf_int8=gguf_int8), fake_inventory()) for share in (0.5, 0.8)}
+    assert plans[0.8]["errors"] == [] and plans[0.8]["kv_tokens"] > 0
     assert [e for e in plans[0.5]["errors"] if "does not fit on 1 GPU" in e and "larger share" in e]
 
 
