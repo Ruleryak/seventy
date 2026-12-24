@@ -13,14 +13,16 @@
  *     to fresh FP32 accumulators, which add to the sums times the step's scale (fmaf).
  *   SCALE 0, FP8 with a scale per row: one FP32 factor per column (the row scale times 2^8), times the sum.
  *
- * seventy_moe_fp8: the grouped expert product of csrc/moe.cu (seventy_moe_plan's slots of up to 8, 16 or 32 pairs of
- * one expert, compact rows) with the structure of moe_mma_wk_kernel (csrc/nvfp4_gemm.cu): one block of 8 warps per
- * (32-column tile, slot); the warps split the 64-k steps into contiguous ranges (fixed by k), each warp stages its
- * own activation rows (gathered through the slot's rows) one step ahead, and warp 0 adds the partial tiles in warp
- * order. A row's sums do not depend on the other rows of its slot or of the step. Weights are read at e * w_stride
- * bytes or through the pointer table wptrs (int64 [experts]), which may point into mapped host memory for experts
- * kept off the GPU (expert offload): the same values in the same order, so the same bits. Output: FP16 out[row, n],
- * or with pair_weight FP32 out[row, n] times pair_weight[pair].
+ * seventy_moe_fp8: the grouped expert product of csrc/moe.cu (seventy_moe_plan's slots of up to 8 pairs of one expert
+ * in decode steps, 16 in prompt steps, compact rows) with the structure of moe_mma_wk_kernel (csrc/nvfp4_gemm.cu): one
+ * block of 8 warps per (32-column tile, slot); the warps split the 64-k steps into contiguous ranges (fixed by k), each
+ * warp stages its own activation rows (gathered through the slot's rows) one step ahead, and warp 0 adds the partial
+ * tiles in warp order. A block reads its slot with one round of loads, then issues the loads of its pair rows and of
+ * its first weight step together (no block barrier before the main loop): a small decode launch waits fewer memory
+ * round trips before the weight bytes arrive. A row's sums do not depend on the other rows of its slot or of the step.
+ * Weights are read at e * w_stride bytes or through the pointer table wptrs (int64 [experts]), which may point into
+ * mapped host memory for experts kept off the GPU (expert offload): the same values in the same order, so the same
+ * bits. Output: FP16 out[row, n], or with pair_weight FP32 out[row, n] times pair_weight[pair].
  *
  * seventy_moe_fp8_dequant: one expert's FP16 weight [n, k] (row-major) for cuBLAS in prompt steps: each value is the
  * FP32 product (e4m3 * 2^-8) * scale, rounded once to FP16: the bits of FP16(FP32(e4m3) * block or row scale).
@@ -37,6 +39,27 @@ __device__ __forceinline__ uint32_t f8_pair(uint32_t word, uint32_t sel) {
   uint32_t v;
   asm("prmt.b32 %0, %1, 0, %2;" : "=r"(v) : "r"(word), "r"(sel));
   return (v << 7) & 0xBF80BF80u;
+}
+
+/* Volatile loads: ptxas keeps them in program order and does not sink them toward their first use, so the prologue of
+ * moe_fp8_kernel issues the first weight step and the pair rows before it waits for either. */
+__device__ __forceinline__ uint4 f8_first(const uint4 *p) {
+  uint4 v;
+  asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ float f8_first(const float *p) {
+  float v;
+  asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ int f8_first(const int32_t *p) {
+  int v;
+  asm volatile("ld.volatile.global.s32 %0, [%1];" : "=r"(v) : "l"(p));
+  return v;
 }
 
 /* One 64-k step of MT m-tiles: the lane's 64 E4M3 values (w[0..3], k ascending) times the staged activations. */
@@ -60,7 +83,7 @@ __device__ __forceinline__ void f8_step(float (&acc)[MT][8], const uint4 *stage,
 }
 
 template <int MT, int SCALE>
-__global__ void __launch_bounds__(kF8Warps * 32) moe_fp8_kernel(
+__global__ void __launch_bounds__(kF8Warps * 32, MT == 1 ? 3 : 2) moe_fp8_kernel(
     void *out, const half *x, int row_div, const uint8_t *w_all, const float *s_all, const int64_t *wptrs,
     const int64_t *sptrs, int64_t w_stride, int64_t s_stride, int n, int n_tiles, int k, const int32_t *order,
     const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots,
@@ -68,19 +91,16 @@ __global__ void __launch_bounds__(kF8Warps * 32) moe_fp8_kernel(
   constexpr int kRows = MT * 8;
   constexpr int kLoads = kRows * 8 / 32;
   extern __shared__ uint4 f8_smem[];
-  __shared__ int rowmap[kRows];
   __shared__ int pair_of[kRows];
   auto stage = reinterpret_cast<uint4 (*)[kRows * kF8RowStride]>(f8_smem);
   float *red = reinterpret_cast<float *>(f8_smem);
   const int slot = blockIdx.y;
-  if (slot >= *num_slots) return;
-  const int e = slot_expert[slot], start = slot_start[slot], m = min(slot_count[slot], kRows);
-  for (int r = threadIdx.x; r < kRows; r += blockDim.x) {
-    const int p = r < m ? order[start + r] : 0;
-    pair_of[r] = p;
-    rowmap[r] = r < m ? ((compact & 1) ? start + r : p / row_div) : 0;
-  }
-  __syncthreads();
+  const int num = __ldg(num_slots);
+  const int e = __ldg(slot_expert + slot);
+  const int start = __ldg(slot_start + slot);
+  const int count = __ldg(slot_count + slot);
+  if (slot >= num || (e | start | count) < 0) return;
+  const int m = min(count, kRows);
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int tile = blockIdx.x;
@@ -90,16 +110,26 @@ __global__ void __launch_bounds__(kF8Warps * 32) moe_fp8_kernel(
   const int steps = s1 - s0;
   const int quad = (lane >> 2) & 3;
   const int idx = (lane & 3) + ((lane >> 4) << 2);
-  const uint8_t *wbase = wptrs != nullptr ? reinterpret_cast<const uint8_t *>(wptrs[e]) : w_all + e * w_stride;
-  const float *sbase = sptrs != nullptr ? reinterpret_cast<const float *>(sptrs[e]) : s_all + e * s_stride;
+  const uint8_t *wbase = wptrs != nullptr ? reinterpret_cast<const uint8_t *>(__ldg(wptrs + e)) : w_all + e * w_stride;
+  const float *sbase = sptrs != nullptr ? reinterpret_cast<const float *>(__ldg(sptrs + e)) : s_all + e * s_stride;
   const uint4 *wp = reinterpret_cast<const uint4 *>(wbase) + (static_cast<int64_t>(tile) * ksteps + s0) * 128 +
                     lane * 4;
   const float *sp = sbase + static_cast<int64_t>(tile) * ksteps + s0;
+  uint4 wb[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) wb[i] = f8_first(wp + i);
+  const float sc0 = SCALE == 1 ? f8_first(sp) : 0.0f;
+  float sc = sc0;
+  const int32_t *pairs = order + start;
+  const int pair_mine = f8_first(pairs + min(static_cast<int>(threadIdx.x), m - 1));
   const uint4 *xbase = reinterpret_cast<const uint4 *>(x) + s0 * 8 + (lane & 7);
   int64_t xrow[kLoads];
 #pragma unroll
-  for (int l = 0; l < kLoads; ++l)
-    xrow[l] = static_cast<int64_t>(rowmap[min((lane >> 3) + 4 * l, m - 1)]) * (k / 8);
+  for (int l = 0; l < kLoads; ++l) {
+    const int r = min((lane >> 3) + 4 * l, m - 1);
+    const int pair = f8_first(pairs + r);
+    xrow[l] = static_cast<int64_t>((compact & 1) ? start + r : pair / row_div) * (k / 8);
+  }
   const int dst0 = (lane >> 3) * kF8RowStride + (lane & 7);
 
   float acc[MT][8];
@@ -110,15 +140,11 @@ __global__ void __launch_bounds__(kF8Warps * 32) moe_fp8_kernel(
 
   uint4 *mine = stage[warp];
   uint4 ar[kLoads];
-  uint4 wb[4];
-  float sc = 0.0f;
   if (steps > 0) {
 #pragma unroll
     for (int l = 0; l < kLoads; ++l) mine[dst0 + 4 * kF8RowStride * l] = __ldg(xbase + xrow[l]);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) wb[i] = __ldg(wp + i);
-    if constexpr (SCALE == 1) sc = __ldg(sp);
   }
+  if (threadIdx.x < kRows) pair_of[threadIdx.x] = pair_mine;
   __syncwarp();
   for (int s = 0; s < steps; ++s) {
     const bool more = s + 1 < steps;
@@ -232,7 +258,7 @@ SEVENTY_API int seventy_moe_fp8(void *out, const void *x, int row_div, const voi
       slot_count == nullptr || num_slots == nullptr || ((w_all == nullptr || s_all == nullptr) &&
                                                         (wptrs == nullptr || sptrs == nullptr)) ||
       n <= 0 || n_padded < n || n_padded % 32 || k <= 0 || k % kF8StepK || max_slots < 1 || row_div < 1 ||
-      (rows != 8 && rows != 16 && rows != 32) || (scale_kind != 0 && scale_kind != 1) || w_stride < 0 ||
+      (rows != 8 && rows != 16) || (scale_kind != 0 && scale_kind != 1) || w_stride < 0 ||
       s_stride < 0)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (!aligned(x, 16) || !aligned(w_all, 16) || !aligned(s_all, 4) || !aligned(out, 4))
@@ -250,12 +276,9 @@ SEVENTY_API int seventy_moe_fp8(void *out, const void *x, int row_div, const voi
   if (rows == 8) {
     if (scale_kind == 1) SEVENTY_MOE_FP8(1, 1);
     else SEVENTY_MOE_FP8(1, 0);
-  } else if (rows == 16) {
+  } else {
     if (scale_kind == 1) SEVENTY_MOE_FP8(2, 1);
     else SEVENTY_MOE_FP8(2, 0);
-  } else {
-    if (scale_kind == 1) SEVENTY_MOE_FP8(4, 1);
-    else SEVENTY_MOE_FP8(4, 0);
   }
 #undef SEVENTY_MOE_FP8
   return launch_status();
