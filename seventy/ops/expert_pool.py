@@ -106,6 +106,20 @@ class _Shared:
         self.layers: list[ExpertPool] = []
         self.started = False
 
+    def drain(self, timeout: float = 2.0) -> bool:
+        """After a wait for the GPU: wait until the filler has taken every fill request that the decode steps
+        published (tail reaches pub; it has issued their copies then), at most timeout seconds. Whether any was
+        left (the caller then waits for the GPU again, for the copies)."""
+        import time
+
+        pub = int(self.pub[0])
+        if int(self.tail[0]) >= pub:
+            return False
+        end = time.monotonic() + timeout
+        while int(self.tail[0]) < pub and time.monotonic() < end:
+            time.sleep(50e-6)
+        return True
+
     def start(self) -> None:
         """Start the filler thread (once)."""
         if self.started:
@@ -381,6 +395,15 @@ class ExpertPool:
             if start <= value < start + size:
                 return region, value - start
         return None
+
+    def slot_rows(self, place: tuple[int, int] | None) -> tuple[int, int] | None:
+        """(address, bytes per slot): where the rows that place (slot_place) gives start in slot 0, and the step to
+        the next slot; None for None."""
+        if place is None:
+            return None
+        region, offset = place
+        start, size = (self.up_bank, self.up_bytes) if region in UP_REGIONS else (self.down_bank, self.down_bytes)
+        return start.data_ptr() + self.offset[region] + offset, size
 
     def prefill_table(self, base: torch.Tensor, place: tuple[int, int] | None, pos: torch.Tensor,
                       held: torch.Tensor, bank: int, per: int) -> torch.Tensor:
