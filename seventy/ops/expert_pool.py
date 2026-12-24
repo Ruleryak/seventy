@@ -1,10 +1,13 @@
-"""The GPU expert pool of --expert-compute cpu (csrc/expert_pool.cu): per MoE layer an LRU pool of GPU slots that hold
+"""The GPU expert pool of --expert-compute cpu (csrc/expert_pool.cu): per MoE layer a pool of GPU slots that hold
 copies of experts from the CPU expert store (cpu_experts.CpuExpertLayer). In a decode step the GPU computes the picks
 of the experts in a valid slot, the CPU those of the others (the misses) at once, and a host thread (the filler)
-copies some of the misses into slots in the background (the least recently used slots), for later steps.
+copies some of the misses into slots in the background, for later steps: a miss takes the slot of the least used
+expert when the miss has more uses (use counts of the recent steps, csrc/expert_pool.cu).
 
 The pool kernels compute an expert with the numerics of the CPU kernels, bit for bit, and both sides give the
-weighted output of each pick, which the GPU path's own sum (latent_moe.moe_latent_norm) adds up in pick order. So at
+weighted output of each pick, which the GPU path's own sum (latent_moe.moe_latent_norm, kernels.moe_finish) adds up in
+pick order. The gated forms (SwiGLU, SiTU-GLU: moe.MoE, moe.Inkling2MoE) take the CPU's activation through the exp and
+tanh of csrc/cpu/act_math.h, which the host and the GPU compile alike (gated). So at
 one setting of SEVENTY_CPU_EXPERT_POOL the output of a step does not depend on which experts the pool holds or when a
 fill completes: a run gives the same bits whatever the pool's history. Another setting can give other bits: with a
 number of slots below the GPU share the rest of the share stays resident and computes with the GPU's own kernels, and
@@ -34,15 +37,22 @@ INFLIGHT = int(os.environ.get("SEVENTY_CPU_EXPERT_INFLIGHT", "4"))
 STATS = os.environ.get("SEVENTY_EXPERT_POOL_STATS", "0") == "1"
 """SEVENTY_EXPERT_POOL_STATS=1: count host picks, pool hits, fills and skipped fills per layer (stats(); the filler
 prints their sums every 10 s). The counts go to host memory from each decode step (a few microseconds per layer)."""
-RING = 4096
-"""Fill requests the ring holds."""
+RING = 16
+"""Fill requests the ring holds: the most fills that wait for the filler (a decode step that finds the ring full
+skips its fills). A filling slot holds neither its old nor its new expert, and a prompt step waits for the
+waiting fills (moe.PrefillStage._snapshot), so a deep ring keeps slots out of use and delays prompts.
+"""
 
 
-POOL_TYPES = ("Q8_0", "MXFP4", "IQ4_NL", "IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M",
-              "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_KT", "Q5_KT")
-"""The expert forms that the pool kernels read (seventy_expert_pool_rows): GGUF rows of these types and the GPU's
-32-row tiles of Q4_K and Q5_K. A layer of other forms (the GPU's planes, Q6_K tiles) has no pool: the CPU computes
-every pick of its host experts."""
+POOL_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_0", "MXFP4", "IQ4_NL", "IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ2_S",
+              "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0P", "Q6_KP", "IQ4_NLP",
+              "Q2_0P", "Q4_KT", "Q5_KT", "Q6_KT", "NVFP4G", "NVFP4G32")
+"""The expert forms that the pool kernels read (seventy_expert_pool_rows): every form of the CPU store (GGUF rows,
+the GPU's planar rows and 32-row tiles, NVFP4 GEMM tiles). A layer of other forms has no pool: the CPU computes every
+pick of its host experts."""
+UP_REGIONS, DOWN_REGIONS = (0, 2, 3), (1, 4)
+"""The regions of the CPU store (cpu_experts.CpuExpertLayer.region) that a slot holds in its up part (W1: gate or up
+rows, the up rows of two-tensor gated forms, NVFP4 scales) and in its down part (down rows, NVFP4 scales)."""
 
 
 def has_types(*kinds: str) -> bool:
@@ -77,7 +87,8 @@ class _PoolDev(ctypes.Structure):
                 ("ptr_down", ctypes.c_void_p), ("up_base", ctypes.c_int64), ("down_base", ctypes.c_int64),
                 ("up_bytes", ctypes.c_int64), ("down_bytes", ctypes.c_int64), ("ring", ctypes.c_void_p),
                 ("head", ctypes.c_void_p), ("pub", ctypes.c_void_p), ("tail", ctypes.c_void_p),
-                ("stats", ctypes.c_void_p), ("slots", ctypes.c_int32), ("ring_size", ctypes.c_int32),
+                ("stats", ctypes.c_void_p), ("uses", ctypes.c_void_p), ("slots", ctypes.c_int32),
+                ("ring_size", ctypes.c_int32),
                 ("layer", ctypes.c_int32), ("pad", ctypes.c_int32)]
 
 
@@ -97,6 +108,20 @@ class _Shared:
         self.head = torch.zeros(1, dtype=torch.int64, device=device)
         self.layers: list[ExpertPool] = []
         self.started = False
+
+    def drain(self, timeout: float = 2.0) -> bool:
+        """After a wait for the GPU: wait until the filler has taken every fill request that the decode steps
+        published (tail reaches pub; it has issued their copies then), at most timeout seconds. Whether any was
+        left (the caller then waits for the GPU again, for the copies)."""
+        import time
+
+        pub = int(self.pub[0])
+        if int(self.tail[0]) >= pub:
+            return False
+        end = time.monotonic() + timeout
+        while int(self.tail[0]) < pub and time.monotonic() < end:
+            time.sleep(50e-6)
+        return True
 
     def start(self) -> None:
         """Start the filler thread (once)."""
@@ -133,16 +158,36 @@ def _hidden_table(clamp: float, mode: int, device: torch.device) -> torch.Tensor
 _TABLES: dict = {}
 
 
+class Gated:
+    """The form of a pool layer whose hidden values the pool computes from FP32 sums (moe.MoE, moe.Inkling2MoE, and
+    the NVFP4 latent MoE: act ACT_RELU2 with clamp): act (cpu_experts.ACT_SWIGLU, ACT_SITU or ACT_RELU2), mode
+    (cpu_experts.MODE_GGUF rounds the scaled gate and up sums to FP16 first), fused (0: gate rows in region 0, up rows
+    in region 2; cpu_experts.FUSED_ROWS: region 0 holds the gate rows, then the up rows; cpu_experts.INTERLEAVED: gate
+    and up rows alternating), caps (SiTU-GLU), kinds {region: stored form} of regions 0, 2 (two tensors) and 1,
+    and the NVFP4 row factors alpha {region: FP32 [experts, rows]} of regions 0 and 1 (the CPU's set_alpha)."""
+
+    def __init__(self, act: int, mode: int, fused: int, caps: tuple[float, float], kinds: dict[int, str],
+                 alpha: dict[int, torch.Tensor] | None = None, clamp: float = 0.0):
+        self.act, self.mode, self.fused, self.caps, self.kinds = act, mode, fused, caps, kinds
+        self.alpha = alpha or {}
+        self.clamp = float(np.float32(clamp))
+        self.inv_clamp = float(np.float32(1.0) / np.float32(clamp)) if clamp > 0 else 0.0
+
+
 class ExpertPool:
     """The pool of one MoE layer: `slots` GPU slots for the experts of cpu (a CpuExpertLayer of up_kind / down_kind
     rows), whose host experts are hosted (local ids); host_mask marks them among the layer's experts. warm: experts
-    to put in the slots first (in order). e0: the global id of the rank's first expert (several GPUs)."""
+    to put in the slots first (in order). e0: the global id of the rank's first expert (several GPUs). gated: the
+    gated form (Gated) of a layer of moe.MoE or moe.Inkling2MoE, else the latent MoE's clamped squared ReLU (kinds,
+    row_bytes, clamp). A slot holds the expert's rows of every region of the CPU store (UP_REGIONS in the up bank,
+    DOWN_REGIONS in the down bank, each part at a 16-byte boundary)."""
 
     def __init__(self, cpu: cpu_experts.CpuExpertLayer, hosted: list[int], slots: int, kinds: tuple[str, str],
-                 row_bytes: tuple[int, int], clamp: float, device: torch.device, warm: list[int], e0: int = 0):
+                 row_bytes: tuple[int, int], clamp: float, device: torch.device, warm: list[int], e0: int = 0,
+                 gated: Gated | None = None):
         from ._lib import lib
 
-        self.cpu, self.device, self.e0 = cpu, torch.device(device), e0
+        self.cpu, self.device, self.e0, self.gated = cpu, torch.device(device), e0, gated
         self.kinds, self.row_bytes = kinds, row_bytes
         self.experts, self.latent, self.hidden = cpu.experts, cpu.latent, cpu.hidden
         self.slots = slots
@@ -153,29 +198,44 @@ class ExpertPool:
         self.shared = shared
         self.layer = len(shared.layers)
         shared.layers.append(self)
-        self.up_bytes = self.hidden * row_bytes[0]
-        self.down_bytes = self.latent * row_bytes[1]
+        per = {r: cpu.region(r)[1] // max(cpu.slots, 1) for r in range(cpu_experts.REGIONS)}
+        self.parts: list[tuple[int, int, int, int]] = []
+        """(region, bank 0 up / 1 down, offset in the slot, bytes) of each part of a slot."""
+        self.offset: dict[int, int] = {}
+        sizes = [0, 0]
+        for bank, regions in enumerate((UP_REGIONS, DOWN_REGIONS)):
+            for r in regions:
+                if per[r]:
+                    self.offset[r] = sizes[bank]
+                    self.parts.append((r, bank, sizes[bank], per[r]))
+                    sizes[bank] = -(-(sizes[bank] + per[r]) // 16) * 16
+        self.per_region = per
+        self.up_bytes, self.down_bytes = sizes
         self.up_bank = torch.empty(max(slots, 1), self.up_bytes, dtype=torch.uint8, device=dev)
         self.down_bank = torch.empty(max(slots, 1), self.down_bytes, dtype=torch.uint8, device=dev)
         mask = torch.zeros(self.experts, dtype=torch.int8)
         mask[hosted] = 1
         self.host_mask = mask.to(dev)
         self.hosted = list(hosted)
-        up_host, down_host = cpu.expert_pointers(0), cpu.expert_pointers(1)
-        self.host_up = torch.tensor([up_host.get(e, 0) for e in range(self.experts)], dtype=torch.int64)
-        self.host_down = torch.tensor([down_host.get(e, 0) for e in range(self.experts)], dtype=torch.int64)
+        hosts = {r: cpu.expert_pointers(r) for r, _, _, _ in self.parts}
+        self.host_parts = torch.tensor([[hosts[r].get(e, 0) for e in range(self.experts)] for r, _, _, _ in self.parts],
+                                       dtype=torch.int64)
         slot_of = [-1] * self.experts
         owner = [-1] * max(slots, 1)
         valid = [0] * max(slots, 1)
-        for s, e in enumerate([e for e in warm if mask[e]][:slots]):
+        banks = (self.up_bank, self.down_bank)
+        self.first = [e for e in warm if mask[e]][:slots]
+        """The experts that the slots hold at the start (in slot order)."""
+        for s, e in enumerate(self.first):
             owner[s], slot_of[e], valid[s] = e, s, 1
-            self.up_bank[s].copy_(_host_view(up_host[e], self.up_bytes))
-            self.down_bank[s].copy_(_host_view(down_host[e], self.down_bytes))
+            for r, bank, off, size in self.parts:
+                banks[bank][s, off : off + size].copy_(_host_view(hosts[r][e], size))
         self.slot_of = torch.tensor(slot_of, dtype=torch.int32, device=dev)
         self.owner = torch.tensor(owner, dtype=torch.int32, device=dev)
         self.stamp = torch.zeros(max(slots, 1), dtype=torch.int32, device=dev)
         self.valid = torch.tensor(valid, dtype=torch.int32, device=dev)
         self.clock = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.uses = torch.zeros(self.experts, dtype=torch.int32, device=dev)
         base_up, base_down = self.up_bank.data_ptr(), self.down_bank.data_ptr()
         self.ptr_up = torch.tensor([base_up + slot_of[e] * self.up_bytes if slot_of[e] >= 0 else 0
                                     for e in range(self.experts)], dtype=torch.int64, device=dev)
@@ -187,7 +247,7 @@ class ExpertPool:
 
             self.stats_host = pinned.empty((4,), torch.int64)
             self.stats_host.zero_()
-        self.table = _hidden_table(clamp, cpu_experts.MODE_GGUF, dev)
+        self.table = _hidden_table(clamp, cpu_experts.MODE_GGUF, dev) if gated is None else None
         d = _PoolDev()
         if ctypes.sizeof(d) != lib().seventy_expert_pool_bytes():
             raise RuntimeError("the expert pool struct does not match the kernel library")
@@ -198,11 +258,17 @@ class ExpertPool:
         d.ring, d.head, d.pub, d.tail = (shared.ring.data_ptr(), shared.head.data_ptr(), shared.pub.data_ptr(),
                                          shared.tail.data_ptr())
         d.stats = self.stats_host.data_ptr() if self.stats_host is not None else None
+        d.uses = self.uses.data_ptr()
         d.slots, d.ring_size, d.layer = slots, RING, self.layer
         self._dev = d
+        n = len(self.parts)
+        self._part_args = (torch.tensor([b for _, b, _, _ in self.parts], dtype=torch.int32),
+                           torch.tensor([o for _, _, o, _ in self.parts], dtype=torch.int64),
+                           torch.tensor([z for _, _, _, z in self.parts], dtype=torch.int64))
         err = lib().seventy_expert_pool_add_layer(self.layer, base_up, self.up_bytes, base_down, self.down_bytes,
-                                                  self.valid.data_ptr(), self.host_up.data_ptr(),
-                                                  self.host_down.data_ptr(), self.experts, d.stats)
+                                                  self.valid.data_ptr(), n, self._part_args[0].data_ptr(),
+                                                  self._part_args[1].data_ptr(), self._part_args[2].data_ptr(),
+                                                  self.host_parts.data_ptr(), self.experts, d.stats)
         if err:
             raise RuntimeError(f"expert pool layer {self.layer}: the filler did not take it ({err})")
         shared.start()
@@ -238,18 +304,66 @@ class ExpertPool:
         values [pairs, hidden] of the latent rows x[pair / row_div]; else the FP32 outputs [pairs, latent] of the
         hidden rows x[pair], times pair_weight (FP32 [pairs]) when given. tokens: the step's tokens (the most picks of
         one expert; default 8)."""
-        from ._lib import lib
-        from .kernels import GGUF_TYPE_IDS, _stream, check
-
-        order, slot_expert, slot_start, slot_count, num, max_slots = plan
         kind = self.kinds[0 if up else 1]
         k, n = (self.latent, self.hidden) if up else (self.hidden, self.latent)
-        check("expert_pool_rows", lib().seventy_expert_pool_rows(
-            int(up), out.data_ptr(), x.data_ptr(), row_div, k, n, self.row_bytes[0 if up else 1], GGUF_TYPE_IDS[kind],
-            (self.ptr_up if up else self.ptr_down).data_ptr(), order.data_ptr(), slot_expert.data_ptr(),
-            slot_start.data_ptr(), slot_count.data_ptr(), num.data_ptr(), max_slots, self.table.data_ptr(),
-            pair_weight.data_ptr() if pair_weight is not None else None, min(8, tokens or 8), _stream(x)))
-        return out
+        return _rows(up, x, plan, out, row_div, k, n, kind, self.row_bytes[0 if up else 1],
+                     self.ptr_up if up else self.ptr_down, 0, -1, 0, self.table, None, pair_weight, tokens)
+
+    def project(self, region: int, x: torch.Tensor, plan: tuple, out: torch.Tensor, row_div: int,
+                pair_weight: torch.Tensor | None = None, tokens: int | None = None) -> torch.Tensor:
+        """The FP32 sums [pairs, rows] of the rows of region (0 or 2: W1, the activations x[pair / row_div]; 1: down,
+        x[pair]) of the pool picks of plan, with the CPU kernels' numerics: times the NVFP4 row factor (Gated.alpha)
+        and pair_weight (FP32 [pairs]) when given."""
+        g = self.gated
+        k = self.latent if region != 1 else self.hidden
+        n = (self.latent if region == 1 else
+             2 * self.hidden if region == 0 and g.fused else self.hidden)
+        scale = {0: 3, 1: 4}.get(region, -1)
+        has_scale = scale in self.offset
+        alpha = g.alpha.get(region)
+        return _rows(False, x, plan, out, row_div, k, n, g.kinds[region], self.per_region[region] // n,
+                     self.ptr_down if region == 1 else self.ptr_up, self.offset[region],
+                     self.offset[scale] if has_scale else -1, self.per_region[scale] // n if has_scale else 0, None,
+                     alpha, pair_weight, tokens)
+
+    def gated_rows(self, x: torch.Tensor, plan: tuple, pool_ids: torch.Tensor, out: torch.Tensor, top_k: int,
+                   pair_weight: torch.Tensor, scales: torch.Tensor | None = None,
+                   tokens: int | None = None) -> torch.Tensor:
+        """The weighted output rows (out FP32 [pairs, dim]) of the pool picks of plan (classify's; pool_ids >= 0) of a
+        layer of Gated form, with the CPU kernels' numerics: the W1 sums of x[pair / top_k], the hidden values (CPU's
+        gated_value: scales, the pick's factor FP32 [pairs] on the gate and up sums, or None; or its hidden_value of
+        the latent MoE), the down sums times pair_weight."""
+        from ._lib import lib
+        from .kernels import _stream, check
+
+        g, pairs, width = self.gated, out.shape[0], self.hidden
+        dev = x.device
+        if g.act == cpu_experts.ACT_RELU2:
+            s = torch.empty(pairs, width, dtype=torch.float32, device=dev)
+            self.project(0, x, plan, s, top_k, tokens=tokens)
+            h = torch.empty(pairs, width, dtype=torch.float16, device=dev)
+            check("expert_pool_relu2", lib().seventy_expert_pool_relu2(
+                h.data_ptr(), s.data_ptr(), width, width, pool_ids.data_ptr(), pairs, g.clamp, g.inv_clamp, g.mode,
+                _stream(x)))
+            return self.project(1, h, plan, out, 1, pair_weight=pair_weight, tokens=tokens)
+        if g.fused:
+            s = torch.empty(pairs, 2 * width, dtype=torch.float32, device=dev)
+            self.project(0, x, plan, s, top_k, tokens=tokens)
+            gate, up = s.data_ptr(), s.data_ptr() + 4 * (1 if g.fused == cpu_experts.INTERLEAVED else width)
+            ld, keep = 2 * width, (s,)
+        else:
+            sg = torch.empty(pairs, width, dtype=torch.float32, device=dev)
+            su = torch.empty(pairs, width, dtype=torch.float32, device=dev)
+            self.project(0, x, plan, sg, top_k, tokens=tokens)
+            self.project(2, x, plan, su, top_k, tokens=tokens)
+            gate, up, ld, keep = sg.data_ptr(), su.data_ptr(), width, (sg, su)
+        h = torch.empty(pairs, width, dtype=torch.float16, device=dev)
+        check("expert_pool_gated", lib().seventy_expert_pool_gated(
+            h.data_ptr(), gate, up, ld, width, int(g.fused == cpu_experts.INTERLEAVED),
+            scales.data_ptr() if scales is not None else None, pool_ids.data_ptr(), pairs, g.act, g.mode,
+            float(g.caps[0]), float(g.caps[1]), _stream(x)))
+        del keep
+        return self.project(1, h, plan, out, 1, pair_weight=pair_weight, tokens=tokens)
 
     def merge(self, y: torch.Tensor, cpu_out: torch.Tensor, cpu_ids: torch.Tensor) -> torch.Tensor:
         """Copy the CPU's rows (cpu_out, pinned FP32 [pairs, latent]) of the picks it computed (cpu_ids >= 0, pinned)
@@ -270,9 +384,68 @@ class ExpertPool:
         down = torch.where(held, self.down_bank.data_ptr() + slot * self.down_bytes, static_down)
         return up, down
 
+    def slot_place(self, table: torch.Tensor) -> tuple[int, int] | None:
+        """(region, offset) of the rows that a pointer table of the layer (int64 [experts] on the GPU, as the GPU
+        kernels read: host experts at their rows in the CPU store) gives for the experts of the store: the region of
+        the store and the bytes from the start of the expert's part of it, found at the pool's first expert; None
+        when the table does not lead into a region of a slot (or there is no first expert)."""
+        if not self.first:
+            return None
+        e = self.first[0]
+        value = int(table[e])
+        for i, (region, _, _, size) in enumerate(self.parts):
+            start = int(self.host_parts[i][e])
+            if start <= value < start + size:
+                return region, value - start
+        return None
+
+    def slot_rows(self, place: tuple[int, int] | None) -> tuple[int, int] | None:
+        """(address, bytes per slot): where the rows that place (slot_place) gives start in slot 0, and the step to
+        the next slot; None for None."""
+        if place is None:
+            return None
+        region, offset = place
+        start, size = (self.up_bank, self.up_bytes) if region in UP_REGIONS else (self.down_bank, self.down_bytes)
+        return start.data_ptr() + self.offset[region] + offset, size
+
+    def prefill_table(self, base: torch.Tensor, place: tuple[int, int] | None, pos: torch.Tensor,
+                      held: torch.Tensor, bank: int, per: int) -> torch.Tensor:
+        """The pointer table of one array for a prefill step after stage (pos, held): an expert with a bank position
+        at bank + pos * per; an expert that was in a valid slot then and still is, at its rows in the slot (place:
+        slot_place of base); every other expert at its entry of base (the CPU store, or the resident bank)."""
+        table = torch.where(pos >= 0, bank + pos.long() * per, base)
+        if place is None:
+            return table
+        region, offset = place
+        slot = held.long().clamp(min=0)
+        same = (held >= 0) & (pos == -1) & (self.slot_of == held) & (self.valid[slot] == 1)
+        start, size = (self.up_bank, self.up_bytes) if region in UP_REGIONS else (self.down_bank, self.down_bytes)
+        return torch.where(same, start.data_ptr() + slot * size + (self.offset[region] + offset), table)
+
     def stats(self) -> tuple[int, ...] | None:
         """(host picks, pool hits, fills, skipped fills) of this layer so far (STATS), or None."""
         return tuple(self.stats_host.tolist()) if self.stats_host is not None else None
+
+
+def _rows(up: bool, x: torch.Tensor, plan: tuple, out: torch.Tensor, row_div: int, k: int, n: int, kind: str,
+          row_bytes: int, ptrs: torch.Tensor, offset: int, scale_offset: int, scale_row: int,
+          table: torch.Tensor | None, alpha: torch.Tensor | None, pair_weight: torch.Tensor | None,
+          tokens: int | None) -> torch.Tensor:
+    """seventy_expert_pool_rows of the pool picks of plan: rows [0, n) of k values of the stored form kind
+    (cpu_experts.TYPE_IDS) at ptrs[expert] + offset (NVFP4 scales at ptrs[expert] + scale_offset, scale_row bytes per
+    row; -1: none); up: the FP16 hidden values table[sum], else the FP32 sums times alpha [experts, n] and
+    pair_weight [pairs] when given. tokens: the step's tokens (the most picks of one expert; default 8)."""
+    from ._lib import lib
+    from .kernels import _stream, check
+
+    order, slot_expert, slot_start, slot_count, num, max_slots = plan
+    check("expert_pool_rows", lib().seventy_expert_pool_rows(
+        int(up), out.data_ptr(), x.data_ptr(), row_div, k, n, row_bytes, cpu_experts.TYPE_IDS[kind], ptrs.data_ptr(),
+        offset, scale_offset, scale_row, order.data_ptr(), slot_expert.data_ptr(), slot_start.data_ptr(),
+        slot_count.data_ptr(), num.data_ptr(), max_slots, table.data_ptr() if table is not None else None,
+        alpha.data_ptr() if alpha is not None else None,
+        pair_weight.data_ptr() if pair_weight is not None else None, min(8, tokens or 8), _stream(x)))
+    return out
 
 
 def _host_view(address: int, size: int) -> torch.Tensor:

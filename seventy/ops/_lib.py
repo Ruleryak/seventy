@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 LIB_NAME = "libseventy_kernels.so"
 
 _P = ctypes.c_void_p
@@ -226,11 +226,14 @@ SIGNATURES = {
     "seventy_expert_pool_bytes": (_I64, []),
     "seventy_expert_pool_classify": (_I32, [_P, _I32, _I32, _I32, _P, _P, _P, _P, _P, _I32, _I32, _P, _P, _P, _P, _P,
                                             _P]),
-    "seventy_expert_pool_rows": (_I32, [_I32, _P, _P, _I32, _I32, _I32, _I64, _I32, _P, _P, _P, _P, _P, _P, _I32, _P,
-                                        _P, _I32, _P]),
+    "seventy_expert_pool_rows": (_I32, [_I32, _P, _P, _I32, _I32, _I32, _I64, _I32, _P, _I64, _I64, _I32, _P, _P, _P,
+                                         _P, _P, _I32, _P, _P, _P, _I32, _P]),
+    "seventy_expert_pool_gated": (_I32, [_P, _P, _P, _I32, _I32, _I32, _P, _P, _I32, _I32, _I32, _F32, _F32, _P]),
+    "seventy_expert_pool_relu2": (_I32, [_P, _P, _I32, _I32, _P, _I32, _F32, _F32, _I32, _P]),
     "seventy_expert_pool_merge": (_I32, [_P, _P, _P, _I32, _I32, _P]),
+    "seventy_copy_runs": (_I32, [_I32, _P, _P, _P, _I32, _P, _P, _P, _P]),
     "seventy_expert_pool_start": (_I32, [_I32, _P, _I32, _P, _P, _I32]),
-    "seventy_expert_pool_add_layer": (_I32, [_I32, _I64, _I64, _I64, _I64, _P, _P, _P, _I32, _P]),
+    "seventy_expert_pool_add_layer": (_I32, [_I32, _I64, _I64, _I64, _I64, _P, _I32, _P, _P, _P, _P, _I32, _P]),
     "seventy_expert_pool_fills": (_I64, []),
     "seventy_expert_prefetch_request": (_I32, [_P, _P]),
     "seventy_expert_prefetch": (_I32, [_P, _I64, _I32, _I32, _I32, _I32, _I32, _I32, _P, _P]),

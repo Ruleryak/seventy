@@ -10,7 +10,7 @@
 #endif
 #define SEVENTY_API SEVENTY_EXTERN __attribute__((visibility("default")))
 
-#define SEVENTY_ABI_VERSION 3
+#define SEVENTY_ABI_VERSION 4
 
 /*
  * Every function returns 0 on success. A value below 10000 is a cudaError_t from the launch. A value from

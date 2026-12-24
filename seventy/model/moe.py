@@ -21,9 +21,11 @@ product per picked expert.
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -277,7 +279,8 @@ class ExpertStack:
     scale_group = 16
 
     def to_gemm(self, resident: list[int] | None = None, pool: int = 0, scale_group: int = 16,
-                disk: list[int] | None = None) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+                disk: list[int] | None = None, pin: bool = True,
+                last: list[int] | None = None) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
         """Repack the NVFP4 experts for seventy_moe_mma (each expert like a GemmWeight: wpk, wsc, alpha with the
         experts first) and drop the plain packed form. resident: the experts that stay in GPU memory (default all);
         the others go to pinned host memory (expert offload), and `pool` more GPU slots after the resident ones take
@@ -286,13 +289,18 @@ class ExpertStack:
         scales repeat in pairs, as repacked MXFP4) keeps one scale byte per 32 values (seventy_moe_mma_act).
         disk: with the expert disk tier, the offloaded experts get no host copy (host stays None, their table entries
         0 until MoE._disk_finish points them into the staging bank); returns {e: (wpk, wsc) on the CPU} of the
-        offloaded experts in disk (those that start in the tier's host cache). Else returns {}."""
+        offloaded experts in disk (those that start in the tier's host cache). Else returns {}. pin: False when the
+        host experts go into the CPU store next (MoE._nvfp4_to_cpu, which page-locks the store): the host arrays are
+        then plain host memory, because page-locking new memory costs about as much as the repack itself. last: host
+        experts that go after the others in host memory, in this order (the GPU expert pool's first experts:
+        store_order)."""
         experts, n, half_k = self.packed.shape
         k = half_k * 2
         dev = self.packed.device
         resident = list(range(experts)) if resident is None else sorted(resident)
         keep = set(resident)
-        hosted = [e for e in range(experts) if e not in keep]
+        tail = [e for e in (last or []) if e not in keep]
+        hosted = [e for e in range(experts) if e not in keep and e not in set(tail)] + tail
         pool = pool if hosted else 0
         if scale_group == 32 and not torch.equal(self.scales[..., 0::2], self.scales[..., 1::2]):
             raise ValueError("scale_group 32 needs scales that repeat in pairs")
@@ -310,7 +318,8 @@ class ExpertStack:
         self.bank_index = {e: i for i, e in enumerate(resident)}
         self.host_index = {e: i for i, e in enumerate(hosted)}
         if hosted and disk is None:
-            self.host = (pinned.empty((len(hosted), *first.wpk.shape)), pinned.empty((len(hosted), *first.wsc.shape)))
+            alloc = pinned.empty if pin else (lambda shape: torch.empty(shape, dtype=torch.uint8))
+            self.host = (alloc((len(hosted), *first.wpk.shape)), alloc((len(hosted), *first.wsc.shape)))
         kept = {}
         alpha = torch.zeros(experts, first.alpha.numel(), dtype=torch.float32, device=dev)
         for e in range(experts):
@@ -531,6 +540,36 @@ def bank_split(arrays: list[torch.Tensor], resident: list[int], pool: int, devic
     return banks, tuple(hosts), tuple(tables)
 
 
+def store_order(local: int, keep: set, prefer: list[int], slots: int) -> tuple[list[int], list[int]]:
+    """(order, warm) of the experts in the CPU store of a layer with GPU expert pool slots: the experts that are not
+    in keep (resident on the GPU) in id order, then warm, the first `slots` of them in order of preference (prefer),
+    which the pool takes first. The prefill stage copies only the experts before warm (staged_part): a prefill step
+    reads warm experts from their pool slot while it is valid."""
+    warm = [e for e in prefer if e not in keep][:slots]
+    taken = set(warm)
+    return [e for e in range(local) if e not in keep and e not in taken] + warm, warm
+
+
+def staged_part(stack, count: int) -> None:
+    """Make the host arrays and host_index of stack (its experts in host memory, in store order) cover only the
+    first `count` experts: the size of the prefill stage's banks (store_order). store keeps the arrays of the whole
+    store. Without any (count 0) the stack has no host arrays, and the layer no stage."""
+    stack.store = stack.host
+    stack.host = tuple(h[:count] for h in stack.host) if count > 0 else None
+    stack.host_index = {e: i for e, i in stack.host_index.items() if i < count}
+
+
+def pool_of(m) -> "expert_pool.ExpertPool | None":
+    """The GPU expert pool of a MoE layer (cpu_pool of MoE and Inkling2MoE, pool of the latent MoE), or None."""
+    from ..ops import expert_pool
+
+    for name in ("cpu_pool", "pool"):
+        p = getattr(m, name, None)
+        if isinstance(p, expert_pool.ExpertPool):
+            return p
+    return None
+
+
 def cache_banks(stack) -> tuple[torch.Tensor, torch.Tensor] | None:
     """The two GPU arrays per slot of a stack whose experts ExpertCache moves (None for a stack without them): wpk and
     wsc of a repacked NVFP4 stack or of a stand-in of GGUF blocks (gemm), else the banks of an offloaded 16-bit stack
@@ -627,8 +666,15 @@ class PrefillStage:
     """Two GPU banks for the offloaded experts of the MoE layers in prefill steps (MoE._large): before a layer's
     expert products, its experts in host memory are in one bank (bank = the layer's index among the offloaded
     layers % 2), copied on a copy stream (cudaMemcpyAsync of each host bank) while the layer before computes; after
-    them the next layer's copy starts into the other bank. The products then read every offloaded expert from the
-    bank (pointer tables per layer and bank, stage_ptrs), not from host memory once per 64-row slot. The banks are
+    them the next layer's copy starts into the other bank. A layer with a GPU expert pool (pool_of) copies the experts
+    of its store without a valid slot (read at the first layer of each forward pass, _snapshot), as many as the bank
+    holds (the store less the pool's first experts, store_order); its pointer tables, written from the host with the
+    copy (_tables), send each expert to its bank copy, else to its valid slot, else to host memory. The copy of the
+    first layer of the next pass starts early too, with the slots of the pass before: its acquire plans it again
+    with the new slots (restage_plan; decode steps between the passes can move experts out of their slots) and copies
+    the experts that lost their slot into the bank positions of experts that now have one.
+    The products then read every offloaded expert from the bank (pointer tables per layer and bank, stage_ptrs),
+    not from host memory once per 64-row slot. The banks are
     allocated with the model, so the KV cache budget counts them. order: the layers' indices in the order a forward
     pass visits them, when a layer runs more than once (Inkling 2's loop core); the next copy is then of the next
     visit's layer. Default: each layer once, in list order."""
@@ -645,8 +691,18 @@ class PrefillStage:
         self.ready: list[torch.cuda.Event | None] = [None, None]
         self.free: list[torch.cuda.Event | None] = [None, None]
         self.stream = torch.cuda.Stream(dev)
+        self.pooled: dict[int, list] = {}
+        self.host_tables: dict[int, list] = {}
+        self.staging: list[torch.Tensor | None] = [None, None]
+        self.staged: list[torch.cuda.Event | None] = [None, None]
+        """Per pool layer and array: the base pointer table (int64 [experts]: the CPU store, or the resident bank) and
+        the rows of slot 0 and bytes per slot (ExpertPool.slot_rows), for the tables of each copy (_tables)."""
+        self.used: list[list[int]] = []
+        """Per layer: the arrays (gate_up 0, 1, down 2, 3) that its products read: all but a placeholder (a stack's
+        unused halves, such as the 16 bytes per expert beside GGUF down rows), which the copies leave out."""
         for i, m in enumerate(layers):
             m.stage, m.stage_index = self, i
+            self.used.append([a for a in range(4) if a % 2 not in getattr((m.gate_up, m.down)[a // 2], "unused", ())])
             m.stage_ptrs = []
             for b in range(2):
                 tables = []
@@ -661,18 +717,161 @@ class PrefillStage:
                         pair.append(t)
                     tables.append(tuple(pair))
                 m.stage_ptrs.append(tables)
+            pool = pool_of(m)
+            if pool is not None:
+                stacks = (m.gate_up, m.down)
+                arrays = [(a, s.gemm_ptrs[a % 2], s.host[a % 2][0].numel(), pool.slot_place(s.gemm_ptrs[a % 2]),
+                           s.store[a % 2].view(-1)) for a in range(4) for s in (stacks[a // 2],)]
+                self.pooled[i] = (pool, arrays, np.array(pool.cpu.held, dtype=np.int64), m.gate_up.host[0].shape[0])
+                self.host_tables[i] = [(base.cpu().numpy().astype(np.int64), pool.slot_rows(place))
+                                       for _, base, _, place, _ in arrays]
+        self.slots: dict[int, np.ndarray] = {}
+        """The valid slot of each expert (-1: none) of the pool layers at the start of the forward pass (_held)."""
+        self.raw: np.ndarray | None = None
+        self.marks: tuple = ()
+        """The fill requests published (pub) of each fill ring at the last snapshot."""
+        """The slot_of and valid arrays of every pool layer at the last snapshot, one after the other."""
+        self.passes = 0
+        """The snapshots so far (_snapshot)."""
+        self.planned: list[tuple[int, int, np.ndarray] | None] = [None, None]
+        """Per bank: (layer, snapshot, bank position of each expert) of the plan of its last pool copy."""
+        self.start = self.order[0] if self.order else 0
 
     def _copy(self, i: int, b: int) -> None:
         m = self.layers[i]
         if self.free[b] is not None:
             self.stream.wait_event(self.free[b])
         with torch.cuda.stream(self.stream):
-            for a in range(4):
-                src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
-                self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
+            if i in self.pooled:
+                self._pool_copy(i, b)
+            else:
+                for a in self.used[i]:
+                    src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
+                    self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record(self.stream)
         self.ready[b], self.held[b] = ev, i
+
+    def _snapshot(self) -> None:
+        """The valid slot of each expert of every pool layer (slots), read once per forward pass (a wait for the
+        GPU, and for the fills that the decode steps before asked for: ExpertPool's filler; a slot that is filling
+        holds neither expert, so both would need the bank): slots change only in decode steps, so the copies of the
+        pass can plan with it. No decode step asked for a fill since the last snapshot (pub of the fill rings as
+        then): the slots are the same, and the snapshot stays (the plans of the copies made with it too)."""
+        dev = self.layers[0].device
+        torch.cuda.synchronize(dev)
+        shared = {id(pool.shared): pool.shared for pool, *_ in self.pooled.values()}
+        marks = tuple(int(s.pub[0]) for s in shared.values())
+        if self.raw is not None and marks == self.marks and all(int(s.tail[0]) >= m for s, m in
+                                                                zip(shared.values(), marks)):
+            return
+        if [s for s in shared.values() if s.drain()]:
+            torch.cuda.synchronize(dev)
+        self.marks = marks
+        self.passes += 1
+        pools = list(self.pooled.items())
+        self.raw = torch.cat([torch.cat((pool.slot_of, pool.valid)) for _, (pool, *_) in pools]).cpu().numpy()
+        self.slots = {}
+
+    def _held(self, i: int) -> np.ndarray:
+        """The valid slot of each expert of pool layer i (-1: none) at the last snapshot (slots; made from the raw
+        copy of the snapshot when a layer's copy needs it, off the path between the host sync and the products)."""
+        if self.raw is None:
+            self._snapshot()
+        if i not in self.slots:
+            at = 0
+            for j, (pool, *_) in self.pooled.items():
+                n, k = pool.slot_of.numel(), pool.valid.numel()
+                if j == i:
+                    slot, valid = self.raw[at : at + n], self.raw[at + n : at + n + k]
+                    self.slots[i] = np.where((slot >= 0) & (valid[np.clip(slot, 0, None)] == 1), slot,
+                                             -1).astype(np.int32)
+                    break
+                at += n + k
+        return self.slots[i]
+
+    def _pool_copy(self, i: int, b: int) -> None:
+        """The copy of pool layer i into bank b on the current stream (the copy stream): the experts of the CPU store
+        without a valid slot (slots), in store order, to bank positions 0, 1, ... (as many as the bank holds; _runs),
+        and the layer's pointer tables for bank b (_tables; the plan: each expert's bank position, -1 in a slot, -2
+        left in host memory, -3 not in the store)."""
+        _, _, order, capacity = self.pooled[i]
+        held = self._held(i)
+        in_slot = held[order] >= 0
+        need = np.flatnonzero(~in_slot)
+        take = need[:capacity]
+        pos = np.full(held.shape[0], -3, dtype=np.int32)
+        pos[order[in_slot]] = -1
+        pos[order[take]] = np.arange(take.size, dtype=np.int32)
+        pos[order[need[capacity:]]] = -2
+        self._tables(i, b, pos, held)
+        self.planned[b] = (i, self.passes, pos)
+        self._runs(i, b, take, np.arange(take.size))
+
+    def _tables(self, i: int, b: int, pos: np.ndarray, held: np.ndarray) -> None:
+        """The pointer tables of pool layer i in bank b (stage_ptrs) for the plan pos with the valid slots held, from
+        the host, on the current stream (the copy stream; acquire waits for it): an expert with a bank position at
+        its copy in the bank, one in a valid slot at its rows in the slot, every other expert at its entry of the
+        base table (host memory). The slots that held gives stay valid until the next decode step. The tables go
+        through page-locked host memory of the bank (staging; a copy from pageable memory can stall the copy
+        stream), reused once its last copy is done (staged)."""
+        from .. import pinned
+
+        m = self.layers[i]
+        _, arrays, _, _ = self.pooled[i]
+        n = pos.shape[0]
+        if self.staging[b] is None or self.staging[b].shape[1] < n:
+            self.staging[b] = pinned.empty((4, n), torch.int64)
+        elif self.staged[b] is not None:
+            self.staged[b].synchronize()
+        host = self.staging[b].numpy()
+        banked, slotted = pos >= 0, (pos == -1) & (held >= 0)
+        for (a, _, per, _, _), (base, slot) in zip(arrays, self.host_tables[i]):
+            table = host[a, :n]
+            table[:] = base
+            table[banked] = self.banks[b][a].data_ptr() + pos[banked].astype(np.int64) * per
+            if slot is not None:
+                table[slotted] = slot[0] + held[slotted].astype(np.int64) * slot[1]
+            m.stage_ptrs[b][a // 2][a % 2].copy_(self.staging[b][a, :n], non_blocking=True)
+        self.staged[b] = torch.cuda.Event()
+        self.staged[b].record(torch.cuda.current_stream(m.device))
+
+    def _restage(self, i: int, b: int) -> None:
+        """On the copy stream: the plan of pool layer i in bank b, copied at an older snapshot, again with the slots of
+        this pass (restage_plan): the new pointer tables (_tables), the patch copies and a new ready event."""
+        order = self.pooled[i][2]
+        held = self._held(i)
+        pos, src, dst = restage_plan(order, self.planned[b][2], held)
+        with torch.cuda.stream(self.stream):
+            self._tables(i, b, pos, held)
+            self._runs(i, b, src, dst)
+        self.planned[b] = (i, self.passes, pos)
+        ev = torch.cuda.Event()
+        ev.record(self.stream)
+        self.ready[b] = ev
+
+    def _runs(self, i: int, b: int, src_pos: np.ndarray, dst_pos: np.ndarray) -> None:
+        """Copies of pool layer i's store positions src_pos (ascending) to the bank positions dst_pos of bank b, every
+        array that its products read (used), on the copy stream (stream): one copy per run of neighbours in both and
+        array, in one batch call (seventy_copy_runs)."""
+        from ..ops._lib import lib
+        from ..ops.kernels import check
+
+        if not src_pos.size:
+            return
+        breaks = (np.diff(src_pos) != 1) | (np.diff(dst_pos) != 1)
+        starts = np.concatenate(([0], np.flatnonzero(breaks) + 1))
+        counts = np.diff(np.concatenate((starts, [src_pos.size])))
+        src_first, dst_first = src_pos[starts].astype(np.int64), dst_pos[starts].astype(np.int64)
+        arrays = [entry for entry in self.pooled[i][1] if entry[0] in self.used[i]]
+        n = len(arrays)
+        dst = (ctypes.c_void_p * n)(*[self.banks[b][a].data_ptr() for a, *_ in arrays])
+        src = (ctypes.c_void_p * n)(*[store.data_ptr() for *_, store in arrays])
+        per = (ctypes.c_int64 * n)(*[size for _, _, size, _, _ in arrays])
+        count = np.ascontiguousarray(counts.astype(np.int64))
+        check("copy_runs", lib().seventy_copy_runs(
+            n, ctypes.cast(dst, ctypes.c_void_p), ctypes.cast(src, ctypes.c_void_p), ctypes.cast(per, ctypes.c_void_p),
+            src_first.size, src_first.ctypes.data, dst_first.ctypes.data, count.ctypes.data, self.stream.cuda_stream))
 
     def acquire(self, m: "MoE", ids: torch.Tensor | None = None) -> int:
         """The bank with m's offloaded experts, once the current stream waits for their copy. A layer of the expert
@@ -696,8 +895,13 @@ class PrefillStage:
                 self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
             self.held[b] = None
             return b
+        if self.pooled and i == self.start and (not self.order or self.visit == 0):
+            self._snapshot()
         if self.held[b] != i:
             self._copy(i, b)
+        elif (i in self.pooled and self.planned[b] is not None and self.planned[b][0] == i
+              and self.planned[b][1] != self.passes):
+            self._restage(i, b)
         torch.cuda.current_stream(m.device).wait_event(self.ready[b])
         return b
 
@@ -711,6 +915,28 @@ class PrefillStage:
             j = self.order[(self.visit + 1) % len(self.order)]
         if j % 2 != b and self.held[j % 2] != j and getattr(self.layers[j], "disk_layer", None) is None:
             self._copy(j, j % 2)
+
+
+def restage_plan(order: np.ndarray, old: np.ndarray, held: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(pos, src, dst) for a pool layer's bank copy made with the plan old (PrefillStage._pool_copy: each expert's
+    bank position, -1 in a slot, -2 in host memory, -3 not in the store) when its experts now have the valid slots
+    held (-1: none): pos, the plan for held; the experts that lost their slot (and those left in host memory) take
+    the bank positions of experts that now have a valid slot (those go to their slot), as far as there are such
+    positions, else stay in host memory; src and dst, the store positions (order: the experts in store order) and
+    bank positions of their copies, by store position."""
+    pos = old.copy()
+    slotted = held >= 0
+    pos[(old == -2) & slotted] = -1
+    want = np.flatnonzero(((old == -1) | (old == -2)) & ~slotted)
+    spare = np.flatnonzero((old >= 0) & slotted)
+    where = np.empty(old.shape[0], dtype=np.int64)
+    where[order] = np.arange(order.shape[0])
+    want = want[np.argsort(where[want], kind="stable")]
+    k = min(want.size, spare.size)
+    pos[want[k:]] = -2
+    pos[want[:k]] = old[spare[:k]]
+    pos[spare[:k]] = -1
+    return pos, where[want[:k]], old[spare[:k]].astype(np.int64)
 
 
 def finish_disk_tiers(mlps: list) -> None:
@@ -867,6 +1093,10 @@ class MoE:
     nvfp4_src = None
     """(checkpoint, experts prefix) of NVFP4 experts with the expert disk tier: where _disk_nvfp4 finds each expert's
     tensors in the safetensors files."""
+    cpu_pool = None
+    """The GPU expert pool (expert_pool.ExpertPool) of the CPU store with --expert-compute cpu, else None."""
+    gpu_resident = False
+    """Whether some experts stay resident on the GPU beside the GPU expert pool (cpu_pool)."""
     disk_tier = None
     disk_layer = None
     disk_pending = None
@@ -933,17 +1163,20 @@ class MoE:
             if hosted:
                 cpu = self._cpu_nvfp4()
                 pool = 0 if cpu else gpu_path_slots(n, hosted)
+                slots = (self._cpu_pool_slots(n, hosted, (self._nvfp4_form(),))
+                         if cpu and self.nvfp4_src is None else 0)
                 prefer = self._preference(p)
-                resident = prefer[: max(0, n - hosted - pool)]
+                resident = prefer[: max(0, n - hosted - pool - slots)]
                 if self.nvfp4_src is not None:
                     self._disk_nvfp4(resident, pool, prefer, cpu)
                     resident = None
                     cpu = False
                 else:
+                    warm = store_order(n, set(resident), prefer, slots)[1]
                     for stack in (self.gate_up, self.down):
-                        stack.to_gemm(resident, pool)
+                        stack.to_gemm(resident, pool, pin=not cpu, last=warm)
                 if cpu:
-                    self._nvfp4_to_cpu(prefer)
+                    self.cpu_pool = self._nvfp4_to_cpu(prefer, slots=slots)
                 if resident is not None and (pool or EXPERT_COUNT):
                     self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
                                              count=EXPERT_COUNT, stage=EXPERT_PREFETCH)
@@ -1186,7 +1419,8 @@ class MoE:
         def stack(a, b):
             return SimpleNamespace(gemm=SimpleNamespace(wpk=banks[a], wsc=banks[b]), gemm_ptrs=(ptrs[a], ptrs[b]),
                                    host=(hosts[a], hosts[b]), host_index=host_index, bank_index=bank_index,
-                                   gemm_experts=local, pool=pool, on_gpu=len(resident), nvfp4=False)
+                                   gemm_experts=local, pool=pool, on_gpu=len(resident), nvfp4=False,
+                                   unused=(1,) if b == "pad" else ())
 
         self.gate_up, self.down = stack(*pairs[0]), stack(*pairs[1])
         self.gguf_ptrs = {name: ptrs[name] for name in names if name != "pad"}
@@ -1252,17 +1486,20 @@ class MoE:
 
         from ..ops import cpu_experts
 
+        from ..ops import expert_pool
+
         local = self.e1 - self.e0
         prefer = self._preference(self.prefix)
-        resident = sorted(prefer[: local - hosted])
+        (gw, gkind, dim), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
+        disk = EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
+        slots = 0 if disk else self._cpu_pool_slots(local, hosted, (gkind, ukind, dkind))
+        resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
-        off = [e for e in range(local) if e not in keep]
+        off, warm = store_order(local, keep, prefer, slots)
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
-        disk = EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
         cached = [e for e in prefer if e not in keep]
         first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
-        (gw, gkind, dim), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
         self.cpu = cpu_experts.CpuExpertLayer(ukind, dkind, local, dim, width, 0.0, device=self.device,
                                               top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SWIGLU,
                                               gate_type=gkind, pairs=True)
@@ -1309,9 +1546,13 @@ class MoE:
         def stack(a, b):
             return SimpleNamespace(gemm=SimpleNamespace(wpk=banks[a], wsc=banks[b]), gemm_ptrs=(ptrs[a], ptrs[b]),
                                    host=(hosts[a], hosts[b]), host_index=host_index, bank_index=bank_index,
-                                   gemm_experts=local, pool=0, on_gpu=len(resident), nvfp4=False)
+                                   gemm_experts=local, pool=0, on_gpu=len(resident), nvfp4=False,
+                                   unused=(1,) if b == "pad" else ())
 
         self.gate_up, self.down = stack("gate", "up"), stack("down", "pad")
+        if not disk:
+            for st in (self.gate_up, self.down):
+                staged_part(st, len(off) - len(warm))
         self.gguf_ptrs = {name: ptrs[name] for name in regions}
         self._set_cpu_mask(off, [e for e in prefer if e not in keep])
         if disk:
@@ -1319,8 +1560,58 @@ class MoE:
             self.disk_cpu_regions = regions
             self._disk_register(["gate", "up", "down", "pad"], host_index, banks, ptrs, arrays, cached, 0)
             return
+        self.gpu_resident = bool(resident)
+        if slots:
+            self.cpu_pool = expert_pool.ExpertPool(
+                self.cpu, off, slots, (ukind, dkind), (0, 0), 0.0, self.device, [e for e in prefer if e not in keep],
+                e0=self.e0, gated=expert_pool.Gated(cpu_experts.ACT_SWIGLU, cpu_experts.MODE_GGUF, 0, (1.0, 1.0),
+                                                    {0: gkind, 2: ukind, 1: dkind}))
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
+
+    def _cpu_pool_slots(self, local: int, hosted: int, kinds: tuple, default: bool = False) -> int:
+        """The GPU expert pool slots (expert_pool.slots_for of the GPU share local - hosted) of a gated or NVFP4 layer
+        whose experts the CPU computes, for the stored forms kinds that the pool kernels read (expert_pool.has_types;
+        else a note once and 0); 0 without memory.CPU_EXPERT_POOL_GATED, unless default (the layer's family has the
+        pool by default: Family.cpu_expert_pool_nvfp4_default)."""
+        from ..ops import expert_pool
+
+        if not (memory.CPU_EXPERT_POOL_GATED or default):
+            return 0
+        pooled = expert_pool.enabled() and expert_pool.has_types(*kinds)
+        if expert_pool.enabled() and not pooled and hosted < local:
+            expert_pool.note_no_pool(tuple(kinds))
+        return expert_pool.slots_for(local - hosted) if pooled and not self.prefix.startswith("mtp.") else 0
+
+    def _pool_step(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, gpu_rows,
+                   pair_weight: torch.Tensor | None = None, scales: torch.Tensor | None = None) -> torch.Tensor:
+        """The weighted output row of each pick (FP32 [t * k, dim]) of a decode step with the GPU expert pool
+        (cpu_pool, --expert-compute cpu): the pool's classify sorts the picks into the GPU's resident experts
+        (gpu_rows(plan, y): the layer's own GPU kernels write their rows), those in a valid slot (the pool kernels with
+        the CPU's numerics) and the misses (the CPU, on side stream 5, at the same time; the pool requests fills for
+        some of them). ids int [t, k]; pair_weight: FP32 [t * k] of the down product (default weights); scales: each
+        pick's factor on its gate and up sums (FP32 [t * k]) or None. At one pool setting the rows do not depend on
+        which experts the pool holds. The rows of other ranks' picks are not written."""
+        from ..ops import kernels
+
+        t, k = ids.shape
+        flat = ids.reshape(-1).int().contiguous()
+        pw = (weights.reshape(-1).float() if pair_weight is None else pair_weight.reshape(-1).float()).contiguous()
+        sc = scales.reshape(-1).float().contiguous() if scales is not None else None
+        cpu_ids = self.cpu.pick_ids(t, k)
+        gids, pool_ids, plan = self.cpu_pool.classify(flat, cpu_ids)
+        cur = torch.cuda.current_stream(x.device)
+        side = side_stream(x.device, 5)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            y_cpu = self.cpu.step_picks(x, pw.view(t, k), sc.view(t, k) if sc is not None else None)
+        y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
+        if self.gpu_resident:
+            gpu_rows(kernels.moe_plan(gids, self.e0, self.e1, 8), y)
+        self.cpu_pool.gated_rows(x, plan, pool_ids, y, k, pw, sc, tokens=t)
+        cur.wait_stream(side)
+        self.cpu_pool.merge(y, y_cpu, cpu_ids)
+        return y
 
     def _set_cpu_mask(self, hosted: list[int], prefer: list[int]) -> None:
         """cpu_mask (bool [local experts] on the GPU): the host experts that the CPU computes in decode steps, all
@@ -1354,29 +1645,29 @@ class MoE:
 
     def _cpu_side(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
                   scales: torch.Tensor | None = None) -> tuple:
-        """(host [t, k]: the picks of cpu_mask, y_cpu, current stream, side stream): the CPU computes the host picks
-        of a step (cpu_experts step, one row per pick, local expert ids: _host_picks) on side stream 5 while the
-        current stream goes on. A layer of the expert disk tier first gets the host experts that the step uses into
-        the staging bank (_stage_disk, on the current stream, which the side stream and the GPU's picks wait for);
-        the next layer's stage comes after _cpu_join. The layer keeps the step's CPU ids (cpu_ids_live) until its next
-        step: they are made on the current stream and read by the side stream's copy, so their memory must not go back
-        to the current stream's allocator before the join (a later kernel of the step could take it and overwrite them
-        before the copy runs)."""
+        """The CPU's part of a step, (host [t, k]: the picks of cpu_mask, inputs, y_cpu, current stream, side stream):
+        the CPU computes the host picks (cpu_experts step, one row per pick, local expert ids: _host_picks) on side
+        stream 5 while the current stream goes on. inputs holds the tensors that the side stream reads (the local ids,
+        weights, scales): the caller keeps the tuple until _cpu_join. A tensor that is freed before the streams join
+        goes back to the current stream's cache at once, and the current stream can write the memory before the side
+        stream reads it (wrong or NaN rows of the host picks). A layer of the expert disk tier first gets the host
+        experts that the step uses into the staging bank (_stage_disk, on the current stream, which the side stream
+        and the GPU's picks wait for); the next layer's stage comes after _cpu_join."""
         if getattr(self, "disk_layer", None) is not None:
             self._stage_disk(ids.reshape(-1).to(torch.int32).contiguous())
         host, cpu_ids = MoE._host_picks(self, ids)
-        self.cpu_ids_live = cpu_ids
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 5)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
             y_cpu = self.cpu.step(x, cpu_ids, weights, scales)
-        return host, y_cpu, cur, side
+        return host, (x, cpu_ids, weights, scales), y_cpu, cur, side
 
     @staticmethod
-    def _cpu_join(y: torch.Tensor | None, host: torch.Tensor, y_cpu: torch.Tensor, cur, side) -> torch.Tensor:
-        """The rows of a step's picks: y_cpu for the host picks, y (the GPU's rows, None without GPU picks) for the
-        others, once the current stream waits for the side stream."""
+    def _cpu_join(y: torch.Tensor | None, job: tuple) -> torch.Tensor:
+        """The rows of a step's picks (job: the result of _cpu_side): y_cpu for the host picks, y (the GPU's rows,
+        None without GPU picks) for the others, once the current stream waits for the side stream."""
+        host, _, y_cpu, cur, side = job
         cur.wait_stream(side)
         out = y_cpu if y is None else torch.where(host.reshape(-1, 1), y_cpu, y)
         if not torch.cuda.is_current_stream_capturing():
@@ -1397,12 +1688,9 @@ class MoE:
         ids, weights = self._route_logits(logits)
         ids = ids.reshape(t, k)
         self._count_picks(ids)
-        host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
-        y = None
-        if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+
+        def gpu_rows(plan, y):
             gp = self.gguf_ptrs
-            y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
             if gkind == ukind:
                 a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device)
                 kernels.gguf_gemv_swiglu(x, gw, uw, gkind, hidden, a, plan, row_div=k, gate_ptrs=gp["gate"],
@@ -1413,7 +1701,17 @@ class MoE:
                 kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp["up"])
                 a = ops.silu_mul(h)
             kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp["down"])
-        y = self._cpu_join(y, host, y_cpu, cur, side)
+
+        if self.cpu_pool is not None:
+            y = self._pool_step(x, ids, weights, gpu_rows)
+            return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, join(shared), gate, norm=norm)
+        job = self._cpu_side(x, ids, weights)
+        y = None
+        if self.gpu_any:
+            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
+            gpu_rows(plan, y)
+        y = self._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, join(shared), gate, norm=norm)
 
     def _nvfp4_cpu_step(self, x: torch.Tensor, norm: tuple | None = None):
@@ -1427,36 +1725,50 @@ class MoE:
         ids = ids.reshape(t, k)
         self._count_picks(ids)
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
-        host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
-        y = None
-        if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+
+        def gpu_rows(plan, y):
             h = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=x.device)
             self._experts(x, k, self.gate_up, plan, 8, h)
-            y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
             self._experts(ops.silu_mul(h), 1, self.down, plan, 8, y, pair_weight=weights.reshape(-1))
-        y = self._cpu_join(y, host, y_cpu, cur, side)
+
+        if self.cpu_pool is not None:
+            y = self._pool_step(x, ids, weights, gpu_rows)
+            return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
+        job = self._cpu_side(x, ids, weights)
+        y = None
+        if self.gpu_any:
+            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
+            gpu_rows(plan, y)
+        y = self._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
 
-    def _nvfp4_cpu_layer(self, slots: int, interleaved: bool = False, act: int | None = None, clamp: float = 0.0):
+    def _nvfp4_form(self) -> str:
+        """The CPU store's form of the repacked NVFP4 experts: NVFP4G32 for one scale per 32 values
+        (ExpertStack.scale_group), else NVFP4G."""
+        return "NVFP4G32" if getattr(self.gate_up, "scale_group", 16) == 32 else "NVFP4G"
+
+    def _nvfp4_cpu_layer(self, slots: int, interleaved: bool = False, act: int | None = None, clamp: float = 0.0,
+                         pool: bool = False):
         """The CPU store (cpu_experts.CpuExpertLayer) of the repacked NVFP4 stacks with `slots` experts (see
-        _nvfp4_to_cpu for the forms)."""
+        _nvfp4_to_cpu for the forms). pool: the layer has GPU expert pool slots (one row per pick, also for the
+        clamped squared ReLU)."""
         from ..ops import cpu_experts
 
         gu, dn = self.gate_up, self.down
         if act is None:
             act = cpu_experts.ACT_SWIGLU
-        kind = "NVFP4G32" if getattr(gu, "scale_group", 16) == 32 else "NVFP4G"
+        kind = MoE._nvfp4_form(self)
         relu2 = act == cpu_experts.ACT_RELU2
         return cpu_experts.CpuExpertLayer(
             kind, kind, self.e1 - self.e0, gu.gemm.k, dn.gemm.k, clamp, device=self.device, top_k=self.top_k,
             slots=slots, act=act, gate_type=None if relu2 else kind,
             fused=0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS,
-            caps=getattr(self, "caps", (1.0, 1.0)), pairs=not relu2,
+            caps=getattr(self, "caps", (1.0, 1.0)), pairs=not relu2 or pool,
             mode=cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF)
 
     def _nvfp4_to_cpu(self, prefer: list[int], interleaved: bool = False, act: int | None = None,
-                      clamp: float = 0.0) -> None:
+                      clamp: float = 0.0, slots: int = 0) -> "expert_pool.ExpertPool | None":
         """Move the host experts of the repacked NVFP4 stacks (ExpertStack.to_gemm without GPU slots) into the CPU
         store (cpu_experts.CpuExpertLayer, NVFP4 GEMM tiles: codes and scales as the GPU kernels read them, one scale
         per 16 values or per 32 (ExpertStack.scale_group: NVFP4G32), the row factors alpha / 2^7): the stacks' host
@@ -1464,17 +1776,24 @@ class MoE:
         lead there. gate_up holds the gate rows, then the up rows (SwiGLU), or alternating rows (interleaved: SiTU-GLU
         of Inkling 2, as its kernel's epilogue, without FP16 rounding of the gate and up products), or the up rows of
         the clamped squared ReLU (act ACT_RELU2 with clamp: the latent MoE of Nano, applied to the FP32 product as
-        seventy_moe_mma_act does, and the sums per token)."""
+        seventy_moe_mma_act does, and the sums per token). slots: the GPU expert pool slots (the store holds their
+        experts too, with one row per pick); returns the pool (expert_pool.ExpertPool) when there are slots, else
+        None."""
+        from ..ops import cpu_experts, expert_pool
+
         gu, dn = self.gate_up, self.down
         hosted = sorted(gu.host_index, key=gu.host_index.get)
         local = self.e1 - self.e0
-        self.cpu = MoE._nvfp4_cpu_layer(self, len(hosted), interleaved, act, clamp)
+        if act is None:
+            act = cpu_experts.ACT_SWIGLU
+        kind = MoE._nvfp4_form(self)
+        relu2 = act == cpu_experts.ACT_RELU2
+        self.cpu = MoE._nvfp4_cpu_layer(self, len(hosted), interleaved, act, clamp, pool=slots > 0)
         shift = nvfp4.GEMM_ALPHA_SHIFT
         for a in range(0, len(hosted), 64):
             part = hosted[a : a + 64]
-            idx = [gu.host_index[e] for e in part]
-            self.cpu.load(part, gu.host[0][idx].numpy(), dn.host[0][idx].numpy(), None, gu.host[1][idx].numpy(),
-                          dn.host[1][idx].numpy())
+            self.cpu.load(part, gu.host[0][a : a + 64].numpy(), dn.host[0][a : a + 64].numpy(), None,
+                          gu.host[1][a : a + 64].numpy(), dn.host[1][a : a + 64].numpy())
             for proj, stack in ((0, gu), (1, dn)):
                 alpha = stack.gemm.alpha.view(local, -1)[torch.tensor(part, device=stack.gemm.alpha.device)]
                 self.cpu.set_alpha(proj, part, (alpha[:, : stack.gemm.n] / shift).cpu().numpy())
@@ -1488,7 +1807,21 @@ class MoE:
                 for e in hosted:
                     tables[half][e] = where[e]
             stack.gemm_ptrs = tuple(t.to(self.device) for t in tables)
+        if slots:
+            for stack in (gu, dn):
+                staged_part(stack, len(hosted) - min(slots, len(hosted)))
         MoE._set_cpu_mask(self, hosted, [e for e in prefer if e in set(hosted)])
+        if not slots:
+            return None
+        self.gpu_resident = len(hosted) < local
+        alpha = {r: (stack.gemm.alpha.view(local, -1)[:, : stack.gemm.n] / shift).float().contiguous()
+                 for r, stack in ((0, gu), (1, dn))}
+        fused = 0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS
+        mode = cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF
+        return expert_pool.ExpertPool(
+            self.cpu, hosted, slots, (kind, kind), (0, 0), 0.0, self.device, [e for e in prefer if e in set(hosted)],
+            e0=self.e0, gated=expert_pool.Gated(act, mode, fused, getattr(self, "caps", (1.0, 1.0)),
+                                                {0: kind, 1: kind}, alpha, clamp=clamp))
 
     def _disk_register(self, names: list[str], host_index: dict, banks: dict, ptrs: dict, arrays: dict,
                        cached: list[int], pool: int) -> None:
@@ -2177,6 +2510,10 @@ class Inkling2MoE:
     disk_src = None
     """(checkpoint, experts prefix) of safetensors experts with the expert disk tier: where _disk_safetensors finds
     each expert's rows in the stacked tensors (until the layer registers with the tier)."""
+    cpu_pool = None
+    """The GPU expert pool (expert_pool.ExpertPool) of the CPU store with --expert-compute cpu, else None."""
+    gpu_resident = False
+    """Whether some experts stay resident on the GPU beside the GPU expert pool (cpu_pool)."""
 
     def __init__(self, cfg, ckpt: Checkpoint, p: str, dtype, device, keep_dense: bool, par: Parallel | None = None,
                  visits: int = 1):
@@ -2279,8 +2616,9 @@ class Inkling2MoE:
             return
         cpu = self._cpu_nvfp4()
         pool = 0 if cpu else gpu_path_slots(local, hosted)
+        slots = MoE._cpu_pool_slots(self, local, hosted, (MoE._nvfp4_form(self),)) if cpu and EXPERT_DISK <= 0 else 0
         prefer = MoE._preference(self, self.prefix)
-        resident = sorted(prefer[: max(0, local - hosted - pool)])
+        resident = sorted(prefer[: max(0, local - hosted - pool - slots)])
         pool += min(pool * (self.visits - 1), hosted // 2)
         if EXPERT_DISK > 0 and self.disk_src is not None:
             self._disk_safetensors(resident, pool, prefer, cpu)
@@ -2296,13 +2634,14 @@ class Inkling2MoE:
                 stack.to_bank(resident, pool, self.device)
                 stacks.append(stack)
             else:
-                stack.to_gemm(resident, pool)
+                stack.to_gemm(resident, pool, pin=not cpu, last=store_order(local, set(resident), prefer, slots)[1])
                 stacks.append(stack)
         self.gate_up, self.down = stacks
         if cpu:
             from ..ops import cpu_experts
 
-            MoE._nvfp4_to_cpu(self, prefer, interleaved=self.interleaved, act=cpu_experts.ACT_SITU)
+            self.cpu_pool = MoE._nvfp4_to_cpu(self, prefer, interleaved=self.interleaved, act=cpu_experts.ACT_SITU,
+                                              slots=slots)
         if pool or EXPERT_COUNT:
             keep = set(resident)
             self.cache = ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in keep], count=EXPERT_COUNT)
@@ -2343,19 +2682,20 @@ class Inkling2MoE:
         the tier's staging bank (MoE._offload_gguf_cpu)."""
         from types import SimpleNamespace
 
-        from ..ops import cpu_experts
+        from ..ops import cpu_experts, expert_pool
 
         local = self.e1 - self.e0
         prefer = MoE._preference(self, self.prefix)
-        resident = sorted(prefer[: local - hosted])
+        (w1, kind1, dim), (w2, kind2, width) = self.gguf["gate_up"], self.gguf["down"]
+        disk = EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
+        slots = 0 if disk else MoE._cpu_pool_slots(self, local, hosted, (kind1, kind2))
+        resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
-        off = [e for e in range(local) if e not in keep]
+        off, warm = store_order(local, keep, prefer, slots)
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
-        disk = EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
         cached = [e for e in prefer if e not in keep]
         first = cached[: disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
-        (w1, kind1, dim), (w2, kind2, width) = self.gguf["gate_up"], self.gguf["down"]
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, dim, width, 0.0, device=self.device,
                                               top_k=self.top_k, slots=len(off), act=cpu_experts.ACT_SITU,
                                               gate_type=kind1, fused=cpu_experts.FUSED_ROWS, caps=self.caps, pairs=True,
@@ -2404,12 +2744,21 @@ class Inkling2MoE:
             del w
         torch.cuda.empty_cache()
         self.gate_up, self.down = stacks
+        if not disk:
+            for st in stacks:
+                staged_part(st, len(off) - len(warm))
         MoE._set_cpu_mask(self, off, [e for e in prefer if e not in keep])
         if disk:
             arrays["pad"] = torch.zeros(max(1, len(first)), 1, 16, dtype=torch.uint8)
             self.disk_cpu_regions = {"gate_up": 0, "down": 1}
             MoE._disk_register(self, ["gate_up", "pad", "down", "pad"], host_index, banks, ptrs, arrays, cached, 0)
             return
+        self.gpu_resident = bool(resident)
+        if slots:
+            self.cpu_pool = expert_pool.ExpertPool(
+                self.cpu, off, slots, (kind1, kind2), (0, 0), 0.0, self.device, [e for e in prefer if e not in keep],
+                e0=self.e0, gated=expert_pool.Gated(cpu_experts.ACT_SITU, cpu_experts.MODE_GGUF,
+                                                    cpu_experts.FUSED_ROWS, self.caps, {0: kind1, 1: kind2}))
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 
@@ -2820,11 +3169,8 @@ class Inkling2MoE:
         if "down" in self.gguf_scale:
             pair_weight = pair_weight * self._pair_scale("down", ids)
         up_scale = self._pair_scale("gate_up", ids) if "gate_up" in self.gguf_scale else None
-        host, y_cpu, cur, side = MoE._cpu_side(self, x, ids, pair_weight.view(t, k),
-                                               up_scale.view(t, k) if up_scale is not None else None)
-        y = None
-        if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+
+        def gpu_rows(plan, y):
             if self.interleaved and "gate_up" not in self.gguf and self.gate_up.gemm is not None:
                 a = torch.empty(t * k, self._rows("gate_up") // 2, dtype=torch.float16, device=x.device)
                 kernels.moe_mma_situ(x, k, self.gate_up, plan, a, 8, *self.caps)
@@ -2836,9 +3182,19 @@ class Inkling2MoE:
                 h = torch.empty(t * k, self._rows("gate_up"), dtype=torch.float16, device=x.device)
                 self._project("gate_up", x, k, plan, 8, h)
                 a = self.activation(h)
-            y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
             self._project("down", a, 1, plan, 8, y, pair_weight=pair_weight)
-        y = MoE._cpu_join(y, host, y_cpu, cur, side)
+
+        if self.cpu_pool is not None:
+            y = MoE._pool_step(self, x, ids, weights, gpu_rows, pair_weight=pair_weight, scales=up_scale)
+            return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
+        job = MoE._cpu_side(self, x, ids, pair_weight.view(t, k),
+                            up_scale.view(t, k) if up_scale is not None else None)
+        y = None
+        if self.gpu_any:
+            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
+            gpu_rows(plan, y)
+        y = MoE._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
 
     def _pair_scale(self, which: str, ids: torch.Tensor) -> torch.Tensor:

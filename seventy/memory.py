@@ -1336,6 +1336,21 @@ CPU_EXPERT_POOL = os.environ.get("SEVENTY_CPU_EXPERT_POOL", "all")
 the GPU with its own kernels), or "off" (no pool: the whole share stays resident)."""
 
 
+CPU_POOL_SPARE = 4 << 30
+"""Host memory that the GPU expert pool leaves free: a start (engine._check_weights_fit) and a plan of the control
+panel (panel.planner.plan) turn the pool off when the experts in host memory with the copies of the pool's experts,
+the n-gram tables and the engine's buffers take more than the available host memory less this, and fit without
+the copies."""
+
+
+def cpu_pool_off() -> None:
+    """Turn the GPU expert pool off in this process and in the worker processes that it starts (CPU_EXPERT_POOL and
+    SEVENTY_CPU_EXPERT_POOL "off")."""
+    global CPU_EXPERT_POOL
+    CPU_EXPERT_POOL = "off"
+    os.environ["SEVENTY_CPU_EXPERT_POOL"] = "off"
+
+
 def cpu_expert_pool(gpu_share: int) -> int:
     """The pool slots (CPU_EXPERT_POOL) of a MoE layer whose GPU share with --expert-compute cpu is gpu_share
     experts. The CPU store holds the offloaded experts and those of the slots."""
@@ -1593,7 +1608,7 @@ def cpu_expert_families() -> list[str]:
 
 
 CPU_EXPERT_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_NL", "IQ4_XS", "MXFP4",
-                    "NVFP4", "Q2_0", "Q2_K", "Q3_K", "Q4_K", "Q5_0", "Q5_K", "Q6_K", "Q8_0")
+                    "NVFP4", "Q2_0", "Q2_K", "Q3_K", "Q4_0", "Q4_1", "Q4_K", "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0")
 """The GGUF types of routed experts that --expert-compute cpu computes on the CPU: every type of the exact GPU kernels
 and NVFP4 (csrc/cpu/cpu_experts.cpp). The CPU reads the experts in the form that the GPU kernels read (Q4_K, Q5_K and
 Q6_K as 32-row tiles, Q8_0, IQ4_NL and Q2_0 as planes: ops.kernels.GGUF_TILED, GGUF_PLANAR; NVFP4 as GEMM tiles), so
@@ -1625,10 +1640,18 @@ class CpuExpertLayers(NamedTuple):
     slots either way."""
 
 
-CPU_POOL_TYPES = ("IQ1_M", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS", "IQ4_XS", "MXFP4", "Q2_K", "Q3_K",
-                  "Q4_K", "Q5_K")
-"""The GGUF expert types whose form on the GPU the GPU expert pool reads (ops.expert_pool.POOL_TYPES: GGUF rows, and
-Q4_K and Q5_K as 32-row tiles; not the planes of ops.kernels.GGUF_PLANAR or the Q6_K tiles)."""
+CPU_EXPERT_POOL_GATED = False
+"""Whether layers other than the latent MoE's GGUF layers take a GPU expert pool (the gated layers of Qwen, MiniCPM5
+and Inkling 2, and NVFP4 GEMM tiles of any family): off, except where the family has it by default
+(Family.cpu_expert_pool_nvfp4_default: Nano). Measured on 1 V100, --expert-offload 0.5 --expert-compute cpu, prompt
+tok/s with the pool against without at 2K / 32K / 128K / 240K tokens and decode of one stream: Qwen4-35B-A3B NVFP4
++1.0 / -0.6 / -0.6 / +0.5 %, decode +63..+76 %; Qwen4-35B-A3B Q4_K_M +0.6 / -1.0 / -0.8 / -0.1 %, decode +28..+58 %;
+MiniCPM5 Q4_K_M +3.6 / -1.1 / -0.1 / -0.2 %, decode +45..+67 %; Inkling 2 Mini UD-IQ2_XXS -0.1 / -0.3 / -0.0 /
++0.0 %, decode +26..+58 %; Inkling 2 Mini (NVFP4) -0.1 / -0.1 / -0.4 / -0.3 %, decode +18..+37 %."""
+
+CPU_POOL_TYPES = CPU_EXPERT_TYPES
+"""The GGUF expert types whose form on the GPU the GPU expert pool reads (ops.expert_pool.POOL_TYPES: every form of
+the CPU store)."""
 
 
 def _routed_layers(path: str | Path) -> frozenset[int]:
@@ -1652,7 +1675,9 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
     block_count less nextn_predict_layers, or MTP files). An NVFP4 checkpoint (cfg's quantization nvfp4 or modelopt):
     every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles) less the layers whose experts are in
     another form (families.Family.gpu_path_expert_layers: Inkling 2 Mini's MXFP8 layers), and so for an MXFP4
-    checkpoint (cpu_expert_quant). Empty for other checkpoints."""
+    checkpoint (cpu_expert_quant); with a GPU expert pool for the checkpoints of a family with
+    Family.cpu_expert_pool_nvfp4 (with CPU_EXPERT_POOL_GATED, or Family.cpu_expert_pool_nvfp4_default). Empty for
+    other checkpoints."""
     from .config import is_gguf_folder
 
     if not is_gguf_folder(path):
@@ -1660,7 +1685,11 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
             from . import families
 
             layers = _routed_layers(path)
-            return CpuExpertLayers(layers - families.of(cfg).gpu_path_expert_layers(path), layers, ())
+            family = families.of(cfg)
+            cpu = layers - family.gpu_path_expert_layers(path)
+            pooled = (family.cpu_expert_pool_nvfp4 and (CPU_EXPERT_POOL_GATED or family.cpu_expert_pool_nvfp4_default)
+                      and cpu_expert_pool(1))
+            return CpuExpertLayers(cpu, layers, (), cpu if pooled else frozenset())
         return CpuExpertLayers(frozenset(), frozenset(), ())
     from .gguf import header, model_files
 
@@ -1685,7 +1714,8 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
     if cfg is not None and cpu_expert_pool(1):
         from . import families
 
-        if families.of(cfg).cpu_expert_pool:
+        family = families.of(cfg)
+        if family.cpu_expert_pool and (not getattr(family, "cpu_expert_pool_gated", False) or CPU_EXPERT_POOL_GATED):
             pool = frozenset(b for b in cpu if all(k in CPU_POOL_TYPES for k in kinds[b]))
     return CpuExpertLayers(cpu, frozenset(kinds), tuple(refused), pool)
 

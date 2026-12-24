@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(not cpu_experts.cpu_supported(), reason="needs a
 
 LATENT, HIDDEN = 768, 4096
 KINDS = ["Q8_0", "MXFP4", "IQ4_NL", "IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M",
-         "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q5_0", "Q2_0"]
+         "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q5_0", "Q2_0", "Q4_0", "Q4_1", "Q5_1"]
 FORMS = {"Q8_0P": "Q8_0", "IQ4_NLP": "IQ4_NL", "Q2_0P": "Q2_0", "Q6_KP": "Q6_K", "Q4_KT": "Q4_K", "Q5_KT": "Q5_K",
          "Q6_KT": "Q6_K"}
 
@@ -144,7 +144,8 @@ def test_gpu_forms_unpack_to_the_gguf_rows(form, k):
     assert np.array_equal(cpu_experts.unpack(form, gpu_form(rows, form), k), rows)
 
 
-@pytest.mark.parametrize("kind", ["Q8_0", "Q5_0", "Q2_0", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"])
+@pytest.mark.parametrize("kind", ["Q8_0", "Q5_0", "Q2_0", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+                                  "Q4_0", "Q4_1", "Q5_1"])
 @pytest.mark.parametrize("tokens", [1, 3, 6])
 def test_32_row_products_have_the_bits_of_the_row_kernel(kind, tokens):
     """The 32-row block products (GGUF rows, and the GPU forms of the type) give each row's sums in the order of the
@@ -473,7 +474,7 @@ def test_cpu_expert_types_are_the_cpu_kernel_types():
     exact = {k for k in kernels.GGUF_TYPE_IDS if k in gguf.TYPE_NAMES.values() and kernels.gguf_gemv_fits(k, 256)}
     assert exact <= set(memory.CPU_EXPERT_TYPES)
     assert memory.cpu_expert_types_ok("IQ2_XXS", "IQ1_S") and memory.cpu_expert_types_ok("Q3_K", "Q4_K")
-    assert memory.cpu_expert_types_ok("Q4_KT", "Q8_0P", "NVFP4G") and not memory.cpu_expert_types_ok("Q4_0", "Q8_0")
+    assert memory.cpu_expert_types_ok("Q4_KT", "Q8_0P", "NVFP4G") and not memory.cpu_expert_types_ok("F16", "Q8_0")
 
 
 def _nano_gguf(path, layers: dict[int, tuple[str, str]]) -> None:
@@ -509,20 +510,20 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     monkeypatch.setattr(families, "of", lambda cfg: cfg)
     for name in ("gguf", "q3_k_m", "st"):
         (tmp_path / name).mkdir()
-    _nano_gguf(tmp_path / "gguf" / "m.gguf", {1: ("Q4_0", "Q4_K"), 2: ("IQ3_S", "Q6_K"), 3: ("MXFP4", "IQ1_S")})
-    _nano_gguf(tmp_path / "q3_k_m" / "m.gguf", {1: ("Q4_0", "Q4_K"), 2: ("Q4_1", "Q4_K")})
+    _nano_gguf(tmp_path / "gguf" / "m.gguf", {1: ("F16", "Q4_K"), 2: ("IQ3_S", "Q6_K"), 3: ("MXFP4", "IQ1_S")})
+    _nano_gguf(tmp_path / "q3_k_m" / "m.gguf", {1: ("F16", "Q4_K"), 2: ("BF16", "Q4_K")})
     (tmp_path / "st" / "consolidated-00001.safetensors").write_bytes(b"")
-    assert memory.cpu_expert_layers(tmp_path / "gguf")[:3] == (frozenset({2, 3}), frozenset({1, 2, 3}), ("Q4_0",))
+    assert memory.cpu_expert_layers(tmp_path / "gguf")[:3] == (frozenset({2, 3}), frozenset({1, 2, 3}), ("F16",))
     assert memory.cpu_expert_layers(tmp_path / "st")[:3] == (frozenset(), frozenset(), ())
     assert memory.cpu_expert_layers(tmp_path / "gguf").pool == frozenset()
-    assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset({3})
+    assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset({2, 3})
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")
     assert memory.cpu_expert_layers(tmp_path / "gguf", nano).pool == frozenset()
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
     args = argparse.Namespace(expert_offload=0.5)
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "gguf") is None
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "q3_k_m") == (
-        "computes no layer of this build: every MoE layer has experts of Q4_0, Q4_1, which stay on the GPU path "
+        "computes no layer of this build: every MoE layer has experts of BF16, F16, which stay on the GPU path "
         f"(the CPU computes the expert types {', '.join(memory.CPU_EXPERT_TYPES)}); leave out --expert-compute cpu")
     assert cli._cpu_experts_problem(args, 1, nano, tmp_path / "st") is None
     bf16 = SimpleNamespace(cpu_experts=True, title="Qwen", cpu_experts_model=lambda cfg: True,
@@ -623,6 +624,30 @@ def test_the_mxfp8_layers_of_an_nvfp4_checkpoint_stay_on_the_gpu_path(tmp_path):
     assert memory.cpu_expert_layers(tmp_path, qwen).cpu == frozenset(range(4))
 
 
+@pytest.mark.parametrize("family,method", [("inkling2", "modelopt"), ("qwen", "nvfp4"), ("nemochonk", "mxfp4")])
+def test_the_cpu_layers_of_a_checkpoint_have_a_gpu_expert_pool(tmp_path, family, method, monkeypatch):
+    """With memory.CPU_EXPERT_POOL_GATED the CPU layers of NVFP4 checkpoints (Qwen, Inkling 2) and of Mistral's MXFP4
+    checkpoint of Nano have a GPU expert pool, whose experts the host memory counts too; without it only Nano's
+    (Family.cpu_expert_pool_nvfp4_default, the default); none with SEVENTY_CPU_EXPERT_POOL=off."""
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+
+    tensors = {f"model.layers.{i}.mlp.experts.0.down_proj.weight": torch.zeros(4, 4, dtype=torch.uint8)
+               for i in range(3)}
+    save_file(tensors, tmp_path / "model.safetensors")
+    cfg = SimpleNamespace(text=SimpleNamespace(family=family), quant=SimpleNamespace(method=method))
+    default = frozenset(range(3)) if family == "nemochonk" else frozenset()
+    assert memory.cpu_expert_layers(tmp_path, cfg).pool == default
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    got = memory.cpu_expert_layers(tmp_path, cfg)
+    assert got.cpu == frozenset(range(3)) and got.pool == got.cpu
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")
+    assert memory.cpu_expert_layers(tmp_path, cfg).pool == frozenset()
+
+
 def test_experts_left_to_the_gpu_path_are_a_reported_fallback(capsys):
     """moe.note_gpu_layout (expert types that the CPU kernels do not take with --expert-compute cpu) prints its line
     once and lists it among the engine's fallbacks (seventy.fallbacks, /info)."""
@@ -649,9 +674,38 @@ def test_layers_that_the_cpu_computes_keep_their_i_quants_in_rows(monkeypatch):
     kinds = ("IQ2_XXS", "IQ2_XXS", "IQ3_S")
     assert moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
     assert not moe.cpu_reads_rows(kinds, "mtp.layers.0.mlp")
-    assert not moe.cpu_reads_rows(("Q4_0", "Q4_0", "Q4_1"), "model.layers.3.mlp")
+    assert not moe.cpu_reads_rows(("F16", "F16", "BF16"), "model.layers.3.mlp")
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
     assert not moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
     assert not moe.cpu_reads_rows(kinds, "model.layers.3.mlp")
+
+
+def cpu_gated_values(act: int, mode: int, caps: tuple[float, float], g, u, scale) -> np.ndarray:
+    """The CPU kernels' FP16 hidden value bits (seventy_cpu_experts_gated_values) of gate and up products g, u."""
+    lib = cpu_experts._library()
+    fn = lib.seventy_cpu_experts_gated_values
+    fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float] + [ctypes.c_void_p] * 3 + [
+        ctypes.c_int, ctypes.c_void_p]
+    fn.restype = None
+    g, u, scale = (np.ascontiguousarray(v, dtype=np.float32) for v in (g, u, scale))
+    out = np.empty(g.size, dtype=np.uint16)
+    fn(act, mode, caps[0], caps[1], g.ctypes.data, u.ctypes.data, scale.ctypes.data, g.size, out.ctypes.data)
+    return out
+
+
+@pytest.mark.parametrize("act,caps", [(cpu_experts.ACT_SWIGLU, (1.0, 1.0)), (cpu_experts.ACT_SITU, (4.0, 6.0))])
+@pytest.mark.parametrize("mode", [cpu_experts.MODE_GGUF, cpu_experts.MODE_NVFP4])
+def test_gated_values_follow_the_shared_exp_and_tanh(act, caps, mode):
+    """The CPU's hidden values of the gated forms are those of the shared exp and tanh (csrc/cpu/act_math.h, which the
+    GPU expert pool compiles too), bit for bit (tests/act_reference.py: the same operations in NumPy float32): every
+    finite FP16 gate value (mode 0) or random FP32 products (mode 1), with and without scale factors."""
+    import act_reference
+
+    g, u, scale = act_reference.gated_inputs(mode, seed=act * 2 + mode)
+    got = cpu_gated_values(act, mode, caps, g, u, scale)
+    want = act_reference.gated(g, u, scale, act, mode, *caps)
+    bad = np.flatnonzero(got != want)
+    assert bad.size == 0, (f"{bad.size} of {g.size} differ, first g={g[bad[0]]!r} u={u[bad[0]]!r} "
+                           f"scale={scale[bad[0]]!r}: {got[bad[0]]:#06x} vs {want[bad[0]]:#06x}")

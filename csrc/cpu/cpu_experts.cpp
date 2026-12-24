@@ -26,9 +26,10 @@
  * differs from the GPU). The hidden values are rounded to FP16 as on the GPU. Squared ReLU: mode 0 (the GGUF kernels)
  * rounds the up product, applies the clamped squared ReLU in FP32 and rounds again; mode 1 (the NVFP4 kernels)
  * applies it to the FP32 product and rounds once; the clamp uses the GPU's formula (tanh_fast in csrc/common.cuh)
- * with the exact expf and division of the host. Gated forms: the gate and up products (times the expert's scale
- * factor, if any) are rounded to FP16, the activation runs in FP32 in the GPU's order of operations (expf and tanhf of
- * the host) and its result is rounded to FP16.
+ * with the exp and IEEE division of csrc/cpu/act_math.h (relu2_clamp), which the GPU expert pool compiles too.
+ * Gated forms: the gate and up products (times the expert's scale factor, if any) are rounded to FP16, the
+ * activation runs in FP32 in the GPU's order of operations with the exp and tanh of csrc/cpu/act_math.h (the GPU
+ * expert pool computes the same bits) and its result is rounded to FP16.
  *
  * Output: the weighted sum of each token's host picks (y [tokens][dim]), or each host pick's weighted output in the
  * row of its pair (y [tokens * k][dim], row t k + j for pick j of token t), so that the GPU adds them in the order of
@@ -42,6 +43,7 @@
  * Threads: one worker per given CPU, pinned, in two node groups. Work items (expert row chunks) are taken from atomic
  * counters per node and phase, so that a slow thread delays only its own item.
  */
+#include "act_math.h"
 #include "cpu_quants.h"
 
 #include <sched.h>
@@ -64,7 +66,7 @@ namespace {
 using namespace seventy_cpu;
 
 constexpr int kNodes = 2;
-constexpr int kUpChunk = 64;
+constexpr int kUpChunk = 32;
 constexpr int kDownChunk = 16;
 constexpr int kTileRows = 32;
 constexpr int kMaxTokens = 64;
@@ -229,10 +231,11 @@ constexpr TypeInfo repacked(int id, int layout, UnpackFn unpack, int scale_value
 }
 
 const TypeInfo kTypes[] = {
-    info32<Q5_0>(6),   info32<Q8_0>(8),   info32<Q2_K>(10),  info32<Q3_K>(11), info32<Q4_K>(12),
-    info32<Q5_K>(13),  info32<Q6_K>(14),  info<IQ2_XXS>(16), info<IQ2_XS>(17), info<IQ3_XXS>(18),
-    info<IQ1_S>(19),   info32<IQ4_NL>(20), info<IQ3_S>(21),  info<IQ2_S>(22),  info32<IQ4_XS>(23),
-    info<IQ1_M>(29),   info<MXFP4>(39),   info32<Q2_0>(42),
+    info32<Q4_0>(2),   info32<Q4_1>(3),   info32<Q5_0>(6),   info32<Q5_1>(7),   info32<Q8_0>(8),
+    info32<Q2_K>(10),  info32<Q3_K>(11),  info32<Q4_K>(12),  info32<Q5_K>(13),  info32<Q6_K>(14),
+    info<IQ2_XXS>(16), info<IQ2_XS>(17),  info<IQ3_XXS>(18), info<IQ1_S>(19),   info32<IQ4_NL>(20),
+    info<IQ3_S>(21),   info<IQ2_S>(22),   info32<IQ4_XS>(23), info<IQ1_M>(29),  info<MXFP4>(39),
+    info32<Q2_0>(42),
     repacked<Q8_0, gather_planar_head2<32>>(108, kLayoutPlanar, &planar_rows<unplanar_head2<32>>),
     repacked<Q2_0, gather_planar_head2<16>>(142, kLayoutPlanar, &planar_rows<unplanar_head2<16>>),
     repacked<Q6_K, gather_planar_q6_k>(114, kLayoutPlanar, &planar_rows<unplanar_q6_k>),
@@ -362,30 +365,21 @@ void bind_both_nodes(void *p, size_t bytes) {
     if (mask) syscall(SYS_mbind, p, bytes, kMpolBind, &mask, 64, 0);
 }
 
-float tanh_gpu_formula(float u) {
-    const float a = fabsf(u);
-    const float u2 = u * u;
-    const float small = u * fmaf(u2, fmaf(u2, fmaf(u2, -0.053968254f, 0.133333333f), -0.333333333f), 1.0f);
-    const float big = 1.0f - 2.0f / (expf(2.0f * a) + 1.0f);
-    return a < 0.25f ? small : copysignf(big, u);
-}
-
 float round_half(float v) { return _cvtsh_ss(_cvtss_sh(v, _MM_FROUND_TO_NEAREST_INT)); }
 
 float hidden_value(float v, const Layer &L) {
     if (L.mode == 0) v = round_half(v);
-    const float c = L.clamp > 0.0f ? L.clamp * tanh_gpu_formula(v * L.inv_clamp) : v;
-    const float r = fmaxf(c, 0.0f);
-    return round_half(r * r);
+    return round_half(seventy_act::relu2_clamp(v, L.clamp, L.inv_clamp));
 }
 
 /* The FP16-rounded hidden value of a gated form from the gate and up products g and u (each times scale first),
    rounded to FP16 first (mode 0: the GGUF kernels and the NVFP4 products of separate gate and up rows) or not (mode
    1: the SiTU epilogue of the NVFP4 kernel with interleaved rows). */
 float gated_value(float g, float u, float scale, const Layer &L) {
-    const float g16 = L.mode ? g * scale : round_half(g * scale), u16 = L.mode ? u * scale : round_half(u * scale);
-    if (L.act == kActSwiglu) return round_half(g16 / (1.0f + expf(-g16)) * u16);
-    return round_half(L.gate_cap * tanhf(g16 / L.gate_cap) / (1.0f + expf(-g16)) * L.up_cap * tanhf(u16 / L.up_cap));
+    const float gs = seventy_act::mul(g, scale), us = seventy_act::mul(u, scale);
+    const float g16 = L.mode ? gs : round_half(gs), u16 = L.mode ? us : round_half(us);
+    if (L.act == kActSwiglu) return round_half(seventy_act::swiglu(g16, u16));
+    return round_half(seventy_act::situ(g16, u16, L.gate_cap, L.up_cap));
 }
 
 void wait_count(std::atomic<int> &counter, int target) {
@@ -918,6 +912,32 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_run(int layer, in
                                                                     const uint16_t *latent, const int32_t *ids,
                                                                     const float *weights, float *y) {
     return seventy_cpu_experts_run2(layer, tokens, k, latent, ids, weights, nullptr, y);
+}
+
+/* The FP16 bits of the hidden values of a gated layer (act, mode, gate_cap, up_cap) for n gate and up products g, u
+   with their scale factors: gated_value, as the CPU kernels compute them (the GPU expert pool computes the same bits;
+   tests compare both). */
+__attribute__((visibility("default"))) void seventy_cpu_experts_gated_values(int act, int mode, float gate_cap,
+                                                                             float up_cap, const float *g,
+                                                                             const float *u, const float *scale,
+                                                                             int n, uint16_t *out) {
+    Layer L;
+    L.act = act;
+    L.mode = mode;
+    L.gate_cap = gate_cap;
+    L.up_cap = up_cap;
+    for (int i = 0; i < n; i++) out[i] = _cvtss_sh(gated_value(g[i], u[i], scale[i], L), _MM_FROUND_TO_NEAREST_INT);
+}
+
+/* The FP16 bits of the hidden values of the latent MoE (hidden_value: clamp, mode) of n FP32 up products v (tests;
+   the GPU expert pool computes the same bits). */
+__attribute__((visibility("default"))) void seventy_cpu_experts_hidden_values(float clamp, int mode, const float *v,
+                                                                              int n, uint16_t *out) {
+    Layer L;
+    L.mode = mode;
+    L.clamp = clamp;
+    L.inv_clamp = clamp > 0.0f ? 1.0f / clamp : 0.0f;
+    for (int i = 0; i < n; i++) out[i] = _cvtss_sh(hidden_value(v[i], L), _MM_FROUND_TO_NEAREST_INT);
 }
 
 /* The hidden values of the latent MoE layers for every FP16 value v (bits b = 0 .. 65535): out[b] = the FP16 bits of

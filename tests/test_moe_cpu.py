@@ -292,3 +292,113 @@ def test_cpu_decode_rows_do_not_depend_on_the_step(offload, monkeypatch):
         assert torch.equal(cpu(x[i : i + 1]), full[i : i + 1]), f"row {i}"
     for rows in (2, 5):
         assert torch.equal(cpu(x[-rows:]), full[-rows:]), f"{rows} rows"
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_cpu_decode_with_a_late_side_stream(nvfp4, monkeypatch):
+    """The CPU step copies its picks on side stream 5 while the current stream goes on. With the side stream busy (a
+    sleep kernel of some milliseconds before the step) the step gives the output of the GPU path: the tensors that
+    the side stream reads stay allocated until the streams join, so the current stream cannot write their memory
+    first (else the CPU gets wrong picks: wrong or NaN rows)."""
+    gpu, cpu = _nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+    side = moe.side_stream(torch.device("cuda", torch.cuda.current_device()), 5)
+    for tokens in (1, 4, 8):
+        x = _inputs(tokens, 60 + tokens) * (50 if nvfp4 else 1)
+        want = gpu(x)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(20_000_000)
+        _close(cpu(x), want)
+
+
+def _published(pool) -> None:
+    """Count a change of the pool's slots by hand as a fill request that the filler has taken, as the decode step's
+    classify publishes one for each slot change (tail first: the filler never sees an entry to take), so that the
+    next prompt step reads the slots again (moe.PrefillStage._snapshot)."""
+    pool.shared.tail[0] += 1
+    pool.shared.pub[0] += 1
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, monkeypatch):
+    """With a GPU expert pool (4 slots of the 8 experts of the GPU share), the prefill stage has banks for the 8
+    experts that are in host memory only, and a prefill step reads the experts that the slots hold from the slots:
+    with garbage in the CPU store's copy of a slot's expert the step still gives the GPU path's bits. An expert
+    whose slot is no longer valid comes from host memory (garbage in the slot then), and after a new stage copy from
+    the bank position of a staged expert that now sits in that slot."""
+    import ctypes
+
+    from seventy import memory
+    from seventy.ops import expert_pool
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    gpu, cpu = _nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+    assert cpu.cpu_pool is not None
+    x = _inputs(150, 3) * (50 if nvfp4 else 1)
+    want = gpu(x)
+    stage = moe.link_prefill_stage([cpu])
+    assert stage is not None and cpu.gate_up.host[0].shape[0] == 8
+    held = [e for e in cpu.cpu_pool.owner.tolist() if e >= 0]
+    assert len(held) == 4
+    store = cpu.cpu
+    pool = cpu.cpu_pool
+    sizes = {region: store.region(region)[1] // store.slots for region in range(cpu_experts.REGIONS)}
+    saved = {(e, region): ctypes.string_at(store.expert_pointers(region)[e], size)
+             for e in held for region, size in sizes.items() if size}
+    for (e, region), data in saved.items():
+        ctypes.memset(store.expert_pointers(region)[e], 0x55, len(data))
+    assert torch.equal(cpu(x), want)
+    for (e, region), data in saved.items():
+        ctypes.memmove(store.expert_pointers(region)[e], data, len(data))
+    s = int(pool.slot_of[held[0]])
+    pool.valid[s] = 0
+    pool.up_bank[s].fill_(0x55)
+    pool.down_bank[s].fill_(0x55)
+    _published(pool)
+    assert torch.equal(cpu(x), want)
+    staged = store.held[: cpu.gate_up.host[0].shape[0]]
+    moved = staged[0]
+    for (region, bank, offset, size), hosts in zip(pool.parts, pool.host_parts):
+        rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
+        rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
+    pool.owner[s], pool.slot_of[moved], pool.slot_of[held[0]], pool.valid[s] = moved, s, -1, 1
+    _published(pool)
+    stage.held = [None, None]
+    assert torch.equal(cpu(x), want)
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, monkeypatch):
+    """Four pool layers share the prefill stage. The copy of the first layer for the next prompt step starts while
+    the last layer computes, with the slots of this step. When a decode step then moves an expert of the first
+    layer out of its slot (and a staged expert into it), the next prompt step plans that copy again with the new
+    slots (moe.restage_plan): the expert that left its slot comes from the bank, not from host memory once per
+    64-row slot, and the step gives the GPU path's bits."""
+    from seventy import memory
+    from seventy.ops import expert_pool
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    pairs = [_nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+             for _ in range(4)]
+    stage = moe.link_prefill_stage([cpu for _, cpu in pairs])
+    x = _inputs(150, 3) * (50 if nvfp4 else 1)
+    wants = [gpu(x) for gpu, _ in pairs]
+    for (_, cpu), want in zip(pairs, wants):
+        assert torch.equal(cpu(x), want)
+    assert stage.held[0] == 0, "the copy of the first layer starts during the step before"
+    first = pairs[0][1]
+    pool = first.cpu_pool
+    out = [e for e in pool.owner.tolist() if e >= 0][0]
+    s = int(pool.slot_of[out])
+    moved = first.cpu.held[0]
+    for (region, bank, offset, size), hosts in zip(pool.parts, pool.host_parts):
+        rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
+        rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
+    pool.owner[s], pool.slot_of[moved], pool.slot_of[out], pool.valid[s] = moved, s, -1, 1
+    _published(pool)
+    assert torch.equal(first(x), wants[0])
+    for a in range(4):
+        table, bank = first.stage_ptrs[0][a // 2][a % 2], stage.banks[0][a]
+        assert bank.data_ptr() <= int(table[out]) < bank.data_ptr() + bank.numel(), f"array {a}"

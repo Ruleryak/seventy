@@ -490,15 +490,18 @@ class CpuExpertLayer:
             raise ValueError("step_picks needs a layer with one row per pick (pairs)")
         return self._job(t, k)[1].view(-1)
 
-    def step_picks(self, latent: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-        """step with the picks that the caller wrote to pick_ids(t, k) (weights FP32 [t, k]): the weighted output of
-        each pick, FP32 [t * k, latent] in pinned host memory (the rows of the picks that the CPU computes; the
-        others are not written), in stream order, without the copy back (the GPU reads the rows from host memory:
-        expert_pool.ExpertPool.merge). Works in CUDA graph capture, as step."""
+    def step_picks(self, latent: torch.Tensor, weights: torch.Tensor,
+                   scales: torch.Tensor | None = None) -> torch.Tensor:
+        """step with the picks that the caller wrote to pick_ids(t, k) (weights FP32 [t, k]; scales FP32 [t, k] with
+        scaled): the weighted output of each pick, FP32 [t * k, latent] in pinned host memory (the rows of the picks
+        that the CPU computes; the others are not written), in stream order, without the copy back (the GPU reads the
+        rows from host memory: expert_pool.ExpertPool.merge). Works in CUDA graph capture, as step."""
         t, k = weights.shape
-        lat_h, _, w_h, _, y_h, _, args = self._job(t, k)
+        lat_h, _, w_h, s_h, y_h, _, args = self._job(t, k)
         lat_h.copy_(latent, non_blocking=True)
         w_h.copy_(weights, non_blocking=True)
+        if self.scaled:
+            s_h.copy_(scales, non_blocking=True)
         self._launch(latent.device, args)
         return y_h
 

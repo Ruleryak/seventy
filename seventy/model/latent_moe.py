@@ -389,6 +389,7 @@ class LatentMoE(moe.MoE):
         self.cpu = None
         self.pool = None
         self.mxfp4_src = None
+        self._pool_places = None
         self.cpu_mode = cuda and cpu_experts.enabled() and share > 0 and not p.startswith("mtp")
         if gguf_expert_kinds(ckpt, p) is not None:
             self._load_gguf_experts(ckpt, device, share)
@@ -617,17 +618,25 @@ class LatentMoE(moe.MoE):
             self.gate_rows = torch.full((SMALL_TOKENS,), self.gate_scale, device=router.device)
 
     def _to_gemm(self, offload: float) -> None:
+        from .. import families
+
         n = self.e1 - self.e0
         hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
+        self._pool_slots = 0
         if hosted:
             pool = 0 if self.cpu_mode else moe.gpu_path_slots(n, hosted)
+            if self.cpu_mode and self.mxfp4_src is None:
+                form = "NVFP4G32" if SCALE_GROUP == 32 else "NVFP4G"
+                self._pool_slots = moe.MoE._cpu_pool_slots(
+                    self, n, hosted, (form,), default=families.named("nemochonk").cpu_expert_pool_nvfp4_default)
             prefer = self._preference(self.prefix)
-            resident = prefer[: max(0, n - hosted - pool)]
+            resident = prefer[: max(0, n - hosted - pool - self._pool_slots)]
             if self.mxfp4_src is not None:
                 self._disk_mxfp4(resident, pool, prefer)
                 return
+            warm = moe.store_order(n, set(resident), prefer, self._pool_slots)[1]
             for stack in (self.gate_up, self.down):
-                stack.to_gemm(resident, pool, scale_group=SCALE_GROUP)
+                stack.to_gemm(resident, pool, scale_group=SCALE_GROUP, pin=not self.cpu_mode, last=warm)
             if pool or moe.EXPERT_COUNT:
                 self.cache = moe.ExpertCache(self.gate_up, self.down, [e for e in prefer if e not in set(resident)],
                                              count=moe.EXPERT_COUNT)
@@ -665,11 +674,13 @@ class LatentMoE(moe.MoE):
     def _to_cpu(self) -> None:
         """Move the experts in host memory of the repacked NVFP4 stacks (Mistral's MXFP4 checkpoint: GEMM tiles with
         one scale per 32 values) into the CPU store (moe.MoE._nvfp4_to_cpu with the clamped squared ReLU), for the
-        decode steps (_cpu_sums): one host copy, which the prefill stage reads too."""
+        decode steps (_cpu_sums, or with GPU expert pool slots _pool_rows): one host copy, which the prefill stage
+        reads too."""
         if not self.gate_up.host_index:
             self.cpu_mode = False
             return
-        moe.MoE._nvfp4_to_cpu(self, self._preference(self.prefix), act=cpu_experts.ACT_RELU2, clamp=self.spec.clamp)
+        self.pool = moe.MoE._nvfp4_to_cpu(self, self._preference(self.prefix), act=cpu_experts.ACT_RELU2,
+                                          clamp=self.spec.clamp, slots=self._pool_slots)
 
     def _set_cpu_mask(self, hosted: list[int], prefer: list[int]) -> None:
         """cpu_mask (bool [local experts] on the GPU): the host experts that the CPU computes in decode steps, all
@@ -714,15 +725,23 @@ class LatentMoE(moe.MoE):
         y = torch.empty(t * k, s.latent, dtype=torch.float32, device=r.device)
         if self.gpu_resident:
             plan = kernels.moe_plan(gids, self.e0, self.e1, 8)
-            (w1, kind1, k1), (w2, kind2, k2) = self.gguf["w1"], self.gguf["w2"]
-            gp = self.gguf_ptrs
-            a = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
-            kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
-            latent_moe.relu2_clamp(a, s.clamp, out=a)
-            kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
-        h = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
-        self.pool.rows(True, lat, pplan, h, row_div=k, tokens=t)
-        self.pool.rows(False, h, pplan, y, row_div=1, pair_weight=gw, tokens=t)
+            if self.gguf is not None:
+                (w1, kind1, k1), (w2, kind2, k2) = self.gguf["w1"], self.gguf["w2"]
+                gp = self.gguf_ptrs
+                a = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
+                kernels.gguf_gemv(lat, w1, kind1, k1, a, plan, row_div=k, ptrs=gp.get("w1"))
+                latent_moe.relu2_clamp(a, s.clamp, out=a)
+                kernels.gguf_gemv(a, w2, kind2, k2, y, plan, pair_weight=gw, ptrs=gp.get("w2"))
+            else:
+                a = torch.empty(t * k, self.gate_up.n, dtype=torch.float16, device=r.device)
+                latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 8, s.clamp)
+                latent_moe.moe_mma_act(a, 1, self.down, plan, y, 8, 0.0, pair_weight=gw, act=0)
+        if self.pool.gated is not None:
+            self.pool.gated_rows(lat, pplan, pool_ids, y, k, gw.float(), None, tokens=t)
+        else:
+            h = torch.empty(t * k, s.expert_hidden, dtype=torch.float16, device=r.device)
+            self.pool.rows(True, lat, pplan, h, row_div=k, tokens=t)
+            self.pool.rows(False, h, pplan, y, row_div=1, pair_weight=gw, tokens=t)
         cur.wait_stream(side)
         self.pool.merge(y, y_cpu, cpu_ids)
         return y, flat
@@ -840,6 +859,8 @@ class LatentMoE(moe.MoE):
         m = ids.numel()
         bank = self._prompt_bank(ids)
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
+        if bank is None and self.pool is not None:
+            ptrs = self._pool_tables()
         a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=r.device)
         latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 64, s.clamp, compact=2, ptrs=ptrs[0])
         y = torch.empty(m, s.latent, dtype=torch.float32, device=r.device)
@@ -848,6 +869,17 @@ class LatentMoE(moe.MoE):
         if bank is not None:
             self.stage.release(self, bank)
         return y, ids, rows
+
+    def _pool_tables(self) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+        """The pointer tables (codes, scales) of gate_up and down for a prompt step without a prefill stage with the
+        GPU expert pool of the NVFP4 GEMM tiles: an expert in a valid slot at its rows in the slot, every other expert
+        at its rows in the CPU store (ExpertPool.prefill_table; the same bytes, so the same bits)."""
+        pool = self.pool
+        if self._pool_places is None:
+            self._pool_places = [pool.slot_place(s.gemm_ptrs[h]) for s in (self.gate_up, self.down) for h in range(2)]
+        none = torch.full_like(pool.slot_of, -1)
+        return tuple(tuple(pool.prefill_table(s.gemm_ptrs[h], self._pool_places[2 * j + h], none, pool.slot_of, 0, 0)
+                           for h in range(2)) for j, s in enumerate((self.gate_up, self.down)))
 
     def _gguf_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """_expert_pairs with GGUF experts: up to SMALL_TOKENS tokens on the exact GGUF kernel with the plan of 8

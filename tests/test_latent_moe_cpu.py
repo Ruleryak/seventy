@@ -128,7 +128,8 @@ def test_a_rank_of_several_gpus_sums_its_own_experts(pool, rank, monkeypatch):
 
 def test_mistral_checkpoint_keeps_one_host_copy(monkeypatch):
     """Mistral's MXFP4 checkpoint of Nano (repacked to NVFP4 GEMM tiles with one scale per 32 values): with the CPU
-    experts the stacks' host arrays are views of the CPU store (one host copy, which the prefill steps read), the
+    experts the stacks' host arrays are views of the CPU store (one host copy, which the prefill steps read; with the
+    GPU expert pool, the default for this checkpoint, the store holds the pool's experts after them: store), the
     decode steps match the GPU path and the prefill steps give its bits."""
     from test_latent_moe_layer import DictCheckpoint, random_layer
 
@@ -140,7 +141,8 @@ def test_mistral_checkpoint_keeps_one_host_copy(monkeypatch):
     assert cpu.cpu is not None and cpu.gguf is None and cpu.gate_up.scale_group == 32
     for stack, region in ((cpu.gate_up, 0), (cpu.down, 1)):
         address, size = cpu.cpu.region(region)
-        assert stack.host[0].data_ptr() == address and stack.host[0].numel() == size
+        store = getattr(stack, "store", stack.host)
+        assert stack.host[0].data_ptr() == store[0].data_ptr() == address and store[0].numel() == size
     for tokens in (1, 5):
         r, f = (x.cuda() for x in _inputs(tokens, tokens + 70))
         _close(cpu(r, f), gpu(r, f).float().cpu(), rel=2e-3)
@@ -159,3 +161,36 @@ def test_cache_mode_rows_do_not_depend_on_the_step(monkeypatch):
         assert torch.equal(cpu(r[i : i + 1], f[i : i + 1]), full[i : i + 1]), f"row {i}"
     for rows in (3, 5):
         assert torch.equal(cpu(r[-rows:], f[-rows:]), full[-rows:]), f"{rows} rows"
+
+
+def test_mistral_checkpoint_prefill_reads_the_pool_slots(monkeypatch):
+    """Mistral's MXFP4 checkpoint of Nano with a GPU expert pool (4 slots of the 8 experts of the GPU share). Nano has
+    no prefill stage: a prompt step reads the experts in host memory over PCIe, and the experts in a valid slot from
+    the slot. With garbage in the CPU store's copy of every slot's expert the step still gives the GPU path's bits."""
+    import ctypes
+
+    from seventy import memory
+    from test_latent_moe_layer import DictCheckpoint, random_layer
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    ckpt = DictCheckpoint(random_layer(SPEC, 31))
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    gpu = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "cpu")
+    cpu = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    assert cpu.pool is not None and cpu.gguf is None and cpu.stage is None
+    r, f = (x.cuda() for x in _inputs(150, 3))
+    want = gpu(r, f)
+    store, pool = cpu.cpu, cpu.pool
+    held = [e for e in pool.owner.tolist() if e >= 0]
+    assert len(held) == 4
+    sizes = {region: store.region(region)[1] // store.slots for region in range(cpu_experts.REGIONS)}
+    saved = {(e, region): ctypes.string_at(store.expert_pointers(region)[e], size)
+             for e in held for region, size in sizes.items() if size}
+    for (e, region), data in saved.items():
+        ctypes.memset(store.expert_pointers(region)[e], 0x55, len(data))
+    got = cpu(r, f)
+    for (e, region), data in saved.items():
+        ctypes.memmove(store.expert_pointers(region)[e], data, len(data))
+    assert torch.equal(got, want)

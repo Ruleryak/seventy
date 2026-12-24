@@ -276,6 +276,39 @@ def test_offload_check_rejects_measured_zero_host_memory(monkeypatch):
     assert split == [frozenset(), frozenset({3})]
 
 
+def test_the_gpu_expert_cache_turns_off_when_host_memory_does_not_hold_its_copies(monkeypatch):
+    """With --expert-compute cpu the host memory check counts the copies of the GPU expert pool's experts. A start
+    whose host memory holds them (and memory.CPU_POOL_SPARE more) keeps the pool; a start whose host memory holds
+    the experts only without the copies turns the pool off with a note (memory.cpu_pool_off, also for the worker
+    processes: SEVENTY_CPU_EXPERT_POOL); a start that holds neither stops."""
+    from seventy import fallbacks
+    from seventy.engine import distributed, engine
+
+    def split(path, cfg, tp, offload, cpu_layers=frozenset(), pool_layers=frozenset()):
+        return 1 << 30, (8 << 30) if pool_layers else (4 << 30)
+
+    monkeypatch.setattr(memory, "offload_split", split)
+    monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
+    monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path, cfg=None: memory.CpuExpertLayers(
+        frozenset({3}), frozenset({3, 4}), (), frozenset({3})))
+    monkeypatch.setattr(distributed, "memory_cap", lambda i, utilization, limit: 32 << 30)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
+    monkeypatch.setattr(fallbacks, "_reasons", {})
+    config = SimpleNamespace(model="m", draft_model=None, expert_offload=0.5, vision=True, expert_compute="cpu")
+    for free, pool in ((20 << 30, "all"), (10 << 30, "off")):
+        monkeypatch.setenv("SEVENTY_CPU_EXPERT_POOL", "all")
+        monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
+        monkeypatch.setattr(memory, "available_host_memory", lambda free=free: free)
+        engine._check_weights_fit(config, [0], tiny_config(False))
+        assert memory.CPU_EXPERT_POOL == pool and os.environ["SEVENTY_CPU_EXPERT_POOL"] == pool, free
+    assert any("GPU expert cache is off" in line for line in fallbacks.taken())
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
+    monkeypatch.setattr(memory, "available_host_memory", lambda: 3 << 30)
+    with pytest.raises(RuntimeError, match=r"3\.0 GiB is available"):
+        engine._check_weights_fit(config, [0], tiny_config(False))
+
+
 def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_path, monkeypatch):
     """The page-locked host memory besides the experts (memory.host_memory, the rule of the engine's check and of the
     panel's figure): rank 0's buffer of the logits of whole prompts (the profile run made 513 rows with 8 streams:

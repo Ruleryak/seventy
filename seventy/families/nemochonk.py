@@ -371,7 +371,15 @@ class NemoChonkFamily(Family):
     cpu_experts = True
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     cpu_expert_pool = True
-    """With --expert-compute cpu the GPU share of the latent MoE's GGUF experts is a GPU expert pool."""
+    """With --expert-compute cpu the GPU share of the latent MoE's experts is a GPU expert pool (GGUF builds and
+    Mistral's MXFP4 checkpoint)."""
+    cpu_expert_pool_nvfp4 = True
+    cpu_expert_pool_nvfp4_default = True
+    """Family.cpu_expert_pool_nvfp4_default: Mistral's MXFP4 checkpoint, 1 V100, --dense-q8 --expert-offload 0.6
+    --expert-compute cpu, without and with the pool: prompts of 2K / 32K / 128K / 240K tokens 585.6 / 858.5 / 853.5
+    / 844 -> 706.5 / 1155.8 / 1187.6 / 958 tok/s, decode of one stream 27.9 / 27.0 / 26.3 / 26.5 -> 49.2 / 55.5 /
+    55.2 / 54.2 tok/s (prompt steps read the pool's experts from their slots: the latent MoE has no prefill stage);
+    host memory 26.8 -> 44.6 GiB (the copies of the slot experts)."""
     expert_disk = True
     disk_mxfp4 = True
     disk_refused_types = ("F32", "BF16")
