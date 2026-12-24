@@ -659,7 +659,10 @@ class Engine:
         routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
         the larger peak counts; and the vision tower on the largest image the server takes (_vision_peak). The CUDA
-        graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak
+        graphs of the configured buckets are captured once to measure them, less the memory that the profile made and
+        keeps after it (kept: buffers that the model makes once and keeps, such as Mistral 5 Nano's sparse-attention
+        selection workspace of the graphs' longest block table, 304 MiB at a context of 1,048,576 tokens, which the
+        graphs' warm-up makes; the KV budget already leaves it out). Reserve = the larger of the vision peak
         with the image embeddings that can wait meanwhile and the prompt step with the image embeddings that it can
         hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
         memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
@@ -674,6 +677,7 @@ class Engine:
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
         free, total = torch.cuda.mem_get_info(self.device)
         cap = min(total, getattr(self, "_cap", total))
+        before = torch.cuda.memory_allocated(self.device)
         try:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
             vision, embeddings, rows = self._vision_peak() if self.vision else (0, 0, 1)
@@ -695,6 +699,9 @@ class Engine:
                                                           cap < total)) from None
         prompt = max(peaks)
         self._teardown()
+        torch.cuda.synchronize(self.device)
+        kept = max(0, torch.cuda.memory_allocated(self.device) - before)
+        graphs = max(0, graphs - kept)
         held, waiting = memory.pending_image_bytes(embeddings // max(1, rows), rows, config.prefill_budget) \
             if self.vision else (0, 0)
         activations = max(vision + waiting, held + prompt)
@@ -705,7 +712,7 @@ class Engine:
                          f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
                          f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
-                         "margin": margin}
+                         "profile_kept": kept, "margin": margin}
 
     def _vision_peak(self) -> tuple[int, int, int]:
         """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings, its
