@@ -66,7 +66,7 @@ namespace {
 using namespace seventy_cpu;
 
 constexpr int kNodes = 2;
-constexpr int kUpChunk = 64;
+constexpr int kUpChunk = 32;
 constexpr int kDownChunk = 16;
 constexpr int kTileRows = 32;
 constexpr int kMaxTokens = 64;
