@@ -775,9 +775,13 @@ The planner and the engine use one memory model. Per GPU:
     kernel and a top-k kernel; prefill scores the blocks with one tensor-core kernel (`seventy_qsa_prefill_scores`).
     The sparse attention kernel reads each query's selected positions in chunks from the paged cache.
   - Speculative verify: the Gated DeltaNet and PLE states wait for the accepted rows (`commit`).
-  - Prefill on several GPUs (steps of at least 256 rows, `SEVENTY_SP_ROWS`) splits the hyper-connection streams by
-    rows over the GPUs (sequence parallel, `_forward_sp`). A block's input is all-gathered and its partial sums
-    reduce-scattered.
+  - Prefill on several GPUs (steps of at least 256 rows, `SEVENTY_SP_ROWS`, and more than 64 rows on each GPU)
+    splits the hyper-connection streams by rows over the GPUs (sequence parallel, `_forward_sp`). A block's input is
+    all-gathered and its partial sums reduce-scattered with the sums of the all-reduce (FP32 in rank order, rounded
+    once: `parallel.ordered_reduce_scatter`). The hyper-connection products of steps of more than 64 rows run in
+    launches of 256 rows (`mm_rows`: cuBLAS selects its kernel by the row count), and the PLE layer gathers the
+    factors of its gate kernel (`seventy_ple_gate_parts`). So the split prefill gives the streams and logits of the
+    replicated path bit for bit.
   - The DFlash2 drafter of Qwen4 reads the target layers 19, 23, 27, 31 and 35 as the mixed input that the attention
     of the next layer reads (one hidden-size vector per token, not the four streams).
 - GGUF files of `qwen4exp`: the loader undoes llama.cpp's converter (norm weights stored as 1 + w, A_log as

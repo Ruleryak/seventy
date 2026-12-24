@@ -3,7 +3,10 @@ over the ranks) against the replicated path, on the first 4 layers of a real che
 DeltaNet layers, the PLE layer, a QSA attention layer, the experts; with the KV split of 4 GPUs). Sequence A
 prefills 1500 tokens with the split, sequence B the same tokens without it. Each layer's streams must agree in every
 row to 0.05; the last row's logits, and those of four decode steps after it (the caches, the Gated DeltaNet and PLE
-states of both prefills), must pick the same token and agree to 0.05. With the taps of a DFlash2 drafter
+states of both prefills), must pick the same token and agree to 0.05. The split path adds the partial sums as the
+all-reduce does (parallel.ordered_reduce_scatter), runs the hyper-connection products in launches of one row count
+(qwen4_exp.mm_rows) and takes the PLE gates of ple_gate (kernels.ple_gate_scales), so the streams and the logits
+are the same bits. With the taps of a DFlash2 drafter
 (Qwen4ExpTextModel.tap), both paths give each layer's hidden_size values per row, the same to 3 % (the norm of
 the difference over the norm of the values)."""
 
@@ -84,6 +87,7 @@ def test_sequence_parallel_prefill_matches_the_replicated_path(flash_next_path):
         p.join(timeout=60)
     streams, logits, widths, taps = results[0]
     assert streams < 0.05, results[0]
+    assert streams == 0.0 and all(diff == 0.0 for diff, _, _ in logits), results[0]
     assert len(widths) == 1 and max(taps) < 0.03, results[0]
     for diff, top_a, top_b in logits:
         assert top_a == top_b and diff < 0.05, results[0]

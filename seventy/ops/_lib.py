@@ -189,6 +189,7 @@ SIGNATURES = {
     "seventy_expert_disk_free": (None, [_P]),
     "seventy_ple_conv": (_I32, [_P, _P, _P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _P]),
     "seventy_ple_gate": (_I32, [_P, _P, _P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _F32, _P]),
+    "seventy_ple_gate_parts": (_I32, [_P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _F32, _P]),
     "seventy_ple_state": (_I32, [_P, _P, _P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I64, _P]),
     "seventy_hc_norm": (_I32, [_P, _P, _P, _I32, _I32, _I32, _F32, _P]),
     "seventy_hc_down": (_I32, [_P, _P, _P, _P, _P, _P, _I32, _I32, _I32, _I32, _I32, _I32, _F32, _P]),

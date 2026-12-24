@@ -2911,6 +2911,47 @@ def ple_gate(key: torch.Tensor, value: torch.Tensor, h: torch.Tensor, norm_key: 
     return gated, normed
 
 
+
+def ple_gate_scales(key: torch.Tensor, value: torch.Tensor, h: torch.Tensor, norm_key: torch.Tensor,
+                    norm_query: torch.Tensor, hc: int, eps: float, out: torch.Tensor | None = None) -> torch.Tensor:
+    """The factors of ple_gate for each row, FP32 [rows, 2 * hc]: the sigmoid gate of each stream, then the factor of
+    its RMS norm (seventy_ple_gate_parts, the sums of ple_gate). out: a contiguous [rows, 2 * hc] FP32 tensor (may be
+    the first rows of a larger one)."""
+    _expect(key, "key", torch.float16)
+    _expect(value, "value", torch.float16)
+    _expect(h, "h", torch.float32)
+    rows, width = h.shape
+    hidden = width // hc
+    if key.shape != (rows, width) or value.shape != (rows, hidden) or any(
+            n.numel() != width for n in (norm_key, norm_query)):
+        raise ValueError("ple_gate_scales: key [rows, hc * hidden], value [rows, hidden], norms [hc * hidden]")
+    if out is None:
+        out = torch.empty(rows, 2 * hc, dtype=torch.float32, device=h.device)
+    if out.dtype != torch.float32 or tuple(out.shape) != (rows, 2 * hc) or not out.is_contiguous():
+        raise ValueError("ple_gate_scales: out must be a contiguous FP32 [rows, 2 * hc] tensor")
+    check("ple_gate_parts", lib().seventy_ple_gate_parts(
+        None, None, out.data_ptr(), None, key.contiguous().data_ptr(), value.contiguous().data_ptr(),
+        h.contiguous().data_ptr(), norm_key.contiguous().data_ptr(), norm_query.contiguous().data_ptr(), None, rows,
+        hc, hidden, eps, _stream(h)))
+    return out
+
+
+def ple_gate_apply(value: torch.Tensor, scales: torch.Tensor, norm_conv: torch.Tensor, hc: int
+                   ) -> tuple[torch.Tensor, torch.Tensor]:
+    """(gated, normed) of ple_gate from the factors of ple_gate_scales (FP32 [rows, 2 * hc]) and the values (FP16
+    [rows, hidden]): the same bits as ple_gate (seventy_ple_gate_parts)."""
+    _expect(value, "value", torch.float16)
+    _expect(scales, "scales", torch.float32)
+    rows, hidden = value.shape
+    if tuple(scales.shape) != (rows, 2 * hc) or norm_conv.numel() != hc * hidden:
+        raise ValueError("ple_gate_apply: value [rows, hidden], scales [rows, 2 * hc], norm_conv [hc * hidden]")
+    gated = torch.empty(rows, hc * hidden, dtype=torch.float32, device=value.device)
+    normed = torch.empty_like(gated)
+    check("ple_gate_parts", lib().seventy_ple_gate_parts(
+        gated.data_ptr(), normed.data_ptr(), None, scales.contiguous().data_ptr(), None, value.contiguous().data_ptr(),
+        None, None, None, norm_conv.contiguous().data_ptr(), rows, hc, hidden, 0.0, _stream(value)))
+    return gated, normed
+
 def ple_conv(x: torch.Tensor, xn: torch.Tensor, state: torch.Tensor, w: torch.Tensor, slots_t: torch.Tensor,
              query_start_t: torch.Tensor, context_lens_t: torch.Tensor, taps: int, dil: int) -> torch.Tensor:
     """x + silu(dilated causal convolution of xn) per sequence (seventy_ple_conv), FP32."""

@@ -64,6 +64,31 @@ def _row_invariant() -> bool:
     return kernels.ROW_INVARIANT
 
 
+
+HC_LAUNCH_ROWS = 256
+"""Rows of each cuBLAS launch of the hyper-connection products in steps of more than kernels.ROW_INVARIANT_ROWS rows
+(mm_rows). cuBLAS selects its kernel, and so the order of its sums, by the number of rows: with launches of one row
+count, each row of such a step gets the same bits in a step of any size, and the sequence-parallel prefill (each GPU
+its share of the rows, more than kernels.ROW_INVARIANT_ROWS) gives the replicated path's streams."""
+
+
+def mm_rows(a: torch.Tensor, b_t: torch.Tensor) -> torch.Tensor:
+    """a @ b_t in FP32 (FP16 a [m, k] and b_t [k, n], FP32 sums): one launch up to kernels.ROW_INVARIANT_ROWS rows
+    (decode and verify steps), else launches of HC_LAUNCH_ROWS rows of a, zero rows filling the last one."""
+    from ..ops import kernels
+
+    m = a.shape[0]
+    if m <= kernels.ROW_INVARIANT_ROWS or m == HC_LAUNCH_ROWS:
+        return torch.mm(a, b_t, out_dtype=torch.float32)
+    out = torch.empty(m, b_t.shape[1], dtype=torch.float32, device=a.device)
+    for r in range(0, m, HC_LAUNCH_ROWS):
+        part = a[r : r + HC_LAUNCH_ROWS]
+        rows = part.shape[0]
+        if rows < HC_LAUNCH_ROWS:
+            part = torch.cat((part, part.new_zeros(HC_LAUNCH_ROWS - rows, part.shape[1])))
+        out[r : r + rows] = torch.mm(part, b_t, out_dtype=torch.float32)[:rows]
+    return out
+
 def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: float) -> torch.Tensor:
     """RMS norm of each group of `group` values of x [T, n], times weight [n] (already 1 + w), in FP32."""
     f = x.float().view(x.shape[0], -1, group)
@@ -115,9 +140,9 @@ class HyperConnection:
         else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split or seventy_hc_down,
         seventy_hc_up_combine, the up weight in lane order at ranks 256 and 320: kernels.hc_up_lanes, taken back
         in rank order for cuBLAS); else seventy_hc_norm,
-        then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine.
-        The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS
-        takes its aligned kernels."""
+        then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine, in launches of HC_LAUNCH_ROWS rows
+        (mm_rows). The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so
+        that cuBLAS takes its aligned kernels."""
         fused = 8 if self.work is not None else kernels_hc_rows()
         if self.packed is not None and fused < h.shape[0] <= 64 and _row_invariant():
             parts = [self(h[r : r + fused]) for r in range(0, h.shape[0], fused)]
@@ -137,9 +162,9 @@ class HyperConnection:
             if self.lanes:
                 up = up[:, self.order]
             n = kernels.hc_norm(h, self.norm, self.hc, self.eps)
-            d = torch.mm(n, first.T, out_dtype=torch.float32)
+            d = mm_rows(n, first.T)
             s, inject = kernels.hc_act(d, self.rank, self.hc, self.inject is not None)
-            u = torch.mm(s, up.T, out_dtype=torch.float32)
+            u = mm_rows(s, up.T)
             return kernels.hc_combine(u, n, self.hc), inject
         n = grouped_rms_norm(h, self.norm, self.hidden, self.eps)
         mix = torch.sigmoid(F.linear(F.silu(F.linear(n, self.down.dense) / self.hc), self.up.dense))
@@ -445,7 +470,8 @@ class PLE:
                   par: Parallel | None, stash: list | None = None, shard=None) -> torch.Tensor:
         """shard (sequence-parallel prefill): (r0, r1, gather) when h holds only the rows r0 .. r1 - 1 of this rank
         (padded to its share), and gather all-gathers each rank's share of a tensor into all rows. The gates of the
-        rank's rows come from its streams and are gathered; the rest runs on all rows; returns the rank's rows."""
+        rank's rows come from its streams and are gathered (the factors of kernels.ple_gate_scales: the bits of
+        kernels.ple_gate, which the replicated path takes); the rest runs on all rows; returns the rank's rows."""
         from ..ops import kernels
 
         g = self.gpu
@@ -476,6 +502,12 @@ class PLE:
         if shard is None and key16.dtype == torch.float16 and value16.dtype == torch.float16:
             gated, normed = kernels.ple_gate(key16, value16, h, self.norm_key, self.norm_query, self.norm_conv,
                                              self.hc, self.eps)
+        elif key16.dtype == torch.float16 and value16.dtype == torch.float16:
+            r0, r1, gather = shard
+            scales = torch.zeros(h.shape[0], 2 * self.hc, dtype=torch.float32, device=h.device)
+            kernels.ple_gate_scales(key16[r0:r1], value16[r0:r1], h[: r1 - r0], self.norm_key, self.norm_query,
+                                    self.hc, self.eps, out=scales[: r1 - r0])
+            gated, normed = kernels.ple_gate_apply(value16, gather(scales), self.norm_conv, self.hc)
         else:
             key = grouped_rms_norm(key16.float(), self.norm_key, self.hidden, self.eps)
             value = value16.float()
@@ -1003,6 +1035,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             slots = ops.kv_slots(step.query_start, step.context_lens, step.block_tables, step.block_size)
         cache.positions.view(-1, 3)[slots] = step.positions.T.to(cache.positions.dtype)
         if (x0.is_cuda and stash is None and self.loop is None and self.par.size > 1 and 0 < SP_ROWS <= x0.shape[0]
+                and -(-x0.shape[0] // self.par.size) > kernels.ROW_INVARIANT_ROWS
                 and all(layer.ple is None or layer.ple.gpu is not None for layer in self.layers)):
             return self._forward_sp(step, cache, capture, top, x0, rope, slots)
         h = x0.repeat(1, e.hc_count)
