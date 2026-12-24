@@ -652,10 +652,11 @@ class PrefillStage:
     """Two GPU banks for the offloaded experts of the MoE layers in prefill steps (MoE._large): before a layer's
     expert products, its experts in host memory are in one bank (bank = the layer's index among the offloaded
     layers % 2), copied on a copy stream (cudaMemcpyAsync of each host bank) while the layer before computes; after
-    them the next layer's copy starts into the other bank. A layer with a GPU expert pool (pool_of) copies only the
-    experts of its store that have no valid slot at that time (ExpertPool.stage: banks for as many experts as the
-    store holds outside the pool's first experts, store_order); at acquire its pointer tables send each expert to
-    its bank copy, or to its slot when that slot is still valid, else to host memory (ExpertPool.prefill_table).
+    them the next layer's copy starts into the other bank. A layer with a GPU expert pool (pool_of) stages the part
+    of its store before the pool's first experts (store_order), and then copies each of these first experts that
+    has no valid slot at that time into the bank position of a staged expert that has one (ExpertPool.stage); at
+    acquire its pointer tables send each expert to its bank copy, or to its slot when that slot is still valid, else
+    to host memory (ExpertPool.prefill_table).
     The products then read every offloaded expert from the bank (pointer tables per layer and bank, stage_ptrs),
     not from host memory once per 64-row slot. The banks are
     allocated with the model, so the KV cache budget counts them. order: the layers' indices in the order a forward
@@ -698,21 +699,20 @@ class PrefillStage:
                                           pool.slot_place(stacks[a // 2].gemm_ptrs[a % 2])) for a in range(4)])
         experts = max((m.e1 - m.e0 for i, m in enumerate(layers) if i in self.pooled), default=0)
         self.plans = [(torch.empty(experts, dtype=torch.int32, device=dev), torch.empty(experts, dtype=torch.int32,
-                                                                                         device=dev)) for _ in range(2)]
+                       device=dev), torch.empty(experts, dtype=torch.int8, device=dev)) for _ in range(2)]
 
     def _copy(self, i: int, b: int) -> None:
         m = self.layers[i]
         if self.free[b] is not None:
             self.stream.wait_event(self.free[b])
         with torch.cuda.stream(self.stream):
+            for a in range(4):
+                src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
+                self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
             if i in self.pooled:
                 pool, arrays = self.pooled[i]
-                capacity = min(self.banks[b][a].numel() // per for a, _, per, _ in arrays)
-                pool.stage([(src, self.banks[b][a], per) for a, src, per, _ in arrays], capacity, *self.plans[b])
-            else:
-                for a in range(4):
-                    src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
-                    self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
+                pool.stage([(src, self.banks[b][a], per) for a, src, per, _ in arrays], m.gate_up.host[0].shape[0],
+                           *self.plans[b])
         ev = torch.cuda.Event()
         ev.record(self.stream)
         self.ready[b], self.held[b] = ev, i
@@ -744,7 +744,7 @@ class PrefillStage:
         torch.cuda.current_stream(m.device).wait_event(self.ready[b])
         if i in self.pooled:
             pool, arrays = self.pooled[i]
-            pos, held = (t[: m.e1 - m.e0] for t in self.plans[b])
+            pos, held = (t[: m.e1 - m.e0] for t in self.plans[b][:2])
             for a, base, per, place in arrays:
                 table = pool.prefill_table(base, place, pos, held, self.banks[b][a].data_ptr(), per)
                 m.stage_ptrs[b][a // 2][a % 2].copy_(table)

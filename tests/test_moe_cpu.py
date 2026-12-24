@@ -316,10 +316,12 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     """With a GPU expert pool (4 slots of the 8 experts of the GPU share), the prefill stage has banks for the 8
     experts that are in host memory only, and a prefill step reads the experts that the slots hold from the slots:
     with garbage in the CPU store's copy of a slot's expert the step still gives the GPU path's bits. An expert
-    whose slot is no longer valid comes from its copy in the stage bank (garbage in the slot then)."""
+    whose slot is no longer valid comes from host memory (garbage in the slot then), and after a new stage copy from
+    the bank position of a staged expert that now sits in that slot."""
     import ctypes
 
     from seventy import memory
+    from seventy.ops import expert_pool
 
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
@@ -345,4 +347,12 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     pool.valid[s] = 0
     pool.up_bank[s].fill_(0x55)
     pool.down_bank[s].fill_(0x55)
+    assert torch.equal(cpu(x), want)
+    staged = store.held[: cpu.gate_up.host[0].shape[0]]
+    moved = staged[0]
+    for (region, bank, offset, size), hosts in zip(pool.parts, pool.host_parts):
+        rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
+        rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
+    pool.owner[s], pool.slot_of[moved], pool.slot_of[held[0]], pool.valid[s] = moved, s, -1, 1
+    stage.held = [None, None]
     assert torch.equal(cpu(x), want)

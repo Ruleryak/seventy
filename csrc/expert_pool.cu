@@ -1287,32 +1287,55 @@ __global__ void __launch_bounds__(256) pool_merge_kernel(float *y, const float *
 }
 
 /*
- * pool_stage_plan_kernel (one block): the plan of a prefill stage copy of a pool layer. Each expert of the CPU store
- * (in_store) without a valid slot gets the next bank position in expert order (pos 0, 1, ...; -2 past capacity: the
- * step reads it from host memory); an expert in a valid slot gets pos -1 and its slot in held (else -1); experts
- * outside the store get pos -3.
+ * pool_stage_plan_kernel (one block): the plan of a prefill stage of a pool layer whose CPU store holds `stored`
+ * experts (order: the expert of each store position), of which the first `staged` are in the stage banks (a copy
+ * of host memory at the same positions, made just before). Each of the other experts (the pool's first ones) that
+ * has no valid slot gets the bank position of a staged expert that sits in a valid slot (in order of both; gather
+ * 1: copy it there), or -2 when none is left (the step reads it from host memory). pos: the bank position of each
+ * expert (staged experts keep theirs unless an expert took it), -1 for an expert in a valid slot whose bank
+ * position is not its own (held: that slot), -3 outside the store.
  */
 __global__ void __launch_bounds__(kClassifyThreads)
-    pool_stage_plan_kernel(const int8_t *in_store, const int32_t *slot_of, const int32_t *valid, int experts,
-                           int capacity, int32_t *pos, int32_t *held) {
-  __shared__ int need[1024];
+    pool_stage_plan_kernel(const int32_t *order, int stored, int staged, const int32_t *slot_of, const int32_t *valid,
+                           int experts, int32_t *pos, int32_t *held, int8_t *gather) {
+  __shared__ int in_slot[1024];
+  __shared__ int lost[1024];
   for (int e = threadIdx.x; e < experts; e += blockDim.x) {
-    const int s = slot_of[e];
-    const bool h = s >= 0 && *reinterpret_cast<const volatile int32_t *>(valid + s) == 1;
-    need[e] = in_store[e] && !h;
-    held[e] = in_store[e] && h ? s : -1;
+    pos[e] = -3;
+    held[e] = -1;
+    gather[e] = 0;
   }
   __syncthreads();
-  for (int e = threadIdx.x; e < experts; e += blockDim.x) {
-    int p = -3;
-    if (in_store[e] && !need[e]) {
-      p = -1;
-    } else if (need[e]) {
-      int rank = 0;
-      for (int q = 0; q < e; ++q) rank += need[q];
-      p = rank < capacity ? rank : -2;
+  for (int i = threadIdx.x; i < stored; i += blockDim.x) {
+    const int e = order[i];
+    const int s = slot_of[e];
+    const bool h = s >= 0 && *reinterpret_cast<const volatile int32_t *>(valid + s) == 1;
+    held[e] = h ? s : -1;
+    if (i < staged) {
+      in_slot[i] = h;
+      pos[e] = i;
+    } else {
+      lost[i - staged] = !h;
+      pos[e] = h ? -1 : -2;
     }
-    pos[e] = p;
+  }
+  __syncthreads();
+  for (int w = threadIdx.x; w < stored - staged; w += blockDim.x) {
+    if (!lost[w]) continue;
+    int rank = 0;
+    for (int q = 0; q < w; ++q) rank += lost[q];
+    int seen = -1, p = -1;
+    for (int i = 0; i < staged && seen < rank; ++i)
+      if (in_slot[i]) {
+        ++seen;
+        p = i;
+      }
+    if (seen == rank) {
+      const int e = order[staged + w];
+      pos[e] = p;
+      gather[e] = 1;
+      pos[order[p]] = -1;
+    }
   }
 }
 
@@ -1324,15 +1347,16 @@ struct StageArrays {
 };
 
 /*
- * pool_stage_copy_kernel: the experts with a bank position (pos >= 0) from host memory into the stage banks: for
+ * pool_stage_copy_kernel: the experts to gather (gather, pos >= 0) from host memory into the stage banks: for
  * each array k, a.bytes[k] bytes at a.src[k][e] to a.dst[k] + pos[e] * a.bytes[k]. blockIdx.y is the expert; the
  * blocks along x share its bytes, 16 at a time with 4 reads in flight per thread (byte by byte when the addresses or
  * the size are not multiples of 16).
  */
-__global__ void __launch_bounds__(256) pool_stage_copy_kernel(StageArrays a, const int32_t *pos) {
+__global__ void __launch_bounds__(256) pool_stage_copy_kernel(StageArrays a, const int32_t *pos,
+                                                              const int8_t *gather) {
   const int e = blockIdx.y;
   const int p = pos[e];
-  if (p < 0) return;
+  if (p < 0 || !gather[e]) return;
   const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
   const int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   for (int k = 0; k < a.n; ++k) {
@@ -1823,18 +1847,21 @@ SEVENTY_API int seventy_expert_pool_relu2(void *h, const float *s, int ld, int w
 }
 
 /*
- * The prefill stage copy of a pool layer on stream: pool_stage_plan_kernel (pos, held: int32 [experts] on the GPU;
- * capacity: experts that the banks hold), then pool_stage_copy_kernel for up to 4 arrays (src: pointer tables, int64
- * [experts] on the GPU; dst: bank base; bytes: per expert; arrays with src null are left out).
+ * The prefill stage of a pool layer on stream, after the copy of its staged experts into the banks:
+ * pool_stage_plan_kernel (order: int32 [stored] on the GPU; pos, held: int32 [experts], gather: int8 [experts]),
+ * then pool_stage_copy_kernel for up to 4 arrays (src: pointer tables, int64 [experts] on the GPU; dst: bank base;
+ * bytes: per expert; arrays with src null are left out).
  */
-SEVENTY_API int seventy_expert_pool_stage(const int8_t *in_store, const int32_t *slot_of, const int32_t *valid,
-                                          int experts, int capacity, int32_t *pos, int32_t *held,
-                                          const int64_t *src0, void *dst0, int64_t bytes0, const int64_t *src1,
-                                          void *dst1, int64_t bytes1, const int64_t *src2, void *dst2, int64_t bytes2,
-                                          const int64_t *src3, void *dst3, int64_t bytes3, cudaStream_t stream) {
+SEVENTY_API int seventy_expert_pool_stage(const int32_t *order, int stored, int staged, const int32_t *slot_of,
+                                          const int32_t *valid, int experts, int32_t *pos, int32_t *held,
+                                          int8_t *gather, const int64_t *src0, void *dst0, int64_t bytes0,
+                                          const int64_t *src1, void *dst1, int64_t bytes1, const int64_t *src2,
+                                          void *dst2, int64_t bytes2, const int64_t *src3, void *dst3, int64_t bytes3,
+                                          cudaStream_t stream) {
   using namespace seventy;
-  if (in_store == nullptr || slot_of == nullptr || valid == nullptr || pos == nullptr || held == nullptr ||
-      experts < 1 || experts > 1024 || capacity < 0)
+  if (order == nullptr || slot_of == nullptr || valid == nullptr || pos == nullptr || held == nullptr ||
+      gather == nullptr || experts < 1 || experts > 1024 || stored < 0 || stored > experts || staged < 0 ||
+      staged > stored)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   StageArrays a = {};
   const int64_t *srcs[4] = {src0, src1, src2, src3};
@@ -1848,10 +1875,11 @@ SEVENTY_API int seventy_expert_pool_stage(const int8_t *in_store, const int32_t 
     a.bytes[a.n] = bytes[k];
     ++a.n;
   }
-  pool_stage_plan_kernel<<<1, kClassifyThreads, 0, stream>>>(in_store, slot_of, valid, experts, capacity, pos, held);
+  pool_stage_plan_kernel<<<1, kClassifyThreads, 0, stream>>>(order, stored, staged, slot_of, valid, experts, pos,
+                                                              held, gather);
   const int rc = launch_status();
   if (rc || a.n == 0) return rc;
-  pool_stage_copy_kernel<<<dim3(2, experts), 256, 0, stream>>>(a, pos);
+  pool_stage_copy_kernel<<<dim3(2, experts), 256, 0, stream>>>(a, pos, gather);
   return launch_status();
 }
 
