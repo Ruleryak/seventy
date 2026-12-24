@@ -1527,9 +1527,12 @@ class CpuExpertLayers(NamedTuple):
 
 CPU_EXPERT_POOL_GATED = False
 """Whether layers other than the latent MoE's GGUF layers take a GPU expert pool (the gated layers of Qwen, MiniCPM5
-and Inkling 2, and NVFP4 GEMM tiles of any family): off. The pool kernels give the CPU's bits but are slower than
-the GPU's own kernels on the resident experts: Qwen4-35B-A3B NVFP4, 1 V100, --expert-offload 0.5 --expert-compute
-cpu: 33.4-34.6 tok/s with the pool, 42.2 without, and the start took 474 s instead of 78 s (2.0.2)."""
+and Inkling 2, and NVFP4 GEMM tiles of any family): off, except where the family has it by default
+(Family.cpu_expert_pool_nvfp4_default: Nano). Measured on 1 V100, --expert-offload 0.5 --expert-compute cpu, prompt
+tok/s with the pool against without at 2K / 32K / 128K / 240K tokens and decode of one stream: Qwen4-35B-A3B NVFP4
++1.0 / -0.6 / -0.6 / +0.5 %, decode +63..+76 %; Qwen4-35B-A3B Q4_K_M +0.6 / -1.0 / -0.8 / -0.1 %, decode +28..+58 %;
+MiniCPM5 Q4_K_M +3.6 / -1.1 / -0.1 / -0.2 %, decode +45..+67 %; Inkling 2 Mini UD-IQ2_XXS -0.1 / -0.3 / -0.0 /
++0.0 %, decode +26..+58 %; Inkling 2 Mini (NVFP4) -0.1 / -0.1 / -0.4 / -0.3 %, decode +18..+37 %."""
 
 CPU_POOL_TYPES = CPU_EXPERT_TYPES
 """The GGUF expert types whose form on the GPU the GPU expert pool reads (ops.expert_pool.POOL_TYPES: every form of
