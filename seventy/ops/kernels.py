@@ -2236,31 +2236,35 @@ def hc_up_q8_mma(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x:
 
 def hc_down_q8_rows(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int, hc: int, s: torch.Tensor,
                     inject: torch.Tensor | None, warps: int = 0, slices: int = 0, nt: int = 0,
-                    work: torch.Tensor | None = None) -> None:
-    """hc_down_q8_mma for any number of rows, in the shape of a GEMM (seventy_hc_down_q8_rows): a block takes warps
-    weight tiles of 32 rows and 8 nt rows of n over a slice of the k steps (0: chosen by the library). The workspace of
-    the slice sums: work (FP32, large enough) or a new tensor of the caching allocator."""
+                    work: torch.Tensor | None = None, kind: int = 0) -> None:
+    """hc_down_q8_mma for any number of rows, in the shape of a GEMM (seventy_hc_down_q8_rows): a block takes weight
+    tiles of 32 rows and 8 nt rows of n over a slice of the k steps; kind 1: one tile per warp (warps per block), 2:
+    two tiles per warp, the next step loaded during the current one (0: chosen by the library, as warps, slices and
+    nt). The workspace of the slice sums: work (FP32, large enough) or a new tensor of the caching allocator."""
     _expect(n, "n", torch.float16)
     rows, k = n.shape
-    need = lib().seventy_hc_down_q8_rows_workspace(rows, k, c_used, warps, slices, nt)
+    need = lib().seventy_hc_down_q8_rows_workspace(rows, k, c_used, kind, warps, slices, nt)
     ws = work if work is not None else torch.empty(need // 4, dtype=torch.float32, device=n.device)
     if ws.numel() * 4 < need:
         raise ValueError(f"hc_down_q8_rows: the workspace holds {ws.numel() * 4} bytes, the launch needs {need}")
     check("hc_down_q8_rows", lib().seventy_hc_down_q8_rows(
         s.data_ptr(), inject.data_ptr() if inject is not None else None, n.data_ptr(), first.data_ptr(),
-        first.stride(0), rows, k, c_used, rank, hc, warps, slices, nt, ws.data_ptr(), ws.numel() * 4,
+        first.stride(0), rows, k, c_used, rank, hc, kind, warps, slices, nt, ws.data_ptr(), ws.numel() * 4,
         _stream(n)))
 
 
-def hc_up_q8_rows(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor, nt: int = 0) -> None:
+def hc_up_q8_rows(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor, nt: int = 0,
+                  kind: int = 0, warps: int = 0) -> None:
     """hc_up_q8_mma for any number of rows, in the shape of a GEMM (seventy_hc_up_q8_rows): a block takes 32 columns of
-    x, the hc weight tiles of their streams and 8 nt rows (0: chosen by the library)."""
+    x (kind 2 with 4 warps: 64), the hc weight tiles of their streams and 8 nt rows; kind 1: one tile per warp, 2 (hc
+    4): two tiles per warp, the next step loaded during the current one (0: chosen by the library, as nt)."""
     _expect(s, "s", torch.float16)
     _expect(n, "n", torch.float16)
     rows, rank = s.shape
     hidden = up.shape[0] // hc
     check("hc_up_q8_rows", lib().seventy_hc_up_q8_rows(x.data_ptr(), s.data_ptr(), up.data_ptr(), up.stride(0),
-                                                       n.data_ptr(), rows, rank, hc, hidden, nt, _stream(s)))
+                                                       n.data_ptr(), rows, rank, hc, hidden, kind, warps, nt,
+                                                       _stream(s)))
 
 
 def hc_q8_dequant(rows: torch.Tensor, k: int, out_rows: int) -> torch.Tensor:

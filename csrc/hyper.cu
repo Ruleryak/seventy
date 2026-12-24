@@ -1086,6 +1086,248 @@ __global__ void __launch_bounds__(kUpStreams * 32) hc_up_q8_rows_kernel(half *xo
   }
 }
 
+/*
+ * hc_down_q8_rows2_kernel and hc_up_q8_rows2_kernel: the rows kernels above with each warp on two weight tiles (each
+ * activation fragment that a warp reads from shared memory feeds the products of both tiles), the activations of
+ * the next step loaded into registers during the products of the current one (two shared-memory buffers, one block
+ * barrier per step) and the weights of the next half step loaded during the products of the current half step.
+ * Same arithmetic per tile and the same step order as hc_q8_rows_loop.
+ * hc_down_q8_rows2_kernel: block (row block, slice) of W warps takes all the tiles of first (warp w: tiles 2 w and
+ * 2 w + 1) over the steps of its slice; epilogue as hc_down_q8_rows_kernel.
+ * hc_up_q8_rows2_kernel (hc = 4): block (column groups, row block) of 2 CG warps; warp w takes the streams 2 p and
+ * 2 p + 1 (p = w % 2) of the 32 columns of its group (w / 2); each warp adds the sigmoid(u) n of its two streams in
+ * order, the two warps of a group add in order in shared memory: x = ((v0 + v1) + (v2 + v3)) / 4.
+ */
+template <int NT, int W>
+__device__ __forceinline__ void hc_q8_rows2_fetch(uint4 (&v)[(NT * 64 + W * 32 - 1) / (W * 32)], const half *x,
+                                                  int64_t ld, int rows, int step) {
+#pragma unroll
+  for (int l = 0; l < (NT * 64 + W * 32 - 1) / (W * 32); ++l) {
+    const int e = threadIdx.x + l * W * 32;
+    if (e < NT * 64) {
+      const int r = e >> 3, c = e & 7;
+      v[l] = __ldg(reinterpret_cast<const uint4 *>(x + static_cast<int64_t>(min(r, rows - 1)) * ld + step * 64) + c);
+    }
+  }
+}
+
+template <int NT, int W>
+__device__ __forceinline__ void hc_q8_rows2_store(const uint4 (&v)[(NT * 64 + W * 32 - 1) / (W * 32)], half *xs) {
+#pragma unroll
+  for (int l = 0; l < (NT * 64 + W * 32 - 1) / (W * 32); ++l) {
+    const int e = threadIdx.x + l * W * 32;
+    if (e < NT * 64) *reinterpret_cast<uint4 *>(xs + (e >> 3) * kHcRowsStride + 8 * (e & 7)) = v[l];
+  }
+}
+
+/* tot[tt][t] += the products of the lane's row of tile tt (wrow[tt]; zero when not on[tt]) and the activation rows
+   of n-tile t over the steps s0 .. s1 - 1 (s0 < s1), k values per weight row; xs: two buffers of 8 NT rows. Every
+   thread of the block calls it. */
+template <int NT, int W>
+__device__ __forceinline__ void hc_q8_rows2_loop(float (&tot)[2][NT][8], half *xs, const half *x, int64_t ld,
+                                                 int rows, const uint8_t *const (&wrow)[2], const bool (&on)[2],
+                                                 bool work, int k, int s0, int s1) {
+  constexpr int kBuf = NT * 8 * kHcRowsStride;
+  const int lane = threadIdx.x & 31;
+  const int qp = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
+  const int ra = (i & 1) + 4 * (i >> 2);
+  const int src0 = (ra & 3) + 4 * qp + 16 * (ra >> 2), src1 = ((ra + 2) & 3) + 4 * qp + 16 * ((ra + 2) >> 2);
+  uint4 xa[(NT * 64 + W * 32 - 1) / (W * 32)];
+  hc_q8_rows2_fetch<NT, W>(xa, x, ld, rows, s0);
+  hc_q8_rows2_store<NT, W>(xa, xs);
+  uint4 wq[2][2];
+  uint32_t d[2];
+#pragma unroll
+  for (int tt = 0; tt < 2; ++tt) {
+#pragma unroll
+    for (int v = 0; v < 2; ++v)
+      wq[tt][v] = on[tt] ? __ldg(reinterpret_cast<const uint4 *>(wrow[tt]) + 4 * s0 + v) : make_uint4(0, 0, 0, 0);
+    d[tt] = on[tt] ? __ldg(reinterpret_cast<const uint32_t *>(wrow[tt] + k) + s0) : 0u;
+  }
+  __syncthreads();
+  for (int st = s0; st < s1; ++st) {
+    const half *buf = xs + ((st - s0) & 1) * kBuf;
+    const bool more = st + 1 < s1;
+    if (more) hc_q8_rows2_fetch<NT, W>(xa, x, ld, rows, st + 1);
+    uint32_t nd[2] = {0u, 0u};
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      uint32_t a[2][16];
+      float sc0[2], sc1[2];
+#pragma unroll
+      for (int tt = 0; tt < 2; ++tt) {
+        hc_q8_decode_half(wq[tt][0], wq[tt][1], a[tt]);
+        const uint32_t e0 = __shfl_sync(0xffffffffu, d[tt], src0), e1 = __shfl_sync(0xffffffffu, d[tt], src1);
+        sc0[tt] = __half2float(__ushort_as_half(static_cast<unsigned short>(e0 >> (16 * r))));
+        sc1[tt] = __half2float(__ushort_as_half(static_cast<unsigned short>(e1 >> (16 * r))));
+      }
+#pragma unroll
+      for (int tt = 0; tt < 2; ++tt) {
+        const int at = r == 0 ? 4 * st + 2 : 4 * (st + 1);
+        const bool load = on[tt] && (r == 0 || more);
+#pragma unroll
+        for (int v = 0; v < 2; ++v)
+          wq[tt][v] = load ? __ldg(reinterpret_cast<const uint4 *>(wrow[tt]) + at + v) : make_uint4(0, 0, 0, 0);
+        if (r == 1 && load) nd[tt] = __ldg(reinterpret_cast<const uint32_t *>(wrow[tt] + k) + st + 1);
+      }
+      if (work) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+          uint32_t b[16];
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            const uint4 v = *reinterpret_cast<const uint4 *>(buf + (8 * t + i) * kHcRowsStride + 32 * r + 8 * u);
+            b[4 * u] = v.x;
+            b[4 * u + 1] = v.y;
+            b[4 * u + 2] = v.z;
+            b[4 * u + 3] = v.w;
+          }
+#pragma unroll
+          for (int tt = 0; tt < 2; ++tt) {
+            float c[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) c[j] = 0.0f;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) mma_m8n8k4(c, a[tt][2 * u], a[tt][2 * u + 1], b[2 * u], b[2 * u + 1]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) tot[tt][t][j] = fmaf((j & 2) ? sc1[tt] : sc0[tt], c[j], tot[tt][t][j]);
+          }
+        }
+      }
+    }
+    if (more) {
+      hc_q8_rows2_store<NT, W>(xa, xs + ((st + 1 - s0) & 1) * kBuf);
+      d[0] = nd[0];
+      d[1] = nd[1];
+    }
+    __syncthreads();
+  }
+}
+
+template <int NT, int W>
+__global__ void __launch_bounds__(W * 32) hc_down_q8_rows2_kernel(float *part, half *s, float *inject, const half *x,
+                                                                  int rows, const uint8_t *first, int64_t row_bytes,
+                                                                  int k, int c_used, int rank, int hc, int slices) {
+  __shared__ __align__(16) half xs[2 * NT * 8 * kHcRowsStride];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int rb = blockIdx.x, slice = blockIdx.y;
+  const int steps = k / 64, s0 = steps * slice / slices, s1 = steps * (slice + 1) / slices;
+  x += static_cast<int64_t>(rb) * NT * 8 * k;
+  const int brows = min(rows - rb * NT * 8, NT * 8);
+  const int qp = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
+  const uint8_t *wrow[2];
+  bool on[2];
+#pragma unroll
+  for (int tt = 0; tt < 2; ++tt) {
+    const int row = (2 * warp + tt) * 32 + 8 * qp + i;
+    on[tt] = row < c_used;
+    wrow[tt] = first + static_cast<int64_t>(on[tt] ? row : 0) * row_bytes;
+  }
+  float tot[2][NT][8];
+#pragma unroll
+  for (int tt = 0; tt < 2; ++tt)
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) tot[tt][t][j] = 0.0f;
+  hc_q8_rows2_loop<NT, W>(tot, xs, x, k, brows, wrow, on, 2 * warp * 32 < c_used, k, s0, s1);
+#pragma unroll
+  for (int tt = 0; tt < 2; ++tt) {
+    const int tile = 2 * warp + tt;
+    if (tile * 32 >= c_used) continue;
+    if (slices > 1) {
+      float *mine = part + ((static_cast<int64_t>(tile) * slices + slice) * gridDim.x + rb) * (NT * 256);
+#pragma unroll
+      for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) mine[(t * 8 + j) * 32 + lane] = tot[tt][t][j];
+      continue;
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        int r, c;
+        hc_q8_cell(lane, j, t, r, c);
+        const int out = tile * 32 + r;
+        if (out >= c_used || c >= brows) continue;
+        const int64_t at = static_cast<int64_t>(rb) * NT * 8 + c;
+        const float a = tot[tt][t][j] / hc;
+        if (out < rank)
+          s[at * rank + out] = __float2half_rn(a / (1.0f + expf(-a)));
+        else
+          inject[at * hc + (out - rank)] = 2.0f / (1.0f + expf(-a));
+      }
+  }
+}
+
+template <int NT, int CG>
+__global__ void __launch_bounds__(CG * 64) hc_up_q8_rows2_kernel(half *xout, const half *s, int rows,
+                                                                 const uint8_t *up, int64_t row_bytes, int rank,
+                                                                 const half *n, int hidden) {
+  constexpr int kRows = NT * 8;
+  constexpr int kStage = 2 * kRows * kHcRowsStride * 2, kCmb = CG * kRows * 33 * 4;
+  __shared__ __align__(16) unsigned char smem[kStage > kCmb ? kStage : kCmb];
+  half *xs = reinterpret_cast<half *>(smem);
+  float *cmb = reinterpret_cast<float *>(smem);
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, p = warp & 1, cg = warp >> 1;
+  const int j0 = (blockIdx.x * CG + cg) * 32;
+  const int64_t r0 = static_cast<int64_t>(blockIdx.y) * kRows;
+  const int brows = min(rows - static_cast<int>(r0), kRows);
+  const int qp = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
+  const uint8_t *wrow[2];
+  const bool on[2] = {true, true};
+#pragma unroll
+  for (int tt = 0; tt < 2; ++tt)
+    wrow[tt] = up + (static_cast<int64_t>(2 * p + tt) * hidden + j0 + 8 * qp + i) * row_bytes;
+  float tot[2][NT][8];
+#pragma unroll
+  for (int tt = 0; tt < 2; ++tt)
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) tot[tt][t][j] = 0.0f;
+  hc_q8_rows2_loop<NT, 2 * CG>(tot, xs, s + r0 * rank, rank, brows, wrow, on, true, rank, 0, rank / 64);
+  const int width = 4 * hidden;
+  n += r0 * width;
+  float v[NT][8];
+#pragma unroll
+  for (int t = 0; t < NT; ++t)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      int r, c;
+      hc_q8_cell(lane, j, t, r, c);
+      v[t][j] = 0.0f;
+      if (c < brows) {
+        const half *nr = n + static_cast<int64_t>(c) * width + j0 + r;
+        const float a0 = __half2float(nr[(2 * p) * hidden]) / (1.0f + expf(-tot[0][t][j]));
+        const float a1 = __half2float(nr[(2 * p + 1) * hidden]) / (1.0f + expf(-tot[1][t][j]));
+        v[t][j] = a0 + a1;
+      }
+    }
+  float *mine = cmb + cg * kRows * 33;
+#pragma unroll
+  for (int pp = 0; pp < 2; ++pp) {
+    if (p == pp) {
+#pragma unroll
+      for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          int r, c;
+          hc_q8_cell(lane, j, t, r, c);
+          if (c < brows) mine[c * 33 + r] = pp == 0 ? v[t][j] : mine[c * 33 + r] + v[t][j];
+        }
+    }
+    __syncthreads();
+  }
+  xout += r0 * hidden;
+  for (int e = threadIdx.x; e < CG * brows * 32; e += blockDim.x) {
+    const int g = e / (brows * 32), c = (e % (brows * 32)) >> 5, r = e & 31;
+    xout[static_cast<int64_t>(c) * hidden + (blockIdx.x * CG + g) * 32 + r] =
+        __float2half_rn(cmb[(g * kRows + c) * 33 + r] * 0.25f);
+  }
+}
+
 /* FP16 [out_rows, k] of nrows Q8_0P rows (row_bytes apart): d q rounded to FP16, rows nrows .. out_rows - 1 zero.
    Thread e takes 8 values. */
 __global__ void hc_q8_dequant_kernel(half *out, const uint8_t *rows, int64_t row_bytes, int nrows, int out_rows,
@@ -1405,18 +1647,28 @@ static int hc_rows_nt(int rows, int nt) {
   return ((rows + blocks - 1) / blocks + 7) / 8;
 }
 
-/* The launch of seventy_hc_down_q8_rows: warps per block (0: 3), n-tiles per row block (0: hc_rows_nt) and slices of
-   the k steps (0: enough blocks for 4 per SM on 80 SMs, at most one slice per 2 steps). */
+/* The launch of seventy_hc_down_q8_rows: kind 1 = hc_down_q8_rows_kernel (warps per block, 0: 3; n-tiles per row
+   block, 0: hc_rows_nt), kind 2 = hc_down_q8_rows2_kernel (all tiles in one block of (tiles + 1) / 2 warps, 5 or 6;
+   n-tiles 2 or 4, 0: 4), kind 0 = 2 where it applies, else 1; slices of the k steps (0: enough blocks for 4 per SM on
+   80 SMs, at most one slice per 2 steps). */
 struct HcDownRows {
-  int warps, nt, blocks, groups, slices;
+  int kind, warps, nt, blocks, groups, slices;
 };
 
-static HcDownRows hc_down_rows_plan(int rows, int k, int c_used, int warps, int slices, int nt) {
+static HcDownRows hc_down_rows_plan(int rows, int k, int c_used, int kind, int warps, int slices, int nt) {
   HcDownRows p;
-  p.warps = warps >= 1 && warps <= 12 ? warps : 3;
-  p.nt = hc_rows_nt(rows, nt);
+  const int tiles = (c_used + 31) / 32, pairs = (tiles + 1) / 2;
+  p.kind = kind != 1 && (pairs == 5 || pairs == 6) ? 2 : 1;
+  if (p.kind == 2) {
+    p.warps = pairs;
+    p.nt = nt == 2 ? 2 : 4;
+    p.groups = 1;
+  } else {
+    p.warps = warps >= 1 && warps <= 12 ? warps : 3;
+    p.nt = hc_rows_nt(rows, nt);
+    p.groups = (tiles + p.warps - 1) / p.warps;
+  }
   p.blocks = (rows + 8 * p.nt - 1) / (8 * p.nt);
-  p.groups = ((c_used + 31) / 32 + p.warps - 1) / p.warps;
   const int steps = k / 64;
   if (slices < 1) slices = std::max(1, std::min(steps / 2, (320 + p.groups * p.blocks - 1) / (p.groups * p.blocks)));
   p.slices = std::min(slices, steps);
@@ -1424,38 +1676,56 @@ static HcDownRows hc_down_rows_plan(int rows, int k, int c_used, int warps, int 
 }
 
 /* Bytes of the workspace of seventy_hc_down_q8_rows for these arguments (16 when it needs none). */
-SEVENTY_API int64_t seventy_hc_down_q8_rows_workspace(int rows, int k, int c_used, int warps, int slices, int nt) {
+SEVENTY_API int64_t seventy_hc_down_q8_rows_workspace(int rows, int k, int c_used, int kind, int warps, int slices,
+                                                      int nt) {
   using namespace seventy;
   if (rows < 1 || k < 64 || c_used < 1) return 16;
-  const HcDownRows p = hc_down_rows_plan(rows, k, c_used, warps, slices, nt);
+  const HcDownRows p = hc_down_rows_plan(rows, k, c_used, kind, warps, slices, nt);
   if (p.slices == 1) return 16;
   return static_cast<int64_t>((c_used + 31) / 32) * p.slices * p.blocks * p.nt * 256 *
          static_cast<int64_t>(sizeof(float));
 }
 
 /* The first product and the act step of a hyper-connection on GGUF Q8_0 weights for any number of rows
-   (hc_down_q8_rows_kernel; with more than one slice, then hc_down_q8_finish_kernel): n FP16 [rows, k]
-   (seventy_hc_norm), first c_used Q8_0P rows of k values (row_bytes apart, k a multiple of 64); s FP16 [rows, rank],
-   inject FP32 [rows, hc] (when c_used > rank). warps, slices and nt: the launch (0: chosen; hc_down_rows_plan). */
+   (hc_down_q8_rows_kernel or hc_down_q8_rows2_kernel; with more than one slice, then hc_down_q8_finish_kernel): n
+   FP16 [rows, k] (seventy_hc_norm), first c_used Q8_0P rows of k values (row_bytes apart, k a multiple of 64); s FP16
+   [rows, rank], inject FP32 [rows, hc] (when c_used > rank). kind, warps, slices and nt: the launch (0: chosen;
+   hc_down_rows_plan). */
 SEVENTY_API int seventy_hc_down_q8_rows(void *s, float *inject, const void *n, const void *first, int64_t row_bytes,
-                                        int rows, int k, int c_used, int rank, int hc, int warps, int slices, int nt,
-                                        void *workspace, int64_t workspace_bytes, cudaStream_t stream) {
+                                        int rows, int k, int c_used, int rank, int hc, int kind, int warps,
+                                        int slices, int nt, void *workspace, int64_t workspace_bytes,
+                                        cudaStream_t stream) {
   using namespace seventy;
   if (s == nullptr || n == nullptr || first == nullptr || rows < 1 || k % 64 || k < 64 || rank < 1 ||
       c_used < rank || (c_used > rank && inject == nullptr) || hc < 1 || row_bytes < k + k / 16 || row_bytes % 16 ||
-      !aligned(first, 16) || !aligned(n, 16) || warps < 0 || warps > 12 || slices < 0 || nt < 0 || nt > 8)
+      !aligned(first, 16) || !aligned(n, 16) || kind < 0 || kind > 2 || warps < 0 || warps > 12 || slices < 0 ||
+      nt < 0 || nt > 8)
     return SEVENTY_ERR_INVALID_ARGUMENT;
-  const HcDownRows p = hc_down_rows_plan(rows, k, c_used, warps, slices, nt);
+  const HcDownRows p = hc_down_rows_plan(rows, k, c_used, kind, warps, slices, nt);
   if (p.slices > 1 && (workspace == nullptr || !aligned(workspace, 16) ||
-                       workspace_bytes < seventy_hc_down_q8_rows_workspace(rows, k, c_used, warps, slices, nt)))
+                       workspace_bytes < seventy_hc_down_q8_rows_workspace(rows, k, c_used, kind, warps, slices, nt)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   float *part = static_cast<float *>(workspace);
   const int tiles = (c_used + 31) / 32;
   hc_rows(p.nt, [&](auto v) {
     constexpr int NT = decltype(v)::value;
-    hc_down_q8_rows_kernel<NT><<<dim3(p.groups, p.blocks, p.slices), p.warps * 32, 0, stream>>>(
-        part, static_cast<half *>(s), inject, static_cast<const half *>(n), rows, static_cast<const uint8_t *>(first),
-        row_bytes, k, c_used, rank, hc, p.slices);
+    if (p.kind == 2) {
+      auto launch = [&](auto w) {
+        constexpr int W = decltype(w)::value;
+        if constexpr (NT == 2 || NT == 4)
+          hc_down_q8_rows2_kernel<NT, W><<<dim3(p.blocks, p.slices), W * 32, 0, stream>>>(
+              part, static_cast<half *>(s), inject, static_cast<const half *>(n), rows,
+              static_cast<const uint8_t *>(first), row_bytes, k, c_used, rank, hc, p.slices);
+      };
+      if (p.warps == 5)
+        launch(std::integral_constant<int, 5>{});
+      else
+        launch(std::integral_constant<int, 6>{});
+    } else {
+      hc_down_q8_rows_kernel<NT><<<dim3(p.groups, p.blocks, p.slices), p.warps * 32, 0, stream>>>(
+          part, static_cast<half *>(s), inject, static_cast<const half *>(n), rows,
+          static_cast<const uint8_t *>(first), row_bytes, k, c_used, rank, hc, p.slices);
+    }
     if (p.slices > 1)
       hc_down_q8_finish_kernel<NT><<<dim3(tiles, p.blocks * NT), 256, 0, stream>>>(static_cast<half *>(s), inject,
                                                                                     part, p.slices, rows, c_used,
@@ -1465,15 +1735,35 @@ SEVENTY_API int seventy_hc_down_q8_rows(void *s, float *inject, const void *n, c
 }
 
 /* The second product and the combine step of a hyper-connection on GGUF Q8_0 weights for any number of rows
-   (hc_up_q8_rows_kernel): s FP16 [rows, rank], up hc x hidden Q8_0P rows of rank values (row_bytes apart), n FP16
-   [rows, hc x hidden] (seventy_hc_norm); x FP16 [rows, hidden]. nt: n-tiles per row block (0: hc_rows_nt). */
+   (hc_up_q8_rows_kernel, or with hc 4 hc_up_q8_rows2_kernel): s FP16 [rows, rank], up hc x hidden Q8_0P rows of rank
+   values (row_bytes apart), n FP16 [rows, hc x hidden] (seventy_hc_norm); x FP16 [rows, hidden]. kind 1: the first,
+   2: the second (warps 2 or 4: 1 or 2 column groups per block, 0: 2; nt 2 or 4, 0: 4), 0: 2 where it applies; nt
+   (kind 1): n-tiles per row block (0: hc_rows_nt). */
 SEVENTY_API int seventy_hc_up_q8_rows(void *x, const void *s, const void *up, int64_t row_bytes, const void *n,
-                                      int rows, int rank, int hc, int hidden, int nt, cudaStream_t stream) {
+                                      int rows, int rank, int hc, int hidden, int kind, int warps, int nt,
+                                      cudaStream_t stream) {
   using namespace seventy;
   if (x == nullptr || s == nullptr || up == nullptr || n == nullptr || rows < 1 || rank % 64 || rank < 64 || hc < 1 ||
       hc > kUpStreams || hidden % 32 || hidden < 32 || row_bytes < rank + rank / 16 || row_bytes % 16 ||
-      !aligned(up, 16) || !aligned(s, 16) || nt < 0 || nt > 8)
+      !aligned(up, 16) || !aligned(s, 16) || kind < 0 || kind > 2 || warps < 0 || warps > 4 || nt < 0 || nt > 8)
     return SEVENTY_ERR_INVALID_ARGUMENT;
+  if (kind != 1 && hc == 4) {
+    const int cg = warps == 4 && hidden % 64 == 0 ? 2 : 1;
+    auto launch = [&](auto t, auto g) {
+      constexpr int NT = decltype(t)::value, CG = decltype(g)::value;
+      hc_up_q8_rows2_kernel<NT, CG><<<dim3(hidden / (32 * CG), (rows + 8 * NT - 1) / (8 * NT)), CG * 64, 0,
+                                      stream>>>(static_cast<half *>(x), static_cast<const half *>(s), rows,
+                                                static_cast<const uint8_t *>(up), row_bytes, rank,
+                                                static_cast<const half *>(n), hidden);
+    };
+    if (nt == 2)
+      cg == 2 ? launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{})
+              : launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+    else
+      cg == 2 ? launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{})
+              : launch(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+    return launch_status();
+  }
   const int t = hc_rows_nt(rows, nt);
   hc_rows(t, [&](auto v) {
     constexpr int NT = decltype(v)::value;
