@@ -222,11 +222,10 @@ class Linear:
         return True
 
     def _gguf_call(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
-        """x W^T for up to _gguf_rows() rows: each part on the exact kernel (one launch; with GGUF_INT8, the int8 config
-        of kernels.gguf_int8_dense_config), on the int8 kernel (GGUF_COLS rows per launch; rows the exact kernel does not
-        take), or an FP16 part on cuBLAS. With
-        several parts and up to PARALLEL_ROWS rows on the GPU, the parts after the first run on side streams beside it
-        (they write their own columns)."""
+        """x W^T for up to _gguf_rows() rows: each part on the exact kernel (one launch; with GGUF_INT8, the int8
+        config of kernels.gguf_int8_dense_config), on the int8 kernel (GGUF_COLS rows per launch; rows the exact kernel
+        does not take), or an FP16 part on cuBLAS. With several parts and up to PARALLEL_ROWS rows on the GPU, the parts
+        after the first run on side streams beside it (they write their own columns)."""
         x = x.contiguous()
         y = out if out is not None else torch.empty(x.shape[0], self.out_features, dtype=x.dtype, device=x.device)
         fork = PARALLEL_PARTS and x.is_cuda and len(self.gguf) > 1 and x.shape[0] <= PARALLEL_ROWS

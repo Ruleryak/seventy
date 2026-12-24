@@ -2566,8 +2566,10 @@ rows; more than 8 rows stay exact)."""
 GGUF_INT8_DENSE_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
 }
 """The int8 configs of gguf_gemv for dense GGUF products (layers.Linear, the plan of one slot: gguf_row_plan) per
-layout, rows n and values per row k, one per entry of GGUF_DENSE_ROWS, where they measured at least 2 % faster than
-the exact kernel; else 0."""
+layout, rows n and values per row k, one per entry of GGUF_DENSE_ROWS, where they decode faster than the exact kernel
+in the engine; else 0. Empty: on the per-GPU dense products of Mistral 5 Nano UD-IQ2_XXS on 3 GPUs the int8 configs
+were 7 to 52 % faster in a kernel benchmark (each product alone), but the engine with them decoded 5.6 % slower at 1
+stream and the same within the spread between starts at 4 and 8 streams (two starts of each setting)."""
 _ROW_PLANS: dict = {}
 
 
