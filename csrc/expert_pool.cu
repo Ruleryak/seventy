@@ -7,6 +7,7 @@
 #include <type_traits>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -1750,10 +1751,46 @@ SEVENTY_API int seventy_expert_pool_relu2(void *h, const float *s, int ld, int w
   return launch_status();
 }
 
+namespace seventy {
+namespace {
+
+/* cuMemcpyBatchAsync of the CUDA driver (CUDA 12.8 and later; the signature of its cuda.h). */
+using BatchCopy = int (*)(unsigned long long *, unsigned long long *, size_t *, size_t, void *, size_t *, size_t,
+                          size_t *, cudaStream_t);
+
+/* CUmemcpyAttributes of cuda.h 12.8: source access order (1: in stream order), source and destination location hints
+ * (type, id; the driver ignores them for page-locked and device memory) and flags. */
+struct BatchAttributes {
+  int src_order, src_type, src_id, dst_type, dst_id;
+  unsigned flags;
+};
+
+/* The driver's cuMemcpyBatchAsync through the CUDA runtime (found where the runtime and the driver are of CUDA 12.8 or
+ * later), else null; SEVENTY_BATCH_COPY=0: null. */
+BatchCopy batch_copy() {
+  static const BatchCopy fn = [] {
+    if (const char *off = getenv("SEVENTY_BATCH_COPY"); off != nullptr && strcmp(off, "0") == 0) return BatchCopy{};
+    void *found = nullptr;
+    cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+    if (cudaGetDriverEntryPoint("cuMemcpyBatchAsync", &found, cudaEnableDefault, &status) != cudaSuccess ||
+        status != cudaDriverEntryPointSuccess) {
+      cudaGetLastError();
+      return BatchCopy{};
+    }
+    return reinterpret_cast<BatchCopy>(found);
+  }();
+  return fn;
+}
+
+}  // namespace
+}  // namespace seventy
+
 /*
  * Copies of runs of experts into a prefill stage bank on stream: for each run r (src_first[r], dst_first[r] and
  * count[r] experts) and each of the `arrays` arrays a, count[r] * per[a] bytes from src[a] + src_first[r] * per[a]
- * to dst[a] + dst_first[r] * per[a] (one cudaMemcpyAsync each, in run order).
+ * to dst[a] + dst_first[r] * per[a]. One cuMemcpyBatchAsync call of all of them where the driver has it (and the
+ * stream is not the legacy default stream, which it does not take; SEVENTY_BATCH_COPY=0: never), which costs about
+ * one copy of all the bytes; else one cudaMemcpyAsync each, in run order (about 3 us more per copy on a V100).
  */
 SEVENTY_API int seventy_copy_runs(int arrays, void *const *dst, const void *const *src, const int64_t *per, int runs,
                                   const int64_t *src_first, const int64_t *dst_first, const int64_t *count,
@@ -1761,6 +1798,23 @@ SEVENTY_API int seventy_copy_runs(int arrays, void *const *dst, const void *cons
   if (arrays < 0 || runs < 0 || (arrays && (dst == nullptr || src == nullptr || per == nullptr)) ||
       (runs && (src_first == nullptr || dst_first == nullptr || count == nullptr)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
+  const size_t n = static_cast<size_t>(runs) * static_cast<size_t>(arrays);
+  if (const seventy::BatchCopy batch = seventy::batch_copy(); batch != nullptr && n > 1 && stream != nullptr &&
+                                                               stream != cudaStreamLegacy &&
+                                                               stream != cudaStreamPerThread) {
+    std::vector<unsigned long long> to(n), from(n);
+    std::vector<size_t> bytes(n);
+    size_t i = 0;
+    for (int r = 0; r < runs; ++r)
+      for (int a = 0; a < arrays; ++a, ++i) {
+        to[i] = reinterpret_cast<uintptr_t>(static_cast<uint8_t *>(dst[a]) + dst_first[r] * per[a]);
+        from[i] = reinterpret_cast<uintptr_t>(static_cast<const uint8_t *>(src[a]) + src_first[r] * per[a]);
+        bytes[i] = static_cast<size_t>(count[r] * per[a]);
+      }
+    seventy::BatchAttributes attributes{1, 2, 0, 1, 0, 0};
+    size_t first = 0, failed = 0;
+    if (batch(to.data(), from.data(), bytes.data(), n, &attributes, &first, 1, &failed, stream) == 0) return 0;
+  }
   for (int r = 0; r < runs; ++r)
     for (int a = 0; a < arrays; ++a) {
       const cudaError_t err = cudaMemcpyAsync(static_cast<uint8_t *>(dst[a]) + dst_first[r] * per[a],

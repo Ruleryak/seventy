@@ -582,3 +582,39 @@ def test_a_new_plan_of_an_early_bank_copy_gives_each_expert_one_valid_copy():
     held = np.array([-1, -1, 1, -1, -1, 0, -1, -1], dtype=np.int32)
     pos, src, dst = moe.restage_plan(order, old, held)
     assert pos.tolist() == [1, 3, -1, 0, -3, -1, -3, 2] and src.tolist() == [4] and dst.tolist() == [2]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_copy_runs_give_the_store_bytes_on_a_stream_and_on_the_default_stream():
+    """seventy_copy_runs (the prefill stage copy of a pool layer: runs of experts of a page-locked store into a GPU
+    bank, every array): the bank gets the store's bytes of each run at its bank positions, on a stream of its own
+    (one batch copy where the driver has it) and on the legacy default stream (one copy per run and array)."""
+    import ctypes
+
+    from seventy import pinned
+    from seventy.ops._lib import lib
+
+    rng = np.random.default_rng(5)
+    per, store, bank = [4096, 512, 2048, 256], 40, 24
+    src = [pinned.empty((store * p,), torch.uint8) for p in per]
+    for s in src:
+        s.copy_(torch.from_numpy(rng.integers(0, 256, s.numel(), dtype=np.uint8)))
+    take = np.sort(rng.choice(store, bank, replace=False))
+    starts = np.concatenate(([0], np.flatnonzero(np.diff(take) != 1) + 1))
+    count = np.diff(np.concatenate((starts, [take.size]))).astype(np.int64)
+    first, at = take[starts].astype(np.int64), starts.astype(np.int64)
+    assert first.size > 4
+    for stream in (torch.cuda.Stream(), None):
+        dst = [torch.zeros(bank * p, dtype=torch.uint8, device="cuda") for p in per]
+        handle = stream.cuda_stream if stream is not None else 0
+        err = lib().seventy_copy_runs(
+            4, ctypes.cast((ctypes.c_void_p * 4)(*[d.data_ptr() for d in dst]), ctypes.c_void_p),
+            ctypes.cast((ctypes.c_void_p * 4)(*[s.data_ptr() for s in src]), ctypes.c_void_p),
+            ctypes.cast((ctypes.c_int64 * 4)(*per), ctypes.c_void_p), first.size, first.ctypes.data, at.ctypes.data,
+            count.ctypes.data, handle)
+        assert err == 0
+        torch.cuda.synchronize()
+        for a, p in enumerate(per):
+            want = src[a].view(store, p)[torch.from_numpy(take)]
+            assert torch.equal(dst[a].view(bank, p).cpu(), want), (stream is None, a)

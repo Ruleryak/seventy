@@ -679,7 +679,6 @@ class PrefillStage:
         self.ready: list[torch.cuda.Event | None] = [None, None]
         self.free: list[torch.cuda.Event | None] = [None, None]
         self.stream = torch.cuda.Stream(dev)
-        self.streams = (self.stream, torch.cuda.Stream(dev))
         self.pooled: dict[int, list] = {}
         for i, m in enumerate(layers):
             m.stage, m.stage_index = self, i
@@ -778,9 +777,9 @@ class PrefillStage:
         self.ready[b] = ev
 
     def _runs(self, b: int, arrays: list, src_pos: np.ndarray, dst_pos: np.ndarray) -> None:
-        """Copies of the store positions src_pos (ascending) to the bank positions dst_pos of bank b, every array:
-        one cudaMemcpyAsync per run of neighbours in both and array, the runs alternating between two copy streams
-        (two copy engines), after the work queued so far on the copy stream (stream)."""
+        """Copies of the store positions src_pos (ascending) to the bank positions dst_pos of bank b, every array, on
+        the copy stream (stream): one copy per run of neighbours in both and array, in one batch call
+        (seventy_copy_runs)."""
         from ..ops._lib import lib
         from ..ops.kernels import check
 
@@ -793,16 +792,10 @@ class PrefillStage:
         dst = (ctypes.c_void_p * 4)(*[self.banks[b][a].data_ptr() for a, *_ in arrays])
         src = (ctypes.c_void_p * 4)(*[store.data_ptr() for *_, store in arrays])
         per = (ctypes.c_int64 * 4)(*[size for _, _, size, _, _ in arrays])
-        side = self.streams[1]
-        side.wait_stream(self.stream)
-        for half, stream in ((0, self.stream), (1, side)):
-            pick = slice(half, None, 2)
-            first, at, count = (np.ascontiguousarray(v[pick]) for v in (src_first, dst_first, counts.astype(np.int64)))
-            check("copy_runs", lib().seventy_copy_runs(
-                4, ctypes.cast(dst, ctypes.c_void_p), ctypes.cast(src, ctypes.c_void_p),
-                ctypes.cast(per, ctypes.c_void_p), first.size, first.ctypes.data, at.ctypes.data, count.ctypes.data,
-                stream.cuda_stream))
-        self.stream.wait_stream(side)
+        count = np.ascontiguousarray(counts.astype(np.int64))
+        check("copy_runs", lib().seventy_copy_runs(
+            4, ctypes.cast(dst, ctypes.c_void_p), ctypes.cast(src, ctypes.c_void_p), ctypes.cast(per, ctypes.c_void_p),
+            src_first.size, src_first.ctypes.data, dst_first.ctypes.data, count.ctypes.data, self.stream.cuda_stream))
 
     def acquire(self, m: "MoE", ids: torch.Tensor | None = None) -> int:
         """The bank with m's offloaded experts, once the current stream waits for their copy. A layer of the expert
