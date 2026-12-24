@@ -57,9 +57,10 @@ TAKEN_CHAT = {
     "response_format", "reasoning_effort", "chat_template_kwargs", "include_reasoning", "return_prompt_text",
     "thinking_budget", "thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens",
     "reasoning_budget_message", "reasoning_format", "add_generation_prompt", "continue_final_message", "documents",
-    "echo", "json_schema", "grammar", "structured_outputs",
+    "echo", "json_schema", "grammar", "structured_outputs", "grammar_lazy", "grammar_triggers", "preserved_tokens",
 }
-TAKEN_COMPLETIONS = {"prompt", "echo"}
+TAKEN_COMPLETIONS = {"prompt", "echo", "response_format", "json_schema", "grammar", "structured_outputs",
+                     "grammar_lazy", "grammar_triggers", "preserved_tokens"}
 
 REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
     # vLLM, both endpoints
@@ -91,12 +92,6 @@ REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
     "id_slot": (_one_of(-1), "seventy has no slots that a request can select"),
     "lora": (_off, "seventy has no LoRA adapters"),
     "backend_sampling": (_off, "seventy selects the sampling device itself"),
-    "grammar_lazy": (_off, "llama.cpp's lazy grammars are not supported (grammar, json_schema, response_format and "
-                    "tool_choice are)"),
-    "grammar_triggers": (_off, "llama.cpp's lazy grammars are not supported (grammar, json_schema, response_format and "
-                    "tool_choice are)"),
-    "preserved_tokens": (_off, "llama.cpp's lazy grammars are not supported (grammar, json_schema, response_format and "
-                    "tool_choice are)"),
     "response_fields": (_off, "the responses of seventy have the OpenAI form"),
     "return_progress": (_off, "the responses of seventy have the OpenAI form (no prompt progress)"),
     "timings_per_token": (_off, "the responses of seventy have the OpenAI form (timings are in /metrics)"),
@@ -119,10 +114,6 @@ REFUSED: dict[str, tuple[Callable[[object], bool], str]] = {
 REFUSED_CHAT: dict[str, tuple[Callable[[object], bool], str]] = {}
 THINKING_CHAT_ONLY = "a thinking budget applies to chat requests (the chat prompt tells where the thinking starts)"
 REFUSED_COMPLETIONS = {
-    "response_format": (_off, "constrained decoding applies to chat requests"),
-    "json_schema": (_off, "constrained decoding applies to chat requests"),
-    "grammar": (_off, "constrained decoding applies to chat requests"),
-    "structured_outputs": (_off, "constrained decoding applies to chat requests"),
     "thinking_budget": (_off, THINKING_CHAT_ONLY),
     "thinking_token_budget": (_one_of(-1), THINKING_CHAT_ONLY),
     "reasoning_budget_tokens": (_one_of(-1), THINKING_CHAT_ONLY),
@@ -154,12 +145,8 @@ def tier_reply(body: dict) -> dict:
     return {} if value is None else {"service_tier": value}
 
 
-NOT_YET = "seventy does not apply this field yet"
-
 STREAM_TAKEN = {"include_usage", "continuous_usage_stats"}
-"""The stream_options fields that the server applies (continuous_usage_stats in chat replies only)."""
-STREAM_REFUSED = {COMPLETIONS: {"continuous_usage_stats": NOT_YET}}
-"""The stream_options fields of vLLM that the server refuses when they are on, by endpoint: name -> reason."""
+"""The stream_options fields that the server applies (chat and completion replies)."""
 
 
 ALIASES = {"n_cmpl": "n", "n_predict": "max_tokens", "repeat_penalty": "repetition_penalty"}
@@ -169,47 +156,74 @@ N_MAX = 128
 """Most choices (n) of one request."""
 
 
-STRUCTURED_KINDS = ("json", "json_object", "regex", "choice", "grammar")
+STRUCTURED_KINDS = ("json", "json_object", "regex", "choice", "grammar", "structural_tag")
 """The kinds of vLLM's structured_outputs that constrained decoding takes (one per request)."""
+FORMAT_FIELDS = ("response_format", "json_schema", "grammar", "structured_outputs")
+"""The request fields that give a reply format."""
 STRUCTURED_OPTIONS = ("disable_fallback", "disable_any_whitespace", "disable_additional_properties",
                       "whitespace_pattern")
 """Options of vLLM's structured_outputs that change nothing here (llguidance has no fallback backend; the JSON
 grammar allows the whitespace that the JSON schema allows)."""
 
 
-def _formats(body: dict) -> dict:
-    """A chat request with its reply format in the fields that constrained decoding reads: llama.cpp's json_schema
-    and vLLM's structured_outputs json and json_object as response_format (so that a chat template that names the
-    schema shows it), vLLM's regex and choice as a Lark grammar and its grammar as text in grammar, llama.cpp's
-    grammar (GBNF or Lark text) as it is (seventy.api.reply_rules.ReplyRules). ValueError for more than one format,
-    a structured_outputs with no kind, another kind (structural_tag) or more than one, and values of the wrong
-    type."""
+def _structural_tag(spec) -> dict:
+    """vLLM's structural_tag (an object or its JSON text) as a response_format, in one of its two forms:
+    {"type": "structural_tag", "structures": [{"begin", "schema", "end"}, ...], "triggers": [...]} (the form of vLLM's
+    llguidance backend; vLLM takes it first when both are given) or {"type": "structural_tag", "format": {...}}
+    (XGrammar's form, seventy.api.structural_tags). ValueError for another form and for a format that is not valid."""
     import json
 
-    def given(name: str) -> bool:
-        value = body.get(name)
-        if name == "response_format":
-            return isinstance(value, dict) and value.get("type", "text") != "text" or not (
-                value is None or isinstance(value, dict))
-        return not _off(value)
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except ValueError as e:
+            raise ValueError(f"structural_tag must be an object or its JSON text ({e})") from None
+    if not isinstance(spec, dict):
+        raise ValueError("structural_tag must be an object or its JSON text")
+    if "format" in spec and "structures" not in spec:
+        from .structural_tags import to_lark
 
-    formats = [n for n in ("response_format", "json_schema", "grammar", "structured_outputs") if given(n)]
-    if len(formats) > 1:
-        raise ValueError(f"the request gives the reply format in {' and '.join(formats)}: give one of them")
-    out = {k: v for k, v in body.items() if k not in ("json_schema", "grammar", "structured_outputs")}
-    if not formats or formats[0] == "response_format":
-        return out
-    value = body[formats[0]]
-    if formats[0] == "json_schema":
-        if not isinstance(value, dict):
-            raise ValueError("json_schema must be a JSON schema (an object)")
-        out["response_format"] = {"type": "json_schema", "json_schema": {"name": "json_schema", "schema": value}}
-        return out
-    if formats[0] == "grammar":
-        if not isinstance(value, str):
-            raise ValueError("grammar must be a grammar text (GBNF or Lark)")
-        out["grammar"] = value
-        return out
+        if spec.get("type", "structural_tag") != "structural_tag":
+            raise ValueError("structural_tag with format needs type structural_tag")
+        to_lark(spec["format"])
+        return {"type": "structural_tag", "format": spec["format"]}
+    structures, triggers = spec.get("structures"), spec.get("triggers")
+    if (not isinstance(structures, list) or not structures or not isinstance(triggers, list)
+            or not all(isinstance(t, str) and t for t in triggers)):
+        raise ValueError("structural_tag needs structures (a non-empty list) and triggers (a list of strings)")
+    for s in structures:
+        if not (isinstance(s, dict) and isinstance(s.get("begin"), str) and isinstance(s.get("end"), str)
+                and isinstance(s.get("schema"), (dict, bool, str))):
+            raise ValueError("each structure of structural_tag needs begin and end (strings) and schema")
+        if not any(s["begin"].startswith(t) for t in triggers):
+            raise ValueError(f"structural_tag: the begin {s['begin']!r} starts with none of the triggers")
+    return {"type": "structural_tag", "structures": structures, "triggers": triggers}
+
+
+def _response_format(value):
+    """(kind, format) of a response_format: ("json", schema) for json_schema and for llama.cpp's json_object with a
+    schema, ("json_object", None), ("structural_tag", the format); None for text or no format. Other values pass
+    unchanged (ReplyRules refuses them)."""
+    if value is None or (isinstance(value, dict) and value.get("type", "text") == "text"):
+        return None
+    if isinstance(value, dict):
+        kind = value.get("type")
+        if kind == "json_object" and isinstance(value.get("schema"), dict):
+            return "json", value["schema"]
+        if kind == "json_object":
+            return "json_object", None
+        if kind == "json_schema":
+            spec = value.get("json_schema")
+            return "json", spec.get("schema") if isinstance(spec, dict) else None
+        if kind == "structural_tag":
+            return "structural_tag", _structural_tag({k: v for k, v in value.items() if k != "type"})
+    return "response_format", value
+
+
+def _structured(value):
+    """(kind, format) of vLLM's structured_outputs (exactly one kind; ValueError otherwise)."""
+    import json
+
     if not isinstance(value, dict):
         raise ValueError("structured_outputs must be an object")
     other = [k for k in value if k not in STRUCTURED_KINDS + STRUCTURED_OPTIONS and not _off(value[k])]
@@ -223,28 +237,91 @@ def _formats(body: dict) -> dict:
         schema = json.loads(spec) if isinstance(spec, str) else spec
         if not isinstance(schema, dict):
             raise ValueError("structured_outputs json must be a JSON schema (an object, or its JSON text)")
-        out["response_format"] = {"type": "json_schema", "json_schema": {"name": "json", "schema": schema}}
-    elif kind == "json_object":
-        out["response_format"] = {"type": "json_object"}
-    elif kind == "regex":
+        return "json", schema
+    if kind == "json_object":
+        return "json_object", None
+    if kind == "structural_tag":
+        return "structural_tag", _structural_tag(spec)
+    if kind == "regex":
         if not isinstance(spec, str):
             raise ValueError("structured_outputs regex must be a string")
-        out["grammar"] = "start: /" + spec.replace("/", "\\/") + "/"
-    elif kind == "choice":
+        return "grammar", "start: /" + spec.replace("/", "\\/") + "/"
+    if kind == "choice":
         if not isinstance(spec, list) or not spec or not all(isinstance(c, str) for c in spec):
             raise ValueError("structured_outputs choice must be a list of strings")
-        out["grammar"] = "start: " + " | ".join(json.dumps(c, ensure_ascii=False) for c in spec)
+        return "grammar", "start: " + " | ".join(json.dumps(c, ensure_ascii=False) for c in spec)
+    if not isinstance(spec, str):
+        raise ValueError("structured_outputs grammar must be a grammar text")
+    return "grammar", spec
+
+
+def _formats(body: dict) -> dict:
+    """A request with its reply format in the fields that constrained decoding reads: llama.cpp's json_schema and
+    vLLM's structured_outputs json and json_object as response_format (so that a chat template that names the schema
+    shows it), vLLM's structural_tag as a response_format of that type, vLLM's regex and choice as a Lark grammar and
+    its grammar as text in grammar, llama.cpp's grammar (GBNF or Lark text) as it is (seventy.api.reply_rules.
+    ReplyRules). More than one format field, as llama.cpp and vLLM: response_format replaces the format of its kind
+    in structured_outputs (vLLM) and the JSON schema of json_schema (llama.cpp; a json_object without a schema keeps
+    the schema of json_schema). Fields that then give different formats are refused (ValueError), as both servers
+    refuse them; fields with the same format give it once. ValueError also for a structured_outputs with no kind,
+    an unknown kind or more than one, and for values of the wrong type."""
+    def given(name: str) -> bool:
+        value = body.get(name)
+        if name == "response_format":
+            return _response_format(value) is not None
+        return not _off(value)
+
+    found = {}
+    for name in FORMAT_FIELDS:
+        if not given(name):
+            continue
+        value = body[name]
+        if name == "response_format":
+            found[name] = _response_format(value)
+        elif name == "json_schema":
+            if not isinstance(value, dict):
+                raise ValueError("json_schema must be a JSON schema (an object)")
+            found[name] = ("json", value)
+        elif name == "grammar":
+            if not isinstance(value, str):
+                raise ValueError("grammar must be a grammar text (GBNF or Lark)")
+            found[name] = ("grammar", value)
+        else:
+            found[name] = _structured(value)
+    rf = found.get("response_format")
+    if rf is not None:
+        if "structured_outputs" in found and found["structured_outputs"][0] == rf[0]:
+            del found["structured_outputs"]
+        if "json_schema" in found and rf[0] == "json":
+            del found["json_schema"]
+        elif "json_schema" in found and rf[0] == "json_object":
+            del found["response_format"]
+    kinds = list(found.values())
+    if any(k != kinds[0] for k in kinds[1:]):
+        raise ValueError(f"the request gives the reply format in {' and '.join(found)}: give one of them")
+    out = {k: v for k, v in body.items() if k not in ("json_schema", "grammar", "structured_outputs")}
+    if not found:
+        return out
+    name, (kind, spec) = next(iter(found.items()))
+    if name == "response_format" and kind in ("response_format", "json_object") or (
+            name == "response_format" and kind == "json" and body[name].get("type") == "json_schema"):
+        return out
+    if kind == "json":
+        label = "json" if name == "structured_outputs" else "json_schema"
+        out["response_format"] = {"type": "json_schema", "json_schema": {"name": label, "schema": spec}}
+    elif kind == "json_object":
+        out["response_format"] = {"type": "json_object"}
+    elif kind == "structural_tag":
+        out["response_format"] = spec
     else:
-        if not isinstance(spec, str):
-            raise ValueError("structured_outputs grammar must be a grammar text")
+        out.pop("response_format", None)
         out["grammar"] = spec
     return out
 
 
 def normalize(body: dict, endpoint: str) -> dict:
-    """The request with llama.cpp's names (ALIASES, n_probs) replaced by the names that the server reads, and in a
-    chat request the reply format of json_schema, grammar and structured_outputs in response_format or grammar
-    (_formats). An alias
+    """The request with llama.cpp's names (ALIASES, n_probs) replaced by the names that the server reads, and the reply
+    format of json_schema, grammar and structured_outputs in response_format or grammar (_formats). An alias
     and its name with different values, n_predict 0 (llama.cpp: read the prompt only), an n out of range and a chat
     top_logprobs without logprobs true are refused (ValueError). n_predict -1 (llama.cpp: no limit) is the same as no
     max_tokens."""
@@ -273,8 +350,7 @@ def normalize(body: dict, endpoint: str) -> dict:
             if out.get("logprobs") not in (None, probs):
                 raise ValueError("n_probs and logprobs have different values: give one of them")
             out["logprobs"] = probs
-    if endpoint == CHAT:
-        out = _formats(out)
+    out = _formats(out)
     n = out.get("n")
     if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= N_MAX):
         raise ValueError(f"n must be 1 to {N_MAX}")
@@ -351,13 +427,7 @@ def check(body: dict, endpoint: str) -> list[str]:
             unknown.append(name)
     options = body.get("stream_options")
     if isinstance(options, dict):
-        stream_refused = STREAM_REFUSED.get(endpoint, {})
-        for name, value in options.items():
-            if name in stream_refused:
-                if not _off(value):
-                    raise ValueError(f"stream_options.{name}: {stream_refused[name]}")
-            elif name not in STREAM_TAKEN:
-                unknown.append(f"stream_options.{name}")
+        unknown.extend(f"stream_options.{name}" for name in options if name not in STREAM_TAKEN)
     return unknown
 
 

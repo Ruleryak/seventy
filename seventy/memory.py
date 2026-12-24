@@ -986,7 +986,8 @@ def host_logits_bytes(cfg: ModelConfig, max_num_seqs: int = 8, drafts: int = 0) 
 
 
 ROW_INVARIANT_ROWS = 64
-"""Most rows of a decode or verify step that the row-invariant mode covers (kernels.ROW_INVARIANT_ROWS)."""
+"""Most rows of one forward pass of a decode or verify step in the row-invariant mode (kernels.ROW_INVARIANT_ROWS):
+a step of more rows runs as parts of at most this many rows (engine.step_parts)."""
 
 HD_DECODE_ROWS = 512
 """Most query rows of a step that the decode path of seventy.ops.attention_hd covers (its DECODE_ROWS; here without
@@ -994,13 +995,10 @@ the kernel module, so that the control panel reads it without PyTorch)."""
 
 
 def row_invariant_scope(max_num_seqs: int, tokens: int | None, block: int | None) -> str | None:
-    """Why the row-invariant mode cannot cover an engine with these settings, or None: a plain step holds one row
-    per sequence (at most ROW_INVARIANT_ROWS); a verify step holds up to the drafter's block of rows per sequence,
-    which the family's row-invariant attention covers up to `tokens` (Family.row_invariant_tokens; None: no
-    limit)."""
-    if max_num_seqs > ROW_INVARIANT_ROWS:
-        return (f"it covers steps of at most {ROW_INVARIANT_ROWS} rows, and --max-num-seqs {max_num_seqs} makes "
-                "plain steps of more rows")
+    """Why the row-invariant mode cannot cover an engine with these settings, or None: a verify step holds up to the
+    drafter's block of rows per sequence, which the family's row-invariant attention covers up to `tokens`
+    (Family.row_invariant_tokens; None: no limit). Any number of sequences is covered: a decode step of more than
+    ROW_INVARIANT_ROWS rows runs in parts (engine.step_parts). max_num_seqs stays for the callers."""
     if block is not None and tokens is not None and block > tokens:
         return (f"the drafter verifies up to {block} tokens of a sequence in one step, and the model's "
                 f"row-invariant attention covers {tokens}")

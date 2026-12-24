@@ -89,6 +89,25 @@ class RequestOutput:
     output_tokens: int = 0
 
 
+def step_parts(work: list, rows: int = 0) -> list[list]:
+    """The parts of a decode step's work that run one after the other: in the row-invariant mode
+    (kernels.ROW_INVARIANT), runs of consecutive sequences of at most `rows` rows each (default ROW_INVARIANT_ROWS;
+    a sequence's rows are its new tokens, Work.count), else the whole work. The kernels of the mode give a row the
+    same bits in a step of 1 to ROW_INVARIANT_ROWS rows, and the sequences of a decode step do not depend on each
+    other, so each sequence gets the bits that it gets in a step of its own at any number of sequences."""
+    rows = rows or ROW_INVARIANT_ROWS
+    if not kernels.ROW_INVARIANT or sum(w.count for w in work) <= rows:
+        return [work] if work else []
+    parts, part, used = [], [], 0
+    for w in work:
+        if part and used + w.count > rows:
+            parts.append(part)
+            part, used = [], 0
+        part.append(w)
+        used += w.count
+    return parts + [part]
+
+
 def start_streams(max_num_seqs: int | None) -> int:
     """The streams that the start plans for before it sizes the KV cache (the profile run, its CUDA graphs, the
     host buffers of offloaded experts, the row-invariant scope): a given --max-num-seqs, else memory.AUTO_STREAMS,
@@ -843,7 +862,7 @@ class Engine:
             grammars = self._grammars = constrain.Grammars(path, tokenizer, self.model_config.text.vocab_size,
                                                            self.eos)
         return constrain.Constrained(constraint, grammars.compile(constraint.grammar), grammars.eos,
-                                     grammars.token_bytes)
+                                     grammars.token_bytes, grammars.token_text, grammars.tokenize)
 
     def _masks(self, logits: torch.Tensor, rows: list[int], requests: list[Request],
                drafts: list[list[int]] | None = None) -> None:
@@ -978,16 +997,16 @@ class Engine:
         outputs: dict[str, RequestOutput] = {}
         if plan.copies:
             self.runner.copy(plan.copies)
-        if plan.replay:
-            self.runner.run_decode(plan.replay)
-            for w in plan.replay:
+        for part in step_parts(plan.replay):
+            self.runner.run_decode(part)
+            for w in part:
                 w.request.computed = w.start + w.count
-        if plan.decode:
+        for part in step_parts(plan.decode):
             if self.drafter is not None:
-                self._spec_decode(plan.decode, outputs)
+                self._spec_decode(part, outputs)
             else:
-                logits = self.runner.run_decode(plan.decode)
-                self._sample(plan.decode, logits, outputs, self.runner.penalized)
+                logits = self.runner.run_decode(part)
+                self._sample(part, logits, outputs, self.runner.penalized)
         if plan.prefill:
             self.stats["prompt_tokens"] += sum(w.count for w in plan.prefill)
             self._encode_images(plan.prefill)

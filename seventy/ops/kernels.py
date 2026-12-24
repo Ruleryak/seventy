@@ -332,11 +332,15 @@ VERIFY_MIN_SPLIT_KEYS = 128
 def decode_attention(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
                      block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor,
                      max_query_len: int, max_blocks: int, scale: float, k_scale: torch.Tensor | None = None,
-                     v_scale: torch.Tensor | None = None, min_split_keys: int | None = None) -> torch.Tensor:
-    """Gated attention output [T, hq * 256] for steps with few new tokens per sequence."""
+                     v_scale: torch.Tensor | None = None, min_split_keys: int | None = None, *,
+                     splits: int | None = None) -> torch.Tensor:
+    """Gated attention output [T, hq * 256] for steps with few new tokens per sequence. splits: this split count
+    instead of the one from the step's sequences (max_blocks then does not change it)."""
     t, hq, _ = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
-    if max_query_len > 1:
+    if splits is not None:
+        max_blocks = 0
+    elif max_query_len > 1:
         splits = max(1, min(256, round(_sm_count(q.device) / max(1, context_lens.numel() * hkv))))
     else:
         splits = decode_attention_splits(context_lens.numel(), hkv, q.device)
@@ -1139,9 +1143,10 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
 
 
 ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
-"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step (at most 64 rows) gets the same
-bits in a step of any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes)
-give the same tokens. dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one k
+"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step gets the same bits in a step of
+any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes) give the same
+tokens. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine runs a decode step of more rows
+in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one k
 split for every batch (seventy_nvfp4_gemm_rows), the FP8 block GEMM the configuration of 8 rows
 (latent_moe.fp8_block_config), the GDP decode kernel a fixed split count (gdp.ROW_INVARIANT_SPLITS); the attention of
 Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
@@ -1967,10 +1972,12 @@ def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp3
 def moe_mma_situ(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor, rows: int, gate_cap: float,
                  up_cap: float, compact: int = 0, ptrs=None, wk_steps: int = 8) -> torch.Tensor:
     """moe_mma of experts whose gate and up rows alternate, with the SiTU-GLU activation in the epilogue
-    (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows)."""
+    (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows). wk_steps: at most the k
+    steps of 64 values that the rows hold (the kernel refuses more)."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     g = stack.gemm
+    wk_steps = max(1, min(wk_steps, g.k // 64))
     e = stack.gemm_experts
     n_padded = g.alpha.numel() // e
     order, slot_expert, slot_start, slot_count, num, max_slots = plan

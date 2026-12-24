@@ -1,7 +1,10 @@
 """A failed read of the n-gram table rows from its files (--ngram-table mapped or stream) stops the engine with the
-reason before the step's tokens are returned, and the next stage call refuses to continue; the GPU test reads a
-truncated file and a row outside the table through the kernel library."""
+reason before the step's tokens are returned, and the next stage call refuses to continue; the GPU tests read a
+truncated file (stream and mapped) and a row outside the table through the kernel library."""
 import os
+import signal
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -63,7 +66,7 @@ def test_engine_step_runs_the_read_check_before_it_returns_tokens():
 
     from seventy.engine.engine import Engine
 
-    src = inspect.getsource(Engine.step)
+    src = inspect.getsource(Engine._step)
     assert "self._check_reads()" in src
     assert src.index("self._check_reads()") < src.index("result = []")
 
@@ -111,3 +114,53 @@ def test_stager_reports_a_truncated_file_and_a_row_outside_the_table(tmp_path, c
     with pytest.raises(RuntimeError, match=want):
         PLE._stage(PLE.__new__(PLE), ids.cuda(), g)
     assert stager.error() is None
+
+
+_MAPPED_CHILD = """
+import os, sys
+import numpy as np
+import torch
+from seventy.model.qwen4_exp import _file_span
+from seventy.ops import kernels
+
+path = sys.argv[1]
+rows, width = 1000, 34
+table = np.memmap(path, dtype=np.uint8, mode="r", shape=(rows, width))
+ids = [[5, 6], [900, 7], [8, 9]]
+want = np.array(table[[r for pair in ids for r in pair]])
+stager = kernels.PleStager("mapped", [(0, rows, table.ctypes.data, *_file_span(table))], width)
+os.truncate(path, 500 * width)
+gpu_ids = torch.tensor(ids, dtype=torch.int64).cuda()
+ids_host = torch.empty(3, 2, dtype=torch.int64, pin_memory=True)
+staging = torch.full((6, width), 255, dtype=torch.uint8, pin_memory=True)
+stager.stage(gpu_ids, ids_host, 0, 2, staging, True)
+torch.cuda.synchronize()
+got = staging.numpy()
+print("reason:", stager.error(), flush=True)
+print("zeros:", int(not got[2].any()), "rows:", int((got[[0, 1, 3, 4, 5]] == want[[0, 1, 3, 4, 5]]).all()), flush=True)
+print("total:", int(table[900].sum()), flush=True)
+"""
+
+
+@pytest.mark.gpu
+def test_mapped_stager_reports_a_file_shorter_than_its_mapping(tmp_path):
+    """--ngram-table mapped: the kernel reports the read of a row past the end of a file that is now shorter than its
+    mapping with SIGBUS, which ended the process without a reason. Now the row is a failure with its reason, the row
+    holds zeros, the other rows of the step are staged, and a SIGBUS outside a stage job still ends the process (the
+    previous handler: the default). In a child process, which that last SIGBUS ends."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    from seventy.ops import kernels
+
+    try:
+        kernels.lib()
+    except OSError:
+        pytest.skip("needs the kernel library")
+    rows, width = 1000, 34
+    f = tmp_path / "table.bin"
+    f.write_bytes(np.random.default_rng(2).integers(0, 255, (rows, width), dtype=np.uint8).tobytes())
+    run = subprocess.run([sys.executable, "-c", _MAPPED_CHILD, str(f)], capture_output=True, text=True, timeout=120)
+    assert f"reason: row 900 of the n-gram table in {f}: the file ends before the row" in run.stdout, (
+        run.returncode, run.stdout, run.stderr[-2000:])
+    assert "zeros: 1 rows: 1" in run.stdout, run.stdout
+    assert "total:" not in run.stdout and run.returncode == -signal.SIGBUS, (run.returncode, run.stdout)

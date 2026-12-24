@@ -75,10 +75,6 @@ class LlamaFamily(MiniCPM5Family):
     model_types = MODEL_TYPES
     gguf_architectures = {"llama": "LlamaForCausalLM"}
 
-    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """Not covered: no Llama model ran in the row-invariant mode."""
-        return "Llama models have no row-invariant kernels"
-
     def parse(self, raw, path, generation, yarn_factor):
         """parse_llama."""
         return parse_llama(raw, path, generation, yarn_factor)

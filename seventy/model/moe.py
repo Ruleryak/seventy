@@ -2602,8 +2602,6 @@ class Inkling2MoE:
         order = torch.argsort(flat, stable=True)
         flat, token, weight = flat[order], token[order], weight[order]
         counts = torch.bincount(flat, minlength=self.e1 - self.e0).tolist()
-        if self.cache is not None and x.is_cuda:
-            self.cache.count_prefill(ids.reshape(-1), self.e0)
         bank = self.stage.acquire(self) if self.stage is not None and x.is_cuda else None
         arrays = self.stage.banks[bank] if bank is not None else None
         start = 0

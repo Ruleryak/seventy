@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import seventy
-from seventy import memory
+from seventy import families, memory
 from seventy.__main__ import build_parser
 from seventy.config import parse_config
 from seventy.panel import planner
@@ -123,11 +123,12 @@ def qwen_config():
     return parse_config({"architectures": ["Qwen3_5ForCausalLM"], "text_config": t})
 
 
-def test_repeatable_problems_follow_the_engine_checks(tmp_path):
-    """The plan refuses Repeatable replies as the engine start does: a Qwen model with the FP16 KV cache (its
-    row-invariant attention takes INT8), more than 64 streams, and a drafter whose verify rows per stream (its drafts
-    and one) pass the 64 // 2 = 32 rows that the attention covers for 2 query heads per KV head: a DFlash2 block of 40
-    rows, not 7 MTP drafts (8 rows)."""
+def test_repeatable_problems_follow_the_engine_checks(tmp_path, monkeypatch):
+    """The plan refuses Repeatable replies as the engine start does: a model whose family has a gap for the KV cache
+    format (Family.row_invariant_gap; a stand-in gap for FP16 here, as the Qwen families cover both caches), and a
+    drafter whose verify rows per stream (its drafts and one) pass the 64 // 2 = 32 rows that the attention covers for
+    2 query heads per KV head: a DFlash2 block of 40 rows, not 7 MTP drafts (8 rows). Any number of streams is covered
+    (decode steps of more than 64 rows run in parts)."""
     cfg = qwen_config()
     wide = tmp_path / "dflash2"
     wide.mkdir()
@@ -135,10 +136,15 @@ def test_repeatable_problems_follow_the_engine_checks(tmp_path):
                                                   "dflash_config": {"block_size": 40}}))
     s = Settings(model="/m", gpus=[0], repeatable=True)
     assert planner.repeatable_problems(s, cfg) == []
+    assert planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, kv_cache_dtype="fp16"),
+                                       cfg) == []
+    fam = type(families.of(cfg))
+    monkeypatch.setattr(fam, "row_invariant_gap",
+                        lambda self, c, kv: "its row-invariant attention takes INT8" if kv == "fp16" else None)
     fp16 = planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, kv_cache_dtype="fp16"), cfg)
     assert len(fp16) == 1 and "FP16 KV cache" in fp16[0] and "INT8" in fp16[0]
-    many = planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, max_num_seqs=80), cfg)
-    assert len(many) == 1 and "Concurrent streams 80" in many[0]
+    monkeypatch.undo()
+    assert planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, max_num_seqs=256), cfg) == []
     assert planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, draft_model="mtp",
                                                 mtp_tokens=7), cfg) == []
     block = planner.repeatable_problems(Settings(model="/m", gpus=[0], repeatable=True, draft_model=str(wide)), cfg)

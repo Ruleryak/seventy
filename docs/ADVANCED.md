@@ -128,15 +128,30 @@ The chat and completion endpoints take the request fields of vLLM's and llama.cp
 
 Format fields: the engine enforces the format while it samples.
 
-- `response_format` (`json_object`, `json_schema`); llama.cpp's `json_schema` and `grammar` (GBNF or Lark); vLLM's
-  `structured_outputs` (`json`, `json_object`, `regex`, `choice`, `grammar`).
+- `response_format` (`json_object`, `json_schema`, `structural_tag`); llama.cpp's `json_schema` and `grammar` (GBNF or
+  Lark); vLLM's `structured_outputs` (`json`, `json_object`, `regex`, `choice`, `grammar`, `structural_tag`). Chat
+  and completion requests. A GBNF literal with the text of a control token (for example `<tool_call>`) also takes
+  that token, as in llama.cpp.
+- `structural_tag`: `structures` (each with `begin`, `schema`, `end`) and `triggers`. The text is free; at a trigger,
+  a structure starts with its `begin`, then a JSON value of its `schema`, then its `end`. Also XGrammar's form with
+  `format` (every format type of XGrammar's structural tags, as vLLM's xgrammar backend). Free text ends at the first
+  string that follows it unless that string ends the output, and takes no control tokens other than those that the
+  format names. HTTP 400: free text before a JSON value, a regular expression, a grammar or a repetition; free
+  tokens before a string; a string `format` in the XML styles.
+- llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`, `preserved_tokens`): the grammar starts at the first
+  trigger. In chat replies the triggers count in the content; a lazy grammar with the tool calls of `auto` gets HTTP
+  400.
+- More than one format field: `response_format` replaces the format of its kind in `structured_outputs` (as vLLM)
+  and the schema of `json_schema` (as llama.cpp). Fields that give different formats get HTTP 400.
 - `tool_choice` (`none`, `auto`, `required`, a named function) and `parallel_tool_calls: false`: the calls match the
   tool's `parameters` schema.
 
 Limits:
 
-- HTTP 400: beam search, `best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, `structural_tag`, lazy
-  grammars, format fields in completion requests, schema keywords that the grammar cannot apply.
+- HTTP 400: beam search, `best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, schema keywords that the
+  grammar cannot apply.
+- JSON strings take no `\/` escape (write `/`). Outside `structural_tag` formats, `\u` escapes are only for
+  control characters (write the character).
 - Qwen and MiniCPM5 XML tool calls enforce only `enum` and `const` on string arguments.
 - A finished reply that does not match its format gets HTTP 500 (a stream: an error event). Replies cut by
   `max_tokens`, `stop` or `repetition_detection` come back as they are.

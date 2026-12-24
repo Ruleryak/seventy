@@ -223,8 +223,11 @@ shape, and rows that other steps computed (the prefix cache).
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).
-  - A step holds at most 64 rows; the engine refuses `--max-num-seqs` above 64 and models that the mode does not
-    cover (`Family.row_invariant_gap`).
+  - A forward pass holds at most 64 rows: a decode step of more rows runs as parts of consecutive sequences of up
+    to 64 rows each (`engine.step_parts`), each part on the graphs or host path of a step of its size. The
+    sequences of a decode step do not depend on each other, so a sequence gets its bits at any number of streams.
+    Drafts are verified only in steps of at most 64 rows (`Scheduler.max_step_rows`). The engine refuses models
+    that the mode does not cover (`Family.row_invariant_gap`).
 
 ## Images and videos
 

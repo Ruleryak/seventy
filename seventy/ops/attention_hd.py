@@ -314,18 +314,21 @@ def attend(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
            k_scale: torch.Tensor | None = None, v_scale: torch.Tensor | None = None,
            gated: bool = True) -> torch.Tensor:
     """The attention of a step (seventy.engine.step.StepInput): decode when its query rows per sequence and KV head
-    fit DECODE_ROWS, else prefill."""
+    fit DECODE_ROWS, else prefill. In the row-invariant mode: decode_canon or decode_tokens (ROW_INVARIANT_ATTENTION)
+    on INT8 caches that decode_canon takes, decode_tokens on the others (FP16 caches)."""
     if (q.shape[1] // k_cache.shape[2]) * step.max_query_len <= DECODE_ROWS:
-        if kernels.ROW_INVARIANT and canon_fits(k_cache, k_scale) and step.query_start and step.num_seqs > 1 and (
+        canon = canon_fits(k_cache, k_scale)
+        tokens = ROW_INVARIANT_ATTENTION == "tokens" or not canon
+        if kernels.ROW_INVARIANT and step.query_start and step.num_seqs > 1 and (
                 step.query_start[-1] != step.max_query_len * (len(step.query_start) - 1)):
-            variant = decode_tokens if ROW_INVARIANT_ATTENTION == "tokens" else decode_canon
+            variant = decode_tokens if tokens else decode_canon
             return kernels.by_token_count(
                 lambda q_, qkv_, tables, starts, lens, n: variant(q_, qkv_, k_cache, v_cache, tables, starts, lens, n,
                                                                  scale, k_scale, v_scale, gated),
                 q, qkv, step.block_tables, step.query_start, step.context_lens_t, q.shape[1] * q.shape[2])
-        if (kernels.ROW_INVARIANT and canon_fits(k_cache, k_scale) and step.query_start
+        if (kernels.ROW_INVARIANT and step.query_start
                 and step.query_start[-1] == step.max_query_len * (len(step.query_start) - 1)):
-            if ROW_INVARIANT_ATTENTION == "tokens":
+            if tokens:
                 return decode_tokens(q, qkv, k_cache, v_cache, step.block_tables, step.query_start_t,
                                      step.context_lens_t, step.max_query_len, scale, k_scale, v_scale, gated,
                                      _step_token_layout(step))

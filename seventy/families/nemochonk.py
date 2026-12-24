@@ -364,7 +364,10 @@ class NemoChonkFamily(Family):
     tok/s, with 0.5 46.8 / 57.7 / 66.6 -> 55.4 / 67.4 / 76.5 (the same tokens and log probabilities); 2 GPUs with 0.25
     63.1 / 90.5 / 108.2 -> 71.4 / 110.6 / 134.2, prefill of 32K / 128K tokens 9.84 / 34.61 -> 8.92 / 29.26 s; 1 GPU
     with 0.8 18.1 / 18.1 / 20.8 -> 20.9 / 19.9 / 22.0, prefill 38.28 / 144.22 -> 37.70 / 135.23 s (the same greedy
-    replies). The slots come out of the experts that stay on the GPU: the same GPU memory."""
+    replies). GGUF builds on 1 GPU, 8 -> 16 slots: unsloth's UD-IQ2_XXS with 0.5 45.3 / 51.9 / 60.3 -> 50.9 / 59.6 /
+    66.1 tok/s, Q4_K_M with 0.8 16.4 / 15.4 / 17.6 -> 19.2 / 16.8 / 18.7; 16 slots also decode faster after 32K and
+    128K prompts and fill a 128K prompt 7 % faster (the same greedy tokens). The slots come out of the experts that stay
+    on the GPU: the same GPU memory."""
     cpu_experts = True
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     cpu_expert_pool = True
@@ -377,11 +380,10 @@ class NemoChonkFamily(Family):
     0.12 GB more on the GPU, measured)."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """Mistral 5 Nano with an INT8 KV cache: the FP8 block GEMM in the configuration of 8 rows, the GDP decode
-        kernel with a fixed split count and the DSA attention in fixed parts give each row the same bits (token
-        identity across step choices and batches proven at 1 and 4 streams on 4 GPUs with the MTP layer)."""
-        if kv_dtype != "int8":
-            return f"the row-invariant runs were proven with the INT8 KV cache, not {kv_dtype}"
+        """None: Mistral 5 Nano with an INT8 or FP16 KV cache. The FP8 block GEMM in the configuration of 8 rows, the
+        GDP decode kernel with a fixed split count and the DSA attention in fixed parts of SPLIT_POSITIONS selected
+        positions per row (INT8 and FP16 caches, ops.dsa.attention) give each row the same bits (token identity across
+        step choices and batches at 1 and 4 streams on 4 GPUs with the MTP layer)."""
         return None
 
     def folder_config(self, path: Path) -> dict | None:

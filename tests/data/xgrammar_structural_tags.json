@@ -1,0 +1,1889 @@
+{
+"made_with": "xgrammar 0.2.3: Grammar.from_structural_tag, testing._is_grammar_accept_string",
+"cases": [
+{
+"name": "vllm_hello",
+"format": {
+"type": "triggered_tags",
+"tags": [
+{
+"begin": "hello_flag",
+"content": {
+"type": "any_text"
+},
+"end": "hello"
+}
+],
+"triggers": [
+"hello"
+],
+"stop_after_first": false
+},
+"accepted": [
+"",
+"hi",
+"hello_flag x hello",
+"hello_flag hello hello_flag hello",
+"a hello_flag b hello c",
+"hello_flaghello",
+"#15cR@%",
+"q/_",
+"2A",
+"->{@Y",
+">pAD!R/,-",
+".c[sx;X#'d-^c0FPx.wZ",
+"'^[9\"P\nA<,\"",
+" OUbWe<Y!f+{.{_UtC^_#~TMx}W,aN\"FmQ4 de`hAl\n}/f&M8SL\nnI\"pi*?",
+"(!B-6'?4qY^\"J7?`l!Q{Xu;oabQHU",
+":F",
+"ET/"
+],
+"refused": [
+"hello",
+"hello_flagx",
+"hellohello_flag hello",
+"hello_flag hello hello"
+]
+},
+{
+"name": "gptoss_analysis",
+"format": {
+"type": "triggered_tags",
+"tags": [
+{
+"begin": "<|channel|>analysis<|message|>",
+"content": {
+"type": "any_text"
+},
+"end": "<|end|>"
+}
+],
+"triggers": [
+"<|channel|>analysis"
+],
+"stop_after_first": false
+},
+"accepted": [
+"x",
+"<|channel|>analysis<|message|>think<|end|>after",
+"<|channel|>final<|message|>hi",
+"a<|channel|>analysis<|message|>b<|end|>c<|channel|>analysis<|message|>d<|end|>",
+"~R-h:l_2",
+"^i|*_vlw[a+MTq}5\\4",
+"!eiwtyG",
+"mE4:-;3A9?&Po",
+")Cc/{S']IplvT[R&Z1x7",
+"{",
+"iE+i*!R",
+"(!DL2H",
+"52Gyl9{",
+"ne~9V%t'XeWY",
+"4\"T!",
+"00BR*\nGrv;^;J|B;"
+],
+"refused": [
+"<|channel|>analysisX"
+]
+},
+{
+"name": "trig_l0_f0",
+"format": {
+"type": "triggered_tags",
+"triggers": [
+"<function="
+],
+"tags": [
+{
+"begin": "<function=func1>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+},
+{
+"begin": "<function=func2>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+}
+],
+"at_least_one": false,
+"stop_after_first": false
+},
+"accepted": [
+"",
+"free",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>\n<function=func2>{\"name\": \"Jane\", \"age\": 25}</function>",
+"any_text<function=func1>{\"name\": \"John\", \"age\": 30}</function>any_text1<function=func2>{\"name\": \"Jane\", \"age\": 25}</function>any_text2",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>tail",
+"x<function=func1>{\"name\":\"J\",\"age\":1}</function>",
+";e",
+"F.fv{HChL-.Mr^b4",
+"r",
+"eu",
+"oW8&",
+">r!oQ5l",
+"yv2@ZA~'s43RB9=A",
+"aZ}",
+"}fmQ5@I@ys",
+"nV>7"
+],
+"refused": [
+"<function=func1>{\"name\": \"John\"}</function>",
+"<function=func3>{}</function>",
+"<function=func1>{\"age\": 30, \"name\": \"John\"}</function>",
+"<function=func1>{\"name\": \"J\", \"age\": 3, \"x\": 1}</function>"
+]
+},
+{
+"name": "trig_l0_f1",
+"format": {
+"type": "triggered_tags",
+"triggers": [
+"<function="
+],
+"tags": [
+{
+"begin": "<function=func1>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+},
+{
+"begin": "<function=func2>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+}
+],
+"at_least_one": false,
+"stop_after_first": true
+},
+"accepted": [
+"",
+"free",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>",
+"x<function=func1>{\"name\":\"J\",\"age\":1}</function>",
+"|\"^o^j\n6S}D<?P8f};?Cb!]t:n_~;<",
+"r8o\"/jQ\\[s",
+".*|MW:#L}",
+"'\nV^G",
+"\n,N|Gwe> K8;u",
+"Wt80&Q\nCz,j7p*I?[[>",
+"jUf&e8cs",
+"`NG",
+"WQX",
+"*H#&G@-E>9JQi/Xfic",
+"D8aSh",
+"rTL~_"
+],
+"refused": [
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>\n<function=func2>{\"name\": \"Jane\", \"age\": 25}</function>",
+"any_text<function=func1>{\"name\": \"John\", \"age\": 30}</function>any_text1<function=func2>{\"name\": \"Jane\", \"age\": 25}</function>any_text2",
+"<function=func1>{\"name\": \"John\"}</function>",
+"<function=func3>{}</function>",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>tail",
+"<function=func1>{\"age\": 30, \"name\": \"John\"}</function>",
+"<function=func1>{\"name\": \"J\", \"age\": 3, \"x\": 1}</function>"
+]
+},
+{
+"name": "trig_l1_f0",
+"format": {
+"type": "triggered_tags",
+"triggers": [
+"<function="
+],
+"tags": [
+{
+"begin": "<function=func1>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+},
+{
+"begin": "<function=func2>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+}
+],
+"at_least_one": true,
+"stop_after_first": false
+},
+"accepted": [
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>\n<function=func2>{\"name\": \"Jane\", \"age\": 25}</function>",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>tail",
+"<function=func2>{\n  \n\n \n\"name\"  \n :\n \n\n\n  \"qx>,vJC!aI.Mr|0mBS+vio|c\\rdRF<pFf1&la.6>;WCe\" , \"age\": 83 }</function>DORkDp  q~+VUNl+#x",
+"<function=func2>{ \"name\"   :\n\"nb2'Kv.a6erp^Kz/j\" \n ,\n \"age\" :0}</function>2",
+"<function=func2>{\n\"name\":\n\n\"g46Pj\",\n \n\n\"age\" \n:7\n \n}</function>fGp_eQ8B2B{|1?B /;i8zhY8(t",
+"<function=func2>{\"name\"  :\n\n\"*J/ur(0xETmK=#ryx7`irNFEPUc[)9T=m%o>p<?{RP:o3|F|N {zwGX_5v2#OWfKa^Hm.jrEftCV!G+q^.`<mrAWO=&-laaa40E&(; v'V}{\"\n\n\n\n,  \n\"age\"  :5621014\n\n}</function>E+",
+"<function=func2>{\"name\" \n:\"I\"\n \n      \n \n, \n\n  \"age\":17280303   }</function>[xagQ",
+"<function=func1>{ \"name\" : \"6!QsLmn<=(nHQ:zE,W L+T3.d}6K2PWIeqybC:845d42/Xjb0W1Jm}ywHl1\" \n\n\n, \"age\":4701390293   \n}</function>-IzhrBNPN91!Qm+"
+],
+"refused": [
+"",
+"free",
+"any_text<function=func1>{\"name\": \"John\", \"age\": 30}</function>any_text1<function=func2>{\"name\": \"Jane\", \"age\": 25}</function>any_text2",
+"<function=func1>{\"name\": \"John\"}</function>",
+"<function=func3>{}</function>",
+"x<function=func1>{\"name\":\"J\",\"age\":1}</function>",
+"<function=func1>{\"age\": 30, \"name\": \"John\"}</function>",
+"<function=func1>{\"name\": \"J\", \"age\": 3, \"x\": 1}</function>"
+]
+},
+{
+"name": "trig_l1_f1",
+"format": {
+"type": "triggered_tags",
+"triggers": [
+"<function="
+],
+"tags": [
+{
+"begin": "<function=func1>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+},
+{
+"begin": "<function=func2>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+}
+],
+"at_least_one": true,
+"stop_after_first": true
+},
+"accepted": [
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>",
+"<function=func1>{\"name\" \n :\n\n\n\"Sf!h`F }PK,@4ly9)6ywirPch|\"\n ,\n\"age\":9484101 }</function>",
+"<function=func1>{ \"name\"\n:\"&GFo:V!ZIU?r-5`&~P4\",   \"age\"\n:\n58\n}</function>",
+"<function=func2>{\"name\"\n: \n\"s6Ze*T|1e%{1HuMY8S[*RN!D;jMOp ,YSGy6F~s<JJ;%&\",\n\"age\":52 }</function>",
+"<function=func2>{   \"name\"  :\"QGQ]Ev/jws!{-V):/p!?\\/;K;ED[[ygi{a:y[P*}#)F|oY:|EU7rmuRP}[<?_!EB\\tM.k|xu/;xYQ;U'}6ywQVOc2(a{4%j;`e|[sGF\\\\\",  \"age\" \n:4752874225 \n  }</function>",
+"<function=func2>{  \"name\":\n\n \"Tb2*c_b(VNp3ZSnIwD_g)c1\",\n\n\"age\":-7}</function>",
+"<function=func2>{ \"name\"\n:\n\n\"vLWg,*#=rJ>|9c4f*a4'Fq@kzwJLVO: nj_06P 7\"  \n ,\n\n \"age\"\n:\n71 \n \n}</function>"
+],
+"refused": [
+"",
+"free",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>\n<function=func2>{\"name\": \"Jane\", \"age\": 25}</function>",
+"any_text<function=func1>{\"name\": \"John\", \"age\": 30}</function>any_text1<function=func2>{\"name\": \"Jane\", \"age\": 25}</function>any_text2",
+"<function=func1>{\"name\": \"John\"}</function>",
+"<function=func3>{}</function>",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>tail",
+"x<function=func1>{\"name\":\"J\",\"age\":1}</function>",
+"<function=func1>{\"age\": 30, \"name\": \"John\"}</function>",
+"<function=func1>{\"name\": \"J\", \"age\": 3, \"x\": 1}</function>"
+]
+},
+{
+"name": "trig_excl",
+"format": {
+"type": "triggered_tags",
+"triggers": [
+"<f="
+],
+"excludes": [
+"STOP"
+],
+"tags": [
+{
+"begin": "<f=a>",
+"content": {
+"type": "const_string",
+"value": "1"
+},
+"end": "</f>"
+}
+]
+},
+"accepted": [
+"hello",
+"x<f=a>1</f>y",
+"|8M{g5EqC",
+"<dZ#",
+"S{",
+")d.A}D<!!\n-W[D!#n<,gL",
+"}uAbeil\\R+cJx ZC^",
+"eV:+",
+"h|rA~V}zM]8uG",
+"2d",
+"Uk8",
+"xb``N,u`N5Td7",
+"?}q#KZ%<JsdDiUN@QI",
+"COj}>JF"
+],
+"refused": [
+"heSTOPllo",
+"<f=a>1</f>STOP",
+"x<f=b>",
+"<f=a>2</f>"
+]
+},
+{
+"name": "tags_sep",
+"format": {
+"type": "tags_with_separator",
+"separator": ",",
+"tags": [
+{
+"begin": "<function=func1>",
+"content": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"name": {
+"type": "string"
+},
+"age": {
+"type": "integer"
+}
+},
+"required": [
+"name",
+"age"
+]
+}
+},
+"end": "</function>"
+}
+]
+},
+"accepted": [
+"",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>,<function=func1>{\"name\": \"Jane\", \"age\": 25}</function>"
+],
+"refused": [
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function>,",
+"x",
+"<function=func1>{\"name\": \"John\", \"age\": 30}</function> ,<function=func1>{\"name\": \"Jane\", \"age\": 25}</function>"
+]
+},
+{
+"name": "sep_l0_f0",
+"format": {
+"type": "tags_with_separator",
+"separator": "|",
+"at_least_one": false,
+"stop_after_first": false,
+"tags": [
+{
+"begin": "<a>",
+"content": {
+"type": "any_text"
+},
+"end": "</a>"
+}
+]
+},
+"accepted": [
+"",
+"<a>x</a>",
+"<a>x</a>|<a>y</a>",
+"<a></a>"
+],
+"refused": [
+"<a>x</a>|",
+"<a>x</a><a>y</a>"
+]
+},
+{
+"name": "sep_l0_f1",
+"format": {
+"type": "tags_with_separator",
+"separator": "|",
+"at_least_one": false,
+"stop_after_first": true,
+"tags": [
+{
+"begin": "<a>",
+"content": {
+"type": "any_text"
+},
+"end": "</a>"
+}
+]
+},
+"accepted": [
+"",
+"<a>x</a>",
+"<a></a>"
+],
+"refused": [
+"<a>x</a>|<a>y</a>",
+"<a>x</a>|",
+"<a>x</a><a>y</a>"
+]
+},
+{
+"name": "sep_l1_f0",
+"format": {
+"type": "tags_with_separator",
+"separator": "|",
+"at_least_one": true,
+"stop_after_first": false,
+"tags": [
+{
+"begin": "<a>",
+"content": {
+"type": "any_text"
+},
+"end": "</a>"
+}
+]
+},
+"accepted": [
+"<a>x</a>",
+"<a>x</a>|<a>y</a>",
+"<a></a>"
+],
+"refused": [
+"",
+"<a>x</a>|",
+"<a>x</a><a>y</a>"
+]
+},
+{
+"name": "sep_l1_f1",
+"format": {
+"type": "tags_with_separator",
+"separator": "|",
+"at_least_one": true,
+"stop_after_first": true,
+"tags": [
+{
+"begin": "<a>",
+"content": {
+"type": "any_text"
+},
+"end": "</a>"
+}
+]
+},
+"accepted": [
+"<a>x</a>",
+"<a></a>"
+],
+"refused": [
+"",
+"<a>x</a>|<a>y</a>",
+"<a>x</a>|",
+"<a>x</a><a>y</a>"
+]
+},
+{
+"name": "tag_multi_end",
+"format": {
+"type": "tag",
+"begin": "<a>",
+"content": {
+"type": "any_text",
+"excludes": [
+"zz"
+]
+},
+"end": [
+"</a>",
+"</b>"
+]
+},
+"accepted": [
+"<a>x</a>",
+"<a>x</b>",
+"<a></a>"
+],
+"refused": [
+"<a>xzz</a>",
+"<a>x</a>y",
+"<a>x</c>"
+]
+},
+{
+"name": "seq_any_end",
+"format": {
+"type": "sequence",
+"elements": [
+{
+"type": "any_text"
+},
+{
+"type": "const_string",
+"value": "END"
+}
+]
+},
+"accepted": [
+"END",
+"abcEND",
+"aENDbEND"
+],
+"refused": [
+"abc"
+]
+},
+{
+"name": "seq_in_tag",
+"format": {
+"type": "tag",
+"begin": "<a>",
+"content": {
+"type": "sequence",
+"elements": [
+{
+"type": "const_string",
+"value": "x"
+},
+{
+"type": "any_text"
+}
+]
+},
+"end": "</a>"
+},
+"accepted": [
+"<a>x</a>",
+"<a>xyz</a>"
+],
+"refused": [
+"<a>y</a>",
+"<a>x</a></a>"
+]
+},
+{
+"name": "or_in_tag",
+"format": {
+"type": "tag",
+"begin": "<a>",
+"content": {
+"type": "or",
+"elements": [
+{
+"type": "any_text"
+},
+{
+"type": "const_string",
+"value": "k"
+}
+]
+},
+"end": "</a>"
+},
+"accepted": [
+"<a>k</a>",
+"<a>kk</a>",
+"<a></a>"
+],
+"refused": [
+"<a>x</a>y"
+]
+},
+{
+"name": "xml_qwen_xml",
+"format": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"s": {
+"type": "string"
+},
+"e": {
+"type": "string",
+"enum": [
+"x",
+"y"
+]
+},
+"n": {
+"type": "integer"
+},
+"o": {
+"type": "object",
+"properties": {
+"k": {
+"type": "string"
+}
+}
+},
+"opt": {
+"type": "boolean"
+}
+},
+"required": [
+"s",
+"e",
+"n",
+"o"
+]
+},
+"style": "qwen_xml"
+},
+"accepted": [
+"<parameter=s>Bob <x></parameter><parameter=e>x</parameter><parameter=n>100</parameter><parameter=o>{\"k\": \"v\"}</parameter>",
+"<parameter=s>Bob <x></parameter><parameter=e>x</parameter><parameter=n>100</parameter><parameter=o>{\"k\": \"v\"}</parameter><parameter=opt>true</parameter>",
+"\n<parameter=s> Bob\n</parameter>\n<parameter=e> y </parameter><parameter=n>1</parameter><parameter=o>{}</parameter>\n"
+],
+"refused": [
+"<parameter=s>B</parameter><parameter=e>z</parameter><parameter=n>1</parameter><parameter=o>{}</parameter>",
+"<parameter=e>x</parameter><parameter=s>B</parameter><parameter=n>1</parameter><parameter=o>{}</parameter>",
+"<parameter=s>Bob <x></parameter><parameter=e>x</parameter><parameter=n>100</parameter><parameter=o>{\"k\": \"v\"}</parameter><parameter=zz>1</parameter>",
+"<parameter=s>B</parameter><parameter=e>x</parameter><parameter=n>1.5</parameter><parameter=o>{}</parameter>",
+"<parameter=s>B</parameter><parameter=e>x</parameter><parameter=n>1</parameter><parameter=o>{\"k\": \"v\", \"z\": 1}</parameter>"
+]
+},
+{
+"name": "xml_minimax_xml",
+"format": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"s": {
+"type": "string"
+},
+"e": {
+"type": "string",
+"enum": [
+"x",
+"y"
+]
+},
+"n": {
+"type": "integer"
+},
+"o": {
+"type": "object",
+"properties": {
+"k": {
+"type": "string"
+}
+}
+},
+"opt": {
+"type": "boolean"
+}
+},
+"required": [
+"s",
+"e",
+"n",
+"o"
+]
+},
+"style": "minimax_xml"
+},
+"accepted": [
+"<parameter name=\"s\">Bob <x></parameter><parameter name=\"e\">x</parameter><parameter name=\"n\">100</parameter><parameter name=\"o\">{\"k\": \"v\"}</parameter>",
+"<parameter name=\"s\">Bob <x></parameter><parameter name=\"e\">x</parameter><parameter name=\"n\">100</parameter><parameter name=\"o\">{\"k\": \"v\"}</parameter><parameter name=\"opt\">true</parameter>",
+"\n<parameter name=\"s\"> Bob\n</parameter>\n<parameter name=\"e\"> y </parameter><parameter name=\"n\">1</parameter><parameter name=\"o\">{}</parameter>\n"
+],
+"refused": [
+"<parameter name=\"s\">B</parameter><parameter name=\"e\">z</parameter><parameter name=\"n\">1</parameter><parameter name=\"o\">{}</parameter>",
+"<parameter name=\"e\">x</parameter><parameter name=\"s\">B</parameter><parameter name=\"n\">1</parameter><parameter name=\"o\">{}</parameter>",
+"<parameter name=\"s\">Bob <x></parameter><parameter name=\"e\">x</parameter><parameter name=\"n\">100</parameter><parameter name=\"o\">{\"k\": \"v\"}</parameter><parameter name=\"zz\">1</parameter>",
+"<parameter name=\"s\">B</parameter><parameter name=\"e\">x</parameter><parameter name=\"n\">1.5</parameter><parameter name=\"o\">{}</parameter>",
+"<parameter name=\"s\">B</parameter><parameter name=\"e\">x</parameter><parameter name=\"n\">1</parameter><parameter name=\"o\">{\"k\": \"v\", \"z\": 1}</parameter>"
+]
+},
+{
+"name": "xml_deepseek_xml",
+"format": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"s": {
+"type": "string"
+},
+"e": {
+"type": "string",
+"enum": [
+"x",
+"y"
+]
+},
+"n": {
+"type": "integer"
+},
+"o": {
+"type": "object",
+"properties": {
+"k": {
+"type": "string"
+}
+}
+},
+"opt": {
+"type": "boolean"
+}
+},
+"required": [
+"s",
+"e",
+"n",
+"o"
+]
+},
+"style": "deepseek_xml"
+},
+"accepted": [
+"<｜DSML｜parameter name=\"s\" string=\"true\">Bob <x></｜DSML｜parameter><｜DSML｜parameter name=\"e\" string=\"true\">x</｜DSML｜parameter><｜DSML｜parameter name=\"n\" string=\"true\">100</｜DSML｜parameter><｜DSML｜parameter name=\"o\" string=\"true\">{\"k\": \"v\"}</｜DSML｜parameter>",
+"<｜DSML｜parameter name=\"s\" string=\"true\">Bob <x></｜DSML｜parameter><｜DSML｜parameter name=\"e\" string=\"true\">x</｜DSML｜parameter><｜DSML｜parameter name=\"n\" string=\"true\">100</｜DSML｜parameter><｜DSML｜parameter name=\"o\" string=\"true\">{\"k\": \"v\"}</｜DSML｜parameter><｜DSML｜parameter name=\"opt\" string=\"true\">true</｜DSML｜parameter>",
+"\n<｜DSML｜parameter name=\"s\" string=\"true\"> Bob\n</｜DSML｜parameter>\n<｜DSML｜parameter name=\"e\" string=\"true\"> y </｜DSML｜parameter><｜DSML｜parameter name=\"n\" string=\"true\">1</｜DSML｜parameter><｜DSML｜parameter name=\"o\" string=\"true\">{}</｜DSML｜parameter>\n"
+],
+"refused": [
+"<｜DSML｜parameter name=\"s\" string=\"true\">B</｜DSML｜parameter><｜DSML｜parameter name=\"e\" string=\"true\">z</｜DSML｜parameter><｜DSML｜parameter name=\"n\" string=\"true\">1</｜DSML｜parameter><｜DSML｜parameter name=\"o\" string=\"true\">{}</｜DSML｜parameter>",
+"<｜DSML｜parameter name=\"e\" string=\"true\">x</｜DSML｜parameter><｜DSML｜parameter name=\"s\" string=\"true\">B</｜DSML｜parameter><｜DSML｜parameter name=\"n\" string=\"true\">1</｜DSML｜parameter><｜DSML｜parameter name=\"o\" string=\"true\">{}</｜DSML｜parameter>",
+"<｜DSML｜parameter name=\"s\" string=\"true\">Bob <x></｜DSML｜parameter><｜DSML｜parameter name=\"e\" string=\"true\">x</｜DSML｜parameter><｜DSML｜parameter name=\"n\" string=\"true\">100</｜DSML｜parameter><｜DSML｜parameter name=\"o\" string=\"true\">{\"k\": \"v\"}</｜DSML｜parameter><｜DSML｜parameter name=\"zz\" string=\"true\">1</｜DSML｜parameter>",
+"<｜DSML｜parameter name=\"s\" string=\"true\">B</｜DSML｜parameter><｜DSML｜parameter name=\"e\" string=\"true\">x</｜DSML｜parameter><｜DSML｜parameter name=\"n\" string=\"true\">1.5</｜DSML｜parameter><｜DSML｜parameter name=\"o\" string=\"true\">{}</｜DSML｜parameter>",
+"<｜DSML｜parameter name=\"s\" string=\"true\">B</｜DSML｜parameter><｜DSML｜parameter name=\"e\" string=\"true\">x</｜DSML｜parameter><｜DSML｜parameter name=\"n\" string=\"true\">1</｜DSML｜parameter><｜DSML｜parameter name=\"o\" string=\"true\">{\"k\": \"v\", \"z\": 1}</｜DSML｜parameter>"
+]
+},
+{
+"name": "xml_glm_xml",
+"format": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"s": {
+"type": "string"
+},
+"e": {
+"type": "string",
+"enum": [
+"x",
+"y"
+]
+},
+"n": {
+"type": "integer"
+},
+"o": {
+"type": "object",
+"properties": {
+"k": {
+"type": "string"
+}
+}
+},
+"opt": {
+"type": "boolean"
+}
+},
+"required": [
+"s",
+"e",
+"n",
+"o"
+]
+},
+"style": "glm_xml"
+},
+"accepted": [
+"<arg_key>s</arg_key><arg_value>Bob <x></arg_value><arg_key>e</arg_key><arg_value>x</arg_value><arg_key>n</arg_key><arg_value>100</arg_value><arg_key>o</arg_key><arg_value>{\"k\": \"v\"}</arg_value>",
+"<arg_key>s</arg_key><arg_value>Bob <x></arg_value><arg_key>e</arg_key><arg_value>x</arg_value><arg_key>n</arg_key><arg_value>100</arg_value><arg_key>o</arg_key><arg_value>{\"k\": \"v\"}</arg_value><arg_key>opt</arg_key><arg_value>true</arg_value>",
+"\n<arg_key>s</arg_key><arg_value> Bob\n</arg_value>\n<arg_key>e</arg_key><arg_value> y </arg_value><arg_key>n</arg_key><arg_value>1</arg_value><arg_key>o</arg_key><arg_value>{}</arg_value>\n"
+],
+"refused": [
+"<arg_key>s</arg_key><arg_value>B</arg_value><arg_key>e</arg_key><arg_value>z</arg_value><arg_key>n</arg_key><arg_value>1</arg_value><arg_key>o</arg_key><arg_value>{}</arg_value>",
+"<arg_key>e</arg_key><arg_value>x</arg_value><arg_key>s</arg_key><arg_value>B</arg_value><arg_key>n</arg_key><arg_value>1</arg_value><arg_key>o</arg_key><arg_value>{}</arg_value>",
+"<arg_key>s</arg_key><arg_value>Bob <x></arg_value><arg_key>e</arg_key><arg_value>x</arg_value><arg_key>n</arg_key><arg_value>100</arg_value><arg_key>o</arg_key><arg_value>{\"k\": \"v\"}</arg_value><arg_key>zz</arg_key><arg_value>1</arg_value>",
+"<arg_key>s</arg_key><arg_value>B</arg_value><arg_key>e</arg_key><arg_value>x</arg_value><arg_key>n</arg_key><arg_value>1.5</arg_value><arg_key>o</arg_key><arg_value>{}</arg_value>",
+"<arg_key>s</arg_key><arg_value>B</arg_value><arg_key>e</arg_key><arg_value>x</arg_value><arg_key>n</arg_key><arg_value>1</arg_value><arg_key>o</arg_key><arg_value>{\"k\": \"v\", \"z\": 1}</arg_value>"
+]
+},
+{
+"name": "xml_any_order",
+"format": {
+"type": "json_schema",
+"style": "qwen_xml",
+"any_order": true,
+"json_schema": {
+"type": "object",
+"properties": {
+"a": {
+"type": "integer"
+},
+"b": {
+"type": "string"
+}
+},
+"required": [
+"a"
+]
+}
+},
+"accepted": [
+"<parameter=a>1</parameter>",
+"<parameter=b>x</parameter><parameter=a>1</parameter>",
+"<parameter=b>x</parameter>",
+"<parameter=a>1</parameter><parameter=a>2</parameter>",
+"   \n \n\n \n <parameter=a> 9 \n\n</parameter>\n ",
+"<parameter=a>\n79 \n\n\n\n\n\n </parameter> ",
+"<parameter=a> 1999909\n\n</parameter> ",
+" \n \n\n\n<parameter=a>8 </parameter>",
+"\n\n\n \n <parameter=a>5855391 </parameter> ",
+"<parameter=a>48\n</parameter>"
+],
+"refused": [
+""
+]
+},
+{
+"name": "xml_addl",
+"format": {
+"type": "json_schema",
+"style": "qwen_xml",
+"json_schema": {
+"type": "object",
+"properties": {
+"a": {
+"type": "integer"
+}
+},
+"additionalProperties": true
+}
+},
+"accepted": [
+"",
+"<parameter=a>1</parameter>",
+"<parameter=a>1</parameter><parameter=zz>hi</parameter>",
+"<parameter=zz>hi</parameter>",
+"<parameter=a>x</parameter>",
+"     \n\n",
+" ",
+" \n",
+"\n"
+],
+"refused": []
+},
+{
+"name": "xml_untyped",
+"format": {
+"type": "qwen_xml_parameter",
+"json_schema": {
+"type": "object"
+}
+},
+"accepted": [
+"",
+" \n \n\n \n",
+" \n \n \n\n \n\n\n\n\n \n\n   \n\n\n\n\n \n \n\n \n    \n \n   \n  \n    \n ",
+"\n \n  \n\n\n  \n",
+"\n\n \n\n",
+"\n\n \n\n\n     \n\n\n \n \n\n\n\n  \n\n",
+"\n  \n\n \n \n\n\n \n\n\n  \n \n\n \n  \n\n\n \n\n\n  \n\n  \n\n \n\n \n  ",
+"\n \n\n \n",
+"\n  \n  \n\n \n  \n\n\n   \n\n\n\n",
+"  \n\n\n\n \n\n \n  \n  \n\n\n\n  \n \n  \n  \n\n \n\n\n   \n\n    \n\n\n\n \n \n\n ",
+" ",
+"\n\n\n\n \n\n\n \n\n  \n\n\n\n \n"
+],
+"refused": [
+"<parameter=x>1</parameter>",
+"<parameter=x>1</parameter> <parameter=y>[1]</parameter>",
+"<parameter=>1</parameter>"
+]
+},
+{
+"name": "json_strict",
+"format": {
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"a": {
+"type": "integer"
+},
+"b": {
+"type": "string"
+}
+},
+"required": [
+"a"
+]
+}
+},
+"accepted": [
+"{\"a\": 1}",
+"{\"a\": 1, \"b\": \"x\"}",
+"{ \"a\" : 1 }",
+"{\"a\"\n:946209 \n}",
+"{ \n\"a\"\n:0 }",
+"{ \n\n\n \n \n\n \n\n \n \"a\" \n:2441, \"b\"\n:\n\n\"*'0z4[}]dJF\\f;G:yRN9Fh^esJKSeyjptOMw8G.LLh[{H4TF|=zREF\"    \n\n\n\n }",
+"{\n\n\"a\"\n:98}",
+"{\n\"a\"\n :9462741 \n}",
+"{\"a\" :8 \n\n\n\n}",
+"{  \n \"a\"\n:0, \n\n\"b\"\n\n\n\n\n:\n\n  \n\n  \"a\\\\yv&kQzc#CWt+;5uB+V(YN|Oki\\u6FFDu<%N7s`HyGkFU6.sq.TV.Ek7Snz7enMY'%=0!w*RLT<R*Qux\\bvl.b^b('*4\"}",
+"{\n\n\"a\" \n:-8715\n\n\n}",
+"{\"a\" :9 \n\n  ,     \"b\" :\"B_5^G~jc!X\\/t+wF.o4O4Y*FHI()En[wDV&LY6>Y:'W9IW{=hk'DWh#Y?zO{(f',p_RIE1<J^mpY<2/i|v#u^YVkPE@#Q<^%7Z.?>U5S{YmB=3evjK]bpQhUvV!;\"\n}",
+"{ \"a\"\n\n \n\n\n   :8\n}",
+"{\n\"a\":0\n, \"b\" \n:\n \n \n  \n   \n    \"tu6S4mtS'RRujITC\" }",
+"{\n\n  \"a\" :0\n}"
+],
+"refused": [
+"{\"b\": \"x\", \"a\": 1}",
+"{\"a\": 1, \"c\": 2}",
+"{\"a\":1}\n",
+" {\"a\":1}"
+]
+},
+{
+"name": "json_open",
+"format": {
+"type": "json_schema",
+"json_schema": {
+"type": "object"
+}
+},
+"accepted": [
+"{}",
+"{\"z\": [1, {\"q\": null}]}",
+"{\"PZ~A]G7xhVV!kc]xc@csVjQG|xG6UF/p\"  \n\n\n:[6]}",
+"{\n\n\n}",
+"{ }",
+"{\"EsbQS`gI[kgv@\":{\n\n}}",
+"{\n\" MzPmIwY`8)`GBIZ/:el1gjd8_UY34N-ke[\":0E2328}",
+"{  }",
+"{\n}"
+],
+"refused": [
+"[]"
+]
+},
+{
+"name": "json_any_order",
+"format": {
+"type": "json_schema",
+"any_order": true,
+"json_schema": {
+"type": "object",
+"properties": {
+"a": {
+"type": "integer"
+},
+"b": {
+"type": "string"
+}
+},
+"required": [
+"a",
+"b"
+]
+}
+},
+"accepted": [
+"{\"a\": 1, \"b\": \"x\"}",
+"{\"b\": \"x\", \"a\": 1}",
+"{\"a\": 1, \"a\": 2}",
+"{\n \n\"b\" \n\n\n  :\n   \n    \n\"vA2VIqR\"\n ,\n\"b\" \n\n : \n\"pQBYCQ(Tr@-DdfL^.t)slIM}3cn'`eIXQnw>)awiN(9XR`NITt-6[pw*\",\"a\":-76932877726 }",
+"{\n\n\n\"a\" :0   \n\n,\n  \"b\"\n \n \n :\"Y&leg.?OuJ+N.92\\f./*{\"}",
+"{\"a\"\n: 54413\n,\"a\"    :289,\n  \"b\":\n\n\n \"h(drU'v HR~RM78i/'azzAdOjWsi}Gfu8y?`AFF<s(\\t9Y.w@OH@paDIe|)(q#R.m8-R>1HUqd%'`+u5zID5Gr;vNw#K2zseme,_vtNsX_7zz\"\n}",
+"{\"a\":0,  \"a\" :-33,\"a\":7}",
+"{\n\"b\" \n: \"Y58EwM@5#'k8eb4#Sau=ZS[.J#QVhyW[)(715kb0!hL/yh+9xK4Na;PZv]c^C31%?47nh+kGT\" \n\n,\n \n \n \"a\"  \n:-99 \n}",
+"{  \n\n\n \n\n\n\n\"a\":7 ,\"a\":589  ,\n\"a\":2 }",
+"{\n\"b\":\n\n\"w!>7 jkksIi[Xw[. sWeA=jweg/ss\\nl*?d~no\"\n  ,   \n  \n\n\n\"b\" \n\n:\n\"w,_\"}",
+"{\"a\"  :0 \n \n\n , \n\n \n\n\n\n\"b\"  : \"XfO\", \"b\" :\"1WOy/h /!E/Z1T;tNf%?v7q+OfGrlh?7zi:~]=/0'~2sq0Ya+[Q(scAyWd|I0@dtfn\" \n\n\n\n\n, \n \"a\" :1 }",
+"{ \"a\" \n\n\n\n \n: 66444523 ,\n \"a\"\n  :43\n, \"a\"\n :3591\n,\"b\"\n:\"R-n_TR(R|YKw6)){\\//OiLiOdk5sF&b9vDJ-K(uuu|f`Smi!siK22b T.n@qrYh#2CA/.nJ{ k>9_6x[+uSN `lN8CZ\\r:cqti6\"}",
+"{ \"a\":4228\n,  \n \n\n\n \"b\"   \n:\n\"w7o4m'|)a3k^4a<Y6pUhC\"}",
+"{\n \n\"a\"\n\n:744293\n  \n\n ,\"a\" :0\n ,\"a\":7650  ,\n   \"b\"\n:\n\"x&d{L\"\n}",
+"{\"b\" \n  \n\n: \"#\"\n,\"a\"\n\n   :7   ,   \"a\":36726,\n  \"b\":\"j/^u^\"}"
+],
+"refused": [
+"{\"a\": 1}",
+"{\"a\": 1, \"b\": \"x\", \"c\": 1}"
+]
+},
+{
+"name": "regex",
+"format": {
+"type": "regex",
+"pattern": "[0-9]{2,3}-[a-z]+"
+},
+"accepted": [
+"12-ab",
+"488-gibi",
+"534-vsze",
+"325-lxuqxlecq",
+"593-p",
+"940-ghu",
+"800-ckfq",
+"26-dgfzijhhh",
+"911-vokgjllcngbfvuyyiwdrkktqha",
+"268-bevprcvrcjhbmvyvxskfro",
+"844-vuponwihymhbrpuxtvovdjjkawyke",
+"235-n",
+"99-cqtbesvnb"
+],
+"refused": [
+"1-ab",
+"1234-a",
+"123-"
+]
+},
+{
+"name": "repeat",
+"format": {
+"type": "repeat",
+"min": 2,
+"max": 3,
+"content": {
+"type": "const_string",
+"value": "ab"
+}
+},
+"accepted": [
+"abab",
+"ababab"
+],
+"refused": [
+"ab",
+"abababab",
+""
+]
+},
+{
+"name": "plus_star_opt",
+"format": {
+"type": "sequence",
+"elements": [
+{
+"type": "plus",
+"content": {
+"type": "const_string",
+"value": "a"
+}
+},
+{
+"type": "star",
+"content": {
+"type": "const_string",
+"value": "b"
+}
+},
+{
+"type": "optional",
+"content": {
+"type": "const_string",
+"value": "c"
+}
+}
+]
+},
+"accepted": [
+"a",
+"aab",
+"abbc",
+"ac",
+"aa",
+"abc",
+"aac",
+"abb"
+],
+"refused": [
+"c",
+"acc",
+""
+]
+},
+{
+"name": "grammar",
+"format": {
+"type": "grammar",
+"grammar": "root ::= \"x\" r\nr ::= [a-c]+"
+},
+"accepted": [
+"xa",
+"xabc",
+"xabbbcabbbbccacababbbbcabaaaacaacabaaccccacc",
+"xcbcaaba",
+"xcbabacbbaccabaaabacacacaaacc",
+"xccabbab",
+"xacac",
+"xbcccccabccbcbcbbaaabcabbcbcccc",
+"xbbccccaa",
+"xbcaaccaaabb",
+"xbc",
+"xacbaacbcacbabbbcb",
+"xbcbacb"
+],
+"refused": [
+"x",
+"xd"
+]
+},
+{
+"name": "dispatch_loop",
+"format": {
+"type": "dispatch",
+"rules": [
+[
+"<f=",
+{
+"type": "const_string",
+"value": "a>1</f>"
+}
+]
+],
+"loop": true,
+"excludes": [
+"STOP"
+]
+},
+"accepted": [
+"",
+"abc",
+"<f=a>1</f>",
+"x<f=a>1</f>y<f=a>1</f>",
+",Ah5yj1:no",
+"N/p",
+"*=4nuXVz/KU",
+"K",
+"^*u`xi>s`4+1w3L%mmO",
+"HDK?{u\\sQ^SjD_Pf",
+")BL;Mm8wC}nU",
+"j}-?arFvx3e)(bFK;&5f\n`3 yx9,58\\",
+"+[N):p!@7i=",
+"f",
+"CdyRRh)B%{"
+],
+"refused": [
+"x<f=b>",
+"xSTOP"
+]
+},
+{
+"name": "dispatch_once",
+"format": {
+"type": "dispatch",
+"rules": [
+[
+"<f=",
+{
+"type": "const_string",
+"value": "a>1</f>"
+}
+]
+],
+"loop": false
+},
+"accepted": [
+"",
+"abc",
+"x<f=a>1</f>",
+"!tmj|F2Lq",
+"m+",
+"r+s:aM=4",
+"p}:h// =",
+"8i4+r",
+"bYp_r9c5{]]NJU.uv",
+"dy[{}e",
+"x_S4&",
+"d9X*|",
+"35)N0qL@\nG}um,~wzhA",
+"1MR{DCBk",
+"p/(=^U/~,as0;`qHG5=YCGa`r[wUe#ms`gii\\(Xtf_"
+],
+"refused": [
+"x<f=a>1</f>y",
+"x<f=a>1</f><f=a>1</f>"
+]
+},
+{
+"name": "dispatch_end",
+"format": {
+"type": "sequence",
+"elements": [
+{
+"type": "dispatch",
+"rules": [
+[
+"<f=",
+{
+"type": "const_string",
+"value": "a>"
+}
+]
+],
+"excludes": [
+"<end>"
+]
+},
+{
+"type": "const_string",
+"value": "<end>"
+}
+]
+},
+"accepted": [
+"<end>",
+"ab<end>",
+"a<f=a>b<end>"
+],
+"refused": [
+"ab",
+"ab<end>c",
+"a<f=b><end>"
+]
+},
+{
+"name": "nested_tag_trig",
+"format": {
+"type": "tag",
+"begin": "<w>",
+"content": {
+"type": "triggered_tags",
+"triggers": [
+"<f="
+],
+"tags": [
+{
+"begin": "<f=a>",
+"content": {
+"type": "any_text"
+},
+"end": "</f>"
+}
+]
+},
+"end": "</w>"
+},
+"accepted": [
+"<w></w>",
+"<w>x<f=a>y</f>z</w>",
+"<w><f=a></f></w>"
+],
+"refused": [
+"<w>x</w>y",
+"<w>x<f=a>y</w>"
+]
+},
+{
+"name": "seq_tags",
+"format": {
+"type": "sequence",
+"elements": [
+{
+"type": "const_string",
+"value": "A"
+},
+{
+"type": "triggered_tags",
+"triggers": [
+"<f="
+],
+"tags": [
+{
+"begin": "<f=a>",
+"content": {
+"type": "const_string",
+"value": "1"
+},
+"end": "</f>"
+}
+]
+},
+{
+"type": "const_string",
+"value": "Z"
+}
+]
+},
+"accepted": [
+"AZ",
+"AxZ",
+"A<f=a>1</f>Z",
+"A<f=a>1</f>xZ",
+"AZZ",
+"A_)`z):8\ns.P?wi=czn8y;qQ}AURz&(T\"IoY|BmaF,)FE+\"?B<}Z",
+"Aw|||ybeHi]I@Yfva)T<=NtX p;tslO]>ac,oi=|)Z",
+"A:.;s6X15r3nq'>B2kt{4JXHzbesH}%0\nVS\\jZ'gf%lZ",
+"At}dvMbG|S`cGd;IO{2L_!e~I&{OEYkoX@EC?Bx!L+h~PrK21Ma-'D7a\\j\\c]C;m&sR67 *'Hd[\"C!W4R:+bVBTTvSO0DnZ",
+"A^b|CK;J+;LgO`X:*{6bk<W2vl7:f]8i IL:T*ZVXz,{1-j1wPj?3\\bJ@Z",
+"AUhe,~J1<*Mf*Z",
+"A:)+TQWjO-onL#>/:Uv0i\"u'7%/-L?^pLO_1i[,_%} Ic)AvFY*AZ",
+"Az&B_\nGO]Y~g+l:za8]YVsq^!a|+I@-{DY8rqcs`Gs@V ;7G*Sig2?\"-5(atk+\"@Qmr2jTwI{wpY\nq.)=Ce7~sN!\n9&!aX>ok#Bt\\SqUCo3{]Z",
+"A'B)hcj#HXUrW%~c\nJ0z2eiW>_pYLKZ"
+],
+"refused": [
+"Ax"
+]
+},
+{
+"name": "trig_overlap",
+"format": {
+"type": "triggered_tags",
+"triggers": [
+"<f",
+"<g"
+],
+"tags": [
+{
+"begin": "<f>",
+"content": {
+"type": "const_string",
+"value": "1"
+},
+"end": "</f>"
+},
+{
+"begin": "<fx>",
+"content": {
+"type": "const_string",
+"value": "2"
+},
+"end": "</f>"
+},
+{
+"begin": "<g>",
+"content": {
+"type": "any_text"
+},
+"end": "</g>"
+}
+]
+},
+"accepted": [
+"a<f>1</f>",
+"a<fx>2</f>b",
+"a<g>zz</g>",
+"<g><f></g>",
+"hyp",
+"sx6y7i#>4*xp:3QuJ6E",
+"Q`\":qT-J&qD",
+"|0uN",
+"O|",
+"5",
+"_3",
+"e@WLvGvv,R9",
+"#z6#-EU9w",
+"",
+"S@",
+"R&Mj*c-PCa .6b_aY]NbO`\nVv"
+],
+"refused": [
+"a<fy>",
+"<f>2</f>"
+]
+},
+{
+"name": "empty_end",
+"format": {
+"type": "sequence",
+"elements": [
+{
+"type": "tag",
+"begin": "[",
+"content": {
+"type": "const_string",
+"value": "x"
+},
+"end": ""
+},
+{
+"type": "const_string",
+"value": "]"
+}
+]
+},
+"accepted": [
+"[x]"
+],
+"refused": [
+"[]",
+"[x"
+]
+},
+{
+"name": "text_then_or",
+"format": {
+"type": "sequence",
+"elements": [
+{
+"type": "any_text"
+},
+{
+"type": "or",
+"elements": [
+{
+"type": "tag",
+"begin": "<a>",
+"content": {
+"type": "const_string",
+"value": "1"
+},
+"end": "</a>"
+},
+{
+"type": "tag",
+"begin": "<b>",
+"content": {
+"type": "const_string",
+"value": "2"
+},
+"end": "</b>"
+}
+]
+}
+]
+},
+"accepted": [
+"x<a>1</a>",
+"<b>2</b>",
+"x<a>1</a><b>2</b>"
+],
+"refused": [
+"x<a>2</a>",
+"x",
+"x<a>1</a>y"
+]
+},
+{
+"name": "text_then_opt",
+"format": {
+"type": "sequence",
+"elements": [
+{
+"type": "any_text"
+},
+{
+"type": "optional",
+"content": {
+"type": "tag",
+"begin": "<a>",
+"content": {
+"type": "const_string",
+"value": "1"
+},
+"end": "</a>"
+}
+}
+]
+},
+"accepted": [
+"",
+"x",
+"x<a>1</a>",
+"x<a>2</a>",
+"x<a>1</a>y",
+"<a>",
+"t; 2&!/?rG\"#\\@1} ",
+",YT!V",
+">s",
+"chn~*)^",
+"V?/EI3",
+"%j'7",
+"Y86z=&+ix{:C]n",
+"^o",
+"Vmu&8/#1l6",
+" CHbu,<",
+")z%-IuiK'",
+"Lk?eXv)xf"
+],
+"refused": []
+},
+{
+"name": "least_excl",
+"format": {
+"type": "triggered_tags",
+"triggers": [
+"<t>"
+],
+"at_least_one": true,
+"excludes": [
+"!!"
+],
+"tags": [
+{
+"begin": "<t>",
+"content": {
+"type": "any_text",
+"excludes": [
+"#"
+]
+},
+"end": "</t>"
+}
+]
+},
+"accepted": [
+"<t>a</t>",
+"<t>a</t>b<t>c</t>",
+"<t>a!!</t>"
+],
+"refused": [
+"b<t>c</t>",
+"<t>a#</t>",
+"<t>a</t>!!"
+]
+},
+{
+"name": "json_defs",
+"format": {
+"type": "json_schema",
+"json_schema": {
+"$defs": {
+"P": {
+"type": "object",
+"properties": {
+"x": {
+"type": "number"
+}
+},
+"required": [
+"x"
+]
+}
+},
+"type": "object",
+"properties": {
+"p": {
+"$ref": "#/$defs/P"
+},
+"l": {
+"type": "array",
+"items": {
+"enum": [
+"a",
+"b"
+]
+}
+}
+},
+"required": [
+"p"
+]
+}
+},
+"accepted": [
+"{\"p\": {\"x\": 1.5}}",
+"{\"p\": {\"x\": 1}, \"l\": [\"a\", \"b\"]}",
+"{  \n  \"p\" :{  \"x\"\n\n :-2061381.9014\n\n }\n}",
+"{\n\n \"p\"\n\n\n  :{\"x\" \n  \n     \n \n:9.6506972742\n\n}\n}",
+"{ \"p\"  \n: {\"x\" : 298147\n}}",
+"{  \"p\"\n:{ \n\"x\":-5 }}",
+"{\"p\"\n :{\"x\"\n  \n  :5822e2 \n\n\n },\"l\":\n[ \n\"b\", \n\"a\",\n\n \"b\" , \"a\"]\n }",
+"{\"p\" \n:\n{\n\"x\" :3\n}}",
+"{\n  \n\"p\"\n  \n :\n\n{  \"x\"\n  \n\n\n:0.28\n},\n\n \n \"l\":[\n\n \n\"b\",  \"a\"   \n]}",
+"{\n\n \n\"p\" : \n    \n{   \n\"x\":-13.40\n  }}",
+"{  \n\n  \n\n\n\"p\" :{\"x\" \n \n \n : 195  \n }}",
+"{ \n\"p\"\n\n  \n \n: \n{ \"x\" :2e30618287  }}",
+"{\"p\":\n   {\n\"x\"\n:88.501   },\n \n\"l\":\n\n\n\n \n\n  [\"b\" \n,\n\"b\"]}",
+"{\"p\":\n     \n{\"x\"\n:76E0411}}"
+],
+"refused": [
+"{\"p\": {\"x\": 1, \"y\": 2}}",
+"{\"p\": {}}",
+"{\"p\": {\"x\": 1}, \"l\": [\"c\"]}"
+]
+},
+{
+"name": "regex_anchor",
+"format": {
+"type": "regex",
+"pattern": "^ab+$"
+},
+"accepted": [
+"ab",
+"abbb",
+"abbbb",
+"abbbbbbbbbbbbbbbbb",
+"abb",
+"abbbbbb",
+"abbbbbbbbbbbb",
+"abbbbbbbbbbbbbb",
+"abbbbbbbbbbb",
+"abbbbbbbbb"
+],
+"refused": [
+"a",
+"abc"
+]
+},
+{
+"name": "xml_pattern",
+"format": {
+"type": "json_schema",
+"style": "qwen_xml",
+"json_schema": {
+"type": "object",
+"properties": {
+"d": {
+"type": "string",
+"pattern": "^[0-9]{4}$"
+},
+"m": {
+"type": "string",
+"minLength": 3
+}
+},
+"required": [
+"d",
+"m"
+]
+}
+},
+"accepted": [
+"<parameter=d>2024</parameter><parameter=m>abc</parameter>"
+],
+"refused": [
+"<parameter=d>24</parameter><parameter=m>abc</parameter>",
+"<parameter=d>2024</parameter><parameter=m>a</parameter>"
+]
+},
+{
+"name": "xml_number_types",
+"format": {
+"type": "json_schema",
+"style": "minimax_xml",
+"json_schema": {
+"type": "object",
+"properties": {
+"n": {
+"type": [
+"integer",
+"null"
+]
+},
+"a": {
+"type": "array",
+"items": {
+"type": "integer"
+}
+}
+},
+"required": [
+"n",
+"a"
+]
+}
+},
+"accepted": [
+"<parameter name=\"n\">null</parameter><parameter name=\"a\">[1, 2]</parameter>",
+"<parameter name=\"n\">3</parameter><parameter name=\"a\">[]</parameter>",
+"  \n\n<parameter name=\"n\">8011 \n</parameter> <parameter name=\"a\">[8539323043 ,0\n  ,1   \n] </parameter>  \n \n  \n\n\n\n    \n\n\n  \n",
+"  <parameter name=\"n\">58</parameter><parameter name=\"a\">[89051503\n,98391163373 \n,0]</parameter>   ",
+"  \n<parameter name=\"n\">680922456605519\n\n</parameter><parameter name=\"a\">[96,-1222856]</parameter>\n\n\n \n\n\n\n  \n\n\n  \n ",
+" \n\n <parameter name=\"n\">0\n\n \n\n\n\n\n \n </parameter>  <parameter name=\"a\">\n [32023721890950\n \n ,14\n\n]</parameter>\n \n",
+"   <parameter name=\"n\">433265  </parameter>  <parameter name=\"a\">[6,8\n ]\n      \n</parameter>",
+" <parameter name=\"n\">-414  </parameter>\n <parameter name=\"a\">[160179] </parameter>  \n\n "
+],
+"refused": [
+"<parameter name=\"n\">x</parameter><parameter name=\"a\">[]</parameter>"
+]
+},
+{
+"name": "seq_tag_tail",
+"format": {
+"type": "sequence",
+"elements": [
+{
+"type": "tag",
+"begin": "<a>",
+"content": {
+"type": "any_text"
+},
+"end": "</a>"
+},
+{
+"type": "any_text"
+}
+]
+},
+"accepted": [
+"<a>x</a>",
+"<a>x</a>y</a>",
+"<a>x</a>tail"
+],
+"refused": [
+"<a>x"
+]
+},
+{
+"name": "dispatch_json",
+"format": {
+"type": "dispatch",
+"rules": [
+[
+"<j>",
+{
+"type": "sequence",
+"elements": [
+{
+"type": "json_schema",
+"json_schema": {
+"type": "object",
+"properties": {
+"q": {
+"type": "integer"
+}
+},
+"required": [
+"q"
+]
+}
+},
+{
+"type": "const_string",
+"value": "</j>"
+}
+]
+}
+]
+]
+},
+"accepted": [
+"",
+"a<j>{\"q\": 1}</j>b",
+"+<N\n2V",
+"oYshVF|0r%#{",
+"q",
+"ns35K",
+"_g7fUM&;7B=e`nBMHvD[b?QhSonIYd\nm",
+"86K+.v",
+"77=w7C/+2_0;r<nL)G",
+"^qJ-(!/9hpQU(<c,<|1-o,^a'UvN",
+"Vr4-",
+"euY7S9d\"ct+&Bq2"
+],
+"refused": [
+"a<j>{}</j>",
+"a<j>{\"q\": 1}"
+]
+}
+]
+}
