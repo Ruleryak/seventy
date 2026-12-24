@@ -1492,11 +1492,26 @@ DATA = Path(__file__).parent / "data"
 
 
 def _probe_data(name: str) -> dict:
-    """A probe of tests/data (seventy.probe of 2026-12-22, probe version 2) with the current memory.PROBE_VERSION:
-    version 3 changed only the experts of the FP8 and MXFP8 layers, which it counts as movable. These probes have no
-    FP8 layers; Inkling's MXFP8 layers count no movable experts here, which plans without experts in host memory do
-    not read."""
-    return {**json.loads((DATA / name).read_text()), "version": memory.PROBE_VERSION}
+    """A probe of tests/data (seventy.probe of 2026-12-22, probe version 2) with the current memory.PROBE_VERSION
+    and the version of the seventy package. Probe version 3 changed only the experts of the FP8 and MXFP8 layers,
+    which it counts as movable. These probes have no FP8 layers; Inkling's MXFP8 layers count no movable experts
+    here, which plans without experts in host memory do not read. The tests that use these probes compare the plan
+    with starts of the current engine, so the probes stand for the current loader and a version change does not make
+    them stale."""
+    return {**json.loads((DATA / name).read_text()), "version": memory.PROBE_VERSION, "seventy": seventy.__version__}
+
+
+def test_the_probe_fixtures_count_for_every_seventy_version(monkeypatch, tmp_path):
+    """Each probe of tests/data counts for the plan (Probes.get) with the seventy version of the package, also
+    after a version change: the files keep the version that measured them, and _probe_data gives the current one."""
+    monkeypatch.setattr(seventy, "__version__", "9.9.9")
+    monkeypatch.setattr(planner, "__version__", "9.9.9")
+    probes = planner.Probes(tmp_path)
+    names = sorted(p.name for p in DATA.glob("probe_*.json"))
+    assert names
+    for name in names:
+        probes.path.write_text(json.dumps({planner.Probes.key(name, 1): _probe_data(name)}))
+        assert probes.get(name, 1) is not None, name
 
 
 INKLING_PROBE_1 = _probe_data("probe_inkling_2_mini_1gpu.json")
