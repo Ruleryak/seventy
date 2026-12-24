@@ -151,3 +151,34 @@ def test_speculative_plain_parts_are_queued_before_the_first_part_is_read():
     assert stand.queued == [0, 0, 0, 192, 192, 192]
     assert all(r.output == [1 + r.slot * 7 + 2, 1 + r.slot * 7 + 3] for r in reqs)
     assert eng.stats["plain_steps"] == 384
+
+
+def test_the_decode_graph_tables_of_slots_that_take_turns():
+    """DecodeGraphs keeps the block table of every slot in one array (each row the scratch block after the slot's
+    blocks), so that a step's table is one gather of its rows: tables grow by appended blocks, a slot that gets a new
+    sequence of fewer blocks loses the old ones, and the gathered table of any set of slots is each slot's blocks
+    then the scratch block, as the table that the step built row by row before."""
+    import numpy as np
+
+    from seventy.engine.graphs import DecodeGraphs
+
+    g = DecodeGraphs.__new__(DecodeGraphs)
+    g.cache = SimpleNamespace(scratch_block=0)
+    g.sent, g.slot_len, g.table_version, g.tables = {}, {}, 0, np.zeros((0, 0), dtype=np.int32)
+    seqs = {s: [f"r{s}", 1, list(range(100 * s + 1, 100 * s + 4 + s % 5))] for s in range(100)}
+    rng = np.random.default_rng(0)
+    for step in range(60):
+        if step == 30:
+            seqs[7] = ["new", 1, [5]]
+        if step == 45:
+            seqs[11][1], seqs[11][2] = 2, seqs[11][2][:2]
+        part = sorted(rng.choice(100, 64, replace=False).tolist())
+        for s in part:
+            if step % 4 == s % 4:
+                seqs[s][2].append(10_000 + 100 * step + s)
+        g._apply_tables(g.table_updates([(s, seqs[s][2], (seqs[s][0], seqs[s][1])) for s in part]))
+        width = max(g.slot_len[s] for s in part)
+        got = np.take(g.tables[:, :width], np.array(part), axis=0)
+        for i, s in enumerate(part):
+            blocks = seqs[s][2]
+            assert got[i].tolist() == blocks + [0] * (width - len(blocks)), (step, s)
