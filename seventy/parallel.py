@@ -33,7 +33,7 @@ class Parallel:
             return x
         if self.custom is not None and x.dim() == 2 and self.custom.fits(x):
             return self.custom.reduce(x)
-        return ordered_all_reduce(x)
+        return all_reduce_sum(x)
 
     def all_gather(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """x of every rank, in rank order (views of one buffer [size * rows, ...]): one gather_into, which writes into
@@ -68,6 +68,33 @@ class Parallel:
 SINGLE = Parallel()
 
 
+SHARD_ALIGN = 64
+"""The exchange form of ordered_all_reduce cuts the message into shards of whole multiples of this many values (128
+bytes of FP16), padding the end: on 3 V100s, shards of n / 3 values (not 128-byte aligned) made NCCL and the sum
+kernels take slow paths (8192 x 2048 FP16: 2.39 ms, aligned 1.34 ms, the same bits; 2 and 4 GPUs: the same times)."""
+
+
+def all_reduce_sum(x: torch.Tensor, group=None) -> torch.Tensor:
+    """The sum of x over the ranks of group (default: all ranks), in place in x, for the all-reduces that the
+    peer-to-peer kernels do not take. In the row-invariant mode (kernels.ROW_INVARIANT, --repeatable):
+    ordered_all_reduce, whose sums do not depend on a value's place in the message, so a row's sum does not depend
+    on the other rows of the step and equals that of the peer-to-peer kernels. Else NCCL's all-reduce: every rank
+    gets the same sums, and two runs of the same steps get the same bits, which is all that the default mode gives;
+    on prompt steps it takes about half the time (8192 x 2048 FP16 on 2, 3 and 4 V100s: 0.99, 0.68 and 0.51 ms
+    against 1.68, 1.34 and 0.95 ms). Returns x."""
+    if kernels.ROW_INVARIANT:
+        return ordered_all_reduce(x, group)
+    if torch.distributed.get_world_size(group) == 1:
+        return x
+    if x.is_contiguous():
+        torch.distributed.all_reduce(x, group=group)
+        return x
+    flat = x.contiguous()
+    torch.distributed.all_reduce(flat, group=group)
+    x.copy_(flat)
+    return x
+
+
 def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
     """The sum of x over the ranks of group (default: all ranks), in place in x, with the arithmetic of the
     peer-to-peer all-reduce (csrc/allreduce.cu): each value is the sum of the ranks' values in rank order in FP32
@@ -91,7 +118,7 @@ def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
         torch.distributed.all_gather_into_tensor(parts, flat, group=group)
         total = rank_order_sum(parts.view(world, n), wide).to(x.dtype)
     else:
-        shard = -(-n // world)
+        shard = -(-n // (world * SHARD_ALIGN)) * SHARD_ALIGN
         if shard * world != n:
             flat = torch.nn.functional.pad(flat, (0, shard * world - n))
         mine = torch.empty(world * shard, dtype=x.dtype, device=x.device)

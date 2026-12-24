@@ -1060,22 +1060,28 @@ def test_the_inkling_graph_estimate_takes_the_drafter_kind(drafter, tp, measured
     assert planner.drafter_kind(Settings(model=str(tmp_path), gpus=[0]), cfg, shape) == "DFlash2"
 
 
-INKLING_TOWER_PEAKS = [(1, 653_425_664), (2, 526_332_928), (3, 490_242_048), (4, 424_741_888)]
-"""The largest-image peak (Engine._vision_peak: the 4120 x 4120 probe, 42,436 patches) of Inkling 2 Mini's vision
-tower on 1 to 4 V100s (2026-12-23): the tower code on random weights of the real shapes on the engine's allocator,
-measured as Engine._vision_peak measures it. With this method the code before the last patch band was freed gave
-657,393,152, 530,300,416, 494,209,536 and 428,709,376 bytes, the peaks of `seventy engine` starts with DFlash2 on
-1, 2 and 4 GPUs to the byte."""
+INKLING_TOWER_PEAKS = [(1, 653_425_664, 653_425_664), (2, 492_778_496, 526_332_928), (3, 437_134_336, 490_242_048),
+                       (4, 386_993_152, 424_741_888)]
+"""(GPUs, default mode, row-invariant mode): the largest-image peak (Engine._vision_peak: the 4120 x 4120 probe,
+42,436 patches) of Inkling 2 Mini's vision tower on 1 to 4 V100s (2026-12-24): the tower code on random weights of
+the real shapes on the engine's allocator, measured as Engine._vision_peak measures it. The default mode's NCCL
+all-reduce sums in place; the row-invariant mode's ordered all-reduce holds its temporaries. With this method the
+code before the last patch band was freed (and the ordered all-reduce in both modes) gave 657,393,152, 530,300,416,
+494,209,536 and 428,709,376 bytes, the peaks of `seventy engine` starts with DFlash2 on 1, 2 and 4 GPUs to the
+byte."""
 
 
-@pytest.mark.parametrize("tp, measured", INKLING_TOWER_PEAKS)
-def test_the_inkling_tower_peak_is_counted_from_its_tensors(tp, measured):
+@pytest.mark.parametrize("tp, default, row_invariant", INKLING_TOWER_PEAKS)
+def test_the_inkling_tower_peak_is_counted_from_its_tensors(monkeypatch, tp, default, row_invariant):
     """Before a first start, the image term of Inkling's reserve counts the tensors of its vision tower at the peak
-    in whole allocation blocks (Inkling2Family.vision_peak_bytes), with the ordered all-reduce's temporaries on more
-    than one GPU: the measured peak to the byte. Before, the count without the all-reduce was 33 to 53 MiB below the
-    engine on 2 to 4 GPUs."""
+    in whole allocation blocks (Inkling2Family.vision_peak_bytes), with the all-reduce's temporaries of the mode on
+    more than one GPU (families.all_reduce_bytes): the measured peak to the byte in both modes."""
+    from seventy.ops import kernels
+
     cfg = models.parse_config(models.catalog_facts()["configs"]["thinkingmachines/Inkling-2-Mini"])
-    assert families.of(cfg).vision_peak_bytes(cfg, None, tp) == measured
+    for mode, measured in ((False, default), (True, row_invariant)):
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", mode)
+        assert families.of(cfg).vision_peak_bytes(cfg, None, tp) == measured, mode
 
 
 def test_inkling_gguf_experts_with_scale_factors_are_found(tmp_path):
@@ -1217,25 +1223,30 @@ def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memor
     assert reserve <= estimate + workspace <= reserve + 0.2 * 2**30
 
 
-NANO_TOWER_PEAKS = [(1, 471_633_920), (2, 349_483_520), (3, 352_328_704), (4, 299_295_232)]
-"""The largest-image peak (Engine._vision_peak: 1540 x 1540 pixels, 12,100 patches) of Mistral 5 Nano's FP16 vision
-tower on 1 to 4 V100s (2026-12-23): the tower code on random weights of the real shapes on the engine's allocator,
-measured as Engine._vision_peak measures it, the same for every build, drafter and expert share. With this method the
-code that kept the last q, k, v chunk gave 519,655,424 and 373,494,272 bytes on 1 and 2 GPUs, the peaks of `seventy
-engine` starts to the byte."""
+NANO_TOWER_PEAKS = [(1, 471_633_920, 471_633_920), (2, 349_483_520, 349_483_520), (3, 307_636_736, 352_328_704),
+                    (4, 282_567_168, 299_295_232)]
+"""(GPUs, default mode, row-invariant mode): the largest-image peak (Engine._vision_peak: 1540 x 1540 pixels, 12,100
+patches) of Mistral 5 Nano's FP16 vision tower on 1 to 4 V100s (2026-12-24): the tower code on random weights of the
+real shapes on the engine's allocator, measured as Engine._vision_peak measures it, the same for every build,
+drafter and expert share. The default mode's NCCL all-reduce sums in place; the row-invariant mode's ordered
+all-reduce holds its temporaries. With this method the code that kept the last q, k, v chunk gave 519,655,424 and
+373,494,272 bytes on 1 and 2 GPUs, the peaks of `seventy engine` starts to the byte."""
 
 
-@pytest.mark.parametrize("tp, measured", NANO_TOWER_PEAKS)
-def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured):
+@pytest.mark.parametrize("tp, default, row_invariant", NANO_TOWER_PEAKS)
+def test_the_nano_tower_peak_is_counted_from_its_tensors(monkeypatch, tp, default, row_invariant):
     """Before a first start, the image term of Nano's reserve counts the tensors of the Pixtral tower at its peak in
-    whole allocation blocks (NemoChonkFamily.vision_peak_bytes), with the ordered all-reduce's temporaries on more
-    than one GPU: the measured peak to the byte. Before, the count without the all-reduce was 43 and 16 MiB below
-    on 3 and 4 GPUs."""
+    whole allocation blocks (NemoChonkFamily.vision_peak_bytes), with the all-reduce's temporaries of the mode on
+    more than one GPU (families.all_reduce_bytes): the measured peak to the byte in both modes."""
+    from seventy.ops import kernels
+
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     family = families.of(cfg)
     pixels, tokens = family.largest_image(cfg, None)
     assert (pixels, tokens) == (1540 * 1540, 55 * 55 + 54)
-    assert family.vision_peak_bytes(cfg, None, tp) == measured
+    for mode, measured in ((False, default), (True, row_invariant)):
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", mode)
+        assert family.vision_peak_bytes(cfg, None, tp) == measured, mode
 
 
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():
