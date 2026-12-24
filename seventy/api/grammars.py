@@ -11,6 +11,11 @@ token itself matches a tag. JSON values follow their JSON schema (%json, the JSO
   calls (one with parallel_tool_calls false), then the end token; the arguments follow the tool's parameters schema.
 - tool_choice "auto" with tools: the grammar starts at the first tool-call token (a trigger, as the lazy grammars of
   llama.cpp), after the reasoning; the tokens before it are free.
+- The request's own grammar (grammar, structured_outputs, structural_tag): the content follows it. With llama.cpp's
+  lazy grammar (grammar_lazy, grammar_triggers), the content is free up to the first trigger, and the grammar covers
+  the content from the trigger on (Lazy).
+- Completion requests (text_constraint): the reply text is the JSON value, or follows the grammar, from its start or
+  from the first trigger of a lazy grammar.
 
 The call formats are those of the families' chat templates and reply parsers (seventy.api.parsing for Qwen,
 mistral_parsing, inkling2_chat, minicpm5_chat), as llama.cpp's grammars of them (common/parsers/qwen3-coder.cpp,
@@ -27,6 +32,15 @@ import json
 from dataclasses import dataclass
 
 from ..engine.constrain import Constraint, check_grammar
+
+
+@dataclass(frozen=True)
+class Lazy:
+    """The triggers of a lazy grammar (llama.cpp's grammar_lazy): token ids that start the grammar with themselves,
+    and text patterns (seventy.engine.constrain.Constraint.patterns)."""
+
+    tokens: tuple[int, ...]
+    patterns: tuple[tuple[str, bool], ...]
 
 TAGS = {
     "qwen": {"think": "<think>", "think_end": "</think>", "call": "<tool_call>", "call_end": "</tool_call>"},
@@ -302,20 +316,42 @@ def _content_grammar(g: Builder) -> str:
     return "@user"
 
 
+def _with_user(text: str, grammar: str | None) -> str:
+    """The grammar text, with the request's own grammar as the sub-grammar @user of an llguidance grammar list."""
+    if grammar is None:
+        return text
+    return json.dumps({"grammars": [{"lark_grammar": text}, {"name": "user", "lark_grammar": grammar}]},
+                      ensure_ascii=False)
+
+
 def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_schema, tools: list | None,
-               thinking: bool, lazy: bool = True, grammar: str | None = None) -> Constraint | None:
+               thinking: bool, lazy: bool = True, grammar: str | None = None,
+               triggers: Lazy | None = None) -> Constraint | None:
     """The Constraint of a chat request (module docstring), or None when the reply is free. forced: tool_choice
     "required" or a named function (tools: the offered tools); single: parallel_tool_calls false; json_schema: the
     schema of response_format (None: no JSON format); grammar: the request's own grammar of the content (Lark text:
     seventy.api.reply_rules.user_grammar), which the reply grammar takes as the sub-grammar @user of an llguidance
     grammar list; thinking: the prompt ends inside the reasoning; lazy: build the grammar of tool calls for
-    tool_choice "auto" (False: leave such replies free). ValueError when the grammar cannot be used."""
+    tool_choice "auto" (False: leave such replies free); triggers: the request's grammar (or JSON format) is lazy
+    and starts at these triggers in the content. ValueError when the grammar cannot be used."""
     if fmt is None:
         return None
     funcs = tools_of(tools)
     if not (forced and funcs) and json_schema is None and grammar is None and not (lazy and funcs):
         return None
     g = Builder(fmt)
+    if triggers is not None and not forced and (json_schema is not None or grammar is not None):
+        if funcs and lazy:
+            raise ValueError("a lazy grammar (grammar_lazy) and the grammar of the tool calls of tool_choice auto "
+                             "cannot apply together: leave out grammar_lazy or the tools")
+        body = f"WS? {g.json(json_schema)}" if json_schema is not None else "@user"
+        if fmt.kind == "inkling":
+            body = f"{body} {fmt.tag('end')}"
+        after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()
+        out = Constraint(_with_user(g.text(body), grammar), triggers=triggers.tokens, after=after,
+                         patterns=triggers.patterns)
+        check_grammar(out.grammar)
+        return out
     if forced and funcs:
         start = f"{_reasoning(g, thinking, True)} WS? {_calls(g, funcs, single, False)}"
         out = Constraint(g.text(start))
@@ -323,11 +359,7 @@ def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_sche
         body = _content_json(g, json_schema) if json_schema is not None else _content_grammar(g)
         if funcs:
             body = f"({body} | WS? {_calls(g, funcs, single, False)})"
-        text = g.text(f"{_reasoning(g, thinking, False)} {body}")
-        if grammar is not None:
-            text = json.dumps({"grammars": [{"lark_grammar": text}, {"name": "user", "lark_grammar": grammar}]},
-                              ensure_ascii=False)
-        out = Constraint(text)
+        out = Constraint(_with_user(g.text(f"{_reasoning(g, thinking, False)} {body}"), grammar))
     else:
         trigger = {"qwen": "call", "minicpm5": "function", "mistral": "calls", "inkling": "tool"}[fmt.kind]
         after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()
@@ -337,3 +369,37 @@ def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_sche
         out = dataclasses.replace(out, texts=(fmt.ids["call"], fmt.ids["call_end"], texts))
     check_grammar(out.grammar)
     return out
+
+
+def text_constraint(*, json_schema, grammar: str | None, triggers: Lazy | None = None) -> Constraint | None:
+    """The Constraint of a completion request: the reply text is one JSON value of json_schema, or follows grammar
+    (Lark text), from the start of the reply or, with triggers, from the first trigger on (llama.cpp's lazy
+    grammars); None without a format. ValueError when the grammar cannot be used."""
+    if json_schema is None and grammar is None:
+        return None
+    text = f"start: WS? %json {schema_text(json_schema)}\n{WS}\n" if json_schema is not None else grammar
+    out = Constraint(text) if triggers is None else Constraint(text, triggers=triggers.tokens,
+                                                               patterns=triggers.patterns)
+    check_grammar(out.grammar)
+    return out
+
+
+def structural_tag(spec: dict, specials: dict[str, int]) -> str:
+    """The grammar (llguidance Lark text) of vLLM's structural_tag (seventy.api.fields: structures and triggers):
+    free text in which each structure starts at its trigger, its begin text, a JSON value of its schema and its end
+    text (llguidance.StructTag, as vLLM's llguidance backend). The schema goes to the grammar as it is: vLLM's
+    backend wraps it in a grammar of the schema first, which the %json of StructTag does not check. specials: the
+    control tokens of the tokenizer by text; triggers of the form <...> stay control tokens when every such trigger
+    is one."""
+    import llguidance
+
+    tags = []
+    for s in spec["structures"]:
+        schema = s["schema"]
+        if isinstance(schema, str):
+            schema = json.loads(schema)
+        trigger = next(t for t in spec["triggers"] if s["begin"].startswith(t))
+        tags.append(llguidance.StructTag(trigger=trigger, begin=s["begin"], grammar=schema if isinstance(schema, dict)
+                                         else {}, end=s["end"]))
+    angled = [t for t in spec["triggers"] if t.startswith("<") and t.endswith(">")]
+    return llguidance.StructTag.to_grammar(tags, assume_special=all(t in specials for t in angled))

@@ -17,6 +17,14 @@ with triggers (tool_choice "auto"), only the part from the first trigger token o
 lazy grammars of llama.cpp): the tokens before it are free. With `after`, the triggers count only after one of those
 tokens (the end of the reasoning). Free tokens take no mask and cost nothing.
 
+Text triggers (patterns: llama.cpp's lazy grammars with trigger words and patterns, common/sampling.cpp and
+src/llama-grammar.cpp, MIT, Copyright the ggml authors): the free part keeps the bytes of its tokens (the text of a
+control token included); after each token, a pattern that is found in them (a word or a pattern anywhere, a full
+pattern over all of them) starts the grammar at its first non-empty group, else at the match. The matcher then takes
+the text from there (as the tokens of the tokenizer) and the grammar applies from the next token on: the token that
+completes the trigger takes no mask (as in llama.cpp, where the text before the trigger is free too). A drafted token
+can complete a trigger: the rows after it take the masks of the grammar.
+
 The speculative graphs take their masks from a MaskBoard: the host computes them while the GPUs run the step's
 forward pass, and every rank reads them from mapped host memory.
 
@@ -44,12 +52,15 @@ class Constraint:
     start the grammar (the grammar takes the trigger as its first token); empty: the grammar starts with the reply.
     after: token ids after which the triggers count (empty: from the start of the reply). texts: the free-text
     string parameters of XML calls (Qwen format) for the mask cache of TextValues: (call tag id, call end tag id,
-    ((function name, (parameter names, ...)), ...)); empty: none."""
+    ((function name, (parameter names, ...)), ...)); empty: none. patterns: text triggers, (regular expression, full)
+    each: full patterns must match all the bytes of the free part, the others anywhere in them (Python re over
+    bytes); with triggers or patterns, the grammar starts at the first of them."""
 
     grammar: str
     triggers: tuple[int, ...] = ()
     after: tuple[int, ...] = ()
     texts: tuple = ()
+    patterns: tuple[tuple[str, bool], ...] = ()
 
     @staticmethod
     def of(value) -> "Constraint | None":
@@ -62,8 +73,9 @@ class Constraint:
             if texts:
                 call, end, funcs = texts
                 texts = (int(call), int(end), tuple((str(f), tuple(str(p) for p in ps)) for f, ps in funcs))
+            patterns = tuple((str(p), bool(full)) for p, full in value.get("patterns") or ())
             return Constraint(str(value["grammar"]), tuple(value.get("triggers") or ()),
-                              tuple(value.get("after") or ()), texts)
+                              tuple(value.get("after") or ()), texts, patterns)
         raise ValueError(f"a constraint must be a Constraint or a dict, not {type(value).__name__}")
 
 
@@ -248,6 +260,44 @@ class TextValues:
         return (state[5], state[3], state[4], state[6]) if state[0] == TEXT else None
 
 
+class TextTriggers:
+    """The text triggers of a Constraint (patterns), compiled. A pattern that is not full and has a bounded width
+    is searched only where a match can end in the new bytes; the others over all the bytes (as llama.cpp)."""
+
+    def __init__(self, patterns: tuple[tuple[str, bool], ...]):
+        import re
+
+        self.items = []
+        for source, full in patterns:
+            try:
+                rx = re.compile(source.encode("utf-8"))
+                width = None if full else _max_width(source)
+            except (re.error, ValueError) as e:
+                raise ValueError(f"the grammar trigger pattern {source!r} cannot be used: {e}") from None
+            self.items.append((rx, full, width))
+
+    def find(self, data: bytearray, before: int) -> int | None:
+        """Where the grammar starts in data (the first non-empty group of the first pattern that matches, else the
+        match), or None; before: the bytes of data that the patterns had already seen."""
+        for rx, full, width in self.items:
+            if full:
+                m = rx.fullmatch(data)
+            else:
+                m = rx.search(data, max(0, before - width + 1) if width is not None else 0)
+            if m is not None:
+                return next((m.start(i) for i in range(1, (m.re.groups or 0) + 1) if m.start(i) < m.end(i)),
+                            m.start())
+        return None
+
+
+def _max_width(source: str) -> int | None:
+    """The most bytes that a match of a regular expression (bytes) can hold, or None when it has no bound."""
+    import re._parser as parser
+
+    _, most = parser.parse(source.encode("utf-8")).getwidth()
+    return None if most >= parser.MAXREPEAT else int(most)
+
+
 def default_mask_threads() -> int:
     """The threads of the masks of a step: half the CPUs, 1 to 16 (the engine's other threads and processes keep
     the rest)."""
@@ -302,6 +352,14 @@ class Grammars:
             data = self._bytes[token] = None if tok.is_special_token(token) else tok.decode_bytes([token])
         return data
 
+    def token_text(self, token: int) -> bytes:
+        """The text of a token as bytes, a control token's text included (the text triggers read it)."""
+        return self.vocab.result().tok.decode_bytes([int(token)])
+
+    def tokenize(self, data: bytes) -> list[int]:
+        """The tokens of a text (UTF-8 bytes; the text of a control token gives that token)."""
+        return list(self.vocab.result().tok.tokenize_bytes(bytes(data)))
+
 
 class Constrained:
     """The matcher of one request and where its reply is: in the grammar (GRAMMAR), before a trigger (FREE), or
@@ -310,15 +368,22 @@ class Constrained:
     token (Grammars.token_bytes; None: no mask cache of free-text values). With Constraint.texts, `text` follows the
     free-text values of the kept reply (TextValues) and `cache` holds the masks of its current value by key."""
 
-    def __init__(self, constraint: Constraint, matcher, eos: tuple[int, ...], token_bytes=None):
+    def __init__(self, constraint: Constraint, matcher, eos: tuple[int, ...], token_bytes=None, token_text=None,
+                 tokenize=None):
         self.constraint = constraint
         self._m = matcher
         self.eos = frozenset(int(t) for t in eos)
-        self.state = GRAMMAR if not constraint.triggers else (WAIT if constraint.after else FREE)
+        lazy = constraint.triggers or constraint.patterns
+        self.state = GRAMMAR if not lazy else (WAIT if constraint.after else FREE)
         self.failed: str | None = None
         self.values = TextValues(constraint.texts, token_bytes) if constraint.texts and token_bytes else None
         self.text = self.values.start if self.values is not None else None
         self.cache: dict = {}
+        if constraint.patterns and (token_text is None or tokenize is None):
+            raise ValueError("text triggers need the token texts and the tokenizer of the matchers")
+        self.patterns = TextTriggers(constraint.patterns) if constraint.patterns else None
+        self.token_text, self.tokenize = token_text, tokenize
+        self.free = bytearray()
 
     def text_value(self) -> int | None:
         """The number of the free-text value that the kept reply is in (None: outside one). The cache takes only the
@@ -358,44 +423,56 @@ class Constrained:
         self.failed = reason
         print(f"seventy: constrained decoding stopped for a request: {reason}", file=sys.stderr, flush=True)
 
-    def _next(self, state: str, token: int) -> str:
-        """The state after a token in a free state."""
+    def _next(self, state: str, token: int, free: bytearray | None = None) -> tuple[str, list[int] | None]:
+        """(the state after a token in a free state, the tokens of the text from a text trigger on when the token
+        completes one, else None). free: the bytes of the free part before the token, which the token's text joins
+        (text triggers)."""
         c = self.constraint
-        if state == WAIT and token in c.after:
-            return FREE
+        if state == WAIT:
+            if token in c.after:
+                if free is not None:
+                    del free[:]
+                return FREE, None
+            return WAIT, None
         if state == FREE and token in c.triggers:
-            return GRAMMAR
-        return state
+            return GRAMMAR, None
+        if state == FREE and self.patterns is not None:
+            before = len(free)
+            free += self.token_text(token)
+            start = self.patterns.find(free, before)
+            if start is not None:
+                return GRAMMAR, self.tokenize(bytes(free[start:]))
+        return state, None
 
     def needs(self, drafts: list[int]) -> bool:
         """Whether a row of a step with these drafts may take a mask: the reply is in the grammar, or a draft can
         start it."""
         if self.failed is not None:
             return False
-        state = self.state
-        for t in drafts:
-            if state == GRAMMAR:
-                break
-            state = self._next(state, int(t))
-        return state == GRAMMAR
+        if self.state == GRAMMAR:
+            return True
+        return self.plan(drafts) is not None
 
-    def plan(self, drafts: list[int]) -> tuple[int, int] | None:
+    def plan(self, drafts: list[int]) -> tuple[int, int, list[int]] | None:
         """Where the matcher works in a step with these drafts: (the row from which it writes masks, the first row
-        that takes one), or None when no row takes a mask. In the grammar: (0, 0). Before a trigger: the trigger is
-        draft j; the matcher writes row j (the mask before the trigger, which the trigger must pass) and row j + 1
-        takes the first mask. An end token among the drafts before the grammar starts: None."""
+        that takes one, the tokens that the matcher takes first), or None when no row takes a mask. In the grammar:
+        (0, 0, []). Before a trigger token: the trigger is draft j; the matcher writes row j (the mask before the
+        trigger, which the trigger must pass) and row j + 1 takes the first mask. Draft j completes a text trigger:
+        the matcher takes the text from the trigger on and writes the rows from j + 1. An end token among the drafts
+        before the grammar starts: None."""
         if self.failed is not None:
             return None
         if self.state == GRAMMAR:
-            return 0, 0
+            return 0, 0, []
         state = self.state
+        free = bytearray(self.free) if self.patterns is not None and drafts else None
         for j, t in enumerate(drafts):
             t = int(t)
             if t in self.eos:
                 return None
-            state = self._next(state, t)
+            state, prefix = self._next(state, t, free)
             if state == GRAMMAR:
-                return j, j + 1
+                return (j + 1, j + 1, prefix) if prefix is not None else (j, j + 1, [])
         return None
 
     def masks(self, drafts: list[int], out: np.ndarray) -> list[bool]:
@@ -419,8 +496,18 @@ class Constrained:
         for t in tokens:
             t = int(t)
             if self.state != GRAMMAR:
-                self.state = self._next(self.state, t)
+                self.state, prefix = self._next(self.state, t, self.free)
                 if self.state != GRAMMAR:
+                    continue
+                if prefix is not None:
+                    self.free = bytearray()
+                    m = self.m
+                    if m is None:
+                        return
+                    if m.validate_tokens(prefix) != len(prefix) or not m.consume_tokens(prefix):
+                        self._fail(f"the text from the trigger on breaks the reply grammar "
+                                   f"({m.get_error() or 'not allowed'})")
+                        return
                     continue
             m = self.m
             if m is None or m.is_stopped():
@@ -459,9 +546,13 @@ def fill(executor, jobs: list, out: np.ndarray) -> list[list[bool]]:
         where = c.plan(drafts)
         if where is None or c.m is None:
             continue
-        at, keep = where
+        at, keep, prefix = where
         keys = c.keys(drafts)
         taken = 0
+        if prefix:
+            if c.m.validate_tokens(prefix) != len(prefix) or not c.m.consume_tokens(prefix):
+                continue
+            taken = len(prefix)
         if at == 0 and c.cache:
             at = _cached_rows(c, drafts, keys, out, first, rows)
             if at is None:

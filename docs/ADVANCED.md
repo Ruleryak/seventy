@@ -346,10 +346,23 @@ of the reply, as vLLM and llama.cpp do), so the reply has the format.
 
 - `response_format`: `text`, `json_object` (the content is a JSON object or array) or `json_schema` (the content is
   JSON that matches the schema). The reasoning comes first, as usual.
-- The same with the fields of llama.cpp and vLLM (one format per request): llama.cpp's `json_schema` (a schema) and
-  `grammar` (GBNF or Lark text: the content follows the grammar), and vLLM's `structured_outputs` with one of `json`,
-  `json_object`, `regex`, `choice` (the content is one of the strings) or `grammar`. Not `structural_tag`, nor
-  llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`).
+- The same with the fields of llama.cpp and vLLM: llama.cpp's `json_schema` (a schema) and `grammar` (GBNF or Lark
+  text: the content follows the grammar), and vLLM's `structured_outputs` with one of `json`, `json_object`,
+  `regex`, `choice` (the content is one of the strings), `grammar` or `structural_tag`. A GBNF literal with the text
+  of a control token (for example `<tool_call>`) also takes that token, as in llama.cpp.
+- `structural_tag` (also as `response_format` type `structural_tag`): `structures` (each with `begin`, `schema`,
+  `end`) and `triggers`. The content is free text; at a trigger, a structure starts with its `begin`, then a JSON
+  value of its `schema`, then its `end`. Not the form with `format` (XGrammar's).
+- llama.cpp's lazy grammars: with `grammar_lazy: true`, the grammar (or JSON format) starts at the first trigger of
+  `grammar_triggers` (type 0 token, 1 word, 2 pattern, 3 pattern of the whole text; the text before the trigger is
+  free, and the trigger is the start of the grammar's text). A trigger word that is one token must be in
+  `preserved_tokens`. In chat replies the triggers count in the content (after the reasoning); a lazy grammar and
+  the tool calls of `auto` cannot apply together (HTTP 400).
+- More than one format field: `response_format` replaces the format of its kind in `structured_outputs` (as vLLM)
+  and the schema of `json_schema` (as llama.cpp; `json_object` without a schema keeps `json_schema`). Fields that
+  give different formats get HTTP 400.
+- Completion requests take the same format fields: the reply text follows the format. In completion text, the
+  special tokens of `preserved_tokens` show as text.
 - `tool_choice`: `none`, `auto` (the default), `required`, or `{"type": "function", "function": {"name": ...}}` (the
   prompt then offers only that function). With `required` or a named function the reply is one or more tool calls
   (one with `parallel_tool_calls: false`), with arguments that match the tool's `parameters` schema.
@@ -419,11 +432,9 @@ in `samplers`, as in llama.cpp.
 Limits: requests with llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words` or
 `logprob_token_ids` sample on the host in every step, which is slower. DRY scans its window at each step: about
 0.6 ms per 1,000 tokens of `dry_penalty_last_n` (default 64; -1: the whole context). Refused (HTTP 400): beam search,
-`best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, llama.cpp's lazy grammars, slots and
-context shift fields, vLLM's disaggregated-serving and render-endpoint fields, the format fields (`response_format`,
-`json_schema`, `grammar`, `structured_outputs`) in completion requests, `reasoning_format` `none` with a format
-field, tool_choice `required` or a named function, or `parallel_tool_calls: false` (the reply is not parsed, so these
-cannot apply).
+`best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, slots and context shift fields, vLLM's
+disaggregated-serving and render-endpoint fields, `reasoning_format` `none` with a format field, tool_choice
+`required` or a named function, or `parallel_tool_calls: false` (the reply is not parsed, so these cannot apply).
 
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in

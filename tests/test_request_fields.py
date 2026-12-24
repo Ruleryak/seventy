@@ -63,10 +63,36 @@ def test_true_and_false_are_not_numbers(app):
     assert client.post("/v1/completions", json={**CMPL, "length_penalty": True}).status_code == 400
 
 
-def test_completions_refuse_response_format(app):
-    client, _ = app
-    r = client.post("/v1/completions", json={**CMPL, "response_format": {"type": "json_object"}})
-    assert r.status_code == 400 and "chat requests" in r.json()["error"]["message"]
+def test_completion_requests_take_the_format_fields(app):
+    """/v1/completions takes response_format, llama.cpp's json_schema and grammar, vLLM's structured_outputs and the
+    lazy grammars: the engine gets the grammar of the reply text (from its start, or from the trigger on), as vLLM and
+    llama.cpp apply them to completions."""
+    client, engine = app
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+    lazy = {"grammar": 'root ::= "x" [0-9]+', "grammar_lazy": True,
+            "grammar_triggers": [{"type": 1, "value": "x y"}, {"type": 2, "value": "z+(x)"}]}
+    for extra, part in (({"response_format": {"type": "json_object"}}, "%json"), ({"json_schema": schema}, "integer"),
+                        ({"grammar": 'root ::= "a" | "b"'}, '"a"'),
+                        ({"structured_outputs": {"regex": "[ab]+"}}, "[ab]"),
+                        ({"structured_outputs": {"choice": ["a", "b"]}}, '"b"'), (lazy, '"x"')):
+        r = client.post("/v1/completions", json={**CMPL, **extra})
+        assert r.status_code == 200, (extra, r.text)
+        cons = engine.params[-1].constraint
+        assert cons is not None and part in cons.grammar, extra
+        assert bool(cons.patterns) == (extra is lazy), extra
+    assert engine.params[-1].constraint.patterns == (("x\\ y", False), ("z+(x)", False))
+    r = client.post("/v1/completions", json={**CMPL, "grammar": 'root ::= "a"', "min_tokens": 3})
+    assert r.status_code == 400 and "min_tokens" in r.json()["error"]["message"]
+
+
+def test_preserved_tokens_show_in_completion_text(app):
+    """llama.cpp's preserved_tokens: a special token named there keeps its text in the completion text (the other
+    special tokens give none, as with skip_special_tokens)."""
+    client, engine = app
+    engine.reply = ids("a <s> b") + [EOS]
+    assert client.post("/v1/completions", json=CMPL).json()["choices"][0]["text"] == "a b"
+    r = client.post("/v1/completions", json={**CMPL, "preserved_tokens": ["<s>"]})
+    assert r.json()["choices"][0]["text"] == "a <s> b"
 
 
 def test_stream_options_fields(app):
@@ -800,10 +826,12 @@ def test_a_second_request_with_an_id_in_use_is_refused_and_the_first_goes_on(app
 
 
 def test_the_format_fields_of_llama_cpp_and_vllm_map_onto_constrained_decoding():
-    """Chat requests: llama.cpp's json_schema and vLLM's structured_outputs json (object or JSON text) and json_object
-    become response_format; llama.cpp's grammar (GBNF or Lark) and vLLM's structured_outputs grammar, regex and choice
-    become the reply grammar (Lark text). More than one format, an empty or unknown kind and wrong types are refused;
-    completion requests refuse every format field (constrained decoding applies to chat requests)."""
+    """llama.cpp's json_schema and vLLM's structured_outputs json (object or JSON text) and json_object become
+    response_format, vLLM's structural_tag a response_format of that type; llama.cpp's grammar (GBNF or Lark) and
+    vLLM's structured_outputs grammar, regex and choice become the reply grammar (Lark text). More than one format
+    field: response_format replaces the format of its kind (vLLM's structured_outputs, llama.cpp's json_schema; a
+    json_object without a schema keeps json_schema, as llama.cpp); different formats, an empty or unknown kind,
+    XGrammar's structural_tag form and wrong types are refused. Chat and completion requests take them all."""
     schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
     norm = lambda **kw: fields.normalize({"messages": [], **kw}, fields.CHAT)
     want = {"type": "json_schema", "json_schema": {"name": "json_schema", "schema": schema}}
@@ -815,14 +843,33 @@ def test_the_format_fields_of_llama_cpp_and_vllm_map_onto_constrained_decoding()
     assert norm(structured_outputs={"choice": ["x", 'y"z']})["grammar"] == 'start: "x" | "y\\"z"'
     assert norm(structured_outputs={"grammar": 'root ::= "a"', "disable_fallback": True})["grammar"] == 'root ::= "a"'
     assert "grammar" not in norm(grammar="") and "response_format" not in norm(json_schema={})
+    other = {"type": "object", "properties": {"b": {"type": "string"}}}
+    rf = {"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}
+    assert norm(response_format=rf, json_schema=other)["response_format"] == rf
+    assert norm(response_format=rf, structured_outputs={"json": other})["response_format"] == rf
+    assert norm(response_format={"type": "json_object"}, json_schema=other)["response_format"]["json_schema"][
+        "schema"] == other
+    assert norm(response_format={"type": "json_object", "schema": other})["response_format"]["json_schema"][
+        "schema"] == other
+    assert norm(json_schema=schema, structured_outputs={"json": schema})["response_format"] == want
+    tag = {"structures": [{"begin": "<f=a>", "schema": schema, "end": "</f>"}], "triggers": ["<f="]}
+    assert norm(structured_outputs={"structural_tag": json.dumps(tag)})["response_format"] == {
+        "type": "structural_tag", **tag}
+    assert norm(response_format={"type": "structural_tag", **tag})["response_format"] == {"type": "structural_tag",
+                                                                                          **tag}
     for bad, words in ((dict(json_schema=schema, grammar='root ::= "a"'), "give one of them"),
                        (dict(response_format={"type": "json_object"}, structured_outputs={"regex": "a"}), "give one"),
+                       (dict(response_format=rf, structured_outputs={"json_object": True}), "give one"),
                        (dict(structured_outputs={"regex": "a", "choice": ["b"]}), "exactly one"),
-                       (dict(structured_outputs={"structural_tag": "{}"}), "structural_tag is not supported"),
+                       (dict(structured_outputs={"structural_tag": {"type": "structural_tag", "format": {}}}),
+                        "XGrammar"),
+                       (dict(structured_outputs={"structural_tag": {"structures": [], "triggers": []}}), "non-empty"),
+                       (dict(response_format={"type": "structural_tag", "structures": [
+                           {"begin": "<g>", "schema": {}, "end": ""}], "triggers": ["<f"]}), "none of the triggers"),
                        (dict(structured_outputs={"choice": "a"}), "list of strings"),
                        (dict(json_schema="{}"), "object"), (dict(grammar=["a"]), "grammar text")):
         with pytest.raises(ValueError, match=words):
             norm(**bad)
-    for name, value in (("json_schema", schema), ("grammar", 'root ::= "a"'), ("structured_outputs", {"regex": "a"})):
-        assert "applies to chat requests" in fields.refused(fields.COMPLETIONS)[name][1]
-        assert name in fields.taken(fields.CHAT)
+    for name in ("response_format", "json_schema", "grammar", "structured_outputs", "grammar_lazy",
+                 "grammar_triggers", "preserved_tokens"):
+        assert name in fields.taken(fields.CHAT) and name in fields.taken(fields.COMPLETIONS)

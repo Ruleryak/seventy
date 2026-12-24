@@ -29,7 +29,7 @@ from ..engine.sampling import SamplingParams
 from . import fields, qwen4_chat
 from .chat import PROMPT_OPTIONS, TemplateError
 from .core import EngineClient
-from .detok import IncrementalDecoder
+from .detok import IncrementalDecoder, KeptTokens
 from .parsing import THINK_END, THINK_START, Delta
 from .prefix_tokens import encode_text
 from .grammars import ReplyFormat
@@ -883,7 +883,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             await warm(body)
             params = sampling(body, len(prompt), open_thinking)
             params.constraint = await asyncio.to_thread(rules.constraint, reply_format, tools, open_thinking,
-                                                        not (params.min_tokens or params.ignore_eos))
+                                                        not (params.min_tokens or params.ignore_eos), tokenizer)
             params.check()
         except (ValueError, TemplateError) as e:
             return error(400, str(e))
@@ -1100,6 +1100,15 @@ def create_app(config: ServerConfig) -> FastAPI:
             limits = Limits.of(body)
             await warm(body)
             params = sampling(body, len(prompt))
+            rules = ReplyRules(body)
+            if rules.json or rules.grammar or rules.lazy:
+                if not constrain.available():
+                    raise ValueError("a reply format (response_format, json_schema, grammar, structured_outputs) "
+                                     "needs constrained decoding (the llguidance package), which this server does "
+                                     "not have")
+                params.constraint = await asyncio.to_thread(rules.text_constraint, tokenizer)
+                params.check()
+            keep = rules.preserved_ids(tokenizer)
         except ValueError as e:
             return error(400, str(e))
         if not prompt or len(prompt) >= max_len:
@@ -1117,10 +1126,12 @@ def create_app(config: ServerConfig) -> FastAPI:
         if echo_lp and not own_prompt_lp:
             params.prompt_logprobs = params.logprobs
 
+        text_tokenizer = KeptTokens(tokenizer, keep) if keep and skip_special else tokenizer
+
         async def run(i: int):
             sub = rids[i]
             stops = StopFilter(stop_list, keep_stop)
-            dec = IncrementalDecoder(tokenizer, skip_special_tokens=skip_special)
+            dec = IncrementalDecoder(text_tokenizer, skip_special_tokens=skip_special)
             indent, clock = IndentLimit(limits.indent), limits.clock()
             async for out in client.generate(prompt, choice_params(params, i), sub, arrival=arrival):
                 tokens = output_tokens(out, keep_stop, stop_ids)
