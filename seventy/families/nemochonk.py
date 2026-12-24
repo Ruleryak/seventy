@@ -627,22 +627,32 @@ class NemoChonkFamily(Family):
                 "preserve": False}
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
-        """48 bytes per hidden value of each prompt row (the GDP, sparse-attention and MoE buffers of a prompt step,
-        and the CUDA graphs beyond the shared quarter GiB): fitted to starts of the official checkpoint on 2, 3 and 4
-        GPUs with and without MTP (prompt step of 8192 rows: 1.35 GiB, of which the shared terms of
-        memory.activation_estimate are 0.41 GiB; CUDA graphs 0.37 to 0.41 GiB). On one GPU, ONE_GPU_GRAPHS more. A
-        GGUF build's dense layers (`-` in the layer pattern) run their up projection through Linear, then
-        clamped_relu2 in FP32: the FP16 product and two FP32 temporaries of the rank's dense_hidden columns
-        (10 bytes per value); the fit holds the MoE layer's pair buffers (the FP16 expert_hidden and FP32 latent
-        values of each of the experts_per_token pairs of a row), so the dense layer adds what it holds beyond them.
+        """42 bytes per hidden value of each prompt row (the GDP, sparse-attention and MoE buffers of a prompt step)
+        and cuBLAS's workspace (CUBLAS_WORKSPACE, which a start without the vision tower makes in its first prompt
+        step): the prompt steps of 8192 rows of the official checkpoint measured 1.349 GiB on 1 to 4 GPUs with and
+        without MTP, of which the shared terms of memory.activation_estimate are 0.41 GiB (this count: 1.42 GiB with
+        the workspace). The CUDA graphs are graph_bytes. A GGUF build's dense layers (`-` in the layer pattern) run
+        their up projection through Linear, then clamped_relu2 in FP32: the FP16 product and two FP32 temporaries of
+        the rank's dense_hidden columns (10 bytes per value); the fit holds the MoE layer's pair buffers (the FP16
+        expert_hidden and FP32 latent values of each of the experts_per_token pairs of a row), so the dense layer adds
+        what it holds beyond them.
         UD-IQ2_XXS on one GPU (--expert-offload 0.25, 8192 rows): the prompt step peaks in a dense layer at
         1.46 GiB (two FP32 temporaries of 384 MiB). The official checkpoint has no such temporaries: with the 16-bit
         masters (the default) and with --nano-fp8, the GEMM gives an FP32 product to latent_moe.scale_act_f16 (one
-        launch, one rounding to FP16); one GPU, --expert-offload 0.8, MTP: 1.35 GiB measured with each."""
+        launch, one rounding to FP16); one GPU, --expert-offload 0.8, MTP: 1.35 GiB measured with each. Without the
+        vision tower, UD-IQ2_XXS on one GPU measured 1,577,626,112 bytes (this count: 1,585,577,984)."""
         fc = cfg.text.family_config
         dense = rows * (-(-fc.dense_hidden // tp)) * 10 if gguf else 0
         pairs = rows * fc.experts_per_token * (2 * fc.expert_hidden + 4 * fc.latent_dim)
-        return rows * cfg.text.hidden_size * 48 + max(0, dense - pairs) + (ONE_GPU_GRAPHS if tp == 1 else 0)
+        return rows * cfg.text.hidden_size * 42 + max(0, dense - pairs) + CUBLAS_WORKSPACE
+
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
+        """Family.graph_bytes: the most that the CUDA graphs of starts took with 8 streams (graphs_measured, less the
+        sparse-attention selection workspace that their warm-up makes: workspace_bytes, which the plan counts in the
+        overhead and the engine's reserve leaves out since it stays allocated): GRAPHS_MTP with the MTP layer
+        (drafter "MTP"), else GRAPHS_PLAIN, by one GPU and more."""
+        table = GRAPHS_MTP if drafter == "MTP" or captures else GRAPHS_PLAIN
+        return table[0 if tp == 1 else 1]
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth: each MoE layer's router [experts, hidden] on every GPU twice in FP16 (the router of
@@ -843,10 +853,14 @@ def pixtral_largest(unit: int, max_image_size: int, max_pixels: int | None) -> t
     return cols, min(side, -(-limit // cols))
 
 
-ONE_GPU_GRAPHS = 100 << 20
-"""The CUDA graphs of Mistral 5 Nano on one GPU beyond those on 2 to 4: starts on one GPU measured 0.463 GiB (official
-checkpoint, --expert-offload 0.8) and 0.469 GiB (unsloth's UD-IQ2_XXS, 0.25), on 2 to 4 GPUs 0.37 to 0.41 GiB: up to
-0.1 GiB more. With 64 MiB the estimate of the UD-IQ2_XXS start was 9 MiB below its measured reserve."""
+GRAPHS_PLAIN = (72 << 20, 96 << 20)
+"""The CUDA graphs of Mistral 5 Nano without a drafter on one GPU and on more (8 streams): UD-IQ2_XXS on one GPU
+measured 69.5 MiB (8 streams; 49.5 with 4, 38.0 with 4 at a context of 159,744 tokens), on 2 and 4 GPUs 91.5 and
+71.5 MiB (graphs_measured less workspace_bytes)."""
+GRAPHS_MTP = (184 << 20, 120 << 20)
+"""The CUDA graphs of Mistral 5 Nano with its MTP layer (8 streams) on one GPU and on more: the official checkpoint
+and UD-IQ2_XXS on one GPU measured 169.5 to 175.5 MiB, on 2 to 4 GPUs 91.5 to 113.5 MiB (graphs_measured less
+workspace_bytes)."""
 SELECT_ROWS = 64
 """model.nemochonk.SELECT_ROWS (the family module does not import PyTorch)."""
 SELECT_TOP = 2048

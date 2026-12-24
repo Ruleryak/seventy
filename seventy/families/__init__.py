@@ -502,7 +502,8 @@ class Family:
     def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """The CUDA graphs' memory on each of tp GPUs in the reserve estimate (memory.activation_estimate); captures:
         the prompt steps capture features for a DFlash2 or DSpark drafter, drafter: its method (memory.drafter_method:
-        "DFlash2" or "DSpark"; None: not known). graph_reserve by default."""
+        "DFlash2" or "DSpark"; "MTP": the model's MTP layer; None: no drafter or not known). graph_reserve by
+        default."""
         return self.graph_reserve
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,

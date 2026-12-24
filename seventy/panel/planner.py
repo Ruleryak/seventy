@@ -331,11 +331,14 @@ def captures(s: Settings, cfg, drafter) -> bool:
 
 
 def drafter_kind(s: Settings, cfg, drafter) -> str | None:
-    """The method of the drafter whose features the prompt steps capture (memory.drafter_method): the drafter
-    checkpoint's, or "DSpark" for an MTP drafter in a file of its own (Inkling 2's own drafter); None without one."""
+    """The method of the drafter (memory.drafter_method): the drafter checkpoint's, "DSpark" for an MTP drafter in a
+    file of its own whose features the prompt steps capture (Inkling 2's own drafter), "MTP" for the model's MTP
+    layer; None without one."""
     if drafter is not None:
         return drafter.method
-    return "DSpark" if captures(s, cfg, drafter) else None
+    if captures(s, cfg, drafter):
+        return "DSpark"
+    return "MTP" if s.draft_model == "mtp" else None
 
 
 def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, drafter, rings: int,

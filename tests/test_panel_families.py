@@ -1203,14 +1203,17 @@ def test_qwen_models_keep_the_expert_slots_that_were_measured(key, slots, monkey
 @pytest.mark.parametrize("tp, gguf, reserve", [(1, False, 2_501_618_176), (1, True, 2_628_211_200),
                                                (2, False, 2_438_700_544)])
 def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memory(tp, gguf, reserve):
-    """Before a first start, Mistral 5 Nano's activation reserve with its MTP layer holds what engine starts with a
-    share of the experts in host memory measured: the official checkpoint on one GPU (0.8 in host memory: CUDA graphs
-    0.463 GiB, ONE_GPU_GRAPHS more than on 2 to 4 GPUs) and on two (0.25), unsloth's UD-IQ2_XXS on one GPU (0.25: the
-    prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB), and at most 0.2 GiB more. Before,
-    the estimate was 2.30 GiB for each."""
-    cfg = load_config(snapshot(NANO))
-    estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf)
-    assert reserve <= estimate <= reserve + 0.2 * 2**30
+    """Before a first start, Mistral 5 Nano's activation reserve with its MTP layer (drafter "MTP") and the
+    sparse-attention selection workspace of the model's context (NemoChonkFamily.workspace_bytes, which the plan counts
+    in the overhead) hold what engine starts with a share of the experts in host memory measured, and at most 0.2 GiB
+    more: the official checkpoint on one GPU (0.8 in host memory) and on two (0.25), unsloth's UD-IQ2_XXS on one GPU
+    (0.25: the prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB). These starts measured
+    the workspace (304.5 MiB at 1,048,576 tokens) in their CUDA graphs, since their graphs' warm-up made it; the
+    engine's reserve now leaves it out (it stays allocated). Before, the estimate was 2.30 GiB for each."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
+    workspace = families.of(cfg).workspace_bytes(cfg, cfg.text.max_context, tp)
+    estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf, drafter="MTP")
+    assert reserve <= estimate + workspace <= reserve + 0.2 * 2**30
 
 
 NANO_TOWER_PEAKS = [(1, 471_633_920), (2, 349_483_520), (3, 352_328_704), (4, 299_295_232)]
