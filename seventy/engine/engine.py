@@ -464,10 +464,11 @@ class Engine:
         config.max_num_seqs = memory.engine_streams(config.max_num_seqs, budget_min, per_slot, per_block,
                                                     config.max_model_len, config.block_size, config.prefix_cache,
                                                     config.cache_entries, has_host)
+        num_blocks, entries = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block,
+                                               config.max_model_len, config.block_size, config.prefix_cache,
+                                               config.cache_entries, has_host)
         if auto:
-            blocks, _ = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block, config.max_model_len,
-                                         config.block_size, config.prefix_cache, config.cache_entries, has_host)
-            whole = (blocks * config.block_size >= config.max_model_len
+            whole = (num_blocks * config.block_size >= config.max_model_len
                      and config.max_num_seqs >= memory.AUTO_FULL_STREAMS)
             target = (f"hold one request at the full context ({config.max_model_len:,} tokens)" if whole else
                       f"leave a KV cache of at least {min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens")
@@ -475,16 +476,12 @@ class Engine:
                             f"(--max-num-seqs sets them)")
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
-        entries = memory.prefix_entries(config.max_num_seqs, config.prefix_cache, config.cache_entries, budget_min,
-                                        per_slot, has_host, min(need, 64) * per_block)
         total_slots = slots + entries
         state = (total_slots + 1) * per_slot
-        num_blocks = (budget_min - state) // per_block
         if num_blocks < min(need, 64):
             offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
             raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries, offload))
-        num_blocks = min(num_blocks, need * total_slots)
         _stage("cache", f"{num_blocks * config.block_size} KV tokens on each GPU")
         small = memory.small_kv_warning(num_blocks * config.block_size, config.max_model_len, slots, per_slot)
         if small:

@@ -679,7 +679,9 @@ The planner and the engine use one memory model. Per GPU:
   goes down to 1 per stream when 3 per stream would take more than a tenth of the memory for the KV cache and the
   states. Without it, the default stays 3 per stream when they leave room for the smallest KV cache (1,024 tokens, or
   the whole context when it is shorter); else it goes down in the same way. In both cases it stops at what leaves room
-  for the smallest KV cache; with no room for any entry, the engine starts without a prefix cache and says so.
+  for one request at the full context when the states of the streams, the scratch slot and one entry leave it
+  (`memory.entry_floor`), else for the smallest KV cache; with no room for any entry, the engine starts without a
+  prefix cache and says so. The engine and the panel's plan size the entries with the same call (`memory.kv_blocks`).
 - Host memory: the host tier of the prefix cache (`--host-cache-gib`, by default a quarter of the free RAM) is
   page-locked when the engine starts. Each rank keeps its own share of the KV blocks and states, in the layout of
   its GPU cache, so moving an entry is one copy per kind of data on each GPU.

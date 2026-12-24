@@ -2184,13 +2184,27 @@ SMALL_KV_TOKENS = 32768
 start: one long request does not fit it."""
 
 
+def entry_floor(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
+                prefix_cache: bool) -> int:
+    """The kv_floor of prefix_entries for one GPU whose KV budget is budget bytes with streams state slots: the KV
+    blocks of one request at max_model_len when the state slots of the streams, the scratch slot and one entry (with
+    the prefix cache) leave them, else the engine's smallest KV cache (64 blocks, or max_model_len when shorter). So
+    the default entries never take the memory of one request at the full context: on Flash-Next with its MTP drafter
+    on three 32 GB GPUs, 2 streams with 4 entries left 246,160 KV tokens, with 1 entry 263,600 (context 262,144)."""
+    need = -(-max_model_len // block_size)
+    if budget - (streams + 1 + int(prefix_cache)) * per_slot >= need * per_block:
+        return need * per_block
+    return min(need, 64) * per_block
+
+
 def kv_blocks(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
               prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> tuple[int, int]:
     """(KV blocks, prefix-cache entries) of one GPU whose KV budget is budget bytes with streams state slots, as the
-    engine sizes them (Engine.__init__): the entries of prefix_entries, one scratch slot, and at most the blocks that
-    all slots at the full context take."""
+    engine (Engine.__init__) and the panel's plan (planner.kv_plan) size them: the entries of prefix_entries with
+    entry_floor, one scratch slot, and at most the blocks that all slots at the full context take."""
     need = -(-max_model_len // block_size)
-    entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host, min(need, 64) * per_block)
+    floor = entry_floor(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache)
+    entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host, floor)
     total = streams + entries
     blocks = (budget - (total + 1) * per_slot) // per_block
     return max(0, min(blocks, need * total)), entries
