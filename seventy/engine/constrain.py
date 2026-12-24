@@ -214,6 +214,9 @@ class TextValues:
         self.free = {name.encode(): {p.encode() for p in params} for name, params in funcs}
         self.token_bytes = token_bytes
         self.start = (OUT, b"", b"", 0, 0, 0, b"")
+        self.steps: dict = {}
+        """(c, t, pend, token) -> (c, t, pend) after a token that stays inside a free-text value (the byte loop of
+        feed once per key: the tokens of a value repeat)."""
 
     def feed(self, state: tuple, token: int) -> tuple:
         """The state after one token. The call tag starts a call; any other special token (the call end tag, the
@@ -223,9 +226,14 @@ class TextValues:
             return CALL, b"", b"", 0, 0, value, b""
         if mode == OUT:
             return state
+        if mode == TEXT:
+            step = self.steps.get((c, t, pend, token))
+            if step is not None:
+                return TEXT, func, line, step[0], step[1], value, step[2]
         data = self.token_bytes(token)
         if data is None:
             return OUT, b"", b"", 0, 0, value, b""
+        key = (c, t, pend, token) if mode == TEXT else None
         for byte in data:
             if mode == TEXT:
                 c, t = _CLOSE_STEPS[c][byte], _TAG_STEPS[t][byte]
@@ -234,7 +242,7 @@ class TextValues:
                 elif byte >= 0xC0:
                     pend = bytes((byte,))
                 if c == len(VALUE_CLOSE):
-                    mode, line, c, t = CALL, b"", 0, 0
+                    mode, line, c, t, key = CALL, b"", 0, 0, None
             elif mode == PARAM:
                 c = _CLOSE_STEPS[c][byte]
                 if c == len(VALUE_CLOSE):
@@ -252,6 +260,8 @@ class TextValues:
                         mode, value, c, t, pend = TEXT, value + 1, 0, 0, b""
                     else:
                         mode, c = PARAM, 0
+        if key is not None and mode == TEXT:
+            self.steps[key] = (c, t, pend)
         return mode, func, line, c, t, value, pend
 
     @staticmethod
@@ -483,9 +493,10 @@ class Constrained:
         return fill(default_executor(), [(self, drafts, 0)], out)[0]
 
     def advance(self, tokens: list[int]) -> None:
-        """Take the tokens that the reply kept. A token that the grammar refuses (it cannot come from a masked row)
-        stops the masks of the request; the reply check of the API reports the reply then. The cache keeps the masks
-        of the current free-text value only."""
+        """Take the tokens that the reply kept: the matcher takes those in the grammar in one call (up to an end
+        token). A token that the grammar refuses (it cannot come from a masked row) stops the masks of the request;
+        the reply check of the API reports the reply then. The cache keeps the masks of the current free-text value
+        only."""
         if self.values is not None:
             for t in tokens:
                 self.text = self.values.feed(self.text, int(t))
@@ -493,28 +504,25 @@ class Constrained:
                 self.cache = {}
         if self.failed is not None:
             return
-        for t in tokens:
-            t = int(t)
-            if self.state != GRAMMAR:
+        take, trigger = list(map(int, tokens)), False
+        if self.state != GRAMMAR:
+            for i, t in enumerate(take):
                 self.state, prefix = self._next(self.state, t, self.free)
-                if self.state != GRAMMAR:
-                    continue
-                if prefix is not None:
-                    self.free = bytearray()
-                    m = self.m
-                    if m is None:
-                        return
-                    if m.validate_tokens(prefix) != len(prefix) or not m.consume_tokens(prefix):
-                        self._fail(f"the text from the trigger on breaks the reply grammar "
-                                   f"({m.get_error() or 'not allowed'})")
-                        return
-                    continue
-            m = self.m
-            if m is None or m.is_stopped():
+                if self.state == GRAMMAR:
+                    if prefix is not None:
+                        self.free, trigger = bytearray(), True
+                    take = (prefix if prefix is not None else [t]) + take[i + 1 :]
+                    break
+            else:
                 return
-            if m.validate_tokens([t]) != 1 or not m.consume_token(t):
-                self._fail(f"token {t} breaks the reply grammar ({m.get_error() or 'not allowed'})")
-                return
+        m = self.m
+        if m is None or m.is_stopped() or not take:
+            return
+        if not self.eos.isdisjoint(take):
+            take = take[: next(j for j, t in enumerate(take) if t in self.eos) + 1]
+        if not m.consume_tokens(take):
+            where = "the text from the trigger on" if trigger else "a kept token"
+            self._fail(f"{where} breaks the reply grammar ({m.get_error() or 'not allowed'})")
 
 
 def unpack(bits: torch.Tensor, width: int) -> torch.Tensor:

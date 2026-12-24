@@ -283,6 +283,26 @@ def test_a_string_argument_ends_at_its_first_end_tag(setup):
         assert not takes(value), value
 
 
+def test_text_value_steps_from_the_cache_are_those_of_the_byte_loop(setup):
+    """TextValues.feed takes the step of a token inside a free-text value from its cache (steps) after the first
+    time: random replies of the search call give the states of the byte loop at every token, also with a value
+    that closes and opens inside one token."""
+    cons = constraint(setup.fmt, forced=True, single=False, json_schema=None, tools=TOOLS, thinking=False)
+    cached = constrain.TextValues(cons.texts, setup.grammars.token_bytes)
+    ids = lambda t: setup.tok.encode(t).ids
+    rng = np.random.default_rng(4)
+    pieces = ["a", "<", "/", "param", "eter", ">", "\n", " x", "\u00e9", "</parameter>", "\n</parameter>\n"]
+    head = [setup.fmt.ids["call"]] + ids("\n<function=search>\n<parameter=q>\n")
+    for _ in range(20):
+        tokens = head + [t for _ in range(60) for t in ids(str(rng.choice(pieces)))]
+        state = ref = cached.start
+        for t in tokens:
+            plain = constrain.TextValues(cons.texts, setup.grammars.token_bytes)
+            state, ref = cached.feed(state, t), plain.feed(ref, t)
+            assert state == ref, tokens
+    assert cached.steps
+
+
 def test_text_values_follow_the_free_text_values_of_xml_calls(setup):
     """TextValues: a free-text string parameter of the called function is a TEXT value (numbered, with its automaton
     state); other parameters (JSON, enum strings) are PARAM values; a special token other than the call tag (the
