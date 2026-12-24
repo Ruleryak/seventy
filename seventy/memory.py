@@ -310,7 +310,7 @@ def prefix_entries(max_num_seqs: int, prefix_cache: bool, cache_entries: int = 0
     """State slots the prefix cache keeps on the GPUs besides the running streams: cache_entries, or by default three
     per stream. room: each GPU's bytes for the KV cache and all states; per_slot: the bytes of one state slot;
     kv_floor: the bytes of the smallest KV cache that the engine starts with; kv_want: the bytes of the KV cache that
-    one request of SMALL_KV_TOKENS needs (entry_floors). With the host tier (host), the default is smaller, down to
+    one request of SMALL_KV_TOKENS needs (kv_blocks). With the host tier (host), the default is smaller, down to
     one per stream (fewer when they take more than ENTRY_FLOOR_SHARE of room, at least one), when those states would
     take more than ENTRY_SHARE of room: the other entries wait in host memory, and one that comes back costs a copy
     of a few milliseconds, while the KV cache gets the memory for longer contexts. Without the host tier, the default
@@ -2271,21 +2271,29 @@ SMALL_KV_TOKENS = 32768
 start: one long request does not fit it."""
 
 
-def entry_floors(max_model_len: int, block_size: int, per_block: int) -> tuple[int, int]:
-    """(kv_floor, kv_want) of prefix_entries in bytes: the engine's smallest KV cache (64 blocks, or max_model_len
-    when that is shorter) and the KV cache of one request of SMALL_KV_TOKENS (or max_model_len)."""
+def entry_floor(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
+                prefix_cache: bool) -> int:
+    """The kv_floor of prefix_entries for one GPU whose KV budget is budget bytes with streams state slots: the KV
+    blocks of one request at max_model_len when the state slots of the streams, the scratch slot and one entry (with
+    the prefix cache) leave them, else the engine's smallest KV cache (64 blocks, or max_model_len when shorter). So
+    the default entries never take the memory of one request at the full context: on Flash-Next with its MTP drafter
+    on three 32 GB GPUs, 2 streams with 4 entries left 246,160 KV tokens, with 1 entry 263,600 (context 262,144)."""
     need = -(-max_model_len // block_size)
-    return min(need, 64) * per_block, -(-min(SMALL_KV_TOKENS, max_model_len) // block_size) * per_block
+    if budget - (streams + 1 + int(prefix_cache)) * per_slot >= need * per_block:
+        return need * per_block
+    return min(need, 64) * per_block
 
 
 def kv_blocks(budget: int, streams: int, per_slot: int, per_block: int, max_model_len: int, block_size: int,
               prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> tuple[int, int]:
     """(KV blocks, prefix-cache entries) of one GPU whose KV budget is budget bytes with streams state slots, as the
-    engine sizes them (Engine.__init__): the entries of prefix_entries (with entry_floors), one scratch slot, and at
+    engine (Engine.__init__) and the panel's plan (planner.kv_plan) size them: the entries of prefix_entries with
+    entry_floor and the small KV cache of SMALL_KV_TOKENS (or max_model_len) as kv_want, one scratch slot, and at
     most the blocks that all slots at the full context take."""
     need = -(-max_model_len // block_size)
-    entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host,
-                             *entry_floors(max_model_len, block_size, per_block))
+    floor = entry_floor(budget, streams, per_slot, per_block, max_model_len, block_size, prefix_cache)
+    want = -(-min(SMALL_KV_TOKENS, max_model_len) // block_size) * per_block
+    entries = prefix_entries(streams, prefix_cache, cache_entries, budget, per_slot, host, floor, want)
     total = streams + entries
     blocks = (budget - (total + 1) * per_slot) // per_block
     return max(0, min(blocks, need * total)), entries

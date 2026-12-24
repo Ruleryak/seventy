@@ -356,8 +356,8 @@ def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, 
     if streams is None:
         streams = memory.auto_streams(room, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
                                       s.host_cache_gib != 0)
-    entries = memory.prefix_entries(streams, s.prefix_cache, s.cache_entries, room, per_slot,
-                                    s.host_cache_gib != 0, *memory.entry_floors(max_len, 16, per_block))
+    _, entries = memory.kv_blocks(room, streams, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
+                                  s.host_cache_gib != 0)
     p = memory.plan(cfg, gpu_bytes, used, tp, streams + entries, 16, s.kv_cache_dtype,
                     s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
     return p, entries, per_slot, per_block, streams
