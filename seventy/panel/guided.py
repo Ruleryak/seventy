@@ -31,11 +31,10 @@ SLOT_KEYS = {
     "think": ("thinking", "reasoning_effort", "thinking_budget"),
 }
 """The settings that each slot of the sentence decides (the other settings keep the model's defaults)."""
-GGUF_INT8_FAMILIES: tuple[str, ...] = ()
+GGUF_INT8_FAMILIES: tuple[str, ...] = ("inkling2",)
 """Families (details["family"]) whose GGUF models decode faster with --gguf-int8 than with the exact products: the
-only GGUF models for which "speed" turns it on. Not Mistral 5 Nano (expert products 4 to 161 % slower at every token
-count from 1 to 64, on one V100, IQ2_XXS to Q8_0) nor Inkling 2 (gate and up 10 to 102 % slower for IQ2_XXS, IQ3_S,
-Q4_K and Q6_K; faster only for IQ4_XS gate and up and 32-value down blocks)."""
+only GGUF models for which "speed" turns it on. Inkling 2: unsloth UD-IQ2_XXS on one V100, decode +3.0 / +4.8 /
++7.2 % at 1 / 4 / 8 streams, sampled replies as long as exact (0 of 32 past 1,024 tokens either way)."""
 
 
 def _settings(model: str, gpus: list[int], values: dict) -> Settings:
