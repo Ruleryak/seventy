@@ -1558,7 +1558,8 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
     every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles) less the layers whose experts are in
     another form (families.Family.gpu_path_expert_layers: Inkling 2 Mini's MXFP8 layers), and so for an MXFP4
     checkpoint (cpu_expert_quant); with a GPU expert pool for the checkpoints of a family with
-    Family.cpu_expert_pool_nvfp4. Empty for other checkpoints."""
+    Family.cpu_expert_pool_nvfp4 (with CPU_EXPERT_POOL_GATED, or Family.cpu_expert_pool_nvfp4_default). Empty for
+    other checkpoints."""
     from .config import is_gguf_folder
 
     if not is_gguf_folder(path):
@@ -1568,7 +1569,8 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
             layers = _routed_layers(path)
             family = families.of(cfg)
             cpu = layers - family.gpu_path_expert_layers(path)
-            pooled = family.cpu_expert_pool_nvfp4 and CPU_EXPERT_POOL_GATED and cpu_expert_pool(1)
+            pooled = (family.cpu_expert_pool_nvfp4 and (CPU_EXPERT_POOL_GATED or family.cpu_expert_pool_nvfp4_default)
+                      and cpu_expert_pool(1))
             return CpuExpertLayers(cpu, layers, (), cpu if pooled else frozenset())
         return CpuExpertLayers(frozenset(), frozenset(), ())
     from .gguf import header, model_files

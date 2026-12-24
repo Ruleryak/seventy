@@ -397,6 +397,9 @@ class Family:
     cpu_expert_pool_nvfp4: bool = False
     """True when the layers of the family's NVFP4 (and MXFP4) checkpoints that the CPU computes have a GPU expert pool
     too (the NVFP4 GEMM tiles of moe.MoE, moe.Inkling2MoE and the latent MoE)."""
+    cpu_expert_pool_nvfp4_default: bool = False
+    """True when that pool is on without memory.CPU_EXPERT_POOL_GATED (the default where it measures as fast as no
+    pool or faster for prompts of every size and faster for decode)."""
     expert_disk: bool = False
     """True when a GGUF build of the family's models can keep a share of its offloaded experts in the model files
     (--expert-disk: moe.MoE layers, the GGUF experts of the exact products)."""

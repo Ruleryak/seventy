@@ -1541,13 +1541,14 @@ class MoE:
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 
-    def _cpu_pool_slots(self, local: int, hosted: int, kinds: tuple) -> int:
+    def _cpu_pool_slots(self, local: int, hosted: int, kinds: tuple, default: bool = False) -> int:
         """The GPU expert pool slots (expert_pool.slots_for of the GPU share local - hosted) of a gated or NVFP4 layer
         whose experts the CPU computes, for the stored forms kinds that the pool kernels read (expert_pool.has_types;
-        else a note once and 0); 0 without memory.CPU_EXPERT_POOL_GATED."""
+        else a note once and 0); 0 without memory.CPU_EXPERT_POOL_GATED, unless default (the layer's family has the
+        pool by default: Family.cpu_expert_pool_nvfp4_default)."""
         from ..ops import expert_pool
 
-        if not memory.CPU_EXPERT_POOL_GATED:
+        if not (memory.CPU_EXPERT_POOL_GATED or default):
             return 0
         pooled = expert_pool.enabled() and expert_pool.has_types(*kinds)
         if expert_pool.enabled() and not pooled and hosted < local:

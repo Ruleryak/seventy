@@ -587,6 +587,8 @@ class LatentMoE(moe.MoE):
             self.gate_rows = torch.full((SMALL_TOKENS,), self.gate_scale, device=router.device)
 
     def _to_gemm(self, offload: float) -> None:
+        from .. import families
+
         n = self.e1 - self.e0
         hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
         self._pool_slots = 0
@@ -594,7 +596,8 @@ class LatentMoE(moe.MoE):
             pool = 0 if self.cpu_mode else moe.gpu_path_slots(n, hosted)
             if self.cpu_mode:
                 form = "NVFP4G32" if SCALE_GROUP == 32 else "NVFP4G"
-                self._pool_slots = moe.MoE._cpu_pool_slots(self, n, hosted, (form,))
+                self._pool_slots = moe.MoE._cpu_pool_slots(
+                    self, n, hosted, (form,), default=families.named("nemochonk").cpu_expert_pool_nvfp4_default)
             prefer = self._preference(self.prefix)
             resident = prefer[: max(0, n - hosted - pool - self._pool_slots)]
             warm = moe.store_order(n, set(resident), prefer, self._pool_slots)[1]
