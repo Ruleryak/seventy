@@ -1183,8 +1183,8 @@ def expert_factor_bytes_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) ->
 def expert_pool(cfg: ModelConfig) -> int:
     """GPU slots per MoE layer and GPU for offloaded experts (the expert cache, seventy/model/moe.py), out of the GPU
     share of --expert-offload: SEVENTY_EXPERT_POOL, else the model's count in its family
-    (families.Family.model_expert_pool: 16 for Mistral 5 Nano, Inkling 2, MiniCPM5 and the Qwen models of 256 experts
-    and top 8, else 8), the number that the engine's workers set (moe.EXPERT_POOL)."""
+    (families.Family.model_expert_pool: 16 for Mistral 5 Nano, Inkling 2, MiniCPM5 and the Qwen mixture-of-experts
+    models, else 8), the number that the engine's workers set (moe.EXPERT_POOL)."""
     if os.environ.get("SEVENTY_EXPERT_POOL"):
         return int(os.environ["SEVENTY_EXPERT_POOL"])
     from . import families

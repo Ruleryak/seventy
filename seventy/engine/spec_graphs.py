@@ -48,9 +48,12 @@ graphs.
 
 Whole-vocabulary rows (spec.full_vocab_row: sampled rows of top_k 0) need the work of spec.FullVocab in the step:
 sums over the whole vocabulary, and on tensor parallel ranks several all-gathers. With SEVENTY_SPEC_FULL_VOCAB on
-(the default), each (bucket, option) has two graphs on the same inputs: one without that work, which steps replay
-when no row samples from the whole vocabulary, and one with it (wide_graphs). The rows of a step get the same tokens
-from both graphs: the whole-vocabulary work changes only the rows of wide_temp > 0.
+(the default) and tensor parallel ranks, each (bucket, option) has two graphs on the same inputs: one without that
+work, which steps replay when no row samples from the whole vocabulary, and one with it (wide_graphs). The rows of a
+step get the same tokens from both graphs: the whole-vocabulary work changes only the rows of wide_temp > 0. On one
+GPU each (bucket, option) has only the graph with the work (_sets): Inkling 2 Mini with DFlash2, greedy requests,
+the same steps in both: without the work a step took 0.10 to 0.20 ms less on 2 and 4 GPUs (0.13 to 1.0 % more
+tokens per second), and no less on one GPU, where the second graph set cost 92 MiB of GPU memory (4 sequences).
 
 Logprobs: a step with a sequence that asks for logprobs replays the whole-vocabulary graph, which keeps the LM head's
 input of the step (FullVocab.hidden), and then the key's logprob graph (lp_graphs): spec.graph_logprobs computes the
@@ -75,7 +78,7 @@ import torch
 from ..model.mtp import STEP_ROWS_KERNEL
 from .cache import ModelCache
 from .noise import draft_noise
-from .penalties import CLOSE_MAX, NO_FORCE
+from .penalties import BAN_SLOTS, BIAS_SLOTS, CLOSE_MAX, NO_FORCE
 from .sampling import host_only
 from .spec import (FULL_VOCAB, KMAX, STOP_SLOTS, FullVocab, cut_at_stops, device_accept_top, full_vocab_row,
                    full_vocab_step, graph_logprobs)
@@ -235,6 +238,8 @@ class SpecGraphs:
             ("mask_row", (b * v,), torch.int32, -1), ("mask_step", (1,), torch.long, 0),
             ("keys", (b, 3), torch.long, 0),
             ("logprobs", (b,), torch.int32, 0),
+            ("bias_tok", (b, BIAS_SLOTS), torch.long, -1), ("bias_val", (b, BIAS_SLOTS), torch.float32, 0.0),
+            ("ban", (b, BAN_SLOTS), torch.long, -1), ("ban_rows", (b,), torch.int32, 0),
         ]
 
     def _inputs(self, key: tuple[int, int]) -> dict[str, torch.Tensor]:
@@ -291,7 +296,7 @@ class SpecGraphs:
         self.model.penalty_ctx = self.penalties.context(
             x["slots"], x["tokens"], blk, x["presence"], x["frequency"], x["repetition"], x["leaving"],
             (x["force_off"], x["close"], x["close_len"], x["think_end"]), (self.board.bits, x["mask_row"]),
-            (self.board, x["mask_step"]))
+            (self.board, x["mask_step"]), (x["bias_tok"], x["bias_val"]), (x["ban"], x["ban_rows"]))
         full = None
         if wide:
             keys = x["keys"]
@@ -382,7 +387,7 @@ class SpecGraphs:
         self.board = MaskBoard(self.mask_rows(), self.words, getattr(self.model, "par", None))
         for key in sorted(self.keys(), reverse=True):
             x = self._inputs(key)
-            for wide in (False, True) if FULL_VOCAB else (False,):
+            for wide in self._sets():
                 side.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(side):
                     for _ in range(2):
@@ -402,10 +407,20 @@ class SpecGraphs:
                     with torch.cuda.graph(graph, pool=pool):
                         lp = self._lp_body(out)
                     self.lp_graphs[key] = (graph, lp)
+            if key not in self.graphs:
+                self.graphs[key] = self.wide_graphs[key]
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         if any(len(opts) > 1 for opts in self.options.values()):
             self._time_graphs()
+
+    def _sets(self) -> tuple[bool, ...]:
+        """The graphs that capture makes for each (bucket, option), by their wide flag: without and with the
+        whole-vocabulary work on tensor parallel ranks (FULL_VOCAB), only with it on one GPU (steps of the graph
+        without it then replay the one with it), only without it when FULL_VOCAB is off (module docstring)."""
+        if not FULL_VOCAB:
+            return (False,)
+        return (False, True) if getattr(getattr(self.model, "par", None), "size", 1) > 1 else (True,)
 
     def _time_graphs(self, replays: int = 3) -> None:
         """The first costs: each graph's replay time with random tokens (the same on every rank) on the scratch block
@@ -521,10 +536,11 @@ class SpecGraphs:
         """rows: per sequence {tokens [block], start, delta (rotary position minus token index), slot, table, temp,
         top_k, top_p, min_p, q, cand, u_accept, u_residual, u_gumbel (the uniform draws of the drafter's Gumbel noise,
         which the graph transforms), keys ((1, key, position of the next token) for keyed rows, seventy.engine.noise;
-        then no uniform draws), stop (up to STOP_SLOTS ids), limit (most new
-        tokens), presence, frequency, repetition, leaving (the tokens that leave the penalty window, one per row),
-        force_off, close, think_end (forced tokens of the thinking budget), logprobs (true: the step gives the
-        sequence's logprobs)} (host values), table_key (sequence id, blocks epoch) to send only appended blocks,
+        then no uniform draws), stop (up to STOP_SLOTS ids), limit (most new tokens), presence, frequency, repetition,
+        leaving (the tokens that leave the penalty window, one per row), force_off, close, think_end (forced tokens of
+        the thinking budget), logprobs (true: the step gives the sequence's logprobs), bias (logit bias (token, value)
+        pairs, up to BIAS_SLOTS), ban and ban_rows (min_tokens: the end and stop tokens, up to BAN_SLOTS, and the rows
+        that may not take them)} (host values), table_key (sequence id, blocks epoch) to send only appended blocks,
         rebuild ((prompt or None, output) to set the slot's penalty counts before the step), and mask_base (the board
         row of the sequence's first row: its row j takes the grammar mask of board row mask_base + j;
         seventy.engine.constrain.MaskBoard).
@@ -578,6 +594,13 @@ class SpecGraphs:
                     views[key][i] = val[: views[key].shape[1]]
             if r.get("mask_base") is not None:
                 views["mask_row"][i * v : (i + 1) * v] = np.arange(r["mask_base"], r["mask_base"] + v)
+            bias = r.get("bias")
+            if bias:
+                views["bias_tok"][i, : len(bias)] = [t for t, _ in bias]
+                views["bias_val"][i, : len(bias)] = [val for _, val in bias]
+            if r.get("ban_rows"):
+                views["ban"][i, : len(r["ban"])] = r["ban"]
+                views["ban_rows"][i] = min(r["ban_rows"], v)
         views["mask_step"][0] = mask_step
         rebuilds = [(r["slot"], *r["rebuild"]) for r in rows if r.get("rebuild") is not None]
         return (b, option), len(rows), flat.tobytes(), self._table_updates(rows), rebuilds
@@ -682,14 +705,14 @@ def eligible(params, top_k_max: int = KMAX) -> bool:
 
 def not_eligible(params, top_k_max: int = KMAX) -> str | None:
     """Why a request's sampling does not fit the graph's device acceptance ("host_only": a request whose sampling
-    takes the host path in every step, sampling.host_only; "logprobs" with SEVENTY_SPEC_FULL_VOCAB=0, "logit_bias" or
-    "sampling": a top_k above top_k_max, or top_k 0 with SEVENTY_SPEC_FULL_VOCAB=0), or None when it fits (eligible).
-    Prompt logprobs come from the prompt steps and do not concern the decode steps."""
+    takes the host path in every step, sampling.host_only; "logprobs" with SEVENTY_SPEC_FULL_VOCAB=0, "logit_bias":
+    more than BIAS_SLOTS entries, or "sampling": a top_k above top_k_max, or top_k 0 with SEVENTY_SPEC_FULL_VOCAB=0),
+    or None when it fits (eligible). Prompt logprobs come from the prompt steps and do not concern the decode steps."""
     if host_only(params):
         return "host_only"
     if params.logprobs is not None and not FULL_VOCAB:
         return "logprobs"
-    if params.logit_bias:
+    if len(params.logit_bias) > BIAS_SLOTS:
         return "logit_bias"
     if params.temperature == 0:
         return None

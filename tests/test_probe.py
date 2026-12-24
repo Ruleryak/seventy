@@ -14,14 +14,14 @@ FLASH_NEXT_TP4 = {"tp": 4, "vision": 237581656, "base": 658495984, "mtp": 570987
                  "experts_per_rank": 128, "count": {"linear_attention": 35, "linear_attention+ple": 1,
                  "full_attention": 12}}
 FLASH_NEXT_POOL = 8
-"""The expert cache slots of Flash-Next (memory.expert_pool: families.qwen keeps 8 for its top 10 of 512 experts),
-which the engine had when it measured the numbers of FLASH_NEXT_TP4."""
+"""The expert cache slots of Flash-Next (top 10 of 512 experts) that the engine had when it measured the numbers of
+FLASH_NEXT_TP4 (the default is now QwenFamily.expert_pool)."""
 
 
 def test_probe_weights_match_what_the_engine_measured_for_flash_next():
     """The probe of Flash-Next on 4 GPUs (seventy.probe, rank 0) scaled to the model: the engine measured 19.19 GiB of
     weights without offload and 10.06 GiB with 60 % of the experts in host memory, and the MTP layer 0.53 GiB. Pool:
-    Flash-Next's 8 expert slots per layer (QwenFamily.model_expert_pool for top 10 of 512 experts)."""
+    the 8 expert slots per layer of those starts (FLASH_NEXT_POOL)."""
     gib = 2**30
 
     def weights(*args, **kwargs):
@@ -46,8 +46,8 @@ def test_probe_weights_match_what_the_engine_measured_for_flash_next():
 
 def test_the_expert_slots_are_always_the_models():
     """memory.expert_pool, memory.extra_pool_slots and memory.probe_weights have no default of 8 expert slots per
-    layer: the families give 16 to Mistral 5 Nano, Inkling 2 Mini, MiniCPM5 and the Qwen models of 256 experts and top
-    8 (Family.model_expert_pool), and a caller that took the default counted 8 slots per MoE layer fewer than the
+    layer: the families give 16 to Mistral 5 Nano, Inkling 2 Mini, MiniCPM5 and the Qwen mixture-of-experts models
+    (Family.model_expert_pool), and a caller that took the default counted 8 slots per MoE layer fewer than the
     engine keeps with --expert-offload."""
     with pytest.raises(TypeError):
         memory.expert_pool()

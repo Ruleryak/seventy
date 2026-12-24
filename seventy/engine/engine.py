@@ -965,7 +965,7 @@ class Engine:
                 d = tier.stats()
                 self.stats.update(expert_disk_hits=d["hits"], expert_disk_reads=d["misses"],
                                   expert_disk_read_bytes=d["bytes"], expert_disk_read_s=round(d["read_s"], 3))
-        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS:
+        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS and hasattr(self, "memory"):
             self._recheck_cap()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
@@ -1101,6 +1101,7 @@ class Engine:
         or PLAIN for a step without drafts) and the grammar jobs of the step (Grammars.fill: (matcher, drafts, first
         board row) of each constrained sequence, whose row j takes board row first + j: mask_base), or None when the
         work needs the step outside the graphs. The masks themselves come later (_post_masks)."""
+        from .penalties import BAN_SLOTS
         from .spec import STOP_SLOTS
         from .spec_graphs import PLAIN, not_eligible, step_rows
 
@@ -1115,8 +1116,10 @@ class Engine:
             r = w.request
             p = r.params
             stop, limit = self._stops(r)
+            early = max(0, p.min_tokens - len(r.output))
+            ban = [*self.eos, *p.stop_token_ids] if early else []
             reason = ("drafts" if len(r.draft) < k else not_eligible(p)
-                      or ("min_tokens" if len(r.output) < p.min_tokens else None)
+                      or ("min_tokens" if len(ban) > BAN_SLOTS else None)
                       or ("stop_tokens" if len(stop) > STOP_SLOTS else None))
             if reason is not None:
                 self._host_step(reason)
@@ -1125,7 +1128,7 @@ class Engine:
                    "table": r.blocks, "table_key": (r.id, r.blocks_epoch),
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
                    "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit,
-                   "logprobs": p.logprobs is not None}
+                   "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early}
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):
