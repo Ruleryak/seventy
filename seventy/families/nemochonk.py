@@ -359,10 +359,12 @@ class NemoChonkFamily(Family):
     prefill_banks = False
     """The latent MoE reads its offloaded experts from host memory in prefill too (no PrefillStage banks)."""
     expert_pool = 16
-    """16 expert cache slots per layer and GPU (8 by default): top 10 of 512 experts. The official checkpoint on 3 GPUs,
-    decode at 1 / 4 / 8 streams with --expert-offload 0.25: 70.2 / 93.8 / 111.0 tok/s with 8 slots, 81.5 / 125.5 /
-    151.6 with 16; with 0.5: 46.8 / 57.7 / 66.6 and 55.4 / 67.4 / 76.5 (the same tokens and log probabilities). The
-    slots come out of the experts that stay on the GPU: the same GPU memory."""
+    """16 expert cache slots per layer and GPU (8 by default): top 10 of 512 experts. The official checkpoint, decode at
+    1 / 4 / 8 streams, 8 -> 16 slots: 3 GPUs with --expert-offload 0.25 70.2 / 93.8 / 111.0 -> 81.5 / 125.5 / 151.6
+    tok/s, with 0.5 46.8 / 57.7 / 66.6 -> 55.4 / 67.4 / 76.5 (the same tokens and log probabilities); 2 GPUs with 0.25
+    63.1 / 90.5 / 108.2 -> 71.4 / 110.6 / 134.2, prefill of 32K / 128K tokens 9.84 / 34.61 -> 8.92 / 29.26 s; 1 GPU
+    with 0.8 18.1 / 18.1 / 20.8 -> 20.9 / 19.9 / 22.0, prefill 38.28 / 144.22 -> 37.70 / 135.23 s (the same greedy
+    replies). The slots come out of the experts that stay on the GPU: the same GPU memory."""
     cpu_experts = True
     """The latent MoE computes its experts in host memory on the CPU in decode steps (--expert-compute cpu)."""
     cpu_expert_pool = True

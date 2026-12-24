@@ -415,23 +415,32 @@ def test_a_cache_whose_calls_only_scan_makes_no_index():
 
 def test_branch_point_after_lookup_reads_no_tokens():
     """lookup and branch_point of the same token list share one walk of each index, which also gives the longest
-    start that the list shares with an entry: branch_point then reads no tokens, also when the walk stops inside the
-    span of a node (here the entries part from the request one token after their shared body)."""
+    start that the list shares with an entry: when the trees hold every entry, branch_point then reads no tokens,
+    also when the walk stops inside the span of a node (here the entries part from the request one token after their
+    shared body). The first indexed calls put the entries into the trees a part at a time."""
     body = list(range(5000))
     cache = PrefixCache(BlockAllocator(100), SlotAllocator(40), 30, HostTier(100, 20, 16))
     for k in range(12):
         cache.add(Counted(body + [5, k]), cache.blocks.take(1), cache.slots.take())
     query = Counted(body + [7, 7, 7])
     assert cache.lookup(query) is None and cache.made() is not None
+    rounds = 0
+    while cache.index.pending:
+        rounds += 1
+        assert rounds < 12
+        cache.add(Counted(body + [9, rounds]), cache.blocks.take(1), cache.slots.take())
+        assert cache.lookup(query) is None
     Counted.reads = 0
     assert cache.branch_point(query, 0, len(query) - 1) == len(body) - 1
     assert Counted.reads == 0
 
 
 def test_the_first_indexed_call_reads_each_entry_about_once():
-    """The first call that takes the indexes puts every entry into the trees (catch_up). The slices of the node
-    spans are kept for all entries of that call, so each entry reads the tokens that it shares with the tree about
-    once: at most 1.5 times what the list scans of 2.0.2 read in the same lookup (each shorter entry's length)."""
+    """The first call that takes the indexes reads at most what the list scans of 2.0.2 read in the same lookup
+    (each shorter entry's length): it compares the pending entries as the scans do, but in full only those whose
+    last token is the request's token at that place, and puts entries into the trees only with the tokens that it
+    reads less (CATCH_UP_SHARE). A catch_up of every entry keeps the slices of the node spans for all of them, so
+    each entry reads the tokens that it shares with the tree about once: at most 1.5 times what the scans read."""
     body = list(range(3000))
     entries = [CacheEntry(Counted(body + [5, k]), [], 0, k) for k in range(30)]
     query = Counted(body + [7, 7, 7])
@@ -443,4 +452,84 @@ def test_the_first_indexed_call_reads_each_entry_about_once():
         assert cache.lookup(query) is None
         reads[cls] = Counted.reads
     assert reads[OldPrefixCache] == 30 * len(entries[0].tokens)
-    assert reads[PrefixCache] <= 1.5 * reads[OldPrefixCache], reads
+    assert reads[PrefixCache] <= reads[OldPrefixCache], reads
+    index = scheduler.PrefixIndex(entries)
+    Counted.reads = 0
+    index.catch_up()
+    assert not index.pending and Counted.reads <= 1.5 * reads[OldPrefixCache]
+
+
+def _admit(cache, key: list[int], answer: list[int]) -> int:
+    """The cache calls of one admission in the scheduler's order (lookup, branch_point, find and add of the branch
+    and prompt snapshots, add of the final entry); returns the tokens that they read (Counted lists)."""
+    Counted.reads = 0
+    n = len(key)
+    entry = cache.lookup(key)
+    matched = len(entry.tokens) if entry is not None else 0
+    branch = cache.branch_point(key, matched, n - 1) if n >= scheduler.SNAPSHOT_MIN else None
+    if cache.host is not None:
+        cache.host.take_spills()
+    points = ([branch] if branch is not None and branch > matched else []) + [n - 1]
+    lists = [Counted(list(key)[:p]) for p in points] + [Counted((list(key) + answer)[:-1])]
+    for i, tokens in enumerate(lists):
+        last = i == len(lists) - 1
+        if last or cache.find(tokens) is None:
+            slot = cache.slots.take()
+            while slot is None and cache.entries and cache.evict():
+                slot = cache.slots.take()
+            cache.add(tokens, cache.blocks.take(1), slot, snapshot=not last, branch=i == 0 and len(points) == 2)
+    if cache.host is not None:
+        cache.host.take_spills()
+    return Counted.reads
+
+
+def _requests(pattern: str, length: int, streams: int, count: int) -> list[tuple[list[int], list[int]]]:
+    """(key, answer) of count admissions: chat (unrelated prompts of length tokens), document (one document and
+    short questions) or agent (3 conversations per stream that share a system prompt and grow by tool results)."""
+    rng = random.Random(3)
+    system = [rng.randrange(10**6) for _ in range(length // 8)]
+    doc = [rng.randrange(10**6) for _ in range(length)]
+    convs = [list(system) for _ in range(3 * streams)]
+    out = []
+    for _ in range(count):
+        if pattern == "chat":
+            key = [rng.randrange(10**6) for _ in range(length)]
+        elif pattern == "document":
+            key = doc + [rng.randrange(10**6) for _ in range(length // 40)]
+        else:
+            c = rng.randrange(len(convs))
+            if len(convs[c]) > length:
+                convs[c] = list(system)
+            convs[c] += [rng.randrange(10**6) for _ in range(rng.randrange(length // 20, length // 6))]
+            key = list(convs[c])
+        answer = [rng.randrange(10**6) for _ in range(length // 8)]
+        if pattern == "agent":
+            convs[c] += answer
+        out.append((key, answer))
+    return out
+
+
+@pytest.mark.parametrize("pattern", ["chat", "document", "agent"])
+@pytest.mark.parametrize("host_entries", [0, 24])
+def test_no_admission_reads_more_than_the_list_scans_while_the_index_is_built(pattern, host_entries):
+    """The indexes go into use when the list scans read many times the request (8 streams: 24 GPU entries, and a
+    host tier). No admission reads more tokens than the same admission with the list scans of 2.0.2, also the
+    admissions that make the indexes, except for one walk of the request through each index (at most 2 slices of
+    the request each): the pending entries go into the trees a part at a time, with the tokens that the calls read
+    less than the list scans, and the calls compare the other pending entries as the list scans do. The slowest
+    admission reads no more than that of the list scans, and the last 20 admissions read less."""
+    reqs = _requests(pattern, 3000, 8, 80)
+    reads = {}
+    for cls, host_cls in ((PrefixCache, HostTier), (OldPrefixCache, OldHostTier)):
+        host = host_cls(10_000, host_entries, 16) if host_entries else None
+        cache = cls(BlockAllocator(10_000), SlotAllocator(25), 24, host)
+        reads[cls] = [_admit(cache, Counted(t + 0 for t in key), list(answer)) for key, answer in reqs]
+        if cls is PrefixCache:
+            final = cache
+    new, old = reads[PrefixCache], reads[OldPrefixCache]
+    walks = 2 if host_entries else 1
+    assert final.made() is not None
+    for i, (key, _) in enumerate(reqs):
+        assert new[i] <= old[i] + 2 * walks * len(key), (i, new[i], old[i])
+    assert max(new) <= max(old)
+    assert sum(new[-20:]) < sum(old[-20:])

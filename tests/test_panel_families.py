@@ -1111,13 +1111,14 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, p
 
 
 @pytest.mark.parametrize("key, slots", [("qwen4-35b-a3b-nvfp4", 16), ("qwen4-35b-a3b", 16),
-                                        ("flash-next", 8), ("flash-next-coder", 8)])
+                                        ("flash-next", 16), ("flash-next-coder", 16)])
 def test_qwen_models_keep_the_expert_slots_that_were_measured(key, slots, monkeypatch):
-    """With experts in host memory, the Qwen models that route the top 8 of 256 experts keep 16 GPU slots per layer
-    (Family.model_expert_pool): Qwen4-35B-A3B on one GPU with --expert-offload 0.5 decoded 37.5 / 43.8 / 52.3 tok/s at
+    """With experts in host memory, the Qwen mixture-of-experts models keep 16 GPU slots per layer
+    (QwenFamily.expert_pool): Qwen4-35B-A3B on one GPU with --expert-offload 0.5 decoded 37.5 / 43.8 / 52.3 tok/s at
     1 / 4 / 8 streams with 8 slots and 44.3 / 53.1 / 59.8 with 16 (RadixArk's NVFP4; unsloth's UD-Q4_K_XL 38.6 / 37.3
-    / 44.0 and 43.2 / 40.9 / 46.1), with the same tokens and log probabilities (QwenFamily.expert_pool). Flash-Next
-    and its Coder build (top 10) keep 8: 16 is not measured for them."""
+    / 44.0 and 43.2 / 40.9 / 46.1); Flash-Next FP4-Local on 4 GPUs with --expert-offload 0.5 decoded 51.4 / 74.3 /
+    86.4 tok/s at 1 / 4 / 8 streams with 8 slots and 56.7 / 88.8 / 107.9 with 16 (2 runs in each start, the same
+    greedy replies); its Coder build has the same router (top 10 of 512)."""
     monkeypatch.delenv("SEVENTY_EXPERT_POOL", raising=False)
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
