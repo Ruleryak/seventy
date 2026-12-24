@@ -4,7 +4,6 @@ of the encoding, and the reply of a continued message is reasoning or content as
 tokenizer files of a Qwen4 checkpoint (conftest.qwen4_path); no weights, no GPU."""
 
 import types
-from pathlib import Path
 
 import pytest
 
