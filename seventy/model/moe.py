@@ -684,8 +684,12 @@ class PrefillStage:
         self.staged: list[torch.cuda.Event | None] = [None, None]
         """Per pool layer and array: the base pointer table (int64 [experts]: the CPU store, or the resident bank) and
         the rows of slot 0 and bytes per slot (ExpertPool.slot_rows), for the tables of each copy (_tables)."""
+        self.used: list[list[int]] = []
+        """Per layer: the arrays (gate_up 0, 1, down 2, 3) that its products read: all but a placeholder (a stack's
+        unused halves, such as the 16 bytes per expert beside GGUF down rows), which the copies leave out."""
         for i, m in enumerate(layers):
             m.stage, m.stage_index = self, i
+            self.used.append([a for a in range(4) if a % 2 not in getattr((m.gate_up, m.down)[a // 2], "unused", ())])
             m.stage_ptrs = []
             for b in range(2):
                 tables = []
@@ -728,7 +732,7 @@ class PrefillStage:
             if i in self.pooled:
                 self._pool_copy(i, b)
             else:
-                for a in range(4):
+                for a in self.used[i]:
                     src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
                     self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
         ev = torch.cuda.Event()
@@ -778,7 +782,7 @@ class PrefillStage:
         without a valid slot (slots), in store order, to bank positions 0, 1, ... (as many as the bank holds; _runs),
         and the layer's pointer tables for bank b (_tables; the plan: each expert's bank position, -1 in a slot, -2
         left in host memory, -3 not in the store)."""
-        pool, arrays, order, capacity = self.pooled[i]
+        _, _, order, capacity = self.pooled[i]
         held = self._held(i)
         in_slot = held[order] >= 0
         need = np.flatnonzero(~in_slot)
@@ -789,7 +793,7 @@ class PrefillStage:
         pos[order[need[capacity:]]] = -2
         self._tables(i, b, pos, held)
         self.planned[b] = (i, self.passes, pos)
-        self._runs(b, arrays, take, np.arange(take.size))
+        self._runs(i, b, take, np.arange(take.size))
 
     def _tables(self, i: int, b: int, pos: np.ndarray, held: np.ndarray) -> None:
         """The pointer tables of pool layer i in bank b (stage_ptrs) for the plan pos with the valid slots held, from
@@ -822,21 +826,21 @@ class PrefillStage:
     def _restage(self, i: int, b: int) -> None:
         """On the copy stream: the plan of pool layer i in bank b, copied at an older snapshot, again with the slots of
         this pass (restage_plan): the new pointer tables (_tables), the patch copies and a new ready event."""
-        pool, arrays, order, _ = self.pooled[i]
+        order = self.pooled[i][2]
         held = self._held(i)
         pos, src, dst = restage_plan(order, self.planned[b][2], held)
         with torch.cuda.stream(self.stream):
             self._tables(i, b, pos, held)
-            self._runs(b, arrays, src, dst)
+            self._runs(i, b, src, dst)
         self.planned[b] = (i, self.passes, pos)
         ev = torch.cuda.Event()
         ev.record(self.stream)
         self.ready[b] = ev
 
-    def _runs(self, b: int, arrays: list, src_pos: np.ndarray, dst_pos: np.ndarray) -> None:
-        """Copies of the store positions src_pos (ascending) to the bank positions dst_pos of bank b, every array, on
-        the copy stream (stream): one copy per run of neighbours in both and array, in one batch call
-        (seventy_copy_runs)."""
+    def _runs(self, i: int, b: int, src_pos: np.ndarray, dst_pos: np.ndarray) -> None:
+        """Copies of pool layer i's store positions src_pos (ascending) to the bank positions dst_pos of bank b, every
+        array that its products read (used), on the copy stream (stream): one copy per run of neighbours in both and
+        array, in one batch call (seventy_copy_runs)."""
         from ..ops._lib import lib
         from ..ops.kernels import check
 
@@ -846,12 +850,14 @@ class PrefillStage:
         starts = np.concatenate(([0], np.flatnonzero(breaks) + 1))
         counts = np.diff(np.concatenate((starts, [src_pos.size])))
         src_first, dst_first = src_pos[starts].astype(np.int64), dst_pos[starts].astype(np.int64)
-        dst = (ctypes.c_void_p * 4)(*[self.banks[b][a].data_ptr() for a, *_ in arrays])
-        src = (ctypes.c_void_p * 4)(*[store.data_ptr() for *_, store in arrays])
-        per = (ctypes.c_int64 * 4)(*[size for _, _, size, _, _ in arrays])
+        arrays = [entry for entry in self.pooled[i][1] if entry[0] in self.used[i]]
+        n = len(arrays)
+        dst = (ctypes.c_void_p * n)(*[self.banks[b][a].data_ptr() for a, *_ in arrays])
+        src = (ctypes.c_void_p * n)(*[store.data_ptr() for *_, store in arrays])
+        per = (ctypes.c_int64 * n)(*[size for _, _, size, _, _ in arrays])
         count = np.ascontiguousarray(counts.astype(np.int64))
         check("copy_runs", lib().seventy_copy_runs(
-            4, ctypes.cast(dst, ctypes.c_void_p), ctypes.cast(src, ctypes.c_void_p), ctypes.cast(per, ctypes.c_void_p),
+            n, ctypes.cast(dst, ctypes.c_void_p), ctypes.cast(src, ctypes.c_void_p), ctypes.cast(per, ctypes.c_void_p),
             src_first.size, src_first.ctypes.data, dst_first.ctypes.data, count.ctypes.data, self.stream.cuda_stream))
 
     def acquire(self, m: "MoE", ids: torch.Tensor | None = None) -> int:
@@ -1412,7 +1418,8 @@ class MoE:
         def stack(a, b):
             return SimpleNamespace(gemm=SimpleNamespace(wpk=banks[a], wsc=banks[b]), gemm_ptrs=(ptrs[a], ptrs[b]),
                                    host=(hosts[a], hosts[b]), host_index=host_index, bank_index=bank_index,
-                                   gemm_experts=local, pool=pool, on_gpu=len(resident), nvfp4=False)
+                                   gemm_experts=local, pool=pool, on_gpu=len(resident), nvfp4=False,
+                                   unused=(1,) if b == "pad" else ())
 
         self.gate_up, self.down = stack(*pairs[0]), stack(*pairs[1])
         self.gguf_ptrs = {name: ptrs[name] for name in names if name != "pad"}
@@ -1517,7 +1524,8 @@ class MoE:
         def stack(a, b):
             return SimpleNamespace(gemm=SimpleNamespace(wpk=banks[a], wsc=banks[b]), gemm_ptrs=(ptrs[a], ptrs[b]),
                                    host=(hosts[a], hosts[b]), host_index=host_index, bank_index=bank_index,
-                                   gemm_experts=local, pool=0, on_gpu=len(resident), nvfp4=False)
+                                   gemm_experts=local, pool=0, on_gpu=len(resident), nvfp4=False,
+                                   unused=(1,) if b == "pad" else ())
 
         self.gate_up, self.down = stack("gate", "up"), stack("down", "pad")
         for st in (self.gate_up, self.down):
