@@ -12,9 +12,9 @@ The line (docs/ADVANCED.md) is PREFIX, then groups of layers separated by " | ",
   has a pool). The other EXPERTS - HOSTED experts stay in GPU memory.
 - LAYERS: the layer numbers of the model (GGUF block numbers), as ranges a-b joined by commas.
 - FORMATS: the expert formats as the GPU kernels read them, joined by "+": GGUF types (Q4_K, Q5_0, IQ3_S, ...; also
-  for experts that load as 32-row tiles or planes, and F32, F16 or BF16 for GGUF float experts, which the GPU holds
-  in FP16), NVFP4, MXFP4 (repacked with one scale per 32 values), FP8, FP16, BF16 or FP32 (16- and 32-bit stacks),
-  MXFP8.
+  for experts that load as 32-row or 8-row tiles or planes, and F32, F16 or BF16 for GGUF float experts, which the
+  GPU holds in FP16), NVFP4, MXFP4 (repacked with one scale per 32 values), FP8, FP16, BF16 or FP32 (16- and 32-bit
+  stacks), MXFP8.
 - The counts are those of the first GPU: with tensor parallel, each GPU holds about its share of each layer's experts.
 
 The MTP layer's experts are not in the line (they stay on the GPUs)."""
@@ -52,10 +52,12 @@ class LayerPlace:
 
 
 def _gguf_names() -> dict[str, str]:
-    """The GGUF type of each tiled or planar type name of the GGUF kernels (kernels.GGUF_TILED, GGUF_PLANAR)."""
+    """The GGUF type of each tiled or planar type name of the GGUF kernels (kernels.GGUF_TILED, GGUF_IQ_TILED,
+    GGUF_PLANAR)."""
     from ..ops import kernels
 
-    return {packed: kind for table in (kernels.GGUF_TILED, kernels.GGUF_PLANAR) for kind, packed in table.items()}
+    tables = (kernels.GGUF_TILED, kernels.GGUF_IQ_TILED, kernels.GGUF_PLANAR)
+    return {packed: kind for table in tables for kind, packed in table.items()}
 
 
 def stack_format(stack) -> str | None:

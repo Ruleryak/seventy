@@ -157,6 +157,17 @@ def test_inkling_layers_that_run_three_times_get_slots_for_each_pass(host, monke
         "seventy: expert placement: host 0 Q4_K+Q5_0 20/32 slots 4 | host 1 Q4_K+Q5_0 20/32 slots 12")
 
 
+def test_every_tiled_and_planar_kernel_type_is_named_by_its_gguf_type():
+    """The start line names GGUF experts by their GGUF types in every form that the GPU kernels load: 32-row tiles,
+    8-row tiles of the i-quant types and planes."""
+    from seventy.ops import kernels
+
+    for table in (kernels.GGUF_TILED, kernels.GGUF_IQ_TILED, kernels.GGUF_PLANAR):
+        for kind, packed in table.items():
+            mlp = SimpleNamespace(gguf={"w1": (None, packed, 256), "w2": (None, packed, 256)})
+            assert placement.layer_formats(mlp) == (kind,)
+
+
 def test_wide_fp8_and_mxfp8_stacks():
     """16-bit stacks (weight, or bank once offloaded), FP8 stacks (fp8) and MXFP8 stacks (mx) by their format; a
     layer of an NVFP4 and a GGUF projection names both."""
@@ -236,18 +247,22 @@ def test_say_prints_one_line_for_moe_models_only(capsys):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("cache", ["off", "on"])
 @pytest.mark.parametrize("kinds,offload,compute,where", [
     (("IQ3_S", "Q4_K"), 1.0, "cpu", "cpu"), (("IQ3_S", "IQ3_S"), 1.0, "cpu", "cpu"),
     (("F16", "F16"), 1.0, "cpu", "host"), (("F16", "F16"), 0.5, "cpu", "host"),
     (("IQ3_S", "Q4_K"), 0.5, "cpu", "cpu"), (("IQ3_S", "IQ3_S"), 0.5, "gpu", "host"),
     (("IQ3_S", "Q6_K"), 0.0, "gpu", "gpu")])
-def test_nano_layers_on_the_gpu(kinds, offload, compute, where, monkeypatch):
+def test_nano_layers_on_the_gpu(kinds, offload, compute, where, cache, monkeypatch):
     """Real Nano GGUF layers (latent_moe.LatentMoE on the GPU): CPU types (memory.CPU_EXPERT_TYPES) go to the CPU
     with --expert-compute cpu, float experts stay on the GPU path with their slots (memory.gpu_path_slots: at any
-    share beside the CPU layers), and the GPU slots are those of the layer's expert cache."""
+    share beside the CPU layers), and the GPU slots are those of the layer's expert cache. A layer that the CPU
+    computes keeps its GPU share in GPU memory with --expert-cache off; with --expert-cache on, the GPU share becomes
+    GPU expert pool slots (expert_pool.slots_for of it), and the CPU store holds those experts too. The names are the
+    GGUF types, also for the 8-row tiles of the i-quant types."""
     from seventy import memory
     from seventy.model import latent_moe as lm
-    from seventy.ops import cpu_experts
+    from seventy.ops import cpu_experts, expert_pool
     from seventy.parallel import Parallel
 
     from test_latent_moe_gguf import SPEC, _layer
@@ -256,10 +271,14 @@ def test_nano_layers_on_the_gpu(kinds, offload, compute, where, monkeypatch):
         pytest.skip("needs a CPU that the CPU expert library supports")
     _, ckpt = _layer({"w1": kinds[0], "w2": kinds[1]}, 31)
     monkeypatch.setattr(cpu_experts, "COMPUTE", compute)
+    monkeypatch.setattr(memory, "EXPERT_CACHE", cache)
     layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=offload)
     place = placement.layer_place(0, layer)
     share = int(round(SPEC.experts * offload))
     slots = memory.gpu_path_slots(SPEC.experts, share, moe.EXPERT_POOL, compute == "cpu") if where == "host" else 0
-    hosted = min(SPEC.experts, share + slots)
-    assert place == placement.LayerPlace(0, where, tuple(sorted(set(kinds))), SPEC.experts, hosted, slots)
+    pool = 0
+    if where == "cpu" and cache == "on" and expert_pool.has_types(*kinds):
+        pool = expert_pool.slots_for(SPEC.experts - share)
+    hosted = min(SPEC.experts, share + slots + pool)
+    assert place == placement.LayerPlace(0, where, tuple(sorted(set(kinds))), SPEC.experts, hosted, slots, pool)
     assert (layer.cpu is not None) == (where == "cpu")
