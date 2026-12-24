@@ -818,13 +818,15 @@ def moe_gguf_pair_bytes(cfg: ModelConfig, rows: int, tp: int = 1) -> int:
 
 def vision_bytes(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",)) -> int:
     """Bytes of the vision tower's tensors (names that start with one of prefixes: the family's vision_prefixes; in a
-    GGUF folder the vision projector file's, _gguf_tensors) in a checkpoint's files: the GPU memory that --no-vision
-    leaves for the KV cache (split over the GPUs like the tower)."""
+    GGUF folder the vision projector file's, _gguf_tensors) as checkpoint_bytes counts them (with fp8_growth:
+    quantized weights at 2 bytes a value, vision_fp16_growth_of): the GPU memory that --no-vision leaves for the KV
+    cache (split over the GPUs like the tower)."""
     from .config import is_gguf_folder
 
     if is_gguf_folder(path):
-        prefixes = ("model.visual.",)
-    return _tensor_bytes(path, lambda name: name.startswith(prefixes))
+        return _tensor_bytes(path, lambda name: name.startswith("model.visual."))
+    keep = lambda name: name.startswith(prefixes)
+    return _tensor_bytes(path, keep) + fp8_growth(path, keep)
 
 
 def vision_fp32_growth(path: str | Path, prefixes: tuple[str, ...] = ("model.visual.",), tp: int = 1,
@@ -1186,6 +1188,35 @@ def qscale_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]], fp8: boo
 CSF_FIXED = ".weight_scale.nvfp4_csf_fixed"
 """The suffix of the CSF code of a module's NVFP4 block scales (checkpoint.csf_decode); the exceptions are in
 .weight_scale.nvfp4_csf_exceptions."""
+
+
+def vision_fp16_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
+    """Bytes that the GPUs hold beyond the files for the quantized weights of a vision tower (names that start with
+    a family's vision_prefixes), from (dtype, shape, bytes) of each tensor (name: tuple): the towers keep their
+    weights in FP16 (model.vision._weight dequantizes NVFP4, FP8 and MXFP8), two bytes a value, and not their scales
+    (weight_scale, weight_scale_2, input_scale): an F8_E4M3 weight holds a value per byte, a U8 weight with an
+    F8_E4M3 weight_scale (NVFP4) two values per byte. Block-scaled FP8 weights (weight_scale_inv) count in
+    fp8_growth_of. Qwen3.8 Flash-Next FP4: 496 MiB more than its 312 MiB of tower in the files."""
+    from . import families
+
+    prefixes = tuple(sorted({p for f in families.families() for p in f.vision_prefixes}))
+    out = 0
+    for name, (dtype, shape, nbytes) in meta.items():
+        if not name.startswith(prefixes) or not name.endswith(".weight") or len(shape) != 2 \
+                or f"{name}_scale_inv" in meta:
+            continue
+        module = name[: -len(".weight")]
+        scale = meta.get(f"{module}.weight_scale")
+        if dtype == "F8_E4M3":
+            values = math.prod(shape)
+        elif dtype == "U8" and scale is not None and scale[0] == "F8_E4M3":
+            values = 2 * math.prod(shape)
+        else:
+            continue
+        scales = sum(meta[s][2] for s in (f"{module}.weight_scale", f"{module}.weight_scale_2", f"{module}.input_scale")
+                     if s in meta)
+        out += 2 * values - nbytes - scales
+    return out
 
 
 def csf_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> int:
@@ -2000,12 +2031,12 @@ def fp8_growth(path: str | Path, keep=None) -> int:
     scales; FP8 routed experts with their scales as the FP8 kernel reads them (fp8_expert_growth_of); the BF16 weights
     with FP8 scales of Mistral's format, which it keeps in FP16 without the scales, or in FP8 with --nano-fp8
     (qscale_growth_of, negative); the FP32 row factors of NVFP4 and MXFP4 routed experts (expert_factor_bytes_of);
-    and the NVFP4 block scales in the CSF code, which it decodes (csf_growth_of). keep(name): the tensors to count
-    (default all)."""
+    the NVFP4 block scales in the CSF code, which it decodes (csf_growth_of); and the quantized weights of a vision
+    tower, which it keeps in FP16 (vision_fp16_growth_of). keep(name): the tensors to count (default all)."""
     meta = _header_meta(path, keep)
     return (fp8_growth_of({name: m[2] for name, m in meta.items()}) + fp8_expert_growth_of(meta)
             + mxfp8_stack_growth_of(meta) + qscale_growth_of(meta) + expert_factor_bytes_of(meta)
-            + csf_growth_of(meta))
+            + csf_growth_of(meta) + vision_fp16_growth_of(meta))
 
 
 def _gguf_values(path: Path) -> int:
@@ -2357,7 +2388,8 @@ def plan(cfg: ModelConfig, gpu_bytes: int, used: int, tp: int, slots: int, block
     if reserve is None:
         reserve = activation_estimate(cfg, tp, dflash2=drafter is not None,
                                       drafter=drafter.method if drafter is not None else None)
-    per_slot = state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype) + (drafter_bytes_per_slot(drafter, tp) if drafter else 0)
+    per_slot = (state_bytes_per_slot(cfg, tp, kv_dtype=kv_dtype)
+                + (drafter_bytes_per_slot(drafter, tp) if drafter else 0))
     per_slot += extra_slot_bytes
     state = (slots + 1) * per_slot
     per_block = kv_bytes_per_block(cfg, block_size, kv_dtype, tp, extra_layers, kv_split(cfg, tp, block_size))
