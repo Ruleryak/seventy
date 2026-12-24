@@ -194,6 +194,24 @@ def test_a_profile_run_without_offload_counts_the_16_bit_experts_of_inkling(devi
     assert m.gate_up.weight is weights[0] and m.down.weight is weights[1]
 
 
+@gpu
+@pytest.mark.gpu
+def test_an_inkling_layer_with_16_bit_stacks_stays_offloadable_after_the_move(monkeypatch):
+    """After expert offload moved the FP16 stacks of an Inkling 2 layer into a GPU bank and host memory
+    (ExpertStack.to_bank), the layer is still offloadable, as an NVFP4 layer is after to_gemm."""
+    m = moe.Inkling2MoE.__new__(moe.Inkling2MoE)
+    weights = (torch.randn(8, 2 * WIDTH, HIDDEN).half().cuda(), torch.randn(8, HIDDEN, WIDTH).half().cuda())
+    m.gate_up, m.down = moe.ExpertStack(weight=weights[0]), moe.ExpertStack(weight=weights[1])
+    m.gguf, m.cache, m.prefix, m.device, m.visits = {}, None, "layers.20.mlp", torch.device("cuda"), 1
+    m.e0, m.e1 = 0, 8
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(moe, "EXPERT_POOL", 2)
+    assert m.offloadable
+    m._to_gemm(8)
+    assert m.gate_up.host is not None and m.gate_up.weight is None and m.cache is not None
+    assert m.offloadable
+
+
 def test_offloaded_block_experts_of_a_nano_float_layer_are_read_through_the_tables(monkeypatch):
     """A Nano layer with one float projection (w1 F16) and one block projection (w2 Q8_0) offloads both
     (LatentMoE._offload_gguf in a gguf_float layer): its block experts are then a bank of the resident experts plus

@@ -275,8 +275,8 @@ The planner and the engine use one memory model. Per GPU:
   a plan that sorts the (token, expert) pairs on the GPU, the grouped expert products, and `moe_finish` (with the
   residual and the next RMS norm in the same launch). Prefill uses a plan built with PyTorch.
 - Expert formats: NVFP4 repacked for the tensor cores (`seventy_moe_mma`, `seventy_moe_mma_wide` for prefill), FP16
-  (`seventy_moe_gemm`), FP8 kept as FP8 (`csrc/moe_fp8.cu`; prompt steps dequantize to FP16 on cuBLAS), GGUF blocks
-  on the exact GGUF kernels.
+  (`seventy_moe_gemm`), FP8 kept as FP8 (`csrc/moe_fp8.cu`; prompt steps on slots of 16 pairs, the bits of a decode
+  step; `SEVENTY_FP8_PREFILL=dequant`: FP16 on cuBLAS), GGUF blocks on the exact GGUF kernels.
 - Experts in host memory: GPU slots per layer (`Family.model_expert_pool`, `SEVENTY_EXPERT_POOL`) hold experts in
   host memory by least recent use; the plan kernel copies a missing expert in the same kernel, in the CUDA graph.
   Prefill copies each layer's host experts into one of two GPU banks while the layer before computes

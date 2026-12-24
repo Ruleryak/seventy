@@ -15,7 +15,8 @@ The start commands are in the [README](../README.md#without-the-panel). The engi
 
 - `RadixArk/Qwen4-35B-A3B-NVFP4` and unsloth's UD-Q4_K_XL GGUF run on one 32 GB GPU or more. They need ~21 GB
   (NVFP4) or ~12 GB (GGUF) of free host memory for the n-gram table.
-- `Qwen/Qwen4-35B-A3B` (BF16) and `Qwen/Qwen4-35B-A3B-FP8` need 3 or 4 GPUs. FP8 experts stay FP8 on the GPUs.
+- `Qwen/Qwen4-35B-A3B` (BF16) needs 3 or 4 GPUs; `Qwen/Qwen4-35B-A3B-FP8` 2 to 4, or 1 with `--expert-offload 0.6`.
+  FP8 experts stay FP8 on the GPUs.
 - `--dense-q8` on one GPU: NVFP4 without a drafter holds ~600K KV tokens instead of ~455K.
 - `RadixArk/Qwen4-35B-A3B-Dflash2` is faster for code and math; the MTP layer is faster for chat, tool calls and other
   languages. The panel selects DFlash2 only for `RadixArk/Qwen4-35B-A3B-NVFP4`.

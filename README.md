@@ -15,7 +15,8 @@ More: [options and other setups](docs/ADVANCED.md), [mixture-of-experts models](
 | Qwen3.8-27B | `QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4`, `unsloth/Qwen3.8-27B-GGUF` | 1 to 4 |
 | Qwen3.8 distills (2B, 4B, 9B) | `empero-ai/Qwen3.8-4B-Distill` and the others of `empero-ai` | 1 |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4`, `unsloth/Qwen4-35B-A3B-GGUF` | 1 to 4 |
-| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` (BF16), `Qwen/Qwen4-35B-A3B-FP8` | 3 or 4 |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` (BF16) | 3 or 4 |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | 2 to 4; 1 with experts in host memory |
 | Qwen3.8 Flash-Next | `nvidia/Qwen3.8-Flash-Next-FP4-Local`, `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` | 3 or 4 |
 | Qwen3.8 Flash-Next Coder | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` | 1 to 4 |
 | Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` and [its GGUF builds](docs/MOE.md#mistral-5-nano) | 3 or 4; 1 or 2 with experts in host memory; 1 of 12 GB (UD-IQ2_XXS) |
