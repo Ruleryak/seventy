@@ -27,19 +27,19 @@ is the sum of the per-stream rates). setup.power_limit is the power limit of the
 nvidia-smi). A release is compared only with earlier releases of the same method on the same GPUs (setup.gpus)
 at the same power limit: the change, the lighter lines and the best value so far of each figure.
 
-key names the model of a run (27b when it is missing); MODELS lists every key with the model's name, in the order of
-the README speed section. omitted, when there, lists the cells that were not measured: {"context", "streams" (null:
-every cell of that context and its prefill), "charts" (the charts that miss it), "why" (a sentence for the README),
-"note" (a few words for the chart), "partial" (true: the cell has values from fewer runs)}; results files before method
-4 have the sentences only. Each chart names under its axis the cells that it misses, and the README tables have a "not
-measured" row for each of them. A results file can have any set of context lengths: the context axis ends at 256K, or
-at the power of two above the longest context. A chart that has no measured value is not written.
+key names the model of a run (27b when it is missing); MODELS lists every key with the model's name, in the order of the
+README speed section. omitted, when there, lists the cells that were not measured: {"context", "streams" (null: every
+cell of that context and its prefill), "charts" (the charts that miss it), "why" (a sentence that says why), "note" (a
+few words for the chart), "partial" (true: the cell has values from fewer runs)}; results files before method 4 have the
+sentences only. Each chart names under its axis the cells that it misses. A results file can have any set of context
+lengths: the context axis ends at 256K, or at the power of two above the longest context. A chart that has no measured
+value is not written.
 
---markdown prints the README speed block of the newest release of each model, in the order of MODELS: the model, its
-checkpoint, drafter, GPU count and sampling as the results file records them, the cells that were not measured, the
-chart links (docs/images) and the tables. --images writes the README charts of the newest release of each model,
-light and dark, with no lines of earlier releases. --html writes one self-contained page with every release; each
-release is drawn over the one before it of the same model.
+--markdown prints the README speed block of the newest release of each model, in the order of MODELS: a collapsed
+section with the model, its build and drafter kind, and the chart links (docs/images); no tables and no figures (the
+charts carry them). --images writes the README charts of the newest release of each model, light and dark, with no lines
+of earlier releases. --html writes one self-contained page with every release; each release is drawn over the one before
+it of the same model.
 """
 
 from __future__ import annotations
@@ -51,7 +51,6 @@ import math
 import re
 import statistics
 import sys
-import textwrap
 from pathlib import Path
 from typing import NamedTuple
 
@@ -80,22 +79,30 @@ README_IMAGES = "docs/images"
 
 class Model(NamedTuple):
     """A model of the README speed section: its name, what kind of model it is, and its checkpoint (the results file
-    records the checkpoint too; this one applies when the results file has a local folder name)."""
+    records the checkpoint too; this one applies when the results file has a local folder name). The README block
+    names it as title (default: name) with "(build, drafter kind)" when build is set, and its chart pictures as alt
+    (default: name)."""
 
     name: str
     kind: str
     checkpoint: str
+    build: str = ""
+    title: str = ""
+    alt: str = ""
 
 
 MODELS = {
-    "qwen4-35b-a3b": Model("Qwen4-35B-A3B", "Mixture of experts", "RadixArk/Qwen4-35B-A3B-NVFP4"),
-    "flash-next": Model("Qwen3.8 Flash-Next", "Mixture of experts", "nvidia/Qwen3.8-Flash-Next-FP4-Local"),
+    "qwen4-35b-a3b": Model("Qwen4-35B-A3B", "Mixture of experts", "RadixArk/Qwen4-35B-A3B-NVFP4", "NVFP4"),
+    "flash-next": Model("Qwen3.8 Flash-Next", "Mixture of experts", "nvidia/Qwen3.8-Flash-Next-FP4-Local", "NVFP4"),
     "flash-next-offload": Model("Qwen3.8 Flash-Next with 25 % of the experts in host memory", "Mixture of experts",
-                                "nvidia/Qwen3.8-Flash-Next-FP4-Local"),
-    "27b": Model("Qwen3.8-27B", "Dense model", "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"),
-    "mistral-5-nano": Model("Mistral 5 Nano", "Mixture of experts", "mistralai/NemoChonk-Nano-95B-A7B-Preview"),
-    "inkling-2-mini": Model("Inkling 2 Mini", "Mixture of experts", "thinkingmachines/Inkling-2-Mini"),
-    "minicpm5-15b-a2.5b": Model("MiniCPM5-15B-A2.5B", "Mixture of experts", "openbmb/MiniCPM5-15B-A2.5B"),
+                                "nvidia/Qwen3.8-Flash-Next-FP4-Local",
+                                title="Qwen3.8 Flash-Next, 25 % of the experts in host memory",
+                                alt="Flash-Next with offload"),
+    "27b": Model("Qwen3.8-27B", "Dense model", "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4", "NVFP4"),
+    "mistral-5-nano": Model("Mistral 5 Nano", "Mixture of experts", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                            "MXFP4 experts"),
+    "inkling-2-mini": Model("Inkling 2 Mini", "Mixture of experts", "thinkingmachines/Inkling-2-Mini", "NVFP4"),
+    "minicpm5-15b-a2.5b": Model("MiniCPM5-15B-A2.5B", "Mixture of experts", "openbmb/MiniCPM5-15B-A2.5B", "BF16"),
 }
 """Every model key of the results files, in the order of the README speed section. bench/sweep.py accepts only these
 keys: add a model here before its first sweep."""
@@ -505,99 +512,26 @@ def write_images(runs: list[dict], folder: Path) -> list[Path]:
     return paths
 
 
-def markdown(run: dict) -> str:
-    """The decode and prefill tables of one release as Markdown (a table without cells is left out)."""
-    lines = []
-    gone = omissions(run)
-    counts = sorted({c["streams"] for c in run.get("decode", [])} | {o["streams"] for o in gone if o["streams"]})
-    rows = {(c["context"], c["streams"]): (figure(mean(c.get("per_stream"))), figure(mean(c.get("total"))))
-            for c in run.get("decode", [])}
-    for o in gone:
-        if o["context"] is None:
-            continue
-        for n in ([o["streams"]] if o["streams"] else counts):
-            per, tot = rows.get((o["context"], n), ("", ""))
-            rows[(o["context"], n)] = (per if "stream" not in o["charts"] or per else "not measured",
-                                       tot if "total" not in o["charts"] or tot else "not measured")
-    if rows:
-        lines += ["| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |", "|---:|---:|---:|---:|"]
-        lines += [f"| {ctx:,} | {n} | {per} | {tot} |" for (ctx, n), (per, tot) in sorted(rows.items())]
-    pre = {c["context"]: f"| {c['context']:,} | {mean(c['tokens_per_s']):,.0f} | "
-                         f"{c['context'] / mean(c['tokens_per_s']):.1f} s |"
-           for c in run.get("prefill", []) if c["tokens_per_s"]}
-    for o in gone:
-        if o["context"] is not None and "prefill" in o["charts"] and o["context"] not in pre:
-            pre[o["context"]] = f"| {o['context']:,} | not measured | |"
-    if pre:
-        lines += ["", "| Prompt (tokens) | Prefill tokens/s | Time to the first token |", "|---:|---:|---:|"]
-        lines += [pre[ctx] for ctx in sorted(pre)]
-    return "\n".join(lines).strip("\n")
-
-
-def streams_words(counts: list[int]) -> str:
-    """Stream counts in words: "1 stream", "1, 4 and 8 streams"."""
-    if len(counts) == 1:
-        return stream_name(counts[0])
-    return f"{', '.join(str(n) for n in counts[:-1])} and {counts[-1]} streams"
-
-
-def span_words(contexts: list[int], unit: str) -> str:
-    """A range of context lengths in words: "from 2K to 256K tokens<unit>", or "at 32K tokens<unit>"."""
-    lo, hi = short_tokens(min(contexts)), short_tokens(max(contexts))
-    return f"at {lo} tokens{unit}" if lo == hi else f"from {lo} to {hi} tokens{unit}"
-
-
-def alt_text(run: dict, kind: str) -> str:
-    """The alt text of a README chart, from the cells that the results file has."""
-    pts = series(run, kind)
-    contexts = [p[0] for ps in pts.values() for p in ps]
-    if kind == "prefill":
-        return f"{model(run).name}: Prefill speed in tokens per second for prompts {span_words(contexts, '')}"
-    return (f"{model(run).name}: {CHARTS[kind][0]} in tokens per second for {streams_words(sorted(pts))} "
-            f"{span_words(contexts, ' of context')}")
-
-
-def about(run: dict) -> str:
-    """One paragraph on what a results file measured: model, checkpoint, drafter, GPUs and sampling."""
-    m, s = model(run), run.get("setup", {})
-    checkpoint = s.get("model", "") if "/" in str(s.get("model", "")) else m.checkpoint
-    drafter = str(s.get("drafter") or "none")
-    kind = drafter_kind(drafter)
-    if drafter == "none":
-        with_drafter = "without a drafter"
-    elif kind == "MTP":
-        with_drafter = "with its MTP layer as the drafter"
-    else:
-        named = f" `{drafter}`" if "/" in drafter else ""
-        with_drafter = f"with the {kind + ' ' if kind else ''}drafter{named}"
-    text = f"{m.kind} `{checkpoint}`, {with_drafter}" if checkpoint else f"{m.name}, {with_drafter}"
-    n = gpu_count(s)
-    if n:
-        text += f", on {gpus_label(s)}" + (f" (tensor parallel {n})" if n > 1 else "")
-    text += "."
-    sampling = s.get("sampling")
-    if isinstance(sampling, dict) and sampling:
-        text += " Sampling: " + ", ".join(f"{k} {v}" for k, v in sampling.items()) + "."
-    return text
-
-
 def readme_block(run: dict) -> str:
-    """The README speed block of one model: a collapsed section with the setup, the cells that were not measured,
-    the chart links and the tables."""
+    """The README speed block of one model, as the README holds it: a collapsed section whose summary names the
+    model, its build and its drafter kind, with the light and dark chart of each chart kind that the run has. No
+    tables and no figures: the charts carry the numbers and name the cells that were not measured. A picture's
+    closing tag goes on a line of its own when one of the block's image lines would pass 120 characters."""
     k, m = key(run), model(run)
-    out = ["<details>", f"<summary><b>{m.name}</b><br>Select to show the charts and tables.</summary>", ""]
-    for paragraph in [about(run)] + [o["why"] for o in omissions(run)]:
-        out += [textwrap.fill(paragraph, 120, break_long_words=False, break_on_hyphens=False), ""]
+    drafter = drafter_kind(str(run.get("setup", {}).get("drafter") or "none"))
+    parts = [p for p in (m.build, drafter) if p]
+    summary = f"<b>{m.title or m.name}</b>" + (f" ({', '.join(parts)})" if m.build and parts else "")
+    pictures = []
     for kind in CHARTS:
         if has_chart(run, kind):
             image = f"{README_IMAGES}/speed-{k}-{kind}"
-            out += ["<picture>",
-                    f'  <source media="(prefers-color-scheme: dark)" srcset="{image}-dark.svg">',
-                    f'  <img alt="{html.escape(alt_text(run, kind))}" src="{image}-light.svg">',
-                    "</picture>", ""]
-    tables = markdown(run)
-    if tables:
-        out += [tables, ""]
+            label = CHARTS[kind][0][0].lower() + CHARTS[kind][0][1:]
+            pictures.append((f'<picture><source media="(prefers-color-scheme: dark)" srcset="{image}-dark.svg">',
+                             f'<img alt="{html.escape(f"{m.alt or m.name}: {label}")}" src="{image}-light.svg">'))
+    apart = any(len(img) + len("</picture>") > 120 for _, img in pictures)
+    out = ["<details>", f"<summary>{summary}</summary>", ""]
+    for source, img in pictures:
+        out += [source, img, "</picture>"] if apart else [source, img + "</picture>"]
     out.append("</details>")
     return "\n".join(out)
 

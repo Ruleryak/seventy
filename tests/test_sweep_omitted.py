@@ -136,8 +136,24 @@ def test_the_charts_and_tables_name_each_cell_left_out():
         assert "Not measured: 8 streams at 256K (needs 2.06M KV tokens, the server has 1.96M)" in svg
     assert "Not measured:" not in report.chart("prefill", RUN, None, "light", 880, 340, True)
     block = report.readme_block(RUN)
-    assert "| 256,000 | 8 | not measured | not measured |" in block
-    assert "need more KV cache than the server has" in block
+    assert "|" not in block and "need more KV cache" not in block and "speed-flash-next-total-light.svg" in block
+
+
+def test_the_readme_block_has_charts_and_no_tables_or_figures():
+    """--markdown prints the README block as the README holds it: the summary names the model, its build and its
+    drafter kind; each chart kind is a light and dark picture; no per-context table and no figure."""
+    report = _load("report")
+    run = dict(RUN, key="qwen4-35b-a3b", setup=dict(RUN["setup"], drafter="RadixArk/Qwen4-35B-A3B-Dflash2"))
+    block = report.readme_block(run)
+    assert block.splitlines()[:2] == ["<details>", "<summary><b>Qwen4-35B-A3B</b> (NVFP4, DFlash2)</summary>"]
+    assert block.count("<picture>") == 3 and block.count("</picture>") == 3 and block.endswith("</details>")
+    assert '<img alt="Qwen4-35B-A3B: decode speed per stream" src="docs/images/speed-qwen4-35b-a3b-stream-light.svg">' \
+        in block
+    assert not any(ch.isdigit() for ch in block.replace("qwen4-35b-a3b", "").replace("Qwen4-35B-A3B", "")
+                   .replace("NVFP4", "").replace("DFlash2", ""))
+    offload = report.readme_block(dict(RUN, key="flash-next-offload"))
+    assert "<summary><b>Qwen3.8 Flash-Next, 25 % of the experts in host memory</b></summary>" in offload
+    assert "\n</picture>" in offload and all(len(line) <= 120 for line in offload.splitlines())
 
 
 def test_old_results_files_with_sentences_are_charted_too():
@@ -145,7 +161,7 @@ def test_old_results_files_with_sentences_are_charted_too():
     run = dict(RUN, omitted=["8 streams at 256,000 tokens of context need more KV cache than the server has (2.06M "
                              "against 1.95M tokens), so that cell is not measured."])
     assert "Not measured: 8 streams at 256K" in report.chart("total", run, None, "light", 880, 380, True)
-    assert "| 256,000 | 8 | not measured | not measured |" in report.readme_block(run)
+    assert "|" not in report.readme_block(run)
 
 
 def test_a_chart_names_the_build_that_was_measured():
@@ -174,7 +190,6 @@ def test_a_run_without_a_total_keeps_its_place_in_the_list(tmp_path, monkeypatch
     assert "in 1 of 2 runs" in r["omitted"][0]["why"] and r["omitted"][0]["partial"]
     assert report.mean(cell["total"]) == cell["total"][1]
     assert report.series(r, "total") == {4: [(2000, cell["total"][1], cell["total"][1], cell["total"][1], 1)]}
-    assert f"| 2,000 | 4 | {cell['per_stream'][1]:,.0f} | {cell['total'][1]:,.0f} |" in report.markdown(r)
 
 
 def test_the_first_request_of_the_server_is_not_a_prefill_sample(tmp_path, monkeypatch):
