@@ -232,7 +232,8 @@ class ChatSetup:
     tokenizer: the tokenizers.Tokenizer that decodes replies and encodes plain text. prompt(messages, tools,
     template_options, has_media): (token ids of the chat prompt, whether thinking is on); with has_media, the prompt
     keeps the image and video placeholders that seventy.multimodal.expand fills in. parser(reasoning, tools): a new
-    reply parser (seventy.api.parsing.OutputParser's feed(text, final) -> Delta). closing: (the tokens that a
+    reply parser (seventy.api.parsing.OutputParser's feed(text, final) -> Delta); reasoning: the reply starts inside
+    the reasoning (the thinking flag, or continues_reasoning). closing: (the tokens that a
     thinking budget forces, the token that ends the thinking) or ((), -1) without a thinking budget."""
 
     tokenizer: object
@@ -255,6 +256,11 @@ class ChatSetup:
     close_with: object = None
     """close_with(text): the closing tokens of a thinking budget with text before the end of the thinking, as
     closing (llama.cpp's reasoning_budget_message); None: the model's thinking budget closes with `closing` only."""
+    continues_reasoning: object = None
+    """continues_reasoning(ids): whether the reply to the prompt ids continues a reasoning block that the prompt
+    leaves open, for a model whose thinking flag (prompt) does not say it (Mistral: the flag says that the reply can
+    think, so that a thinking budget applies, and a continued open thinking part leaves the reasoning open); None:
+    the thinking flag says it. The reply parser and the reply grammar start inside the reasoning when it is true."""
 
 
 class Family:

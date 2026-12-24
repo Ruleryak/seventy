@@ -179,9 +179,28 @@ def test_mistral_calls_and_the_concise_iq1m_call():
     vocab = _vocab(path, tok.vocab_size, eos)
     fmt = ReplyFormat.of("mistral", tok, eos)
     call = ["@calls", "get_weather", "@args", '{"city": "Lyon", "days": 3}']
-    _check(vocab, fmt, FORCED, ["@think", "Weather needed.", "@think_end"] + call, tok.ids, True)
-    _check(vocab, fmt, FORCED, call, tok.ids, True)
-    _check(vocab, fmt, JSON, ['{"answer": "a", "n": 1}'], tok.ids, True)
-    _check(vocab, fmt, AUTO, ["Let me check."] + call, tok.ids, True)
-    for kw in (FORCED, AUTO):
+    forced, js, auto = (dict(kw, thinking=False) for kw in (FORCED, JSON, AUTO))
+    _check(vocab, fmt, forced, ["@think", "Weather needed.", "@think_end"] + call, tok.ids, True)
+    _check(vocab, fmt, forced, call, tok.ids, True)
+    _check(vocab, fmt, js, ['{"answer": "a", "n": 1}'], tok.ids, True)
+    _check(vocab, fmt, auto, ["Let me check."] + call, tok.ids, True)
+    for kw in (forced, auto):
         _check(vocab, fmt, kw, ["@calls", "get_weather", '({city: "Lyon"})'], tok.ids, False)
+    _check(vocab, fmt, js, ["Weather needed.", "@think_end", '{"answer": "a", "n": 1}'], tok.ids, False)
+
+
+def test_mistral_reply_inside_a_continued_thinking_part():
+    """A prompt that continues an open thinking part (thinking true): the reply continues the reasoning without
+    [THINK] and ends it with [/THINK] (or [TOOL_CALLS] when the reply is calls) before the JSON or the calls."""
+    from seventy.api.tekken import Tekken
+
+    path = _file("SEVENTY_TEST_TEKKEN", ("mistralai/NemoChonk-Nano-95B-A7B-Preview",), "tekken.json")
+    tok = Tekken(path)
+    eos = (tok.special_ids["</s>"],)
+    vocab = _vocab(path, tok.vocab_size, eos)
+    fmt = ReplyFormat.of("mistral", tok, eos)
+    call = ["@calls", "get_weather", "@args", '{"city": "Lyon", "days": 3}']
+    _check(vocab, fmt, JSON, [" so it is Lyon.", "@think_end", '{"answer": "a", "n": 1}'], tok.ids, True)
+    _check(vocab, fmt, JSON, [" so it is Lyon.", "@think_end", "Hello"], tok.ids, False)
+    _check(vocab, fmt, FORCED, [" so it is Lyon.", "@think_end"] + call, tok.ids, True)
+    _check(vocab, fmt, FORCED, [" so it is Lyon."] + call, tok.ids, True)

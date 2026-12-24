@@ -528,11 +528,22 @@ def effort_option(options: dict) -> str | None:
     return "none" if options.get("enable_thinking") is False else None
 
 
+def continued(options: dict) -> bool:
+    """continue_final_message of a request's chat options. add_generation_prompt does not change the prompt (the
+    encoding ends after the last message and the model opens its reply, as mistral_common's transformers tokenizer);
+    true with continue_final_message is refused (ValueError)."""
+    from .chat import take_prompt_options
+
+    return take_prompt_options(dict(options))[1]
+
+
 def chat_setup(model_path, cfg=None):
     """The API process's chat handling of a Mistral checkpoint folder (families.ChatSetup): the Tekken tokenizer of
     its tekken.json, this encoding, the reply parser of seventy.api.mistral_parsing, and the thinking budget's
-    closing tokens (THINKING_CLOSE, then [/THINK]). A model with more token rows than tekken.json has tokens is
-    refused: the ids past the vocabulary would have no text."""
+    closing tokens (THINKING_CLOSE, then [/THINK]). The reply continues the reasoning when the last [THINK] or
+    [/THINK] of the prompt after its last user message or tool results is [THINK] (a continued open thinking part).
+    A model with more token rows than tekken.json has tokens is refused: the ids past the vocabulary would have no
+    text."""
     from pathlib import Path
 
     from ..families import ChatSetup
@@ -553,7 +564,7 @@ def chat_setup(model_path, cfg=None):
             raise ValueError("this model does not take images")
         return encoder.encode(messages, tools, reasoning_effort=effort_option(options),
                               response_format=options.get("response_format"),
-                              continue_final_message=bool(options.get("continue_final_message"))), True
+                              continue_final_message=continued(options)), True
 
     def images(messages, tools, options, urls, max_pixels):
         from .. import multimodal
@@ -565,16 +576,23 @@ def chat_setup(model_path, cfg=None):
         sizes = [(img.pixels.shape[1], img.pixels.shape[0]) for img in loaded]
         ids = encoder.encode(messages, tools, reasoning_effort=effort_option(options),
                              response_format=options.get("response_format"), image_sizes=sizes,
-                             continue_final_message=bool(options.get("continue_final_message")))
+                             continue_final_message=continued(options))
         return ids, True, multimodal.pixtral_spans(ids, loaded, encoder.img, encoder.img_break,
                                                    vision.spatial_merge_size)
 
     def close_with(text: str) -> tuple[tuple[int, ...], int]:
         return tuple(tok.ids(text)) + (encoder.think_end,), encoder.think_end
 
+    def continues_reasoning(ids: list[int]) -> bool:
+        for t in reversed(ids):
+            if t in (encoder.think, encoder.think_end, encoder.inst_end, encoder.results_end):
+                return t == encoder.think
+        return False
+
     return ChatSetup(tokenizer=tok, prompt=prompt,
-                     parser=lambda reasoning, tools: MistralParser(reasoning, tools, marks=True),
+                     parser=lambda inside, tools: MistralParser(tools=tools, marks=True, inside=inside),
                      closing=close_with(THINKING_CLOSE), close_with=close_with,
                      images=images if vision is not None and encoder.patch else None,
                      reply_tokenizer=tok.marked(), reply_format="mistral",
-                     prompt_options=frozenset({"continue_final_message"}))
+                     prompt_options=frozenset({"add_generation_prompt", "continue_final_message"}),
+                     continues_reasoning=continues_reasoning)
