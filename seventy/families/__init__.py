@@ -52,17 +52,21 @@ def allocation_bytes(nbytes: int) -> int:
     return -(-nbytes // ALLOCATION_BLOCK) * ALLOCATION_BLOCK
 
 
-def all_reduce_bytes(values: int, world: int) -> list[int]:
+def all_reduce_bytes(values: int, world: int, row_invariant: bool | None = None) -> list[int]:
     """The tensors that parallel.all_reduce_sum of a contiguous FP32 tensor of values values on world GPUs holds at
-    its peak: none in the default mode (NCCL's all-reduce sums in place); in the row-invariant mode
-    (kernels.ROW_INVARIANT) those of parallel.ordered_all_reduce: up to split.GATHER_SUM_BYTES every rank's tensor
-    and their FP32 sum; above, the padded copy when the values do not fill world shards of whole
-    parallel.SHARD_ALIGN multiples, the exchanged shards, this rank's FP32 sum of its shard and the gathered sums."""
-    from ..ops import kernels
+    its peak outside a prompt step (the vision towers): none in the default mode (NCCL's all-reduce sums in place);
+    in the row-invariant mode (row_invariant; None: kernels.ROW_INVARIANT, the mode of this process) those of
+    parallel.ordered_all_reduce: up to split.GATHER_SUM_BYTES every rank's tensor and their FP32 sum; above, the
+    padded copy when the values do not fill world shards of whole parallel.SHARD_ALIGN multiples, the exchanged
+    shards, this rank's FP32 sum of its shard and the gathered sums."""
     from ..parallel import SHARD_ALIGN
     from ..split import GATHER_SUM_BYTES
 
-    if not kernels.ROW_INVARIANT:
+    if row_invariant is None:
+        from ..ops import kernels
+
+        row_invariant = kernels.ROW_INVARIANT
+    if not row_invariant:
         return []
     if values * 4 <= GATHER_SUM_BYTES:
         return [world * values * 4, values * 4]
@@ -520,9 +524,11 @@ class Family:
         checkpoint; scaled: its experts have .scale factors (gguf_scaled_experts). 0 by default."""
         return 0
 
-    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1) -> int:
+    def vision_peak_bytes(self, cfg, max_image_pixels: int | None, tp: int = 1, row_invariant: bool | None = None
+                          ) -> int:
         """The vision tower's peak memory on the fullest of tp GPUs for the largest image that the server takes
-        (largest_image, with max_image_pixels), for memory.activation_estimate. Default, fitted to the Qwen towers:
+        (largest_image, with max_image_pixels), for memory.activation_estimate; row_invariant: the mode of the engine
+        (all_reduce_bytes; None: the mode of this process). Default, fitted to the Qwen towers:
         about 0.062 GiB per megapixel at a width of 1152 and 16 x 16 pixel patches (16.8 MP: 1.0 GiB on one GPU; more
         for smaller patches), with its q, k, v and attention output (about 55 %) split over the GPUs and its residual
         stream not. It holds the measured peaks of Qwen4-35B-A3B's tower: 0.98 GiB on one GPU, 0.54 on four."""

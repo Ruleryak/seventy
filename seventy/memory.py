@@ -750,7 +750,8 @@ def _shard_sizes(path: str, size: int, mtime: int) -> tuple[tuple[str, int], ...
 
 def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, max_image_pixels: int | None = None,
                         vision: bool = True, dflash2: bool = False, graphs: bool = True, gguf: bool = False,
-                        scaled: bool = False, vision_fp32: bool = False, drafter: str | None = None) -> int:
+                        scaled: bool = False, vision_fp32: bool = False, drafter: str | None = None,
+                        repeatable: bool | None = None) -> int:
     """An estimate, before a first start, of the memory the engine keeps free on each GPU (the engine measures it
     when it starts: Engine._measure_reserve). Fitted to measured starts with a margin: the prompt step holds the
     logits of LOGIT_ROWS rows over the whole vocabulary (FP32, twice, on rank 0; prompt logprobs take them
@@ -762,7 +763,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     vision tower takes its peak on the largest image (Family.vision_peak_bytes, Family.largest_image; vision_fp32:
     the FP32 tower of --vision-precision fp32, which adds Family.vision_fp32_activation) beside the embeddings that
     wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes), when that is
-    more; the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
+    more (repeatable: the engine's mode, which sets the tower's all-reduce temporaries; None: the mode of this
+    process); the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
     drafter_method); and a tenth (at least 512 MiB) is kept for the allocator."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
@@ -781,7 +783,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     if vision and cfg.vision is not None:
         pixels, tokens = families.of(cfg).largest_image(cfg, max_image_pixels)
         held, waiting = pending_image_bytes(2 * t.hidden_size, tokens, prefill_budget)
-        image = families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp) + waiting
+        image = families.of(cfg).vision_peak_bytes(cfg, max_image_pixels, tp, repeatable) + waiting
         if vision_fp32:
             image += families.of(cfg).vision_fp32_activation(cfg, pixels, tp)
         image = max(image, prompt + held)

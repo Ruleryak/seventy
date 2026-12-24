@@ -351,12 +351,14 @@ def reserve_for(s: Settings, cfg, tp: int, drafter, measured: dict | None) -> in
 
 def estimated_reserve(s: Settings, cfg, tp: int, drafter) -> int:
     """memory.activation_estimate of settings s: a GGUF folder's experts with .scale factors
-    (Family.gguf_scaled_experts) count their FP32 prefill buffers."""
+    (Family.gguf_scaled_experts) count their FP32 prefill buffers; the vision tower's all-reduce takes the
+    temporaries of the mode that Repeatable replies set (--repeatable)."""
     gguf = is_gguf_folder(s.model)
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
                                       dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
                                       scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model),
-                                      vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter))
+                                      vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter),
+                                      repeatable=s.repeatable)
 
 
 def vision_fp32(s: Settings) -> bool:

@@ -1084,6 +1084,35 @@ def test_the_inkling_tower_peak_is_counted_from_its_tensors(monkeypatch, tp, def
         assert families.of(cfg).vision_peak_bytes(cfg, None, tp) == measured, mode
 
 
+def test_the_plan_takes_the_tower_peak_of_the_mode_that_repeatable_replies_set(monkeypatch):
+    """The plan's reserve before a first start (planner.estimated_reserve) counts the vision tower's all-reduce of the
+    mode that the settings start: with Repeatable replies the row-invariant mode's temporaries, without them none,
+    whatever mode the panel's own process has (kernels.ROW_INVARIANT); Inkling 2 Mini on 2 GPUs: the measured peaks
+    526,332,928 and 492,778,496 bytes. The catalog's default settings count the default mode."""
+    from seventy.ops import kernels
+
+    cfg = models.parse_config(models.catalog_facts()["configs"]["thinkingmachines/Inkling-2-Mini"])
+    family = families.of(cfg)
+    seen = []
+    plain = type(family).vision_peak_bytes
+
+    def peak(self, c, pixels, tp=1, row_invariant=None):
+        """vision_peak_bytes, recorded."""
+        seen.append(plain(self, c, pixels, tp, row_invariant))
+        return seen[-1]
+
+    monkeypatch.setattr(type(family), "vision_peak_bytes", peak)
+    for process_mode in (False, True):
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", process_mode)
+        for repeatable, measured in ((True, 526_332_928), (False, 492_778_496)):
+            seen.clear()
+            planner.estimated_reserve(Settings(model="/m", gpus=[0, 1], repeatable=repeatable), cfg, 2, None)
+            assert seen == [measured], (process_mode, repeatable)
+        seen.clear()
+        memory.activation_estimate(cfg, 2, repeatable=Settings(model="/m", gpus=[0, 1]).repeatable)
+        assert seen == [492_778_496], process_mode
+
+
 def test_inkling_gguf_experts_with_scale_factors_are_found(tmp_path):
     """Inkling2Family.gguf_scaled_experts: a GGUF folder whose gate and up experts in GGUF blocks have a .scale tensor
     (unsloth's low-bit files) is scaled; NVFP4 experts take their .scale as alpha and are not; a safetensors folder
