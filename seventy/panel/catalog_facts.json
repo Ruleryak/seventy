@@ -1938,7 +1938,7 @@
   },
   "nano": {
    "config": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-   "gpu_size": 60343612942,
+   "gpu_size": 61606909454,
    "mtp_size": 2371338240,
    "routed_size": 47915728896,
    "whole_size": 147816448,
