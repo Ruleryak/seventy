@@ -182,8 +182,11 @@ API server process ──requests/tokens──────┘
 - Small all-gathers on several GPUs use the peer buffers (`seventy_ar_gather`) instead of NCCL.
 - The peer-to-peer all-reduce sums the GPUs' values in GPU order in FP32 and rounds once. Other all-reduces
   (`all_reduce_sum` in `seventy/parallel.py`) take NCCL's: the same sums on every GPU and for the same steps, about
-  half the time of an ordered form on prompt steps. In the row-invariant mode NCCL only moves bytes and each GPU adds
-  as the peer-to-peer kernels do (`ordered_all_reduce`), so a row's sum does not depend on the other rows.
+  half the time of an ordered form on prompt steps. In the row-invariant mode's decode and verify steps NCCL only
+  moves bytes and each GPU adds as the peer-to-peer kernels do (`ordered_all_reduce`), so a row's sum does not
+  depend on the other rows. Its prompt steps hold one request's chunk, cut by the prompt's length and the prefill
+  budget only, and take NCCL's sums (`parallel.prompt_step`): the same request on the same settings gets the same
+  bits.
 
 ## Constrained decoding
 
@@ -310,9 +313,9 @@ The planner and the engine use one memory model. Per GPU:
   MTP layer and the engine writes a notice.
 - Qwen4-Exp (`seventy/model/qwen4_exp.py`): hyper-connections (`csrc/hyper.cu`), n-gram embeddings read from pinned
   host memory (`csrc/ple.cu`), the QSA indexer and sparse attention (`csrc/qsa.cu`). Multi-GPU prefill splits the
-  hyper-connection streams by rows (`_forward_sp`) and reduce-scatters with the all-reduce's ordered sums
-  (`parallel.ordered_reduce_scatter`); its streams differ from the replicated path's by sum order, and are the same
-  bits in the row-invariant mode. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
+  hyper-connection streams by rows (`_forward_sp`, `splits`: the step's rows and the settings decide) and
+  reduce-scatters with NCCL (`parallel.reduce_scatter_sum`); its streams differ from the replicated path's by sum
+  order. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
 - GGUF `qwen4exp`: the loader undoes llama.cpp's converter; the n-gram table stays in its blocks in host memory.
 
 ## Mistral 5 Nano

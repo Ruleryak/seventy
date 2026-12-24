@@ -5,9 +5,11 @@ prefills 1500 tokens with the split, sequence B the same tokens without it. Defa
 agree in every row to 0.05 and the last row's logits to 0.05; that row and four decode steps after it (the caches,
 the Gated DeltaNet and PLE states of both prefills) must pick the same token. The decode logits are not bounded: the
 QSA layer picks its key blocks by score, and a near tie can take another block after a last-bit difference (fourth
-decode step: 0.42 with the same token). In the row-invariant mode (the hyper-connection products in launches of one
-row count, qwen4_exp.mm_rows; the reduce-scatter with the all-reduce's sums) the streams and the logits must be the
-same bits. With the taps of a DFlash2 drafter
+decode step: 0.42 with the same token). In the row-invariant mode the prompt step takes NCCL's sums
+(parallel.prompt_step), so the split prefill differs from the replicated one by sum order; there the same prompt
+prefilled twice with the split (sequences A and B), and four decode steps of both, must give the same bits, and both
+prefills must take the split (Qwen4ExpTextModel.splits: the rows and the settings decide). With the taps of a DFlash2
+drafter
 (Qwen4ExpTextModel.tap), both paths give each layer's hidden_size values per row, the same to 3 % (the norm of
 the difference over the norm of the values)."""
 
@@ -32,7 +34,7 @@ def run_rank(rank, port, path, queue, row_invariant=False):
     from seventy.engine.worker import load_shard
     from seventy.model import qwen4_exp
     from seventy.ops import kernels
-    from seventy.parallel import Parallel
+    from seventy.parallel import Parallel, prompt_step
 
     kernels.ROW_INVARIANT = row_invariant
     distributed.share_cpus(4)
@@ -49,13 +51,23 @@ def run_rank(rank, port, path, queue, row_invariant=False):
 
     def run(slot, tokens, start, capture=()):
         step = StepInput.build([SequenceChunk(tokens, start, tables[slot], slot, logits="last")], 16, dev)
-        logits, captured = model.forward(step, cache, capture=capture)
+        with prompt_step(step):
+            logits, captured = model.forward(step, cache, capture=capture)
         return logits.float()[-1], captured
 
+    splits, plain_sp = [], model._forward_sp
+
+    def counted(*args, **kwargs):
+        """_forward_sp, counted."""
+        splits.append(1)
+        return plain_sp(*args, **kwargs)
+
+    model._forward_sp = counted
+    split_b = 256 if row_invariant else 0
     layers = (0, 1, 2, 3)
     qwen4_exp.SP_ROWS = 256
     first_a, streams_a = run(0, prompt, 0, layers)
-    qwen4_exp.SP_ROWS = 0
+    qwen4_exp.SP_ROWS = split_b
     first_b, streams_b = run(1, prompt, 0, layers)
     streams = max((streams_a[i].float() - streams_b[i].float()).abs().max().item() for i in layers)
     a, b = [first_a], [first_b]
@@ -65,14 +77,14 @@ def run_rank(rank, port, path, queue, row_invariant=False):
     model.tap = True
     qwen4_exp.SP_ROWS = 256
     taps_a = run(0, prompt, 0, layers)[1]
-    qwen4_exp.SP_ROWS = 0
+    qwen4_exp.SP_ROWS = split_b
     taps_b = run(1, prompt, 0, layers)[1]
     widths = sorted({t[i].shape[-1] for t in (taps_a, taps_b) for i in layers} | {cfg.text.hidden_size})
     taps = [round(((taps_a[i].float() - taps_b[i].float()).norm() / taps_b[i].float().norm()).item(), 5)
             for i in layers]
     torch.cuda.synchronize()
     queue.put((rank, (streams, [((x - y).abs().max().item(), int(x.argmax()), int(y.argmax())) for x, y in zip(a, b)],
-                      widths, taps)))
+                      widths, taps, len(splits))))
     distributed.shutdown()
 
 
@@ -94,15 +106,17 @@ def compare(path, row_invariant):
 
 def test_sequence_parallel_prefill_matches_the_replicated_path(flash_next_path):
     result = compare(flash_next_path, False)
-    streams, logits, widths, taps = result
+    streams, logits, widths, taps, splits = result
+    assert splits == 2, result
     assert streams < 0.05, result
     assert len(widths) == 1 and max(taps) < 0.03, result
     assert logits[0][0] < 0.05, result
     assert all(top_a == top_b for _, top_a, top_b in logits), result
 
 
-def test_sequence_parallel_prefill_is_the_replicated_path_in_row_invariant_mode(flash_next_path):
+def test_the_same_prompt_gets_the_same_bits_in_row_invariant_mode(flash_next_path):
     result = compare(flash_next_path, True)
-    streams, logits, widths, taps = result
+    streams, logits, widths, taps, splits = result
+    assert splits == 4, result
     assert streams == 0.0 and all(diff == 0.0 and top_a == top_b for diff, top_a, top_b in logits), result
     assert len(widths) == 1 and max(taps) == 0.0, result

@@ -15,6 +15,7 @@ import torch
 
 from ..engine.cache import ModelCache
 from ..ops import kernels
+from ..parallel import prompt_step
 from . import penalties
 from .graphs import DecodeGraphs
 from .sampling import host_only
@@ -184,7 +185,8 @@ class ModelRunner:
         self._send(("step", payload, capture))
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
-        logits, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
+        with prompt_step(step):
+            logits, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
         return logits
@@ -202,7 +204,8 @@ class ModelRunner:
     def run_payload(self, payload, capture: bool) -> None:
         self._release_features()
         step = build_step(payload, self.cache.block_size, self.device, self.images)
-        _, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
+        with prompt_step(step):
+            _, cap = self.model.forward(step, self.cache, capture=self.layers if capture else ())
         self._feats = torch.cat([cap[i] for i in self.layers], dim=-1) if capture else None
         self._run_step = step if capture else None
 
