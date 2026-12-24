@@ -131,13 +131,19 @@ def decode_tokens(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_c
                   v_scale: torch.Tensor | None = None, gated: bool = True,
                   layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
     """decode in the row-invariant mode with ROW_INVARIANT_ATTENTION "tokens": each token of a step of
-    max_query_len new tokens per sequence (the same number for each sequence) runs as a plain step of one token
-    (token_layout) with the split count of one sequence (decode_splits of 1 sequence and 1 token), so a row gets
-    the bits of a plain step at its position in a step of any number of rows and sequences. layout: token_layout
-    of these arguments (computed when None)."""
+    max_query_len new tokens per sequence (the same number for each sequence) runs as a plain step of one token with
+    the split count of one sequence (decode_splits of 1 sequence and 1 token), so a row gets the bits of a plain step
+    at its position in a step of any number of rows and sequences. With 16 query heads per KV head on the warp
+    decode kernel (_warp_cache), the tokens of a step run on decode's per-token blocks (verify_from INT_MAX,
+    token_splits = that split count): the blocks of one split of a sequence's tokens run side by side and read the
+    split's keys from the L2 cache after the first token. Else each token runs as a sequence of its own
+    (token_layout; layout: token_layout of these arguments, computed when None)."""
     hq, hkv = q.shape[1], k_cache.shape[2]
-    tables, starts, lens = layout or token_layout(block_tables, query_start, context_lens, max_query_len)
     splits = decode_splits(1, hkv, hq // hkv, k_cache)
+    if max_query_len > 1 and hq // hkv == 16 and _warp_cache(k_cache):
+        return decode(q, qkv, k_cache, v_cache, block_tables, query_start, context_lens, max_query_len, 0, scale,
+                      k_scale, v_scale, gated, splits=splits, verify_from=INT_MAX, token_splits=splits)
+    tables, starts, lens = layout or token_layout(block_tables, query_start, context_lens, max_query_len)
     return decode(q, qkv, k_cache, v_cache, tables, starts, lens, 1, 0, scale, k_scale, v_scale, gated, splits=splits)
 
 

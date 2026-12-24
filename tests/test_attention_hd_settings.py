@@ -35,8 +35,10 @@ def test_the_decode_options_are_keyword_only():
 
 
 def test_the_token_variant_names_its_split_count(monkeypatch):
-    """decode_tokens (the "tokens" row-invariant attention) runs each token as a plain step with the split count of
-    one sequence and passes that count by name (splits=), not by position."""
+    """decode_tokens (the "tokens" row-invariant attention) passes the split count of one sequence by name (splits=),
+    not by position: on the warp decode kernel (16 query heads per KV head, INT8 blocks of 16) as the split count of
+    the step's per-token blocks (verify_from INT_MAX, token_splits); on other caches (blocks of 12 tokens) as the
+    split count of a plain step per token (token_layout)."""
     import torch
 
     from seventy.ops import kernels
@@ -45,15 +47,20 @@ def test_the_token_variant_names_its_split_count(monkeypatch):
     monkeypatch.setattr(kernels, "_sm_count", lambda device: 80)
     monkeypatch.setattr(attention_hd, "decode", lambda *args, **kwargs: seen.append((args, kwargs)))
     seqs, n, hq, hkv = 2, 3, 32, 2
-    k_cache = torch.zeros(8, 16, hkv, 128, dtype=torch.int8)
     q = torch.zeros(seqs * n, hq, 128, dtype=torch.float16)
     tables = torch.zeros(seqs, 4, dtype=torch.int32)
     starts = torch.arange(0, seqs * n + 1, n, dtype=torch.int32)
     lens = torch.tensor([40, 7], dtype=torch.int32)
-    attention_hd.decode_tokens(q, q, k_cache, k_cache, tables, starts, lens, n, 0.1)
-    (args, kwargs), = seen
-    assert len(args) == 13 and args[7:9] == (1, 0)
-    assert kwargs == {"splits": attention_hd.decode_splits(1, hkv, hq // hkv, k_cache)}
+    for block in (16, 12):
+        k_cache = torch.zeros(8, block, hkv, 128, dtype=torch.int8)
+        attention_hd.decode_tokens(q, q, k_cache, k_cache, tables, starts, lens, n, 0.1)
+    s1 = attention_hd.decode_splits(1, hkv, hq // hkv, torch.zeros(8, 16, hkv, 128, dtype=torch.int8))
+    (args, kwargs), (args12, kwargs12) = seen
+    assert len(args) == 13 and args[7:9] == (n, 0)
+    assert kwargs == {"splits": s1, "verify_from": attention_hd.INT_MAX, "token_splits": s1}
+    assert len(args12) == 13 and args12[7:9] == (1, 0)
+    assert kwargs12 == {"splits": attention_hd.decode_splits(1, hkv, hq // hkv,
+                                                             torch.zeros(8, 12, hkv, 128, dtype=torch.int8))}
 
 
 def test_every_call_of_the_verify_launch_names_both_options():
