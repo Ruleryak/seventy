@@ -207,7 +207,9 @@ class ExpertPool:
         owner = [-1] * max(slots, 1)
         valid = [0] * max(slots, 1)
         banks = (self.up_bank, self.down_bank)
-        for s, e in enumerate([e for e in warm if mask[e]][:slots]):
+        self.first = [e for e in warm if mask[e]][:slots]
+        """The experts that the slots hold at the start (in slot order)."""
+        for s, e in enumerate(self.first):
             owner[s], slot_of[e], valid[s] = e, s, 1
             for r, bank, off, size in self.parts:
                 banks[bank][s, off : off + size].copy_(_host_view(hosts[r][e], size))
@@ -364,6 +366,30 @@ class ExpertPool:
         up = torch.where(held, self.up_bank.data_ptr() + slot * self.up_bytes, static_up)
         down = torch.where(held, self.down_bank.data_ptr() + slot * self.down_bytes, static_down)
         return up, down
+
+    def slot_place(self, table: torch.Tensor) -> tuple[int, int] | None:
+        """(region, offset) of the rows that a pointer table of the layer (int64 [experts] on the GPU, as the GPU
+        kernels read: host experts at their rows in the CPU store) gives for the experts of the store: the region of
+        the store and the bytes from the start of the expert's part of it, found at the pool's first expert; None
+        when the table does not lead into a region of a slot (or there is no first expert)."""
+        if not self.first:
+            return None
+        e = self.first[0]
+        value = int(table[e])
+        for i, (region, _, _, size) in enumerate(self.parts):
+            start = int(self.host_parts[i][e])
+            if start <= value < start + size:
+                return region, value - start
+        return None
+
+    def prefill_table(self, base: torch.Tensor, region: int, offset: int) -> torch.Tensor:
+        """The pointer table base (int64 [experts] on the GPU) with every expert in a valid slot sent to its rows in
+        the slot (region, offset: slot_place), for the GPU kernels of a prefill step (the same bytes as the CPU
+        store)."""
+        slot = self.slot_of.long().clamp(min=0)
+        held = (self.slot_of >= 0) & (self.valid[slot] == 1)
+        bank, size = (self.up_bank, self.up_bytes) if region in UP_REGIONS else (self.down_bank, self.down_bytes)
+        return torch.where(held, bank.data_ptr() + slot * size + (self.offset[region] + offset), base)
 
     def stats(self) -> tuple[int, ...] | None:
         """(host picks, pool hits, fills, skipped fills) of this layer so far (STATS), or None."""

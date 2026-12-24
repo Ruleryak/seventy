@@ -282,7 +282,7 @@ class ExpertStack:
     scale_group = 16
 
     def to_gemm(self, resident: list[int] | None = None, pool: int = 0, scale_group: int = 16,
-                pin: bool = True) -> None:
+                pin: bool = True, last: list[int] | None = None) -> None:
         """Repack the NVFP4 experts for seventy_moe_mma (each expert like a GemmWeight: wpk, wsc, alpha with the
         experts first) and drop the plain packed form. resident: the experts that stay in GPU memory (default all);
         the others go to pinned host memory (expert offload), and `pool` more GPU slots after the resident ones take
@@ -291,13 +291,15 @@ class ExpertStack:
         scales repeat in pairs, as repacked MXFP4) keeps one scale byte per 32 values (seventy_moe_mma_act). pin:
         False when the host experts go into the CPU store next (MoE._nvfp4_to_cpu, which page-locks the store):
         the host arrays are then plain host memory, because page-locking new memory costs about as much as the
-        repack itself."""
+        repack itself. last: host experts that go after the others in host memory, in this order (the GPU expert
+        pool's first experts: store_order)."""
         experts, n, half_k = self.packed.shape
         k = half_k * 2
         dev = self.packed.device
         resident = list(range(experts)) if resident is None else sorted(resident)
         keep = set(resident)
-        hosted = [e for e in range(experts) if e not in keep]
+        tail = [e for e in (last or []) if e not in keep]
+        hosted = [e for e in range(experts) if e not in keep and e not in set(tail)] + tail
         pool = pool if hosted else 0
         if scale_group == 32 and not torch.equal(self.scales[..., 0::2], self.scales[..., 1::2]):
             raise ValueError("scale_group 32 needs scales that repeat in pairs")
@@ -525,6 +527,35 @@ def bank_split(arrays: list[torch.Tensor], resident: list[int], pool: int, devic
     return banks, tuple(hosts), tuple(tables)
 
 
+def store_order(local: int, keep: set, prefer: list[int], slots: int) -> tuple[list[int], list[int]]:
+    """(order, warm) of the experts in the CPU store of a layer with GPU expert pool slots: the experts that are not
+    in keep (resident on the GPU) in id order, then warm, the first `slots` of them in order of preference (prefer),
+    which the pool takes first. The prefill stage copies only the experts before warm (staged_part): a prefill step
+    reads warm experts from their pool slot while it is valid."""
+    warm = [e for e in prefer if e not in keep][:slots]
+    taken = set(warm)
+    return [e for e in range(local) if e not in keep and e not in taken] + warm, warm
+
+
+def staged_part(stack, count: int) -> None:
+    """Make the host arrays and host_index of stack (its experts in host memory, in store order) cover only the
+    first `count` experts: the experts that the prefill stage copies (store_order). Without any (count 0) the stack
+    has no host arrays, and the layer no stage."""
+    stack.host = tuple(h[:count] for h in stack.host) if count > 0 else None
+    stack.host_index = {e: i for e, i in stack.host_index.items() if i < count}
+
+
+def pool_of(m) -> "expert_pool.ExpertPool | None":
+    """The GPU expert pool of a MoE layer (cpu_pool of MoE and Inkling2MoE, pool of the latent MoE), or None."""
+    from ..ops import expert_pool
+
+    for name in ("cpu_pool", "pool"):
+        p = getattr(m, name, None)
+        if isinstance(p, expert_pool.ExpertPool):
+            return p
+    return None
+
+
 def cache_banks(stack) -> tuple[torch.Tensor, torch.Tensor] | None:
     """The two GPU arrays per slot of a stack whose experts ExpertCache moves (None for a stack without them): wpk and
     wsc of a repacked NVFP4 stack or of a stand-in of GGUF blocks (gemm), else the banks of an offloaded 16-bit stack
@@ -621,7 +652,10 @@ class PrefillStage:
     """Two GPU banks for the offloaded experts of the MoE layers in prefill steps (MoE._large): before a layer's
     expert products, its experts in host memory are in one bank (bank = the layer's index among the offloaded
     layers % 2), copied on a copy stream (cudaMemcpyAsync of each host bank) while the layer before computes; after
-    them the next layer's copy starts into the other bank. The products then read every offloaded expert from the
+    them the next layer's copy starts into the other bank. A layer with a GPU expert pool (cpu_pool) stages only the
+    experts before the pool's first experts in its store (store_order); at acquire, its pointer tables send every
+    expert in a valid pool slot to the slot (ExpertPool.prefill_table), the others of those first experts to host
+    memory. The products then read every offloaded expert from the
     bank (pointer tables per layer and bank, stage_ptrs), not from host memory once per 64-row slot. The banks are
     allocated with the model, so the KV cache budget counts them. order: the layers' indices in the order a forward
     pass visits them, when a layer runs more than once (Inkling 2's loop core); the next copy is then of the next
@@ -639,6 +673,7 @@ class PrefillStage:
         self.ready: list[torch.cuda.Event | None] = [None, None]
         self.free: list[torch.cuda.Event | None] = [None, None]
         self.stream = torch.cuda.Stream(dev)
+        self.pooled: dict[int, list] = {}
         for i, m in enumerate(layers):
             m.stage, m.stage_index = self, i
             m.stage_ptrs = []
@@ -655,6 +690,11 @@ class PrefillStage:
                         pair.append(t)
                     tables.append(tuple(pair))
                 m.stage_ptrs.append(tables)
+            pool = pool_of(m)
+            if pool is not None:
+                self.pooled[i] = (pool, [(b, j, half, t.clone(), *place) for b in range(2) for j in range(2)
+                                         for half in range(2) for t in (m.stage_ptrs[b][j][half],)
+                                         for place in (pool.slot_place(t),) if place is not None])
 
     def _copy(self, i: int, b: int) -> None:
         m = self.layers[i]
@@ -693,6 +733,11 @@ class PrefillStage:
         if self.held[b] != i:
             self._copy(i, b)
         torch.cuda.current_stream(m.device).wait_event(self.ready[b])
+        if i in self.pooled:
+            pool, tables = self.pooled[i]
+            for bank, j, half, base, region, delta in tables:
+                if bank == b:
+                    m.stage_ptrs[b][j][half].copy_(pool.prefill_table(base, region, delta))
         return b
 
     def release(self, m: "MoE", b: int) -> None:
@@ -930,8 +975,9 @@ class MoE:
                 slots = self._cpu_pool_slots(n, hosted, (self._nvfp4_form(),)) if cpu else 0
                 prefer = self._preference(p)
                 resident = prefer[: max(0, n - hosted - pool - slots)]
+                warm = store_order(n, set(resident), prefer, slots)[1]
                 for stack in (self.gate_up, self.down):
-                    stack.to_gemm(resident, pool, pin=not cpu)
+                    stack.to_gemm(resident, pool, pin=not cpu, last=warm)
                 if cpu:
                     self.cpu_pool = self._nvfp4_to_cpu(prefer, slots=slots)
                 if pool or EXPERT_COUNT:
@@ -1268,7 +1314,7 @@ class MoE:
         slots = self._cpu_pool_slots(local, hosted, (gkind, ukind, dkind))
         resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
-        off = [e for e in range(local) if e not in keep]
+        off, warm = store_order(local, keep, prefer, slots)
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
         self.cpu = cpu_experts.CpuExpertLayer(ukind, dkind, local, dim, width, 0.0, device=self.device,
@@ -1306,6 +1352,8 @@ class MoE:
                                    gemm_experts=local, pool=0, on_gpu=len(resident), nvfp4=False)
 
         self.gate_up, self.down = stack("gate", "up"), stack("down", "pad")
+        for st in (self.gate_up, self.down):
+            staged_part(st, len(off) - len(warm))
         self.gguf_ptrs = {name: ptrs[name] for name in regions}
         self._set_cpu_mask(off, [e for e in prefer if e not in keep])
         self.gpu_resident = bool(resident)
@@ -1537,6 +1585,9 @@ class MoE:
                 for e in hosted:
                     tables[half][e] = where[e]
             stack.gemm_ptrs = tuple(t.to(self.device) for t in tables)
+        if slots:
+            for stack in (gu, dn):
+                staged_part(stack, len(hosted) - min(slots, len(hosted)))
         MoE._set_cpu_mask(self, hosted, [e for e in prefer if e in set(hosted)])
         if not slots:
             return None
@@ -2264,7 +2315,7 @@ class Inkling2MoE:
                 stack.to_bank(resident, pool, self.device)
                 stacks.append(stack)
             else:
-                stack.to_gemm(resident, pool, pin=not cpu)
+                stack.to_gemm(resident, pool, pin=not cpu, last=store_order(local, set(resident), prefer, slots)[1])
                 stacks.append(stack)
         self.gate_up, self.down = stacks
         if cpu:
@@ -2318,7 +2369,7 @@ class Inkling2MoE:
         slots = MoE._cpu_pool_slots(self, local, hosted, (kind1, kind2))
         resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
-        off = [e for e in range(local) if e not in keep]
+        off, warm = store_order(local, keep, prefer, slots)
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, dim, width, 0.0, device=self.device,
@@ -2354,6 +2405,8 @@ class Inkling2MoE:
             del w
         torch.cuda.empty_cache()
         self.gate_up, self.down = stacks
+        for st in stacks:
+            staged_part(st, len(off) - len(warm))
         MoE._set_cpu_mask(self, off, [e for e in prefer if e not in keep])
         self.gpu_resident = bool(resident)
         if slots:

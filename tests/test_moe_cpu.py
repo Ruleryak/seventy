@@ -309,3 +309,31 @@ def test_cpu_decode_with_a_late_side_stream(nvfp4, monkeypatch):
         with torch.cuda.stream(side):
             torch.cuda._sleep(20_000_000)
         _close(cpu(x), want)
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, monkeypatch):
+    """With a GPU expert pool (4 slots of the 8 experts of the GPU share), the prefill stage copies only the 8
+    experts that are in host memory only, and a prefill step reads the experts that the slots hold from the slots:
+    with garbage in the CPU store's copy of a slot's expert the step still gives the GPU path's bits."""
+    import ctypes
+
+    from seventy import memory
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
+    gpu, cpu = _nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+    assert cpu.cpu_pool is not None
+    x = _inputs(150, 3) * (50 if nvfp4 else 1)
+    want = gpu(x)
+    stage = moe.link_prefill_stage([cpu])
+    assert stage is not None and cpu.gate_up.host[0].shape[0] == 8
+    held = [e for e in cpu.cpu_pool.owner.tolist() if e >= 0]
+    assert len(held) == 4
+    store = cpu.cpu
+    for e in held:
+        for region in range(cpu_experts.REGIONS):
+            size = store.region(region)[1] // store.slots
+            if size:
+                ctypes.memset(store.expert_pointers(region)[e], 0x55, size)
+    assert torch.equal(cpu(x), want)
