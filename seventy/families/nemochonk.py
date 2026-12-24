@@ -579,8 +579,7 @@ class NemoChonkFamily(Family):
         """Family.vision_peak_bytes: the tensors of the Pixtral tower (model.pixtral.PixtralTower) alive at its peak,
         in the down projection of a block's MLP on its first chunk of VISION_CHUNK rows, on rank 0 (the most heads and
         MLP columns). For each patch: the FP32 residual stream, the rotary cos and sin (FP32, head size) and the
-        attention output of the rank's heads (FP16). The q, k, v projection of the last chunk (FP16, the rank's
-        heads), which stays referenced until the block ends. For each row of the chunk: its attention output (FP16),
+        attention output of the rank's heads (FP16). For each row of the chunk: its attention output (FP16),
         the gate and up values (FP16), their SwiGLU product (FP32), the FP32 down projection output and the larger of
         the product's FP16 copy and the output scaled back (FP32), and three FP32 row scales. cuBLAS's workspace
         (CUBLAS_WORKSPACE). On more than one GPU, the image's FP32 pixels, which rank 0 broadcasts. Each tensor takes
@@ -594,12 +593,10 @@ class NemoChonkFamily(Family):
         pixels = self.largest_image(cfg, max_image_pixels)[0]
         patches = pixels // v.patch_size ** 2
         rows = min(patches, VISION_CHUNK)
-        last = patches - (patches - 1) // VISION_CHUNK * VISION_CHUNK
         h0, h1 = balanced(v.num_heads, tp, 0)
         i0, i1 = balanced(inter, tp, 0, 8 if inter % 8 == 0 else 1)
         width, columns = (h1 - h0) * head, i1 - i0
-        tensors = [patches * d * 4, patches * head * 4, patches * head * 4, patches * width * 2, last * 3 * width * 2,
-                   rows * width * 2, rows * columns * 4, rows * columns * 4, rows * d * 4, max(rows * columns * 2,
+        tensors = [patches * d * 4, patches * head * 4, patches * head * 4, patches * width * 2, rows * width * 2, rows * columns * 4, rows * columns * 4, rows * d * 4, max(rows * columns * 2,
                    rows * d * 4), rows * 4, rows * 4, rows * 4, CUBLAS_WORKSPACE] + ([pixels * 3 * 4] if tp > 1 else [])
         return sum(allocation_bytes(n) for n in tensors)
 

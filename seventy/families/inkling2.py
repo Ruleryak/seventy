@@ -567,9 +567,7 @@ class Inkling2Family(Family):
         patches and the class token): the FP32 residual stream, the rotary cos and sin (FP32, head size), and the
         attention output and the next block's q, k and v of the rank's heads (FP16). For each row of the chunk: its
         attention output (FP16), the FP32 out_proj output, the FP16 LayerNorm rows, and the fc1 output and its GELU
-        (FP16, the rank's MLP columns). The FP16 patches of the last band of the patch embedding, which stay
-        referenced until the image is encoded; the bilinear taps of the position table (two integer and two FP32
-        values per patch row and per patch column); cuBLAS's workspace (CUBLAS_WORKSPACE) and cuBLASLt's
+        (FP16, the rank's MLP columns). cuBLAS's workspace (CUBLAS_WORKSPACE) and cuBLASLt's
         (CUBLASLT_WORKSPACE, for the GEMMs with a bias). On more than one GPU, the image's pixels (uint8), which rank
         0 broadcasts. Each tensor in whole allocation blocks (allocation_bytes). The engine's allocations at the peak
         of the 4120 x 4120 probe hold exactly these tensors, and it measured exactly this count on 1 to 4 GPUs:
@@ -582,15 +580,12 @@ class Inkling2Family(Family):
         h, w = height // p, width // p
         total = h * w + 1
         rows = min(total, VISION_CHUNK)
-        band = max(v.spatial_merge_size, VISION_CHUNK // w // v.spatial_merge_size * v.spatial_merge_size)
-        last_band = h - (h - 1) // band * band
         h0, h1 = balanced(v.num_heads, tp, 0)
         i0, i1 = balanced(inter, tp, 0, 8 if inter % 8 == 0 else 1)
         heads, columns = (h1 - h0) * head, i1 - i0
         tensors = [total * d * 4, total * head * 4, total * head * 4] + [total * heads * 2] * 4 + [
-            rows * heads * 2, rows * d * 4, rows * d * 2, rows * columns * 2, rows * columns * 2,
-            last_band * w * p * p * 3 * 2, CUBLAS_WORKSPACE, CUBLASLT_WORKSPACE]
-        tensors += [n * 8 for n in (h, h, w, w)] + [n * 4 for n in (h, h, w, w)]
+            rows * heads * 2, rows * d * 4, rows * d * 2, rows * columns * 2, rows * columns * 2, CUBLAS_WORKSPACE,
+            CUBLASLT_WORKSPACE]
         return sum(allocation_bytes(n) for n in tensors) + (allocation_bytes(width * height * 3) if tp > 1 else 0)
 
     def largest_image(self, cfg, max_image_pixels: int | None) -> tuple[int, int]:
