@@ -110,9 +110,15 @@ def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     return out
 
 
-ROW_INVARIANT_ATTENTION = os.environ.get("SEVENTY_HD_ROW_INVARIANT", "ranges")
-"""The attention of the row-invariant mode (kernels.ROW_INVARIANT): "ranges" (decode_canon: key ranges from each
-row's own position, in plain and verify steps) or "tokens" (decode_tokens: each token as a plain step of its own)."""
+ROW_INVARIANT_ATTENTION = os.environ.get("SEVENTY_HD_ROW_INVARIANT", "tokens")
+"""The attention of the row-invariant mode (kernels.ROW_INVARIANT): "tokens" (decode_tokens: each token as a plain
+step of its own; the default) or "ranges" (decode_canon: key ranges from each row's own position, in plain and verify
+steps). Measured on one V100, MiniCPM5-15B Q4_K_M with its DSpark drafter, greedy decode of 384 tokens per stream,
+tokens per second of "tokens" against "ranges": 1 stream +8 % (1.5K tokens of context), +1 % (5.7K), +3 % (24K),
++32 % (100K); 4 streams +0 % (1.5K), +5 % (24K). Per attention call "tokens" is faster at every plain step (7 to
+51 %, 2K to 128K keys, 1 and 4 sequences) and at verify steps of 2 tokens, and slower at verify steps of 6 tokens
+below 128K keys and of 8 tokens (the drafter then takes fewer verify rows). Both forms give each row the same bits in
+any step."""
 
 
 def token_layout(block_tables: torch.Tensor, query_start: torch.Tensor, context_lens: torch.Tensor,

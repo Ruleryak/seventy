@@ -499,11 +499,12 @@ step of 1 to 64 rows and any number of sequences, as a graph step or as a host s
   ladder sizes, the blocks of a second class run the first row's layout for the rows that have it. Kernels:
   `csrc/inkling.cu` (kCanon), `csrc/verify_int8.cu` (Qwen3.5 family), `csrc/attention_hd_verify.cu` (heads of 128;
   `canon_plain_i8_hd` for steps of up to 16 rows per KV head). A block takes several ranges in turn; each range
-  writes its own partial, so the merge does not depend on the block count. Heads of 128 have a second form
-  (`SEVENTY_HD_ROW_INVARIANT=tokens`, `attention_hd.decode_tokens`): each new token of a verify step runs as a plain
-  step of one token (the block table of its sequence, the context of the keys before it) with the split count of one
-  sequence. A host verify step whose sequences have other numbers of new tokens runs once per number
-  (`kernels.by_token_count`).
+  writes its own partial, so the merge does not depend on the block count. Heads of 128 take a second form by default
+  (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): each new token of a verify
+  step runs as a plain step of one token (the block table of its sequence, the context of the keys before it) with
+  the split count of one sequence. On MiniCPM5 with its DSpark drafter (one V100) it decodes 0 to 8 % faster than
+  the key ranges at 1.5K to 24K tokens of context (1 and 4 streams) and 32 % faster at 100K. A host verify step
+  whose sequences have other numbers of new tokens runs once per number (`kernels.by_token_count`).
 - GEMMs take a launch shape that does not depend on the rows: the dense GEMM the warps and splits of 16 rows, the
   NVFP4 GEMM 8 k ranges in warp order (`seventy_nvfp4_gemm_rows`, 1, 2 or 4 column tiles per block), the FP8 block
   GEMM the configuration of 8 rows. Products that stay on cuBLAS (the BF16 projections of checkpoints that quantize
