@@ -1143,9 +1143,10 @@ def _tile_counters(device: torch.device, tiles: int) -> torch.Tensor:
 
 
 ROW_INVARIANT = os.environ.get("SEVENTY_ROW_INVARIANT", "0") == "1"
-"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step (at most 64 rows) gets the same
-bits in a step of any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes)
-give the same tokens. dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one k
+"""Row-invariant mode (SEVENTY_ROW_INVARIANT=1): each row of a decode or verify step gets the same bits in a step of
+any number of rows and sequences, so that plain steps and verify steps (and batches of other sizes) give the same
+tokens. The kernels give this for steps of 1 to ROW_INVARIANT_ROWS rows; the engine runs a decode step of more rows
+in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and dense_gemm_seg take the launch shape of 16 rows up to 64 rows, nvfp4_gemm one k
 split for every batch (seventy_nvfp4_gemm_rows), the FP8 block GEMM the configuration of 8 rows
 (latent_moe.fp8_block_config), the GDP decode kernel a fixed split count (gdp.ROW_INVARIANT_SPLITS); the attention of
 Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128

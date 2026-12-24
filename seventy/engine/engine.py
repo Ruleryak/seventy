@@ -89,7 +89,27 @@ class RequestOutput:
 
 
 ROW_INVARIANT_ROWS = 64
-"""Most rows of a decode or verify step that the row-invariant mode covers (kernels.ROW_INVARIANT_ROWS)."""
+"""Most rows of one forward pass of a decode or verify step in the row-invariant mode (kernels.ROW_INVARIANT_ROWS):
+a step of more rows runs as parts of at most this many rows (step_parts)."""
+
+
+def step_parts(work: list, rows: int = 0) -> list[list]:
+    """The parts of a decode step's work that run one after the other: in the row-invariant mode
+    (kernels.ROW_INVARIANT), runs of consecutive sequences of at most `rows` rows each (default ROW_INVARIANT_ROWS;
+    a sequence's rows are its new tokens, Work.count), else the whole work. The kernels of the mode give a row the
+    same bits in a step of 1 to ROW_INVARIANT_ROWS rows, and the sequences of a decode step do not depend on each
+    other, so each sequence gets the bits that it gets in a step of its own at any number of sequences."""
+    rows = rows or ROW_INVARIANT_ROWS
+    if not kernels.ROW_INVARIANT or sum(w.count for w in work) <= rows:
+        return [work] if work else []
+    parts, part, used = [], [], 0
+    for w in work:
+        if part and used + w.count > rows:
+            parts.append(part)
+            part, used = [], 0
+        part.append(w)
+        used += w.count
+    return parts + [part]
 
 
 def start_streams(max_num_seqs: int | None) -> int:
@@ -100,13 +120,10 @@ def start_streams(max_num_seqs: int | None) -> int:
 
 
 def row_invariant_scope(max_num_seqs: int, tokens: int | None, block: int | None) -> str | None:
-    """Why the row-invariant mode cannot cover an engine with these settings, or None: a plain step holds one row
-    per sequence (at most ROW_INVARIANT_ROWS); a verify step holds up to the drafter's block of rows per sequence,
-    which the family's row-invariant attention covers up to `tokens` (Family.row_invariant_tokens; None: no
-    limit)."""
-    if max_num_seqs > ROW_INVARIANT_ROWS:
-        return (f"it covers steps of at most {ROW_INVARIANT_ROWS} rows, and --max-num-seqs {max_num_seqs} makes "
-                "plain steps of more rows")
+    """Why the row-invariant mode cannot cover an engine with these settings, or None: a verify step holds up to the
+    drafter's block of rows per sequence, which the family's row-invariant attention covers up to `tokens`
+    (Family.row_invariant_tokens; None: no limit). Any number of sequences is covered: a decode step of more than
+    ROW_INVARIANT_ROWS rows runs in parts (step_parts). max_num_seqs stays for the callers."""
     if block is not None and tokens is not None and block > tokens:
         return (f"the drafter verifies up to {block} tokens of a sequence in one step, and the model's "
                 f"row-invariant attention covers {tokens}")
@@ -948,16 +965,16 @@ class Engine:
         outputs: dict[str, RequestOutput] = {}
         if plan.copies:
             self.runner.copy(plan.copies)
-        if plan.replay:
-            self.runner.run_decode(plan.replay)
-            for w in plan.replay:
+        for part in step_parts(plan.replay):
+            self.runner.run_decode(part)
+            for w in part:
                 w.request.computed = w.start + w.count
-        if plan.decode:
+        for part in step_parts(plan.decode):
             if self.drafter is not None:
-                self._spec_decode(plan.decode, outputs)
+                self._spec_decode(part, outputs)
             else:
-                logits = self.runner.run_decode(plan.decode)
-                self._sample(plan.decode, logits, outputs, self.runner.penalized)
+                logits = self.runner.run_decode(part)
+                self._sample(part, logits, outputs, self.runner.penalized)
         if plan.prefill:
             self.stats["prompt_tokens"] += sum(w.count for w in plan.prefill)
             self._encode_images(plan.prefill)

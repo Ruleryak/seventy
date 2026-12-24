@@ -154,13 +154,14 @@ def test_by_token_count_runs_each_number_of_new_tokens_as_one_step():
 
 
 def test_settings_beyond_the_mode_are_refused_at_start_with_the_reason():
-    """engine.row_invariant_scope: more than 64 sequences (plain steps of more rows) and a drafter block beyond the
-    rows that the family's row-invariant attention covers are refused; the families give their limits."""
+    """engine.row_invariant_scope: a drafter block beyond the rows that the family's row-invariant attention covers
+    is refused; any number of sequences is covered (steps of more than 64 rows run in parts); the families give their
+    limits."""
     from seventy.engine.engine import row_invariant_scope
 
     assert row_invariant_scope(64, 10, 8) is None
     assert row_invariant_scope(8, None, 16) is None
-    assert "--max-num-seqs 80" in row_invariant_scope(80, 10, 8)
+    assert row_invariant_scope(80, 10, 8) is None and row_invariant_scope(256, None, 16) is None
     assert "16 tokens" in row_invariant_scope(8, 10, 16)
 
     def cfg(heads, kv):
@@ -169,6 +170,27 @@ def test_settings_beyond_the_mode_are_refused_at_start_with_the_reason():
     assert families.named("inkling2").row_invariant_tokens(cfg(24, 8)) == 10
     assert families.named("qwen").row_invariant_tokens(cfg(24, 4)) == 10
     assert families.named("minicpm5").row_invariant_tokens(cfg(32, 2)) == 32
+
+
+def test_decode_steps_of_more_than_64_rows_run_in_parts(monkeypatch):
+    """engine.step_parts in the row-invariant mode: runs of consecutive sequences of at most 64 rows, in order, each
+    sequence once and whole (a sequence's rows are its new tokens); a step of at most 64 rows and every step outside
+    the mode stay whole."""
+    from seventy.engine import engine
+    from seventy.ops import kernels
+
+    work = [SimpleNamespace(count=c) for c in [1] * 70 + [8, 8, 1]]
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    parts = engine.step_parts(work)
+    assert [len(p) for p in parts] == [64, 9] and [w for p in parts for w in p] == work
+    split = engine.step_parts(work[10:])
+    assert [len(p) for p in split] == [60, 3] and [w for p in split for w in p] == work[10:]
+    assert all(sum(w.count for w in p) <= 64 for p in parts)
+    assert engine.step_parts(work[:64]) == [work[:64]] and engine.step_parts([]) == []
+    eights = [SimpleNamespace(count=8) for _ in range(9)]
+    assert [len(p) for p in engine.step_parts(eights)] == [8, 1]
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    assert engine.step_parts(work) == [work]
 
 
 def test_host_verify_steps_keep_to_the_row_limit():
