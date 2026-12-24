@@ -66,23 +66,33 @@ def test_the_token_variant_names_its_split_count(monkeypatch):
 def test_every_call_of_the_verify_launch_names_both_options():
     """csrc: verify_i8_hd_launch takes its two options as VerifyCanon and VerifyShortBelow (types that no int and
     neither other option converts to: static_assert in csrc/attention_hd_warp.cuh), and every call names both, in
-    that order."""
+    that order; verify_tile_hd_launch and verify_hd_launch (the kernel of the steps outside the row-invariant mode)
+    take VerifyShortBelow last, and every call names it."""
     import re
     from pathlib import Path
 
     csrc = Path(__file__).resolve().parents[1] / "csrc"
     text = "\n".join(p.read_text() for p in sorted(csrc.glob("*.cu")) + sorted(csrc.glob("*.cuh")))
-    found = 0
-    for m in re.finditer(r"\bverify_i8_hd_launch\(", text):
-        depth, i = 1, m.end()
-        while depth:
-            depth += {"(": 1, ")": -1}.get(text[i], 0)
-            i += 1
-        args = " ".join(text[m.end():i - 1].split())
-        tail = args.rsplit(",", 2)[1:]
-        if "cudaStream_t" in args:
-            assert [t.split()[0] for t in tail] == ["VerifyCanon", "VerifyShortBelow"], args
-        else:
-            found += 1
-            assert tail[0].strip().startswith("VerifyCanon{") and tail[1].strip().startswith("VerifyShortBelow{"), args
-    assert found >= 3
+    found = {"verify_i8_hd_launch": 0, "verify_tile_hd_launch": 0, "verify_hd_launch": 0}
+    for name in found:
+        for m in re.finditer(rf"\b{name}\(", text):
+            depth, i = 1, m.end()
+            while depth:
+                depth += {"(": 1, ")": -1}.get(text[i], 0)
+                i += 1
+            args = " ".join(text[m.end():i - 1].split())
+            if name == "verify_i8_hd_launch":
+                tail = args.rsplit(",", 2)[1:]
+                if "cudaStream_t" in args:
+                    assert [t.split()[0] for t in tail] == ["VerifyCanon", "VerifyShortBelow"], args
+                    continue
+                assert tail[0].strip().startswith("VerifyCanon{") and tail[1].strip().startswith(
+                    "VerifyShortBelow{"), args
+            else:
+                last = args.rsplit(",", 1)[1].strip()
+                if "cudaStream_t" in args:
+                    assert last.split()[0].split("::")[-1] == "VerifyShortBelow", args
+                    continue
+                assert last.startswith("VerifyShortBelow{") or last == "short_below", args
+            found[name] += 1
+    assert found["verify_i8_hd_launch"] >= 1 and found["verify_hd_launch"] >= 2 and found["verify_tile_hd_launch"] >= 1

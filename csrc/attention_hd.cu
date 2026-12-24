@@ -1222,6 +1222,18 @@ SEVENTY_API int64_t seventy_decode_attention_hd_workspace(int tokens, int hq, in
   return static_cast<int64_t>(tokens) * hq * splits * (head_dim + 2) * static_cast<int64_t>(sizeof(float));
 }
 
+/* The verify kernel of steps with more than kHdVerifyMinRows query rows per (sequence, KV head) outside the
+   row-invariant mode: verify_tile_hd (csrc/attention_hd_tile.cu). */
+static int verify_hd_launch(float *po, float *pml, const half *q, const int8_t *k_cache, const int8_t *v_cache,
+                            const float *k_scale, const float *v_scale, const int *block_tables, int table_width,
+                            const int *query_start, const int *context_lens, int num_seqs, int rows, int shift, int hq,
+                            int hkv, int splits, float scale, cudaStream_t stream,
+                            seventy::VerifyShortBelow short_below) {
+  return seventy::verify_tile_hd_launch(po, pml, q, k_cache, v_cache, k_scale, v_scale, block_tables, table_width,
+                                        query_start, context_lens, num_seqs, rows, shift, hq, hkv, splits, scale,
+                                        stream, short_below);
+}
+
 SEVENTY_API int seventy_decode_attention_hd(void *out, const void *q, const void *k_cache, const void *v_cache,
                                             const float *k_scale, const float *v_scale, int kv_type, const void *qkv,
                                             int ld, const int *block_tables, int table_width,
@@ -1255,10 +1267,10 @@ SEVENTY_API int seventy_decode_attention_hd(void *out, const void *q, const void
   if (new_kernels && rows > kHdWarpMaxRows && verify_from > 0) {
     if (split_cap < 1 || split_cap > splits) return SEVENTY_ERR_INVALID_ARGUMENT;
     if (verify_from < INT_MAX) {
-      const int vcode = verify_i8_hd_launch(po, pml, qh, static_cast<const int8_t *>(k_cache),
-                                            static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables,
-                                            table_width, query_start, context_lens, num_seqs, rows, shift, hq, hkv,
-                                            splits, scale, stream, VerifyCanon{0}, VerifyShortBelow{verify_from});
+      const int vcode = verify_hd_launch(po, pml, qh, static_cast<const int8_t *>(k_cache),
+                                         static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables,
+                                         table_width, query_start, context_lens, num_seqs, rows, shift, hq, hkv,
+                                         splits, scale, stream, VerifyShortBelow{verify_from});
       if (vcode != SEVENTY_OK) return vcode;
     }
     const int dcode = decode_i8w_hd_launch(po, pml, qh, static_cast<const int8_t *>(k_cache),
@@ -1277,10 +1289,10 @@ SEVENTY_API int seventy_decode_attention_hd(void *out, const void *q, const void
                                  query_start, context_lens, num_seqs, rows, shift, hq, hkv, splits, splits, INT_MAX,
                                  scale, stream)
       : verify_kernel
-          ? verify_i8_hd_launch(po, pml, qh, static_cast<const int8_t *>(k_cache),
-                                static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables, table_width,
-                                query_start, context_lens, num_seqs, rows, shift, hq, hkv, splits, scale, stream,
-                                VerifyCanon{0}, VerifyShortBelow{0})
+          ? verify_hd_launch(po, pml, qh, static_cast<const int8_t *>(k_cache),
+                             static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables, table_width,
+                             query_start, context_lens, num_seqs, rows, shift, hq, hkv, splits, scale, stream,
+                             VerifyShortBelow{0})
       : i8_kernel
           ? decode_i8_hd_launch(po, pml, qh, static_cast<const int8_t *>(k_cache),
                                 static_cast<const int8_t *>(v_cache), k_scale, v_scale, block_tables, table_width,
