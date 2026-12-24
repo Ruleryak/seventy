@@ -62,6 +62,7 @@ class QwenFamily(Family):
                           "qwen35moe": "Qwen3_5MoeForConditionalGeneration",
                           "qwen4exp": "Qwen4ExpForConditionalGeneration"}
     expert_disk = True
+    disk_nvfp4 = True
     expert_pool = 16
     """16 expert cache slots per layer and GPU (8 by default) for the mixture-of-experts models, with the same tokens
     in both. Qwen4-35B-A3B (top 8 of 256 experts) on one GPU with --expert-offload 0.5, decode at 1 / 4 / 8 streams,

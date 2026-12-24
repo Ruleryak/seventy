@@ -401,7 +401,17 @@ class Family:
     share of the experts as LRU slots that the GPU computes with the CPU's numerics; memory.CPU_POOL_TYPES)."""
     expert_disk: bool = False
     """True when a GGUF build of the family's models can keep a share of its offloaded experts in the model files
-    (--expert-disk: moe.MoE layers, the GGUF experts of the exact products)."""
+    (--expert-disk: the GGUF experts of the exact products, read as stored)."""
+    disk_nvfp4: bool = False
+    """True when the family's NVFP4 checkpoints (ModelOpt or compressed-tensors, E4M3 block scales as stored) can keep
+    offloaded experts in the safetensors files (--expert-disk: moe.MoE._disk_nvfp4, moe.Inkling2MoE._disk_safetensors
+    for stacked experts)."""
+    disk_mxfp4: bool = False
+    """True when the family's MXFP4 checkpoints (experts per tensor with UE8M0 scales, read in NVFP4 form) can keep
+    offloaded experts in the safetensors files (--expert-disk: latent_moe.LatentMoE._disk_mxfp4)."""
+    disk_refused_types: tuple[str, ...] = ("F32", "F16", "BF16")
+    """The GGUF types of routed experts that the family's loader converts (to 16-bit stacks or GEMM tiles): the expert
+    disk tier reads experts as stored, so --expert-disk refuses a build with them (memory.disk_problem)."""
     expert_prefetch: bool = False
     """True when the family's MoE layers (moe.MoE decode steps with the hooks of moe.link_prefetch) can copy predicted
     host experts ahead of their step (--expert-prefetch; memory.can_prefetch)."""

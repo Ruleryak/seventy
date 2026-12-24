@@ -26,7 +26,9 @@ import torch
 
 from .. import memory, pinned
 
-KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5}
+KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5, "iq_tile": 6, "nvfp4_codes": 7,
+         "nvfp4_scales": 8, "mxfp4_scales": 9, "mxfp8_fp16": 10, "nvfp4_blocks": 11, "nvfp4_block_scales": 12,
+         "mxfp4_blocks": 13, "mxfp4_block_scales": 14}
 """Transform kinds of csrc/expert_disk.cu by the type a host bank holds."""
 
 DESC = 16
@@ -35,12 +37,28 @@ DESC = 16
 THREADS = memory.EXPERT_DISK_THREADS
 """Reads in parallel (memory.EXPERT_DISK_THREADS)."""
 
-AHEAD = os.environ.get("SEVENTY_EXPERT_DISK_AHEAD", "0") == "1"
+AHEAD = memory.EXPERT_DISK_AHEAD
 """Decode steps also read the next disk layer's predicted experts (its router on this layer's input) into its host
-cache, in the same parallel batch as this layer's reads (more reads in flight; the replies do not change)."""
+cache, in the same parallel batch as this layer's reads (more reads in flight; the replies do not change). A layer
+then has at least top k host cache slots (slots), also with all of its offloaded experts on disk."""
 
 DIRECT = os.environ.get("SEVENTY_EXPERT_DISK_DIRECT", "1") != "0"
 """Read the model files with O_DIRECT (no page cache); 0: buffered reads that drop their pages after each read."""
+
+
+def _iq_ranges(raw: str) -> tuple[int, list[int]]:
+    """(bytes per block, the byte ranges of the 8-row tiles of i-quant type raw) as the IQ_TILE transform of
+    csrc/expert_disk.cu reads them: per range of each plane of ops.kernels.GGUF_IQ_PLANES, start | z << 16 | u << 32,
+    with bit 48 for a lane plane and bit 49 for the first range of a plane."""
+    from ..ops import kernels
+
+    block, planes = kernels.GGUF_IQ_PLANES[raw]
+    ranges = []
+    for plane, spans in planes:
+        for i, span in enumerate(spans):
+            start, z, u = span if plane == "lane" else (*span, 0)
+            ranges.append(start | z << 16 | u << 32 | (plane == "lane") << 48 | (i == 0) << 49)
+    return block, ranges
 
 
 def gguf_desc(loaded: str, raw: str, rows: int, width: int, file: int = -1, offset0: int = 0) -> list[int]:
@@ -58,6 +76,11 @@ def gguf_desc(loaded: str, raw: str, rows: int, width: int, file: int = -1, offs
         out = width // block * sum(z - a for a, z in planes)
         kind, size = KINDS["planar"], rows * (out + -out % 16)
         desc[4], desc[5] = block, len(planes)
+    elif loaded in kernels.GGUF_IQ_TILED.values():
+        block, ranges = _iq_ranges(raw)
+        kind, size = KINDS["iq_tile"], rows * width
+        desc[4], desc[5] = block, len(ranges)
+        desc[6 : 6 + len(ranges)] = ranges
     elif loaded == raw:
         kind, size = KINDS["raw"], rows * width
     else:
@@ -75,6 +98,57 @@ def gguf_tensor_desc(t, loaded: str, e0: int, file_index) -> list[int]:
     rows, width = t.data.shape[0] // t.dims[2], t.data.shape[1]
     path, offset = file_span(t.data)
     return gguf_desc(loaded, t.type, rows, width, file_index(path), offset + e0 * rows * width)
+
+
+def nvfp4_desc(part: str, rows: int, k: int, group: int = 16, file: int = -1, offset0: int = 0) -> list[int]:
+    """The descriptor of one host array of NVFP4 experts after ExpertStack.to_gemm: part "codes" (wpk, from rows of
+    k / 2 code bytes), "scales" (wsc, from rows of k / 16 E4M3 bytes; group 32 keeps one scale byte per 32 values,
+    as scale_group 32) or "mxfp4_scales" (wsc of MXFP4 experts in NVFP4 form, from their rows of k / 32 UE8M0 bytes
+    and then their code rows: mxfp4.nvfp4_scales), rows the rows per expert (padded to whole 32-row tiles)."""
+    desc = [0] * DESC
+    tiles = -(-rows // 32)
+    if part == "codes":
+        desc[0], desc[1], desc[3] = KINDS["nvfp4_codes"], tiles * 32 * k // 2, k // 2
+    elif part == "mxfp4_scales":
+        desc[0], desc[1], desc[3] = KINDS["mxfp4_scales"], tiles * (k // 64) * 32 * 2, k // 32
+    else:
+        desc[0], desc[1], desc[3] = KINDS["nvfp4_scales"], tiles * (k // 64) * 32 * (4 if group == 16 else 2), k // 16
+        desc[4] = group
+    desc[2], desc[14], desc[15] = rows, file, offset0
+    return desc
+
+
+def mxfp8_desc(rows: int, k: int, alternate: bool = False, file: int = -1, offset0: int = 0) -> list[int]:
+    """The descriptor of one host array of MXFP8 experts kept as FP16 values (the 16-bit stacks of ExpertStack.to_bank):
+    rows rows of k values per expert, from their rows of k E4M3 bytes and then their rows of k / 32 UE8M0 exponents
+    (two sources). alternate: the source rows alternate gate and up rows, and the array holds the gate rows first."""
+    desc = [0] * DESC
+    desc[0], desc[1], desc[2], desc[3], desc[4] = KINDS["mxfp8_fp16"], rows * k * 2, rows, k, int(alternate)
+    desc[14], desc[15] = file, offset0
+    return desc
+
+
+def block_descs(fmt: str, rows: int, width: int, alternate: bool = False, file: int = -1, offset0: int = 0
+                ) -> list[list[int]]:
+    """The descriptors of the two host arrays (wpk, wsc of ExpertStack.to_gemm) of GGUF NVFP4 experts (fmt "NVFP4",
+    gguf.nvfp4_blocks_to_modelopt) or of ggml MXFP4 experts in their NVFP4 form (fmt "MXFP4", mxfp4.from_ggml and
+    mxfp4.nvfp4_scales, scale group 32): rows rows of width block bytes per expert at offset0 + expert x rows x width
+    of file. The first array reads each expert's blocks once for both (SHARED READ). alternate: the rows of the file
+    are the gate rows and then the up rows, and the host arrays alternate them (Inkling 2)."""
+    nv = fmt == "NVFP4"
+    size, values = (36, 64) if nv else (17, 32)
+    if width % size:
+        raise ValueError(f"{fmt} rows of {width} bytes are not whole blocks of {size}")
+    k = width // size * values
+    tiles = -(-rows // 32)
+    out = []
+    for part, nbytes in (("blocks", tiles * 32 * k // 2), ("block_scales", tiles * (k // 64) * 32 * (4 if nv else 2))):
+        desc = [0] * DESC
+        desc[0], desc[1], desc[2], desc[3] = KINDS[f"{fmt.lower()}_{part}"], nbytes, rows, width
+        desc[4], desc[5] = int(alternate), int(part == "blocks")
+        desc[14], desc[15] = file, offset0
+        out.append(desc)
+    return out
 
 
 def zero_desc(size: int) -> list[int]:
@@ -154,24 +228,40 @@ class ExpertDisk:
             self.paths.append(path)
         return self.paths.index(path)
 
-    def slots(self, hosted: int) -> int:
-        """Host cache slots of a layer with `hosted` offloaded experts: the ones that the share does not move to disk."""
-        return hosted - int(round(hosted * self.share))
+    def slots(self, hosted: int, top_k: int = 0) -> int:
+        """Host cache slots of a layer with `hosted` offloaded experts: the ones that the share does not move to disk;
+        with AHEAD at least top_k (the reads ahead go into the host cache)."""
+        kept = hosted - int(round(hosted * self.share))
+        return max(kept, min(hosted, top_k)) if AHEAD else kept
 
     def add_layer(self, module, host_index: list[int], descs: list[list[int]], shapes: list[tuple],
-                  cached: list[tuple[int, list[torch.Tensor]]]) -> _Layer:
+                  cached: list[tuple[int, list[torch.Tensor]]],
+                  sources: dict[int, list[tuple[int, int, list[int]]]] | None = None) -> _Layer:
         """Register a layer: host_index per local expert, the 4 array descriptors (file indices from file()) and
         host-bank shapes per expert; cached: (local expert, its 4 host-bank arrays on the CPU) to put into the host
-        cache, most used first (as many as there are slots: the least used of them leaves the cache first)."""
+        cache, most used first (as many as there are slots: the least used of them leaves the cache first).
+        sources: for an array whose expert rows come from separate tensors (as the gate and up rows of NVFP4
+        checkpoint experts), {array: [(rows, [(file index, file offset) of each local expert]), ...]} in row order,
+        or (rows, width, [...]) for a source of another width than the array's (the code rows of MXFP4_SCALES)
+        (seventy_expert_disk_sources)."""
         from ..ops import kernels
 
         hosted = sum(1 for h in host_index if h >= 0)
-        layer = _Layer(module, len(self.layers), list(host_index), descs, shapes, self.slots(hosted))
+        layer = _Layer(module, len(self.layers), list(host_index), descs, shapes,
+                       self.slots(hosted, getattr(module, "top_k", 0)))
         hi = (ctypes.c_int32 * len(host_index))(*host_index)
         desc = (ctypes.c_int64 * (4 * DESC))(*[v for d in descs for v in d])
         if kernels.lib().seventy_expert_disk_layer(self.handle, len(host_index), hi, desc, layer.slots) != layer.index:
             raise RuntimeError("the expert disk tier refused a layer (its sizes, files or host memory)")
         self.layers.append(layer)
+        for array, parts in (sources or {}).items():
+            parts = [(p[0], descs[array][3], p[1]) if len(p) == 2 else p for p in parts]
+            files = (ctypes.c_int * (len(parts) * len(host_index)))(*[f for _, _, at in parts for f, _ in at])
+            rows = (ctypes.c_int64 * len(parts))(*[r for r, _, _ in parts])
+            widths = (ctypes.c_int64 * len(parts))(*[w for _, w, _ in parts])
+            offsets = (ctypes.c_int64 * (len(parts) * len(host_index)))(*[o for _, _, at in parts for _, o in at])
+            kernels.check("expert_disk_sources", kernels.lib().seventy_expert_disk_sources(
+                self.handle, layer.index, array, len(parts), files, rows, widths, offsets))
         for e, arrays in reversed(cached[: layer.slots]):
             data = [a.contiguous().view(torch.uint8) for a in arrays]
             src = (ctypes.c_uint64 * 4)(*[d.data_ptr() for d in data])

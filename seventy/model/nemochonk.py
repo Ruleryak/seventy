@@ -693,6 +693,9 @@ class NemoChonkTextModel(Qwen35TextModel):
         self.embed, self.embed_gguf = load_embedding(ckpt, "tok_embeddings", v0, v1, dtype, device)
         count = t.num_layers if layers is None else layers
         self.layers = [NanoLayer(t, nano, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
+        from .moe import finish_disk_tiers
+
+        finish_disk_tiers([layer.mlp for layer in self.layers])
         self.readout = Connection(ckpt, "wide_residual_readout.", nano.max_forget, device, write=False)
         self.final_norm = ckpt.tensor("norm.weight").float().to(device)
         self.lm_head_packed = gguf_head(ckpt, "output", v0, v1, dtype, device) if GGUF_HEAD else None

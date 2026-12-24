@@ -283,6 +283,7 @@ struct Layer {
     char *region[kRegions] = {nullptr, nullptr, nullptr};
     size_t region_expert[kRegions] = {0, 0, 0};
     std::vector<int> slot_of;
+    bool external = false;
 
     bool gated() const { return act != kActRelu2; }
     bool has_gate() const { return gated() && !interleaved; }
@@ -840,8 +841,39 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_load(int layer, i
    balancing from scanning it; the pages stay where they are). */
 __attribute__((visibility("default"))) void seventy_cpu_experts_seal(int layer) {
     Layer &L = *g_layers[layer];
+    if (L.external) return;
     for (int r = 0; r < kRegions; r++)
         if (L.region[r]) bind_both_nodes(L.region[r], L.region_expert[r] * L.slots);
+}
+
+/* Give a layer host memory that another part of the engine owns instead of its own (the staging bank of the expert
+   disk tier, which holds the experts of one step at a time): regions[r] holds `count` experts of bytes[r] bytes each
+   in the layer's form of region r (nullptr and 0 for an unused region), expert experts[i] at index i. The layer then
+   holds exactly these experts in these slots; its own memory is unmapped, and seal leaves the given memory as it is.
+   Returns 0, or -1 when a used region has no memory or another size per expert, an unused region has memory, an
+   expert is out of range or twice in the list, or the layer has loaded experts already. */
+__attribute__((visibility("default"))) int seventy_cpu_experts_attach(int layer, void *const *regions,
+                                                                       const size_t *bytes, int count,
+                                                                       const int *experts) {
+    Layer &L = *g_layers[layer];
+    if (L.held || L.external || count < 0) return -1;
+    for (int r = 0; r < kRegions; r++) {
+        if (L.region_expert[r] && (regions[r] == nullptr || bytes[r] != L.region_expert[r])) return -1;
+        if (!L.region_expert[r] && regions[r] != nullptr) return -1;
+    }
+    std::vector<int> slot_of(L.experts, -1);
+    for (int i = 0; i < count; i++) {
+        if (experts[i] < 0 || experts[i] >= L.experts || slot_of[experts[i]] >= 0) return -1;
+        slot_of[experts[i]] = i;
+    }
+    for (int r = 0; r < kRegions; r++) {
+        if (L.region[r]) munmap(L.region[r], L.region_expert[r] * L.slots);
+        L.region[r] = static_cast<char *>(regions[r]);
+    }
+    L.external = true;
+    L.slots = L.held = count;
+    L.slot_of = slot_of;
+    return 0;
 }
 
 /* The host memory of a layer's region r (seventy_cpu_experts_add_layer2: 0 W1, 1 down, 2 the up rows of two-tensor

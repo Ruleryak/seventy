@@ -245,9 +245,9 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
                            "this model has none that can stay there; leave it out")
     layers = (memory.cpu_expert_layers(config.model, cfg)
               if (getattr(config, "expert_compute", None) or cpu_experts.COMPUTE) == "cpu" else None)
+    pool_layers = layers.pool if layers and not getattr(config, "expert_disk", 0.0) else frozenset()
     need, host = memory.offload_split(config.model, cfg, len(devices), offload,
-                                      cpu_layers=layers.cpu if layers else frozenset(),
-                                      pool_layers=layers.pool if layers else frozenset())
+                                      cpu_layers=layers.cpu if layers else frozenset(), pool_layers=pool_layers)
     if not getattr(config, "vision", True):
         need -= memory.vision_bytes(config.model, families.of(cfg).vision_prefixes)
     elif getattr(config, "vision_precision", "fp16") == "fp32":

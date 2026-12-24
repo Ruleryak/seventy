@@ -222,17 +222,17 @@ function cpuExpertsBlock(s, d) {
 
 /* Why Experts on disk does not apply to settings s of the model with details d (--expert-disk), or null. */
 function diskBlock(s, d) {
-  if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen and MiniCPM5 have this option.";
-  if (!d.expert_disk) return "Only the GGUF builds of this model have this option.";
+  if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen, MiniCPM5, Mistral 5 Nano and Inkling 2 have this option.";
+  if (d.expert_disk_types && d.expert_disk_types.length) return `The ${listJoin(d.expert_disk_types)} experts of this build load converted, and this option reads the experts from the model files as stored.`;
+  if (!d.expert_disk) return d.expert_disk_nvfp4 ? `Only GGUF builds and ${d.expert_disk_nvfp4} checkpoints of this model have this option.` : "Only the GGUF builds of this model have this option.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
-  if (s.expert_compute === "cpu") return "Off while the CPU computes the host experts (above).";
   return null;
 }
 TIP_MAKERS.disk = () => {
   const p = START.plan || {}, s = S();
   const now = s.expert_disk > 0 && p.disk_experts ? ` With these settings: ${fmt.gib(p.host_experts)} of experts in RAM (${fmt.gib(p.host_staging)} of it the buffer of one layer), ${fmt.gib(p.disk_experts)} read from the model files.` : "";
   return ["Experts on disk",
-    "For models larger than the computer's RAM. Of the experts in host memory (above), this share stays in the model files: the RAM keeps the rest, the most used first, and a buffer of one layer. When a token needs an expert that is not in RAM, seventy reads it from the disk, without the page cache and without writing to the disk. The replies are the same as with all of these experts in RAM." + now,
+    "For models larger than the computer's RAM. Of the experts in host memory (above), this share stays in the model files: the RAM keeps the rest, the most used first, and a buffer of one layer. When a token needs an expert that is not in RAM, seventy reads it from the disk, without the page cache and without writing to the disk. The replies are the same as with all of these experts in RAM. When the CPU computes the experts in host memory (above), it reads them from the buffer of the layer; Mistral 5 Nano then keeps its whole GPU share of the experts on the GPU, without the GPU expert pool." + now,
     "Decoding is as fast as the disk reads the experts: an NVMe SSD reads several GB/s, a SATA SSD about 0.5 GB/s (two SATA SSDs in RAID 1 read 0.70 to 0.78 GB/s with several reads in flight, measured). Prompt steps read every expert of a layer that is not in RAM. Use the smallest share that fits the RAM; keep the model on a local SSD, not on a network share."];
 };
 
@@ -637,7 +637,7 @@ const FIELDS = [
     const ok = v > 0 ? "This share of the experts in host memory stays in the model files and is read from the disk as used."
       : "All experts in host memory stay in RAM.";
     const alts = ["This share of the experts in host memory stays in the model files and is read from the disk as used.", "All experts in host memory stay in RAM.",
-      ...[{ ...s, expert_offload: 0 }, { ...s, expert_offload: 0.5, expert_compute: "cpu" }].map((x) => diskBlock(x, d))];
+      diskBlock({ ...s, expert_offload: 0 }, d)];
     return [pillsEl(opts, v, (x) => set("expert_disk", x), "Experts on disk", { "data-key": "expert_disk" }), why || ok, { na: !!why, alts }];
   } },
   { id: "expert_prefetch", g: "gpus", label: "Expert prefetch", tip: "prefetch", render(s, d, set) {

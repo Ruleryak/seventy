@@ -33,6 +33,7 @@ from ..expert_profiles import has_builtin_profile
 from ..hub import hub_cache
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, UnreadableFile, _drafter_block, can_cpu_experts,
                       can_offload, can_prefetch, can_rebalance, catalog_bank_bytes, checkpoint_bytes, disk_problem,
+                      disk_refused_types,
                       drafter_base, drafter_for_exp, drafter_gpu_bytes, drafter_method, drafter_problems,
                       drafter_quant_problem, expert_host_share, has_fp8_masters, has_mxfp8_values, index_files,
                       kv_bytes_per_block, kv_split,
@@ -320,7 +321,10 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["cpu_experts"] = can_cpu_experts(cfg, p)
         info.details["cpu_experts_family"] = family.cpu_experts_model(cfg)
         info.details["expert_disk"] = info.details["offload"] and disk_problem(cfg, p, 0.5, 0.5) is None
+        info.details["expert_disk_types"] = disk_refused_types(cfg, p) if gguf and family.expert_disk else []
         info.details["expert_disk_family"] = family.expert_disk and cfg.text.is_moe
+        info.details["expert_disk_nvfp4"] = ("NVFP4" if family.disk_nvfp4 else "MXFP4" if family.disk_mxfp4
+                                             else None)
         info.details["cpu_expert_layers"] = cpu_layers(p, cfg) if info.details["cpu_experts"] else None
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
         info.details["mtp_experts_q2"] = gguf and cfg.text.is_moe and family.name in MTP_Q2_FAMILIES

@@ -388,10 +388,15 @@ class LatentMoE(moe.MoE):
         share = moe.EXPERT_OFFLOAD if offload is None else offload
         self.cpu = None
         self.pool = None
+        self.mxfp4_src = None
         self.cpu_mode = cuda and cpu_experts.enabled() and share > 0 and not p.startswith("mtp")
         if gguf_expert_kinds(ckpt, p) is not None:
             self._load_gguf_experts(ckpt, device, share)
             return
+        if moe.EXPERT_DISK > 0 and cuda and not hasattr(ckpt, "mxfp4_experts") and hasattr(ckpt, "tensor_span"):
+            self.mxfp4_src = (ckpt, p)
+        elif moe.EXPERT_DISK > 0 and cuda and hasattr(ckpt, "gguf_expert_tensor") and not p.startswith("mtp"):
+            self.mxfp4_src = {proj: ckpt.gguf_expert_tensor(p, proj) for proj in ("w1", "w2")}
         raw_up = raw_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1) if self.cpu_mode else None
         raw_down = raw_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1) if self.cpu_mode else None
         self.gate_up = load_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1, device, raw=raw_up)
@@ -401,11 +406,12 @@ class LatentMoE(moe.MoE):
             del raw_up, raw_down
             self.gate_up = None
             self.mxfp4_blocks = True
+            self.mxfp4_src = None
             self._load_gguf_experts(ckpt, device, share)
             return
         if cuda:
             self._to_gemm(share)
-            if self.cpu_mode:
+            if self.cpu_mode and self.disk_layer is None:
                 self._to_cpu()
             torch.cuda.empty_cache()
         del raw_up, raw_down
@@ -428,6 +434,8 @@ class LatentMoE(moe.MoE):
 
         self.gguf = {}
         parts = {proj: self.ckpt_experts(ckpt, proj) for proj in ("w1", "w2")}
+        self._gguf_raw = ({proj: ckpt.gguf_expert_tensor(self.prefix, proj) for proj in ("w1", "w2")}
+                          if moe.EXPERT_DISK > 0 and hasattr(ckpt, "gguf_expert_tensor") else None)
         self.gguf_float = any(kind in gguf.FLOAT_TYPES for _, kind, _ in parts.values())
         for proj, (rows, kind, k) in parts.items():
             w = torch.from_numpy(rows)
@@ -458,6 +466,9 @@ class LatentMoE(moe.MoE):
                     del w
         n = self.e1 - self.e0
         hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
+        if hosted and moe.EXPERT_DISK > 0 and self.mxfp4_blocks and self._gguf_raw is None:
+            raise ValueError(f"{self.prefix}: --expert-disk reads MXFP4 experts in their NVFP4 form, and rows of this "
+                             "layer span more exponents than E4M3 scales hold (they stay MXFP4 blocks)")
         if self.gguf_float:
             self.cpu_mode = False
         if hosted and self.gguf_float:
@@ -504,15 +515,20 @@ class LatentMoE(moe.MoE):
         all others go to the CPU store (cpu_experts.CpuExpertLayer: their rows in the form of the exact GPU kernels,
         one copy, page-locked). The pointer tables (gguf_ptrs) lead to the bank or to the CPU store, so that prefill
         steps read the host experts over PCIe as moe.MoE._offload_gguf does (or from their slot,
-        ExpertPool.prefill_pointers). The stand-in stacks present the bank as there."""
+        ExpertPool.prefill_pointers). The stand-in stacks present the bank as there. With the expert disk tier
+        (--expert-disk) the host experts stay in the model files and the store computes from the tier's staging bank
+        (moe.MoE._offload_gguf_cpu); the layer has no pool then (its filler copies experts from host memory after
+        their step, when the staging bank holds another layer's experts), so the whole GPU share stays in the bank:
+        the bits of SEVENTY_CPU_EXPERT_POOL=off."""
         from types import SimpleNamespace
 
         local = self.e1 - self.e0
         prefer = self._preference(self.prefix)
         (rows1, kind1, _), (rows2, kind2, _) = self.gguf["w1"], self.gguf["w2"]
         row_bytes = (rows1.shape[-1], rows2.shape[-1])
-        pooled = expert_pool.enabled() and expert_pool.has_types(kind1, kind2)
-        if expert_pool.enabled() and not pooled and hosted < local:
+        disk = moe.EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
+        pooled = expert_pool.enabled() and expert_pool.has_types(kind1, kind2) and not disk
+        if expert_pool.enabled() and not disk and not pooled and hosted < local:
             expert_pool.note_no_pool((kind1, kind2))
         slots = expert_pool.slots_for(local - hosted) if pooled else 0
         pooled = slots > 0
@@ -521,32 +537,40 @@ class LatentMoE(moe.MoE):
         off = [e for e in range(local) if e not in keep]
         bank_index = {e: i for i, e in enumerate(resident)}
         host_index = {e: i for i, e in enumerate(off)}
+        cached = [e for e in prefer if e not in keep]
+        first = cached[: moe.disk_tier(self.device, self.par.rank).slots(len(off), self.top_k)] if disk else []
         self.cpu = cpu_experts.CpuExpertLayer(kind1, kind2, local, self.spec.latent, self.spec.expert_hidden,
                                               self.spec.clamp, mode=cpu_experts.MODE_GGUF, device=self.device,
                                               top_k=self.top_k, slots=len(off), pairs=pooled)
-        for a in range(0, len(off), 64):
-            part = torch.tensor(off[a : a + 64], device=rows1.device)
-            self.cpu.load(off[a : a + 64], rows1[part].cpu().numpy(), rows2[part].cpu().numpy())
+        if not disk:
+            for a in range(0, len(off), 64):
+                part = torch.tensor(off[a : a + 64], device=rows1.device)
+                self.cpu.load(off[a : a + 64], rows1[part].cpu().numpy(), rows2[part].cpu().numpy())
+            self.cpu.pin()
         del rows1, rows2
-        self.cpu.pin()
-        banks, ptrs = {}, {}
-        first = self.gguf["w1"][0]
-        placeholder = torch.zeros(local, 1, 16, dtype=torch.uint8, device=first.device)
+        banks, ptrs, arrays = {}, {}, {}
+        first_w = self.gguf["w1"][0]
+        placeholder = torch.zeros(local, 1, 16, dtype=torch.uint8, device=first_w.device)
         for proj, name in enumerate(("w1", "w2")):
             w = self.gguf[name][0]
             bank = torch.empty((len(resident), *w.shape[1:]), dtype=torch.uint8, device=w.device)
             if resident:
                 bank[:] = w[torch.tensor(resident, device=w.device)]
-            host = self.cpu.expert_pointers(proj)
-            table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
+            if disk:
+                arrays[name] = w[torch.tensor(first or [0], device=w.device)].cpu()
+                ptrs[name] = moe.expert_table([bank[bank_index[e]] if e in keep else None for e in range(local)],
+                                              w.device)
+            else:
+                host = self.cpu.expert_pointers(proj)
+                table = [bank[bank_index[e]].data_ptr() if e in keep else host[e] for e in range(local)]
+                ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
             banks[name] = bank
-            ptrs[name] = torch.tensor(table, dtype=torch.int64, device=w.device)
             self.gguf[name] = (bank, *self.gguf[name][1:])
             del w
         banks["pad"] = placeholder
         ptrs["pad"] = torch.tensor([placeholder[e].data_ptr() for e in range(local)], dtype=torch.int64,
-                                   device=first.device)
-        del first
+                                   device=first_w.device)
+        del first_w
         torch.cuda.empty_cache()
 
         def stack(a, b):
@@ -558,6 +582,11 @@ class LatentMoE(moe.MoE):
         self.gguf_ptrs = {"w1": ptrs["w1"], "w2": ptrs["w2"]}
         self._set_cpu_mask(off, [e for e in prefer if e not in keep])
         self.gpu_resident = bool(resident)
+        if disk:
+            arrays["pad"] = torch.zeros(max(1, len(first)), 1, 16, dtype=torch.uint8)
+            self.disk_cpu_regions = {"w1": 0, "w2": 1}
+            self._disk_register(["w1", "pad", "w2", "pad"], host_index, banks, ptrs, arrays, cached, 0)
+            return
         if pooled:
             self.pool = expert_pool.ExpertPool(self.cpu, off, slots, (kind1, kind2), row_bytes, self.spec.clamp,
                                                self.device, [e for e in prefer if e not in keep], e0=self.e0)
@@ -594,6 +623,9 @@ class LatentMoE(moe.MoE):
             pool = 0 if self.cpu_mode else moe.gpu_path_slots(n, hosted)
             prefer = self._preference(self.prefix)
             resident = prefer[: max(0, n - hosted - pool)]
+            if self.mxfp4_src is not None:
+                self._disk_mxfp4(resident, pool, prefer)
+                return
             for stack in (self.gate_up, self.down):
                 stack.to_gemm(resident, pool, scale_group=SCALE_GROUP)
             if pool or moe.EXPERT_COUNT:
@@ -604,6 +636,31 @@ class LatentMoE(moe.MoE):
                 stack.to_gemm(scale_group=SCALE_GROUP)
             if moe.EXPERT_COUNT and not self.prefix.startswith("mtp"):
                 self.cache = moe.ExpertCache(self.gate_up, self.down, [], count=True)
+
+    def _disk_mxfp4(self, resident: list[int], pool: int, prefer: list[int]) -> None:
+        """Expert offload of MXFP4 experts in their NVFP4 form with the expert disk tier (moe.MoE._disk_gemm): the
+        tier reads each offloaded expert's codes and UE8M0 scales from the model files into the GEMM tiles of the
+        host banks (scale group 32): Mistral's safetensors experts (prefix.experts.E.w1/w2 .weight and .weight_scale:
+        MXFP4_SCALES), or the ggml MXFP4 blocks of a GGUF file (mxfp4_src {"w1": tensor, "w2": tensor}: MXFP4_BLOCKS,
+        each expert's blocks read once). With --expert-compute cpu the CPU store of _to_cpu (clamped squared ReLU)
+        computes from the staging bank."""
+        cpu_layer = ((lambda slots: self._nvfp4_cpu_layer(slots, act=cpu_experts.ACT_RELU2, clamp=self.spec.clamp))
+                     if self.cpu_mode else None)
+        if isinstance(self.mxfp4_src, dict):
+            blocks = {"gate_up": (self.mxfp4_src["w1"], "MXFP4", False), "down": (self.mxfp4_src["w2"], "MXFP4", False)}
+            self._disk_gemm(resident, pool, prefer, None, None, None, cpu_layer, group=SCALE_GROUP, blocks=blocks)
+            self.mxfp4_src = None
+            return
+        ckpt, p = self.mxfp4_src
+
+        def name(proj: str, suffix: str):
+            return lambda e: f"{p}.experts.{self.e0 + e}.{proj}.{suffix}"
+
+        sources = [[name("w1", "weight")], [name("w1", "weight_scale"), name("w1", "weight")],
+                   [name("w2", "weight")], [name("w2", "weight_scale"), name("w2", "weight")]]
+        self._disk_gemm(resident, pool, prefer, ckpt, sources, ["codes", "mxfp4_scales", "codes", "mxfp4_scales"],
+                        cpu_layer, group=SCALE_GROUP)
+        self.mxfp4_src = None
 
     def _to_cpu(self) -> None:
         """Move the experts in host memory of the repacked NVFP4 stacks (Mistral's MXFP4 checkpoint: GEMM tiles with
@@ -674,9 +731,12 @@ class LatentMoE(moe.MoE):
         """The FP32 latent sums [T, latent] of a decode step with experts on the CPU: the picks of cpu_mask run on the
         CPU (cpu_experts, on side stream 5), the others on the GPU at the same time (the plan and the sum skip the
         CPU picks, whose id becomes -1 there). With expert use counts (--expert-profile), every pick counts (the
-        layer has no GPU slots, so the plan needs no cache)."""
+        layer has no GPU slots, so the plan needs no cache). A layer of the expert disk tier first gets the host
+        experts that the step uses into the staging bank (_stage_disk), before the CPU and the GPU read them."""
         t, k, s = r.shape[0], self.top_k, self.spec
         ids, weights = self.route(r)
+        if self.disk_layer is not None:
+            self._stage_disk(ids.reshape(-1).to(torch.int32).contiguous())
         lat = self.latent(r)
         if self.cache is not None and self.cache.uses is not None:
             local = ids.reshape(-1).long() - self.e0
@@ -755,7 +815,7 @@ class LatentMoE(moe.MoE):
             return self._gguf_pairs(r)
         t, k, s = r.shape[0], self.top_k, self.spec
         lat = None
-        if t <= SMALL_TOKENS and FUSED_ROUTE:
+        if t <= SMALL_TOKENS and FUSED_ROUTE and self.disk_layer is None:
             logits, lat = self.logits_and_latent(r)
             ids, weights, plan = latent_moe.moe_route_sigmoid_plan(
                 logits, k, self.bias, s.routed_scale, self.e0, self.e1, 8, self.route_counter,
@@ -764,6 +824,7 @@ class LatentMoE(moe.MoE):
             ids, weights = self.route(r)
             ids = ids.reshape(-1)
             if t <= SMALL_TOKENS:
+                self._stage_disk(ids.to(torch.int32).contiguous())
                 plan = kernels.moe_plan(ids, self.e0, self.e1, 8, cache=self.cache)
         if lat is None:
             lat = self.latent(r)
@@ -777,7 +838,7 @@ class LatentMoE(moe.MoE):
         if self.cache is not None:
             self.cache.count_prefill(ids, self.e0)
         m = ids.numel()
-        bank = self.stage.acquire(self) if self.stage is not None else None
+        bank = self._prompt_bank(ids)
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=r.device)
         latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 64, s.clamp, compact=2, ptrs=ptrs[0])
@@ -802,13 +863,14 @@ class LatentMoE(moe.MoE):
         gp = self.gguf_ptrs
         if t <= SMALL_TOKENS:
             per = kernels.MOE_ROWS_PER_SLOT if self.gguf_float else 8
-            if FUSED_ROUTE:
+            if FUSED_ROUTE and self.disk_layer is None:
                 ids, weights, plan = latent_moe.moe_route_sigmoid_plan(
                     self.logits(r), k, self.bias, s.routed_scale, self.e0, self.e1, per, self.route_counter,
                     bias_on_logits=s.bias_on_logits, cache=self.cache)
             else:
                 ids, weights = self.route(r)
                 ids = ids.reshape(-1)
+                self._stage_disk(ids)
                 plan = kernels.moe_plan(ids, self.e0, self.e1, per, cache=self.cache)
             lat = self.latent(r)
             a = torch.empty(t * k, w1.shape[1], dtype=torch.float16, device=r.device)
@@ -840,7 +902,7 @@ class LatentMoE(moe.MoE):
             return self._gguf_pairs_dequantized(lat, ids, weights), ids, None
         plan, rows, _ = kernels.moe_plan_large(ids, self.e0, self.e1, 64)
         m = ids.numel()
-        bank = self.stage.acquire(self) if self.stage is not None else None
+        bank = self._prompt_bank(ids)
         ptrs = ((self.stage_ptrs[bank][0][0], self.stage_ptrs[bank][1][0]) if bank is not None
                 else (gp.get("w1"), gp.get("w2")))
         if bank is None and self.pool is not None:
@@ -853,6 +915,18 @@ class LatentMoE(moe.MoE):
         if bank is not None:
             self.stage.release(self, bank)
         return y, ids, rows
+
+    def _prompt_bank(self, ids: torch.Tensor) -> int | None:
+        """The prefill stage bank of a prompt step with these picks (ids int32 [pairs]; PrefillStage.acquire), or
+        None without a stage; a layer of the expert disk tier without a stage first gets the offloaded experts that
+        the step uses into its host banks (the staging bank)."""
+        if self.disk_layer is None:
+            return self.stage.acquire(self) if self.stage is not None else None
+        ids = ids.to(torch.int32).contiguous()
+        if self.stage is not None:
+            return self.stage.acquire(self, ids)
+        self.disk_tier.stage(self.disk_layer, ids, None)
+        return None
 
     def _gguf_moe(self, proj: str, x: torch.Tensor, row_div: int, plan: tuple, per: int, out: torch.Tensor,
                   pair_weight: torch.Tensor | None = None) -> None:
@@ -898,7 +972,7 @@ class LatentMoE(moe.MoE):
         mine = torch.nonzero((local >= 0) & (local < experts)).reshape(-1)
         order = mine[torch.argsort(local[mine], stable=True)]
         counts = torch.bincount(local[order], minlength=experts).tolist()
-        bank = self.stage.acquire(self) if self.stage is not None else None
+        bank = self._prompt_bank(ids)
         arrays = self.stage.banks[bank] if bank is not None else None
         start = 0
         for e, c in enumerate(counts):
