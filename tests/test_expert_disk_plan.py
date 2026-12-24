@@ -355,10 +355,11 @@ def test_the_disk_tier_takes_inkling_nvfp4_checkpoints_with_mxfp8_layers(tmp_pat
 
 
 def test_the_plan_turns_the_gpu_expert_cache_off_when_host_memory_does_not_hold_its_copies(minicpm5_q4km, monkeypatch):
-    """--expert-compute cpu with the GPU expert cache: the plan counts the copies of the GPU's experts in host memory
-    (host_expert_cache). With free host memory that holds the experts with the copies (and memory.CPU_POOL_SPARE more)
-    the cache stays on; with memory that holds them only without the copies, the plan is the one without the cache,
-    with a warning, as the engine's start check decides."""
+    """--expert-compute cpu with the GPU expert cache on (--expert-cache on): the plan counts the copies of the GPU's
+    experts in host memory (host_expert_cache). With free host memory that holds the experts with the copies (and
+    memory.CPU_POOL_SPARE more) the cache stays on; with memory that holds them only without the copies, the plan is
+    the one without the cache, with a warning, as the engine's start check decides. The prefix cache in host memory
+    is off (host_cache_gib 0): its least size would also need free memory in the tight plans."""
     import dataclasses
 
     from seventy import memory
@@ -366,11 +367,11 @@ def test_the_plan_turns_the_gpu_expert_cache_off_when_host_memory_does_not_hold_
     from seventy.panel.supervisor import Settings
     from test_panel_families import fake_inventory
 
-    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
     folder, _ = minicpm5_q4km
-    inv = fake_inventory(1)
-    s = Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_compute="cpu")
+    inv = dataclasses.replace(fake_inventory(1), cpu_experts=True)
+    s = Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_compute="cpu", expert_cache="on",
+                 host_cache_gib=0)
     on = planner.plan(s, inv)
     assert not on["errors"] and on["host_expert_cache"] > 0 and "expert_cache_off" not in on, on["errors"]
     tight = dataclasses.replace(inv, ram_available=on["host_need"] - on["host_expert_cache"] // 2
@@ -381,6 +382,33 @@ def test_the_plan_turns_the_gpu_expert_cache_off_when_host_memory_does_not_hold_
     assert any("GPU expert cache is off" in w for w in off["warnings"])
     short = planner.plan(s, dataclasses.replace(inv, ram_available=on["host_need"] // 4))
     assert short["host_short"] and "expert_cache_off" not in short
+
+
+def test_the_plan_takes_the_expert_cache_setting(minicpm5_q4km, monkeypatch):
+    """Settings.expert_cache in the plan of a MiniCPM5 GGUF build with --expert-compute cpu: no copies of the cache's
+    experts in host memory with auto (the family's measured default for GGUF builds is off) and with off, the copies
+    with on; the host experts without the copies are the same in all three. Another value is an error."""
+    import dataclasses
+
+    from seventy import memory
+    from seventy.panel import planner
+    from seventy.panel.supervisor import Settings
+    from test_panel_families import fake_inventory
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
+    folder, _ = minicpm5_q4km
+    inv = dataclasses.replace(fake_inventory(1), cpu_experts=True)
+    plans = {v: planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_compute="cpu",
+                                      expert_cache=v), inv) for v in ("auto", "on", "off")}
+    assert all(not p["errors"] for p in plans.values()), {v: p["errors"] for v, p in plans.items()}
+    assert plans["auto"]["host_expert_cache"] == plans["off"]["host_expert_cache"] == 0
+    assert plans["on"]["host_expert_cache"] > 0
+    alone = plans["on"]["host_experts"] - plans["on"]["host_expert_cache"]
+    assert plans["auto"]["host_experts"] == plans["off"]["host_experts"] == alone
+    bad = planner.plan(Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_compute="cpu",
+                                expert_cache="always"), inv)
+    assert any("GPU expert cache" in e for e in bad["errors"])
 
 
 def test_the_plan_keeps_the_gpu_expert_cache_only_where_host_memory_holds_it(monkeypatch):

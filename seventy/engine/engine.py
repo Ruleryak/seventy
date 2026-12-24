@@ -204,12 +204,17 @@ def _stage(name: str, detail: str = "") -> None:
 
 def _say_cpu_layers(model) -> None:
     """Say how many MoE layers of the model the CPU computes with --expert-compute cpu (the others stay on the GPU
-    path: memory.cpu_expert_types_ok)."""
+    path: memory.cpu_expert_types_ok), and how many of them keep a GPU expert cache (moe.pool_of; --expert-cache,
+    memory.EXPERT_CACHE)."""
+    from ..model import moe
+
     mlps = [getattr(layer, "mlp", None) for layer in getattr(model, "layers", [])]
-    moe = [m for m in mlps if hasattr(m, "cpu_mode")]
-    if moe:
-        print(f"seventy: --expert-compute cpu: the CPU computes the experts of {sum(m.cpu is not None for m in moe)} "
-              f"of {len(moe)} MoE layers", flush=True)
+    layers = [m for m in mlps if isinstance(m, (moe.MoE, moe.Inkling2MoE))]
+    if layers:
+        cpu = [m for m in layers if m.cpu is not None]
+        cached = sum(moe.pool_of(m) is not None for m in cpu)
+        print(f"seventy: --expert-compute cpu: the CPU computes the experts of {len(cpu)} of {len(layers)} MoE layers; "
+              f"{cached} of them keep a GPU expert cache (--expert-cache {memory.EXPERT_CACHE})", flush=True)
 
 
 def _gpu_label(index: int) -> str:
@@ -315,7 +320,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk, host=host)
         pinned = memory.host_memory(config.model, cfg, ram, streams, drafts)
         free = memory.available_host_memory()
-        if (layers is not None and layers.pool and free is not None
+        if (pool_layers and free is not None
                 and pinned.total + table > free - memory.CPU_POOL_SPARE):
             _, host_alone = memory.offload_split(config.model, cfg, len(devices), offload, cpu_layers=layers.cpu)
             ram_alone, _, files_alone = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk,
@@ -325,7 +330,7 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
                 fallbacks.report(f"the GPU expert cache is off: with the copies of its experts, host memory needs "
                                  f"{(pinned.total + table) / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB is available "
                                  f"({memory.CPU_POOL_SPARE >> 30} GiB stays free); decode steps compute the GPU's "
-                                 f"experts with its own kernels (SEVENTY_CPU_EXPERT_POOL=off)")
+                                 f"experts with its own kernels (as with --expert-cache off)")
                 memory.cpu_pool_off()
                 ram, in_files, pinned = ram_alone, files_alone, pinned_alone
         if free is not None and pinned.total + table > free:

@@ -77,6 +77,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--mtp-experts` | `model` | GGUF MoE models: `q2_0` keeps the MTP layer's experts in 2 bits (~a quarter of the memory). |
 | `--expert-offload` | `0` | MoE models: the share of routed experts in host memory ([MOE.md](MOE.md#experts-in-host-memory)). |
 | `--expert-compute` | `gpu` | `cpu`: the CPU computes the experts in host memory in decode steps. |
+| `--expert-cache` | `auto` | With `--expert-compute cpu`: the GPU's share of the experts is a cache of the last used ones (faster decoding, a copy of each in RAM). `auto`: on for Mistral 5 Nano and Inkling 2 GGUF builds, else off ([MOE.md](MOE.md#the-gpu-expert-cache)). |
 | `--expert-disk` | `0` | MoE models ([MOE.md](MOE.md#experts-on-disk)): the share of the host-memory experts that stays in the files. |
 | `--expert-profile` | built-in, else expert order | A file of expert use counts: the most used experts stay on the GPU. |
 | `--expert-prefetch N` | off | With `--expert-offload`: decode steps of up to 16 rows copy N predicted host experts per layer ahead (the same bits). N = 2, MTP, 2K to 240K: Qwen4-35B-A3B NVFP4 (1 V100) 1.7 % slower to 1.9 % faster with 25 or 50 % of the experts in host memory, 5 % slower to 1.3 % faster with 75 %; Qwen4-35B-A3B UD-Q4_K_XL (1 V100) 5 to 11 % slower; Qwen3.8 Flash-Next NVFP4 (4 V100s) 9 to 19 % slower. |

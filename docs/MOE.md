@@ -274,9 +274,6 @@ Do one of these:
     --expert-offload 0.5 --expert-compute cpu
   ```
 
-Below 100 % in host memory, the GPU's experts of a Nano GGUF build are a cache of the experts that the last tokens
-used. `SEVENTY_CPU_EXPERT_POOL`: `all` (default), a number of slots per layer, or `off`.
-
 Limits:
 
 - An x86-64 CPU with AVX2, FMA, F16C and BMI2. AVX-512 is faster.
@@ -286,3 +283,28 @@ Limits:
   almost tied.
 - Layers with expert types that the CPU does not compute (for example Q4_0) stay on the GPU path; the log says so.
 - Other checkpoints (for example BF16), and builds in which no layer can use the CPU, are refused before the load.
+
+#### The GPU expert cache
+
+Below 100 % in host memory, the GPU's share of the experts can be a cache of the experts that the last tokens used.
+The GPU computes them with the CPU's numerics, and host memory keeps a copy of each. `--expert-cache` (panel: **GPU
+expert cache**): `auto` (default), `on` or `off`. `auto` turns it on for Mistral 5 Nano and the GGUF builds of
+Inkling 2 Mini, and off for the others, where some prompt sizes measured up to 1.1 % slower with it.
+
+One V100, `--expert-compute cpu`, prompt speed with the cache against without at 2K / 32K / 128K / 240K tokens, and
+decoding:
+
+- Mistral's Nano checkpoint, `--dense-q8 --expert-offload 0.6`: +20.6 / +34.6 / +39.1 / +13.5 %, decoding +76 to
+  +110 %; host memory 44.6 GiB instead of 26.8 GiB.
+- Inkling 2 Mini UD-IQ2_XXS, `--expert-offload 0.5`: -0.1 / -0.3 / 0.0 / 0.0 %, decoding +26 to +58 %.
+- Inkling 2 Mini (NVFP4), 0.5: -0.1 / -0.1 / -0.4 / -0.3 %, decoding +18 to +37 % (`auto`: off).
+- Qwen4-35B-A3B NVFP4, 0.5: +1.0 / -0.6 / -0.6 / +0.5 %, decoding +63 to +76 % (`auto`: off).
+- Qwen4-35B-A3B Q4_K_M, 0.5: +0.6 / -1.0 / -0.8 / -0.1 %, decoding +28 to +58 % (`auto`: off).
+- MiniCPM5 Q4_K_M, 0.5: +3.6 / -1.1 / -0.1 / -0.2 %, decoding +45 to +67 % (`auto`: off).
+
+Limits:
+
+- When the free host memory less 4 GiB does not hold the copies, the engine starts without the cache and says so.
+  The panel's plan does the same and shows the copies in its host memory figure.
+- Not with `--expert-disk`.
+- The replies repeat at one setting. `on` and `off` can differ where two tokens are almost tied.

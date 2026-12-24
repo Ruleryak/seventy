@@ -504,7 +504,7 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     from seventy import families, memory
 
     nano = SimpleNamespace(cpu_experts=True, title="Mistral 5 Nano", cpu_experts_model=lambda cfg: True,
-                           quant=SimpleNamespace(method="mxfp4"), cpu_expert_pool=True)
+                           quant=SimpleNamespace(method="mxfp4"), cpu_expert_pool=True, cpu_expert_pool_default=True)
     nvfp4 = SimpleNamespace(cpu_experts=True, title="Qwen", cpu_experts_model=lambda cfg: True,
                             quant=SimpleNamespace(method="modelopt"))
     monkeypatch.setattr(families, "of", lambda cfg: cfg)
@@ -626,9 +626,9 @@ def test_the_mxfp8_layers_of_an_nvfp4_checkpoint_stay_on_the_gpu_path(tmp_path):
 
 @pytest.mark.parametrize("family,method", [("inkling2", "modelopt"), ("qwen", "nvfp4"), ("nemochonk", "mxfp4")])
 def test_the_cpu_layers_of_a_checkpoint_have_a_gpu_expert_pool(tmp_path, family, method, monkeypatch):
-    """With memory.CPU_EXPERT_POOL_GATED the CPU layers of NVFP4 checkpoints (Qwen, Inkling 2) and of Mistral's MXFP4
-    checkpoint of Nano have a GPU expert pool, whose experts the host memory counts too; without it only Nano's
-    (Family.cpu_expert_pool_nvfp4_default, the default); none with SEVENTY_CPU_EXPERT_POOL=off."""
+    """With --expert-cache on the CPU layers of NVFP4 checkpoints (Qwen, Inkling 2) and of Mistral's MXFP4 checkpoint
+    of Nano have a GPU expert pool, whose experts the host memory counts too; with auto only Nano's
+    (Family.cpu_expert_pool_nvfp4_default); none with off or SEVENTY_CPU_EXPERT_POOL=off."""
     from types import SimpleNamespace
 
     from safetensors.torch import save_file
@@ -640,8 +640,10 @@ def test_the_cpu_layers_of_a_checkpoint_have_a_gpu_expert_pool(tmp_path, family,
     save_file(tensors, tmp_path / "model.safetensors")
     cfg = SimpleNamespace(text=SimpleNamespace(family=family), quant=SimpleNamespace(method=method))
     default = frozenset(range(3)) if family == "nemochonk" else frozenset()
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "auto")
     assert memory.cpu_expert_layers(tmp_path, cfg).pool == default
-    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    assert memory.cpu_expert_layers(tmp_path, cfg, cache="off").pool == frozenset()
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
     got = memory.cpu_expert_layers(tmp_path, cfg)
     assert got.cpu == frozenset(range(3)) and got.pool == got.cpu
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "off")

@@ -445,10 +445,11 @@ def _named_read_errors(fn):
 @_named_read_errors
 def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None) -> dict:
     """The plan of a start with settings s on this machine (_plan). With --expert-compute cpu, the GPU expert cache
-    (memory.cpu_expert_layers: pool) keeps copies of the GPU's experts in host memory (host_expert_cache); when the
-    experts in host memory with them, the n-gram tables and the engine's buffers (host_need) take more than the free
-    host memory less memory.CPU_POOL_SPARE, and the start fits without them, the plan is the one without the cache
-    (expert_cache_off: the bytes of the copies), as the engine's start check decides."""
+    (s.expert_cache, --expert-cache; memory.cpu_expert_layers: pool) keeps copies of the GPU's experts in host memory
+    (host_expert_cache); when the experts in host memory with them, the n-gram tables and the engine's buffers
+    (host_need) take more than the free host memory less memory.CPU_POOL_SPARE, and the start fits without them, the
+    plan is the one without the cache (expert_cache_off: the bytes of the copies), as the engine's start check decides
+    (also with on)."""
     out = _plan(s, inv, profiles, probes)
     cache = out.get("host_expert_cache") or 0
     if cache and inv.ram_available and out.get("host_need", 0) > inv.ram_available - memory.CPU_POOL_SPARE:
@@ -545,6 +546,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
         errors.append("the experts in host memory are computed by the GPU or by the CPU (gpu or cpu)")
     elif s.expert_compute == "cpu" and offload:
         errors.extend(cpu_experts_problems(cfg, s.model, tp, inv))
+    if s.expert_cache not in memory.EXPERT_CACHES:
+        errors.append(f"the GPU expert cache is one of {', '.join(memory.EXPERT_CACHES)}")
     disk = s.expert_disk if offload else 0.0
     problem = memory.disk_problem(cfg, s.model, offload, disk, s.expert_compute)
     if problem:
@@ -552,7 +555,8 @@ def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes:
     if errors:
         return out
     pool = memory.expert_pool(cfg)
-    cpu_layers = memory.cpu_expert_layers(s.model, cfg) if s.expert_compute == "cpu" and offload else None
+    cpu_layers = (memory.cpu_expert_layers(s.model, cfg, cache=s.expert_cache)
+                  if s.expert_compute == "cpu" and offload else None)
     on_cpu = cpu_layers.cpu if cpu_layers else frozenset()
     on_pool = cpu_layers.pool if cpu_layers and cache and not disk else frozenset()
     known = {g.id: g for g in inv.gpus}

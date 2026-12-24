@@ -600,7 +600,7 @@ def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_fp4_checkpoints(ca
     assert gpu_path["errors"] == [] and gpu_path["host_experts"] == int(routed * (hosted + 16) / per_gpu)
     for cpu in (moe, frozenset(sorted(moe)[::2])):
         monkeypatch.setattr(memory, "cpu_expert_layers",
-                            lambda path, cfg=None: memory.CpuExpertLayers(cpu, moe, ("Q4_K",), cpu))
+                            lambda path, cfg=None, cache=None: memory.CpuExpertLayers(cpu, moe, ("Q4_K",), cpu))
         cpu_path = planner.plan(one, inv)
         on_cpu = memory.routed_expert_bytes(nano, only=cpu)
         assert cpu_path["errors"] == [] and cpu_path["weights"] == gpu_path["weights"] and 0 < on_cpu <= routed
@@ -611,7 +611,7 @@ def test_the_cpu_computes_the_host_experts_of_gguf_builds_and_fp4_checkpoints(ca
                                                                  + on_cpu * (hosted + slots) / per_gpu)
         monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
         monkeypatch.setattr(memory, "cpu_expert_layers",
-                            lambda path, cfg=None: memory.CpuExpertLayers(cpu, moe, ("Q4_K",)))
+                            lambda path, cfg=None, cache=None: memory.CpuExpertLayers(cpu, moe, ("Q4_K",)))
         assert planner.plan(one, inv)["host_experts"] == int((routed - on_cpu) * (hosted + 16) / per_gpu
                                                              + on_cpu * hosted / per_gpu)
     two = Settings(model=str(nano), gpus=[0, 1], expert_offload=0.5, expert_compute="cpu")
@@ -640,7 +640,8 @@ def test_all_experts_in_host_memory_as_the_docs_start_them(cache, monkeypatch):
     inv.cpu_experts = True
     monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: True)
     moe = frozenset(i for i in range(100) if memory.routed_expert_bytes(nano, only={i}))
-    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(moe, moe, ()))
+    monkeypatch.setattr(memory, "cpu_expert_layers",
+                        lambda path, cfg=None, cache=None: memory.CpuExpertLayers(moe, moe, ()))
     routed, per_gpu = memory.routed_expert_bytes(nano), cfg.text.num_experts
     cpu = Settings(model=str(nano), gpus=[0], expert_offload=1.0, expert_compute="cpu")
     p = planner.plan(cpu, inv)
@@ -1951,10 +1952,12 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
     assert i["cpu_expert_layers"]["cpu"] == i["cpu_expert_layers"]["moe"] > 0
     q2 = planner.plan(Settings(model=str(inkling), gpus=[0], draft_model="mtp", mtp_experts="q2_0"), fake_inventory())
     assert any("Qwen GGUF" in w for w in q2["warnings"])
-    layers = types.SimpleNamespace(cpu=frozenset({1, 2}), moe=frozenset({1, 2, 3}), refused=("Q4_K",))
+    layers = {c: types.SimpleNamespace(cpu=frozenset({1, 2}), moe=frozenset({1, 2, 3}), refused=("Q4_K",),
+                                       pool=frozenset({1, 2}) if c == "on" else frozenset()) for c in ("auto", "on")}
     monkeypatch.setattr(models, "can_cpu_experts", lambda cfg, path: True)
-    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path, cfg=None: layers, raising=False)
-    assert models.check(nano).details["cpu_expert_layers"] == {"cpu": 2, "moe": 3, "refused": ["Q4_K"]}
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path, cfg=None, cache=None: layers[cache], raising=False)
+    assert models.check(nano).details["cpu_expert_layers"] == {"cpu": 2, "moe": 3, "refused": ["Q4_K"],
+                                                               "cache_auto": 0, "cache_on": 2}
     monkeypatch.setattr(memory, "can_cpu_experts", lambda cfg, path: True)
     why = "computes no layer of this build: every MoE layer has experts of Q4_K, which stay on the GPU path"
     monkeypatch.setattr(memory, "cpu_experts_type_problem", lambda path: why, raising=False)

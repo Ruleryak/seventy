@@ -331,7 +331,7 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     from seventy import memory
     from seventy.ops import expert_pool
 
-    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
     gpu, cpu = _nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
     assert cpu.cpu_pool is not None
@@ -378,7 +378,7 @@ def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, m
     from seventy import memory
     from seventy.ops import expert_pool
 
-    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
     pairs = [_nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
              for _ in range(4)]

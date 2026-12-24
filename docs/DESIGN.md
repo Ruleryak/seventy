@@ -314,6 +314,18 @@ The planner and the engine use one memory model. Per GPU:
   the GPU's order. The CPU decodes each run of 32 values to the GPU's FP32 weights and rounds to FP16 where the GPU
   does; only the order of FP32 sums and `expf`/`tanhf` differ. One worker per physical core of the first two NUMA
   nodes. On several GPUs, each rank keeps its own experts and cores.
+- GPU expert cache of the CPU experts (`--expert-cache`; `seventy/ops/expert_pool.py`): the GPU share of a CPU layer
+  is an LRU pool. A host thread fills slots on a copy stream, and the pool kernels compute with the CPU's numerics,
+  so the output does not depend on which experts the pool holds. The store keeps a copy of each expert of the pool
+  (the CPU computes an expert at once when it leaves the pool). `auto` takes `Family.cpu_expert_pool_default` (GGUF)
+  and `Family.cpu_expert_pool_nvfp4_default` (NVFP4, MXFP4). With the disk tier a layer has no pool.
+- Prefill with the pool (`PrefillStage`): the pointer tables come from the host plan and go to the GPU with the copy
+  through page-locked staging; one `cuMemcpyBatchAsync` per plan (driver entry point, CUDA 12.8 or later; a loop
+  elsewhere, `SEVENTY_BATCH_COPY=0`). Only the arrays that the products read are copied. The first layer's copy for
+  the next prompt step starts at the end of the step; the next step plans it again with the new slots
+  (`moe.restage_plan`). The snapshot of the slots waits for the filler's pending fills (a ring of 16) and stays when
+  no fill was published since. The latent MoE (no prefill stage) reads an expert of a valid slot from the slot, the
+  others from the store (`LatentMoE._pool_tables`).
 - Expert disk tier (`--expert-disk`, `seventy/model/expert_disk.py`): a share of the offloaded experts stays in the
   GGUF files; a host cache holds the rest. Before each step a host function writes the needed experts into a shared
   pinned staging bank, from the cache or by `O_DIRECT` reads, so the kernels read the same bytes as with the experts
@@ -351,9 +363,6 @@ The planner and the engine use one memory model. Per GPU:
 - GGUF (`seventy/gguf_nemochonk.py`): undoes llama.cpp's converter; MXFP4 experts become NVFP4 stacks without a value
   change; other expert types stay in their blocks on the exact GGUF kernels; i-quant experts load as 8-row tiles for
   coalesced reads (`gguf_iq_kernel`). DwarfStar's `mistral5` files are only renamed.
-- GPU expert pool of the CPU experts (`seventy/ops/expert_pool.py`): the GPU share is an LRU pool; a host thread fills
-  slots on a copy stream, and the pool kernels compute with the CPU's numerics, so the output does not depend on
-  which experts the pool holds.
 - MTP (`seventy/model/nemochonk_mtp.py`): one layer drafts 3 tokens with an NVFP4 copy of the head.
 - API: `seventy/api/mistral_chat.py` and `tekken.py` encode chats as mistral_common does; levels and the default
   effort come from `tekken.json`.

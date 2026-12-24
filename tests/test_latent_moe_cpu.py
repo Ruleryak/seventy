@@ -172,7 +172,7 @@ def test_mistral_checkpoint_prefill_reads_the_pool_slots(monkeypatch):
     from seventy import memory
     from test_latent_moe_layer import DictCheckpoint, random_layer
 
-    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "on")
     monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "4")
     ckpt = DictCheckpoint(random_layer(SPEC, 31))
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")

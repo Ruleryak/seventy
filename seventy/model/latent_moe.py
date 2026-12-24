@@ -520,16 +520,20 @@ class LatentMoE(moe.MoE):
         (--expert-disk) the host experts stay in the model files and the store computes from the tier's staging bank
         (moe.MoE._offload_gguf_cpu); the layer has no pool then (its filler copies experts from host memory after
         their step, when the staging bank holds another layer's experts), so the whole GPU share stays in the bank:
-        the bits of SEVENTY_CPU_EXPERT_POOL=off."""
+        the bits of SEVENTY_CPU_EXPERT_POOL=off. Without the GPU expert cache (--expert-cache off;
+        memory.expert_cache_on) the layer has no pool either."""
         from types import SimpleNamespace
+
+        from .. import families
 
         local = self.e1 - self.e0
         prefer = self._preference(self.prefix)
         (rows1, kind1, _), (rows2, kind2, _) = self.gguf["w1"], self.gguf["w2"]
         row_bytes = (rows1.shape[-1], rows2.shape[-1])
         disk = moe.EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
-        pooled = expert_pool.enabled() and expert_pool.has_types(kind1, kind2) and not disk
-        if expert_pool.enabled() and not disk and not pooled and hosted < local:
+        cache = memory.expert_cache_on(families.named("nemochonk"), False) and expert_pool.enabled() and not disk
+        pooled = cache and expert_pool.has_types(kind1, kind2)
+        if cache and not pooled and hosted < local:
             expert_pool.note_no_pool((kind1, kind2))
         slots = expert_pool.slots_for(local - hosted) if pooled else 0
         pooled = slots > 0
@@ -627,8 +631,8 @@ class LatentMoE(moe.MoE):
             pool = 0 if self.cpu_mode else moe.gpu_path_slots(n, hosted)
             if self.cpu_mode and self.mxfp4_src is None:
                 form = "NVFP4G32" if SCALE_GROUP == 32 else "NVFP4G"
-                self._pool_slots = moe.MoE._cpu_pool_slots(
-                    self, n, hosted, (form,), default=families.named("nemochonk").cpu_expert_pool_nvfp4_default)
+                self._pool_slots = moe.MoE._cpu_pool_slots(self, n, hosted, (form,), families.named("nemochonk"),
+                                                           nvfp4=True)
             prefer = self._preference(self.prefix)
             resident = prefer[: max(0, n - hosted - pool - self._pool_slots)]
             if self.mxfp4_src is not None:

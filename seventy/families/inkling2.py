@@ -367,9 +367,14 @@ class Inkling2Family(Family):
     cpu_experts = True
     """--expert-compute cpu: GGUF experts (Inkling2MoE._cpu_layout) and NVFP4 experts (Inkling2MoE._cpu_nvfp4)."""
     cpu_expert_pool = True
-    """With --expert-compute cpu the GPU share of the gated experts can be a GPU expert pool (ops.expert_pool), for
-    GGUF builds and NVFP4 checkpoints, when memory.CPU_EXPERT_POOL_GATED is on."""
-    cpu_expert_pool_gated = True
+    """With --expert-compute cpu the GPU share of the gated experts can be a GPU expert pool (ops.expert_pool, the GPU
+    expert cache), for GGUF builds and NVFP4 checkpoints."""
+    cpu_expert_pool_default = True
+    """Family.cpu_expert_pool_default: Inkling 2 Mini UD-IQ2_XXS, 1 V100, --expert-offload 0.5 --expert-compute cpu,
+    without and with the cache: prompts of 2K / 32K / 128K / 240K tokens 2580.8 / 3197.5 / 2512.8 / 2025.7 -> 2578.8 /
+    3187.5 / 2512.6 / 2025.7 tok/s (within the ranges of the samples), decode of one stream 26 to 58 % faster. The
+    NVFP4 checkpoint keeps it off (cpu_expert_pool_nvfp4_default): prompts of 128K tokens 2566.1 -> 2555.9 tok/s, 0.4 %
+    slower, outside the ranges of the samples (memory.EXPERT_CACHE)."""
     cpu_expert_pool_nvfp4 = True
 
     architectures = ("Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM")

@@ -181,6 +181,9 @@ def cmd_engine(args: argparse.Namespace) -> int:
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if args.gguf_int8:
         os.environ["SEVENTY_GGUF_INT8"] = "1"
+    from . import memory
+
+    memory.set_expert_cache(args.expert_cache)
     if args.mtp_tokens is not None and not 1 <= args.mtp_tokens <= 7:
         print(f"seventy: the MTP drafter drafts 1 to 7 tokens per step, not {args.mtp_tokens} (--mtp-tokens)",
               file=sys.stderr)
@@ -216,7 +219,6 @@ def cmd_engine(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 1
         os.environ["SEVENTY_EXPERT_PREFETCH"] = str(args.expert_prefetch)
-    from . import memory
     from .api.server import ServerConfig, SettingsError, run
     from .config import (ENGINE_SAMPLING_KEYS, SAMPLING_KEYS, UnsupportedModel, has_mtp, kernel_problems,
                          load_config, loop_default_passes)
@@ -427,7 +429,7 @@ def cmd_panel(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """The command line of seventy: its subcommands and their options (the control panel's tests compare the engine
     options with the panel's settings)."""
-    from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES
+    from .memory import CPU_EXPERT_FLAGS, CPU_EXPERT_TYPES, EXPERT_CACHES
 
     parser = argparse.ArgumentParser(prog="seventy", description=__doc__)
     parser.add_argument("--version", action="version", version=f"seventy {__version__}")
@@ -487,8 +489,8 @@ def build_parser() -> argparse.ArgumentParser:
                           "buffer of one layer, and the engine reads the others from the disk as the router picks "
                           "them (no page cache, nothing written). For models larger than host memory; decoding is "
                           "as fast as the disk reads them. Replies are the same as with all of them in host memory "
-                          "(with --expert-compute cpu the CPU reads them from that buffer; Mistral 5 Nano then has no "
-                          "GPU expert pool: the replies of SEVENTY_CPU_EXPERT_POOL=off)")
+                          "(with --expert-compute cpu the CPU reads them from that buffer, without a GPU expert "
+                          "cache: the replies of --expert-cache off)")
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "
@@ -497,6 +499,14 @@ def build_parser() -> argparse.ArgumentParser:
                           "more GPUs, a CPU with "
                           f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
                           f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
+    eng.add_argument("--expert-cache", choices=EXPERT_CACHES, default="auto",
+                     help="with --expert-compute cpu: the GPU's share of the experts is a cache of the experts that "
+                          "the last tokens used, which the GPU computes with the CPU's numerics: faster decoding, and "
+                          "host memory keeps a copy of each expert of the cache. auto (the default): on for Mistral 5 "
+                          "Nano and the GGUF builds of Inkling 2; off for the Qwen and MiniCPM5 models and Inkling 2 "
+                          "checkpoints, where some prompt sizes measured up to 1.1 %% slower with it. on or off: for "
+                          "every model. Without enough free host memory for the copies, the engine starts without "
+                          "the cache and says so")
     eng.add_argument("--expert-prefetch", type=int, default=0, metavar="N",
                      help="with --expert-offload: before each decode step of up to 16 rows, copy the N (1 to 8) host "
                           "experts per MoE layer that the router of the layer two MoE layers before predicts into "

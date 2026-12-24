@@ -409,15 +409,15 @@ class Family:
     cpu_expert_pool: bool = False
     """True when the family's GGUF layers that the CPU computes have a GPU expert pool (ops.expert_pool: the GPU
     share of the experts as LRU slots that the GPU computes with the CPU's numerics; memory.CPU_POOL_TYPES)."""
-    cpu_expert_pool_gated: bool = False
-    """True when the family's GGUF pool layers are gated layers (moe.MoE, moe.Inkling2MoE), whose pool needs
-    memory.CPU_EXPERT_POOL_GATED."""
+    cpu_expert_pool_default: bool = False
+    """True when that pool (the GPU expert cache) is on with --expert-cache auto, the default
+    (memory.expert_cache_on): where prompts of every size measured as fast as without it (or within the run-to-run
+    spread) and decode faster (memory.EXPERT_CACHE has the measurements)."""
     cpu_expert_pool_nvfp4: bool = False
     """True when the layers of the family's NVFP4 (and MXFP4) checkpoints that the CPU computes have a GPU expert pool
     too (the NVFP4 GEMM tiles of moe.MoE, moe.Inkling2MoE and the latent MoE)."""
     cpu_expert_pool_nvfp4_default: bool = False
-    """True when that pool is on without memory.CPU_EXPERT_POOL_GATED (the default where it measures as fast as no
-    pool or faster for prompts of every size and faster for decode)."""
+    """True when the pool of those checkpoints is on with --expert-cache auto (as cpu_expert_pool_default)."""
     expert_disk: bool = False
     """True when a GGUF build of the family's models can keep a share of its offloaded experts in the model files
     (--expert-disk: the GGUF experts of the exact products, read as stored)."""

@@ -353,11 +353,14 @@ def cpu_layers(p: Path, cfg=None) -> dict:
     """The MoE layers of folder p whose routed experts the CPU computes with --expert-compute cpu (memory.
     cpu_expert_layers, the engine's rule; from the local GGUF or safetensors headers, with the model's config cfg for
     NVFP4 and MXFP4 checkpoints): {"cpu": layers the CPU computes, "moe": MoE layers without the MTP layer,
-    "refused": the GGUF types of the other layers}."""
+    "refused": the GGUF types of the other layers, "cache_auto" and "cache_on": the layers with a GPU expert cache
+    with --expert-cache auto and on}."""
     from .. import memory
 
-    got = memory.cpu_expert_layers(p, cfg)
-    return {"cpu": len(got.cpu), "moe": len(got.moe), "refused": list(got.refused)}
+    got = memory.cpu_expert_layers(p, cfg, cache="auto")
+    on = memory.cpu_expert_layers(p, cfg, cache="on")
+    return {"cpu": len(got.cpu), "moe": len(got.moe), "refused": list(got.refused), "cache_auto": len(got.pool),
+            "cache_on": len(on.pool)}
 
 
 def yarn_problem(raw: dict, p: Path, generation: dict | None) -> str | None:

@@ -128,6 +128,9 @@ Object.assign(TIPS, {
   profile: ["Expert profile",
     "With experts in host memory, the experts that the model uses most stay on the GPU. The profile says which ones those are. Built-in profile: the profile built into seventy for the model (Inkling 2 Mini, Qwen3.8-Flash-Next and its Coder). The other models have none: Expert number order keeps the experts with the lowest numbers on the GPU.",
     "My profile file: the path of a profile file with your own counts (select Check). The engine adds the counts of each run to the file when it stops, so the profile learns from your own prompts."],
+  expertcache: ["GPU expert cache",
+    "With CPU computes the host experts, the GPU's share of the experts can be a cache of the experts that the last tokens used. The GPU computes the experts of the cache with the CPU's numerics, and the computer's RAM keeps a copy of each of them, so decoding is faster. Automatic: on where prompts of every size measured as fast as without the cache. Replies repeat at one setting; On and Off can differ where two tokens are almost tied. When the free RAM cannot hold the copies, the engine starts without the cache and says so.",
+    "Measured on one V100, prompt speed with the cache against without at 2K / 32K / 128K / 240K tokens, and decoding: Mistral 5 Nano (Mistral's checkpoint, 60 % of the experts in host memory) +20.6 / +34.6 / +39.1 / +13.5 %, decoding +76 to +110 %, RAM 44.6 instead of 26.8 GiB: Automatic on. Inkling 2 Mini UD-IQ2_XXS (50 %) -0.1 / -0.3 / 0.0 / 0.0 %, decoding +26 to +58 %: on. Inkling 2 Mini NVFP4 -0.1 / -0.1 / -0.4 / -0.3 %, decoding +18 to +37 %: off. Qwen4-35B-A3B NVFP4 +1.0 / -0.6 / -0.6 / +0.5 %, decoding +63 to +76 %: off. Qwen4-35B-A3B Q4_K_M +0.6 / -1.0 / -0.8 / -0.1 %, decoding +28 to +58 %: off. MiniCPM5 Q4_K_M +3.6 / -1.1 / -0.1 / -0.2 %, decoding +45 to +67 %: off. On is worth it when decoding speed matters more than up to 1.1 % of prompt speed."],
   prefetch: ["Expert prefetch",
     "With experts in host memory, a decoding step copies each host expert that it needs over PCIe before it computes it. With prefetch, each MoE layer predicts the experts of the layer two layers later (that layer's router on its own input) and copies the most likely host experts into spare GPU slots on a side stream, while the layers in between compute. A step uses a copy only when it is complete and needed; it never waits for one. Each step gives the same bits as without prefetch. With Repeatable replies, the replies are also the same. Without it, the engine selects plain or verify steps by their measured times; this selection can change, and then a reply can change.",
     "The spare slots come from the expert cache (no extra GPU memory), so fewer experts stay cached between steps. Steps of up to 16 rows only. Decoding with prefetch 2 against off, with MTP, 2K to 240K tokens of context, 25 or 50 % of the experts in host memory: Qwen4-35B-A3B NVFP4 on one V100, 1.7 % slower to 1.9 % faster (75 %: 5 % slower to 1.3 % faster); Qwen4-35B-A3B UD-Q4_K_XL (GGUF) on one V100, 5 to 11 % slower; Qwen3.8 Flash-Next NVFP4 on four V100s, 9 to 19 % slower. Thus off by default."],
@@ -215,6 +218,16 @@ function cpuExpertsBlock(s, d) {
   if (layers && !layers.cpu) return `The experts of this build are ${listJoin(layers.refused)}: the CPU kernels do not take them, so they stay on the GPU path.`;
   if (!(START.inv && START.inv.cpu_experts)) return "This CPU does not have AVX2, FMA, F16C and BMI2.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  return null;
+}
+
+/* Why the GPU expert cache setting does not apply to settings s of the model with details d (--expert-cache), or
+   null. */
+function expertCacheBlock(s, d) {
+  if (s.expert_compute !== "cpu" || cpuExpertsBlock(s, d)) return "On with CPU computes the host experts (above).";
+  const layers = d.cpu_expert_layers;
+  if (layers && !layers.cache_on) return "The expert layers that the CPU computes in this build have no GPU expert cache.";
+  if (s.expert_disk > 0) return "Not with Experts on disk (below): the CPU reads those experts from the disk buffer, without the cache.";
   return null;
 }
 
@@ -382,7 +395,7 @@ function modelDefaults(m) {
     ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
-    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_disk: 0, expert_prefetch: 0, yarn_factor: null,
+    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_cache: "auto", expert_disk: 0, expert_prefetch: 0, yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
@@ -642,6 +655,20 @@ const FIELDS = [
     const alts = [ok, ...[0, 0.5].map((x) => cpuExpertsBlock({ ...s, expert_offload: x }, d))];
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
       (v) => set("expert_compute", v ? "cpu" : "gpu")), why || ok, { na: !!why, alts }];
+  } },
+  { id: "expert_cache", g: "gpus", label: "GPU expert cache", tip: "expertcache", render(s, d, set) {
+    const why = expertCacheBlock(s, d), v = why ? "auto" : s.expert_cache || "auto";
+    const autoOn = "Automatic: on for this model. The GPU computes the experts that the last tokens used; RAM keeps a copy of each.";
+    const autoOff = "Automatic: off for this model. On decodes faster; some prompt sizes measured up to 1.1 % slower.";
+    const words = {
+      auto: d.cpu_expert_layers && d.cpu_expert_layers.cache_auto ? autoOn : autoOff,
+      on: "On: the GPU computes the experts that the last tokens used, and RAM keeps a copy of each. Faster decoding.",
+      off: "Off: the GPU computes its share of the experts with its own kernels; no copies in RAM.",
+    };
+    const pills = pillsEl([["auto", "Automatic"], ["on", "On", why], ["off", "Off", why]], v, (x) => set("expert_cache", x),
+      "GPU expert cache", { "data-key": "expert_cache" });
+    return [pills, why || words[v], { na: !!why, alts: [words.on, words.off, autoOn, autoOff,
+      expertCacheBlock({ ...s, expert_compute: "gpu" }, d), expertCacheBlock({ ...s, expert_compute: "cpu", expert_disk: 0.5 }, d)] }];
   } },
   { id: "expert_disk", g: "gpus", label: "Experts on disk", tip: "disk", render(s, d, set) {
     const why = diskBlock(s, d), v = why ? 0 : s.expert_disk || 0;
@@ -927,6 +954,7 @@ function body() {
   if (!(out.expert_offload > 0)) out.expert_profile = null;
   const d = details();
   if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";
+  if (out.expert_cache !== "auto" && expertCacheBlock(out, d)) out.expert_cache = "auto";
   if (out.expert_disk > 0 && diskBlock(out, d)) out.expert_disk = 0;
   if (out.expert_prefetch && prefetchBlock(out, d)) out.expert_prefetch = 0;
   if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;

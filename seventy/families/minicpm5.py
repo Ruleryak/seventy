@@ -177,9 +177,9 @@ class MiniCPM5Family(Family):
     cpu_experts = True
     """--expert-compute cpu: the GGUF experts of the MiniCPM5 MoE models."""
     cpu_expert_pool = True
-    """With --expert-compute cpu the GPU share of the gated experts can be a GPU expert pool (ops.expert_pool), for
-    GGUF builds and NVFP4 checkpoints, when memory.CPU_EXPERT_POOL_GATED is on."""
-    cpu_expert_pool_gated = True
+    """With --expert-compute cpu the GPU share of the gated experts can be a GPU expert pool (ops.expert_pool, the GPU
+    expert cache), for GGUF builds and NVFP4 checkpoints: off with --expert-cache auto (MiniCPM5 Q4_K_M, 1 V100,
+    --expert-offload 0.5: prompts of 32K tokens 1.1 % slower; memory.EXPERT_CACHE)."""
     cpu_expert_pool_nvfp4 = True
 
     architectures = ARCHITECTURES

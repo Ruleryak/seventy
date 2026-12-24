@@ -1163,7 +1163,7 @@ class MoE:
             if hosted:
                 cpu = self._cpu_nvfp4()
                 pool = 0 if cpu else gpu_path_slots(n, hosted)
-                slots = (self._cpu_pool_slots(n, hosted, (self._nvfp4_form(),))
+                slots = (self._cpu_pool_slots(n, hosted, (self._nvfp4_form(),), self._family(), nvfp4=True)
                          if cpu and self.nvfp4_src is None else 0)
                 prefer = self._preference(p)
                 resident = prefer[: max(0, n - hosted - pool - slots)]
@@ -1349,6 +1349,12 @@ class MoE:
                 else:
                     self._offload_gguf(hosted)
 
+    def _family(self):
+        """The model family of the layer (families.Family of its TextConfig: Qwen, or MiniCPM5 for SigmoidMoE)."""
+        from .. import families
+
+        return families.of(self.cfg)
+
     def _cpu_nvfp4(self) -> bool:
         """Whether the CPU computes this layer's repacked NVFP4 experts in host memory in decode steps
         (--expert-compute cpu; not the MTP layer)."""
@@ -1492,7 +1498,7 @@ class MoE:
         prefer = self._preference(self.prefix)
         (gw, gkind, dim), (uw, ukind, _), (dw, dkind, width) = (self.gguf[m] for m in ("gate", "up", "down"))
         disk = EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
-        slots = 0 if disk else self._cpu_pool_slots(local, hosted, (gkind, ukind, dkind))
+        slots = 0 if disk else self._cpu_pool_slots(local, hosted, (gkind, ukind, dkind), self._family())
         resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
         off, warm = store_order(local, keep, prefer, slots)
@@ -1569,14 +1575,15 @@ class MoE:
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 
-    def _cpu_pool_slots(self, local: int, hosted: int, kinds: tuple, default: bool = False) -> int:
-        """The GPU expert pool slots (expert_pool.slots_for of the GPU share local - hosted) of a gated or NVFP4 layer
-        whose experts the CPU computes, for the stored forms kinds that the pool kernels read (expert_pool.has_types;
-        else a note once and 0); 0 without memory.CPU_EXPERT_POOL_GATED, unless default (the layer's family has the
-        pool by default: Family.cpu_expert_pool_nvfp4_default)."""
+    def _cpu_pool_slots(self, local: int, hosted: int, kinds: tuple, family, nvfp4: bool = False) -> int:
+        """The GPU expert pool slots (the GPU expert cache: expert_pool.slots_for of the GPU share local - hosted) of a
+        gated or NVFP4 layer whose experts the CPU computes, for the stored forms kinds that the pool kernels read
+        (expert_pool.has_types; else a note once and 0); 0 when the cache is off for the layer's family
+        (families.Family) and the form of its experts (nvfp4: NVFP4 GEMM tiles, else GGUF blocks;
+        memory.expert_cache_on)."""
         from ..ops import expert_pool
 
-        if not (memory.CPU_EXPERT_POOL_GATED or default):
+        if not memory.expert_cache_on(family, nvfp4):
             return 0
         pooled = expert_pool.enabled() and expert_pool.has_types(*kinds)
         if expert_pool.enabled() and not pooled and hosted < local:
@@ -2616,7 +2623,8 @@ class Inkling2MoE:
             return
         cpu = self._cpu_nvfp4()
         pool = 0 if cpu else gpu_path_slots(local, hosted)
-        slots = MoE._cpu_pool_slots(self, local, hosted, (MoE._nvfp4_form(self),)) if cpu and EXPERT_DISK <= 0 else 0
+        slots = (MoE._cpu_pool_slots(self, local, hosted, (MoE._nvfp4_form(self),), self._family(), nvfp4=True)
+                 if cpu and EXPERT_DISK <= 0 else 0)
         prefer = MoE._preference(self, self.prefix)
         resident = sorted(prefer[: max(0, local - hosted - pool - slots)])
         pool += min(pool * (self.visits - 1), hosted // 2)
@@ -2663,6 +2671,12 @@ class Inkling2MoE:
         note_gpu_layout(kinds)
         return False
 
+    def _family(self):
+        """The model family of the layer: Inkling 2 (families.Family)."""
+        from .. import families
+
+        return families.named("inkling2")
+
     def _cpu_nvfp4(self) -> bool:
         """Whether the CPU computes this layer's NVFP4 experts in host memory in decode steps (--expert-compute
         cpu): both projections NVFP4 stacks (MoE._nvfp4_to_cpu after to_gemm)."""
@@ -2688,7 +2702,7 @@ class Inkling2MoE:
         prefer = MoE._preference(self, self.prefix)
         (w1, kind1, dim), (w2, kind2, width) = self.gguf["gate_up"], self.gguf["down"]
         disk = EXPERT_DISK > 0 and self.device.type == "cuda" and self._gguf_raw is not None
-        slots = 0 if disk else MoE._cpu_pool_slots(self, local, hosted, (kind1, kind2))
+        slots = 0 if disk else MoE._cpu_pool_slots(self, local, hosted, (kind1, kind2), self._family())
         resident = sorted(prefer[: local - hosted - slots])
         keep = set(resident)
         off, warm = store_order(local, keep, prefer, slots)

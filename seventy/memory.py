@@ -1635,19 +1635,50 @@ class CpuExpertLayers(NamedTuple):
     refused: tuple[str, ...]
     """The GGUF expert types (sorted) of the blocks that stay on the GPU path."""
     pool: frozenset[int] = frozenset()
-    """The blocks of cpu with a GPU expert pool (families.Family.cpu_expert_pool, CPU_POOL_TYPES, CPU_EXPERT_POOL not
-    "off" or 0; with the model's config only). A layer whose GPU share is empty (--expert-offload 1) has no pool
-    slots either way."""
+    """The blocks of cpu with a GPU expert pool (the GPU expert cache: expert_cache_on, CPU_POOL_TYPES,
+    CPU_EXPERT_POOL not "off" or 0; with the model's config only). A layer whose GPU share is empty (--expert-offload
+    1) has no pool slots either way."""
 
 
-CPU_EXPERT_POOL_GATED = False
-"""Whether layers other than the latent MoE's GGUF layers take a GPU expert pool (the gated layers of Qwen, MiniCPM5
-and Inkling 2, and NVFP4 GEMM tiles of any family): off, except where the family has it by default
-(Family.cpu_expert_pool_nvfp4_default: Nano). Measured on 1 V100, --expert-offload 0.5 --expert-compute cpu, prompt
-tok/s with the pool against without at 2K / 32K / 128K / 240K tokens and decode of one stream: Qwen4-35B-A3B NVFP4
-+1.0 / -0.6 / -0.6 / +0.5 %, decode +63..+76 %; Qwen4-35B-A3B Q4_K_M +0.6 / -1.0 / -0.8 / -0.1 %, decode +28..+58 %;
-MiniCPM5 Q4_K_M +3.6 / -1.1 / -0.1 / -0.2 %, decode +45..+67 %; Inkling 2 Mini UD-IQ2_XXS -0.1 / -0.3 / -0.0 /
-+0.0 %, decode +26..+58 %; Inkling 2 Mini (NVFP4) -0.1 / -0.1 / -0.4 / -0.3 %, decode +18..+37 %."""
+EXPERT_CACHES = ("auto", "on", "off")
+"""The values of --expert-cache (EXPERT_CACHE)."""
+
+EXPERT_CACHE = os.environ.get("SEVENTY_EXPERT_CACHE", "auto")
+"""--expert-cache (SEVENTY_EXPERT_CACHE in the engine's processes): whether the MoE layers that the CPU computes
+(--expert-compute cpu) keep the GPU share of their experts as a GPU expert cache (ops.expert_pool: LRU slots that the
+GPU computes with the CPU's numerics; the CPU store keeps a copy of each expert of the cache). "auto" (the default):
+the family's default for the form of its experts (expert_cache_on); "on" and "off" for every family that has the
+cache. Measured on 1 V100 with --expert-compute cpu, prompt tok/s with the cache against without at 2K / 32K / 128K /
+240K tokens (3, 3, 2 and 1 samples) and decode of one stream: Mistral's Nano checkpoint (--expert-offload 0.6) +20.6
+/ +34.6 / +39.1 / +13.5 %, decode +76..+110 %: on; Inkling 2 Mini UD-IQ2_XXS (0.5) -0.1 / -0.3 / -0.0 / +0.0 %
+(within the ranges of the samples), decode +26..+58 %: on; Inkling 2 Mini NVFP4 (0.5) -0.1 / -0.1 / -0.4 / -0.3 %
+(at 128K outside the ranges of the samples), decode +18..+37 %: off; Qwen4-35B-A3B NVFP4 (0.5) +1.0 / -0.6 / -0.6 /
++0.5 %, decode +63..+76 %: off; Qwen4-35B-A3B Q4_K_M (0.5) +0.6 / -1.0 / -0.8 / -0.1 %, decode +28..+58 %: off;
+MiniCPM5 Q4_K_M (0.5) +3.6 / -1.1 / -0.1 / -0.2 %, decode +45..+67 %: off. The GGUF builds of Mistral 5 Nano: on."""
+
+
+def set_expert_cache(value: str) -> None:
+    """Set the GPU expert cache setting (EXPERT_CACHE) of this process and of the worker processes that it starts
+    (SEVENTY_EXPERT_CACHE). A value that is not in EXPERT_CACHES raises ValueError."""
+    global EXPERT_CACHE
+    if value not in EXPERT_CACHES:
+        raise ValueError(f"--expert-cache is one of {', '.join(EXPERT_CACHES)}, not {value!r}")
+    EXPERT_CACHE = value
+    os.environ["SEVENTY_EXPERT_CACHE"] = value
+
+
+def expert_cache_on(family, nvfp4: bool, setting: str | None = None) -> bool:
+    """Whether the MoE layers of a model of family (families.Family) that the CPU computes keep a GPU expert cache:
+    the layers of NVFP4 GEMM tiles (nvfp4: NVFP4 and MXFP4 checkpoints), or of GGUF blocks. The family must have the
+    cache for that form (Family.cpu_expert_pool_nvfp4, Family.cpu_expert_pool). setting (default EXPERT_CACHE): "on"
+    and "off" decide; "auto" takes the family's default (Family.cpu_expert_pool_nvfp4_default,
+    Family.cpu_expert_pool_default)."""
+    setting = EXPERT_CACHE if setting is None else setting
+    if not (family.cpu_expert_pool_nvfp4 if nvfp4 else family.cpu_expert_pool) or setting == "off":
+        return False
+    if setting == "on":
+        return True
+    return family.cpu_expert_pool_nvfp4_default if nvfp4 else family.cpu_expert_pool_default
 
 CPU_POOL_TYPES = CPU_EXPERT_TYPES
 """The GGUF expert types whose form on the GPU the GPU expert pool reads (ops.expert_pool.POOL_TYPES: every form of
@@ -1669,15 +1700,16 @@ def _routed_layers(path: str | Path) -> frozenset[int]:
     return frozenset(layers)
 
 
-def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuExpertLayers:
+def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None,
+                      cache: str | None = None) -> CpuExpertLayers:
     """The MoE layers of a checkpoint whose routed experts the CPU computes with --expert-compute cpu. A GGUF folder:
     from the headers of its model files (gguf.model_files), blk.N.*_exps weights, without the MTP layer (blocks from
     block_count less nextn_predict_layers, or MTP files). An NVFP4 checkpoint (cfg's quantization nvfp4 or modelopt):
     every layer with routed experts (the CPU reads the GPU's NVFP4 GEMM tiles) less the layers whose experts are in
     another form (families.Family.gpu_path_expert_layers: Inkling 2 Mini's MXFP8 layers), and so for an MXFP4
-    checkpoint (cpu_expert_quant); with a GPU expert pool for the checkpoints of a family with
-    Family.cpu_expert_pool_nvfp4 (with CPU_EXPERT_POOL_GATED, or Family.cpu_expert_pool_nvfp4_default). Empty for
-    other checkpoints."""
+    checkpoint (cpu_expert_quant). Empty for other checkpoints. The layers with a GPU expert cache (pool): the CPU
+    layers when the cache is on for the family and the form of its experts (expert_cache_on with cache, default
+    EXPERT_CACHE) and CPU_EXPERT_POOL is not "off"."""
     from .config import is_gguf_folder
 
     if not is_gguf_folder(path):
@@ -1687,8 +1719,7 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
             layers = _routed_layers(path)
             family = families.of(cfg)
             cpu = layers - family.gpu_path_expert_layers(path)
-            pooled = (family.cpu_expert_pool_nvfp4 and (CPU_EXPERT_POOL_GATED or family.cpu_expert_pool_nvfp4_default)
-                      and cpu_expert_pool(1))
+            pooled = expert_cache_on(family, True, cache) and cpu_expert_pool(1)
             return CpuExpertLayers(cpu, layers, (), cpu if pooled else frozenset())
         return CpuExpertLayers(frozenset(), frozenset(), ())
     from .gguf import header, model_files
@@ -1715,7 +1746,7 @@ def cpu_expert_layers(path: str | Path, cfg: ModelConfig | None = None) -> CpuEx
         from . import families
 
         family = families.of(cfg)
-        if family.cpu_expert_pool and (not getattr(family, "cpu_expert_pool_gated", False) or CPU_EXPERT_POOL_GATED):
+        if expert_cache_on(family, False, cache):
             pool = frozenset(b for b in cpu if all(k in CPU_POOL_TYPES for k in kinds[b]))
     return CpuExpertLayers(cpu, frozenset(kinds), tuple(refused), pool)
 
