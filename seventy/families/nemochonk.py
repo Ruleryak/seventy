@@ -528,16 +528,17 @@ class NemoChonkFamily(Family):
     vision_precisions = ("fp16", "fp32")
 
     def vision_fp32_activation(self, cfg, pixels: int, tp: int = 1) -> int:
-        """Family.vision_fp32_activation: the FP32 copies of one encoder block's projections (4 bytes a value) and 8
-        bytes more per patch and hidden value (q, k, v and the attention output in FP32, not FP16), split over the
-        GPUs. Measured for a 1540 x 1540 image (12,100 patches): 0.372 GiB more on one GPU (the tower alone), 0.18,
-        0.12 and 0.08 GiB more in the engine's largest-image peak on 2, 3 and 4 GPUs; this count: 0.388, 0.194, 0.129
-        and 0.097 GiB. On one GPU for 1,656 and 8,800 patches: 0.218 and 0.322 GiB measured, 0.228 and 0.337 GiB
-        counted."""
+        """Family.vision_fp32_activation: both towers peak in a block's MLP on its first chunk; the FP32 tower holds
+        there the FP32 copies of the block's output and MLP projections (4 bytes a value), 2 bytes more per patch and
+        hidden value (the attention output in FP32, not FP16) and 16 more per row of the chunk and hidden value (the
+        chunk's MLP values in FP32), split over the GPUs. The tower code on the engine's allocator measured for a
+        1540 x 1540 image (12,100 patches) 0.3273, 0.1558, 0.0954 and 0.0701 GiB more on 1 to 4 GPUs (this count:
+        0.3274, 0.1637, 0.1091 and 0.0819), and on one GPU for 1,656 and 8,800 patches 0.2004 and 0.3147 GiB (0.2131
+        and 0.3148)."""
         v = cfg.vision
         d = v.hidden_size
         patches = pixels // v.patch_size ** 2
-        return (4 * (4 * d * d + 3 * d * v.intermediate_size) + 8 * patches * d) // tp
+        return (4 * (d * d + 3 * d * v.intermediate_size) + 2 * patches * d + min(patches, VISION_CHUNK) * d * 16) // tp
 
     def vision_tower(self, cfg, ckpt, device, par, precision: str = "fp16"):
         """The Pixtral tower (seventy.model.pixtral.PixtralTower) with the [IMG_BREAK] row of the token embeddings (a

@@ -126,13 +126,15 @@ def test_the_nano_family_builds_the_fp32_tower_on_request(monkeypatch):
 
 def test_the_fp32_activation_count_covers_the_measured_peaks(cache):
     """Family.vision_fp32_activation of Mistral 5 Nano for the largest image (1540 x 1540, 12,100 patches) is at least
-    the measured growth of the peak and at most 0.02 GiB above it: 0.372 GiB on one GPU (the tower alone), 0.18,
-    0.12 and 0.08 GiB in the engine's largest-image peak on 2, 3 and 4 GPUs; and on one GPU 0.218 and 0.322 GiB for
-    1,656 and 8,800 patches."""
+    the measured growth of the peak and at most 0.02 GiB above it: 0.3273, 0.1558, 0.0954 and 0.0701 GiB on 1 to 4
+    GPUs, and on one GPU 0.2004 and 0.3147 GiB for 1,656 and 8,800 patches (2026-12-23: the tower code on random
+    weights of the real shapes on the engine's allocator, measured as Engine._vision_peak measures it; with this
+    method the code that kept the last q, k, v chunk gave the growth of engine starts, 0.372, 0.18, 0.12 and 0.08 GiB,
+    and 0.219 and 0.322 GiB)."""
     cfg = load_config(skeleton(NANO, cache))
     count = families.of(cfg).vision_fp32_activation
-    for pixels, tp, measured in ((1540**2, 1, 0.372), (1540**2, 2, 0.18), (1540**2, 3, 0.12), (1540**2, 4, 0.08),
-                                 (1656 * 196, 1, 0.218), (8800 * 196, 1, 0.322)):
+    for pixels, tp, measured in ((1540**2, 1, 0.3273), (1540**2, 2, 0.1558), (1540**2, 3, 0.0954),
+                                 (1540**2, 4, 0.0701), (1656 * 196, 1, 0.2004), (8800 * 196, 1, 0.3147)):
         assert measured <= count(cfg, pixels, tp) / GIB <= measured + 0.02, (pixels, tp)
 
 
