@@ -711,6 +711,8 @@ class PrefillStage:
         self.slots: dict[int, np.ndarray] = {}
         """The valid slot of each expert (-1: none) of the pool layers at the start of the forward pass (_held)."""
         self.raw: np.ndarray | None = None
+        self.marks: tuple = ()
+        """The fill requests published (pub) of each fill ring at the last snapshot."""
         """The slot_of and valid arrays of every pool layer at the last snapshot, one after the other."""
         self.passes = 0
         """The snapshots so far (_snapshot)."""
@@ -737,12 +739,18 @@ class PrefillStage:
         """The valid slot of each expert of every pool layer (slots), read once per forward pass (a wait for the
         GPU, and for the fills that the decode steps before asked for: ExpertPool's filler; a slot that is filling
         holds neither expert, so both would need the bank): slots change only in decode steps, so the copies of the
-        pass can plan with it."""
+        pass can plan with it. No decode step asked for a fill since the last snapshot (pub of the fill rings as
+        then): the slots are the same, and the snapshot stays (the plans of the copies made with it too)."""
         dev = self.layers[0].device
         torch.cuda.synchronize(dev)
         shared = {id(pool.shared): pool.shared for pool, *_ in self.pooled.values()}
+        marks = tuple(int(s.pub[0]) for s in shared.values())
+        if self.raw is not None and marks == self.marks and all(int(s.tail[0]) >= m for s, m in
+                                                                zip(shared.values(), marks)):
+            return
         if [s for s in shared.values() if s.drain()]:
             torch.cuda.synchronize(dev)
+        self.marks = marks
         self.passes += 1
         pools = list(self.pooled.items())
         self.raw = torch.cat([torch.cat((pool.slot_of, pool.valid)) for _, (pool, *_) in pools]).cpu().numpy()

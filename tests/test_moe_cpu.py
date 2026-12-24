@@ -311,6 +311,14 @@ def test_cpu_decode_with_a_late_side_stream(nvfp4, monkeypatch):
         _close(cpu(x), want)
 
 
+def _published(pool) -> None:
+    """Count a change of the pool's slots by hand as a fill request that the filler has taken, as the decode step's
+    classify publishes one for each slot change (tail first: the filler never sees an entry to take), so that the
+    next prompt step reads the slots again (moe.PrefillStage._snapshot)."""
+    pool.shared.tail[0] += 1
+    pool.shared.pub[0] += 1
+
+
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, monkeypatch):
     """With a GPU expert pool (4 slots of the 8 experts of the GPU share), the prefill stage has banks for the 8
@@ -347,6 +355,7 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     pool.valid[s] = 0
     pool.up_bank[s].fill_(0x55)
     pool.down_bank[s].fill_(0x55)
+    _published(pool)
     assert torch.equal(cpu(x), want)
     staged = store.held[: cpu.gate_up.host[0].shape[0]]
     moved = staged[0]
@@ -354,6 +363,7 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
         rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
         rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
     pool.owner[s], pool.slot_of[moved], pool.slot_of[held[0]], pool.valid[s] = moved, s, -1, 1
+    _published(pool)
     stage.held = [None, None]
     assert torch.equal(cpu(x), want)
 
@@ -387,6 +397,7 @@ def test_the_next_prefill_plans_the_early_copy_again_with_the_new_slots(nvfp4, m
         rows = (pool.up_bank, pool.down_bank)[bank][s, offset : offset + size]
         rows.copy_(expert_pool._host_view(int(hosts[moved]), size))
     pool.owner[s], pool.slot_of[moved], pool.slot_of[out], pool.valid[s] = moved, s, -1, 1
+    _published(pool)
     assert torch.equal(first(x), wants[0])
     for a in range(4):
         table, bank = first.stage_ptrs[0][a // 2][a % 2], stage.banks[0][a]
