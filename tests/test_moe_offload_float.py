@@ -168,29 +168,48 @@ def test_bf16_moe_checkpoints_and_int8_gguf_products_take_expert_offload(moe_mod
     assert [e for e in plans[0.5]["errors"] if "does not fit on 1 GPU" in e and "larger share" in e]
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=[pytest.mark.gpu, gpu])])
-def test_a_profile_run_without_offload_counts_the_16_bit_experts_of_inkling(device, monkeypatch):
-    """--expert-profile without --expert-offload: an Inkling 2 layer with FP16 expert stacks (the MXFP8 experts of the
-    checkpoint, GGUF float experts) that stay whole on the GPU gets a cache without slots that counts its picks
-    (ExpertCache.counting), not a cache built from offload banks that such stacks do not have. The stacks stay as
-    they are. On the CPU the layer is taken as offloadable, as CUDA FP16 stacks are."""
+@pytest.mark.gpu
+@gpu
+def test_a_profile_run_without_offload_counts_the_16_bit_experts_of_inkling(monkeypatch):
+    """--expert-profile without --expert-offload: an Inkling 2 layer with FP16 expert stacks (here GGUF float
+    experts; also the MXFP8 experts of the checkpoint) that stay whole on the GPU gets a cache without slots that
+    counts its picks (ExpertCache.counting, made by Inkling2MoE.__init__ after _to_gemm), not a cache built from offload
+    banks that such stacks do not have. The stacks stay as they are, and a prompt step and a decode step count each
+    pick once. Layers on the CPU (the reference path) make no counting cache, so the check needs the GPU."""
+    import numpy as np
+
+    from seventy import gguf
     from seventy.ops import _lib
+    from test_gguf import random_blocks
+    from test_inkling2_gguf_experts import EXPERTS as INK_EXPERTS
+    from test_inkling2_gguf_experts import PREFIX as INK_PREFIX
+    from test_inkling2_gguf_experts import TOP_K as INK_TOP_K
+    from test_inkling2_gguf_experts import _Checkpoint as InkCheckpoint
 
     if not _lib.available():
         pytest.skip("needs the kernel library")
-    m = moe.Inkling2MoE.__new__(moe.Inkling2MoE)
-    weights = (torch.randn(8, 2 * WIDTH, HIDDEN).half().to(device), torch.randn(8, HIDDEN, WIDTH).half().to(device))
-    m.gate_up, m.down = moe.ExpertStack(weight=weights[0]), moe.ExpertStack(weight=weights[1])
-    m.gguf, m.cache, m.prefix, m.device, m.visits = {}, None, "layers.20.mlp", torch.device(device), 1
     monkeypatch.setattr(moe, "EXPERT_COUNT", True)
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
-    if device == "cpu":
-        monkeypatch.setattr(moe.Inkling2MoE, "offloadable", property(lambda self: True))
-    assert m.offloadable
-    m._to_gemm(8)
+    rng = np.random.default_rng(3)
+    cfg = SimpleNamespace(experts_per_token=INK_TOP_K, num_experts=INK_EXPERTS, route_scale=8.0, gate_softcap=4.0,
+                          up_softcap=25.0, moe_intermediate_size=WIDTH)
+    experts = {}
+    for i, (which, (k, n)) in enumerate((("gate_up", (HIDDEN, 2 * WIDTH)), ("down", (WIDTH, HIDDEN)))):
+        data = random_blocks("F16", INK_EXPERTS * n * k, 30 + i).reshape(INK_EXPERTS * n, 2 * k)
+        experts[which] = gguf.Tensor(name=which, dims=(k, n, INK_EXPERTS), type="F16", data=data)
+    router = torch.from_numpy(rng.standard_normal((INK_EXPERTS, HIDDEN)).astype(np.float32)) * 0.1
+    bias = torch.from_numpy(rng.standard_normal(INK_EXPERTS).astype(np.float32)) * 0.01
+    m = moe.Inkling2MoE(cfg, InkCheckpoint(experts, router, bias), INK_PREFIX, torch.float16, "cuda", False)
+    assert m.offloadable and not m.gguf
     assert m.cache is not None and m.cache.pool == 0
-    assert m.cache.uses.tolist() == [0] * 8 and m.cache.slot_of.tolist() == [-2] * 8
-    assert m.gate_up.weight is weights[0] and m.down.weight is weights[1]
+    assert m.cache.uses.tolist() == [0] * INK_EXPERTS and m.cache.slot_of.tolist() == [-2] * INK_EXPERTS
+    for stack in (m.gate_up, m.down):
+        assert stack.weight is not None and stack.weight.shape[0] == INK_EXPERTS
+        assert getattr(stack, "bank", None) is None
+    for t in (3, 150):
+        m((torch.randn(t, HIDDEN, generator=torch.Generator().manual_seed(t)) * 0.02).half().cuda())
+    torch.cuda.synchronize()
+    assert int(m.cache.uses.sum()) == 153 * INK_TOP_K
 
 
 def test_offloaded_block_experts_of_a_nano_float_layer_are_read_through_the_tables(monkeypatch):
