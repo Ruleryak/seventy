@@ -221,6 +221,9 @@ shape, and rows that other steps computed (the prefix cache).
   any step of 1 to 64 rows, as a graph or a host step:
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
     (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`).
+  - Heads of 128 run each new token of a verify step as a decode step of one token by default
+    (`attention_hd.decode_tokens`; `SEVENTY_HD_ROW_INVARIANT=ranges` selects the key ranges): MiniCPM5 with its
+    DSpark drafter on one V100 decodes 0 to 8 % faster at 1.5K to 24K tokens of context and 32 % faster at 100K.
   - GEMMs take launch shapes that do not depend on the rows; cuBLAS products get 64 rows (`kernels.pad_rows`),
     and Qwen4's hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`); on Q8_0
     weights, steps of up to 64 rows take the tensor-core kernels.
@@ -363,6 +366,9 @@ The planner and the engine use one memory model. Per GPU:
   passes gate the messages of the pass before.
 - Attention (`csrc/inkling.cu`): 20 local layers (window 1,024, FP16 rings) and 4 global layers (paged cache); a
   relative position bias, attention sinks, L2 clips and short convolutions. Partial sums add in a fixed order.
+  Decode and verify steps of up to 16 rows per KV head at 1 to 3 sequences run on `inkling_window_kernel` (the bits
+  of `inkling_mma_kernel`, 3 to 27 % less time per call on V100; `SEVENTY_INKLING_WINDOW=0` keeps the old kernel).
+  Windowed layers take one KV head per block from 12 rows per KV head or 7 sequences.
 - MoE (`Inkling2MoE`): sigmoid router, top 8 of 128, SiTU-GLU experts; the MXFP8 experts of layers 20 to 23 are FP16
   on the GPUs. With offload each core layer gets slots for each pass.
 - Tensor parallel: whole KV heads per GPU (on 3 GPUs 3, 3 and 2 of 8), experts balanced.
@@ -379,8 +385,11 @@ The planner and the engine use one memory model. Per GPU:
   (MiniCPM5), RoPE on the whole head. MiniCPM5's first layer is dense; the others are `SigmoidMoE` (top 16 of 160,
   an ungated shared expert).
 - Attention for heads of 128 (`csrc/attention_hd*.cu`): decode kernels by query rows per KV head (warp-split for up to
-  16 rows, a per-sequence choice for DSpark verify, an INT8 block kernel otherwise) and a prefill kernel
-  (`seventy_prefill_hd128`) with 64-key tiles and exact FP16 integers for INT8 keys and values.
+  16 rows, an INT8 block kernel otherwise) and a prefill kernel (`seventy_prefill_hd128`) with 64-key tiles and exact
+  FP16 integers for INT8 keys and values. DSpark verify steps (2 to 8 new tokens per sequence) on INT8 caches run
+  per-token decode blocks below a context threshold per token and sequence count (`attention_hd.VERIFY_TABLE`,
+  measured on V100), else `verify_i8_hd` up to 64 rows per KV head and the tile kernel
+  (`csrc/attention_hd_tile.cu`) above. Split counts round down to at most one block per SM.
 - DSpark drafters (`seventy/model/dspark.py`): an anchor token and 6 mask tokens read the target's tap layers from
   per-sequence rings and give 7 drafts with confidences (`csrc/dspark.cu`). Graphs exist for 2, 3, 4, 6 and 8 verify
   rows; `SpecGraphs.choose()` takes the count with the most expected tokens per second.

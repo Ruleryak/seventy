@@ -60,6 +60,16 @@ int verify_i8_hd_launch(float *partial_o, float *partial_ml, const half *q, cons
                         VerifyCanon canon, VerifyShortBelow short_below);
 
 /*
+ * verify_i8_hd_launch's work without its row-invariant mode on the tile structure of csrc/attention_hd_prefill.cu
+ * (csrc/attention_hd_tile.cu): the same inputs, workspace layout and short_below.
+ */
+int verify_tile_hd_launch(float *partial_o, float *partial_ml, const half *q, const int8_t *k_cache,
+                          const int8_t *v_cache, const float *k_scale, const float *v_scale, const int *block_tables,
+                          int table_width, const int *query_start, const int *context_lens, int num_seqs, int rows,
+                          int block_shift, int hq, int hkv, int splits, float scale, cudaStream_t stream,
+                          VerifyShortBelow short_below);
+
+/*
  * The row-invariant mode of verify_i8_hd_launch (canon > 0) for steps with at most kHdWarpMaxRows query rows per
  * (sequence, KV head): the same bits per row, with the work of a row group spread over the 8 warps of a block.
  */

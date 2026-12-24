@@ -1150,8 +1150,8 @@ in parts of at most that many (seventy.engine.engine.step_parts). dense_gemm and
 split for every batch (seventy_nvfp4_gemm_rows), the FP8 block GEMM the configuration of 8 rows
 (latent_moe.fp8_block_config), the GDP decode kernel a fixed split count (gdp.ROW_INVARIANT_SPLITS); the attention of
 Inkling 2 Mini (seventy.ops.inkling.CANON_RANGES), of the Qwen3.5 family (canon_attention) and of heads of 128
-(attention_hd.decode_canon) takes key ranges from each row's own position (heads of 128 with
-SEVENTY_HD_ROW_INVARIANT=tokens: each token as a plain step, attention_hd.decode_tokens); the Inkling 2 message gates
+(attention_hd.decode_canon) takes key ranges from each row's own position (heads of 128 by default: each token as a
+plain step, attention_hd.decode_tokens; SEVENTY_HD_ROW_INVARIANT=ranges: decode_canon); the Inkling 2 message gates
 take the fused kernels up to 64 tokens; a prefill step holds the prompt of one request (Scheduler single_prefill). The
 drafters run the default shapes (row_variant): their bits change only which drafts they propose. Off by default: it
 costs speed at some shapes."""
