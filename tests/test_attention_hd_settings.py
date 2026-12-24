@@ -96,3 +96,26 @@ def test_every_call_of_the_verify_launch_names_both_options():
                 assert last.startswith("VerifyShortBelow{") or last == "short_below", args
             found[name] += 1
     assert found["verify_i8_hd_launch"] >= 1 and found["verify_hd_launch"] >= 2 and found["verify_tile_hd_launch"] >= 1
+
+
+def test_split_counts_never_take_more_blocks_than_sms(monkeypatch):
+    """With one block per SM, a split count that needs more blocks than SMs runs a second wave of a few blocks: the
+    default split counts of head-128 decode and verify steps (decode_splits), of their per-token blocks and of the
+    Inkling 2 attention (attention_splits) take at most one block per SM whenever one split per unit fits."""
+    import torch
+
+    from seventy.ops import inkling, kernels
+
+    monkeypatch.setattr(kernels, "_sm_count", lambda device: 80)
+    monkeypatch.setattr(inkling, "_sm_count", lambda device: 80)
+    k_cache = torch.zeros(8, 16, 2, 128, dtype=torch.int8)
+    for seqs in range(1, 41):
+        for rows in (16, 48, 128, 256):
+            groups = 1 if rows <= 16 else -(-rows // 128)
+            units = seqs * 2 * groups
+            splits = attention_hd.decode_splits(seqs, 2, rows, k_cache)
+            assert splits >= 1 and (units > 80 or splits * units <= 80), (seqs, rows, splits)
+        for heads in (1, 2, 4, 8):
+            splits = inkling.attention_splits(seqs, 8, torch.device("cpu"), heads)
+            units = max(1, seqs * 8 // heads)
+            assert splits >= 1 and (units > 80 or splits * units <= 80), (seqs, heads, splits)

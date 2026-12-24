@@ -23,8 +23,10 @@ larger steps take the prefill kernel (64-token query tiles per head), which read
 
 def decode_splits(num_seqs: int, hkv: int, rows: int, k_cache: torch.Tensor) -> int:
     """Context splits per (sequence, KV head, row group) of decode. INT8 caches with blocks of a power of 2 tokens,
-    8 or more (decode_i8w_hd up to 16 rows, verify_i8_hd above 32 rows in groups of 128; one block of 8 warps per SM)
-    take one block per SM over all sequences, KV heads and row groups. The other INT8 steps (decode_i8_hd_kernel): one
+    8 or more (decode_i8w_hd up to 16 rows, the verify kernel above 32 rows in groups of 128; one block of 8 warps per
+    SM) take at most one block per SM over all sequences, KV heads and row groups (rounded down: a second wave of a
+    few blocks takes as long as the first; MiniCPM5 plain steps at 6, 7 and 11 sequences 22-28 % faster than rounded
+    to the nearest, verify steps never slower). The other INT8 steps (decode_i8_hd_kernel): one
     sequence takes about one block per SM in total (its row groups of 64 query rows included), more sequences about
     two blocks per SM over the sequences and KV heads (kernels.decode_attention_splits). Other caches take
     kernels.decode_attention_splits."""
@@ -33,7 +35,7 @@ def decode_splits(num_seqs: int, hkv: int, rows: int, k_cache: torch.Tensor) -> 
     if (new_kernels and k_cache.dtype == torch.int8 and block_size & (block_size - 1) == 0 and block_size >= 8
             and (rows <= 16 or rows > 32)):
         groups = 1 if rows <= 16 else -(-rows // 128)
-        return max(1, min(256, round(kernels._sm_count(k_cache.device) / (num_seqs * hkv * groups))))
+        return max(1, min(256, kernels._sm_count(k_cache.device) // (num_seqs * hkv * groups)))
     if k_cache.dtype == torch.int8 and block_size & (block_size - 1) == 0 and num_seqs == 1:
         groups = 1 if rows <= 32 else -(-rows // 64)
         return max(1, min(256, round(kernels._sm_count(k_cache.device) / (hkv * groups))))
@@ -76,9 +78,10 @@ def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     on INT8 caches with blocks of a power of 2 tokens, else one split per 64 keys). splits: this split count
     instead (max_blocks then does not change it). On INT8 caches with blocks of a power of 2 tokens (8 or more), in
     steps of more than 16 rows per KV head the sequences with fewer context keys than verify_from (default:
-    VERIFY_FROM for max_query_len tokens) run on per-token decode blocks with token_splits splits each (default: about
-    one block per SM over the step). workspace: an FP32 tensor for the split partials (default: a new one of the
-    caching allocator). splits, verify_from, token_splits and workspace are keyword-only: each caller names them."""
+    VERIFY_FROM for max_query_len tokens) run on per-token decode blocks with token_splits splits each (default: at
+    most one block per SM over the step, at least one split). workspace: an FP32 tensor for the split partials
+    (default: a new one of the caching allocator). splits, verify_from, token_splits and workspace are keyword-only:
+    each caller names them."""
     t, hq, d = q.shape
     hkv, block_size = k_cache.shape[2], k_cache.shape[1]
     num_seqs = context_lens.numel()
@@ -97,7 +100,7 @@ def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     if rows > 16 and _warp_cache(k_cache):
         vfrom = verify_tokens_from(max_query_len) if verify_from is None else verify_from
         if token_splits is None:
-            token_splits = round(kernels._sm_count(q.device) / (num_seqs * hkv * -(-rows // 16)))
+            token_splits = max(1, kernels._sm_count(q.device) // (num_seqs * hkv * -(-rows // 16)))
         split_cap = max(1, min(splits, token_splits))
     check("decode_attention_hd", lib().seventy_decode_attention_hd(
         out.data_ptr(), q.data_ptr(), k_cache.data_ptr(), v_cache.data_ptr(), ks, vs, kind, qkv.data_ptr(),
@@ -133,14 +136,15 @@ def decode_tokens(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_c
     """decode in the row-invariant mode with ROW_INVARIANT_ATTENTION "tokens": each token of a step of
     max_query_len new tokens per sequence (the same number for each sequence) runs as a plain step of one token with
     the split count of one sequence (decode_splits of 1 sequence and 1 token), so a row gets the bits of a plain step
-    at its position in a step of any number of rows and sequences. With 16 query heads per KV head on the warp
-    decode kernel (_warp_cache), the tokens of a step run on decode's per-token blocks (verify_from INT_MAX,
+    at its position in a step of any number of rows and sequences. Steps of 3 or more tokens with 16 query heads per
+    KV head on the warp decode kernel (_warp_cache) run on decode's per-token blocks (verify_from INT_MAX,
     token_splits = that split count): the blocks of one split of a sequence's tokens run side by side and read the
-    split's keys from the L2 cache after the first token. Else each token runs as a sequence of its own
-    (token_layout; layout: token_layout of these arguments, computed when None)."""
+    split's keys from the L2 cache after the first token (MiniCPM5 shapes, 1 and 4 sequences, 2K to 128K keys: the
+    same bits, 0 to 30 % faster at 3 to 8 tokens; at 2 tokens -11 to +3 %). Else each token runs as a sequence of
+    its own (token_layout; layout: token_layout of these arguments, computed when None)."""
     hq, hkv = q.shape[1], k_cache.shape[2]
     splits = decode_splits(1, hkv, hq // hkv, k_cache)
-    if max_query_len > 1 and hq // hkv == 16 and _warp_cache(k_cache):
+    if max_query_len >= 3 and hq // hkv == 16 and _warp_cache(k_cache):
         return decode(q, qkv, k_cache, v_cache, block_tables, query_start, context_lens, max_query_len, 0, scale,
                       k_scale, v_scale, gated, splits=splits, verify_from=INT_MAX, token_splits=splits)
     tables, starts, lens = layout or token_layout(block_tables, query_start, context_lens, max_query_len)
