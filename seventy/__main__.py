@@ -199,6 +199,9 @@ def cmd_engine(args: argparse.Namespace) -> int:
         os.environ["SEVENTY_MXFP8_ROWS"] = "1"
     if args.repeatable:
         os.environ["SEVENTY_ROW_INVARIANT"] = "1"
+        if args.gguf_int8:
+            print("seventy: --repeatable keeps the GGUF products exact: --gguf-int8 picks its int8 products by the "
+                  "step size", file=sys.stderr)
     os.environ["SEVENTY_NGRAM_TABLE"] = args.ngram_table
     if args.mtp_experts != "model":
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
@@ -516,8 +519,9 @@ def main(argv: list[str] | None = None) -> int:
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "
                           "this run to FILE when it stops")
     eng.add_argument("--gguf-int8", action="store_true",
-                     help="GGUF models: multiply the weights with activations rounded to 8 bits, as llama.cpp does "
-                          "(faster on some shapes, slightly less exact); by default the products are exact")
+                     help="GGUF models: decode steps multiply the routed experts with activations rounded to 8 "
+                          "bits, as llama.cpp does, where that measured faster (slightly less exact; exact with "
+                          "--repeatable); the other products and the default stay exact")
     eng.add_argument("--dense-q8", action="store_true",
                      help="keep the dense BF16 and FP16 weights in 8-bit blocks (Q8_0, as GGUF Q8_0 files): half "
                           "their memory and faster decoding, slightly less exact")

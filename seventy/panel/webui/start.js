@@ -64,7 +64,7 @@ Object.assign(TIPS, {
     "The projections that a checkpoint keeps in BF16 or FP16 (attention, Gated DeltaNet, shared experts) become Q8_0 blocks when the model loads: one 16-bit scale per 32 values, as in a GGUF Q8_0 file. They take half the GPU memory, which goes to the KV cache, and decoding reads half the bytes.",
     "Turn it on when the model barely fits, or for faster decoding of one or a few streams. The answers are slightly different (as with a GGUF Q8_0 file). It does nothing for GGUF models and for weights that are already 4-bit."],
   int8: ["GGUF products with 8-bit activations",
-    "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, the activations are rounded to 8 bits first, as llama.cpp does: faster on some shapes, with slightly different answers.",
+    "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, decode steps round the activations of the routed experts to 8 bits first, as llama.cpp does, for the quant types, expert shapes and token counts where that measured faster; the other products stay exact. The answers change slightly.",
     "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
   yarn: ["Longer context with YaRN",
     "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens); for a configuration that has YaRN, it replaces the configuration's factor over its original length. At the left end of the slider it is off.",

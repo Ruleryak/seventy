@@ -2932,6 +2932,19 @@ int kt_splits(int k, bool dual) {
   return s;
 }
 
+/* The splits of a dense product (gguf_kt_kernel without a plan) of n rows of k values of K: kKtWarps (one tile per
+   block, one warp per split) for at most 16 tiles, and for at most 32 tiles of Q6_K, when the steps are at least
+   kKtWarps; else kt_splits. They follow K, n and k only (the weight of one layer), so each row of x gets the same sums
+   in any number of rows. Measured on one V100 against kt_splits, 1 to 32 rows of x: 512 x 2048 Q4_K -26 to -32 %,
+   Q6_K -38 to -41 %; 1024 x 3072 Q6_K -19 to -33 %; larger Q4_K and Q5_K matrices were faster at 1 to 8 rows but
+   up to 14 % slower at 16 to 32 rows, so they keep kt_splits. */
+template <class K>
+int kt_dense_splits(int n, int k) {
+  const int tiles = n / 32;
+  if (k / 256 >= kKtWarps && (tiles <= 16 || (K::kSix && tiles <= 32))) return kKtWarps;
+  return kt_splits(k, false);
+}
+
 /*
  * gguf_kt_kernel: the routed experts of a decode step (a plan of slots of up to 8 pairs) on tiled K-quants (Q4_KT,
  * Q5_KT, Q6_KT: three chunks per unit, two scales per run and no mins, so no sums of x). A warp takes the 32 rows of a
@@ -2941,7 +2954,8 @@ int kt_splits(int k, bool dual) {
  * sub-blocks) at a time while the next two load. A block of kKtWarps warps takes kKtWarps / splits tiles, or with kDual
  * tile t of gate and of up (out = silu(gate) up as seventy_gguf_gemv_swiglu), and adds the sums of the splits in shared
  * memory, split 0 first. sum_run x of each activation row comes from FP32 sums in the block (as in
- * gguf_moe_gemm_kernel). splits follows k only, so each pair's sums come out the same in any step.
+ * gguf_moe_gemm_kernel). splits follows k only (dense products: kt_dense_splits), so each pair's sums come out the
+ * same in any step.
  */
 template <class K, bool kDual>
 __global__ void __launch_bounds__(32 * kKtWarps) gguf_kt_kernel(
@@ -3085,7 +3099,8 @@ void kt_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, 
                const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
                const int32_t *num_slots, int max_slots, const float *pair_weight, int compact, cudaStream_t stream,
                int cols = 0) {
-  const int splits = kt_splits(k, kDual), per = (kDual ? kKtWarps / 2 : kKtWarps) / splits;
+  const int splits = order == nullptr && !kDual ? kt_dense_splits<K>(n, k) : kt_splits(k, kDual);
+  const int per = (kDual ? kKtWarps / 2 : kKtWarps) / splits;
   const size_t smem = (static_cast<size_t>(k / 32) * 8 + kKtWarps * 256) * 4;
   const int groups = (n / 32 + per - 1) / per;
   const dim3 grid = order != nullptr ? dim3(groups, max_slots) : dim3(groups * ((cols + 7) / 8));
@@ -3237,8 +3252,11 @@ void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, 
  * general kernels so that the sums are the same, in the layout measured fastest for each case: 1 to 4 steps on one
  * warp per row group, 8 row groups per block, all steps staged (IQ4_XS: 4 row groups, x read directly); more steps
  * on 2 warps in chunks (the kMid types) or on 4 warps with x read directly (IQ4_XS), when W divides the steps. dual:
- * the fused gate, up and SwiGLU (wptrs2 / wbase2: up) of the types of iq_dual_type, more than 4 steps on 2 warps, all
- * steps staged (when the block fits kIqWholeBytes). Returns false when the general kernel takes the products.
+ * the fused gate, up and SwiGLU (wptrs2 / wbase2: up) of the grid types, more than 4 steps (an even count) on 2 warps,
+ * by the variant in compact >> 16 (seventy_gguf_gemv_swiglu): 0 all steps staged for the types of iq_dual_type when
+ * the block fits kIqWholeBytes, else the general kernel; 1 the general kernel; 2 all steps staged when the block
+ * fits; 3 staged in chunks of 2 steps, the first weight step of a slot loading early. All of them add the same sums.
+ * Returns false when the general kernel takes the products.
  */
 template <class F>
 bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int k, int n,
@@ -3254,10 +3272,16 @@ bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int
                                        compact, stream)
   constexpr bool kTable = F::kGrid == 0;
   if (dual) {
-    if constexpr (iq_dual_type<F>()) {
-      if (steps <= 4 || steps % 2 || 8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 8 * 16 * 4 > kIqWholeBytes)
+    if constexpr (!kTable) {
+      const int variant = (compact >> 16) & 3;
+      const bool even = steps > 4 && steps % 2 == 0;
+      const bool whole = even && 8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 8 * 16 * 4 <= kIqWholeBytes;
+      if (variant == 3 && even)
+        SEVENTY_IQ(2, 4, 2, kXChunks, true, true);
+      else if (whole && (variant == 2 || (variant == 0 && iq_dual_type<F>())))
+        SEVENTY_IQ(2, 4, 2, kXWhole, true, true);
+      else
         return false;
-      SEVENTY_IQ(2, 4, 2, kXWhole, true, true);
     } else {
       return false;
     }
@@ -3275,6 +3299,839 @@ bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int
   }
 #undef SEVENTY_IQ
   return true;
+}
+
+/*
+ * Int8 products of the decode steps (seventy_gguf_gemv with an int8 config in compact >> 16): the planned products
+ * (slots of up to 8 pairs) on the exact kernels' layouts (the same weight bytes and loads), each run of 32 activations
+ * rounded to Q8_1 as llama.cpp's quantize_q8_1 (d = max |x| / 127, q = round(x / d), d as FP16), each weight value
+ * decoded once to int8 and multiplied with all pairs of its slot on the 4-way int8 dot product (dp4a). The I8 traits
+ * hold the int8 decode of each layout (the bytes as the traits of the exact kernels read them); i-quant signs become
+ * byte masks (no table), the grids stay in shared memory as for gguf_iq_kernel.
+ */
+
+__device__ __forceinline__ int dp4a_ss(uint32_t a, uint32_t b, int c) {
+  return __dp4a(static_cast<int>(a), static_cast<int>(b), c);
+}
+__device__ __forceinline__ int dp4a_us(uint32_t a, uint32_t b, int c) {
+  int d;
+  asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+  return d;
+}
+
+/* Byte j of g negated where byte j of m is 0xff (g bytes 1 .. 127): ~(g - 1) = -g, one LOP3 after the IADD. */
+__device__ __forceinline__ uint32_t sign_bytes(uint32_t g, uint32_t m) {
+  const uint32_t gm1 = g - 0x01010101u;
+  return (m & ~gm1) | (~m & g);
+}
+
+/* Byte masks of 8 sign bits s: word 0 byte j = 0xff where bit j is set, word 1 for bits 4 + j. */
+__device__ __forceinline__ uint2 sign_mask8(uint32_t s) {
+  return make_uint2(prmt((s & 15u) * 0x10204080u, 0u, 0xBA98u), prmt((s & 0xF0u) * 0x01020408u, 0u, 0xBA98u));
+}
+
+/* Four IQ1 grid nibbles n (0 .. 2, at bits 3 .. 6 of each byte after the shift) as signed bytes 8 (n - 1) + delta:
+   (128 + 8 n - c) ^ 128 with c = 8 - delta (7 or 9): no borrow between bytes. */
+__device__ __forceinline__ uint32_t iq1_bytes(uint32_t n8, uint32_t c) {
+  return (((n8 & 0x78787878u) | 0x80808080u) - c) ^ 0x80808080u;
+}
+
+struct NoAux {};
+
+/* Defaults of the int8 traits: one scale per run of 32, natural value order, no tables. */
+struct I8Base {
+  static constexpr int kS = 1;
+  static constexpr bool kQ6 = false, kUnsigned = false, kMin = false;
+  static constexpr uint32_t kXPerm = 0x3210;
+  static constexpr int kTab = 0;
+  using Aux = NoAux;
+  static __device__ __forceinline__ Aux aux(int) { return {}; }
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *, int) {}
+};
+
+template <class F, class = void>
+struct I8;
+
+/* IQ2_XXS: grid (shared memory, 512 words), then the byte masks of the 128 sign indices (ksigns). */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GIQ2_XXS, F>::value>> : I8Base {
+  static constexpr int kTab = 512;
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *t, int tid) {
+    stage_grid<THREADS, 512>(t, F::grid_src(), tid);
+  }
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int, float (&s)[2][1], float (&mn)[2][1]) {
+    const float d = h2f(raw.d) * 0.125f;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = d * static_cast<float>(2 * (raw.q[2 * r + 1] >> 28) + 1);
+      mn[r][0] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *t,
+                                                const Aux &, int) {
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t idx = (raw.q[2 * r] >> (8 * g)) & 0xff;
+      const uint2 gv = reinterpret_cast<const uint2 *>(t)[idx];
+      const uint2 m = sign_mask8(ksigns((raw.q[2 * r + 1] >> (7 * g)) & 127));
+      q[2 * g] = sign_bytes(gv.x, m.x);
+      q[2 * g + 1] = sign_bytes(gv.y, m.y);
+    }
+  }
+};
+
+/* IQ3_S: grid (512 words, 4 values each), then the byte masks of the 256 sign bytes. */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GIQ3_S, F>::value>> : I8Base {
+  static constexpr int kTab = 512;
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *t, int tid) {
+    stage_grid<THREADS, 512>(t, F::grid_src(), tid);
+  }
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int, float (&s)[2][1], float (&mn)[2][1]) {
+    const float d = h2f(raw.d);
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = d * static_cast<float>(2 * ((raw.sc >> (4 * r)) & 15) + 1);
+      mn[r][0] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *t,
+                                                const Aux &, int) {
+    const uint32_t qh = raw.qh >> (8 * r);
+    const uint32_t h[2] = {((qh & 15u) * 0x00204081u) & 0x01010101u, (((qh >> 4) & 15u) * 0x00204081u) & 0x01010101u};
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t off = __byte_perm(raw.q[2 * r + (g >> 1)], h[g >> 1], (g & 1) ? 0x7362 : 0x5140) << 2;
+      const uint2 m = sign_mask8((raw.sg[r] >> (8 * g)) & 0xff);
+      q[2 * g] = sign_bytes(grid_at<uint32_t>(t, off & 0xffff), m.x);
+      q[2 * g + 1] = sign_bytes(grid_at<uint32_t>(t, off >> 16), m.y);
+    }
+  }
+};
+
+/* IQ4_XS: the 16 int8 values of IQ4_NL in registers (llama.cpp's get_int_from_table_16). */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GIQ4_XS, F>::value>> : I8Base {
+  struct Aux {
+    uint32_t t[4];
+  };
+  static __device__ __forceinline__ Aux aux(int) {
+    Aux a;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) a.t[i] = __ldg(reinterpret_cast<const uint32_t *>(gguf::kValuesIq4nl) + i);
+    return a;
+  }
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *, int) {}
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int p, float (&s)[2][1],
+                                                float (&mn)[2][1]) {
+    const float d = h2f(raw.hdr.x);
+    const uint32_t sh = raw.hdr.x >> 16, sl = (raw.hdr.y >> (8 * p)) & 0xff;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int ib = 2 * p + r;
+      const int ls = static_cast<int>(((sl >> (4 * r)) & 15) | (((sh >> (2 * ib)) & 3) << 4));
+      s[r][0] = d * static_cast<float>(ls - 32);
+      mn[r][0] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *,
+                                                const Aux &a, int p) {
+    const uint32_t w[4] = {raw.q[2 * r].x, raw.q[2 * r].y, raw.q[2 * r + 1].x, raw.q[2 * r + 1].y};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t qm = w[j] & 0x77777777u;
+      const uint32_t sel = 0x32103210u | ((w[j] & 0x88888888u) >> 1);
+      const uint32_t t0 = prmt(prmt(a.t[0], a.t[1], qm), prmt(a.t[2], a.t[3], qm), sel);
+      const uint32_t t1 = prmt(prmt(a.t[0], a.t[1], qm >> 16), prmt(a.t[2], a.t[3], qm >> 16), sel >> 16);
+      q[j] = prmt(t0, t1, 0x6420u);
+      q[4 + j] = prmt(t0, t1, 0x7531u);
+    }
+  }
+};
+
+/* Q4_K tiles (Q4_KT): the bytes of each word in the order 0, 2, 1, 3 (the activations are staged in that order). */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GQ4_K, F>::value>> : I8Base {
+  static constexpr bool kUnsigned = true, kMin = true;
+  static constexpr uint32_t kXPerm = is_tiled<F>::value ? 0x3120 : 0x3210;
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int p, float (&s)[2][1],
+                                                float (&mn)[2][1]) {
+    const uint32_t y = raw.hdr.y, z = raw.hdr.z, w = raw.hdr.w;
+    const int sh = 16 * (p & 1);
+    const uint32_t lo_s = (y >> sh) & 0x3f3fu, lo_m = (z >> sh) & 0x3f3fu;
+    const uint32_t hi_s = ((w >> sh) & 0x0f0fu) | (((y >> sh) & 0xc0c0u) >> 2);
+    const uint32_t hi_m = (((w >> sh) >> 4) & 0x0f0fu) | (((z >> sh) & 0xc0c0u) >> 2);
+    const uint32_t sc = p < 2 ? lo_s : hi_s, m = p < 2 ? lo_m : hi_m;
+    const float d = h2f(raw.hdr.x), dm = h2f(raw.hdr.x >> 16);
+    s[0][0] = d * ubyte_f(sc & 0xff);
+    s[1][0] = d * ubyte_f(sc >> 8);
+    mn[0][0] = dm * ubyte_f(m & 0xff);
+    mn[1][0] = dm * ubyte_f(m >> 8);
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *,
+                                                const Aux &, int) {
+    const uint32_t w[8] = {raw.q0.x, raw.q0.y, raw.q0.z, raw.q0.w, raw.q1.x, raw.q1.y, raw.q1.z, raw.q1.w};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) q[j] = (w[j] >> (4 * r)) & 0x0F0F0F0Fu;
+  }
+};
+
+/* Q8_0 (rows or planes). */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_same<GQ8_0P, F>::value>> : I8Base {
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int, float (&s)[2][1], float (&mn)[2][1]) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = h2f(raw.d[r]);
+      mn[r][0] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *,
+                                                const Aux &, int) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) q[j] = raw.q[r][j];
+  }
+};
+
+/* Q6_K tiles (Q6_KT): unit p = 2 n + j holds the values 128 n + 64 h + 32 j + l of run h (the activations are staged
+   in that order); ql words in the byte order 0, 2, 1, 3; the 2 high bits of value l = 8 w + 2 g + o of run h at bit
+   16 o + 2 (2 g + h) of word w of the high chunk; q - 32 as a signed byte. Scales per 16 values. */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_same<GQ6_KT, F>::value>> : I8Base {
+  static constexpr int kS = 2;
+  static constexpr bool kQ6 = true;
+  static constexpr uint32_t kXPerm = 0x3120;
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int p, float (&s)[2][2],
+                                                float (&mn)[2][2]) {
+    const float d = h2f(raw.d);
+    const int sh = 16 * (p & 1);
+    s[0][0] = d * sbyte_f(raw.sc.x >> sh);
+    s[0][1] = d * sbyte_f(raw.sc.x >> (sh + 8));
+    s[1][0] = d * sbyte_f(raw.sc.y >> sh);
+    s[1][1] = d * sbyte_f(raw.sc.y >> (sh + 8));
+    mn[0][0] = mn[0][1] = mn[1][0] = mn[1][1] = 0.0f;
+  }
+  template <int H>
+  static __device__ __forceinline__ void decode_run(const typename F::Raw &raw, uint32_t (&q)[8]) {
+    const uint32_t w[8] = {raw.q0.x, raw.q0.y, raw.q0.z, raw.q0.w, raw.q1.x, raw.q1.y, raw.q1.z, raw.q1.w};
+    const uint32_t hw[4] = {raw.h.x, raw.h.y, raw.h.z, raw.h.w};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int base = 8 * (j & 1) + 2 * H;
+      const uint32_t hv = hw[j >> 1];
+      const uint32_t a = 4 - base >= 0 ? hv << (4 - base) : hv >> (base - 4);
+      const uint32_t b = 8 - base >= 0 ? hv << (8 - base) : hv >> (base - 8);
+      const uint32_t v = ((w[j] >> (4 * H)) & 0x0F0F0F0Fu) | (a & 0x00300030u) | (b & 0x30003000u);
+      q[j] = (v ^ 0x20202020u) | ((~v & 0x20202020u) * 6u);
+    }
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *,
+                                                const Aux &, int) {
+    if (r == 0)
+      decode_run<0>(raw, q);
+    else
+      decode_run<1>(raw, q);
+  }
+};
+
+/* Q5_0 rows: 32-value blocks; byte j of a word = value j, low 4 bits from qs (values 16 .. 31: the high halves),
+   the fifth from qh; q - 16 as a signed byte. */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_same<GQ5_0, F>::value>> : I8Base {
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int, float (&s)[2][1], float (&mn)[2][1]) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      s[r][0] = h2f(raw.d[r]);
+      mn[r][0] = 0.0f;
+    }
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *,
+                                                const Aux &, int) {
+    const uint32_t qh = raw.qh[r];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t lo = (raw.q[r][w] & 0x0F0F0F0Fu) | ((((qh >> (4 * w)) & 15u) * 0x00204081u & 0x01010101u) << 4);
+      const uint32_t hi =
+          ((raw.q[r][w] >> 4) & 0x0F0F0F0Fu) | ((((qh >> (16 + 4 * w)) & 15u) * 0x00204081u & 0x01010101u) << 4);
+      q[w] = (lo ^ 0x10101010u) | ((~lo & 0x10101010u) * 14u);
+      q[4 + w] = (hi ^ 0x10101010u) | ((~hi & 0x10101010u) * 14u);
+    }
+  }
+};
+
+/* IQ2_XS: grid (1024 words), then the ksigns masks; 9-bit index and 7-bit sign index per 8 values; 16-value
+   scales. */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GIQ2_XS, F>::value>> : I8Base {
+  static constexpr int kS = 2, kTab = 1024;
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *t, int tid) {
+    stage_grid<THREADS, 1024>(t, F::grid_src(), tid);
+  }
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int, float (&s)[2][2], float (&mn)[2][2]) {
+    F::scales(raw, typename F::Lane{0}, s, mn);
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *t,
+                                                const Aux &, int) {
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t v = (raw.q[2 * r + (g >> 1)] >> (16 * (g & 1))) & 0xffff;
+      const uint2 gv = reinterpret_cast<const uint2 *>(t)[v & 511];
+      const uint2 m = sign_mask8(ksigns(v >> 9));
+      q[2 * g] = sign_bytes(gv.x, m.x);
+      q[2 * g + 1] = sign_bytes(gv.y, m.y);
+    }
+  }
+};
+
+/* IQ2_S: grid (2048 words), then the masks of the 256 sign bytes; 16-value scales. */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GIQ2_S, F>::value>> : I8Base {
+  static constexpr int kS = 2, kTab = 2048;
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *t, int tid) {
+    stage_grid<THREADS, 2048>(t, F::grid_src(), tid);
+  }
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int, float (&s)[2][2], float (&mn)[2][2]) {
+    F::scales(raw, typename F::Lane{0}, s, mn);
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *t,
+                                                const Aux &, int) {
+    const uint32_t qh = raw.qh >> (8 * r);
+    const uint32_t h = (((qh & 0x33u) * 0x00001001u) & 0x00030003u) | (((qh & 0xccu) * 0x00040040u) & 0x03000300u);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t off = __byte_perm(raw.idx[r], h, (g & 2) ? 0x7362 : 0x5140) << 3;
+      const uint2 gv = grid_at<uint2>(t, (g & 1) ? off >> 16 : off & 0xffff);
+      const uint2 m = sign_mask8((raw.sg[r] >> (8 * g)) & 0xff);
+      q[2 * g] = sign_bytes(gv.x, m.x);
+      q[2 * g + 1] = sign_bytes(gv.y, m.y);
+    }
+  }
+};
+
+/* IQ3_XXS: grid (256 words, 4 values each), then the ksigns masks. */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GIQ3_XXS, F>::value>> : I8Base {
+  static constexpr int kTab = 256;
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *t, int tid) {
+    stage_grid<THREADS, 256>(t, F::grid_src(), tid);
+  }
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int, float (&s)[2][1], float (&mn)[2][1]) {
+    F::scales(raw, typename F::Lane{0}, s, mn);
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *t,
+                                                const Aux &, int) {
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint2 m = sign_mask8(ksigns((raw.aux[r] >> (7 * g)) & 127));
+      const uint32_t word = raw.q[2 * r + (g >> 1)] >> (16 * (g & 1));
+      q[2 * g] = sign_bytes(t[word & 0xff], m.x);
+      q[2 * g + 1] = sign_bytes(t[(word >> 8) & 0xff], m.y);
+    }
+  }
+};
+
+/* IQ1_S: grid (2048 words of 8 nibbles); the delta per run. */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GIQ1_S, F>::value>> : I8Base {
+  static constexpr int kTab = 2048;
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *t, int tid) {
+    stage_grid<THREADS, 2048>(t, F::grid_src(), tid);
+  }
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int, float (&s)[2][1], float (&mn)[2][1]) {
+    F::scales(raw, typename F::Lane{0}, s, mn);
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *t,
+                                                const Aux &, int) {
+    const uint32_t qh = raw.h[0] >> (16 * r);
+    const uint32_t c = (qh & 0x8000) ? 0x09090909u : 0x07070707u;
+    const uint32_t h = (((qh & 0x1c7u) * 0x00000401u) & 0x00070007u) | (((qh & 0xe38u) * 0x00008020u) & 0x07000700u);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t at = __byte_perm(raw.q[r], h, (g & 2) ? 0x7362 : 0x5140) << 2;
+      const uint32_t gw = grid_at<uint32_t>(t, (g & 1) ? at >> 16 : at & 0xffff);
+      q[2 * g] = iq1_bytes(gw << 3, c);
+      q[2 * g + 1] = iq1_bytes(gw >> 1, c);
+    }
+  }
+};
+
+/* IQ1_M: as IQ1_S with the delta per 8 values and 16-value scales. */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GIQ1_M, F>::value>> : I8Base {
+  static constexpr int kS = 2, kTab = 2048;
+  template <int THREADS>
+  static __device__ __forceinline__ void tables(uint32_t *t, int tid) {
+    stage_grid<THREADS, 2048>(t, F::grid_src(), tid);
+  }
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int p, float (&s)[2][2],
+                                                float (&mn)[2][2]) {
+    F::scales(raw, typename F::Lane{p}, s, mn);
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *t,
+                                                const Aux &, int) {
+    const uint32_t qs = r ? raw.q.y : raw.q.x, qh2 = raw.qh >> (16 * r);
+    const uint32_t hp = __byte_perm(qh2, 0, 0x4140);
+    const uint32_t h = (hp & 0x00070007u) | ((hp << 4) & 0x07000700u);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t at = __byte_perm(qs, h, (g & 2) ? 0x7362 : 0x5140) << 2;
+      const uint32_t c = (qh2 & (0x8u << (4 * g))) ? 0x09090909u : 0x07070707u;
+      const uint32_t gw = grid_at<uint32_t>(t, (g & 1) ? at >> 16 : at & 0xffff);
+      q[2 * g] = iq1_bytes(gw << 3, c);
+      q[2 * g + 1] = iq1_bytes(gw >> 1, c);
+    }
+  }
+};
+
+/* Q5_K tiles (Q5_KT): as Q4_KT with the fifth bit of each value from qh (bit 2 p + r of each byte). */
+template <class F>
+struct I8<F, std::enable_if_t<std::is_base_of<GQ5_K, F>::value>> : I8Base {
+  static constexpr bool kUnsigned = true, kMin = true;
+  static constexpr uint32_t kXPerm = is_tiled<F>::value ? 0x3120 : 0x3210;
+
+  static __device__ __forceinline__ void scales(const typename F::Raw &raw, int p, float (&s)[2][1],
+                                                float (&mn)[2][1]) {
+    I8<GQ4_KT>::scales(GQ4_K::Raw{raw.hdr, raw.q0, raw.q1}, p, s, mn);
+  }
+  static __device__ __forceinline__ void decode(const typename F::Raw &raw, int r, uint32_t (&q)[8], const uint32_t *,
+                                                const Aux &a, int p) {
+    const uint32_t w[8] = {raw.q0.x, raw.q0.y, raw.q0.z, raw.q0.w, raw.q1.x, raw.q1.y, raw.q1.z, raw.q1.w};
+    const uint32_t hb[8] = {raw.h0.x, raw.h0.y, raw.h0.z, raw.h0.w, raw.h1.x, raw.h1.y, raw.h1.z, raw.h1.w};
+    const int sh = 2 * p + r;
+    (void)a;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) q[j] = ((w[j] >> (4 * r)) & 0x0F0F0F0Fu) | (((hb[j] >> sh) & 0x01010101u) << 4);
+  }
+};
+
+/* Bytes per staged step of an activation row: 4 units of 80 bytes (unit p: its 64 int8 values, then d of runs 0
+   and 1, with a min d * sum after each d). 80-byte units: the 4 quad pairs read 4 different bank groups. */
+constexpr int kI8Step = 320;
+
+/* Rounds the 8 FP16 values v of a uint4 to Q8_1 (the 4 lanes xor 1, 2 hold the run of 32): d = amax / 127,
+   q = round(v * (1 / d)) (as seventy_gguf_q8_1); returns the two words of int8 (bytes in the order kXPerm), d and the
+   run's sum. */
+template <uint32_t kXPerm>
+__device__ __forceinline__ uint2 q8_words(const uint4 v, float &d, int &sum) {
+  const uint32_t hv[4] = {v.x, v.y, v.z, v.w};
+  float f[8];
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    const float2 t = __half22float2(*reinterpret_cast<const __half2 *>(&hv[e]));
+    f[2 * e] = t.x;
+    f[2 * e + 1] = t.y;
+  }
+  float amax = 0.0f;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(f[e]));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+  d = amax / 127.0f;
+  const float id = amax == 0.0f ? 0.0f : 1.0f / d;
+  int qv[8];
+  sum = 0;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    qv[e] = static_cast<int>(roundf(f[e] * id));
+    sum += qv[e];
+  }
+  sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+  sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+  const uint32_t w0 = __byte_perm(__byte_perm(qv[0], qv[1], 0x0040), __byte_perm(qv[2], qv[3], 0x0040), 0x5410);
+  const uint32_t w1 = __byte_perm(__byte_perm(qv[4], qv[5], 0x0040), __byte_perm(qv[6], qv[7], 0x0040), 0x5410);
+  return make_uint2(__byte_perm(w0, 0, kXPerm), __byte_perm(w1, 0, kXPerm));
+}
+
+/* Writes the int8 words, d and (with a min) d * sum of the 8 values j of a row (8 j .. 8 j + 7) into the row's staged
+   steps at base (kI8Step bytes per step; unit u: 64 values, then d and d * sum per run). */
+template <class I>
+__device__ __forceinline__ void q8_store(uint8_t *base, int j, uint2 w, float d, int sum) {
+  const int b = j >> 5, vs = 8 * (j & 31);
+  const int u = I::kQ6 ? 2 * (vs >> 7) + ((vs >> 5) & 1) : vs >> 6;
+  const int rr = I::kQ6 ? (vs >> 6) & 1 : (vs >> 5) & 1;
+  uint8_t *ub = base + b * 320 + 80 * u;
+  *reinterpret_cast<uint2 *>(ub + 32 * rr + (vs & 31)) = w;
+  if ((j & 3) == 0) {
+    const float dh = __half2float(__float2half_rn(d));
+    float *sc = reinterpret_cast<float *>(ub + 64);
+    if constexpr (I::kMin) {
+      sc[2 * rr] = dh;
+      sc[2 * rr + 1] = __half2float(__float2half_rn(d * static_cast<float>(sum)));
+    } else {
+      sc[rr] = dh;
+    }
+  }
+}
+
+/* Stages the activation rows of a slot (x rows xl of lanes 0 .. m - 1) in shared memory as int8: m rows of pitch
+   bytes, kI8Step per step, each run of 32 values rounded to Q8_1 (q8_words). */
+template <class I, int kThreads>
+__device__ __forceinline__ void i8_stage(uint8_t *xs, const uint4 *xg, int kx, int pitch, int m, int xl, int tid,
+                                         int lane) {
+  const int units = m * kx;
+  for (int q0 = tid - lane; q0 < units; q0 += kThreads) {
+    const int q = q0 + lane, cr = min(q / kx, 7), j = q - cr * kx;
+    const int xrow = __shfl_sync(0xffffffffu, xl, cr);
+    float d;
+    int sum;
+    const uint2 w = q8_words<I::kXPerm>(
+        q < units ? __ldg(xg + static_cast<int64_t>(xrow) * kx + j) : make_uint4(0, 0, 0, 0), d, sum);
+    if (q < units) q8_store<I>(xs + cr * pitch, j, w, d, sum);
+  }
+}
+
+/* tot[c] += the products of unit p (64 values, two runs) of a weight row (raw) with the staged rows c < M (xb: the
+   unit in row 0, pitch bytes per row): each value decoded once to int8, 4-way int8 dot products per pair, the run
+   scales in FP32 (the d of x as FP16, as Q8_1). on: false for a unit past the end of the row. */
+template <class F, int M>
+__device__ __forceinline__ void i8_unit(const typename F::Raw &raw, int p, const uint8_t *xb, int pitch,
+                                        const uint32_t *tab, const typename I8<F>::Aux &aux, bool on,
+                                        float (&tot)[M]) {
+  using I = I8<F>;
+  constexpr int S = I::kS;
+  float s[2][S], mn[2][S];
+  I::scales(raw, p, s, mn);
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    uint32_t qw[8];
+    I::decode(raw, r, qw, tab, aux, p);
+    int si[M];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (S == 2 || h == 0) {
+#pragma unroll
+        for (int c = 0; c < M; ++c) si[c] = 0;
+      }
+#pragma unroll
+      for (int c = 0; c < M; ++c) {
+        const uint4 xv = *reinterpret_cast<const uint4 *>(xb + c * pitch + 32 * r + 16 * h);
+        const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+          if constexpr (I::kUnsigned)
+            si[c] = dp4a_us(qw[4 * h + w], xw[w], si[c]);
+          else
+            si[c] = dp4a_ss(qw[4 * h + w], xw[w], si[c]);
+        }
+      }
+      if (S == 2 || h == 1) {
+#pragma unroll
+        for (int c = 0; c < M; ++c) {
+          if constexpr (I::kMin) {
+            const float2 sv = *reinterpret_cast<const float2 *>(xb + c * pitch + 64 + 8 * r);
+            if (on)
+              tot[c] = fmaf(-mn[r][0], sv.y, fmaf(static_cast<float>(si[c]), s[r][S == 2 ? h : 0] * sv.x, tot[c]));
+          } else {
+            const float sv = *reinterpret_cast<const float *>(xb + c * pitch + 64 + 4 * r);
+            if (on) tot[c] = fmaf(static_cast<float>(si[c]), s[r][S == 2 ? h : 0] * sv, tot[c]);
+          }
+        }
+      }
+    }
+  }
+}
+
+/* Stores the sum v of pair c of a slot (pair order[start + c]) for weight row wr, as gguf_gemv_kernel. */
+__device__ __forceinline__ void i8_out(void *out, int out_ld, int n, const int32_t *order, int start, int c, int wr,
+                                       float v, const float *pair_weight, int compact) {
+  const int pr = order[start + c];
+  const int64_t orow = (compact & 2) ? start + c : pr;
+  if (pair_weight != nullptr)
+    static_cast<float *>(out)[orow * n + wr] = v * pair_weight[pr];
+  else if (compact & 4)
+    static_cast<float *>(out)[orow * out_ld + wr] = v;
+  else
+    static_cast<half *>(out)[orow * out_ld + wr] = __float2half_rn(v);
+}
+
+/* Calls f with std::integral_constant<int, m> for the m = 1 .. 8 pairs of a slot. */
+template <class Fn>
+__device__ __forceinline__ void i8_pairs(int m, Fn &&f) {
+  switch (m) {
+    case 1: f(std::integral_constant<int, 1>{}); break;
+    case 2: f(std::integral_constant<int, 2>{}); break;
+    case 3: f(std::integral_constant<int, 3>{}); break;
+    case 4: f(std::integral_constant<int, 4>{}); break;
+    case 5: f(std::integral_constant<int, 5>{}); break;
+    case 6: f(std::integral_constant<int, 6>{}); break;
+    case 7: f(std::integral_constant<int, 7>{}); break;
+    default: f(std::integral_constant<int, 8>{}); break;
+  }
+}
+
+/*
+ * gguf_i8_tiles_kernel<F>: the int8 products of a plan (slots of up to 8 pairs) with the work split of
+ * gguf_iq_kernel: warp g of the 8 warps of a block takes tiles of 8 rows (rows bx * 64 * tiles + 64 t + 8 g + i,
+ * t < tiles, in turn), all steps of each, lane (p, i) row i and unit p of each step. The next weight step loads
+ * during the current one (also across tiles, and the first step of the next slot at the end of a slot).
+ */
+template <class F>
+__global__ void __launch_bounds__(256, 2) gguf_i8_tiles_kernel(
+    void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
+    const uint8_t *wbase, int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
+    const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots, const float *pair_weight,
+    int compact, int tiles) {
+  using I = I8<F>;
+  __shared__ __align__(16) uint32_t tab[I::kTab > 0 ? I::kTab : 4];
+  extern __shared__ uint4 i8_xs[];
+  uint8_t *xs = reinterpret_cast<uint8_t *>(i8_xs);
+  const int live = *num_slots;
+  if (blockIdx.y >= live) return;
+  const int tid = threadIdx.x, lane = tid & 31, gi = tid >> 5;
+  const int p = (lane >> 2) & 3, i = (lane & 3) + 4 * (lane >> 4);
+  I::template tables<256>(tab, tid);
+  const typename F::Lane L = F::lane(p);
+  const typename I::Aux aux = I::aux(p);
+  const int steps = (k + 255) / 256, pitch = steps * kI8Step, kx = k / 8, total = tiles * steps;
+  const bool tail_on = p < ((k & 255) ? (k & 255) / 64 : 4);
+  const int rbase = blockIdx.x * 64 * tiles + 8 * gi;
+  const uint8_t *wexp;
+  auto set_slot = [&](int slot) {
+    const int e = slot_expert[slot];
+    wexp = wptrs != nullptr ? wptrs[e] : wbase + static_cast<int64_t>(e) * w_stride;
+  };
+  auto tile_row = [&](int t) { return format_row<F>(wexp, min(rbase + 64 * t + i, n - 1), k); };
+  auto load = [&](const uint8_t *rw, int b, typename F::Raw &raw) {
+    if (b < steps - 1 || tail_on) raw = format_load<F>(rw, b, L, k);
+  };
+  typename F::Raw raw0, raw1;
+  set_slot(blockIdx.y);
+  load(tile_row(0), 0, raw0);
+  for (int slot = blockIdx.y; slot < live; slot += gridDim.y) {
+    const int start = slot_start[slot], m = min(slot_count[slot], 8);
+    const int xl = lane < m ? ((compact & 1) ? start + lane : order[start + lane] / row_div) : 0;
+    i8_stage<I, 256>(xs, reinterpret_cast<const uint4 *>(x), kx, pitch, m, xl, tid, lane);
+    __syncthreads();
+    i8_pairs(m, [&](auto mc) {
+      constexpr int M = decltype(mc)::value;
+      float tot[M];
+#pragma unroll
+      for (int c = 0; c < M; ++c) tot[c] = 0.0f;
+      int t = 0, b = 0;
+      const uint8_t *rw = tile_row(0);
+      auto step = [&](const typename F::Raw &raw, typename F::Raw &next) {
+        int bn = b + 1;
+        const uint8_t *rn = rw;
+        if (bn == steps) {
+          bn = 0;
+          if (t + 1 < tiles) rn = tile_row(t + 1);
+        }
+        if (bn > 0 || t + 1 < tiles) load(rn, bn, next);
+        i8_unit<F, M>(raw, p, xs + b * kI8Step + 80 * p, pitch, tab, aux,
+                      F::kValues != 32 || b < steps - 1 || tail_on, tot);
+        if (bn == 0) {
+          const int wr = rbase + 64 * t + i;
+#pragma unroll
+          for (int c = 0; c < M; ++c) {
+            float v = tot[c];
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            tot[c] = 0.0f;
+            if (p == 0 && wr < n) i8_out(out, out_ld, n, order, start, c, wr, v, pair_weight, compact);
+          }
+          ++t;
+        }
+        b = bn;
+        rw = rn;
+      };
+      for (int v = 0; v < total; v += 2) {
+        step(raw0, raw1);
+        if (v + 1 < total) step(raw1, raw0);
+      }
+    });
+    if (slot + gridDim.y < live) {
+      set_slot(slot + gridDim.y);
+      load(tile_row(0), 0, raw0);
+    }
+    __syncthreads();
+  }
+}
+
+/*
+ * gguf_i8_rows_kernel<F, W, PF>: the int8 products of a plan with one weight row per lane: lane l of a warp takes
+ * row 32 g + l of row group g (8 / W groups of 32 rows per block), warp w of a group the units v = 4 b + p = w,
+ * w + W, ... of the row, so all lanes of a warp read the same staged activations. PF units load ahead of the
+ * current one. The W warps of a group add their sums in shared memory.
+ */
+template <class F, int W, int PF>
+__global__ void __launch_bounds__(256, 2) gguf_i8_rows_kernel(
+    void *out, int out_ld, const half *x, int row_div, int k, int n, const uint8_t *const *wptrs,
+    const uint8_t *wbase, int64_t w_stride, const int32_t *order, const int32_t *slot_expert,
+    const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots, const float *pair_weight,
+    int compact) {
+  using I = I8<F>;
+  constexpr int kGroups = 8 / W;
+  __shared__ __align__(16) uint32_t tab[I::kTab > 0 ? I::kTab : 4];
+  __shared__ float part[W > 1 ? W - 1 : 1][W > 1 ? kGroups : 1][8][32];
+  extern __shared__ uint4 i8_xs[];
+  uint8_t *xs = reinterpret_cast<uint8_t *>(i8_xs);
+  const int live = *num_slots;
+  if (blockIdx.y >= live) return;
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, g = wid / W, wk = wid % W;
+  I::template tables<256>(tab, tid);
+  const typename I::Aux aux = I::aux(0);
+  const int steps = (k + 255) / 256, pitch = steps * kI8Step, kx = k / 8;
+  const int units = 4 * (steps - 1) + ((k & 255) ? (k & 255) / 64 : 4);
+  const int r = (blockIdx.x * kGroups + g) * 32 + lane;
+  const uint8_t *row;
+  auto set_slot = [&](int slot) {
+    const int e = slot_expert[slot];
+    row = format_row<F>(wptrs != nullptr ? wptrs[e] : wbase + static_cast<int64_t>(e) * w_stride, min(r, n - 1), k);
+  };
+  auto load = [&](int v, typename F::Raw &raw) { raw = format_load<F>(row, v >> 2, F::lane(v & 3), k); };
+  typename F::Raw raw0, raw1, raw2;
+  auto first = [&]() {
+    if (wk < units) load(wk, raw0);
+    if (PF == 2 && wk + W < units) load(wk + W, raw1);
+  };
+  set_slot(blockIdx.y);
+  first();
+  for (int slot = blockIdx.y; slot < live; slot += gridDim.y) {
+    const int start = slot_start[slot], m = min(slot_count[slot], 8);
+    const int xl = lane < m ? ((compact & 1) ? start + lane : order[start + lane] / row_div) : 0;
+    i8_stage<I, 256>(xs, reinterpret_cast<const uint4 *>(x), kx, pitch, m, xl, tid, lane);
+    __syncthreads();
+    i8_pairs(m, [&](auto mc) {
+      constexpr int M = decltype(mc)::value;
+      float tot[M];
+#pragma unroll
+      for (int c = 0; c < M; ++c) tot[c] = 0.0f;
+      auto unit = [&](const typename F::Raw &raw, typename F::Raw &next, int v) {
+        if (v + PF * W < units) load(v + PF * W, next);
+        i8_unit<F, M>(raw, v & 3, xs + (v >> 2) * kI8Step + 80 * (v & 3), pitch, tab, aux, true, tot);
+      };
+      if constexpr (PF == 1) {
+        for (int v = wk; v < units; v += 2 * W) {
+          unit(raw0, raw1, v);
+          if (v + W < units) unit(raw1, raw0, v + W);
+        }
+      } else {
+        for (int v = wk; v < units; v += 3 * W) {
+          unit(raw0, raw2, v);
+          if (v + W < units) unit(raw1, raw0, v + W);
+          if (v + 2 * W < units) unit(raw2, raw1, v + 2 * W);
+        }
+      }
+      if (W > 1 && wk > 0) {
+#pragma unroll
+        for (int c = 0; c < M; ++c) part[wk - 1][g][c][lane] = tot[c];
+      }
+      if (W > 1) __syncthreads();
+      if (wk == 0 && r < n) {
+#pragma unroll
+        for (int c = 0; c < M; ++c) {
+          float v = tot[c];
+#pragma unroll
+          for (int q = 0; q < W - 1; ++q) v += part[q][g][c][lane];
+          i8_out(out, out_ld, n, order, start, c, r, v, pair_weight, compact);
+        }
+      }
+    });
+    __syncthreads();
+    if (slot + gridDim.y < live) {
+      set_slot(slot + gridDim.y);
+      first();
+    }
+  }
+}
+
+/* Launches gguf_i8_rows_kernel<F, W, PF> (the shared memory carveout at its maximum once). */
+template <class F, int W, int PF>
+void i8_rows_launch(dim3 grid, size_t smem, void *out, int out_ld, const half *x, int row_div, int k, int n,
+                    const uint8_t *const *wptrs, const uint8_t *wbase, int64_t w_stride, const int32_t *order,
+                    const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
+                    const int32_t *num_slots, const float *pair_weight, int compact, cudaStream_t stream) {
+  static const cudaError_t attr =
+      cudaFuncSetAttribute(gguf_i8_rows_kernel<F, W, PF>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+  (void)attr;
+  gguf_i8_rows_kernel<F, W, PF><<<grid, 256, smem, stream>>>(out, out_ld, x, row_div, k, n, wptrs, wbase, w_stride,
+                                                             order, slot_expert, slot_start, slot_count, num_slots,
+                                                             pair_weight, compact);
+}
+
+/*
+ * The int8 products of a plan for layout F with config cfg (seventy_gguf_gemv: compact >> 16): bit 1 the kernel (0:
+ * gguf_i8_rows_kernel, 1: gguf_i8_tiles_kernel), bits 2 .. 3 log2 of its W or tiles (1 .. 8), bit 4 two units in
+ * flight (rows kernel). Returns false when the kernel does not take k or the staged rows do not fit 48 KB of shared
+ * memory (the exact products run instead).
+ */
+template <class F>
+bool i8_products(int cfg, void *out, int out_ld, const half *x, int row_div, int k, int n,
+                 const uint8_t *const *wptrs, const uint8_t *wbase, int64_t w_stride, const int32_t *order,
+                 const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
+                 const int32_t *num_slots, int max_slots, const float *pair_weight, int compact, cudaStream_t stream) {
+  using I = I8<F>;
+  if (k % 64 || (k % 256 && F::kValues != 32)) return false;
+  const int lg = (cfg >> 2) & 3, wt = 1 << lg;
+  const bool tiles = cfg & 2, pf = cfg & 16;
+  const size_t smem = static_cast<size_t>(8) * ((k + 255) / 256) * kI8Step;
+  const size_t fixed = sizeof(uint32_t) * I::kTab + (tiles ? 0 : 1024 * (wt > 1 ? (wt - 1) * (8 / wt) : 1));
+  if (smem + fixed > 48 * 1024) return false;
+  const int rows = tiles ? 64 * wt : 256 / wt;
+  const int columns = (n + rows - 1) / rows;
+  const dim3 grid(columns, planned_rows(max_slots, columns));
+  if (tiles) {
+    static const cudaError_t attr =
+        cudaFuncSetAttribute(gguf_i8_tiles_kernel<F>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)attr;
+    gguf_i8_tiles_kernel<F><<<grid, 256, smem, stream>>>(out, out_ld, x, row_div, k, n, wptrs, wbase, w_stride, order,
+                                                         slot_expert, slot_start, slot_count, num_slots, pair_weight,
+                                                         compact, wt);
+    return true;
+  }
+#define SEVENTY_I8_ROWS(WW, PP)                                                                                 \
+  i8_rows_launch<F, WW, PP>(grid, smem, out, out_ld, x, row_div, k, n, wptrs, wbase, w_stride, order, slot_expert, \
+                            slot_start, slot_count, num_slots, pair_weight, compact, stream)
+  if (pf) {
+    if (lg == 0)
+      SEVENTY_I8_ROWS(1, 2);
+    else if (lg == 1)
+      SEVENTY_I8_ROWS(2, 2);
+    else if (lg == 2)
+      SEVENTY_I8_ROWS(4, 2);
+    else
+      SEVENTY_I8_ROWS(8, 2);
+  } else {
+    if (lg == 0)
+      SEVENTY_I8_ROWS(1, 1);
+    else if (lg == 1)
+      SEVENTY_I8_ROWS(2, 1);
+    else if (lg == 2)
+      SEVENTY_I8_ROWS(4, 1);
+    else
+      SEVENTY_I8_ROWS(8, 1);
+  }
+#undef SEVENTY_I8_ROWS
+  return true;
+}
+
+/* The layouts of the int8 products: Q5_0 rows, Q8_0P, the K-quant tiles, the i-quant tiles. */
+template <class Fn>
+bool i8_dispatch(int type, Fn &&f) {
+  switch (type) {
+    case 6: return f(GQ5_0{});
+    case 108: return f(GQ8_0P{});
+    case 212: return f(GQ4_KT{});
+    case 213: return f(GQ5_KT{});
+    case 214: return f(GQ6_KT{});
+    case 216: return f(GIQ2_XXST{});
+    case 217: return f(GIQ2_XST{});
+    case 222: return f(GIQ2_ST{});
+    case 218: return f(GIQ3_XXST{});
+    case 221: return f(GIQ3_ST{});
+    case 219: return f(GIQ1_ST{});
+    case 229: return f(GIQ1_MT{});
+    case 223: return f(GIQ4_XST{});
+    default: return false;
+  }
 }
 
 /* The tiled types of gguf_kt_kernel: Q4_KT 212, Q5_KT 213, Q6_KT 214. */
@@ -3373,6 +4230,17 @@ SEVENTY_API int seventy_gguf_gemv(void *out, int out_ld, const void *x, int row_
                     pair_weight != nullptr)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (!aligned(x, 16) || (k % 8)) return SEVENTY_ERR_MISALIGNED;
+  if ((compact >> 16) && planned && !(compact & 8) && (wbase == nullptr || aligned(wbase, 16))) {
+    const auto *wp = static_cast<const uint8_t *const *>(wptrs);
+    const auto *wb = static_cast<const uint8_t *>(wbase);
+    const auto *xh = static_cast<const half *>(x);
+    if (i8_dispatch(type, [&](auto f) {
+          return i8_products<decltype(f)>(compact >> 16, out, out_ld, xh, row_div, k, n, wp, wb, w_stride, order,
+                                          slot_expert, slot_start, slot_count, num_slots, max_slots, pair_weight,
+                                          compact, stream);
+        }))
+      return launch_status();
+  }
   if (type == 208) {
     if (planned || n % 32 || k % 64) return SEVENTY_ERR_INVALID_ARGUMENT;
     if (!aligned(wbase, 16)) return SEVENTY_ERR_MISALIGNED;

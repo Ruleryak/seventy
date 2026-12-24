@@ -80,7 +80,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--expert-profile` | built-in, else expert order | A file of expert use counts: the most used experts stay on the GPU. |
 | `--ngram-table` | `auto` | Qwen4 and Flash-Next: how the GPUs read the n-gram table ([MOE.md](MOE.md#the-n-gram-table)). |
 | `--dense-q8` | off | Dense BF16 and FP16 weights in Q8_0: half their memory goes to the KV cache. The output can change a little. |
-| `--gguf-int8` | off | GGUF models: activations rounded to 8 bits, as llama.cpp does. The output can change a little. |
+| `--gguf-int8` | off | GGUF models: int8 decode products (activations in 8 bits, as llama.cpp) where they are faster; off with `--repeatable`. The output can change a little. |
 | `--nano-fp8` | off | Mistral's Nano checkpoint: BF16 masters in FP8 (~1.3 GB less). The output changes. |
 | `--mxfp8-rows` | off | MXFP8 weights with one scale per row. The output can change a little. |
 | `--no-vision` | | No vision tower: text only, and its memory goes to the KV cache. |

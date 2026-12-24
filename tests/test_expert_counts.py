@@ -50,7 +50,7 @@ def test_qwen_and_minicpm5_layers_count_every_pick(kinds, int8, monkeypatch, tmp
     monkeypatch.setattr(moe, "GGUF_INT8", int8)
     layer = moe.MoE(CFG, _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5), PREFIX, Parallel(),
                     torch.float16, "cuda", False)
-    assert (layer.gguf is None) == (kinds[0] == "F16") and getattr(layer, "gguf_int8", False) == int8
+    assert (layer.gguf is None) == (kinds[0] == "F16") and getattr(layer, "int8_configs", False) == int8
     g = torch.Generator().manual_seed(3)
     for t in TOKENS:
         layer((torch.randn(t, HIDDEN, generator=g) * 0.02).half().cuda())

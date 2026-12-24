@@ -78,26 +78,28 @@ def test_pinned_memory_starts_at_a_page():
     assert pinned.ALIGN % 64 == 0
 
 
-@pytest.mark.parametrize("hidden,tiled", [(2048, True), (2560, False)])
-def test_iq2_xs_gate_and_up_stay_in_rows_where_the_fused_kernel_is_the_general_one(hidden, tiled, monkeypatch):
-    """moe.GGUF_SWIGLU_ROWS: IQ2_XS gate and up experts load as 8-row tiles where their fused gate, up and SwiGLU runs
-    on gguf_iq_kernel (k 2048), and stay in GGUF rows where the general kernel would read the tiles (k 2560, as Qwen3.8
-    Flash-Next); the down projection keeps its tiles. Decode and prompt steps give the bits of the layer with tiles."""
+@pytest.mark.parametrize("hidden", [2048, 2560])
+def test_iq2_xs_experts_load_as_tiles_and_every_swiglu_kernel_gives_the_same_bits(hidden, monkeypatch):
+    """IQ2_XS gate, up and down experts load as 8-row tiles at k 2048 (the fused gate, up and SwiGLU on gguf_iq_kernel)
+    and at k 2560 (as Qwen3.8 Flash-Next: kernels.GGUF_SWIGLU_TABLE picks the kernel per step size). Decode steps of
+    1 to 64 tokens give the bits of the default kernel rule (an empty table); prompt steps are finite."""
+    from seventy.ops import kernels
+
     ckpt = _Checkpoint({"gate": "IQ2_XS", "up": "IQ2_XS", "down": "IQ2_XS"}, 9, hidden)
     cfg = SimpleNamespace(**{**vars(CFG), "hidden_size": hidden})
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    monkeypatch.setattr(kernels, "GGUF_SWIGLU_TABLE", {("IQ2_XST", WIDTH, hidden): (1, 2, 3, 3, 2, 3, 1, 2, 3)})
     layer = moe.MoE(cfg, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
-    kinds = {name: kind for name, (_, kind, _) in layer.gguf.items()}
-    assert kinds == {"gate": "IQ2_XST" if tiled else "IQ2_XS", "up": "IQ2_XST" if tiled else "IQ2_XS",
-                     "down": "IQ2_XST"}
-    monkeypatch.setattr(moe, "GGUF_SWIGLU_ROWS", ())
-    tiles = moe.MoE(cfg, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
-    assert all(kind == "IQ2_XST" for _, kind, _ in tiles.gguf.values())
-    for t in (3, 150):
-        x = (torch.randn(t, hidden, generator=torch.Generator().manual_seed(t)) * 0.02).half().cuda()
-        got = layer(x)
-        assert torch.isfinite(got).all() and torch.equal(got, tiles(x)), t
+    assert {name: kind for name, (_, kind, _) in layer.gguf.items()} == dict.fromkeys(("gate", "up", "down"), "IQ2_XST")
+    xs = {t: (torch.randn(t, hidden, generator=torch.Generator().manual_seed(t)) * 0.02).half().cuda()
+          for t in (1, 2, 4, 8, 16, 33, 64, 150)}
+    got = {t: layer(x) for t, x in xs.items()}
+    monkeypatch.setattr(kernels, "GGUF_SWIGLU_TABLE", {})
+    for t, x in xs.items():
+        assert torch.isfinite(got[t]).all(), t
+        if t <= moe.SMALL_TOKENS:
+            assert torch.equal(got[t], layer(x)), t
 
 
 @pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("Q5_K", "Q5_K", "Q4_K"), ("Q8_0", "Q8_0", "Q6_K")])
@@ -162,8 +164,11 @@ def test_steps_of_every_size_give_the_bits_of_experts_on_the_gpu(kinds, staged, 
 def test_int8_prompt_steps_read_offloaded_blocks_through_a_prefill_stage(kinds, share, monkeypatch):
     """--gguf-int8 with --expert-offload up to 1 (at 1 the GPU bank has no row: every expert is in host memory, no
     slots): two layers that share a moe.PrefillStage (as a Qwen model links them) give in prompt steps (the
-    per-expert dequantization of MoE._gguf_blocks from the stage bank) and in decode steps (the int8 kernels through
-    the pointer tables) the bits of the same layers with every expert on the GPU."""
+    per-expert dequantization of MoE._gguf_blocks from the stage bank) and in decode steps (the int8 configs of the
+    exact layouts through the pointer tables, every projection on an int8 config here) the bits of the same layers
+    with every expert on the GPU."""
+    from seventy.ops import kernels
+
     ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 9)
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
     monkeypatch.setattr(moe, "GGUF_INT8", True)
@@ -173,7 +178,9 @@ def test_int8_prompt_steps_read_offloaded_blocks_through_a_prefill_stage(kinds, 
     base = [moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False) for _ in range(2)]
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", share)
     layers = [moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False) for _ in range(2)]
-    assert all(m.gguf_int8 for m in base + layers)
+    assert all(m.int8_configs for m in base + layers)
+    monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1, 9, 3)
+                                                     for w, kind, k in base[0].gguf.values()})
     assert moe.link_prefill_stage(layers) is not None
     if share == 1.0:
         assert all(m.gate_up.on_gpu == 0 and m.gguf["gate"][0].shape[0] == 0 for m in layers)
