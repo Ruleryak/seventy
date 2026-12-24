@@ -61,6 +61,10 @@
  *   8 NVFP4_SCALES: E4M3 scales (rows of k / 16 bytes) to the wsc of pack_for_gemm: per tile, 64-k block and lane, the
  *     4 scales of the block (block 16), or the first and third of them (block 32: MXFP4 experts in NVFP4 form, whose
  *     scales repeat in pairs; ExpertStack.to_gemm scale_group 32).
+ *   9 MXFP4_SCALES: MXFP4 experts in NVFP4 form (seventy.mxfp4.nvfp4_scales, scale_group 32): from the UE8M0 scales
+ *     (rows of k / 32 bytes) and then the codes (rows of k / 2 bytes) of the expert, the E4M3 power of two of each
+ *     32-value group relative to the largest scale of the row's groups with a value other than zero (the codes 0 and 8
+ *     are +0 and -0; a group of zeros gets 0), as the wsc of pack_for_gemm with one byte per 32 values.
  *   0 ZERO: zero bytes (the GGUF pad array).
  */
 
@@ -69,7 +73,7 @@ namespace {
 
 enum DiskKind {
   kZero = 0, kRaw = 1, kTileQ4K = 2, kTileQ5K = 3, kTileQ6K = 4, kPlanar = 5, kIqTile = 6, kNvfp4Codes = 7,
-  kNvfp4Scales = 8
+  kNvfp4Scales = 8, kMxfp4Scales = 9
 };
 
 constexpr int64_t kAlign = 4096;
@@ -86,6 +90,7 @@ struct DiskArray {
   int64_t ranges[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   int nsrc = 0;
   int64_t src_rows[2] = {0, 0};
+  int64_t src_width[2] = {0, 0};
   std::vector<int> src_file[2];
   std::vector<int64_t> src_off[2];
 };
@@ -224,6 +229,42 @@ bool nvfp4_scales(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
   return true;
 }
 
+/* MXFP4_SCALES: d.rows rows of d.width = k / 32 UE8M0 bytes, then d.rows rows of k / 2 code bytes, to n_padded / 32
+   tiles x k / 64 blocks x 32 lanes x 2 bytes. */
+bool mxfp4_scales(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
+  const int64_t n = d.rows, w = d.width, k = 32 * w, tiles = (n + 31) / 32, blocks = k / 64;
+  if (n < 1 || k % 64 || d.bytes != tiles * blocks * 32 * 2) return false;
+  const uint8_t *codes = src + n * w;
+  std::vector<uint8_t> e4m3(static_cast<size_t>(w));
+  std::vector<uint8_t> live(static_cast<size_t>(w));
+  for (int64_t t = 0; t < tiles; ++t)
+    for (int lane = 0; lane < 32; ++lane) {
+      const int64_t row = row_of_lane(t, lane);
+      if (row < n) {
+        const uint8_t *s = src + row * w, *c = codes + row * (k / 2);
+        int top = -1;
+        for (int64_t g = 0; g < w; ++g) {
+          uint8_t any = 0;
+          for (int b = 0; b < 16; ++b) any |= c[16 * g + b] & 0x77;
+          live[g] = any != 0;
+          if (live[g] && s[g] > top) top = s[g];
+        }
+        if (top < 0) top = 127;
+        for (int64_t g = 0; g < w; ++g) {
+          const int rel = static_cast<int>(s[g]) - top + 8;
+          const int v = rel >= -6 ? (rel + 7) << 3 : 1 << std::min(std::max(rel + 9, 0), 2);
+          e4m3[g] = live[g] ? static_cast<uint8_t>(v) : 0;
+        }
+      }
+      for (int64_t b = 0; b < blocks; ++b) {
+        uint8_t *o = dst + ((t * blocks + b) * 32 + lane) * 2;
+        o[0] = row < n ? e4m3[2 * b] : 0;
+        o[1] = row < n ? e4m3[2 * b + 1] : 0;
+      }
+    }
+  return true;
+}
+
 bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
   const int64_t n = d.rows, width = d.width;
   switch (d.kind) {
@@ -292,6 +333,8 @@ bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
       return nvfp4_codes(d, src, dst);
     case kNvfp4Scales:
       return nvfp4_scales(d, src, dst);
+    case kMxfp4Scales:
+      return mxfp4_scales(d, src, dst);
     default:
       return false;
   }
@@ -400,7 +443,7 @@ int64_t scratch_need(const DiskArray &d) {
   if (d.kind == kZero) return 0;
   if (d.nsrc == 0) return d.rows * d.width + 2 * kAlign;
   int64_t need = 0;
-  for (int s = 0; s < d.nsrc; ++s) need += aligned_span(d.src_rows[s] * d.width);
+  for (int s = 0; s < d.nsrc; ++s) need += aligned_span(d.src_rows[s] * d.src_width[s]);
   return need;
 }
 
@@ -413,7 +456,7 @@ bool read_raw(DiskTier &t, const DiskArray &d, int expert, uint8_t *scratch, con
   uint8_t *first = nullptr;
   int64_t have = 0, pos = 0;
   for (int s = 0; s < d.nsrc; ++s) {
-    const int64_t len = d.src_rows[s] * d.width;
+    const int64_t len = d.src_rows[s] * d.src_width[s];
     const uint8_t *p = nullptr;
     if (!read_span(t, d.src_file[s][expert], d.src_off[s][expert], len, scratch + pos, &p)) return false;
     if (s == 0)
@@ -827,28 +870,32 @@ SEVENTY_API void seventy_expert_disk_free(void *tier) {
    files: gate rows, then up rows). The rows of the sources add up to the array's rows. Returns SEVENTY_OK, or
    SEVENTY_ERR_INVALID_ARGUMENT. */
 SEVENTY_API int seventy_expert_disk_sources(void *tier, int layer, int array, int nsrc, const int *files,
-                                            const int64_t *rows, const int64_t *offsets) {
+                                            const int64_t *rows, const int64_t *widths, const int64_t *offsets) {
   using namespace seventy;
   auto *t = static_cast<DiskTier *>(tier);
   if (t == nullptr || layer < 0 || layer >= static_cast<int>(t->layers.size()) || array < 0 || array > 3 ||
-      nsrc < 1 || nsrc > 2 || files == nullptr || rows == nullptr || offsets == nullptr)
+      nsrc < 1 || nsrc > 2 || files == nullptr || rows == nullptr || offsets == nullptr || widths == nullptr)
     return SEVENTY_ERR_INVALID_ARGUMENT;
   std::lock_guard<std::mutex> g(t->mutex);
   DiskLayer &L = t->layers[layer];
   DiskArray &d = L.arr[array];
   int64_t total = 0;
   for (int s = 0; s < nsrc; ++s) {
-    if (rows[s] < 1) return SEVENTY_ERR_INVALID_ARGUMENT;
+    if (rows[s] < 1 || widths[s] < 1) return SEVENTY_ERR_INVALID_ARGUMENT;
     for (int e = 0; e < L.experts; ++e) {
       const int f = files[static_cast<int64_t>(s) * L.experts + e];
       if (f < 0 || f >= static_cast<int>(t->files.size())) return SEVENTY_ERR_INVALID_ARGUMENT;
     }
     total += rows[s];
   }
-  if (d.kind == kZero || total != d.rows) return SEVENTY_ERR_INVALID_ARGUMENT;
+  const bool two_parts = d.kind == kMxfp4Scales;
+  if (d.kind == kZero || total != (two_parts ? 2 * d.rows : d.rows)) return SEVENTY_ERR_INVALID_ARGUMENT;
+  for (int s = 0; s < nsrc; ++s)
+    if (widths[s] != (two_parts && s == 1 ? 16 * d.width : d.width)) return SEVENTY_ERR_INVALID_ARGUMENT;
   d.nsrc = nsrc;
   for (int s = 0; s < nsrc; ++s) {
     d.src_rows[s] = rows[s];
+    d.src_width[s] = widths[s];
     const int64_t *first = offsets + static_cast<int64_t>(s) * L.experts;
     d.src_off[s].assign(first, first + L.experts);
     const int *ff = files + static_cast<int64_t>(s) * L.experts;

@@ -374,3 +374,26 @@ def test_nvfp4_experts_of_separate_tensors_read_into_the_gemm_tiles(tmp_path, di
             got = tier.staging[a][e * descs[a][1] : (e + 1) * descs[a][1]].numpy()
             assert np.array_equal(got, want.numpy().reshape(-1)), (e, a)
     tier.close()
+
+
+@pytest.mark.parametrize("rows,k", [(32, 64), (40, 256), (1, 128)])
+def test_mxfp4_scale_transform_is_the_load_repack(rows, k):
+    """MXFP4 experts in NVFP4 form (mxfp4.nvfp4_scales, then ExpertStack.to_gemm scale_group 32): from the UE8M0 scale
+    rows and the code rows of an expert, MXFP4_SCALES gives the wsc bytes of the load (groups of zeros and a row of
+    zeros included)."""
+    from seventy import mxfp4, nvfp4
+
+    rng = np.random.default_rng(rows + k)
+    packed = rng.integers(0, 256, (rows, k // 2), dtype=np.uint8)
+    top = rng.integers(140, 160, (rows, 1))
+    scales = (top - rng.integers(0, 18, (rows, k // 32))).astype(np.uint8)
+    groups = packed.reshape(rows, k // 32, 16)
+    groups[:, 1::3] &= 0x88
+    if rows > 1:
+        packed[-1] &= 0x88
+    e4m3, _ = mxfp4.nvfp4_scales(torch.from_numpy(scales), torch.from_numpy(packed))
+    g = nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(torch.from_numpy(packed), e4m3, 1.0)])
+    want = g.wsc[..., 0::2].contiguous().numpy().reshape(-1)
+    desc = expert_disk.nvfp4_desc("mxfp4_scales", rows, k)
+    assert desc[1] == want.size
+    assert np.array_equal(expert_disk.transform(desc, np.concatenate((scales.reshape(-1), packed.reshape(-1)))), want)

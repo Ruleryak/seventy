@@ -27,7 +27,7 @@ import torch
 from .. import memory, pinned
 
 KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5, "iq_tile": 6, "nvfp4_codes": 7,
-         "nvfp4_scales": 8}
+         "nvfp4_scales": 8, "mxfp4_scales": 9}
 """Transform kinds of csrc/expert_disk.cu by the type a host bank holds."""
 
 DESC = 16
@@ -101,12 +101,15 @@ def gguf_tensor_desc(t, loaded: str, e0: int, file_index) -> list[int]:
 
 def nvfp4_desc(part: str, rows: int, k: int, group: int = 16, file: int = -1, offset0: int = 0) -> list[int]:
     """The descriptor of one host array of NVFP4 experts after ExpertStack.to_gemm: part "codes" (wpk, from rows of
-    k / 2 code bytes) or "scales" (wsc, from rows of k / 16 E4M3 bytes; group 32 keeps one scale byte per 32 values,
-    as scale_group 32), rows the rows per expert (padded to whole 32-row tiles in the output)."""
+    k / 2 code bytes), "scales" (wsc, from rows of k / 16 E4M3 bytes; group 32 keeps one scale byte per 32 values,
+    as scale_group 32) or "mxfp4_scales" (wsc of MXFP4 experts in NVFP4 form, from their rows of k / 32 UE8M0 bytes
+    and then their code rows: mxfp4.nvfp4_scales), rows the rows per expert (padded to whole 32-row tiles)."""
     desc = [0] * DESC
     tiles = -(-rows // 32)
     if part == "codes":
         desc[0], desc[1], desc[3] = KINDS["nvfp4_codes"], tiles * 32 * k // 2, k // 2
+    elif part == "mxfp4_scales":
+        desc[0], desc[1], desc[3] = KINDS["mxfp4_scales"], tiles * (k // 64) * 32 * 2, k // 32
     else:
         desc[0], desc[1], desc[3] = KINDS["nvfp4_scales"], tiles * (k // 64) * 32 * (4 if group == 16 else 2), k // 16
         desc[4] = group
@@ -204,7 +207,8 @@ class ExpertDisk:
         host-bank shapes per expert; cached: (local expert, its 4 host-bank arrays on the CPU) to put into the host
         cache, most used first (as many as there are slots: the least used of them leaves the cache first).
         sources: for an array whose expert rows come from separate tensors (as the gate and up rows of NVFP4
-        checkpoint experts), {array: [(rows, [(file index, file offset) of each local expert]), ...]} in row order
+        checkpoint experts), {array: [(rows, [(file index, file offset) of each local expert]), ...]} in row order,
+        or (rows, width, [...]) for a source of another width than the array's (the code rows of MXFP4_SCALES)
         (seventy_expert_disk_sources)."""
         from ..ops import kernels
 
@@ -217,11 +221,13 @@ class ExpertDisk:
             raise RuntimeError("the expert disk tier refused a layer (its sizes, files or host memory)")
         self.layers.append(layer)
         for array, parts in (sources or {}).items():
-            files = (ctypes.c_int * (len(parts) * len(host_index)))(*[f for _, at in parts for f, _ in at])
-            rows = (ctypes.c_int64 * len(parts))(*[r for r, _ in parts])
-            offsets = (ctypes.c_int64 * (len(parts) * len(host_index)))(*[o for _, at in parts for _, o in at])
+            parts = [(p[0], descs[array][3], p[1]) if len(p) == 2 else p for p in parts]
+            files = (ctypes.c_int * (len(parts) * len(host_index)))(*[f for _, _, at in parts for f, _ in at])
+            rows = (ctypes.c_int64 * len(parts))(*[r for r, _, _ in parts])
+            widths = (ctypes.c_int64 * len(parts))(*[w for _, w, _ in parts])
+            offsets = (ctypes.c_int64 * (len(parts) * len(host_index)))(*[o for _, _, at in parts for _, o in at])
             kernels.check("expert_disk_sources", kernels.lib().seventy_expert_disk_sources(
-                self.handle, layer.index, array, len(parts), files, rows, offsets))
+                self.handle, layer.index, array, len(parts), files, rows, widths, offsets))
         for e, arrays in reversed(cached[: layer.slots]):
             data = [a.contiguous().view(torch.uint8) for a in arrays]
             src = (ctypes.c_uint64 * 4)(*[d.data_ptr() for d in data])
