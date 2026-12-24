@@ -118,7 +118,9 @@ def fit_tokens(cfg, size: int, gpu_bytes: int, gpu_count: int, routed: int = 0, 
                    + int((split or {}).get(str(n), 0)) + mtp_share(n) + drafter_bytes.get(n, 0))
         ring = rings if on_mtp else 0
         reserve = activation_estimate(cfg, n, s.prefill_budget, s.max_image_pixels, s.vision,
-                                      dflash2=shape is not None or ring > 0, graphs=s.cuda_graphs, gguf=gguf)
+                                      dflash2=shape is not None or ring > 0, graphs=s.cuda_graphs, gguf=gguf,
+                                      drafter=shape.method if shape is not None else "DSpark" if ring > 0
+                                      else "MTP" if on_mtp else None)
         p = kv_plan(s, cfg, n, gpu_bytes, weights + overhead_guess(cfg, n, draft, max_len).most, reserve, shape,
                     ring, on_mtp)[0]
         out[n] = max(0, p.blocks * 16)
@@ -1101,17 +1103,6 @@ RECOMMENDED = (
      "flavor": "Qwen3.8-27B", "kind": "dense model", "repo": "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4",
      "variant": None, "size": 20.6e9, "needs": "1 GPU of 32 GB, or 2 or more",
      "about": "NVFP4 weights trained for 4-bit (quantization-aware), images and video, with the DFlash2 drafter"},
-    {"key": "35b-a3b", "tab": "qwen", "model": "Qwen3.6-35B-A3B", "label": "NVFP4",
-     "flavor": "Qwen3.6-35B-A3B", "kind": "mixture of experts, 3B active",
-     "repo": "nvidia/Qwen3.6-35B-A3B-NVFP4", "variant": None, "size": 23.5e9,
-     "needs": "1 GPU of 32 GB, or 2 or more (two 16 GB GPUs: without the vision tower, or 2 streams)",
-     "about": "nvidia's NVFP4 of Qwen3.6-35B-A3B (experts and output head NVFP4, attention FP8), images and video, "
-              "MTP layer"},
-    {"key": "35b-a3b-q4", "tab": "qwen", "model": "Qwen3.6-35B-A3B", "label": "GGUF UD-Q4_K_XL",
-     "flavor": "Qwen3.6-35B-A3B", "kind": "mixture of experts, 3B active",
-     "repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF", "variant": "Q4_K_XL", "size": 22.85e9,
-     "needs": "1 GPU of 32 GB, or 2 or more",
-     "about": "unsloth's GGUF UD-Q4_K_XL with the MTP layer in the file and the vision projector, images and video"},
     {"key": "flash-next", "tab": "qwen", "model": "Qwen3.8 Flash-Next", "label": "NVFP4",
      "flavor": "Qwen3.8 Flash-Next", "kind": "mixture of experts, 512 experts",
      "repo": "nvidia/Qwen3.8-Flash-Next-FP4-Local", "variant": None, "size": 102.3e9,
@@ -1126,7 +1117,7 @@ RECOMMENDED = (
     {"key": "nano", "tab": "nano", "model": "Mistral 5 Nano", "label": "Official (MXFP4 experts)",
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "variant": None, "size": 63.3e9,
-     "needs": "3 or 4 GPUs of 32 GB; for text also 2 with --expert-offload 0.25 or 1 with --expert-offload 0.8",
+     "needs": "3 or 4 GPUs of 32 GB; for text also 2 with --expert-offload 0.25 or 1 with --expert-offload 0.75",
      "about": "Mistral's own checkpoint (experts MXFP4, the rest BF16), text and images (images tested on 3 and 4 "
               "GPUs), MTP layer, reasoning effort low, high or max"},
     {"key": "nano-mxfp4", "tab": "nano", "model": "Mistral 5 Nano", "label": "GGUF MXFP4",
@@ -1146,7 +1137,7 @@ RECOMMENDED = (
      "flavor": "Mistral 5 Nano", "kind": "mixture of experts, 512 experts, 7B active",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "variant": "IQ2_XXS", "size": 26.76e9,
      "gguf_arch": "nemochonk", "base": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-     "needs": "2, 3 or 4 GPUs of 32 GB, or 1 with --expert-offload 0.25",
+     "needs": "2, 3 or 4 GPUs of 32 GB, 1 with --expert-offload 0.25, or 1 of 12 GB with 0.95 and no MTP",
      "about": "unsloth's smallest GGUF, UD-IQ2_XXS (experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0 and "
               "K-quants), text and images (with its vision projector file), with its MTP file"},
     {"key": "inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "Official (NVFP4)",
@@ -1220,11 +1211,6 @@ RECOMMENDED_DRAFTERS = (
      "flavor": "DFlash2 drafter", "kind": "for Qwen3.8-27B", "repo": "incoai/Qwen3.8-27B-DFlash2",
      "variant": None, "size": 3.8e9, "needs": "its 3.8 GB of weights are split over the GPUs",
      "about": "drafts a block of tokens at a time; on 4 GPUs about as fast as the MTP layer of the model"},
-    {"key": "dflash2-35b-a3b", "tab": "qwen", "model": "Qwen3.6-35B-A3B", "label": "DFlash2 drafter",
-     "flavor": "DFlash2 drafter", "kind": "for Qwen3.6-35B-A3B",
-     "repo": "incoai/Qwen3.6-35B-A3B-DFlash2", "variant": None, "size": 1.1e9,
-     "needs": "its 1.1 GB of weights are split over the GPUs",
-     "about": "drafts a block of tokens at a time; on 4 GPUs about as fast as the MTP layer of the model"},
     {"key": "dflash2-inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Inkling 2 Mini",
      "repo": "incoai/Inkling-2-Mini-DFlash2", "variant": None, "size": 0.99e9,
@@ -1266,14 +1252,6 @@ RECOMMENDED_ADAPTERS = (
               "the merged adapter): slower tokens, fewer of them for hard tasks",
      "fits": {"layers": 48, "hidden": 2560, "experts": 512, "streams": 4}, "passes": 2, "max_passes": 9,
      "base": "Flash-Next"},
-    {"key": "loop-35b-a3b", "tab": "qwen", "model": "Qwen3.6-35B-A3B", "label": "Loop adapter",
-     "flavor": "Loop adapter", "kind": "for Qwen3.6-35B-A3B",
-     "repo": "SV212/Qwen3.6-35B-A3B-Looped", "variant": None, "size": 0.76e9,
-     "needs": "about 0.3 GB on each GPU; each extra pass adds KV cache and state",
-     "about": "recurrent depth: the layers 12 to 27 run 3 times for each token (Loop-V3: low-rank terms on every "
-              "layer and trained routers): slower tokens, fewer of them for hard tasks",
-     "fits": {"layers": 40, "hidden": 2048, "experts": 256}, "passes": 3, "max_passes": 3,
-     "base": "Qwen3.6-35B-A3B"},
 )
 """Loop adapters (seventy/model/loop.py) of the Models page, with their family tab and model, and the models they fit
 (details of check: their shapes); base: the model the adapter was trained for, as the names of its checkpoints say

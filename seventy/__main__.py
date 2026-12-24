@@ -197,6 +197,8 @@ def cmd_engine(args: argparse.Namespace) -> int:
         os.environ["SEVENTY_NANO_FP8"] = "1"
     if args.mxfp8_rows:
         os.environ["SEVENTY_MXFP8_ROWS"] = "1"
+    if args.repeatable:
+        os.environ["SEVENTY_ROW_INVARIANT"] = "1"
     os.environ["SEVENTY_NGRAM_TABLE"] = args.ngram_table
     if args.mtp_experts != "model":
         os.environ["SEVENTY_MTP_EXPERTS"] = args.mtp_experts
@@ -530,6 +532,9 @@ def main(argv: list[str] | None = None) -> int:
     eng.add_argument("--mxfp8-rows", action="store_true",
                      help="MXFP8 weights (Flash-Next): FP8 with one scale per row instead of a scale per 32 values, "
                           "which rounds the smallest values; by default the products are exact")
+    eng.add_argument("--repeatable", action="store_true",
+                     help="the same reply to a seeded or greedy request whatever runs beside it (slower; off by "
+                          "default)")
     eng.add_argument("--ngram-table", choices=["auto", "preload", "mapped", "stream"], default="auto",
                      help="Qwen4-Exp models: how the GPUs reach the n-gram table: preload (a copy in pinned host "
                           "memory, fastest), mapped (rows read from the model file as used; the page cache keeps "

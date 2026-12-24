@@ -160,3 +160,23 @@ def test_ple_gate_matches_fp64(rows):
     want_n = rms(want_g, nc.double())
     torch.testing.assert_close(gated.double().cpu(), want_g, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(normed.double().cpu(), want_n, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.gpu
+def test_ple_gate_parts_give_the_bits_of_ple_gate():
+    """The PLE gates of the sequence-parallel prefill (kernels.ple_gate_scales on each GPU's rows, then
+    kernels.ple_gate_apply on all rows with the gathered factors) against kernels.ple_gate on all rows, which the
+    replicated path takes: the same bits."""
+    from seventy.ops import kernels
+
+    hc, hidden, eps, rows, share = 4, 2560, 1e-6, 300, 75
+    g = torch.Generator().manual_seed(11)
+    key = (torch.randn(rows, hc * hidden, generator=g) * 2).half().cuda()
+    value = torch.randn(rows, hidden, generator=g).half().cuda()
+    h = (torch.randn(rows, hc * hidden, generator=g) * 3).cuda()
+    nk, nq, nc = ((1 + torch.randn(hc * hidden, generator=g) * 0.1).cuda() for _ in range(3))
+    gated, normed = kernels.ple_gate(key, value, h, nk, nq, nc, hc, eps)
+    scales = torch.cat([kernels.ple_gate_scales(key[r : r + share], value[r : r + share], h[r : r + share], nk, nq,
+                                                hc, eps) for r in range(0, rows, share)])
+    parts = kernels.ple_gate_apply(value, scales, nc, hc)
+    assert torch.equal(parts[0], gated) and torch.equal(parts[1], normed)

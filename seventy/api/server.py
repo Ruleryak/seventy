@@ -655,8 +655,9 @@ def create_app(config: ServerConfig) -> FastAPI:
 
     def engine_fields(body: dict) -> dict:
         """The SamplingParams fields of vLLM's token fields (allowed_token_ids, bad_words, logprob_token_ids,
-        repetition_detection), llama.cpp's sampler fields (seventy.engine.chain) and the prefix-cache fields
-        (cache_salt, cache_prompt); values out of range are refused (ValueError)."""
+        repetition_detection), llama.cpp's sampler fields (seventy.engine.chain), the prefix-cache fields
+        (cache_salt, cache_prompt) and the order fields (service_tier, priority); values out of range are refused
+        (ValueError)."""
         from ..engine.chain import sampler_order
 
         def number(name, default, low=None, high=None, whole=False):
@@ -695,6 +696,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         if cache is not None and not isinstance(cache, bool):
             raise ValueError("cache_prompt must be true or false")
         out["cache_salt"], out["cache_prompt"] = salt or "", cache is not False
+        out["tier"], out["priority"] = fields.service_tier(body)[1], number("priority", 0, whole=True)
         if out["dry_base"] < 1.0:
             out["dry_base"] = 1.75
         if out["dry_multiplier"] > 0 and out["dry_penalty_last_n"] != 0:
@@ -890,6 +892,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         if len(prompt) >= max_len:
             return error(400, f"the prompt has {len(prompt)} tokens; the limit is {max_len - 1}")
         created = int(time.time())
+        tier = fields.tier_reply(body)
         raw_reply = form == "none"
         inline = form == "deepseek-legacy"
         stop_list = _stop_list(body.get("stop"))
@@ -1001,7 +1004,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     choice["token_ids"] = g["ids"]
                 choices.append(choice)
             result = {"id": rid, "object": "chat.completion", "created": created, "model": config.served_model_name,
-                      "choices": choices, "usage": usage(ptok, sum(g["tokens"] for g in got)), **extra}
+                      "choices": choices, "usage": usage(ptok, sum(g["tokens"] for g in got)), **tier, **extra}
             if params.prompt_logprobs is not None and prompt_lps:
                 result["prompt_logprobs"] = prompt_entries(prompt_lps)
             return result
@@ -1023,7 +1026,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 if ids_on:
                     ch["token_ids"] = toks or []
                 data = {"id": rid, "object": "chat.completion.chunk", "created": created,
-                        "model": config.served_model_name, "choices": [ch], **(top or {})}
+                        "model": config.served_model_name, **tier, "choices": [ch], **(top or {})}
                 if every_event:
                     data["usage"] = usage(ptok, sum(ctok))
                 return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
@@ -1067,7 +1070,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 yield "data: " + json.dumps({"error": {"message": str(e), "type": "server_error"}}) + "\n\n"
             if include_usage:
                 yield "data: " + json.dumps({"id": rid, "object": "chat.completion.chunk", "created": created,
-                                             "model": config.served_model_name, "choices": [],
+                                             "model": config.served_model_name, **tier, "choices": [],
                                              "usage": usage(ptok, sum(ctok))}) + "\n\n"
             yield "data: [DONE]\n\n"
 
@@ -1105,6 +1108,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         if not prompt or len(prompt) >= max_len:
             return error(400, f"the prompt must have 1 to {max_len - 1} tokens")
         created = int(time.time())
+        tier = fields.tier_reply(body)
         stop_list = _stop_list(body.get("stop"))
         echo = tokenizer.decode(prompt, skip_special_tokens=False) if body.get("echo") else ""
         keep_stop = bool(body.get("include_stop_str_in_output"))
@@ -1205,7 +1209,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     choice["prompt_token_ids"], choice["token_ids"] = prompt, g["ids"]
                 choices.append(choice)
             return {"id": rid, "object": "text_completion", "created": created,
-                    "model": config.served_model_name, "choices": choices,
+                    "model": config.served_model_name, **tier, "choices": choices,
                     "usage": usage(len(prompt), sum(g["tokens"] for g in got))}
 
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -1221,7 +1225,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     ch["token_ids"] = toks or []
                 started[i] = True
                 return "data: " + json.dumps({"id": rid, "object": "text_completion", "created": created,
-                                              "model": config.served_model_name, "choices": [ch]},
+                                              "model": config.served_model_name, **tier, "choices": [ch]},
                                              ensure_ascii=False) + "\n\n"
 
             offsets, ctok, started, echoed = [len(echo)] * n, [0] * n, [False] * n, [not echo_lp] * n
@@ -1246,7 +1250,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                 yield "data: " + json.dumps({"error": {"message": str(e), "type": "server_error"}}) + "\n\n"
             if include_usage:
                 yield "data: " + json.dumps({"id": rid, "object": "text_completion", "created": created,
-                                             "model": config.served_model_name, "choices": [],
+                                             "model": config.served_model_name, **tier, "choices": [],
                                              "usage": usage(len(prompt), sum(ctok))}) + "\n\n"
             yield "data: [DONE]\n\n"
 

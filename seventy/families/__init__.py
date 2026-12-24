@@ -51,6 +51,20 @@ def allocation_bytes(nbytes: int) -> int:
     """The bytes that PyTorch's CUDA allocator counts for a tensor of nbytes: whole blocks of ALLOCATION_BLOCK."""
     return -(-nbytes // ALLOCATION_BLOCK) * ALLOCATION_BLOCK
 
+
+def ordered_reduce_bytes(values: int, world: int) -> list[int]:
+    """The tensors that parallel.ordered_all_reduce of an FP32 tensor of values values on world GPUs holds at its
+    peak: up to split.GATHER_SUM_BYTES every rank's tensor and their FP32 sum; above, the padded copy when the values
+    do not split evenly over the GPUs, the exchanged shards, this rank's FP32 sum of its shard and the gathered
+    sums."""
+    from ..split import GATHER_SUM_BYTES
+
+    if values * 4 <= GATHER_SUM_BYTES:
+        return [world * values * 4, values * 4]
+    shard = -(-values // world)
+    padded = [shard * world * 4] if shard * world != values else []
+    return padded + [world * shard * 4, shard * 4, world * shard * 4]
+
 DTYPE_BYTES = {"act": 2, "float16": 2, "bfloat16": 2, "float32": 4, "int32": 4, "int64": 8, "int8": 1, "uint8": 1}
 
 COMMITS = ("recurrent", "window", "positional")
@@ -494,9 +508,11 @@ class Family:
     """The CUDA graphs' memory in the reserve estimate before a start measures it (memory.activation_estimate):
     a quarter GiB by default, the most that starts of most families measured."""
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """The CUDA graphs' memory on each of tp GPUs in the reserve estimate (memory.activation_estimate); captures:
-        the prompt steps capture features for a DFlash2 or DSpark drafter. graph_reserve by default."""
+        the prompt steps capture features for a DFlash2 or DSpark drafter, drafter: its method (memory.drafter_method:
+        "DFlash2" or "DSpark"; "MTP": the model's MTP layer; None: no drafter or not known). graph_reserve by
+        default."""
         return self.graph_reserve
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,

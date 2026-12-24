@@ -19,6 +19,8 @@ def gpu(monkeypatch):
     """A 32 GB V100 with used bytes in use (state["used"]), of which PyTorch's pool holds state["reserved"]; the
     memory fractions set (state["fractions"])."""
     state = {"used": 2 * GIB, "reserved": int(1.5 * GIB), "fractions": []}
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda d: SimpleNamespace(total_memory=TOTAL))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda d=None: (TOTAL - state["used"], TOTAL))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d=None: state["reserved"])
@@ -60,6 +62,20 @@ def test_hold_cap_limits_the_allocator_to_the_cap_less_the_memory_outside_it(gpu
     gpu["used"], gpu["reserved"] = 13 * GIB, 0
     with pytest.raises(RuntimeError, match=r"13\.00 GiB of the GPU is already in use outside seventy's tensors"):
         distributed.hold_cap(dev, 12 * GIB)
+
+
+def test_with_expandable_segments_the_pool_limit_leaves_room_for_whole_pages(gpu, monkeypatch):
+    """With expandable segments, PyTorch maps whole pages of 20 MiB but checks the memory fraction against an
+    allocation's size, a multiple of 2 MiB: one allocation can pass the fraction by 18 MiB. hold_cap sets the pool's
+    limit that much lower, so that the memory in use stays at the cap or less; without expandable segments the pool
+    may hold the cap less the memory outside it."""
+    dev = torch.device("cuda", 0)
+    assert distributed.EXPANDABLE_PASS == 18 * 2**20
+    distributed.hold_cap(dev, 12 * GIB)
+    assert gpu["fractions"] == [(12 * GIB - GIB // 2) / TOTAL]
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    distributed.hold_cap(dev, 12 * GIB)
+    assert gpu["fractions"][-1] == (12 * GIB - GIB // 2 - distributed.EXPANDABLE_PASS) / TOTAL
 
 
 def test_the_weights_check_uses_the_cap(gpu, monkeypatch):
@@ -146,6 +162,27 @@ def test_the_cap_is_held_again_while_the_engine_serves(gpu, capsys):
     gpu["used"] = 4 * GIB
     step(0, due=False)
     assert len(gpu["fractions"]) == 3 and e.memory["in_use"] == 13 * GIB
+
+
+def test_the_steps_of_the_start_check_no_cap(gpu):
+    """The start's own steps (the activation profile, Engine._measure_reserve) come before memory exists and often
+    more than engine.CAP_CHECK_SECONDS after the cap was set (the weights load in between): they hold no cap. Before,
+    such a step failed the start (no attribute memory)."""
+    import time
+
+    from seventy.engine import engine as eng
+
+    e = object.__new__(eng.Engine)
+    e.device, e._cap, e._capped = torch.device("cuda", 0), 12 * GIB, True
+    e._peers, e.workers, e.requests = [], [], {}
+    e.stats = {"steps": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
+    e.model, e.config = SimpleNamespace(par=SimpleNamespace(custom=None)), SimpleNamespace(expert_disk=0.0)
+    e.scheduler = SimpleNamespace(schedule=lambda: SimpleNamespace(copies=[], decode=[], prefill=[], replay=[]),
+                                  cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
+    e._cap_checked = time.monotonic() - 2 * eng.CAP_CHECK_SECONDS
+    gpu["used"] = 3 * GIB
+    e.step()
+    assert gpu["fractions"] == [] and e.stats["steps"] == 1
 
 
 def test_info_has_the_memory_in_use_of_the_latest_check():
