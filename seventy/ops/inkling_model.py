@@ -56,6 +56,42 @@ def mix(blocks: torch.Tensor | None, cur: torch.Tensor, query: torch.Tensor, wei
     return out, normed
 
 
+def rms(x: torch.Tensor, f32: tuple | None = None, f16: tuple | None = None, out: torch.Tensor | None = None
+        ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """RMS norms of the FP32 rows x [T, H] (unit column stride) in one launch (seventy_inkling_rms): f32 = (eps,
+    weight FP32 [H] or None) gives FP32 [T, H] (into out, a contiguous [T, H] tensor, when given), f16 = (eps, weight
+    or None) gives FP16 [T, H]. Returns (the FP32 rows or None, the FP16 rows or None). A row gets the same bits in a
+    call of any number of rows (PyTorch's mean, model.inkling2.rms, adds a row in an order that depends on the
+    number of rows)."""
+    _expect(x, "x", torch.float32)
+    if x.dim() != 2 or x.stride(1) != 1:
+        raise ValueError("rms: x must be [T, H] with unit column stride")
+    if f32 is None and f16 is None:
+        raise ValueError("rms: give f32, f16 or both")
+    t, dim = x.shape
+    y32 = y16 = None
+    w32 = w16 = None
+    if f32 is not None:
+        y32 = out if out is not None else torch.empty(t, dim, dtype=torch.float32, device=x.device)
+        if y32.dtype != torch.float32 or tuple(y32.shape) != (t, dim) or not y32.is_contiguous():
+            raise ValueError("rms: out must be a contiguous FP32 [T, H] tensor")
+        w32 = f32[1].contiguous() if f32[1] is not None else None
+    if f16 is not None:
+        y16 = torch.empty(t, dim, dtype=torch.float16, device=x.device)
+        w16 = f16[1].contiguous() if f16[1] is not None else None
+    for w in (w32, w16):
+        if w is not None:
+            _expect(w, "weight", torch.float32)
+            if w.numel() != dim:
+                raise ValueError(f"rms: a weight has {w.numel()} values for rows of {dim}")
+    check("inkling_rms", lib().seventy_inkling_rms(
+        y32.data_ptr() if y32 is not None else None, y16.data_ptr() if y16 is not None else None, x.data_ptr(),
+        x.stride(0) if t > 1 else dim, w32.data_ptr() if w32 is not None else None,
+        w16.data_ptr() if w16 is not None else None, t, dim, float(f32[0]) if f32 is not None else 0.0,
+        float(f16[0]) if f16 is not None else 0.0, _stream(x)))
+    return y32, y16
+
+
 def situ(gate_up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
     """SiTU-GLU of FP16 [rows, 2 * inter] = [gate | up] -> FP16 [rows, inter]."""
     _expect(gate_up, "gate_up", torch.float16)
@@ -93,13 +129,17 @@ def message_gates(x: torch.Tensor, m: torch.Tensor, down: torch.Tensor, fg: torc
 
 FUSED_GATE_TOKENS = 16
 """Most tokens of a step for gates_fused (decode and verify steps)."""
+ROW_INVARIANT_GATE_TOKENS = 64
+"""Most tokens of a step for gates_fused in the row-invariant mode (kernels.ROW_INVARIANT; hidden sizes that take the
+kernel's row path: a multiple of 8, at most 2,304): message_gates multiplies on cuBLAS, whose sums for a row depend on
+the number of rows."""
 
 
 def gates_fused(x: torch.Tensor, m: torch.Tensor, down: torch.Tensor, fg: torch.Tensor, weight: torch.Tensor,
                 eps: float) -> torch.Tensor:
     """message_gates with BF16 weights in two launches (seventy_inkling_gates_fused), for at most FUSED_GATE_TOKENS
-    tokens: x and m FP32 [G, T, H] (unit stride rows), down BF16 [G, R, 2H], fg BF16 [G, 2, H, R] (forget, gain),
-    weight FP32 [G, H]. FP16 [G, T, H]."""
+    tokens (ROW_INVARIANT_GATE_TOKENS on the kernel's row path): x and m FP32 [G, T, H] (unit stride rows), down BF16
+    [G, R, 2H], fg BF16 [G, 2, H, R] (forget, gain), weight FP32 [G, H]. FP16 [G, T, H]."""
     _expect(x, "x", torch.float32)
     _expect(m, "m", torch.float32)
     g, t, dim = x.shape

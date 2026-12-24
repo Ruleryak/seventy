@@ -77,9 +77,10 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
                           "vision_off": not c.vision,
                           "draft": engine.drafter is not None, "model_name": display_name(c.model),
                           "draft_name": display_name(c.draft_model) if engine.drafter is not None else None,
+                          "draft_method": engine.drafter.method if engine.drafter is not None else None,
                           "tensor_parallel": c.tensor_parallel,
                           "max_model_len": c.max_model_len, "max_num_seqs": c.max_num_seqs,
-                          "kv_dtype": c.kv_dtype, "memory": engine.memory}))
+                          "kv_dtype": c.kv_dtype, "memory": engine.memory, "fallbacks": engine.fallbacks}))
     ctx = zmq.Context()
     pull = ctx.socket(zmq.PULL)
     pull.connect(req_addr)
@@ -116,6 +117,7 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
             "running": len(s.running), "waiting": len(s.waiting),
             "kv_blocks_total": s.blocks.total, "kv_blocks_free": len(s.blocks.free),
             "block_size": engine.cache.block_size, "step_ms": step_ms, "uptime_s": time.time() - started,
+            "memory_in_use": engine.memory.get("in_use"),
         }
 
     alive = True
@@ -142,18 +144,39 @@ def engine_process_main(config: dict, req_addr: str, out_addr: str, ready) -> No
     except BaseException:
         failed = True
         traceback.print_exc()
-        raise
-    finally:
-        print("seventy: stopping the engine", flush=True)
-        _exit_after(60 if failed else 300, 70)
-        engine.close()
-        print("seventy: engine stopped", flush=True)
+    print("seventy: stopping the engine", flush=True)
+    _exit_after(60 if failed else 300, 70)
+    engine.close()
+    print("seventy: engine stopped", flush=True)
+    if failed:
+        raise SystemExit(1)
+
+
+def _first_message(conn, proc) -> tuple:
+    """The first message of the engine process: ("ready", info) or ("error", text). An engine process that ends
+    before it sends one (a fatal signal, os._exit, a killed process) closes the pipe; the error then gives how the
+    process ended, as an exit code or a signal name."""
+    import signal
+
+    try:
+        return conn.recv()
+    except EOFError:
+        proc.join(30)
+        code = proc.exitcode
+        if code is None:
+            how = "it closed its pipe and still runs"
+        elif code < 0:
+            how = f"signal {signal.Signals(-code).name}" if -code in signal.valid_signals() else f"signal {-code}"
+        else:
+            how = f"exit code {code}"
+        raise RuntimeError(f"the engine process stopped before it was ready ({how}); the lines before this one show "
+                           "the last stage that it reached") from None
 
 
 def _exit_after(seconds: float, code: int) -> None:
-    """End this process if it still runs after `seconds`: after a failed step the workers may wait in a collective
-    that never completes, and the shutdown would wait for them. The workers and the API process end when this
-    process is gone."""
+    """End this process if it still runs after `seconds`. A failed step aborts the collectives of every rank
+    (Engine.step, distributed.fail), so the shutdown does not wait for ranks in a collective; this timer only ends
+    a shutdown that still does not finish. The workers and the API process end when this process is gone."""
     import threading
 
     timer = threading.Timer(seconds, lambda: (print("seventy: the engine did not stop; exiting", flush=True),
@@ -268,7 +291,7 @@ class EngineClient:
             child.close()
             child = None
             loop = asyncio.get_running_loop()
-            kind, payload = await loop.run_in_executor(None, parent.recv)
+            kind, payload = await loop.run_in_executor(None, _first_message, parent, proc)
             if kind != "ready":
                 raise RuntimeError(f"the engine failed to start:\n{payload}")
             self.info = payload
@@ -283,17 +306,25 @@ class EngineClient:
             if parent is not None:
                 parent.close()
 
+    def take_stats(self, stats: dict) -> None:
+        """Keep the engine's latest counters, and the memory in use of /info current (the engine checks it again
+        while it serves under a memory cap: Engine._recheck_cap)."""
+        self.stats = stats
+        memory = self.info.get("memory")
+        if isinstance(memory, dict) and stats.get("memory_in_use") is not None:
+            memory["in_use"] = stats["memory_in_use"]
+
     async def _read(self) -> None:
         while True:
             msg = pickle.loads(await self.pull.recv())
             if msg[0] == "out":
-                self.stats = msg[2]
+                self.take_stats(msg[2])
                 for out in msg[1]:
                     q = self.queues.get(out.id)
                     if q is not None:
                         q.put_nowait(out)
             elif msg[0] == "stats":
-                self.stats = msg[1]
+                self.take_stats(msg[1])
             elif msg[0] == "error":
                 q = self.queues.get(msg[1])
                 if q is not None:
@@ -318,6 +349,8 @@ class EngineClient:
         arrival = arrival or time.time()
         first = True
         rid = request_id or uuid.uuid4().hex
+        if rid in self.queues:
+            raise ValueError(f"the request id {rid!r} is in use")
         q: asyncio.Queue = asyncio.Queue()
         self.queues[rid] = q
         await self.push.send(pickle.dumps(("add", rid, list(prompt), asdict(params), images)))

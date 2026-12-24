@@ -28,6 +28,10 @@ RECURRENT_MAX_TOKENS = 32
 SPLITS = int(os.environ.get("SEVENTY_GDP_SPLITS", "0"))
 """Blocks per head of the decode kernel: 0 = by the number of (sequence, head) pairs, 1, 2, 4, or -1 for the
 two-kernel path (A/B)."""
+ROW_INVARIANT_SPLITS = 2
+"""Blocks per head of gdp_recurrent in the row-invariant mode (kernels.ROW_INVARIANT) when SPLITS is 0: the blocks of
+a head add their parts of the output norm's sum of squares, so its bits depend on the split count, and the two-kernel
+path of many sequences is another sum; a fixed count gives a row the same bits in every batch and step."""
 COUNTERS = 1 << 20
 RECORD = 720
 """FP32 values per (row, head) of the decode workspace (the record of the two-kernel path for many sequences)."""
@@ -100,6 +104,12 @@ def gdp_recurrent(
         _expect(commit_lens, "commit_lens", torch.int32)
     work = torch.empty(y.shape[0] * layout.heads * RECORD, dtype=torch.float32, device=y.device)
     counters = _counter_buffer(y.device) if context_lens.numel() * layout.heads <= COUNTERS else None
+    splits = SPLITS if splits is None else splits
+    if splits == 0 and commit_lens is None:
+        from . import kernels
+
+        if kernels.ROW_INVARIANT:
+            splits = ROW_INVARIANT_SPLITS
     code = lib().seventy_gdp_recurrent(
         out.data_ptr() if out is not None else None, conv_state.data_ptr(), state.data_ptr(), y.data_ptr(),
         y.stride(0), conv_weight.data_ptr(), a_log.data_ptr(), dt_bias.data_ptr(),
@@ -108,7 +118,7 @@ def gdp_recurrent(
         1 if (commit or commit_lens is not None) else 0, context_lens.numel(), layout.heads, layout.dk, layout.dv,
         layout.nh, conv_weight.shape[1], eps, _decay_min(decay_min),
         work.data_ptr(), work.numel(), y.shape[0], counters.data_ptr() if counters is not None else None,
-        SPLITS if splits is None else splits, _stream(y),
+        splits, _stream(y),
     )
     check("gdp_recurrent", code)
     return out

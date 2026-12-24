@@ -10,10 +10,11 @@ A weight W with n output rows and k input columns is stored as:
 W[i, j] = e2m1(packed, i, j) * 2^(scales[i, j // 32] - 127)
 
 to_nvfp4 repacks an MXFP4 weight into an NVFP4 weight with a power-of-two scale per row (alpha), with no rounding:
-each group of 32 becomes two groups of 16 with the same E4M3 scale. E4M3 holds the powers of two 2^-9 to 2^8, so the
-repack is exact for the groups within 17 exponents of their row's largest. Groups further below (a few rows of
-Nano's experts with dead hidden units) become zero: their values are 2^-18 of the row's largest or less. The kernels
-of seventy.nvfp4 then read the weight.
+each group of 32 becomes two groups of 16 with the same E4M3 scale, and the kernels of seventy.nvfp4 then read the
+weight. E4M3 holds the powers of two 2^-9 to 2^8, so a row has an NVFP4 form only when all its groups with a value
+other than zero are within 17 exponents of the largest of them (fits_nvfp4). A weight with a wider row has no NVFP4
+form: the repack raises ValueError and changes no value. Such a weight stays in its MXFP4 blocks
+(seventy.model.latent_moe keeps the layer's experts on the exact GGUF kernel, which applies each E8M0 scale in FP32).
 """
 
 from __future__ import annotations
@@ -72,47 +73,83 @@ def dequantize(w: Mxfp4Weight, dtype: torch.dtype = torch.float32) -> torch.Tens
     return grouped.view(shape).to(dtype)
 
 
-def row_exponent_span(scales: torch.Tensor) -> torch.Tensor:
-    """For each row of scale bytes uint8 [..., n, k / 32]: the largest minus the smallest exponent (int32)."""
+def live_groups(packed: torch.Tensor) -> torch.Tensor:
+    """For packed codes uint8 [..., n, k / 2]: bool [..., n, k / 32], the groups with a value other than zero (the
+    codes 0 and 8 are +0 and -0). The scale of a group of zeros changes no value."""
+    nonzero = (packed & 0x77) != 0
+    return nonzero.view(*packed.shape[:-1], packed.shape[-1] // (GROUP // 2), GROUP // 2).any(dim=-1)
+
+
+def row_exponent_span(scales: torch.Tensor, packed: torch.Tensor | None = None) -> torch.Tensor:
+    """For each row of scale bytes uint8 [..., n, k / 32]: the largest minus the smallest exponent (int32); with
+    packed (the row's codes), of the groups that hold a value other than zero (0 for a row of zeros)."""
     s = scales.to(torch.int32)
-    return s.amax(dim=-1) - s.amin(dim=-1)
+    if packed is None:
+        return s.amax(dim=-1) - s.amin(dim=-1)
+    live = live_groups(packed)
+    top = torch.where(live, s, torch.full_like(s, -1)).amax(dim=-1)
+    low = torch.where(live, s, torch.full_like(s, 256)).amin(dim=-1)
+    return (top - low).clamp(min=0)
 
 
-def flushed_groups(scales: torch.Tensor) -> torch.Tensor:
-    """Per row of scale bytes uint8 [..., n, k / 32]: the groups more than 17 exponents below the row's largest
-    (int64 count), which nvfp4_scales flushes to zero."""
+ALPHA_MIN_TOP = E4M3_POW2_MAX + 1
+"""The smallest row maximum of scale bytes whose alpha 2^(E - 127 - 8) is a normal FP32 number."""
+ZERO_ROW_TOP = 127
+"""The scale byte that stands for the largest exponent of a row of zeros (alpha 2^-8)."""
+
+
+def _row_top(scales: torch.Tensor, packed: torch.Tensor | None) -> torch.Tensor:
+    """The largest scale byte (int32 [..., n]) of each row's groups with a value other than zero (all groups without
+    packed); ZERO_ROW_TOP for a row of zeros."""
     s = scales.to(torch.int32)
-    return (s < s.amax(dim=-1, keepdim=True) - E4M3_POW2_SPAN).sum(dim=-1)
+    if packed is None:
+        return s.amax(dim=-1)
+    top = torch.where(live_groups(packed), s, torch.full_like(s, -1)).amax(dim=-1)
+    return torch.where(top < 0, torch.full_like(top, ZERO_ROW_TOP), top)
 
 
-def nvfp4_scales(scales: torch.Tensor, flush: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+def fits_nvfp4(scales: torch.Tensor, packed: torch.Tensor | None = None) -> bool:
+    """Whether every row of scale bytes uint8 [..., n, k / 32] has an NVFP4 form (nvfp4_scales): no group more than
+    17 exponents below its row's largest, and a largest byte of ALPHA_MIN_TOP or more (a normal FP32 alpha). With
+    packed (the codes uint8 [..., n, k / 2]) the groups of zeros do not count: any scale holds them."""
+    if not scales.numel():
+        return True
+    if int(row_exponent_span(scales, packed).max()) > E4M3_POW2_SPAN:
+        return False
+    return int(_row_top(scales, packed).min()) >= ALPHA_MIN_TOP
+
+
+def nvfp4_scales(scales: torch.Tensor, packed: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """The NVFP4 scales of MXFP4 scale bytes uint8 [..., n, k / 32], on their device: (E4M3 bytes uint8
-    [..., n, k / 16], alpha FP32 [..., n]) with W = e2m1 * e4m3 * alpha. For a row with largest exponent E, each
-    group's E4M3 scale is 2^(E_group - E + 8) and alpha is 2^(E - 127 - 8): exact for the groups within 17 exponents
-    of E (the E4M3 powers of two 2^-9 .. 2^8). Groups further below get the scale 0 (flush): their values are at
-    most 2^-18 of the row's largest. flush=False raises ValueError for such rows instead. The byte 255 (NaN)
-    raises ValueError."""
+    [..., n, k / 16], alpha FP32 [..., n]) with W = e2m1 * e4m3 * alpha, every value as stored. For a row with largest
+    exponent E, each group's E4M3 scale is 2^(E_group - E + 8) and alpha is 2^(E - 127 - 8): the E4M3 powers of two
+    2^-9 .. 2^8. With packed (the codes), E is the largest exponent of the groups with a value other than zero, and
+    a group of zeros gets the scale 0 (its values stay zero). A row without such a form (fits_nvfp4) raises
+    ValueError, as does the byte 255 (NaN)."""
     if bool((scales == 255).any()):
         raise ValueError("MXFP4 scale byte 255 (NaN)")
-    if not flush:
-        span = row_exponent_span(scales)
-        if bool((span > E4M3_POW2_SPAN).any()):
-            raise ValueError(f"MXFP4 rows span up to {int(span.max())} exponents; E4M3 holds {E4M3_POW2_SPAN + 1}")
+    if not fits_nvfp4(scales, packed):
+        span = int(row_exponent_span(scales, packed).max())
+        raise ValueError(f"MXFP4 rows span up to {span} exponents (E4M3 holds {E4M3_POW2_SPAN + 1}) or have a scale "
+                         f"below 2^{ALPHA_MIN_TOP - 127}: no NVFP4 form")
     s = scales.to(torch.int32)
-    top = s.amax(dim=-1, keepdim=True)
+    top = _row_top(scales, packed).unsqueeze(-1)
     rel = s - top + E4M3_POW2_MAX
     normal = (rel + 7).clamp(min=0) << 3
     subnormal = torch.bitwise_left_shift(torch.ones_like(rel), (rel - E4M3_POW2_MIN).clamp(min=0, max=2))
-    e4m3 = torch.where(rel >= -6, normal, torch.where(rel >= E4M3_POW2_MIN, subnormal, torch.zeros_like(rel)))
+    e4m3 = torch.where(rel >= -6, normal, subnormal)
+    if packed is not None:
+        e4m3 = torch.where(live_groups(packed), e4m3, torch.zeros_like(e4m3))
     e4m3 = e4m3.to(torch.uint8).repeat_interleave(2, dim=-1)
     alpha = torch.exp2((top.squeeze(-1) - 127 - E4M3_POW2_MAX).double()).float()
     return e4m3.contiguous(), alpha
 
 
-def to_nvfp4(w: Mxfp4Weight, flush: bool = True) -> tuple[Nvfp4Weight, torch.Tensor]:
+def to_nvfp4(w: Mxfp4Weight) -> tuple[Nvfp4Weight, torch.Tensor]:
     """The NVFP4 form of w (nvfp4_scales): (an Nvfp4Weight with global scale 1 and the same codes, alpha FP32 [n]),
-    so that W[i, j] = nvfp4.dequantize(...)[i, j] * alpha[i] (exact, except flushed groups)."""
-    e4m3, alpha = nvfp4_scales(w.scales, flush)
+    so that W[i, j] = nvfp4.dequantize(...)[i, j] * alpha[i] with no rounding. ValueError when a row has no NVFP4
+    form (fits_nvfp4)."""
+    e4m3, alpha = nvfp4_scales(w.scales, w.packed)
     return Nvfp4Weight(packed=w.packed.contiguous(), scales=e4m3, global_scale=1.0), alpha
 
 

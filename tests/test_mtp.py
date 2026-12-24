@@ -1,6 +1,6 @@
 """The parts of the MTP drafter that need no model on the GPU: NVFP4 rounding on the GPU, the NVFP4 copy of a packed
 LM head, the block table margin and the one-row draft steps past a sequence's blocks, the acceptance counters per draft
-position, and the check for an MTP layer in a checkpoint."""
+position, the first drafts after a prefill, and the check for an MTP layer in a checkpoint."""
 
 import types
 
@@ -73,6 +73,49 @@ def test_accepted_drafts_are_counted_per_position():
     assert eng.stats["accepted_at"] == [3, 2, 1, 1]
 
 
+def test_the_first_draft_after_a_prompt_snapshot_takes_the_prefill_pass():
+    """A prefill that stops one token before the end of the prompt (the prompt snapshot) has the prompt's last token
+    at hand: its MTP pass writes the last prefill row with that token, and the first draft takes that pass's output.
+    A one-row pass over the row again would write the row's MTP keys and values with the sums of another step size,
+    and a later request that resumes from the snapshot would then not have the state of a prefill that went on past
+    the row. A prefill that ends with the prompt (the sampled token comes after it) needs the one-row pass."""
+    from seventy.engine.sampling import SamplingParams
+    from seventy.engine.scheduler import Request, Status, Work
+
+    passes = []
+
+    def run(tokens, hidden, step, cache):
+        passes.append(tokens.tolist())
+        return hidden * 10 + tokens[:, None]
+
+    drafter = mtp.MtpDrafter.__new__(mtp.MtpDrafter)
+    drafter.run = run
+    drafter.argmax = lambda h: h[:, 0].long()
+    drafter.chain = lambda h, first, positions, tables, delta, slots, cache: first[:, None]
+    drafter.table_margin = lambda block_size: 1
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.drafter, runner.device, runner.peers, runner.mtp = drafter, torch.device("cpu"), [], True
+    runner.cache = types.SimpleNamespace(block_size=16, scratch_block=99)
+    runner._feats, runner._run_step = torch.arange(15.0)[:, None], None
+    kept = []
+    eng = types.SimpleNamespace(runner=runner, _mtp_ready={}, _keep_drafts=lambda rs, d: kept.append(d.tokens))
+    held = Request("held", list(range(100, 110)), SamplingParams(max_tokens=4))
+    ends = Request("ends", list(range(200, 206)), SamplingParams(max_tokens=4))
+    for r in (held, ends):
+        r.slot, r.blocks, r.status = 0, [1], Status.RUNNING
+    work = [Work(held, 0, 9, "none"), Work(ends, 0, 6, "last")]
+    Engine._prefill_context(eng, work)
+    held.computed, ends.computed = 9, 6
+    ends.output.append(42)
+    Engine._draft_after_prefill(eng, work)
+    assert passes == [list(range(101, 110)) + list(range(201, 206)) + [0], [42]]
+    assert kept[0][:, 0].tolist() == [8 * 10 + 109, 14 * 10 + 42]
+
+
+def test_the_test_model_has_an_mtp_layer(model_path):
+    assert has_mtp(model_path)
+
+
 def test_an_mtp_layer_is_found_in_a_single_file_checkpoint(tmp_path):
     from safetensors.torch import save_file
 
@@ -82,3 +125,20 @@ def test_an_mtp_layer_is_found_in_a_single_file_checkpoint(tmp_path):
     save_file({names[0]: torch.zeros(2)}, str(tmp_path / "model.safetensors"))
     assert not has_mtp(tmp_path)
     assert not has_mtp(tmp_path / "missing")
+
+
+def test_the_first_qwen4_mtp_layer_is_recognized(monkeypatch):
+    """first_qwen4_mtp compares the sha256 of the FP32 values of mtp.pre_fc_norm_embedding.weight with
+    QWEN4_FIRST_MTP, in any storage type of the checkpoint (BF16 here, as the FP32 values that a GGUF file keeps)."""
+    import hashlib
+
+    from seventy.model import mtp_exp
+
+    first = torch.linspace(-0.5, 0.5, 2048).bfloat16()
+    ckpt = types.SimpleNamespace(tensor=lambda name: first)
+    monkeypatch.setattr(mtp_exp, "QWEN4_FIRST_MTP", hashlib.sha256(first.float().numpy().tobytes()).hexdigest())
+    assert mtp_exp.first_qwen4_mtp(ckpt)
+    ckpt.tensor = lambda name: first.float()
+    assert mtp_exp.first_qwen4_mtp(ckpt)
+    ckpt.tensor = lambda name: first.float() * 1.001
+    assert not mtp_exp.first_qwen4_mtp(ckpt)

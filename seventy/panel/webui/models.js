@@ -7,8 +7,8 @@
 const MODELS = {
   tab: "recommended", family: null, instFamily: "all",
   catalog: null, list: null, inv: null, prefs: null, downloads: [], confirm: null, removePlans: {}, removeMode: "list",
-  notice: null, removing: false,
-  plans: {}, errors: {}, checking: {},
+  notice: null, removing: false, readErrors: {},
+  plans: {}, errors: {}, checking: {}, updates: {},
   find: { view: null, check: null, checkRepo: "", folder: null, folderPath: "", search: null, query: "", busy: null, error: null },
 };
 
@@ -22,7 +22,8 @@ function gpuCount() { return Math.max(1, Math.min(8, (MODELS.inv && MODELS.inv.g
 
 /* One cell of a GPU column, from a row of /api/models/plans or of the catalog (shipped facts). */
 function fitCell(row) {
-  if (!row) return el("span", { class: "cell na" }, "…");
+  if (!row || !row.state && MODELS.readErrors.plans) return el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read");
+  if (!row.state) return el("span", { class: "cell na", title: "Planning…" }, "…");
   const kind = ["split", "unknown"].includes(row.state) ? "na" : row.state;
   const tokens = row.tokens ? `${fmt.short(row.tokens)} tokens` : "";
   const text = ["yes", "tight", "ram"].includes(row.state) ? tokens || "fits" : row.state === "no" ? "no" : row.state === "unknown" ? "?" : "–";
@@ -49,7 +50,7 @@ function hostParts(parts) {
 }
 function hostText(h) { return h.most - h.least > 2 ** 30 ? `${fmt.gib(h.least)} to ${fmt.gib(h.most)}` : fmt.gib(h.most); }
 function hostCell(h) {
-  if (h === "loading") return el("span", { class: "cell na" }, "…");
+  if (h === "loading") return MODELS.readErrors.plans ? el("span", { class: "cell no", title: `The plans cannot be read: ${MODELS.readErrors.plans}` }, "not read") : el("span", { class: "cell na" }, "…");
   if (!h) return el("span", { class: "cell na", title: "No GPU count of this machine runs the build." }, "–");
   const text = hostText(h);
   const counts = h.rows.map((r) => `${r.gpus} GPU${r.gpus > 1 ? "s" : ""}: ${fmt.gib(r.host)} (${hostParts(r.host_parts)})`);
@@ -118,7 +119,7 @@ function aboutTarget(d) {
 }
 function aboutDrafter(d, list) {
   const names = (d.targets || []).map((p) => modelName((list.find((m) => m.path === p) || { name: p }).name));
-  const what = `${d.method || "DFlash2"} drafter, ${d.drafts ? `${d.drafts} drafts per step` : `block of ${d.block_size}`}`;
+  const what = `${drafterLabel(d)}, ${d.drafts ? `${d.drafts} drafts per step` : `block of ${d.block_size}`}`;
   return sentence(`${what}; ${d.targets ? (names.length ? `fits ${names.join(", ")}` : "fits no model on this machine") : d.base ? `for ${d.base}` : ""}`);
 }
 function whereText(path) {
@@ -126,10 +127,19 @@ function whereText(path) {
 }
 
 /* ---------- loading ---------- */
+/* A request of the page that failed: its error under the tabs (MODELS.readErrors[what]) until it works again. */
+function readError(what, e) {
+  if (e) MODELS.readErrors[what] = e.message; else delete MODELS.readErrors[what];
+}
 async function loadModelsPage(full) {
-  const want = [api("/api/downloads").catch(() => [])];
+  const want = [api("/api/downloads").then((d) => { readError("downloads"); return d; }).catch((e) => { readError("downloads", e); return MODELS.downloads; })];
   if (full || !MODELS.catalog) want.push(api("/api/models").then(async (list) => [await api("/api/catalog"), list]), api("/api/inventory"), api("/api/prefs"));
-  const [downloads, pair, inv, prefs] = await Promise.all(want);
+  let downloads, pair, inv, prefs;
+  try { [downloads, pair, inv, prefs] = await Promise.all(want); readError("page"); }
+  catch (e) {
+    if (!MODELS.catalog) { $("page-models").replaceChildren(pageHead("Models"), el("div", { class: "msg bad" }, `The panel cannot read the models, the catalog or the GPUs: ${e.message}`)); return; }
+    readError("page", e); renderModels(); return;
+  }
   const [catalog, list] = pair || [];
   MODELS.downloads = downloads;
   if (catalog) {
@@ -139,7 +149,7 @@ async function loadModelsPage(full) {
     renderModels();
     const paths = list.filter((m) => m.kind === "target" && m.ok).map((m) => m.path);
     if (paths.length) {
-      try { Object.assign(MODELS.plans, await api("/api/models/plans", { body: { paths } })); } catch (_) { }
+      try { Object.assign(MODELS.plans, await api("/api/models/plans", { body: { paths } })); readError("plans"); } catch (e) { readError("plans", e); }
     }
   }
   renderModels();
@@ -156,7 +166,7 @@ function watchCheck(id, onStep) {
   (async () => {
     while (busy) {
       await new Promise((r) => setTimeout(r, 400));
-      const p = await api(`/api/models/check-progress?id=${id}`).catch(() => null);
+      const p = await api(`/api/models/check-progress?id=${id}`).catch((e) => ({ error: e.message }));
       if (busy) onStep(p);
     }
   })();
@@ -165,7 +175,7 @@ function watchCheck(id, onStep) {
 async function startDownload(key, body, btn) {
   const id = Math.random().toString(36).slice(2);
   if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
-  const stop = watchCheck(id, (p) => { if (btn && p && p.total) btn.textContent = `Checking ${p.done} of ${p.total}`; });
+  const stop = watchCheck(id, (p) => { if (btn && p && p.error) btn.textContent = "Checking (progress not read)"; else if (btn && p && p.total) btn.textContent = `Checking ${p.done} of ${p.total}`; });
   delete MODELS.errors[key];
   try { await api("/api/downloads", { body: { ...body, check_id: id } }); }
   catch (e) { MODELS.errors[key] = e.message; }
@@ -273,6 +283,79 @@ function installedRows() {
   }
   return rows;
 }
+/* ---------- updates of installed models ---------- */
+/* "Check for updates" of a model or drafter whose Hub repository the panel knows (m.source: a folder of the Hugging
+   Face cache or a GGUF build that the panel downloaded). Only a click asks the download source: for the newest
+   revision and the hashes of the files that the folder holds (the cache names its files by their hashes, so no
+   model file is read). An update fetches the changed files only. MODELS.updates[path]: { busy } while a request
+   runs, { result } of the last check, { error }. */
+function updateDownload(m) {
+  return MODELS.downloads.filter((d) => d.update && (d.update.path === m.path || d.path === m.path)).slice(-1)[0];
+}
+async function checkUpdates(path) {
+  MODELS.updates[path] = { busy: true };
+  renderModels();
+  try { MODELS.updates[path] = { result: await api("/api/models/check-updates", { body: { path } }) }; }
+  catch (e) { MODELS.updates[path] = { error: e.message }; }
+  renderModels();
+}
+async function runUpdate(path) {
+  MODELS.updates[path] = { ...MODELS.updates[path], busy: true };
+  renderModels();
+  try {
+    const r = await api("/api/models/update", { body: { path } });
+    MODELS.updates[path] = r.state === "current" ? { result: r.check } : {};
+  } catch (e) { MODELS.updates[path] = { error: e.message }; }
+  await loadModelsPage(false);
+}
+const shortRev = (r) => (r ? r.slice(0, 7) : "unknown");
+/* The tooltip of a check: per repository, the revisions and the files to fetch with their sizes. */
+function updateTitle(r) {
+  const lines = [];
+  for (const x of r.repos) {
+    const fetch = [...x.changed.map((f) => `${f.file} (${fmt.gb(f.bytes)}, changed)`), ...x.added.map((f) => `${f.file} (${fmt.gb(f.bytes)}, new)`)];
+    lines.push(`${x.repo}: Hub revision ${shortRev(x.hub)}, this machine ${x.local.map(shortRev).join(", ")}; ${x.same} file${x.same === 1 ? "" : "s"} the same`
+      + (fetch.length ? `; to fetch: ${fetch.join(", ")}` : "") + (x.gone.length ? `; no longer on the Hub (kept): ${x.gone.join(", ")}` : "")
+      + (x.note ? `; ${x.note}` : ""));
+  }
+  return lines.join(". ") + ".";
+}
+const UPDATE_IDLE = "Asks the download source for the newest revision of the model's repository and the hashes of its files, and compares them with the files on this machine. It reads no model file and downloads nothing.";
+const UPDATE_NONE = "The panel checks models in the Hugging Face cache and GGUF builds that it downloaded. It does not know the Hub repository of a folder that you added.";
+function updateControl(m) {
+  const base = { class: "btn small upd", type: "button" };
+  const check = () => checkUpdates(m.path);
+  if (!m.source) return el("button", { ...base, disabled: true, title: UPDATE_NONE }, "Check for updates");
+  const d = updateDownload(m);
+  const u = MODELS.updates[m.path] || {};
+  if (d && d.state === "queued" && d.after) return el("div", { class: "dl-progress upd" }, el("div", { class: "xsmall ink2", title: "One download of a repository runs at a time; this update waits for the other." }, "Update queued"));
+  if (d && ["queued", "running"].includes(d.state)) {
+    const share = d.total ? Math.min(1, d.done / d.total) : 0;
+    return el("div", { class: "dl-progress upd", title: `Fetching ${d.update.files} changed file${d.update.files === 1 ? "" : "s"} of ${d.repo}` },
+      el("div", { class: "xsmall ink2" }, d.total ? `Update: ${fmt.gb(d.done)} of ${fmt.gb(d.total)}` : "Update: starting…"),
+      el("div", { class: "meter-thin" }, el("div", { style: `width:${(share * 100).toFixed(1)}%` })));
+  }
+  if (u.busy) return el("button", { ...base, disabled: true }, "Checking…");
+  if (u.error) return el("button", { ...base, title: `The check failed: ${sentence(u.error)} Click to check again.`, onclick: check }, "Check again");
+  if (u.result && u.result.state === "incomplete") {
+    const miss = u.result.missing;
+    return el("button", { ...base, disabled: true, title: `The folder lacks ${miss.length} file${miss.length === 1 ? "" : "s"} that it names (for example ${miss[0]}), so it gets no update. Download the model again.` }, "Incomplete");
+  }
+  if (u.result && u.result.state === "update") {
+    const r = u.result;
+    const why = r.blocked ? ` The update cannot start now: ${r.blocked}.` : " Click to fetch these files.";
+    return el("button", { ...base, class: "btn small primary upd", disabled: r.blocked ? true : null, title: updateTitle(r) + why, onclick: () => runUpdate(m.path) },
+      `Update · ${fmt.gb(r.bytes)}`);
+  }
+  if (u.result) return el("button", { ...base, title: `Up to date. ${updateTitle(u.result)} Click to check again.`, onclick: check }, "Up to date");
+  if (d && d.state === "done") {
+    const kept = d.update.kept ? ` ${sentence(d.update.kept)}` : d.update.removed ? ` ${d.update.removed} old file${d.update.removed === 1 ? "" : "s"} left the cache.` : "";
+    return el("button", { ...base, title: `Updated: fetched ${d.update.fetched} file${d.update.fetched === 1 ? "" : "s"} (${fmt.gb(d.total)}).${kept} Click to check again.`, onclick: check }, "Updated");
+  }
+  if (d && d.state === "failed") return el("button", { ...base, title: `The update failed: ${sentence(d.error)} Click to check again.`, onclick: check }, "Update failed");
+  return el("button", { ...base, title: UPDATE_IDLE, onclick: check }, "Check for updates");
+}
+
 function removeButton(m) {
   return el("button", { class: "btn small danger", type: "button", "aria-expanded": String(MODELS.confirm === m.path), onclick: () => openRemove(m.path) }, "Remove");
 }
@@ -283,9 +366,10 @@ function installedRow(m, list) {
   const rows = [];
   const saved = savedUse(m.path) ? el("span", { class: "badge acc", title: "The saved start settings use it." }, "In the saved start settings") : "";
   if (m.kind === "drafter") {
-    rows.push(itemRow({ sub: true, name: `${d.method || "DFlash2"} drafter`, tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
+    rows.push(itemRow({ sub: true, name: drafterLabel(d), tags: [m.ok ? el("span", { class: "badge ok" }, "Ready") : el("span", { class: "badge bad" }, "Cannot serve"), saved],
       repo: m.name, about: (m.ok ? aboutDrafter(d, list) : sentence(m.reasons.join("; "))) + " " + whereText(m.path),
-      size: fmt.gb(m.size), span: "used with its model, on the model's GPUs", bad: !m.ok, action: removeButton(m) }));
+      size: fmt.gb(m.size), span: "used with its model, on the model's GPUs", bad: !m.ok,
+      action: el("div", { class: "acts" }, el("span", { class: "row" }, removeButton(m)), updateControl(m)) }));
   } else if (!m.ok) {
     const again = repo && !MODELS.downloads.some((x) => x.repo === repo && ["queued", "running"].includes(x.state));
     rows.push(itemRow({ bad: true, name: short, tags: [el("span", { class: "badge bad" }, "Cannot serve"), saved], repo: repo || m.path,
@@ -366,7 +450,7 @@ function confirmRow(m, short) {
 /* " The plan uses the <drafter>." for a plan's draft_model (the MTP layer or a drafter folder of list), else "". */
 function planDrafter(draft, d, list) {
   if (!draft) return "";
-  const name = draft === "mtp" ? (d.mtp_name || "MTP layer") : `${((list.find((x) => x.path === draft) || {}).details || {}).method || "DFlash2"} drafter`;
+  const name = draft === "mtp" ? (d.mtp_name || "MTP layer") : drafterLabel((list.find((x) => x.path === draft) || {}).details);
   return ` The plan uses the ${name}.`;
 }
 function readyRow(m, list, short, repo, saved) {
@@ -374,8 +458,10 @@ function readyRow(m, list, short, repo, saved) {
   const plan = MODELS.plans[m.path];
   const rows = plan && plan.rows ? plan.rows : Array.from({ length: gpuCount() }, (_, i) => ({ gpus: i + 1 }));
   return itemRow({ name: short, tags: [el("span", { class: "badge ok" }, "Ready"), saved], repo: repo || m.path,
-    about: `${aboutTarget(d)} ${whereText(m.path)}${planDrafter(plan && plan.draft_model, d, list)}`, size: fmt.gb(m.size), rows,
-    host: plan && plan.rows ? plan.host || null : "loading", action: el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)) });
+    about: `${aboutTarget(d)} ${whereText(m.path)}${planDrafter(plan && plan.draft_model, d, list)}${plan && plan.drafter_error ? ` ${sentence(plan.drafter_error)}` : ""}`, size: fmt.gb(m.size), rows,
+    host: plan && plan.rows ? plan.host || null : "loading",
+    action: el("div", { class: "acts" }, el("span", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => startWith(m.path) }, "Start with this"), removeButton(m)),
+      updateControl(m)) });
 }
 
 /* ---------- Find and import ---------- */
@@ -434,7 +520,7 @@ function checkRows(c) {
     const ok = variants.filter((v) => !v.reasons.length), bad = variants.filter((v) => v.reasons.length);
     const what = [d.architecture ? `GGUF files of ${d.architecture}` : "GGUF files",
       d.base_model ? `configuration and tokenizer from ${d.base_model}` : "", d.vision ? `reads ${d.video === false ? "images" : "images and video"} (${d.mmproj_file.file})` : "text only",
-      d.mtp_file ? `Download adds the ${d.mtp_file.kind || "MTP"} file ${d.mtp_file.file} to variants without an MTP layer` : "",
+      d.mtp_file ? `Download adds the ${d.mtp_file.kind || "MTP"} file ${d.mtp_file.file} to variants without an MTP layer` : d.mtp_problem || "",
       `${variants.length} variant${variants.length === 1 ? "" : "s"}`].filter(Boolean).join("; ");
     rows.push(itemRow({ sub: true, name: "What it is", about: sentence(what) + (c.reasons.length ? ` ${sentence(c.reasons.join("; "))}` : ""), span: c.ok ? "fits per variant below" : "" }));
     for (const v of ok) {
@@ -536,7 +622,7 @@ function findPage() {
     const label = d.state === "failed" ? "failed" : d.state === "done" ? "done" : d.state === "queued" && d.after ? queuedText(d) : d.total ? `${fmt.gb(d.done)} of ${fmt.gb(d.total)}` : d.state;
     return el("div", { class: "download" }, el("div", { class: "row" }, el("strong", { class: "grow" }, d.repo + (d.gguf ? ` (${d.gguf.variant})` : "")), el("span", { class: "small muted" }, label)),
       ["queued", "running"].includes(d.state) ? el("div", { class: "meter-thin" }, el("div", { style: `width:${(share * 100).toFixed(1)}%` })) : "",
-      d.error ? el("div", { class: "small bad-ink" }, d.error) : "");
+      d.error ? el("div", { class: "small bad-ink" }, d.error) : "", d.progress_error ? el("div", { class: "small bad-ink" }, d.progress_error) : "");
   })), { meta: `${downs.filter((d) => ["queued", "running"].includes(d.state)).length} running` }));
   return out;
 }
@@ -548,12 +634,15 @@ function renderModels() {
   const { inv, list } = MODELS;
   const nInst = list.length;
   const mem = inv && inv.gpus.length ? [...new Set(inv.gpus.map((g) => fmt.gib(g.memory_total)))] : [];
-  const sub = inv ? `${fmt.gb(inv.disk_free)} free on disk. Each GPU column is a count of this machine's ${mem.length === 1 ? mem[0] : ""} GPUs${mem.length > 1 ? ", largest first" : ""}.`.replace("  ", " ") : "";
+  const capped = inv && inv.gpus.some((g) => g.memory_physical) ? " The panel takes each GPU as a GPU of this size (seventy panel --gpu-memory)." : "";
+  const sub = inv ? `${fmt.gb(inv.disk_free)} free on disk. Each GPU column is a count of this machine's ${mem.length === 1 ? mem[0] : ""} GPUs${mem.length > 1 ? ", largest first" : ""}.${capped}`.replace("  ", " ") : "";
   const tabs = el("div", { class: "tabs-page", role: "tablist", "aria-label": "Models" },
     ...[["recommended", "Recommended"], ["installed", "Installed", nInst], ["find", "Find and import"]].map(([k, l, c]) =>
       el("button", { type: "button", role: "tab", "aria-selected": String(MODELS.tab === k), onclick: () => go(k === "recommended" ? `models/recommended/${MODELS.family}` : `models/${k}`) },
         l, c !== undefined ? el("span", { class: "count" }, String(c)) : "")));
   const out = [pageHead("Models", sub), tabs];
+  const READ_WHAT = { plans: "the plans of the GPU columns", downloads: "the downloads", page: "the models, the catalog or the GPUs again (the page shows the last answer)" };
+  for (const [what, err] of Object.entries(MODELS.readErrors)) out.push(el("div", { class: "msg bad notice", "data-read-error": what }, el("span", {}, `The panel cannot read ${READ_WHAT[what] || what}: ${err}`)));
   hostColumn = MODELS.tab !== "find";
   if (MODELS.tab === "recommended") {
     const fam = MODELS.catalog.tabs.find((t) => t.tab === MODELS.family) || MODELS.catalog.tabs[0];
@@ -590,7 +679,8 @@ PAGES.models = {
     api("/api/downloads").then((list) => {
       const done = list.some((d) => d.state === "done" && MODELS.downloads.some((o) => o.id === d.id && o.state !== "done"));
       MODELS.downloads = list;
+      readError("downloads");
       if (done) loadModelsPage(true); else renderModels();
-    }).catch(() => { });
+    }).catch((e) => { readError("downloads", e); renderModels(); });
   },
 };

@@ -14,8 +14,10 @@ import numpy as np
 import torch
 
 from ..engine.cache import ModelCache
+from ..ops import kernels
 from . import penalties
 from .graphs import DecodeGraphs
+from .sampling import host_only
 from .scheduler import Work
 from .spec_graphs import SpecGraphs
 from .step import SequenceChunk, StepInput
@@ -58,6 +60,7 @@ class ModelRunner:
         self.layers = drafter.cfg.target_layers if drafter is not None else ()
         self._run_step = None
         self._feats = None
+        self._mtp_out = None
         self._stash = None
         self._step = None
         self.spec_graphs: SpecGraphs | None = None
@@ -77,8 +80,10 @@ class ModelRunner:
             if reply[0] != "captured":
                 raise RuntimeError(f"a worker failed to capture CUDA graphs: {reply}")
 
-    def spec_step(self, rows: list[dict], verify: int | None = None) -> dict:
-        packed = self.spec_graphs.pack(rows, verify)
+    def spec_step(self, rows: list[dict], verify: int | None = None, mask_step: int = 0) -> dict:
+        """Start a speculative graph step on every rank (SpecGraphs.pack: rows, verify, mask_step) and return its
+        outputs on this rank's GPU (not yet computed)."""
+        packed = self.spec_graphs.pack(rows, verify, mask_step)
         self._send(("spec", packed))
         return self.spec_graphs.run_packed(*packed)
 
@@ -153,7 +158,7 @@ class ModelRunner:
         payload, rebuilds, self.penalized = [], [], []
         for w in work:
             r, p = w.request, w.request.params
-            on = penalties.in_graph(p) and p.logprobs is None and p.prompt_logprobs is None and not p.logit_bias
+            on = penalties.in_graph(p) and p.logprobs is None and not p.logit_bias and host_only(p) is None
             counted = on and penalties.has_penalty(p)
             if counted and (r.pen_slot != r.slot or r.pen_len != len(r.output) - 1):
                 rebuilds.append((r.slot, penalties.prompt_ids(r),
@@ -187,9 +192,11 @@ class ModelRunner:
         """Drop the drafter features and the step input of the last forward step before the next one: the engine
         uses them only in the step that made them (drafter context, first drafts), and a prompt step's features (a
         value per row, target layer and hidden value) would otherwise stay allocated during the next prompt step,
-        which the activation reserve's profile does not hold."""
+        which the activation reserve's profile does not hold. The outputs of the prompt step's MTP pass (mtp_prefill,
+        for mtp_first in the same step) go for the same reason."""
         self._feats = None
         self._run_step = None
+        self._mtp_out = None
 
     def run_payload(self, payload, capture: bool) -> None:
         self._release_features()
@@ -233,14 +240,16 @@ class ModelRunner:
             return
         dev = self.device
         r = torch.tensor(rows, dtype=torch.long, device=dev)
-        self.drafter.write_context(self._feats[r], torch.tensor(positions, dtype=torch.long, device=dev),
-                                   torch.tensor(slots, dtype=torch.long, device=dev))
+        with kernels.row_variant():
+            self.drafter.write_context(self._feats[r], torch.tensor(positions, dtype=torch.long, device=dev),
+                                       torch.tensor(slots, dtype=torch.long, device=dev))
 
     def draft(self, anchors: list[int], starts: list[int], slots: list[int], temperatures: list[float], generators):
         self._send(("draft", anchors, starts, slots))
         dev = self.device
-        return self.drafter.draft(torch.tensor(anchors, device=dev), torch.tensor(starts, device=dev),
-                                  torch.tensor(slots, device=dev), temperatures, generators)
+        with kernels.row_variant():
+            return self.drafter.draft(torch.tensor(anchors, device=dev), torch.tensor(starts, device=dev),
+                                      torch.tensor(slots, device=dev), temperatures, generators)
 
     def _tensors(self, *lists, dtype=torch.long):
         return [torch.tensor(x, dtype=dtype, device=self.device) for x in lists]
@@ -255,18 +264,23 @@ class ModelRunner:
         return out.to(self.device)
 
     def mtp_prefill(self, row_tokens: list[int], send: bool = True) -> None:
-        """MTP keys and values of the last prefill step's rows (row_tokens: the token after each row)."""
+        """MTP keys and values of the last prefill step's rows (row_tokens: the token after each row); keeps the
+        pass's outputs for mtp_first."""
         if send:
             self._send(("mtp_prefill", row_tokens))
         (tokens,) = self._tensors(row_tokens)
-        self.drafter.run(tokens, self._feats, self._run_step, self.cache)
+        with kernels.row_variant():
+            self._mtp_out = self.drafter.run(tokens, self._feats, self._run_step, self.cache)
 
-    def mtp_first(self, rows, tokens, positions, tables, deltas, slots, send: bool = True):
-        """First drafts after a prefill: rows index the last prefill step's rows (each sequence's last prompt row)."""
+    def mtp_first(self, rows, tokens, positions, tables, deltas, slots, ready=None, send: bool = True):
+        """First drafts after a prefill: rows index the last prefill step's rows (each sequence's last prefill row);
+        ready flags the rows whose token the prefill's MTP pass already took (MtpDrafter.first)."""
         if send:
-            self._send(("mtp_first", rows, tokens, positions, tables, deltas, slots))
+            self._send(("mtp_first", rows, tokens, positions, tables, deltas, slots, ready))
         r, tok, pos, dl, sl = self._tensors(rows, tokens, positions, deltas, slots)
-        return self.drafter.first(self._feats[r], tok, pos, self._tables(tables), dl, sl, self.cache)
+        out = self._mtp_out[r] if ready and any(ready) else None
+        with kernels.row_variant():
+            return self.drafter.first(self._feats[r], tok, pos, self._tables(tables), dl, sl, self.cache, out, ready)
 
     def mtp_verify(self, row_tokens, last_rows, positions, tables, deltas, slots, send: bool = True):
         """Drafts after a verify step outside the CUDA graphs: row_tokens is the token after each verify row,
@@ -274,7 +288,9 @@ class ModelRunner:
         if send:
             self._send(("mtp_verify", row_tokens, last_rows, positions, tables, deltas, slots))
         rt, lr, pos, dl, sl = self._tensors(row_tokens, last_rows, positions, deltas, slots)
-        return self.drafter.after_rows(self._step, self._feats, rt, lr, pos, self._tables(tables), dl, sl, self.cache)
+        with kernels.row_variant():
+            return self.drafter.after_rows(self._step, self._feats, rt, lr, pos, self._tables(tables), dl, sl,
+                                           self.cache)
 
     def close(self) -> None:
         for p in self.peers:

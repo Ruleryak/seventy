@@ -174,13 +174,29 @@ class MiniCPM5Family(Family):
     name = "minicpm5"
     gguf_float_layers_whole = True
     title = "MiniCPM5"
+    cpu_experts = True
+    """--expert-compute cpu: the GGUF experts of the MiniCPM5 MoE models."""
+
     architectures = ARCHITECTURES
     model_types = MODEL_TYPES
     gguf_architectures = {"minicpm5_moe": "MiniCPM5MoEForCausalLM"}
+    expert_disk = True
     expert_pool = 16
     """16 expert cache slots per layer (8 elsewhere): top 16 of 160 experts. Q4_K_M GGUF on 1 GPU with
     --expert-offload 0.5, decode at 1 / 8 streams went from 25-28 / 43-46 tok/s to 33 / 50-60. The slots come out of
     the experts that stay on the GPU: the same GPU memory."""
+
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """MiniCPM5 with an INT8 KV cache (seventy.ops.attention_hd.decode_canon)."""
+        if kv_dtype != "int8":
+            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
+        return None
+
+    def row_invariant_tokens(self, cfg) -> int | None:
+        """attention_hd's decode path (decode_canon, decode_tokens) covers DECODE_ROWS rows per KV head."""
+        from ..ops.attention_hd import DECODE_ROWS
+
+        return DECODE_ROWS // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
 
     def parse(self, raw, path, generation, yarn_factor):
         """parse_minicpm5."""
@@ -316,14 +332,18 @@ class MiniCPM5Family(Family):
         return out
 
     def activation_bytes(self, cfg, rows: int, tp: int = 1, gguf: bool = False) -> int:
-        """The expert buffers of a prompt step of a mixture-of-experts model with GGUF experts (0 for the dense
-        models and for BF16 experts, whose prompt step of 8192 rows measured 0.56 GiB on 1 to 4 GPUs, as the shared
-        terms give): 0.96 of memory.moe_gguf_pair_bytes, fitted to starts of MiniCPM5-15B-A2.5B GGUF with DSpark on
-        16 GB V100s (prompt step of 8192 rows: 1.73 GiB on one GPU, 1.23 GiB with Q4_K_M and 1.27 GiB with Q8_0 on
-        two, 1.02 GiB on three, 0.96 GiB on four)."""
+        """The expert buffers of a prompt step of a mixture-of-experts model (0 for the dense models). GGUF experts:
+        0.96 of memory.moe_gguf_pair_bytes, fitted to starts of MiniCPM5-15B-A2.5B GGUF with DSpark on 16 GB V100s
+        (prompt step of 8192 rows: 1.73 GiB on one GPU, 1.23 GiB with Q4_K_M and 1.27 GiB with Q8_0 on two, 1.02 GiB
+        on three, 0.96 GiB on four). BF16 experts: 10 bytes per hidden value of each row: MiniCPM5-15B-A2.5B with
+        DSpark measured a prompt step of 0.56 GiB at 8192 rows on 1, 2, 3 and 4 GPUs, 0.15 GiB more than the shared
+        terms of memory.activation_estimate (0.41 GiB); without this term the estimate on one GPU was 0.08 GiB below
+        the measured reserve (CUDA graphs 0.18 GiB there)."""
         from ..memory import moe_gguf_pair_bytes
 
-        return int(0.96 * moe_gguf_pair_bytes(cfg, rows, tp)) if gguf else 0
+        if not cfg.text.is_moe:
+            return 0
+        return int(0.96 * moe_gguf_pair_bytes(cfg, rows, tp)) if gguf else rows * cfg.text.hidden_size * 10
 
 
 FAMILY = MiniCPM5Family()

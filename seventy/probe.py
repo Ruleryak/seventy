@@ -24,6 +24,7 @@ from pathlib import Path
 import torch
 
 from . import __version__
+from .expert_profiles import builtin_profile
 from .memory import PROBE_VERSION
 from .parallel import Parallel
 
@@ -97,7 +98,7 @@ def build_rank0(model_path: str, tp: int, layers: int | None = None, vision: boo
 
     cfg = load_config(Path(model_path))
     moe.EXPERT_OFFLOAD, moe.EXPERT_POOL, moe.EXPERT_COUNT = offload, memory.expert_pool(cfg), False
-    moe.EXPERT_PROFILE = moe.builtin_profile(cfg.text) if offload > 0 else None
+    moe.EXPERT_PROFILE = builtin_profile(cfg.text) if offload > 0 else None
     dev = torch.device(device)
     torch.cuda.set_device(dev)
     torch.empty(1, device=dev)
@@ -241,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     from .hub import resolve
 
-    print(json.dumps(probe(resolve(a.model), a.tp, not a.no_vision, a.mtp)))
+    print(json.dumps(probe(resolve(a.model, draft_mtp=a.mtp, vision=not a.no_vision), a.tp, not a.no_vision, a.mtp)))
     return 0
 
 

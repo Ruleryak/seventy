@@ -223,6 +223,18 @@ class ChatSetup:
     """images(messages, tools, template_options, urls, max_pixels): (token ids, whether thinking is on,
     seventy.multimodal.PromptImages) of a chat request with images, for a model whose image tokens depend on the
     image size (the images are fetched, decoded and resized); None: prompt, then seventy.multimodal.expand."""
+    reply_tokenizer: object = None
+    """The tokenizer that decodes chat replies for the parser, when it differs from tokenizer (Mistral: the tags as
+    marks, so that the parser finds them by token); None: tokenizer."""
+    reply_format: str | None = None
+    """The kind of seventy.api.grammars.ReplyFormat of the replies (the grammars of constrained decoding), or None:
+    the server checks the finished reply only."""
+    prompt_options: frozenset = frozenset()
+    """The request fields of seventy.api.chat.PROMPT_OPTIONS that prompt takes from its template options
+    (add_generation_prompt, continue_final_message, documents); the server refuses the others."""
+    close_with: object = None
+    """close_with(text): the closing tokens of a thinking budget with text before the end of the thinking, as
+    closing (llama.cpp's reasoning_budget_message); None: the model's thinking budget closes with `closing` only."""
 
 
 class Family:
@@ -355,12 +367,25 @@ class Family:
         return 0
     expert_offload: bool = True
     """True when the family's mixture of experts can keep a share of its routed experts in host memory
-    (--expert-offload; memory.can_offload checks the expert format)."""
+    (--expert-offload, memory.can_offload), in every expert format that its loader reads."""
     prefill_banks: bool = True
     """True when the family's model keeps two GPU banks of one layer's offloaded experts for prefill steps
     (moe.link_prefill_stage), which the memory model counts with --expert-offload."""
     cpu_experts: bool = False
-    """True when decode steps can compute the experts in host memory on the CPU (--expert-compute cpu)."""
+    """True when decode steps can compute the experts in host memory on the CPU (--expert-compute cpu) for the
+    family's models (cpu_experts_model)."""
+    cpu_expert_pool: bool = False
+    """True when the family's GGUF layers that the CPU computes have a GPU expert pool (ops.expert_pool: the GPU
+    share of the experts as LRU slots that the GPU computes with the CPU's numerics; memory.CPU_POOL_TYPES)."""
+    expert_disk: bool = False
+    """True when a GGUF build of the family's models can keep a share of its offloaded experts in the model files
+    (--expert-disk: moe.MoE layers, the GGUF experts of the exact products)."""
+    expert_prefetch: bool = False
+    """True when the family's MoE layers (moe.MoE decode steps with the hooks of moe.link_prefetch) can copy predicted
+    host experts ahead of their step (--expert-prefetch; memory.can_prefetch)."""
+    expert_rebalance: bool = False
+    """True when the family's MoE prompt steps (moe.MoE._large) can move expert products between GPUs
+    (--expert-rebalance; memory.can_rebalance checks the NVFP4 experts)."""
     expert_pool: int = 8
     """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
     --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""
@@ -370,16 +395,22 @@ class Family:
         expert_pool by default."""
         return self.expert_pool
 
+    def cpu_experts_model(self, cfg) -> bool:
+        """Whether decode steps can compute this model's experts in host memory on the CPU (--expert-compute cpu):
+        cpu_experts by default."""
+        return self.cpu_experts
+
+    def gpu_path_expert_layers(self, path) -> frozenset[int]:
+        """The layers of an NVFP4 or MXFP4 safetensors checkpoint (memory.cpu_expert_quant) whose routed experts are
+        in another form, which the loader keeps on the GPU path with --expert-compute cpu (memory.cpu_expert_layers
+        leaves them out): none by default."""
+        return frozenset()
+
     def gpu_expert_layers(self, path) -> frozenset[int]:
         """The layers of a checkpoint folder whose routed experts stay on the GPUs with --expert-offload
-        (memory.routed_expert_bytes leaves them out): by default the layers of a GGUF folder with float experts
-        (memory.gguf_float_expert_layers), else none."""
-        if path is None:
-            return frozenset()
-        from ..config import is_gguf_folder
-        from ..memory import gguf_float_expert_layers
-
-        return gguf_float_expert_layers(path) if is_gguf_folder(path) else frozenset()
+        (memory.routed_expert_bytes leaves them out): none by default, as the loaders move the experts of every
+        format (memory.can_offload)."""
+        return frozenset()
 
     def expert_visits(self, cfg) -> dict[int, int]:
         """The MoE layers that run more than once for each token, with their runs per token: with --expert-offload
@@ -391,9 +422,22 @@ class Family:
     """The name starts of the MTP layer's tensors in the family's safetensors checkpoints, which only the MTP drafter
     loads (memory.mtp_layer_bytes)."""
 
-    def vision_tower(self, cfg, ckpt, device, par):
+    vision_precisions: tuple[str, ...] = ("fp16",)
+    """The precisions of the family's vision tower (--vision-precision): fp16 (FP16 GEMM inputs, FP32 sums), and fp32
+    for a tower with an FP32 path (vision_fp32_activation and memory.vision_fp32_growth count its memory)."""
+    vision_whole: tuple[str, ...] = ()
+    """The name starts of the vision tower's tensors that every GPU holds whole (not split over the GPUs), in the
+    family's checkpoints and in its GGUF projector files (memory.vision_fp32_growth)."""
+
+    def vision_fp32_activation(self, cfg, pixels: int, tp: int = 1) -> int:
+        """The activation memory that the FP32 vision tower adds to the FP16 tower's peak for an image of pixels, on
+        each of tp GPUs (memory.activation_estimate): 0 for a family without an FP32 tower."""
+        return 0
+
+    def vision_tower(self, cfg, ckpt, device, par, precision: str = "fp16"):
         """The vision tower of the model on one rank (encode(pixels): the FP16 embeddings of an image's token span),
-        or None when the checkpoint has no vision tensors: seventy.model.vision.VisionTower by default."""
+        or None when the checkpoint has no vision tensors: seventy.model.vision.VisionTower by default. precision:
+        one of vision_precisions."""
         if not ckpt.names("model.visual."):
             return None
         from ..model.vision import VisionTower
@@ -527,6 +571,17 @@ class Family:
     def display_name(self) -> str:
         """title, else name."""
         return self.title or self.name
+
+    def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
+        """Why SEVENTY_ROW_INVARIANT=1 (seventy.ops.kernels.ROW_INVARIANT) does not cover a model of the family with
+        this KV cache format, or None when every decode and verify step of up to 64 rows gives each row the same
+        bits."""
+        return f"{self.display_name} models have no row-invariant kernels"
+
+    def row_invariant_tokens(self, cfg) -> int | None:
+        """Most new tokens of one sequence in a step that the row-invariant attention of the family covers (its
+        rows per KV head limit divided by the query heads per KV head), or None for no limit below 64 rows."""
+        return None
 
 
 _FAMILIES: list[Family] = []

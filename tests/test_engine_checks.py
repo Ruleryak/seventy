@@ -2,6 +2,7 @@
 model over the GPUs, and the memory of the weights (with the head copy of tied embeddings); the engine's own check of
 the GPUs; the message when the KV cache does not fit; and the CPU threads of each engine process."""
 
+import json
 import os
 from types import SimpleNamespace
 
@@ -258,12 +259,13 @@ def test_offload_check_rejects_measured_zero_host_memory(monkeypatch):
     from seventy.engine import engine
 
     split = []
-    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(): (
+    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(),
+                        pool_layers=frozenset(): (
         split.append(cpu_layers) or (10 << 30, 4 << 30)))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
     monkeypatch.setattr(memory, "available_host_memory", lambda: 0)
-    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path: memory.CpuExpertLayers(
+    monkeypatch.setattr(memory, "cpu_expert_layers", lambda path, cfg=None: memory.CpuExpertLayers(
         frozenset({3}), frozenset({3, 4}), ("Q4_K",)))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: SimpleNamespace(total_memory=32 << 30))
     config = SimpleNamespace(model="m", draft_model=None, expert_offload=0.5, vision=True)
@@ -302,7 +304,8 @@ def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_pa
         (tmp_path / method / "config.json").write_text(json.dumps(raw))
     assert memory.draft_tokens(cfg, str(tmp_path / "DFlash2")) == 15
     assert memory.draft_tokens(cfg, str(tmp_path / "DSpark")) == 8
-    assert memory.draft_tokens(cfg, str(tmp_path / "none")) == 0
+    with pytest.raises(memory.UnreadableFile, match="the drafter .*none cannot be read"):
+        memory.draft_tokens(cfg, str(tmp_path / "none"))
     table = bytes(68 * 32)
     for arch, host in (("qwen35", 68 * 32), ("inkling2_loop", 0)):
         folder = tmp_path / arch
@@ -316,7 +319,8 @@ def test_host_check_counts_the_logits_buffer_and_the_gguf_embedding_table(tmp_pa
     assert memory.gguf_host_embedding_bytes(tmp_path / "DFlash2") == 0
     pinned = memory.host_memory(tmp_path / "qwen35", cfg, 4 << 30, 8, 3)
     assert pinned.total == (4 << 30) + pinned.buffers and pinned.buffers == 68 * 32 + 519 * row
-    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(): (
+    monkeypatch.setattr(memory, "offload_split", lambda path, cfg, tp, offload, cpu_layers=frozenset(),
+                        pool_layers=frozenset(): (
         10 << 30, 4 << 30))
     monkeypatch.setattr(memory, "can_offload", lambda cfg, path: True)
     monkeypatch.setattr(memory, "host_table_bytes", lambda path: 0)
@@ -471,6 +475,8 @@ def test_profile_prompts_fill_the_prefill_budget_with_prompts_that_fit_the_conte
     assert profile_prompts(8192, 2048, 8, 512) == [512, 2047, 2047, 2047, 1539]
     assert profile_prompts(8192, 512, 4, 512) == [511, 511, 511, 511]
     assert profile_prompts(8192, 2, 1, 512) == [1]
+    assert profile_prompts(8192, 262144, 8, 512, single=True) == [512, 8192]
+    assert profile_prompts(8192, 2048, 8, 512, single=True) == [512, 2047]
 
 
 def test_a_small_kv_cache_gets_a_warning_with_the_stream_state():
@@ -501,6 +507,24 @@ def test_out_of_memory_while_loading_says_does_not_fit(monkeypatch):
     assert str(e.value) == ("the model and the drafter do not fit on 1 GPU: loading the drafter ran out of GPU memory "
                             "with 30.1 GiB of the GPU's 31.7 GiB in use; use more GPUs (--gpus), a part of the experts "
                             "in host memory (--expert-offload) or no drafter")
+
+
+def test_an_unreadable_checkpoint_file_stops_the_byte_counts(tmp_path):
+    """The memory model's byte counts read every safetensors header of a checkpoint: a file whose header cannot be
+    read (a partial download) raises UnreadableFile with its name (it counted 0 bytes, so plans and the start's
+    checks were too small)."""
+    import struct
+
+    from seventy import memory
+
+    header = json.dumps({"model.layers.0.mlp.weight": {"dtype": "F16", "shape": [4, 4], "data_offsets": [0, 32]}})
+    good = tmp_path / "model-00001-of-00002.safetensors"
+    good.write_bytes(struct.pack("<Q", len(header)) + header.encode() + bytes(32))
+    (tmp_path / "model-00002-of-00002.safetensors").write_bytes(struct.pack("<Q", 4096) + b'{"model.lay')
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+        "model.layers.0.mlp.weight": good.name, "model.layers.1.mlp.weight": "model-00002-of-00002.safetensors"}}))
+    with pytest.raises(memory.UnreadableFile, match="model-00002-of-00002.safetensors cannot be read"):
+        memory._tensor_bytes(tmp_path, lambda name: True)
 
 
 def test_the_profile_runs_one_repeated_token_and_tokens_that_spread_over_the_experts():
@@ -537,3 +561,44 @@ def test_the_qwen_vision_probe_is_the_largest_image(tmp_path):
     probes, largest = qwen.vision_probes(None, tmp_path, 1_000_000)
     rows, cols = probes[0].shape[0] // 28, probes[0].shape[1] // 28
     assert largest == 1_000_000 and rows * cols == 1_000_000 // 784
+
+
+def test_a_start_without_max_num_seqs_plans_for_the_most_automatic_streams(monkeypatch):
+    """Without --max-num-seqs (EngineConfig.max_num_seqs None) the engine takes its stream count after the profile
+    run (memory.engine_streams of the measured budget). Before that, the profile prompts, the profile run's small
+    cache (its scheduler and CUDA graphs), the host buffers of offloaded experts and the row-invariant scope plan for
+    start_streams: memory.AUTO_STREAMS, the most that the automatic count takes; with --max-num-seqs N, N."""
+    from types import SimpleNamespace
+
+    from seventy import memory
+    from seventy.engine import engine as E
+
+    assert E.start_streams(None) == memory.AUTO_STREAMS and E.start_streams(3) == 3
+    assert E.row_invariant_scope(E.start_streams(None), 10, 8) is None
+
+    class Stop(Exception):
+        """Ends _measure_reserve at its profile prompts."""
+
+    seen = []
+
+    def prompts(budget, max_model_len, streams, chunk, single=False):
+        seen.append(streams)
+        raise Stop
+
+    monkeypatch.setattr(E, "profile_prompts", prompts)
+    monkeypatch.setattr(E, "_stage", lambda *a: None)
+    monkeypatch.setattr(E, "ModelCache", lambda *a, **k: SimpleNamespace(slot_peers=[]))
+    monkeypatch.setattr(E, "ModelRunner", lambda *a, **k: SimpleNamespace(mtp=False))
+    monkeypatch.setattr(E.memory, "kv_split", lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    eng = E.Engine.__new__(E.Engine)
+    eng._peers, eng.workers, eng.drafter, eng.model = [], [], None, None
+    eng.device, eng._kv_dtype = torch.device("cpu"), torch.int8
+    eng.model_config = SimpleNamespace(text=SimpleNamespace(num_layers=2, eos_token_ids=[0]))
+    for given, want in ((None, memory.AUTO_STREAMS), (3, 3)):
+        eng.config = E.EngineConfig(model="m", device="cpu", max_num_seqs=given)
+        with pytest.raises(Stop):
+            eng._measure_reserve()
+        eng._build(64, 20, 0, False)
+        assert seen[-1] == want and eng.scheduler.max_running == want

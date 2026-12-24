@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 import inkling_vision_reference as ref
 from seventy import multimodal as mm
@@ -49,7 +50,7 @@ def checkpoint_path(files: bool = True) -> Path | None:
 
         path = Path(snapshot_download("thinkingmachines/Inkling-2-Mini", local_files_only=True,
                                       allow_patterns=None if files else ["*.json", "*.jinja"]))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
     return path if (path / "config.json").is_file() else None
 

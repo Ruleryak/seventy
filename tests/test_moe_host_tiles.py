@@ -31,17 +31,17 @@ class _Checkpoint:
     """A MoE layer of random weights: the router, the shared expert and its gate as BF16 tensors, the routed experts
     as GGUF tensors of the given types (experts(module), as gguf.GGUFCheckpoint)."""
 
-    def __init__(self, kinds: dict[str, str], seed: int):
+    def __init__(self, kinds: dict[str, str], seed: int, hidden: int = HIDDEN):
         g = torch.Generator().manual_seed(seed)
         sp = f"{PREFIX}.shared_expert"
-        self.t = {f"{PREFIX}.gate.weight": (torch.randn(EXPERTS, HIDDEN, generator=g) * 0.05).bfloat16(),
-                  f"{PREFIX}.shared_expert_gate.weight": (torch.randn(1, HIDDEN, generator=g) * 0.05).bfloat16(),
-                  f"{sp}.gate_proj.weight": (torch.randn(SHARED, HIDDEN, generator=g) * 0.03).bfloat16(),
-                  f"{sp}.up_proj.weight": (torch.randn(SHARED, HIDDEN, generator=g) * 0.03).bfloat16(),
-                  f"{sp}.down_proj.weight": (torch.randn(HIDDEN, SHARED, generator=g) * 0.03).bfloat16()}
+        self.t = {f"{PREFIX}.gate.weight": (torch.randn(EXPERTS, hidden, generator=g) * 0.05).bfloat16(),
+                  f"{PREFIX}.shared_expert_gate.weight": (torch.randn(1, hidden, generator=g) * 0.05).bfloat16(),
+                  f"{sp}.gate_proj.weight": (torch.randn(SHARED, hidden, generator=g) * 0.03).bfloat16(),
+                  f"{sp}.up_proj.weight": (torch.randn(SHARED, hidden, generator=g) * 0.03).bfloat16(),
+                  f"{sp}.down_proj.weight": (torch.randn(hidden, SHARED, generator=g) * 0.03).bfloat16()}
         self.blocks = {}
-        for i, (name, (n, k)) in enumerate((("gate", (WIDTH, HIDDEN)), ("up", (WIDTH, HIDDEN)),
-                                            ("down", (HIDDEN, WIDTH)))):
+        for i, (name, (n, k)) in enumerate((("gate", (WIDTH, hidden)), ("up", (WIDTH, hidden)),
+                                            ("down", (hidden, WIDTH)))):
             kind = kinds[name]
             values, _ = gguf.BLOCKS[kind]
             raw = random_blocks(kind, EXPERTS * n * (k // values), seed + 7 * i)
@@ -78,6 +78,28 @@ def test_pinned_memory_starts_at_a_page():
     assert pinned.ALIGN % 64 == 0
 
 
+@pytest.mark.parametrize("hidden,tiled", [(2048, True), (2560, False)])
+def test_iq2_xs_gate_and_up_stay_in_rows_where_the_fused_kernel_is_the_general_one(hidden, tiled, monkeypatch):
+    """moe.GGUF_SWIGLU_ROWS: IQ2_XS gate and up experts load as 8-row tiles where their fused gate, up and SwiGLU runs
+    on gguf_iq_kernel (k 2048), and stay in GGUF rows where the general kernel would read the tiles (k 2560, as Qwen3.8
+    Flash-Next); the down projection keeps its tiles. Decode and prompt steps give the bits of the layer with tiles."""
+    ckpt = _Checkpoint({"gate": "IQ2_XS", "up": "IQ2_XS", "down": "IQ2_XS"}, 9, hidden)
+    cfg = SimpleNamespace(**{**vars(CFG), "hidden_size": hidden})
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    layer = moe.MoE(cfg, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    kinds = {name: kind for name, (_, kind, _) in layer.gguf.items()}
+    assert kinds == {"gate": "IQ2_XST" if tiled else "IQ2_XS", "up": "IQ2_XST" if tiled else "IQ2_XS",
+                     "down": "IQ2_XST"}
+    monkeypatch.setattr(moe, "GGUF_SWIGLU_ROWS", ())
+    tiles = moe.MoE(cfg, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    assert all(kind == "IQ2_XST" for _, kind, _ in tiles.gguf.values())
+    for t in (3, 150):
+        x = (torch.randn(t, hidden, generator=torch.Generator().manual_seed(t)) * 0.02).half().cuda()
+        got = layer(x)
+        assert torch.isfinite(got).all() and torch.equal(got, tiles(x)), t
+
+
 @pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("Q5_K", "Q5_K", "Q4_K"), ("Q8_0", "Q8_0", "Q6_K")])
 def test_a_prompt_step_reads_tiles_in_host_memory_without_a_prefill_stage(kinds, monkeypatch):
     """The MoE layer of the Qwen and MiniCPM5 families (moe.MoE, GPU path)."""
@@ -105,3 +127,57 @@ def test_a_nano_prompt_step_reads_tiles_in_host_memory_without_a_prefill_stage(k
     assert layer.cache is not None and layer.gate_up.host is not None
     got = layer(r, f)
     assert torch.isfinite(got).all() and torch.equal(got, want)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("kinds", [("Q6_K", "Q6_K", "Q6_K"), ("Q4_K", "Q4_K", "Q6_K"), ("Q5_K", "Q5_K", "Q5_K")])
+def test_steps_of_every_size_give_the_bits_of_experts_on_the_gpu(kinds, staged, monkeypatch):
+    """Steps of 1 to 150 tokens (decode steps, steps with more experts in host memory than GPU slots, prompt steps)
+    without and with a prefill stage: each gives the bits of the layer with all experts on the GPU. Seventy 2.0.1
+    gave infinities for the Q6_K steps of more than 64 tokens without a stage (host memory 16 bytes after a multiple
+    of 64)."""
+    ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    tokens = (1, 4, 16, 32, 64, 65, 150)
+    xs = {t: (torch.randn(t, HIDDEN, generator=torch.Generator().manual_seed(3 + t)) * 0.02).half().cuda()
+          for t in tokens}
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    base = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    want = {t: base(xs[t]).clone() for t in tokens}
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    layer = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    if staged:
+        assert moe.link_prefill_stage([layer]) is not None
+    assert (layer.stage is not None) == staged
+    assert layer.gate_up.pool < len(layer.gate_up.host_index)
+    for name in ("gate", "up", "down"):
+        assert all(ptr % moe.TILE_ALIGN == 0 for ptr in layer.gguf_ptrs[name].tolist())
+    for t in tokens:
+        got = layer(xs[t])
+        assert torch.isfinite(got).all() and torch.equal(got, want[t]), t
+
+
+@pytest.mark.parametrize("share", [0.5, 1.0])
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("Q8_0", "Q8_0", "Q8_0")])
+def test_int8_prompt_steps_read_offloaded_blocks_through_a_prefill_stage(kinds, share, monkeypatch):
+    """--gguf-int8 with --expert-offload up to 1 (at 1 the GPU bank has no row: every expert is in host memory, no
+    slots): two layers that share a moe.PrefillStage (as a Qwen model links them) give in prompt steps (the
+    per-expert dequantization of MoE._gguf_blocks from the stage bank) and in decode steps (the int8 kernels through
+    the pointer tables) the bits of the same layers with every expert on the GPU."""
+    ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 9)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "GGUF_INT8", True)
+    g = torch.Generator().manual_seed(4)
+    xs = [(torch.randn(t, HIDDEN, generator=g) * 0.02).half().cuda() for t in (150, 4, 300, 1)]
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    base = [moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False) for _ in range(2)]
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", share)
+    layers = [moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False) for _ in range(2)]
+    assert all(m.gguf_int8 for m in base + layers)
+    assert moe.link_prefill_stage(layers) is not None
+    if share == 1.0:
+        assert all(m.gate_up.on_gpu == 0 and m.gguf["gate"][0].shape[0] == 0 for m in layers)
+    for x in xs:
+        for m, b in zip(layers, base):
+            got, want = m(x), b(x)
+            assert torch.isfinite(got).all() and torch.equal(got, want), (x.shape[0], share)

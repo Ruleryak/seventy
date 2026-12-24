@@ -21,8 +21,9 @@ under another name."""
 MTP_TOKENS = 4
 """Drafts per step of the MTP drafter when --mtp-tokens is not given (mtp_tokens_default)."""
 MTP_TOKENS_THREE = ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
-"""Architectures whose MTP drafter drafts 3 tokens per step by default: the fourth draft is accepted too seldom to
-pay for its verify row."""
+"""Architectures whose MTP drafter drafts 3 tokens per step by default. Qwen4-35B-A3B with the MTP layer of 2026-12-07,
+RadixArk NVFP4, 4 streams, the model's sampling settings, 32 prompts of each kind: a fourth draft gave code 0.5 %
+more tokens per second, and prose and other languages 5 to 11 % fewer, on 1 GPU and on 4 GPUs."""
 TEXT_MODEL_TYPES = ("qwen3_5_text", "qwen3_5", "qwen3_5_moe_text", "qwen3_5_moe") + EXP_MODEL_TYPES
 MODELOPT_ALGOS = ("NVFP4", "W4A16_NVFP4", "FP8", "MXFP8")
 """ModelOpt formats seventy reads: NVFP4 weights (the activation part of NVFP4 W4A4 is not used; activations stay
@@ -425,16 +426,17 @@ def generation_sampling(generation: dict | None) -> dict:
 
 def model_sampling(path: str | Path) -> dict:
     """generation_sampling of the generation_config.json in a checkpoint folder; without one, the sampling_defaults
-    of the folder's model family ({} when there are none)."""
-    f = Path(path) / "generation_config.json"
-    if f.is_file():
-        return generation_sampling(json.loads(f.read_text()))
+    of the folder's model family ({} when there are none). A file that cannot be read raises ValueError with the
+    file and the reason (the model card's defaults are not dropped without a message)."""
     from . import families
 
+    f = Path(path) / "generation_config.json"
     try:
+        if f.is_file():
+            return generation_sampling(json.loads(f.read_text()))
         family = families.for_raw(families.folder_config(Path(path)) or {})
-    except (OSError, ValueError):
-        family = None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"the sampling defaults of {path} cannot be read: {e}") from None
     return dict(family.sampling_defaults) if family is not None else {}
 
 
@@ -454,21 +456,26 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     path = Path(path)
     raw = families.folder_config(path)
     if raw is None:
-        hint = (" (a GGUF folder also needs the base model's config.json and tokenizer.json)"
-                if is_gguf_folder(path) else "")
+        hint = (" (a GGUF folder also needs the base model's config.json and tokenizer.json: --model "
+                "OWNER/NAME:VARIANT, or Download on the panel's Models page, makes the folder of a GGUF model on the "
+                "Hugging Face Hub with them)" if is_gguf_folder(path) else "")
         raise UnsupportedModel([f"no config.json in {path}{hint}"])
     if is_gguf_folder(path):
         from .gguf import config_overrides, model_architecture, vision_file
 
         family = families.for_raw(raw)
-        arch = model_architecture(path)
+        try:
+            arch = model_architecture(path)
+            overrides = config_overrides(path)
+        except (OSError, ValueError) as e:
+            raise UnsupportedModel([f"the GGUF model file of {path} cannot be read: {e}"]) from None
         if family is not None and arch is not None and arch not in family.gguf_architectures:
             raise UnsupportedModel([f"the GGUF file's architecture {arch!r} is not one that seventy reads for "
                                     f"{family.display_name} models ({', '.join(family.gguf_architectures) or 'none'})"])
         raw.pop("quantization_config", None)
         if vision_file(path) is None:
             raw["language_model_only"] = True
-        (raw.get("text_config") or raw).update(config_overrides(path))
+        (raw.get("text_config") or raw).update(overrides)
     generation = None
     if (path / "generation_config.json").is_file():
         generation = json.loads((path / "generation_config.json").read_text())
@@ -581,6 +588,33 @@ def _require(raw: dict, key: str, reasons: list[str], kind=int):
         reasons.append(f"text config has no {key}")
         return kind()
     return kind(value)
+
+
+class RequiredKeys:
+    """Reads the keys of one configuration section that set shapes, token ids or numbers of the model. A key that
+    is not there (or is null) is recorded instead of taking another model's value; check() then raises ValueError
+    with every missing key. Aliases: the first name that the section holds is used (for example a checkpoint's
+    "intermediate_size" and transformers' "moe_intermediate_size")."""
+
+    def __init__(self, section: dict, where: str):
+        self.section, self.where, self.missing = section, where, []
+
+    def __call__(self, *names: str, kind=int):
+        """The value of the first of names that the section holds, converted by kind; when none is there, the name is
+        recorded and kind of 0 (or of an empty tuple, for kinds that take a sequence) comes back as a stand-in."""
+        for name in names:
+            if self.section.get(name) is not None:
+                return kind(self.section[name])
+        self.missing.append(" or ".join(names))
+        try:
+            return kind(0)
+        except TypeError:
+            return kind(())
+
+    def check(self) -> None:
+        """Raises ValueError naming every missing key."""
+        if self.missing:
+            raise ValueError(f"{self.where} has no {', '.join(self.missing)}")
 
 
 def _parse_text(raw: dict, generation: dict | None, reasons: list[str]) -> TextConfig | None:
@@ -705,29 +739,43 @@ def _parse_text(raw: dict, generation: dict | None, reasons: list[str]) -> TextC
     )
 
 
+NGRAM_SEED = 1234
+"""The seed of the n-gram hash when the text config has no "seed": the default of transformers' Qwen4ExpTextConfig.
+No released Flash-Next or Qwen4 MoE config holds the key."""
+
+
 def _parse_exp(raw: dict, reasons: list[str]) -> ExpConfig:
+    """The ExpConfig of a Qwen4-Exp or Qwen4 MoE text config. Every key that sets a shape, a hash or the attention
+    pattern is required: Flash-Next and Qwen4 MoE use other values (hc_lowrank 320 and 256, n-gram tables of 20 and
+    10 million rows), so a missing key is a refusal that names it, not one model's value."""
+    if raw.get("ple_layer_ids") is None:
+        reasons.append("text config has no ple_layer_ids")
     ple_ids = sorted(set(raw.get("ple_layer_ids") or ()))
     num_layers = int(raw.get("num_hidden_layers") or 0)
-    if raw.get("indexer_kv_heads", 1) != 1:
+    indexer_kv_heads = _require(raw, "indexer_kv_heads", reasons)
+    if raw.get("indexer_kv_heads") is not None and indexer_kv_heads != 1:
         reasons.append("the QSA indexer needs one key head")
-    if raw.get("output_gate_type", "sigmoid") != "sigmoid":
-        reasons.append(f"attention output gate {raw.get('output_gate_type')!r} is not supported (only sigmoid)")
+    gate = raw.get("output_gate_type")
+    if gate is None:
+        reasons.append("text config has no output_gate_type")
+    elif gate != "sigmoid":
+        reasons.append(f"attention output gate {gate!r} is not supported (only sigmoid)")
     return ExpConfig(
-        hc_count=int(raw.get("hc_count", 4)),
-        hc_lowrank=int(raw.get("hc_lowrank", 320)),
+        hc_count=_require(raw, "hc_count", reasons),
+        hc_lowrank=_require(raw, "hc_lowrank", reasons),
         ple_layers=tuple(i for i in range(num_layers) if i + 1 in ple_ids),
-        ple_embed_dim=int(raw.get("ple_embed_dim") or raw.get("hidden_size") or 0),
-        ple_conv_kernel=int(raw.get("ple_conv_kernel_size", 4)),
-        ngram_size=int(raw.get("ngram_size", 3)),
-        heads_per_ngram=int(raw.get("heads_per_ngram", 8)),
-        ngram_vocab_base=int(raw.get("ngram_vocab_size_base", 20_000_000)),
-        ngram_divisor=int(raw.get("make_ngram_vocab_size_divisible_by", 128)),
-        ngram_seed=int(raw.get("seed", 1234)),
-        indexer_heads=int(raw.get("indexer_n_heads") or 0),
-        indexer_kv_heads=int(raw.get("indexer_kv_heads") or 0),
-        indexer_head_dim=int(raw.get("indexer_head_dim") or 0),
-        indexer_budget=int(raw.get("indexer_budget") or 0),
-        indexer_compress=int(raw.get("indexer_compress_ratio") or 0),
+        ple_embed_dim=_require(raw, "ple_embed_dim", reasons),
+        ple_conv_kernel=_require(raw, "ple_conv_kernel_size", reasons),
+        ngram_size=_require(raw, "ngram_size", reasons),
+        heads_per_ngram=_require(raw, "heads_per_ngram", reasons),
+        ngram_vocab_base=_require(raw, "ngram_vocab_size_base", reasons),
+        ngram_divisor=_require(raw, "make_ngram_vocab_size_divisible_by", reasons),
+        ngram_seed=int(raw.get("seed", NGRAM_SEED)),
+        indexer_heads=_require(raw, "indexer_n_heads", reasons),
+        indexer_kv_heads=indexer_kv_heads,
+        indexer_head_dim=_require(raw, "indexer_head_dim", reasons),
+        indexer_budget=_require(raw, "indexer_budget", reasons),
+        indexer_compress=_require(raw, "indexer_compress_ratio", reasons),
         mtp_full_norm=str(raw.get("model_type", "")).startswith("qwen4_moe"),
     )
 
@@ -834,7 +882,7 @@ def packed_integer_reason(names) -> str | None:
 
 def folder_packed_integer_reason(path: str | Path) -> str | None:
     """packed_integer_reason of the safetensors index of a checkpoint folder (memory.INDEX_FILES); None for a folder
-    without an index or with an index that cannot be read."""
+    without an index. An index that cannot be read is a reason too (with the file and the error)."""
     from .memory import INDEX_FILES
 
     index = next((Path(path) / n for n in INDEX_FILES if (Path(path) / n).is_file()), None)
@@ -850,9 +898,9 @@ def _index_packed_integer_reason(index: str, size: int, mtime: int) -> str | Non
     change)."""
     try:
         names = json.loads(Path(index).read_text())["weight_map"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return packed_integer_reason(names)
+        return packed_integer_reason(names)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return f"the safetensors index {index} cannot be read ({type(e).__name__}: {e})"
 
 
 def _parse_modelopt(raw: dict, reasons: list[str]) -> QuantConfig:
@@ -899,7 +947,8 @@ def has_mtp(path: str | Path) -> bool:
     (Family.folder_has_mtp). Else from the tensor names of its index file (model.safetensors.index.json or another
     *.safetensors.index.json), else of the headers of its safetensors files. A GGUF folder: whether a GGUF file in
     it holds llama.cpp's nextn layer (ARCH.nextn_predict_layers), else Family.folder_has_mtp (an Inkling 2 DSpark
-    GGUF file beside the model)."""
+    GGUF file beside the model). A file that cannot be read raises ValueError with the file and the reason (it is
+    not taken as a folder without an MTP layer)."""
     p = Path(path)
     if is_gguf_folder(p):
         from .gguf import folder_files, header
@@ -907,10 +956,10 @@ def has_mtp(path: str | Path) -> bool:
         for f in folder_files(p):
             try:
                 m = header(f).metadata
-                if int(m.get(f"{m.get('general.architecture')}.nextn_predict_layers", 0) or 0) > 0:
-                    return True
-            except (OSError, ValueError):
-                continue
+            except (OSError, ValueError) as e:
+                raise ValueError(f"the GGUF file {f} cannot be read: {e}") from None
+            if int(m.get(f"{m.get('general.architecture')}.nextn_predict_layers", 0) or 0) > 0:
+                return True
         from . import families
 
         raw = families.folder_config(p) if (p / "config.json").is_file() else None
@@ -935,8 +984,8 @@ def has_mtp(path: str | Path) -> bool:
         for file in [single] if single.is_file() else sorted(p.glob("*.safetensors")):
             with open(file, "rb") as f:
                 names.update(json.loads(f.read(int.from_bytes(f.read(8), "little"))))
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise ValueError(f"the tensor names of {p} cannot be read ({type(e).__name__}: {e})") from None
     return names_have_mtp(names)
 
 

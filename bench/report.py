@@ -3,6 +3,7 @@
     python bench/report.py --images docs/images
     python bench/report.py --html speed-sheet.html
     python bench/report.py --markdown
+    python bench/report.py --repeat bench/results/A.json bench/results/B.json
 
 Each file in bench/results/ (or the folder that --results gives) holds the speed of one release:
 
@@ -14,18 +15,25 @@ Each file in bench/results/ (or the folder that --results gives) holds the speed
 
 decode: requests of `context` prompt tokens that are already in the prefix cache, `streams` of them at the same time.
 per_stream is the output tokens/s of one request (first to last token), total the output tokens/s of all requests
-together while all of them run; each list has one value per run. prefill: prompt tokens/s of one cold prompt.
-method: how the numbers were measured. 3 is bench/sweep.py since 1.9.3 (four runs with four tasks and fixed sampling
-seeds, 1,024 tokens per request, the model's own sampling settings); 2 is bench/sweep.py before (two runs of one
-task, unseeded, temperature 0.6, 512 tokens). A file without it is method 1 (earlier sweeps, where total is the sum
-of the per-stream rates). setup.power_limit is the power limit of the GPUs (bench/sweep.py reads it
-from nvidia-smi). A release is compared only with earlier releases of the same method on the same GPUs (setup.gpus)
+together while all of them run; each list has one value per run, and total has null for a run whose streams did not
+all run at the same time (results files before method 4 leave such runs out, so their total lists can be shorter).
+prefill: prompt tokens/s of one cold prompt.
+method: how the numbers were measured. 4 is bench/sweep.py with exact token counts (the server's usage counts in every
+stream chunk; token_count says so); 3 is bench/sweep.py from 1.9.3 to 2.0.2, the same runs with the tokens of each
+stream inside the window of the total estimated from its share of the output text (four runs with four tasks and
+fixed sampling seeds, 1,024 tokens per request, the model's own sampling settings); 2 is bench/sweep.py before (two
+runs of one task, unseeded, temperature 0.6, 512 tokens). A file without it is method 1 (earlier sweeps, where total
+is the sum of the per-stream rates). setup.power_limit is the power limit of the GPUs (bench/sweep.py reads it from
+nvidia-smi). A release is compared only with earlier releases of the same method on the same GPUs (setup.gpus)
 at the same power limit: the change, the lighter lines and the best value so far of each figure.
 
 key names the model of a run (27b when it is missing); MODELS lists every key with the model's name, in the order of
-the README speed section. omitted, when there, lists the cells that were not measured and why (for the README). A
-results file can have any set of context lengths: the context axis ends at 256K, or at the power of two above the
-longest context. A chart that has no measured value is not written.
+the README speed section. omitted, when there, lists the cells that were not measured: {"context", "streams" (null:
+every cell of that context and its prefill), "charts" (the charts that miss it), "why" (a sentence for the README),
+"note" (a few words for the chart), "partial" (true: the cell has values from fewer runs)}; results files before method
+4 have the sentences only. Each chart names under its axis the cells that it misses, and the README tables have a "not
+measured" row for each of them. A results file can have any set of context lengths: the context axis ends at 256K, or
+at the power of two above the longest context. A chart that has no measured value is not written.
 
 --markdown prints the README speed block of the newest release of each model, in the order of MODELS: the model, its
 checkpoint, drafter, GPU count and sampling as the results file records them, the cells that were not measured, the
@@ -40,6 +48,7 @@ import argparse
 import html
 import json
 import math
+import re
 import statistics
 import sys
 import textwrap
@@ -47,6 +56,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 CONTEXT_MAX = 262144
+METHOD = 4
+"""The method of bench/sweep.py now (its METHOD); the speed sheet marks runs of earlier methods."""
 FONT = "Inter, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
 SLOTS = 8
 THEMES = {
@@ -156,6 +167,14 @@ def drafter_label(setup: dict) -> str:
     return f"{kind} drafter" if kind else f"drafter {drafter.rsplit('/', 1)[-1]}"
 
 
+def measured_build(run: dict) -> str:
+    """The build that the numbers come from when it is not the release of the file: measured_with (a results file
+    carried to a later release) or setup.server_version (the server's /info version, recorded by bench/sweep.py), else
+    ""."""
+    built = run.get("measured_with") or run.get("setup", {}).get("server_version") or ""
+    return built if built and built != run["release"] else ""
+
+
 def run_label(run: dict) -> str:
     """The words after the release in a chart: the note (else the model and its drafter), the GPU count and the
     power limit, each only once."""
@@ -187,6 +206,53 @@ def best_points(runs: list[dict], kind: str) -> dict:
     return best
 
 
+OMITTED_KV = re.compile(r"(\d+) streams at ([\d,]+) tokens of context need more KV cache than .*?\(([\d.]+M) "
+                        r"against ([\d.]+M) tokens\)")
+OMITTED_LENGTH = re.compile(r"([\d,]+) tokens of context and [\d,]+ output tokens do not fit in the server's context "
+                            r"length \(([\d,]+) tokens\)")
+
+
+def omissions(run: dict) -> list[dict]:
+    """The cells that a run did not measure, each as {"context", "streams", "charts", "why", "note"}. The sentences of
+    results files before method 4 are read back into cells; a sentence that names no cell stays a note for every
+    chart (context None)."""
+    out = []
+    for o in run.get("omitted", []):
+        if isinstance(o, dict):
+            out.append(o)
+            continue
+        kv, length = OMITTED_KV.match(o), OMITTED_LENGTH.match(o)
+        if kv:
+            out.append({"context": int(kv.group(2).replace(",", "")), "streams": int(kv.group(1)),
+                        "charts": ["total", "stream"], "why": o,
+                        "note": f"needs {kv.group(3)} KV tokens, the server has {kv.group(4)}"})
+        elif length:
+            out.append({"context": int(length.group(1).replace(",", "")), "streams": None,
+                        "charts": ["total", "stream", "prefill"], "why": o,
+                        "note": f"longer than the server's context length ({length.group(2)} tokens)"})
+        else:
+            out.append({"context": None, "streams": None, "charts": list(CHARTS), "why": o, "note": o})
+    return out
+
+
+def omission_notes(run: dict, kind: str) -> list[str]:
+    """The lines under a chart that name the cells it misses, for example "Not measured: 8 streams at 256K (needs
+    2.06M KV tokens, the server has 1.96M)"."""
+    lines = []
+    for o in omissions(run):
+        if kind not in o["charts"]:
+            continue
+        if o["context"] is None:
+            where = ""
+        elif o["streams"] is None or kind == "prefill":
+            where = f"{short_tokens(o['context'])} "
+        else:
+            where = f"{stream_name(o['streams'])} at {short_tokens(o['context'])} "
+        head = "Fewer runs" if o.get("partial") else "Not measured"
+        lines.append(f"{head}: {where}({o['note']})" if where else f"{head}: {o['note']}")
+    return lines
+
+
 def k_label(tokens: int) -> str:
     """Tick label in units of 1024 tokens (context windows are powers of two: 256K = 262,144, 1M = 1,048,576)."""
     if tokens == 0:
@@ -199,9 +265,24 @@ def short_tokens(tokens: int) -> str:
     return f"{round(tokens / 1e6, 1):g}M" if tokens >= 1_000_000 else f"{round(tokens / 1000):g}K"
 
 
+def measured(values: list | None) -> list:
+    """The values of the runs of a cell that have one (a run with no total has null)."""
+    return [v for v in values or () if v is not None]
+
+
 def mean(values: list) -> float | None:
-    """The mean of the runs of a cell, or None when the cell has no value (for example no total)."""
+    """The mean of the runs of a cell that have a value, or None when no run has one (for example no total)."""
+    values = measured(values)
     return statistics.mean(values) if values else None
+
+
+def run_value(c: dict, key: str, i: int) -> float | None:
+    """The value of run i of a decode cell, or None: the run has none, or the cell's list is not one entry per run (a
+    results file before method 4 leaves out the runs without a total, so an index there is not a run)."""
+    values = c.get(key) or []
+    if len(values) != len(c.get("per_stream") or []) or i >= len(values):
+        return None
+    return values[i]
 
 
 def figure(value: float | None, digits: int = 0) -> str:
@@ -221,7 +302,7 @@ def series(run: dict, kind: str) -> dict:
     else:
         key = "total" if kind == "total" else "per_stream"
         for c in run.get("decode", []):
-            v = c.get(key)
+            v = measured(c.get(key))
             if v:
                 out.setdefault(c["streams"], []).append((c["context"], statistics.mean(v), min(v), max(v), len(v)))
     return {s: sorted(p) for s, p in sorted(out.items())}
@@ -268,19 +349,22 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
     range of the runs as a vertical bar at each point, and the context lengths that were not measured as a band."""
     pal = THEMES[theme]
     narrow = width < 520
+    notes = omission_notes(run, kind)
+    height += 20 * len(notes)
     cur, old = series(run, kind), series(prev, kind) if prev else {}
     values = [p[3] for pts in list(cur.values()) + list(old.values()) for p in pts]
     step, top_v = axis_top(max(values) if values else 1.0)
     end = axis_end(cur, old)
     measured = max((p[0] for pts in cur.values() for p in pts), default=0)
     labels = max((7.6 * len(stream_name(k)) + 22 for k in cur), default=0) if len(cur) > 1 else 0
-    left, right, bottom = (46 if narrow else 58), 16 + (labels if measured > end * 0.8 else 0), 48
+    left, right, bottom = (46 if narrow else 58), 16 + (labels if measured > end * 0.8 else 0), 48 + 20 * len(notes)
     names = [stream_name(k) for k in cur] if len(cur) > 1 else []
     lighter = f"Lighter lines: {prev['name']}" if prev and not narrow else ""
     row_end = left + sum(24 + 7.4 * len(n) + 18 for n in names)
     wrap = bool(lighter) and bool(names) and row_end + 24 + 7.4 * len(lighter) > width - right
     label = run_label(run)
-    name = f"seventy {run['name']}" + (f" ({label})" if label else "")
+    built = measured_build(run)
+    name = f"seventy {run['name']}" + (f" measured with {built}" if built else "") + (f" ({label})" if label else "")
     aria = f"{model(run).name}: {CHARTS[kind][0]}"
     stacked = titled and (left - 34) + 10.6 * len(CHARTS[kind][0]) + 24 + 7.0 * len(name) > width - right
     top = (104 if titled else 44) + (20 if wrap else 0) + (22 if stacked else 0)
@@ -320,6 +404,8 @@ def chart(kind: str, run: dict, prev: dict | None, theme: str, width: int, heigh
         anchor = "end" if c == end else ("start" if c == 0 else "middle")
         out.append(text(px(c), top + ph + 20, k_label(c), pal, 13, "muted", anchor))
     out.append(text(left + pw / 2, top + ph + 40, "Context length (tokens)", pal, 13, "muted", "middle"))
+    for i, line in enumerate(notes):
+        out.append(text(left - 34 if not narrow else 16, top + ph + 64 + 20 * i, line, pal, 13, "ink2"))
 
     keys = list(cur) or list(old)
     color = {s: pal["series"][i % SLOTS] for i, s in enumerate(keys)}
@@ -423,15 +509,29 @@ def write_images(runs: list[dict], folder: Path) -> list[Path]:
 def markdown(run: dict) -> str:
     """The decode and prefill tables of one release as Markdown (a table without cells is left out)."""
     lines = []
-    if run.get("decode"):
-        lines += ["| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |", "|---:|---:|---:|---:|"]
-        for c in run["decode"]:
-            lines.append(f"| {c['context']:,} | {c['streams']} | {figure(mean(c.get('per_stream')))} | "
-                         f"{figure(mean(c.get('total')))} |")
-    rows = [(c["context"], mean(c["tokens_per_s"])) for c in run.get("prefill", []) if c["tokens_per_s"]]
+    gone = omissions(run)
+    counts = sorted({c["streams"] for c in run.get("decode", [])} | {o["streams"] for o in gone if o["streams"]})
+    rows = {(c["context"], c["streams"]): (figure(mean(c.get("per_stream"))), figure(mean(c.get("total"))))
+            for c in run.get("decode", [])}
+    for o in gone:
+        if o["context"] is None:
+            continue
+        for n in ([o["streams"]] if o["streams"] else counts):
+            per, tot = rows.get((o["context"], n), ("", ""))
+            rows[(o["context"], n)] = (per if "stream" not in o["charts"] or per else "not measured",
+                                       tot if "total" not in o["charts"] or tot else "not measured")
     if rows:
+        lines += ["| Context (tokens) | Streams | Tokens/s per stream | Tokens/s in total |", "|---:|---:|---:|---:|"]
+        lines += [f"| {ctx:,} | {n} | {per} | {tot} |" for (ctx, n), (per, tot) in sorted(rows.items())]
+    pre = {c["context"]: f"| {c['context']:,} | {mean(c['tokens_per_s']):,.0f} | "
+                         f"{c['context'] / mean(c['tokens_per_s']):.1f} s |"
+           for c in run.get("prefill", []) if c["tokens_per_s"]}
+    for o in gone:
+        if o["context"] is not None and "prefill" in o["charts"] and o["context"] not in pre:
+            pre[o["context"]] = f"| {o['context']:,} | not measured | |"
+    if pre:
         lines += ["", "| Prompt (tokens) | Prefill tokens/s | Time to the first token |", "|---:|---:|---:|"]
-        lines += [f"| {ctx:,} | {v:,.0f} | {ctx / v:.1f} s |" for ctx, v in rows]
+        lines += [pre[ctx] for ctx in sorted(pre)]
     return "\n".join(lines).strip("\n")
 
 
@@ -487,7 +587,7 @@ def readme_block(run: dict) -> str:
     the chart links and the tables."""
     k, m = key(run), model(run)
     out = ["<details>", f"<summary><b>{m.name}</b><br>Select to show the charts and tables.</summary>", ""]
-    for paragraph in [about(run)] + run.get("omitted", []):
+    for paragraph in [about(run)] + [o["why"] for o in omissions(run)]:
         out += [textwrap.fill(paragraph, 120, break_long_words=False, break_on_hyphens=False), ""]
     for kind in CHARTS:
         if has_chart(run, kind):
@@ -555,7 +655,7 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
     b_total, b_stream, b_prefill = (best_points(pool, k) for k in ("total", "stream", "prefill"))
     dec = run.get("decode", [])
     ctxs = sorted({c["context"] for c in dec})
-    totals = [(mean(c.get("total")), c) for c in dec if c.get("total")]
+    totals = [(mean(c.get("total")), c) for c in dec if measured(c.get("total"))]
     best, best_cell = max(totals, key=lambda t: t[0]) if totals else (0, None)
     lo_ctx, hi_ctx = (ctxs[0], ctxs[-1]) if ctxs else (0, 0)
     one_short, one_long = cell(run, lo_ctx, 1, "per_stream"), cell(run, hi_ctx, 1, "per_stream")
@@ -621,10 +721,14 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
     bst = "<th>Best so far</th>" if history else ""
     bps = "<th>Best per stream</th>" if history else ""
     btt = "<th>Best total</th>" if history else ""
-    how = {3: "measured with bench/sweep.py (four runs: four tasks, fixed sampling seeds, 1,024 tokens, the model's "
-              "own sampling settings)",
+    how = {4: "measured with bench/sweep.py (four runs: four tasks, fixed sampling seeds, 1,024 tokens, the model's "
+              "own sampling settings; exact token counts)",
+           3: "measured with bench/sweep.py (four runs: four tasks, fixed sampling seeds, 1,024 tokens, the model's "
+              "own sampling settings; tokens inside the window of the total estimated from each stream's share of "
+              "the text)",
            2: "measured with bench/sweep.py before 1.9.3 (two unseeded runs of 512 tokens at temperature 0.6)"}.get(
         method(run), "measured with an earlier sweep (method 1: total is the sum of the per-stream rates)")
+    built = f" (the numbers of {html.escape(measured_build(run))})" if measured_build(run) else ""
     if history:
         compare = (f"Lighter lines in the charts are {html.escape(prev['name'])}. Changes and best values compare "
                    f"only with releases measured the same way ({len(history)} earlier).")
@@ -632,12 +736,12 @@ def run_block(run: dict, prev: dict | None, history: list[dict], latest: bool) -
         compare = "No earlier release was measured the same way, so there is nothing to compare with yet."
     return f"""<div class="run" data-id="{slug(run)}"{'' if latest else ' hidden'}>
 <section class="band head"><h1>{title}</h1>
-<p class="setup">Release {html.escape(run['release'])}{note}, {how}, on {html.escape(run['date'][:10])} on
+<p class="setup">Release {html.escape(run['release'])}{note}{built}, {how}, on {html.escape(run['date'][:10])} on
 {html.escape(s.get('gpus', ''))}{f" at a power limit of {html.escape(s['power_limit'])}" if s.get('power_limit') else ''}
 with tensor parallel {s.get('tensor_parallel', '')}:
 {html.escape(s.get('model', ''))}, drafter {html.escape(s.get('drafter', 'none'))}, {html.escape(s.get('kv_cache', ''))}
 KV cache, thinking {'on' if s.get('thinking') else 'off'}, {s.get('output_tokens', '')} output tokens per request.
-{compare}</p>
+{compare}{''.join(' ' + html.escape(o['why']) for o in omissions(run))}</p>
 <div class="tiles">{''.join(tiles)}</div></section>
 <section class="band charts"><h2>Total decode speed</h2><p class="sub">Output tokens per second of all streams together.
 The bar at a point is the range of the runs.</p>{fig('total', 880)}
@@ -755,6 +859,36 @@ document.addEventListener('focusin',e=>{const t=e.target.closest('[data-tip]');i
 """
 
 
+def repeat(a: dict, b: dict) -> list[str]:
+    """Two sweeps of the same cells compared run by run (for example the same build measured twice): the ratio of
+    each run's per-stream and total speed, and whether the run made the same text (results files of method 4 record a
+    hash of each run's text and its step counters). A run with the same text measures only the timing; a run with
+    other text also measures other drafts. Totals are compared run by run where both runs have one (run_value: a
+    results file before method 4 has no place for a run without a total, so its totals are not compared)."""
+    lines, spread = [], {"same text": [], "other text": [], "text not recorded": []}
+    other = {(c["context"], c["streams"]): c for c in b.get("decode", [])}
+    for c in a.get("decode", []):
+        d = other.get((c["context"], c["streams"]))
+        if not d:
+            continue
+        for i, (p, q) in enumerate(zip(c.get("per_stream", []), d.get("per_stream", []))):
+            ta, tb = (c.get("texts") or [])[i:i + 1], (d.get("texts") or [])[i:i + 1]
+            kind = "text not recorded" if not (ta and tb) else ("same text" if ta == tb else "other text")
+            tot, s, t = "", run_value(c, "total", i), run_value(d, "total", i)
+            if s is not None and t is not None:
+                tot = f", total {s:,.1f} / {t:,.1f} = {s / t:.3f}"
+            steps = ""
+            if i < len(c.get("steps", [])) and i < len(d.get("steps", [])):
+                steps = f", steps {c['steps'][i]} / {d['steps'][i]}"
+            spread[kind].append(abs(p / q - 1))
+            lines.append(f"{c['context']:>7,} x {c['streams']} run {i + 1}: per stream {p:,.1f} / {q:,.1f} = "
+                         f"{p / q:.3f}{tot}, {kind}{steps}")
+    for kind, values in spread.items():
+        if values:
+            lines.append(f"{kind}: {len(values)} runs, per-stream speed differs by at most {max(values) * 100:.1f} %")
+    return lines
+
+
 def write_html(runs: list[dict], path: Path) -> None:
     """One page with every release, newest first in the picker; each release is drawn over the one before it."""
     blocks, pick = [], []
@@ -762,7 +896,7 @@ def write_html(runs: list[dict], path: Path) -> None:
     for i in range(len(runs) - 1, -1, -1):
         run, history = runs[i], earlier(runs, i)
         blocks.append(run_block(run, history[-1] if history else None, history, i == len(runs) - 1))
-        label = "" if method(run) == 3 else '<small class="m1">old method</small>'
+        label = "" if method(run) == METHOD else '<small class="m1">old method</small>'
         if names.count(run["name"]) > 1 and tag(run):
             label += f'<small class="m1">{html.escape(tag(run))}</small>'
         pick.append(f'<button type="button" data-run="{slug(run)}" aria-pressed="false">'
@@ -777,7 +911,12 @@ def main() -> None:
     ap.add_argument("--html", type=Path, help="file for the speed sheet")
     ap.add_argument("--markdown", action="store_true",
                     help="print the README speed block of the newest release of each model")
+    ap.add_argument("--repeat", nargs=2, type=Path, metavar=("A", "B"),
+                    help="compare two results files of the same cells run by run (speed ratio, same text or not)")
     args = ap.parse_args()
+    if args.repeat:
+        print("\n".join(repeat(*(json.loads(p.read_text()) for p in args.repeat))))
+        return
     runs = load(args.results)
     if not runs:
         raise SystemExit(f"no results files in {args.results}")

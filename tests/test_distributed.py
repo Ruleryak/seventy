@@ -78,3 +78,24 @@ def test_store_keys_count_per_process_group():
         finally:
             distributed.shutdown()
     assert keys == [["seventy/ar/0", "seventy/ar/1"]] * 2
+
+
+@pytest.mark.parametrize("conf, given, want", [
+    ("expandable_segments:True", None, "0"), ("expandable_segments:True", "1", "0"),
+    ("max_split_size_mb:64,expandable_segments:True", None, "0"), ("expandable_segments:False", None, None),
+    ("", "1", "1")])
+def test_nccl_does_not_register_graph_buffers_in_expandable_segments(monkeypatch, capsys, conf, given, want):
+    """nccl_environment (every NCCL process group, also of Engine used as a library): with expandable segments,
+    NCCL_GRAPH_REGISTER=0 (a registered all-gather captured in a CUDA graph writes the wrong memory; GPU test in
+    test_graph_gather_gpu.py); a user's other value is replaced with a message; without them, NCCL's own default."""
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", conf)
+    if given is None:
+        monkeypatch.delenv("NCCL_GRAPH_REGISTER", raising=False)
+    else:
+        monkeypatch.setenv("NCCL_GRAPH_REGISTER", given)
+    distributed.nccl_environment()
+    import os
+
+    assert os.environ.get("NCCL_GRAPH_REGISTER") == want
+    assert ("is replaced by 0" in capsys.readouterr().out) == (given == "1" and want == "0")

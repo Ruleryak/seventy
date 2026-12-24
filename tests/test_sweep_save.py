@@ -33,7 +33,8 @@ def test_a_stopped_sweep_keeps_its_finished_cells(tmp_path, monkeypatch):
     def get(url, path, key):
         if path == "/v1/models":
             return {"data": [{"id": "stub"}]}
-        return {"kv_tokens": 10_000_000, "max_model_len": 1_000_000, "tensor_parallel": 4, "model_name": "stub"}
+        return {"kv_tokens": 10_000_000, "max_model_len": 1_000_000, "max_num_seqs": 8, "tensor_parallel": 4,
+                "model_name": "stub"}
 
     def request(url, key, model, messages, max_tokens, think, seed=None):
         if max_tokens > 1:
@@ -41,8 +42,8 @@ def test_a_stopped_sweep_keeps_its_finished_cells(tmp_path, monkeypatch):
         elif calls["timed"] == 3:
             raise _Stop
         t = 100.0 + calls["timed"]
-        return {"t0": t, "first": t + 0.1, "last": t + 2.0, "done": t + 2.0, "out": max_tokens, "prompt": 2000,
-                "ttft": 0.1, "pieces": [(t + 0.1, 4), (t + 2.0, 4)], "rate": 50.0 if max_tokens > 1 else None}
+        return {"t0": t, "first": t + 0.1, "last": t + 2.0, "out": max_tokens, "prompt": 2000, "ttft": 0.1,
+                "events": [(t + 0.1, 1), (t + 2.0, max_tokens)], "text": "t", "rate": 50.0 if max_tokens > 1 else None}
 
     class Prompts:
         def __init__(self, url, key):
@@ -55,6 +56,7 @@ def test_a_stopped_sweep_keeps_its_finished_cells(tmp_path, monkeypatch):
     monkeypatch.setattr(sweep, "request", request)
     monkeypatch.setattr(sweep, "Prompts", Prompts)
     monkeypatch.setattr(sweep, "commit", lambda: "test")
+    monkeypatch.setattr(sweep, "counters", lambda url, key: dict.fromkeys(sweep.STEP_COUNTERS, 0))
     out = tmp_path / "result.json"
     monkeypatch.setattr(sys, "argv", ["sweep.py", "--contexts", "2000,32000", "--streams", "1", "--repeats", "2",
                                       "--release", "9.9.9", "--key", "27b", "--gpus", "stub", "--power-limit",

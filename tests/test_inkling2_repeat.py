@@ -10,6 +10,7 @@ from queue import Empty
 
 import pytest
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.ops import kernels_available
 
@@ -31,7 +32,7 @@ def _snapshot(env: str, repo: str):
         from huggingface_hub import snapshot_download
 
         return Path(snapshot_download(repo, local_files_only=True))
-    except Exception:
+    except LocalEntryNotFoundError:
         return None
 
 

@@ -23,6 +23,8 @@ shows that GPU.
 from __future__ import annotations
 
 import dataclasses
+import functools
+import itertools
 import json
 import os
 import re
@@ -33,7 +35,9 @@ from pathlib import Path
 
 from .. import __version__, families, memory
 from ..config import UnsupportedModel, has_mtp, is_gguf_folder, kernel_problems, load_config
-from .hardware import Inventory, cuda_memory, gpu_set_problems, nvlink_full
+from ..expert_profiles import has_builtin_profile
+from . import store
+from .hardware import CAP_HIDDEN, Inventory, cuda_memory, gpu_set_problems, nvlink_full
 from .supervisor import Settings
 
 def overhead_guess(cfg, tp: int, draft_model: str | None, max_len: int) -> memory.StartOverhead:
@@ -57,11 +61,35 @@ def gpu_cuda_memory(inv: Inventory, ids: list[int]) -> int:
     return min(cuda_memory(known[i]) for i in ids)
 
 
+CUDA_HIDDEN = CAP_HIDDEN
+"""The memory that CUDA does not show of a GPU under the panel's GPU memory size (hardware.CAP_HIDDEN)."""
+
+
+def engine_gpu_memory(memory_cap: int) -> float:
+    """The engine's --gpu-memory (GiB, 4 decimals, as the supervisor writes it) for a panel GPU memory size of
+    memory_cap bytes (seventy panel --gpu-memory: the size that NVML reports): the size less CUDA_HIDDEN. ValueError
+    when nothing is left, since every engine start would refuse that value."""
+    value = round((memory_cap - CUDA_HIDDEN) / 2**30, 4)
+    if value <= 0:
+        raise ValueError(f"--gpu-memory is a GPU memory size in GiB above {CUDA_HIDDEN / 2**30:.4f} (the memory that "
+                         f"CUDA does not show)")
+    return value
+
+
 def gpu_held(inv: Inventory, ids: list[int]) -> int:
     """The most memory that one GPU in ids holds for other programs and the driver (hardware.held_memory): the engine
     measures the KV cache budget from the free memory after loading, so this memory is not in it."""
     known = {g.id: g for g in inv.gpus}
     return max(known[i].memory_held for i in ids)
+
+
+def gpu_held_problems(inv: Inventory, ids: list[int]) -> list[str]:
+    """Plan warnings for the GPUs in ids whose held memory NVML could not read (hardware.held_memory): the plan
+    counts none of it there."""
+    known = {g.id: g for g in inv.gpus}
+    return [f"the memory that other programs hold on GPU {i} could not be read: {known[i].memory_held_problem}. The "
+            "plan counts none, so the engine can get less KV cache than planned"
+            for i in ids if known[i].memory_held_problem]
 
 
 def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
@@ -70,15 +98,12 @@ def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
     cpu_experts_type_problem: no layer whose GGUF expert types the CPU path takes, the engine's rule)."""
     out = []
     if not memory.can_cpu_experts(cfg, model):
-        out.append(f"the CPU computes the experts of GGUF builds of {' and '.join(memory.cpu_expert_families())} "
-                   "only; turn off CPU computes the host experts")
+        out.append(f"the CPU computes the experts of {memory.CPU_EXPERT_MODELS} only; turn off CPU computes the host "
+                   "experts")
     else:
         types = memory.cpu_experts_type_problem(model)
         if types:
             out.append(f"--expert-compute cpu {types}; turn off CPU computes the host experts")
-    if tp > 1:
-        out.append("the CPU computes the experts on one GPU only; choose one GPU or turn off CPU computes the host "
-                   "experts")
     if not inv.cpu_experts:
         out.append(f"this CPU does not have {', '.join(memory.CPU_EXPERT_FLAGS)}, which the CPU expert kernels need; "
                    "turn off CPU computes the host experts")
@@ -99,6 +124,8 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key.append("gguf int8")
     if not s.vision:
         key.append("no vision")
+    elif s.vision_precision != "fp16":
+        key += ["vision", s.vision_precision]
     if s.expert_offload > 0:
         key += ["expert offload", round(s.expert_offload, 3)]
         if s.expert_compute == "cpu":
@@ -109,18 +136,21 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key += ["loop", s.loop_passes]
     if s.dense_q8:
         key.append("dense q8")
+    if s.expert_rebalance and len(s.gpus) > 1:
+        key += ["rebalance", s.expert_rebalance]
     return json.dumps(key)
 
 
 class Profiles:
-    def __init__(self, home: Path):
+    """What starts measured, in profiles.json of the panel home (store.write_json; a damaged file is kept aside and
+    reported to problems)."""
+
+    def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = Path(home) / "profiles.json"
+        self.problems = problems
 
     def load(self) -> dict:
-        try:
-            return json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {}
+        return store.read_json(self.path, {}, self.problems)
 
     def get(self, s: Settings, gpu_bytes: int) -> dict | None:
         """What a start of s measured on GPUs whose smallest has gpu_bytes of memory (NVML)."""
@@ -129,7 +159,7 @@ class Profiles:
     def put(self, s: Settings, gpu_bytes: int, measured: dict) -> None:
         data = self.load()
         data[profile_key(s, gpu_bytes)] = measured
-        self.path.write_text(json.dumps(data, indent=1))
+        store.write_json(self.path, data)
 
 
 def profile_entry(s: Settings, info: dict, inv: Inventory) -> dict | None:
@@ -166,8 +196,9 @@ class Probes:
     measures in the background, in a process of its own on one GPU (it takes a few seconds to a minute and up to a few
     GiB of that GPU's memory, which the process gives back when it ends)."""
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, problems: store.Problems | None = None):
         self.path = Path(home) / "probes.json"
+        self.problems = problems
         self.running: set[str] = set()
         self.failed: dict[str, str] = {}
         self.lock = threading.Lock()
@@ -178,10 +209,7 @@ class Probes:
         return json.dumps([str(Path(model).resolve()), tp] + (["dense q8"] if dense_q8 else []))
 
     def load(self) -> dict:
-        try:
-            return json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            return {}
+        return store.read_json(self.path, {}, self.problems)
 
     def get(self, model: str, tp: int, dense_q8: bool = False) -> dict | None:
         """The stored measurement of model on tp GPUs (with --dense-q8: dense_q8) in the current format
@@ -229,7 +257,7 @@ class Probes:
             with self.lock:
                 data = self.load()
                 data[k] = result
-                self.path.write_text(json.dumps(data, indent=1))
+                store.write_json(self.path, data)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
             self.failed[k] = str(e)
         finally:
@@ -288,7 +316,12 @@ def estimated_reserve(s: Settings, cfg, tp: int, drafter) -> int:
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
                                       dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
                                       scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model),
-                                      drafter=drafter_kind(s, cfg, drafter))
+                                      vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter))
+
+
+def vision_fp32(s: Settings) -> bool:
+    """Whether the settings load the FP32 vision tower (--vision-precision fp32; the panel's pills FP16 / FP32)."""
+    return s.vision and s.vision_precision == "fp32"
 
 
 def captures(s: Settings, cfg, drafter) -> bool:
@@ -306,24 +339,43 @@ def drafter_kind(s: Settings, cfg, drafter) -> str | None:
 
 
 def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, drafter, rings: int,
-            mtp: bool) -> tuple[memory.Plan, int, int, int]:
-    """(memory.plan of the KV cache, prefix cache entries, bytes per state slot, bytes per KV block) of settings s on
-    tp GPUs of gpu_bytes (as CUDA reports) whose memory before the KV cache holds used bytes (weights, drafter and the
-    memory outside them) and keeps reserve free: drafter, the memory.DrafterShape of a DFlash2 or DSpark drafter;
-    rings, the context of an MTP drafter in a file of its own per state slot; mtp, the MTP drafter (its attention
-    layer in the KV cache). The rule of plan, which the Models page's estimates share (models.fit_tokens)."""
+            mtp: bool) -> tuple[memory.Plan, int, int, int, int]:
+    """(memory.plan of the KV cache, prefix cache entries, bytes per state slot, bytes per KV block, streams) of
+    settings s on tp GPUs of gpu_bytes (as CUDA reports) whose memory before the KV cache holds used bytes (weights,
+    drafter and the memory outside them) and keeps reserve free: drafter, the memory.DrafterShape of a DFlash2 or
+    DSpark drafter; rings, the context of an MTP drafter in a file of its own per state slot; mtp, the MTP drafter
+    (its attention layer in the KV cache). Streams: s.max_num_seqs, or with None (no --max-num-seqs) the engine's
+    automatic count (memory.auto_streams of the room left). The rule of plan, which the Models page's estimates share
+    (models.fit_tokens)."""
     max_len = s.max_model_len or cfg.text.max_context
     per_slot = memory.state_bytes_per_slot(cfg, tp, kv_dtype=s.kv_cache_dtype) + \
         (memory.drafter_bytes_per_slot(drafter, tp) if drafter else 0) + rings
     room = int(gpu_bytes * s.gpu_memory_utilization) - used - reserve
     per_block = memory.kv_bytes_per_block(cfg, 16, s.kv_cache_dtype, tp, int(mtp), memory.kv_split(cfg, tp, 16))
-    entries = memory.prefix_entries(s.max_num_seqs, s.prefix_cache, s.cache_entries, room, per_slot,
+    streams = s.max_num_seqs
+    if streams is None:
+        streams = memory.auto_streams(room, per_slot, per_block, max_len, 16, s.prefix_cache, s.cache_entries,
+                                      s.host_cache_gib != 0)
+    entries = memory.prefix_entries(streams, s.prefix_cache, s.cache_entries, room, per_slot,
                                     s.host_cache_gib != 0, -(-min(max_len, 1024) // 16) * per_block)
-    p = memory.plan(cfg, gpu_bytes, used, tp, s.max_num_seqs + entries, 16, s.kv_cache_dtype,
+    p = memory.plan(cfg, gpu_bytes, used, tp, streams + entries, 16, s.kv_cache_dtype,
                     s.gpu_memory_utilization, reserve, drafter, max_len, int(mtp), rings)
-    return p, entries, per_slot, per_block
+    return p, entries, per_slot, per_block, streams
 
 
+def _named_read_errors(fn):
+    """plan with a file that cannot be read (memory.UnreadableFile: a weight shard, a loop adapter, a drafter
+    configuration) as the plan's error that names the file, instead of a plan that counts 0 bytes for it."""
+    @functools.wraps(fn)
+    def checked(s: Settings, inv: Inventory, *args, **kwargs) -> dict:
+        try:
+            return fn(s, inv, *args, **kwargs)
+        except memory.UnreadableFile as e:
+            return {"ok": False, "errors": [str(e)], "warnings": [], "tp": max(1, len(s.gpus))}
+    return checked
+
+
+@_named_read_errors
 def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None) -> dict:
     errors, warnings = list(gpu_set_problems(inv, s.gpus)), []
     tp = max(1, len(s.gpus))
@@ -372,26 +424,46 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
                       f"{', '.join(families.of(cfg).kv_dtypes)}")
     if s.ngram_table not in memory.NGRAM_MODES:
         errors.append(f"the n-gram table mode must be one of {', '.join(memory.NGRAM_MODES)}")
+    if s.vision_precision not in ("fp16", "fp32"):
+        errors.append("the vision tower precision is FP16 or FP32")
+    elif vision_fp32(s) and "fp32" not in families.of(cfg).vision_precisions:
+        errors.append(f"the vision tower of {families.of(cfg).display_name} models has no FP32 path (Mistral 5 "
+                      f"Nano's has it); choose FP16")
     max_len = s.max_model_len or t.max_context
     if max_len > t.max_context:
         errors.append(f"the model allows at most {t.max_context} tokens of context")
     offload = s.expert_offload
     if offload and not memory.can_offload(cfg, s.model):
-        errors.append("only the NVFP4, MXFP4 or GGUF routed experts of a mixture-of-experts model can stay in host "
-                      "memory; set Experts in host memory to 0")
-    if not 0 <= offload <= 0.95:
-        errors.append("Experts in host memory is a share from 0 to 95 %")
-    if offload and s.gguf_int8:
-        errors.append("Experts in host memory work with the exact GGUF products only; turn off GGUF products with "
-                      "8-bit activations")
+        errors.append("only the routed experts of a mixture-of-experts model can stay in host memory; set Experts in "
+                      "host memory to 0")
+    if not 0 <= offload <= 1:
+        errors.append("Experts in host memory is a share from 0 to 100 %")
+    if s.expert_prefetch and not 0 <= s.expert_prefetch <= 8:
+        errors.append("Expert prefetch copies 1 to 8 experts per layer")
+    elif s.expert_prefetch and offload and not memory.can_prefetch(cfg, s.model):
+        errors.append("only the Qwen mixture-of-experts models prefetch experts; turn off Expert prefetch")
+    elif s.expert_prefetch and offload and s.expert_disk:
+        errors.append("Expert prefetch copies experts from host memory, and Experts on disk reads them in each step; "
+                      "turn off one of them")
+    if s.expert_rebalance and not 0 <= s.expert_rebalance <= 8:
+        errors.append("Expert rebalancing keeps 1 to 8 copies per GPU and layer")
+    elif s.expert_rebalance and tp > 1 and not memory.can_rebalance(cfg, s.model):
+        errors.append("only the Qwen mixture-of-experts models with NVFP4 experts rebalance; turn off Expert "
+                      "rebalancing")
     if s.expert_compute not in ("gpu", "cpu"):
         errors.append("the experts in host memory are computed by the GPU or by the CPU (gpu or cpu)")
     elif s.expert_compute == "cpu" and offload:
         errors.extend(cpu_experts_problems(cfg, s.model, tp, inv))
+    disk = s.expert_disk if offload else 0.0
+    problem = memory.disk_problem(cfg, s.model, offload, disk, s.expert_compute)
+    if problem:
+        errors.append(f"Experts on disk {problem.replace('--expert-offload', 'Experts in host memory')}")
     if errors:
         return out
     pool = memory.expert_pool(cfg)
-    on_cpu = memory.cpu_expert_layers(s.model).cpu if s.expert_compute == "cpu" and offload else frozenset()
+    cpu_layers = memory.cpu_expert_layers(s.model, cfg) if s.expert_compute == "cpu" and offload else None
+    on_cpu = cpu_layers.cpu if cpu_layers else frozenset()
+    on_pool = cpu_layers.pool if cpu_layers else frozenset()
     known = {g.id: g for g in inv.gpus}
     nvml_bytes = gpu_memory(inv, s.gpus)
     held = gpu_held(inv, s.gpus)
@@ -414,9 +486,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
                                                          families.of(cfg).prefill_banks,
                                                          visits=families.of(cfg).expert_visits(cfg), pool=pool,
-                                                         cpu_layers=on_cpu)
+                                                         cpu_layers=on_cpu, pool_layers=on_pool)
         else:
-            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
+            gpu_total, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
             weights = (memory.weights_per_gpu(cfg, gpu_total, tp, s.model, mtp)
                        - memory.unloaded_bytes(cfg, s.model) // tp)
             if not s.vision and cfg.vision is not None:
@@ -430,12 +502,21 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         if s.draft_model and not mtp:
             weights += memory.drafter_gpu_bytes(memory.drafter_config(s.draft_model), cfg, tp,
                                                 memory.head_in_fp16(cfg, s.model, s.dense_q8))
+        if vision_fp32(s) and cfg.vision is not None:
+            fam = families.of(cfg)
+            weights += memory.vision_fp32_growth(s.model, fam.vision_prefixes, tp, fam.vision_whole) // tp
         weights += memory.loop_adapter_bytes(cfg)
+        if s.expert_rebalance and tp > 1 and memory.can_rebalance(cfg, s.model):
+            weights += memory.replica_bytes(cfg, tp, s.expert_rebalance)
         guess = overhead_guess(cfg, tp, s.draft_model, max_len)
         overhead = guess.most + held
         graphs = None
     rings = families.of(cfg).mtp_ring_bytes(s.model, tp) if mtp else 0
-    p, entries, per_slot, per_block = kv_plan(s, cfg, tp, gpu_bytes, weights + overhead, reserve, drafter, rings, mtp)
+    auto = s.max_num_seqs is None
+    p, entries, per_slot, per_block, streams = kv_plan(s, cfg, tp, gpu_bytes, weights + overhead, reserve, drafter,
+                                                       rings, mtp)
+    if auto:
+        s = dataclasses.replace(s, max_num_seqs=streams)
     slots = s.max_num_seqs + entries
     if guess is not None:
         high = memory.plan(cfg, gpu_bytes, weights + guess.least + held, tp, slots, 16, s.kv_cache_dtype,
@@ -457,6 +538,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         "reserve_measured": bool(measured and measured.get("reserve_for") == reserve_settings(s)),
         "state": p.state,
         "cache_entries": entries,
+        "streams": s.max_num_seqs,
+        "streams_auto": auto,
         "kv": p.blocks * p.kv_per_block,
         "kv_tokens": p.kv_tokens,
         "max_model_len": max_len,
@@ -464,7 +547,11 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     })
     table = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
-        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)
+        _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
+    disk_experts = staging = 0
+    if disk:
+        host_experts, staging, disk_experts = memory.expert_disk_split(s.model, cfg, tp, offload, disk, pool,
+                                                                       host=host_experts)
     pinned = memory.host_memory(s.model, cfg, host_experts, s.max_num_seqs,
                                 memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens))
     host_cache = 0
@@ -477,13 +564,16 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         table = 0
     tier_min = memory.host_tier_minimum(per_slot, per_block, tp) if s.prefix_cache and s.host_cache_gib != 0 else 0
     out.update({"host_table": table, "host_experts": host_experts, "host_buffers": pinned.buffers,
+                "disk_experts": disk_experts, "host_staging": staging,
                 "host_cache": host_cache, "host_tier_min": tier_min, "ram_available": inv.ram_available,
-                "ngram_mode": mode})
+                "ngram_mode": mode, "host_short": False})
     if inv.ram_available and table + pinned.total > inv.ram_available - (4 << 30):
+        out["host_short"] = True
         errors.append(f"host memory: the n-gram tables, the experts in host memory and the engine's buffers need "
                       f"{(table + pinned.total) / 2**30:.1f} GiB, but {inv.ram_available / 2**30:.1f} GiB is free; "
                       f"keep fewer experts in host memory, or read the n-gram table from its file")
     elif inv.ram_available and table + pinned.total + host_cache > inv.ram_available - (4 << 30):
+        out["host_short"] = True
         errors.append(f"host memory: the prefix cache in host memory ({host_cache / 2**30:.1f} GiB) and the rest "
                       f"need more than the {inv.ram_available / 2**30:.1f} GiB that is free; give it less")
     budget = int(gpu_bytes * s.gpu_memory_utilization)
@@ -515,19 +605,27 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             warnings.append(f"the activation reserve set by hand ({reserve / 2**30:.2f} GiB) is less than the "
                             f"{need / 2**30:.2f} GiB that these settings need by estimate; a full prompt step or "
                             f"the largest image can run out of GPU memory and stop the engine")
-    for i in s.gpus:
-        if known[i].memory_held_unknown:
-            warnings.append(f"GPU {i}: {known[i].memory_held_unknown}, so this plan cannot count the memory that other "
-                            f"programs hold on it; the engine measures its free memory at start")
     sizes = sorted({known[i].memory_total for i in s.gpus})
     if len(sizes) > 1:
         listed = " and ".join(f"{b / 2**30:.0f} GiB" for b in sizes)
         warnings.append(f"the GPUs have different memory sizes ({listed}); every GPU gets the KV cache of the smallest "
                         f"one, so the larger GPUs keep memory unused (this plan shows the smallest GPU)")
-    if tp > 1 and not out["nvlink_full"]:
+    if offload and not s.expert_profile and not has_builtin_profile(cfg.text):
+        warnings.append("this model has no built-in expert profile: with experts in host memory the GPUs keep the "
+                        "experts with the lowest numbers, not the most used ones; a profile file of your own prompts "
+                        "(Expert profile) keeps the most used")
+    if tp > memory.UNEVEN_MAX_GPUS:
+        warnings.append(f"{tp} GPUs in tensor parallel are not tested; the plan's figures for {tp} GPUs are "
+                        f"estimates of the 4-GPU rules")
+    if tp > 1 and out["nvlink_full"] is None:
+        warnings.append("NVML could not read the NVLink links of these GPUs; without NVLink between every pair, "
+                        "tensor parallel is slower")
+    elif tp > 1 and not out["nvlink_full"]:
         warnings.append("not every GPU pair has NVLink; tensor parallel will be slower")
     if inv.ram_available and inv.ram_available < 16 << 30:
         warnings.append(f"only {inv.ram_available / 2**30:.0f} GiB of RAM is available; loading may be slow")
+    warnings.extend(gpu_held_problems(inv, s.gpus))
+    warnings.extend(inv.ram_notes)
     return out
 
 
@@ -561,10 +659,37 @@ one (the
 engine refuses some of these starts, for example Mistral 5 Nano GGUF with MTP on four 16 GB GPUs)."""
 
 
+NO_DRAFTER_NOTE = "without the drafter, which does not fit next to the experts"
+"""The note of a row whose start leaves the default drafter out (offload_share)."""
+
+
 def count_gpus(inv: Inventory, n: int) -> list[int]:
-    """The n GPUs of the machine with the most memory (the lowest ids among equals): the GPUs of a plan for n GPUs."""
+    """The GPUs of a plan for n GPUs: the n GPUs with the most memory (the lowest ids among equals). When NVLink does
+    not join every pair of them, the first set of n GPUs (lowest ids first) of the same memory sizes whose every pair
+    has NVLink, if there is one (each all-reduce then stays on NVLink)."""
     ranked = sorted(inv.gpus, key=lambda g: (-g.memory_total, g.id))
-    return sorted(g.id for g in ranked[:n])
+    first = sorted(g.id for g in ranked[:n])
+    if n < 2 or nvlink_full(inv, first) is not False:
+        return first
+    sizes = sorted(g.memory_total for g in ranked[:n])
+    by_id = {g.id: g for g in inv.gpus}
+    for ids in itertools.combinations(sorted(by_id), n):
+        if sorted(by_id[i].memory_total for i in ids) == sizes and nvlink_full(inv, list(ids)):
+            return list(ids)
+    return first
+
+
+def default_gpu_count(inv: Inventory, counts: list[int], rows=None) -> int:
+    """The GPU count of a model when the user chose none (counts: those that the model splits over, at most the
+    machine's): the most of them, except when NVLink does not join every pair of those GPUs (count_gpus). Over PCIe
+    each all-reduce crosses PCIe and more GPUs can decode slower (docs/ADVANCED.md, 16 GB GPUs), so there it is the
+    fewest count whose row of count_plans (rows(), computed only then) holds one request at the full context (state
+    "yes"), else the most. NVLink links that NVML cannot read count as NVLink."""
+    most = max(counts)
+    if most < 2 or nvlink_full(inv, count_gpus(inv, most)) is not False:
+        return most
+    states = {r["gpus"]: r.get("state") for r in (rows() if rows else [])}
+    return next((n for n in sorted(counts) if states.get(n) == "yes"), most)
 
 
 def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None,
@@ -574,9 +699,11 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
     when s already keeps experts in host memory or when the model's experts cannot stay there (memory.can_offload);
     else the smallest share of OFFLOAD_SHARES (smallest_share) whose plan gives at least TINY_KV_TOKENS (when the
     plan of s does not fit at all and no share gives that many, the smallest that gives a KV cache), when that plan
-    also passes the host-memory checks (a larger share needs
-    more host memory, so no larger share passes them then), or 0 when none does. cfg: the model's ModelConfig,
-    first: the plan of s, when known."""
+    also passes the host-memory checks (a larger share needs more host memory, so no larger share passes them then),
+    or 0 when none does. When no share fits with the drafter of s, share 0 and then the same search without it: the
+    plan then has drafter_left_out (the drafter's GPU memory goes to the experts and the KV cache; with most experts
+    in host memory, drafts are not faster: the verify steps read the experts of every drafted token). cfg: the model's
+    ModelConfig, first: the plan of s, when known."""
     p = first if first is not None else plan(s, inv, profiles, probes)
     plain = p.get("kv_tokens") if _fits(p) else None
     if (plain is not None and plain >= TINY_KV_TOKENS) or s.expert_offload:
@@ -588,21 +715,46 @@ def offload_share(s: Settings, inv: Inventory, profiles: Profiles | None = None,
             return 0.0, p
     if not memory.can_offload(cfg, s.model):
         return 0.0, p
-    tried: dict[float, dict] = {}
+    def search(t: Settings) -> tuple[float, dict] | None:
+        """(share, plan) of the smallest share of settings t, or None."""
+        tried: dict[float, dict] = {}
 
-    def planned(share: float) -> dict:
-        if share not in tried:
-            tried[share] = plan(dataclasses.replace(s, expert_offload=share), inv, profiles, probes)
-        return tried[share]
+        def planned(share: float) -> dict:
+            if share not in tried:
+                tried[share] = plan(dataclasses.replace(t, expert_offload=share), inv, profiles, probes)
+            return tried[share]
 
-    share = smallest_share(lambda x: bool(planned(x).get("ok")) and planned(x)["kv_tokens"] >= TINY_KV_TOKENS)
-    if share is None and plain is None:
-        share = smallest_share(lambda x: bool(planned(x).get("ok")))
-    if share is not None and _fits(tried[share]):
-        return share, tried[share]
+        share = smallest_share(lambda x: bool(planned(x).get("ok")) and planned(x)["kv_tokens"] >= TINY_KV_TOKENS)
+        if share is None and plain is None:
+            share = smallest_share(lambda x: bool(planned(x).get("ok")))
+        return (share, tried[share]) if share is not None and _fits(tried[share]) else None
+
+    found = search(s)
+    if found is not None:
+        return found
+    if s.draft_model:
+        bare = dataclasses.replace(s, draft_model=None)
+        q = plan(bare, inv, profiles, probes)
+        if _fits(q) and (plain is None or q["kv_tokens"] >= TINY_KV_TOKENS):
+            return 0.0, {**q, "drafter_left_out": True}
+        found = search(bare)
+        if found is not None:
+            return found[0], {**found[1], "drafter_left_out": True}
     return 0.0, p
 
 
+def _rows_name_read_errors(fn):
+    """count_plans with a file that cannot be read (memory.UnreadableFile) as the note of every row ("no")."""
+    @functools.wraps(fn)
+    def checked(model: str, draft_model: str | None, inv: Inventory, *args, **kwargs) -> list[dict]:
+        try:
+            return fn(model, draft_model, inv, *args, **kwargs)
+        except memory.UnreadableFile as e:
+            return [{"gpus": n, "state": "no", "note": str(e)} for n in range(1, min(8, len(inv.gpus)) + 1)]
+    return checked
+
+
+@_rows_name_read_errors
 def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: Profiles | None = None,
                 probes: Probes | None = None, **settings) -> list[dict]:
     """The plan of model with its default drafter and the default settings (plus settings) on 1 GPU, 2 GPUs and so
@@ -617,11 +769,13 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
     except (OSError, ValueError, KeyError) as e:
         reasons = e.reasons if isinstance(e, UnsupportedModel) else [str(e)]
         return [{"gpus": n, "state": "no", "note": "; ".join(reasons)} for n in range(1, min(8, len(inv.gpus)) + 1)]
-    drafter = None
+    drafter, drafter_error = None, None
     if draft_model and draft_model != "mtp":
         try:
             drafter = memory.DrafterShape.from_checkpoint(draft_model)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError) as e:
+            drafter_error = (f"the default drafter {draft_model} cannot be read ({type(e).__name__}: {e}); this row is "
+                             f"planned without it")
             draft_model = None
     host_table = memory.host_table_bytes(model)
     for n in range(1, min(8, len(inv.gpus)) + 1):
@@ -635,8 +789,9 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
                "source": p.get("weights_source"), "offload": 0.0}
         plain = p.get("kv_tokens") if _fits(p) else None
         share, p = offload_share(s, inv, profiles, probes, cfg=cfg, first=p)
-        if share:
-            row.update(tokens=p.get("kv_tokens"), offload=share, source=p.get("weights_source"))
+        if share or p.get("drafter_left_out"):
+            row.update(tokens=p.get("kv_tokens"), offload=share, source=p.get("weights_source"),
+                       drafter_left_out=bool(p.get("drafter_left_out")))
         if not _fits(p):
             errors = p.get("errors") or []
             room = any("no room left" in e or "does not fit on" in e for e in errors)
@@ -645,7 +800,10 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
         elif row["offload"]:
             row.update(state="ram", note=f"with {row['offload']:.0%} of the experts in host memory "
                                          f"({p.get('host_experts', 0) / 2**30:.0f} GiB)" +
-                       (f"; without them the KV cache holds {plain:,} tokens" if plain else ""))
+                       (f"; without them the KV cache holds {plain:,} tokens" if plain else "") +
+                       (f"; {NO_DRAFTER_NOTE}" if p.get("drafter_left_out") else ""))
+        elif p.get("drafter_left_out"):
+            row.update(state="yes" if p["kv_tokens"] >= p["max_model_len"] else "tight", note=NO_DRAFTER_NOTE)
         elif p["kv_tokens"] < p["max_model_len"]:
             row.update(state="tight", note=f"less than one request at the full context ({p['max_model_len']:,} "
                                            f"tokens)")
@@ -660,6 +818,8 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
                                  "prefix_cache": int(p.get("host_tier_min") or 0)}
             row["host"] = sum(row["host_parts"].values())
         out.append(row)
+    for row in out if drafter_error else ():
+        row.update(drafter_error=drafter_error, note=drafter_error + (f"; {row['note']}" if row.get("note") else ""))
     return out
 
 

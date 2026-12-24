@@ -26,7 +26,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen3.8 Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (IQ3_XXS) | GGUF, all 512 experts |
 | Qwen3.8 Flash-Next Coder | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` (IQ1_M) | GGUF, 256 of the 512 experts of each layer |
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` | BF16; the n-gram table (41 GB) in host memory; 3 or 4 GPUs of 32 GB |
-| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | routed experts in block-scaled FP8, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; the GPUs keep the experts in FP16, so it needs the GPU memory of the BF16 checkpoint |
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8` | routed experts in block-scaled FP8 (kept in FP8 on the GPUs), the n-gram table FP8 in host memory (20.5 GB), the rest BF16 |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` | ModelOpt: routed experts NVFP4, the n-gram table FP8 in host memory (20.5 GB), the rest BF16; 26.4 GB on the GPUs: one 32 GB GPU (455,000 KV tokens without a drafter, 606,000 with `--dense-q8`), or 2 or more |
 | Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-Dflash2` | DFlash2 drafter (BF16, 0.8 GB) for the Qwen4-35B-A3B checkpoints |
 | Qwen4-35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF` (UD-Q4_K_XL) | GGUF with the MTP layer in the model file; 37.2 GB with the vision projector file, of which the n-gram table (11.5 GB) is in host memory; one 32 GB GPU, or 2 or more |
@@ -34,7 +34,7 @@ environment of the [quickstart](../README.md#quickstart).
 | Qwen3.6-35B-A3B | `unsloth/Qwen3.6-35B-A3B-MTP-GGUF` (UD-Q4_K_M, UD-Q4_K_XL, MXFP4_MOE) | GGUF with the MTP layer in the file |
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF` (Q4_K_M) | GGUF with the MTP layer in the file; 21.7 GB |
 | Qwen3.6-35B-A3B | `empero-ai/Qwen3.8-35B-A3B-Distill` | BF16, 3 or more 32 GB GPUs |
-| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: routed experts MXFP4; attention, indexer, shared experts and dense FFN layers BF16 with one scale per 32 values for FP8 E4M3 (FP8 on the GPUs); the rest BF16; 63 GB, with its MTP layer and its vision encoder; 3 or 4 GPUs of 32 GB |
+| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | Mistral's format: routed experts MXFP4; attention, indexer, shared experts and dense FFN layers BF16 with one scale per 32 values for FP8 E4M3 (FP16 on the GPUs, FP8 with `--nano-fp8`); the rest BF16; 63 GB, with its MTP layer and its vision encoder; 3 or 4 GPUs of 32 GB |
 | Mistral 5 Nano | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (MXFP4) | GGUF: routed experts MXFP4, the rest Q8_0 (53.4 GB), the MTP layer in a separate file (3.5 GB), the vision projector Q8_0 (1.8 GB); 3 or 4 GPUs of 32 GB |
 | Mistral 5 Nano | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (UD-Q3_K_XL, UD-IQ2_XXS) | GGUF: routed experts MXFP4, K-quants or i-quants by layer, the rest Q8_0, K-quants and BF16 (UD-Q3_K_XL 49.9 GB, UD-IQ2_XXS 26.8 GB), the MTP layer in a separate file (Q8_0, 3.5 GB), the vision projector BF16 (3.4 GB); UD-Q3_K_XL: tested on 3 GPUs of 32 GB, and on 2 with `--expert-offload 0.3`; UD-IQ2_XXS: tested on 2, 3 and 4 |
 | Mistral 5 Nano | `AtomicChat/NemoChonk-Nano-95B-A7B-GGUF` (Q3_K_M) | GGUF: experts Q3_K and Q4_K, the rest K-quants (47.6 GB), no MTP layer (the panel adds ggml-org's MTP file), the vision projector BF16 (3.4 GB); tested on 3 GPUs of 32 GB |
@@ -78,6 +78,22 @@ The BF16 checkpoint on 4 GPUs with the MTP drafter:
 ~/seventy-env/bin/seventy engine --model Qwen/Qwen4-35B-A3B --gpus 0,1,2,3 --draft-model mtp
 ```
 
+### The MTP layer of 2026-12-07
+
+Qwen replaced the MTP layer of Qwen4-35B-A3B on 2026-12-07. `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8`,
+`RadixArk/Qwen4-35B-A3B-NVFP4` and `unsloth/Qwen4-35B-A3B-GGUF` have the new layer since that day. The main model
+did not change. With the first layer, the later drafts of a step are seldom accepted: drafts accepted per position on
+a code prompt (NVFP4, 1 GPU, 4 drafts, greedy) 0.93 / 0.65 / 0.19 / 0.09 with the first layer, 0.90 / 0.81 / 0.66 /
+0.57 with the new layer. When a checkpoint has the first layer, the engine writes a notice when it starts.
+
+To get the new layer:
+
+- A model ID on the command line (`--model Qwen/Qwen4-35B-A3B-FP8`): the engine downloads the changed files when it
+  starts.
+- A folder made with `hf download`: run the same `hf download` command again. It downloads only the changed files.
+- Panel: on the Installed tab, **Check for updates**, then **Update** (only the changed files).
+- Command line: `seventy update-model MODEL --fetch` (only the changed files).
+
 ### The n-gram table
 
 The GPUs never hold the n-gram table. `--ngram-table` (panel: **N-gram table** in **Advanced**) sets how they read it:
@@ -93,36 +109,15 @@ With `mapped` or `stream`, keep the model on a local disk. A network disk makes 
 
 ### The GGUF model of Qwen4-35B-A3B without the panel
 
-Make the model folder (`./qwen4-gguf/UD-Q4_K_XL`, 37.2 GB; the model files hold the MTP layer):
+Start the engine on one GPU with the MTP drafter. The engine downloads the UD-Q4_K_XL files (36.2 GB; they hold the
+MTP layer), the vision projector file (0.9 GB), and the configuration, the chat encoding, the tokenizer and the image
+settings of `Qwen/Qwen4-35B-A3B` into one model folder ([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)):
 
-1. Download the UD-Q4_K_XL files (36.2 GB) into the `UD-Q4_K_XL` folder:
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL --gpus 0 --draft-model mtp
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir ./qwen4-gguf
-   ```
-
-2. Download the vision projector file (0.9 GB) into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir ./qwen4-gguf/UD-Q4_K_XL
-   ```
-
-3. Download the configuration, the chat encoding, the tokenizer and the image settings of the Hugging Face model
-   into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download Qwen/Qwen4-35B-A3B config.json generation_config.json encoding_qwen4.py \
-     tokenizer-compat/tokenizer.json tokenizer-compat/tokenizer_config.json preprocessor_config.json \
-     video_preprocessor_config.json --local-dir ./qwen4-gguf/UD-Q4_K_XL
-   ```
-
-4. Start the engine on one GPU with the MTP drafter:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./qwen4-gguf/UD-Q4_K_XL --gpus 0 --draft-model mtp
-   ```
-
-You can run each download again: `hf download` skips the files that it has.
+You can run the command again: the engine does not download again the files that it has.
 
 ### DFlash2 or MTP
 
@@ -173,54 +168,25 @@ tokens. `SEVENTY_KV_SPLIT=0` turns this off.
 
 ### The GGUF model of Flash-Next without the panel
 
-The ISTA files have no MTP layer. For `--draft-model mtp`, put the MTP file of `ggml-org/Qwen3.8-Flash-Next-GGUF`
-(`mtp-Qwen3.8-Flash-Next-Q8_0.gguf`, 4.1 GB) in the model folder. The panel's **Check** of an ISTA repository offers
-this file.
+Start the engine on 4 GPUs with MTP. The engine downloads the IQ3_XXS files (75.8 GB), the vision projector file
+(0.9 GB), and the configuration, the tokenizer and the image settings of `Qwen/Qwen3.8-Flash-Next` into one model
+folder ([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)). The ISTA files have no MTP layer: with
+`--draft-model mtp`, the engine also downloads the MTP file of `ggml-org/Qwen3.8-Flash-Next-GGUF`
+(`mtp-Qwen3.8-Flash-Next-Q8_0.gguf`, 4.1 GB).
 
-Make the model folder (`./flash-next-gguf/IQ3_XXS`, about 81 GB):
+```bash
+~/seventy-env/bin/seventy engine --model ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS --gpus 0,1,2,3 \
+  --draft-model mtp
+```
 
-1. Download the IQ3_XXS files (75.8 GB) into the `IQ3_XXS` folder:
+Or without MTP (the engine does not download the MTP file):
 
-   ```bash
-   ~/seventy-env/bin/hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include "IQ3_XXS/*" \
-     --local-dir ./flash-next-gguf
-   ```
+```bash
+~/seventy-env/bin/seventy engine --model ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_XXS --gpus 0,1,2,3
+```
 
-2. Download the vision projector file (0.9 GB) and the configuration, the tokenizer and the image settings of the
-   Hugging Face model into the same folder (without the projector file, the model reads text only):
-
-   ```bash
-   ~/seventy-env/bin/hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF mmproj-Qwen3.8-Flash-Next-BF16.gguf \
-     --local-dir ./flash-next-gguf/IQ3_XXS
-   ```
-
-   ```bash
-   ~/seventy-env/bin/hf download nvidia/Qwen3.8-Flash-Next-FP4-Local config.json generation_config.json \
-     tokenizer.json tokenizer_config.json chat_template.jinja preprocessor_config.json \
-     video_preprocessor_config.json --local-dir ./flash-next-gguf/IQ3_XXS
-   ```
-
-3. For MTP, download the MTP file into the same folder (4.1 GB):
-
-   ```bash
-   ~/seventy-env/bin/hf download ggml-org/Qwen3.8-Flash-Next-GGUF mtp-Qwen3.8-Flash-Next-Q8_0.gguf \
-     --local-dir ./flash-next-gguf/IQ3_XXS
-   ```
-
-4. Start the engine on 4 GPUs with MTP:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./flash-next-gguf/IQ3_XXS --gpus 0,1,2,3 --draft-model mtp
-   ```
-
-   Or without MTP (step 3 not needed):
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./flash-next-gguf/IQ3_XXS --gpus 0,1,2,3
-   ```
-
-You can run each download again: `hf download` skips the files that it has. The engine reads all GGUF files (about
-80 GB) at each start; from the page cache, loading takes about 2 minutes.
+You can run each command again: the engine does not download again the files that it has. The engine reads all GGUF
+files (about 80 GB) at each start; from the page cache, loading takes about 2 minutes.
 
 ## Mistral 5 Nano
 
@@ -228,7 +194,7 @@ Mistral 5 Nano needs 3 GPUs of 32 GB, or fewer with part of its experts in host 
 decoding; see [Experts in host memory](#experts-in-host-memory)). Tested: 2 GPUs with `--expert-offload 0.25`
 (Mistral's checkpoint, ggml-org's MXFP4 build); 1 GPU with `--expert-offload 0.8` (Mistral's checkpoint) or
 `--expert-offload 0.25` (unsloth's UD-IQ2_XXS, which also runs on 2 GPUs without it). 4 GPUs decode faster and have a
-larger KV cache. On one GPU, the CPU can also compute the experts in host memory of a GGUF build
+larger KV cache. The CPU can also compute the experts in host memory
 ([The CPU computes the experts in host memory](#the-cpu-computes-the-experts-in-host-memory)). The start and request
 commands are in [Run Mistral 5 Nano](../README.md#run-mistral-5-nano).
 
@@ -246,6 +212,8 @@ commands are in [Run Mistral 5 Nano](../README.md#run-mistral-5-nano).
 - Images are tested on 3 and 4 GPUs, with the checkpoint and with the GGUF build.
 - The vision tower takes 3.3 GB, divided over the GPUs (about 1.1 GB per GPU on 3 GPUs). `--no-vision` gives this
   memory to the KV cache. Image sizes and limits: [Images](ADVANCED.md#images).
+- `--vision-precision fp32` computes the vision tower in FP32: 0.02 % off the exact image embeddings instead of about
+  3 %, at 4.5 to 5.3 times the time per image ([Tune the engine](ADVANCED.md#tune-the-engine)).
 
 `--dense-q8` keeps the FP16 weights in Q8_0 blocks: the Gated DeltaProduct and latent projections and the output
 head (the router stays FP16). This uses 0.9 GiB less memory per GPU on 3 GPUs, which goes to the KV cache. On
@@ -263,108 +231,97 @@ K-quants (Q2_K to Q8_0) or in i-quants (IQ1_S to IQ4_XS), often a different type
 A model split into several files (`-00001-of-0000n.gguf`) is read from all of them. It also reads the `mistral5`
 files of DwarfStar (`antirez/mistral-5-nano-gguf`), which keep the layout of the Mistral checkpoint.
 
-Make the model folder:
+Start the engine on 3 GPUs with MTP. The engine downloads the model file, the vision projector file of the repository,
+the MTP file when the model file has no MTP layer, and `params.json` and `tekken.json` of the Mistral checkpoint into
+one model folder ([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)). Do one of these:
 
-1. Download the model file, the MTP file and the vision projector file. Do one of these:
+- ggml-org's MXFP4 build (58.7 GB: experts MXFP4, the rest Q8_0):
 
-   - ggml-org's MXFP4 build (`./nano-gguf`, 58.7 GB: experts MXFP4, the rest Q8_0):
+  ```bash
+  ~/seventy-env/bin/seventy engine --model ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF:MXFP4 --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-       mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
-     ```
+- unsloth's UD-Q3_K_XL build (56.8 GB: experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and BF16):
 
-   - unsloth's UD-Q3_K_XL build (`./nano-gguf`, 56.8 GB: experts MXFP4, IQ3_S and IQ3_XXS; the rest Q8_0, Q6_K and
-     BF16):
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q3_K_XL --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
-       mmproj-BF16.gguf --local-dir ./nano-gguf
-     ```
+- unsloth's UD-IQ2_XXS build (33.7 GB: experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0 and K-quants):
 
-   - unsloth's UD-IQ2_XXS build (`./nano-gguf`, 33.7 GB: experts IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S; the rest Q8_0
-     and K-quants):
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
-       mmproj-BF16.gguf --local-dir ./nano-gguf
-     ```
+- AtomicChat's Q3_K_M build (54.5 GB: experts Q3_K and Q4_K, the rest K-quants). It has no MTP layer: the engine
+  downloads the MTP file of ggml-org's build:
 
-   - AtomicChat's Q3_K_M build (`./nano-gguf`, 54.5 GB: experts Q3_K and Q4_K, the rest K-quants). It has no MTP
-     layer: take the MTP file of ggml-org's build. Then move the model file to the top of the folder:
+  ```bash
+  ~/seventy-env/bin/seventy engine --model AtomicChat/NemoChonk-Nano-95B-A7B-GGUF:Q3_K_M --gpus 0,1,2 --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download AtomicChat/NemoChonk-Nano-95B-A7B-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-Q3_K_M/NemoChonk-Nano-95B-A7B-Preview-Q3_K_M.gguf \
-       mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf --local-dir ./nano-gguf
-     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --local-dir ./nano-gguf
-     mv ./nano-gguf/NemoChonk-Nano-95B-A7B-Preview-Q3_K_M/*.gguf ./nano-gguf/
-     ```
+- grokked-it's IQ3_M build (48.5 GB: experts IQ3_S and Q4_K, the rest Q8_0, the MTP layer in the model file), with
+  its own vision projector file:
 
-   - antirez's DwarfStar build Q8_0-IQ2_XXS-Q2_K (`./nano-gguf`, 39.6 GB: experts IQ2_XXS and Q2_K, the rest Q8_0,
-     the MTP layer in the model file). Its repository has no vision projector file: unsloth's works with it:
+  ```bash
+  ~/seventy-env/bin/seventy engine --model grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF:IQ3_M --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download antirez/mistral-5-nano-gguf \
-       NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf --local-dir ./nano-gguf
-     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
-       --local-dir ./nano-gguf
-     ```
+- antirez's DwarfStar build Q8_0-IQ2_XXS-Q2_K (39.6 GB: experts IQ2_XXS and Q2_K, the rest Q8_0, the MTP layer in the
+  model file). Its repository has no vision projector file, so the model reads text only. For images, first download
+  unsloth's projector file into the model folder:
 
-   - grokked-it's IQ3_M build (`./nano-gguf`, 48.5 GB: experts IQ3_S and Q4_K, the rest Q8_0, the MTP layer in the
-     model file), with its own vision projector file:
+  ```bash
+  ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
+    --local-dir ~/.local/state/seventy/models/mistral-5-nano-gguf-IQ2_XXS-Q2_K
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF \
-       Mistral-5-Nano-95B-A7B-IQ3_M.gguf mmproj-Mistral-5-Nano-95B-A7B-F16.gguf --local-dir ./nano-gguf
-     ```
+  Then start the engine:
 
-   - foobarbif's B70 build MXFP4_MOE (`./nano-gguf`, 57.0 GB: two files, experts MXFP4 as released, the rest Q8_0,
-     the MTP layer in the model file). Its repository has no vision projector file: ggml-org's works with it:
+  ```bash
+  ~/seventy-env/bin/seventy engine --model antirez/mistral-5-nano-gguf:Q8_0-IQ2_XXS-Q2_K --gpus 0,1,2 --draft-model mtp
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF \
-       NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf \
-       NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf --local-dir ./nano-gguf
-     ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
-       mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --local-dir ./nano-gguf
-     ```
+- foobarbif's B70 build MXFP4_MOE (57.0 GB: two files, experts MXFP4 as released, the rest Q8_0, the MTP layer in the
+  model file). Its repository has no vision projector file, so the model reads text only. For images, first download
+  ggml-org's projector file into the model folder:
 
-   - detectivevoke's Concise v2 IQ1_M build (`./nano-gguf`, 30.4 GB: a fine-tune that thinks less; experts IQ1_M,
-     the rest Q8_0, the MTP layer in the model file). Its repository has no vision projector file: unsloth's works
-     with it. Then move the model file to the top of the folder:
+  ```bash
+  ~/seventy-env/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+    mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+    --local-dir ~/.local/state/seventy/models/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF-MXFP4_MOE
+  ```
 
-     ```bash
-     ~/seventy-env/bin/hf download detectivevoke/Mistral-5-Nano-Concise-GGUF \
-       IQ1_M/Mistral-5-Nano-Concise-v2-IQ1_M-00001-of-00001.gguf --local-dir ./nano-gguf
-     ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
-       --local-dir ./nano-gguf
-     mv ./nano-gguf/IQ1_M/*.gguf ./nano-gguf/
-     ```
+  Then start the engine:
 
-   For text only, leave out the vision projector file (`mmproj-*.gguf`).
+  ```bash
+  ~/seventy-env/bin/seventy engine --model foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF:MXFP4_MOE --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-2. Download the tokenizer file of the Mistral checkpoint into the same folder:
+- detectivevoke's Concise v2 IQ1_M build (30.4 GB: a fine-tune that thinks less; experts IQ1_M, the rest Q8_0, the
+  MTP layer in the model file). Its repository has no vision projector file, so the model reads text only. For
+  images, first download unsloth's projector file into the model folder:
 
-   ```bash
-   ~/seventy-env/bin/hf download mistralai/NemoChonk-Nano-95B-A7B-Preview tekken.json --local-dir ./nano-gguf
-   ```
+  ```bash
+  ~/seventy-env/bin/hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF mmproj-BF16.gguf \
+    --local-dir ~/.local/state/seventy/models/Mistral-5-Nano-Concise-GGUF-IQ1_M
+  ```
 
-3. Start the engine on 3 GPUs with MTP:
+  Then start the engine:
 
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0,1,2 --draft-model mtp
-   ```
+  ```bash
+  ~/seventy-env/bin/seventy engine --model detectivevoke/Mistral-5-Nano-Concise-GGUF:IQ1_M --gpus 0,1,2 \
+    --draft-model mtp
+  ```
 
-   Or on 4 GPUs with MTP:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0,1,2,3 --draft-model mtp
-   ```
+The model folder is in `~/.local/state/seventy/models` (with `SEVENTY_HOME` set: in `$SEVENTY_HOME/models`); the
+engine prints its path. On 4 GPUs, give `--gpus 0,1,2,3`. For text only, add `--no-vision`: the engine does not
+download the vision projector file.
 
 Speed on 3 GPUs (250 W) with MTP: 1, 4 and 8 streams of 256 tokens (greedy) after the same 305-token prompt,
 tokens per second of all streams together; llama.cpp (sm_70 build, `-fa on -np 8`) on the same file and GPUs:
@@ -385,8 +342,9 @@ per second; on 4 GPUs, 3,646,640 KV tokens per GPU and 271 / 762 / 1,113 tokens 
 GPUs with 30 % of its experts in host memory (`--expert-offload 0.3`): 1,464,448 KV tokens per GPU, 58 / 159 / 240
 tokens per second.
 
-The i-quant experts read fewer bytes than MXFP4, but their decoding takes more GPU work, so the requantized builds
-decode about 15 to 20 % slower than ggml-org's MXFP4 build. seventy computes the products of the dequantized values
+The i-quant experts read fewer bytes than MXFP4, but their decoding takes more GPU work: at 1 / 4 / 8 streams the other
+builds decode 15 to 22 % slower than ggml-org's MXFP4 build (grokked-it's IQ3_M 33 to 36 % slower), and detectivevoke's
+IQ1_M build, which has the fewest expert bytes, 4 to 6 % faster. seventy computes the products of the dequantized values
 exactly (FP16 activations, FP32 sums). Against llama.cpp on the same file (which rounds the activations to 8 bits),
 seventy picks llama.cpp's greedy token at 161 of 163 positions with either unsloth build, and at 159 of 163 with
 AtomicChat's Q3_K_M (the median difference of the log-probabilities of llama.cpp's three best tokens: 0.03 to 0.04).
@@ -401,13 +359,67 @@ positions with the B70 build (median difference 0.03), at 161 of 163 with IQ3_M 
 Concise IQ1_M (0.06). Their MTP layers accept 41 % (B70), 32 % (IQ3_M: the MTP layer's experts are IQ3_S too) and 47 %
 (Concise) of the drafts. The IQ3_S experts decode slower than the other block formats. With all three, chat, a tool
 call and an image (B70 with ggml-org's projector file, Concise with unsloth's, IQ3_M with its own) work; with Concise
-IQ1_M, which its author marks as "emergency only", the tool call came without its arguments and a code request spent
-all its tokens on thinking. The checksums of the downloaded files are those of their repositories.
+IQ1_M, which its author marks as "emergency only", the model alone writes a malformed tool call (llama.cpp too, without
+its tool-call grammar); with the grammar of the call ([constrained decoding](ADVANCED.md#tune-the-engine)) seventy gives
+`get_weather` with `{"city": "Lyon"}`, the reply of llama.cpp's server on the same file. A code request spent all its
+tokens on thinking. The checksums of the downloaded files are those of their repositories.
 
-You can run each download again: `hf download` skips the files that it has. Put one model in a folder: the engine
-reads the first model file of the folder. Without the vision projector file, the KV cache of each GPU holds about
-1.8 million tokens on 3 GPUs with ggml-org's build (with MTP). From a network disk, the GGUF model on 3 GPUs took
-610 s to start.
+You can run each command again: the engine and `hf download` do not download again the files that they have. A model
+folder holds one model: the engine refuses a folder with the files of more than one model, and names them. Without
+the vision projector file, the KV
+cache of each GPU holds about 1.8 million tokens on 3 GPUs with ggml-org's build (with MTP). From a network disk,
+the GGUF model on 3 GPUs took 610 s to start.
+
+### One GPU of 12 GB
+
+unsloth's UD-IQ2_XXS build of Mistral 5 Nano runs on one GPU of 12 GB of compute capability 7.0 (for example a
+TITAN V) with 95 % of its experts in host memory (21 GiB, page-locked) and no drafter.
+
+On the panel: on **Models**, select **Download** next to **GGUF UD-IQ2_XXS**. On **Start** (**Guided**), select the
+model and 1 GPU. The plan keeps 95 % of the experts in host memory, leaves the MTP drafter out (its layer and experts
+do not fit next to the experts; with most experts in host memory, drafts are not faster), runs 4 streams and sets the
+context to what the KV cache holds.
+
+Without the panel:
+
+1. Make the model folder with the UD-IQ2_XXS files, as in
+   [The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel).
+2. Start the engine. Do one of these:
+
+   - The panel's start (the GPU copies the experts that a step needs from host memory):
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 --expert-offload 0.95 \
+       --max-num-seqs 4 --max-model-len 204800
+     ```
+
+   - The same with the CPU computing the experts in host memory in decoding steps
+     ([The CPU computes the experts in host memory](#the-cpu-computes-the-experts-in-host-memory)):
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 --expert-offload 0.95 \
+       --max-num-seqs 4 --max-model-len 204800 --expert-compute cpu
+     ```
+
+The options of llama.cpp for this case and the options of seventy that do the same:
+
+| llama.cpp | seventy |
+|---|---|
+| `-cmoe`, `-ncmoe N`, `-ot exps=CPU` (experts in host memory) | `--expert-offload` (the panel: up to 0.95) |
+| `--load-mode none` (experts in locked memory) | always: the experts in host memory are page-locked |
+| The CPU computes the host experts for small batches | `--expert-compute cpu` (decoding steps) |
+| `--moe-cache-mib`, `--moe-cache-fit` (a GPU cache of host experts) | 16 GPU slots per layer and the expert profile, without a setting |
+| `-ctk q8_0 -ctv q8_0` | the INT8 KV cache (default) |
+| `-c`, `-np`, `-ub` | `--max-model-len`, `--max-num-seqs`, `--prefill-budget` |
+| `--no-mmproj` | `--no-vision` (3.3 GB more for the KV cache) |
+| `--fit` (options from the free memory) | the panel's plan and Guided |
+
+Limits:
+
+- The panel's estimate gives no start with the default settings on one 12 GB GPU for the builds with MXFP4 or
+  UD-Q3_K_XL experts.
+- seventy runs only on GPUs of compute capability 7.0. A GPU of 12 GB of another kind (for example an RTX 3060) is
+  refused, by the panel and by the engine.
 
 ## Inkling 2 Mini
 
@@ -437,12 +449,12 @@ of 6 greedy chat requests (2 drafts per step) with `mtp.safetensors` (in two run
 55.9 % of the drafts accepted. The mainline Q8_0 file gives the same replies with 56.0 %. On unsloth's UD-Q4_K_XL,
 57.6 % to 57.8 % of the drafts are accepted with each of the three files and 57.8 % with `mtp.safetensors` beside it.
 
-On one GPU, the DFlash2 drafter makes one stream faster. At 4 or more streams, its verify steps give fewer tokens per
-second than plain decode steps, so the engine takes plain steps there by itself ([plain steps](ADVANCED.md#plain-steps))
-and runs at about the speed of no drafter.
+On one GPU, the DFlash2 drafter makes one stream faster. At 4 streams of chat prompts, its verify steps give fewer
+tokens per second than plain decode steps, so the engine takes plain steps there by itself
+([plain steps](ADVANCED.md#plain-steps)) and runs at about the speed of no drafter.
 
 Tokens per second of all streams (engine step times, 4 chat prompts, temperature 1, 384 tokens per request, 250 W).
-The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V100-SXM2 32 GB, NVLink, 250 W):
+The rows of 2, 3 and 4 GPUs come from another 4-GPU machine with the same GPUs (4 x V100-SXM2 32 GB, NVLink, 250 W):
 
 | GPUs | Drafter | 1 stream | 4 streams | 8 streams |
 |---|---|---:|---:|---:|
@@ -458,45 +470,33 @@ The rows of 2, 3 and 4 GPUs come from a rented machine with the same GPUs (4 x V
 | 4 | DFlash2 | 154.8 | 287.7 | 451.7 |
 
 Tokens per verify step (with the bonus token), one GPU, one stream, temperature 1, up to 1,024 tokens per reply:
-DFlash2 4.13, DSpark (7 drafts) 2.66. The four prompts: three questions of the GSM8K test set (Janet's ducks, Josh's
+DFlash2 4.13, DSpark (7 drafts) 3.70. The four prompts: three questions of the GSM8K test set (Janet's ducks, Josh's
 house, James's sprints), each with "Please reason step by step, and put your final answer within \boxed{}.", and a
 request for a Python function `has_close_elements(numbers: list[float], threshold: float) -> bool` (a HumanEval
-task).
+task). With the method of the card of `incoai/Inkling-2-Mini-DFlash2` (the first 20 problems of the GSM8K test set
+with that suffix, temperature 1, up to 4,096 tokens, 7 drafts), the DSpark drafter gives 3.51 tokens per verify step
+(the card's DSpark number on all of GSM8K: 3.52).
 
 ### The GGUF model of Inkling 2 Mini without the panel
 
-Make the model folder (`./inkling-gguf`, 18.3 GB):
+Start the engine on one GPU with the DFlash2 drafter. The engine downloads the UD-Q4_K_XL file (17.6 GB), the vision
+projector file (0.64 GB), and the configuration, the chat template and the tokenizer of
+`thinkingmachines/Inkling-2-Mini` into one model folder ([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)):
 
-1. Download the UD-Q4_K_XL file and the vision projector file (0.64 GB):
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL --gpus 0 \
+  --draft-model incoai/Inkling-2-Mini-DFlash2
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf mmproj-BF16.gguf \
-     --local-dir ./inkling-gguf
-   ```
+Or, for text only, without the vision projector file:
 
-   Or, for text only, without the vision projector file:
+```bash
+~/seventy-env/bin/seventy engine --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL --gpus 0 \
+  --draft-model incoai/Inkling-2-Mini-DFlash2 --no-vision
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf --local-dir ./inkling-gguf
-   ```
-
-   The same projector file gives images to the other GGUF builds of Inkling 2 Mini (for example ggml-org's NVFP4):
-   put it in their model folder.
-
-2. Download the configuration, the chat template and the tokenizer of the Hugging Face model into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download thinkingmachines/Inkling-2-Mini config.json generation_config.json \
-     chat_template.jinja tokenizer.json tokenizer_config.json --local-dir ./inkling-gguf
-   ```
-
-3. Start the engine on one GPU with the DFlash2 drafter:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./inkling-gguf --gpus 0 --draft-model incoai/Inkling-2-Mini-DFlash2
-   ```
-
-You can run each download again: `hf download` skips the files that it has.
+The same projector file gives images to the GGUF builds of Inkling 2 Mini whose repository has none: download it
+into their model folder. You can run each command again: the engine does not download again the files that it has.
 
 ## MiniCPM5
 
@@ -526,50 +526,23 @@ same drafts, accepted drafts and steps on each of 6 greedy chat requests (GGUF Q
 
 ### The GGUF model of MiniCPM5 without the panel
 
-1. Download one GGUF file into its own folder. Q4_K_M (9.1 GB):
+Start the engine on one GPU with the DSpark drafter. The engine downloads the GGUF file and the configuration, the
+tokenizer and the chat template of `openbmb/MiniCPM5-15B-A2.5B` into one model folder
+([GGUF checkpoints](ADVANCED.md#gguf-checkpoints)). Q4_K_M (9.1 GB):
 
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
-     --local-dir ./minicpm5-q4km
-   ```
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M --gpus 0 \
+  --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
+```
 
-   Q8_0 (16.0 GB):
+Q8_0 (16.0 GB):
 
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q8_0.gguf \
-     --local-dir ./minicpm5-q8
-   ```
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-15B-A2.5B-GGUF:Q8_0 --gpus 0 \
+  --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
+```
 
-2. Download the configuration, the tokenizer and the chat template of the Hugging Face model into the same folder.
-   For Q4_K_M:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-q4km
-   ```
-
-   For Q8_0:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-15B-A2.5B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-q8
-   ```
-
-3. Start the engine on one GPU with the DSpark drafter. For Q4_K_M:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./minicpm5-q4km --gpus 0 \
-     --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
-   ```
-
-   For Q8_0:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./minicpm5-q8 --gpus 0 \
-     --draft-model openbmb/MiniCPM5-15B-A2.5B-DSpark
-   ```
-
-You can run each download again: `hf download` skips the files that it has.
+You can run each command again: the engine does not download again the files that it has.
 
 ### MiniCPM5-2B and MiniCPM5-1B
 
@@ -577,58 +550,27 @@ The dense MiniCPM5-2B and MiniCPM5-1B take the same steps with their own reposit
 
 MiniCPM5-2B Q8_0 with its DSpark drafter:
 
-1. Download the GGUF file:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-2B-GGUF MiniCPM5-2B-Q8_0.gguf --local-dir ./minicpm5-2b-q8
-   ```
-
-2. Download the configuration, the tokenizer and the chat template into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-2B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-2b-q8
-   ```
-
-3. Start the engine:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./minicpm5-2b-q8 --gpus 0 --draft-model openbmb/MiniCPM5-2B-DSpark
-   ```
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-2B-GGUF:Q8_0 --gpus 0 --draft-model openbmb/MiniCPM5-2B-DSpark
+```
 
 MiniCPM5-1B Q8_0 without a drafter:
 
-1. Download the GGUF file:
+```bash
+~/seventy-env/bin/seventy engine --model openbmb/MiniCPM5-1B-GGUF:Q8_0 --gpus 0
+```
 
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-1B-GGUF MiniCPM5-1B-Q8_0.gguf --local-dir ./minicpm5-1b-q8
-   ```
-
-2. Download the configuration, the tokenizer and the chat template into the same folder:
-
-   ```bash
-   ~/seventy-env/bin/hf download openbmb/MiniCPM5-1B config.json generation_config.json tokenizer.json \
-     tokenizer_config.json chat_template.jinja --local-dir ./minicpm5-1b-q8
-   ```
-
-3. Start the engine:
-
-   ```bash
-   ~/seventy-env/bin/seventy engine --model ./minicpm5-1b-q8 --gpus 0
-   ```
-
-You can run each download again: `hf download` skips the files that it has.
+You can run each command again: the engine does not download again the files that it has.
 
 ## Experts in host memory
 
-`--expert-offload F` keeps the share F of each GPU's routed experts (NVFP4, MXFP4 or GGUF) in host memory. This frees
-GPU memory for the KV cache, or runs a model on GPUs that cannot hold all of its experts. The MTP layer's experts stay
-on the GPUs.
+`--expert-offload F` keeps the share F of each GPU's routed experts in host memory. This frees GPU memory for the KV
+cache, or runs a model on GPUs that cannot hold all of its experts. The MTP layer's experts stay on the GPUs.
 
-- It works for NVFP4, MXFP4 and GGUF experts. With other models, the engine stops before it loads the model.
-  GGUF experts in F32, F16 or BF16 stay on the GPUs.
-- Inkling 2 Mini: the experts of layers 20 to 23 stay on the GPUs (MXFP8 in the checkpoint, FP16 on the GPUs), and
-  so do GGUF experts in types that the exact GGUF products do not take (for example Q5_0). Layers 6 to 17 run 3 times
+- It works for experts in every format: NVFP4, MXFP4, FP8, BF16, FP16, MXFP8 (Inkling 2 Mini) and GGUF, also with
+  `--gguf-int8`. The experts move in the form that the GPU keeps them: FP8 experts in FP8, BF16, MXFP8 and GGUF float
+  experts in FP16. The replies are the same as with all experts on the GPUs.
+- Inkling 2 Mini: layers 6 to 17 run 3 times
   for each token, and each pass can pick other experts. These layers get 16 GPU slots for each pass (48), so the
   experts of all three passes stay on the GPU for the next token. The extra slots take at most half of the GPU memory
   that the share frees in a layer: on one GPU 1.6 GiB at `--expert-offload 0.5`, 1.2 GiB at 0.9. The replies are the
@@ -664,13 +606,14 @@ on the GPUs.
   | Qwen3.6-35B-A3B (unsloth UD-Q4_K_XL) | 1 | 0.5 | 16 | 48.1 | 50.7 | 56.7 |
 
 - The most used experts stay on the GPUs, by an expert profile. Flash-Next, the Flash-Next Coder and Inkling 2 Mini
-  have built-in profiles.
+  have built-in profiles. The other models (Mistral 5 Nano, Qwen4, Qwen3.6-35B-A3B, MiniCPM5) have none: without
+  `--expert-profile` the experts with the lowest numbers stay on the GPUs, and the panel's plan says so.
 - Each step copies the experts that it needs from host memory over PCIe, and each layer waits for the GPU with the
   most misses. Decoding gets slower as the share grows. Flash-Next on four 16 GB GPUs needs about 60 % of its experts
   in host memory.
 - `--expert-profile FILE` places the experts by FILE and adds the counts of the run to FILE when the engine stops.
-  Run once without offload to learn the profile of your work, then use it with offload (GGUF experts: the counts
-  come only from runs with offload):
+  A FILE of another model or version, or a file that is not a profile, stops the start with the reason.
+  Run once without offload to learn the profile of your work, then use it with offload:
 
   ```bash
   ~/seventy-env/bin/seventy engine --model nvidia/Qwen3.8-Flash-Next-FP4-Local --gpus 0,1,2,3 \
@@ -682,33 +625,114 @@ on the GPUs.
     --expert-offload 0.25 --expert-profile ~/fn-experts.json
   ```
 
+### Experts on disk
+
+`--expert-disk S` keeps the share S of the experts in host memory (`--expert-offload`) in the model files. Use it for a
+model that is larger than the GPUs and the host memory together. Host memory keeps the other experts (the most used
+first, then the most recently used) and a buffer of one layer. When a step needs an expert that is not in host
+memory, the engine reads it from the GGUF file. It reads with several requests in flight, without the page cache, and
+it writes nothing to the disk. On the panel: **Experts on disk** under **Experts in host memory** (**Start**,
+**Advanced**, **GPUs and memory**; off by default). The plan shows the host memory and the bytes that stay in the
+files.
+
+1. Keep the GGUF files on a local SSD (an NVMe SSD reads several GB/s; a network share is much slower).
+2. Start the engine. Do one of these:
+
+   - Half of the experts in host memory stay in the file:
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./model-gguf --gpus 0 --expert-offload 0.5 --expert-disk 0.5
+     ```
+
+   - All of them stay in the file (the least host memory):
+
+     ```bash
+     ~/seventy-env/bin/seventy engine --model ./model-gguf --gpus 0 --expert-offload 0.5 --expert-disk 1
+     ```
+
+Limits:
+
+- GGUF builds of the Qwen and MiniCPM5 mixture-of-experts models. Not Mistral 5 Nano, not Inkling 2 Mini, not NVFP4
+  or MXFP4 checkpoints, not with `--expert-compute cpu`: the engine stops before it loads the model, with the reason.
+- The replies are the same as with all of these experts in host memory, at the same GPU count.
+- Decoding is as fast as the disk reads the experts that the GPU slots and the host memory do not hold. Prompt steps
+  read every expert of a layer that is not in host memory. Two SATA SSDs in RAID 1 read 0.70 to 0.78 GB/s with 4 to
+  16 reads in flight (0.26 to 0.64 GB/s with one). The engine's `/metrics` give the reads
+  (`seventy:expert_disk_reads_total`, `seventy:expert_disk_read_bytes_total`).
+- A read that fails stops the engine with the reason.
+
 ### The CPU computes the experts in host memory
 
-With a GGUF build of Mistral 5 Nano on one GPU, the CPU can compute the experts in host memory in decoding steps
-(`--expert-compute cpu`). The GPU then does not copy them over PCIe; it computes the experts in its own memory at the
-same time. Prompt steps still read the experts in host memory over PCIe. On the panel, the switch is **CPU computes
-the host experts** under **Experts in host memory** (**Start**, **Advanced**, **GPUs and memory**; off by default).
+With experts in host memory, the CPU can compute them in decoding steps (`--expert-compute cpu`). The GPU then does
+not copy them over PCIe; it computes the experts in its own memory at the same time. Prompt steps still read the
+experts in host memory over PCIe. On the panel, the switch is **CPU computes the host experts** under **Experts in
+host memory** (**Start**, **Advanced**, **GPUs and memory**; off by default).
 
-1. Make the GGUF model folder, as in
-   [The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel).
-2. Start the engine on one GPU. Do one of these:
+The option is for GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 Mini, NVFP4
+checkpoints of the Qwen models and of Inkling 2 Mini, and Mistral's checkpoint of Mistral 5 Nano, on one or more
+GPUs. The experts stay in host memory once: the GPU reads the CPU's copy in prompt steps.
 
-   - All experts in host memory (the least GPU memory; the panel keeps at most 95 %):
+Start the engine. With a GGUF build of Mistral 5 Nano by its name, for example unsloth's UD-IQ2_XXS, the engine makes
+the model folder as in
+[The GGUF model of Mistral 5 Nano without the panel](#the-gguf-model-of-mistral-5-nano-without-the-panel). Do one of
+these:
 
-     ```bash
-     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 \
-       --expert-offload 1 --expert-compute cpu
-     ```
+- Mistral 5 Nano (GGUF), one GPU, all experts in host memory (the least GPU memory):
 
-   - The same, with less GPU memory (7.4 GB of a 32 GB V100 in use, a KV cache of 597,152 tokens; the same speed):
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
+    --expert-offload 1 --expert-compute cpu
+  ```
 
-     ```bash
-     ~/seventy-env/bin/seventy engine --model ./nano-gguf --gpus 0 \
-       --expert-offload 1 --expert-compute cpu --gpu-memory-utilization 0.3
-     ```
+- The same, with less GPU memory (7.4 GB of a 32 GB V100 in use, a KV cache of 597,152 tokens; the same speed):
 
-Speed on one V100 32 GB with two Xeon Gold 6244 (8 cores each, one memory channel each: 28 GB/s read together), no
-MTP, no images, one stream: four short prompts and one prompt of 3,947 tokens (`--max-num-seqs 4 --no-vision
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
+    --expert-offload 1 --expert-compute cpu --gpu-memory-utilization 0.3
+  ```
+
+- Mistral 5 Nano (GGUF), one GPU, half of the experts in host memory. The GPU's half is a cache of the experts that
+  the last tokens used (see the GPU expert cache below):
+
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
+    --expert-offload 0.5 --expert-compute cpu
+  ```
+
+- Mistral's checkpoint of Mistral 5 Nano, one GPU:
+
+  ```bash
+  ~/seventy-env/bin/seventy engine --model mistralai/NemoChonk-Nano-95B-A7B-Preview --gpus 0 \
+    --expert-offload 0.6 --expert-compute cpu
+  ```
+
+- Another model, for example Qwen4-35B-A3B UD-Q4_K_XL
+  ([its GGUF folder](#the-gguf-model-of-qwen4-35b-a3b-without-the-panel)), one GPU:
+
+  ```bash
+  ~/seventy-env/bin/seventy engine --model ./qwen4-gguf/UD-Q4_K_XL --gpus 0 \
+    --expert-offload 0.5 --expert-compute cpu
+  ```
+
+- Several GPUs, for example two. The engine of each GPU computes its own experts on its own part of the CPU cores:
+
+  ```bash
+  ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0,1 \
+    --expert-offload 0.5 --expert-compute cpu
+  ```
+
+The GPU expert cache (GGUF builds of Mistral 5 Nano, below 100 % in host memory): in each layer, the experts that
+stay on the GPU are a cache of the experts that the last tokens used. The GPU computes the picks of the experts in the
+cache, the CPU the others at the same time, and a copy in the background brings experts that the CPU computed into the
+cache in place of the least recently used ones. Host memory then holds all experts of these layers.
+`SEVENTY_CPU_EXPERT_POOL` sets the cache: `all` (the default: the whole GPU share), a number of slots per layer (the
+rest of the GPU share keeps fixed experts), or `off` (no cache: the GPU share keeps fixed experts, and host memory
+holds only the experts in host memory). The cache computes with the CPU's numbers, so at one setting the replies do
+not depend on which experts the cache holds. Another setting can give other replies: fixed experts on the GPU and
+`off` compute with other numerics.
+
+Speed of Mistral 5 Nano GGUF builds on one V100 32 GB with two Xeon Gold 6244 (8 cores each, one memory channel each:
+28 GB/s read together), no MTP, no images, one stream: four short prompts and one prompt of 3,947 tokens (`--max-num-seqs 4 --no-vision
 --host-cache-gib 1`, no other work on the machine). Without the option, each layer keeps 16 GPU slots in which the
 experts in host memory take turns; with all experts in host memory it has no slots. llama.cpp 76559a2 ran three
 prompts of 3,600 to 3,900 tokens with `-ngl 99 -t 16 -lm none`.
@@ -717,45 +741,48 @@ prompts of 3,600 to 3,900 tokens with `-ngl 99 -t 16 -lm none`.
 |---|---|---:|---:|
 | UD-IQ2_XXS | `--expert-offload 1 --expert-compute cpu` | 30.3 to 31.3 | 268 |
 | UD-IQ2_XXS | `--expert-offload 1` | 15.2 to 15.4 | 264 |
-| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu` (the panel's largest share) | 30.9 to 31.4 | 299 |
+| UD-IQ2_XXS | `--expert-offload 0.95 --expert-compute cpu`, `SEVENTY_CPU_EXPERT_POOL=off` | 30.9 to 31.4 | 299 |
 | UD-IQ2_XXS | `--expert-offload 0.95` | 24.1 to 27.8 | 292 |
-| UD-IQ2_XXS | `--expert-offload 0.5 --expert-compute cpu` | 45.9 to 53.3 | 457 |
+| UD-IQ2_XXS | `--expert-offload 0.5 --expert-compute cpu`, `SEVENTY_CPU_EXPERT_POOL=off` | 45.9 to 53.3 | 457 |
 | UD-IQ2_XXS | `--expert-offload 0.5` | 41.5 to 47.2 | 494 |
 | UD-IQ2_XXS | llama.cpp `-cmoe` (all experts on the CPU) | 17.9 to 18.4 | 283 to 298 |
 | UD-Q3_K_XL | `--expert-offload 1 --expert-compute cpu` | 24.3 to 25.0 | 212 |
-| UD-Q3_K_XL | `--expert-offload 0.55 --expert-compute cpu` | 36.0 to 36.8 | 361 |
+| UD-Q3_K_XL | `--expert-offload 0.55 --expert-compute cpu`, `SEVENTY_CPU_EXPERT_POOL=off` | 36.0 to 36.8 | 361 |
 | UD-Q3_K_XL | `--expert-offload 0.55` | 25.7 to 32.1 | 467 |
 | UD-Q3_K_XL | llama.cpp `-cmoe` | 7.4 to 10.6 | 164 to 176 |
 | UD-Q3_K_XL | llama.cpp `-cmoe --moe-cache-fit` (a GPU cache of 22.8 GB; 31.6 GB in use) | 39.4 to 53.2 | 645 to 906 |
 
 Limits:
 
-- One GPU, GGUF builds of Mistral 5 Nano, `--expert-offload` above 0. With Mistral's checkpoint the experts would be
-  in host memory twice; ggml-org's MXFP4 GGUF build has the same weights. The engine refuses the other cases before
-  it loads the model, with the reason.
+- `--expert-offload` above 0. The engine refuses other models and checkpoints (for example a BF16 checkpoint: its
+  experts would be twice in host memory) before it loads the model, with the reason.
 - An x86-64 CPU with AVX2, FMA, F16C and BMI2. A CPU with AVX-512 uses a faster library (the AVX2 library is 20 to
   25 % slower per layer on the CPU above).
 - The speed depends on the CPU's memory bandwidth and on free cores: other programs that use the CPU make decoding
   slower (17.9 to 22.9 tokens per second for UD-IQ2_XXS with all experts in host memory while other processes loaded
-  models).
-- The gain is largest with all experts in host memory. With a smaller share, the GPU slots keep the experts that the
-  last tokens used, and the GPU path gets closer.
+  models). On several GPUs, the engines of the GPUs share the cores and the memory bandwidth.
+- The gain is largest with all experts in host memory. With a smaller share, the GPU keeps the experts that the last
+  tokens used, and the GPU path gets closer.
 - The MTP drafter: its verify steps read about 2.3 times the experts of a plain step. With all experts in host
   memory it gave 25.2 to 37.3 tokens per second (30 to 35 without it).
-- The CPU uses the weights and number formats of the GPU's kernels (FP16 activations, FP32 sums); only the order of
-  the sums differs. At one share, the replies repeat exactly from run to run. Against the GPU path, 3 of 5 greedy
-  replies were the same over 129 to 257 tokens; the 2 others changed where two tokens were almost tied
-  (log-probability gaps of 0.003 and 0.04). Another share also changes the order of the sums.
-- The CPU computes the expert layers of the types IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS,
-  MXFP4, Q2_K and Q3_K. Layers with experts of other types (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, Q2_0: the GPU reads them as
-  tiles or planes) stay on the GPU path with their 16 GPU slots; the engine says so once in its log, and the panel's
-  plan counts them. The engine refuses a build in which no layer can use the CPU, before it loads the model (for
-  example AtomicChat's Q3_K_M: Q4_K experts in every layer).
+- The CPU uses the weights and number formats of the GPU's kernels (FP16 activations, FP32 sums, the GPU's FP16
+  roundings); the order of the sums differs, and SwiGLU and SiTU-GLU use the CPU's `exp` and `tanh`. The replies
+  repeat exactly from run to run at one share, and the GPU expert cache does not change them. Against the GPU path,
+  3 of 5 greedy replies of Mistral 5 Nano were the same over 129 to 257 tokens; the 2 others changed where two tokens
+  were almost tied (log-probability gaps of 0.003 and 0.04). Another share also changes the order of the sums.
+- The CPU computes the expert layers of the types of the exact GPU products (IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS,
+  IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q2_0, Q2_K, Q3_K, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0) and NVFP4. Layers with
+  experts of other types (for example Q4_0) stay on the GPU path with their 16 GPU slots; the engine says so once in
+  its log, and the panel's plan counts them. The engine refuses a build in which no layer can use the CPU, before it
+  loads the model.
+- The GPU expert cache: GGUF builds of Mistral 5 Nano only. Layers whose experts the GPU keeps as Q6_K tiles or as
+  planes (Q6_K, Q8_0, IQ4_NL, Q2_0) and Q5_0 layers have no cache; the CPU computes all their experts in host memory.
+  The published Nano builds have none of these layers.
 
 ## Limits
 
-- Experts in host memory are copied to the GPU when a step needs them, except with `--expert-compute cpu` (Mistral 5
-  Nano GGUF builds on one GPU, decoding steps only).
+- Experts in host memory are copied to the GPU when a step needs them, except with `--expert-compute cpu` (decoding
+  steps only).
 - Flash-Next drafts with its MTP layer. seventy has no DFlash2 drafter for Flash-Next, and it does not read GGUF
   drafter files (`dflash-*.gguf`).
 - Mistral 5 Nano: images, no videos (tested on 3 and 4 GPUs). seventy reads the GGUF builds of llama.cpp's
@@ -783,5 +810,5 @@ Limits:
   | MiniCPM5-15B-A2.5B | 9,842 (6), of which openbmb's AWQ (`-GPTQ`) 9,052 | 867,474, of which openbmb's 358,249 | openbmb Q4_K_M, 9.1 GB (openbmb's AWQ: 8.6 GB) |
   | MiniCPM5-2B | 939 (7) | 1,116,676 | openbmb Q4_K_M, 1.6 GB, or Q8_0, 2.7 GB (AWQ: 2.1 GB) |
   | MiniCPM5-1B | 63 (4) | 316,448 | openbmb Q8_0, 1.2 GB (AWQ: 1.2 GB) |
-- MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with one scale per row,
-  which rounds a few of the smallest values. `SEVENTY_MXFP8_ROWS=0` keeps them in FP16 (exact, twice the memory).
+- MXFP8 weights (Flash-Next attention, Gated DeltaNet and shared experts) are kept as FP8 with their scale per 32
+  values (exact). `--mxfp8-rows` keeps them as FP8 with one scale per row, which rounds a few of the smallest values.

@@ -10,9 +10,9 @@ the model families, the numerics and the memory model.
 | Area | What seventy does |
 |---|---|
 | Architecture | Qwen: `Qwen3_5ForConditionalGeneration` (`model_type: qwen3_5`): Qwen3.8-27B and dense Qwen3.5 models. Gated DeltaNet layers plus gated full-attention layers, and the vision tower. Also the mixture-of-experts architectures `Qwen3_5MoeForConditionalGeneration` (Qwen3.6-35B-A3B), `Qwen4ExpForConditionalGeneration` (Qwen3.8 Flash-Next) and `Qwen4MoeForConditionalGeneration` (Qwen4-35B-A3B, the same architecture), see [MOE.md](MOE.md). Mistral 5 Nano: `NemoChonkForCausalLM` (text and images), see [Mistral 5 Nano](#mistral-5-nano). Inkling 2: `Inkling2LoopForConditionalGeneration` (text and images), see [Inkling 2 models](#inkling-2-models). MiniCPM5: `MiniCPM5MoEForCausalLM` and `LlamaForCausalLM` with heads of 128 (text), see [MiniCPM5 and dense Llama models](#minicpm5-and-dense-llama-models). |
-| Weights | NVFP4 (`compressed-tensors` `nvfp4-pack-quantized` and ModelOpt, used weight-only), FP8 and MXFP8 (ModelOpt), Mistral's format (MXFP4 experts; BF16 projections with FP8 block scales, kept as FP8), BF16 and FP16 (computed in FP16), and GGUF files in 22 block formats. |
+| Weights | NVFP4 (`compressed-tensors` `nvfp4-pack-quantized` and ModelOpt, used weight-only), FP8 and MXFP8 (ModelOpt), Mistral's format (MXFP4 experts; BF16 projections with FP8 block scales, kept in FP16, or in FP8 with `--nano-fp8`), BF16 and FP16 (computed in FP16), and GGUF files in 22 block formats. |
 | Speculative decoding | DFlash2 drafters (`DFlash2DraftModel`), DSpark drafters (MiniCPM5's, and Inkling 2's `mtp.safetensors`), or the MTP layer of the model (`--draft-model mtp`). |
-| GPUs | V100 16 GB and 32 GB; 1, 2, 3 or 4 GPUs in tensor parallel (8 GPUs are not tested); any set of GPU ids; NVLink or PCIe. Without peer-to-peer access between all GPUs, every all-reduce uses NCCL. The engine also checks at start that peer writes arrive: if they do not on a host that reports peer access, every all-reduce uses NCCL without peer-to-peer transfers. The waits of the peer-to-peer all-reduce end after 30 s: the engine then stops with an error instead of a hang. |
+| GPUs | V100 16 GB and 32 GB; 1, 2, 3 or 4 GPUs in tensor parallel (8 GPUs are not tested); any set of GPU ids; NVLink or PCIe. Without peer-to-peer access between all GPUs, every all-reduce uses NCCL. The engine also checks at start, before any NCCL transfer, that peer buffers open and peer writes arrive: if they do not on a host that reports peer access, every all-reduce uses NCCL without peer-to-peer transfers (also with `SEVENTY_CUSTOM_ALLREDUCE=0`). The waits of the peer-to-peer all-reduce end after 30 s: the engine then stops with an error instead of a hang. A GPU process that fails writes its reason into a page of host memory that every GPU process maps; each process then aborts its NCCL transfers at once, and the engine stops with that reason. |
 | API | OpenAI-compatible HTTP: chat completions (streaming, tools, thinking on or off, reasoning effort, images and videos), completions with logprobs and prompt logprobs, tokenize, models, Prometheus metrics. |
 | Control panel | Start page in two modes (Guided and Advanced) with the memory plan, Models page (recommended builds, installed models with removal, Hub check and search, folder import, downloads), live dashboard with history and totals, engine log, crash reports, automatic restart, API key. |
 
@@ -46,8 +46,9 @@ assume one architecture.
   (`seventy/engine/spec_graphs.py`). `SEVENTY_SPEC_PLAIN=0` turns plain steps off. Batches larger than the speculative
   buckets replay a plain graph of the next decode bucket (`plain_buckets`), up to `--max-num-seqs`. For sampled rows,
   the graph makes the drafter's Gumbel noise from uniform draws (`u_gumbel`); the host draws only the uniforms, so a
-  speculative step does little CPU work. Requests that the graphs do not take (`logprobs`, `prompt_logprobs`,
-  `logit_bias`, `min_tokens` not reached, more than 8 stop tokens) and `--no-cuda-graphs` verify outside the graphs.
+  speculative step does little CPU work. Requests that the graphs do not take (`logit_bias`, `min_tokens` not
+  reached, more than 32 stop tokens; `logprobs` with `SEVENTY_SPEC_FULL_VOCAB=0`) and `--no-cuda-graphs` verify
+  outside the graphs (`seventy:spec_host_steps_total` counts these steps by reason).
 - PyTorch provides tensors, the caching allocator, cuBLAS (dense FP16 GEMMs), NCCL (`torch.distributed`), and
   CUDA graphs.
 
@@ -64,11 +65,13 @@ assume one architecture.
 | `seventy/nvfp4.py` | The NVFP4 format: unpack, dequantize, and the layout our GEMM kernels read. |
 | `seventy/mxfp4.py` | The MXFP4 format of Mistral 5 Nano's routed experts (checkpoint and GGUF). |
 | `seventy/gguf.py` | GGUF files: the header, the tensors as memory-mapped blocks, dequantization. The families whose GGUF names or layouts differ have their own readers: `gguf_nemochonk.py`, `gguf_inkling2.py`, `gguf_minicpm5.py`. |
+| `seventy/mapped.py` | Parallel reads of the memory-mapped GGUF files: slices of 8 MiB or more come in 4 MiB preads, 8 at once (page faults keep one 128 KiB request in flight on NFS), into the copy that the loader makes or the pinned upload buffers. |
 | `seventy/ops/` | One Python function per operation, with a kernel path. Most have a PyTorch reference in `reference.py`; the others are checked against PyTorch definitions in their tests. CPU tensors always use the reference. |
 | `seventy/model/` | Model definitions: the text models (`qwen3_5.py`, `qwen4_exp.py`, `nemochonk.py`, `inkling2.py`, `minicpm5.py`), the mixture-of-experts MLPs (`moe.py`, `latent_moe.py`), the vision towers (`vision.py` for Qwen, `pixtral.py` for Mistral 5 Nano, `inkling_vision.py`), the DFlash2 and DSpark drafters (`dflash2.py`, `dspark.py`, `inkling2_dspark.py`), the MTP drafters (`mtp.py`, `mtp_exp.py`, `nemochonk_mtp.py`). |
 | `seventy/multimodal.py` | The image and video rules of each family: fetch, decode, resize, token grid, prompt spans and positions. |
 | `seventy/engine/` | Scheduler, KV and state cache, model runner, sampler, speculative decoding, workers. |
-| `seventy/api/` | HTTP server, chat encodings (the checkpoint's chat template, Qwen4's encoder, the Mistral encoding with its Tekken tokenizer, the Inkling 2 and MiniCPM5 templates), tool-call and reasoning parsers. |
+| `seventy/api/` | HTTP server, request fields (`fields.py`), chat encodings (the checkpoint's chat template, Qwen4's encoder, the Mistral encoding with its Tekken tokenizer, the Inkling 2 and MiniCPM5 templates), tool-call and reasoning parsers. |
+| `seventy/hub.py` | Model names on the command line: a folder, a model ID (`snapshot_download`), or a GGUF variant `OWNER/NAME:VARIANT` (also `OWNER/NAME/SUBFOLDER`, `OWNER/NAME/FILE.gguf`). A GGUF variant becomes the same folder of links in `<home>/models` that the panel's Download makes (`panel.models.check_gguf_remote` without header reads, `gguf_fetch`, `gguf_link`, `.seventy-source`). With `--draft-model mtp`, the MTP file is added after the download when the model file has no nextn layer. Without the Hub, the folder made before is used. |
 | `seventy/panel/` | Control panel server and web UI ([Control panel](#control-panel)). |
 | `tests/` | Unit tests (CPU), kernel tests (GPU, small memory), model tests (slow). |
 | `bench/` | Speed sweeps and charts, kernel benchmarks, a logprob comparison against a server. |
@@ -139,6 +142,13 @@ API server process ──requests/tokens──────┘
   18 of the 48 value heads). The kernels see the usual uniform groups. Uneven splits are allowed on up to 4 GPUs;
   on 8 GPUs every count must divide evenly.
 - The API server is a separate process, so tokenizing, detokenizing and parsing never delay a GPU step.
+- Slower paths (`seventy/fallbacks.py`): a path that keeps the output but costs speed or memory, because a shape, a
+  type or the host does not fit the fast path, is reported once with its reason and the modules it applies to: NCCL
+  without peer-to-peer transfers after a failed peer check, weight copies from pageable memory, PyTorch operations
+  instead of a kernel (DSA indexer shape, SwiGLU width, whole-vocabulary sampling, drafter walks), MXFP8 weights in
+  FP16, GGUF rows that the exact kernel does not take. The load, the profile run and the graph captures reach these
+  paths, and the engine collects the reasons of every rank before it is ready: `/info` gives them as `fallbacks`, and
+  the panel's dashboard shows them.
 
 ## Control panel
 
@@ -188,10 +198,12 @@ engine is stopped.
   With `--dense-q8`, the probe measures the weights in a run of its own (a measured start's numbers stay apart), so the
   plan shows the smaller weights and the larger KV cache. The switch CPU computes the host experts
   (`expert_compute`, `--expert-compute cpu`) follows Experts in host memory and is always shown. It is enabled only
-  when the model check gives `cpu_experts` (a GGUF build of a family with `Family.cpu_experts`), the inventory gives
-  `cpu_experts` (the CPU has `memory.CPU_EXPERT_FLAGS`), one GPU is selected and a share of the experts is in host
-  memory; else it is disabled with the reason and the page sends `gpu`. The plan refuses the other cases
-  (`planner.cpu_experts_problems`), counts no host copies for GPU slots and keeps a measured profile of its own. The
+  when the model check gives `cpu_experts` (`memory.can_cpu_experts`: a GGUF build, NVFP4 or MXFP4 checkpoint of a
+  model with `Family.cpu_experts_model`), the inventory gives `cpu_experts` (the CPU has `memory.CPU_EXPERT_FLAGS`)
+  and a share of the experts is in host memory, with any number of GPUs; else it is disabled with the reason and the
+  page sends `gpu`. The plan refuses the other cases (`planner.cpu_experts_problems`), counts no host copies for GPU
+  slots (but all experts of the layers with a GPU expert pool, `CpuExpertLayers.pool`) and keeps a measured profile
+  of its own. The
   plan also gives `cache_entries`, the prefix-cache entries that the engine will use (`memory.prefix_entries`), and
   warns when none fit.
 - Model scan: the scan reads every folder whose configuration a family reads (`config.json`, or Mistral's
@@ -234,9 +246,33 @@ engine is stopped.
     start settings or a download uses the model or drafter. A GGUF folder that the panel made (`.seventy-source`)
     counts as installed in any added folder. The root, home and system folders cannot be added
     (`models.folder_refusal`).
+  - Installed: Check for updates (`POST /api/models/check-updates`, `POST /api/models/update`,
+    `seventy/panel/updates.py`; the command `seventy update-model`). The source of a cache snapshot is its
+    repository and revision; the source of a panel GGUF folder is the cache blob of each link (the GGUF repository,
+    the base model's configuration and tokenizer, an MTP or vision projector file of another repository). The hash
+    of each file is the name of its blob (sha256 for Git LFS files, else the Git blob id): the check reads no model
+    file. One `model_info(files_metadata=True)` per repository gives the newest revision and its hashes; a second
+    call at the snapshot's revision tells whether the snapshot holds every file of it (then files that the new
+    revision adds are fetched too; when the source does not give the old file list, the folder's files stand for
+    it). The update downloads the changed and added files with `hf_hub_download` at the checked revision into the
+    repository's staging folder (`models--OWNER--NAME/.seventy-update`) and checks the size and hash of each file.
+    Only then: a snapshot's new folder is made in the staging folder (the other entries link to the blobs that the
+    cache has, gone files keep their blobs, files that the new index names are fetched too) and one rename makes it
+    `snapshots/REVISION`; `refs/main` moves; the old revision leaves through `delete_revisions` unless a model folder
+    of the page links to a blob that it would delete. A GGUF folder points its changed links to the new blobs; an
+    old blob that no listed folder links to and no listed snapshot uses goes with its snapshot entries. A failure
+    removes the staging folder and changes nothing else. The page lists the newest snapshot that lacks no file
+    (`models.cache_snapshot`); a folder that lacks files is "incomplete" and gets no update. The saved start settings,
+    `last_good.json` and the last start's settings follow a model to its new snapshot folder
+    (`app.move_saved_model`). The in-use guard (`seventy/inuse.py`: flock locks in the cache's `.locks` folder) is
+    one for Start, Update, a queued update, `seventy update-model --fetch` and `seventy engine`: an engine holds a
+    shared lock on the repositories of its model, drafter and loop adapter for its life; an update holds an
+    exclusive one on the repositories that it changes from its start to its end. Update is also refused while a
+    download of its repository runs. The update runs as a download (`Downloads.start_update`), so the page shows its
+    progress.
 - Hub requests: the panel makes no request to the Hub (or to the download endpoint) on its own. Page loads,
-  Recommended, Installed, plans and Guided use local data only. Check, Search and Download are the only Hub requests;
-  at most 2 run at a time (`HUB_REQUESTS`).
+  Recommended, Installed, plans and Guided use local data only. Check, Search, Download, Check for updates and Update
+  are the only Hub requests; at most 2 run at a time (`HUB_REQUESTS`).
 - Stop: SIGINT to the API process; the API process stops the engine process, which stops the tensor-parallel
   workers (they ignore SIGINT, so all ranks tear down together). SIGKILL to the whole session after 60 s.
 - Crash: an exit nobody asked for, a dead tensor-parallel worker (the engine ends itself), or 8 failed health
@@ -249,6 +285,15 @@ engine is stopped.
   sends its own origin, and clients without a browser (curl, scripts) send neither header. The engine's API key goes to
   the engine in its environment, never on the command line; the last good settings keep it in `api_key` in the home
   (mode 0600), not in `last_good.json`.
+- Files of the home (`prefs.json`, `profiles.json`, `probes.json`, `last_good.json`, `api_key`): each write goes to a
+  temporary file in the home, then replaces the file in one step (`seventy.panel.store`), so a crash or a full disk
+  leaves the earlier file. A file that cannot be read or is not valid JSON is kept as `NAME.damaged-TIME`, the panel
+  uses the defaults for it, and the dashboard lists it under Panel problem until the user dismisses it. With a damaged
+  `prefs.json` the panel makes no automatic start.
+- Panel problems (`GET /api/state` "problems", the dashboard): a damaged home file, a failed automatic start, start
+  measurements that cannot be read or stored, an engine log that cannot be read, a history that is not stored (with
+  the time since when), and a reading (GPUs, memory, `/metrics`) that fails 3 times in a row. A value that cannot be
+  read is shown as not read or "–", never as 0 or as "no engine"; NVLink links that NVML cannot read are unknown.
 - Download source (Settings): Hugging Face (huggingface.co, also when `HF_ENDPOINT` is set) or a custom mirror at
   an http or https address (`prefs.json`: `download_source`, `hf_endpoint`). Settings of 1.10 and 2.0 have no
   `download_source`: a saved address or `HF_ENDPOINT` means the custom mirror. Checks, searches and downloads use it.
@@ -281,7 +326,7 @@ engine is stopped.
 | Gated DeltaNet and Gated DeltaProduct states | FP32 |
 | KV cache (attention layers) | INT8 with one FP32 scale per token and head (default), or FP16. Inkling 2: the local layers keep FP16 rings on CUDA; the global layers use this format |
 | Indexer keys (Mistral 5 Nano) | FP8 E4M3 with one FP32 power-of-two scale per token |
-| Vision towers | FP16 weights and GEMM inputs, FP32 residual stream (Qwen: an outlier channel reaches about 7600; Mistral 5 Nano: about 3e5; Inkling 2: below 50). Mistral 5 Nano: the SwiGLU product of the last blocks reaches 5.8e4, so rows above 2^14 are divided by a power of two before the FP16 down projection and multiplied back in FP32 |
+| Vision towers | FP16 weights and GEMM inputs, FP32 residual stream (Qwen: an outlier channel reaches about 7600; Mistral 5 Nano: about 3e5; Inkling 2: below 50). Mistral 5 Nano: the SwiGLU product of the last blocks reaches 5.8e4, so rows above 2^14 are divided by a power of two before the FP16 down projection and multiplied back in FP32. Its last two blocks multiply the rounding of their input by 3 to 11: 1.7 to 3.2 % off the FP32 reference after 30 blocks. `--vision-precision fp32` computes the Nano tower in FP32 (within 0.02 %; 4.5 to 5.3 times the tower time on one GPU) |
 
 ## Sampling in the graphs
 
@@ -312,13 +357,176 @@ the sum over every kept token, so the step keeps the target's distribution exact
 `FullVocab.measure` raises the row's min_p to the weight of the last token of its nucleus
 (`seventy.engine.spec.nucleus_floor`): from the merged top 64 logits when they hold the nucleus, else four radix
 passes over order-preserving keys of the logits (`csrc/nucleus.cu`; one kernel launch on one GPU, histograms summed
-over the ranks on more). The min_p path then samples the nucleus exactly. `SEVENTY_SPEC_FULL_VOCAB=0` sends every row
-of top_k 0 to the host verify path.
+over the ranks on more). The min_p path then samples the nucleus exactly. Each speculative graph has a second graph
+on the same inputs without this work: a step replays it when no row samples from the whole vocabulary, so batches of
+greedy and top-k rows do not pay for the sums and their all-gathers. The second graph of each key costs GPU memory
+outside the PyTorch allocator (the driver's memory for an instantiated graph, which the "CUDA graphs" figure of the
+reserve does not show): Inkling 2 Mini with DFlash2 on one GPU at 4 streams used 122 MiB for its 12 graphs and
+214 MiB for 24. The profile run's capture takes it before the KV budget is measured and the start's capture uses
+it again, so the KV budget counts it. A step with a sequence that asks for logprobs
+also replays the graph with this work, which keeps the LM head's input, and then the logprob graph of its option
+(`graph_logprobs` in `seventy/engine/spec.py`): it computes the raw logits again with the same product and gives the
+log probability, rank and top 20 of each row's new token as `sampling.logprobs_of` does on the host (the values can
+differ in the last bits: other orders of the sums; on several GPUs two all-gathers). `SEVENTY_SPEC_FULL_VOCAB=0` sends
+every row of top_k 0 and every request with logprobs to the host verify path.
+
+Host-path requests (`seventy.engine.sampling.host_only`): llama.cpp's samplers, `repeat_last_n`,
+`allowed_token_ids`, `bad_words` and `logprob_token_ids` never use the graph penalties, the device sampler or the
+speculative graphs; their rows take the host sampler and the host verify path in every step. llama.cpp's chain is in
+`seventy/engine/chain.py`, a port of `src/llama-sampler.cpp` on a whole-vocabulary logits vector with a mask of the
+candidates (a candidate can have the logit -inf, as in llama.cpp). Each sampler returns the same candidates as
+llama.cpp; the test reference is a list-based version of the C++ code. mirostat's mu and adaptive_p's moving average
+live in `Request.sampler_state`; the host verify path updates them with each token it takes (accepted drafts too), so
+the rejection sampling keeps the chain's distribution at every position. The API process turns the DRY sequence
+breakers into head and tail tokens from the text of each vocabulary token (read once, in a thread).
+
+Request fields: `seventy/api/fields.py` lists the fields that each endpoint takes and those it refuses, with the
+neutral value that passes and the reason; `normalize` maps llama.cpp's other names. The prefix cache separates
+`cache_salt` groups by the first key element (`scheduler.salt_tag`: a negative number from the salt and the first
+token, below every image tag).
 
 On several GPUs with the peer-to-peer all-reduce, the small all-gathers of these steps (the vocabulary shards'
 statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one launch over the peer buffers
 (`seventy_ar_gather` in `csrc/allreduce.cu`, `Parallel.gather_into`) instead of NCCL: each GPU writes its bytes into
 every peer's slot and sets a flag; the bytes are those of NCCL. `SEVENTY_AR_GATHER=0` keeps NCCL.
+
+Every all-reduce has one arithmetic: each value is the sum of the GPUs' values in GPU order in FP32, rounded once.
+The peer-to-peer kernels add so; the all-reduces that go through NCCL (prompt steps, more than 64 rows, GPUs without
+peer-to-peer access, vision towers) only move bytes on NCCL and add on each GPU (`ordered_all_reduce` in
+`seventy/parallel.py`): up to 1 MiB, one all-gather of every GPU's values; above, an exchange of shards
+(`all_to_all`), the sum of this GPU's shard and an all-gather of the sums (the bytes of a ring all-reduce). NCCL's
+own all-reduce adds in an order that depends on the value's place in the message and rounds FP16 sums at each step,
+so two equal rows of one step could get different sums.
+
+## Constrained decoding
+
+`response_format` and `tool_choice` become a grammar of the whole reply (`seventy/api/grammars.py`), in the Lark
+syntax of llguidance (MIT, a pip dependency without GPU code; the grammar engine of vLLM, SGLang and llama.cpp's
+`--llguidance`): the reasoning (any tokens up to its end tag, not the end tokens), then JSON of the schema (`%json`,
+llguidance's JSON schema compiler) or the tool calls in the family's format, with control tokens by id (`<[id]>`) so
+that only the tag token matches a tag. The call grammars follow llama.cpp's chat parsers for the same formats
+(`common/parsers/qwen3-coder.cpp`, `ministral3.cpp`, `inkling.cpp`, `minicpm5.cpp`): Qwen's XML calls take the
+required parameters in any order (all orders up to 3 of them), then the optional ones; a string parameter is text up to
+`\n</parameter>\n` (lazy lexeme). tool_choice `auto` gives a constraint with triggers: the grammar starts at the
+call tag (`<tool_call>`, `[TOOL_CALLS]`, `<function`, `<|content_invoke_tool_json|>`) and, for Qwen and MiniCPM5 with
+thinking, only after `</think>`. The API process validates the grammar (HTTP 400) and sends it with the sampling
+parameters (`SamplingParams.constraint`).
+
+The engine (`seventy/engine/constrain.py`) builds the llguidance tokenizer of the model at the first constrained
+request and compiles each request's grammar into a matcher, both on worker threads (llguidance drops the GIL), so steps
+go on; a request waits for its matcher at its first mask. Before a step, `constrain.fill` gives the bit masks of the
+rows of all constrained requests of the step at the same time: it hands their matchers to an llguidance executor
+(`LLExecutor`, its own threads, without the GIL), so the step waits for its slowest request, not for the sum. Row j of
+a verify block predicts the token after the drafts before it, so the executor takes a request's drafts in turn, writes
+each row's mask, and rolls back (an end token among the drafts ends the rows: llguidance keeps no history entry for
+it). The first draft that the grammar refuses ends the masks of the block (the rows after it take none): its row
+gives it probability zero, so greedy, keyed and rejection-sampled acceptance all stop there, which cuts the draft at
+that token. After the step, the matcher takes the kept tokens. Rows in a free part (before a trigger) take no mask and
+do not touch the matcher.
+
+Free-text values of XML calls: in the free text of a Qwen XML string argument, llguidance walks the vocabulary trie
+again for most rows (it keeps no mask of a lexer state), about 3 ms each. Inside such a value the grammar is one
+lexeme and the parser does not move, so the mask of a row is a function of the lexeme's automaton state: the longest
+suffix of the value that is a prefix of `\n</parameter>\n` and of `</parameter>`, and the bytes of an incomplete
+UTF-8 character at its end (a lead byte allows only continuation bytes). `TextValues` follows the calls of the kept
+reply and of the drafts from the bytes of their tokens (function and parameter heads, the free-text parameters that
+the API names in `Constraint.texts`), and each request keeps the masks of its current value by state; `fill` copies
+the rows whose state it has and gives the others to the executor. A value that only drafts have reached is not kept:
+the value that the reply opens next can be another one.
+
+Where the masks go:
+
+- Steps outside the graphs (prefill, decode graphs, verify steps on the host): rank 0 has the whole logits; the masks
+  set the refused tokens to -inf before the sampler. `constrain.MaskStage` holds one pinned host buffer that the
+  executor fills, with the mask row of each logits row after the masks; for FP32 rows on the GPU the token-mask
+  kernel reads the buffer where it is (mapped host memory; each block reads the words of its 8192 tokens once, side
+  by side) and an event follows it, and the next step waits for that event before it writes the buffer again;
+  PyTorch for other rows. The forward passes give inference
+  tensors, so the write runs in `torch.inference_mode`. The logprobs come from the logits before the masks.
+- Speculative graphs: the penalties kernel (`csrc/penalties.cu`) takes a mask row index per logits row (`mask_row` in
+  the packed inputs, -1: none) and sets the refused tokens of each rank's vocabulary shard to -inf after the
+  penalties, before the top-k and the whole-vocabulary statistics, so every rank's acceptance sees the same masked
+  logits. The mask words are on the mask board (`constrain.MaskBoard`): page-locked host memory that every rank's GPU
+  reads directly, with tensor-parallel ranks one shared file in /dev/shm that each rank maps and registers (removed
+  once all have mapped it). The graph of a step starts before its masks exist: rank 0 packs the step (sequence i's
+  rows take board rows from `mask_base`), starts it on every rank, and then computes the masks into the board while
+  the GPUs run the forward pass; it writes the step's number last (`mask_step`, a graph input; 0: a step without
+  masks). In each rank's graph one thread waits for that number just before the penalties
+  (`seventy_wait_host_value`, system-scope acquire loads: the masks that the host wrote before the number are then
+  visible to the next kernels), and each block of the penalties kernel reads the mask words of its 8192 tokens once,
+  side by side, into shared memory. So
+  the masks travel to no rank as a message or a copy, and the host's mask time hides behind the forward pass; a step
+  waits only when the masks take longer than its forward pass. The host writes the rows of the next step only after
+  the step has ended on rank 0's GPU: every rank's penalties come before the all-gather of the top tokens, so every
+  rank has read its masks by then. The host's stores reach memory in program order (x86), so the rows are there
+  before the number. A matcher that is still compiling gets its masks before the step starts (the GPUs would wait for
+  the compilation). A wait of more than 30 s writes an abort word on the board; the engine stops after that step with
+  the reason and returns none of its tokens. A forced closing token of a thinking budget takes no mask (the grammars
+  allow the reasoning's end tag).
+
+Cost (Qwen3.8 tokenizer, 248,320 logits, one CPU thread per request; `bench/bench_constrained.py`): requests without
+a constraint add two attribute checks per row per step (0.03 µs for 1 row, 2.1 µs for 64 rows); the speculative
+graphs read one int per row and wait for step 0 (the penalties kernel of 8 rows on a V100: 12.8 µs with mask_row -1,
+11.9 µs without the mask input; the wait 1.1 µs in a graph). Eight masked rows: 21.3 µs with the words in GPU
+memory, 33.6 µs on the board (a TP2 shard: +0.8 µs). A constrained row takes about 10 µs in the reasoning, 24 µs in
+JSON and 27 µs in an XML call (median).
+A free-text XML argument without the value cache: 3.1 ms per row (median; a 10-line code argument: 83 of 110 rows over
+1 ms, 259 ms in all); with it: 3.8 µs per row and 23.5 µs per 8-row verify block (median), 7.9 ms in all, the first
+row of each text state at about 3 ms. Eight requests in 8-row verify blocks of an XML call (cold matchers): 38.9 ms
+per step one after another, 21.9 ms at the same time (median). Host-step masks (`MaskStage`, V100): 21 µs of host time
+for 1 row and 23 µs for 8 rows, 47 / 88 µs until the GPU is done (a copy and the kernel: 38 / 44 µs host, 51 / 87 µs
+until done). Speculative steps (Qwen3.8-27B + DFlash2 at TP2, the same 392-token write_file call, 62 steps): with
+the masks before the step and in the step message, 1.52 s with the call grammar against 1.44 s without (host masks
+57 ms, message and copies about 17 ms); with the board, 1.44 s against 1.43 to 1.44 s, and the steps take 2.3 to
+2.8 ms more in all (the matcher's advance after each step 1.4 ms).
+
+## Same tokens across steps
+
+Three things make a reply depend on the steps that produced it: random numbers per step, sums whose order depends
+on the shape of a step, and rows that other steps computed (the prefix cache).
+
+Keyed sampling (`seventy/engine/noise.py`). A sampled row with a seed takes the token at absolute position P as the
+argmax, over its kept tokens, of logit / T + G(seed, P, token), with G a Gumbel number from a counter hash (no
+generator state). A plain step, a verify step, the host sampler and the whole-vocabulary kernels compute the same
+token from the same logits. A verify step accepts a draft only when it equals that token (drafter-invariant
+speculative decoding, Daliri, Musco and Suresh, 2024), so the drafter changes how many tokens a step accepts, not which
+ones. Rows without a seed keep rejection sampling, which accepts more drafts.
+
+Row-invariant mode (`SEVENTY_ROW_INVARIANT=1`, `kernels.ROW_INVARIANT`). The kernels give a row the same bits in a
+step of 1 to 64 rows and any number of sequences, as a graph step or as a host step:
+- Attention splits a row's keys into aligned ranges whose size comes from the row's own key count (a ladder of
+  powers of two, at most 40 ranges per row), and merges the ranges in range order. When the rows of a step reach two
+  ladder sizes, the blocks of a second class run the first row's layout for the rows that have it. Kernels:
+  `csrc/inkling.cu` (kCanon), `csrc/verify_int8.cu` (Qwen3.5 family), `csrc/attention_hd_verify.cu` (heads of 128;
+  `canon_plain_i8_hd` for steps of up to 16 rows per KV head). A block takes several ranges in turn; each range
+  writes its own partial, so the merge does not depend on the block count. Heads of 128 have a second form
+  (`SEVENTY_HD_ROW_INVARIANT=tokens`, `attention_hd.decode_tokens`): each new token of a verify step runs as a plain
+  step of one token (the block table of its sequence, the context of the keys before it) with the split count of one
+  sequence. A host verify step whose sequences have other numbers of new tokens runs once per number
+  (`kernels.by_token_count`).
+- GEMMs take a launch shape that does not depend on the rows: the dense GEMM the warps and splits of 16 rows, the
+  NVFP4 GEMM 8 k ranges in warp order (`seventy_nvfp4_gemm_rows`, 1, 2 or 4 column tiles per block), the FP8 block
+  GEMM the configuration of 8 rows. Products that stay on cuBLAS (the BF16 projections of checkpoints that quantize
+  only the experts, a router without FP16 gates) get 64 rows (`kernels.pad_rows`): cuBLAS chooses its kernel from
+  the shape.
+- Inkling 2: the row RMS norm kernel, the fused message gates up to 64 tokens (token groups of 8 per block).
+  Qwen4: hyper-connections in groups of 8 rows, sparse attention in fixed parts. Mistral 5 Nano: a fixed GDP split
+  count.
+- A prefill step holds the prompt of one request. Its steps start at multiples of the prefill budget (the grid) or
+  at the prompt snapshot, because the bits of a prompt row depend on the step that computes it (its first row and
+  its number of rows). A request reuses a prefix-cache entry only when the entry holds the rows that the request
+  computes itself from token 0: a snapshot at a grid point, or the prompt snapshot of a prompt of the same length
+  (`Scheduler.exact_entry`). Branch snapshots go to grid points, and a prompt keeps one more snapshot at its last grid
+  point, so that the next turn of a conversation starts there. The last prompt token is a decode row also after a
+  cache hit. A request with prompt_logprobs prefills in steps of 512 rows and leaves no entry; its reply can differ
+  from the same request without prompt_logprobs.
+- A preempted request goes on from its own kept entry, or computes its prompt again on the grid and its output
+  positions again as decode rows without a new token (`Plan.replay`), never as prefill rows.
+- A step holds at most 64 rows: a host decode step gives the sequences beyond it no drafts in that step
+  (`Scheduler.max_step_rows`), and the engine refuses `--max-num-seqs` above 64 and a drafter block beyond the
+  rows that the family's attention covers (`Family.row_invariant_tokens`).
+- Drafters keep the default shapes (`kernels.row_variant`).
+The engine refuses the mode for models it does not cover (`Family.row_invariant_gap`).
 
 ## Images and videos
 
@@ -405,7 +613,7 @@ The planner and the engine use one memory model. Per GPU:
 
 - Weights: what the probe measures (above). Without a probe, the checkpoint files divided over the GPUs, with the
   formats that the engine keeps in another size (`memory.fp8_growth`: block-scaled FP8 and stacked MXFP8 in FP16,
-  Mistral's BF16 weights with FP8 scales in FP8, an FP32 factor per row of each NVFP4 or MXFP4 expert), and the
+  Mistral's BF16 weights with FP8 scales in FP16 (FP8 with `--nano-fp8`), an FP32 factor per row of each NVFP4 or MXFP4 expert), and the
   family's copies (`Family.weight_growth`: parts that every GPU holds in full, such as Qwen's routers, indexers,
   hyper-connections and the query rows of shared KV heads; second copies in another layout, such as the FP16 router
   copy of the decode product; with the MTP drafter, Nano's NVFP4 copy of the head). With tied embeddings
@@ -416,9 +624,9 @@ The planner and the engine use one memory model. Per GPU:
   expert slots, and the two prefill banks of `moe.PrefillStage`. Each bank array is as large as that array of the
   largest layer (`memory.prefill_bank_bytes`), not of the average layer. Host memory keeps the moved experts:
   `round(experts per GPU x share)` of them; the MTP layer's experts and the row factors stay on the GPUs. The
-  estimate and the loader use one rule for the experts that move: GGUF experts of a float type (F32, F16, BF16)
-  load as FP16 values and their layers stay (`memory.gguf_float_expert_layers`, `Family.gpu_expert_layers`); in
-  Inkling 2 GGUF builds, NVFP4 and all block types move (`families.inkling2.gguf_expert_offloads`).
+  experts of every format move, in the form that the GPU keeps them: NVFP4 and GGUF blocks as stored or as tiles and
+  planes, FP8 experts with their scales per tile and step (`memory.routed_growth`), MXFP8 stacks and GGUF float
+  experts as FP16 values (two bytes a value, `memory.gguf_gpu_stack_bytes`).
 - Drafter: a DFlash2 or DSpark drafter takes `memory.drafter_gpu_bytes` on each GPU, not its file size: its
   projections in FP8 (the key and value projections twice), its codebooks or Markov head in FP16, its first context
   rings, and an FP8 copy of the target's head rows when the target keeps its head in FP16 (Inkling 2 Mini's DFlash2:
@@ -475,6 +683,31 @@ The planner and the engine use one memory model. Per GPU:
 - Host memory: the host tier of the prefix cache (`--host-cache-gib`, by default a quarter of the free RAM) is
   page-locked when the engine starts. Each rank keeps its own share of the KV blocks and states, in the layout of
   its GPU cache, so moving an entry is one copy per kind of data on each GPU.
+- Prefix-cache lookup (`PrefixCache` and `PrefixIndex` in `seventy/engine/scheduler.py`): a call scans the entries
+  of the GPU and of the host tier while that compares few tokens. When the scans would read more than 8 times the
+  request's tokens, the call takes a radix tree of each list (edges are spans of the entries' own token lists, exact
+  comparisons), so the matches of a request cost about its own length, not the sum of the entries' lengths. The
+  first such call makes the trees; new entries go in when a call next needs them; a removal compares no tokens.
+- Memory cap (`--gpu-memory`, `--gpu-memory-utilization`; `distributed.memory_cap`): the cap is the GPU's memory, at
+  most `--gpu-memory`, times the share. The weights check, the KV budget and the shortage messages use the cap in
+  place of the GPU's memory, and the engine reports the capped size as `gpu_total`, so the panel's profiles compare
+  with plans of that size. The cap holds for every allocation: `distributed.hold_cap` sets PyTorch's allocator limit
+  (`set_per_process_memory_fraction`) to the cap less the memory in use outside its pool (cudaMemGetInfo less
+  `memory_reserved`: the CUDA context, NCCL and library buffers, the custom all-reduce buffers, other programs). The
+  pool holds the weights, the KV cache, the activations and the CUDA graph pools, also with expandable segments. The
+  memory outside the pool grows during the start (NCCL makes its communicator and connections at the first
+  collectives of the profile run; library workspaces), so every rank sets the limit again before the load, before
+  the profile run, before the KV budget and after the CUDA graphs. After the graphs, each rank also bounds the peak of
+  its whole start (`distributed.start_peak`: the memory outside the pool then, plus the largest pool of the start),
+  and the engine stops a start whose memory in use or start peak is above the cap on any GPU: a real GPU of that size
+  would have run out of memory. The memory outside the pool can also grow while the engine serves (CUDA loads the
+  code of a kernel when it first runs; buffers made at first use), so a step sets the limit again on every rank
+  every `CAP_CHECK_SECONDS` (10 s) and updates the memory in use of `/info`; a GPU above the cap then gives a log
+  line with the numbers. Between two checks, the memory in use can be above the cap by what was added outside the
+  pool since the last check. The KV budget counts the memory of other programs on the GPU too. The panel's
+  `--gpu-memory` is a GPU size as NVML reports it: the inventory takes each GPU as a GPU of that size, and the engine
+  gets the size less `planner.CUDA_HIDDEN` (`hardware.CAP_HIDDEN`), which the inventory also takes as the reserved
+  memory of each capped GPU, so that the plan and the engine have the same memory.
 
 ## Mixture-of-experts models
 
@@ -497,9 +730,26 @@ The planner and the engine use one memory model. Per GPU:
   is not unrolled, so that the loop body fits the instruction cache. The epilogue stores through shared memory
   (coalesced). The outputs are bitwise equal to those of the `seventy_moe_mma` kernel, which `SEVENTY_MOE_WIDE=0`
   selects (test: `test_moe_wide.py`).
+- FP8 routed experts (`moe.Fp8Experts`, `csrc/moe_fp8.cu`; block FP8 with `weight_scale_inv`, as Qwen4-35B-A3B-FP8,
+  and FP8 with a scale per row): the experts stay FP8 on the GPUs, one byte per value. Each expert is packed as
+  `seventy_dense_gemm_fp8` packs a weight. The scales become one FP32 value per (32-row tile, 64-k step), the block
+  scale times 2^8 (rows with their own scale: one FP32 factor per row). `seventy_moe_fp8` (decode and verify slots
+  of 8 or 16 pairs) has the structure of `moe_mma_wk_kernel`: it decodes E4M3 to FP16 times 2^-8 without rounding,
+  sums each 64-k step on the tensor cores in FP32 and adds it times the step's scale. A row's sums do not depend on
+  the other rows. Prompt steps dequantize each picked expert to FP16(FP32(e4m3) x scale), the values of the former
+  FP16 copy, and multiply on cuBLAS, so prompt steps keep their bits. `SEVENTY_FP8_EXPERTS=0` keeps FP16 copies.
+- Expert offload of every expert format: the GPU bank, the pinned host copies and the pointer tables of
+  `moe.bank_split` hold any two arrays per projection (values and scales; a 16-byte placeholder when there is one
+  array), so the expert cache and the prefill stage move NVFP4, FP8, FP16 stacks and GGUF blocks alike
+  (`moe.cache_banks`). The decode kernels read every expert through its pointer: `seventy_moe_gemm_ptrs` (FP16
+  stacks), `seventy_moe_fp8`, the exact GGUF kernels and the int8 GGUF kernels of `--gguf-int8`. Prompt steps of FP16
+  and FP8 stacks and of the int8 GGUF path take the experts in host memory from the layer's prefill bank. The
+  kernels read the same values in the same order as without offload, so the replies are the same bits.
 - Checkpoint formats (`seventy/checkpoint.py`): ModelOpt NVFP4 (CSF-coded block scales), FP8 with one scale per
-  tensor or row (kept for the FP8 GEMM), MXFP8 (kept as FP8 with one scale per row, `Checkpoint.mxfp8_rows`),
-  block-scaled FP8 (`weight_scale_inv`, 128 x 128 blocks, FP16 on the GPUs), the fused experts of BF16 checkpoints,
+  tensor or row (kept for the FP8 GEMM), MXFP8 (kept as FP8 with its E8M0 scale per 32 inputs for the FP8 block GEMM,
+  `Fp8BlockWeight`: exact; with `--mxfp8-rows` one scale per row, `Checkpoint.mxfp8_rows`),
+  block-scaled FP8 (`weight_scale_inv`, 128 x 128 blocks, FP16 on the GPUs; routed experts stay FP8, see below), the
+  fused experts of BF16 checkpoints,
   and GGUF.
 - With 2 KV heads on 3 or 4 GPUs, the GPUs share each KV head (`seventy/split.py`). KV split (Flash-Next on 4 GPUs):
   the two GPUs of a KV head keep its even and odd cache slots. Each attends over its half of every query's selected
@@ -507,7 +757,12 @@ The planner and the engine use one memory model. Per GPU:
   sends the partner's 6 heads and merges the halves. A QSA selection puts the positions of each parity at entries of
   the same parity, so each GPU reads only its own entries. The pooled indexer keys stay on every GPU.
 - MTP (`seventy/model/mtp.py`; `seventy/model/mtp_exp.py` for Flash-Next and Qwen4, on hyper-connection streams).
-  Qwen4 drafts 3 tokens per step by default: its fourth draft is accepted too seldom to pay for its verify row. The
+  Qwen4 drafts 3 tokens per step by default: with the model's sampling settings and 4 streams, a fourth draft gives
+  code 0.5 % more tokens per second and prose and other languages 5 to 11 % fewer (MTP layer of 2026-12-07, NVFP4,
+  1 and 4 GPUs). Qwen's first MTP layer (2026-12-03) is accepted far less often at the later positions: teacher-forced
+  on the same target states of a code reply, 0.92 / 0.65 / 0.26 / 0.09 per position in seventy and 0.91 / 0.63 /
+  0.28 / 0.09 in an independent FP32 reference of vLLM's MTP (new layer: 0.90 / 0.78 / 0.67 / 0.58 and 0.91 / 0.79 /
+  0.67 / 0.58). The drafter recognizes the first layer and the engine writes a notice. The
   norm of the MTP input streams is one over all streams for Qwen4 and one per stream for Flash-Next, the choice whose
   drafts are accepted more often for each model.
 - The Qwen4-Exp text model (`seventy/model/qwen4_exp.py`): hyper-connections (`csrc/hyper.cu`), the n-gram
@@ -542,12 +797,86 @@ The planner and the engine use one memory model. Per GPU:
   node. The experts are page-locked with `cudaHostRegister` on ordinary memory (`seventy/pinned.py`), because
   PyTorch's pinned allocator rounds each allocation up to a power of two. The built-in profiles (Flash-Next, the
   Flash-Next Coder, Inkling 2 Mini) are in `seventy/profiles/`.
+- CPU experts (`--expert-compute cpu`; `seventy/ops/cpu_experts.py`, `csrc/cpu/`): the experts in host
+  memory are in one page-locked store, in the form that the exact GPU kernels read: GGUF rows, the GPU's 32-row tiles
+  (Q4_K, Q5_K, Q6_K) and planes (Q8_0, IQ4_NL, Q2_0), and NVFP4 GEMM tiles (codes, E4M3 scales, and the row factors
+  alpha / 2^7 in the library; `NVFP4G32`: one scale per 32 values, the repacked MXFP4 of Mistral's Nano checkpoint,
+  whose scales repeat in pairs). The GPU's pointer tables lead into the store and `PrefillStage` copies from it, so
+  prefill steps read the same copy (no GPU slots: `pool` 0). Each expert's rows are split in two halves, one per NUMA
+  node (loader threads bind to their node with `MPOL_BIND`, so the kernel frees page cache there; then a both-node
+  policy). Decoding steps of up to 64 rows (`MoE._gguf_cpu_step`, `MoE._nvfp4_cpu_step`, `Inkling2MoE._cpu_small`;
+  Nano: `LatentMoE._cpu_sums`): `cpu_mask` marks the host experts and their picks become id -1 for the GPU's plan;
+  the rows, picks and weights go to pinned buffers (one set per device and shape, shared by the layers, whose steps
+  never overlap), and a CUDA host function (`cudaLaunchHostFunc`, captured in the graphs) on side stream 5 runs the
+  CPU layer while the GPU computes its own picks. The CPU writes one FP32 row per host pick; `torch.where` puts them
+  among the GPU's rows, and `moe_finish` adds all picks in the order of the GPU path (Nano: sums per token, each
+  token's picks in the order of its own picks, added before the latent norm). A row's result does not depend on the
+  other rows of the call (its dot products are its own, and its picks add up in its own order), so a token gets the
+  same bits in a plain step and in a verify step. Activations: the clamped squared ReLU (Nano), SwiGLU (Qwen, MiniCPM5) and SiTU-GLU
+  (Inkling 2), the gate and up rows in one tensor (one after the other, or alternating in Inkling 2's NVFP4 tiles) or
+  in two. Numerics: each run of 32 values decodes to the FP32 weights of the exact GPU kernel (NVFP4: e2m1 times
+  e4m3, exact, and the row factor after the sum), the FP16 activations become FP32 and the sums are FP32; the gate
+  and up products (times the expert's `.scale` factor of unsloth's UD files) are rounded to FP16 where the GPU rounds
+  them (the GGUF kernels and the NVFP4 products of Qwen; not in the SiTU epilogue of the NVFP4 kernel), then the
+  activation (the host's `expf` and `tanhf`) is rounded to FP16 once. Only the order of the FP32 sums and the last bits
+  of `expf` and `tanhf` differ from the GPU. The GPU forms and the GGUF types with a short decoding (Q2_K to Q6_K,
+  Q8_0, Q5_0, Q2_0, IQ4_NL, IQ4_XS) are read 32 rows at a time, block by block (the block of the 32 rows gathered as
+  GGUF bytes in L1), with each row's sums in the order of one row at a time (the same bits): one call of a Qwen4
+  UD-Q4_K_XL layer (8 picks, one token) took 0.52 to 0.65 ms on the two 8-core Xeon Gold 6244 (26 to 30 GB/s, the
+  memory limit), 0.63 to 0.76 ms one row at a time. The IQ grid types and MXFP4 read one row at a time (32 rows were
+  2 to 4 % slower for Nano's IQ2 layers: their decoding is the limit). Work items: 64 hidden rows of one pick, then
+  32 (16) output rows of all picks; stealing across nodes; idle workers back off to sleeps of 2 ms. One worker per
+  physical core of each of the first two NUMA nodes with CPUs (`cpu_experts.worker_plan`;
+  `SEVENTY_CPU_EXPERT_THREADS`, 1 or more), pinned; with one such node its cores make both halves and the memory gets
+  no policy. The engine is not bound to the GPU's NUMA node in this mode: there its threads shared the workers' cores
+  (6.1 ms per layer call instead of 1.2). Expert use counts include the CPU's picks. The rule of the CPU layers is
+  `memory.cpu_expert_types_ok` (`CPU_EXPERT_TYPES`: every type of the exact GPU kernels, and NVFP4; `GPU_FORM_TYPES`
+  maps the GPU forms to them); `memory.cpu_expert_layers` applies it to the GGUF headers for the plan, the engine's
+  host memory check and the CLI. Models: `Family.cpu_experts_model` (Mistral 5 Nano, Qwen3.6-35B-A3B and the Qwen4
+  MoE models, not Flash-Next; MiniCPM5; Inkling 2), as GGUF builds or NVFP4 and MXFP4 checkpoints
+  (`memory.cpu_expert_quant`; one host copy: `moe.MoE._nvfp4_to_cpu` moves the stacks' host tiles into the store and
+  the stacks' host arrays become views of it). Several GPUs: each rank's process keeps its own experts (`e0 .. e1`)
+  in its own store; the hooks give the CPU local ids and leave out the picks of other ranks' experts
+  (`MoE._host_picks`); each rank's workers take its part of each node group's cores (`cpu_experts.worker_plan` by
+  the process group's rank), and the latent MoE's partial sums for the all-reduce come from the CPU path
+  (`LatentMoE.routed_sums`). Tests: `test_cpu_experts.py` (row kernels,
+  GPU forms, NVFP4 tiles and layers against FP64), `test_moe_cpu.py`, `test_inkling2_cpu.py` and
+  `test_latent_moe_cpu.py` (each layer's CPU path against its GPU path, prefill bitwise, CUDA graphs, a rank of two
+  GPUs, Mistral's checkpoint with one host copy).
+- Decode prefetch (`--expert-prefetch N`, `SEVENTY_EXPERT_PREFETCH`; off by default; `moe.link_prefetch`): N slots of
+  each layer's expert cache are stage slots. In a decode step of up to 16 rows, a MoE layer computes the router
+  logits of the MoE layer two MoE layers later from its own input (`SEVENTY_EXPERT_PREFETCH_AHEAD`), writes the
+  request of that layer's next plan step (its clock value) into the layer's mailbox, and starts
+  `seventy_expert_prefetch` on a side stream (`csrc/moe.cu`): the best-ranked experts in host memory are copied
+  into the stage slots, then published in the mailbox under the request. The later layer's plan does not wait. It
+  takes a staged copy only when the mailbox holds its own clock value and the step uses that expert: the stage slot
+  joins the cache, and the least recently used slot that the step does not use becomes the stage slot. A copy that
+  is late is never read, and the next request overwrites it. The forward pass joins the side stream at its end, and
+  a layer that runs again in the same forward pass (the core layers of a looped model) waits for its previous
+  prefetch before it requests again, so a prefetch never overlaps the next request of its layer or the plan that
+  adopts its copies. A CUDA graph joins its branch. The products read the same bytes from a
+  slot or from host memory, so the outputs do not depend on when a copy completes. `SEVENTY_EXPERT_PREFETCH_WAIT=1`
+  makes the plan wait for the copies. Layers of the expert disk tier are not linked (their host banks are the
+  staging bank, which holds only the experts of the current step); the command line refuses `--expert-prefetch` with
+  `--expert-disk`.
+- Expert rebalancing of prompt steps (`--expert-rebalance N`, `SEVENTY_EXPERT_REBALANCE`; several GPUs; off by
+  default; `seventy/model/rebalance.py`): each GPU keeps the gate and up weights of N experts of every other GPU per
+  MoE layer (the first of the expert profile), packed as the home GPU packs them. In a prompt step of at least
+  2,048 tokens (`SEVENTY_EXPERT_REBALANCE_ROWS`), the GPUs all-gather their pair counts per expert (the step stops
+  with an error when they differ) and each computes the same plan: whole slots of 64 pairs of the busiest GPU's
+  replicated experts go to the least busy GPU with a copy, until the costs are balanced (gate and up two thirds of a
+  pair, down one third). The helper computes the gate_up products and the SwiGLU of an expert's first pairs, which
+  are the home GPU's first slots of that expert, and one all_to_all sends the FP16 activations to the home GPU. The
+  home GPU skips those slots (the prefill MMA kernels end a slot without pairs at once), puts the activations in
+  their rows and runs the down products of all its pairs. The helper's slots hold the same pairs, weight bytes and
+  kernel as the home GPU's, so the outputs keep their bits.
 - Tests: `test_moe_reference.py` and `test_flash_next_reference.py` (first layers against transformers, FP32 on the
   CPU), `test_flash_next_verify.py` (verify and commit equal one-by-one decoding), `test_moe_kernels.py` (MoE kernels
   and expert slots), `test_qsa_kernels.py`, `test_rope.py`, `test_checkpoint_formats.py`, `test_fp8_linear.py` (kernels,
   formats and YaRN), `test_allreduce.py` (the halves of a split KV head merge to full attention),
   `test_flash_next_sp.py` (sequence-parallel prefill against the replicated path), `test_expert_profile.py` (expert
-  profiles).
+  profiles), `test_rebalance.py` and `test_rebalance_gpu.py` (the rebalancing plan; rebalanced prompt steps keep their
+  bits on 2, 3 and 4 GPUs).
 
 ## Mistral 5 Nano
 
@@ -585,7 +914,8 @@ The planner and the engine use one memory model. Per GPU:
   (`SEVENTY_NANO_MOE_OVERLAP`). Their FP32 latent sums cross the GPUs in the peer-to-peer all-reduce as rows of the
   hidden width.
 - Weights: the attention, indexer, shared expert and dense FFN projections are BF16 masters with power-of-two block
-  scales in the checkpoint. seventy keeps them as FP8 E4M3 with one E8M0 scale per 32 inputs (`Fp8BlockWeight`,
+  scales in the checkpoint. seventy keeps the masters in FP16 (`Checkpoint.has_masters`, `latent_moe.DenseFP16`).
+  With `--nano-fp8` it rounds them to FP8 E4M3 with one E8M0 scale per 32 inputs (`Fp8BlockWeight`,
   `csrc/fp8_block.cu`), the values that Mistral's FP8 serving uses. The Gated DeltaProduct projections, the router,
   the latent projections and the output head are FP16. With `--dense-q8`, all of them except the router are Q8_0
   blocks on the same kernel. In prefill, the FP16 products (the Gated DeltaProduct input and output, the latent down
@@ -604,43 +934,90 @@ The planner and the engine use one memory model. Per GPU:
 - GGUF files (`seventy/gguf_nemochonk.py`): projections stay in their GGUF blocks (Q8_0 on the FP8 block kernel,
   the other types on the exact GGUF kernel of `csrc/gguf_gemv.cu`), and so does the output head (the MTP drafts
   use an NVFP4 copy of it). Routed experts of other types than MXFP4 (unsloth's UD files mix MXFP4, K-quants and
-  i-quants by layer and projection) stay as stored and run on the exact GGUF kernel: `gguf_gemv` for steps of up to
-  64 rows (plan slots of 8 pairs), `gguf_moe_gemm` for prefill (slots of 64 pairs), with `relu2_clamp` between the
-  two products. The exact kernel turns each run of 32 values into exact FP16 integers for the tensor cores and
-  applies the scales in FP32; IQ1_S and IQ1_M go in as 8 grid +- 1 with the scale d (2 sc + 1) / 8. Q2_K and Q3_K
-  dense products of more than 16 rows (verify steps of 5 to 8 sequences) run in launches of 16 rows: the kernel
-  variants for 17 to 32 rows of these types spill registers (`kernels.GGUF_SPLIT_ROWS`; the same bits).
-- CPU experts (`--expert-compute cpu`, one GPU, GGUF builds; `seventy/ops/cpu_experts.py`, `csrc/cpu/`): the
-  experts in host memory stay in their GGUF rows in one page-locked store. Each expert's rows are split in two
-  halves, one per NUMA node: loader threads bind to their node (`MPOL_BIND`, so the kernel frees page cache there),
-  then the regions get a both-node policy. The GPU's pointer tables point into the store, so prefill steps read the
-  same copy over PCIe (no GPU slots: `pool` 0, the bank holds the resident experts). Decoding steps of up to 64 rows
-  (`LatentMoE._cpu_sums`): `cpu_mask` marks the host experts, their picks become id -1 for the GPU's plan and sum,
-  the latent rows, picks and weights go to pinned buffers, and a CUDA host function (`cudaLaunchHostFunc`, captured
-  in the graphs) on side stream 5 runs the CPU layer; the FP32 sums come back and add to the GPU's before the latent
-  norm. The kernels decode each run of 32 values of 16 GGUF types (Q8_0, MXFP4, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M,
-  IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K to Q6_K) to the FP32 weights of the exact GPU kernel and multiply them
-  with the FP16 activations in FP32; the up product is rounded to FP16 before the squared ReLU where the GGUF kernel
-  rounds it. Only the order of the FP32 sums differs from the GPU (layer test: relative difference below 1e-5). A
-  row's result does not depend on the other rows of the call: the dot products of each row are its own, and the
-  weighted products of its picks add up in the order of its own picks (the order of the GPU's latent sum), so a
-  token gets the same bits in a plain step and in a verify step. One worker per physical core of each of the first
-  two NUMA nodes with CPUs (`cpu_experts.worker_plan`;
-  `SEVENTY_CPU_EXPERT_THREADS`, 1 or more), pinned; with one such node its cores make both halves and the memory gets
-  no policy. Work items of one pick and one row half, with stealing across nodes; idle workers back off to sleeps of
-  2 ms. The engine is not bound to the GPU's
-  NUMA node in this mode: there its threads shared the workers' cores (6.1 ms per layer call instead of 1.2). MXFP4
-  layers of GGUF files use the exact GGUF kernels in this mode (one host copy). The rule of the CPU layers is
-  `memory.cpu_expert_types_ok` (`CPU_EXPERT_TYPES`: the CPU kernels' types that the GPU reads as stored); layers of
-  other types stay on the GPU path with a note and their `pool` slots. `memory.cpu_expert_layers` applies the rule to
-  the GGUF headers for the plan (`cpu_layers` of `offload_split` and `probe_weights`), the engine's host memory check
-  and the CLI, which refuses a build without CPU layers. Expert use counts include the CPU's picks. One step of UD-IQ2_XXS on
-  the CPU above: 0.78 to 0.85 ms per layer for 10 picks (about 70 % of the 28 GB/s; the IQ grid decoding is
-  compute-bound) and 0.36 to 0.40 ms of GPU work between calls. `SEVENTY_CPU_EXPERT_GPU_SHARE` (experimental) lets
-  the GPU read a share of the host experts at the same time. Tests: `test_cpu_experts.py` (row kernels against FP64,
-  layers in both rounding modes, rows alone and in calls of more rows, real UD-IQ2_XXS blocks, the graph step, the
-  CPU layer against the GPU's GGUF kernels), `test_latent_moe_cpu.py` (the layer's CPU path against its GPU path,
-  decode rows alone and in steps of more rows).
+  i-quants by layer and projection) stay in their blocks and run on the exact GGUF kernel: `gguf_gemv` for steps of
+  up to 64 rows (plan slots of 8 pairs), `gguf_moe_gemm` for prefill (slots of 64 pairs), with `relu2_clamp` between
+  the two products. The exact kernel turns each run of 32 values into exact FP16 integers for the tensor cores and
+  applies the scales in FP32; IQ1_S and IQ1_M go in as 8 grid +- 1 with the scale d (2 sc + 1) / 8. The i-quant
+  experts (IQ1_S to IQ4_XS) load as 8-row tiles (`kernels.GGUF_IQ_TILED`, a byte permutation per 8 rows and block,
+  `kernels.GGUF_IQ_PLANES`): each plane holds the bytes that the 32 lanes of the decode warp read, in lane order,
+  so a warp reads 8 rows with one coalesced load per plane instead of 4-byte loads at 2-byte offsets (the prefill
+  GEMM and the other kernels read the same tiles). Their decode products run on `gguf_iq_kernel`: the sums of
+  `gguf_gemv_kernel` (the same W per type and k, so the same bits), and each warp loads its next weight step while it
+  computes the current one. The fused gate, up and SwiGLU of the Qwen-family experts runs there for IQ1_S, IQ2_XXS,
+  IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S when all steps fit in shared memory (`kernels.gguf_iq_swiglu_fused`: 6 or 8
+  steps); otherwise the general kernel reads the tiles, but IQ2_XS gate and up stay in GGUF rows (on its tiles the
+  general kernel was slower at 2 tokens). A global load completes
+  after the loads issued before it, so the products read their activation rows from shared memory (staged per
+  slot: all steps of products of 1 to 4 steps, with 8 row groups per block; chunks of 2 steps for longer products)
+  or, for IQ4_XS (its value table takes 4 registers per lane), from global memory before the weight prefetch. Layers
+  whose experts the CPU computes keep the GGUF rows (the CPU store is the copy that the GPU reads in prefill steps).
+  Q2_K and Q3_K dense products of more than 16 rows (verify steps of 5 to 8 sequences) run in launches of 16 rows: the
+  kernel variants for 17 to 32 rows of these types spill registers (`kernels.GGUF_SPLIT_ROWS`; the same bits).
+- CPU experts (`--expert-compute cpu`; the store, the step and the numerics are in Mixture-of-experts models):
+  `LatentMoE._cpu_sums` posts the latent rows; the CPU applies the clamped squared ReLU (the up product rounded to
+  FP16 before it where the GGUF kernel rounds it) and returns the sums per token, which add to the GPU's before the
+  latent norm. MXFP4 layers of GGUF files use the exact GGUF kernels in this mode (one host copy). One step of
+  UD-IQ2_XXS on the CPU above: 0.78 to 0.85 ms per layer for 10 picks (about 70 % of the 28 GB/s; the IQ grid
+  decoding is compute-bound) and 0.36 to 0.40 ms of GPU work between calls. `SEVENTY_CPU_EXPERT_GPU_SHARE`
+  (experimental) lets the GPU read a share of the host experts at the same time.
+- GPU expert pool of the CPU experts ("cache mode", `seventy/ops/expert_pool.py`, `csrc/expert_pool.cu`): in each
+  CPU layer the GPU share of the experts is an LRU pool of slots (`SEVENTY_CPU_EXPERT_POOL`: `all` by default, a
+  number of slots with the rest of the share resident on the GPU's own kernels, or `off` for the step above), and
+  the CPU store holds every expert that is not resident (`memory.cpu_expert_pool`, counted by `offload_split` and
+  `probe_weights` for the pool layers, `CpuExpertLayers.pool`). Only Nano's layers whose experts are in a form that
+  the pool kernels read have a pool (`expert_pool.POOL_TYPES`: GGUF rows and the Q4_K and Q5_K tiles, which covers
+  the published Nano builds; `memory.CPU_POOL_TYPES` for the plan); in the others the CPU computes every host pick
+  (with a note); a layer without a GPU share (`--expert-offload 1`) has no slots and keeps the CPU step. With
+  several GPUs, `pool_classify` gives the CPU local ids (the rank's experts start at `e0`) and the partial sums
+  (`moe_latent_sum` of the rows) go to the all-reduce. Decoding steps (`LatentMoE._pool_normed`): `pool_classify` (one block)
+  sorts the picks into resident ones, pool hits (a valid slot) and misses, writes the misses to the pinned pick
+  buffer of the CPU step, writes the plan of the pool hits, stamps the hit slots and requests up to
+  `SEVENTY_CPU_EXPERT_FILLS` fills per call (`SEVENTY_CPU_EXPERT_FILL_EVERY`: in every n-th call): each takes the
+  least recently used slot that the call does not use and that is not filling, marks it filling and writes a
+  request (layer, expert, slot) to a ring in mapped host memory. The CPU computes the misses at once in its host
+  function (a layer with one row per pick: `out * weight`), the GPU computes the pool
+  hits at the same time, `pool_merge` copies the CPU's rows among the GPU's, and `moe_latent_norm` adds all picks of
+  a token in pick order. The filler (a host thread in the kernel library) takes the requests and copies the expert's
+  rows from the store into the slot with `cudaMemcpyAsync` on its own stream (the copy engine; up to
+  `SEVENTY_CPU_EXPERT_INFLIGHT` fills in flight), then sets the slot's valid flag with a 4-byte copy after the data.
+  A filling slot is never read and never taken again until it is valid; a valid slot changes only in a decoding
+  step's `pool_classify`, so prefill steps read the valid slots (`ExpertPool.prefill_pointers`) and the store for
+  the rest with the GPU's GGUF kernels (the same bits either way). The pool kernels (`pool_rows_kernel`) compute an
+  expert with the CPU kernels' numerics: the same integers, scales and mins per run of 32 values, the CPU's per-lane
+  FMA order (4 threads per row; thread q keeps the CPU's lanes 4 q .. 4 q + 3, values l and l + 16 of each run), its
+  horizontal sum (lanes i + 8, i + 4, i + 2, i + 1), the CPU's own table of the clamped squared ReLU for every FP16
+  value (`seventy_cpu_experts_hidden_table`) and the product with the pick's weight. So at one pool setting the
+  output does not depend on which picks the pool computes (history, fill timing), and with the default pool (no
+  resident experts) not on an `--expert-offload` share below 1 in the layers that have a pool. Other settings can
+  give other bits: with a number of slots below the GPU share, the rest of the share computes with the GPU's own
+  kernels; `off`, a layer without slots (`--expert-offload 1`) and a layer of types without pool kernels add the
+  GPU's and the CPU's sums of a token (`LatentMoE._cpu_sums`, another FP32 order). The AVX2 and AVX-512 CPU
+  libraries give the same bits. The pool kernels also
+  read the GPU's 32-row tiles of Q4_K and Q5_K (a half-warp stages its row's block in GGUF order). Tests:
+  `test_expert_pool.py` (16 types and both row lengths bit for bit against the CPU row kernel, tiles, any split of a
+  step between pool and CPU, fills in a CUDA graph, prefill pointers, the two CPU libraries).
+- Expert disk tier (`--expert-disk`, GGUF experts of `moe.MoE` layers; `seventy/model/expert_disk.py`,
+  `csrc/expert_disk.cu`): of each layer's offloaded experts (the share of `--expert-offload` and the `pool` slot
+  experts) `round(off x share)` stay in the GGUF files. Each layer keeps the others in a host cache (plain memory,
+  least recently used out, filled at load with the most used by the expert profile). All disk layers of a rank share
+  ONE pinned staging bank of one layer's offloaded experts per host array: it is their host banks, with the
+  host-memory path's `host_index` rows, pointer tables and `ExpertCache` struct. Before the plan of a decode step
+  (`MoE._stage_disk`; such a layer routes and plans in two launches, the documented same result as one) and before the
+  bank copy of a prompt step (`PrefillStage.acquire` with the step's ids, on the current stream, no prefetch of disk
+  layers), the ids (and the cache's `slot_of`) go to pinned memory and a CUDA host function (`cudaLaunchHostFunc`,
+  captured in the graphs, one job per argument set as `csrc/ple_stage.cu`) writes the rows of the experts that the
+  step needs: decode steps the used experts in no GPU slot, prompt steps every used offloaded expert. A row comes from
+  the host cache or from the file: an `O_DIRECT` read of the aligned span into a per-thread buffer (8 reads in flight,
+  `SEVENTY_EXPERT_DISK_THREADS`; a disk reads faster with several requests in flight), then the conversion to the
+  host-bank layout (as stored, Q4_KT/Q5_KT/Q6_KT tiles, Q6_K/Q8_0/IQ4_NL planes: the bytes of `kernels.gguf_tile_k`
+  and `gguf_planar`). The kernels then read the same bytes through the same pointers as with every offloaded expert
+  in host memory, so the replies are the same bit for bit. Nothing is written to the disk; the page cache is not used
+  (`SEVENTY_EXPERT_DISK_DIRECT=0`: buffered reads that drop their pages). A failed read stops the engine with the
+  reason before it uses the step (rank 0: `Engine.step`; worker ranks end their process from the host function).
+  `memory.expert_disk_split` (host memory: the cached share, the staging bank, the read buffers) is the rule of the
+  start check and the plan; `memory.disk_problem` the rule of the CLI, the engine and the panel. Tests:
+  `test_expert_disk.py` (conversions against the load-time repack, the tier's rules, descriptors of a GGUF file),
+  `test_expert_disk_plan.py`, `test_expert_disk_gpu.py` (a disk layer against the host-memory layer, bit for bit).
 - Tensor parallel: the Gated DeltaProduct heads, the query heads of the KV head (the KV head and the indexer are on
   every GPU), the shared expert, the dense FFN and the vocabulary are split; the routed experts are expert parallel
   (512 / N per GPU). A block costs one all-reduce, two with an FFN. In steps of up to 64 rows on the peer-to-peer
@@ -653,7 +1030,10 @@ The planner and the engine use one memory model. Per GPU:
   block of the model file, or `mtp-*.gguf`) under the names of the checkpoint and undoes llama.cpp's converter (the
   sublayer pattern from the head counts and FFN sizes, the Gated DeltaProduct rows and convolution taps in head-major
   order, the gates from their stored sigmoids, A_log from -exp(A_log), MXFP4 nibbles). DwarfStar's `mistral5` files
-  keep the checkpoint's layout and are only renamed. MXFP4 experts become the checkpoint's NVFP4 stacks; experts of
+  keep the checkpoint's layout and are only renamed. MXFP4 experts become the checkpoint's NVFP4 stacks with no
+  change of value (`mxfp4.nvfp4_scales`). A sublayer with a row that has no NVFP4 form (a group with values more
+  than 17 exponents below the row's largest, `mxfp4.fits_nvfp4`; Mistral 5 Nano has one such expert) keeps its
+  experts in MXFP4 blocks on the exact GGUF expert kernels (`latent_moe.mxfp4_block_experts`); experts of
   other types (unsloth's UD builds, K-quants, i-quants: a type per block and projection) stay in their blocks for the
   exact GGUF expert kernels (`latent_moe.gguf_expert_kinds`). The Q8_0 mixer projections and shared experts keep
   their blocks and run on the FP8 block kernel (`latent_moe.gguf_q8_weight`, `csrc/fp8_block.cu`); other GGUF types
@@ -703,9 +1083,9 @@ The planner and the engine use one memory model. Per GPU:
   The q, k and v projections of a visit are one GEMM launch (`seventy_dense_gemm_wk_seg`) over one packed weight.
 - MoE (`Inkling2MoE` in `seventy/model/moe.py`): sigmoid router plus bias, top 8 of 128, the picked scores
   renormalized and times 8 (`moe_route_sigmoid_plan`: route and plan in one launch); SiTU-GLU experts on
-  `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 stay in FP16 on the GPUs (exact).
-  `--expert-offload` moves a share of the experts of the layers whose projections are NVFP4 stacks or GGUF blocks
-  on the exact kernels (`Inkling2MoE.offloadable`) to host memory, as `moe.MoE` does: the expert cache in decode
+  `seventy_moe_mma` (NVFP4). The MXFP8 experts of layers 20 to 23 are FP16 on the GPUs (exact).
+  `--expert-offload` moves a share of the experts of every layer (`Inkling2MoE.offloadable`: NVFP4 stacks, GGUF
+  blocks, FP16 stacks) to host memory, as `moe.MoE` does: the expert cache in decode
   and verify steps, the prefill stage in prefill steps. Each layer of the core gets 16 slots for each of its 3 passes
   (`Family.expert_visits`; the extra slots take at most half of the GPU memory that the layer's offload frees), so
   that the picks of all passes of a token stay in the slots for the next token. The resident experts come from the
@@ -719,10 +1099,22 @@ The planner and the engine use one memory model. Per GPU:
   padding rows get -inf logits. 1 to 4 GPUs.
 - Drafters read the inputs of the visits 5, 23 and 41 and the final normed state (target_layer_ids 5, 23, 41, 48, as
   Mistral's vLLM fork). The DSpark drafter of `mtp.safetensors` (`seventy/model/inkling2_dspark.py`) runs whole on
-  every GPU: each GPU gives the top candidates of its part of the head, and an all-gather makes them equal. The
+  every GPU. Each draft takes the top 32 tokens of softcap(U + B) over the whole vocabulary (the fork's draft
+  distribution; the restricted softmax is the draft probability of rejection sampling): each GPU gives the top tokens
+  of its part of the vocabulary, and an all-gather makes them equal. With the top 32 tokens of U only (the earlier
+  rule, `SEVENTY_DSPARK_CANDIDATES=base`), a token that the Markov bias lifts from outside them is never drafted:
+  20 GSM8K problems, temperature 1, 7 drafts, every step verifies, 1 GPU: 2.92 tokens per verify step instead of 3.51
+  (the DSpark number of the `incoai/Inkling-2-Mini-DFlash2` card: 3.52). The
   memory plan counts it whole on every GPU (`Family.own_drafter_whole`). Its block attention and ring writes run on
-  the kernels of the DFlash2 drafter. It gives no confidences, so its verify rows do not adapt per step; the 32-row
-  budget and the plain steps apply.
+  the kernels of the DFlash2 drafter; in its block attention every block row sees the same context positions (the
+  window before the block, `seventy_drafter_attention_step` with row step 0), as the fork's block decode attention.
+  The Markov head context of each position goes to a ring of 128 rows per slot; of a longer write (after a prompt),
+  only the newest 128 positions of each slot write their rows. Its global layer reads the last 4,096 positions
+  (`SEVENTY_INKLING_DRAFT_WINDOW`); in the fork it reads the whole context. Teacher-forced on real target features
+  (greedy replies to prompts of 18,030 and 45,530 tokens, 7 drafts), the whole context gives 5.43 and 4.53 accepted
+  drafts per verify step, the window 5.25 and 4.67, so the ring keeps the window. It gives no confidences, so its verify
+  rows do not adapt per step; the 32-row budget and the plain steps apply. tests/test_inkling2_dspark_reference.py
+  compares it with an independent reference of the fork's drafter.
 - Verify steps keep the new convolution inputs (`stash`) and commit only the accepted rows (`commit`).
 - GGUF: `seventy/gguf_inkling2.py` maps llama.cpp's `inkling2_loop` names and undoes the converter's changes. Each
   expert projection keeps its type: NVFP4 blocks become the NVFP4 stack (exact, with the `.scale` factor as alpha),
@@ -758,10 +1150,15 @@ The planner and the engine use one memory model. Per GPU:
   - INT8 caches with blocks of a power of 2 tokens, 8 or more, up to 16 rows (the decode steps of MiniCPM5: 16 query
     heads per KV head): `decode_i8w_hd` (`csrc/attention_hd_warp.cu`). One block of 8 warps per split; each warp
     takes its own 32-key chunks with its own online softmax, and the block merges its 8 warps at the end.
-  - The same caches, more than 32 rows (DSpark verify of 3 or more tokens, short chunks): `verify_i8_hd`
-    (`csrc/attention_hd_verify.cu`): 8 warps per group of 128 rows, 64-key tiles.
-  - These two kernels take about one block per SM over all sequences, KV heads and row groups
-    (`attention_hd.decode_splits`), and their combine kernel (`combine_w_kernel`) loads all splits at once.
+  - The same caches, more than 16 rows (DSpark verify): the kernel is chosen per sequence on the GPU, so that one CUDA
+    graph serves all context lengths. Sequences with fewer context keys than `attention_hd.VERIFY_FROM[new tokens]`
+    run on `decode_i8w_hd` blocks per 16 rows (per-token blocks: one MiniCPM5 token, the keys up to that token,
+    about one block per SM over the step). The other sequences run on `verify_i8_hd` (`csrc/attention_hd_verify.cu`:
+    8 warps per group of 128 rows, 64-key tiles). Token counts without an entry run all sequences on `verify_i8_hd`
+    above 32 rows.
+  - These kernels take about one block per SM over all sequences, KV heads and row groups
+    (`attention_hd.decode_splits`), and their combine kernel (`combine_w_kernel`) loads all used splits of a row at
+    once (per-token rows: their own split count).
   - The same caches with 17 to 32 rows, and INT8 caches with blocks of 1, 2 or 4 tokens: `decode_i8_hd_kernel` runs
     the INT8 methods of `csrc/verify_int8.cu` (8 warps, 128-key tiles, K and V converted to exact FP16 integers while
     their fragments load, the scales applied to the scores and to P), in groups of 16, 32 or 64 query rows per block.
@@ -815,4 +1212,14 @@ The planner and the engine use one memory model. Per GPU:
   (`tests/test_prefix_branch_gpu.py`). Other step sizes (for example
   `--no-prefix-cache`, or another `--prefill-budget`) change the order of sums, and in a MoE model the experts of a
   token near a tie. Greedy outputs then go apart at the first near tie.
+- GPU count: another number of GPUs splits each sum over other GPUs (another order of sums, and in a MoE model
+  other experts for a token near a router tie), so greedy outputs go apart at the first near tie. Mistral 5 Nano,
+  14 greedy requests (4 text, 10 with images) on 3 GPUs against 2 GPUs (`--expert-offload 0.25`) and 4 GPUs:
+  5 and 3 replies the same. At each split the top two tokens of the 3-GPU run are at most 0.21 nats apart; on
+  the common prefixes the gap between the top two tokens moves by 0.03 to 0.04 nats on average where it is below
+  0.5 (at most 0.50). Experts in host memory do not change the output: 3 GPUs give the same replies to 3 text
+  requests (128 tokens each) with and without `--expert-offload 0.25`. The FP16 vision tower of Mistral 5 Nano
+  gives outputs 0.6 to 2.4 % apart on 1 to 4 GPUs, so replies to images move more than text (mean gap move 0.074
+  to 0.075 against 0.048 to 0.066). With `--vision-precision fp32` (outputs within 1.3e-4 on 1 to 4 GPUs) images
+  move as text does (0.050 to 0.052), and 4 GPUs give the same reply as 3 GPUs for 6 of the 14 requests.
 - Speed claims come from step timings in the real server, never from microbenchmarks alone.

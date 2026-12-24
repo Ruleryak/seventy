@@ -269,7 +269,8 @@ def load_image(url: str, settings: ImageSettings) -> ImageInput:
 @dataclass(frozen=True)
 class PixtralSettings:
     """The image rules of a Pixtral tower (Mistral 5 Nano): patch_size x merge_size pixels per image token and the
-    longest side (max_image_size). max_pixels: an optional limit of the image area (the server's --max-image-pixels)."""
+    longest side (max_image_size). max_pixels: an optional limit of the image area (the server's --max-image-pixels):
+    the token grid, rounded up to whole tokens, has at most max_pixels pixels (at least one token)."""
 
     patch_size: int = 14
     merge_size: int = 2
@@ -281,25 +282,43 @@ class PixtralSettings:
         """Pixels per image token along each side."""
         return self.patch_size * self.merge_size
 
-    def grid(self, width: int, height: int) -> tuple[int, int]:
-        """(columns, rows) of image tokens of an image of width x height pixels: the image scaled into max_image_size
-        (and max_pixels), one token per unit x unit pixels, rounded up (mistral_common's rule)."""
-        if min(width, height) <= 0:
-            raise ImageError("the image is empty")
-        ratio = max(height / self.max_image_size, width / self.max_image_size)
-        if self.max_pixels:
-            ratio = max(ratio, math.sqrt(width * height / self.max_pixels))
+    def max_tokens(self) -> int:
+        """The most tokens of one image (families.nemochonk.pixtral_max_tokens)."""
+        from .families.nemochonk import pixtral_max_tokens
+
+        return pixtral_max_tokens(self.unit, self.max_image_size, self.max_pixels)
+
+    def _scaled(self, width: int, height: int, ratio: float) -> tuple[int, int]:
         if ratio > 1:
             width, height = max(round(width / ratio), 1), max(round(height / ratio), 1)
         return (width - 1) // self.unit + 1, (height - 1) // self.unit + 1
 
+    def grid(self, width: int, height: int) -> tuple[int, int]:
+        """(columns, rows) of image tokens of an image of width x height pixels: the image scaled into max_image_size,
+        one token per unit x unit pixels, rounded up (mistral_common's rule). With max_pixels, a grid of more than
+        max_tokens() tokens comes from the image scaled down further (aspect ratio kept) until it has at most that
+        many."""
+        if min(width, height) <= 0:
+            raise ImageError("the image is empty")
+        ratio = max(height / self.max_image_size, width / self.max_image_size)
+        cols, rows = self._scaled(width, height, ratio)
+        limit = self.max_tokens()
+        if cols * rows <= limit:
+            return cols, rows
+        ratio = max(ratio, math.sqrt(width * height / (limit * self.unit * self.unit)))
+        while True:
+            cols, rows = self._scaled(width, height, ratio)
+            if cols * rows <= limit:
+                return cols, rows
+            ratio *= max(1.01, math.sqrt(cols * rows / limit))
+
     def largest(self) -> tuple[int, int]:
-        """(columns, rows) of the largest token grid: a square image at the limits."""
-        side = self.max_image_size
-        if self.max_pixels:
-            side = min(side, max(self.unit, math.isqrt(self.max_pixels)))
-        cols, rows = self.grid(side, side)
-        return cols, rows
+        """(columns, rows) of a nearly square grid of max_tokens() tokens or a few more, at most max_image_size per
+        side: the most tokens that an image of any aspect ratio gets (a probe of the tower's memory;
+        families.nemochonk.pixtral_largest)."""
+        from .families.nemochonk import pixtral_largest
+
+        return pixtral_largest(self.unit, self.max_image_size, self.max_pixels)
 
 
 def prepare_pixtral_image(pixels: np.ndarray, settings: PixtralSettings) -> ImageInput:

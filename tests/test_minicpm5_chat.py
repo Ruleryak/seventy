@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from seventy.api.minicpm5_chat import MiniCPM5OutputParser
 
@@ -60,7 +61,7 @@ def minicpm5_path():
     try:
         path = Path(snapshot_download("openbmb/MiniCPM5-15B-A2.5B", local_files_only=True,
                                       allow_patterns=["*.json", "*.jinja"]))
-    except Exception:
+    except LocalEntryNotFoundError:
         pytest.skip("openbmb/MiniCPM5-15B-A2.5B is not in the Hugging Face cache")
     if not (path / "tokenizer.json").is_file():
         pytest.skip("the MiniCPM5 checkpoint has no tokenizer.json in the cache yet")
@@ -125,8 +126,10 @@ def test_the_reasoning_that_the_model_opens_itself_is_in_the_reply(minicpm5_path
         "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
         "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}")
     family = types.SimpleNamespace(chat=lambda path, cfg: minicpm5_chat.chat_setup(path), sampling_defaults={})
+    end = minicpm5_chat.decoding_tokenizer(tmp_path / "tokenizer.json").token_to_id("<|im_end|>")
     cfg = types.SimpleNamespace(image_token_id=None, video_token_id=None, vision_start_token_id=None,
-                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=200000))
+                                vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=200000,
+                                                                                    eos_token_ids=(end,)))
     monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
     monkeypatch.setattr(server.families, "of", lambda c: family)
     monkeypatch.setattr(server, "model_sampling", lambda path: {})
@@ -168,3 +171,24 @@ def test_the_reasoning_that_the_model_opens_itself_is_in_the_reply(minicpm5_path
         assert got["count"] == len(tok.encode(text, add_special_tokens=False).ids) > 1000
         assert client.post("/tokenize", json={"model": "m", "prompt": ""}).json()["count"] == 0
         assert client.post("/tokenize", json={"model": "m", "messages": body["messages"]}).json()["count"] > 5
+
+
+def test_the_bos_token_is_found_or_the_start_stops(tmp_path):
+    """bos_text: tokenizer_config.json's bos_token, else config.json's bos_token_id; a file that cannot be read
+    raises its error; none of them stops the start when the template uses bos_token (a prompt without the model's BOS
+    token), and gives "" when it does not."""
+    from seventy.api.minicpm5_chat import bos_text
+
+    tokenizer = type("T", (), {"id_to_token": lambda self, i: {0: "<s>"}.get(i)})()
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"bos_token": {"content": "<s>"}}))
+    assert bos_text(tmp_path, tokenizer) == "<s>"
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({}))
+    (tmp_path / "config.json").write_text(json.dumps({"bos_token_id": 0}))
+    assert bos_text(tmp_path, tokenizer) == "<s>"
+    (tmp_path / "config.json").write_text(json.dumps({}))
+    with pytest.raises(ValueError, match="names no BOS token"):
+        bos_text(tmp_path, tokenizer)
+    assert bos_text(tmp_path, tokenizer, needed=False) == ""
+    (tmp_path / "tokenizer_config.json").write_text("{not json")
+    with pytest.raises(ValueError):
+        bos_text(tmp_path, tokenizer, needed=False)

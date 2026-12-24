@@ -43,15 +43,21 @@ EMBED_KERNEL = os.environ.get("SEVENTY_EMBED_KERNEL", "1") != "0"
 bits as the indexing and mask steps); SEVENTY_EMBED_KERNEL=0: PyTorch indexing."""
 from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
 from .loop import loop_cd
+from .moe import join_prefetch
+
+
+HEAD_PATH = "it loads in FP16 (two bytes a value)"
+"""The path of a GGUF output head that the exact kernel does not take (kernels.gguf_exact, gguf_head)."""
 
 
 def gguf_head(ckpt, module: str, v0: int, v1: int, dtype, device):
     """The LM head rows v0 .. v1 kept in their GGUF blocks (a Linear for the exact GGUF kernel, see
     Linear.gguf_logits), or None when the checkpoint is not GGUF, the head is not block-quantized or the kernel does
-    not take its type."""
+    not take its rows (reported: HEAD_PATH)."""
     kind = ckpt.gguf_type(module) if hasattr(ckpt, "gguf_type") else None
     if (kind is None or kind not in kernels.GGUF_TYPE_IDS or torch.device(device).type != "cuda"
-            or dtype != torch.float16 or not kernels.gguf_gemv_fits(kind, ckpt.shape(f"{module}.weight")[1])):
+            or dtype != torch.float16 or not kernels.gguf_exact(kind, ckpt.shape(f"{module}.weight")[1],
+                                                                 "the output head", HEAD_PATH)):
         return None
     lin = Linear(ckpt, [Source(module, ((v0, v1),))], dtype, device)
     return lin if lin.gguf is not None else None
@@ -103,7 +109,18 @@ class AttentionLayer:
                                   step.kv_slots_t, cache.k[layer], cache.v[layer], self.heads, self.kv_heads, self.eps,
                                   ks, vs, rope_scale=self.rope_scale)
             n = step.max_query_len
-            if (kernels.VERIFY_SPLITD and ks is not None and step.num_seqs > 0
+            if (kernels.ROW_INVARIANT and ks is not None and step.num_seqs > 0
+                    and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 64):
+                o = kernels.canon_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
+                                            step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)
+            elif (kernels.ROW_INVARIANT and ks is not None and step.num_seqs > 1
+                    and (self.heads // self.kv_heads) * n <= 64):
+                k_all, v_all = cache.k[layer], cache.v[layer]
+                o = kernels.by_token_count(
+                    lambda q_, qkv_, tables, starts, lens, m: kernels.canon_attention(
+                        q_, qkv_, k_all, v_all, tables, starts, lens, m, self.scale, ks, vs),
+                    q, qkv, step.block_tables, step.query_start, step.context_lens_t, q.shape[1] * q.shape[2])
+            elif (kernels.VERIFY_SPLITD and ks is not None and step.num_seqs > 0
                     and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 48):
                 o = kernels.verify_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
                                              step.query_start_t, step.context_lens_t, n, self.scale, ks, vs)
@@ -315,9 +332,10 @@ class Qwen35TextModel:
         self.embed, self.embed_gguf = load_embedding(ckpt, f"{p}embed_tokens", v0, v1, dtype, device)
         count = t.num_layers if layers is None else layers
         self.layers = [self.make_layer(t, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
-        from .moe import link_prefill_stage
+        from .moe import link_prefetch, link_prefill_stage
 
         self.prefill_stage = link_prefill_stage([layer.mlp for layer in self.layers])
+        link_prefetch([layer.mlp for layer in self.layers])
         inv_freq, self.rope_scale = frequencies(t)
         for layer in self.layers:
             if layer.kind == "full_attention":
@@ -455,15 +473,18 @@ class Qwen35TextModel:
         """(argmax, top k logits, their token ids) of final hidden states x, from each rank's vocabulary shard: only
         the shards' top k values and ids (one all-gather) cross the ranks, not the full logits. weight: as head.
         With the target's head and a full_vocab context (seventy.engine.spec.FullVocab, set by a speculative graph),
-        the context also measures this rank's logits for the rows that sample from the whole vocabulary."""
+        the context also keeps x (FullVocab.hidden, for spec.graph_logprobs) and measures this rank's logits for the
+        rows that sample from the whole vocabulary."""
         if weight is not None and k == 1:
             mine = self._draft_argmax(x, weight)
             if mine is not None:
                 return self._merge_shards(mine, 1, True)
+        full = getattr(self, "full_vocab", None) if weight is None else None
+        if full is not None:
+            full.hidden = x
         local = self.penalize(self.local_logits(x)) if weight is None else self.head(x, weight)
         out = self._top_of_shards(local, k)
-        full = getattr(self, "full_vocab", None)
-        if full is not None and weight is None:
+        if full is not None:
             full.measure(local, self.vocab_span, out[1][:, 0], self.par, vals=out[1])
         return out
 
@@ -545,6 +566,8 @@ class Qwen35TextModel:
                 x, residual = self._layer(i, i, x, residual, step, cache, rope, slots, stash, capture, captured)
         else:
             x, residual = self._looped(x, residual, step, cache, rope, slots, stash, capture, captured)
+        if x.is_cuda:
+            join_prefetch(x.device)
         if FINAL in capture:
             captured[FINAL] = x
         if top:

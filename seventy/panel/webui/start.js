@@ -11,7 +11,7 @@ const START = {
   models: null, inv: null, adapters: [], loaded: false,
   base: null, over: {}, profile: null, guided: null,
   mode: localStorage.getItem("seventy-start-mode") || "guided", countPlans: {}, catalogEntries: [], restoring: false,
-  plan: null, planError: null, planSeq: 0, planTimer: null, planRetry: null,
+  plan: null, planError: null, planSeq: 0, planTimer: null, planRetry: null, guidedError: null, readErrors: {},
   recalc: { plan: false }, blockedPick: null, probeAsked: false,
   profileCheck: null, starting: false, startError: "", open: null, downloads: [],
 };
@@ -27,6 +27,7 @@ Object.assign(TIPS, {
     "It does not reserve memory: all requests share one KV cache. Keep the model's limit unless you want to stop very long requests."],
   seqs: ["Concurrent streams",
     "How many requests the engine works on at the same time. Other requests wait in a queue. More streams give more tokens per second in total, but each one gets a little slower.",
+    "Automatic: when it starts, the engine measures its memory and takes the most streams, up to 8, that leave a KV cache of at least 32,768 tokens on each GPU (or one request at the context limit, when that is shorter). The plan shows the count. Set by hand to choose the count yourself.",
     "Each stream keeps a state in GPU memory, so more streams leave a smaller KV cache. Use 1 or 2 for one person, 8 for several users or agents."],
   util: ["GPU memory budget",
     "The part of each GPU's memory that seventy may use: 1.00 is all of it. When the engine starts, it measures the memory that its largest steps need (a full prompt step, the largest image, the CUDA graphs) and keeps exactly that free, so 1.00 is safe.",
@@ -66,7 +67,7 @@ Object.assign(TIPS, {
     "By default seventy multiplies GGUF weights with the exact activations (FP16, sums in FP32). With this on, the activations are rounded to 8 bits first, as llama.cpp does: faster on some shapes, with slightly different answers.",
     "Leave it off unless you have measured that it is faster for your model and you accept answers that are not exact."],
   yarn: ["Longer context with YaRN",
-    "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens). At the left end of the slider it is off.",
+    "YaRN stretches the model's position encoding so that it reads contexts longer than it was trained on: the factor multiplies the model's own limit (2: 262,144 to 524,288 tokens); for a configuration that has YaRN, it replaces the configuration's factor over its original length. At the left end of the slider it is off.",
     "Use it only when you need contexts beyond the model's limit: the model's answers at short contexts can change a little, and a longer context needs a bigger KV cache. A model whose configuration already has YaRN does not need it."],
   reserve: ["Activation reserve",
     "The GPU memory the engine keeps free for its working data: the largest prompt step, the largest image and the CUDA graphs. By default the engine measures it when it starts, which is the safe choice.",
@@ -114,8 +115,14 @@ Object.assign(TIPS, {
     "Options for the model's chat template in every request, as a JSON object, when the model's template reads them. For example {\"reasoning_effort\": \"medium\"}: Qwen3.8 templates take xhigh (their default), medium or low. For models with a Reasoning effort field above, set the effort there. Thinking by default and the thinking of earlier turns are set above.",
     "None sends no options. A request's own chat_template_kwargs take the place of these. Choose None if you are not sure."],
   profile: ["Expert profile",
-    "With experts in host memory, the experts that the model uses most stay on the GPU. The profile says which ones those are. Built-in profile: the profile built into seventy for the model.",
+    "With experts in host memory, the experts that the model uses most stay on the GPU. The profile says which ones those are. Built-in profile: the profile built into seventy for the model (Inkling 2 Mini, Qwen3.8-Flash-Next and its Coder). The other models have none: Expert number order keeps the experts with the lowest numbers on the GPU.",
     "My profile file: the path of a profile file with your own counts (select Check). The engine adds the counts of each run to the file when it stops, so the profile learns from your own prompts."],
+  prefetch: ["Expert prefetch",
+    "With experts in host memory, a decoding step copies each host expert that it needs over PCIe before it computes it. With prefetch, each MoE layer predicts the experts of the layer two layers later (that layer's router on its own input) and copies the most likely host experts into spare GPU slots on a side stream, while the layers in between compute. A step uses a copy only when it is complete and needed; it never waits for one. The replies are the same as without prefetch, bit for bit.",
+    "The spare slots come from the expert cache (no extra GPU memory), so fewer experts stay cached between steps. Steps of up to 16 rows only."],
+  rebalance: ["Expert rebalancing",
+    "On several GPUs, each GPU holds its own share of the experts, and in a prompt step every GPU waits for the GPU whose experts the prompt uses most. With rebalancing, each GPU also keeps copies of the gate and up weights of the most used experts of every other GPU (by the expert profile) and computes part of the busiest GPU's work for it. The replies are the same as without, bit for bit.",
+    "The copies take GPU memory, which the KV cache loses. Prompt steps of 2,048 tokens or more, NVFP4 experts only."],
   images: ["Images per request",
     "The most images that one request can contain. Each image adds hundreds to thousands of prompt tokens.",
     "0 refuses requests with images."],
@@ -155,37 +162,90 @@ TIP_MAKERS.vision = () => {
   return ["Vision tower", `The part of the model that reads images${d.video === false ? "" : " and videos"}. Turn it off to run the model as text only: the memory of its weights goes to the KV cache instead.` + size,
     "This helps most on a single GPU, where every gigabyte counts. Requests with images or videos are then refused."];
 };
+TIPS.visionprec = ["Vision tower precision",
+  "How the vision tower computes. FP16 (the default) multiplies in FP16 and adds in FP32: Mistral 5 Nano's image embeddings are 1.7 to 3.2 % off an exact FP32 tower on photos and charts, closer than Mistral's own BF16 numerics (7.2 to 8.1 % off). FP32 does all of it in FP32: 0.02 % off, and the output on 1 to 4 GPUs is within 0.02 % of each other (FP16: 0.6 to 2.4 % apart). A reply can still change with the GPU count where two tokens are almost tied, as with text prompts: the model's own sums run in another order.",
+  "FP32 takes 4.5 to 5.3 times as long to read an image (one V100: 0.54 s instead of 0.12 s for a 0.3-megapixel photo, 7.2 s instead of 1.4 s for the largest image, 1540 × 1540) and up to 0.4 GiB more memory per GPU while it reads one (0.08 GiB on 4 GPUs). A Q8_0 vision projector file (ggml-org's) takes twice the memory in FP32: 6.6 GB instead of 3.3 GB, divided over the GPUs. Mistral 5 Nano only."];
+/* Why the vision tower precision FP32 does not apply to settings s of the model with details d (--vision-precision
+   fp32: the families of details.vision_precisions), or null. */
+function visionPrecisionBlock(s, d) {
+  if (!d.vision) return "This model reads text only.";
+  if (!(d.vision_precisions || []).includes("fp32")) return "Only Mistral 5 Nano's vision tower has an FP32 path.";
+  if (!s.vision) return "On with the vision tower (above).";
+  return null;
+}
 TIPS.cpuexperts = ["CPU computes the host experts",
   "With experts in host memory, the GPU copies each expert that a token needs from RAM over PCIe. With this switch on, the CPU computes those experts in RAM while the GPU computes the experts in its own memory. Only in decoding steps: prompt steps still read the experts over PCIe. The CPU uses the weights and number formats of the GPU's kernels; only the order of the sums differs, which can change a reply where two tokens are almost tied.",
-  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream. Mistral 5 Nano UD-IQ2_XXS at 95 % in host memory: 31 tok/s with the switch on, 24 to 28 with it off; at 50 %: 46 to 53 on, 41 to 47 off. UD-Q3_K_XL at 55 %: 36 to 37 on, 26 to 32 off. Other programs that use the CPU make decoding slower. One GPU, GGUF builds of Mistral 5 Nano only.",
+  "Measured on one V100 and two 8-core Xeon Gold 6244 (28 GB/s of memory bandwidth), one stream, all experts in host memory (100 %, --expert-offload 1): Mistral 5 Nano UD-IQ2_XXS 30 to 31 tok/s with the switch on, 15 with it off; UD-Q3_K_XL 24 to 25 on. With a smaller share, the experts on the GPU of a Nano GGUF build are a cache of the experts that the last tokens used. Other programs that use the CPU make decoding slower. GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, and NVFP4 checkpoints of the Qwen and Inkling 2 models. On several GPUs the engine of each GPU computes its own experts on its own share of the CPU cores.",
   "The CPU takes a layer only when the CPU kernels have its expert types and the GPU reads them as stored. Layers with other types stay on the GPU path; the note under the switch names the types of the selected build. A build with no such layer cannot use the switch."];
+TIP_MAKERS.maxlen = () => {
+  const m = curModel(), d = (m && m.details) || {};
+  const [title, what, memory] = TIPS.maxlen;
+  if (!m) return TIPS.maxlen;
+  const own = d.max_context || 262144, p = START.plan;
+  const where = d.max_context_yarn ? "with the YaRN of its configuration" : "natively";
+  const limit = own >= MILLION_CONTEXT ? `This model reads ${fmt.int(own)} tokens ${where} (Model limit).`
+    : `This model reads ${fmt.int(own)} tokens ${where} (Model limit). 1M with YaRN sets YaRN to ${+(MILLION_CONTEXT / own).toFixed(2)} times, for ${fmt.int(MILLION_CONTEXT)} tokens.`;
+  const kv = p && p.kv_tokens ? ` With these settings the KV cache holds ${fmt.int(p.kv_tokens)} tokens: one request at the full context needs ${fmt.int(p.max_model_len)}.` : "";
+  return [title, what, limit + kv, memory];
+};
 TIP_MAKERS.offload = () => {
   const m = curModel(), d = (m && m.details) || {};
   if (!d.offload) return ["Experts in host memory", d.moe
-    ? "This model's experts cannot stay in host memory yet (only NVFP4, MXFP4 and GGUF experts can), so this option does nothing."
+    ? "This model's experts cannot stay in host memory, so this option does nothing."
     : "Only mixture-of-experts models have experts. This model is dense, so this option does nothing."];
   return ["Experts in host memory",
-    "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones, by the model's expert profile. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it.",
+    "A mixture-of-experts model uses only a few of its experts for each token. This keeps that share of each GPU's experts in the computer's RAM instead of GPU memory: the least used ones by the model's expert profile, or the ones with the highest numbers for a model without one. The GPU memory it frees goes to the KV cache, or lets the model run on GPUs that are too small for it. It works for experts in every format: NVFP4, MXFP4, FP8, BF16, FP16 and GGUF (also with GGUF products with 8-bit activations); the answers are the same as with all experts on the GPU.",
     "When a token needs an expert that is in RAM, the GPU copies it first, so decoding gets slower as the share grows (Flash-Next on 4 GPUs with MTP: about 131 tok/s at 0 %, 120 at 10 %, 95 at 25 %). Use the smallest share that fits."];
 };
 
 /* Why the CPU cannot compute the experts in host memory with settings s of the model with details d (--expert-compute
    cpu), or null when it can. */
 function cpuExpertsBlock(s, d) {
-  if (!d.cpu_experts_family) return "Only the GGUF builds of Mistral 5 Nano have this option.";
-  if (!d.cpu_experts) return "Only the GGUF builds of this model have this option.";
+  if (!d.cpu_experts_family) return "Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 have this option; this model does not.";
+  if (!d.cpu_experts) return "Only GGUF builds and NVFP4 or MXFP4 checkpoints of this model have this option (with other checkpoints the experts would be twice in RAM).";
   const layers = d.cpu_expert_layers;
   if (layers && !layers.cpu) return `The experts of this build are ${listJoin(layers.refused)}: the CPU kernels do not take them, so they stay on the GPU path.`;
   if (!(START.inv && START.inv.cpu_experts)) return "This CPU does not have AVX2, FMA, F16C and BMI2.";
-  if ((s.gpus || []).length !== 1) return "On one GPU only.";
   if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  return null;
+}
+
+/* Why Experts on disk does not apply to settings s of the model with details d (--expert-disk), or null. */
+function diskBlock(s, d) {
+  if (!d.expert_disk_family) return "Only the mixture-of-experts models of Qwen and MiniCPM5 have this option.";
+  if (!d.expert_disk) return "Only the GGUF builds of this model have this option.";
+  if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  if (s.expert_compute === "cpu") return "Off while the CPU computes the host experts (above).";
+  return null;
+}
+TIP_MAKERS.disk = () => {
+  const p = START.plan || {}, s = S();
+  const now = s.expert_disk > 0 && p.disk_experts ? ` With these settings: ${fmt.gib(p.host_experts)} of experts in RAM (${fmt.gib(p.host_staging)} of it the buffer of one layer), ${fmt.gib(p.disk_experts)} read from the model files.` : "";
+  return ["Experts on disk",
+    "For models larger than the computer's RAM. Of the experts in host memory (above), this share stays in the model files: the RAM keeps the rest, the most used first, and a buffer of one layer. When a token needs an expert that is not in RAM, seventy reads it from the disk, without the page cache and without writing to the disk. The replies are the same as with all of these experts in RAM." + now,
+    "Decoding is as fast as the disk reads the experts: an NVMe SSD reads several GB/s, a SATA SSD about 0.5 GB/s (two SATA SSDs in RAID 1 read 0.70 to 0.78 GB/s with several reads in flight, measured). Prompt steps read every expert of a layer that is not in RAM. Use the smallest share that fits the RAM; keep the model on a local SSD, not on a network share."];
+};
+
+/* Why expert prefetch does not apply to settings s of the model with details d, or null. */
+function prefetchBlock(s, d) {
+  if (!d.moe) return "This model is dense: it has no experts.";
+  if (!d.prefetch) return "Only the Qwen mixture-of-experts models with NVFP4 or GGUF experts have this option.";
+  if (!(s.expert_offload > 0)) return "On with experts in host memory (above).";
+  if (s.expert_disk > 0) return "Off while experts stay in the model files (Experts on disk).";
+  return null;
+}
+
+/* Why expert rebalancing does not apply to settings s of the model with details d, or null. */
+function rebalanceBlock(s, d) {
+  if (!d.moe) return "This model is dense: it has no experts.";
+  if (!d.rebalance) return "Only the Qwen mixture-of-experts models with NVFP4 experts have this option.";
+  if ((s.gpus || []).length < 2) return "On several GPUs only.";
   return null;
 }
 
 /* Why GGUF products with 8-bit activations do not apply to settings s of the model with details d, or null. */
 function int8Block(s, d) {
   if (d.weights !== "gguf") return "Only GGUF models have this option.";
-  if (s.expert_offload > 0 && d.offload) return "Off with experts in host memory: they use the exact GGUF products.";
   return null;
 }
 /* Why Draft tokens per step does not apply to settings s of the model with details d, or null. */
@@ -203,6 +263,48 @@ function mtpExpertsBlock(s, d) {
   if (!d.mtp) return "This model has no MTP layer.";
   if (s.draft_model !== "mtp") return "On with the MTP layer as drafter (above).";
   return null;
+}
+
+const MILLION_CONTEXT = 1048576;
+/* A context length as the charts write it: "1M" and "256K" for whole binary millions and thousands, else fmt.short. */
+function contextLabel(n) {
+  if (n % MILLION_CONTEXT === 0) return `${n / MILLION_CONTEXT}M`;
+  if (n % 1024 === 0) return `${n / 1024}K`;
+  return fmt.short(n);
+}
+/* The longest context that the engine allows with the YaRN factor f (none or 1: off) for the model with details d.
+   The engine's factor multiplies an original length: of a configuration that has YaRN, its original length
+   (yarn_original; the engine's factor replaces the configuration's factor, and the result is at least max_positions),
+   else the model's own limit. */
+function yarnTop(d, f) {
+  const own = d.max_context || 262144;
+  if (!(f > 1)) return own;
+  if (d.max_context_yarn && d.yarn_original) return Math.max(d.max_positions || 0, Math.round(d.yarn_original * f));
+  return Math.round(own * f);
+}
+/* The pills of Maximum context per request for settings s of the model with details d: the model's own limit
+   (YaRN off); 1M with YaRN (the factor that takes the model's own limit to 1,048,576), blocked when the model reads
+   1M with its own limit, when YaRN does not apply, when the model's configuration has YaRN (the engine's factor then
+   multiplies the configuration's original length) or when the factor is not a slider step (0.25 up to 8); Set by
+   hand. Each pill: [value, text, why it is blocked or null, tooltip]. Also the selected pill (hand: a length set by
+   hand, or a YaRN factor of the YaRN slider), the longest context of s (top) and the factor of the 1M pill. */
+function contextChoice(s, d) {
+  const own = d.max_context || 262144;
+  const factor = MILLION_CONTEXT / own;
+  const yarn = !d.yarn_problem && s.yarn_factor > 1 ? s.yarn_factor : null;
+  const top = yarnTop(d, yarn);
+  let why = null;
+  if (own >= MILLION_CONTEXT) why = `The model reads ${fmt.int(own)} tokens with Model limit.`;
+  else if (d.yarn_problem) why = cap(d.yarn_problem) + ".";
+  else if (d.max_context_yarn) why = "The model's configuration has YaRN already: set its factor in Longer context with YaRN.";
+  else if (factor > 8 || factor * 4 !== Math.round(factor * 4)) why = `YaRN goes up to 8 times the model's ${fmt.int(own)} tokens, in steps of 0.25; 1M needs ${+factor.toFixed(2)} times.`;
+  const value = s.max_model_len ? "hand" : !yarn ? "limit" : !why && yarn === factor ? "1m" : "hand";
+  const pills = [
+    ["limit", `Model limit (${contextLabel(own)})`, null, `${fmt.int(own)} tokens, ${d.max_context_yarn ? "with the YaRN of the model's configuration" : "the model's native context, without YaRN"}.`],
+    ["1m", "1M with YaRN", why, `${fmt.int(MILLION_CONTEXT)} tokens: YaRN ${factor} times the model's ${fmt.int(own)}. Answers at short contexts can change a little.`],
+    ["hand", "Set by hand", null, `From 4,096 tokens up to ${fmt.int(top)}, in steps of 4,096.`],
+  ];
+  return { pills, value, top, factor };
 }
 
 /* ---------- the model and its facts ---------- */
@@ -229,24 +331,46 @@ function fitsTarget(dr, m) { return dr.ok && !!m && Array.isArray(dr.details && 
 function hostTotalGib() { return Math.max(1, Math.floor(((START.inv && START.inv.ram_total) || 0) / 2 ** 30)); }
 function quarterGib() { return Math.floor(((START.inv && START.inv.ram_available) || 0) / 2 ** 30 / 4); }
 function gpuCounts() { return details().gpu_counts || []; }
+/* Whether NVLink joins every pair of the GPUs ids: true, false, or null when NVML could not read the links of one. */
+function linked(ids) {
+  const by = Object.fromEntries(((START.inv && START.inv.gpus) || []).map((g) => [g.id, g]));
+  if (ids.some((i) => by[i] && !by[i].links)) return null;
+  return ids.every((a) => ids.every((b) => a === b || !by[a] || !by[b] || (by[a].links[b] || 0) > 0));
+}
+/* The GPUs of a plan for n GPUs, as planner.count_gpus: the n with the most memory (lowest ids among equals), or the
+   first set of the same memory sizes whose every pair has NVLink when the first set has a pair without it. */
 function firstGpus(n) {
   const gpus = ((START.inv && START.inv.gpus) || []).slice().sort((a, b) => b.memory_total - a.memory_total || a.id - b.id);
-  return gpus.slice(0, n).map((g) => g.id).sort((a, b) => a - b);
+  const first = gpus.slice(0, n).map((g) => g.id).sort((a, b) => a - b);
+  if (n < 2 || linked(first) !== false) return first;
+  const mem = Object.fromEntries(gpus.map((g) => [g.id, g.memory_total]));
+  const sizes = JSON.stringify(first.map((i) => mem[i]).sort((a, b) => a - b));
+  const ids = gpus.map((g) => g.id).sort((a, b) => a - b);
+  const pick = (from, k) => (k === 0 ? [[]] : from.flatMap((x, i) => pick(from.slice(i + 1), k - 1).map((rest) => [x, ...rest])));
+  return pick(ids, n).find((c) => JSON.stringify(c.map((i) => mem[i]).sort((a, b) => a - b)) === sizes && linked(c)) || first;
+}
+/* The GPU count of model m when the user chose none, as planner.default_gpu_count: the most of counts, or over PCIe
+   (NVLink does not join every pair of those GPUs) the fewest whose Models page row holds a full request. */
+function defaultCount(m, counts) {
+  const most = Math.max(...counts);
+  if (most < 2 || linked(firstGpus(most)) !== false) return most;
+  const rows = ((START.countPlans || {})[m.path] || {}).rows || [];
+  return counts.slice().sort((a, b) => a - b).find((n) => (rows.find((r) => r.gpus === n) || {}).state === "yes") || most;
 }
 
-/* The settings of a model with nothing changed: the model's own drafter, context, thinking and sampling, all GPUs
-   that it can use, and the engine's defaults for the rest. */
+/* The settings of a model with nothing changed: the model's own drafter, context, thinking and sampling, the GPUs
+   of defaultCount, and the engine's defaults for the rest. */
 function modelDefaults(m) {
   const d = (m && m.details) || {};
   const all = ((START.inv && START.inv.gpus) || []).length;
   const counts = (d.gpu_counts || []).filter((n) => n <= all);
-  const n = counts.length ? Math.max(...counts) : Math.max(1, all);
+  const n = counts.length ? defaultCount(m, counts) : Math.max(1, all);
   return {
     model: m ? m.path : "", draft_model: d.default_drafter || null, mtp_tokens: null, mtp_experts: "model", gguf_int8: false, dense_q8: false,
-    ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: 8, gpu_memory_utilization: 1, prefill_budget: 8192,
+    ngram_table: "auto", gpus: firstGpus(n), max_model_len: null, max_num_seqs: null, gpu_memory_utilization: 1, prefill_budget: 8192,
     kv_cache_dtype: "int8", host: "127.0.0.1", port: 8000, api_key: null, served_model_name: null, thinking: true,
     preserve_thinking: d.preserve !== false, max_image_pixels: null, max_images_per_request: 20, max_videos_per_request: 1,
-    cuda_graphs: true, prefix_cache: true, vision: true, expert_offload: 0, expert_profile: null, expert_compute: "gpu", yarn_factor: null,
+    cuda_graphs: true, prefix_cache: true, vision: true, vision_precision: "fp16", expert_offload: 0, expert_profile: null, expert_compute: "gpu", expert_disk: 0, expert_prefetch: 0, expert_rebalance: 0, yarn_factor: null,
     activation_reserve: null, cache_entries: 0, host_cache_gib: null, max_tokens_default: null,
     temperature: null, top_p: null, top_k: null, min_p: null, presence_penalty: null, frequency_penalty: null, repetition_penalty: null,
     penalty_window: null, thinking_budget: null, chat_template_kwargs: null, reasoning_effort: null, loop_adapter: null, loop_passes: 1,
@@ -378,7 +502,7 @@ const FIELDS = [
     const m = curModel();
     const opts = [];
     if (d.mtp) opts.push(["mtp", d.mtp_name || "MTP layer"]);
-    for (const dr of drafters()) if (fitsTarget(dr, m)) opts.push([dr.path, `${(dr.details && dr.details.method) || "DFlash2"} drafter`]);
+    for (const dr of drafters()) if (fitsTarget(dr, m)) opts.push([dr.path, drafterLabel(dr.details)]);
     const names = new Map();
     for (const [v, t] of opts) names.set(t, (names.get(t) || 0) + 1);
     const label = (v, t) => (names.get(t) > 1 && v !== "mtp" ? `${t} (${modelName(v).split("/").pop()})` : t);
@@ -386,9 +510,9 @@ const FIELDS = [
     const ctl = pillsEl(opts.map(([v, t]) => [v, label(v, t)]), s.draft_model || "", (v) => set("draft_model", v || null), "Drafter", { "data-key": "draft_model" });
     const noteOf = (v) => {
       const dr = drafters().find((x) => x.path === v);
-      const method = (dr && dr.details && dr.details.method) || "DFlash2";
+      const method = dr && dr.details ? dr.details.method : null;
       return v === "mtp" ? `The model's ${d.mtp_name || "MTP layer"} drafts the tokens${d.mtp_tokens_fixed && d.mtp_tokens ? ` (${d.mtp_tokens} per step)` : ""}; no download.`
-        : v ? `The ${method} drafter drafts the tokens.${method === "DSpark" ? " It gives a confidence for each draft, and the engine checks only as many as pay off." : ""}${dr && dr.details && dr.details.note ? " " + dr.details.note : ""}`
+        : v ? `The ${drafterLabel(dr && dr.details)} drafts the tokens.${method === "DSpark" ? " It gives a confidence for each draft, and the engine checks only as many as pay off." : ""}${dr && dr.details && dr.details.note ? " " + dr.details.note : ""}`
           : "Each step makes one token for each stream.";
     };
     const others = drafters().filter((x) => x.ok && !fitsTarget(x, m)).length;
@@ -414,7 +538,8 @@ const FIELDS = [
     const m = curModel();
     const other = ok && a.base && m && !`${m.name} ${m.path}`.toLowerCase().includes(a.base.toLowerCase());
     const note = ok ? `Adapter ${a.repo}${a.passes ? `; its own count is ${a.passes} passes` : ""}.${other ? ` It was trained for ${a.base}; with this model the results can differ.` : ""}`
-      : a ? el("div", { class: "field-note" }, "Download the loop adapter on the Models page to use it. ", el("a", { href: "#models/recommended/qwen" }, "Open the Qwen models")) : "Only models with a loop adapter have loop passes.";
+      : a ? el("div", { class: "field-note" }, "Download the loop adapter on the Models page to use it. ", el("a", { href: "#models/recommended/qwen" }, "Open the Qwen models"))
+        : START.readErrors.catalog ? el("div", { class: "field-note bad-ink" }, `The catalog of loop adapters cannot be read: ${START.readErrors.catalog}`) : "Only models with a loop adapter have loop passes.";
     return [ctl, note, { na: !ok }];
   } },
   { id: "dense_q8", g: "model", label: "Dense weights in 8-bit blocks", tip: "q8", render(s, d, set) {
@@ -425,7 +550,7 @@ const FIELDS = [
   { id: "gguf_int8", g: "model", label: "GGUF products with 8-bit activations", tip: "int8", render(s, d, set) {
     const why = int8Block(s, d);
     return [switchEl({ "aria-labelledby": "lbl-gguf_int8", "data-key": "gguf_int8", disabled: why ? true : null }, s.gguf_int8 && !why, (v) => set("gguf_int8", v)),
-      why || "Faster on some shapes; answers are not exact.", { na: !!why, alts: [int8Block({ ...s, expert_offload: 0.5 }, d), "Faster on some shapes; answers are not exact."] }];
+      why || "Faster on some shapes; answers are not exact.", { na: !!why, alts: ["Only GGUF models have this option.", "Faster on some shapes; answers are not exact."] }];
   } },
   { id: "ngram_table", g: "model", label: "N-gram table", tip: "ngram", render(s, d, set) {
     const has = (d.streams || 1) > 1;
@@ -437,16 +562,16 @@ const FIELDS = [
     const gpus = (START.inv && START.inv.gpus) || [];
     const ctl = el("div", { class: "gpu-tiles", role: "group", "aria-labelledby": "lbl-gpus" }, ...gpus.map((g) => {
       const on = s.gpus.includes(g.id);
-      return el("button", { type: "button", class: "gpu-tile" + (on ? " on" : ""), "aria-pressed": String(on), "data-key": `gpu-${g.id}`, title: g.name,
+      return el("button", { type: "button", class: "gpu-tile" + (on ? " on" : ""), "aria-pressed": String(on), "data-key": `gpu-${g.id}`, title: g.memory_physical ? `${g.name}, ${fmt.gib(g.memory_physical)}: the panel takes it as a GPU of ${fmt.gib(g.memory_total)} (seventy panel --gpu-memory)` : g.name,
         onclick: () => { const next = on ? s.gpus.filter((x) => x !== g.id) : [...s.gpus, g.id].sort((a, b) => a - b); if (next.length) set("gpus", next); } },
       el("strong", {}, `GPU ${g.id}`), el("span", {}, fmt.gib(g.memory_total)));
     }));
     const counts = gpuCounts(), n = s.gpus.length;
-    const busy = gpus.filter((g) => s.gpus.includes(g.id) && g.memory_used > 1 << 30 && !(state && ["starting", "ready"].includes(state.status.state)));
+    const busy = gpus.filter((g) => g.memory_held > 1 << 30);
     const notes = [];
     if (counts.length) notes.push(counts.includes(n) ? `This model runs on ${listWords(counts)} GPU${counts.length === 1 && counts[0] === 1 ? "" : "s"}.`
       : el("div", { class: "field-note warn" }, `This model runs on ${listWords(counts)} GPU${counts.length === 1 && counts[0] === 1 ? "" : "s"}, not on ${n}. Choose ${listWords(counts.filter((c) => c <= gpus.length))}.`));
-    if (busy.length) notes.push(el("div", { class: "field-note warn" }, `${busy.map((g) => `GPU ${g.id}`).join(" and ")} ${busy.length > 1 ? "have" : "has"} ${busy.map((g) => fmt.gib(g.memory_used)).join(" and ")} in use by other programs; the plan counts the whole GPU.`));
+    if (busy.length) notes.push(el("div", { class: "field-note warn" }, `Memory held by other programs or the driver: ${busy.map((g) => `GPU ${g.id} ${fmt.gib(g.memory_held)}`).join(", ")}. The plan leaves it out.`));
     return [ctl, notes];
   } },
   { id: "gpu_memory_utilization", g: "gpus", label: "GPU memory budget", tip: "util", render(s, d, set) {
@@ -462,7 +587,7 @@ const FIELDS = [
   } },
   { id: "expert_offload", g: "gpus", label: "Experts in host memory", tip: "offload", render(s, d, set) {
     const ok = !!d.offload;
-    const ctl = sliderEl({ key: "offload", label: "Experts in host memory", min: 0, max: 95, step: 5, value: Math.round((s.expert_offload || 0) * 100), ends: { min: "None" }, format: (v) => `${v} %`, disabled: !ok,
+    const ctl = sliderEl({ key: "offload", label: "Experts in host memory", min: 0, max: 100, step: 5, value: Math.round((s.expert_offload || 0) * 100), ends: { min: "None" }, format: (v) => `${v} %`, disabled: !ok,
       onInput: (v, live) => set("expert_offload", (v || 0) / 100, live) });
     return [ctl, ok ? "The least used share of the experts stays in the computer's RAM; decoding gets slower as it grows." : d.moe ? "This model's experts cannot move to host memory." : "This model is dense: it has no experts.", { na: !ok }];
   } },
@@ -470,15 +595,41 @@ const FIELDS = [
     const why = cpuExpertsBlock(s, d), layers = d.cpu_expert_layers;
     const part = layers && layers.cpu < layers.moe ? ` It takes ${layers.cpu} of the ${layers.moe} expert layers of this build: the ${listJoin(layers.refused)} experts of the others stay on the GPU path.` : "";
     const ok = "In decoding steps the CPU computes the experts in host memory; prompt steps still read them over PCIe." + part;
-    const alts = [ok, ...[[0], [0, 1]].flatMap((g) => [0, 0.5].map((x) => cpuExpertsBlock({ ...s, gpus: g, expert_offload: x }, d)))];
+    const alts = [ok, ...[0, 0.5].map((x) => cpuExpertsBlock({ ...s, expert_offload: x }, d))];
     return [switchEl({ "aria-labelledby": "lbl-expert_compute", "data-key": "expert_compute", disabled: why ? true : null }, s.expert_compute === "cpu" && !why,
       (v) => set("expert_compute", v ? "cpu" : "gpu")), why || ok, { na: !!why, alts }];
+  } },
+  { id: "expert_disk", g: "gpus", label: "Experts on disk", tip: "disk", render(s, d, set) {
+    const why = diskBlock(s, d), v = why ? 0 : s.expert_disk || 0;
+    const opts = [[0, "Off"], [0.25, "25 %", why], [0.5, "50 %", why], [0.75, "75 %", why], [1, "All", why]];
+    const ok = v > 0 ? "This share of the experts in host memory stays in the model files and is read from the disk as used."
+      : "All experts in host memory stay in RAM.";
+    const alts = ["This share of the experts in host memory stays in the model files and is read from the disk as used.", "All experts in host memory stay in RAM.",
+      ...[{ ...s, expert_offload: 0 }, { ...s, expert_offload: 0.5, expert_compute: "cpu" }].map((x) => diskBlock(x, d))];
+    return [pillsEl(opts, v, (x) => set("expert_disk", x), "Experts on disk", { "data-key": "expert_disk" }), why || ok, { na: !!why, alts }];
+  } },
+  { id: "expert_prefetch", g: "gpus", label: "Expert prefetch", tip: "prefetch", render(s, d, set) {
+    const why = prefetchBlock(s, d), v = why ? 0 : s.expert_prefetch || 0;
+    const on = (n) => `Copies the ${n} host expert${n > 1 ? "s" : ""} per layer that the router predicts, ahead of each decoding step. The same replies.`;
+    const off = "Off: each decoding step copies the host experts it needs when it needs them.";
+    const pills = pillsEl([[0, "Off"], [1, "1"], [2, "2"], [4, "4"]].map(([x, t]) => [x, t, x && why ? why : null]), v, (x) => set("expert_prefetch", x),
+      "Expert prefetch", { "data-key": "expert_prefetch" });
+    return [pills, why || (v ? on(v) : off), { na: !!why, alts: [off, on(1), on(2), on(4), prefetchBlock({ ...s, expert_offload: 0 }, d), prefetchBlock({ ...s, expert_offload: 0.5, expert_disk: 0.5 }, d)] }];
+  } },
+  { id: "expert_rebalance", g: "gpus", label: "Expert rebalancing", tip: "rebalance", render(s, d, set) {
+    const why = rebalanceBlock(s, d), v = why ? 0 : s.expert_rebalance || 0;
+    const on = (n) => `Each GPU keeps copies of ${n} expert${n > 1 ? "s" : ""} of every other GPU per layer and takes over work of the busiest GPU in prompt steps. The same replies.`;
+    const off = "Off: each GPU computes the experts it holds.";
+    const pills = pillsEl([[0, "Off"], [1, "1"], [2, "2"], [4, "4"]].map(([x, t]) => [x, t, x && why ? why : null]), v, (x) => set("expert_rebalance", x),
+      "Expert rebalancing", { "data-key": "expert_rebalance" });
+    return [pills, why || (v ? on(v) : off), { na: !!why, alts: [off, on(1), on(2), on(4), rebalanceBlock({ ...s, gpus: [0] }, d)] }];
   } },
   { id: "expert_profile", g: "gpus", label: "Expert profile", tip: "profile", render(s, d) {
     const why = !d.offload ? "Only models whose experts can stay in host memory have a profile." : !(s.expert_offload > 0) ? "On with experts in host memory (above)." : null;
     const mine = !why && (START.profileMine || !!s.expert_profile);
     const pc = START.profileCheck;
-    const pills = pillsEl([["builtin", "Built-in profile"], ["mine", "My profile file", why]], mine ? "mine" : "builtin", (v) => {
+    const own = d.builtin_profile ? "The built-in profile" : "Expert number order";
+    const pills = pillsEl([["builtin", d.builtin_profile ? "Built-in profile" : "Expert number order"], ["mine", "My profile file", why]], mine ? "mine" : "builtin", (v) => {
       START.profileMine = v === "mine";
       if (v === "builtin") { START.profileCheck = null; setValue("expert_profile", null); }
       renderStart();
@@ -487,10 +638,12 @@ const FIELDS = [
     const input = el("input", { type: "text", class: "grow", value: (pc && pc.input) || s.expert_profile || "", placeholder: "/path/to/profile", spellcheck: "false", disabled: mine ? null : true, "aria-labelledby": "lbl-expert_profile", "data-key": "expert_profile" });
     input.addEventListener("input", () => { START.profileCheck = { input: input.value.trim(), state: "unchecked" }; setValue("expert_profile", null); });
     const check = el("button", { class: "btn small", type: "button", disabled: mine ? null : true, onclick: () => checkProfile(input.value.trim()) }, "Check");
-    const words = why || (!mine ? "The model's built-in profile. For your own counts, select My profile file and give its path." : !pc || !pc.input ? "Type the path of your profile file, then select Check. The built-in profile is used until then."
-      : pc.state === "unchecked" ? "Not checked yet: select Check. The built-in profile is used until then." : pc.state === "checking" ? "Checking…" : pc.message);
-    const alts = ["On with experts in host memory (above).", "The model's built-in profile. For your own counts, select My profile file and give its path.",
-      "Type the path of your profile file, then select Check. The built-in profile is used until then.", "Not checked yet: select Check. The built-in profile is used until then."];
+    const base = d.builtin_profile ? "The model's built-in profile. For your own counts, select My profile file and give its path."
+      : "This model has no built-in profile: the experts with the lowest numbers stay on the GPU. For the most used ones, select My profile file and give its path.";
+    const words = why || (!mine ? base : !pc || !pc.input ? `Type the path of your profile file, then select Check. ${own} is used until then.`
+      : pc.state === "unchecked" ? `Not checked yet: select Check. ${own} is used until then.` : pc.state === "checking" ? "Checking…" : pc.message);
+    const alts = ["On with experts in host memory (above).", base,
+      `Type the path of your profile file, then select Check. ${own} is used until then.`, `Not checked yet: select Check. ${own} is used until then.`];
     return [el("div", { class: "stack tight" }, pills, el("div", { class: "row" }, input, check)), words, { na: !!why, warn: mine && pc && pc.state === "bad", alts }];
   } },
   { id: "activation_reserve", g: "gpus", label: "Activation reserve", tip: "reserve", render(s, d, set) {
@@ -504,18 +657,34 @@ const FIELDS = [
     return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: notes }];
   } },
   { id: "max_model_len", g: "conv", label: "Maximum context per request", tip: "maxlen", render(s, d, set) {
-    const top = Math.round((d.max_context || 262144) * Math.max(1, (!d.yarn_problem && s.yarn_factor) || 1));
-    return [sliderEl({ key: "maxlen", label: "Maximum context per request", min: 4096, max: top, step: 4096, value: s.max_model_len, ends: { max: "Model limit" }, format: fmtInt,
-      onInput: (v, live) => set("max_model_len", v, live) }), `The model's limit: ${fmt.int(top)} tokens.`];
+    const c = contextChoice(s, d);
+    const pick = (v) => {
+      setValues(v === "limit" ? { max_model_len: null, yarn_factor: null } : v === "1m" ? { max_model_len: null, yarn_factor: c.factor } : { max_model_len: s.max_model_len || c.top });
+      renderStart();
+    };
+    const ctl = pillsEl(c.pills.map(([v, t, b]) => [v, t, b]), c.value, pick, "Maximum context per request", { "data-key": "max_model_len" });
+    c.pills.forEach(([, , blocked, tip], i) => { if (!blocked) ctl.children[i].title = tip; });
+    const extra = sliderEl({ key: "maxlen", label: "Maximum context per request in tokens", min: 4096, max: c.top, step: 4096, value: s.max_model_len, ends: { max: "Model limit" }, format: fmtInt, disabled: c.value !== "hand",
+      onInput: (v, live) => set("max_model_len", v, live) });
+    return [el("div", { class: "stack tight" }, ctl, extra), `The model's limit: ${fmt.int(c.top)} tokens.`];
   } },
   { id: "yarn_factor", g: "conv", label: "Longer context with YaRN", tip: "yarn", render(s, d, set) {
     const why = d.yarn_problem ? cap(d.yarn_problem) + "." : null;
     return [sliderEl({ key: "yarn", label: "YaRN factor", min: 1, max: 8, step: 0.25, value: why ? null : s.yarn_factor, ends: { min: "Off" }, format: (v) => `${(+v).toFixed(2).replace(/\.?0+$/, "")} ×`, disabled: !!why,
       onInput: (v, live) => { set("yarn_factor", v, live); if (!live) renderStart(); } }),
-    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(Math.round((d.max_context || 262144) * s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(Math.round((d.max_context || 262144) * 8))} tokens.`] }];
+    why || (s.yarn_factor > 1 ? `Up to ${fmt.int(yarnTop(d, s.yarn_factor))} tokens.` : ""), { na: !!why, alts: [`Up to ${fmt.int(yarnTop(d, 8))} tokens.`] }];
   } },
   { id: "max_num_seqs", g: "conv", label: "Concurrent streams", tip: "seqs", render(s, d, set) {
-    return [sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: s.max_num_seqs, onInput: (v, live) => set("max_num_seqs", v, live) })];
+    const hand = s.max_num_seqs !== null && s.max_num_seqs !== undefined;
+    const planned = START.plan && START.plan.streams_auto ? START.plan.streams : null;
+    const now = hand ? s.max_num_seqs : planned || AUTO_STREAMS;
+    const ctl = pillsEl([["auto", "Automatic"], ["hand", "Set by hand"]], hand ? "hand" : "auto",
+      (v) => set("max_num_seqs", v === "hand" ? now : null), "Concurrent streams", { "data-key": "max_num_seqs" });
+    const extra = sliderEl({ key: "seqs", label: "Concurrent streams", min: 1, max: 64, value: now, disabled: !hand,
+      onInput: (v, live) => set("max_num_seqs", v, live) });
+    const auto = (n) => `The engine starts the most streams, up to ${AUTO_STREAMS}, that leave a KV cache of at least ${fmt.int(AUTO_KV_TOKENS)} tokens on each GPU${n ? `: ${n} with these settings` : ""}.`;
+    const notes = ["Each stream keeps a state in GPU memory: more streams leave a smaller KV cache.", auto(planned)];
+    return [el("div", { class: "stack tight" }, ctl, extra), notes[hand ? 0 : 1], { alts: [notes[0], auto(AUTO_STREAMS)] }];
   } },
   { id: "prefill_budget", g: "conv", label: "Prompt tokens per step", tip: "prefill", render(s, d, set) {
     return [sliderEl({ key: "prefill", label: "Prompt tokens per step", min: 512, max: 32768, step: 512, value: s.prefill_budget, format: fmtInt, onInput: (v, live) => set("prefill_budget", v, live) })];
@@ -528,9 +697,9 @@ const FIELDS = [
     return [switchEl({ "aria-labelledby": "lbl-prefix_cache", "data-key": "prefix_cache" }, s.prefix_cache, (v) => set("prefix_cache", v))];
   } },
   { id: "cache_entries", g: "conv", label: "Saved prompts per stream", tip: "entries", render(s, d, set) {
-    const per = s.cache_entries ? Math.max(1, Math.round(s.cache_entries / (s.max_num_seqs || 8))) : 0;
+    const per = s.cache_entries ? Math.max(1, Math.round(s.cache_entries / streamsOf(s))) : 0;
     return [sliderEl({ key: "entries", label: "Saved prompts per stream", min: 0, max: 8, value: per, ends: { min: "Automatic" }, disabled: !s.prefix_cache,
-      onInput: (v, live) => set("cache_entries", v ? v * (s.max_num_seqs || 8) : 0, live) }), s.prefix_cache ? "" : "On with the prefix cache.", { na: !s.prefix_cache, alts: ["On with the prefix cache."] }];
+      onInput: (v, live) => set("cache_entries", v ? v * streamsOf(s) : 0, live) }), s.prefix_cache ? "" : "On with the prefix cache.", { na: !s.prefix_cache, alts: ["On with the prefix cache."] }];
   } },
   { id: "host_cache_gib", g: "conv", label: "Prefix cache in host memory", tip: "hostcache", render(s, d, set) {
     const v = s.host_cache_gib, mode = v === 0 ? "off" : v === null || v === undefined ? "auto" : "hand";
@@ -617,6 +786,13 @@ const FIELDS = [
       has ? (s.vision ? `Reads images${d.video === false ? "" : " and video"}.` : "Text only: the vision weights' memory goes to conversations.") : "This model reads text only.",
       { na: !has, alts: has ? [`Reads images${d.video === false ? "" : " and video"}.`, "Text only: the vision weights' memory goes to conversations."] : null }];
   } },
+  { id: "vision_precision", g: "vision", label: "Vision tower precision", tip: "visionprec", render(s, d, set) {
+    const why = visionPrecisionBlock(s, d);
+    const notes = ["FP16 products, FP32 sums: about 3 % off the exact embeddings.", "All in FP32: 0.02 % off; an image takes about 5 times as long."];
+    return [pillsEl([["fp16", "FP16"], ["fp32", "FP32", why]], why ? "fp16" : s.vision_precision, (v) => set("vision_precision", v), "Vision tower precision", { "data-key": "vision_precision" }),
+      why || (s.vision_precision === "fp32" ? notes[1] : notes[0]),
+      { na: !!why, alts: [visionPrecisionBlock({ ...s, vision: false }, d), ...notes] }];
+  } },
   { id: "max_images_per_request", g: "vision", label: "Images per request", tip: "images", render(s, d, set) {
     const on = !!d.vision && s.vision;
     return [sliderEl({ key: "images", label: "Images per request", min: 0, max: 64, value: s.max_images_per_request, disabled: !on, onInput: (v, live) => set("max_images_per_request", v ?? 0, live) }), "", { na: !on }];
@@ -676,12 +852,13 @@ function newApiKey() {
 }
 
 async function checkProfile(input) {
-  if (!input) { START.profileCheck = { input: "", state: "bad", message: "Type the path of the profile file first. The built-in profile is used until then." }; setValue("expert_profile", null); renderStart(); return; }
+  const own = details().builtin_profile ? "The built-in profile" : "Expert number order";
+  if (!input) { START.profileCheck = { input: "", state: "bad", message: `Type the path of the profile file first. ${own} is used until then.` }; setValue("expert_profile", null); renderStart(); return; }
   START.profileCheck = { input, state: "checking" };
   renderStart();
   try {
     const r = await api("/api/expert_profile", { body: { path: input, model: S().model } });
-    START.profileCheck = { input, state: r.ok ? "ok" : "bad", message: cap(r.message) + (r.ok ? "." : ". The built-in profile is used.") };
+    START.profileCheck = { input, state: r.ok ? "ok" : "bad", message: cap(r.message) + (r.ok ? "." : `. ${own} is used.`) };
     setValue("expert_profile", r.ok ? r.path : null);
   } catch (e) { START.profileCheck = { input, state: "bad", message: e.message }; setValue("expert_profile", null); }
   renderStart();
@@ -706,9 +883,13 @@ function body() {
   if (!(out.expert_offload > 0)) out.expert_profile = null;
   const d = details();
   if (out.expert_compute === "cpu" && cpuExpertsBlock(out, d)) out.expert_compute = "gpu";
+  if (out.expert_disk > 0 && diskBlock(out, d)) out.expert_disk = 0;
+  if (out.expert_prefetch && prefetchBlock(out, d)) out.expert_prefetch = 0;
+  if (out.expert_rebalance && rebalanceBlock(out, d)) out.expert_rebalance = 0;
   if (out.gguf_int8 && int8Block(out, d)) out.gguf_int8 = false;
   if (mtpTokensBlock(out, d)) out.mtp_tokens = null;
   if (mtpExpertsBlock(out, d)) out.mtp_experts = "model";
+  if (visionPrecisionBlock(out, d)) out.vision_precision = "fp16";
   if (d.yarn_problem) out.yarn_factor = null;
   if ((d.streams || 1) <= 1) out.ngram_table = "auto";
   out.guided = guidedState();
@@ -725,7 +906,7 @@ async function runPlan() {
   planAbort = new AbortController();
   let p;
   try {
-    p = await api("/api/plan", { body: { ...s, probe: false, ladder: [...new Set([...LADDER, s.max_num_seqs])] }, signal: planAbort.signal });
+    p = await api("/api/plan", { body: { ...s, probe: false, ladder: [...new Set([...LADDER, s.max_num_seqs].filter(Boolean))] }, signal: planAbort.signal });
     START.planError = null;
   } catch (e) {
     if (e.name === "AbortError" || seq !== START.planSeq) return;
@@ -739,18 +920,35 @@ async function runPlan() {
   START.plannedBody = key;
   START.recalc.plan = false;
   renderSide();
+  refreshPlanFields();
+}
+/* The fields whose shown values come from the plan while they are not set by hand (the automatic stream count):
+   drawn again in place when a plan arrives, with the same room, without drawing the page again. */
+const PLAN_FIELDS = ["max_num_seqs"];
+function refreshPlanFields() {
+  const s = S(), d = details();
+  const set = (k, v, live) => { setValue(k, v); if (!live) renderStart(); };
+  for (const f of FIELDS.filter((x) => PLAN_FIELDS.includes(x.id) && (s[x.id] === null || s[x.id] === undefined))) {
+    const node = document.querySelector(`[data-field="${f.id}"]`);
+    if (!node) continue;
+    const [ctl, note, opts = {}] = f.render(s, d, set);
+    const tag = fieldTag(f.id);
+    if (tag && opts.na) { tag.style.visibility = "hidden"; tag.setAttribute("aria-hidden", "true"); }
+    node.replaceWith(fieldEl(f, ctl, note, { ...opts, tag }));
+  }
 }
 /* The recalculation marks of the page, without drawing it again: What you get dims its numbers and says
    Recalculating; the Guided choices do the same while their numbers are those of an earlier profile. */
 function showRecalc() {
   const side = document.querySelector("#start-side .section");
+  const waiting = !guidedFresh() && !START.guidedError;
   if (side) {
-    side.classList.toggle("recalculating", START.recalc.plan || !guidedFresh());
+    side.classList.toggle("recalculating", START.recalc.plan || waiting);
     const btn = $("btn-start");
     if (btn && (START.recalc.plan || !guidedFresh())) btn.disabled = true;
   }
   const tray = document.querySelector("#sec-tray");
-  if (tray) tray.classList.toggle("recalculating", !guidedFresh());
+  if (tray) tray.classList.toggle("recalculating", waiting);
 }
 function recalcLabel() { return el("span", { class: "recalc-label", role: "status" }, el("i", { class: "spin", "aria-hidden": "true" }), "Recalculating…"); }
 async function measureWeights() {
@@ -760,9 +958,15 @@ async function measureWeights() {
   schedulePlan();
 }
 
+/* The most streams of an automatic count, and the KV tokens per GPU that it leaves at least (the engine's
+   memory.AUTO_STREAMS and memory.SMALL_KV_TOKENS). */
+const AUTO_STREAMS = 8, AUTO_KV_TOKENS = 32768;
+/* The streams of the settings: the count set by hand, else the plan's automatic count (the engine's rule), else the
+   most of an automatic count. */
+function streamsOf(s, p = START.plan) { return s.max_num_seqs || (p && p.streams) || AUTO_STREAMS; }
 /* What the memory holds, in plain numbers. */
 function capacity(s, p) {
-  const ctx = p.max_model_len, total = p.kv_tokens, n = s.max_num_seqs;
+  const ctx = p.max_model_len, total = p.kv_tokens, n = streamsOf(s, p);
   const fullAtOnce = Math.floor(total / ctx);
   return { total, streams: n, ctx, each: Math.min(ctx, Math.floor(total / n)), alone: Math.min(ctx, total), fullAtOnce, allFull: fullAtOnce >= n };
 }
@@ -816,7 +1020,7 @@ function sideFacts(s, p) {
   const d = details();
   if (s.draft_model) {
     const dr = drafters().find((x) => x.path === s.draft_model);
-    out.push(`${s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : `${(dr && dr.details && dr.details.method) || "DFlash2"} drafter`} on: faster replies, the same answers.`);
+    out.push(`${s.draft_model === "mtp" ? d.mtp_name || "MTP layer" : drafterLabel(dr && dr.details)} on: faster replies, the same answers.`);
   }
   const host = (p.host_table || 0) + (p.host_experts || 0) + (p.host_buffers || 0) + (p.host_cache || 0);
   if (host) out.push(`Host RAM: ${fmt.gib(host)} (${[p.host_table ? `n-gram tables ${fmt.gib(p.host_table)}` : "", p.host_experts ? `experts ${fmt.gib(p.host_experts)}` : "", p.host_buffers ? `engine buffers ${fmt.gib(p.host_buffers)}` : "", p.host_cache ? `prefix cache up to ${fmt.gib(p.host_cache)}` : ""].filter(Boolean).join(", ")}) of ${fmt.gib(p.ram_available)} free.`);
@@ -824,9 +1028,10 @@ function sideFacts(s, p) {
 }
 function startBar(ok) {
   const live = state && ["starting", "ready", "stopping"].includes(state.status.state);
+  const failed = !guidedFresh() && START.guidedError;
   const busy = START.recalc.plan || !guidedFresh();
   const btn = el("button", { class: "btn primary big", type: "button", id: "btn-start", disabled: !ok || live || busy || START.starting || null, onclick: startEngine }, START.starting ? "Starting…" : "Start engine");
-  const why = live ? "An engine is running: stop it first (top right)." : busy ? "Waits for the new numbers." : START.startError || "";
+  const why = live ? "An engine is running: stop it first (top right)." : failed ? "Waits for Guided choices that work." : busy ? "Waits for the new numbers." : START.startError || "";
   return el("div", { class: "startbar" }, btn, why ? el("span", { class: "small " + (START.startError ? "bad-ink" : "muted"), role: "alert" }, why) : "");
 }
 async function startEngine() {
@@ -849,6 +1054,7 @@ function renderSide() {
   if (m && pick) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "This cannot start. "), cap(pick.reason) + ".")),
     el("p", { class: "small ink2 flat" }, `Your choice in ${SLOT_TITLES[pick.slot].toLowerCase()} stays selected; choose another one to start.`), startBar(false));
   else if (!m) inner = el("div", { class: "stack" }, el("p", { class: "ink2 flat" }, "Nothing to plan yet. Once a model is installed, this shows how many conversations of what length fit, and the memory of each GPU."), startBar(false));
+  else if (!guidedFresh() && START.guidedError) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "The Guided choices failed. "), START.guidedError)), startBar(false));
   else if (START.planError) inner = el("div", { class: "stack" }, el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "The plan failed. "), START.planError)), startBar(false));
   else if (!p) inner = el("div", { class: "stack" }, el("p", { class: "muted flat" }, "Planning…"), startBar(false));
   else if (p.errors.length || !p.kv_tokens) inner = el("div", { class: "stack" }, ...p.errors.map((e) => el("div", { class: "msg bad" }, el("span", {}, el("b", {}, "This cannot start. "), cap(e) + "."))), startBar(false));
@@ -969,7 +1175,8 @@ const PHRASE = {
     if (k) return USE_PHRASE[k];
     const mine = START.guided ? START.guided.derived : {};
     const len = s.max_model_len && !same(s.max_model_len, mine.max_model_len) ? ` of up to ${fmt.short(s.max_model_len)} tokens` : "";
-    return s.max_num_seqs === 1 ? `one conversation${len} at a time` : `${s.max_num_seqs} conversations${len} at once`;
+    const n = streamsOf(s);
+    return n === 1 ? `one conversation${len} at a time` : `${n} conversations${len} at once`;
   },
   priority: (s) => { const k = matchChoice("priority", s); return k ? PRIORITY_PHRASE[k] : "your own mix of speed and exactness"; },
   think: (s) => {
@@ -1010,7 +1217,7 @@ function choicePhrase(slot, key) {
 function defaultProfile(m) { return { model: m.path, gpus: null, use: "agents", priority: "balanced", think: "normal" }; }
 /* A profile that comes close to settings saved without one (an earlier version of the panel). */
 function profileFromSettings(s, m) {
-  return { model: m.path, gpus: (s.gpus || []).length || null, use: s.max_num_seqs >= 16 ? "jobs" : s.max_num_seqs <= 2 ? "chat" : "agents",
+  return { model: m.path, gpus: (s.gpus || []).length || null, use: streamsOf(s) >= 16 ? "jobs" : streamsOf(s) <= 2 ? "chat" : "agents",
     priority: s.kv_cache_dtype === "fp16" ? "exact" : s.dense_q8 || s.gguf_int8 ? "fast" : "balanced",
     think: s.thinking === false ? "quick" : s.thinking_budget === NORMAL_BUDGET ? "normal" : "deep" };
 }
@@ -1027,10 +1234,12 @@ async function loadGuided() {
   const seq = ++guidedSeq;
   if (guidedAbort) guidedAbort.abort();
   guidedAbort = new AbortController();
+  START.guidedError = null;
   let g;
   try { g = await api("/api/guided", { body: { profile: { ...START.profile, model: m.path } }, signal: guidedAbort.signal }); }
-  catch (e) { if (e.name !== "AbortError" && seq === guidedSeq) START.planError = e.message; return; }
+  catch (e) { if (e.name !== "AbortError" && seq === guidedSeq) START.guidedError = e.message; return; }
   if (seq !== guidedSeq) return;
+  START.guidedError = null;
   START.guided = g;
   START.profile = { ...g.profile };
   START.base = { ...modelDefaults(m), ...g.derived };
@@ -1091,10 +1300,10 @@ function valueText(id, s) {
   switch (id) {
     case "gpus": return v.length === 1 ? `GPU ${v[0]}` : `GPUs ${v.join(", ")}`;
     case "max_model_len": return v ? fmt.int(v) : `model limit (${fmt.int(d.max_context)})`;
-    case "max_num_seqs": return String(v);
+    case "max_num_seqs": return v ? String(v) : `automatic (${streamsOf(s)})`;
     case "prefill_budget": return fmt.int(v);
     case "max_tokens_default": return v ? fmt.int(v) : "no limit";
-    case "draft_model": { if (!v) return "none"; if (v === "mtp") return d.mtp_name || "MTP layer"; const dr = drafters().find((x) => x.path === v); return `${(dr && dr.details && dr.details.method) || "DFlash2"} drafter`; }
+    case "draft_model": { if (!v) return "none"; if (v === "mtp") return d.mtp_name || "MTP layer"; const dr = drafters().find((x) => x.path === v); return drafterLabel(dr && dr.details); }
     case "kv_cache_dtype": return String(v).toUpperCase();
     case "dense_q8": return d.weights === "gguf" ? null : v ? "on" : "off";
     case "gguf_int8": return d.weights === "gguf" ? (v ? "on" : "off") : null;
@@ -1203,7 +1412,7 @@ function guidedView() {
 function profileLine() {
   const p = START.profile, base = START.base;
   const host = base.expert_offload > 0 ? `, with ${Math.round(base.expert_offload * 100)} % of the experts in host memory` : "";
-  return `${modelPhrase(curModel())} on ${PHRASE.gpus(base)}${host}. ${cap(USE_PHRASE[p.use])}, ${base.max_num_seqs} at once. Tuned for ${PRIORITY_PHRASE[p.priority]}. ${cap(PHRASE.think(base))}.`;
+  return `${modelPhrase(curModel())} on ${PHRASE.gpus(base)}${host}. ${cap(USE_PHRASE[p.use])}, ${streamsOf(base)} at once. Tuned for ${PRIORITY_PHRASE[p.priority]}. ${cap(PHRASE.think(base))}.`;
 }
 /* The top of Advanced: the Guided profile in one plain line, with the link back to Guided, and the overrides. */
 function guidedSetupSection() {
@@ -1262,20 +1471,25 @@ function renderStart() {
   const sub = mode === "guided" ? "Choose outcomes; the panel picks the settings." : `Every setting, on top of your ${GUIDED} choices.`;
   const empty = [notReady(), el("section", { class: "section dim" }, el("div", { class: "section-body pad-top" }, greySentence(), el("p", { class: "sentence-hint" }, "The choices open once a model is installed.")))];
   const main = el("div", { class: "col-main" + (mode === "advanced" && ready ? " stack tight" : "") }, ...(!ready ? (mode === "guided" ? empty : [notReady()]) : mode === "guided" ? guidedView() : renderAdvanced()));
-  page.replaceChildren(pageHead("Start the engine", sub, modes), el("div", { class: "layout-start" }, main, el("div", { class: "col-side", id: "start-side" })));
+  const READ_WHAT = { downloads: "the downloads", catalog: "the catalog (first model, loop adapters)", plans: "the plans of each GPU count" };
+  const errors = Object.entries(START.readErrors).map(([what, err]) => el("div", { class: "msg bad", "data-read-error": what }, el("span", {}, `The panel cannot read ${READ_WHAT[what] || what}: ${err}`)));
+  page.replaceChildren(pageHead("Start the engine", sub, modes), ...errors, el("div", { class: "layout-start" }, main, el("div", { class: "col-side", id: "start-side" })));
   renderSide();
   if (focusKey) { const again = page.querySelector(`[data-key="${CSS.escape(focusKey)}"]`); if (again) again.focus({ preventScroll: true }); }
 }
 
 async function loadStart() {
   try {
-    const [inv, models, downloads] = await Promise.all([api("/api/inventory"), api("/api/models"), api("/api/downloads").catch(() => [])]);
-    const catalog = await api("/api/catalog").catch(() => ({ entries: [] }));
+    const failed = (what, empty) => (e) => { START.readErrors[what] = e.message; return empty; };
+    const read = (what, p) => p.then((v) => { delete START.readErrors[what]; return v; });
+    const [inv, models, downloads] = await Promise.all([api("/api/inventory"), api("/api/models"), read("downloads", api("/api/downloads")).catch(failed("downloads", START.downloads || []))]);
+    const catalog = await read("catalog", api("/api/catalog")).catch(failed("catalog", { entries: [] }));
     Object.assign(START, { inv, models, downloads, catalogEntries: catalog.entries, adapters: catalog.entries.filter((r) => r.adapter), loaded: true });
   } catch (e) { $("page-start").replaceChildren(pageHead("Start the engine"), el("div", { class: "msg bad" }, e.message)); return; }
   if (!START.base || startPick || !targets().some((m) => m.path === S().model)) restoreSaved();
   const ok = targets().filter((m) => m.ok).map((m) => m.path);
-  const [plans] = await Promise.all([ok.length ? api("/api/models/plans", { body: { paths: ok } }).catch(() => ({})) : {}, loadGuided()]);
+  const [plans] = await Promise.all([ok.length ? api("/api/models/plans", { body: { paths: ok } }).then((v) => { delete START.readErrors.plans; return v; })
+    .catch((e) => { START.readErrors.plans = e.message; return {}; }) : {}, loadGuided()]);
   START.countPlans = plans;
   renderStart();
   schedulePlan();
@@ -1288,7 +1502,8 @@ PAGES.start = {
   },
   tick() {
     if (START.loaded && !targets().some((m) => m.ok) && START.downloads.some((d) => ["queued", "running"].includes(d.state))) {
-      api("/api/downloads").then((list) => { const done = list.some((d) => d.state === "done" && START.downloads.some((o) => o.id === d.id && o.state !== "done")); START.downloads = list; if (done) loadStart(); else renderStart(); }).catch(() => { });
+      api("/api/downloads").then((list) => { delete START.readErrors.downloads; const done = list.some((d) => d.state === "done" && START.downloads.some((o) => o.id === d.id && o.state !== "done")); START.downloads = list; if (done) loadStart(); else renderStart(); })
+        .catch((e) => { START.readErrors.downloads = e.message; renderStart(); });
     }
     const btn = $("btn-start");
     const live = state && ["starting", "ready", "stopping"].includes(state.status.state);

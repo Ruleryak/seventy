@@ -1,6 +1,6 @@
 """The drafter features of a forward step (seventy.engine.runner.ModelRunner) are released before the next forward
-step: they are used only in the step that made them, and the activation reserve's profile measures a prompt step
-without the features of an earlier one."""
+step, with the outputs of the prompt step's MTP pass (mtp_prefill): they are used only in the step that made them,
+and the activation reserve's profile measures a prompt step without the features of an earlier one."""
 
 import types
 
@@ -17,7 +17,8 @@ class Model:
         self.held = []
 
     def forward(self, step, cache, capture=(), stash=None):
-        self.held.append(self.runner._feats is not None or self.runner._run_step is not None)
+        self.held.append(self.runner._feats is not None or self.runner._run_step is not None
+                         or self.runner._mtp_out is not None)
         return torch.zeros(1), {i: torch.ones(4, 2) for i in capture}
 
 
@@ -36,6 +37,7 @@ def test_a_prompt_step_runs_without_the_features_of_the_last_step(monkeypatch):
     runner, model = make_runner(monkeypatch)
     runner.run([], capture=True)
     assert runner._feats.shape == (4, 4)
+    runner._mtp_out = torch.ones(4, 2)
     runner.run([], capture=True)
     runner.run_payload([], capture=True)
     runner.verify([])
