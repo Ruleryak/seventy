@@ -43,23 +43,25 @@ def _uses(layer) -> int:
     return int(layer.cache.uses.sum())
 
 
-@pytest.mark.parametrize("kinds,int8,hidden", [(("Q4_K", "Q4_K", "Q6_K"), False, 512),
-                                               (("Q4_K", "Q4_K", "Q6_K"), True, 512),
-                                               (("Q4_0", "Q4_0", "Q4_0"), False, 480),
-                                               (("F16", "F16", "F16"), False, 512)])
-def test_qwen_and_minicpm5_layers_count_every_pick(kinds, int8, hidden, monkeypatch, tmp_path):
-    """hidden 480: gate and up rows of 480 values, which the exact kernel does not take (the other GGUF kernels)."""
-    from test_moe_host_tiles import CFG, PREFIX, TOP_K, _Checkpoint
+@pytest.mark.parametrize("kinds,int8,width", [(("Q4_K", "Q4_K", "Q6_K"), False, 512),
+                                              (("Q4_K", "Q4_K", "Q6_K"), True, 512),
+                                              (("Q4_0", "Q4_0", "Q4_0"), False, 480),
+                                              (("F16", "F16", "F16"), False, 512)])
+def test_qwen_and_minicpm5_layers_count_every_pick(kinds, int8, width, monkeypatch, tmp_path):
+    """width 480: down rows of 480 values, which the exact kernel does not take (the other GGUF kernels)."""
+    import test_moe_host_tiles
+    from test_moe_host_tiles import CFG, HIDDEN, PREFIX, TOP_K, _Checkpoint
 
     monkeypatch.setattr(moe, "GGUF_INT8", int8)
-    cfg = SimpleNamespace(**{**vars(CFG), "hidden_size": hidden})
-    layer = moe.MoE(cfg, _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5, hidden), PREFIX, Parallel(),
+    monkeypatch.setattr(test_moe_host_tiles, "WIDTH", width)
+    cfg = SimpleNamespace(**{**vars(CFG), "moe_intermediate_size": width})
+    layer = moe.MoE(cfg, _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5), PREFIX, Parallel(),
                     torch.float16, "cuda", False)
     assert (layer.gguf is None) == (kinds[0] == "F16") and getattr(layer, "gguf_int8", False) == int8
-    assert layer.gguf is None or layer.gguf_exact == (hidden % 64 == 0 and not int8)
+    assert layer.gguf is None or layer.gguf_exact == (width % 64 == 0 and not int8)
     g = torch.Generator().manual_seed(3)
     for t in TOKENS:
-        layer((torch.randn(t, hidden, generator=g) * 0.02).half().cuda())
+        layer((torch.randn(t, HIDDEN, generator=g) * 0.02).half().cuda())
     assert _uses(layer) == sum(TOKENS) * TOP_K
     path = tmp_path / "profile.json"
     moe.save_profile(path, CFG, [layer])

@@ -1951,10 +1951,12 @@ def dense_gemm_seg(xs: tuple, w: DenseWeight, seg_ends: tuple[int, int], out_fp3
 def moe_mma_situ(x: torch.Tensor, row_div: int, stack, plan: tuple, out: torch.Tensor, rows: int, gate_cap: float,
                  up_cap: float, compact: int = 0, ptrs=None, wk_steps: int = 8) -> torch.Tensor:
     """moe_mma of experts whose gate and up rows alternate, with the SiTU-GLU activation in the epilogue
-    (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows)."""
+    (seventy_moe_mma_situ): out FP16 [rows of out, n / 2]; slots of 8 or 16 pairs (rows). wk_steps: at most the k
+    steps of 64 values that the rows hold (the kernel refuses more)."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     g = stack.gemm
+    wk_steps = max(1, min(wk_steps, g.k // 64))
     e = stack.gemm_experts
     n_padded = g.alpha.numel() // e
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
