@@ -167,9 +167,10 @@ grammar allows the whitespace that the JSON schema allows)."""
 
 
 def _structural_tag(spec) -> dict:
-    """vLLM's structural_tag (an object or its JSON text) as a response_format: {"type": "structural_tag",
-    "structures": [{"begin", "schema", "end"}, ...], "triggers": [...]} (the form that vLLM's llguidance backend
-    takes). ValueError for another form."""
+    """vLLM's structural_tag (an object or its JSON text) as a response_format, in one of its two forms:
+    {"type": "structural_tag", "structures": [{"begin", "schema", "end"}, ...], "triggers": [...]} (the form of vLLM's
+    llguidance backend; vLLM takes it first when both are given) or {"type": "structural_tag", "format": {...}}
+    (XGrammar's form, seventy.api.structural_tags). ValueError for another form and for a format that is not valid."""
     import json
 
     if isinstance(spec, str):
@@ -179,9 +180,13 @@ def _structural_tag(spec) -> dict:
             raise ValueError(f"structural_tag must be an object or its JSON text ({e})") from None
     if not isinstance(spec, dict):
         raise ValueError("structural_tag must be an object or its JSON text")
-    if "format" in spec:
-        raise ValueError("structural_tag with format (the form of XGrammar) is not supported: give structures and "
-                         "triggers (the form of vLLM's llguidance backend)")
+    if "format" in spec and "structures" not in spec:
+        from .structural_tags import to_lark
+
+        if spec.get("type", "structural_tag") != "structural_tag":
+            raise ValueError("structural_tag with format needs type structural_tag")
+        to_lark(spec["format"])
+        return {"type": "structural_tag", "format": spec["format"]}
     structures, triggers = spec.get("structures"), spec.get("triggers")
     if (not isinstance(structures, list) or not structures or not isinstance(triggers, list)
             or not all(isinstance(t, str) and t for t in triggers)):

@@ -317,10 +317,15 @@ def _content_grammar(g: Builder) -> str:
 
 
 def _with_user(text: str, grammar: str | None) -> str:
-    """The grammar text, with the request's own grammar as the sub-grammar @user of an llguidance grammar list."""
+    """The grammar text, with the request's own grammar as the sub-grammar @user of an llguidance grammar list (a
+    grammar that is itself a grammar list as JSON text gives its first grammar as @user and keeps the others)."""
     if grammar is None:
         return text
-    return json.dumps({"grammars": [{"lark_grammar": text}, {"name": "user", "lark_grammar": grammar}]},
+    sides = []
+    if grammar.lstrip().startswith("{"):
+        sides = json.loads(grammar)["grammars"]
+        grammar, sides = sides[0]["lark_grammar"], sides[1:]
+    return json.dumps({"grammars": [{"lark_grammar": text}, {"name": "user", "lark_grammar": grammar}, *sides]},
                       ensure_ascii=False)
 
 
@@ -384,13 +389,18 @@ def text_constraint(*, json_schema, grammar: str | None, triggers: Lazy | None =
     return out
 
 
-def structural_tag(spec: dict, specials: dict[str, int]) -> str:
-    """The grammar (llguidance Lark text) of vLLM's structural_tag (seventy.api.fields: structures and triggers):
-    free text in which each structure starts at its trigger, its begin text, a JSON value of its schema and its end
-    text (llguidance.StructTag, as vLLM's llguidance backend). The schema goes to the grammar as it is: vLLM's
-    backend wraps it in a grammar of the schema first, which the %json of StructTag does not check. specials: the
-    control tokens of the tokenizer by text; triggers of the form <...> stay control tokens when every such trigger
-    is one."""
+def structural_tag(spec: dict, specials: dict[str, int], token=None) -> str:
+    """The grammar (llguidance Lark text, or a grammar list as JSON text) of vLLM's structural_tag (seventy.api.
+    fields). XGrammar's form with format: seventy.api.structural_tags (token: the id of a token text, None without a
+    tokenizer). The form with structures and triggers: free text in which each structure starts at its trigger, its
+    begin text, a JSON value of its schema and its end text (llguidance.StructTag, as vLLM's llguidance backend). The
+    schema goes to the grammar as it is: vLLM's backend wraps it in a grammar of the schema first, which the %json of
+    StructTag does not check. specials: the control tokens of the tokenizer by text; triggers of the form <...> stay
+    control tokens when every such trigger is one."""
+    if "format" in spec:
+        from .structural_tags import to_lark
+
+        return to_lark(spec["format"], specials, token)
     import llguidance
 
     tags = []

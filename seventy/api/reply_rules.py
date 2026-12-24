@@ -332,12 +332,14 @@ class ReplyRules:
         self.calls = 0
         self.enforced = False
 
-    def _structural(self, specials: dict[str, int]) -> str:
-        """The grammar of the structural_tag format (seventy.api.grammars.structural_tag)."""
+    def _structural(self, specials: dict[str, int], tokenizer=None) -> str:
+        """The grammar of the structural_tag format (seventy.api.grammars.structural_tag); tokenizer: the token ids
+        of token formats (None: the format is only checked)."""
         from .grammars import structural_tag
 
+        token = None if tokenizer is None else (lambda text: one_token(tokenizer, text))
         try:
-            return structural_tag(self.structural, specials)
+            return structural_tag(self.structural, specials, token)
         except ImportError:
             raise ValueError("structural_tag needs the llguidance package (constrained decoding)") from None
 
@@ -346,7 +348,7 @@ class ReplyRules:
         texts (user_grammar), or the structural_tag grammar."""
         specials = special_tokens(tokenizer) if tokenizer is not None else {}
         if self.structural is not None:
-            return self._structural(specials)
+            return self._structural(specials, tokenizer)
         if self.grammar_text is not None:
             return user_grammar(self.grammar_text, specials)
         return None

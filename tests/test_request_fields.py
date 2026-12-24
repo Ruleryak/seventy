@@ -859,8 +859,9 @@ def test_the_format_fields_of_llama_cpp_and_vllm_map_onto_constrained_decoding()
     response_format, vLLM's structural_tag a response_format of that type; llama.cpp's grammar (GBNF or Lark) and
     vLLM's structured_outputs grammar, regex and choice become the reply grammar (Lark text). More than one format
     field: response_format replaces the format of its kind (vLLM's structured_outputs, llama.cpp's json_schema; a
-    json_object without a schema keeps json_schema, as llama.cpp); different formats, an empty or unknown kind,
-    XGrammar's structural_tag form and wrong types are refused. Chat and completion requests take them all."""
+    json_object without a schema keeps json_schema, as llama.cpp); vLLM's structural_tag in both forms (structures
+    and triggers; XGrammar's format); different formats, an empty or unknown kind, a format that is not valid and
+    wrong types are refused. Chat and completion requests take them all."""
     schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
     norm = lambda **kw: fields.normalize({"messages": [], **kw}, fields.CHAT)
     want = {"type": "json_schema", "json_schema": {"name": "json_schema", "schema": schema}}
@@ -886,12 +887,19 @@ def test_the_format_fields_of_llama_cpp_and_vllm_map_onto_constrained_decoding()
         "type": "structural_tag", **tag}
     assert norm(response_format={"type": "structural_tag", **tag})["response_format"] == {"type": "structural_tag",
                                                                                           **tag}
+    fmt = {"type": "triggered_tags", "triggers": ["<f="], "tags": [
+        {"begin": "<f=a>", "content": {"type": "json_schema", "json_schema": schema}, "end": "</f>"}]}
+    xgr = {"type": "structural_tag", "format": fmt}
+    assert norm(structured_outputs={"structural_tag": json.dumps(xgr)})["response_format"] == xgr
+    assert norm(response_format=xgr)["response_format"] == xgr
     for bad, words in ((dict(json_schema=schema, grammar='root ::= "a"'), "give one of them"),
                        (dict(response_format={"type": "json_object"}, structured_outputs={"regex": "a"}), "give one"),
                        (dict(response_format=rf, structured_outputs={"json_object": True}), "give one"),
                        (dict(structured_outputs={"regex": "a", "choice": ["b"]}), "exactly one"),
                        (dict(structured_outputs={"structural_tag": {"type": "structural_tag", "format": {}}}),
-                        "XGrammar"),
+                        "format type"),
+                       (dict(response_format={"type": "structural_tag",
+                                              "format": {"type": "tag", "begin": "<a>", "end": "</a>"}}), "content"),
                        (dict(structured_outputs={"structural_tag": {"structures": [], "triggers": []}}), "non-empty"),
                        (dict(response_format={"type": "structural_tag", "structures": [
                            {"begin": "<g>", "schema": {}, "end": ""}], "triggers": ["<f"]}), "none of the triggers"),
