@@ -311,6 +311,23 @@ def _reasoning(g: Builder, thinking: bool, calls_only: bool) -> str:
     return g.rule(f"{open_tag} {text} {close_tag}", "h") + "?"
 
 
+def reasoning_gate(fmt: ReplyFormat, thinking: bool, calls: bool) -> dict:
+    """The fields of Constraint (after, pause, resume, pause_lead) that keep the triggers of a lazy grammar out of
+    the reasoning, as the family's reply parser finds the reasoning. thinking: the prompt ends inside the reasoning
+    (after: its end tag). The reply opens reasoning itself: Qwen and MiniCPM5 with <think> as the first token that is
+    not white space, up to </think> (seventy.api.parsing); Mistral with [THINK] anywhere in the content, up to
+    [/THINK] (mistral_parsing); Inkling with a thinking message, up to <|end_message|> (inkling2_chat). calls: the
+    trigger is the start of a tool call (tool_choice auto); Mistral's [TOOL_CALLS] also ends the reasoning (a call
+    there is a call), so its calls take no gate."""
+    ids = fmt.ids
+    if fmt.kind == "inkling":
+        return {"after": (ids["end"],) if thinking else (), "pause": (ids["thinking"],), "resume": (ids["end"],)}
+    if fmt.kind == "mistral" and calls:
+        return {}
+    gate = {"after": (ids["think_end"],) if thinking else (), "pause": (ids["think"],), "resume": (ids["think_end"],)}
+    return gate if fmt.kind == "mistral" else {**gate, "pause_lead": True}
+
+
 def _content_grammar(g: Builder) -> str:
     """The grammar item of content that the request's own grammar (the sub-grammar @user) gives."""
     f = g.fmt
@@ -355,9 +372,8 @@ def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_sche
         body = f"WS? {g.json(json_schema)}" if json_schema is not None else "@user"
         if fmt.kind == "inkling":
             body = f"{body} {fmt.tag('end')}"
-        after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5", "mistral") else ()
-        out = Constraint(_with_user(g.text(body), grammar), triggers=triggers.tokens, after=after,
-                         patterns=triggers.patterns)
+        out = Constraint(_with_user(g.text(body), grammar), triggers=triggers.tokens, patterns=triggers.patterns,
+                         **reasoning_gate(fmt, thinking, calls=False))
         check_grammar(out.grammar)
         return out
     if forced and funcs:
@@ -370,8 +386,8 @@ def constraint(fmt: ReplyFormat | None, *, forced: bool, single: bool, json_sche
         out = Constraint(_with_user(g.text(f"{_reasoning(g, thinking, False)} {body}"), grammar))
     else:
         trigger = {"qwen": "call", "minicpm5": "function", "mistral": "calls", "inkling": "tool"}[fmt.kind]
-        after = (fmt.ids["think_end"],) if thinking and fmt.kind in ("qwen", "minicpm5") else ()
-        out = Constraint(g.text(_calls(g, funcs, single, True)), triggers=(fmt.ids[trigger],), after=after)
+        out = Constraint(g.text(_calls(g, funcs, single, True)), triggers=(fmt.ids[trigger],),
+                         **reasoning_gate(fmt, thinking, calls=True))
     texts = tuple((name, tuple(params)) for name, params in g.texts.items() if params)
     if texts and fmt.kind == "qwen":
         out = dataclasses.replace(out, texts=(fmt.ids["call"], fmt.ids["call_end"], texts))

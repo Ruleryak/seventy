@@ -15,7 +15,9 @@ first token that breaks the grammar. The rows after it take no mask (no token of
 A grammar covers the whole reply, the reasoning included (the grammars let it be any text up to its end tag), or,
 with triggers (tool_choice "auto"), only the part from the first trigger token on (the start of a tool call, as the
 lazy grammars of llama.cpp): the tokens before it are free. With `after`, the triggers count only after one of those
-tokens (the end of the reasoning). Free tokens take no mask and cost nothing.
+tokens (the end of the reasoning). With `pause`, a token of it starts reasoning that the reply opens itself, in which
+the triggers do not count up to a token of `resume` (with `pause_lead`, only as the first token of the reply that is
+not white space). Free tokens take no mask and cost nothing.
 
 Text triggers (patterns: llama.cpp's lazy grammars with trigger words and patterns, common/sampling.cpp and
 src/llama-grammar.cpp, MIT, Copyright the ggml authors): the free part keeps the bytes of its tokens (the text of a
@@ -43,7 +45,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-GRAMMAR, FREE, WAIT = "grammar", "free", "wait"
+GRAMMAR, FREE, WAIT, LEAD = "grammar", "free", "wait", "lead"
 
 
 @dataclass(frozen=True)
@@ -54,13 +56,18 @@ class Constraint:
     string parameters of XML calls (Qwen format) for the mask cache of TextValues: (call tag id, call end tag id,
     ((function name, (parameter names, ...)), ...)); empty: none. patterns: text triggers, (regular expression, full)
     each: full patterns must match all the bytes of the free part, the others anywhere in them (Python re over
-    bytes); with triggers or patterns, the grammar starts at the first of them."""
+    bytes); with triggers or patterns, the grammar starts at the first of them. pause: token ids that start reasoning
+    in the free part (the reply opens it itself), in which the triggers do not count up to a token of resume;
+    pause_lead: a pause token counts only before the first token of the reply that is not white space."""
 
     grammar: str
     triggers: tuple[int, ...] = ()
     after: tuple[int, ...] = ()
     texts: tuple = ()
     patterns: tuple[tuple[str, bool], ...] = ()
+    pause: tuple[int, ...] = ()
+    resume: tuple[int, ...] = ()
+    pause_lead: bool = False
 
     @staticmethod
     def of(value) -> "Constraint | None":
@@ -75,7 +82,8 @@ class Constraint:
                 texts = (int(call), int(end), tuple((str(f), tuple(str(p) for p in ps)) for f, ps in funcs))
             patterns = tuple((str(p), bool(full)) for p, full in value.get("patterns") or ())
             return Constraint(str(value["grammar"]), tuple(value.get("triggers") or ()),
-                              tuple(value.get("after") or ()), texts, patterns)
+                              tuple(value.get("after") or ()), texts, patterns, tuple(value.get("pause") or ()),
+                              tuple(value.get("resume") or ()), bool(value.get("pause_lead")))
         raise ValueError(f"a constraint must be a Constraint or a dict, not {type(value).__name__}")
 
 
@@ -372,8 +380,9 @@ class Grammars:
 
 
 class Constrained:
-    """The matcher of one request and where its reply is: in the grammar (GRAMMAR), before a trigger (FREE), or
-    before the end of the reasoning that the triggers wait for (WAIT). matcher: the llguidance matcher, or a future of
+    """The matcher of one request and where its reply is: in the grammar (GRAMMAR), before a trigger (FREE; LEAD
+    before the first token that is not white space, with Constraint.pause_lead), or before the end of the reasoning
+    that the triggers wait for (WAIT). matcher: the llguidance matcher, or a future of
     it (Grammars.compile); eos: the end tokens of the model (those of the Vocabulary); token_bytes: the bytes of a
     token (Grammars.token_bytes; None: no mask cache of free-text values). With Constraint.texts, `text` follows the
     free-text values of the kept reply (TextValues) and `cache` holds the masks of its current value by key."""
@@ -384,7 +393,7 @@ class Constrained:
         self._m = matcher
         self.eos = frozenset(int(t) for t in eos)
         lazy = constraint.triggers or constraint.patterns
-        self.state = GRAMMAR if not lazy else (WAIT if constraint.after else FREE)
+        self.state = GRAMMAR if not lazy else (WAIT if constraint.after else LEAD if constraint.pause_lead else FREE)
         self.failed: str | None = None
         self.values = TextValues(constraint.texts, token_bytes) if constraint.texts and token_bytes else None
         self.text = self.values.start if self.values is not None else None
@@ -439,20 +448,28 @@ class Constrained:
         (text triggers)."""
         c = self.constraint
         if state == WAIT:
-            if token in c.after:
+            if token in c.after or token in c.resume:
                 if free is not None:
                     del free[:]
                 return FREE, None
             return WAIT, None
-        if state == FREE and token in c.triggers:
+        if token in c.pause and (state == LEAD or not c.pause_lead):
+            return WAIT, None
+        if token in c.triggers:
             return GRAMMAR, None
-        if state == FREE and self.patterns is not None:
+        if self.patterns is not None:
             before = len(free)
             free += self.token_text(token)
             start = self.patterns.find(free, before)
             if start is not None:
                 return GRAMMAR, self.tokenize(bytes(free[start:]))
+        if state == LEAD and not self._blank(token):
+            return FREE, None
         return state, None
+
+    def _blank(self, token: int) -> bool:
+        """Whether a token is white space only (False without the token texts)."""
+        return self.token_text is not None and not self.token_text(token).strip()
 
     def needs(self, drafts: list[int]) -> bool:
         """Whether a row of a step with these drafts may take a mask: the reply is in the grammar, or a draft can

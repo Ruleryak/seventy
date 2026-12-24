@@ -144,8 +144,8 @@ Format fields: the engine enforces the format while it samples.
   format names. HTTP 400: free text before a JSON value, a regular expression, a grammar or a repetition; free
   tokens before a string; a string `format` in the XML styles.
 - llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`, `preserved_tokens`): the grammar starts at the first
-  trigger. In chat replies the triggers count in the content; a lazy grammar with the tool calls of `auto` gets HTTP
-  400.
+  trigger. In chat replies the triggers count in the content, not in the reasoning; a lazy grammar with the tool calls
+  of `auto` gets HTTP 400.
 - More than one format field: `response_format` replaces the format of its kind in `structured_outputs` (as vLLM)
   and the schema of `json_schema` (as llama.cpp). Fields that give different formats get HTTP 400.
 - `tool_choice` (`none`, `auto`, `required`, a named function) and `parallel_tool_calls: false`: the calls match the

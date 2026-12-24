@@ -109,3 +109,45 @@ def test_a_lazy_chat_grammar_starts_after_the_reasoning(tiny):
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
     with pytest.raises(ValueError, match="tool_choice auto"):
         ReplyRules(body).constraint(fmt, tools, True, tokenizer=tok)
+
+
+def test_a_reply_that_opens_its_reasoning_keeps_the_triggers_for_the_content(tiny):
+    """Qwen format, the prompt not inside the reasoning (MiniCPM5-2B and -1B leave <think> to the model): a reply
+    whose first token that is not white space is <think> is reasoning up to </think> (seventy.api.parsing), and a
+    trigger in it does not start the grammar; the trigger in the content does. A <think> later in the content is
+    content: the trigger after it starts the grammar. Each token is taken only where the step's mask allows it."""
+    import llguidance
+    import numpy as np
+
+    from seventy.engine import constrain
+
+    tok, lltok = tiny
+    eos = (tok.token_to_id("<|im_end|>"),)
+    fmt = ReplyFormat.of("qwen", tok, eos)
+    body = {"grammar": 'root ::= "go: " [0-9]+', "grammar_lazy": True,
+            "grammar_triggers": [{"type": 2, "value": "go"}]}
+    cons = ReplyRules(body).constraint(fmt, None, False, tokenizer=tok)
+    assert cons.after == () and cons.pause == (fmt.ids["think"],) and cons.pause_lead
+    enc = lambda s: tok.encode(s, add_special_tokens=False).ids
+    think, end = fmt.ids["think"], fmt.ids["think_end"]
+
+    def states(reply):
+        m = llguidance.LLMatcher(lltok, cons.grammar, log_level=0)
+        c = constrain.Constrained(cons, m, eos, token_text=lambda t: lltok.decode_bytes([int(t)]),
+                                  tokenize=lambda data: list(lltok.tokenize_bytes(bytes(data))))
+        bits = np.empty((1, (WIDTH + 31) // 32), dtype=np.int32)
+        out = []
+        for t in reply:
+            if c.masks([], bits)[0]:
+                assert constrain.allowed(bits[0], t), (t, c.state)
+            c.advance([t])
+            assert c.failed is None, c.failed
+            out.append(c.state)
+        return out
+
+    head = enc("\n") + [think] + enc("so go: 7 then more") + [end]
+    got = states(head + enc("ok go: 12") + list(eos))
+    assert constrain.GRAMMAR not in got[: len(head)] and got[-1] == constrain.GRAMMAR
+    late = enc("ok ") + [think] + enc("go: 3")
+    got = states(late + list(eos))
+    assert got.index(constrain.GRAMMAR) > len(enc("ok ")) and got[-1] == constrain.GRAMMAR
