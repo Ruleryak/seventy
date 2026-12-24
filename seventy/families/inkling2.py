@@ -392,9 +392,11 @@ class Inkling2Family(Family):
         1, 2, 3 and 4 GPUs: GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over the GPU count."""
         return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp if captures else GRAPHS_PLAIN
     mtp_tokens = 2
-    """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, 1 stream,
-    temperature 1: 2 drafts 85.4 tokens per second, 7 drafts 66.0, no drafter 71.4 (the later drafts are seldom
-    accepted, and each verify row adds experts)."""
+    """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, temperature
+    1, 4 chat prompts of 384 tokens, tokens per second at 1 / 4 / 8 streams: 2 drafts 93.0 to 94.1 / 197.9 / 278.0,
+    3 drafts 88.6 / 186.7 / 262.6, 4 drafts 85.4 to 87.1 / 178.9 / 268.3, 5 drafts 86.2 to 87.9 / 181.0 / 265.4,
+    7 drafts 72.2 to 82.2 / 178.7 / 263.8 (no drafter 71.7 / 184.3 at 1 / 4 streams): each verify row reads more
+    experts, and the accepted tokens of drafts 3 to 7 do not balance that cost."""
 
     def parse(self, raw, path, generation, yarn_factor):
         """The ModelConfig: the shared TextConfig fields and the Inkling2Config in family_config. The layer types are

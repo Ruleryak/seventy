@@ -132,6 +132,8 @@ Limits: the builds with MXFP4 or UD-Q3_K_XL experts do not fit. GPUs of other co
 
 - On one GPU, `incoai/Inkling-2-Mini-DFlash2` makes one stream faster than the DSpark drafter of the checkpoint
   (`--draft-model mtp`, 2 drafts per step). At 4 or more streams, both run at ~the speed of no drafter.
+- More DSpark drafts per step (`--mtp-tokens` up to 7) are slower: each verify row reads more experts, and the
+  later drafts are seldom accepted (1 GPU, 1 stream: ~94 tok/s with 2 drafts, ~72-82 with 7).
 - GGUF builds: unsloth's UD files, `ggml-org/Inkling-2-Mini-GGUF` (NVFP4), `lmstudio-community/Inkling-2-Mini-GGUF`
   (Q4_K_M). unsloth's `mmproj-BF16.gguf` gives images to a build without a projector.
 - In a GGUF folder, `--draft-model mtp` reads `mtp.safetensors` or a DSpark GGUF file
