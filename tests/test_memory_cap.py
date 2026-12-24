@@ -140,6 +140,7 @@ def test_the_cap_is_held_again_while_the_engine_serves(gpu, capsys):
     e.memory, e.requests = {"cap": 12 * GIB, "in_use": 2 * GIB}, {}
     e.stats = {"steps": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
     e.model, e.config = SimpleNamespace(par=SimpleNamespace(custom=None)), SimpleNamespace(expert_disk=0.0)
+    e.runner = SimpleNamespace(graphs=None, spec_graphs=None)
     e.scheduler = SimpleNamespace(schedule=lambda: SimpleNamespace(copies=[], decode=[], prefill=[], replay=[]),
                                   cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
 
@@ -177,6 +178,7 @@ def test_the_steps_of_the_start_check_no_cap(gpu):
     e._peers, e.workers, e.requests = [], [], {}
     e.stats = {"steps": 0, "cache_hits": 0, "cache_hit_tokens": 0, "preemptions": 0}
     e.model, e.config = SimpleNamespace(par=SimpleNamespace(custom=None)), SimpleNamespace(expert_disk=0.0)
+    e.runner = SimpleNamespace(graphs=None, spec_graphs=None)
     e.scheduler = SimpleNamespace(schedule=lambda: SimpleNamespace(copies=[], decode=[], prefill=[], replay=[]),
                                   cache=SimpleNamespace(hits=0, hit_tokens=0, host=None), preempted=0)
     e._cap_checked = time.monotonic() - 2 * eng.CAP_CHECK_SECONDS
