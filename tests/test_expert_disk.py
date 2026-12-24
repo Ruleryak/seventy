@@ -360,9 +360,9 @@ def test_nvfp4_experts_of_separate_tensors_read_into_the_gemm_tiles(tmp_path, di
              expert_disk.nvfp4_desc("scales", hidden, width, file=f)]
     sources = {}
     for a, what in enumerate(("codes", "scales")):
-        sources[a] = [(f, width, [offsets[e, "gate", what] for e in range(experts)]),
-                      (f, width, [offsets[e, "up", what] for e in range(experts)])]
-        sources[2 + a] = [(f, hidden, [offsets[e, "down", what] for e in range(experts)])]
+        sources[a] = [(width, [(f, offsets[e, "gate", what]) for e in range(experts)]),
+                      (width, [(f, offsets[e, "up", what]) for e in range(experts)])]
+        sources[2 + a] = [(hidden, [(f, offsets[e, "down", what]) for e in range(experts)])]
     layer = tier.add_layer(_Module(0), [0, 1, 2], descs, [(d[1],) for d in descs], [], sources)
     tier.finish()
     tier.fill(layer, [2, 0, 1])

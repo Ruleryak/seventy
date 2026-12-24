@@ -2,6 +2,7 @@
 plan and start command, on a sparse GGUF folder of MiniCPM5 (no kernel library needed)."""
 
 import pytest
+import torch
 
 @pytest.fixture
 def minicpm5_q4km(tmp_path, monkeypatch):
@@ -250,3 +251,36 @@ def test_the_start_page_names_the_expert_types_that_block_experts_on_disk():
     assert types.startswith("The BF16 and MXFP4 experts of this build load converted")
     assert plain == "Only the GGUF builds of this model have this option."
     assert ram.startswith("On with experts in host memory") and cpu is None and ok is None
+
+
+def test_the_disk_tier_takes_nvfp4_checkpoints_of_qwen_models(tmp_path):
+    """A Qwen NVFP4 checkpoint (ModelOpt: experts with weight, weight_scale and weight_scale_2) can keep its offloaded
+    experts in the safetensors files; not with --expert-compute cpu, not with CSF-coded scales, not for experts of
+    another form (FP8 ModelOpt experts) and not for a family without NVFP4 disk reads (MiniCPM5)."""
+    import dataclasses
+
+    from safetensors.torch import save_file
+
+    from seventy import memory
+    from seventy.panel import models
+
+    cfg = models.parse_config(models.catalog_facts()["configs"]["RadixArk/Qwen4-35B-A3B-NVFP4"])
+    cfg = dataclasses.replace(cfg, quant=dataclasses.replace(cfg.quant, method="modelopt"))
+    e = "model.language_model.layers.0.mlp.experts.0.gate_proj"
+
+    def folder(name, tensors):
+        f = tmp_path / name
+        f.mkdir()
+        save_file({k: torch.zeros(2, 2, dtype=torch.uint8) for k in tensors}, str(f / "model.safetensors"))
+        return f
+
+    nvfp4 = folder("nvfp4", [f"{e}.weight", f"{e}.weight_scale", f"{e}.weight_scale_2"])
+    assert memory.disk_problem(cfg, nvfp4, 0.5, 0.5) is None
+    assert "--expert-compute cpu reads GGUF experts" in memory.disk_problem(cfg, nvfp4, 0.5, 0.5, "cpu")
+    csf = folder("csf", [f"{e}.weight", f"{e}.weight_scale.nvfp4_csf_fixed", f"{e}.weight_scale_2"])
+    assert "CSF-coded" in memory.disk_problem(cfg, csf, 0.5, 0.5)
+    fp8 = folder("fp8", [f"{e}.weight", f"{e}.weight_scale", f"{e}.input_scale"])
+    assert "GGUF builds and NVFP4 checkpoints" in memory.disk_problem(cfg, fp8, 0.5, 0.5)
+    cpm = models.parse_config(models.catalog_facts()["configs"]["openbmb/MiniCPM5-15B-A2.5B"])
+    cpm = dataclasses.replace(cpm, quant=dataclasses.replace(cpm.quant, method="modelopt"))
+    assert memory.disk_problem(cpm, nvfp4, 0.5, 0.5).endswith("model files of GGUF builds: give one of them")

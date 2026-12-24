@@ -85,8 +85,8 @@ struct DiskArray {
   int64_t plane_lo[4] = {0, 0, 0, 0}, plane_hi[4] = {0, 0, 0, 0};
   int64_t ranges[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   int nsrc = 0;
-  int src_file[2] = {-1, -1};
   int64_t src_rows[2] = {0, 0};
+  std::vector<int> src_file[2];
   std::vector<int64_t> src_off[2];
 };
 
@@ -415,7 +415,7 @@ bool read_raw(DiskTier &t, const DiskArray &d, int expert, uint8_t *scratch, con
   for (int s = 0; s < d.nsrc; ++s) {
     const int64_t len = d.src_rows[s] * d.width;
     const uint8_t *p = nullptr;
-    if (!read_span(t, d.src_file[s], d.src_off[s][expert], len, scratch + pos, &p)) return false;
+    if (!read_span(t, d.src_file[s][expert], d.src_off[s][expert], len, scratch + pos, &p)) return false;
     if (s == 0)
       first = const_cast<uint8_t *>(p);
     else
@@ -822,9 +822,10 @@ SEVENTY_API void seventy_expert_disk_free(void *tier) {
 }
 
 /* The sources of array `array` of a registered layer (before seventy_expert_disk_staging): nsrc (1 or 2) row ranges
-   that make up each expert's raw rows in order, source s with rows[s] rows of the array's width in file files[s] at
-   offsets[s * experts + e] for local expert e (experts stored as separate tensors: gate rows, then up rows). The
-   rows of the sources add up to the array's rows. Returns SEVENTY_OK, or SEVENTY_ERR_INVALID_ARGUMENT. */
+   that make up each expert's raw rows in order, source s with rows[s] rows of the array's width, for local expert e
+   in file files[s * experts + e] at offsets[s * experts + e] (experts stored as separate tensors, possibly in several
+   files: gate rows, then up rows). The rows of the sources add up to the array's rows. Returns SEVENTY_OK, or
+   SEVENTY_ERR_INVALID_ARGUMENT. */
 SEVENTY_API int seventy_expert_disk_sources(void *tier, int layer, int array, int nsrc, const int *files,
                                             const int64_t *rows, const int64_t *offsets) {
   using namespace seventy;
@@ -837,17 +838,21 @@ SEVENTY_API int seventy_expert_disk_sources(void *tier, int layer, int array, in
   DiskArray &d = L.arr[array];
   int64_t total = 0;
   for (int s = 0; s < nsrc; ++s) {
-    if (files[s] < 0 || files[s] >= static_cast<int>(t->files.size()) || rows[s] < 1)
-      return SEVENTY_ERR_INVALID_ARGUMENT;
+    if (rows[s] < 1) return SEVENTY_ERR_INVALID_ARGUMENT;
+    for (int e = 0; e < L.experts; ++e) {
+      const int f = files[static_cast<int64_t>(s) * L.experts + e];
+      if (f < 0 || f >= static_cast<int>(t->files.size())) return SEVENTY_ERR_INVALID_ARGUMENT;
+    }
     total += rows[s];
   }
   if (d.kind == kZero || total != d.rows) return SEVENTY_ERR_INVALID_ARGUMENT;
   d.nsrc = nsrc;
   for (int s = 0; s < nsrc; ++s) {
-    d.src_file[s] = files[s];
     d.src_rows[s] = rows[s];
     const int64_t *first = offsets + static_cast<int64_t>(s) * L.experts;
     d.src_off[s].assign(first, first + L.experts);
+    const int *ff = files + static_cast<int64_t>(s) * L.experts;
+    d.src_file[s].assign(ff, ff + L.experts);
   }
   return grow_scratch(*t, scratch_need(d)) ? SEVENTY_OK : SEVENTY_ERR_INVALID_ARGUMENT;
 }

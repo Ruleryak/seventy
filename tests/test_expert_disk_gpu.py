@@ -12,7 +12,7 @@ from seventy.ops import cpu_experts
 from seventy.parallel import Parallel
 
 from test_gguf import write_gguf
-from test_moe_host_tiles import CFG, HIDDEN, PREFIX, TOP_K, _Checkpoint
+from test_moe_host_tiles import CFG, EXPERTS, HIDDEN, PREFIX, TOP_K, WIDTH, _Checkpoint
 
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")]
 
@@ -233,3 +233,94 @@ def test_a_cpu_disk_layer_gives_the_bits_of_the_cpu_store_in_host_memory(kinds, 
     assert tier.jobs() == 0
     stats = tier.stats()
     assert stats["misses"] > 0 and stats["bytes"] > 0
+
+
+class _Nvfp4FileCheckpoint(_Checkpoint):
+    """The layer of _Checkpoint with ModelOpt NVFP4 routed experts in a safetensors file (experts.E.gate_proj.weight,
+    .weight_scale, .weight_scale_2, ...): nvfp4_part gives them as the loader reads them, tensor_span their place in
+    the file (the expert disk tier reads them there)."""
+
+    def __init__(self, seed: int, folder):
+        import json
+
+        from safetensors.torch import save_file
+
+        from seventy import nvfp4
+
+        super().__init__({"gate": "Q8_0", "up": "Q8_0", "down": "Q8_0"}, seed)
+        g = torch.Generator().manual_seed(seed + 1)
+        self.parts, tensors = {}, {}
+        for e in range(EXPERTS):
+            for name, (n, k) in (("gate_proj", (WIDTH, HIDDEN)), ("up_proj", (WIDTH, HIDDEN)),
+                                 ("down_proj", (HIDDEN, WIDTH))):
+                m = f"{PREFIX}.experts.{e}.{name}"
+                w = nvfp4.quantize(torch.randn(n, k, generator=g) * 0.05)
+                self.parts[m] = w
+                tensors.update({f"{m}.weight": w.packed, f"{m}.weight_scale": w.scales,
+                                f"{m}.weight_scale_2": torch.tensor([1.0 / w.global_scale])})
+        self.file = folder / "experts.safetensors"
+        save_file(tensors, str(self.file))
+        with open(self.file, "rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            self.header = (8 + size, json.loads(f.read(size)))
+
+    def __getattribute__(self, name):
+        if name == "experts":
+            raise AttributeError(name)
+        return super().__getattribute__(name)
+
+    def __contains__(self, name):
+        return name in self.t or name in self.header[1]
+
+    def kind(self, module):
+        return "modelopt-nvfp4" if module in self.parts else "dense"
+
+    def shape(self, name):
+        return tuple(self.header[1][name]["shape"])
+
+    def tensor_span(self, name):
+        a, z = self.header[1][name]["data_offsets"]
+        return str(self.file), self.header[0] + a, z - a
+
+    def is_nvfp4(self, module):
+        return module in self.parts
+
+    def nvfp4_part(self, module, rows=None, cols=None):
+        return self.parts[module]
+
+
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+@pytest.mark.parametrize("stage", [False, True])
+def test_an_nvfp4_disk_layer_gives_the_host_layer_bits(disk, stage, tmp_path, monkeypatch):
+    """NVFP4 checkpoint experts with the disk tier (moe.MoE._disk_nvfp4): the tier reads each offloaded expert's
+    codes and scales from the safetensors file into the GEMM tiles of the staging bank (poisoned before each step);
+    decode steps (expert cache slots) and prompt steps (with and without the prefill stage) give the bits of the same
+    layer with every offloaded expert in host memory."""
+    ckpt = _Nvfp4FileCheckpoint(21, tmp_path)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(moe, "EXPERT_POOL", 3)
+    monkeypatch.setattr(moe, "DISK_TIERS", {})
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    host = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    on_disk = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    assert on_disk.disk_layer is not None and on_disk.gate_up.gemm is not None and on_disk.gate_up.host is None
+    if stage:
+        assert moe.link_prefill_stage([host]) is not None and moe.link_prefill_stage([on_disk]) is not None
+    else:
+        moe.finish_disk_tiers([on_disk])
+    assert on_disk.disk_pending is None and on_disk.cache is not None
+    tier = on_disk.disk_tier
+    for step, t in enumerate([1, 3, 8, 150, 2, 5, 64, 1, 7, 300, 4]):
+        x = _x(t, 200 + step)
+        want = host(x)
+        torch.cuda.synchronize()
+        for s in tier.staging:
+            s.fill_(255)
+        got = on_disk(x)
+        assert torch.isfinite(want).all() and torch.equal(got, want), (step, t)
+        assert on_disk.cache.residents() == host.cache.residents(), step
+    tier.check()
+    torch.cuda.synchronize()
+    assert tier.jobs() == 0 and tier.stats()["misses"] > 0

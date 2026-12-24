@@ -1283,12 +1283,42 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
         return (f"is not available for {family.title} models (the GGUF builds of the mixture-of-experts models of "
                 f"{', '.join(expert_disk_families())} have it)")
     if not is_gguf_folder(path):
-        return "reads the experts from GGUF files: give a GGUF build of the model"
+        if not (family.disk_nvfp4 and cfg.quant.method in ("nvfp4", "modelopt") and nvfp4_experts(path)):
+            what = "GGUF builds and NVFP4 checkpoints" if family.disk_nvfp4 else "GGUF builds"
+            return f"reads the experts from the model files of {what}: give one of them"
+        if compute == "cpu":
+            return ("with --expert-compute cpu reads GGUF experts; the CPU computes NVFP4 experts from their copy in "
+                    "host memory (leave out one of them)")
+        if nvfp4_csf_scales(path):
+            return "reads the E4M3 block scales of NVFP4 experts as stored; this checkpoint keeps them CSF-coded"
+        return None
     refused = disk_refused_types(cfg, path)
     if refused:
         return (f"reads GGUF experts as stored, and the {' and '.join(refused)} experts of this build load converted: "
                 "use --expert-offload without --expert-disk")
     return None
+
+
+def nvfp4_experts(path: str | Path) -> bool:
+    """Whether the routed experts of a safetensors checkpoint are NVFP4 (ModelOpt weight_scale_2 or
+    compressed-tensors weight_global_scale tensors among them, from the file headers)."""
+    found = []
+
+    def note(name: str) -> bool:
+        if ROUTED_EXPERT.search(name) and name.endswith((".weight_scale_2", ".weight_global_scale")):
+            found.append(name)
+        return False
+
+    _tensor_bytes(path, note)
+    return bool(found)
+
+
+def nvfp4_csf_scales(path: str | Path) -> bool:
+    """Whether a safetensors checkpoint keeps NVFP4 block scales CSF-coded (weight_scale.nvfp4_csf_fixed tensors in
+    its file headers), which the expert disk tier cannot read as stored."""
+    found = []
+    _tensor_bytes(path, lambda name: found.append(name) if name.endswith(".nvfp4_csf_fixed") else False)
+    return bool(found)
 
 
 def disk_refused_types(cfg: ModelConfig, path: str | Path) -> list[str]:

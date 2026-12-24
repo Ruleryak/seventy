@@ -380,6 +380,9 @@ class Family:
     expert_disk: bool = False
     """True when a GGUF build of the family's models can keep a share of its offloaded experts in the model files
     (--expert-disk: the GGUF experts of the exact products, read as stored)."""
+    disk_nvfp4: bool = False
+    """True when the family's NVFP4 checkpoints (ModelOpt or compressed-tensors, E4M3 block scales as stored) can keep
+    offloaded experts in the safetensors files (--expert-disk: moe.MoE._disk_nvfp4)."""
     disk_refused_types: tuple[str, ...] = ("F32", "F16", "BF16")
     """The GGUF types of routed experts that the family's loader converts (to 16-bit stacks or GEMM tiles): the expert
     disk tier reads experts as stored, so --expert-disk refuses a build with them (memory.disk_problem)."""
