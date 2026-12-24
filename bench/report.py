@@ -19,7 +19,7 @@ together while all of them run; each list has one value per run, and total has n
 all run at the same time (results files before method 4 leave such runs out, so their total lists can be shorter).
 prefill: prompt tokens/s of one cold prompt.
 method: how the numbers were measured. 4 is bench/sweep.py with exact token counts (the server's usage counts in every
-stream chunk; token_count says so); 3 is bench/sweep.py from 1.9.3 to 2.0.2, the same runs with the tokens of each
+stream chunk; token_count says so); 3 is bench/sweep.py from 1.9.3 to 2.0.1, the same runs with the tokens of each
 stream inside the window of the total estimated from its share of the output text (four runs with four tasks and
 fixed sampling seeds, 1,024 tokens per request, the model's own sampling settings); 2 is bench/sweep.py before (two
 runs of one task, unseeded, temperature 0.6, 512 tokens). A file without it is method 1 (earlier sweeps, where total

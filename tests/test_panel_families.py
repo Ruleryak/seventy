@@ -434,7 +434,7 @@ WEIGHT_STARTS = [
     (MINICPM5, None, 4, 0.0, 7_547_475_968), (MINICPM5, DSPARK, 1, 0.0, 30_834_565_632),
     (MINICPM5, DSPARK, 3, 0.0, 10_406_889_984),
 ]
-"""Weights and drafter on the first GPU (GET /info: weights + drafter) of engine starts of seventy 2.0.2 on V100s
+"""Weights and drafter on the first GPU (GET /info: weights + drafter) of engine starts of seventy 2.1.0 on V100s
 with the default settings (vision on), by (model, drafter, GPUs, share of experts in host memory): Inkling 2 Mini's
 official build without a drafter on 1 to 4 GPUs, with incoai's DFlash2 drafter on 1 and 3 GPUs, with its own DSpark
 drafter (mtp.safetensors) on 1 GPU; Mistral 5 Nano's checkpoint with and without its MTP layer on 4 GPUs, with it
@@ -452,7 +452,7 @@ GGUF_WEIGHT_STARTS = [
     ("SEVENTY_TEST_NANO_UD_IQ2_GGUF", "mtp", 3, 0.0, 11_197_822_976),
     ("SEVENTY_TEST_NANO_UD_IQ2_GGUF", "mtp", 4, 0.0, 8_381_319_168),
 ]
-"""Weights and MTP drafter on the first GPU (GET /info) of engine starts of seventy 2.0.2 on V100s with GGUF builds of
+"""Weights and MTP drafter on the first GPU (GET /info) of engine starts of seventy 2.1.0 on V100s with GGUF builds of
 Mistral 5 Nano (each a folder with the model file, its mtp- and mmproj- files and tekken.json): ggml-org's MXFP4 build
 on 2 GPUs with a quarter of the experts in host memory, on 3 and on 4 GPUs; unsloth's UD-Q3_K_XL on 3 and 4 GPUs and
 UD-IQ2_XXS on 2 to 4 GPUs (with mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf and mmproj-BF16.gguf)."""
@@ -1006,7 +1006,7 @@ def test_the_inkling_estimate_holds_every_measured_reserve(tp, drafter, gguf, sc
     """Before a first start, Inkling's activation reserve (memory.activation_estimate with Inkling2Family's peaks and
     graphs) holds what every start measured: never less, and at most 0.07 GiB more (one GPU with DFlash2: 0.068 GiB,
     of which 0.035 GiB are the five captured layers that it counts for the four that DFlash2 reads). With its own
-    DSpark drafter (MTP: the graphs of that drafter kind, Inkling2Family.graph_bytes) at most 0.26 GiB more (the 2.0.2
+    DSpark drafter (MTP: the graphs of that drafter kind, Inkling2Family.graph_bytes) at most 0.26 GiB more (the 2.1.0
     start of unsloth's UD-Q4_K_XL measured its graphs before the fix of Engine._build). The MoE layer's buffers have
     no rows for the slots' padding (the profile with spread tokens measured the same 65,536 pairs on one GPU as one
     token repeated). Before, the estimate was the same on every GPU count (0.27 to 0.36 GiB more on 2 to 4 GPUs),
@@ -1570,7 +1570,7 @@ def test_a_first_plan_does_not_promise_more_kv_cache_than_the_engine_had(repo, p
     """Before a first start, with a probe's weights: with the start's measured reserve the engine's KV tokens lie in
     the plan's range (the most and the least memory outside the weights of measured starts), and with the estimated
     reserve the plan gives no more than the engine; the slack is the probe estimate's error against the start's
-    weights and state and two blocks. Starts of seventy 2.0.2 with the default settings (GET /info): Inkling 2 Mini
+    weights and state and two blocks. Starts of seventy 2.1.0 with the default settings (GET /info): Inkling 2 Mini
     on one GPU without a drafter, Mistral 5 Nano on 3 GPUs with its MTP layer; probes of 2026-12-22. A probe of
     another seventy version does not count (Probes.get)."""
     model = str(snapshot(repo))
@@ -1635,7 +1635,7 @@ FIRST_PLAN_STARTS = [
 ]
 """Engine starts with the default settings on V100-SXM2 32 GB (NVML: 32 GiB, 274 MiB of it reserved): (model, drafter,
 GPUs, share of experts in host memory, KV tokens per GPU, the measured reserve, the weights and drafter on the first
-GPU, MiB that another program held on GPU 0 then, the state slots' bytes). Starts of seventy 2.0.2 (2026-12-22): Inkling
+GPU, MiB that another program held on GPU 0 then, the state slots' bytes). Starts of seventy 2.1.0 (2026-12-22): Inkling
 2 Mini with and without incoai's DFlash2 drafter, Mistral 5 Nano with and without its MTP layer (on one GPU with 80 %
 of the experts in host memory: a start of the same code on 2026-12-22, its dense weights in FP8 blocks); starts of
 2026-12-21:
@@ -1657,8 +1657,8 @@ def test_a_first_plan_shows_a_range_that_holds_the_engine(model, drafter, gpus, 
     on as many GPUs with the same drafter class left (memory.start_overhead) and shows the KV cache with the least of
     them too. With the start's measured reserve, the engine's KV tokens lie in that range; with the estimated reserve,
     the plan gives no more than the engine. The only other slack is the weights estimate's own error against the start
-    (at most 15 MiB for the 2.0.2 starts, test_the_weights_estimate_holds_what_every_gpu_keeps; 27 MiB for Qwen4 GGUF on
-    2 GPUs), the state slots' difference (none for the 2.0.2 starts; 0.3 MB for the starts of 2026-12-21, whose code
+    (at most 15 MiB for the 2.1.0 starts, test_the_weights_estimate_holds_what_every_gpu_keeps; 27 MiB for Qwen4 GGUF on
+    2 GPUs), the state slots' difference (none for the 2.1.0 starts; 0.3 MB for the starts of 2026-12-21, whose code
     sized the slots otherwise) and two blocks of 16 tokens (the plan and the engine each round their room down to whole
     blocks). Memory that another program held on GPU 0 (131 MiB until 2026-12-22) counts as the plan counts it
     (gpu_held). The Nano starts of FIRST_PLAN_STARTS kept their dense weights in FP8 blocks (SEVENTY_NANO_FP8=1),
@@ -1966,7 +1966,7 @@ def test_the_model_check_tells_the_start_page_which_options_the_engine_takes(cac
 
 def test_without_max_num_seqs_a_start_takes_the_streams_that_leave_a_usable_kv_cache(cache, monkeypatch):
     """memory.kv_blocks sizes the KV cache of a measured budget as the engine does: Inkling 2 Mini on two 16 GB V100s
-    (seventy 2.0.2 starts) kept 326 blocks (5,216 tokens) with 8 streams and 3,492 (55,872 tokens) with 2 streams, each
+    (seventy 2.1.0 starts) kept 326 blocks (5,216 tokens) with 8 streams and 3,492 (55,872 tokens) with 2 streams, each
     from its own budget. Without --max-num-seqs the engine takes memory.auto_streams of its budget: the most streams
     up to 8 that leave at least 32,768 KV tokens, here 3 (37,616 tokens) instead of the 8 that left 5,216. The command
     line passes that choice to the engine; --max-num-seqs still sets the streams."""

@@ -471,7 +471,7 @@ CATALOG_STARTS = {
 }
 """KV tokens per GPU of engine starts with the catalog's settings (the default drafter, 8 streams, the model's
 context) and the memory that another program held on one of their GPUs (bytes), by (catalog key, GPUs, share of
-experts in host memory, GPU memory GiB): the 2026-12-22 starts of the 2.0.2 engine of every recommended build of
+experts in host memory, GPU memory GiB): the 2026-12-22 starts of the 2.1.0 engine of every recommended build of
 Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB, and the 2026-12-21 starts of
 Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 and UD-Q4_K_XL with its MTP file (FIRST_PLAN_STARTS of
 test_panel_families), and the 2026-12-23 start of Mistral's Nano checkpoint on one V100 32 GB with 75 % of the

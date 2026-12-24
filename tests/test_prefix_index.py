@@ -1,5 +1,5 @@
 """The prefix-cache index (seventy.engine.scheduler.PrefixIndex): the cache finds the same entries, marks the same
-ones spare and keeps the same lists as the list scans it replaced (the reference classes below, the code of 2.0.2),
+ones spare and keeps the same lists as the list scans it replaced (the reference classes below, the code before the index),
 over random sequences of adds, lookups, finds, branch points and evictions with a host tier; and a lookup reads
 about the request's tokens, not the sum of the entries' lengths."""
 
@@ -14,7 +14,7 @@ from seventy.engine.scheduler import (BlockAllocator, CacheEntry, HostTier, Pref
 
 
 class OldHostTier:
-    """HostTier of 2.0.2 (list scans), the reference."""
+    """HostTier before the index (list scans), the reference."""
 
     """Host blocks and slots for prefix-cache entries off the GPU, and those entries. The spill copies collect in
     `spills` until the scheduler puts them at the start of a plan's copies (before anything reuses the GPU blocks
@@ -80,7 +80,7 @@ class OldHostTier:
 
 
 class OldPrefixCache:
-    """PrefixCache of 2.0.2 (list scans), the reference."""
+    """PrefixCache before the index (list scans), the reference."""
 
     def __init__(self, blocks: BlockAllocator, slots: SlotAllocator, max_entries: int,
                  host: OldHostTier | None = None):
@@ -237,7 +237,7 @@ def _tokens(rng: random.Random, docs: list[list[int]], alphabet: int) -> list[in
 @pytest.mark.parametrize("seed", range(6))
 def test_the_index_gives_the_results_of_the_list_scans(monkeypatch, factor, alphabet, seed):
     """Random adds (prompt snapshots, branch and final entries), lookups (with pinning and host fetches), finds,
-    branch points, evictions to the host tier and clears on the cache and on the 2.0.2 list scans: equal results and
+    branch points, evictions to the host tier and clears on the cache and on the list scans: equal results and
     equal lists after every step, with tokens from alphabets of 2, 3 and 8 (many splits and joins of the tree). The
     same token list often goes to several calls in a row, with changes of the cache between them (the kept paths of
     the last list). The cache takes its indexes always (factor -1), never (10**9: it makes none), or when the scans
@@ -436,7 +436,7 @@ def test_branch_point_after_lookup_reads_no_tokens():
 
 
 def test_the_first_indexed_call_reads_each_entry_about_once():
-    """The first call that takes the indexes reads at most what the list scans of 2.0.2 read in the same lookup
+    """The first call that takes the indexes reads at most what the list scans read in the same lookup
     (each shorter entry's length): it compares the pending entries as the scans do, but in full only those whose
     last token is the request's token at that place, and puts entries into the trees only with the tokens that it
     reads less (CATCH_UP_SHARE). A catch_up of every entry keeps the slices of the node spans for all of them, so
@@ -513,7 +513,7 @@ def _requests(pattern: str, length: int, streams: int, count: int) -> list[tuple
 @pytest.mark.parametrize("host_entries", [0, 24])
 def test_no_admission_reads_more_than_the_list_scans_while_the_index_is_built(pattern, host_entries):
     """The indexes go into use when the list scans read many times the request (8 streams: 24 GPU entries, and a
-    host tier). No admission reads more tokens than the same admission with the list scans of 2.0.2, also the
+    host tier). No admission reads more tokens than the same admission with the list scans, also the
     admissions that make the indexes, except for one walk of the request through each index (at most 2 slices of
     the request each): the pending entries go into the trees a part at a time, with the tokens that the calls read
     less than the list scans, and the calls compare the other pending entries as the list scans do. The slowest

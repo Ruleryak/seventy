@@ -301,7 +301,7 @@ class MiniCPM5Family(Family):
         share of the attention projections (split.head_split, narrowed: with 2 KV heads on 3 or 4 GPUs, rank 0 keeps
         one KV head and 8 of the 32 query heads) and of the routed experts (split.balanced: 54 of 160 on 3 GPUs),
         from the bytes of the files (QUERY_PROJECTIONS, KV_PROJECTIONS, memory.routed_expert_bytes; without a folder,
-        from the shapes at 2 bytes a value). MiniCPM5-15B BF16 starts of seventy 2.0.2 measured 16, 25, 40 and 44 MiB
+        from the shapes at 2 bytes a value). MiniCPM5-15B BF16 starts of seventy 2.1.0 measured 16, 25, 40 and 44 MiB
         more on the first GPU than the files' share on 1, 2, 3 and 4 GPUs."""
         from ..split import balanced, head_split
 

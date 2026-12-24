@@ -1333,7 +1333,7 @@ def expert_pool(cfg: ModelConfig) -> int:
 CPU_EXPERT_POOL = os.environ.get("SEVENTY_CPU_EXPERT_POOL", "all")
 """GPU expert pool slots per MoE layer with --expert-compute cpu (SEVENTY_CPU_EXPERT_POOL; seventy/ops/expert_pool.py):
 "all" (the default: the whole GPU share of the experts), a number (taken from that share; the rest stay resident on
-the GPU with its own kernels), or "off" (no pool: the step of seventy 2.0.2)."""
+the GPU with its own kernels), or "off" (no pool: the whole share stays resident)."""
 
 
 def cpu_expert_pool(gpu_share: int) -> int:
