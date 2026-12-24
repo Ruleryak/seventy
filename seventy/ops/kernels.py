@@ -2117,7 +2117,7 @@ def hc_split_work(device: torch.device, c_used: int, k: int) -> tuple[torch.Tens
     hc_down_q8_mma on device, shared by the hyper-connections of the device (one stream at a time) and grown to fit
     c_used rows of k values. Call it when the model loads: a CUDA graph capture must not make it."""
     device = torch.device(device)
-    need = max(lib().seventy_hc_split_workspace(c_used, k), lib().seventy_hc_q8_mma_workspace(c_used))
+    need = max(lib().seventy_hc_split_workspace(c_used, k), lib().seventy_hc_q8_mma_workspace(c_used, k))
     groups = (c_used + 7) // 8
     have = _HC_WORK.get(device)
     if have is None or have[0].numel() * 4 < need or have[1].numel() < groups:
@@ -2216,10 +2216,10 @@ def hc_down_q8_mma(n: torch.Tensor, first: torch.Tensor, c_used: int, rank: int,
     2 sigmoid(d / hc) (FP32 [rows, hc])."""
     _expect(n, "n", torch.float16)
     rows, k = n.shape
-    ws, counters = work
+    ws = work[0]
     check("hc_down_q8_mma", lib().seventy_hc_down_q8_mma(
         s.data_ptr(), inject.data_ptr() if inject is not None else None, n.data_ptr(), first.data_ptr(),
-        first.stride(0), rows, k, c_used, rank, hc, ws.data_ptr(), ws.numel() * 4, counters.data_ptr(), _stream(n)))
+        first.stride(0), rows, k, c_used, rank, hc, ws.data_ptr(), ws.numel() * 4, _stream(n)))
 
 
 def hc_up_q8_mma(s: torch.Tensor, up: torch.Tensor, n: torch.Tensor, hc: int, x: torch.Tensor) -> None:
