@@ -4,7 +4,6 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -13,7 +12,6 @@
 #include <cstring>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -103,7 +101,6 @@ void ple_fail(PleStager &s, const char *what, int64_t row, int seg, int err) {
 
 thread_local sigjmp_buf *t_ple_copy = nullptr;
 struct sigaction g_ple_prev_bus;
-std::once_flag g_ple_bus_once;
 
 void ple_bus(int sig, siginfo_t *info, void *) {
   sigjmp_buf *copy = t_ple_copy;
@@ -115,24 +112,39 @@ void ple_bus(int sig, siginfo_t *info, void *) {
   if (info == nullptr || info->si_code <= 0) raise(sig);
 }
 
+/* Install ple_bus as the SIGBUS handler once, in the first call (the other threads wait for it). A function-local
+   static and not std::call_once: on a glibc of 2.34 or newer, call_once links pthread_once of glibc 2.34, and the
+   library must run with glibc 2.28 (cmake/glibc_check.cmake). */
 void ple_install_bus_handler() {
-  std::call_once(g_ple_bus_once, [] {
+  static const bool installed = [] {
     struct sigaction sa;
     std::memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = ple_bus;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGBUS, &sa, &g_ple_prev_bus);
-  });
+    return true;
+  }();
+  (void)installed;
+}
+
+/* The size in bytes of the file at path, or -1 when it does not open. open and lseek and not stat: on a glibc of 2.33
+   or newer, stat links a symbol of glibc 2.33 (the library must run with glibc 2.28). */
+int64_t ple_file_size(const std::string &path) {
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  const off_t end = lseek(fd, 0, SEEK_END);
+  close(fd);
+  return static_cast<int64_t>(end);
 }
 
 /* The reason of a SIGBUS in the copy of row local of segment g: the end of the file when the file is now shorter than
    the row's end, else a failed read. */
 const char *ple_bus_reason(const PleStager &s, const PleSegment &g, int64_t local) {
   const int seg = static_cast<int>(&g - s.segs.data());
-  struct stat st;
-  if (seg < static_cast<int>(s.paths.size()) && !s.paths[seg].empty() && stat(s.paths[seg].c_str(), &st) == 0 &&
-      st.st_size < g.offset + (local + 1) * s.row_bytes)
+  const int64_t size = seg < static_cast<int>(s.paths.size()) && !s.paths[seg].empty() ? ple_file_size(s.paths[seg])
+                                                                                       : -1;
+  if (size >= 0 && size < g.offset + (local + 1) * s.row_bytes)
     return "the file ends before the row (it is shorter than its mapping)";
   return "the read of its mapping failed (an error of the file system or the device)";
 }

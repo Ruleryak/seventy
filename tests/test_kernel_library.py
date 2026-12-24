@@ -74,10 +74,16 @@ def launch_bounds():
 
 def test_q8_0_tile_rows_kernel_holds_the_most_rows_of_a_launch(launch_bounds):
     """The model layers send up to GGUF_Q8_ROWS activation rows of a Q8_0-tile weight in one launch, and
-    gguf_q8t_rows_kernel takes one warp per 8 rows: its launch bound holds that block (a block of more threads than
-    the bound does not launch)."""
+    gguf_q8t_rows_kernel<RG, ...> takes one warp per RG groups of 8 rows (its first template argument, the mangled
+    ILi...E): the launch bound of each instance holds its block of GGUF_Q8_ROWS rows (a block of more threads than the
+    bound does not launch)."""
+    import re
+
     from seventy.model.layers import GGUF_Q8_ROWS
 
-    bounds = [v for name, v in launch_bounds.items() if "gguf_q8t_rows_kernel" in name]
+    bounds = {name: v for name, v in launch_bounds.items() if "gguf_q8t_rows_kernel" in name}
     assert bounds, "gguf_q8t_rows_kernel not found in the library"
-    assert min(bounds) >= 32 * ((GGUF_Q8_ROWS + 7) // 8), bounds
+    groups = (GGUF_Q8_ROWS + 7) // 8
+    for name, bound in bounds.items():
+        per_warp = int(re.search(r"gguf_q8t_rows_kernelILi(\d+)E", name).group(1))
+        assert bound >= 32 * (-(-groups // per_warp)), (name, bound)
