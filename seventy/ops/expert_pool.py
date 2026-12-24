@@ -382,14 +382,39 @@ class ExpertPool:
                 return region, value - start
         return None
 
-    def prefill_table(self, base: torch.Tensor, region: int, offset: int) -> torch.Tensor:
-        """The pointer table base (int64 [experts] on the GPU) with every expert in a valid slot sent to its rows in
-        the slot (region, offset: slot_place), for the GPU kernels of a prefill step (the same bytes as the CPU
-        store)."""
-        slot = self.slot_of.long().clamp(min=0)
-        held = (self.slot_of >= 0) & (self.valid[slot] == 1)
-        bank, size = (self.up_bank, self.up_bytes) if region in UP_REGIONS else (self.down_bank, self.down_bytes)
-        return torch.where(held, bank.data_ptr() + slot * size + (self.offset[region] + offset), base)
+    def stage(self, arrays: list[tuple[torch.Tensor, torch.Tensor, int]], capacity: int, pos: torch.Tensor,
+              held: torch.Tensor) -> None:
+        """The prefill stage copy of this layer on the current stream (seventy_expert_pool_stage): every expert of
+        the CPU store without a valid slot gets a bank position in expert order (pos, int32 [experts]; -1: in a valid
+        slot, whose number goes to held; -2: past capacity; -3: not in the store) and its bytes of each array (src:
+        pointer table int64 [experts], dst: bank, bytes per expert) are copied there from host memory."""
+        from ._lib import lib
+        from .kernels import _stream, check
+
+        args = []
+        for k in range(4):
+            if k < len(arrays):
+                src, dst, per = arrays[k]
+                args += [ctypes.c_void_p(src.data_ptr()), ctypes.c_void_p(dst.data_ptr()), per]
+            else:
+                args += [None, None, 0]
+        check("expert_pool_stage", lib().seventy_expert_pool_stage(
+            self.host_mask.data_ptr(), self.slot_of.data_ptr(), self.valid.data_ptr(), self.experts, capacity,
+            pos.data_ptr(), held.data_ptr(), *args, _stream(pos)))
+
+    def prefill_table(self, base: torch.Tensor, place: tuple[int, int] | None, pos: torch.Tensor,
+                      held: torch.Tensor, bank: int, per: int) -> torch.Tensor:
+        """The pointer table of one array for a prefill step after stage (pos, held): an expert with a bank position
+        at bank + pos * per; an expert that was in a valid slot then and still is, at its rows in the slot (place:
+        slot_place of base); every other expert at its entry of base (the CPU store, or the resident bank)."""
+        table = torch.where(pos >= 0, bank + pos.long() * per, base)
+        if place is None:
+            return table
+        region, offset = place
+        slot = held.long().clamp(min=0)
+        same = (held >= 0) & (pos == -1) & (self.slot_of == held) & (self.valid[slot] == 1)
+        start, size = (self.up_bank, self.up_bytes) if region in UP_REGIONS else (self.down_bank, self.down_bytes)
+        return torch.where(same, start.data_ptr() + slot * size + (self.offset[region] + offset), table)
 
     def stats(self) -> tuple[int, ...] | None:
         """(host picks, pool hits, fills, skipped fills) of this layer so far (STATS), or None."""

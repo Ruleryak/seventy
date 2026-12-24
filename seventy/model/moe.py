@@ -652,11 +652,12 @@ class PrefillStage:
     """Two GPU banks for the offloaded experts of the MoE layers in prefill steps (MoE._large): before a layer's
     expert products, its experts in host memory are in one bank (bank = the layer's index among the offloaded
     layers % 2), copied on a copy stream (cudaMemcpyAsync of each host bank) while the layer before computes; after
-    them the next layer's copy starts into the other bank. A layer with a GPU expert pool (cpu_pool) stages only the
-    experts before the pool's first experts in its store (store_order); at acquire, its pointer tables send every
-    expert in a valid pool slot to the slot (ExpertPool.prefill_table), the others of those first experts to host
-    memory. The products then read every offloaded expert from the
-    bank (pointer tables per layer and bank, stage_ptrs), not from host memory once per 64-row slot. The banks are
+    them the next layer's copy starts into the other bank. A layer with a GPU expert pool (pool_of) copies only the
+    experts of its store that have no valid slot at that time (ExpertPool.stage: banks for as many experts as the
+    store holds outside the pool's first experts, store_order); at acquire its pointer tables send each expert to
+    its bank copy, or to its slot when that slot is still valid, else to host memory (ExpertPool.prefill_table).
+    The products then read every offloaded expert from the bank (pointer tables per layer and bank, stage_ptrs),
+    not from host memory once per 64-row slot. The banks are
     allocated with the model, so the KV cache budget counts them. order: the layers' indices in the order a forward
     pass visits them, when a layer runs more than once (Inkling 2's loop core); the next copy is then of the next
     visit's layer. Default: each layer once, in list order."""
@@ -692,18 +693,26 @@ class PrefillStage:
                 m.stage_ptrs.append(tables)
             pool = pool_of(m)
             if pool is not None:
-                self.pooled[i] = (pool, [(b, j, half, t.clone(), *place) for b in range(2) for j in range(2)
-                                         for half in range(2) for t in (m.stage_ptrs[b][j][half],)
-                                         for place in (pool.slot_place(t),) if place is not None])
+                stacks = (m.gate_up, m.down)
+                self.pooled[i] = (pool, [(a, stacks[a // 2].gemm_ptrs[a % 2], stacks[a // 2].host[a % 2][0].numel(),
+                                          pool.slot_place(stacks[a // 2].gemm_ptrs[a % 2])) for a in range(4)])
+        experts = max((m.e1 - m.e0 for i, m in enumerate(layers) if i in self.pooled), default=0)
+        self.plans = [(torch.empty(experts, dtype=torch.int32, device=dev), torch.empty(experts, dtype=torch.int32,
+                                                                                         device=dev)) for _ in range(2)]
 
     def _copy(self, i: int, b: int) -> None:
         m = self.layers[i]
         if self.free[b] is not None:
             self.stream.wait_event(self.free[b])
         with torch.cuda.stream(self.stream):
-            for a in range(4):
-                src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
-                self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
+            if i in self.pooled:
+                pool, arrays = self.pooled[i]
+                capacity = min(self.banks[b][a].numel() // per for a, _, per, _ in arrays)
+                pool.stage([(src, self.banks[b][a], per) for a, src, per, _ in arrays], capacity, *self.plans[b])
+            else:
+                for a in range(4):
+                    src = (m.gate_up, m.down)[a // 2].host[a % 2].view(-1)
+                    self.banks[b][a][: src.numel()].copy_(src, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record(self.stream)
         self.ready[b], self.held[b] = ev, i
@@ -734,10 +743,11 @@ class PrefillStage:
             self._copy(i, b)
         torch.cuda.current_stream(m.device).wait_event(self.ready[b])
         if i in self.pooled:
-            pool, tables = self.pooled[i]
-            for bank, j, half, base, region, delta in tables:
-                if bank == b:
-                    m.stage_ptrs[b][j][half].copy_(pool.prefill_table(base, region, delta))
+            pool, arrays = self.pooled[i]
+            pos, held = (t[: m.e1 - m.e0] for t in self.plans[b])
+            for a, base, per, place in arrays:
+                table = pool.prefill_table(base, place, pos, held, self.banks[b][a].data_ptr(), per)
+                m.stage_ptrs[b][a // 2][a % 2].copy_(table)
         return b
 
     def release(self, m: "MoE", b: int) -> None:

@@ -1286,6 +1286,78 @@ __global__ void __launch_bounds__(256) pool_merge_kernel(float *y, const float *
   for (int i = threadIdx.x; i < dim; i += blockDim.x) y[row + i] = __ldcv(cpu_out + row + i);
 }
 
+/*
+ * pool_stage_plan_kernel (one block): the plan of a prefill stage copy of a pool layer. Each expert of the CPU store
+ * (in_store) without a valid slot gets the next bank position in expert order (pos 0, 1, ...; -2 past capacity: the
+ * step reads it from host memory); an expert in a valid slot gets pos -1 and its slot in held (else -1); experts
+ * outside the store get pos -3.
+ */
+__global__ void __launch_bounds__(kClassifyThreads)
+    pool_stage_plan_kernel(const int8_t *in_store, const int32_t *slot_of, const int32_t *valid, int experts,
+                           int capacity, int32_t *pos, int32_t *held) {
+  __shared__ int need[1024];
+  for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+    const int s = slot_of[e];
+    const bool h = s >= 0 && *reinterpret_cast<const volatile int32_t *>(valid + s) == 1;
+    need[e] = in_store[e] && !h;
+    held[e] = in_store[e] && h ? s : -1;
+  }
+  __syncthreads();
+  for (int e = threadIdx.x; e < experts; e += blockDim.x) {
+    int p = -3;
+    if (in_store[e] && !need[e]) {
+      p = -1;
+    } else if (need[e]) {
+      int rank = 0;
+      for (int q = 0; q < e; ++q) rank += need[q];
+      p = rank < capacity ? rank : -2;
+    }
+    pos[e] = p;
+  }
+}
+
+struct StageArrays {
+  const int64_t *src[4];
+  uint8_t *dst[4];
+  int64_t bytes[4];
+  int n;
+};
+
+/*
+ * pool_stage_copy_kernel: the experts with a bank position (pos >= 0) from host memory into the stage banks: for
+ * each array k, a.bytes[k] bytes at a.src[k][e] to a.dst[k] + pos[e] * a.bytes[k]. blockIdx.y is the expert; the
+ * blocks along x share its bytes, 16 at a time with 4 reads in flight per thread (byte by byte when the addresses or
+ * the size are not multiples of 16).
+ */
+__global__ void __launch_bounds__(256) pool_stage_copy_kernel(StageArrays a, const int32_t *pos) {
+  const int e = blockIdx.y;
+  const int p = pos[e];
+  if (p < 0) return;
+  const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (int k = 0; k < a.n; ++k) {
+    const int64_t n = a.bytes[k];
+    const uint8_t *src = reinterpret_cast<const uint8_t *>(a.src[k][e]);
+    uint8_t *dst = a.dst[k] + static_cast<int64_t>(p) * n;
+    if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst) | static_cast<uintptr_t>(n)) & 15) == 0) {
+      const uint4 *s4 = reinterpret_cast<const uint4 *>(src);
+      uint4 *d4 = reinterpret_cast<uint4 *>(dst);
+      const int64_t n4 = n / 16;
+      for (int64_t i = first; i < n4; i += 4 * step) {
+        uint4 v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (i + j * step < n4) v[j] = s4[i + j * step];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (i + j * step < n4) d4[i + j * step] = v[j];
+      }
+    } else {
+      for (int64_t i = first; i < n; i += step) dst[i] = src[i];
+    }
+  }
+}
+
 }  // namespace
 
 /*
@@ -1747,6 +1819,39 @@ SEVENTY_API int seventy_expert_pool_relu2(void *h, const float *s, int ld, int w
   if (pairs == 0) return 0;
   const dim3 grid((width + 255) / 256, pairs);
   pool_relu2_kernel<<<grid, 256, 0, stream>>>(static_cast<half *>(h), s, ld, width, pool_ids, clamp, inv_clamp, mode);
+  return launch_status();
+}
+
+/*
+ * The prefill stage copy of a pool layer on stream: pool_stage_plan_kernel (pos, held: int32 [experts] on the GPU;
+ * capacity: experts that the banks hold), then pool_stage_copy_kernel for up to 4 arrays (src: pointer tables, int64
+ * [experts] on the GPU; dst: bank base; bytes: per expert; arrays with src null are left out).
+ */
+SEVENTY_API int seventy_expert_pool_stage(const int8_t *in_store, const int32_t *slot_of, const int32_t *valid,
+                                          int experts, int capacity, int32_t *pos, int32_t *held,
+                                          const int64_t *src0, void *dst0, int64_t bytes0, const int64_t *src1,
+                                          void *dst1, int64_t bytes1, const int64_t *src2, void *dst2, int64_t bytes2,
+                                          const int64_t *src3, void *dst3, int64_t bytes3, cudaStream_t stream) {
+  using namespace seventy;
+  if (in_store == nullptr || slot_of == nullptr || valid == nullptr || pos == nullptr || held == nullptr ||
+      experts < 1 || experts > 1024 || capacity < 0)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  StageArrays a = {};
+  const int64_t *srcs[4] = {src0, src1, src2, src3};
+  void *dsts[4] = {dst0, dst1, dst2, dst3};
+  const int64_t bytes[4] = {bytes0, bytes1, bytes2, bytes3};
+  for (int k = 0; k < 4; ++k) {
+    if (srcs[k] == nullptr) continue;
+    if (dsts[k] == nullptr || bytes[k] < 1) return SEVENTY_ERR_INVALID_ARGUMENT;
+    a.src[a.n] = srcs[k];
+    a.dst[a.n] = static_cast<uint8_t *>(dsts[k]);
+    a.bytes[a.n] = bytes[k];
+    ++a.n;
+  }
+  pool_stage_plan_kernel<<<1, kClassifyThreads, 0, stream>>>(in_store, slot_of, valid, experts, capacity, pos, held);
+  const int rc = launch_status();
+  if (rc || a.n == 0) return rc;
+  pool_stage_copy_kernel<<<dim3(2, experts), 256, 0, stream>>>(a, pos);
   return launch_status();
 }
 

@@ -313,9 +313,10 @@ def test_cpu_decode_with_a_late_side_stream(nvfp4, monkeypatch):
 
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, monkeypatch):
-    """With a GPU expert pool (4 slots of the 8 experts of the GPU share), the prefill stage copies only the 8
+    """With a GPU expert pool (4 slots of the 8 experts of the GPU share), the prefill stage has banks for the 8
     experts that are in host memory only, and a prefill step reads the experts that the slots hold from the slots:
-    with garbage in the CPU store's copy of a slot's expert the step still gives the GPU path's bits."""
+    with garbage in the CPU store's copy of a slot's expert the step still gives the GPU path's bits. An expert
+    whose slot is no longer valid comes from its copy in the stage bank (garbage in the slot then)."""
     import ctypes
 
     from seventy import memory
@@ -331,9 +332,17 @@ def test_prefill_reads_the_pool_slots_and_stages_the_other_host_experts(nvfp4, m
     held = [e for e in cpu.cpu_pool.owner.tolist() if e >= 0]
     assert len(held) == 4
     store = cpu.cpu
-    for e in held:
-        for region in range(cpu_experts.REGIONS):
-            size = store.region(region)[1] // store.slots
-            if size:
-                ctypes.memset(store.expert_pointers(region)[e], 0x55, size)
+    pool = cpu.cpu_pool
+    sizes = {region: store.region(region)[1] // store.slots for region in range(cpu_experts.REGIONS)}
+    saved = {(e, region): ctypes.string_at(store.expert_pointers(region)[e], size)
+             for e in held for region, size in sizes.items() if size}
+    for (e, region), data in saved.items():
+        ctypes.memset(store.expert_pointers(region)[e], 0x55, len(data))
+    assert torch.equal(cpu(x), want)
+    for (e, region), data in saved.items():
+        ctypes.memmove(store.expert_pointers(region)[e], data, len(data))
+    s = int(pool.slot_of[held[0]])
+    pool.valid[s] = 0
+    pool.up_bank[s].fill_(0x55)
+    pool.down_bank[s].fill_(0x55)
     assert torch.equal(cpu(x), want)
