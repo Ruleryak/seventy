@@ -34,7 +34,7 @@ from ..expert_profiles import PROFILE_VERSION, builtin_profile, load_profile, pr
 from ..parallel import MLP_ALIGN, Parallel
 from ..split import balanced
 from ..upload import to_device
-from .layers import ACTIVE_LORA, Linear, Source, _to_dtype, side_stream
+from .layers import ACTIVE_LORA, Linear, Source, _to_dtype, device_index, side_stream
 
 SMALL_TOKENS = 64
 FUSED_ROUTE_TOKENS = 8
@@ -760,8 +760,7 @@ def join_prefetch(device) -> None:
     """Make the current stream of device wait for the prefetch copies started since the last join (the end of a
     forward pass: each request is then complete before the next forward pass requests again, and a CUDA graph joins
     its side stream)."""
-    index = torch.device(device).index
-    layers = _PREFETCHING.pop(index, None)
+    layers = _PREFETCHING.pop(device_index(device), None)
     if layers is not None:
         for m in layers:
             m.pf_open = False
