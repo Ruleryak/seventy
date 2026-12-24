@@ -58,7 +58,7 @@ def test_a_graph_of_fewer_rows_takes_the_first_drafts():
     g = SpecGraphs.__new__(SpecGraphs)
     g.block, g.top, g.width, g.device = 8, 4, 3, torch.device("cuda")
     g.cache = types.SimpleNamespace(scratch_slot=99, scratch_block=7)
-    g.buckets, g.rows, g.packed, g.sent = (2,), {2: 5}, {}, {}
+    g.buckets, g.rows, g.packed, g.sent, g.host_copied = (2,), {2: 5}, {}, {}, {}
     fields = {name: shape for name, shape, _, _ in g._fields((2, 5))}
     assert fields["tokens"] == (2, 5) and fields["q"] == (2, 4, 4) and fields["u_residual"] == (2, 5)
     assert fields["u_gumbel"] == (2, 7, 4)
