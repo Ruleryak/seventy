@@ -428,8 +428,9 @@ __global__ void __launch_bounds__(128) hc_up_combine_kernel(half *x, const float
  * 7 bits times an FP16 value): the products use the values of the checkpoint, not the FP16 rounding of them. A lane
  * reads 8 int8 values (one 8-byte load) where the FP16 kernels read 8 FP16 values, so the weight bytes are half. An
  * int8 value q becomes FP32 as the bits 0x4B000000 + (q + 128) less 2^23 + 128 (exact, without I2F). At a tile of
- * kHcTileWide values the down kernel keeps 5 blocks per SM (410 blocks at a hidden size of 2560: 2 waves, as the FP16
- * kernel; 4 blocks without the bound).
+ * kHcTileWide values the down kernel keeps 5 blocks per SM (hc_down_split_q8_wide_kernel: 410 blocks at a hidden
+ * size of 2560 in 2 waves, as the FP16 kernel; 4 blocks without the bound). At kHcTileNarrow it has no block minimum
+ * (a minimum of 1 or 4 blocks made it take 128 to 213 registers, and 1 to 8 rows up to 14 % slower).
  */
 __device__ __forceinline__ void q8_values(uint2 q, float d, float (&w)[8]) {
   const uint32_t x = q.x ^ 0x80808080u, y = q.y ^ 0x80808080u;
@@ -445,11 +446,10 @@ __device__ __forceinline__ float q8_scale(const uint8_t *row, int k, int c) {
 }
 
 template <int R, int T>
-__global__ void __launch_bounds__(128, T == kHcTileWide ? 5 : 1) hc_down_split_q8_kernel(float *rs_out, float *s, float *inject, const float *h,
-                                                               const float *norm, const uint8_t *first,
-                                                               int64_t row_bytes, int k, int hidden, int c_used,
-                                                               int rank, int hc, float eps, float *dot_part,
-                                                               float *ss_part, int *counters) {
+__device__ __forceinline__ void hc_down_split_q8(float *rs_out, float *s, float *inject, const float *h,
+                                                 const float *norm, const uint8_t *first, int64_t row_bytes, int k,
+                                                 int hidden, int c_used, int rank, int hc, float eps, float *dot_part,
+                                                 float *ss_part, int *counters) {
   constexpr int kRuns = T / 256;
   __shared__ float rs_s[R][kHcMaxStreams];
   __shared__ int last;
@@ -543,6 +543,27 @@ __global__ void __launch_bounds__(128, T == kHcTileWide ? 5 : 1) hc_down_split_q
     }
   }
   if (tid == 0) counters[grp] = 0;
+}
+
+template <int R, int T>
+__global__ void __launch_bounds__(128) hc_down_split_q8_kernel(float *rs_out, float *s, float *inject, const float *h,
+                                                               const float *norm, const uint8_t *first,
+                                                               int64_t row_bytes, int k, int hidden, int c_used,
+                                                               int rank, int hc, float eps, float *dot_part,
+                                                               float *ss_part, int *counters) {
+  hc_down_split_q8<R, T>(rs_out, s, inject, h, norm, first, row_bytes, k, hidden, c_used, rank, hc, eps, dot_part,
+                         ss_part, counters);
+}
+
+template <int R, int T>
+__global__ void __launch_bounds__(128, 5) hc_down_split_q8_wide_kernel(float *rs_out, float *s, float *inject,
+                                                                       const float *h, const float *norm,
+                                                                       const uint8_t *first, int64_t row_bytes, int k,
+                                                                       int hidden, int c_used, int rank, int hc,
+                                                                       float eps, float *dot_part, float *ss_part,
+                                                                       int *counters) {
+  hc_down_split_q8<R, T>(rs_out, s, inject, h, norm, first, row_bytes, k, hidden, c_used, rank, hc, eps, dot_part,
+                         ss_part, counters);
 }
 
 /* hc_up_combine_q8_kernel: warp j takes column j of the block input: the weight rows g hidden + j of the hc streams.
@@ -1090,9 +1111,14 @@ SEVENTY_API int seventy_hc_down_split_q8(float *rs, float *s, float *inject, con
     constexpr int T = decltype(tile)::value;
     hc_rows(rows, [&](auto r) {
       constexpr int R = decltype(r)::value;
-      hc_down_split_q8_kernel<R, T><<<dim3(groups, slices), 128, 0, stream>>>(
-          rs, s, inject, h, norm, static_cast<const uint8_t *>(first), row_bytes, k, hidden, c_used, rank, hc, eps,
-          dot_part, ss_part, counters);
+      if constexpr (T == kHcTileWide)
+        hc_down_split_q8_wide_kernel<R, T><<<dim3(groups, slices), 128, 0, stream>>>(
+            rs, s, inject, h, norm, static_cast<const uint8_t *>(first), row_bytes, k, hidden, c_used, rank, hc, eps,
+            dot_part, ss_part, counters);
+      else
+        hc_down_split_q8_kernel<R, T><<<dim3(groups, slices), 128, 0, stream>>>(
+            rs, s, inject, h, norm, static_cast<const uint8_t *>(first), row_bytes, k, hidden, c_used, rank, hc, eps,
+            dot_part, ss_part, counters);
     });
   });
   return launch_status();

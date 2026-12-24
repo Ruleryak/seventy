@@ -69,10 +69,11 @@ HC_SPLIT = os.environ.get("SEVENTY_HC_SPLIT", "1") == "1"
 0: the unsliced one up to kernels.HC_ROWS rows, cuBLAS above (SEVENTY_HC_SPLIT)."""
 HC_Q8_ROWS = 128
 """Most rows of the first product of a Q8_0 hyper-connection on its tensor-core kernel (in launches of
-kernels.HC_MMA_ROWS rows); more rows take cuBLAS on FP16 weights that the step dequantizes."""
-HC_Q8_UP_ROWS = 1 << 30
+kernels.HC_MMA_ROWS rows); more rows take cuBLAS on FP16 weights that the step dequantizes (faster there: V100,
+whole calls at hidden 2048 and 2560, 129 to 2048 rows)."""
+HC_Q8_UP_ROWS = 128
 """Most rows of the second product of a Q8_0 hyper-connection on its tensor-core kernel with the combine step; more rows
-take cuBLAS on FP16 weights that the step dequantizes."""
+take cuBLAS on FP16 weights that the step dequantizes (as fast or faster at 192 to 2048 rows, V100)."""
 
 
 class HyperConnection:
