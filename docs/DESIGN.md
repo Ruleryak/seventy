@@ -307,7 +307,7 @@ The planner and the engine use one memory model. Per GPU:
   host memory by least recent use; the plan kernel copies a missing expert in the same kernel, in the CUDA graph.
   Prefill copies each layer's host experts into one of two GPU banks while the layer before computes
   (`PrefillStage`). The experts are page-locked with `cudaHostRegister` (`seventy/pinned.py`). The kernels read the
-  same values in the same order, so the replies keep their bits. Built-in profiles are in `seventy/profiles/`.
+  same values in the same order, so each step keeps its bits. Built-in profiles are in `seventy/profiles/`.
 - CPU experts (`--expert-compute cpu`; `seventy/ops/cpu_experts.py`): the host experts are in one page-locked store
   in the forms of the exact GPU kernels, split over two NUMA nodes. In decode steps a CUDA host function (captured in
   the graphs) runs the CPU layer on a side stream while the GPU computes its own picks; `moe_finish` adds all picks in
@@ -319,7 +319,7 @@ The planner and the engine use one memory model. Per GPU:
   pinned staging bank, from the cache or by `O_DIRECT` reads, so the kernels read the same bytes as with the experts
   in host memory. Each rank keeps 16 reads in flight (`SEVENTY_EXPERT_DISK_THREADS`; MiniCPM5-15B-A2.5B Q4_K_M, one
   V100: 1.5 to 3.7 % faster decoding than with 8).
-- Decode prefetch (`--expert-prefetch`, off by default) keeps the outputs bit for bit.
+- Decode prefetch (`--expert-prefetch`, off by default) keeps the bits of each step.
 - KV split (Flash-Next on 4 GPUs): the two GPUs of a KV head keep its even and odd slots and merge the halves
   (`seventy_ar_attn_merge`).
 - MTP (`seventy/model/mtp.py`, `mtp_exp.py`): Qwen4 drafts 3 tokens by default. The drafter recognizes Qwen's first
@@ -405,5 +405,7 @@ The planner and the engine use one memory model. Per GPU:
 - A request that starts from a prefix-cache entry has the state of a cold request whose prefill steps end at that
   token, bit for bit. Other step sizes or GPU counts change the order of sums, so greedy outputs can part at a near
   tie.
-- Experts in host memory, on disk or prefetched do not change the output.
+- Experts in host memory, on disk or prefetched keep the bits of each step. With `--repeatable` the replies are
+  also the same. In the default mode the choice of plain or verify steps by measured time can change, and then a
+  reply can change.
 - Speed claims come from step timings in the real server.
