@@ -1496,10 +1496,10 @@ def test_a_gguf_repository_whose_card_names_no_base_model_takes_the_repository_o
 
         def model_info(self, repo, revision=None, files_metadata=False):
             if repo not in repos:
-                import httpx
+                import httpx2
                 from huggingface_hub.errors import RepositoryNotFoundError
 
-                missing = httpx.Response(404, request=httpx.Request("GET", f"https://hub.example/api/models/{repo}"))
+                missing = httpx2.Response(404, request=httpx2.Request("GET", f"https://hub.example/api/models/{repo}"))
                 raise RepositoryNotFoundError(repo, response=missing)
             sib = [type("S", (), {"rfilename": k, "size": len(v)})() for k, v in repos[repo].items()]
             return type("I", (), {"siblings": sib, "card_data": None})()

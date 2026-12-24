@@ -929,6 +929,25 @@ def test_hub_errors_read_as_plain_words():
     assert models.search_unsupported(HubError()) and not models.search_unsupported(RuntimeError())
 
 
+def test_hub_errors_need_only_the_pinned_hub_stack(monkeypatch):
+    """hub_errors() works in an environment that has no httpx module (huggingface-hub 2.4 uses httpx2): it catches
+    the HTTP status errors of huggingface_hub and the transport errors of the client that huggingface_hub uses, and
+    it does not catch program errors."""
+    import sys
+
+    import httpx2
+    from huggingface_hub.errors import RepositoryNotFoundError
+
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    errors = models.hub_errors()
+    missing = httpx2.Response(404, request=httpx2.Request("GET", "https://hub.example/api/models/owner/model"))
+    assert isinstance(RepositoryNotFoundError("owner/model", response=missing), errors)
+    for transport in (httpx2.ConnectError("refused"), httpx2.ReadTimeout("slow"), httpx2.RemoteProtocolError("cut")):
+        assert isinstance(transport, errors)
+    assert isinstance(ConnectionRefusedError(), errors)
+    assert not isinstance(RuntimeError(), errors) and not isinstance(KeyError("x"), errors)
+
+
 def test_a_gguf_check_reads_no_header_until_one_variant_is_chosen(monkeypatch):
     """A check of a GGUF repository with no variant chosen lists the variants from the file names and sizes and
     reads no file header (a caching mirror turns each range read into a full download); with one variant chosen it

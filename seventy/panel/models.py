@@ -683,12 +683,13 @@ def remote_is_gguf(repo: str, revision: str | None = None, endpoint: str | None 
 def hub_errors() -> tuple:
     """The exception types of a failed request to the Hub or to the download endpoint: the operating system's and
     huggingface_hub's (OSError: also its HTTP status errors and FileNotFoundError), an entry that is not there, an
-    answer that cannot be parsed (ValueError: also JSON errors), and the HTTP client's transport errors. Other
-    exceptions are program errors and are not caught as these."""
-    import httpx
-    from huggingface_hub.errors import EntryNotFoundError
+    answer that cannot be parsed (ValueError: also JSON errors), and the transport errors of the HTTP client that
+    huggingface_hub uses: the HTTP error base class of HfHubHTTPError (httpx2.HTTPError with huggingface-hub 2.4).
+    Other exceptions are program errors and are not caught as these."""
+    from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
 
-    return (OSError, ValueError, EntryNotFoundError, httpx.HTTPError)
+    transport = tuple(b for b in HfHubHTTPError.__bases__ if not issubclass(b, OSError))
+    return (OSError, ValueError, EntryNotFoundError) + transport
 
 
 def hub_missing(e: Exception) -> bool:
