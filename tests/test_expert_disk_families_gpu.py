@@ -323,7 +323,9 @@ def test_a_nano_cpu_disk_layer_gives_the_bits_of_the_cpu_store_without_a_pool(ki
 def test_an_inkling_cpu_disk_layer_gives_the_bits_of_the_cpu_store(kinds, disk, visits, stage, tmp_path,
                                                                      monkeypatch):
     """--expert-compute cpu with --expert-disk on Inkling 2: the CPU computes the host picks of decode steps from the
-    staging bank (poisoned before each run), with the bits of the CPU store in host memory."""
+    staging bank (poisoned before each run), with the bits of the CPU store in host memory. A layer of the disk tier
+    has no GPU expert cache, so the layer in host memory is the one without it (--expert-cache off)."""
+    from seventy import memory
     from seventy.model.moe import Inkling2MoE
 
     if not cpu_experts.cpu_supported():
@@ -335,10 +337,13 @@ def test_an_inkling_cpu_disk_layer_gives_the_bits_of_the_cpu_store(kinds, disk, 
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
     monkeypatch.setattr(moe, "DISK_TIERS", {})
     monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "off")
     host = Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False, visits=visits)
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "auto")
     monkeypatch.setattr(moe, "EXPERT_DISK", disk)
     layer = Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False, visits=visits)
     assert host.cpu is not None and layer.cpu is not None and layer.disk_layer is not None
+    assert host.cpu_pool is None and layer.cpu_pool is None
     if stage:
         order = [0] * visits
         assert moe.link_prefill_stage([host], order) is not None and moe.link_prefill_stage([layer], order) is not None
@@ -390,7 +395,9 @@ def _mxfp4_file_checkpoint(seed: int, folder):
 def test_a_nano_mxfp4_disk_layer_gives_the_host_layer_bits(disk, compute, tmp_path, monkeypatch):
     """Mistral's MXFP4 experts of Nano with the disk tier (LatentMoE._disk_mxfp4): the tier reads each offloaded
     expert's codes and UE8M0 scales from the safetensors file into the NVFP4 GEMM tiles of the staging bank (poisoned
-    before each step); decode and prompt steps, on the GPU or the CPU store, give the host layer's bits."""
+    before each step); decode and prompt steps, on the GPU or the CPU store, give the host layer's bits. A layer of
+    the disk tier has no GPU expert cache, so the host layer is the one without it (--expert-cache off)."""
+    from seventy import memory
     from test_latent_moe_layer import _inputs as mx_inputs
 
     if compute == "cpu" and not cpu_experts.cpu_supported():
@@ -400,10 +407,13 @@ def test_a_nano_mxfp4_disk_layer_gives_the_host_layer_bits(disk, compute, tmp_pa
     monkeypatch.setattr(moe, "EXPERT_POOL", 4)
     monkeypatch.setattr(moe, "DISK_TIERS", {})
     monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "off")
     host = lm.LatentMoE(spec, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    monkeypatch.setattr(memory, "EXPERT_CACHE", "auto")
     monkeypatch.setattr(moe, "EXPERT_DISK", disk)
     layer = lm.LatentMoE(spec, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
     assert layer.disk_layer is not None and layer.gate_up.gemm is not None and layer.gate_up.host is None
+    assert host.pool is None and layer.pool is None
     assert (layer.cpu is not None) == (host.cpu is not None) == (compute == "cpu")
     moe.finish_disk_tiers([layer])
     tier = layer.disk_tier
