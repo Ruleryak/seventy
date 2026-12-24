@@ -46,7 +46,7 @@ def test_metrics_show_the_allocator_counters(tmp_path, monkeypatch):
 
     cfg = types.SimpleNamespace(image_token_id=None, video_token_id=None, vision_start_token_id=None,
                                 vision_end_token_id=None, text=types.SimpleNamespace(vocab_size=1000))
-    setup = types.SimpleNamespace(tokenizer=None, closing=((), -1), images=None)
+    setup = types.SimpleNamespace(tokenizer=None, closing=((), -1), images=None, reply_format=None)
     family = types.SimpleNamespace(chat=lambda path, c: setup, sampling_defaults={})
     monkeypatch.setattr(server, "load_config", lambda path, yarn_factor=None: cfg)
     monkeypatch.setattr(server.families, "of", lambda c: family)
