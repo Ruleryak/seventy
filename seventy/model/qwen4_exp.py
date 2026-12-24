@@ -68,7 +68,10 @@ HC_SPLIT = os.environ.get("SEVENTY_HC_SPLIT", "1") == "1"
 """Hyper-connections of 1 to 8 rows on the fused kernels with the sliced first product (seventy_hc_down_split);
 0: the unsliced one up to kernels.HC_ROWS rows, cuBLAS above (SEVENTY_HC_SPLIT)."""
 HC_Q8_ROWS = 128
-"""Most rows of the Q8_0 hyper-connection kernels (in launches of kernels.HC_MMA_ROWS rows); more rows (prefill)
+"""Most rows of the first product of a Q8_0 hyper-connection on its tensor-core kernel (in launches of
+kernels.HC_MMA_ROWS rows); more rows take cuBLAS on FP16 weights that the step dequantizes."""
+HC_Q8_UP_ROWS = 1 << 30
+"""Most rows of the second product of a Q8_0 hyper-connection on its tensor-core kernel with the combine step; more rows
 take cuBLAS on FP16 weights that the step dequantizes."""
 
 
@@ -125,12 +128,13 @@ class HyperConnection:
         return True
 
     def _call_q8(self, h: torch.Tensor):
-        """__call__ on the Q8_0 weights: 1 to 8 rows on the fused kernels with FP32 activations
-        (seventy_hc_down_split_q8, seventy_hc_up_combine_q8); up to HC_Q8_ROWS rows seventy_hc_norm, then the tensor-core kernels
-        (seventy_hc_down_q8_mma with the act step, seventy_hc_up_q8_mma with the combine step) in launches of up to
-        kernels.HC_MMA_ROWS rows of nearly equal size (each row's sums do not depend on the others); more rows the
-        FP16 path on weights dequantized for the step (kernels.hc_q8_dequant: the values of the FP16 copy), the
-        first product's rows padded with zero rows to a multiple of 32."""
+        """__call__ on the Q8_0 weights. 1 to 8 rows: the fused kernels with FP32 activations
+        (seventy_hc_down_split_q8, seventy_hc_up_combine_q8). More rows: seventy_hc_norm, then the first product with
+        the act step on tensor cores (seventy_hc_down_q8_mma, in launches of up to kernels.HC_MMA_ROWS rows of nearly
+        equal size: each row's sums do not depend on the others) up to HC_Q8_ROWS rows, above on cuBLAS with the FP16
+        values of the weight (kernels.hc_q8_dequant, the rows padded with zero rows to a multiple of 32) and
+        seventy_hc_act; the second product with the combine step on tensor cores (seventy_hc_up_q8_mma) up to
+        HC_Q8_UP_ROWS rows, above on cuBLAS with the FP16 values and seventy_hc_combine."""
         from ..ops import kernels
 
         first, up = self.q8
@@ -143,20 +147,20 @@ class HyperConnection:
             s = torch.empty(rows, self.rank, dtype=torch.float16, device=h.device)
             inject = (torch.empty(rows, self.hc, dtype=torch.float32, device=h.device) if self.used > self.rank
                       else None)
-            x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
             parts = -(-rows // kernels.HC_MMA_ROWS)
             for i in range(parts):
                 a, b = rows * i // parts, rows * (i + 1) // parts
                 kernels.hc_down_q8_mma(n[a:b], first, self.used, self.rank, self.hc, self.work, s[a:b],
                                        inject[a:b] if inject is not None else None)
-            for i in range(parts):
-                a, b = rows * i // parts, rows * (i + 1) // parts
-                kernels.hc_up_q8_mma(s[a:b], up, n[a:b], self.hc, x[a:b])
+        else:
+            w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
+            s, inject = kernels.hc_act(torch.mm(n, w1.T, out_dtype=torch.float32), self.rank, self.hc,
+                                       self.used > self.rank)
+            del w1
+        if rows <= HC_Q8_UP_ROWS:
+            x = torch.empty(rows, self.hidden, dtype=torch.float16, device=h.device)
+            kernels.hc_up_q8_mma(s, up, n, self.hc, x)
             return x, inject
-        w1 = kernels.hc_q8_dequant(first, self.k, -(-self.used // 32) * 32)
-        d = torch.mm(n, w1.T, out_dtype=torch.float32)
-        del w1
-        s, inject = kernels.hc_act(d, self.rank, self.hc, self.used > self.rank)
         u = torch.mm(s, kernels.hc_q8_dequant(up, self.rank, up.shape[0]).T, out_dtype=torch.float32)
         return kernels.hc_combine(u, n, self.hc), inject
 
