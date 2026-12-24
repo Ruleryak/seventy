@@ -252,8 +252,10 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
     (memory.expert_host_share; in the layers that the CPU computes, memory.cpu_expert_layers, those of their GPU
     expert pool), and each GPU keeps two banks of its host experts for prefill (moe.PrefillStage). The host-memory
     check counts these experts, the n-gram tables, a GGUF embedding table and the logits buffer in page-locked memory
-    (memory.host_memory, the rule of the panel's figure). An MTP drafter in a separate GGUF file
-    (Family.gguf_mtp_bytes) counts as a drafter."""
+    (memory.host_memory, the rule of the panel's figure). When the copies of the GPU expert pool's experts make the
+    host memory short (the available memory less memory.CPU_POOL_SPARE) and the start fits without them, the pool
+    turns off (memory.cpu_pool_off) with a note. An MTP drafter in a separate GGUF file (Family.gguf_mtp_bytes) counts
+    as a drafter."""
     offload = getattr(config, "expert_offload", 0.0)
     if not 0.0 <= offload <= 1.0:
         raise RuntimeError(f"--expert-offload is a share of the experts from 0 to 1, not {offload}")
@@ -276,11 +278,24 @@ def _check_weights_fit(config: EngineConfig, devices: list[int], cfg) -> None:
         raise RuntimeError(f"--expert-disk {problem}")
     if offload > 0:
         table = memory.host_table_bytes(config.model)
-        ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk, host=host)
         streams = start_streams(getattr(config, "max_num_seqs", None))
-        pinned = memory.host_memory(config.model, cfg, ram, streams,
-                                    memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None)))
+        drafts = memory.draft_tokens(cfg, config.draft_model, getattr(config, "mtp_tokens", None))
+        ram, _, in_files = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk, host=host)
+        pinned = memory.host_memory(config.model, cfg, ram, streams, drafts)
         free = memory.available_host_memory()
+        if (layers is not None and layers.pool and free is not None
+                and pinned.total + table > free - memory.CPU_POOL_SPARE):
+            _, host_alone = memory.offload_split(config.model, cfg, len(devices), offload, cpu_layers=layers.cpu)
+            ram_alone, _, files_alone = memory.expert_disk_split(config.model, cfg, len(devices), offload, disk,
+                                                                 host=host_alone)
+            pinned_alone = memory.host_memory(config.model, cfg, ram_alone, streams, drafts)
+            if pinned_alone.total + table <= free:
+                fallbacks.report(f"the GPU expert cache is off: with the copies of its experts, host memory needs "
+                                 f"{(pinned.total + table) / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB is available "
+                                 f"({memory.CPU_POOL_SPARE >> 30} GiB stays free); decode steps compute the GPU's "
+                                 f"experts with its own kernels (SEVENTY_CPU_EXPERT_POOL=off)")
+                memory.cpu_pool_off()
+                ram, in_files, pinned = ram_alone, files_alone, pinned_alone
         if free is not None and pinned.total + table > free:
             files = f", {in_files / 2**30:.1f} GiB stay in the model files" if disk else ""
             raise RuntimeError(f"--expert-offload {offload} keeps about {ram / 2**30:.1f} GiB of "

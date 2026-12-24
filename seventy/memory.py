@@ -1280,6 +1280,21 @@ CPU_EXPERT_POOL = os.environ.get("SEVENTY_CPU_EXPERT_POOL", "all")
 the GPU with its own kernels), or "off" (no pool: the step of seventy 2.0.2)."""
 
 
+CPU_POOL_SPARE = 4 << 30
+"""Host memory that the GPU expert pool leaves free: a start (engine._check_weights_fit) and a plan of the control
+panel (panel.planner.plan) turn the pool off when the experts in host memory with the copies of the pool's experts,
+the n-gram tables and the engine's buffers take more than the available host memory less this, and fit without
+the copies."""
+
+
+def cpu_pool_off() -> None:
+    """Turn the GPU expert pool off in this process and in the worker processes that it starts (CPU_EXPERT_POOL and
+    SEVENTY_CPU_EXPERT_POOL "off")."""
+    global CPU_EXPERT_POOL
+    CPU_EXPERT_POOL = "off"
+    os.environ["SEVENTY_CPU_EXPERT_POOL"] = "off"
+
+
 def cpu_expert_pool(gpu_share: int) -> int:
     """The pool slots (CPU_EXPERT_POOL) of a MoE layer whose GPU share with --expert-compute cpu is gpu_share
     experts. The CPU store holds the offloaded experts and those of the slots."""

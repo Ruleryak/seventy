@@ -380,6 +380,27 @@ def _named_read_errors(fn):
 
 @_named_read_errors
 def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None) -> dict:
+    """The plan of a start with settings s on this machine (_plan). With --expert-compute cpu, the GPU expert cache
+    (memory.cpu_expert_layers: pool) keeps copies of the GPU's experts in host memory (host_expert_cache); when the
+    experts in host memory with them, the n-gram tables and the engine's buffers (host_need) take more than the free
+    host memory less memory.CPU_POOL_SPARE, and the start fits without them, the plan is the one without the cache
+    (expert_cache_off: the bytes of the copies), as the engine's start check decides."""
+    out = _plan(s, inv, profiles, probes)
+    cache = out.get("host_expert_cache") or 0
+    if cache and inv.ram_available and out.get("host_need", 0) > inv.ram_available - memory.CPU_POOL_SPARE:
+        alone = _plan(s, inv, profiles, probes, cache=False)
+        if not alone.get("host_short"):
+            alone["expert_cache_off"] = cache
+            alone["warnings"].append(f"the GPU expert cache is off: with its copies of the GPU's experts "
+                                     f"({cache / 2**30:.1f} GiB) the free host memory is too small; decode steps are "
+                                     f"slower without it")
+            return alone
+    return out
+
+
+def _plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: Probes | None = None,
+          cache: bool = True) -> dict:
+    """plan, with the GPU expert cache (cache) or without it."""
     errors, warnings = list(gpu_set_problems(inv, s.gpus)), []
     tp = max(1, len(s.gpus))
     out: dict = {"ok": False, "errors": errors, "warnings": warnings, "tp": tp}
@@ -466,7 +487,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     pool = memory.expert_pool(cfg)
     cpu_layers = memory.cpu_expert_layers(s.model, cfg) if s.expert_compute == "cpu" and offload else None
     on_cpu = cpu_layers.cpu if cpu_layers else frozenset()
-    on_pool = cpu_layers.pool if cpu_layers else frozenset()
+    on_pool = cpu_layers.pool if cpu_layers and cache else frozenset()
     known = {g.id: g for g in inv.gpus}
     nvml_bytes = gpu_memory(inv, s.gpus)
     held = gpu_held(inv, s.gpus)
@@ -551,6 +572,10 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     table = memory.host_table_bytes(s.model)
     if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
         _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
+    copies = 0
+    if on_pool:
+        copies = (memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)[1]
+                  - memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu)[1])
     disk_experts = staging = 0
     if disk:
         host_experts, staging, disk_experts = memory.expert_disk_split(s.model, cfg, tp, offload, disk, pool,
@@ -566,7 +591,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     if mode not in (None, "preload"):
         table = 0
     tier_min = memory.host_tier_minimum(per_slot, per_block, tp) if s.prefix_cache and s.host_cache_gib != 0 else 0
-    out.update({"host_table": table, "host_experts": host_experts, "host_buffers": pinned.buffers,
+    out.update({"host_table": table, "host_experts": host_experts, "host_expert_cache": copies,
+                "host_need": table + pinned.total, "host_buffers": pinned.buffers,
                 "disk_experts": disk_experts, "host_staging": staging,
                 "host_cache": host_cache, "host_tier_min": tier_min, "ram_available": inv.ram_available,
                 "ngram_mode": mode, "host_short": False})
@@ -816,7 +842,9 @@ def count_plans(model: str, draft_model: str | None, inv: Inventory, profiles: P
             row["note"] = ((row.get("note") or "") + ("; " if row.get("note") else "") +
                            f"its n-gram tables take {host_table / 2**30:.0f} GiB of host memory")
         if row["state"] != "no":
-            row["host_parts"] = {"tables": host_table, "experts": int(p.get("host_experts") or 0),
+            copies = int(p.get("host_expert_cache") or 0)
+            row["host_parts"] = {"tables": host_table, "experts": int(p.get("host_experts") or 0) - copies,
+                                 "expert_cache": copies,
                                  "buffers": int(p.get("host_buffers") or 0),
                                  "prefix_cache": int(p.get("host_tier_min") or 0)}
             row["host"] = sum(row["host_parts"].values())

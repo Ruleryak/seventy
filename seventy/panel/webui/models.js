@@ -44,6 +44,7 @@ function hostParts(parts) {
   const out = [];
   if (parts.tables) out.push(`n-gram tables ${fmt.gib(parts.tables)}`);
   if (parts.experts) out.push(`experts ${fmt.gib(parts.experts)}`);
+  if (parts.expert_cache) out.push(`copies of the GPU expert cache ${fmt.gib(parts.expert_cache)}`);
   if (parts.buffers) out.push(`engine buffers ${fmt.gib(parts.buffers)}`);
   if (parts.prefix_cache) out.push(`prefix cache at least ${fmt.gib(parts.prefix_cache)}`);
   return out.join(", ") || "nothing";

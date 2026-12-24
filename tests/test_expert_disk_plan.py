@@ -140,3 +140,66 @@ def test_expert_prefetch_and_the_disk_tier_exclude_each_other(capsys, monkeypatc
     plain, on_disk = layer(None), layer(object())
     assert moe.link_prefetch(before + [plain]) == 1 and before[0].prefetch_next is plain
     assert moe.link_prefetch(before + [on_disk]) == 0
+
+
+def test_the_plan_turns_the_gpu_expert_cache_off_when_host_memory_does_not_hold_its_copies(minicpm5_q4km, monkeypatch):
+    """--expert-compute cpu with the GPU expert cache: the plan counts the copies of the GPU's experts in host memory
+    (host_expert_cache). With free host memory that holds the experts with the copies (and memory.CPU_POOL_SPARE more)
+    the cache stays on; with memory that holds them only without the copies, the plan is the one without the cache,
+    with a warning, as the engine's start check decides."""
+    import dataclasses
+
+    from seventy import memory
+    from seventy.panel import planner
+    from seventy.panel.supervisor import Settings
+    from test_panel_families import fake_inventory
+
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL_GATED", True)
+    monkeypatch.setattr(memory, "CPU_EXPERT_POOL", "all")
+    folder, _ = minicpm5_q4km
+    inv = fake_inventory(1)
+    s = Settings(model=str(folder), gpus=[0], expert_offload=0.5, expert_compute="cpu")
+    on = planner.plan(s, inv)
+    assert not on["errors"] and on["host_expert_cache"] > 0 and "expert_cache_off" not in on, on["errors"]
+    tight = dataclasses.replace(inv, ram_available=on["host_need"] - on["host_expert_cache"] // 2
+                                + memory.CPU_POOL_SPARE)
+    off = planner.plan(s, tight)
+    assert not off["errors"] and off["expert_cache_off"] == on["host_expert_cache"], off["errors"]
+    assert off["host_expert_cache"] == 0 and off["host_experts"] == on["host_experts"] - on["host_expert_cache"]
+    assert any("GPU expert cache is off" in w for w in off["warnings"])
+    short = planner.plan(s, dataclasses.replace(inv, ram_available=on["host_need"] // 4))
+    assert short["host_short"] and "expert_cache_off" not in short
+
+
+def test_the_plan_keeps_the_gpu_expert_cache_only_where_host_memory_holds_it(monkeypatch):
+    """planner.plan with a plan that has copies of the GPU expert cache (host_expert_cache): the plan with the cache
+    when the free host memory less memory.CPU_POOL_SPARE holds host_need; else the plan without the cache, when that
+    one is not short of host memory (expert_cache_off and a warning); else the plan with the cache and its error."""
+    import dataclasses
+
+    from seventy import memory
+    from seventy.panel import planner
+    from test_panel_families import fake_inventory
+
+    GIB = 1 << 30
+    calls = []
+
+    def fake(s, inv, profiles=None, probes=None, cache=True):
+        calls.append(cache)
+        need = 30 * GIB if cache else 20 * GIB
+        short = need > inv.ram_available - memory.CPU_POOL_SPARE
+        return {"errors": ["host memory"] if short else [], "warnings": [], "host_need": need, "host_short": short,
+                "host_expert_cache": 10 * GIB if cache else 0}
+
+    monkeypatch.setattr(planner, "_plan", fake)
+    inv = fake_inventory(1)
+    for free, want in ((40 * GIB, "on"), (30 * GIB, "off"), (20 * GIB, "short")):
+        calls.clear()
+        p = planner.plan(None, dataclasses.replace(inv, ram_available=free))
+        if want == "on":
+            assert calls == [True] and p["host_expert_cache"] and "expert_cache_off" not in p
+        elif want == "off":
+            assert calls == [True, False] and p["expert_cache_off"] == 10 * GIB and not p["errors"]
+            assert any("GPU expert cache is off" in w for w in p["warnings"])
+        else:
+            assert calls == [True, False] and p["host_short"] and "expert_cache_off" not in p
