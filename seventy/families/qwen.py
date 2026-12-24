@@ -6,6 +6,7 @@ the rotary positions of each token and the n-gram embedding (PLE) states."""
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from . import ACTIVATION, CacheLayout, ChatSetup, Family, KVSpec, LayerCache, StateSpec
@@ -13,6 +14,23 @@ from . import ACTIVATION, CacheLayout, ChatSetup, Family, KVSpec, LayerCache, St
 IDX_RING = 32
 """The raw indexer keys of the last IDX_RING tokens that each attention layer of a Qwen4-Exp model keeps per state
 slot (csrc/qsa.cu, qsa_pool)."""
+
+
+SPLIT_PARTS = {
+    "query": re.compile(r"\.self_attn\.q_proj\.|\.attn_q\.weight$"),
+    "kv": re.compile(r"\.self_attn\.[kv]_proj\.|\.attn_[kv]\.weight$"),
+    "output": re.compile(r"\.self_attn\.o_proj\.|\.attn_output\.weight$"),
+    "gdn_qkv": re.compile(r"\.linear_attn\.in_proj_qkv\.|\.attn_qkv\.weight$"),
+    "gdn_qkvz": re.compile(r"\.attn_qkv_gate\.weight$"),
+    "gdn_value": re.compile(r"\.linear_attn\.in_proj_[zab]\.|\.(attn_gate|ssm_alpha|ssm_beta|ssm_beta_alpha)\.weight$"),
+    "gdn_conv": re.compile(r"\.linear_attn\.conv1d\.|\.ssm_conv1d\.weight$"),
+    "gdn_out": re.compile(r"\.linear_attn\.out_proj\.|\.ssm_out\.weight$"),
+    "shared": re.compile(r"\.mlp\.shared_expert\.|\.ffn_(gate|up|down)_shexp\.weight$"),
+    "dense": re.compile(r"\.mlp\.(gate|up|down)_proj\.|\.ffn_(gate|up|down)\.weight$"),
+    "vocab": re.compile(r"^lm_head\.|embed_tokens\.|^output\.weight$"),
+}
+"""The tensors (Hugging Face and llama.cpp names) that tensor parallel splits by heads, columns, experts or rows, by
+the part of QwenFamily.uneven_bytes that splits them."""
 
 
 GDN_CHUNK = 64
@@ -315,7 +333,7 @@ class QwenFamily(Family):
 
         return moe_gguf_pair_bytes(cfg, rows, tp) if gguf else 0
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """Family.graph_bytes: on one GPU a quarter GiB when the prompt steps capture features for a DFlash2 or DSpark
         drafter (its blocks of 8 rows per stream; Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2: 0.217 and 0.236 GiB),
         else an eighth (the MTP layer's 4 rows per stream or none; UD-Q4_K_XL with MTP: 0.115 GiB); on tp GPUs half
@@ -326,14 +344,14 @@ class QwenFamily(Family):
 
     def weight_growth(self, cfg, path, tp: int = 1, mtp: bool = False, routed: int | None = None) -> int:
         """Family.weight_growth, the parts that every GPU holds in full: each MoE layer's router and its FP16 copy with
-        the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the query and
-        gate rows of all query heads of the GPU's KV heads with fewer KV heads than GPUs (split.max_head_split); and for
-        Qwen4-Exp models each attention layer's indexer projection and its FP16 copy (qwen4_exp.QSAIndexer.proj16),
-        the hyper-connections (packed with their injection rows padded to 8) and the n-gram embedding's key and value
-        projections; with mtp the MTP layer's too. Qwen4-35B-A3B NVFP4, rank 0 of 1 / 2 / 4 GPUs, measured:
-        24.877 / 12.884 / 6.983 GB of weights, the estimate with these terms within 0.3 %."""
-        from ..split import max_head_split
-
+        the shared expert's gate for the decode product (moe.MoE.use_fp16_gates: rows padded to 32); the fullest
+        GPU's part beyond an equal share where the split is not even (uneven_bytes); the vision tower as the GPUs keep
+        it (vision_growth); and for Qwen4-Exp models each attention layer's indexer projection and its FP16 copy
+        (qwen4_exp.QSAIndexer.proj16), the hyper-connections (packed with their injection rows padded to 8) and the
+        n-gram embedding's key and value projections; with mtp the MTP layer's too. Measured weights of rank 0:
+        Qwen4-35B-A3B NVFP4 on 1 / 2 / 4 GPUs 24.877 / 12.884 / 6.983 GB, the estimate within 0.3 %; on 3 GPUs
+        Qwen4 9.075 GB and Qwen3.8 Flash-Next FP4 26.833 GB, the estimate 2 MiB above (before the uneven split and
+        the vision tower, 129 and 245 MiB below)."""
         t, fp16 = cfg.text, 2
         layers = t.num_layers + (1 if mtp else 0)
         attention = sum(1 for k in t.layer_types if k == "full_attention") + (1 if mtp else 0)
@@ -342,9 +360,7 @@ class QwenFamily(Family):
             router = t.num_experts * t.hidden_size * fp16
             gates = -(-(t.num_experts + 1) // 32) * 32 * t.hidden_size * fp16
             out += layers * (router - router // tp + gates)
-        kv, heads = max_head_split(t.num_heads, t.num_kv_heads, tp)
-        rows = 2 * heads + 2 * kv - (2 * t.num_heads + 2 * t.num_kv_heads) / tp
-        out += int(attention * max(0.0, rows) * t.head_dim * t.hidden_size * fp16)
+        out += self.uneven_bytes(cfg, path, tp, mtp, routed) + self.vision_growth(cfg, path, tp)
         e = t.exp
         if e is not None:
             proj = (e.indexer_heads + e.indexer_kv_heads) * e.indexer_head_dim * t.hidden_size * fp16
@@ -358,6 +374,110 @@ class QwenFamily(Family):
             ple = (width * e.ple_embed_dim + e.ple_embed_dim ** 2) * fp16 * len(e.ple_layers)
             out += ple - ple // tp
         return out
+
+    def uneven_bytes(self, cfg, path, tp: int, mtp: bool = False, routed: int | None = None) -> int:
+        """What the fullest of tp GPUs keeps beyond an equal share of the files' bytes (memory.counted_bytes: FP8
+        rows at one byte a value, GGUF blocks as the GPUs keep them) where the split is not even (SPLIT_PARTS): the
+        attention layers' query, key, value and output projections by the GPU's heads (split.head_split, narrowed
+        as model.qwen3_5.AttentionLayer narrows it: with fewer KV heads than GPUs, a GPU of a Qwen4-Exp model
+        computes all query heads of its KV head), the Gated DeltaNet projections by the GPU's key heads and value
+        heads (head_split of the value heads over the key heads; the convolution in FP32), the routed experts
+        (split.balanced: 171 of 512 on 3 GPUs; memory.routed_expert_bytes), the columns of the shared expert and of
+        the dense MLP (split.MLP_ALIGN units) and the rows of the output head and the embedding (split.VOCAB_ALIGN
+        units). Without mtp, not the MTP layer's tensors. Without a folder (the catalog), from the shapes at 2 bytes
+        a value, the routed experts from routed when given. Qwen3.8 Flash-Next FP4 on 3 GPUs: 0.15 GiB (experts
+        42 MiB, Gated DeltaNet 62 MiB, attention 52 MiB, shared expert 16 MiB)."""
+        from ..split import MLP_ALIGN, VOCAB_ALIGN, balanced, head_split
+
+        if tp == 1:
+            return 0
+        t = cfg.text
+        h, d = t.hidden_size, t.head_dim
+        ks, vs = t.gdn_key_size, t.gdn_value_size
+        if path is not None:
+            from ..memory import counted_bytes, routed_expert_bytes
+
+            skip = () if mtp else tuple(self.mtp_prefixes)
+            nextn = set() if mtp else {name for name, _, _ in self._nextn_inside(path)}
+            files = {part: counted_bytes(path, lambda n, rx=rx: rx.search(n) is not None and n not in nextn
+                                         and not (skip and n.startswith(skip)))
+                     for part, rx in SPLIT_PARTS.items()}
+            experts = routed_expert_bytes(path) if t.is_moe else 0
+            if mtp and t.is_moe:
+                experts += counted_bytes(path, lambda n: n.startswith(tuple(self.mtp_prefixes)) and ".experts." in n)
+        else:
+            attention = sum(1 for k in t.layer_types if k == "full_attention") + (1 if mtp else 0)
+            gdn = sum(1 for k in t.layer_types if k != "full_attention")
+            mlp = t.num_layers + (1 if mtp else 0)
+            files = {"query": 2 * attention * 2 * t.num_heads * d * h, "kv": 2 * attention * 2 * t.num_kv_heads * d * h,
+                     "output": 2 * attention * t.num_heads * d * h, "gdn_qkv": 2 * gdn * (2 * ks + vs) * h,
+                     "gdn_qkvz": 0, "gdn_value": 2 * gdn * (vs + 2 * t.gdn_v_heads) * h,
+                     "gdn_conv": 2 * gdn * (2 * ks + vs) * t.conv_kernel,
+                     "gdn_out": 2 * gdn * vs * h, "vocab": 2 * 2 * t.vocab_size * h,
+                     "shared": 2 * mlp * 3 * h * t.shared_expert_intermediate_size if t.is_moe else 0,
+                     "dense": 0 if t.is_moe else 2 * mlp * 3 * h * t.intermediate_size}
+            experts = (routed or 2 * mlp * t.num_experts * 3 * h * t.moe_intermediate_size) if t.is_moe else 0
+        qkv = 2 * ks + vs
+        sizes = (("shared", t.shared_expert_intermediate_size), ("dense", t.intermediate_size))
+
+        def extra(rank: int) -> float:
+            a = head_split(t.num_heads, t.num_kv_heads, rank, tp)
+            a = a.narrow() if t.exp is None else a
+            out = (files["query"] * a.num_heads / t.num_heads + files["kv"] * a.num_kv / t.num_kv_heads
+                   + files["output"] * a.num_own / t.num_heads)
+            if t.gdn_v_heads:
+                g = head_split(t.gdn_v_heads, t.gdn_k_heads, rank, tp)
+                key, value = g.num_kv / t.gdn_k_heads, g.num_heads / t.gdn_v_heads
+                out += (files["gdn_qkv"] * (2 * ks * key + vs * value) / qkv + files["gdn_value"] * value
+                        + files["gdn_qkvz"] * (2 * ks * key + 2 * vs * value) / (qkv + vs)
+                        + 2 * files["gdn_conv"] * (2 * ks * key + vs * value) / qkv
+                        + files["gdn_out"] * g.num_own / t.gdn_v_heads)
+            for part, total in sizes:
+                if files[part] and total:
+                    c0, c1 = balanced(total, tp, rank, MLP_ALIGN)
+                    out += files[part] * (c1 - c0) / total
+            v0, v1 = balanced(t.vocab_size, tp, rank, VOCAB_ALIGN)
+            out += files["vocab"] * (v1 - v0) / t.vocab_size
+            if experts:
+                e0, e1 = balanced(t.num_experts, tp, rank)
+                out += experts * (e1 - e0) / t.num_experts
+            return out
+
+        even = sum(files.values()) + files["gdn_conv"] + experts
+        return int(max(extra(rank) for rank in range(tp)) - even / tp)
+
+    def vision_growth(self, cfg, path, tp: int = 1) -> int:
+        """What the fullest of tp GPUs keeps of the vision tower (model.vision.VisionTower: FP16 weights, the
+        attention by heads and the MLP and the merger by columns; the norms, the position table, the patch
+        projection's bias and the biases after the reductions in FP32, whole on every GPU; the patch projection
+        whole) beyond an equal share of the tower's bytes in the files (memory.vision_bytes, which counts quantized
+        weights at 2 bytes a value; without a folder, the shapes at 2 bytes a value). 0 without a vision tower."""
+        from ..split import balanced
+
+        v = cfg.vision
+        if v is None:
+            return 0
+        d, hd, wide = v.hidden_size, v.hidden_size // v.num_heads, v.hidden_size * v.spatial_merge_size ** 2
+        patch = v.in_channels * v.temporal_patch_size * v.patch_size ** 2
+        whole = (v.depth * 6 * d + d + v.num_position_embeddings * d + 2 * d + v.out_hidden_size) * 4 + d * patch * 2
+
+        def kept(rank: int) -> int:
+            h0, h1 = balanced(v.num_heads, tp, rank)
+            i0, i1 = balanced(v.intermediate_size, tp, rank, 8 if v.intermediate_size % 8 == 0 else 1)
+            j0, j1 = balanced(wide, tp, rank)
+            heads, inter, cols = (h1 - h0) * hd, i1 - i0, j1 - j0
+            block = 3 * heads * d + 3 * heads + d * heads + inter * d + inter + d * inter
+            return 2 * (v.depth * block + cols * wide + cols + v.out_hidden_size * cols) + whole
+
+        if path is not None:
+            from ..memory import vision_bytes
+
+            files = vision_bytes(path, self.vision_prefixes)
+        else:
+            files = 2 * (v.depth * (4 * d * d + 3 * d + 2 * d * v.intermediate_size + v.intermediate_size + 5 * d)
+                         + d * patch + d + v.num_position_embeddings * d + 2 * d + wide * wide + wide
+                         + v.out_hidden_size * wide + v.out_hidden_size)
+        return max(kept(rank) for rank in range(tp)) - files // tp
 
     def layer_peak_bytes(self, cfg, rows: int, tp: int = 1, captures: bool = False, gguf: bool = False,
                          scaled: bool = False) -> int:

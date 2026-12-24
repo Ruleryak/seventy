@@ -157,3 +157,56 @@ def test_compressed_tensors_mixed_precision_modules(tmp_path):
         torch.testing.assert_close(mlp(x), x @ nvfp4.dequantize(q, torch.float32).T)
         torch.testing.assert_close(ckpt.linear_part("lm_head"), head.float() * head_scale.float())
     assert memory.fp8_growth(tmp_path) == 256 * 128 - 256 * 2
+
+
+def test_csf_coded_expert_scales_count_as_the_engine_decodes_them(tmp_path):
+    """NVFP4 experts whose block scales are in the CSF code of ModelOpt checkpoints (weight_scale.nvfp4_csf_fixed and
+    _exceptions, as Qwen3.8 Flash-Next FP4): the loader decodes them to one FP8 E4M3 byte per 16 values
+    (checkpoint.csf_decode), so memory.checkpoint_bytes, memory.routed_expert_bytes and the host arrays of the prefill
+    banks count the decoded scales, not the code. Flash-Next FP4 on 3 and 4 GPUs: 3,417.8 MiB of decoded scales beyond
+    the code of the routed experts, and the weights of the fullest GPU measured 1,351 and 894 MiB above the estimate
+    without them."""
+    from seventy import memory
+    from seventy.panel import models
+
+    g = torch.Generator().manual_seed(3)
+    scales = torch.randint(100, 116, (64, 8), generator=g, dtype=torch.int32)
+    scales[3, 5] = 140
+    fixed, exceptions = csf_encode(scales.to(torch.uint8), 4)
+    assert exceptions.numel() == 1
+    name = "model.layers.0.mlp.experts.0.down_proj"
+    tensors = {f"{name}.weight": torch.zeros(64, 64, dtype=torch.uint8),
+               f"{name}.weight_scale.nvfp4_csf_fixed": fixed, f"{name}.weight_scale.nvfp4_csf_exceptions": exceptions,
+               "model.layers.0.self_attn.q_proj.weight": torch.zeros(32, 64, dtype=torch.bfloat16)}
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    growth = 64 * 8 - fixed.numel() - exceptions.numel() * 4
+    factors = 4 * 64
+    size = (tmp_path / "model.safetensors").stat().st_size
+    assert memory.checkpoint_bytes(tmp_path) == size + growth + factors
+    assert memory.routed_expert_bytes(tmp_path) == 64 * 64 + fixed.numel() + exceptions.numel() * 4 + growth
+    cfg = models.parse_config(models.catalog_facts()["configs"]["nvidia/Qwen3.8-Flash-Next-FP4-Local"])
+    assert memory._bank_arrays(tmp_path, cfg) == {(0, "mlp.experts.down_proj.weight"): 64 * 64,
+                                                  (0, "mlp.experts.down_proj.weight_scale"): 64 * 8}
+
+
+def test_quantized_vision_weights_count_as_the_fp16_tower_keeps_them(tmp_path):
+    """The vision towers keep their weights in FP16 (model.vision._weight dequantizes NVFP4, FP8 and MXFP8, as in
+    nvidia's ModelOpt checkpoints), so memory.checkpoint_bytes and memory.vision_bytes count a quantized tower weight
+    at 2 bytes a value without its scales: an F8_E4M3 weight with a U8 block scale (MXFP8) and a U8 weight of two
+    values a byte with an F8_E4M3 block scale (NVFP4). Qwen3.8 Flash-Next FP4: 545 MiB more than the 312 MiB of its
+    tower in the files; the weights of the fullest of 3 and 4 GPUs measured above the estimate without them."""
+    from seventy import memory
+
+    tensors = {"model.visual.blocks.0.attn.qkv.weight": torch.zeros(96, 64, dtype=torch.float8_e4m3fn),
+               "model.visual.blocks.0.attn.qkv.weight_scale": torch.zeros(96, 2, dtype=torch.uint8),
+               "model.visual.blocks.0.mlp.linear_fc1.weight": torch.zeros(128, 32, dtype=torch.uint8),
+               "model.visual.blocks.0.mlp.linear_fc1.weight_scale": torch.zeros(128, 4, dtype=torch.float8_e4m3fn),
+               "model.visual.blocks.0.mlp.linear_fc1.weight_scale_2": torch.zeros((), dtype=torch.float32),
+               "model.visual.blocks.0.mlp.linear_fc1.bias": torch.zeros(128, dtype=torch.bfloat16),
+               "model.language_model.layers.0.self_attn.q_proj.weight": torch.zeros(32, 64, dtype=torch.float8_e4m3fn)}
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    stored = 96 * 64 + 96 * 2 + 128 * 32 + 128 * 4 + 4
+    growth = 2 * 96 * 64 + 2 * 128 * 64 - stored
+    size = (tmp_path / "model.safetensors").stat().st_size
+    assert memory.checkpoint_bytes(tmp_path) == size + growth
+    assert memory.vision_bytes(tmp_path) == 2 * 96 * 64 + 2 * 128 * 64 + 2 * 128

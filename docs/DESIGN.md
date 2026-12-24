@@ -256,7 +256,8 @@ The planner and the engine use one memory model. Per GPU:
 - GPU memory: NVML's total less the driver's reserved memory.
 - Activations: the profile run fills the largest prompt step; its peak is the activation reserve. Before a first
   start, `memory.activation_estimate` gives it from shared terms and the family's model of its largest layer.
-- Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight.
+- Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight, never so many
+  that one request at the full context does not fit (`memory.entry_floor`).
 - Host tier: `--host-cache-gib` of page-locked memory; each rank keeps its share in its GPU layout.
 - Prefix lookup (`PrefixCache`, `PrefixIndex`): a scan, or a radix tree of the entries when scans would read much
   more than the request. The trees grow a part at a time in each indexed call, so no admission pays the whole build.

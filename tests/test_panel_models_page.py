@@ -461,6 +461,7 @@ CATALOG_STARTS = {
     ("minicpm5-2b-q8", 1, 0.0, 16): (497_936, 0),
     ("minicpm5-2b-q8", 1, 0.0, 32): (1_270_944, 0),
     ("nano", 4, 0.5, 16): (514_032, 0),
+    ("nano", 1, 0.75, 32): (248_592, 0),
     ("nano", 2, 0.25, 32): (712_144, 0),
     ("nano", 3, 0.0, 32): (1_465_504, 0),
     ("nano", 4, 0.0, 32): (2_375_408, 137_363_456),
@@ -484,7 +485,9 @@ context) and the memory that another program held on one of their GPUs (bytes), 
 experts in host memory, GPU memory GiB): the 2026-12-22 starts of the 2.0.2 engine of every recommended build of
 Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB and V100 16 GB, and the 2026-12-21 starts of
 Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 and UD-Q4_K_XL with its MTP file (FIRST_PLAN_STARTS of
-test_panel_families)."""
+test_panel_families), and the 2026-12-23 start of Mistral's Nano checkpoint on one V100 32 GB with 75 % of the
+experts in host memory and the dense weights as FP16 copies of their masters (the default; the 2026-12-22 Nano starts
+kept them in FP8 blocks)."""
 
 RESERVE_SLACK = {"inkling2": (0.26, 0.07), "minicpm5": (0.04, 0.04), "nemochonk": (0.2, 0.2), "qwen": (0.1, 0.1)}
 """The most that the reserve estimate may exceed the measured reserve (GiB, on one GPU and on more), as the tests of
