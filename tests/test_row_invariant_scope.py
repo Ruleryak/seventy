@@ -172,25 +172,40 @@ def test_settings_beyond_the_mode_are_refused_at_start_with_the_reason():
     assert families.named("minicpm5").row_invariant_tokens(cfg(32, 2)) == 32
 
 
-def test_decode_steps_of_more_than_64_rows_run_in_parts(monkeypatch):
-    """engine.step_parts in the row-invariant mode: runs of consecutive sequences of at most 64 rows, in order, each
-    sequence once and whole (a sequence's rows are its new tokens); a step of at most 64 rows and every step outside
-    the mode stay whole."""
+def test_decode_steps_of_more_than_64_rows_run_in_whole_parts_in_turn(monkeypatch):
+    """engine.step_parts: a step of more than 64 rows runs as parts of whole 64 rows (on the CUDA graphs; in the
+    row-invariant mode also without them), each sequence once and whole (its rows are its new tokens); the
+    sequences beyond the last whole part wait, and the ones that ran longest ago go first in the next step, so 100
+    streams take turns: each runs in 16 of 25 steps, and a stream that joins runs in the next step. A step of at most
+    64 rows runs whole, and so does every step outside the mode without graphs."""
     from seventy.engine import engine
     from seventy.ops import kernels
 
-    work = [SimpleNamespace(count=c) for c in [1] * 70 + [8, 8, 1]]
-    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
-    parts = engine.step_parts(work)
-    assert [len(p) for p in parts] == [64, 9] and [w for p in parts for w in p] == work
-    split = engine.step_parts(work[10:])
-    assert [len(p) for p in split] == [60, 3] and [w for p in split for w in p] == work[10:]
-    assert all(sum(w.count for w in p) <= 64 for p in parts)
-    assert engine.step_parts(work[:64]) == [work[:64]] and engine.step_parts([]) == []
-    eights = [SimpleNamespace(count=8) for _ in range(9)]
-    assert [len(p) for p in engine.step_parts(eights)] == [8, 1]
+    def works(counts):
+        return [SimpleNamespace(count=c, request=SimpleNamespace(ran=0)) for c in counts]
+
+    for mode, graphs in ((True, False), (True, True), (False, True)):
+        monkeypatch.setattr(kernels, "ROW_INVARIANT", mode)
+        work = works([1] * 130)
+        parts = engine.step_parts(work, graphs)
+        assert [len(p) for p in parts] == [64, 64] and [w for p in parts for w in p] == work[:128]
+        assert [w.request.ran for w in work[128:]] == [0, 0]
+        again = engine.step_parts(work, graphs)
+        assert again[0][:2] == work[128:] and all(sum(w.count for w in p) == 64 for p in again)
+        hundred, runs = works([1] * 100), {}
+        for _ in range(25):
+            for p in engine.step_parts(hundred, graphs):
+                for w in p:
+                    runs[id(w)] = runs.get(id(w), 0) + 1
+        assert sorted(runs.values()) == [16] * 100
+        late = works([1])
+        assert late[0] in engine.step_parts(hundred + late, graphs)[0]
+        assert engine.step_parts(work[:64], graphs) == [work[:64]] and engine.step_parts([], graphs) == []
+        mixed = works([1] * 60 + [8, 1])
+        assert [len(p) for p in engine.step_parts(mixed, graphs)] == [60] and mixed[60].request.ran == 0
     monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
-    assert engine.step_parts(work) == [work]
+    work = works([1] * 100)
+    assert engine.step_parts(work, False) == [work]
 
 
 def test_host_verify_steps_keep_to_the_row_limit():

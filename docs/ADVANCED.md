@@ -60,7 +60,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 
 | Option | Default | Effect |
 |---|---|---|
-| `--max-num-seqs` | up to `8` | Requests that run at the same time (streams). Fewer streams give a larger KV cache. |
+| `--max-num-seqs` | up to `8` | Requests that run at the same time (streams). Fewer streams give a larger KV cache. Above 64, each decode step runs 64 streams in turn on the CUDA graphs, without drafts. |
 | `--max-model-len` | the model's limit | The longest request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context by this factor with YaRN. Short replies can change a little. |
 | `--kv-cache-dtype` | `int8` | `fp16`: twice the memory per token. |

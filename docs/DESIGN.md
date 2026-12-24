@@ -226,11 +226,16 @@ shape, and rows that other steps computed (the prefix cache).
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).
-  - A forward pass holds at most 64 rows: a decode step of more rows runs as parts of consecutive sequences of up
-    to 64 rows each (`engine.step_parts`), each part on the graphs or host path of a step of its size. The
-    sequences of a decode step do not depend on each other, so a sequence gets its bits at any number of streams.
-    Drafts are verified only in steps of at most 64 rows (`Scheduler.max_step_rows`). The engine refuses models
-    that the mode does not cover (`Family.row_invariant_gap`).
+  - A forward pass holds at most 64 rows: a decode step of more rows runs as parts of 64 rows each
+    (`engine.step_parts`, also without CUDA graphs). The sequences of a decode step do not depend on each other, so
+    a sequence gets its bits at any number of streams. Drafts are verified only in steps of at most 64 rows
+    (`Scheduler.max_step_rows`). The engine refuses models that the mode does not cover
+    (`Family.row_invariant_gap`).
+- More than 64 streams (both modes, with CUDA graphs): the largest decode graph holds 64 rows, so a decode step of
+  more rows runs as whole parts of 64 rows on the graphs, the streams beyond the last whole part wait, and the ones
+  that ran longest ago go first in the next step (`engine.step_parts`, `Request.ran`). Each part reads every weight,
+  so a part of fewer rows would give fewer tokens for much of a part's time. Drafts are not verified in such steps
+  (`Scheduler.max_step_rows`).
 
 ## Images and videos
 

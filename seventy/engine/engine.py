@@ -89,23 +89,42 @@ class RequestOutput:
     output_tokens: int = 0
 
 
-def step_parts(work: list, rows: int = 0) -> list[list]:
-    """The parts of a decode step's work that run one after the other: in the row-invariant mode
-    (kernels.ROW_INVARIANT), runs of consecutive sequences of at most `rows` rows each (default ROW_INVARIANT_ROWS;
-    a sequence's rows are its new tokens, Work.count), else the whole work. The kernels of the mode give a row the
-    same bits in a step of 1 to ROW_INVARIANT_ROWS rows, and the sequences of a decode step do not depend on each
-    other, so each sequence gets the bits that it gets in a step of its own at any number of sequences."""
+def step_parts(work: list, graphs: bool = True, rows: int = 0) -> list[list]:
+    """The parts of a decode step's work that run in this engine step, one after the other (a sequence's rows are its
+    new tokens, Work.count). A step of at most `rows` rows (default ROW_INVARIANT_ROWS) runs whole. A larger one runs
+    as parts of whole `rows` rows on the CUDA graphs (graphs: the engine has them; their largest decode batch is
+    that many rows), in the row-invariant mode (kernels.ROW_INVARIANT) also without graphs, and the sequences
+    beyond the last whole part wait for a later step; the sequences that ran longest ago go first (Request.ran: the
+    count of RUNS when a part last held the sequence), so the streams take turns. Decode reads every weight in each
+    part, so a part of fewer rows gives fewer tokens for much of the time of a whole one (one of 17 to 63 rows
+    replays the graph of 64 rows), and one host step of all rows runs without graphs: MiniCPM5-15B Q4_K_M on one V100
+    gave 1,973 tokens per second with 100 streams in one host step, 1,749 in the row-invariant mode with parts of 64
+    and 36 rows, against 2,311 with 64 streams. The kernels of the row-invariant mode give a row the same bits in a
+    step of 1 to ROW_INVARIANT_ROWS rows, and the sequences of a decode step do not depend on each other, so each
+    sequence gets the bits of a step of its own at any number of streams. Outside the mode without CUDA graphs: the
+    whole work in one host step."""
     rows = rows or ROW_INVARIANT_ROWS
-    if not kernels.ROW_INVARIANT or sum(w.count for w in work) <= rows:
-        return [work] if work else []
+    if not work:
+        return []
+    if sum(w.count for w in work) <= rows or not (kernels.ROW_INVARIANT or graphs):
+        return [work]
     parts, part, used = [], [], 0
-    for w in work:
+    for w in sorted(work, key=lambda w: w.request.ran):
         if part and used + w.count > rows:
             parts.append(part)
             part, used = [], 0
         part.append(w)
         used += w.count
-    return parts + [part]
+    if used == rows or not parts:
+        parts.append(part)
+    for p in parts:
+        for w in p:
+            w.request.ran = next(RUNS)
+    return parts
+
+
+RUNS = itertools.count(1)
+"""The count of sequences that ran in parts of steps of more than one part (step_parts)."""
 
 
 def start_streams(max_num_seqs: int | None) -> int:
@@ -559,7 +578,7 @@ class Engine:
                                    prefill_budget=config.prefill_budget, max_running=min(slots, total_slots),
                                    cache_entries=entries, host_blocks=host[0], host_slots=host[1],
                                    single_prefill=kernels.ROW_INVARIANT, exact_reuse=kernels.ROW_INVARIANT,
-                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT else 0)
+                                   max_step_rows=ROW_INVARIANT_ROWS if kernels.ROW_INVARIANT or graphs else 0)
         self.eos = tuple(self.model_config.text.eos_token_ids)
         self._ids = itertools.count()
         self.requests: dict[str, Request] = {}
@@ -997,11 +1016,12 @@ class Engine:
         outputs: dict[str, RequestOutput] = {}
         if plan.copies:
             self.runner.copy(plan.copies)
-        for part in step_parts(plan.replay):
+        on_graphs = self.runner.graphs is not None or self.runner.spec_graphs is not None
+        for part in step_parts(plan.replay, on_graphs):
             self.runner.run_decode(part)
             for w in part:
                 w.request.computed = w.start + w.count
-        for part in step_parts(plan.decode):
+        for part in step_parts(plan.decode, on_graphs):
             if self.drafter is not None:
                 self._spec_decode(part, outputs)
             else:
