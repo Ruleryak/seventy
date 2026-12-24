@@ -32,9 +32,13 @@
  * a fill takes. (Another setting can give other bits: resident experts compute with the GPU's own kernels, and a
  * layer without a pool adds the GPU's and the CPU's sums in another order.)
  *
- * Fills: pool_classify (one block, in the decode step) takes up to max_fills misses of the call, gives each the least
- * recently used slot that is not in use by the step and not being filled, marks the slot "filling" and writes a
- * request (layer, expert, slot) into a ring in mapped host memory. A host thread (the filler) copies the expert's rows
+ * Fills: pool_classify (one block, in the decode step) counts the picks of each host expert (the counts halve every
+ * kUseHalfLife calls of the layer) and takes up to max_fills misses of the call, the most used first. A miss takes the
+ * slot of the least used expert among the slots that the step does not use and that are not being filled (empty
+ * slots first, then the least recently used), and only when the miss has more uses than that expert: so the pool
+ * keeps the experts that the recent steps use most, and a pick of an expert that comes up rarely does not push them
+ * out. The miss marks the slot "filling" and writes a request (layer, expert, slot) into a ring in mapped host
+ * memory. A host thread (the filler) copies the expert's rows
  * from the CPU store into the slot with cudaMemcpyAsync on its own stream (the copy engine, no SM), then sets the
  * slot's valid flag with a 4-byte copy on the same stream (after the data). Later steps compute the expert's picks
  * in the slot. A slot that is filling is never read and never taken again until it is valid.
@@ -674,6 +678,7 @@ struct FPlanarQ6 {
 template <int G>
 struct FNvfp4 {
   static constexpr int kStage = 80;
+  static constexpr int kGroup = G;
   __device__ static void stage(const RowCtx &c, int bi, int qd, uint8_t *dst) {
     if (qd == 0) {
       if constexpr (G == 16) {
@@ -699,6 +704,8 @@ struct FNvfp4 {
 constexpr int kPoolTokens = 8;
 constexpr int kPoolParts = 5;
 constexpr int kClassifyThreads = 256;
+/* Calls of a layer after which the pool halves every expert's use count (pool_classify). */
+constexpr uint32_t kUseHalfLife = 1024;
 constexpr int kPoolThreads = 256;
 constexpr int kPoolRows = kPoolThreads / 4;
 constexpr int kChunkRuns = 32;
@@ -772,25 +779,111 @@ __device__ __forceinline__ void cpu_block(const uint8_t *__restrict__ blk, int r
  * form's block of each row too (F::stage). blockIdx.y is the slot. kTok: the most pairs of a slot that the kernel
  * handles (max_count <= kTok; fewer registers for one token).
  */
+template <class F>
+struct IsNvfp4 : std::false_type {};
+template <int G>
+struct IsNvfp4<FNvfp4<G>> : std::true_type {};
+
+/* PTX prmt in its generic mode: a selector nibble with bit 3 set gives the sign of the selected byte in all 8 bits
+   (__byte_perm reads only bits 0 .. 2 of each nibble). */
+__device__ __forceinline__ uint32_t prmt_sign(uint32_t a, uint32_t b, uint32_t sel) {
+  uint32_t d;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(sel));
+  return d;
+}
+
+/* The E2M1 codes in the 4 low nibbles of sel as 4 bytes: 16 plus the doubled value of each (kValuesMxfp4), from the
+   positive or the negative half of the table by bit 3 of the code. */
+__device__ __forceinline__ uint32_t e2m1_biased(uint32_t sel) {
+  const uint32_t idx = sel & 0x7777u, sign = sel & 0x8888u;
+  const uint32_t pos = __byte_perm(0x13121110u, 0x1C181614u, idx);
+  const uint32_t neg = __byte_perm(0x0D0E0F10u, 0x04080A0Cu, idx);
+  const uint32_t mask = prmt_sign(0u, 0x80u, sign | (sign >> 1));
+  return (pos & ~mask) | (neg & mask);
+}
+
+/* Byte j of e2m1_biased's result as the FP32 doubled value (exact: 1.5 * 2^23 + 16 + q, less 1.5 * 2^23 + 16). */
+__device__ __forceinline__ float e2m1_value(uint32_t b4, int j) {
+  return __fsub_rn(__int_as_float(__byte_perm(b4, 0x4B400000u, 0x7640u | static_cast<uint32_t>(j))), 12582928.0f);
+}
+
+/*
+ * The two runs of an NVFP4X block of one row, read in place from the NVFP4 GEMM tiles (no staging; the loop loads
+ * the next block's words before it computes this one): the thread of lane quad qd reads 4-byte words qd / 2 and
+ * 2 + qd / 2 of the row's 16 bytes of each run (values 4 qd .. 4 qd + 3 and 16 + 4 qd .. 16 + 4 qd + 3; the 8 codes
+ * of a word at nibbles 3, 7, 2, 6, 1, 5, 0, 4: bytes gsel of the word, high nibbles first), and the row's scale bytes
+ * of the block (G = 16: one per 16 values; G = 32: one per run). The products add up as cpu_block does for NVFP4X:
+ * e4 is the CPU's e4m3_half table (shared memory), rr the block's first run in the chunk of xs.
+ */
+struct Nvfp4Words {
+  uint32_t w0[2], w1[2], sw;
+};
+
+/* The words of NVFP4X block bi that the thread of lane quad qd reads (nvfp4_block): codes of each run, scale bytes
+   (G = 32: each run's byte twice, as 4 bytes in the order of G = 16). */
+template <int G>
+__device__ __forceinline__ Nvfp4Words nvfp4_load(const RowCtx &c, int bi, int qd) {
+  const uint32_t *codes =
+      reinterpret_cast<const uint32_t *>(c.tile) + (static_cast<size_t>(2 * bi) * 32 + c.lane) * 4 + (qd >> 1);
+  Nvfp4Words w;
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    w.w0[r] = codes[r * 128];
+    w.w1[r] = codes[r * 128 + 2];
+  }
+  if constexpr (G == 16) {
+    w.sw = *reinterpret_cast<const uint32_t *>(c.scales + (static_cast<size_t>(bi) * 32 + c.lane) * 4);
+  } else {
+    const uint32_t h = *reinterpret_cast<const uint16_t *>(c.scales + (static_cast<size_t>(bi) * 32 + c.lane) * 2);
+    w.sw = (h & 255u) * 0x0101u | (h >> 8) * 0x01010000u;
+  }
+  return w;
+}
+
+template <int kTok>
+__device__ __forceinline__ void nvfp4_block(const Nvfp4Words &wd, int rr, int qd, uint32_t gsel, const float *e4,
+                                            const float *xs, int count, float (&acc)[4][kTok]) {
+  const uint32_t sw = wd.sw;
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const uint32_t a = e2m1_biased(__byte_perm(wd.w0[r], 0u, gsel));
+    const uint32_t b = e2m1_biased(__byte_perm(wd.w1[r], 0u, gsel));
+    const float s0 = e4[(sw >> (16 * r)) & 255u], s1 = e4[(sw >> (16 * r + 8)) & 255u];
+    float w[8];
+    w[0] = __fmaf_rn(e2m1_value(a, 1), s0, -0.0f);
+    w[1] = __fmaf_rn(e2m1_value(a, 3), s0, -0.0f);
+    w[2] = __fmaf_rn(e2m1_value(a, 0), s0, -0.0f);
+    w[3] = __fmaf_rn(e2m1_value(a, 2), s0, -0.0f);
+    w[4] = __fmaf_rn(e2m1_value(b, 1), s1, -0.0f);
+    w[5] = __fmaf_rn(e2m1_value(b, 3), s1, -0.0f);
+    w[6] = __fmaf_rn(e2m1_value(b, 0), s1, -0.0f);
+    w[7] = __fmaf_rn(e2m1_value(b, 2), s1, -0.0f);
+    const int base = 32 * (rr + r) + 4 * qd;
+#pragma unroll
+    for (int cc = 0; cc < kTok; ++cc) {
+      if (cc < count) {
+        const float4 xa = *reinterpret_cast<const float4 *>(xs + cc * kChunkRuns * 32 + base);
+        const float4 xb = *reinterpret_cast<const float4 *>(xs + cc * kChunkRuns * 32 + base + 16);
+        acc[0][cc] = __fmaf_rn(w[4], xb.x, __fmaf_rn(w[0], xa.x, acc[0][cc]));
+        acc[1][cc] = __fmaf_rn(w[5], xb.y, __fmaf_rn(w[1], xa.y, acc[1][cc]));
+        acc[2][cc] = __fmaf_rn(w[6], xb.z, __fmaf_rn(w[2], xa.z, acc[2][cc]));
+        acc[3][cc] = __fmaf_rn(w[7], xb.w, __fmaf_rn(w[3], xa.w, acc[3][cc]));
+      }
+    }
+  }
+}
+
+/*
+ * The part of pool_rows_kernel for one slot of up to kTok pairs (count of them): see the kernel.
+ */
 template <class T, class F, bool kUp, int kTok>
-__global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
-    void *out, const half *__restrict__ x, int row_div, int k, int n, size_t row_bytes, const int64_t *ptrs,
-    int64_t offset, int64_t scale_offset, int scale_row, const int32_t *order, const int32_t *slot_expert,
-    const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots, const uint16_t *table,
-    const float *alpha, const float *pair_weight, int max_count) {
-  __shared__ __align__(16) uint8_t tab_mem[T::kTabBytes];
-  __shared__ __align__(16) uint8_t stage[F::kStage > 0 ? kPoolRows : 1][F::kStage > 0 ? F::kStage : 16];
-  extern __shared__ __align__(16) float xs[];
-  const int slot = blockIdx.y;
-  if (slot >= *num_slots) return;
-  const Tab t = T::setup(tab_mem);
-  const int count = min(slot_count[slot], max_count);
-  const int start = slot_start[slot];
-  const int expert = slot_expert[slot];
-  const uint8_t *base = reinterpret_cast<const uint8_t *>(ptrs[expert]);
-  const int qd = threadIdx.x & 3, lr = threadIdx.x >> 2;
-  const int row = min(blockIdx.x * kPoolRows + lr, n - 1);
-  const bool live = blockIdx.x * kPoolRows + lr < n;
+__device__ __forceinline__ void pool_rows_slot(void *out, const half *__restrict__ x, int row_div, int k, int n,
+                                               const RowCtx &rc, int row, bool live, int expert, int start, int count,
+                                               const int32_t *order, const Tab &t, uint8_t *stage, const float *e4,
+                                               float *xs, const uint16_t *table, const float *alpha,
+                                               const float *pair_weight) {
+  const int qd = threadIdx.x & 3;
+  const uint32_t gsel = (qd & 1) ? 0x20u : 0x31u;
   int pair[kTok];
 #pragma unroll
   for (int c = 0; c < kTok; ++c) pair[c] = c < count ? order[start + c] : 0;
@@ -799,13 +892,6 @@ __global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
   for (int j = 0; j < 4; ++j)
 #pragma unroll
     for (int c = 0; c < kTok; ++c) acc[j][c] = 0.0f;
-  RowCtx rc;
-  rc.row = base + offset + static_cast<size_t>(row) * row_bytes;
-  rc.tile = base + offset + static_cast<size_t>(row >> 5) * 32 * row_bytes;
-  rc.scales = scale_offset >= 0 ? base + scale_offset + static_cast<size_t>(row >> 5) * 32 * scale_row : nullptr;
-  const int r32 = row & 31;
-  rc.lane = 16 * ((r32 >> 2) & 1) + 4 * (r32 >> 3) + (r32 & 3);
-  rc.nb = k / T::kValues;
   const int runs = k / 32;
   for (int r0 = 0; r0 < runs; r0 += kChunkRuns) {
     const int nv = 32 * min(kChunkRuns, runs - r0);
@@ -819,15 +905,25 @@ __global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
       xs[c * kChunkRuns * 32 + v] = __half2float(x[static_cast<size_t>(p / row_div) * k + 32 * r0 + v]);
     }
     __syncthreads();
-    for (int bi = r0 * 32 / T::kValues; bi < (32 * r0 + nv) / T::kValues; ++bi) {
-      const uint8_t *blk = rc.row + static_cast<size_t>(bi) * T::kBytes;
-      if constexpr (F::kStage > 0) {
-        __syncwarp();
-        F::stage(rc, bi, qd, stage[lr]);
-        __syncwarp();
-        blk = stage[lr];
+    if constexpr (IsNvfp4<F>::value) {
+      const int b1 = (r0 * 32 + nv) / 64;
+      Nvfp4Words next = nvfp4_load<F::kGroup>(rc, r0 / 2, qd);
+      for (int bi = r0 / 2; bi < b1; ++bi) {
+        const Nvfp4Words now = next;
+        if (bi + 1 < b1) next = nvfp4_load<F::kGroup>(rc, bi + 1, qd);
+        nvfp4_block<kTok>(now, 2 * bi - r0, qd, gsel, e4, xs, count, acc);
       }
-      cpu_block<T, kTok>(blk, bi * (T::kValues / 32) - r0, qd, t, xs, count, acc);
+    } else {
+      for (int bi = r0 * 32 / T::kValues; bi < (32 * r0 + nv) / T::kValues; ++bi) {
+        const uint8_t *blk = rc.row + static_cast<size_t>(bi) * T::kBytes;
+        if constexpr (F::kStage > 0) {
+          __syncwarp();
+          F::stage(rc, bi, qd, stage);
+          __syncwarp();
+          blk = stage;
+        }
+        cpu_block<T, kTok>(blk, bi * (T::kValues / 32) - r0, qd, t, xs, count, acc);
+      }
     }
   }
 #pragma unroll
@@ -855,6 +951,68 @@ __global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
       }
     }
   }
+}
+
+/*
+ * pool_rows_kernel: for every slot of a plan (up to kPoolTokens pairs of one expert per slot), the rows [0, n) of the
+ * expert's weights (form F of type T at ptrs[expert] + offset: rows of row_bytes; NVFP4 tiles with their scales at
+ * ptrs[expert] + scale_offset, scale_row bytes per row) times the activation rows x[pair / row_div] (FP16, ld k), with
+ * the CPU kernel's numerics: 4 threads per row, thread qd keeps the CPU's lanes 4 qd .. 4 qd + 3 (cpu_block), then
+ * the CPU's horizontal sum (lanes i + 8: threads qd and qd ^ 2; i + 4: qd and qd ^ 1; i + 2 and i + 1 inside the
+ * thread). kUp: out is FP16 [pairs, n], the hidden value table[FP16 bits of the sum] (the clamped squared ReLU of the
+ * CPU); else out is FP32 [pairs, n], the sum times alpha[expert * n + row] (the NVFP4 row factor, when given), times
+ * pair_weight[pair] (when given), in this order as the CPU. The type's grid and the activations of kChunkRuns runs
+ * at a time (FP32, dynamic shared memory: max_count * kChunkRuns * 32 * 4 bytes) are in shared memory; a repacked
+ * form's block of each row too (F::stage), except the NVFP4 tiles, which each thread decodes in registers
+ * (nvfp4_block). blockIdx.y is the slot. kMaxTok: the most pairs of a slot (1, or kPoolTokens); each slot runs with
+ * the smallest of 1, 2, 4, 8 pairs that holds its count (fewer registers and products for the usual single pick).
+ */
+template <class T, class F, bool kUp, int kMaxTok>
+__global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
+    void *out, const half *__restrict__ x, int row_div, int k, int n, size_t row_bytes, const int64_t *ptrs,
+    int64_t offset, int64_t scale_offset, int scale_row, const int32_t *order, const int32_t *slot_expert,
+    const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots, const uint16_t *table,
+    const float *alpha, const float *pair_weight, int max_count) {
+  __shared__ __align__(16) uint8_t tab_mem[T::kTabBytes];
+  __shared__ __align__(16) uint8_t stage[F::kStage > 0 && !IsNvfp4<F>::value ? kPoolRows : 1]
+                                        [F::kStage > 0 && !IsNvfp4<F>::value ? F::kStage : 16];
+  __shared__ float e4[IsNvfp4<F>::value ? 256 : 1];
+  extern __shared__ __align__(16) float xs[];
+  const int slot = blockIdx.y;
+  if (slot >= *num_slots) return;
+  const Tab t = T::setup(tab_mem);
+  if constexpr (IsNvfp4<F>::value) e4[threadIdx.x & 255] = e4m3_half(threadIdx.x & 255);
+  const int count = min(slot_count[slot], max_count);
+  const int start = slot_start[slot];
+  const int expert = slot_expert[slot];
+  const uint8_t *base = reinterpret_cast<const uint8_t *>(ptrs[expert]);
+  const int lr = threadIdx.x >> 2;
+  const int row = min(blockIdx.x * kPoolRows + lr, n - 1);
+  const bool live = blockIdx.x * kPoolRows + lr < n;
+  RowCtx rc;
+  rc.row = base + offset + static_cast<size_t>(row) * row_bytes;
+  rc.tile = base + offset + static_cast<size_t>(row >> 5) * 32 * row_bytes;
+  rc.scales = scale_offset >= 0 ? base + scale_offset + static_cast<size_t>(row >> 5) * 32 * scale_row : nullptr;
+  const int r32 = row & 31;
+  rc.lane = 16 * ((r32 >> 2) & 1) + 4 * (r32 >> 3) + (r32 & 3);
+  rc.nb = k / T::kValues;
+  uint8_t *st = &stage[F::kStage > 0 && !IsNvfp4<F>::value ? lr : 0][0];
+#define SEVENTY_POOL_SLOT(N)                                                                                       \
+  pool_rows_slot<T, F, kUp, N>(out, x, row_div, k, n, rc, row, live, expert, start, count, order, t, st, e4, xs, \
+                               table, alpha, pair_weight)
+  if constexpr (kMaxTok == 1) {
+    SEVENTY_POOL_SLOT(1);
+  } else {
+    if (count <= 1)
+      SEVENTY_POOL_SLOT(1);
+    else if (count <= 2)
+      SEVENTY_POOL_SLOT(2);
+    else if (count <= 4)
+      SEVENTY_POOL_SLOT(4);
+    else
+      SEVENTY_POOL_SLOT(kPoolTokens);
+  }
+#undef SEVENTY_POOL_SLOT
 }
 
 /* The arguments of the pool kernels' launch for one projection (seventy_expert_pool_rows2). */
@@ -954,14 +1112,33 @@ __global__ void __launch_bounds__(256) pool_relu2_kernel(half *h, const float *s
 
 /*
  * pool_merge_kernel: block p copies the CPU's row p (cpu_out in host memory, FP32 [pairs, dim]) into y when the CPU
- * computed pick p (cpu_ids[p] >= 0, in host memory).
+ * computed pick p (cpu_ids[p] >= 0, in host memory). One thread reads the id: every volatile read of host memory is
+ * its own transfer over PCIe (256 threads reading one id took 45 us for 8 picks on a V100), the row in 16-byte reads.
  */
 __global__ void __launch_bounds__(256) pool_merge_kernel(float *y, const float *cpu_out, const int32_t *cpu_ids,
                                                          int dim) {
+  __shared__ int id;
   const int p = blockIdx.x;
-  if (__ldcv(cpu_ids + p) < 0) return;
-  for (int i = threadIdx.x; i < dim; i += blockDim.x)
-    y[static_cast<size_t>(p) * dim + i] = __ldcv(cpu_out + static_cast<size_t>(p) * dim + i);
+  if (threadIdx.x == 0) id = __ldcv(cpu_ids + p);
+  __syncthreads();
+  if (id < 0) return;
+  const size_t row = static_cast<size_t>(p) * dim;
+  if ((dim & 3) == 0) {
+    const float4 *src = reinterpret_cast<const float4 *>(cpu_out + row);
+    float4 *dst = reinterpret_cast<float4 *>(y + row);
+    const int n4 = dim / 4;
+    for (int i0 = threadIdx.x; i0 < n4; i0 += 4 * blockDim.x) {
+      float4 v[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        if (i0 + j * blockDim.x < n4) v[j] = __ldcv(src + i0 + j * blockDim.x);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        if (i0 + j * blockDim.x < n4) dst[i0 + j * blockDim.x] = v[j];
+    }
+    return;
+  }
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) y[row + i] = __ldcv(cpu_out + row + i);
 }
 
 }  // namespace
@@ -974,7 +1151,7 @@ __global__ void __launch_bounds__(256) pool_merge_kernel(float *y, const float *
  * (mapped host memory): entries of 4 int32 (layer, expert, slot, 0), ring_size of them; head (device, int64): requests
  * written; pub (mapped): head, published after the entries; tail (mapped): requests the filler has taken. stats
  * (mapped, int64 [4], may be null): picks of host experts, pool hits, fills, fills skipped (no free slot or a full
- * ring); the filler prints their sums over the layers every 10 s.
+ * ring); the filler prints their sums over the layers every 10 s. uses [experts]: the use count of each host expert.
  */
 struct PoolDev {
   int32_t *slot_of;
@@ -993,6 +1170,7 @@ struct PoolDev {
   int64_t *pub;
   int64_t *tail;
   int64_t *stats;
+  uint32_t *uses;
   int32_t slots;
   int32_t ring_size;
   int32_t layer;
@@ -1007,9 +1185,10 @@ namespace {
  * with a valid slot; both global ids) and cpu_ids (a host expert without one: its local id e - e0, the id of the CPU
  * store); the others get -1. The plan of the pool picks (order, slot_expert,
  * slot_start, slot_count, num_slots: the pool picks of each expert in pick order, in slots of up to kPoolTokens, the
- * experts in the order of their first pool pick) goes to the pool kernels. Then, in every `every`-th call, up to
- * max_fills misses of the call (in pick order, one per expert) take the least recently used slot that the call does
- * not use and that is not filling.
+ * experts in the order of their first pool pick) goes to the pool kernels. Every pick of a host expert adds 1 to its
+ * use count (uses; halved every kUseHalfLife calls). Then, in every `every`-th call, up to max_fills misses of the
+ * call (one per expert, the most used first) take the slot of the least used expert (empty slots first; equal
+ * counts: the least recently used) that the call does not use and that is not filling, when the miss has more uses.
  */
 __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const int32_t *ids, int pairs, int e0,
                                                                          int e1, const int8_t *host_mask, PoolDev pd,
@@ -1023,11 +1202,12 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
   __shared__ int pool_e[1024];
   __shared__ int first[1024];
   __shared__ int base[1024];
+  __shared__ int count_of[1024];
   __shared__ unsigned long long best;
-  __shared__ int n_miss, n_fill, n_skip, n_host, n_hit;
+  __shared__ int n_miss, n_fill, n_skip, n_host, n_hit, n_slots;
   const int tid = threadIdx.x;
   const uint32_t now = *pd.clock + 1;
-  if (tid == 0) n_miss = n_fill = n_skip = n_host = n_hit = 0;
+  if (tid == 0) n_miss = n_fill = n_skip = n_host = n_hit = n_slots = 0;
   __syncthreads();
   for (int p = tid; p < pairs; p += blockDim.x) {
     const int id = ids[p];
@@ -1038,6 +1218,7 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
         g = id;
       } else {
         atomicAdd(&n_host, 1);
+        atomicAdd(pd.uses + e, 1u);
         const int s = pd.slot_of[e];
         if (s >= 0 && *reinterpret_cast<volatile int32_t *>(pd.valid + s) == 1) {
           h = id;
@@ -1069,24 +1250,31 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
     first[p] = f;
   }
   __syncthreads();
-  if (tid == 0) {
-    int off = 0, ns = 0;
-    for (int p = 0; p < pairs; ++p) {
-      if (first[p] != p) continue;
-      int cnt = 0;
+  for (int p = tid; p < pairs; p += blockDim.x) {
+    int cnt = 0;
+    if (first[p] == p)
       for (int q = p; q < pairs; ++q) cnt += pool_e[q] == pool_e[p];
-      base[p] = off;
-      for (int j = 0; j * kPoolTokens < cnt; ++j) {
-        slot_expert[ns] = pool_e[p];
-        slot_start[ns] = off + j * kPoolTokens;
-        slot_count[ns] = min(kPoolTokens, cnt - j * kPoolTokens);
-        ++ns;
-      }
-      off += cnt;
-    }
-    *num_slots = ns;
+    count_of[p] = cnt;
   }
   __syncthreads();
+  for (int p = tid; p < pairs; p += blockDim.x) {
+    const int cnt = count_of[p];
+    if (cnt == 0) continue;
+    int off = 0, ns = 0;
+    for (int q = 0; q < p; ++q) {
+      off += count_of[q];
+      ns += (count_of[q] + kPoolTokens - 1) / kPoolTokens;
+    }
+    base[p] = off;
+    for (int j = 0; j * kPoolTokens < cnt; ++j) {
+      slot_expert[ns + j] = pool_e[p];
+      slot_start[ns + j] = off + j * kPoolTokens;
+      slot_count[ns + j] = min(kPoolTokens, cnt - j * kPoolTokens);
+    }
+    atomicAdd(&n_slots, (cnt + kPoolTokens - 1) / kPoolTokens);
+  }
+  __syncthreads();
+  if (tid == 0) *num_slots = n_slots;
   for (int p = tid; p < pairs; p += blockDim.x) {
     const int f = first[p];
     if (f < 0) continue;
@@ -1095,10 +1283,15 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
     order[base[f] + rank] = p;
   }
   const int nm = n_miss;
+  __syncthreads();
   for (int i = tid; i < nm; i += blockDim.x) {
     const int v = misses[i];
+    const uint32_t uv = pd.uses[ids[v] - e0];
     int rank = 0;
-    for (int j = 0; j < nm; ++j) rank += misses[j] < v;
+    for (int j = 0; j < nm; ++j) {
+      const uint32_t uj = pd.uses[ids[misses[j]] - e0];
+      rank += uj > uv || (uj == uv && misses[j] < v);
+    }
     sorted[rank] = v;
   }
   __syncthreads();
@@ -1115,7 +1308,9 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
       const int own = pd.owner[s];
       const bool free = own < 0 || *reinterpret_cast<volatile int32_t *>(pd.valid + s) == 1;
       const uint32_t st = pd.stamp[s];
-      if (free && st != now) atomicMin(&best, (static_cast<unsigned long long>(st) << 32) | static_cast<uint32_t>(s));
+      const uint32_t u = own < 0 ? 0u : pd.uses[own];
+      if (free && st != now)
+        atomicMin(&best, (static_cast<unsigned long long>(u) << 32) | ((st & 0xfffffu) << 12) | static_cast<uint32_t>(s));
     }
     __syncthreads();
     const unsigned long long b = best;
@@ -1123,13 +1318,14 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
       if (tid == 0) ++n_skip;
       break;
     }
+    if (pd.owner[b & 0xfffu] >= 0 && pd.uses[e] <= static_cast<uint32_t>(b >> 32)) break;
     if (tid == 0) {
       const int64_t head = *pd.head;
       const int64_t tail = *reinterpret_cast<volatile int64_t *>(pd.tail);
       if (head - tail >= pd.ring_size) {
         ++n_skip;
       } else {
-        const int s = static_cast<int>(b & 0xffffffffu);
+        const int s = static_cast<int>(b & 0xfffu);
         const int old = pd.owner[s];
         if (old >= 0) pd.slot_of[old] = -1;
         pd.owner[s] = e;
@@ -1149,6 +1345,9 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
     if (n_skip) break;
     ++filled;
   }
+  __syncthreads();
+  if (now % kUseHalfLife == 0)
+    for (int e = tid; e < e1 - e0; e += blockDim.x) pd.uses[e] >>= 1;
   if (tid == 0) {
     *pd.clock = now;
     if (n_fill) {

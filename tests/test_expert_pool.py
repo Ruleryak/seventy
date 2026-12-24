@@ -221,6 +221,36 @@ def test_fills_reach_their_slots_and_keep_the_bits():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_rarely_used_expert_does_not_push_out_a_more_used_one():
+    """A miss takes the slot of the least used expert only when the miss has more uses: experts 0 and 1, picked in
+    5 steps, hold the 2 slots; expert 4, picked once beside 0, stays on the CPU; after 7 picks it has more uses than
+    expert 1 and takes its slot."""
+    experts, k = 6, 2
+    hosted = list(range(experts))
+    dev = torch.device("cuda")
+    cpu, pool = make_layer("Q8_0", "Q8_0", experts, hosted, 2, [], top_k=k, seed=3)
+    gen = torch.Generator().manual_seed(4)
+    lat = (torch.randn(1, LATENT, generator=gen) * 4.0).half().to(dev)
+    weights = torch.rand(1, k, generator=gen).to(dev)
+
+    def steps(pair, n):
+        ids = torch.tensor([pair], dtype=torch.int32, device=dev)
+        for _ in range(n):
+            pool_step(cpu, pool, lat, ids, weights, max_fills=1)
+            torch.cuda.synchronize()
+            for _ in range(200):
+                if int(pool.valid.sum()) == int((pool.owner >= 0).sum()):
+                    break
+                time.sleep(0.01)
+        return sorted(e for e in pool.owner.tolist() if e >= 0)
+
+    assert steps([0, 1], 5) == [0, 1]
+    assert steps([0, 4], 1) == [0, 1]
+    assert steps([0, 4], 6) == [0, 4]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_prefill_pointers_lead_to_valid_slots():
     """prefill_pointers: valid slots for the experts in them, the given tables for the others."""
     experts = 6

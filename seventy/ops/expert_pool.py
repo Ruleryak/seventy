@@ -1,7 +1,8 @@
-"""The GPU expert pool of --expert-compute cpu (csrc/expert_pool.cu): per MoE layer an LRU pool of GPU slots that hold
+"""The GPU expert pool of --expert-compute cpu (csrc/expert_pool.cu): per MoE layer a pool of GPU slots that hold
 copies of experts from the CPU expert store (cpu_experts.CpuExpertLayer). In a decode step the GPU computes the picks
 of the experts in a valid slot, the CPU those of the others (the misses) at once, and a host thread (the filler)
-copies some of the misses into slots in the background (the least recently used slots), for later steps.
+copies some of the misses into slots in the background, for later steps: a miss takes the slot of the least used
+expert when the miss has more uses (use counts of the recent steps, csrc/expert_pool.cu).
 
 The pool kernels compute an expert with the numerics of the CPU kernels, bit for bit, and both sides give the
 weighted output of each pick, which the GPU path's own sum (latent_moe.moe_latent_norm, kernels.moe_finish) adds up in
@@ -83,7 +84,8 @@ class _PoolDev(ctypes.Structure):
                 ("ptr_down", ctypes.c_void_p), ("up_base", ctypes.c_int64), ("down_base", ctypes.c_int64),
                 ("up_bytes", ctypes.c_int64), ("down_bytes", ctypes.c_int64), ("ring", ctypes.c_void_p),
                 ("head", ctypes.c_void_p), ("pub", ctypes.c_void_p), ("tail", ctypes.c_void_p),
-                ("stats", ctypes.c_void_p), ("slots", ctypes.c_int32), ("ring_size", ctypes.c_int32),
+                ("stats", ctypes.c_void_p), ("uses", ctypes.c_void_p), ("slots", ctypes.c_int32),
+                ("ring_size", ctypes.c_int32),
                 ("layer", ctypes.c_int32), ("pad", ctypes.c_int32)]
 
 
@@ -214,6 +216,7 @@ class ExpertPool:
         self.stamp = torch.zeros(max(slots, 1), dtype=torch.int32, device=dev)
         self.valid = torch.tensor(valid, dtype=torch.int32, device=dev)
         self.clock = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.uses = torch.zeros(self.experts, dtype=torch.int32, device=dev)
         base_up, base_down = self.up_bank.data_ptr(), self.down_bank.data_ptr()
         self.ptr_up = torch.tensor([base_up + slot_of[e] * self.up_bytes if slot_of[e] >= 0 else 0
                                     for e in range(self.experts)], dtype=torch.int64, device=dev)
@@ -236,6 +239,7 @@ class ExpertPool:
         d.ring, d.head, d.pub, d.tail = (shared.ring.data_ptr(), shared.head.data_ptr(), shared.pub.data_ptr(),
                                          shared.tail.data_ptr())
         d.stats = self.stats_host.data_ptr() if self.stats_host is not None else None
+        d.uses = self.uses.data_ptr()
         d.slots, d.ring_size, d.layer = slots, RING, self.layer
         self._dev = d
         n = len(self.parts)
