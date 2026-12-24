@@ -30,10 +30,13 @@ STEPS = [1, 3, 8, 150, 2, 5, 1, 300, 4, 1]
 
 class _NanoFileCheckpoint(GGUFExpertCheckpoint):
     """GGUFExpertCheckpoint with the routed experts in a GGUF file, read back memory-mapped (the expert reading
-    methods of seventy.gguf_nemochonk.NemoChonkGGUF, gguf_expert_tensor included)."""
+    methods of seventy.gguf_nemochonk.NemoChonkGGUF, gguf_expert_tensor included). wide: the first MXFP4 block of
+    expert 0 gets a scale 28 exponents below the others, so that its row has no NVFP4 form."""
 
-    def __init__(self, tensors, kinds: dict[str, str], seed: int, folder):
+    def __init__(self, tensors, kinds: dict[str, str], seed: int, folder, wide: bool = False):
         super().__init__(tensors, kinds, seed)
+        if wide:
+            self.blocks["w1"][0][0, 0, 0] = 100
         path = folder / "experts.gguf"
         write_gguf(path, {"general.architecture": "test"},
                    [(f"blk.0.ffn_{proj}_exps.weight", (k, raw.shape[1], raw.shape[0]), kind, raw.tobytes())
@@ -82,6 +85,41 @@ def test_a_nano_disk_layer_gives_the_host_layer_bits(kinds, disk, tmp_path, monk
     assert tier.jobs() == 0
     stats = tier.stats()
     assert stats["misses"] > 0 and stats["bytes"] > 0
+
+
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+def test_a_nano_mxfp4_gguf_disk_layer_gives_the_host_layer_bits(wide, disk, tmp_path, monkeypatch):
+    """ggml MXFP4 experts of a Nano GGUF build: in their NVFP4 form (GEMM tiles) the disk tier makes the tiles from
+    the blocks of each offloaded expert, read once for codes and scales; a layer with a row that has no NVFP4 form
+    keeps MXFP4 blocks (wide), which the tier reads as stored. Both give the host layer's bits."""
+    kinds = {"w1": "MXFP4", "w2": "MXFP4"}
+    t, _ = _layer(kinds, 34)
+    ckpt = _NanoFileCheckpoint(t, kinds, 34, tmp_path, wide)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "EXPERT_POOL", 3)
+    monkeypatch.setattr(moe, "DISK_TIERS", {})
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    host = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    layer = lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    assert layer.disk_layer is not None and layer.mxfp4_blocks == wide == host.mxfp4_blocks
+    assert layer.mxfp4_src is None and layer._gguf_raw is None
+    moe.finish_disk_tiers([layer])
+    tier = layer.disk_tier
+    for step, n in enumerate(STEPS):
+        r, f = _inputs(n, 600 + step)
+        r, f = r.cuda(), f.cuda()
+        want = host(r, f)
+        _poison(tier)
+        got = layer(r, f)
+        assert torch.isfinite(want).all() and torch.equal(got, want), (step, n)
+    tier.check()
+    torch.cuda.synchronize()
+    stats = tier.stats()
+    assert tier.jobs() == 0 and stats["misses"] > 0
+    per_expert = sum(raw.nbytes for raw, _, _ in ckpt.blocks.values()) // SPEC.experts
+    assert stats["bytes"] < 2 * stats["misses"] * per_expert
 
 
 def test_nano_float_experts_of_a_converted_type_stop_the_disk_tier(tmp_path, monkeypatch):
@@ -169,30 +207,79 @@ def test_an_inkling_disk_layer_gives_the_host_layer_bits(kinds, disk, visits, st
     assert stats["misses"] > 0 and stats["bytes"] > 0
 
 
-def test_inkling_nvfp4_experts_stop_the_disk_tier(tmp_path, monkeypatch):
-    """NVFP4 experts load as the NVFP4 stack (GEMM tiles), not as the bytes in the file: the disk tier refuses the
-    layer with the reason."""
-    from test_inkling2_gguf_experts import _nvfp4
+class _InklingNvfp4FileCheckpoint(_InklingFileCheckpoint):
+    """_InklingFileCheckpoint with NVFP4 experts in both projections (36-byte blocks with moderate E4M3 scales) and
+    their F32 .scale factor per expert, as the Inkling 2 GGUF builds store them, read back memory-mapped."""
 
+    def __init__(self, seed: int, folder):
+        from test_inkling2_gguf_experts import _nvfp4
+
+        rng = np.random.default_rng(seed)
+        self.router = torch.from_numpy(rng.standard_normal((INK_EXPERTS, INK_HIDDEN)).astype(np.float32)) * 0.1
+        self.bias = torch.from_numpy(rng.standard_normal(INK_EXPERTS).astype(np.float32)) * 0.01
+        shapes = {"gate_up": (INK_HIDDEN, 2 * INK_WIDTH), "down": (INK_WIDTH, INK_HIDDEN)}
+        tensors = []
+        for w, (k, n) in shapes.items():
+            tensors.append((f"blk.0.ffn_{w}_exps.weight", (k, n, INK_EXPERTS), "NVFP4",
+                            _nvfp4(rng, INK_EXPERTS * n, k).tobytes()))
+            factor = rng.uniform(0.05, 0.1, INK_EXPERTS).astype(np.float32)
+            tensors.append((f"blk.0.ffn_{w}_exps.scale", (INK_EXPERTS,), "F32", factor.tobytes()))
+        path = folder / "experts.gguf"
+        write_gguf(path, {"general.architecture": "test"}, tensors)
+        self.file = gguf.GGUFFile(path)
+        self.mapped = {w: self.file.tensors[f"blk.0.ffn_{w}_exps.weight"] for w in shapes}
+        self.mapped |= {f"{w}_scale": self.file.tensors[f"blk.0.ffn_{w}_exps.scale"] for w in shapes}
+
+
+@pytest.mark.parametrize("disk", [0.5, 1.0])
+@pytest.mark.parametrize("visits, stage", [(1, False), (3, True)])
+@pytest.mark.parametrize("compute", ["gpu", "cpu"])
+def test_an_inkling_nvfp4_gguf_disk_layer_gives_the_host_layer_bits(disk, visits, stage, compute, tmp_path,
+                                                                    monkeypatch):
+    """NVFP4 experts of an Inkling 2 GGUF build load as the NVFP4 stack (GEMM tiles, gate and up rows alternating):
+    the disk tier makes its tiles from the blocks of each offloaded expert (read once for codes and scales), with
+    the bits of the layer with all offloaded experts in host memory (also the CPU store with --expert-compute cpu),
+    the staging bank poisoned before each run."""
     from seventy.model.moe import Inkling2MoE
 
+    if compute == "cpu" and not cpu_experts.cpu_supported():
+        pytest.skip("needs a CPU with the CPU expert kernels")
     cfg = SimpleNamespace(experts_per_token=INK_TOP_K, num_experts=INK_EXPERTS, route_scale=8.0, gate_softcap=4.0,
                           up_softcap=25.0, moe_intermediate_size=INK_WIDTH)
-    ckpt = _InklingFileCheckpoint({"gate_up": "Q4_K", "down": "Q8_0"}, 42, tmp_path)
-    rng = np.random.default_rng(43)
-    ckpt.mapped["gate_up"] = gguf.Tensor(name="gate_up", dims=(INK_HIDDEN, 2 * INK_WIDTH, INK_EXPERTS),
-                                         type="NVFP4", data=_nvfp4(rng, INK_EXPERTS * 2 * INK_WIDTH, INK_HIDDEN))
-    ckpt.mapped["gate_up_scale"] = gguf.Tensor(name="gate_up.scale", dims=(INK_EXPERTS,), type="F32",
-                                               data=np.ones(INK_EXPERTS, np.float32).view(np.uint8).reshape(-1, 4))
-    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    ckpt = _InklingNvfp4FileCheckpoint(43, tmp_path)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", compute)
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    monkeypatch.setattr(moe, "EXPERT_POOL", 2)
     monkeypatch.setattr(moe, "DISK_TIERS", {})
-    monkeypatch.setattr(moe, "EXPERT_DISK", 0.5)
-    with pytest.raises(ValueError, match="NVFP4 experts"):
-        Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False)
+    monkeypatch.setattr(moe, "EXPERT_DISK", 0.0)
+    host = Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False, visits=visits)
+    monkeypatch.setattr(moe, "EXPERT_DISK", disk)
+    layer = Inkling2MoE(cfg, ckpt, INK_PREFIX, torch.float16, "cuda", False, visits=visits)
+    assert layer.disk_layer is not None and layer.interleaved and not layer.gguf
+    assert (layer.cpu is not None) == (compute == "cpu") == (host.cpu is not None)
+    if stage:
+        order = [0] * visits
+        assert moe.link_prefill_stage([host], order) is not None and moe.link_prefill_stage([layer], order) is not None
+    else:
+        moe.finish_disk_tiers([layer])
+    tier = layer.disk_tier
+    for step, n in enumerate(STEPS):
+        for v in range(visits):
+            x = (torch.randn(n, INK_HIDDEN, generator=torch.Generator().manual_seed(900 + 7 * step + v)) * 0.1)
+            x = x.half().cuda()
+            want = host(x)
+            _poison(tier)
+            got = layer(x)
+            assert torch.isfinite(want).all() and torch.equal(got, want), (step, v, n)
+    tier.check()
+    torch.cuda.synchronize()
+    stats = tier.stats()
+    assert tier.jobs() == 0 and stats["misses"] > 0
+    per_expert = sum(ckpt.mapped[w].data.nbytes for w in ("gate_up", "down")) // INK_EXPERTS
+    assert stats["bytes"] < 2 * stats["misses"] * per_expert
 
 
-@pytest.mark.parametrize("kinds", [("Q4_K", "Q6_K"), ("IQ2_XXS", "IQ3_S")])
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q6_K"), ("IQ2_XXS", "IQ3_S"), ("MXFP4", "MXFP4")])
 @pytest.mark.parametrize("disk", [0.5, 1.0])
 def test_a_nano_cpu_disk_layer_gives_the_bits_of_the_cpu_store_without_a_pool(kinds, disk, tmp_path, monkeypatch):
     """--expert-compute cpu with --expert-disk on Nano: the layer has no GPU expert pool (its filler copies experts

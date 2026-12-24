@@ -71,6 +71,16 @@
  *     2^(e - 127)) of each value, rounded to the nearest even as the float to half conversion of the load (NaN gives
  *     the quiet NaN 0x7E00 with its sign). block 1: the output rows are the even rows of the source and then its odd
  *     rows (the gate rows, then the up rows, of a checkpoint whose gate and up rows alternate).
+ *  11 NVFP4_BLOCKS / 12 NVFP4_BLOCK_SCALES: GGUF NVFP4 rows (k / 64 blocks of 36 bytes: 4 E4M3 scales, then 32 bytes
+ *     where byte 8s + j holds value j of sub-block s in its low half and value j + 8 in its high half) to the wpk and
+ *     the wsc of pack_for_gemm (as 7 and 8 of the codes and scales of seventy.gguf.nvfp4_blocks_to_modelopt). block 1:
+ *     output row r is source row r / 2 for an even r and n / 2 + r / 2 for an odd r (the gate rows and then the up
+ *     rows of the file, alternating for the kernel).
+ *  13 MXFP4_BLOCKS / 14 MXFP4_BLOCK_SCALES: ggml MXFP4 rows (k / 32 blocks of 17 bytes: a UE8M0 scale, then 16 bytes
+ *     where byte j holds value j in its low half and value j + 16 in its high half; seventy.mxfp4.from_ggml) to the
+ *     wpk and the wsc (as 9: scale group 32) of the NVFP4 form.
+ *     SHARED READ: a descriptor of kind 11 or 13 with planes 1 gives its raw bytes also to the next array (kind 12 or
+ *     14 of the same rows), which reads nothing itself: each expert's blocks are read once.
  *   0 ZERO: zero bytes (the GGUF pad array).
  */
 
@@ -79,7 +89,8 @@ namespace {
 
 enum DiskKind {
   kZero = 0, kRaw = 1, kTileQ4K = 2, kTileQ5K = 3, kTileQ6K = 4, kPlanar = 5, kIqTile = 6, kNvfp4Codes = 7,
-  kNvfp4Scales = 8, kMxfp4Scales = 9, kMxfp8Fp16 = 10
+  kNvfp4Scales = 8, kMxfp4Scales = 9, kMxfp8Fp16 = 10, kNvfp4Blocks = 11, kNvfp4BlockScales = 12, kMxfp4Blocks = 13,
+  kMxfp4BlockScales = 14
 };
 
 /* Whether an array of this kind reads two parts of each expert (seventy_expert_disk_sources: the second source has
@@ -98,6 +109,7 @@ struct DiskArray {
   int nplanes = 0;
   int64_t plane_lo[4] = {0, 0, 0, 0}, plane_hi[4] = {0, 0, 0, 0};
   int64_t ranges[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  bool share_next = false;
   int nsrc = 0;
   int64_t src_rows[2] = {0, 0};
   int64_t src_width[2] = {0, 0};
@@ -114,6 +126,11 @@ bool parse_desc(const int64_t *q, DiskArray &d) {
   d.width = q[3];
   d.block = q[4];
   d.nplanes = static_cast<int>(q[5]);
+  if (d.kind == kNvfp4Blocks || d.kind == kMxfp4Blocks) {
+    if (q[5] < 0 || q[5] > 1) return false;
+    d.share_next = q[5] == 1;
+    d.nplanes = 0;
+  }
   if (d.nplanes < 0 || d.nplanes > (d.kind == kIqTile ? 8 : 4)) return false;
   for (int p = 0; p < 4; ++p) {
     d.plane_lo[p] = q[6 + 2 * p];
@@ -333,6 +350,67 @@ bool mxfp8_fp16(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
   return true;
 }
 
+/* The codes (rows of k / 2 bytes, low nibble first) and scale bytes (NVFP4: k / 16 E4M3 per row; MXFP4: k / 32 UE8M0
+   per row) of the d.rows rows of GGUF NVFP4 (nv) or ggml MXFP4 blocks at src, rows in the order of d.block (see
+   NVFP4_BLOCKS); MXFP4 puts the scale rows first, then the code rows (the source of MXFP4_SCALES). Returns the
+   (codes, scales) pointers into a buffer of the calling thread, or nullptrs for sizes that do not match. */
+std::pair<const uint8_t *, const uint8_t *> unpack_blocks(const DiskArray &d, const uint8_t *src, bool nv) {
+  thread_local std::vector<uint8_t> buf;
+  const int64_t n = d.rows, w = d.width, size = nv ? 36 : 17, nb = w / size, k = nb * (nv ? 64 : 32);
+  const int64_t per = nv ? 4 : 1;
+  if (n < 1 || w % size || k % 64 || (d.block != 0 && d.block != 1) || (d.block == 1 && n % 2) || (!nv && d.block))
+    return {nullptr, nullptr};
+  buf.resize(static_cast<size_t>(n * (k / 2 + nb * per)));
+  uint8_t *scales = buf.data(), *codes = scales + n * nb * per;
+  if (nv) {
+    codes = buf.data();
+    scales = codes + n * (k / 2);
+  }
+  for (int64_t r = 0; r < n; ++r) {
+    const int64_t s = d.block == 1 ? (r % 2 ? n / 2 + r / 2 : r / 2) : r;
+    const uint8_t *row = src + s * w;
+    uint8_t *c = codes + r * (k / 2), *x = scales + r * nb * per;
+    for (int64_t b = 0; b < nb; ++b) {
+      const uint8_t *blk = row + b * size;
+      for (int64_t i = 0; i < per; ++i) x[b * per + i] = blk[i];
+      if (nv) {
+        for (int sub = 0; sub < 4; ++sub) {
+          const uint8_t *q = blk + 4 + 8 * sub;
+          uint8_t *o = c + b * 32 + sub * 8;
+          for (int p = 0; p < 4; ++p) {
+            o[p] = static_cast<uint8_t>((q[2 * p] & 0x0F) | ((q[2 * p + 1] & 0x0F) << 4));
+            o[4 + p] = static_cast<uint8_t>((q[2 * p] >> 4) | (q[2 * p + 1] & 0xF0));
+          }
+        }
+      } else {
+        const uint8_t *q = blk + 1;
+        uint8_t *o = c + b * 16;
+        for (int p = 0; p < 8; ++p) {
+          o[p] = static_cast<uint8_t>((q[2 * p] & 0x0F) | ((q[2 * p + 1] & 0x0F) << 4));
+          o[8 + p] = static_cast<uint8_t>((q[2 * p] >> 4) | (q[2 * p + 1] & 0xF0));
+        }
+      }
+    }
+  }
+  return {codes, scales};
+}
+
+/* NVFP4_BLOCKS .. MXFP4_BLOCK_SCALES: the blocks to their codes and scales (unpack_blocks), then the transform of
+   the GEMM tiles (NVFP4_CODES, NVFP4_SCALES with block 16, or MXFP4_SCALES). */
+bool block_tiles(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
+  const bool nv = d.kind == kNvfp4Blocks || d.kind == kNvfp4BlockScales;
+  const bool codes = d.kind == kNvfp4Blocks || d.kind == kMxfp4Blocks;
+  const auto [c, x] = unpack_blocks(d, src, nv);
+  if (c == nullptr) return false;
+  const int64_t k = d.width / (nv ? 36 : 17) * (nv ? 64 : 32);
+  DiskArray t = d;
+  t.kind = codes ? kNvfp4Codes : nv ? kNvfp4Scales : kMxfp4Scales;
+  t.width = codes ? k / 2 : nv ? k / 16 : k / 32;
+  t.block = 16;
+  if (codes) return nvfp4_codes(t, c, dst);
+  return nv ? nvfp4_scales(t, x, dst) : mxfp4_scales(t, x, dst);
+}
+
 bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
   const int64_t n = d.rows, width = d.width;
   switch (d.kind) {
@@ -405,6 +483,11 @@ bool transform(const DiskArray &d, const uint8_t *src, uint8_t *dst) {
       return mxfp4_scales(d, src, dst);
     case kMxfp8Fp16:
       return mxfp8_fp16(d, src, dst);
+    case kNvfp4Blocks:
+    case kNvfp4BlockScales:
+    case kMxfp4Blocks:
+    case kMxfp4BlockScales:
+      return block_tiles(d, src, dst);
     default:
       return false;
   }
@@ -540,7 +623,10 @@ bool read_raw(DiskTier &t, const DiskArray &d, int expert, uint8_t *scratch, con
   return true;
 }
 
-bool convert(DiskTier &t, const DiskArray &d, int e, uint8_t *scratch, uint8_t *dst) {
+/* Read expert e of array d and transform it into dst; with next (SHARED READ), the next array's transform of the same
+   raw bytes into dst_next. */
+bool convert(DiskTier &t, const DiskArray &d, int e, uint8_t *scratch, uint8_t *dst, const DiskArray *next = nullptr,
+             uint8_t *dst_next = nullptr) {
   if (d.kind == kZero) {
     std::memset(dst, 0, d.bytes);
     return true;
@@ -553,7 +639,7 @@ bool convert(DiskTier &t, const DiskArray &d, int e, uint8_t *scratch, uint8_t *
   }
   const uint8_t *raw = nullptr;
   if (!read_raw(t, d, e, scratch, &raw)) return false;
-  if (transform(d, raw, dst)) return true;
+  if (transform(d, raw, dst) && (next == nullptr || transform(*next, raw, dst_next))) return true;
   int expected = 0;
   if (t.failed.compare_exchange_strong(expected, 1))
     std::snprintf(t.reason, sizeof(t.reason), "the expert layout of kind %d does not match its sizes", d.kind);
@@ -648,8 +734,12 @@ void fill(DiskTier &t, int li, const int32_t *ids, int pairs, int e0, const int3
   t.workers->run(mine + static_cast<int>(pre.size()) * 4, [&](int worker, int task) {
     if (task >= mine) {
       const auto [e, s] = pre[(task - mine) / 4];
-      const DiskArray &d = N->arr[task % 4];
-      convert(t, d, e, t.scratch[worker], N->cache[task % 4] + static_cast<int64_t>(s) * d.bytes);
+      const int a = task % 4;
+      const DiskArray &d = N->arr[a];
+      if (a > 0 && N->arr[a - 1].share_next) return;
+      const DiskArray *next = d.share_next ? &N->arr[a + 1] : nullptr;
+      convert(t, d, e, t.scratch[worker], N->cache[a] + static_cast<int64_t>(s) * d.bytes, next,
+              next != nullptr ? N->cache[a + 1] + static_cast<int64_t>(s) * next->bytes : nullptr);
       return;
     }
     const int e = need[task / 4], a = task % 4;
@@ -659,7 +749,10 @@ void fill(DiskTier &t, int li, const int32_t *ids, int pairs, int e0, const int3
       std::memcpy(dst, L.cache[a] + static_cast<int64_t>(L.cached[e]) * d.bytes, d.bytes);
       return;
     }
-    convert(t, d, e, t.scratch[worker], dst);
+    if (a > 0 && L.arr[a - 1].share_next) return;
+    const DiskArray *next = d.share_next ? &L.arr[a + 1] : nullptr;
+    convert(t, d, e, t.scratch[worker], dst, next,
+            next != nullptr ? t.staging[a + 1] + static_cast<int64_t>(L.host_index[e]) * next->bytes : nullptr);
   });
   if (L.slots == 0) return;
   const std::vector<int> victims = lru_slots(L, true);
@@ -778,6 +871,13 @@ SEVENTY_API int seventy_expert_disk_layer(void *tier, int experts, const int32_t
     if (!parse_desc(desc + 16 * a, d)) return -1;
     if (d.kind != kZero && (d.file < 0 || d.file >= static_cast<int>(t->files.size()))) return -1;
     if (d.bytes % 16 || d.bytes < 16) return -1;
+  }
+  for (int a = 0; a < 4; ++a) {
+    const DiskArray &d = L.arr[a];
+    if (!d.share_next) continue;
+    if (a % 2 || L.arr[a + 1].kind != d.kind + 1 || L.arr[a + 1].rows != d.rows || L.arr[a + 1].width != d.width ||
+        L.arr[a + 1].block != d.block)
+      return -1;
   }
   int64_t need = 0;
   for (int a = 0; a < 4; ++a) need = std::max(need, scratch_need(L.arr[a]));

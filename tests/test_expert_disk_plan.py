@@ -164,8 +164,9 @@ def test_expert_prefetch_and_the_disk_tier_exclude_each_other(capsys, monkeypatc
 
 
 DISK_FAMILIES = [("openbmb/MiniCPM5-15B-A2.5B", "minicpm5_moe", ("Q4_K", "IQ2_XXS", "MXFP4"), ("BF16", "F16")),
-                 ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "nemochonk", ("Q4_K", "IQ3_S", "F16"), ("MXFP4", "BF16")),
-                 ("thinkingmachines/Inkling-2-Mini", "inkling2_loop", ("Q4_K", "IQ3_S", "Q8_0"), ("NVFP4", "F16"))]
+                 ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "nemochonk", ("Q4_K", "IQ3_S", "F16", "MXFP4"),
+                  ("BF16",)),
+                 ("thinkingmachines/Inkling-2-Mini", "inkling2_loop", ("Q4_K", "IQ3_S", "Q8_0", "NVFP4"), ("F16",))]
 
 
 def _expert_folder(path, arch: str, kinds: tuple, mtp_kind: str | None = None):
@@ -188,9 +189,9 @@ def _expert_folder(path, arch: str, kinds: tuple, mtp_kind: str | None = None):
 @pytest.mark.parametrize("repo, arch, stored, converted", DISK_FAMILIES)
 def test_the_disk_tier_takes_gguf_builds_whose_experts_load_as_stored(repo, arch, stored, converted, tmp_path):
     """--expert-disk takes a GGUF build of MiniCPM5, Mistral 5 Nano or Inkling 2 whose routed experts the family's
-    loader keeps as stored (block types; Nano's F16 too) and refuses a build with experts that load converted (float
-    types to 16-bit stacks, Nano's MXFP4 and Inkling's NVFP4 to GEMM tiles), with the types in the reason; the MTP
-    layer's experts do not count."""
+    loader keeps as stored (block types; Nano's F16 too) or whose GEMM tiles the disk tier makes from the blocks
+    (Nano's MXFP4, Inkling's NVFP4), and refuses a build with experts that load converted (float types to 16-bit
+    stacks), with the types in the reason; the MTP layer's experts do not count."""
     from seventy import memory
     from seventy.panel import models
 

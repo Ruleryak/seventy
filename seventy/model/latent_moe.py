@@ -395,6 +395,8 @@ class LatentMoE(moe.MoE):
             return
         if moe.EXPERT_DISK > 0 and cuda and not hasattr(ckpt, "mxfp4_experts") and hasattr(ckpt, "tensor_span"):
             self.mxfp4_src = (ckpt, p)
+        elif moe.EXPERT_DISK > 0 and cuda and hasattr(ckpt, "gguf_expert_tensor") and not p.startswith("mtp"):
+            self.mxfp4_src = {proj: ckpt.gguf_expert_tensor(p, proj) for proj in ("w1", "w2")}
         raw_up = raw_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1) if self.cpu_mode else None
         raw_down = raw_mxfp4_experts(ckpt, p, "w2", self.e0, self.e1) if self.cpu_mode else None
         self.gate_up = load_mxfp4_experts(ckpt, p, "w1", self.e0, self.e1, device, raw=raw_up)
@@ -404,6 +406,7 @@ class LatentMoE(moe.MoE):
             del raw_up, raw_down
             self.gate_up = None
             self.mxfp4_blocks = True
+            self.mxfp4_src = None
             self._load_gguf_experts(ckpt, device, share)
             return
         if cuda:
@@ -431,8 +434,7 @@ class LatentMoE(moe.MoE):
         self.gguf = {}
         parts = {proj: self.ckpt_experts(ckpt, proj) for proj in ("w1", "w2")}
         self._gguf_raw = ({proj: ckpt.gguf_expert_tensor(self.prefix, proj) for proj in ("w1", "w2")}
-                          if moe.EXPERT_DISK > 0 and not self.mxfp4_blocks and hasattr(ckpt, "gguf_expert_tensor")
-                          else None)
+                          if moe.EXPERT_DISK > 0 and hasattr(ckpt, "gguf_expert_tensor") else None)
         self.gguf_float = any(kind in gguf.FLOAT_TYPES for _, kind, _ in parts.values())
         for proj, (rows, kind, k) in parts.items():
             w = torch.from_numpy(rows)
@@ -462,7 +464,7 @@ class LatentMoE(moe.MoE):
                     del w
         n = self.e1 - self.e0
         hosted = int(round(n * offload)) if not self.prefix.startswith("mtp") else 0
-        if hosted and moe.EXPERT_DISK > 0 and self.mxfp4_blocks:
+        if hosted and moe.EXPERT_DISK > 0 and self.mxfp4_blocks and self._gguf_raw is None:
             raise ValueError(f"{self.prefix}: --expert-disk reads MXFP4 experts in their NVFP4 form, and rows of this "
                              "layer span more exponents than E4M3 scales hold (they stay MXFP4 blocks)")
         if self.gguf_float:
@@ -634,10 +636,19 @@ class LatentMoE(moe.MoE):
                 self.cache = moe.ExpertCache(self.gate_up, self.down, [], count=True)
 
     def _disk_mxfp4(self, resident: list[int], pool: int, prefer: list[int]) -> None:
-        """Expert offload of Mistral's MXFP4 experts (prefix.experts.E.w1/w2 .weight and .weight_scale) with the
-        expert disk tier (moe.MoE._disk_gemm): the tier reads each offloaded expert's codes and UE8M0 scales from the
-        safetensors files into the GEMM tiles of the host banks (NVFP4 form: MXFP4_SCALES, scale group 32); with
-        --expert-compute cpu the CPU store of _to_cpu (clamped squared ReLU) computes from the staging bank."""
+        """Expert offload of MXFP4 experts in their NVFP4 form with the expert disk tier (moe.MoE._disk_gemm): the
+        tier reads each offloaded expert's codes and UE8M0 scales from the model files into the GEMM tiles of the
+        host banks (scale group 32): Mistral's safetensors experts (prefix.experts.E.w1/w2 .weight and .weight_scale:
+        MXFP4_SCALES), or the ggml MXFP4 blocks of a GGUF file (mxfp4_src {"w1": tensor, "w2": tensor}: MXFP4_BLOCKS,
+        each expert's blocks read once). With --expert-compute cpu the CPU store of _to_cpu (clamped squared ReLU)
+        computes from the staging bank."""
+        cpu_layer = ((lambda slots: self._nvfp4_cpu_layer(slots, act=cpu_experts.ACT_RELU2, clamp=self.spec.clamp))
+                     if self.cpu_mode else None)
+        if isinstance(self.mxfp4_src, dict):
+            blocks = {"gate_up": (self.mxfp4_src["w1"], "MXFP4", False), "down": (self.mxfp4_src["w2"], "MXFP4", False)}
+            self._disk_gemm(resident, pool, prefer, None, None, None, cpu_layer, group=SCALE_GROUP, blocks=blocks)
+            self.mxfp4_src = None
+            return
         ckpt, p = self.mxfp4_src
 
         def name(proj: str, suffix: str):
@@ -645,8 +656,6 @@ class LatentMoE(moe.MoE):
 
         sources = [[name("w1", "weight")], [name("w1", "weight_scale"), name("w1", "weight")],
                    [name("w2", "weight")], [name("w2", "weight_scale"), name("w2", "weight")]]
-        cpu_layer = ((lambda slots: self._nvfp4_cpu_layer(slots, act=cpu_experts.ACT_RELU2, clamp=self.spec.clamp))
-                     if self.cpu_mode else None)
         self._disk_gemm(resident, pool, prefer, ckpt, sources, ["codes", "mxfp4_scales", "codes", "mxfp4_scales"],
                         cpu_layer, group=SCALE_GROUP)
         self.mxfp4_src = None

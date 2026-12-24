@@ -502,3 +502,92 @@ def test_two_part_arrays_need_both_sources(tmp_path):
         with pytest.raises(RuntimeError):
             tier.add_layer(_Module(0), [0], descs, [(d[1],) for d in descs], [], {0: parts})
     tier.close()
+
+
+def _nvfp4_gguf_rows(rows: int, k: int, seed: int) -> np.ndarray:
+    """Random GGUF NVFP4 rows (blocks of 36 bytes: 4 E4M3 scale bytes below 0x7F, then 32 code bytes)."""
+    rng = np.random.default_rng(seed)
+    b = rng.integers(0, 256, (rows, k // 64, 36), dtype=np.uint8)
+    b[:, :, :4] = rng.integers(0, 0x7F, (rows, k // 64, 4), dtype=np.uint8)
+    return b.reshape(rows, -1)
+
+
+def _mxfp4_ggml_rows(rows: int, k: int, seed: int) -> np.ndarray:
+    """Random ggml MXFP4 rows (blocks of 17 bytes: a UE8M0 scale within the NVFP4 form of its row, then 16 code
+    bytes), with groups of zeros and a row of zeros."""
+    rng = np.random.default_rng(seed)
+    b = rng.integers(0, 256, (rows, k // 32, 17), dtype=np.uint8)
+    top = rng.integers(140, 160, (rows, 1))
+    b[:, :, 0] = (top - rng.integers(0, 18, (rows, k // 32))).astype(np.uint8)
+    b[:, 1::3, 1:] &= 0x88
+    if rows > 1:
+        b[-1, :, 1:] &= 0x88
+    return b.reshape(rows, -1)
+
+
+@pytest.mark.parametrize("rows,k", [(32, 64), (40, 256), (2, 128)])
+@pytest.mark.parametrize("alternate", [False, True])
+def test_nvfp4_block_transforms_are_the_load_repack(rows, k, alternate):
+    """GGUF NVFP4 experts (Inkling 2 GGUF builds): from the blocks of an expert, NVFP4_BLOCKS and NVFP4_BLOCK_SCALES
+    give the wpk and wsc of pack_for_gemm of gguf.nvfp4_blocks_to_modelopt, with the gate rows and up rows
+    alternating as Inkling2MoE._load_gguf repacks them (alternate)."""
+    from seventy import gguf, nvfp4
+
+    data = _nvfp4_gguf_rows(rows, k, rows + k + alternate)
+    packed, scales = gguf.nvfp4_blocks_to_modelopt(data)
+    if alternate:
+        order = np.stack((np.arange(rows // 2), rows // 2 + np.arange(rows // 2)), axis=1).reshape(-1)
+        packed, scales = packed[order], scales[order]
+    g = nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(torch.from_numpy(packed), torch.from_numpy(scales), 1.0)])
+    codes, sc = expert_disk.block_descs("NVFP4", rows, data.shape[1], alternate)
+    assert codes[1] == g.wpk.numel() and sc[1] == g.wsc.numel()
+    assert np.array_equal(expert_disk.transform(codes, data), g.wpk.numpy().reshape(-1))
+    assert np.array_equal(expert_disk.transform(sc, data), g.wsc.numpy().reshape(-1))
+
+
+@pytest.mark.parametrize("rows,k", [(32, 64), (40, 256), (1, 128)])
+def test_mxfp4_block_transforms_are_the_load_repack(rows, k):
+    """ggml MXFP4 experts (Mistral 5 Nano GGUF builds) in their NVFP4 form: from the blocks of an expert,
+    MXFP4_BLOCKS and MXFP4_BLOCK_SCALES give the wpk and wsc (scale group 32) of the load (mxfp4.from_ggml,
+    mxfp4.nvfp4_scales, ExpertStack.to_gemm)."""
+    from seventy import mxfp4, nvfp4
+
+    from seventy.gguf_nemochonk import unpack_mxfp4
+
+    data = _mxfp4_ggml_rows(rows, k, rows + k)
+    w = mxfp4.from_ggml(torch.from_numpy(data))
+    codes_nemo, scales_nemo = unpack_mxfp4(data, k)
+    assert np.array_equal(codes_nemo.reshape(rows, -1), w.packed.numpy())
+    assert np.array_equal(scales_nemo.reshape(rows, -1), w.scales.numpy())
+    e4m3, _ = mxfp4.nvfp4_scales(w.scales, w.packed)
+    g = nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(w.packed, e4m3, 1.0)])
+    want = g.wsc[..., 0::2].contiguous().numpy().reshape(-1)
+    codes, sc = expert_disk.block_descs("MXFP4", rows, data.shape[1])
+    assert codes[1] == g.wpk.numel() and sc[1] == want.size
+    assert np.array_equal(expert_disk.transform(codes, data), g.wpk.numpy().reshape(-1))
+    assert np.array_equal(expert_disk.transform(sc, data), want)
+
+
+@pytest.mark.parametrize("fmt", ["NVFP4", "MXFP4"])
+def test_block_experts_are_read_once_for_both_arrays(tmp_path, fmt):
+    """The two arrays of GGUF NVFP4 or MXFP4 experts read each offloaded expert's blocks once (SHARED READ): the
+    staging rows are the transforms of the blocks, and the tier reads one expert's bytes per miss (aligned)."""
+    experts, rows, k = 4, 64, 256
+    make = _nvfp4_gguf_rows if fmt == "NVFP4" else _mxfp4_ggml_rows
+    data = np.stack([make(rows, k, 30 + e) for e in range(experts)])
+    path = tmp_path / "experts.bin"
+    path.write_bytes(bytes(4096) + data.tobytes())
+    tier = expert_disk.ExpertDisk(1.0, "cpu", threads=2, direct=False)
+    f = tier.file(str(path))
+    descs = expert_disk.block_descs(fmt, rows, data.shape[2], fmt == "NVFP4", f, 4096) * 2
+    layer = tier.add_layer(_Module(0), [0, 1, 2, 3], descs, [(d[1],) for d in descs], [])
+    tier.finish()
+    tier.fill(layer, [3, 1, 0, 2])
+    for e in range(experts):
+        for a in range(4):
+            want = expert_disk.transform(descs[a], data[e])
+            got = tier.staging[a][e * descs[a][1] : (e + 1) * descs[a][1]].numpy()
+            assert np.array_equal(got, want), (e, a)
+    stats = tier.stats()
+    assert stats["misses"] == experts and stats["bytes"] == 2 * experts * data[0].nbytes
+    tier.close()

@@ -1595,16 +1595,19 @@ class MoE:
                         self._nvfp4_cpu_layer if cpu else None)
         self.nvfp4_src = None
 
-    def _disk_gemm(self, resident: list[int], pool: int, prefer: list[int], ckpt, sources: list, parts: list[str],
-                   cpu_layer=None, group: int = 16) -> None:
+    def _disk_gemm(self, resident: list[int], pool: int, prefer: list[int], ckpt, sources: list | None,
+                   parts: list[str] | None, cpu_layer=None, group: int = 16, blocks: dict | None = None) -> None:
         """Expert offload of repacked NVFP4 stacks (ExpertStack.to_gemm) with the expert disk tier: the stacks repack
         without host copies of the offloaded experts, and the tier reads each offloaded expert from the safetensors
         files into the GEMM tiles of the host banks (seventy_expert_disk_sources; transforms NVFP4_CODES,
         NVFP4_SCALES or MXFP4_SCALES, expert_disk.nvfp4_desc), the most used first in its host cache. sources: per
         host array (gate_up codes and scales, down codes and scales) the tensor name of each source for a local
-        expert (functions e -> name), in row order; parts: the nvfp4_desc part of each array (an "mxfp4_scales"
-        array reads its scale rows, then the code rows of its stack). cpu_layer (--expert-compute cpu): makes the CPU
-        store (slots) that _disk_finish attaches to the staging bank. group: ExpertStack.to_gemm scale_group."""
+        expert (functions e -> name, or e -> (name, index) in a stacked tensor), in row order; parts: the nvfp4_desc
+        part of each array (an "mxfp4_scales" array reads its scale rows, then the code rows of its stack). blocks:
+        instead of ckpt, sources and parts, the GGUF tensors of the two projections read in place ({"gate_up": (tensor,
+        "NVFP4" or "MXFP4", alternate), "down": ...}: expert_disk.block_descs, each expert's blocks read once for its
+        codes and scales). cpu_layer (--expert-compute cpu): makes the CPU store (slots) that _disk_finish attaches to
+        the staging bank. group: ExpertStack.to_gemm scale_group."""
         from . import expert_disk
 
         tier = disk_tier(self.device, self.par.rank)
@@ -1616,15 +1619,23 @@ class MoE:
         names = ["gate_up_codes", "gate_up_scales", "down_codes", "down_scales"]
         stacks = (self.gate_up, self.gate_up, self.down, self.down)
         descs, spans = [], {}
-        for a, (stack, part) in enumerate(zip(stacks, parts)):
-            spans[a] = [MoE._expert_rows(ckpt, of, local, tier) for of in sources[a]]
-            rows = spans[a][0][0] if part == "mxfp4_scales" else sum(r for r, _, _ in spans[a])
+        for which in blocks or ():
+            t, fmt, alternate = blocks[which]
+            rows, width = t.data.shape[0] // t.dims[2], t.data.shape[1]
+            path, offset = expert_disk.file_span(t.data)
+            descs += expert_disk.block_descs(fmt, rows, width, alternate, tier.file(path),
+                                             offset + self.e0 * rows * width)
+        for a, stack in enumerate(stacks):
+            if blocks is None:
+                spans[a] = [MoE._expert_rows(ckpt, of, local, tier) for of in sources[a]]
+                rows = spans[a][0][0] if parts[a] == "mxfp4_scales" else sum(r for r, _, _ in spans[a])
+                descs.append(expert_disk.nvfp4_desc(parts[a], rows, stack.gemm.k, stack.scale_group,
+                                                    spans[a][0][2][0][0]))
+            desc = descs[a]
             bank = stack.gemm.wpk if a % 2 == 0 else stack.gemm.wsc
-            desc = expert_disk.nvfp4_desc(part, rows, stack.gemm.k, stack.scale_group, spans[a][0][2][0][0])
             if desc[1] != bank[0].numel():
                 raise ValueError(f"the disk tier's layout of {self.prefix} {names[a]} has {desc[1]} bytes per expert, "
                                  f"the GPU bank {bank[0].numel()}")
-            descs.append(desc)
         shapes = [tuple((s.gemm.wpk if a % 2 == 0 else s.gemm.wsc).shape[1:]) for a, s in enumerate(stacks)]
         initial = [(e, [kept[0][e][0], kept[0][e][1], kept[1][e][0], kept[1][e][1]]) for e in first]
         ptrs = dict(zip(names, (*self.gate_up.gemm_ptrs, *self.down.gemm_ptrs)))
@@ -2369,7 +2380,7 @@ class Inkling2MoE:
             self._disk_safetensors(resident, pool, prefer, cpu)
             return
         if EXPERT_DISK > 0:
-            self._disk_gguf(resident, pool, prefer)
+            self._disk_gguf(resident, pool, prefer, cpu)
             return
         stacks = []
         for which, stack in (("gate_up", self.gate_up), ("down", self.down)):
@@ -2496,13 +2507,27 @@ class Inkling2MoE:
         if EXPERT_COUNT:
             self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
 
-    def _disk_gguf(self, resident: list[int], pool: int, prefer: list[int]) -> None:
+    def _disk_gguf(self, resident: list[int], pool: int, prefer: list[int], cpu: bool = False) -> None:
         """Expert offload with the expert disk tier (--expert-disk; both projections GGUF blocks): the GPU banks and
         pointer tables of _host_gguf, one 16-byte placeholder array for both projections, and the offloaded experts
         registered with the device's tier (MoE._disk_register: in the model files, the most used of them in the
-        host cache). MoE._disk_finish (moe.finish_disk_tiers) makes the host banks and the expert cache."""
+        host cache). MoE._disk_finish (moe.finish_disk_tiers) makes the host banks and the expert cache. Both
+        projections NVFP4 blocks (NVFP4 stacks, gate and up rows alternating): MoE._disk_gemm reads the blocks into
+        the GEMM tiles (with cpu, --expert-compute cpu, the CPU store computes from the staging bank)."""
         from types import SimpleNamespace
 
+        from ..ops import cpu_experts
+
+        raw = self._gguf_raw or {}
+        if not self.gguf and self.interleaved and all(raw.get(w) is not None and raw[w].type == "NVFP4"
+                                                      for w in ("gate_up", "down")):
+            def store(slots: int):
+                return MoE._nvfp4_cpu_layer(self, slots, True, cpu_experts.ACT_SITU)
+
+            blocks = {"gate_up": (raw["gate_up"], "NVFP4", True), "down": (raw["down"], "NVFP4", False)}
+            MoE._disk_gemm(self, resident, pool, prefer, None, None, None, store if cpu else None, blocks=blocks)
+            self._gguf_raw = None
+            return
         if self._gguf_raw is None or set(self.gguf) != {"gate_up", "down"}:
             kinds = ", ".join("NVFP4" if stack.packed is not None or stack.gemm is not None else "FP16"
                               for which, stack in (("gate_up", self.gate_up), ("down", self.down))

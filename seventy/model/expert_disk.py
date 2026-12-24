@@ -27,7 +27,8 @@ import torch
 from .. import memory, pinned
 
 KINDS = {"zero": 0, "raw": 1, "Q4_KT": 2, "Q5_KT": 3, "Q6_KT": 4, "planar": 5, "iq_tile": 6, "nvfp4_codes": 7,
-         "nvfp4_scales": 8, "mxfp4_scales": 9, "mxfp8_fp16": 10}
+         "nvfp4_scales": 8, "mxfp4_scales": 9, "mxfp8_fp16": 10, "nvfp4_blocks": 11, "nvfp4_block_scales": 12,
+         "mxfp4_blocks": 13, "mxfp4_block_scales": 14}
 """Transform kinds of csrc/expert_disk.cu by the type a host bank holds."""
 
 DESC = 16
@@ -125,6 +126,29 @@ def mxfp8_desc(rows: int, k: int, alternate: bool = False, file: int = -1, offse
     desc[0], desc[1], desc[2], desc[3], desc[4] = KINDS["mxfp8_fp16"], rows * k * 2, rows, k, int(alternate)
     desc[14], desc[15] = file, offset0
     return desc
+
+
+def block_descs(fmt: str, rows: int, width: int, alternate: bool = False, file: int = -1, offset0: int = 0
+                ) -> list[list[int]]:
+    """The descriptors of the two host arrays (wpk, wsc of ExpertStack.to_gemm) of GGUF NVFP4 experts (fmt "NVFP4",
+    gguf.nvfp4_blocks_to_modelopt) or of ggml MXFP4 experts in their NVFP4 form (fmt "MXFP4", mxfp4.from_ggml and
+    mxfp4.nvfp4_scales, scale group 32): rows rows of width block bytes per expert at offset0 + expert x rows x width
+    of file. The first array reads each expert's blocks once for both (SHARED READ). alternate: the rows of the file
+    are the gate rows and then the up rows, and the host arrays alternate them (Inkling 2)."""
+    nv = fmt == "NVFP4"
+    size, values = (36, 64) if nv else (17, 32)
+    if width % size:
+        raise ValueError(f"{fmt} rows of {width} bytes are not whole blocks of {size}")
+    k = width // size * values
+    tiles = -(-rows // 32)
+    out = []
+    for part, nbytes in (("blocks", tiles * 32 * k // 2), ("block_scales", tiles * (k // 64) * 32 * (4 if nv else 2))):
+        desc = [0] * DESC
+        desc[0], desc[1], desc[2], desc[3] = KINDS[f"{fmt.lower()}_{part}"], nbytes, rows, width
+        desc[4], desc[5] = int(alternate), int(part == "blocks")
+        desc[14], desc[15] = file, offset0
+        out.append(desc)
+    return out
 
 
 def zero_desc(size: int) -> list[int]:
