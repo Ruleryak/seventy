@@ -212,7 +212,8 @@ shape, and rows that other steps computed (the prefix cache).
   any step of 1 to 64 rows, as a graph or a host step:
   - Attention splits a row's keys into aligned ranges sized by the row's own key count and merges them in order
     (`csrc/inkling.cu`, `csrc/verify_int8.cu`, `csrc/attention_hd_verify.cu`).
-  - GEMMs take launch shapes that do not depend on the rows; cuBLAS products get 64 rows (`kernels.pad_rows`).
+  - GEMMs take launch shapes that do not depend on the rows; cuBLAS products get 64 rows (`kernels.pad_rows`),
+    and Qwen4's hyper-connection products in prompt steps run in launches of 256 rows (`mm_rows`).
   - A prefill step holds one prompt and starts at multiples of the prefill budget; a request reuses a prefix entry
     only when the entry holds the rows that it would compute itself (`Scheduler.exact_entry`).
   - A preempted request computes its output positions again as decode rows (`Plan.replay`).
@@ -299,7 +300,9 @@ The planner and the engine use one memory model. Per GPU:
   MTP layer and the engine writes a notice.
 - Qwen4-Exp (`seventy/model/qwen4_exp.py`): hyper-connections (`csrc/hyper.cu`), n-gram embeddings read from pinned
   host memory (`csrc/ple.cu`), the QSA indexer and sparse attention (`csrc/qsa.cu`). Multi-GPU prefill splits the
-  hyper-connection streams by rows (`_forward_sp`). The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
+  hyper-connection streams by rows (`_forward_sp`) and reduce-scatters with the all-reduce's ordered sums
+  (`parallel.ordered_reduce_scatter`); its streams differ from the replicated path's by sum order, and are the same
+  bits in the row-invariant mode. The DFlash2 drafter reads layers 19, 23, 27, 31 and 35.
 - GGUF `qwen4exp`: the loader undoes llama.cpp's converter; the n-gram table stays in its blocks in host memory.
 
 ## Mistral 5 Nano

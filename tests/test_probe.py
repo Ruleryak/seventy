@@ -120,11 +120,12 @@ def test_probe_scales_to_the_whole_shard(flash_next_path):
 @pytest.mark.gpu
 @pytest.mark.model
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_probe_of_inkling_moves_only_the_nvfp4_experts():
-    """Inkling 2 Mini on 2 GPUs (rank 0): the probe counts the experts of the NVFP4 layers as experts that can leave
-    the GPU and the FP16 experts of the MXFP8 layers 20 to 23 as layer weights, so its scaled estimate gives what the
-    whole shard takes to 0.5 %, without offload and with half of the NVFP4 experts in host memory (with the extra
-    expert slots of the loop core, Family.expert_visits)."""
+def test_probe_of_inkling_moves_every_expert_layer():
+    """Inkling 2 Mini on 2 GPUs (rank 0): the probe counts the experts of every MoE layer as experts that can leave
+    the GPU: the NVFP4 experts and the FP16 stacks of the MXFP8 layers 20 to 23 (ExpertStack.to_bank; on each rank 64
+    experts of 3 x 1152 x 2304 FP16 values), so its scaled estimate gives what the whole shard takes to 0.5 %, without
+    offload and with half of the experts in host memory (with the extra expert slots of the loop core,
+    Family.expert_visits)."""
     from test_inkling2_offload import checkpoint_path
 
     from seventy.families import of
@@ -135,8 +136,9 @@ def test_probe_of_inkling_moves_only_the_nvfp4_experts():
     measured = probe.probe(str(path), 2)
     gc.collect()
     torch.cuda.empty_cache()
+    fp16_stack = 64 * 3 * 1152 * 2304 * 2
     assert {k: v for k, v in measured["experts"].items() if "mxfp8" in k} == {
-        "local_attention+mxfp8": 0, "global_attention+mxfp8": 0}
+        "local_attention+mxfp8": fp16_stack, "global_attention+mxfp8": fp16_stack}
     for offload in (0.0, 0.5):
         model, used = probe.build_rank0(str(path), 2, None, True, offload)
         cfg = load_config(path)
