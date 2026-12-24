@@ -620,6 +620,7 @@ __device__ __forceinline__ uint4 word_swap4(uint4 w) {
 template <int C>
 struct FTileK {
   static constexpr int kStage = 16 * C;
+  static constexpr int kChunks = C;
   __device__ static void stage(const RowCtx &c, int bi, int qd, uint8_t *dst) {
     for (int ch = qd; ch < C; ch += 4) {
       const uint4 w =
@@ -873,6 +874,142 @@ __device__ __forceinline__ void nvfp4_block(const Nvfp4Words &wd, int rr, int qd
   }
 }
 
+template <class F>
+struct IsKTile : std::false_type {};
+template <int C>
+struct IsKTile<FTileK<C>> : std::true_type {};
+
+/* Byte j of b4 as FP32, less bias: exact for bytes 0 .. 255 (2^23 + the byte, less 2^23 + bias). */
+__device__ __forceinline__ float byte_value(uint32_t b4, int j, float bias) {
+  return __fsub_rn(__int_as_float(__byte_perm(b4, 0x4B000000u, 0x7540u | static_cast<uint32_t>(j))),
+                   __fadd_rn(8388608.0f, bias));
+}
+
+/* The products of one run with the activations of xs, added as cpu_block adds a run of a form with mins: w[j] is
+   the weight of value 4 qd + j, w[4 + j] that of value 16 + 4 qd + j. */
+template <int kTok>
+__device__ __forceinline__ void run_products(const float (&w)[8], int run, int qd, const float *xs, int count,
+                                             float (&acc)[4][kTok]) {
+  const int base = 32 * run + 4 * qd;
+#pragma unroll
+  for (int cc = 0; cc < kTok; ++cc) {
+    if (cc < count) {
+      const float4 xa = *reinterpret_cast<const float4 *>(xs + cc * kChunkRuns * 32 + base);
+      const float4 xb = *reinterpret_cast<const float4 *>(xs + cc * kChunkRuns * 32 + base + 16);
+      acc[0][cc] = __fmaf_rn(w[4], xb.x, __fmaf_rn(w[0], xa.x, acc[0][cc]));
+      acc[1][cc] = __fmaf_rn(w[5], xb.y, __fmaf_rn(w[1], xa.y, acc[1][cc]));
+      acc[2][cc] = __fmaf_rn(w[6], xb.z, __fmaf_rn(w[2], xa.z, acc[2][cc]));
+      acc[3][cc] = __fmaf_rn(w[7], xb.w, __fmaf_rn(w[3], xa.w, acc[3][cc]));
+    }
+  }
+}
+
+/*
+ * The 8 runs of Q4_K (C = 9) or Q5_K (C = 11) block bi of one row, read in place from the 32-row tiles (FTileK, no
+ * staging): chunk 0 (d, dmin and the 12 scale bytes) as 16 bytes, and word qd of the other chunks (their bytes back
+ * in GGUF order), which hold the bytes 4 qd .. 4 qd + 3 and 16 + 4 qd .. of each 32-byte group of qs (and qh). The
+ * weights and sums are those of CQ4_K / CQ5_K and cpu_block; rr is the block's first run in the chunk of xs.
+ */
+template <int C, int kTok>
+__device__ __forceinline__ void ktile_block(const RowCtx &c, int bi, int rr, int qd, const float *xs, int count,
+                                            float (&acc)[4][kTok]) {
+  const uint8_t *base = c.tile + static_cast<size_t>(bi) * C * 512 + c.lane * 16;
+  const uint32_t *word = reinterpret_cast<const uint32_t *>(base) + qd;
+  constexpr int kQs = C == 9 ? 1 : 3;
+  uint32_t w0[4], w1[4], qh0 = 0, qh1 = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    w0[j] = word[(kQs + 2 * j) * 128];
+    w1[j] = word[(kQs + 2 * j + 1) * 128];
+  }
+  if constexpr (C == 11) {
+    qh0 = __byte_perm(word[128], 0u, 0x3120u);
+    qh1 = __byte_perm(word[256], 0u, 0x3120u);
+  }
+  const uint4 head = *reinterpret_cast<const uint4 *>(base);
+  const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(head.x & 0xffffu)));
+  const float dmin = __half2float(__ushort_as_half(static_cast<unsigned short>(head.x >> 16)));
+  const uint32_t sw[3] = {head.y, head.z, head.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t a = __byte_perm(w0[j], 0u, 0x3120u), b = __byte_perm(w1[j], 0u, 0x3120u);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = 2 * j + h;
+      uint32_t n0 = (a >> (4 * h)) & 0x0F0F0F0Fu, n1 = (b >> (4 * h)) & 0x0F0F0F0Fu;
+      if constexpr (C == 11) {
+        n0 |= ((qh0 >> r) & 0x01010101u) << 4;
+        n1 |= ((qh1 >> r) & 0x01010101u) << 4;
+      }
+      uint32_t sc, m;
+      if (r < 4) {
+        sc = (sw[0] >> (8 * r)) & 63u;
+        m = (sw[1] >> (8 * r)) & 63u;
+      } else {
+        sc = ((sw[2] >> (8 * (r - 4))) & 0xFu) | (((sw[0] >> (8 * (r - 4) + 6)) & 3u) << 4);
+        m = ((sw[2] >> (8 * (r - 4) + 4)) & 0xFu) | (((sw[1] >> (8 * (r - 4) + 6)) & 3u) << 4);
+      }
+      const float s = fmul(d, static_cast<float>(sc)), mm = fmul(dmin, static_cast<float>(m));
+      float w[8];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        w[i] = __fmaf_rn(byte_value(n0, i, 0.0f), s, -mm);
+        w[4 + i] = __fmaf_rn(byte_value(n1, i, 0.0f), s, -mm);
+      }
+      run_products<kTok>(w, rr + r, qd, xs, count, acc);
+    }
+  }
+}
+
+/*
+ * The 8 runs of Q6_K block bi of one row, read in place from the 32-row tiles (FTileQ6, no staging): word qd of the
+ * low-bit chunks 1 + 3 g and 2 + 3 g (bytes back in GGUF order) for group g of ql, words qd / 2 and 2 + qd / 2 of the
+ * high-bit chunks 3 + 6 n and 6 + 6 n (bytes qd % 2 and qd % 2 + 2 of a word hold the 2-bit pairs of the thread's
+ * values: nibble 0 for values 0 and 1, nibble 1 for 2 and 3), the 16 scale bytes (chunk 0) and d. The weights and
+ * sums are those of CQ6_K and cpu_block; rr is the block's first run in the chunk of xs.
+ */
+template <int kTok>
+__device__ __forceinline__ void q6tile_block(const RowCtx &c, int bi, int rr, int qd, const float *xs, int count,
+                                             float (&acc)[4][kTok]) {
+  const uint8_t *base = c.tile + static_cast<size_t>(bi) * 6720;
+  const uint32_t *word = reinterpret_cast<const uint32_t *>(base + c.lane * 16);
+  uint32_t lo[8], hi[2][2][2];
+#pragma unroll
+  for (int g = 0; g < 4; ++g) {
+    lo[2 * g] = word[(1 + 3 * g) * 128 + qd];
+    lo[2 * g + 1] = word[(2 + 3 * g) * 128 + qd];
+  }
+#pragma unroll
+  for (int n = 0; n < 2; ++n)
+#pragma unroll
+    for (int odd = 0; odd < 2; ++odd)
+#pragma unroll
+      for (int half = 0; half < 2; ++half) hi[n][odd][half] = word[(3 + 6 * n + 3 * odd) * 128 + 2 * half + (qd >> 1)];
+  const uint4 scales = *reinterpret_cast<const uint4 *>(base + c.lane * 16);
+  const uint32_t sw[4] = {scales.x, scales.y, scales.z, scales.w};
+  const float d = __half2float(*reinterpret_cast<const half *>(base + 13 * 512 + 2 * c.lane));
+  const uint32_t b0 = qd & 1;
+  const uint32_t sel = b0 | ((b0 + 2) << 4) | (b0 << 8) | ((b0 + 2) << 12);
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const int n = r >> 2, cq = r & 3, g = 2 * n + (cq & 1);
+    const int shift = (cq >> 1) * 4, pair = 2 * (cq >> 1);
+    const uint32_t a = __byte_perm(lo[2 * g], 0u, 0x3120u), b = __byte_perm(lo[2 * g + 1], 0u, 0x3120u);
+    float w[8];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const uint32_t y = __byte_perm(hi[n][cq & 1][half], 0u, sel);
+      const uint32_t z = ((y >> pair) & 0x00000303u) | ((y >> (4 + pair)) & 0x03030000u);
+      const uint32_t q6 = (((half ? b : a) >> shift) & 0x0F0F0F0Fu) | (z << 4);
+      const int sb = 8 * n + 2 * cq + half;
+      const float s = fmul(d, static_cast<float>(static_cast<int8_t>((sw[sb >> 2] >> (8 * (sb & 3))) & 255u)));
+#pragma unroll
+      for (int i = 0; i < 4; ++i) w[4 * half + i] = __fmaf_rn(byte_value(q6, i, 32.0f), s, -0.0f);
+    }
+    run_products<kTok>(w, rr + r, qd, xs, count, acc);
+  }
+}
+
 /*
  * The part of pool_rows_kernel for one slot of up to kTok pairs (count of them): see the kernel.
  */
@@ -913,6 +1050,12 @@ __device__ __forceinline__ void pool_rows_slot(void *out, const half *__restrict
         if (bi + 1 < b1) next = nvfp4_load<F::kGroup>(rc, bi + 1, qd);
         nvfp4_block<kTok>(now, 2 * bi - r0, qd, gsel, e4, xs, count, acc);
       }
+    } else if constexpr (IsKTile<F>::value) {
+      for (int bi = r0 / 8; bi < (r0 * 32 + nv) / 256; ++bi)
+        ktile_block<F::kChunks, kTok>(rc, bi, 8 * bi - r0, qd, xs, count, acc);
+    } else if constexpr (std::is_same<F, FTileQ6>::value) {
+      for (int bi = r0 / 8; bi < (r0 * 32 + nv) / 256; ++bi)
+        q6tile_block<kTok>(rc, bi, 8 * bi - r0, qd, xs, count, acc);
     } else {
       for (int bi = r0 * 32 / T::kValues; bi < (32 * r0 + nv) / T::kValues; ++bi) {
         const uint8_t *blk = rc.row + static_cast<size_t>(bi) * T::kBytes;
@@ -963,9 +1106,10 @@ __device__ __forceinline__ void pool_rows_slot(void *out, const half *__restrict
  * CPU); else out is FP32 [pairs, n], the sum times alpha[expert * n + row] (the NVFP4 row factor, when given), times
  * pair_weight[pair] (when given), in this order as the CPU. The type's grid and the activations of kChunkRuns runs
  * at a time (FP32, dynamic shared memory: max_count * kChunkRuns * 32 * 4 bytes) are in shared memory; a repacked
- * form's block of each row too (F::stage), except the NVFP4 tiles, which each thread decodes in registers
- * (nvfp4_block). blockIdx.y is the slot. kMaxTok: the most pairs of a slot (1, or kPoolTokens); each slot runs with
- * the smallest of 1, 2, 4, 8 pairs that holds its count (fewer registers and products for the usual single pick).
+ * form's block of each row too (F::stage), except the NVFP4 tiles and the Q4_K, Q5_K and Q6_K tiles, which each
+ * thread reads in place and decodes in registers (nvfp4_block, ktile_block, q6tile_block). blockIdx.y is the slot.
+ * kMaxTok: the most pairs of a slot (1, or kPoolTokens); each slot runs with the smallest of 1, 2, 4, 8 pairs that
+ * holds its count (fewer registers and products for the usual single pick).
  */
 template <class T, class F, bool kUp, int kMaxTok>
 __global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
@@ -974,8 +1118,9 @@ __global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
     const int32_t *slot_start, const int32_t *slot_count, const int32_t *num_slots, const uint16_t *table,
     const float *alpha, const float *pair_weight, int max_count) {
   __shared__ __align__(16) uint8_t tab_mem[T::kTabBytes];
-  __shared__ __align__(16) uint8_t stage[F::kStage > 0 && !IsNvfp4<F>::value ? kPoolRows : 1]
-                                        [F::kStage > 0 && !IsNvfp4<F>::value ? F::kStage : 16];
+  constexpr bool kStaged = F::kStage > 0 && !IsNvfp4<F>::value && !IsKTile<F>::value &&
+                           !std::is_same<F, FTileQ6>::value;
+  __shared__ __align__(16) uint8_t stage[kStaged ? kPoolRows : 1][kStaged ? F::kStage : 16];
   __shared__ float e4[IsNvfp4<F>::value ? 256 : 1];
   extern __shared__ __align__(16) float xs[];
   const int slot = blockIdx.y;
@@ -996,7 +1141,7 @@ __global__ void __launch_bounds__(kPoolThreads) pool_rows_kernel(
   const int r32 = row & 31;
   rc.lane = 16 * ((r32 >> 2) & 1) + 4 * (r32 >> 3) + (r32 & 3);
   rc.nb = k / T::kValues;
-  uint8_t *st = &stage[F::kStage > 0 && !IsNvfp4<F>::value ? lr : 0][0];
+  uint8_t *st = &stage[kStaged ? lr : 0][0];
 #define SEVENTY_POOL_SLOT(N)                                                                                       \
   pool_rows_slot<T, F, kUp, N>(out, x, row_div, k, n, rc, row, live, expert, start, count, order, t, st, e4, xs, \
                                table, alpha, pair_weight)
@@ -1309,8 +1454,8 @@ __global__ void __launch_bounds__(kClassifyThreads) pool_classify_kernel(const i
       const bool free = own < 0 || *reinterpret_cast<volatile int32_t *>(pd.valid + s) == 1;
       const uint32_t st = pd.stamp[s];
       const uint32_t u = own < 0 ? 0u : pd.uses[own];
-      if (free && st != now)
-        atomicMin(&best, (static_cast<unsigned long long>(u) << 32) | ((st & 0xfffffu) << 12) | static_cast<uint32_t>(s));
+      const uint32_t low = ((st & 0xfffffu) << 12) | static_cast<uint32_t>(s);
+      if (free && st != now) atomicMin(&best, (static_cast<unsigned long long>(u) << 32) | low);
     }
     __syncthreads();
     const unsigned long long b = best;
