@@ -301,3 +301,20 @@ def test_cublas_products_of_padded_rows_do_not_depend_on_the_step_in_row_invaria
         poison_memory()
         got = torch.nn.functional.linear(kernels.pad_rows(x[:m]), w)[:m]
         assert torch.equal(got, alone[:m]), m
+
+
+@pytest.mark.parametrize("m,start,rows", [(1500, 375, 375), (8192, 2048, 2048), (300, 225, 75)])
+@pytest.mark.parametrize("k,n", [(10240, 328), (320, 10240)])
+def test_hyper_connection_rows_do_not_depend_on_the_step(m, start, rows, k, n, monkeypatch):
+    """qwen4_exp.mm_rows (the hyper-connection products of prompt steps) in the row-invariant mode: rows start ..
+    start + rows - 1 get the same bits in a launch of their own (a GPU's share in the sequence-parallel prefill) and in
+    a step of m rows (the replicated path); the shapes of the two products of Flash-Next (hc 4, hidden 2560, rank
+    320)."""
+    from seventy.model.qwen4_exp import mm_rows
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(m + k)
+    a = torch.randn(m, k, device="cuda", generator=gen).half()
+    b_t = (torch.randn(n, k, device="cuda", generator=gen) * 0.02).half().T
+    assert torch.equal(mm_rows(a[start : start + rows].contiguous(), b_t), mm_rows(a, b_t)[start : start + rows])

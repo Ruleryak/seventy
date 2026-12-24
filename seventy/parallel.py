@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from .ops import kernels
-from .split import MLP_ALIGN, VOCAB_ALIGN, HeadSplit, balanced, head_split
+from .split import GATHER_SUM_BYTES, MLP_ALIGN, VOCAB_ALIGN, HeadSplit, balanced, head_split
 
 
 @dataclass(frozen=True)
@@ -66,12 +66,6 @@ class Parallel:
 
 
 SINGLE = Parallel()
-
-
-GATHER_SUM_BYTES = 1 << 20
-"""ordered_all_reduce of up to this many bytes gathers every rank's whole tensor (one collective); a larger one
-exchanges shards (all_to_all), adds this rank's shard and gathers the sums, which moves as many bytes as a ring
-all-reduce."""
 
 
 SHARD_ALIGN = 64
@@ -135,6 +129,28 @@ def ordered_all_reduce(x: torch.Tensor, group=None) -> torch.Tensor:
         total = gathered[:n]
     x.copy_(total.view(x.shape))
     return x
+
+
+def ordered_reduce_scatter(out: torch.Tensor, x: torch.Tensor, group=None) -> torch.Tensor:
+    """This rank's part of the sum of x over the ranks of group (default: all ranks) into out: x [world * n, ...]
+    holds this rank's partial sums of all rows, out [n, ...] gets the sums of rows rank * n .. (rank + 1) * n - 1.
+    The arithmetic is that of ordered_all_reduce (and of the peer-to-peer all-reduce): each value is the sum of the
+    ranks' values in rank order in FP32 (FP64 for FP64 tensors), rounded once to the dtype of x. One all_to_all moves
+    the same bytes as NCCL's reduce-scatter, whose FP16 sums round at each step of the ring. Integer tensors take
+    NCCL's reduce-scatter. Returns out."""
+    world = torch.distributed.get_world_size(group)
+    x = x.contiguous()
+    if world == 1:
+        out.copy_(x)
+        return out
+    if not x.is_floating_point():
+        torch.distributed.reduce_scatter_tensor(out, x, group=group)
+        return out
+    parts = torch.empty_like(x)
+    torch.distributed.all_to_all_single(parts, x, group=group)
+    wide = torch.float64 if x.dtype == torch.float64 else torch.float32
+    out.copy_(rank_order_sum(parts.view(world, *out.shape), wide))
+    return out
 
 
 def rank_order_sum(parts: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:

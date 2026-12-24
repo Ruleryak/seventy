@@ -289,7 +289,7 @@ class InklingVisionTower:
             patches = self._patches(image, a * p, (b - a) * p, w * p)
             torch.mm(patches, self.patch_w.T, out_dtype=torch.float32, out=xa)
             xa += self._positions(table_rows, col_taps, a, b, w)
-        del table_rows, image
+        del table_rows, image, patches, row_table, r0, r1, rw0, rw1, col_taps
         x[n] = self.cls_row
         for a in range(0, n + 1, CHUNK):
             b = min(n + 1, a + CHUNK)

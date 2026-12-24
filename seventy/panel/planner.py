@@ -316,7 +316,7 @@ def estimated_reserve(s: Settings, cfg, tp: int, drafter) -> int:
     return memory.activation_estimate(cfg, tp, s.prefill_budget, s.max_image_pixels, s.vision,
                                       dflash2=captures(s, cfg, drafter), graphs=s.cuda_graphs, gguf=gguf,
                                       scaled=gguf and families.of(cfg).gguf_scaled_experts(s.model),
-                                      vision_fp32=vision_fp32(s))
+                                      vision_fp32=vision_fp32(s), drafter=drafter_kind(s, cfg, drafter))
 
 
 def vision_fp32(s: Settings) -> bool:
@@ -328,6 +328,17 @@ def captures(s: Settings, cfg, drafter) -> bool:
     """Whether the prompt steps capture target features for a drafter: a DFlash2 or DSpark drafter, or an MTP
     drafter in a file of its own (families.Family.mtp_ring_bytes)."""
     return drafter is not None or (s.draft_model == "mtp" and families.of(cfg).mtp_ring_bytes(s.model) > 0)
+
+
+def drafter_kind(s: Settings, cfg, drafter) -> str | None:
+    """The method of the drafter (memory.drafter_method): the drafter checkpoint's, "DSpark" for an MTP drafter in a
+    file of its own whose features the prompt steps capture (Inkling 2's own drafter), "MTP" for the model's MTP
+    layer; None without one."""
+    if drafter is not None:
+        return drafter.method
+    if captures(s, cfg, drafter):
+        return "DSpark"
+    return "MTP" if s.draft_model == "mtp" else None
 
 
 def kv_plan(s: Settings, cfg, tp: int, gpu_bytes: int, used: int, reserve: int, drafter, rings: int,

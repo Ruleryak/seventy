@@ -476,6 +476,22 @@ def test_the_nano_gguf_weights_follow_the_loader(env, drafter, gpus, offload, me
     assert abs(p["weights"] - measured) <= 0.002 * measured, (p["weights"] - measured) / 2**20
 
 
+@pytest.mark.parametrize("offload, measured", [(0.95, 4_293_678_080), (0.5, 14_761_851_392)])
+def test_the_nano_gguf_weights_hold_the_load_without_the_vision_tower(offload, measured, tmp_path):
+    """unsloth's UD-IQ2_XXS on one GPU with --no-vision, 4 streams and a share of the experts in host memory: the
+    plan's weights hold the start's weights and are at most 2 MiB above. A load census of the start at 0.95
+    (2026-12-23, its tensors by the loader line that made them) and the start at 0.5 (2026-12-22) measured these
+    weights. Before, the plan was 41.5 MiB below both: --no-vision took out the vision projector at its stored F32
+    size (64 MiB for the patch merger) where the count of the files holds it at 2 bytes a value (34.5 MiB), and the
+    count missed the small tensors that the loader keeps in FP32 (the convolutions and norms: 4.9 MiB), the indexer's
+    rows padded to 32 (1.3 MiB) and the tables of the layers with experts in host memory (0.75 MiB)."""
+    model = folder("SEVENTY_TEST_NANO_UD_IQ2_GGUF")
+    s = Settings(model=str(model), gpus=[0], vision=False, max_num_seqs=4, expert_offload=offload, host_cache_gib=1)
+    p = planner.plan(s, fake_inventory(), planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    assert p["errors"] == [] and p["weights_source"] == "estimate"
+    assert measured <= p["weights"] <= measured + 2 * 2**20, (p["weights"] - measured) / 2**20
+
+
 def test_an_mxfp4_expert_tensor_and_the_nano_mtp_file_by_the_loader_rules(tmp_path):
     """memory.gguf_gpu_bytes counts a GGUF MXFP4 expert tensor (dims: row length, rows, experts) at its stored blocks
     plus 4 bytes per row of each expert; NemoChonkFamily.gguf_mtp_bytes counts the nextn block of the MTP file by the
@@ -961,19 +977,28 @@ def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypa
 
 
 INKLING_RESERVES = [
-    (1, "none", False, False, 3_068_089_856), (1, "none", True, False, 3_068_089_856),
-    (1, "dflash2", False, False, 3_361_691_136), (1, "dflash2", True, False, 3_367_983_104),
-    (1, "dflash2", True, True, 3_691_206_656), (1, "mtp", False, False, 3_166_656_000),
-    (1, "mtp", True, False, 3_309_262_848),
-    (2, "none", False, False, 2_871_991_296), (2, "none", True, False, 2_871_991_296),
-    (2, "dflash2", False, False, 3_129_940_992), (2, "dflash2", True, False, 3_121_552_896),
-    (3, "none", False, False, 2_874_088_448), (3, "dflash2", False, False, 3_106_872_320),
-    (3, "dflash2", True, False, 3_096_387_072), (4, "none", False, False, 2_871_991_296),
-    (4, "dflash2", False, False, 3_100_580_864), (4, "dflash2", True, False, 3_096_387_072)]
+    (1, "none", False, False, 3_154_724_864), (1, "none", True, False, 3_154_724_864),
+    (1, "dflash2", False, False, 3_511_240_704), (1, "dflash2", True, False, 3_498_658_304),
+    (1, "dflash2", True, True, 3_800_910_336), (1, "mtp", False, False, 3_488_172_032),
+    (1, "mtp", True, False, 3_395_897_856),
+    (2, "none", False, False, 2_958_626_304), (2, "none", True, False, 2_958_626_304),
+    (2, "dflash2", False, False, 3_216_576_000), (2, "dflash2", True, False, 3_208_187_904),
+    (3, "none", False, False, 2_960_723_456), (3, "dflash2", False, False, 3_193_507_328),
+    (3, "dflash2", True, False, 3_183_022_080), (4, "none", False, False, 2_958_626_304),
+    (4, "dflash2", False, False, 3_191_410_176), (4, "dflash2", True, False, 3_183_022_080),
+    (2, "mtp", False, False, 3_224_964_608), (3, "mtp", False, False, 3_227_061_760),
+    (4, "mtp", False, False, 3_222_867_456)]
 """The largest reserve that engine starts of Inkling 2 Mini measured with the default settings (8 streams, 8192
 prompt tokens per step, the vision tower), by (GPUs, drafter, GGUF, experts with .scale factors): 2026-12-22 starts
 of the official build and of 21 GGUF builds on V100-SXM2 32 GB (the GGUF builds with .scale factors: unsloth's
-UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL and UD-Q3_K_XL)."""
+UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL and UD-Q3_K_XL). Each value is the start's measured parts
+(prompt step, vision tower, CUDA graphs and the largest image's embeddings, 48,886,272 bytes on every GPU count) with
+the embeddings that a prompt step can hold (memory.pending_image_bytes): the start's reserve and 86,635,008 bytes
+(8192 rows of 4,608 bytes and one more image), as an engine start with that term measured on one GPU. The rows of
+the official build with DFlash2 on 1 and 4 GPUs and with its own DSpark drafter (mtp; 7 drafts on one GPU) are
+2026-12-23 starts whose CUDA graphs Engine._build measured after it gave the allocator's cached blocks back (before,
+the capture's own release hid them: DSpark 0 bytes measured on 1 and 2 GPUs, DFlash2 186 instead of 246 MiB on 1),
+and so are the 1-GPU DFlash2 rows of unsloth's UD-IQ4_XS and UD-IQ2_XXS (234 MiB of graphs each)."""
 
 
 @pytest.mark.parametrize("tp, drafter, gguf, scaled, measured", INKLING_RESERVES)
@@ -981,29 +1006,74 @@ def test_the_inkling_estimate_holds_every_measured_reserve(tp, drafter, gguf, sc
     """Before a first start, Inkling's activation reserve (memory.activation_estimate with Inkling2Family's peaks and
     graphs) holds what every start measured: never less, and at most 0.07 GiB more (one GPU with DFlash2: 0.068 GiB,
     of which 0.035 GiB are the five captured layers that it counts for the four that DFlash2 reads). With its own
-    DSpark drafter (MTP), the graphs of DFlash2 (0.21 GiB), while the official build's start with it captured none: at
-    most 0.26 GiB more. The MoE layer's buffers have no rows for the slots' padding (the
-    profile with spread tokens measured the same 65,536 pairs on one GPU as one token repeated). Before, the estimate
-    was the same on every GPU count (0.27 to 0.36 GiB more on 2 to 4 GPUs), 0.17 to 0.25 GiB below the starts of the
-    builds with .scale factors on one GPU, and then counted 0.12 GiB of slot padding on one GPU."""
+    DSpark drafter (MTP: the graphs of that drafter kind, Inkling2Family.graph_bytes) at most 0.26 GiB more (the 2.0.2
+    start of unsloth's UD-Q4_K_XL measured its graphs before the fix of Engine._build). The MoE layer's buffers have
+    no rows for the slots' padding (the profile with spread tokens measured the same 65,536 pairs on one GPU as one
+    token repeated). Before, the estimate was the same on every GPU count (0.27 to 0.36 GiB more on 2 to 4 GPUs),
+    0.17 to 0.25 GiB below the starts of the builds with .scale factors on one GPU, and then counted 0.12 GiB of slot
+    padding on one GPU."""
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"]["thinkingmachines/Inkling-2-Mini"])
-    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf, scaled=scaled)
+    estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf, scaled=scaled,
+                                          drafter="DSpark" if drafter == "mtp" else None)
     slack = 0.26 if drafter == "mtp" else 0.07
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
 
 
-INKLING_TOWER_PEAKS = [(1, 657_393_152), (2, 496_745_984), (3, 441_101_824), (4, 390_960_640)]
+def test_the_reserve_holds_the_image_embeddings_that_a_prompt_step_holds():
+    """A prompt step holds the embeddings of every image that its rows reach (memory.pending_image_bytes): the prefill
+    budget and two of the largest images, one that began in the step before and one that goes on in the next. Inkling
+    2 Mini with DFlash2 on one GPU (tests/test_reserve_margin.py, 2026-12-23): the profile measured a prompt step of
+    2,580,898,816 bytes and 48,886,272 bytes of embeddings for the largest image (2 x hidden x its tokens); the steps
+    of the mixed load allocated up to 2,642,250,240 bytes, 12,465,152 bytes more than the two together."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][INKLING])
+    tokens = families.of(cfg).largest_image(cfg, None)[1]
+    row = 2 * cfg.text.hidden_size
+    assert row * tokens == 48_886_272
+    held, waiting = memory.pending_image_bytes(row, tokens, 8192)
+    assert 2_580_898_816 + row * tokens < 2_642_250_240 <= 2_580_898_816 + held
+    assert waiting == held - row * tokens
+
+
+INKLING_GRAPHS = [("DFlash2", 1, 257_949_696), ("DFlash2", 2, 159_383_552), ("DFlash2", 4, 134_217_728),
+                  ("DSpark", 1, 234_881_024), ("DSpark", 2, 167_772_160), ("DSpark", 3, 169_869_312),
+                  ("DSpark", 4, 165_675_008)]
+"""The CUDA graphs (graphs_measured) of `seventy engine` starts of the official Inkling 2 Mini with 8 streams and its
+DFlash2 drafter, or its own DSpark drafter (--draft-model mtp: 7 drafts on one GPU, 2 on more), with Engine._build
+giving the allocator's cached blocks back before it measures (2026-12-23)."""
+
+
+@pytest.mark.parametrize("drafter, tp, measured", INKLING_GRAPHS)
+def test_the_inkling_graph_estimate_takes_the_drafter_kind(drafter, tp, measured, tmp_path):
+    """Inkling2Family.graph_bytes holds the CUDA graphs that starts measured with each kind of drafter, at most
+    64 MiB more: the DSpark drafter's graphs take more than DFlash2's on 2 to 4 GPUs. Before, the estimate took
+    DFlash2's for both (154, 135 and 125 MiB on 2, 3 and 4 GPUs). The planner gives the kind: the drafter
+    checkpoint's method, or DSpark for Inkling's own drafter in mtp.safetensors."""
+    facts = models.catalog_facts()["configs"]
+    cfg = models.parse_config(facts[INKLING])
+    got = families.of(cfg).graph_bytes(cfg, tp, True, drafter)
+    assert measured <= got <= measured + (64 << 20), (got - measured) / 2**20
+    (tmp_path / "config.json").write_text(json.dumps(facts[INKLING]))
+    own = Settings(model=str(tmp_path), gpus=list(range(tp)), draft_model="mtp")
+    assert planner.drafter_kind(own, cfg, None) == "DSpark"
+    shape = memory.DrafterShape.from_config(facts["incoai/Inkling-2-Mini-DFlash2"])
+    assert planner.drafter_kind(Settings(model=str(tmp_path), gpus=[0]), cfg, shape) == "DFlash2"
+
+
+INKLING_TOWER_PEAKS = [(1, 653_425_664), (2, 526_332_928), (3, 490_242_048), (4, 424_741_888)]
 """The largest-image peak (Engine._vision_peak: the 4120 x 4120 probe, 42,436 patches) of Inkling 2 Mini's vision
-tower that `seventy engine` starts of the official checkpoint measured on 1 to 4 GPUs (2026-12-23, no drafter)."""
+tower on 1 to 4 V100s (2026-12-23): the tower code on random weights of the real shapes on the engine's allocator,
+measured as Engine._vision_peak measures it. With this method the code before the last patch band was freed gave
+657,393,152, 530,300,416, 494,209,536 and 428,709,376 bytes, the peaks of `seventy engine` starts with DFlash2 on
+1, 2 and 4 GPUs to the byte."""
 
 
 @pytest.mark.parametrize("tp, measured", INKLING_TOWER_PEAKS)
 def test_the_inkling_tower_peak_is_counted_from_its_tensors(tp, measured):
     """Before a first start, the image term of Inkling's reserve counts the tensors of its vision tower at the peak
-    in whole allocation blocks (Inkling2Family.vision_peak_bytes): the engine's measured peak to the byte. Before,
-    the estimate took the Qwen towers' fit: 613 MiB for 627 measured on one GPU, 444 for 474 on two, 388 for 421 on
-    three."""
+    in whole allocation blocks (Inkling2Family.vision_peak_bytes), with the ordered all-reduce's temporaries on more
+    than one GPU: the measured peak to the byte. Before, the count without the all-reduce was 33 to 53 MiB below the
+    engine on 2 to 4 GPUs."""
     cfg = models.parse_config(models.catalog_facts()["configs"]["thinkingmachines/Inkling-2-Mini"])
     assert families.of(cfg).vision_peak_bytes(cfg, None, tp) == measured
 
@@ -1069,25 +1139,29 @@ def test_the_minicpm5_estimate_holds_every_measured_reserve(config, tp, drafter,
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
 
 
-@pytest.mark.parametrize("tp, gguf, measured", [
-    (1, True, 2.42), (2, True, 1.92), (3, True, 1.62), (4, True, 1.57),
-    (1, False, 1.24), (2, False, 1.13), (3, False, 1.18), (4, False, 1.20)])
-def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured):
-    """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter holds what the engine
-    measured: GGUF Q4_K_M and Q8_0 on 16 GB V100s (the tiled GGUF expert kernel keeps a buffer per token and expert),
-    BF16 on 16 GB and 32 GB V100s (engine logs), and at most 0.3 GiB more."""
-    cfg = load_config(snapshot(MINICPM5))
-    reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf) / 2**30
-    assert measured <= reserve <= measured + 0.3
+@pytest.mark.parametrize("tp, gguf, measured, pinned", [
+    (1, True, 2.42 * 2**30, 2_616_721_408), (2, True, 1.92 * 2**30, 2_076_068_864),
+    (3, True, 1.62 * 2**30, 1_871_247_018), (4, True, 1.57 * 2**30, 1_768_836_096),
+    (1, False, 1_336_323_072, 1_358_954_496), (2, False, 1_286_319_104, 1_298_137_088),
+    (3, False, 1_247_652_864, 1_277_864_618), (4, False, 1_245_787_136, 1_267_728_384)])
+def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured, pinned):
+    """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter is the pinned value (the
+    planner's estimate, in bytes) and holds what the engine measured, at most 0.3 GiB more: GGUF Q4_K_M and Q8_0 on
+    16 GB V100s (engine logs; the tiled GGUF expert kernel keeps a buffer per token and expert), BF16 on V100-SXM2 32
+    GB (the largest reserve of the 2026-12-22 starts with DSpark on each GPU count, 16 GB starts included)."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][MINICPM5])
+    reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf)
+    assert reserve == pinned
+    assert measured <= pinned <= measured + 0.3 * 2**30
 
 
 @pytest.mark.parametrize("key, dflash2, gguf, tp, prompt, reserve", [
-    ("qwen4-35b-a3b-nvfp4", True, False, 1, 1_549_244_928, 2_386_008_576),
-    ("qwen4-35b-a3b", False, True, 1, 1_857_612_288, 2_585_324_032),
-    ("qwen4-35b-a3b-nvfp4", True, False, 2, 1_782_097_920, 2_534_975_488),
-    ("qwen4-35b-a3b-nvfp4", True, False, 4, 1_496_852_480, 2_205_689_856),
-    ("qwen4-35b-a3b", False, True, 2, 1_782_098_432, 2_465_769_984),
-    ("qwen4-35b-a3b", False, True, 4, 1_496_852_992, 2_182_621_696)])
+    ("qwen4-35b-a3b-nvfp4", True, False, 1, 1_549_244_928, 2_486_671_872),
+    ("qwen4-35b-a3b", False, True, 1, 1_857_612_288, 2_685_987_328),
+    ("qwen4-35b-a3b-nvfp4", True, False, 2, 1_782_097_920, 2_635_638_784),
+    ("qwen4-35b-a3b-nvfp4", True, False, 4, 1_496_852_480, 2_306_353_152),
+    ("qwen4-35b-a3b", False, True, 2, 1_782_098_432, 2_566_433_280),
+    ("qwen4-35b-a3b", False, True, 4, 1_496_852_992, 2_283_284_992)])
 def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, prompt, reserve):
     """Before a first start, the activation reserve of Qwen4-35B-A3B holds what engine starts measured, and at most 0.1
     GiB more: on one GPU (two series of starts measured the same prompt steps) RadixArk's NVFP4 build with its DFlash2
@@ -1097,7 +1171,9 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, p
     (qwen.ple_layer_peak_bytes: within 1 % of rank 0's peak), and the CUDA graphs take less (Family.graph_bytes).
     Before, the estimate on 2 and 4 GPUs was 0.3 GiB short (NVFP4: 2.03 GiB for 2.36 and 2.05 measured). With experts in
     host memory, 16 expert cache slots per layer (Family.expert_pool): both builds decoded 5 to 21 % faster than with 8
-    at 0.5 on one GPU, with the same tokens."""
+    at 0.5 on one GPU, with the same tokens. The reserves are those of the starts with the embeddings that a prompt
+    step can hold (memory.pending_image_bytes): 100,663,296 bytes more (8192 rows of 4,096 bytes and one more image
+    of 67,108,864 bytes, the embeddings that every start measured on 1, 2 and 4 GPUs)."""
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
     assert memory.expert_pool(cfg) == 16
@@ -1110,13 +1186,15 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, p
     assert reserve <= estimate <= reserve + 0.1 * 2**30
 
 
-@pytest.mark.parametrize("key, slots", [("35b-a3b", 16), ("35b-a3b-q4", 16), ("qwen4-35b-a3b", 16),
+@pytest.mark.parametrize("key, slots", [("qwen4-35b-a3b-nvfp4", 16), ("qwen4-35b-a3b", 16),
                                         ("flash-next", 16), ("flash-next-coder", 16)])
 def test_qwen_models_keep_the_expert_slots_that_were_measured(key, slots, monkeypatch):
     """With experts in host memory, the Qwen mixture-of-experts models keep 16 GPU slots per layer
-    (QwenFamily.expert_pool): Qwen4-35B-A3B as in QwenFamily.expert_pool; Flash-Next FP4-Local on 4 GPUs with
-    --expert-offload 0.5 decoded 51.4 / 74.3 / 86.4 tok/s at 1 / 4 / 8 streams with 8 slots and 56.7 / 88.8 / 107.9
-    with 16 (2 runs in each start, the same greedy replies); its Coder build has the same router (top 10 of 512)."""
+    (QwenFamily.expert_pool): Qwen4-35B-A3B on one GPU with --expert-offload 0.5 decoded 37.5 / 43.8 / 52.3 tok/s at
+    1 / 4 / 8 streams with 8 slots and 44.3 / 53.1 / 59.8 with 16 (RadixArk's NVFP4; unsloth's UD-Q4_K_XL 38.6 / 37.3
+    / 44.0 and 43.2 / 40.9 / 46.1); Flash-Next FP4-Local on 4 GPUs with --expert-offload 0.5 decoded 51.4 / 74.3 /
+    86.4 tok/s at 1 / 4 / 8 streams with 8 slots and 56.7 / 88.8 / 107.9 with 16 (2 runs in each start, the same
+    greedy replies); its Coder build has the same router (top 10 of 512)."""
     monkeypatch.delenv("SEVENTY_EXPERT_POOL", raising=False)
     facts = models.catalog_facts()
     cfg = models.parse_config(facts["configs"][facts["entries"][key]["config"]])
@@ -1126,28 +1204,33 @@ def test_qwen_models_keep_the_expert_slots_that_were_measured(key, slots, monkey
 @pytest.mark.parametrize("tp, gguf, reserve", [(1, False, 2_501_618_176), (1, True, 2_628_211_200),
                                                (2, False, 2_438_700_544)])
 def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memory(tp, gguf, reserve):
-    """Before a first start, Mistral 5 Nano's activation reserve with its MTP layer holds what engine starts with a
-    share of the experts in host memory measured: the official checkpoint on one GPU (0.8 in host memory: CUDA graphs
-    0.463 GiB, ONE_GPU_GRAPHS more than on 2 to 4 GPUs) and on two (0.25), unsloth's UD-IQ2_XXS on one GPU (0.25: the
-    prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB), and at most 0.2 GiB more. Before,
-    the estimate was 2.30 GiB for each."""
-    cfg = load_config(snapshot(NANO))
-    estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf)
-    assert reserve <= estimate <= reserve + 0.2 * 2**30
+    """Before a first start, Mistral 5 Nano's activation reserve with its MTP layer (drafter "MTP") and the
+    sparse-attention selection workspace of the model's context (NemoChonkFamily.workspace_bytes, which the plan counts
+    in the overhead) hold what engine starts with a share of the experts in host memory measured, and at most 0.2 GiB
+    more: the official checkpoint on one GPU (0.8 in host memory) and on two (0.25), unsloth's UD-IQ2_XXS on one GPU
+    (0.25: the prompt step peaks in a dense layer's FP32 squared-ReLU temporaries, 1.46 GiB). These starts measured
+    the workspace (304.5 MiB at 1,048,576 tokens) in their CUDA graphs, since their graphs' warm-up made it; the
+    engine's reserve now leaves it out (it stays allocated). Before, the estimate was 2.30 GiB for each."""
+    cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
+    workspace = families.of(cfg).workspace_bytes(cfg, cfg.text.max_context, tp)
+    estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf, drafter="MTP")
+    assert reserve <= estimate + workspace <= reserve + 0.2 * 2**30
 
 
-NANO_TOWER_PEAKS = [(1, 519_655_424), (2, 373_494_272), (3, 325_644_800), (4, 294_572_544)]
+NANO_TOWER_PEAKS = [(1, 471_633_920), (2, 349_483_520), (3, 352_328_704), (4, 299_295_232)]
 """The largest-image peak (Engine._vision_peak: 1540 x 1540 pixels, 12,100 patches) of Mistral 5 Nano's FP16 vision
-tower that engine starts measured, by GPU count: `seventy engine` starts of 2026-12-22, the same for every build,
-drafter and expert share (one GPU: 1 start of UD-IQ2_XXS; two: 4 starts of 4 builds; three: 12 starts of 10 builds;
-four: 8 starts of 4 builds)."""
+tower on 1 to 4 V100s (2026-12-23): the tower code on random weights of the real shapes on the engine's allocator,
+measured as Engine._vision_peak measures it, the same for every build, drafter and expert share. With this method the
+code that kept the last q, k, v chunk gave 519,655,424 and 373,494,272 bytes on 1 and 2 GPUs, the peaks of `seventy
+engine` starts to the byte."""
 
 
 @pytest.mark.parametrize("tp, measured", NANO_TOWER_PEAKS)
 def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured):
     """Before a first start, the image term of Nano's reserve counts the tensors of the Pixtral tower at its peak in
-    whole allocation blocks (NemoChonkFamily.vision_peak_bytes): the engine's measured peak to the byte. Before, the
-    estimate took the Qwen towers' fit: 0.341 GiB for 0.484 measured on one GPU, 0.216 for 0.303 on three."""
+    whole allocation blocks (NemoChonkFamily.vision_peak_bytes), with the ordered all-reduce's temporaries on more
+    than one GPU: the measured peak to the byte. Before, the count without the all-reduce was 43 and 16 MiB below
+    on 3 and 4 GPUs."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     family = families.of(cfg)
     pixels, tokens = family.largest_image(cfg, None)
@@ -1157,10 +1240,13 @@ def test_the_nano_tower_peak_is_counted_from_its_tensors(tp, measured):
 
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():
     """With a small prefill budget, the largest image is the reserve's largest activation: the estimate keeps the
-    tower's peak on one GPU (519,655,424 bytes measured), its CUDA graphs and the least margin."""
+    tower's peak on one GPU (471,633,920 bytes measured) with the embeddings that can wait meanwhile
+    (memory.pending_image_bytes), its CUDA graphs and the least margin."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
-    graphs = families.of(cfg).graph_bytes(cfg, 1, False)
-    assert memory.activation_estimate(cfg, 1, 1024) == 519_655_424 + graphs + memory.RESERVE_MARGIN
+    family = families.of(cfg)
+    graphs = family.graph_bytes(cfg, 1, False)
+    waiting = memory.pending_image_bytes(2 * cfg.text.hidden_size, family.largest_image(cfg, None)[1], 1024)[1]
+    assert memory.activation_estimate(cfg, 1, 1024) == 471_633_920 + waiting + graphs + memory.RESERVE_MARGIN
 
 
 @pytest.mark.parametrize("limit", [None, 4_000_000, 1_000_000, 250_000, 500])
@@ -1987,3 +2073,28 @@ def test_the_plan_and_the_engine_size_the_default_host_tier_by_one_rule(cache, m
     p = planner.plan(Settings(model=str(cpm), gpus=[0]), inv)
     assert p["host_cache"] == memory.default_host_cache(inv.ram_available, p["host_table"] + p["host_buffers"]
                                                         + p["host_experts"])
+
+
+@pytest.mark.parametrize("variable, gpus, measured", [
+    ("SEVENTY_TEST_FLASH_NEXT", 3, 26_833_323_520), ("SEVENTY_TEST_FLASH_NEXT", 4, 20_498_073_088),
+    ("SEVENTY_TEST_QWEN4_NVFP4", 1, 24_877_007_360), ("SEVENTY_TEST_QWEN4_NVFP4", 2, 12_884_314_624),
+    ("SEVENTY_TEST_QWEN4_NVFP4", 3, 9_075_469_312), ("SEVENTY_TEST_QWEN4_NVFP4", 4, 6_982_844_928)])
+def test_the_qwen_weight_estimate_holds_the_fullest_gpu(variable, gpus, measured):
+    """The weights estimate of a first plan (memory.weights_per_gpu without the MTP layer) holds the weights that
+    starts measured on the first GPU (GET /info) and is at most 0.3 % above them, also where the split is not even
+    (QwenFamily.uneven_bytes: Qwen3.8 Flash-Next FP4 keeps 171 of 512 experts, 6 of 16 Gated DeltaNet key heads and
+    256 of 640 shared-expert columns on the first of 3 GPUs; its attention rows are FP8, one byte a value) and with
+    the vision tower in FP16 (QwenFamily.vision_growth). Starts: Flash-Next FP4-Local on 3 V100s and Qwen4-35B-A3B
+    NVFP4 on 3 (2026-12-23, MXFP8 weights with their block scales), Flash-Next on 4 (2026-12-23, MXFP8 weights then
+    with row scales: 25 MiB below the files) and Qwen4 on 1, 2 and 4 (2026-12-21). Before, the estimate was 245 and
+    39 MiB below Flash-Next on 3 and 4 GPUs and 129 MiB below Qwen4 on 3."""
+    import os
+
+    folder = os.environ.get(variable)
+    if not folder:
+        pytest.skip(f"set {variable} to the model folder")
+    cfg = load_config(folder)
+    total, _ = memory.offload_split(folder, cfg, gpus, 0.0)
+    estimate = (memory.weights_per_gpu(cfg, total, gpus, folder) - memory.unloaded_bytes(cfg, folder) // gpus
+                - memory.mtp_layer_bytes(cfg, folder) // gpus)
+    assert measured <= estimate <= measured * 1.003, (estimate - measured) / 2**20

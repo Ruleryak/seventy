@@ -513,7 +513,9 @@ class Engine:
         total_slots slots (entries of them prefix-cache entries). The graphs have the buckets of the configured
         streams (start_streams of max_num_seqs: the profile run's small cache comes before the automatic count),
         also on a small cache; narrow: the speculative graphs' second set too (_narrow_set). Returns the memory the
-        graphs took on this GPU."""
+        graphs took on this GPU: the allocator gives its cached free blocks back first, because the capture gives them
+        back at its end (torch.cuda.empty_cache in graphs.py and spec_graphs.py), which hid the graphs' growth
+        (Inkling 2 Mini with its DSpark drafter on one GPU: 0 bytes measured, 186 MiB built)."""
         config, tp = self.config, self.config.tensor_parallel
         kv_name = "int8" if self._kv_dtype == torch.int8 else "float16"
         for conn in self._peers:
@@ -536,6 +538,8 @@ class Engine:
         self._mtp_ready: dict[int, bool] = {}
         slots = start_streams(config.max_num_seqs)
         need = -(-config.max_model_len // config.block_size)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
         before_graphs = torch.cuda.memory_reserved(self.device)
         if graphs:
             _stage("graphs", "capturing CUDA graphs")
@@ -701,8 +705,12 @@ class Engine:
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
         the larger peak counts, plus the block tables of a step at the longest context (memory.table_bytes: the
         profile's prompts are short); and the vision tower on the largest image the server takes (_vision_peak). The
-        CUDA graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak
-        and the image embeddings plus the prompt step, plus the graphs, plus a margin of a tenth (at least
+        CUDA graphs of the configured buckets are captured once to measure them, less the memory that the profile made
+        and keeps after it (kept: buffers that the model makes once and keeps, such as Mistral 5 Nano's
+        sparse-attention selection workspace of the graphs' longest block table, 304 MiB at a context of 1,048,576
+        tokens, which the graphs' warm-up makes; the KV budget already leaves it out). Reserve = the larger of the
+        vision peak with the image embeddings that can wait meanwhile and the prompt step with the image embeddings
+        that it can hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
         memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
         full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN)."""
         from .sampling import SamplingParams
@@ -715,9 +723,10 @@ class Engine:
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
         free, total = torch.cuda.mem_get_info(self.device)
         cap = min(total, getattr(self, "_cap", total))
+        before = torch.cuda.memory_allocated(self.device)
         try:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
-            vision, embeddings = self._vision_peak() if self.vision else (0, 0)
+            vision, embeddings, rows = self._vision_peak() if self.vision else (0, 0, 1)
             peaks = []
             for spread in (False, True):
                 self._peak_reset()
@@ -737,7 +746,12 @@ class Engine:
         prompt = max(peaks) + memory.table_bytes(start_streams(config.max_num_seqs), config.max_model_len,
                                                  config.block_size)
         self._teardown()
-        activations = max(vision, embeddings + prompt)
+        torch.cuda.synchronize(self.device)
+        kept = max(0, torch.cuda.memory_allocated(self.device) - before)
+        graphs = max(0, graphs - kept)
+        held, waiting = memory.pending_image_bytes(embeddings // max(1, rows), rows, config.prefill_budget) \
+            if self.vision else (0, 0)
+        activations = max(vision + waiting, held + prompt)
         margin = max(memory.RESERVE_MARGIN, activations // 10)
         reserve = activations + graphs + margin
         gib = lambda b: f"{b / 2**30:.2f}"
@@ -745,15 +759,15 @@ class Engine:
                          f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
                          f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
-                         "margin": margin}
+                         "profile_kept": kept, "margin": margin}
 
-    def _vision_peak(self) -> tuple[int, int]:
-        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), measured
-        on the family's probe image (Family.vision_probes: the largest image, or one with a few pixels less, whose
-        figures scale to the largest image's pixels)."""
+    def _vision_peak(self) -> tuple[int, int, int]:
+        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings, its
+        embedding rows), measured on the family's probe image (Family.vision_probes: the largest image, or one with
+        a few pixels less, whose figures scale to the largest image's pixels)."""
         images, largest = families.of(self.model_config).vision_probes(self.model_config, self.config.model,
                                                                          self.config.max_image_pixels)
-        peak = kept = 0
+        peak = kept = rows = 0
         for pixels in images:
             self._peak_reset()
             self.runner.encode("profile", pixels)
@@ -761,8 +775,9 @@ class Engine:
             scale = max(1.0, largest / area)
             size = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
             peak, kept = max(peak, int(self._peak() * scale)), max(kept, int(size * scale))
+            rows = max(rows, int(self.runner.images["profile"].shape[0] * scale))
             self.runner.release(["profile"])
-        return peak, kept
+        return peak, kept, rows
 
     def _watch_start(self) -> None:
         """Start the worker watch (_watch_workers) in a daemon thread."""

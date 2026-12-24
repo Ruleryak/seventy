@@ -265,10 +265,37 @@ def test_graph_steps_and_host_steps_give_the_same_tokens(model):
             assert a == b, f"{key} request {i + 1}: host steps differ from graph steps from token {first} on"
 
 
+def preempt_requests(s, add, step, a_ids: list[int], b_ids: list[int], pressure: bool) -> list[int]:
+    """Request B alone, or (pressure) after request A: A runs to its first token, then B joins. When B has half of
+    its reply, the free KV blocks are held, so the next block that A or B needs preempts B (the newer one) while
+    both decode; B computes its first half again when it goes on. The hold comes after the prompts because the KV
+    blocks that B takes depend on the mode: the row-invariant mode reuses A's snapshot at a grid point of the
+    document (Scheduler.exact_entry), the default mode no entry. s: the scheduler; add(ids) adds a request of
+    PATH_TOKENS tokens and gives its id; step() runs one step and gives (id, new tokens) pairs. Gives B's reply."""
+    replies: dict = {}
+
+    def advance():
+        for rid, new in step():
+            replies.setdefault(rid, []).extend(new)
+
+    if pressure:
+        a = add(a_ids)
+        while not replies.get(a):
+            advance()
+    b = add(b_ids)
+    held = None
+    while s.has_work():
+        if pressure and held is None and len(replies.get(b, ())) >= PATH_TOKENS // 2:
+            held = s.blocks.take(len(s.blocks.free))
+        advance()
+    s.blocks.give(held or [])
+    return replies.get(b, [])
+
+
 def preempt_start(path: str, gpus: int, pressure: bool, queue) -> None:
     """One engine start in the row-invariant mode (prefix cache on, no host tier): request B (another question on
-    the document) alone, or (pressure) after request A, with so few free KV blocks that B (the newer one) is
-    preempted while both decode and goes on after A ends. Puts {"b": reply, "preemptions": n} or ("skip", reason)."""
+    the document) alone, or (pressure) after request A, so that B is preempted while both decode and goes on after
+    A ends (preempt_requests). Puts {"b": reply, "preemptions": n} or ("skip", reason)."""
     from seventy.engine.engine import Engine, EngineConfig
     from seventy.engine.sampling import SamplingParams
     from seventy.ops import kernels
@@ -287,23 +314,10 @@ def preempt_start(path: str, gpus: int, pressure: bool, queue) -> None:
         try:
             a_ids, _ = chat.prompt(first, None, {}, False)
             b_ids, _ = chat.prompt(other, None, {}, False)
-            s, bs = eng.scheduler, eng.scheduler.block_size
             params = dict(max_tokens=PATH_TOKENS, ignore_eos=True, **PARAMS)
-            if pressure:
-                keep = -(-(len(a_ids) + PATH_TOKENS) // bs) + -(-len(b_ids) // bs) + 2
-                held = s.blocks.take(len(s.blocks.free) - keep)
-                a = eng.add_request(list(a_ids), SamplingParams(**params))
-                while not eng.requests[a].output:
-                    eng.step()
-            b = eng.add_request(list(b_ids), SamplingParams(**params))
-            out = []
-            while eng.has_work():
-                for o in eng.step():
-                    if o.id == b:
-                        out += o.new_tokens
-            if pressure:
-                s.blocks.give(held)
-            queue.put({"b": out, "preemptions": s.preempted})
+            out = preempt_requests(eng.scheduler, lambda ids: eng.add_request(list(ids), SamplingParams(**params)),
+                                   lambda: [(o.id, o.new_tokens) for o in eng.step()], a_ids, b_ids, pressure)
+            queue.put({"b": out, "preemptions": eng.scheduler.preempted})
         finally:
             eng.close()
     except Exception as e:

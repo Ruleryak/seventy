@@ -373,20 +373,31 @@ def memory_cap(device: torch.device, utilization: float, limit: int | None = Non
     return int(memory_size(device, limit) * utilization)
 
 
+EXPANDABLE_PASS = (20 << 20) - (2 << 20)
+"""The most that one allocation can take above PyTorch's memory fraction with expandable segments (PyTorch 2.10,
+c10/cuda/CUDACachingAllocator.cpp): alloc_block compares the fraction with the allocation's size, a multiple of 2 MiB
+(kRoundLarge) in the large pool, but the segment maps whole pages of 20 MiB (kLargeBuffer); the small pool's
+allocations are whole pages. On one V100 under an 11.72 GiB cap, Mistral 5 Nano UD-IQ2_XXS with the CPU computing
+the experts had 5.3 MiB more in use than the cap in the first step of a 31,701-token prompt: the pool held 11,484
+MiB with a limit of 11,478.7 MiB, while the memory outside the pool stayed at 521.4 MiB."""
+
+
 def hold_cap(device: torch.device, cap: int) -> None:
     """Keep the memory in use on device at cap bytes or less: PyTorch's allocator may then hold cap less the memory
-    in use outside its pool (the CUDA context, NCCL and library buffers, other programs on the GPU), and a request for
-    more raises a CUDA out-of-memory error. The pool holds the weights, the KV cache, the activations and the CUDA
+    in use outside its pool (the CUDA context, NCCL and library buffers, other programs on the GPU), less
+    EXPANDABLE_PASS with expandable segments, and a request for more raises a CUDA out-of-memory error (as on a GPU
+    of that size, which has no page to map). The pool holds the weights, the KV cache, the activations and the CUDA
     graphs' memory. The memory outside the pool can grow (NCCL connections, library workspaces): call it again after
     each start stage. No limit when cap is the GPU's total memory or more."""
     free, total = torch.cuda.mem_get_info(device)
     if cap >= total:
         return
     outside = total - free - torch.cuda.memory_reserved(device)
-    if outside >= cap:
+    limit = cap - outside - (EXPANDABLE_PASS if expandable_segments() else 0)
+    if limit <= 0:
         raise RuntimeError(f"GPU memory cap of {cap / 2**30:.2f} GiB: {outside / 2**30:.2f} GiB of the GPU is already "
                            f"in use outside seventy's tensors (the CUDA context, other programs); use a larger cap")
-    torch.cuda.set_per_process_memory_fraction((cap - outside) / total, device)
+    torch.cuda.set_per_process_memory_fraction(limit / total, device)
 
 
 def memory_in_use(device: torch.device) -> int:

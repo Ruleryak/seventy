@@ -62,3 +62,19 @@ def test_the_engine_and_the_panel_size_the_entries_as_kv_blocks_does():
 
     for module in (engine, planner):
         assert "memory.kv_blocks(" in inspect.getsource(module)
+
+
+def test_fewer_streams_never_leave_a_smaller_kv_cache_without_the_host_tier():
+    """Without the host tier, the default prefix-cache entries shrink (down to one per stream) when three per stream
+    leave less than the KV cache that one request of SMALL_KV_TOKENS needs, so fewer streams never leave a smaller KV
+    cache than more streams, and auto_streams takes the most streams that leave that cache. Numbers of Inkling 2 Mini
+    on two 16 GB V100s without a drafter (91 MB per state slot, 132 KiB per KV block, context 1,048,576): before,
+    two streams with six entries left 2,304 KV tokens and three streams with three entries 23,904, and the start
+    took one stream."""
+    per_slot, per_block, budget = 91_253_701, 135_168, 840_754_176
+    size = dict(max_model_len=1_048_576, block_size=16, prefix_cache=True, host=False)
+    tokens = [memory.kv_blocks(budget, n, per_slot, per_block, **size)[0] * 16 for n in range(1, 9)]
+    assert tokens == sorted(tokens, reverse=True)
+    streams = memory.auto_streams(budget, per_slot, per_block, **size)
+    assert streams == 2
+    assert tokens[streams - 1] >= memory.SMALL_KV_TOKENS > tokens[streams]

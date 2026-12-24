@@ -190,6 +190,7 @@ class PixtralTower:
             k[0, :, a:b] = rotate(qkv[:, 1], a, b).transpose(0, 1)
             v[0, :, a:b] = qkv[:, 2].transpose(0, 1)
         del w
+        qkv = None
         with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
             o = F.scaled_dot_product_attention(q, k, v)
         del q, k, v
@@ -219,6 +220,7 @@ class PixtralTower:
             q[0, :, a:b] = self._rotate(qkv[:, 0], cos[a:b], sin[a:b]).transpose(0, 1)
             k[0, :, a:b] = self._rotate(qkv[:, 1], cos[a:b], sin[a:b]).transpose(0, 1)
             v[0, :, a:b] = qkv[:, 2].transpose(0, 1)
+        qkv = None
         if dense_attention.fits(q):
             o = dense_attention.attention(q, k, v)
         else:
