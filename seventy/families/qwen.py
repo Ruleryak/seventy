@@ -71,7 +71,6 @@ class QwenFamily(Family):
     88.8 / 107.9 tok/s, prefill of 32K / 128K tokens 6.68 / 28.39 -> 6.11 / 26.08 s. The slots come out of the
     experts that stay on the GPU: the same GPU memory."""
     expert_prefetch = True
-    expert_rebalance = True
     gguf_fp16_names = ("hc_",)
     """Qwen4-Exp's hyper-connection weights (hc_*, output_hc_*): model.qwen4_exp.HyperConnection keeps them in FP16,
     except Q8_0 ones (gguf_fp16_keep)."""

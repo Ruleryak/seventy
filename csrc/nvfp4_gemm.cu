@@ -621,7 +621,7 @@ __global__ void __launch_bounds__(256) nvfp4_gemm_dequantize_kernel(half *out, c
  * slot (at most MT * 8 pairs of one expert); blockIdx.x takes W adjacent 32-column tiles; the whole k range runs in one
  * block, with the structure of nvfp4_gemm_kernel (the slot's activation rows, gathered through the order, staged per
  * 64-k step in shared memory, double buffered). Output: FP16, or with pair_weight FP32 times pair_weight[pair]. A
- * slot without pairs (a slot that expert rebalancing gives to another GPU) ends at once.
+ * slot without pairs ends at once.
  */
 template <int MT, int W>
 __device__ __forceinline__ void load_rows(uint4 (&r)[Stage<MT, W>::kLoads], const half *x, const int *xrow, int m,

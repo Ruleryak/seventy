@@ -41,8 +41,7 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE). expert_disk: the share of the offloaded experts
     that stays in the model files (moe.EXPERT_DISK, the expert disk tier).
     With tensor parallel, it ends with a first NCCL all-reduce (in the row-invariant mode also an all_to_all:
-    parallel.ordered_all_reduce; with expert rebalancing also an all_to_all and an all-gather): NCCL then makes its
-    communicator and its peer connections (and their buffers in GPU memory: the all_to_all's take 48, 96 and 144 MiB
+    parallel.ordered_all_reduce): NCCL then makes its communicator and its peer connections (and their buffers in GPU memory: the all_to_all's take 48, 96 and 144 MiB
     on each of 2, 3 and 4 V100s) before the caller measures the memory that is left for the KV cache. Ranks that may
     split a KV head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
@@ -54,7 +53,7 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     moe.EXPERT_POOL = memory.expert_pool(cfg)
     moe.EXPERT_COUNT = bool(expert_profile)
     moe.EXPERT_PROFILE = None
-    if expert_offload > 0 or (moe.EXPERT_REBALANCE and size > 1):
+    if expert_offload > 0:
         moe.EXPERT_PROFILE = (load_profile(expert_profile, cfg.text) if expert_profile else None) or \
             builtin_profile(cfg.text)
     family = families.of(cfg)
@@ -84,11 +83,6 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
         if kernels.ROW_INVARIANT:
             warm = torch.zeros(size, device=device)
             torch.distributed.all_to_all_single(torch.empty_like(warm), warm)
-        if moe.EXPERT_REBALANCE:
-            warm = torch.zeros(size, 8, dtype=torch.float16, device=device)
-            torch.distributed.all_to_all_single(torch.empty_like(warm), warm)
-            counts = torch.zeros(size, 8, dtype=torch.int32, device=device)
-            torch.distributed.all_gather_into_tensor(counts, counts[0].contiguous())
     return cfg, model
 
 

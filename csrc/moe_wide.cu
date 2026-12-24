@@ -11,8 +11,8 @@
  *
  * Every accumulator sees the products of moe_mma_kernel in the same order (64-k steps in order; inside a step k-groups
  * 0..7, each as the products of its k 0..3 then k 4..7), and the epilogue is the same: alpha, the activation, the pair
- * weight, one rounding. The outputs are therefore bitwise equal to moe_mma_kernel's. A slot without pairs (a slot
- * that expert rebalancing gives to another GPU) ends at once.
+ * weight, one rounding. The outputs are therefore bitwise equal to moe_mma_kernel's. A slot without pairs ends at
+ * once.
  */
 
 namespace seventy {
