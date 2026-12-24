@@ -33,10 +33,11 @@ SLOT_KEYS = {
 """The settings that each slot of the sentence decides (the other settings keep the model's defaults)."""
 GGUF_INT8_FAMILIES: tuple[str, ...] = ("inkling2", "nemochonk")
 """Families (details["family"]) whose GGUF models decode faster with --gguf-int8 than with the exact products: the
-only GGUF models for which "speed" turns it on. Measured against exact (32 sampled replies each to a short question):
-Inkling 2 unsloth UD-IQ2_XXS on one V100, decode +3.0 / +4.8 / +7.2 % at 1 / 4 / 8 streams, 0 replies past 1,024
-tokens either way; Mistral 5 Nano unsloth UD-IQ2_XXS on 3 V100s, +0.8 / +2.0 / +3.3 %, 9 replies past 1,024 tokens
-against 5 (one-sided Fisher p 0.18)."""
+only GGUF models for which "speed" turns it on. Measured against exact (decode at 1 / 4 / 8 streams, two starts of
+each; 32 sampled replies each to a short question): Inkling 2 unsloth UD-IQ2_XXS on one V100, +3.2 / +5.5 / +8.3 %, 0
+replies past 1,024 tokens either way; Mistral 5 Nano unsloth UD-IQ2_XXS on 3 V100s, +1.4 / +2.5 / +3.3 %, 9 replies
+past 1,024 tokens against 5 (one-sided Fisher p 0.18). Not the Qwen family: Qwen4 35B-A3B unsloth UD-Q4_K_XL on one
+V100, -0.9 / -0.6 / -0.1 %."""
 
 
 def _settings(model: str, gpus: list[int], values: dict) -> Settings:
