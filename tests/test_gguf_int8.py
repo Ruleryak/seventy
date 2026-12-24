@@ -135,3 +135,80 @@ def test_int8_config_follows_the_table(monkeypatch):
     got = [kernels.gguf_int8_config("Q4_KT", 4096, 768, t) for t in (1, 2, 3, 4, 5, 8, 9, 33, 64, 65)]
     assert got == [0, 1, 5, 5, 9, 9, 13, 21, 21, 0]
     assert kernels.gguf_int8_config("Q4_KT", 4096, 512, 4) == 0
+
+
+@pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("IQ2_XXS", "IQ3_S", "Q4_K"), ("Q4_0", "Q4_0", "Q4_0")])
+def test_qwen_moe_int8_takes_the_table_on_the_exact_layouts(kinds, monkeypatch):
+    """--gguf-int8 (moe.GGUF_INT8) on moe.MoE (the Qwen family, MiniCPM5, MTP layers): the experts keep the exact
+    kernel's layouts; decode steps take the int8 configs of kernels.GGUF_INT8_TABLE (here an entry for each
+    projection: within 3e-2 of the exact layer's largest value and not its bits; with an empty table the exact bits);
+    gate and up of one type stay on the fused exact kernel unless kernels.GGUF_INT8_SWIGLU_TABLE has their shape;
+    prompt steps keep the exact products (the same bits). Types that only the FP32 kernel takes (Q4_0) keep
+    llama.cpp's int8 products of the GGUF rows (gguf_int8)."""
+    from seventy.model import moe
+    from seventy.ops import cpu_experts, kernels
+    from seventy.parallel import Parallel
+    from test_moe_host_tiles import CFG, PREFIX, _Checkpoint
+
+    ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 5)
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    exact = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    monkeypatch.setattr(moe, "GGUF_INT8", True)
+    layer = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    assert [kind for _, kind, _ in layer.gguf.values()] == [kind for _, kind, _ in exact.gguf.values()]
+    assert layer.gguf_exact == exact.gguf_exact and layer.int8_configs == exact.gguf_exact
+    assert layer.gguf_int8 == (not exact.gguf_exact) and not exact.gguf_int8
+    inputs = {t: (torch.randn(t, CFG.hidden_size, generator=torch.Generator().manual_seed(t)) * 0.05).half().cuda()
+              for t in (1, 7, 150)}
+    if exact.gguf_exact:
+        assert all(torch.equal(layer(x), exact(x)) for x in inputs.values())
+        monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1)
+                                                         for w, kind, k in layer.gguf.values()})
+    for t, x in inputs.items():
+        got, ref = layer(x), exact(x)
+        assert torch.isfinite(got).all(), t
+        if t <= moe.SMALL_TOKENS:
+            assert float((got.float() - ref.float()).abs().max()) <= 3e-2 * float(ref.float().abs().max()), t
+            assert not torch.equal(got, ref), t
+        else:
+            assert torch.equal(got, ref), t
+    if exact.gguf_exact and kinds[0] == kinds[1]:
+        fused = layer(inputs[1])
+        w, kind, k = layer.gguf["gate"]
+        monkeypatch.setattr(kernels, "GGUF_INT8_SWIGLU_TABLE", {(kind, w.shape[-2], k): (5,) * 7})
+        got, ref = layer(inputs[1]), exact(inputs[1])
+        assert float((got.float() - ref.float()).abs().max()) <= 3e-2 * float(ref.float().abs().max())
+        assert not torch.equal(got, fused)
+
+
+DENSE_SCRIPT = """
+import sys
+import torch
+from seventy.model import layers
+from test_gguf import random_blocks
+g = torch.Generator().manual_seed(3)
+x = (torch.randn(5, 512, generator=g) * 0.5).half().cuda()
+q6 = torch.from_numpy(random_blocks("Q6_K", 64 * 2, 4).reshape(64, -1)).cuda()
+lins = [layers.Linear.from_gguf(q6, "Q6_K", 512),
+        layers.Linear.dense_q8((torch.randn(96, 512, generator=g) * 0.02).half().cuda())]
+sys.stdout.write(" ".join(str(int(lin(x).view(torch.int16).long().sum())) + lin.gguf[0][1] for lin in lins))
+"""
+
+
+def test_dense_gguf_layers_keep_their_products_with_gguf_int8(tmp_path):
+    """--gguf-int8 (SEVENTY_GGUF_INT8=1, read when the modules load) leaves the dense GGUF layers on the exact kernel
+    and its layouts (llama.cpp's int8 kernels were slower there): a GGUF part (Linear.from_gguf) and a --dense-q8
+    weight (Linear.dense_q8, the tiles of Q8_0T) give the same bits with and without it."""
+    import os
+    import subprocess
+    import sys
+
+    tests = os.path.dirname(os.path.abspath(__file__))
+    runs = []
+    for flag in ("0", "1"):
+        env = {**os.environ, "SEVENTY_GGUF_INT8": flag,
+               "PYTHONPATH": os.pathsep.join(p for p in (os.environ.get("PYTHONPATH"), tests) if p)}
+        runs.append(subprocess.run([sys.executable, "-c", DENSE_SCRIPT], env=env, capture_output=True, text=True,
+                                   check=True).stdout)
+    assert runs[0] == runs[1] and "Q8_0T" in runs[0], runs

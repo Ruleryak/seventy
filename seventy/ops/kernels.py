@@ -1985,13 +1985,15 @@ def gguf_moe_gemm(x: torch.Tensor, weight: torch.Tensor, kind: str, k: int, out:
 
 def gguf_gemv_swiglu(x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, kind: str, k: int, out: torch.Tensor,
                      plan: tuple, row_div: int = 1, compact: int = 0, gate_ptrs: torch.Tensor | None = None,
-                     up_ptrs: torch.Tensor | None = None) -> torch.Tensor:
+                     up_ptrs: torch.Tensor | None = None, variant: int = 0) -> torch.Tensor:
     """silu(x gate^T) * (x up^T) of a plan's experts in one launch of the exact kernel (seventy_gguf_gemv_swiglu):
     gate and up uint8 [experts, n, bytes per row] of one GGUF type, out FP16 [pairs, n] (as gguf_gemv into the two
-    halves of one row, then silu_mul, bit for bit)."""
+    halves of one row, then silu_mul, bit for bit). variant: the kernel of the i-quant tiles (gguf_swiglu_variant;
+    every variant gives the same bits)."""
     _expect(x, "x", torch.float16)
     x = x.contiguous()
     n = gate.shape[-2]
+    compact |= variant << 16
     order, slot_expert, slot_start, slot_count, num, max_slots = plan
     check("gguf_gemv_swiglu", lib().seventy_gguf_gemv_swiglu(
         out.data_ptr(), out.stride(0), x.data_ptr(), row_div, k, n, 0, GGUF_TYPE_IDS[kind],
@@ -2018,50 +2020,112 @@ GGUF_INT8_STEPS = (1, 2, 4, 8, 16, 32, 64)
 least its token count)."""
 GGUF_INT8_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
     ('IQ1_MT', 768, 4096): (0, 0, 3, 3, 7, 7, 7),
+    ('IQ1_MT', 2048, 512): (21, 21, 17, 17, 17, 1, 1),
     ('IQ1_MT', 2304, 2304): (21, 17, 21, 17, 17, 17, 1),
     ('IQ1_MT', 4096, 768): (21, 21, 21, 17, 17, 17, 17),
     ('IQ1_ST', 768, 4096): (0, 0, 3, 3, 7, 7, 7),
+    ('IQ1_ST', 2048, 512): (21, 21, 17, 17, 17, 17, 17),
     ('IQ1_ST', 2304, 2304): (5, 17, 17, 17, 17, 17, 1),
     ('IQ1_ST', 4096, 768): (21, 17, 17, 17, 17, 17, 17),
     ('IQ2_ST', 768, 4096): (0, 3, 3, 3, 7, 7, 7),
+    ('IQ2_ST', 2048, 512): (9, 5, 1, 5, 1, 1, 1),
     ('IQ2_ST', 2304, 2304): (5, 1, 1, 1, 1, 1, 1),
     ('IQ2_ST', 4096, 768): (5, 1, 7, 1, 1, 1, 1),
     ('IQ2_XST', 768, 4096): (0, 0, 0, 3, 5, 5, 5),
+    ('IQ2_XST', 2048, 512): (9, 5, 1, 17, 17, 17, 17),
     ('IQ2_XST', 2304, 2304): (5, 17, 17, 17, 17, 17, 1),
     ('IQ2_XST', 4096, 768): (21, 17, 17, 17, 17, 17, 17),
     ('IQ2_XXST', 768, 4096): (0, 9, 9, 9, 5, 5, 5),
+    ('IQ2_XXST', 2048, 512): (5, 1, 1, 1, 1, 1, 1),
     ('IQ2_XXST', 2304, 2304): (5, 5, 5, 5, 5, 1, 1),
     ('IQ2_XXST', 4096, 768): (5, 1, 5, 1, 1, 1, 17),
     ('IQ3_ST', 768, 4096): (0, 0, 0, 0, 0, 0, 0),
+    ('IQ3_ST', 2048, 512): (0, 7, 1, 0, 1, 1, 1),
     ('IQ3_ST', 2304, 2304): (7, 1, 11, 11, 11, 11, 1),
     ('IQ3_ST', 4096, 768): (0, 0, 0, 0, 0, 1, 11),
     ('IQ3_XXST', 768, 4096): (0, 0, 0, 0, 0, 7, 7),
+    ('IQ3_XXST', 2048, 512): (9, 7, 17, 17, 17, 17, 1),
     ('IQ3_XXST', 2304, 2304): (7, 17, 17, 17, 1, 1, 1),
     ('IQ3_XXST', 4096, 768): (7, 17, 0, 17, 17, 17, 17),
     ('IQ4_XST', 768, 4096): (0, 0, 0, 0, 7, 7, 7),
+    ('IQ4_XST', 2048, 512): (0, 7, 0, 0, 0, 0, 11),
     ('IQ4_XST', 2304, 2304): (7, 11, 11, 11, 11, 11, 11),
     ('IQ4_XST', 4096, 768): (0, 0, 0, 0, 0, 0, 0),
     ('Q4_KT', 768, 4096): (13, 9, 9, 1, 1, 17, 5),
+    ('Q4_KT', 2048, 512): (5, 1, 1, 1, 0, 0, 0),
     ('Q4_KT', 2304, 2304): (5, 1, 1, 1, 1, 1, 1),
     ('Q4_KT', 4096, 768): (5, 1, 1, 0, 0, 0, 0),
     ('Q5_0', 2304, 1152): (7, 11, 11, 11, 11, 11, 11),
+    ('Q5_0', 2560, 640): (0, 0, 0, 0, 0, 11, 11),
     ('Q5_KT', 768, 4096): (0, 9, 0, 0, 1, 0, 0),
+    ('Q5_KT', 2048, 512): (9, 0, 0, 0, 0, 0, 0),
     ('Q5_KT', 2304, 2304): (5, 1, 0, 0, 1, 0, 0),
     ('Q5_KT', 4096, 768): (0, 0, 0, 0, 0, 0, 0),
     ('Q6_KT', 768, 4096): (0, 9, 0, 0, 0, 0, 5),
+    ('Q6_KT', 2048, 512): (9, 5, 0, 0, 0, 0, 0),
     ('Q6_KT', 2304, 2304): (5, 1, 1, 5, 1, 5, 5),
     ('Q6_KT', 4096, 768): (5, 0, 0, 0, 0, 0, 0),
     ('Q8_0P', 768, 4096): (0, 0, 0, 0, 0, 0, 0),
+    ('Q8_0P', 2048, 512): (3, 7, 11, 7, 0, 0, 0),
     ('Q8_0P', 2304, 1152): (11, 13, 13, 13, 13, 7, 7),
     ('Q8_0P', 2304, 2304): (0, 0, 0, 0, 0, 0, 3),
+    ('Q8_0P', 2560, 640): (3, 7, 9, 9, 9, 9, 9),
     ('Q8_0P', 4096, 768): (0, 0, 0, 0, 0, 0, 0),
 }
 """The int8 configs of gguf_gemv (its int8 argument) per expert layout, rows n and values per row k, one per entry of
 GGUF_INT8_STEPS: the fastest of the 11 configs of the int8 kernels where it measured at least 2 % faster than the
 exact kernel, else 0 (the exact products). Kernel benchmarks on one V100 (CUDA graphs of 16 routings, median of 3
 rounds), synthetic weights of each layout, the routed experts of Mistral 5 Nano (one rank of 3: 4096 x 768 and
-768 x 4096) and Inkling 2 Mini (2304 x 2304; 2304 x 1152 down in Q5_0 and Q8_0). A layout and shape that is not in
-the table keeps the exact products."""
+768 x 4096), Inkling 2 Mini (2304 x 2304; 2304 x 1152 down in Q5_0 and Q8_0), the down projection of Qwen4 35B-A3B
+(2048 x 512) and of Qwen3.8 Flash-Next (2560 x 640 in Q8_0 and Q5_0). The gate and up of the Qwen-family MoE: see
+GGUF_INT8_SWIGLU_TABLE. A layout and shape that is not in the table keeps the exact products."""
+
+
+GGUF_SWIGLU_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 512, 2048): (0, 0, 0, 2, 2, 2, 2),
+    ('IQ1_ST', 640, 2560): (0, 0, 3, 0, 3, 0, 0),
+    ('IQ2_XXST', 640, 2560): (0, 0, 3, 0, 0, 0, 3),
+}
+"""The kernel of gguf_gemv_swiglu (its variant argument) per i-quant tile layout, rows n and values per row k, one per
+entry of GGUF_INT8_STEPS (tokens of the decode step): 0 the default rule of iq_decode in csrc/gguf_gemv.cu; 2
+gguf_iq_kernel with all steps staged; 3 gguf_iq_kernel with the steps staged in chunks of 2. Every variant adds the
+same sums as the general kernel (the same bits in any step). Entries where a variant measured at least 2 % faster
+than the default in two benchmark runs: one V100, CUDA graphs of 16 routings, median of 3 rounds, synthetic weights,
+the gate and up of Qwen4 35B-A3B (512 x 2048: IQ1_M -5.1 to -5.8 % from 8 tokens) and Qwen3.8 Flash-Next (640 x
+2560: IQ1_S -4.4 % at 4 tokens and -3.1 % at 16, IQ2_XXS -4.5 % at 4 and -2.0 % at 64)."""
+
+
+GGUF_INT8_SWIGLU_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ('IQ1_MT', 640, 2560): (0, 0, 0, 0, 0, 21, 21),
+    ('IQ1_ST', 640, 2560): (0, 0, 0, 0, 0, 0, 21),
+    ('IQ2_ST', 640, 2560): (0, 0, 0, 0, 0, 7, 5),
+    ('IQ2_XXST', 512, 2048): (0, 0, 0, 0, 0, 5, 5),
+    ('IQ2_XXST', 640, 2560): (0, 0, 0, 0, 0, 5, 5),
+}
+"""The int8 configs of gguf_gemv for gate and up of the Qwen-family MoE (moe.MoE, one GGUF type) per layout, rows n
+and values per row k, one per entry of GGUF_INT8_STEPS: gate and up each on the int8 kernel, then SwiGLU, where that
+measured at least 2 % faster than the fused exact kernel (gguf_gemv_swiglu with gguf_swiglu_variant), else 0 (the
+fused exact kernel). Same benchmarks as GGUF_SWIGLU_TABLE: faster only from 32 tokens per step (Qwen4 IQ2_XXS -8.4
+and -7.2 %; Flash-Next IQ2_XXS -15.2 and -14.8 %, IQ2_S -6.5 and -9.6 %, IQ1_M -7.9 and -9.9 %, IQ1_S -4.0 % at
+64), 3 to 52 % slower at 1 to 8 tokens for every layout of the two shapes."""
+
+
+def gguf_int8_swiglu_config(kind: str, n: int, k: int, tokens: int) -> int:
+    """The int8 config of gate and up (GGUF_INT8_SWIGLU_TABLE) for the decode step of tokens tokens, 0 (the fused exact
+    kernel) for a shape that is not in it or more than 64 tokens."""
+    configs = GGUF_INT8_SWIGLU_TABLE.get((kind, n, k))
+    if configs is None or not 0 < tokens <= GGUF_INT8_STEPS[-1]:
+        return 0
+    return configs[next(i for i, t in enumerate(GGUF_INT8_STEPS) if t >= tokens)]
+
+
+def gguf_swiglu_variant(kind: str, n: int, k: int, tokens: int) -> int:
+    """The variant of gguf_gemv_swiglu for the decode step of tokens tokens on gate and up of layout kind (n rows of k
+    values): GGUF_SWIGLU_TABLE, 0 (the default rule) for a shape that is not in it or more than 64 tokens."""
+    variants = GGUF_SWIGLU_TABLE.get((kind, n, k))
+    if variants is None or not 0 < tokens <= GGUF_INT8_STEPS[-1]:
+        return 0
+    return variants[next(i for i, t in enumerate(GGUF_INT8_STEPS) if t >= tokens)]
 
 
 def gguf_int8_config(kind: str, n: int, k: int, tokens: int) -> int:

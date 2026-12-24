@@ -2988,8 +2988,11 @@ void iq_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, 
  * general kernels so that the sums are the same, in the layout measured fastest for each case: 1 to 4 steps on one
  * warp per row group, 8 row groups per block, all steps staged (IQ4_XS: 4 row groups, x read directly); more steps
  * on 2 warps in chunks (the kMid types) or on 4 warps with x read directly (IQ4_XS), when W divides the steps. dual:
- * the fused gate, up and SwiGLU (wptrs2 / wbase2: up) of the types of iq_dual_type, more than 4 steps on 2 warps, all
- * steps staged (when the block fits kIqWholeBytes). Returns false when the general kernel takes the products.
+ * the fused gate, up and SwiGLU (wptrs2 / wbase2: up) of the grid types, more than 4 steps (an even count) on 2 warps,
+ * by the variant in compact >> 16 (seventy_gguf_gemv_swiglu): 0 all steps staged for the types of iq_dual_type when
+ * the block fits kIqWholeBytes, else the general kernel; 1 the general kernel; 2 all steps staged when the block
+ * fits; 3 staged in chunks of 2 steps, the first weight step of a slot loading early. All of them add the same sums.
+ * Returns false when the general kernel takes the products.
  */
 template <class F>
 bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int k, int n,
@@ -3005,10 +3008,16 @@ bool iq_decode(bool dual, void *out, int out_ld, const half *x, int row_div, int
                                        compact, stream)
   constexpr bool kTable = F::kGrid == 0;
   if (dual) {
-    if constexpr (iq_dual_type<F>()) {
-      if (steps <= 4 || steps % 2 || 8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 8 * 16 * 4 > kIqWholeBytes)
+    if constexpr (!kTable) {
+      const int variant = (compact >> 16) & 3;
+      const bool even = steps > 4 && steps % 2 == 0;
+      const bool whole = even && 8 * iq_pitch(steps) * 16 + 4 * F::kGrid + 4 * 8 * 16 * 4 <= kIqWholeBytes;
+      if (variant == 3 && even)
+        SEVENTY_IQ(2, 4, 2, kXChunks, true, true);
+      else if (whole && (variant == 2 || (variant == 0 && iq_dual_type<F>())))
+        SEVENTY_IQ(2, 4, 2, kXWhole, true, true);
+      else
         return false;
-      SEVENTY_IQ(2, 4, 2, kXWhole, true, true);
     } else {
       return false;
     }

@@ -337,8 +337,9 @@ def main(argv: list[str] | None = None) -> int:
                           "(else the built-in profile of the model, if there is one); the engine adds the counts of "
                           "this run to FILE when it stops")
     eng.add_argument("--gguf-int8", action="store_true",
-                     help="GGUF models: multiply the weights with activations rounded to 8 bits, as llama.cpp does "
-                          "(faster on some shapes, slightly less exact); by default the products are exact")
+                     help="GGUF models: decode steps multiply the routed experts with activations rounded to 8 "
+                          "bits, as llama.cpp does, where that measured faster (slightly less exact); the other "
+                          "products and the default stay exact")
     eng.add_argument("--dense-q8", action="store_true",
                      help="keep the dense BF16 and FP16 weights in 8-bit blocks (Q8_0, as GGUF Q8_0 files): half "
                           "their memory and faster decoding, slightly less exact")

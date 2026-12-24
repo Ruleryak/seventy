@@ -19,18 +19,17 @@ SMALL_BATCH = 64
 GGUF_COLS = 8
 GGUF_ROWS = 32
 GGUF_STEP_ROWS = 128
+"""GGUF weights: up to GGUF_ROWS rows of x in one launch of the exact tensor-core kernel (csrc/gguf_gemv.cu) per
+part; types that kernel does not have on llama.cpp's int8 product (csrc/gguf_mmvq.cu: the activations in Q8_1 blocks,
+GGUF_COLS rows per launch). Up to GGUF_STEP_ROWS rows (a verify step of several sequences) take the same kernels
+GGUF_ROWS rows at a time; more rows (prefill) dequantize the weight to FP16 for cuBLAS. The engine option --gguf-int8
+does not change these products."""
 ACTIVE_LORA: dict = {}
 """The low-rank terms of the layer visit that runs now (a looped model, seventy/model/loop.py): id(Linear) ->
 LoraGroup. Linear.__call__ adds them to its output."""
 GGUF_TILE_ROWS = 4096
 """Dense Q4_K, Q5_K and Q6_K weights (kernels.GGUF_TILED) with whole 32-row tiles load as tiles for the tiled
 kernel, this many rows at a time (a multiple of 32)."""
-GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
-"""GGUF weights: up to GGUF_ROWS rows of x in one launch of the exact tensor-core kernel (csrc/gguf_gemv.cu) per
-part; with SEVENTY_GGUF_INT8=1 (engine option --gguf-int8, and for types that kernel does not have) llama.cpp's int8
-product (csrc/gguf_mmvq.cu: the activations in Q8_1 blocks, GGUF_COLS rows per launch). Up to GGUF_STEP_ROWS rows (a
-verify step of several sequences) take the same kernels GGUF_ROWS rows at a time; more rows (prefill) dequantize the
-weight to FP16 for cuBLAS."""
 DENSE_Q8 = os.environ.get("SEVENTY_DENSE_Q8", "0") == "1"
 """With SEVENTY_DENSE_Q8=1 (engine option --dense-q8), the dense FP16 and BF16 projections on the GPU become Q8_0
 blocks when they load (one FP16 scale per 32 values, as GGUF's Q8_0), in the tiles of the Q8_0 kernel: half the
@@ -140,18 +139,18 @@ class Linear:
                              else self.gemm.n if self.gemm is not None else sum(p.shape[0] for p in self.parts))
 
     def _q8(self, w: torch.Tensor) -> bool:
-        """Keep the dense weight w (FP16 [n, k] on the GPU) as Q8_0 blocks in the tiles of the Q8_0 kernel (DENSE_Q8;
-        with GGUF_INT8 untiled, for the int8 kernel): per block of 32 values d = max |w| / 127 (FP16) and the values
+        """Keep the dense weight w (FP16 [n, k] on the GPU) as Q8_0 blocks in the tiles of the Q8_0 kernel (DENSE_Q8):
+        per block of 32 values d = max |w| / 127 (FP16) and the values
         round(w / d). False, and nothing kept, when the shape does not fit the kernel."""
         n, k = w.shape
-        if not (w.is_cuda and n % 32 == 0 and k % 64 == 0 and (GGUF_INT8 or kernels.gguf_gemv_fits("Q8_0T", k))):
+        if not (w.is_cuda and n % 32 == 0 and k % 64 == 0 and kernels.gguf_gemv_fits("Q8_0T", k)):
             return False
         blocks = w.float().view(n, k // 32, 32)
         d = blocks.abs().amax(-1, keepdim=True) / 127.0
         q = torch.where(d > 0, blocks / d, torch.zeros_like(blocks)).round().clamp(-127, 127).to(torch.int8)
         raw = torch.cat((d.half().view(torch.uint8), q.view(torch.uint8)), dim=-1).reshape(n, k // 32 * 34)
-        self.gguf = [(raw, "Q8_0", k)] if GGUF_INT8 else [(kernels.gguf_tile(raw, k), "Q8_0T", k)]
-        self.gguf_exact = [not GGUF_INT8]
+        self.gguf = [(kernels.gguf_tile(raw, k), "Q8_0T", k)]
+        self.gguf_exact = [True]
         self.out_features = n
         return True
 
@@ -189,24 +188,24 @@ class Linear:
                 self.gguf.append((w, kind, w.k if isinstance(w, kernels.DenseWeight) else w.shape[1]))
             else:
                 w = to_device(torch.from_numpy(np.concatenate(d) if len(d) > 1 else d[0]), device)
-                if (kind == "Q8_0" and w.is_cuda and not GGUF_INT8 and w.shape[0] % 32 == 0
+                if (kind == "Q8_0" and w.is_cuda and w.shape[0] % 32 == 0
                         and kernels.gguf_gemv_fits("Q8_0T", k)):
                     w, kind = kernels.gguf_tile(w, k), "Q8_0T"
-                elif (kind in kernels.GGUF_TILED and w.is_cuda and not GGUF_INT8 and w.shape[0] % 32 == 0
+                elif (kind in kernels.GGUF_TILED and w.is_cuda and w.shape[0] % 32 == 0
                         and kernels.gguf_gemv_fits(kernels.GGUF_TILED[kind], k)):
                     for r in range(0, w.shape[0], GGUF_TILE_ROWS):
                         w[r : r + GGUF_TILE_ROWS] = kernels.gguf_tile_k(w[r : r + GGUF_TILE_ROWS], kind)
                     kind = kernels.GGUF_TILED[kind]
-                elif kind in kernels.GGUF_PLANAR and w.is_cuda and not GGUF_INT8 and kernels.gguf_gemv_fits(kind, k):
+                elif kind in kernels.GGUF_PLANAR and w.is_cuda and kernels.gguf_gemv_fits(kind, k):
                     w, kind = kernels.gguf_planar(w, kind), kernels.GGUF_PLANAR[kind]
                 self.gguf.append((w, kind, k))
-        self.gguf_exact = [kind != "F16" and not GGUF_INT8 and torch.device(device).type == "cuda"
+        self.gguf_exact = [kind != "F16" and torch.device(device).type == "cuda"
                            and kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf]
         return True
 
     def _gguf_call(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
         """x W^T for up to GGUF_ROWS rows: each part on the exact kernel (one launch), on the int8 kernel (GGUF_COLS
-        rows per launch; GGUF_INT8, or a type the exact kernel does not have), or an FP16 part on cuBLAS. With
+        rows per launch; a type the exact kernel does not have), or an FP16 part on cuBLAS. With
         several parts and up to PARALLEL_ROWS rows on the GPU, the parts after the first run on side streams beside it
         (they write their own columns)."""
         x = x.contiguous()
@@ -254,7 +253,7 @@ class Linear:
         lin.cols, lin.row_map = None, []
         lin.fp8 = lin.fp8_tail = None
         lin.gguf, lin.gguf_native = [(w, kind, k)], True
-        lin.gguf_exact = [not GGUF_INT8 and w.is_cuda and kernels.gguf_gemv_fits(kind, k)]
+        lin.gguf_exact = [w.is_cuda and kernels.gguf_gemv_fits(kind, k)]
         lin.out_features = w.shape[0]
         return lin
 

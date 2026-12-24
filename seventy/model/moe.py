@@ -43,9 +43,11 @@ LARGE_ROWS = 8
 EXPERT_OFFLOAD = 0.0
 GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
 """GGUF experts of a decode step: by default on the exact tensor-core kernel (csrc/gguf_gemv.cu); with
-SEVENTY_GGUF_INT8=1 (engine option --gguf-int8) on llama.cpp's int8 products (csrc/gguf_mmvq.cu: gate, up, SwiGLU
-and the Q8_1 blocks of its output in one launch, then down; the latent MoE of Mistral 5 Nano and Inkling2MoE: each
-projection on gguf_int8_products); types neither has on the FP32 kernel of csrc/gguf.cu."""
+SEVENTY_GGUF_INT8=1 (engine option --gguf-int8) the products of the exact kernel's layouts take the int8 configs of
+kernels.GGUF_INT8_TABLE where they measured faster (kernels.gguf_int8_config; else exact), and the types that only the
+FP32 kernel of csrc/gguf.cu takes (Q4_0, Q4_1, Q5_1) llama.cpp's int8 products (csrc/gguf_mmvq.cu: moe.MoE gate, up,
+SwiGLU and the Q8_1 blocks of its output in one launch, then down; the latent MoE of Mistral 5 Nano and Inkling2MoE:
+each projection on gguf_int8_products). Prefill steps stay exact."""
 MTP_EXPERTS = os.environ.get("SEVENTY_MTP_EXPERTS", "model")
 """GGUF MTP drafter's routed experts: "model" keeps the checkpoint's type; "q2_0" (engine option --mtp-experts q2_0)
 requantizes them to Q2_0 at load (requantize_q2_0): about a quarter of Q8_0's memory. The drafter only proposes
@@ -580,7 +582,9 @@ class MoE:
         gate, up and down as uint8 [experts, rows, bytes per row] on the device, with their GGUF type and k. On the
         exact kernel, the types of kernels.GGUF_TILED (Q4_K, Q5_K, Q6_K) load as 32-row tiles, the i-quants of
         kernels.GGUF_IQ_TILED as 8-row tiles (not the gate and up of GGUF_SWIGLU_ROWS) and the other types of
-        kernels.GGUF_PLANAR repacked into planes."""
+        kernels.GGUF_PLANAR repacked into planes. With GGUF_INT8 the decode steps of these layouts take the int8 configs
+        of kernels.gguf_int8_config (int8_configs); types that the exact kernel does not take, with gate and up of one
+        type, llama.cpp's int8 products (gguf_int8)."""
         import numpy as np
 
         self.gguf = {}
@@ -599,10 +603,11 @@ class MoE:
         from ..ops import kernels
 
         (_, gkind, _), (_, ukind, _) = self.gguf["gate"], self.gguf["up"]
-        self.gguf_int8 = GGUF_INT8 and gkind == ukind and all(
-            gguf_int8_takes(kind, k) for _, kind, k in self.gguf.values())
-        self.gguf_exact = not self.gguf_int8 and torch.device(device).type == "cuda" and all(
+        self.gguf_exact = torch.device(device).type == "cuda" and all(
             kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf.values())
+        self.gguf_int8 = GGUF_INT8 and not self.gguf_exact and gkind == ukind and all(
+            gguf_int8_takes(kind, k) for _, kind, k in self.gguf.values())
+        self.int8_configs = GGUF_INT8 and self.gguf_exact
         self.gguf_ptrs = {}
         if self.gguf_exact:
             keep_rows = (gkind == ukind and gkind in GGUF_SWIGLU_ROWS
@@ -692,10 +697,12 @@ class MoE:
         return shared, join
 
     def _gguf_call(self, x: torch.Tensor, norm: tuple | None = None):
-        """The MoE output with GGUF experts: up to SMALL_TOKENS tokens on the grouped GGUF kernels (GGUF_INT8): gate
-        and up into the two halves of one row, SwiGLU, down with the pair weights, moe_finish; prefill on the exact
-        tiled kernel (gguf_moe_gemm) with slots of 64 pairs in plan order (moe_plan_large, as _large), or (other
-        types) one expert at a time, dequantized to FP16, on cuBLAS."""
+        """The MoE output with GGUF experts: up to SMALL_TOKENS tokens on the grouped GGUF kernels (the exact kernel,
+        with int8_configs its int8 configs: kernels.gguf_int8_config, for gate and up of one type
+        kernels.gguf_int8_swiglu_config; gguf_int8: llama.cpp's int8 kernels): gate and up on the fused kernel
+        (kernels.gguf_gemv_swiglu) or into the two halves of one row, SwiGLU, down with the pair weights, moe_finish;
+        prefill on the exact tiled kernel (gguf_moe_gemm) with slots of 64 pairs in plan order (moe_plan_large, as
+        _large), or (other types) one expert at a time, dequantized to FP16, on cuBLAS."""
         from ..ops import kernels
 
         t, k, n = x.shape[0], self.top_k, self.cfg.num_experts
@@ -709,20 +716,28 @@ class MoE:
                 aq = kernels.gguf_gate_up(kernels.gguf_q8_1(x), gw, uw, gkind, hidden, plan, t * k, k)
                 kernels.gguf_mmvq_rows(aq, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1))
                 return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
-            if self.gguf_exact and gkind == ukind:
+            c = ({m: kernels.gguf_int8_config(kind, w.shape[-2], kk, t) for m, (w, kind, kk) in self.gguf.items()}
+                 if self.int8_configs else {})
+            if c and gkind == ukind:
+                c["gate"] = c["up"] = kernels.gguf_int8_swiglu_config(gkind, gw.shape[-2], hidden, t)
+            if self.gguf_exact and gkind == ukind and not c.get("gate"):
                 gp = self.gguf_ptrs
                 a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device)
                 kernels.gguf_gemv_swiglu(x, gw, uw, gkind, hidden, a, plan, row_div=k, gate_ptrs=gp.get("gate"),
-                                         up_ptrs=gp.get("up"))
-                kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp.get("down"))
+                                         up_ptrs=gp.get("up"),
+                                         variant=kernels.gguf_swiglu_variant(gkind, gw.shape[-2], hidden, t))
+                kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp.get("down"),
+                                  int8=c.get("down", 0))
                 return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
             h = torch.empty(t * k, 2 * gw.shape[1], dtype=torch.float16, device=x.device)
             if self.gguf_exact:
                 gp = self.gguf_ptrs
-                kernels.gguf_gemv(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, ptrs=gp.get("gate"))
-                kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp.get("up"))
+                kernels.gguf_gemv(x, gw, gkind, hidden, h[:, : gw.shape[1]], plan, row_div=k, ptrs=gp.get("gate"),
+                                  int8=c.get("gate", 0))
+                kernels.gguf_gemv(x, uw, ukind, hidden, h[:, gw.shape[1] :], plan, row_div=k, ptrs=gp.get("up"),
+                                  int8=c.get("up", 0))
                 kernels.gguf_gemv(ops.silu_mul(h), dw, dkind, width, y, plan, pair_weight=weights.reshape(-1),
-                                  ptrs=gp.get("down"))
+                                  ptrs=gp.get("down"), int8=c.get("down", 0))
             else:
                 kernels.gguf_moe(x, k, gw, gkind, hidden, plan, h[:, : gw.shape[1]])
                 kernels.gguf_moe(x, k, uw, ukind, hidden, plan, h[:, gw.shape[1] :])
