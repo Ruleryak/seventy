@@ -1,9 +1,17 @@
 """seventy's Inkling 2 text model in tensor parallel on 2, 3 and 4 GPUs against one GPU, the whole model
-(SEVENTY_TEST_INKLING_TP_LAYERS layers, default all 24). On 3 GPUs the 8 KV heads split 3, 3 and 2 with whole groups
-of query heads (split.head_split), and the 128 experts 43, 43 and 42. Two sequences of different lengths in one step
-(more than 64 rows: the prefill projections): a prompt of each, then four decode steps of both. Every logit must
-agree to 1 % of the largest one, and the greedy token must be the same in every row whose two best logits differ by
-more than twice the largest difference."""
+(SEVENTY_TEST_INKLING_TP_LAYERS layers, default all 24), with the expert picks of the one-GPU run replayed. On 3 GPUs
+the 8 KV heads split 3, 3 and 2 with whole groups of query heads (split.head_split), and the 128 experts 43, 43 and
+42. Two sequences of different lengths in one step (more than 64 rows: the prefill projections): a prompt of each,
+then four decode steps of both. Every logit must agree to 1 % of the largest one, and the greedy token must be the
+same in every row whose two best logits differ by more than twice the largest difference.
+
+The top-8 expert picks are the one discrete step of the model: a pick that a last-bit difference tips (8th and 9th
+router scores 7.6e-6 apart in the first visit) changes the row by a whole expert, and the looped layers spread it to
+logits of unlikely tokens (one GPU against itself with +-1 ulp at 0.05 % of the all-reduce outputs: 17.9 % of the
+largest logit). No FP16 tensor-parallel split keeps such picks, so the test records the one-GPU picks of every
+routing call (latent_moe.moe_route_sigmoid_plan and moe_route_sigmoid) and replays them on every rank: the weights
+come from each run's own router logits, and what is left is the arithmetic of the split. Answer quality across GPU
+counts is checked by a known-answer eval of the served model."""
 
 import os
 
@@ -45,7 +53,50 @@ def checkpoint_path():
         return None
 
 
-def run_rank(rank, size, port, path, queue):
+class Picks:
+    """The expert ids of every routing call: recorded in call order (replay None), or handed back in call order from
+    replay (each rank makes the same calls). A replayed call takes the weights of its ids from its own router logits
+    (sigmoid scores over their sum, times the scale)."""
+
+    def __init__(self, replay=None):
+        self.calls, self.replay, self.next = [], replay, 0
+
+    def patch(self):
+        from seventy.ops import kernels, latent_moe
+
+        plain_plan, plain_route = latent_moe.moe_route_sigmoid_plan, latent_moe.moe_route_sigmoid
+        picks = self
+
+        def forced(logits, k):
+            ids = picks.replay[picks.next].to(logits.device)
+            picks.next += 1
+            w = torch.sigmoid(logits.float()).gather(1, ids.view(logits.shape[0], k).long())
+            return ids, w / (w.sum(-1, keepdim=True) + 1e-20)
+
+        def route_plan(logits, k, bias, scale, e0, e1, per, counter, renorm=True, eps=0.0, bias_on_logits=False,
+                       experts=None, cache=None):
+            if picks.replay is None:
+                ids, w, plan = plain_plan(logits, k, bias, scale, e0, e1, per, counter, renorm=renorm, eps=eps,
+                                          bias_on_logits=bias_on_logits, experts=experts, cache=cache)
+                picks.calls.append(ids.reshape(-1).int().cpu())
+                return ids, w, plan
+            ids, w = forced(logits, k)
+            return ids, w * scale, kernels.moe_plan(ids, e0, e1, per, cache=cache)
+
+        def route(logits, k, bias, scale, renorm=True, eps=0.0, bias_on_logits=False, experts=None, ids=None,
+                  weights=None):
+            if picks.replay is None:
+                out = plain_route(logits, k, bias, scale, renorm=renorm, eps=eps, bias_on_logits=bias_on_logits,
+                                  experts=experts, ids=ids, weights=weights)
+                picks.calls.append(out[0].reshape(-1).int().cpu())
+                return out
+            ids, w = forced(logits, k)
+            return ids.view(-1, k), w * scale
+
+        latent_moe.moe_route_sigmoid_plan, latent_moe.moe_route_sigmoid = route_plan, route
+
+
+def run_rank(rank, size, port, path, queue, picks_file, record):
     from seventy.engine import distributed
     from seventy.engine.cache import ModelCache
     from seventy.engine.step import SequenceChunk, StepInput
@@ -58,6 +109,8 @@ def run_rank(rank, size, port, path, queue):
         distributed.init(rank, size, port, "nccl")
     dev = torch.device("cuda", rank)
     cfg, model = load_shard(str(path), rank, size, dev, torch.float16, layers=LAYERS, vision=False)
+    picks = Picks(None if record else torch.load(picks_file))
+    picks.patch()
     bs = 16
     cache = ModelCache(cfg.text, 12, bs, 3, torch.float16, dev, par=Parallel(rank, size))
     tables = [list(range(1, 8)), [8, 9]]
@@ -69,19 +122,26 @@ def run_rank(rank, size, port, path, queue):
         step = StepInput.build([SequenceChunk([p[n + i]], n + i, t, s + 1)
                                 for s, (p, n, t) in enumerate(zip(PROMPTS, lens, tables))], bs, dev)
         rows.append(model.forward(step, cache)[0])
+    if record and rank == 0:
+        torch.save(picks.calls, picks_file)
+    if not record and picks.next != len(picks.replay):
+        raise RuntimeError(f"replayed {picks.next} of {len(picks.replay)} routing calls")
     if rank == 0:
         queue.put(torch.cat([r.float().cpu() for r in rows]).numpy())
     if size > 1:
         distributed.shutdown()
 
 
-def logits(size: int, path) -> torch.Tensor:
+def logits(size: int, path, picks_file, record: bool = False) -> torch.Tensor:
+    """Rank 0's logits of every step (run_rank) on size GPUs: record writes the routing calls' ids to picks_file,
+    else they are replayed from it."""
     from seventy.engine import distributed
 
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     port = distributed.free_port()
-    procs = [ctx.Process(target=run_rank, args=(r, size, port, path, queue)) for r in range(size)]
+    procs = [ctx.Process(target=run_rank, args=(r, size, port, path, queue, str(picks_file), record))
+             for r in range(size)]
     for p in procs:
         p.start()
     out = from_ranks(queue, procs, 900)
@@ -91,24 +151,31 @@ def logits(size: int, path) -> torch.Tensor:
 
 
 @pytest.fixture(scope="module")
-def one_gpu():
+def one_gpu(tmp_path_factory):
+    """(checkpoint, picks file, one GPU's logits with its own picks replayed): the replay takes the weights from the
+    router logits as the engine's route does, so it must give the recorded run's logits."""
     path = checkpoint_path()
     if path is None:
         pytest.skip("needs the Inkling 2 Mini checkpoint")
-    return path, logits(1, path)
+    picks_file = tmp_path_factory.mktemp("inkling_tp") / "picks.pt"
+    recorded = logits(1, path, picks_file, record=True)
+    replayed = logits(1, path, picks_file)
+    assert torch.equal(recorded, replayed)
+    return path, picks_file, replayed
 
 
 @pytest.mark.parametrize("size", [2, 3, 4])
 def test_tensor_parallel_matches_one_gpu(one_gpu, size):
     if torch.cuda.device_count() < size:
         pytest.skip(f"needs {size} GPUs")
-    path, one = one_gpu
-    many = logits(size, path)
+    path, picks_file, one = one_gpu
+    many = logits(size, path, picks_file)
     finite = torch.isfinite(one)
     assert torch.equal(finite, torch.isfinite(many))
     diff = (many - one)[finite].abs().max().item()
     largest = one[finite].abs().max().item()
-    print(f"\nInkling TP{size} vs 1 GPU, {LAYERS} layers: max |logit diff| {diff:.4f} (max |logit| {largest:.1f})")
+    print(f"\nInkling TP{size} vs 1 GPU with the 1-GPU picks, {LAYERS} layers: max |logit diff| {diff:.4f} "
+          f"(max |logit| {largest:.1f}, {diff / max(largest, 1.0):.3%})")
     assert diff < 0.01 * max(largest, 1.0)
     top2 = one.topk(2, dim=-1).values
     clear = (top2[:, 0] - top2[:, 1]) > 2 * diff
