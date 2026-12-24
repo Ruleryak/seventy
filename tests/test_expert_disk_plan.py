@@ -255,7 +255,7 @@ def test_the_start_page_names_the_expert_types_that_block_experts_on_disk():
 
 def test_the_disk_tier_takes_nvfp4_checkpoints_of_qwen_models(tmp_path):
     """A Qwen NVFP4 checkpoint (ModelOpt: experts with weight, weight_scale and weight_scale_2) can keep its offloaded
-    experts in the safetensors files; not with --expert-compute cpu, not with CSF-coded scales, not for experts of
+    experts in the safetensors files, also with --expert-compute cpu; not with CSF-coded scales, not for experts of
     another form (FP8 ModelOpt experts) and not for a family without NVFP4 disk reads (MiniCPM5)."""
     import dataclasses
 
@@ -276,7 +276,7 @@ def test_the_disk_tier_takes_nvfp4_checkpoints_of_qwen_models(tmp_path):
 
     nvfp4 = folder("nvfp4", [f"{e}.weight", f"{e}.weight_scale", f"{e}.weight_scale_2"])
     assert memory.disk_problem(cfg, nvfp4, 0.5, 0.5) is None
-    assert "--expert-compute cpu reads GGUF experts" in memory.disk_problem(cfg, nvfp4, 0.5, 0.5, "cpu")
+    assert memory.disk_problem(cfg, nvfp4, 0.5, 0.5, "cpu") is None
     csf = folder("csf", [f"{e}.weight", f"{e}.weight_scale.nvfp4_csf_fixed", f"{e}.weight_scale_2"])
     assert "CSF-coded" in memory.disk_problem(cfg, csf, 0.5, 0.5)
     fp8 = folder("fp8", [f"{e}.weight", f"{e}.weight_scale", f"{e}.input_scale"])

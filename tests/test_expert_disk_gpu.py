@@ -291,13 +291,17 @@ class _Nvfp4FileCheckpoint(_Checkpoint):
 
 @pytest.mark.parametrize("disk", [0.5, 1.0])
 @pytest.mark.parametrize("stage", [False, True])
-def test_an_nvfp4_disk_layer_gives_the_host_layer_bits(disk, stage, tmp_path, monkeypatch):
+@pytest.mark.parametrize("compute", ["gpu", "cpu"])
+def test_an_nvfp4_disk_layer_gives_the_host_layer_bits(disk, stage, compute, tmp_path, monkeypatch):
     """NVFP4 checkpoint experts with the disk tier (moe.MoE._disk_nvfp4): the tier reads each offloaded expert's
     codes and scales from the safetensors file into the GEMM tiles of the staging bank (poisoned before each step);
-    decode steps (expert cache slots) and prompt steps (with and without the prefill stage) give the bits of the same
-    layer with every offloaded expert in host memory."""
+    decode steps (expert cache slots, or the CPU store on the staging bank with --expert-compute cpu) and prompt steps
+    (with and without the prefill stage) give the bits of the same layer with every offloaded expert in host
+    memory."""
+    if compute == "cpu" and not cpu_experts.cpu_supported():
+        pytest.skip("needs a CPU with the CPU expert kernels")
     ckpt = _Nvfp4FileCheckpoint(21, tmp_path)
-    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(cpu_experts, "COMPUTE", compute)
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
     monkeypatch.setattr(moe, "EXPERT_POOL", 3)
     monkeypatch.setattr(moe, "DISK_TIERS", {})
@@ -306,11 +310,12 @@ def test_an_nvfp4_disk_layer_gives_the_host_layer_bits(disk, stage, tmp_path, mo
     monkeypatch.setattr(moe, "EXPERT_DISK", disk)
     on_disk = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
     assert on_disk.disk_layer is not None and on_disk.gate_up.gemm is not None and on_disk.gate_up.host is None
+    assert (on_disk.cpu is not None) == (host.cpu is not None) == (compute == "cpu")
     if stage:
         assert moe.link_prefill_stage([host]) is not None and moe.link_prefill_stage([on_disk]) is not None
     else:
         moe.finish_disk_tiers([on_disk])
-    assert on_disk.disk_pending is None and on_disk.cache is not None
+    assert on_disk.disk_pending is None and (on_disk.cache is not None or compute == "cpu")
     tier = on_disk.disk_tier
     for step, t in enumerate([1, 3, 8, 150, 2, 5, 64, 1, 7, 300, 4]):
         x = _x(t, 200 + step)
@@ -320,7 +325,8 @@ def test_an_nvfp4_disk_layer_gives_the_host_layer_bits(disk, stage, tmp_path, mo
             s.fill_(255)
         got = on_disk(x)
         assert torch.isfinite(want).all() and torch.equal(got, want), (step, t)
-        assert on_disk.cache.residents() == host.cache.residents(), step
+        if compute == "gpu":
+            assert on_disk.cache.residents() == host.cache.residents(), step
     tier.check()
     torch.cuda.synchronize()
     assert tier.jobs() == 0 and tier.stats()["misses"] > 0

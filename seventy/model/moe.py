@@ -935,12 +935,10 @@ class MoE:
                 pool = 0 if cpu else gpu_path_slots(n, hosted)
                 prefer = self._preference(p)
                 resident = prefer[: max(0, n - hosted - pool)]
-                if self.nvfp4_src is not None and cpu:
-                    raise ValueError(f"{p}: --expert-disk with --expert-compute cpu reads GGUF experts; the CPU "
-                                     "computes NVFP4 experts from their copy in host memory (leave out one of them)")
                 if self.nvfp4_src is not None:
-                    self._disk_nvfp4(resident, pool, prefer)
+                    self._disk_nvfp4(resident, pool, prefer, cpu)
                     resident = None
+                    cpu = False
                 else:
                     for stack in (self.gate_up, self.down):
                         stack.to_gemm(resident, pool)
@@ -1467,6 +1465,23 @@ class MoE:
         y = self._cpu_join(y, host, y_cpu, cur, side)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
 
+    def _nvfp4_cpu_layer(self, slots: int, interleaved: bool = False, act: int | None = None, clamp: float = 0.0):
+        """The CPU store (cpu_experts.CpuExpertLayer) of the repacked NVFP4 stacks with `slots` experts (see
+        _nvfp4_to_cpu for the forms)."""
+        from ..ops import cpu_experts
+
+        gu, dn = self.gate_up, self.down
+        if act is None:
+            act = cpu_experts.ACT_SWIGLU
+        kind = "NVFP4G32" if getattr(gu, "scale_group", 16) == 32 else "NVFP4G"
+        relu2 = act == cpu_experts.ACT_RELU2
+        return cpu_experts.CpuExpertLayer(
+            kind, kind, self.e1 - self.e0, gu.gemm.k, dn.gemm.k, clamp, device=self.device, top_k=self.top_k,
+            slots=slots, act=act, gate_type=None if relu2 else kind,
+            fused=0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS,
+            caps=getattr(self, "caps", (1.0, 1.0)), pairs=not relu2,
+            mode=cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF)
+
     def _nvfp4_to_cpu(self, prefer: list[int], interleaved: bool = False, act: int | None = None,
                       clamp: float = 0.0) -> None:
         """Move the host experts of the repacked NVFP4 stacks (ExpertStack.to_gemm without GPU slots) into the CPU
@@ -1477,22 +1492,10 @@ class MoE:
         of Inkling 2, as its kernel's epilogue, without FP16 rounding of the gate and up products), or the up rows of
         the clamped squared ReLU (act ACT_RELU2 with clamp: the latent MoE of Nano, applied to the FP32 product as
         seventy_moe_mma_act does, and the sums per token)."""
-        from ..ops import cpu_experts
-
         gu, dn = self.gate_up, self.down
         hosted = sorted(gu.host_index, key=gu.host_index.get)
         local = self.e1 - self.e0
-        dim, width = gu.gemm.k, dn.gemm.k
-        if act is None:
-            act = cpu_experts.ACT_SWIGLU
-        kind = "NVFP4G32" if getattr(gu, "scale_group", 16) == 32 else "NVFP4G"
-        relu2 = act == cpu_experts.ACT_RELU2
-        self.cpu = cpu_experts.CpuExpertLayer(
-            kind, kind, local, dim, width, clamp, device=self.device, top_k=self.top_k, slots=len(hosted),
-            act=act, gate_type=None if relu2 else kind,
-            fused=0 if relu2 else cpu_experts.INTERLEAVED if interleaved else cpu_experts.FUSED_ROWS,
-            caps=getattr(self, "caps", (1.0, 1.0)), pairs=not relu2,
-            mode=cpu_experts.MODE_NVFP4 if interleaved or relu2 else cpu_experts.MODE_GGUF)
+        self.cpu = self._nvfp4_cpu_layer(len(hosted), interleaved, act, clamp)
         shift = nvfp4.GEMM_ALPHA_SHIFT
         for a in range(0, len(hosted), 64):
             part = hosted[a : a + 64]
@@ -1557,13 +1560,14 @@ class MoE:
         self.disk_pending = (names, ptrs, cached, pool)
         self.disk_layer = tier.add_layer(self, hi, descs, shapes, initial, sources)
 
-    def _disk_nvfp4(self, resident: list[int], pool: int, prefer: list[int]) -> None:
+    def _disk_nvfp4(self, resident: list[int], pool: int, prefer: list[int], cpu: bool = False) -> None:
         """Expert offload of NVFP4 checkpoint experts with the expert disk tier (--expert-disk): the stacks repack
         as ExpertStack.to_gemm does, without host copies of the offloaded experts; the tier reads each offloaded
         expert's codes and E4M3 scales from the safetensors files (the gate rows, then the up rows, of their own
         tensors: seventy_expert_disk_sources) into the GEMM tiles of the host banks (transforms NVFP4_CODES and
         NVFP4_SCALES), the most used first in its host cache. ValueError for scales that the files do not hold as
-        E4M3 bytes (CSF-coded)."""
+        E4M3 bytes (CSF-coded). cpu (--expert-compute cpu): the CPU store of _nvfp4_to_cpu computes from the staging
+        bank (attached in _disk_finish, with the row factors of the GPU's alpha)."""
         from . import expert_disk
 
         ckpt, ep = self.nvfp4_src
@@ -1607,6 +1611,11 @@ class MoE:
         ptrs = dict(zip(names, (*self.gate_up.gemm_ptrs, *self.down.gemm_ptrs)))
         MoE._disk_add(self, names, self.gate_up.host_index, descs, shapes, initial, ptrs, cached, pool, sources)
         self.nvfp4_src = None
+        if cpu:
+            hosted = sorted(self.gate_up.host_index, key=self.gate_up.host_index.get)
+            self.cpu = self._nvfp4_cpu_layer(len(hosted))
+            self.disk_cpu_regions = dict(zip(names, (0, 3, 1, 4)))
+            MoE._set_cpu_mask(self, hosted, [e for e in prefer if e in set(hosted)])
 
     def _prompt_bank(self, ids: torch.Tensor) -> int | None:
         """The prefill stage bank of a prompt step with these picks (PrefillStage.acquire), or None without a stage;
@@ -1635,9 +1644,14 @@ class MoE:
             ptrs[name].copy_(table)
         self.gate_up.host, self.down.host = (views[0], views[1]), (views[2], views[3])
         if getattr(self, "cpu", None) is not None:
-            held = sorted((h, e) for e, h in enumerate(layer.host_index) if h >= 0)
-            self.cpu.attach({r: views[names.index(name)] for name, r in self.disk_cpu_regions.items()},
-                            [e for _, e in held])
+            held = [e for _, e in sorted((h, e) for e, h in enumerate(layer.host_index) if h >= 0)]
+            self.cpu.attach({r: views[names.index(name)] for name, r in self.disk_cpu_regions.items()}, held)
+            local = self.e1 - self.e0
+            for proj, stack in ((0, self.gate_up), (1, self.down)):
+                alpha = getattr(stack.gemm, "alpha", None)
+                if alpha is not None:
+                    alpha = alpha.view(local, -1)[torch.tensor(held, device=alpha.device)][:, : stack.gemm.n]
+                    self.cpu.set_alpha(proj, held, (alpha / nvfp4.GEMM_ALPHA_SHIFT).cpu().numpy())
             if EXPERT_COUNT and self.cache is None:
                 self.cache = ExpertCache(self.gate_up, self.down, [], count=True)
             self.disk_pending = None

@@ -1286,9 +1286,6 @@ def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: floa
         if not (family.disk_nvfp4 and cfg.quant.method in ("nvfp4", "modelopt") and nvfp4_experts(path)):
             what = "GGUF builds and NVFP4 checkpoints" if family.disk_nvfp4 else "GGUF builds"
             return f"reads the experts from the model files of {what}: give one of them"
-        if compute == "cpu":
-            return ("with --expert-compute cpu reads GGUF experts; the CPU computes NVFP4 experts from their copy in "
-                    "host memory (leave out one of them)")
         if nvfp4_csf_scales(path):
             return "reads the E4M3 block scales of NVFP4 experts as stored; this checkpoint keeps them CSF-coded"
         return None
