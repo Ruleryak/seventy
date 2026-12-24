@@ -1394,9 +1394,11 @@ EXPERT_DISK_AHEAD = os.environ.get("SEVENTY_EXPERT_DISK_AHEAD", "0") == "1"
 """Reads ahead of the expert disk tier (model/expert_disk.py AHEAD): each disk layer keeps at least top k experts in
 its host cache."""
 
-EXPERT_DISK_THREADS = int(os.environ.get("SEVENTY_EXPERT_DISK_THREADS", "8"))
+EXPERT_DISK_THREADS = int(os.environ.get("SEVENTY_EXPERT_DISK_THREADS", "16"))
 """Reads in parallel of the expert disk tier per rank (model/expert_disk.py; a disk reads faster with several
-requests in flight), each with a read buffer of one expert array."""
+requests in flight), each with a read buffer of one expert array. 16 by default: MiniCPM5-15B-A2.5B Q4_K_M on one
+V100 with half of the experts in host memory decodes faster with 16 than with 8, with all of the offloaded experts
+on disk (2.58 against 2.49 tokens/s, +3.7 %) and with half of them (5.47 against 5.39 tokens/s, +1.5 %)."""
 
 
 def disk_problem(cfg: ModelConfig, path: str | Path, offload: float, share: float, compute: str | None = None
