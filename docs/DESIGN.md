@@ -390,14 +390,17 @@ statistics, histograms, picks and top candidates; up to 64 KB per GPU) take one 
 (`seventy_ar_gather` in `csrc/allreduce.cu`, `Parallel.gather_into`) instead of NCCL: each GPU writes its bytes into
 every peer's slot and sets a flag; the bytes are those of NCCL. `SEVENTY_AR_GATHER=0` keeps NCCL.
 
-Every all-reduce has one arithmetic: each value is the sum of the GPUs' values in GPU order in FP32, rounded once.
-The peer-to-peer kernels add so; the all-reduces that go through NCCL (prompt steps, more than 64 rows, GPUs without
-peer-to-peer access, vision towers) only move bytes on NCCL and add on each GPU (`ordered_all_reduce` in
-`seventy/parallel.py`): up to 1 MiB, one all-gather of every GPU's values; above, an exchange of shards
-(`all_to_all`; shards of whole 64-value multiples, so 3-GPU shards stay 128-byte aligned), the sum of this GPU's
-shard and an all-gather of the sums (the bytes of a ring all-reduce). NCCL's own all-reduce adds in an order that
-depends on the value's place in the message and rounds FP16 sums at each step, so two equal rows of one step could
-get different sums.
+The peer-to-peer kernels add each value as the sum of the GPUs' values in GPU order in FP32, rounded once. The
+all-reduces that they do not take (prompt steps, more than 64 rows, GPUs without peer-to-peer access, vision
+towers) go through `all_reduce_sum` in `seventy/parallel.py`. In the default mode that is NCCL's all-reduce: it
+adds in an order that depends on the value's place in the message and rounds FP16 sums at each step, so two equal
+rows of one step can get different sums, but every GPU gets the same sums and two runs of the same steps get the
+same bits. In the row-invariant mode a row's sum must not depend on the other rows of the step, so NCCL only moves
+bytes and each GPU adds with the arithmetic of the peer-to-peer kernels (`ordered_all_reduce`): up to 1 MiB, one
+all-gather of every GPU's values; above, an exchange of shards (`all_to_all`; shards of whole 64-value multiples,
+so 3-GPU shards stay 128-byte aligned), the sum of this GPU's shard and an all-gather of the sums (the bytes of a
+ring all-reduce). Only that mode makes the `all_to_all` peer connections at load (48, 96 and 144 MiB on each of 2,
+3 and 4 GPUs).
 
 ## Constrained decoding
 

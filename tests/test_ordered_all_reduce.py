@@ -1,7 +1,8 @@
-"""The all-reduce without the peer-to-peer kernels (Parallel.all_reduce with custom=None, seventy.parallel
-.ordered_all_reduce) on the CPU over gloo: every value is the FP32 sum of the ranks' values in rank order, rounded
-once, as in csrc/allreduce.cu. So equal rows get equal sums wherever they are in the message, also when the
-message size changes, for the gathered (small) and the exchanged (large) form."""
+"""The all-reduce without the peer-to-peer kernels (Parallel.all_reduce with custom=None) on the CPU over gloo. In
+the row-invariant mode (seventy.parallel.ordered_all_reduce) every value is the FP32 sum of the ranks' values in rank
+order, rounded once, as in csrc/allreduce.cu. So equal rows get equal sums wherever they are in the message, also
+when the message size changes, for the gathered (small) and the exchanged (large) form. In the default mode it is the
+backend's own all-reduce (NCCL on GPUs), which is faster on prompt steps."""
 
 import io
 
@@ -44,11 +45,15 @@ CASES = [(rows, dtype) for rows in (3, 17, 1201) for dtype in (torch.float16, to
 do not split evenly over 3 ranks."""
 
 
-def run_rank(rank: int, size: int, port: int, queue) -> None:
+def run_rank(rank: int, size: int, port: int, queue, row_invariant: bool = True) -> None:
+    """Rank rank's results of Parallel.all_reduce for CASES and a strided tensor, in the row-invariant mode or the
+    default mode; in the default mode each entry also holds the backend's all_reduce of the same input."""
     torch.set_num_threads(2)
     from seventy.engine import distributed
+    from seventy.ops import kernels
     from seventy.parallel import GATHER_SUM_BYTES, Parallel
 
+    kernels.ROW_INVARIANT = row_invariant
     distributed.init(rank, size, port, "gloo")
     par = Parallel(rank, size)
     results = []
@@ -56,40 +61,60 @@ def run_rank(rank: int, size: int, port: int, queue) -> None:
         x = inputs(rank, rows, dtype)
         big = x.numel() * x.element_size() > GATHER_SUM_BYTES
         got = par.all_reduce(x)
-        results.append((rows, str(dtype), big, got.data_ptr() == x.data_ptr(), got.clone()))
+        backend = inputs(rank, rows, dtype)
+        torch.distributed.all_reduce(backend)
+        results.append((rows, str(dtype), big, got.data_ptr() == x.data_ptr(), got.clone(), backend))
     strided = inputs(rank, 9, torch.float16).t()
     par.all_reduce(strided)
-    results.append((9, "strided", False, True, strided.t().contiguous()))
+    backend = inputs(rank, 9, torch.float16).t().contiguous()
+    torch.distributed.all_reduce(backend)
+    results.append((9, "strided", False, True, strided.t().contiguous(), backend.t().contiguous()))
     buf = io.BytesIO()
     torch.save(results, buf)
     queue.put((rank, buf.getvalue()))
     distributed.shutdown()
 
 
-@pytest.mark.parametrize("size", [2, 3])
-def test_the_all_reduce_adds_the_ranks_in_rank_order(size):
+def run_ranks(size: int, row_invariant: bool) -> dict:
+    """Each rank's run_rank results."""
     from seventy.engine import distributed
 
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     port = distributed.free_port()
-    procs = [ctx.Process(target=run_rank, args=(r, size, port, queue)) for r in range(size)]
+    procs = [ctx.Process(target=run_rank, args=(r, size, port, queue, row_invariant)) for r in range(size)]
     for p in procs:
         p.start()
     try:
-        got = {r: torch.load(io.BytesIO(b)) for r, b in (from_ranks(queue, procs, WAIT) for _ in range(size))}
+        return {r: torch.load(io.BytesIO(b)) for r, b in (from_ranks(queue, procs, WAIT) for _ in range(size))}
     finally:
         for p in procs:
             p.join(timeout=WAIT)
+
+
+@pytest.mark.parametrize("size", [2, 3])
+def test_the_all_reduce_adds_the_ranks_in_rank_order(size):
+    got = run_ranks(size, True)
     forms = set()
     for rank in range(size):
-        for (rows, name, big, in_place, out), (_, dtype) in zip(got[rank], CASES + [(9, torch.float16)]):
+        for (rows, name, big, in_place, out, _), (_, dtype) in zip(got[rank], CASES + [(9, torch.float16)]):
             forms.add(big)
             expected = want(size, rows, dtype)
             assert in_place, (rank, rows, name)
             assert torch.equal(out, expected), (rank, rows, name)
             assert torch.equal(out[0], out[rows - 1]), (rank, rows, name)
     assert forms == {False, True}
+
+
+def test_the_default_mode_takes_the_backends_own_all_reduce():
+    """Without the row-invariant mode, Parallel.all_reduce gives the bits of the backend's all-reduce (NCCL on GPUs,
+    here gloo), in place, also for a strided tensor: on 3 ranks some of its FP16 sums differ from the rank-order sum,
+    so this fails while the default mode takes ordered_all_reduce."""
+    got = run_ranks(3, False)
+    for rank in range(3):
+        for rows, name, big, in_place, out, backend in got[rank]:
+            assert in_place, (rank, rows, name)
+            assert torch.equal(out, backend), (rank, rows, name)
 
 
 def test_the_exchange_shards_are_whole_multiples_of_shard_align(monkeypatch):

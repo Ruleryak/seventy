@@ -18,7 +18,7 @@ from .. import fallbacks, families, memory, upload
 from ..config import load_config
 from ..expert_profiles import builtin_profile, load_profile
 from ..model import moe
-from ..ops import cpu_experts
+from ..ops import cpu_experts, kernels
 from ..parallel import Parallel
 from . import distributed
 from .cache import ModelCache
@@ -40,11 +40,11 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     expert_compute: "cpu" computes the experts in host memory on the CPU in decode steps, "gpu" reads them over PCIe
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE). expert_disk: the share of the offloaded experts
     that stays in the model files (moe.EXPERT_DISK, the expert disk tier).
-    With tensor parallel, it ends with a first NCCL all-reduce and all_to_all (parallel.ordered_all_reduce; with
-    expert rebalancing also an all_to_all and an all-gather): NCCL then makes its communicator and its peer
-    connections (and their buffers in GPU memory) before the caller measures the memory that is left for the KV
-    cache. Ranks that may split a KV
-    head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
+    With tensor parallel, it ends with a first NCCL all-reduce (in the row-invariant mode also an all_to_all:
+    parallel.ordered_all_reduce; with expert rebalancing also an all_to_all and an all-gather): NCCL then makes its
+    communicator and its peer connections (and their buffers in GPU memory: the all_to_all's take 48, 96 and 144 MiB
+    on each of 2, 3 and 4 V100s) before the caller measures the memory that is left for the KV cache. Ranks that may
+    split a KV head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
     moe.EXPERT_DISK = expert_disk
@@ -81,8 +81,9 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
             model.par = dataclasses.replace(model.par, kv_group=mine)
             torch.distributed.all_reduce(torch.zeros(1, device=device), group=mine)
         torch.distributed.all_reduce(torch.zeros(1, device=device))
-        warm = torch.zeros(size, device=device)
-        torch.distributed.all_to_all_single(torch.empty_like(warm), warm)
+        if kernels.ROW_INVARIANT:
+            warm = torch.zeros(size, device=device)
+            torch.distributed.all_to_all_single(torch.empty_like(warm), warm)
         if moe.EXPERT_REBALANCE:
             warm = torch.zeros(size, 8, dtype=torch.float16, device=device)
             torch.distributed.all_to_all_single(torch.empty_like(warm), warm)
