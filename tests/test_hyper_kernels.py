@@ -183,9 +183,10 @@ def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
 def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
     """kernels.hc_down_q8_rows and hc_up_q8_rows (GGUF Q8_0 weights, any number of rows) write every value of their
     outputs (s, inject and x filled with NaN first, the workspace of the slice sums too) at 9 to 700 rows and with
-    several launch plans of both kinds: the library's plan, one slice (the act step in the product kernel), 3 slices,
-    2 n-tiles per row block, 4 and 11 warps per block of kind 1 (a block with no weight rows for some warps), 1 and 2
-    column groups per block of kind 2's second product. Against FP64 of the exact weights d q: the injection weights
+    several launch plans: first product kinds 1 and 2 (the library's plan, one slice: the act step in the product
+    kernel, 3 slices, 2 n-tiles per row block, 4 and 11 warps per block of kind 1: a block with no weight rows for
+    some warps); second product kinds 1, 2 (1 and 2 column groups per block) and 3 (weights in registers, 1 to 3
+    blocks per column group walking the row blocks). Against FP64 of the exact weights d q: the injection weights
     closer than the FP16 copy of the weights through cuBLAS, s and the block input x within the FP16 output
     rounding."""
     from seventy.model import qwen4_exp
@@ -207,6 +208,7 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
     f16 = torch.cat((first.half(), torch.zeros(4, d, dtype=torch.float16))).cuda()
     plans = [(1, 0, 0, 0), (1, 0, 1, 0), (1, 0, 3, 0), (1, 0, 0, 2), (1, 4, 0, 0), (1, 11, 2, 0), (2, 0, 0, 0),
              (2, 4, 1, 4), (2, 2, 3, 2)]
+    up_plans = [(1, 0, 0), (1, 0, 2), (2, 0, 0), (2, 4, 4), (2, 2, 2), (3, 0, 0), (3, 1, 0), (3, 3, 0)]
     for rows in (9, 64, 65, 129, 700):
         h = (torch.randn(rows, d, generator=g) * 3).cuda()
         n = kernels.hc_norm(h, hc.norm, HC, 1e-6)
@@ -225,7 +227,8 @@ def test_q8_rows_kernels_match_fp64_with_every_launch_plan(hidden, rank):
             err_q8 = float((w.double().cpu() - want_w).abs().max())
             assert err_q8 < err_16, (rows, kind, warps, slices, nt, err_q8, err_16)
             torch.testing.assert_close(s.double().cpu(), want_s, rtol=2e-3, atol=2e-3 * float(want_s.abs().max()))
+        want_x = (torch.sigmoid(s.double().cpu() @ up.T) * n64).view(rows, HC, hidden).mean(1)
+        for kind, warps, nt in up_plans:
             x = torch.full((rows, hidden), float("nan"), dtype=torch.float16, device="cuda")
-            kernels.hc_up_q8_rows(s, hc.q8[1], n, HC, x, nt, kind=kind, warps=min(warps, 4))
-            want_x = (torch.sigmoid(s.double().cpu() @ up.T) * n64).view(rows, HC, hidden).mean(1)
+            kernels.hc_up_q8_rows(s, hc.q8[1], n, HC, x, nt, kind=kind, warps=warps)
             torch.testing.assert_close(x.double().cpu(), want_x, rtol=2e-3, atol=2e-3 * float(want_x.abs().max()))
