@@ -41,9 +41,10 @@ def load_shard(model_path: str, rank: int, size: int, device, dtype, layers=None
     (ops.cpu_experts.COMPUTE; None keeps SEVENTY_EXPERT_COMPUTE). expert_disk: the share of the offloaded experts
     that stays in the model files (moe.EXPERT_DISK, the expert disk tier).
     With tensor parallel, it ends with a first NCCL all-reduce (in the row-invariant mode also an all_to_all:
-    parallel.ordered_all_reduce): NCCL then makes its communicator and its peer connections (and their buffers in GPU memory: the all_to_all's take 48, 96 and 144 MiB
-    on each of 2, 3 and 4 V100s) before the caller measures the memory that is left for the KV cache. Ranks that may
-    split a KV head's tokens (memory.kv_split) without the peer-to-peer merge also get an NCCL group per KV head."""
+    parallel.ordered_all_reduce): NCCL then makes its communicator and its peer connections (and their buffers in GPU
+    memory: the all_to_all's take 48, 96 and 144 MiB on each of 2, 3 and 4 V100s) before the caller measures the
+    memory that is left for the KV cache. Ranks that may split a KV head's tokens (memory.kv_split) without the
+    peer-to-peer merge also get an NCCL group per KV head."""
     cfg = load_config(Path(model_path), yarn_factor=yarn_factor, loop=loop)
     moe.EXPERT_OFFLOAD = expert_offload
     moe.EXPERT_DISK = expert_disk
