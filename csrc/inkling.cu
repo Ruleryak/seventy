@@ -1,4 +1,6 @@
 #include <cfloat>
+#include <cstdlib>
+#include <cstring>
 
 #include "common.cuh"
 
@@ -1099,6 +1101,525 @@ __global__ void __launch_bounds__(MmaCfg<kRB>::kThreads, 1) inkling_mma_kernel(c
 }
 
 /*
+ * inkling_window_kernel<kF16>: inkling_mma_kernel<1> (with the same split partition, chunk order and arithmetic, so
+ * the same bits) for decode steps of windowed layers on the ring caches with one KV head per block (up to 8 rows per
+ * KV head; 1 to 2 sequences of Inkling 2 Mini: a window of 1,024 keys in 8 or 5 splits, so that each warp has at
+ * most one 32-key chunk). Such a step reads its window once (4.2 MB per sequence on FP16 rings) and runs each part
+ * of its code once per block, so it waits mostly for instruction fetches (ncu: "no instruction" is the first stall
+ * reason of inkling_mma_kernel at 1 sequence, 43 % of the cycles) and for the chain at its end (block barriers, the
+ * last split's counter, the merge on one SM). The kernel keeps the executed code short: the token and head of each
+ * row come from a table in shared memory (no integer division per element), the ring addresses step from one base
+ * per lane, and the merge (merge_rows) is about a seventh of merge_splits. Also: the indices of the sequence load at
+ * once; each warp prefetches the proj_t rows of its bias to the L1 cache with its first loads, and the block the gate
+ * and sink values of the merge; the block merges its warps with two barriers; one thread per block fences and
+ * counts (last_split_once); the last block loads its first partial outputs before the split weights. The keys load
+ * first and the values when the keys are in (FP16), as in inkling_mma_kernel: with the values issued at once, every
+ * warp waited for its last bytes before the scores (8 % slower at 1 sequence). A warp with more chunks (not taken by
+ * window_kernel_takes) takes them one after the other. kGroup: query heads per KV head when known at compile time (3
+ * for Inkling 2), else 0 (hq / hkv).
+ */
+constexpr int kWinRows = 8;
+constexpr int kWinMaxUsed = 16;
+
+template <bool kF16>
+struct WinSmem {
+  alignas(16) float rel[kWinRows * kRel];
+  union {
+    MmaWarp<1, kF16> w[MmaCfg<1>::kWarps];
+    float o[MmaCfg<1>::kWarps * kWinRows * kD];
+  } u;
+  float ml[MmaCfg<1>::kWarps][kWinRows][2];
+  float row_m[kWinRows];
+  float row_l[kWinRows];
+  float wts[kWinRows * 32];
+  float inv[kWinRows];
+  int row_t[kWinRows];
+  int row_h[kWinRows];
+  int last;
+};
+
+__device__ __forceinline__ void prefetch_l1(const void *p) {
+  asm volatile("prefetch.global.L1 [%0];" : : "l"(p));
+}
+
+/*
+ * last_split with the release and acquire of one thread (the pattern of a cooperative-groups grid sync): a block
+ * barrier orders the block's partial outputs before thread 0's fence.acq_rel.gpu and counter increment; the last
+ * block's thread 0 fences again before the barrier that lets the block read the other splits.
+ */
+__device__ __forceinline__ bool last_split_once(const AttnParams &prm, int b, int kh, int used, int *flag) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int *counter = prm.counters + static_cast<int64_t>(b) * prm.hkv + kh;
+    asm volatile("fence.acq_rel.gpu;" : : : "memory");
+    const int ticket = atomicAdd(counter, 1);
+    *flag = ticket == used - 1;
+    if (*flag) {
+      *counter = 0;
+      asm volatile("fence.acq_rel.gpu;" : : : "memory");
+    }
+  }
+  __syncthreads();
+  return *flag;
+}
+
+/*
+ * merge_splits for the rows of one KV head in inkling_window_kernel (at most kWinRows rows, one per warp; at most
+ * kMaxUsed <= 32 used splits; row r: token row_t[r], query head row_h[r]): the same values in the same order of
+ * additions (each output value: 4 running sums, split sp on sum sp % 4 below used & ~3 and the rest on the first,
+ * each in split order; the split weights and sums as merge_splits gives them), in short code. A thread's first two
+ * output values load their partial outputs before the split weights.
+ */
+template <int kMaxUsed, bool kF16>
+__device__ void merge_rows(const AttnParams &prm, WinSmem<kF16> &s, int rows, int used) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int total = rows * kD;
+  const int64_t ld_o = static_cast<int64_t>(prm.splits) * kD;
+  float x[2][kMaxUsed];
+  auto load_pair = [&](int j0) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int idx = threadIdx.x + (j0 + k) * blockDim.x;
+      const int r = min(idx >> 7, rows - 1);
+      const float *po = prm.partial_o + (static_cast<int64_t>(s.row_t[r]) * prm.hq + s.row_h[r]) * ld_o + (idx & 127);
+#pragma unroll
+      for (int sp = 0; sp < kMaxUsed; ++sp) x[k][sp] = idx < total && sp < used ? __ldcg(po + sp * kD) : 0.0f;
+    }
+  };
+  load_pair(0);
+  if (warp < rows) {
+    const int t = s.row_t[warp], h = s.row_h[warp];
+    const float2 ml = lane < used ? __ldcg(reinterpret_cast<const float2 *>(prm.partial_ml) +
+                                           (static_cast<int64_t>(t) * prm.hq + h) * prm.splits + lane)
+                                  : make_float2(-FLT_MAX, 0.0f);
+    float m = -FLT_MAX;
+    if (lane < used) m = fmaxf(m, ml.x);
+#pragma unroll
+    for (int x2 = 16; x2 > 0; x2 >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, x2));
+    float sk = -FLT_MAX;
+    if (prm.sink != nullptr) {
+      sk = __half2float(prm.sink[static_cast<int64_t>(t) * prm.sink_ld + h]);
+      m = fmaxf(m, sk);
+    }
+    float l = 0.0f;
+    if (lane < used) {
+      const float wgt = ml.x == -FLT_MAX ? 0.0f : __expf(ml.x - m);
+      s.wts[warp * 32 + lane] = wgt;
+      l += ml.y * wgt;
+    }
+    l = warp_sum(l);
+    if (lane == 0) {
+      if (prm.sink != nullptr) l += __expf(sk - m);
+      s.inv[warp] = l > 0.0f ? 1.0f / l : 0.0f;
+    }
+  }
+  __syncthreads();
+  const int n4 = used & ~3;
+#pragma unroll 1
+  for (int j0 = 0; j0 < 4 && threadIdx.x + j0 * blockDim.x < total; j0 += 2) {
+    if (j0 > 0) load_pair(j0);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int idx = threadIdx.x + (j0 + k) * blockDim.x;
+      if (idx >= total) continue;
+      const int r = idx >> 7, d = idx & 127;
+      const float *wr = s.wts + r * 32;
+      float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int sp = 0; sp < kMaxUsed; ++sp) {
+        if (sp < n4)
+          o[sp & 3] += x[k][sp] * wr[sp];
+        else if (sp < used)
+          o[0] += x[k][sp] * wr[sp];
+      }
+      const int t = s.row_t[r], h = s.row_h[r];
+      float a = __half2float(__float2half_rn(((o[0] + o[1]) + (o[2] + o[3])) * s.inv[r]));
+      if (prm.gate != nullptr)
+        a = a / (1.0f + __expf(-__half2float(prm.gate[static_cast<int64_t>(t) * prm.gate_ld + h * kD + d])));
+      prm.out[(static_cast<int64_t>(t) * prm.hq + h) * kD + d] = __float2half_rn(a);
+    }
+  }
+}
+
+template <bool kF16, int kGroup>
+__global__ void __launch_bounds__(256, 1) inkling_window_kernel(const AttnParams prm) {
+  constexpr int kR = kWinRows;
+  constexpr int kW = MmaCfg<1>::kWarps;
+  constexpr int kT = kW * 32;
+  constexpr int kRowBytes = kF16 ? kVRow16 : kD;
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  WinSmem<kF16> &s = *reinterpret_cast<WinSmem<kF16> *>(smem_raw);
+  const int split = blockIdx.x, b = gridDim.y - 1 - blockIdx.y;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int hq = prm.hq;
+  const int hkv = prm.hkv;
+  const int group = kGroup > 0 ? kGroup : hq / hkv;
+  const int kh = blockIdx.z;
+  const int t0 = prm.query_start[b];
+  const int t1 = prm.query_start[b + 1];
+  const int ctx = prm.context_lens[b];
+  const int ring_slot = prm.ring_slots[b];
+  const int tokens = t1 - t0;
+  const int rows = group * tokens;
+  if (tokens <= 0 || rows > kR) return;
+  const int total = ctx + tokens;
+  const int window = prm.window;
+  const int kstart = window > 0 ? max(0, ctx - window + 1) : 0;
+  const int c_lo = kstart / kMKeys;
+  const int nchunks = (total + kMKeys - 1) / kMKeys - c_lo;
+  const int splits = prm.splits;
+  const int used = max(1, min(min(splits, nchunks), (total - kstart + prm.min_split_keys - 1) / prm.min_split_keys));
+  if (split >= used) {
+    if (tid < rows) {
+      const int64_t i = (static_cast<int64_t>(t0 + tid / group) * hq + kh * group + tid % group) * splits + split;
+      prm.partial_ml[i * 2] = -FLT_MAX;
+      prm.partial_ml[i * 2 + 1] = 0.0f;
+    }
+    return;
+  }
+  const int base_chunks = nchunks / used;
+  const int extra = nchunks - base_chunks * used;
+  const int c0 = c_lo + split * base_chunks + min(split, extra);
+  const int c_end = c0 + base_chunks + (split < extra ? 1 : 0);
+  const bool has_rel = prm.rel != nullptr;
+  const int extent = prm.extent;
+  const int quad = (lane >> 2) & 3;
+  const int idx = (lane & 3) + 4 * (lane >> 4);
+  const int my_key = 8 * quad + idx;
+
+  const int64_t row_bytes = static_cast<int64_t>(hkv) * kRowBytes;
+  const int64_t ring_bytes = static_cast<int64_t>(prm.ring_rows) * row_bytes;
+  const int key_step = kF16 ? 2 : 4;
+  const int key0 = kF16 ? lane >> 4 : lane >> 3;
+  const int64_t lane_off = static_cast<int64_t>(ring_slot) * ring_bytes + kh * kRowBytes +
+                           (kF16 ? lane & 15 : lane & 7) * 16;
+  uint4 kr[kF16 ? 16 : 8], vr[kF16 ? 1 : 8];
+  float pks = 0.f, pvs = 0.f;
+  auto issue_rows = [&](int c, const int8_t *cache, uint4 *dst, const int8_t *cache2, uint4 *dst2) {
+    const int row0 = (c * kMKeys) % prm.ring_rows + key0;
+    const int pos0 = c * kMKeys + key0;
+    const int64_t off0 = lane_off + row0 * row_bytes;
+    constexpr int kSpan = (kF16 ? 2 : 4) * ((kF16 ? 16 : 8) - 1);
+    if (pos0 >= kstart && pos0 + kSpan < total && row0 + kSpan < prm.ring_rows) {
+      const int64_t step = key_step * row_bytes;
+#pragma unroll
+      for (int i = 0; i < (kF16 ? 16 : 8); ++i) {
+        dst[i] = __ldcg(reinterpret_cast<const uint4 *>(cache + off0 + i * step));
+        if (cache2 != nullptr) dst2[i] = __ldcg(reinterpret_cast<const uint4 *>(cache2 + off0 + i * step));
+      }
+      return;
+    }
+#pragma unroll
+    for (int i = 0; i < (kF16 ? 16 : 8); ++i) {
+      const int pos = pos0 + key_step * i;
+      const bool ok = pos >= kstart && pos < total;
+      const int64_t off = off0 + (key_step * i) * row_bytes - (row0 + key_step * i >= prm.ring_rows ? ring_bytes : 0);
+      dst[i] = make_uint4(0, 0, 0, 0);
+      ldg_cg_pred(dst[i], cache + off, ok);
+      if (cache2 != nullptr) {
+        dst2[i] = make_uint4(0, 0, 0, 0);
+        ldg_cg_pred(dst2[i], cache2 + off, ok);
+      }
+    }
+  };
+  auto issue = [&](int c) {
+    issue_rows(c, prm.k_cache, kr, kF16 ? nullptr : prm.v_cache, kF16 ? kr : vr);
+    if constexpr (!kF16) {
+      const int pos = c * kMKeys + lane;
+      const bool ok = pos >= kstart && pos < total;
+      int row = (c * kMKeys) % prm.ring_rows + lane;
+      if (row >= prm.ring_rows) row -= prm.ring_rows;
+      const int64_t vec = (static_cast<int64_t>(ring_slot) * prm.ring_rows + row) * hkv + kh;
+      pks = 0.f;
+      pvs = 0.f;
+      ldg_f32_pred(pks, prm.k_scale + vec, ok);
+      ldg_f32_pred(pvs, prm.v_scale + vec, ok);
+    }
+    if (has_rel && ctx - (c * kMKeys + kMKeys - 1) < extent) {
+      const int key = c * kMKeys + my_key;
+      const int t_last = (min(rows - 1, 7)) / group;
+      for (int tt = 0; tt <= t_last; ++tt) {
+        const int d = ctx + tt - key;
+        if (d >= 0 && d < extent) prefetch_l1(prm.proj_t + static_cast<int64_t>(d) * kRel);
+      }
+    }
+  };
+
+  int c = c0 + warp;
+  if (c < c_end) issue(c);
+  if (tid < kR) {
+    s.row_t[tid] = t0 + tid / group;
+    s.row_h[tid] = kh * group + tid % group;
+  }
+  uint32_t qa[kD / 2];
+  {
+    const half *src = prm.q + (static_cast<int64_t>(t0 + idx / group) * hq + kh * group + idx % group) * kD;
+#pragma unroll
+    for (int i = 0; i < kD / 8; ++i) {
+      uint4 x = make_uint4(0, 0, 0, 0);
+      if (idx < rows) x = __ldg(reinterpret_cast<const uint4 *>(src) + i);
+      qa[4 * i] = x.x;
+      qa[4 * i + 1] = x.y;
+      qa[4 * i + 2] = x.z;
+      qa[4 * i + 3] = x.w;
+    }
+  }
+  if (has_rel && tid < kR * kRel) {
+    const int r = tid / kRel;
+    s.rel[tid] = r < rows ? __ldg(prm.rel + (static_cast<int64_t>(t0 + r / group) * hq + kh * group + r % group) *
+                                                kRel + tid % kRel)
+                          : 0.f;
+  }
+  __syncthreads();
+  if (prm.gate != nullptr && tid < 4 * rows)
+    prefetch_l1(prm.gate + static_cast<int64_t>(s.row_t[tid >> 2]) * prm.gate_ld + s.row_h[tid >> 2] * kD +
+                (tid & 3) * 32);
+  if (prm.sink != nullptr && tid < rows)
+    prefetch_l1(prm.sink + static_cast<int64_t>(s.row_t[tid]) * prm.sink_ld + s.row_h[tid]);
+
+  MmaWarp<1, kF16> &w = s.u.w[warp];
+  const int r0 = (idx & 1) + 4 * (idx >> 2);
+  int hi[2], lo[2];
+#pragma unroll
+  for (int hr = 0; hr < 2; ++hr) {
+    const int r = r0 + 2 * hr;
+    hi[hr] = r < rows ? ctx + s.row_t[r] - t0 : -1;
+    lo[hr] = window > 0 ? hi[hr] - window + 1 : 0;
+  }
+  const int cbase = 2 * ((idx >> 1) & 1);
+  const int vk = lane & 3;
+  const int vn = 8 * quad + 4 * (lane >> 4);
+  const float qk_scale = prm.qk_scale;
+  float m[2], l[2];
+  float o[kD / 32][8];
+  m[0] = m[1] = -INFINITY;
+  l[0] = l[1] = 0.f;
+#pragma unroll
+  for (int n = 0; n < kD / 32; ++n)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[n][j] = 0.f;
+
+  for (; c < c_end; c += kW) {
+    if constexpr (kF16) {
+#pragma unroll
+      for (int i = 0; i < 16; ++i)
+        *reinterpret_cast<uint4 *>(w.k + (2 * i + (lane >> 4)) * kKStride16 + (lane & 15) * 16) = kr[i];
+      __syncwarp();
+      issue_rows(c, prm.v_cache, kr, nullptr, kr);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int row = 4 * i + (lane >> 3);
+        *reinterpret_cast<uint4 *>(w.k + row * kMKStride + (lane & 7) * 16) = kr[i];
+        *reinterpret_cast<uint4 *>(w.v + row * kMVStride + (lane & 7) * 16) = vr[i];
+      }
+    }
+    const float ks_own = kF16 ? 1.f : pks, vs_own = kF16 ? 256.f : pvs * 256.f;
+    __syncwarp();
+
+    float sc[8];
+    float sc2[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      sc2[j] = 0.f;
+      sc[j] = 0.f;
+    }
+#pragma unroll
+    for (int i = 0; i < (kF16 ? 16 : 8); ++i) {
+      const uint4 kw = *reinterpret_cast<const uint4 *>(w.k + my_key * (kF16 ? kKStride16 : kMKStride) + i * 16);
+      const uint32_t words[4] = {kw.x, kw.y, kw.z, kw.w};
+#pragma unroll
+      for (int e = 0; e < (kF16 ? 2 : 4); ++e) {
+        const int st = (kF16 ? 2 : 4) * i + e;
+        const uint32_t b0 = kF16 ? words[2 * e] : i8x2_lo(words[e]);
+        const uint32_t b1 = kF16 ? words[2 * e + 1] : i8x2_hi(words[e]);
+        if (e & 1)
+          mma_m8n8k4(sc2, qa[2 * st], qa[2 * st + 1], b0, b1);
+        else
+          mma_m8n8k4(sc, qa[2 * st], qa[2 * st + 1], b0, b1);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sc[j] += sc2[j];
+    const int k0 = c * kMKeys;
+    const int dmin = ctx - (k0 + kMKeys - 1);
+    const bool band = has_rel && dmin < extent;
+    float bacc[8];
+    if (band)
+      bias_tile(bacc, s.rel, 0, rows, group, ctx, k0 + my_key, prm.proj_t, extent, idx);
+    else
+#pragma unroll
+      for (int j = 0; j < 8; ++j) bacc[j] = 0.f;
+    float vsc[4];
+    float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+      const int col = cbase + (jj & 1) + 4 * (jj >> 1);
+      const int src = 8 * quad + col;
+      const float ksc = (kF16 ? ks_own : __shfl_sync(0xffffffffu, ks_own, src)) * qk_scale;
+      vsc[jj] = kF16 ? vs_own : __shfl_sync(0xffffffffu, vs_own, src);
+      const int key = k0 + 8 * quad + col;
+#pragma unroll
+      for (int hr = 0; hr < 2; ++hr) {
+        const int j = (jj & 1) + 2 * hr + 4 * (jj >> 1);
+        float val = sc[j] * ksc + bacc[j];
+        val = (key <= hi[hr] && key >= lo[hr]) ? val : -INFINITY;
+        sc[j] = val;
+        mx[hr] = fmaxf(mx[hr], val);
+      }
+    }
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+      float mv = mx[hr];
+#pragma unroll
+      for (int x = 2; x <= 8; x <<= 1) mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, x));
+      const float nm = fmaxf(m[hr], mv);
+      const float alpha = m[hr] == -INFINITY ? 0.f : __expf(m[hr] - nm);
+      const float sb = nm == -INFINITY ? 0.f : nm;
+      float sum = 0.f;
+#pragma unroll
+      for (int pair = 0; pair < 2; ++pair) {
+        const int j = 2 * hr + 4 * pair;
+        const float p0 = __expf(sc[j] - sb), p1 = __expf(sc[j + 1] - sb);
+        sum += p0 + p1;
+        *reinterpret_cast<__half2 *>(w.p + (r0 + 2 * hr) * kMPStride + 8 * quad + cbase + 4 * pair) =
+            __floats2half2_rn(p0 * vsc[2 * pair], p1 * vsc[2 * pair + 1]);
+      }
+#pragma unroll
+      for (int x = 2; x <= 8; x <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, x);
+      l[hr] = l[hr] * alpha + sum;
+      m[hr] = nm;
+#pragma unroll
+      for (int n = 0; n < kD / 32; ++n) {
+        o[n][2 * hr] *= alpha;
+        o[n][2 * hr + 1] *= alpha;
+        o[n][2 * hr + 4] *= alpha;
+        o[n][2 * hr + 5] *= alpha;
+      }
+    }
+    __syncwarp();
+    if constexpr (kF16) {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) store_v16(w.k, 2 * i + (lane >> 4), lane & 15, kr[i]);
+      __syncwarp();
+    }
+#pragma unroll 2
+    for (int st = 0; st < kMKeys / 4; ++st) {
+      uint32_t vb[kD / 32][2];
+      if constexpr (kF16) {
+        const uint8_t *vrow = w.k + (4 * st + vk) * kVRow16 + ((2 * vn) ^ (8 * (vk & 1)));
+#pragma unroll
+        for (int n = 0; n < kD / 32; ++n) {
+          const uint2 x = *reinterpret_cast<const uint2 *>(vrow + 64 * (n ^ (vk >> 1)));
+          vb[n][0] = x.x;
+          vb[n][1] = x.y;
+        }
+      } else {
+        const uint8_t *vrow = w.v + (4 * st + vk) * kMVStride + vn;
+#pragma unroll
+        for (int n = 0; n < kD / 32; ++n) {
+          const uint32_t wv = *reinterpret_cast<const uint32_t *>(vrow + 32 * n);
+          vb[n][0] = i8x2_lo(wv);
+          vb[n][1] = i8x2_hi(wv);
+        }
+      }
+      const uint2 pa = *reinterpret_cast<const uint2 *>(w.p + idx * kMPStride + 4 * st);
+#pragma unroll
+      for (int n = 0; n < kD / 32; ++n) mma_rr(o[n], pa.x, pa.y, vb[n][0], vb[n][1]);
+    }
+    __syncwarp();
+    if (c + kW < c_end) issue(c + kW);
+  }
+
+  if ((lane & 0xE) == 0) {
+    s.ml[warp][r0][0] = m[0];
+    s.ml[warp][r0][1] = l[0];
+    s.ml[warp][r0 + 2][0] = m[1];
+    s.ml[warp][r0 + 2][1] = l[1];
+  }
+  __syncthreads();
+  if (tid < kR) {
+    float mm = -INFINITY;
+    for (int sb = 0; sb < kW; ++sb) mm = fmaxf(mm, s.ml[sb][tid][0]);
+    float ll = 0.f;
+    for (int sb = 0; sb < kW; ++sb) {
+      const float mw = s.ml[sb][tid][0];
+      if (mw != -INFINITY) ll += s.ml[sb][tid][1] * __expf(mw - mm);
+    }
+    s.row_m[tid] = mm;
+    s.row_l[tid] = ll;
+  }
+  {
+    float *tile = s.u.o + warp * kR * kD;
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+      const int row = r0 + 2 * hr;
+      float mm = -INFINITY;
+      for (int sb = 0; sb < kW; ++sb) mm = fmaxf(mm, s.ml[sb][row][0]);
+      const float mv = m[hr];
+      const float wgt = mv == -INFINITY ? 0.f : __expf(mv - mm);
+      if (row >= rows) continue;
+#pragma unroll
+      for (int n = 0; n < kD / 32; ++n) {
+#pragma unroll
+        for (int jc = 0; jc < 4; ++jc) {
+          const int j = (jc & 1) + 2 * hr + 4 * (jc >> 1);
+          const int col = 32 * n + 8 * quad + (jc & 1) + cbase + 4 * (jc >> 1);
+          tile[row * kD + col] = o[n][j] * wgt;
+        }
+      }
+    }
+  }
+  __syncthreads();
+  const auto osum = [&](int r, int d) {
+    float acc = 0.f;
+    for (int sb = 0; sb < kW; ++sb) acc += s.u.o[(sb * kR + r) * kD + d];
+    return acc;
+  };
+  constexpr float kInv256 = 1.f / 256.f;
+  if (used == 1) {
+    for (int e = tid; e < rows * kD; e += kT) {
+      const int r = e >> 7, d = e & 127;
+      const int t = s.row_t[r], h = s.row_h[r];
+      const float mm = s.row_m[r], ll = s.row_l[r];
+      float top = mm, denom = ll;
+      if (prm.sink != nullptr) {
+        const float sk = __half2float(prm.sink[static_cast<int64_t>(t) * prm.sink_ld + h]);
+        top = fmaxf(mm, sk);
+        denom = (mm == -INFINITY ? 0.f : ll * __expf(mm - top)) + __expf(sk - top);
+      }
+      const float f = denom > 0.f && mm != -INFINITY ? __expf(mm - top) / denom * kInv256 : 0.f;
+      float a = __half2float(__float2half_rn(osum(r, d) * f));
+      if (prm.gate != nullptr) {
+        const float g = __half2float(prm.gate[static_cast<int64_t>(t) * prm.gate_ld + h * kD + d]);
+        a = a / (1.0f + __expf(-g));
+      }
+      prm.out[(static_cast<int64_t>(t) * hq + h) * kD + d] = __float2half_rn(a);
+    }
+    return;
+  }
+  for (int e = tid; e < rows * kD; e += kT) {
+    const int r = e >> 7, d = e & 127;
+    prm.partial_o[((static_cast<int64_t>(s.row_t[r]) * hq + s.row_h[r]) * splits + split) * kD + d] =
+        osum(r, d) * kInv256;
+  }
+  if (tid < rows) {
+    const float ll = s.row_l[tid];
+    const int64_t i = (static_cast<int64_t>(s.row_t[tid]) * hq + s.row_h[tid]) * splits + split;
+    prm.partial_ml[i * 2] = ll > 0.f ? s.row_m[tid] : -FLT_MAX;
+    prm.partial_ml[i * 2 + 1] = ll;
+  }
+  if (last_split_once(prm, b, kh, used, &s.last)) {
+    if (used <= 8)
+      merge_rows<8>(prm, s, rows, used);
+    else if (used <= kWinMaxUsed)
+      merge_rows<kWinMaxUsed>(prm, s, rows, used);
+    else
+      merge_splits(prm, kh, 1, t0, rows, group, used, s.u.o);
+  }
+}
+
+/*
  * inkling_group_kernel<kG>: the attention for up to 8 * kG rows per (sequence, KV head) (verify steps of 3 to 21
  * tokens with 3 query heads per KV head) on mma.m8n8k4. A block of 8 warps holds 8 / kG groups of kG warps; a
  * group works on one KV head and a share of the split's 32-key chunks, and its warp w owns rows 8 w .. 8 w + 7
@@ -1956,8 +2477,37 @@ int launch_canon(const AttnParams &prm, int rows, int mode, int num_seqs, cudaSt
 }
 
 template <bool kF16>
-int launch_attention(const AttnParams &prm, int rows, int mode, int num_seqs, int splits, cudaStream_t stream) {
+int launch_window(const AttnParams &prm, int num_seqs, int splits, cudaStream_t stream) {
+  static_assert(sizeof(WinSmem<kF16>) <= 96 * 1024, "shared memory of inkling_window_kernel");
+  const size_t smem = sizeof(WinSmem<kF16>);
+  auto kernel = prm.hq == 3 * prm.hkv ? inkling_window_kernel<kF16, 3> : inkling_window_kernel<kF16, 0>;
+  cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  if (e == cudaSuccess) e = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+  if (e != cudaSuccess) return static_cast<int>(e);
+  kernel<<<dim3(splits, num_seqs, prm.hkv), 256, smem, stream>>>(prm);
+  return launch_status();
+}
+
+/*
+ * Whether inkling_window_kernel takes a step: at most 8 rows per KV head of a windowed layer on the ring caches, one
+ * KV head per block, split counters, and at most one 32-key chunk per warp at the full window (the window's chunks
+ * in `splits` splits, or in splits of min_split_keys keys). SEVENTY_INKLING_WINDOW=0 keeps inkling_mma_kernel.
+ */
+bool window_kernel_takes(const AttnParams &prm, int rows, int mode, int max_query_len) {
+  if (rows > 8 || mode != kModeRing || prm.heads_per_block != 1 || prm.counters == nullptr || prm.window <= 0 ||
+      prm.canon > 0)
+    return false;
+  const char *env = getenv("SEVENTY_INKLING_WINDOW");
+  if (env != nullptr && strcmp(env, "0") == 0) return false;
+  const int chunks = (prm.window + max_query_len - 1 + kMKeys - 1) / kMKeys + 1;
+  return (chunks + prm.splits - 1) / prm.splits <= MmaCfg<1>::kWarps && prm.min_split_keys <= 6 * kMKeys;
+}
+
+template <bool kF16>
+int launch_attention(const AttnParams &prm, int rows, int mode, int num_seqs, int splits, int max_query_len,
+                     cudaStream_t stream) {
   if (prm.canon > 0) return launch_canon<kF16>(prm, rows, mode, num_seqs, stream);
+  if (window_kernel_takes(prm, rows, mode, max_query_len)) return launch_window<kF16>(prm, num_seqs, splits, stream);
   if (rows <= 8) return launch_mma_mode<1, kF16>(prm, mode, num_seqs, splits, stream);
   if (rows <= 16) return launch_mma_mode<2, kF16>(prm, mode, num_seqs, splits, stream);
   if (rows <= 32) return launch_group_mode<4, kF16>(prm, mode, num_seqs, splits, stream);
@@ -2062,8 +2612,8 @@ SEVENTY_API int seventy_inkling_attention(
   prm.counters = partials ? counters : nullptr;
   prm.heads_per_block = heads_per_block;
   prm.canon = canon;
-  const int code = fp16 ? launch_attention<true>(prm, rows, mode, num_seqs, splits, stream)
-                        : launch_attention<false>(prm, rows, mode, num_seqs, splits, stream);
+  const int code = fp16 ? launch_attention<true>(prm, rows, mode, num_seqs, splits, max_query_len, stream)
+                        : launch_attention<false>(prm, rows, mode, num_seqs, splits, max_query_len, stream);
   if (code != 0 || !partials || prm.counters != nullptr) return code;
   inkling_combine_kernel<<<dim3(tokens, hq), kD, 0, stream>>>(prm.out, prm.partial_o, prm.partial_ml, prm.sink,
                                                               sink_ld, prm.gate, gate_ld, hq, splits);

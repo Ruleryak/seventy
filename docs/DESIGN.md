@@ -1076,11 +1076,16 @@ The planner and the engine use one memory model. Per GPU:
   1.8 to 3.4 % to the decode step at 2K tokens of context. A prep kernel applies the clips and convolutions and stores k
   and v; the attention kernels read 8 lanes per 128-byte key row on `mma.m8n8k4` and merge their splits in the kernel
   (counters). The warps of a KV head each keep their output in a tile of shared memory, and the output pass adds the
-  tiles in warp order. The Inkling kernels add their partial sums in a fixed order (no atomic sums), so two runs of
-  the same steps give the same bits (`tests/test_inkling2_repeat.py`). Steps of more than 64 rows per KV head
-  (prefill) run in groups of 21 tokens. On the global layers, prefill steps of more than 21 new tokens per sequence
-  run on the head-128 prefill kernel (`seventy_prefill_hd128`, with the relative bias and the sinks; see [MiniCPM5
-  and dense Llama models](#minicpm5-and-dense-llama-models)), 14 to 16 % faster at 128K to 243K tokens on 4 GPUs.
+  tiles in warp order. Decode steps of the local visits with at most one 32-key chunk per warp (1 to 2 sequences on
+  one GPU, 1 to 3 on a rank of 2 or 4 GPUs) run on `inkling_window_kernel`: the bits of `inkling_mma_kernel`, 11 to
+  27 % less time per call on V100. Such a step runs each part of its code once per block and waits mostly for
+  instruction fetches (not for the memory), so that kernel keeps its executed code short (row tables instead of
+  integer divisions, ring addresses from one base, a short split merge). The Inkling kernels add their partial sums in
+  a fixed order (no atomic sums), so two runs of the same steps give the same bits (`tests/test_inkling2_repeat.py`).
+  Steps of more than 64 rows per KV head (prefill) run in groups of 21 tokens. On the global layers, prefill steps of
+  more than 21 new tokens per sequence run on the head-128 prefill kernel (`seventy_prefill_hd128`, with the relative
+  bias and the sinks; see [MiniCPM5 and dense Llama models](#minicpm5-and-dense-llama-models)), 14 to 16 % faster at
+  128K to 243K tokens on 4 GPUs.
   The q, k and v projections of a visit are one GEMM launch (`seventy_dense_gemm_wk_seg`) over one packed weight.
 - MoE (`Inkling2MoE` in `seventy/model/moe.py`): sigmoid router plus bias, top 8 of 128, the picked scores
   renormalized and times 8 (`moe_route_sigmoid_plan`: route and plan in one launch); SiTU-GLU experts on

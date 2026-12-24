@@ -165,8 +165,8 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
               sink: torch.Tensor | None = None, gate: torch.Tensor | None = None, window: int = 0,
               block_tables: torch.Tensor | None = None, table_rows: torch.Tensor | None = None,
               ring_slots: torch.Tensor | None = None, chunk: tuple | None = None, splits: int | None = None,
-              min_split_keys: int = MIN_SPLIT_KEYS, heads_per_block: int = 0, canon: int | None = None
-              ) -> torch.Tensor:
+              min_split_keys: int = MIN_SPLIT_KEYS, heads_per_block: int = 0, canon: int | None = None, *,
+              out: torch.Tensor | None = None, workspace: torch.Tensor | None = None) -> torch.Tensor:
     """Gated attention output FP16 [T, Hq * 128] of q FP16 [T, Hq, 128], at most MAX_ROWS rows (Hq / Hkv times
     max_query_len) per sequence and KV head. Keys: the paged caches with block_tables (row table_rows[b], or b), or
     the ring of ring_slots[b] (k_cache [slots + 1, ring, Hkv, 128]); chunk = (k, v, k_scale, v_scale, start_t,
@@ -177,7 +177,9 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     window 1024, 4 to 16 tokens x 4 to 8 sequences and 1 token x 7 to 8 sequences: up to 41 % faster than
     heads_per_block_for, never slower). FP16 caches and chunk caches take no
     scales (None). canon: the row-invariant mode with at most canon key ranges per row (0: off; None: CANON_RANGES
-    with kernels.ROW_INVARIANT for steps of at most 32 rows per KV head without chunk caches or table rows)."""
+    with kernels.ROW_INVARIANT for steps of at most 32 rows per KV head without chunk caches or table rows). out
+    (FP16 [T, Hq * 128]) and workspace (FP32, at least seventy_inkling_attention_workspace bytes): buffers for the
+    output and the split partials, made by the call when None."""
     _check_cache(k_cache, k_scale, v_scale)
     if chunk is not None:
         _check_cache(chunk[0], chunk[2], chunk[3])
@@ -210,8 +212,12 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     if splits is None:
         splits = attention_splits(num_seqs, hkv, q.device, heads_per_block)
     need = lib().seventy_inkling_attention_workspace(t, hq, splits)
-    ws = torch.empty(max(1, need // 4), dtype=torch.float32, device=q.device) if need else None
-    out = torch.empty(t, hq * HEAD_DIM, dtype=torch.float16, device=q.device)
+    if workspace is not None and workspace.numel() * 4 < need:
+        raise ValueError(f"the workspace has {workspace.numel() * 4} bytes, the call needs {need}")
+    ws = None if not need else workspace if workspace is not None else torch.empty(
+        max(1, need // 4), dtype=torch.float32, device=q.device)
+    if out is None:
+        out = torch.empty(t, hq * HEAD_DIM, dtype=torch.float16, device=q.device)
     ck = cv = cks = cvs = cstart = crow = None
     if chunk is not None:
         ck, cv, cks, cvs, cstart, crow = chunk

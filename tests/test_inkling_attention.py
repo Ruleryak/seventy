@@ -601,3 +601,33 @@ def test_row_invariant_rows_do_not_depend_on_the_step(mode, lengths, ctx, window
             pkw["ring_slots"] = pkw["ring_slots"][b : b + 1]
         alone = K.attention(*_row_invariant_args(part, [0, n], [ctx[b]], n, window), canon=K.CANON_RANGES, **pkw)
         assert torch.equal(alone, full[starts[b] : starts[b] + n]), f"sequence {b}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("lengths, ctx, window, splits", [
+    ([1], [5000], 300, None),
+    ([1, 1], [5000, 1500], 300, None),
+    ([2, 1], [700, 20], 300, None),
+    ([1, 1], [30, 0], 300, None),
+    ([2, 2], [299, 6000], 300, None),
+    ([1, 2], [5000, 4000], 1024, 5),
+    ([1], [3000], 1024, 10),
+])
+@pytest.mark.parametrize("kv_dtype", [torch.int8, torch.float16])
+def test_window_kernel_keeps_the_bits_of_the_mma_kernel(monkeypatch, lengths, ctx, window, splits, kv_dtype):
+    """Decode and verify steps of up to 8 rows per KV head on the rings (inkling_window_kernel) give the bits of
+    inkling_mma_kernel (SEVENTY_INKLING_WINDOW=0): the same split partition, chunk order and arithmetic. The output and
+    the workspace are NaN before each call, so a value that one kernel does not write shows."""
+    from seventy.ops import inkling as K
+
+    c = _attention_case("ring", lengths, ctx, window, 300, seed=11, kv_dtype=kv_dtype)
+    args = _row_invariant_args(c, c["starts"], ctx, max(lengths), window)
+    t, hq = c["q"].shape[0], c["hq"]
+    got = {}
+    for setting in ("0", "1"):
+        monkeypatch.setenv("SEVENTY_INKLING_WINDOW", setting)
+        out = torch.full((t, hq * D), float("nan"), dtype=torch.float16, device="cuda")
+        ws = torch.full((t * hq * 128 * (D + 2),), float("nan"), dtype=torch.float32, device="cuda")
+        got[setting] = K.attention(*args, ring_slots=c["ring_slots"].cuda(), splits=splits, out=out, workspace=ws)
+    assert not torch.isnan(got["1"].float()).any()
+    assert torch.equal(got["1"], got["0"])
