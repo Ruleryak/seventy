@@ -132,12 +132,8 @@ REFUSED_COMPLETIONS = {
     "reasoning_format": (_one_of("none", "auto"), "a completion reply is plain text (no reasoning field)"),
 }
 
-NOT_YET = "seventy does not apply this field yet"
-
 STREAM_TAKEN = {"include_usage", "continuous_usage_stats"}
-"""The stream_options fields that the server applies (continuous_usage_stats in chat replies only)."""
-STREAM_REFUSED = {COMPLETIONS: {"continuous_usage_stats": NOT_YET}}
-"""The stream_options fields of vLLM that the server refuses when they are on, by endpoint: name -> reason."""
+"""The stream_options fields that the server applies (chat and completion replies)."""
 
 
 ALIASES = {"n_cmpl": "n", "n_predict": "max_tokens", "repeat_penalty": "repetition_penalty"}
@@ -329,13 +325,7 @@ def check(body: dict, endpoint: str) -> list[str]:
             unknown.append(name)
     options = body.get("stream_options")
     if isinstance(options, dict):
-        stream_refused = STREAM_REFUSED.get(endpoint, {})
-        for name, value in options.items():
-            if name in stream_refused:
-                if not _off(value):
-                    raise ValueError(f"stream_options.{name}: {stream_refused[name]}")
-            elif name not in STREAM_TAKEN:
-                unknown.append(f"stream_options.{name}")
+        unknown.extend(f"stream_options.{name}" for name in options if name not in STREAM_TAKEN)
     return unknown
 
 

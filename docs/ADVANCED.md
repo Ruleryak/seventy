@@ -394,7 +394,7 @@ value changes the reply; its default value passes. The server prints each unknow
 | Fields | Effect |
 |---|---|
 | `n` (llama.cpp: `n_cmpl`) | 1 to 128 choices. With a `seed` s, choice i takes s + i (as vLLM). |
-| `stream` | Both endpoints. `stream_options.include_usage` (chat also `continuous_usage_stats`: the usage in every chunk), `stream_interval` (tokens per piece), `sse_ping_interval` (seconds between SSE comments while the stream is silent). |
+| `stream` | Both endpoints. `stream_options.include_usage` (with `continuous_usage_stats`: the usage in every chunk), `stream_interval` (tokens per piece), `sse_ping_interval` (seconds between SSE comments while the stream is silent). |
 | `max_tokens` (llama.cpp: `n_predict`, -1 no limit), `min_tokens`, `ignore_eos`, `stop`, `stop_token_ids`, `include_stop_str_in_output` | As vLLM: the text ends before a stop string or stop token unless `include_stop_str_in_output`. |
 | `t_max_predict_ms`, `n_indent` | As llama.cpp: stop at the next line break after this time; stop before a line with less indentation. Finish reason `length`. |
 | `repetition_detection` | As vLLM: stop when the reply ends with a repeated token pattern. Finish reason `repetition`. |
@@ -421,9 +421,9 @@ Limits: requests with llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`
 0.6 ms per 1,000 tokens of `dry_penalty_last_n` (default 64; -1: the whole context). Refused (HTTP 400): beam search,
 `best_of`, `suffix`, LoRA, `priority`, prompt embeddings, `chat_template`, llama.cpp's lazy grammars, slots and
 context shift fields, vLLM's disaggregated-serving and render-endpoint fields, the format fields (`response_format`,
-`json_schema`, `grammar`, `structured_outputs`) in completion requests, `stream_options.continuous_usage_stats` in
-completion streams, `reasoning_format` `none` with a format field, tool_choice `required` or a named function, or
-`parallel_tool_calls: false` (the reply is not parsed, so these cannot apply).
+`json_schema`, `grammar`, `structured_outputs`) in completion requests, `reasoning_format` `none` with a format
+field, tool_choice `required` or a named function, or `parallel_tool_calls: false` (the reply is not parsed, so these
+cannot apply).
 
 The KV cache holds the context of all running requests together. A prompt larger than the KV cache gets an error.
 The engine prints the size at startup, for example `cache 188256 KV tokens on each GPU`, and the panel shows it in

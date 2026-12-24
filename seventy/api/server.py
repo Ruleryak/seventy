@@ -1208,9 +1208,15 @@ def create_app(config: ServerConfig) -> FastAPI:
                     "model": config.served_model_name, "choices": choices,
                     "usage": usage(len(prompt), sum(g["tokens"] for g in got))}
 
-        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        stream_options = body.get("stream_options") or {}
+        include_usage = bool(stream_options.get("include_usage"))
+        every_event = include_usage and bool(stream_options.get("continuous_usage_stats"))
 
         async def events():
+            """The stream. With stream_options include_usage and continuous_usage_stats, every chunk has the usage
+            counts at that moment, and each engine step sends at least one chunk (with empty text when the step gave
+            no text), as in chat replies."""
+
             def chunk(i: int, text: str, reason=None, lp=None, plp=None, toks=None):
                 ch = {"index": i, "text": text, "logprobs": lp, "finish_reason": reason}
                 if plp is not None:
@@ -1220,9 +1226,11 @@ def create_app(config: ServerConfig) -> FastAPI:
                         ch["prompt_token_ids"] = prompt
                     ch["token_ids"] = toks or []
                 started[i] = True
-                return "data: " + json.dumps({"id": rid, "object": "text_completion", "created": created,
-                                              "model": config.served_model_name, "choices": [ch]},
-                                             ensure_ascii=False) + "\n\n"
+                data = {"id": rid, "object": "text_completion", "created": created,
+                        "model": config.served_model_name, "choices": [ch]}
+                if every_event:
+                    data["usage"] = usage(len(prompt), sum(ctok))
+                return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
 
             offsets, ctok, started, echoed = [len(echo)] * n, [0] * n, [False] * n, [not echo_lp] * n
             if echo and not echo_lp:
@@ -1239,7 +1247,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     if params.logprobs is not None:
                         block, offsets[i] = token_logprobs(lp, offsets[i])
                     prompt_lp = prompt_entries(plp) if own_prompt_lp and plp else None
-                    if text or done or lp or (ids_on and toks):
+                    if text or done or lp or (ids_on and toks) or every_event:
                         yield chunk(i, text, why if done else None, block, prompt_lp, toks)
             except (ValueError, RuntimeError) as e:
                 await abort_all(rids)

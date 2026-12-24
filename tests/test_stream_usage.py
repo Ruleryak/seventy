@@ -144,3 +144,28 @@ def test_the_sweep_counts_the_tokens_of_this_server_exactly(app_and_steps):
         thread.join(10)
     assert r["out"] == 8 and r["prompt"] == 3
     assert [n for _, n in r["events"]] == [1, 4, 5, 7, 8]
+
+
+def test_completion_streams_have_the_token_count_in_every_chunk(app_and_steps):
+    """/v1/completions with include_usage and continuous_usage_stats: every chunk has the counts at that moment and
+    every step sends a chunk (the step of PARTIAL with empty text); without continuous_usage_stats the chunks have no
+    usage and a step without text sends no chunk."""
+    client, steps = app_and_steps
+    steps[:] = [[0], [1, 2, 3], [PARTIAL], [4, 5], [6]]
+
+    def chunks(options: dict) -> list[dict]:
+        body = {"model": "stub", "prompt": [1, 2, 3], "max_tokens": 64, "stream": True, "stream_options": options}
+        with client.stream("POST", "/v1/completions", json=body) as r:
+            assert r.status_code == 200, r.read()
+            return [json.loads(line[6:]) for line in r.iter_lines()
+                    if line.startswith("data: ") and line != "data: [DONE]"]
+
+    every = chunks({"include_usage": True, "continuous_usage_stats": True})
+    with_choices = [c for c in every if c["choices"]]
+    assert [c["usage"]["completion_tokens"] for c in with_choices] == [1, 4, 5, 7, 8]
+    assert [c["choices"][0]["text"] for c in with_choices] == ["a", "bcd", "", "�ef", "g"]
+    assert every[-1]["choices"] == [] and every[-1]["usage"]["completion_tokens"] == 8
+    assert all(c["usage"]["prompt_tokens"] == 3 for c in every)
+    plain = chunks({"include_usage": True})
+    assert all("usage" not in c for c in plain if c["choices"]) and plain[-1]["usage"]["completion_tokens"] == 8
+    assert "" not in [c["choices"][0]["text"] for c in plain if c["choices"]]

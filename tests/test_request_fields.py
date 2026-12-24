@@ -70,18 +70,16 @@ def test_completions_refuse_response_format(app):
 
 
 def test_stream_options_fields(app):
-    """stream_options continuous_usage_stats: chat streams give the usage in every chunk; completion streams do not
-    apply it yet and refuse it."""
+    """stream_options continuous_usage_stats: chat and completion streams give the usage in every chunk."""
     import json
 
     client, _ = app
     options = {"include_usage": True, "continuous_usage_stats": True}
-    r = client.post("/v1/chat/completions", json={**CHAT, "stream": True, "stream_options": options})
-    assert r.status_code == 200
-    chunks = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: {")]
-    assert chunks and all("usage" in c for c in chunks)
-    r = client.post("/v1/completions", json={**CMPL, "stream": True, "stream_options": options})
-    assert r.status_code == 400 and "continuous_usage_stats" in r.json()["error"]["message"]
+    for path, body in (("/v1/chat/completions", CHAT), ("/v1/completions", CMPL)):
+        r = client.post(path, json={**body, "stream": True, "stream_options": options})
+        assert r.status_code == 200, path
+        chunks = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: {")]
+        assert chunks and all("usage" in c for c in chunks), path
 
 
 def test_unknown_fields_are_reported_once(app, capsys):
