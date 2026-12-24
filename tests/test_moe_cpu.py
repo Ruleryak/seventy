@@ -292,3 +292,20 @@ def test_cpu_decode_rows_do_not_depend_on_the_step(offload, monkeypatch):
         assert torch.equal(cpu(x[i : i + 1]), full[i : i + 1]), f"row {i}"
     for rows in (2, 5):
         assert torch.equal(cpu(x[-rows:]), full[-rows:]), f"{rows} rows"
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_cpu_decode_with_a_late_side_stream(nvfp4, monkeypatch):
+    """The CPU step copies its picks on side stream 5 while the current stream goes on. With the side stream busy (a
+    sleep kernel of some milliseconds before the step) the step gives the output of the GPU path: the tensors that
+    the side stream reads stay allocated until the streams join, so the current stream cannot write their memory
+    first (else the CPU gets wrong picks: wrong or NaN rows)."""
+    gpu, cpu = _nvfp4_pair(0.5, monkeypatch) if nvfp4 else _pair(("Q4_K", "Q4_K", "Q6_K"), 0.5, monkeypatch)
+    side = moe.side_stream(torch.device("cuda", torch.cuda.current_device()), 5)
+    for tokens in (1, 4, 8):
+        x = _inputs(tokens, 60 + tokens) * (50 if nvfp4 else 1)
+        want = gpu(x)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(20_000_000)
+        _close(cpu(x), want)

@@ -1387,21 +1387,25 @@ class MoE:
 
     def _cpu_side(self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
                   scales: torch.Tensor | None = None) -> tuple:
-        """(host [t, k]: the picks of cpu_mask, y_cpu, current stream, side stream): the CPU computes the host picks
-        of a step (cpu_experts step, one row per pick, local expert ids: _host_picks) on side stream 5 while the
-        current stream goes on."""
+        """The CPU's part of a step, (host [t, k]: the picks of cpu_mask, inputs, y_cpu, current stream, side stream):
+        the CPU computes the host picks (cpu_experts step, one row per pick, local expert ids: _host_picks) on side
+        stream 5 while the current stream goes on. inputs holds the tensors that the side stream reads (the local ids,
+        weights, scales): the caller keeps the tuple until _cpu_join. A tensor that is freed before the streams join
+        goes back to the current stream's cache at once, and the current stream can write the memory before the side
+        stream reads it (wrong or NaN rows of the host picks)."""
         host, cpu_ids = MoE._host_picks(self, ids)
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 5)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
             y_cpu = self.cpu.step(x, cpu_ids, weights, scales)
-        return host, y_cpu, cur, side
+        return host, (x, cpu_ids, weights, scales), y_cpu, cur, side
 
     @staticmethod
-    def _cpu_join(y: torch.Tensor | None, host: torch.Tensor, y_cpu: torch.Tensor, cur, side) -> torch.Tensor:
-        """The rows of a step's picks: y_cpu for the host picks, y (the GPU's rows, None without GPU picks) for the
-        others, once the current stream waits for the side stream."""
+    def _cpu_join(y: torch.Tensor | None, job: tuple) -> torch.Tensor:
+        """The rows of a step's picks (job: the result of _cpu_side): y_cpu for the host picks, y (the GPU's rows,
+        None without GPU picks) for the others, once the current stream waits for the side stream."""
+        host, _, y_cpu, cur, side = job
         cur.wait_stream(side)
         out = y_cpu if y is None else torch.where(host.reshape(-1, 1), y_cpu, y)
         if not torch.cuda.is_current_stream_capturing():
@@ -1439,13 +1443,13 @@ class MoE:
         if self.cpu_pool is not None:
             y = self._pool_step(x, ids, weights, gpu_rows)
             return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, join(shared), gate, norm=norm)
-        host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
+        job = self._cpu_side(x, ids, weights)
         y = None
         if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
             y = torch.empty(t * k, dw.shape[1], dtype=torch.float32, device=x.device)
             gpu_rows(plan, y)
-        y = self._cpu_join(y, host, y_cpu, cur, side)
+        y = self._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, join(shared), gate, norm=norm)
 
     def _nvfp4_cpu_step(self, x: torch.Tensor, norm: tuple | None = None):
@@ -1468,13 +1472,13 @@ class MoE:
         if self.cpu_pool is not None:
             y = self._pool_step(x, ids, weights, gpu_rows)
             return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
-        host, y_cpu, cur, side = self._cpu_side(x, ids, weights)
+        job = self._cpu_side(x, ids, weights)
         y = None
         if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
             y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
             gpu_rows(plan, y)
-        y = self._cpu_join(y, host, y_cpu, cur, side)
+        y = self._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, shared, gate, norm=norm)
 
     def _nvfp4_form(self) -> str:
@@ -2624,14 +2628,14 @@ class Inkling2MoE:
         if self.cpu_pool is not None:
             y = MoE._pool_step(self, x, ids, weights, gpu_rows, pair_weight=pair_weight, scales=up_scale)
             return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
-        host, y_cpu, cur, side = MoE._cpu_side(self, x, ids, pair_weight.view(t, k),
-                                               up_scale.view(t, k) if up_scale is not None else None)
+        job = MoE._cpu_side(self, x, ids, pair_weight.view(t, k),
+                            up_scale.view(t, k) if up_scale is not None else None)
         y = None
         if self.gpu_any:
-            plan = kernels.moe_plan(torch.where(host, -1, ids).int().reshape(-1), self.e0, self.e1, 8)
+            plan = kernels.moe_plan(torch.where(job[0], -1, ids).int().reshape(-1), self.e0, self.e1, 8)
             y = torch.empty(t * k, x.shape[1], dtype=torch.float32, device=x.device)
             gpu_rows(plan, y)
-        y = MoE._cpu_join(y, host, y_cpu, cur, side)
+        y = MoE._cpu_join(y, job)
         return kernels.moe_finish(y, ids.reshape(-1), k, self.e0, self.e1, None, None)
 
     def _pair_scale(self, which: str, ids: torch.Tensor) -> torch.Tensor:
