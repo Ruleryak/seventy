@@ -167,10 +167,10 @@ API server process ──requests/tokens──────┘
 - Outside the speculative graphs, the device sampler takes rows of top_k 1 to 64, and rows of min_p alone or top_p
   alone when the top 64 tokens hold the result. Other rows take the host sampler.
 - The speculative graphs take rows of top_k 1 to 64 and rows of top_k 0 over the whole vocabulary (`FullVocab`,
-  `csrc/vocab_sample.cu`): the step keeps the target distribution exactly. top_p becomes a min_p floor at the last
-  token of the nucleus (`nucleus_floor`; radix passes in `csrc/nucleus.cu` when the top 64 do not hold it). A second
-  graph without this work runs when no row needs it. Logprobs come from a logprob graph that computes the raw logits
-  again.
+  `csrc/vocab_sample.cu`): the step keeps the target distribution exactly. top_p becomes a min_p floor at the last token
+  of the nucleus (`nucleus_floor`; radix passes in `csrc/nucleus.cu` when the top 64 do not hold it). On tensor-parallel
+  ranks, a second graph without this work runs when no row needs it; one GPU keeps one graph. Logprobs come from a
+  logprob graph that computes the raw logits again.
 - Host-path requests (`sampling.host_only`: llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words`,
   `logprob_token_ids`) take the host sampler and the host verify path. `seventy/engine/chain.py` ports llama.cpp's
   sampler chain; mirostat and adaptive_p state lives in `Request.sampler_state`.
@@ -259,7 +259,7 @@ The planner and the engine use one memory model. Per GPU:
 - Prefix-cache entries (`memory.prefix_entries`): 3 states per stream, fewer when memory is tight.
 - Host tier: `--host-cache-gib` of page-locked memory; each rank keeps its share in its GPU layout.
 - Prefix lookup (`PrefixCache`, `PrefixIndex`): a scan, or a radix tree of the entries when scans would read much
-  more than the request.
+  more than the request. The trees grow a part at a time in each indexed call, so no admission pays the whole build.
 - Memory cap (`--gpu-memory`, `--gpu-memory-utilization`): `distributed.hold_cap` sets PyTorch's allocator limit to
   the cap less the memory in use outside its pool, at each start stage and again while the engine serves. A start
   above the cap stops.

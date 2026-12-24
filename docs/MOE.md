@@ -183,7 +183,7 @@ cache, or runs a model on fewer GPUs.
 - Every expert format. The replies are the same as with all experts on the GPUs.
 - Each step copies the experts that it needs over PCIe, so decoding gets slower as F grows (Inkling 2 Mini, 1 GPU,
   1 stream: ~72 tokens/s at 0, ~48 at 0.5, ~21 at 0.9).
-- Each MoE layer has 16 GPU slots for experts in host memory (Flash-Next: 8; `SEVENTY_EXPERT_POOL` sets it).
+- Each MoE layer has 16 GPU slots for experts in host memory (`SEVENTY_EXPERT_POOL` sets it).
 - The most used experts stay on the GPUs by an expert profile: built in for Flash-Next, its Coder and Inkling 2
   Mini, else the lowest expert numbers. To use a profile of your own work:
   1. Run once without offload; the engine writes the counts when it stops:
