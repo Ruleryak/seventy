@@ -127,14 +127,17 @@ def test_int8_configs_that_do_not_fit_take_the_exact_products():
 
 
 def test_int8_config_follows_the_table(monkeypatch):
-    """gguf_int8_config: the entry of the least step of GGUF_INT8_STEPS that holds the tokens, 0 past 64 tokens and
-    for a shape outside the table."""
+    """gguf_int8_config: the entry of the least step of GGUF_PAIR_STEPS that holds the local pairs, 0 without pairs,
+    past 512 pairs and for a shape outside the table; local_pairs: tokens x experts per token x the local share,
+    rounded up, at least 1."""
     from seventy.ops import kernels
 
-    monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {("Q4_KT", 4096, 768): (0, 1, 5, 9, 13, 17, 21)})
-    got = [kernels.gguf_int8_config("Q4_KT", 4096, 768, t) for t in (1, 2, 3, 4, 5, 8, 9, 33, 64, 65)]
-    assert got == [0, 1, 5, 5, 9, 9, 13, 21, 21, 0]
+    monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {("Q4_KT", 4096, 768): (1, 5, 9, 13, 17, 21, 3, 7, 11)})
+    got = [kernels.gguf_int8_config("Q4_KT", 4096, 768, p) for p in (0, 1, 2, 3, 4, 5, 8, 9, 33, 256, 257, 512, 513)]
+    assert got == [0, 1, 1, 5, 5, 9, 9, 13, 21, 7, 11, 11, 0]
     assert kernels.gguf_int8_config("Q4_KT", 4096, 512, 4) == 0
+    assert [kernels.local_pairs(t, 8, 128, 256) for t in (0, 1, 2, 64)] == [0, 4, 8, 256]
+    assert kernels.local_pairs(1, 10, 171, 512) == 4 and kernels.local_pairs(1, 8, 1, 256) == 1
 
 
 @pytest.mark.parametrize("kinds", [("Q4_K", "Q4_K", "Q6_K"), ("IQ2_XXS", "IQ3_S", "Q4_K"), ("Q4_0", "Q4_0", "Q4_0")])
@@ -163,7 +166,7 @@ def test_qwen_moe_int8_takes_the_table_on_the_exact_layouts(kinds, monkeypatch):
               for t in (1, 7, 150)}
     if exact.gguf_exact:
         assert all(torch.equal(layer(x), exact(x)) for x in inputs.values())
-        monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1)
+        monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1, 9, 3)
                                                          for w, kind, k in layer.gguf.values()})
     for t, x in inputs.items():
         got, ref = layer(x), exact(x)
@@ -176,7 +179,7 @@ def test_qwen_moe_int8_takes_the_table_on_the_exact_layouts(kinds, monkeypatch):
     if exact.gguf_exact and kinds[0] == kinds[1]:
         fused = layer(inputs[1])
         w, kind, k = layer.gguf["gate"]
-        monkeypatch.setattr(kernels, "GGUF_INT8_SWIGLU_TABLE", {(kind, w.shape[-2], k): (5,) * 7})
+        monkeypatch.setattr(kernels, "GGUF_INT8_SWIGLU_TABLE", {(kind, w.shape[-2], k): (5,) * 9})
         got, ref = layer(inputs[1]), exact(inputs[1])
         assert float((got.float() - ref.float()).abs().max()) <= 3e-2 * float(ref.float().abs().max())
         assert not torch.equal(got, fused)
@@ -198,8 +201,9 @@ sys.stdout.write(" ".join(str(int(lin(x).view(torch.int16).long().sum())) + lin.
 
 def test_dense_gguf_layers_keep_their_products_with_gguf_int8(tmp_path):
     """--gguf-int8 (SEVENTY_GGUF_INT8=1, read when the modules load) leaves the dense GGUF layers on the exact kernel
-    and its layouts (llama.cpp's int8 kernels were slower there): a GGUF part (Linear.from_gguf) and a --dense-q8
-    weight (Linear.dense_q8, the tiles of Q8_0T) give the same bits with and without it."""
+    and its layouts outside kernels.GGUF_INT8_DENSE_TABLE (llama.cpp's int8 kernels were slower there): a GGUF part
+    (Linear.from_gguf) and a --dense-q8 weight (Linear.dense_q8, the tiles of Q8_0T) give the same bits with and
+    without it."""
     import os
     import subprocess
     import sys
@@ -237,7 +241,7 @@ def test_int8_products_read_experts_in_host_memory(kinds, monkeypatch):
     monkeypatch.setattr(moe, "GGUF_INT8", True)
     gpu = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
     lgpu = lm.LatentMoE(SPEC, lckpt, "layers.0", Parallel(), "cuda", offload=0.0)
-    table = {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1)
+    table = {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1, 9, 3)
              for layer in (gpu, lgpu) for w, kind, k in layer.gguf.values()}
     monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", table)
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
@@ -252,3 +256,69 @@ def test_int8_products_read_experts_in_host_memory(kinds, monkeypatch):
         r, f = (v.cuda() for v in _inputs(t, 30 + t))
         got = lhost(r, f)
         assert torch.isfinite(got).all() and torch.equal(got, lgpu(r, f)) and not torch.equal(got, lexact(r, f)), t
+
+
+@pytest.mark.parametrize("kind", ["Q4_K", "Q6_K"])
+def test_dense_int8_products_follow_the_dense_table(kind, monkeypatch):
+    """With --gguf-int8, a dense GGUF product of up to 8 rows of x whose shape is in kernels.GGUF_INT8_DENSE_TABLE runs
+    on the int8 kernel over the plan of one slot: within 3e-2 of the exact product's largest value and not its bits;
+    9 or more rows, or a shape outside the table, give the exact bits."""
+    from seventy.model import layers
+    from seventy.ops import kernels
+
+    n, k = 256, 2048
+    raw = torch.from_numpy(random_blocks(kind, n * (k // 256), 13).reshape(n, -1)).cuda()
+    tiled = kernels.gguf_tile_k(raw, kind)
+    lk = kernels.GGUF_TILED[kind]
+    lin = layers.Linear.from_gguf(tiled, lk, k)
+    xs = {t: (torch.randn(t, k, generator=torch.Generator().manual_seed(t)) * 0.3).half().cuda() for t in (1, 3, 8, 9)}
+    exact = {t: lin(x) for t, x in xs.items()}
+    monkeypatch.setattr(layers, "GGUF_INT8", True)
+    assert all(torch.equal(lin(x), exact[t]) for t, x in xs.items())
+    monkeypatch.setattr(kernels, "GGUF_INT8_DENSE_TABLE", {(lk, n, k): (1, 5, 9, 29)})
+    for t, x in xs.items():
+        got = lin(x)
+        if t <= 8:
+            assert float((got.float() - exact[t].float()).abs().max()) <= 3e-2 * float(exact[t].float().abs().max())
+            assert not torch.equal(got, exact[t]), t
+        else:
+            assert torch.equal(got, exact[t]), t
+
+
+def test_dense_int8_layers_with_an_fp16_part_load_and_compute(monkeypatch):
+    """With --gguf-int8 and a dense int8 table entry, a Linear of a Q4_K part and an FP16 part (rows that the GGUF file
+    keeps in BF16 or F16, as the gate rows of a Gated DeltaNet projection) loads (the table lookup skips the FP16
+    part) and gives the exact FP16 columns and the int8 product of the Q4_K columns."""
+    import numpy as np
+
+    from seventy.model import layers
+    from seventy.ops import kernels
+
+    n, k, extra = 256, 2048, 64
+    raw = random_blocks("Q4_K", n * (k // 256), 17).reshape(n, -1)
+    f16 = (torch.randn(extra, k, generator=torch.Generator().manual_seed(4)) * 0.02).half()
+
+    class Ckpt:
+        def out_rows(self, module):
+            return n if module == "q" else extra
+
+        def is_nvfp4(self, module):
+            return False
+
+        def gguf_part(self, module, rows=None, cols=None):
+            return (np.ascontiguousarray(raw), "Q4_K", k) if module == "q" else None
+
+        def linear_part(self, module, rows=None, cols=None):
+            return f16
+
+    monkeypatch.setattr(layers, "GGUF_INT8", True)
+    monkeypatch.setattr(kernels, "GGUF_INT8_DENSE_TABLE", {("Q4_KT", n, k): (29, 29, 29, 29)})
+    lin = layers.Linear(Ckpt(), [layers.Source("q"), layers.Source("g")], torch.float16, "cuda")
+    assert [kind for _, kind, _ in lin.gguf] == ["Q4_KT", "F16"]
+    x = (torch.randn(3, k, generator=torch.Generator().manual_seed(5)) * 0.3).half().cuda()
+    got = lin(x)
+    monkeypatch.setattr(layers, "GGUF_INT8", False)
+    want = lin(x)
+    assert torch.equal(got[:, n:], want[:, n:]) and not torch.equal(got[:, :n], want[:, :n])
+    scale = float(want[:, :n].float().abs().max())
+    assert float((got[:, :n].float() - want[:, :n].float()).abs().max()) <= 3e-2 * scale

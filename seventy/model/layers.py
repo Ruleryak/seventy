@@ -22,11 +22,14 @@ GGUF_STEP_ROWS = 128
 """GGUF weights: up to GGUF_ROWS rows of x in one launch of the exact tensor-core kernel (csrc/gguf_gemv.cu) per
 part; types that kernel does not have on llama.cpp's int8 product (csrc/gguf_mmvq.cu: the activations in Q8_1 blocks,
 GGUF_COLS rows per launch). Up to GGUF_STEP_ROWS rows (a verify step of several sequences) take the same kernels
-GGUF_ROWS rows at a time; more rows (prefill) dequantize the weight to FP16 for cuBLAS. The engine option --gguf-int8
-does not change these products."""
+GGUF_ROWS rows at a time; more rows (prefill) dequantize the weight to FP16 for cuBLAS."""
 ACTIVE_LORA: dict = {}
 """The low-rank terms of the layer visit that runs now (a looped model, seventy/model/loop.py): id(Linear) ->
 LoraGroup. Linear.__call__ adds them to its output."""
+GGUF_INT8 = os.environ.get("SEVENTY_GGUF_INT8", "0") == "1"
+"""With SEVENTY_GGUF_INT8=1 (engine option --gguf-int8), dense GGUF products of up to 8 rows of x take the int8 configs
+of kernels.GGUF_INT8_DENSE_TABLE where they measured faster (the plan of one slot, kernels.gguf_row_plan); the other
+dense products stay exact."""
 GGUF_TILE_ROWS = 4096
 """Dense Q4_K, Q5_K and Q6_K weights (kernels.GGUF_TILED) with whole 32-row tiles load as tiles for the tiled
 kernel, this many rows at a time (a multiple of 32)."""
@@ -201,6 +204,9 @@ class Linear:
                 self.gguf.append((w, kind, k))
         self.gguf_exact = [kind != "F16" and torch.device(device).type == "cuda"
                            and kernels.gguf_gemv_fits(kind, k) for _, kind, k in self.gguf]
+        if GGUF_INT8 and any(kind != "F16" and kernels.GGUF_INT8_DENSE_TABLE.get((kind, w.shape[0], k))
+                             for w, kind, k in self.gguf):
+            kernels.gguf_row_plan(1, torch.device(device))
         return True
 
     def _gguf_call(self, x: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor:
@@ -238,7 +244,12 @@ class Linear:
                                           else x @ w.T)
             return col + rows
         if exact:
-            kernels.gguf_gemv(x, w, kind, k, y[:, col : col + w.shape[0]])
+            int8 = kernels.gguf_int8_dense_config(kind, w.shape[0], k, x.shape[0]) if GGUF_INT8 else 0
+            if int8:
+                plan = kernels.gguf_row_plan(x.shape[0], x.device)
+                kernels.gguf_gemv(x, w, kind, k, y[:, col : col + w.shape[0]], plan, compact=3, int8=int8)
+            else:
+                kernels.gguf_gemv(x, w, kind, k, y[:, col : col + w.shape[0]])
         else:
             for r in range(0, x.shape[0], GGUF_COLS):
                 q = kernels.gguf_q8_1(x[r : r + GGUF_COLS])

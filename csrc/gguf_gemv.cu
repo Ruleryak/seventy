@@ -2683,6 +2683,19 @@ int kt_splits(int k, bool dual) {
   return s;
 }
 
+/* The splits of a dense product (gguf_kt_kernel without a plan) of n rows of k values of K: kKtWarps (one tile per
+   block, one warp per split) for at most 16 tiles, and for at most 32 tiles of Q6_K, when the steps are at least
+   kKtWarps; else kt_splits. They follow K, n and k only (the weight of one layer), so each row of x gets the same sums
+   in any number of rows. Measured on one V100 against kt_splits, 1 to 32 rows of x: 512 x 2048 Q4_K -26 to -32 %,
+   Q6_K -38 to -41 %; 1024 x 3072 Q6_K -19 to -33 %; larger Q4_K and Q5_K matrices were faster at 1 to 8 rows but
+   up to 14 % slower at 16 to 32 rows, so they keep kt_splits. */
+template <class K>
+int kt_dense_splits(int n, int k) {
+  const int tiles = n / 32;
+  if (k / 256 >= kKtWarps && (tiles <= 16 || (K::kSix && tiles <= 32))) return kKtWarps;
+  return kt_splits(k, false);
+}
+
 /*
  * gguf_kt_kernel: the routed experts of a decode step (a plan of slots of up to 8 pairs) on tiled K-quants (Q4_KT,
  * Q5_KT, Q6_KT: three chunks per unit, two scales per run and no mins, so no sums of x). A warp takes the 32 rows of a
@@ -2692,7 +2705,8 @@ int kt_splits(int k, bool dual) {
  * sub-blocks) at a time while the next two load. A block of kKtWarps warps takes kKtWarps / splits tiles, or with kDual
  * tile t of gate and of up (out = silu(gate) up as seventy_gguf_gemv_swiglu), and adds the sums of the splits in shared
  * memory, split 0 first. sum_run x of each activation row comes from FP32 sums in the block (as in
- * gguf_moe_gemm_kernel). splits follows k only, so each pair's sums come out the same in any step.
+ * gguf_moe_gemm_kernel). splits follows k only (dense products: kt_dense_splits), so each pair's sums come out the
+ * same in any step.
  */
 template <class K, bool kDual>
 __global__ void __launch_bounds__(32 * kKtWarps) gguf_kt_kernel(
@@ -2836,7 +2850,8 @@ void kt_launch(void *out, int out_ld, const half *x, int row_div, int k, int n, 
                const int32_t *order, const int32_t *slot_expert, const int32_t *slot_start, const int32_t *slot_count,
                const int32_t *num_slots, int max_slots, const float *pair_weight, int compact, cudaStream_t stream,
                int cols = 0) {
-  const int splits = kt_splits(k, kDual), per = (kDual ? kKtWarps / 2 : kKtWarps) / splits;
+  const int splits = order == nullptr && !kDual ? kt_dense_splits<K>(n, k) : kt_splits(k, kDual);
+  const int per = (kDual ? kKtWarps / 2 : kKtWarps) / splits;
   const size_t smem = (static_cast<size_t>(k / 32) * 8 + kKtWarps * 256) * 4;
   const int groups = (n / 32 + per - 1) / per;
   const dim3 grid = order != nullptr ? dim3(groups, max_slots) : dim3(groups * ((cols + 7) / 8));

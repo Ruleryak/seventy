@@ -190,7 +190,7 @@ def test_int8_products_take_the_decode_steps(monkeypatch, kinds):
     assert [kind for _, kind, _ in layer.gguf.values()] == [kind for _, kind, _ in exact.gguf.values()]
     if exact.gguf_exact:
         assert layer.gguf_int8 and not layer.gguf_int8_rows
-        monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1)
+        monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1, 9, 3)
                                                          for w, kind, k in layer.gguf.values()})
     else:
         assert layer.gguf_int8_rows and [kind for _, kind, _ in layer.gguf.values()] == list(kinds)

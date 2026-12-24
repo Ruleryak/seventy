@@ -472,13 +472,13 @@ def test_swiglu_variants_keep_the_bits_of_the_general_kernel(k):
 
 
 def test_swiglu_variant_follows_the_table(monkeypatch):
-    """gguf_swiglu_variant: the entry of the least step of GGUF_INT8_STEPS that holds the tokens, 0 past 64 tokens and
-    for a shape outside the table."""
+    """gguf_swiglu_variant: the entry of the least step of GGUF_PAIR_STEPS that holds the local pairs, 0 past 512
+    pairs and for a shape outside the table."""
     from seventy.ops import kernels
 
-    monkeypatch.setattr(kernels, "GGUF_SWIGLU_TABLE", {("IQ1_MT", 512, 2048): (0, 1, 2, 3, 2, 1, 3)})
-    got = [kernels.gguf_swiglu_variant("IQ1_MT", 512, 2048, t) for t in (1, 2, 3, 4, 5, 8, 9, 33, 64, 65)]
-    assert got == [0, 1, 2, 2, 3, 3, 2, 3, 3, 0]
+    monkeypatch.setattr(kernels, "GGUF_SWIGLU_TABLE", {("IQ1_MT", 512, 2048): (0, 1, 2, 3, 2, 1, 3, 2, 1)})
+    got = [kernels.gguf_swiglu_variant("IQ1_MT", 512, 2048, p) for p in (1, 2, 3, 4, 5, 8, 9, 33, 512, 513)]
+    assert got == [0, 0, 1, 1, 2, 2, 3, 1, 1, 0]
     assert kernels.gguf_swiglu_variant("IQ1_MT", 512, 2560, 4) == 0
 
 

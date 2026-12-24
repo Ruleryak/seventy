@@ -89,7 +89,7 @@ def test_iq2_xs_experts_load_as_tiles_and_every_swiglu_kernel_gives_the_same_bit
     cfg = SimpleNamespace(**{**vars(CFG), "hidden_size": hidden})
     monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
     monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
-    monkeypatch.setattr(kernels, "GGUF_SWIGLU_TABLE", {("IQ2_XST", WIDTH, hidden): (1, 2, 3, 3, 2, 3, 0)})
+    monkeypatch.setattr(kernels, "GGUF_SWIGLU_TABLE", {("IQ2_XST", WIDTH, hidden): (1, 2, 3, 3, 2, 3, 1, 2, 3)})
     layer = moe.MoE(cfg, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
     assert {name: kind for name, (_, kind, _) in layer.gguf.items()} == dict.fromkeys(("gate", "up", "down"), "IQ2_XST")
     xs = {t: (torch.randn(t, hidden, generator=torch.Generator().manual_seed(t)) * 0.02).half().cuda()

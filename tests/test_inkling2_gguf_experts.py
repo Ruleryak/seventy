@@ -199,7 +199,7 @@ def test_int8_products_take_the_decode_steps(monkeypatch, gate_up, down, scaled)
     assert moe.gguf_int8 == rows and not any(exact.gguf_int8.values())
     assert {which: kind for which, (_, kind, _) in moe.gguf.items()} == {
         which: kind for which, (_, kind, _) in exact.gguf.items()}
-    monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1)
+    monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1, 9, 3)
                                                      for w, kind, k in moe.gguf.values()})
     for t in (3, 80):
         x = torch.from_numpy(rng.standard_normal((t, hidden)).astype(np.float32))

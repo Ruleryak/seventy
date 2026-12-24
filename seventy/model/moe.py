@@ -708,16 +708,17 @@ class MoE:
                 aq = kernels.gguf_gate_up(kernels.gguf_q8_1(x), gw, uw, gkind, hidden, plan, t * k, k)
                 kernels.gguf_mmvq_rows(aq, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1))
                 return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
-            c = ({m: kernels.gguf_int8_config(kind, w.shape[-2], kk, t) for m, (w, kind, kk) in self.gguf.items()}
+            pairs = kernels.local_pairs(t, k, self.e1 - self.e0, n)
+            c = ({m: kernels.gguf_int8_config(kind, w.shape[-2], kk, pairs) for m, (w, kind, kk) in self.gguf.items()}
                  if self.int8_configs else {})
             if c and gkind == ukind:
-                c["gate"] = c["up"] = kernels.gguf_int8_swiglu_config(gkind, gw.shape[-2], hidden, t)
+                c["gate"] = c["up"] = kernels.gguf_int8_swiglu_config(gkind, gw.shape[-2], hidden, pairs)
             if self.gguf_exact and gkind == ukind and not c.get("gate"):
                 gp = self.gguf_ptrs
                 a = torch.empty(t * k, gw.shape[1], dtype=torch.float16, device=x.device)
                 kernels.gguf_gemv_swiglu(x, gw, uw, gkind, hidden, a, plan, row_div=k, gate_ptrs=gp.get("gate"),
                                          up_ptrs=gp.get("up"),
-                                         variant=kernels.gguf_swiglu_variant(gkind, gw.shape[-2], hidden, t))
+                                         variant=kernels.gguf_swiglu_variant(gkind, gw.shape[-2], hidden, pairs))
                 kernels.gguf_gemv(a, dw, dkind, width, y, plan, pair_weight=weights.reshape(-1), ptrs=gp.get("down"),
                                   int8=c.get("down", 0))
                 return kernels.moe_finish(y, ids, k, self.e0, self.e1, join(shared), gate, norm=norm)
@@ -1346,7 +1347,8 @@ class Inkling2MoE:
                 kernels.gguf_moe_gemm(x, w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight,
                                       compact=compact, ptrs=table)
             else:
-                int8 = kernels.gguf_int8_config(kind, w.shape[-2], k, tokens) if self.int8_configs and tokens else 0
+                pairs = kernels.local_pairs(tokens, self.top_k, self.e1 - self.e0, self.experts)
+                int8 = kernels.gguf_int8_config(kind, w.shape[-2], k, pairs) if self.int8_configs and tokens else 0
                 kernels.gguf_gemv(x, w, kind, k, out, plan, row_div=row_div, pair_weight=pair_weight, compact=compact,
                                   ptrs=table, int8=int8)
             return

@@ -595,12 +595,13 @@ The planner and the engine use one memory model. Per GPU:
   `gguf_gemv_kernel` (the same W per type and k, so the same bits), and each warp loads its next weight step while it
   computes the current one. The fused gate, up and SwiGLU of the Qwen-family experts runs there for IQ1_S, IQ2_XXS,
   IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S when all steps fit in shared memory (`kernels.gguf_iq_swiglu_fused`: 6 or 8
-  steps); otherwise the general kernel reads the tiles. `kernels.GGUF_SWIGLU_TABLE` picks another kernel per step
-  size where it measured faster (all steps staged for IQ1_M from 8 tokens; steps staged in chunks of 2 at k 2560;
-  IQ2_XS at k 2560 is 0.8 % slower at 2 tokens than its GGUF rows were, 4 to 14 % faster from 4 tokens): the same
-  sums, so the choice never changes the bits. With `--gguf-int8` the decode products take the int8 configs of
-  `kernels.GGUF_INT8_TABLE` (and gate and up `kernels.GGUF_INT8_SWIGLU_TABLE`) on the same tiles where they measured
-  faster; the dense layers and the prefill steps stay exact. A global load completes
+  steps); otherwise the general kernel reads the tiles. `kernels.GGUF_SWIGLU_TABLE` picks another kernel by the
+  local pairs of the step (tokens x experts per token x the rank's share of the experts: the kernels' speed follows
+  the pairs, not the tokens) where it measured faster (all steps staged for IQ1_M from 32 pairs; steps staged in
+  chunks of 2 for IQ2_XS at k 2560; the general kernel for IQ3_S): the same sums, so the choice never changes the
+  bits. With `--gguf-int8` the decode products take the int8 configs of `kernels.GGUF_INT8_TABLE` (gate and up:
+  `kernels.GGUF_INT8_SWIGLU_TABLE`; dense layers of up to 8 rows: `kernels.GGUF_INT8_DENSE_TABLE`) on the same
+  layouts where they measured faster, by the same local pairs; prefill steps stay exact. A global load completes
   after the loads issued before it, so the products read their activation rows from shared memory (staged per
   slot: all steps of products of 1 to 4 steps, with 8 row groups per block; chunks of 2 steps for longer products)
   or, for IQ4_XS (its value table takes 4 registers per lane), from global memory before the weight prefetch. Layers
