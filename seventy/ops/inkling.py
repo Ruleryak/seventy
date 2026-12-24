@@ -147,10 +147,16 @@ def heads_per_block_for(num_seqs: int, hkv: int, rows: int) -> int:
 
 
 def attention_splits(num_seqs: int, hkv: int, device: torch.device, heads: int = 1) -> int:
-    """Key splits per sequence: at most one block per SM over the step (heads KV heads per block; rounded down, at
-    least one split). The kernel uses fewer for short contexts (at least MIN_SPLIT_KEYS keys per split), so the
-    launch does not depend on the context lengths."""
-    return max(1, min(128, _sm_count(device) // max(1, num_seqs * hkv // heads)))
+    """Key splits per sequence: about one block per SM over the step (heads KV heads per block): rounded down (a
+    second wave of a few blocks takes as long as the first: 7 and 11 sequences 20-32 % faster than rounded to the
+    nearest), but rounded to the nearest when rounding down leaves more than 40 % of the SMs idle (11 sequences x 8
+    tokens on 44 blocks: 2-5 % slower than 88); at least one split. The kernel uses fewer for short contexts (at least
+    MIN_SPLIT_KEYS keys per split), so the launch does not depend on the context lengths."""
+    units, sms = max(1, num_seqs * hkv // heads), _sm_count(device)
+    down = sms // units
+    if down * units < 0.6 * sms:
+        return max(1, min(128, round(sms / units)))
+    return max(1, min(128, down))
 
 
 def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_scale: torch.Tensor,
@@ -167,8 +173,9 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
     row_t): positions from start_t[b] on are rows row_t[b] + p - start_t[b] of the chunk caches. rel FP32
     [T, Hq, 16] and proj_t FP32 [extent, 16]: the relative bias; sink FP16 [T, Hq] and gate FP16 [T, Hq * 128] are
     views with any row stride. window > 0: a row sees its last window positions (decode and verify steps of windowed
-    layers take one KV head per block by default: Inkling 2 Mini, window 1024, 4 and 8 sequences: 15 to 25 % faster
-    than heads_per_block_for). FP16 caches and chunk caches take no
+    layers with at least 12 rows per KV head or 7 sequences take one KV head per block by default: Inkling 2 Mini,
+    window 1024, 4 to 16 tokens x 4 to 8 sequences and 1 token x 7 to 8 sequences: up to 41 % faster than
+    heads_per_block_for, never slower). FP16 caches and chunk caches take no
     scales (None). canon: the row-invariant mode with at most canon key ranges per row (0: off; None: CANON_RANGES
     with kernels.ROW_INVARIANT for steps of at most 32 rows per KV head without chunk caches or table rows)."""
     _check_cache(k_cache, k_scale, v_scale)
@@ -198,7 +205,8 @@ def attention(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, k_s
         heads_per_block = 1
         splits = 2 * (canon + 2)
     if heads_per_block == 0:
-        heads_per_block = 1 if window and chunk is None else heads_per_block_for(num_seqs, hkv, rows)
+        heads_per_block = (1 if window and chunk is None and (rows >= 12 or num_seqs >= 7)
+                           else heads_per_block_for(num_seqs, hkv, rows))
     if splits is None:
         splits = attention_splits(num_seqs, hkv, q.device, heads_per_block)
     need = lib().seventy_inkling_attention_workspace(t, hq, splits)

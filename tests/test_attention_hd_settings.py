@@ -13,6 +13,19 @@ def test_verify_from_setting_reads_token_counts_and_inf():
     assert attention_hd._parse_verify_from(None) is None
 
 
+def test_the_table_is_keyed_by_tokens_and_sequences(monkeypatch):
+    """Without the developer setting, VERIFY_TABLE gives the threshold per (tokens, sequences): 8 tokens per-token
+    below 23,680 keys at 1 sequence, the verify kernel at 3 and at 9 sequences; 2 tokens per-token at every context
+    up to 8 sequences. The setting (VERIFY_FROM) replaces it for every sequence count."""
+    monkeypatch.setattr(attention_hd, "VERIFY_FROM", {})
+    assert attention_hd.verify_tokens_from(8, 1) == 23680
+    assert attention_hd.verify_tokens_from(8, 3) == 0
+    assert attention_hd.verify_tokens_from(8, 9) == 0
+    assert attention_hd.verify_tokens_from(2, 8) == attention_hd.INT_MAX
+    monkeypatch.setattr(attention_hd, "VERIFY_FROM", {8: 1000})
+    assert attention_hd.verify_tokens_from(8, 1) == 1000 and attention_hd.verify_tokens_from(8, 3) == 1000
+
+
 def test_token_counts_without_an_entry_take_the_verify_kernel(monkeypatch):
     """A token count missing from VERIFY_FROM sends every sequence to the verify kernel (threshold 0)."""
     monkeypatch.setattr(attention_hd, "VERIFY_FROM", {8: 4096})
@@ -66,8 +79,8 @@ def test_the_token_variant_names_its_split_count(monkeypatch):
 def test_every_call_of_the_verify_launch_names_both_options():
     """csrc: verify_i8_hd_launch takes its two options as VerifyCanon and VerifyShortBelow (types that no int and
     neither other option converts to: static_assert in csrc/attention_hd_warp.cuh), and every call names both, in
-    that order; verify_tile_hd_launch and verify_hd_launch (the kernel of the steps outside the row-invariant mode)
-    take VerifyShortBelow last, and every call names it."""
+    that order (or passes on verify_hd_launch's own VerifyShortBelow); verify_tile_hd_launch and verify_hd_launch
+    (the kernel of the steps outside the row-invariant mode) take VerifyShortBelow last, and every call names it."""
     import re
     from pathlib import Path
 
@@ -86,8 +99,9 @@ def test_every_call_of_the_verify_launch_names_both_options():
                 if "cudaStream_t" in args:
                     assert [t.split()[0] for t in tail] == ["VerifyCanon", "VerifyShortBelow"], args
                     continue
-                assert tail[0].strip().startswith("VerifyCanon{") and tail[1].strip().startswith(
-                    "VerifyShortBelow{"), args
+                canon, below = (t.strip().removeprefix("seventy::") for t in tail)
+                assert canon.startswith("VerifyCanon{") and (below.startswith("VerifyShortBelow{")
+                                                             or below == "short_below"), args
             else:
                 last = args.rsplit(",", 1)[1].strip()
                 if "cudaStream_t" in args:
@@ -100,8 +114,9 @@ def test_every_call_of_the_verify_launch_names_both_options():
 
 def test_split_counts_never_take_more_blocks_than_sms(monkeypatch):
     """With one block per SM, a split count that needs more blocks than SMs runs a second wave of a few blocks: the
-    default split counts of head-128 decode and verify steps (decode_splits), of their per-token blocks and of the
-    Inkling 2 attention (attention_splits) take at most one block per SM whenever one split per unit fits."""
+    default split counts of head-128 decode and verify steps (decode_splits) and of their per-token blocks take at
+    most one block per SM whenever one split per unit fits; the Inkling 2 attention (attention_splits) rounds down
+    unless that leaves more than 40 % of the SMs idle (then to the nearest)."""
     import torch
 
     from seventy.ops import inkling, kernels
@@ -118,4 +133,7 @@ def test_split_counts_never_take_more_blocks_than_sms(monkeypatch):
         for heads in (1, 2, 4, 8):
             splits = inkling.attention_splits(seqs, 8, torch.device("cpu"), heads)
             units = max(1, seqs * 8 // heads)
-            assert splits >= 1 and (units > 80 or splits * units <= 80), (seqs, heads, splits)
+            if (80 // units) * units >= 48:
+                assert splits == 80 // units, (seqs, heads, splits)
+            else:
+                assert splits == max(1, min(128, round(80 / units))), (seqs, heads, splits)

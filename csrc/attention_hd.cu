@@ -1223,12 +1223,18 @@ SEVENTY_API int64_t seventy_decode_attention_hd_workspace(int tokens, int hq, in
 }
 
 /* The verify kernel of steps with more than kHdVerifyMinRows query rows per (sequence, KV head) outside the
-   row-invariant mode: verify_tile_hd (csrc/attention_hd_tile.cu). */
+   row-invariant mode: verify_tile_hd (csrc/attention_hd_tile.cu) above 64 rows, verify_i8_hd up to 64 rows (one
+   V100, MiniCPM5 shapes, 1-8 sequences x 2K-128K keys, both in one process: the tile kernel 0-9 % faster at 96, 128,
+   256 and 512 rows, up to 14 % slower at 48 and 64 rows). */
 static int verify_hd_launch(float *po, float *pml, const half *q, const int8_t *k_cache, const int8_t *v_cache,
                             const float *k_scale, const float *v_scale, const int *block_tables, int table_width,
                             const int *query_start, const int *context_lens, int num_seqs, int rows, int shift, int hq,
                             int hkv, int splits, float scale, cudaStream_t stream,
                             seventy::VerifyShortBelow short_below) {
+  if (rows <= 64)
+    return seventy::verify_i8_hd_launch(po, pml, q, k_cache, v_cache, k_scale, v_scale, block_tables, table_width,
+                                        query_start, context_lens, num_seqs, rows, shift, hq, hkv, splits, scale,
+                                        stream, seventy::VerifyCanon{0}, short_below);
   return seventy::verify_tile_hd_launch(po, pml, q, k_cache, v_cache, k_scale, v_scale, block_tables, table_width,
                                         query_start, context_lens, num_seqs, rows, shift, hq, hkv, splits, scale,
                                         stream, short_below);

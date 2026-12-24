@@ -98,7 +98,7 @@ def decode(q: torch.Tensor, qkv: torch.Tensor, k_cache: torch.Tensor, v_cache: t
     ks, vs, kind = kernels._kv_args(k_cache, v_cache, k_scale, v_scale)
     split_cap, vfrom = splits, 0
     if rows > 16 and _warp_cache(k_cache):
-        vfrom = verify_tokens_from(max_query_len) if verify_from is None else verify_from
+        vfrom = verify_tokens_from(max_query_len, num_seqs) if verify_from is None else verify_from
         if token_splits is None:
             token_splits = max(1, kernels._sm_count(q.device) // (num_seqs * hkv * -(-rows // 16)))
         split_cap = max(1, min(splits, token_splits))
@@ -204,15 +204,32 @@ def _parse_verify_from(text: str | None) -> dict[int, int] | None:
 
 
 VERIFY_FROM: dict[int, int] = _parse_verify_from(os.environ.get("SEVENTY_HD_VERIFY_FROM")) or {}
-"""Per number of new tokens of a step with more than 16 query rows per KV head (DSpark verify): the context keys from
-which a sequence takes verify_i8_hd; shorter contexts take per-token decode blocks (decode_i8w_hd per 16 rows).
-Token counts not listed: verify_i8_hd for all (decode_i8_hd_kernel up to 32 rows). SEVENTY_HD_VERIFY_FROM="T:keys,..."
-replaces the table ("inf": every context)."""
+"""SEVENTY_HD_VERIFY_FROM="T:keys,..." ("inf": every context): per number of new tokens, for any number of
+sequences, the context keys from which a sequence takes the verify kernel; it replaces VERIFY_TABLE (empty: the
+table)."""
+
+VERIFY_TABLE: dict[tuple[int, int], int] = {
+    **{(2, s): INT_MAX for s in range(1, 9)}, **{(3, s): INT_MAX for s in range(1, 7)},
+    **{(4, s): INT_MAX for s in (1, 2, 3, 4, 5, 7, 8)},
+    (6, 1): 29440, (6, 2): 13312, (6, 3): 7360, (6, 5): 2432, (6, 6): 6080,
+    (8, 1): 23680, (8, 2): 5952, (8, 4): 2880, (8, 5): 4224}
+"""Per (new tokens, sequences) of a step with more than 16 query rows per KV head (the DSpark verify widths 2, 3, 4,
+6 and 8 tokens, 1 to 8 sequences): the context keys from which a sequence takes the verify kernel (decode_i8_hd_kernel
+at 32 rows, verify_i8_hd at 33-64 rows, verify_tile_hd above); shorter contexts take per-token decode blocks
+(decode_i8w_hd per 16 rows). Not listed: the verify kernel for every sequence. Measured on one V100 at MiniCPM5
+shapes (32 query heads, 2 KV heads of 128, INT8 cache), 2K to 128K keys, all variants in one process: INT_MAX where
+the per-token blocks were faster at every context; a threshold (the crossover of the two, interpolated between the
+measured contexts) where they were faster at short contexts and the step with both launches (1.0-1.8 us per layer
+more) stayed at or below the old verify kernel at every context and nearer the faster of the two than either alone;
+0 elsewhere."""
 
 
-def verify_tokens_from(tokens: int) -> int:
-    """The context from which a sequence of a verify step of `tokens` new tokens takes verify_i8_hd (VERIFY_FROM)."""
-    return VERIFY_FROM.get(tokens, 0)
+def verify_tokens_from(tokens: int, seqs: int = 1) -> int:
+    """The context from which a sequence of a verify step of `tokens` new tokens per sequence and `seqs` sequences
+    takes the verify kernel (VERIFY_FROM when set, else VERIFY_TABLE)."""
+    if VERIFY_FROM:
+        return VERIFY_FROM.get(tokens, 0)
+    return VERIFY_TABLE.get((tokens, seqs), 0)
 
 
 def _warp_cache(k_cache: torch.Tensor) -> bool:
