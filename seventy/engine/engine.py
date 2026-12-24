@@ -9,6 +9,7 @@ from __future__ import annotations
 import faulthandler
 import gc
 import itertools
+import math
 import os
 import pickle
 import signal
@@ -372,7 +373,7 @@ class Engine:
                      if self.device.type == "cuda" else 0)
         self._capped = self.device.type == "cuda" and self._cap < torch.cuda.get_device_properties(
             self.device).total_memory
-        self._cap_checked = time.monotonic()
+        self._cap_checked = math.inf
         self._pool_peak = 0
         kv_dtype = torch.int8 if config.kv_dtype == "int8" else torch.float16
         self.workers, peers = [], []
@@ -569,7 +570,9 @@ class Engine:
         fullest GPU. With a cap below the GPU's memory, a GPU whose memory in use is above the cap stops the start:
         the cap holds for every allocation, also those outside PyTorch (the CUDA context, NCCL, the libraries), also
         for the peak of the start (distributed.start_peak: NCCL makes its buffers in the profile run, after the limit
-        of that stage was set)."""
+        of that stage was set). The rechecks of step (_recheck_cap) start from this time: until then the time of the
+        last check is infinite, so that a step of the start (the profile run, a graph warm-up) cannot recheck before
+        self.memory exists."""
         if self.device.type != "cuda":
             return 0
         self._cap_checked = time.monotonic()
