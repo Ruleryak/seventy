@@ -8,7 +8,7 @@ is the reference for the code layout, the model families, the numerics and the m
 | Area | What seventy does |
 |---|---|
 | Architectures | Qwen: `Qwen3_5ForConditionalGeneration` (Qwen3.8-27B, dense Qwen3.5), `Qwen4ExpForConditionalGeneration` (Flash-Next), `Qwen4MoeForConditionalGeneration` (Qwen4-35B-A3B). `NemoChonkForCausalLM` (Mistral 5 Nano). `Inkling2LoopForConditionalGeneration` (Inkling 2). `MiniCPM5MoEForCausalLM` and `LlamaForCausalLM` with heads of 128. |
-| Weights | NVFP4 (compressed-tensors, ModelOpt; weight-only), FP8 and MXFP8, Mistral's format (MXFP4 experts, BF16 masters with FP8 block scales), BF16 and FP16 (computed in FP16), GGUF. |
+| Weights | NVFP4 (compressed-tensors, ModelOpt; weight-only), FP8 and MXFP8 (also per-channel FP8 beside NVFP4 in compressed-tensors `mixed-precision`), Mistral's format (MXFP4 experts, BF16 masters with FP8 block scales), BF16 and FP16 (computed in FP16), GGUF. |
 | Speculative decoding | DFlash2 drafters, DSpark drafters, or the model's MTP layer. |
 | GPUs | V100 16 GB and 32 GB; 1 to 4 GPUs in tensor parallel (8 not tested); NVLink or PCIe. |
 | API | OpenAI-compatible HTTP: chat and text completions, tokenize, models, Prometheus metrics. |

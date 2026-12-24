@@ -196,7 +196,7 @@ IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4, F32, F16, BF16.
 ## Checkpoint formats
 
 - NVFP4 (compressed-tensors, ModelOpt), FP8 (ModelOpt, block-scaled FP8), MXFP8, BF16, FP16, Mistral's format, GGUF.
-- [[PLACEHOLDER compressed-tensors mixed-precision]]
+- compressed-tensors `mixed-precision`: NVFP4 groups beside FP8 groups with one scale per channel (kept in FP8).
 - Refused: integer weights (GPTQ, AWQ, AutoRound, compressed-tensors INT `pack-quantized`) and drafters with
   quantized weights. Use the GGUF build of the same model.
 
