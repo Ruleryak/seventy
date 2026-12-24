@@ -679,8 +679,8 @@ def _index_files(index: str, size: int, mtime: int) -> tuple[str, ...]:
 def _gguf_tensors(path: Path) -> list[tuple[str, int, int]]:
     """(checkpoint-like name, values, bytes) of the tensors of a folder's GGUF files (gguf.model_files and the
     vision projector file; not drafter files): routed experts as *.mlp.experts.* (those of an MTP file as mtp.*), the
-    PLE table as *.ngram_embedding.shard_0, the vision projector's tensors as model.visual.* at 2 bytes a value at
-    least (the towers load them in FP16)."""
+    PLE table as *.ngram_embedding.shard_0, the vision projector's tensors as model.visual.* at 2 bytes a value (the
+    towers load them in FP16, and checkpoint_bytes counts them so: Nano's F32 patch merger of 64 MiB takes 32 MiB)."""
     from .gguf import folder_files, header, model_files, vision_file
 
     out = []
@@ -696,7 +696,7 @@ def _gguf_tensors(path: Path) -> list[tuple[str, int, int]]:
             values = 1
             for d in dims:
                 values *= d
-            out.append((like, values, max(nbytes, 2 * values) if f == vision else nbytes))
+            out.append((like, values, 2 * values if f == vision else nbytes))
     return out
 
 
@@ -1624,7 +1624,15 @@ def offload_terms(cfg: ModelConfig, tp: int, offload: float, total: int, routed:
     growth = gpu_path_growth(per_gpu, hosted, expert_pool(cfg) if pool is None else pool, beside)
     if growth:
         moved -= int((grown - on_cpu) * growth / per_gpu)
-    return total - moved + banks + loop_pool, host
+    tables = cfg.text.num_layers * OFFLOAD_TABLE_BYTES if hosted else 0
+    return total - moved + banks + loop_pool + tables, host
+
+
+OFFLOAD_TABLE_BYTES = 32 << 10
+"""GPU bytes per MoE layer with experts in host memory beside its experts: the pointer table of each projection's
+experts, the expert cache's index arrays and its slot state (moe.expert_table, moe.ExpertCache), and its share of the
+GGUF kernels' permutation tables (kernels._iq_perm). A load census of Mistral 5 Nano UD-IQ2_XXS on one GPU (28 MoE
+layers, --expert-offload 0.95) measured 0.75 MiB of them."""
 
 
 BANK_PLACEHOLDER = 16

@@ -663,12 +663,43 @@ class NemoChonkFamily(Family):
         down = sum(1 for b in n.blocks if b.ffn == "E") * n.latent_dim * t.hidden_size * 2
         whole = down + (self.whole_bytes(cfg, path) if path is not None else 0)
         out = (layers * (2 * router - router // tp) + whole - whole // tp + self.uneven_bytes(cfg, path, tp)
-               + self.gguf_split_bytes(cfg, path, tp))
+               + self.gguf_split_bytes(cfg, path, tp) + (self.small_fp32_bytes(path, mtp) if path is not None else 0))
         if mtp:
             v0, v1 = balanced(t.vocab_size, tp, 0, VOCAB_ALIGN)
             values = (v1 - v0) * t.hidden_size
             out += values // 2 + values // 8 + 8 * (v1 - v0)
         return out
+
+    def small_fp32_bytes(self, path, mtp: bool = False) -> int:
+        """Bytes that the loader keeps beyond the plan's count of the files for small tensors: the one-dimensional
+        tensors (norms, biases, gates, the residual connections' logits) and the Gated DeltaProduct convolutions in
+        FP32, 2 bytes a value more than the files count them (BF16 in Mistral's files, F32 at 2 bytes a value in a GGUF
+        folder: memory.gguf_gpu_bytes), and in a GGUF folder the rows of each indexer's weights_proj (F32), which the
+        loader keeps as an FP16 dense weight of rows padded to 32 (kernels.DenseWeight). Not the vision tower's, not
+        the MTP layer's without mtp. A load census of unsloth's UD-IQ2_XXS on one GPU: 4.1 MiB of convolutions, 0.8 MiB
+        of norms and 1.3 MiB of padded rows (this count: 6.2 MiB)."""
+        from ..config import is_gguf_folder
+        from ..memory import _header_meta
+
+        def small(name: str, dims) -> bool:
+            return "conv1d" in name or sum(1 for d in dims if d > 1) <= 1
+
+        if is_gguf_folder(path):
+            from ..gguf import header, model_files
+
+            main, extra = model_files(path)
+            out = 0
+            for f in main + (extra if mtp else []):
+                for name, dims, kind, _ in header(f).tensors:
+                    if kind == "F32" and small(name, dims):
+                        out += 2 * math.prod(dims)
+                    elif kind == "F32" and name.endswith("indexer.proj.weight"):
+                        cols, rows = dims[0], math.prod(dims[1:])
+                        out += (-(-rows // 32) * 32 - rows) * cols * 2
+            return out
+        skip = self.vision_prefixes + (() if mtp else self.mtp_prefixes)
+        return sum(2 * math.prod(shape) for name, (dtype, shape, _) in _header_meta(path).items()
+                   if dtype in ("BF16", "F16") and not name.startswith(skip) and small(name, shape))
 
     def whole_bytes(self, cfg, path) -> int:
         """Bytes (as memory.counted_bytes counts them) of the tensors that every GPU keeps whole besides the routers

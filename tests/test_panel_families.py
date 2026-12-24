@@ -476,6 +476,22 @@ def test_the_nano_gguf_weights_follow_the_loader(env, drafter, gpus, offload, me
     assert abs(p["weights"] - measured) <= 0.002 * measured, (p["weights"] - measured) / 2**20
 
 
+@pytest.mark.parametrize("offload, measured", [(0.95, 4_293_678_080), (0.5, 14_761_851_392)])
+def test_the_nano_gguf_weights_hold_the_load_without_the_vision_tower(offload, measured, tmp_path):
+    """unsloth's UD-IQ2_XXS on one GPU with --no-vision, 4 streams and a share of the experts in host memory: the
+    plan's weights hold the start's weights and are at most 2 MiB above. A load census of the start at 0.95
+    (2026-12-23, its tensors by the loader line that made them) and the start at 0.5 (2026-12-22) measured these
+    weights. Before, the plan was 41.5 MiB below both: --no-vision took out the vision projector at its stored F32
+    size (64 MiB for the patch merger) where the count of the files holds it at 2 bytes a value (34.5 MiB), and the
+    count missed the small tensors that the loader keeps in FP32 (the convolutions and norms: 4.9 MiB), the indexer's
+    rows padded to 32 (1.3 MiB) and the tables of the layers with experts in host memory (0.75 MiB)."""
+    model = folder("SEVENTY_TEST_NANO_UD_IQ2_GGUF")
+    s = Settings(model=str(model), gpus=[0], vision=False, max_num_seqs=4, expert_offload=offload, host_cache_gib=1)
+    p = planner.plan(s, fake_inventory(), planner.Profiles(tmp_path), planner.Probes(tmp_path))
+    assert p["errors"] == [] and p["weights_source"] == "estimate"
+    assert measured <= p["weights"] <= measured + 2 * 2**20, (p["weights"] - measured) / 2**20
+
+
 def test_an_mxfp4_expert_tensor_and_the_nano_mtp_file_by_the_loader_rules(tmp_path):
     """memory.gguf_gpu_bytes counts a GGUF MXFP4 expert tensor (dims: row length, rows, experts) at its stored blocks
     plus 4 bytes per row of each expert; NemoChonkFamily.gguf_mtp_bytes counts the nextn block of the MTP file by the
@@ -1048,8 +1064,8 @@ INKLING_TOWER_PEAKS = [(1, 653_425_664), (2, 526_332_928), (3, 490_242_048), (4,
 """The largest-image peak (Engine._vision_peak: the 4120 x 4120 probe, 42,436 patches) of Inkling 2 Mini's vision
 tower on 1 to 4 V100s (2026-12-23): the tower code on random weights of the real shapes on the engine's allocator,
 measured as Engine._vision_peak measures it. With this method the code before the last patch band was freed gave
-657,393,152, 530,300,416, 494,209,536 and 428,709,376 bytes, the peaks of `seventy engine` starts with DFlash2 on 1, 2
-and 4 GPUs to the byte."""
+657,393,152, 530,300,416, 494,209,536 and 428,709,376 bytes, the peaks of `seventy engine` starts with DFlash2 on
+1, 2 and 4 GPUs to the byte."""
 
 
 @pytest.mark.parametrize("tp, measured", INKLING_TOWER_PEAKS)
