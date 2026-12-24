@@ -84,6 +84,10 @@ struct DiskArray {
   int nplanes = 0;
   int64_t plane_lo[4] = {0, 0, 0, 0}, plane_hi[4] = {0, 0, 0, 0};
   int64_t ranges[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int nsrc = 0;
+  int src_file[2] = {-1, -1};
+  int64_t src_rows[2] = {0, 0};
+  std::vector<int64_t> src_off[2];
 };
 
 /* An array descriptor of seventy.model.expert_disk (DESC values): kind, bytes per expert, rows, width, block, planes
@@ -359,10 +363,9 @@ void fail(DiskTier &t, const char *fmt, const std::string &path, int64_t offset,
     std::snprintf(t.reason, sizeof(t.reason), fmt, path.c_str(), static_cast<long long>(offset), std::strerror(err));
 }
 
-bool read_raw(DiskTier &t, const DiskArray &d, int expert, uint8_t *scratch, const uint8_t **out) {
-  DiskFile &f = t.files[d.file];
-  const int64_t len = d.rows * d.width;
-  const int64_t off = d.offset0 + static_cast<int64_t>(expert) * d.stride;
+/* Read len bytes at off of file `file` into scratch (O_DIRECT: the aligned span around them); *out points to them. */
+bool read_span(DiskTier &t, int file, int64_t off, int64_t len, uint8_t *scratch, const uint8_t **out) {
+  DiskFile &f = t.files[file];
   const int64_t start = f.direct ? off & ~(kAlign - 1) : off;
   const int64_t end = f.direct ? (off + len + kAlign - 1) & ~(kAlign - 1) : off + len;
   const auto t0 = std::chrono::steady_clock::now();
@@ -385,6 +388,42 @@ bool read_raw(DiskTier &t, const DiskArray &d, int expert, uint8_t *scratch, con
   t.read_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
   t.bytes_read += done;
   *out = scratch + (off - start);
+  return true;
+}
+
+/* Scratch bytes for one read of len bytes, a multiple of kAlign (the next read of an expert's sources starts there,
+   aligned for O_DIRECT). */
+int64_t aligned_span(int64_t len) { return (len + 3 * kAlign - 1) / kAlign * kAlign; }
+
+/* Bytes of scratch that one read of an array needs: each source's rows and the alignment around them. */
+int64_t scratch_need(const DiskArray &d) {
+  if (d.kind == kZero) return 0;
+  if (d.nsrc == 0) return d.rows * d.width + 2 * kAlign;
+  int64_t need = 0;
+  for (int s = 0; s < d.nsrc; ++s) need += aligned_span(d.src_rows[s] * d.width);
+  return need;
+}
+
+/* The raw rows of one expert of an array: from offset0 + expert x stride, or with sources (seventy_expert_disk_sources:
+   the rows of each source at the expert's own offset in its file, e.g. the gate rows and then the up rows of
+   separate checkpoint tensors) read one after the other into scratch and moved together. */
+bool read_raw(DiskTier &t, const DiskArray &d, int expert, uint8_t *scratch, const uint8_t **out) {
+  if (d.nsrc == 0)
+    return read_span(t, d.file, d.offset0 + static_cast<int64_t>(expert) * d.stride, d.rows * d.width, scratch, out);
+  uint8_t *first = nullptr;
+  int64_t have = 0, pos = 0;
+  for (int s = 0; s < d.nsrc; ++s) {
+    const int64_t len = d.src_rows[s] * d.width;
+    const uint8_t *p = nullptr;
+    if (!read_span(t, d.src_file[s], d.src_off[s][expert], len, scratch + pos, &p)) return false;
+    if (s == 0)
+      first = const_cast<uint8_t *>(p);
+    else
+      std::memmove(first + have, p, len);
+    have += len;
+    pos += aligned_span(len);
+  }
+  *out = first;
   return true;
 }
 
@@ -529,6 +568,26 @@ void disk_job_run(void *data) {
 }  // namespace
 }  // namespace seventy
 
+namespace seventy {
+namespace {
+
+/* Scratch buffers of at least need bytes for every read thread. */
+bool grow_scratch(DiskTier &t, int64_t need) {
+  if (need <= t.scratch_bytes) return true;
+  for (uint8_t *s : t.scratch) std::free(s);
+  t.scratch.clear();
+  for (int w = 0; w < t.workers->size(); ++w) {
+    void *s = nullptr;
+    if (posix_memalign(&s, kAlign, need) != 0) return false;
+    t.scratch.push_back(static_cast<uint8_t *>(s));
+  }
+  t.scratch_bytes = need;
+  return true;
+}
+
+}  // namespace
+}  // namespace seventy
+
 SEVENTY_API int seventy_expert_disk_transform(const int64_t *desc, const void *src, void *dst) {
   using namespace seventy;
   if (desc == nullptr || src == nullptr || dst == nullptr) return SEVENTY_ERR_INVALID_ARGUMENT;
@@ -602,21 +661,8 @@ SEVENTY_API int seventy_expert_disk_layer(void *tier, int experts, const int32_t
     if (d.bytes % 16 || d.bytes < 16) return -1;
   }
   int64_t need = 0;
-  for (int a = 0; a < 4; ++a)
-    if (L.arr[a].kind != kZero) {
-      const int64_t span = L.arr[a].rows * L.arr[a].width + 2 * kAlign;
-      need = span > need ? span : need;
-    }
-  if (need > t->scratch_bytes) {
-    for (uint8_t *s : t->scratch) std::free(s);
-    t->scratch.clear();
-    for (int w = 0; w < t->workers->size(); ++w) {
-      void *s = nullptr;
-      if (posix_memalign(&s, kAlign, need) != 0) return -1;
-      t->scratch.push_back(static_cast<uint8_t *>(s));
-    }
-    t->scratch_bytes = need;
-  }
+  for (int a = 0; a < 4; ++a) need = std::max(need, scratch_need(L.arr[a]));
+  if (!grow_scratch(*t, need)) return -1;
   L.slots = slots < hosted ? slots : hosted;
   for (int a = 0; a < 4 && L.slots > 0; ++a) {
     void *c = nullptr;
@@ -773,4 +819,35 @@ SEVENTY_API void seventy_expert_disk_free(void *tier) {
   for (uint8_t *s : t->scratch) std::free(s);
   for (const auto &f : t->files) close(f.fd);
   delete t;
+}
+
+/* The sources of array `array` of a registered layer (before seventy_expert_disk_staging): nsrc (1 or 2) row ranges
+   that make up each expert's raw rows in order, source s with rows[s] rows of the array's width in file files[s] at
+   offsets[s * experts + e] for local expert e (experts stored as separate tensors: gate rows, then up rows). The
+   rows of the sources add up to the array's rows. Returns SEVENTY_OK, or SEVENTY_ERR_INVALID_ARGUMENT. */
+SEVENTY_API int seventy_expert_disk_sources(void *tier, int layer, int array, int nsrc, const int *files,
+                                            const int64_t *rows, const int64_t *offsets) {
+  using namespace seventy;
+  auto *t = static_cast<DiskTier *>(tier);
+  if (t == nullptr || layer < 0 || layer >= static_cast<int>(t->layers.size()) || array < 0 || array > 3 ||
+      nsrc < 1 || nsrc > 2 || files == nullptr || rows == nullptr || offsets == nullptr)
+    return SEVENTY_ERR_INVALID_ARGUMENT;
+  std::lock_guard<std::mutex> g(t->mutex);
+  DiskLayer &L = t->layers[layer];
+  DiskArray &d = L.arr[array];
+  int64_t total = 0;
+  for (int s = 0; s < nsrc; ++s) {
+    if (files[s] < 0 || files[s] >= static_cast<int>(t->files.size()) || rows[s] < 1)
+      return SEVENTY_ERR_INVALID_ARGUMENT;
+    total += rows[s];
+  }
+  if (d.kind == kZero || total != d.rows) return SEVENTY_ERR_INVALID_ARGUMENT;
+  d.nsrc = nsrc;
+  for (int s = 0; s < nsrc; ++s) {
+    d.src_file[s] = files[s];
+    d.src_rows[s] = rows[s];
+    const int64_t *first = offsets + static_cast<int64_t>(s) * L.experts;
+    d.src_off[s].assign(first, first + L.experts);
+  }
+  return grow_scratch(*t, scratch_need(d)) ? SEVENTY_OK : SEVENTY_ERR_INVALID_ARGUMENT;
 }

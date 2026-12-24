@@ -198,10 +198,14 @@ class ExpertDisk:
         return max(kept, min(hosted, top_k)) if AHEAD else kept
 
     def add_layer(self, module, host_index: list[int], descs: list[list[int]], shapes: list[tuple],
-                  cached: list[tuple[int, list[torch.Tensor]]]) -> _Layer:
+                  cached: list[tuple[int, list[torch.Tensor]]],
+                  sources: dict[int, list[tuple[int, int, list[int]]]] | None = None) -> _Layer:
         """Register a layer: host_index per local expert, the 4 array descriptors (file indices from file()) and
         host-bank shapes per expert; cached: (local expert, its 4 host-bank arrays on the CPU) to put into the host
-        cache, most used first (as many as there are slots: the least used of them leaves the cache first)."""
+        cache, most used first (as many as there are slots: the least used of them leaves the cache first).
+        sources: for an array whose expert rows come from separate tensors (as the gate and up rows of NVFP4
+        checkpoint experts), {array: [(file index, rows, file offset of each local expert), ...]} in row order
+        (seventy_expert_disk_sources)."""
         from ..ops import kernels
 
         hosted = sum(1 for h in host_index if h >= 0)
@@ -212,6 +216,12 @@ class ExpertDisk:
         if kernels.lib().seventy_expert_disk_layer(self.handle, len(host_index), hi, desc, layer.slots) != layer.index:
             raise RuntimeError("the expert disk tier refused a layer (its sizes, files or host memory)")
         self.layers.append(layer)
+        for array, parts in (sources or {}).items():
+            files = (ctypes.c_int * len(parts))(*[f for f, _, _ in parts])
+            rows = (ctypes.c_int64 * len(parts))(*[r for _, r, _ in parts])
+            offsets = (ctypes.c_int64 * (len(parts) * len(host_index)))(*[o for _, _, offs in parts for o in offs])
+            kernels.check("expert_disk_sources", kernels.lib().seventy_expert_disk_sources(
+                self.handle, layer.index, array, len(parts), files, rows, offsets))
         for e, arrays in reversed(cached[: layer.slots]):
             data = [a.contiguous().view(torch.uint8) for a in arrays]
             src = (ctypes.c_uint64 * 4)(*[d.data_ptr() for d in data])

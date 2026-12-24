@@ -327,3 +327,50 @@ def test_nvfp4_transforms_are_the_gemm_repack(rows, k, group):
     assert codes[1] == g.wpk.numel() and sc[1] == wsc.numel()
     assert np.array_equal(expert_disk.transform(codes, packed), g.wpk.numpy().reshape(-1))
     assert np.array_equal(expert_disk.transform(sc, scales), wsc.contiguous().numpy().reshape(-1))
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_nvfp4_experts_of_separate_tensors_read_into_the_gemm_tiles(tmp_path, direct):
+    """NVFP4 checkpoint experts stored as separate tensors (gate, up and down codes and scales of each expert at their
+    own offsets, as in a safetensors file): the tier reads the gate rows and then the up rows of each array from their
+    own offsets (seventy_expert_disk_sources) and gives the staging rows that ExpertStack.to_gemm gives (wpk and wsc
+    of nvfp4.pack_for_gemm of the gate rows then the up rows; down alone)."""
+    from seventy import nvfp4
+
+    experts, width, hidden = 3, 64, 192
+    rng = np.random.default_rng(5)
+    parts = {}
+    blob, offsets = bytearray(), {}
+    for e in range(experts):
+        for proj, (n, k) in (("gate", (width, hidden)), ("up", (width, hidden)), ("down", (hidden, width))):
+            codes = rng.integers(0, 256, (n, k // 2), dtype=np.uint8)
+            scales = rng.integers(0, 0x7F, (n, k // 16), dtype=np.uint8)
+            parts[e, proj] = (codes, scales)
+            for what, a in (("codes", codes), ("scales", scales)):
+                blob += bytes(int(rng.integers(1, 700)))
+                offsets[e, proj, what] = len(blob)
+                blob += a.tobytes()
+    path = tmp_path / "experts.bin"
+    path.write_bytes(bytes(blob))
+    tier = expert_disk.ExpertDisk(1.0, "cpu", threads=2, direct=direct)
+    f = tier.file(str(path))
+    descs = [expert_disk.nvfp4_desc("codes", 2 * width, hidden, file=f),
+             expert_disk.nvfp4_desc("scales", 2 * width, hidden, file=f),
+             expert_disk.nvfp4_desc("codes", hidden, width, file=f),
+             expert_disk.nvfp4_desc("scales", hidden, width, file=f)]
+    sources = {}
+    for a, what in enumerate(("codes", "scales")):
+        sources[a] = [(f, width, [offsets[e, "gate", what] for e in range(experts)]),
+                      (f, width, [offsets[e, "up", what] for e in range(experts)])]
+        sources[2 + a] = [(f, hidden, [offsets[e, "down", what] for e in range(experts)])]
+    layer = tier.add_layer(_Module(0), [0, 1, 2], descs, [(d[1],) for d in descs], [], sources)
+    tier.finish()
+    tier.fill(layer, [2, 0, 1])
+    for e in range(experts):
+        gate_up = nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(torch.from_numpy(parts[e, p][0]), torch.from_numpy(
+            parts[e, p][1]), 1.0) for p in ("gate", "up")])
+        down = nvfp4.pack_for_gemm([nvfp4.Nvfp4Weight(*(torch.from_numpy(a) for a in parts[e, "down"]), 1.0)])
+        for a, want in enumerate((gate_up.wpk, gate_up.wsc, down.wpk, down.wsc)):
+            got = tier.staging[a][e * descs[a][1] : (e + 1) * descs[a][1]].numpy()
+            assert np.array_equal(got, want.numpy().reshape(-1)), (e, a)
+    tier.close()
