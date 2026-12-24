@@ -122,7 +122,7 @@ The chat and completion endpoints take the request fields of vLLM's and llama.cp
 | `logprobs`, `top_logprobs`, `prompt_logprobs`, `logit_bias`, `allowed_token_ids`, `bad_words` | As vLLM. |
 | `typical_p`, `top_n_sigma`, `xtc_*`, `dynatemp_*`, `dry_*`, `mirostat*`, `samplers`, `repeat_last_n` | llama.cpp's sampler chain. |
 | `thinking_token_budget`, `reasoning_budget_tokens`, `cache_salt`, `cache_prompt` | Thinking budget; prefix cache. |
-| `priority` (vLLM), `service_tier` (OpenAI) | [[PLACEHOLDER priority scheduling]] |
+| `priority` (vLLM), `service_tier` (OpenAI) | Waiting requests start by tier (`priority`, `auto`, `flex`), then `priority` (lower first). |
 
 Format fields: the engine enforces the format while it samples.
 

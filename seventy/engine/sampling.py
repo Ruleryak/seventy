@@ -23,7 +23,10 @@ class SamplingParams:
     penalty_window: the presence, frequency and repetition penalties count only the last this many output tokens (0:
     all of them; llama.cpp's penalty_last_n). thinking_budget: when the first this many output tokens do not hold
     think_end (the request's thinking is still open), the next tokens are thinking_close, whose last token is
-    think_end (0: no budget; the server sets thinking_close and think_end for requests whose thinking is on)."""
+    think_end (0: no budget; the server sets thinking_close and think_end for requests whose thinking is on).
+
+    tier and priority set when the request starts (seventy.engine.scheduler): tier -1 (OpenAI's service_tier
+    priority), 0 (normal) or 1 (flex) first, then priority (vLLM's priority field, lower first), then arrival."""
 
     max_tokens: int = 256
     temperature: float = 1.0
@@ -70,6 +73,8 @@ class SamplingParams:
     cache_prompt: bool = True
     cache_salt: str = ""
     constraint: Constraint | None = None
+    tier: int = 0
+    priority: int = 0
 
     def __post_init__(self):
         self.constraint = Constraint.of(self.constraint)
@@ -102,6 +107,8 @@ class SamplingParams:
         for n in (self.logprobs, self.prompt_logprobs):
             if n is not None and not 0 <= n <= 20:
                 raise ValueError("logprobs and prompt_logprobs must be between 0 and 20")
+        if self.tier not in (-1, 0, 1):
+            raise ValueError("tier must be -1 (priority), 0 (normal) or 1 (flex)")
         if self.constraint is not None and (self.min_tokens or self.ignore_eos):
             raise ValueError("min_tokens and ignore_eos cannot be used with response_format or tool calls that the "
                              "grammar enforces: a complete reply allows only its end token")
