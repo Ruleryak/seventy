@@ -212,6 +212,8 @@ IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4, F32, F16, BF16.
   the variant's files, the base model's configuration and tokenizer, and the vision projector file.
 - The variant: a name of the panel's **Check** list, the end of the file name (`UD-Q4_K_M`), a subfolder or a file.
   A repository with one model needs no variant.
+- A repository with a safetensors model (`config.json` at its top) and GGUF files: `--model OWNER/NAME` (or
+  **Download** of the model) gets the safetensors model without the GGUF files; a variant gets that GGUF build.
 - `--draft-model mtp` uses the MTP layer in the model file, else an `mtp-*.gguf` file (downloaded when missing).
 - The command is safe to run again: files in the Hugging Face cache are not downloaded again.
 

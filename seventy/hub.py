@@ -72,8 +72,9 @@ def gguf_name(name: str) -> tuple[str, str] | None:
 
 
 def resolve(name: str, what: str = "model", draft_mtp: bool = False, vision: bool = True) -> str:
-    """The checkpoint folder for name: the folder itself, the cache folder of the model ID (downloaded first), or the
-    model folder of a GGUF variant (resolve_gguf; draft_mtp and vision as there)."""
+    """The checkpoint folder for name: the folder itself, the cache folder of the model ID (downloaded first; of a
+    mixed repository, panel.models.is_mixed_files, its safetensors model without the GGUF files), or the model folder
+    of a GGUF variant (resolve_gguf; draft_mtp and vision as there; also a variant of a mixed repository)."""
     folder = Path(name).expanduser()
     if folder.is_dir():
         return str(folder)
@@ -106,8 +107,10 @@ def resolve(name: str, what: str = "model", draft_mtp: bool = False, vision: boo
         raise ModelNotFound(why)
     if gguf_repo_variants(files):
         return resolve_gguf(name, None, what=what, draft_mtp=draft_mtp, vision=vision)
+    from .panel.models import is_mixed_files
+
     try:
-        return snapshot_download(name)
+        return snapshot_download(name, ignore_patterns=["*.gguf"] if is_mixed_files(files) else None)
     except Exception as e:
         raise ModelNotFound(f"cannot get the {what} {name} from the Hugging Face Hub: {type(e).__name__}: {e}") from e
 

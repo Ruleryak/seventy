@@ -510,6 +510,34 @@ async function removeFolder(path) {
   await loadModelsPage(true);
 }
 
+/* The facts of the GGUF files of a repository (a GGUF repository, or the GGUF files of a mixed one). */
+function ggufWhat(d) {
+  const n = (d.variants || []).length;
+  return [d.architecture ? `GGUF files of ${d.architecture}` : "GGUF files",
+    d.base_model ? `configuration and tokenizer from ${d.base_model}` : "", d.vision ? `reads ${d.video === false ? "images" : "images and video"} (${d.mmproj_file.file})` : "text only",
+    d.mtp_file ? `Download adds the ${d.mtp_file.kind || "MTP"} file ${d.mtp_file.file} to variants without an MTP layer` : d.mtp_problem || "",
+    `${n} variant${n === 1 ? "" : "s"}`].filter(Boolean).join("; ");
+}
+/* One row per GGUF variant that seventy reads (with its Download), and one row for the others. */
+function ggufVariantRows(repo, d) {
+  const rows = [];
+  const variants = (d.variants || []).slice().sort((a, b) => a.size - b.size);
+  const ok = variants.filter((v) => !v.reasons.length), bad = variants.filter((v) => v.reasons.length);
+  for (const v of ok) {
+    const tested = MODELS.catalog.entries.some((e) => e.repo === repo && e.variant === v.name);
+    const key = `${repo}|${v.name}`;
+    rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "tested") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
+      about: (v.gpu_bytes !== undefined ? `${fmt.gib(v.gpu_bytes)} on the GPUs${v.host_bytes ? `, ${fmt.gib(v.host_bytes)} in host memory` : ""}.`
+        : tested ? "The GPU columns come from the tested build, with its drafter." : "Download reads this variant's headers; then the Installed tab shows its GPU columns.") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
+      size: fmt.gb(v.size), rows: v.rows || undefined, span: v.rows ? undefined : "not known before Download",
+      action: downloadAction(key, { repo, variant: v.name }, v.size, { repo, variant: v.name, mtp: true }) }));
+  }
+  if (bad.length) {
+    const why = [...new Set(bad.map((v) => v.reasons[0]))].join("; ");
+    rows.push(itemRow({ sub: true, name: `${bad.length} other variant${bad.length > 1 ? "s" : ""}`, about: `${bad.map((v) => v.name).join(", ")}: ${why}.`, span: "seventy cannot read these" }));
+  }
+  return rows;
+}
 function checkRows(c) {
   const rows = [];
   const d = c.details || {};
@@ -517,26 +545,8 @@ function checkRows(c) {
   rows.push(groupRow(c.name, "", badge));
   const installed = MODELS.list.find((m) => m.name === c.name);
   if (c.kind === "gguf") {
-    const variants = (d.variants || []).slice().sort((a, b) => a.size - b.size);
-    const ok = variants.filter((v) => !v.reasons.length), bad = variants.filter((v) => v.reasons.length);
-    const what = [d.architecture ? `GGUF files of ${d.architecture}` : "GGUF files",
-      d.base_model ? `configuration and tokenizer from ${d.base_model}` : "", d.vision ? `reads ${d.video === false ? "images" : "images and video"} (${d.mmproj_file.file})` : "text only",
-      d.mtp_file ? `Download adds the ${d.mtp_file.kind || "MTP"} file ${d.mtp_file.file} to variants without an MTP layer` : d.mtp_problem || "",
-      `${variants.length} variant${variants.length === 1 ? "" : "s"}`].filter(Boolean).join("; ");
-    rows.push(itemRow({ sub: true, name: "What it is", about: sentence(what) + (c.reasons.length ? ` ${sentence(c.reasons.join("; "))}` : ""), span: c.ok ? "fits per variant below" : "" }));
-    for (const v of ok) {
-      const tested = MODELS.catalog.entries.some((e) => e.repo === c.name && e.variant === v.name);
-      const key = `${c.name}|${v.name}`;
-      rows.push(itemRow({ name: `GGUF ${v.name}`, tags: [tested ? el("span", { class: "badge acc" }, "tested") : "", v.mtp ? el("span", { class: "badge acc" }, "MTP layer") : ""],
-        about: (v.gpu_bytes !== undefined ? `${fmt.gib(v.gpu_bytes)} on the GPUs${v.host_bytes ? `, ${fmt.gib(v.host_bytes)} in host memory` : ""}.`
-          : tested ? "The GPU columns come from the tested build, with its drafter." : "Download reads this variant's headers; then the Installed tab shows its GPU columns.") + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
-        size: fmt.gb(v.size), rows: v.rows || undefined, span: v.rows ? undefined : "not known before Download",
-        action: downloadAction(key, { repo: c.name, variant: v.name }, v.size, { repo: c.name, variant: v.name, mtp: true }) }));
-    }
-    if (bad.length) {
-      const why = [...new Set(bad.map((v) => v.reasons[0]))].join("; ");
-      rows.push(itemRow({ sub: true, name: `${bad.length} other variant${bad.length > 1 ? "s" : ""}`, about: `${bad.map((v) => v.name).join(", ")}: ${why}.`, span: "seventy cannot read these" }));
-    }
+    rows.push(itemRow({ sub: true, name: "What it is", about: sentence(ggufWhat(d)) + (c.reasons.length ? ` ${sentence(c.reasons.join("; "))}` : ""), span: c.ok ? "fits per variant below" : "" }));
+    rows.push(...ggufVariantRows(c.name, d));
     return rows;
   }
   const key = c.name;
@@ -549,6 +559,10 @@ function checkRows(c) {
     about: (c.ok ? facts : sentence(c.reasons.join("; "))) + (MODELS.errors[key] ? ` ${MODELS.errors[key]}` : ""),
     size: c.size ? fmt.gb(c.size) : "", rows: c.kind === "target" && c.ok && d.rows ? d.rows : undefined,
     span: c.kind === "drafter" ? "used with its model, on the model's GPUs" : !c.ok ? "cannot start" : d.rows ? undefined : "not known before a check", action }));
+  if (d.gguf && (d.gguf.variants || []).length) {
+    rows.push(itemRow({ sub: true, name: "Also GGUF files", about: sentence(`${ggufWhat(d.gguf)}. Download above takes the safetensors model without them; each variant below is a build of its own`), span: "fits per variant below" }));
+    rows.push(...ggufVariantRows(c.name, d.gguf));
+  }
   return rows;
 }
 function folderRows(f) {

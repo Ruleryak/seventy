@@ -1,5 +1,7 @@
 """Model names on the command line: folders, Hugging Face model IDs and the served model name."""
 
+from pathlib import Path
+
 import pytest
 
 from seventy import hub
@@ -319,6 +321,35 @@ def test_a_gguf_variant_becomes_one_model_folder(gguf_hub):
                                                 r"Hub \(FileNotFoundError: 404 unsloth/Big-GGUF\), and .*models has no "
                                                 r"model folder of it"):
         hub.resolve("unsloth/Big-GGUF:BF16")
+
+
+def test_a_mixed_repository_gives_its_safetensors_model_or_a_named_gguf_build(gguf_hub, monkeypatch):
+    """A repository with a safetensors model (config.json at its top) and GGUF builds beside it: --model owner/name
+    gives the safetensors model without the GGUF files; a named GGUF variant (owner/name:VARIANT or the path of its
+    file) gives the model folder of that GGUF build, with the repository's own configuration and tokenizer."""
+    import huggingface_hub
+
+    qwen = {"general.architecture": "qwen35"}
+    gguf_hub.repos["owner/Mixed"] = {"files": {**BASE, "model-00002-of-00002.safetensors": "",
+                                               "gguf/Mixed-Q4_K_M.gguf": qwen, "gguf/Mixed-Q8_0.gguf": qwen,
+                                               "mmproj-BF16.gguf": {"general.architecture": "clip"}}}
+    fixture_snapshot = huggingface_hub.snapshot_download
+    whole = []
+
+    def snapshot_download(repo, allow_patterns=None, ignore_patterns=None, **kw):
+        if allow_patterns is None:
+            whole.append((repo, ignore_patterns))
+            return "/snap"
+        return fixture_snapshot(repo, allow_patterns=allow_patterns, **kw)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    assert hub.resolve("owner/Mixed") == "/snap" and whole == [("owner/Mixed", ["*.gguf"])]
+    folder = Path(hub.resolve("owner/Mixed:Q4_K_M"))
+    assert sorted(p.name for p in folder.glob("*.gguf")) == ["Mixed-Q4_K_M.gguf", "mmproj-BF16.gguf"]
+    assert (folder / "config.json").exists() and (folder / "tokenizer.json").exists()
+    assert hub.resolve("owner/Mixed/gguf/Mixed-Q4_K_M.gguf") == str(folder)
+    assert ("snapshot", "owner/Mixed", ("gguf/Mixed-Q4_K_M.gguf",), False) in gguf_hub.calls
+    assert whole == [("owner/Mixed", ["*.gguf"])]
 
 
 def test_a_gguf_variant_takes_an_mtp_file_only_when_it_has_no_mtp_layer(gguf_hub):

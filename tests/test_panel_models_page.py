@@ -998,6 +998,89 @@ def test_a_gguf_check_reads_no_header_until_one_variant_is_chosen(monkeypatch):
     assert sorted(read) == ["o/m-GGUF/Q8_0/m-Q8_0-00001-of-00002.gguf", "o/m-GGUF/Q8_0/m-Q8_0-00002-of-00002.gguf"]
 
 
+MIXED = {"config.json": 2, "tokenizer.json": 2, "chat_template.jinja": 2, "model.safetensors.index.json": 2,
+         "model-00001-of-00002.safetensors": 600, "model-00002-of-00002.safetensors": 400, "adapter/README.md": 2,
+         "mmproj-Inkling-2-Mini-BF16.gguf": 50, "gguf/m-Q4_K_M.gguf": 300, "gguf/m-Q8_0.gguf": 500, "gguf/Q8_0.json": 2}
+"""The files of a mixed repository: an Inkling 2 Mini fine-tune in safetensors with GGUF builds and the vision
+projector beside it."""
+
+
+def mixed_hub(monkeypatch, read: list) -> None:
+    """A Hub without network that holds the mixed repository o/mixed (MIXED, Inkling 2 Mini's config.json); a header
+    read is recorded in read and gives no header."""
+    import huggingface_hub
+    from test_config_keys import inkling_raw
+
+    class Api:
+        def __init__(self, **kw):
+            pass
+
+        def model_info(self, repo, revision=None, files_metadata=False):
+            siblings = [type("S", (), {"rfilename": n, "size": z})() for n, z in MIXED.items()]
+            return type("I", (), {"siblings": siblings, "card_data": None, "gguf": None, "sha": "e" * 40})()
+
+    class Fs:
+        def __init__(self, **kw):
+            pass
+
+        def read_text(self, path):
+            if path == "o/mixed/config.json":
+                return json.dumps(inkling_raw())
+            if path == "o/mixed/model.safetensors.index.json":
+                return json.dumps({"weight_map": {"model.a": "model-00001-of-00002.safetensors",
+                                                  "model.b": "model-00002-of-00002.safetensors"}})
+            raise FileNotFoundError(path)
+
+    def headers(fs, paths, tell):
+        read.extend(paths)
+        return {p: ValueError("no header in this test") for p in paths}
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", Fs)
+    monkeypatch.setattr(models, "_remote_headers", headers)
+
+
+def test_a_mixed_repository_checks_its_safetensors_model_and_lists_its_gguf_builds(monkeypatch):
+    """A repository with a safetensors model (config.json at its top) and GGUF files beside it: the check of its model
+    ID is the check of the safetensors model, which reads no GGUF file (the families' folder rules would read the
+    header of an empty stand-in), and details["gguf"] lists the GGUF variants (the Models page offers each as a build
+    of its own); the check of a named GGUF variant is the check of that GGUF build (its headers only)."""
+    read = []
+    mixed_hub(monkeypatch, read)
+    variants = set(models.gguf_variants(list(MIXED)))
+    assert models.is_mixed_files(MIXED) and len(variants) == 2
+    whole = models.check_remote("o/mixed", gpu_bytes=V100_CUDA, gpu_count=4)
+    assert whole.kind != "gguf" and whole.size == 1000 and read == []
+    assert {v["name"] for v in whole.details["gguf"]["variants"]} == variants
+    assert whole.details["gguf"]["base_model"] == "o/mixed"
+    q4 = next(v for v in variants if "Q4_K_M" in v)
+    one = models.check_remote("o/mixed", only=q4)
+    assert one.kind == "gguf" and read == ["o/mixed/gguf/m-Q4_K_M.gguf"]
+    assert not models.is_mixed_files({"config.json": 2, "One-Q4_K_M.gguf": 300})
+    assert not models.is_mixed_files({"config.json": 2, "model.safetensors": 600})
+
+
+def test_a_download_of_a_mixed_repository_leaves_out_its_gguf_files(tmp_path, monkeypatch):
+    """Download of the model ID of a mixed repository (no variant) fetches the safetensors model and the other files,
+    not the GGUF files (Download of a GGUF variant fetches that build); its total counts the same files."""
+    import huggingface_hub
+
+    mixed_hub(monkeypatch, [])
+    got = []
+
+    def snapshot_download(repo, allow_patterns=None, **kw):
+        got.append(allow_patterns)
+        return str(tmp_path / "snap")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    dl = models.Downloads(tmp_path)
+    d = dl.start("o/mixed")
+    dl.ended[d.id].wait(10)
+    assert d.state == "done", d.error
+    assert sorted(got[0]) == sorted(f for f in MIXED if not f.endswith(".gguf"))
+    assert d.total == sum(z for f, z in MIXED.items() if not f.endswith(".gguf"))
+
+
 def test_a_plan_with_the_ladder_starts_no_probe_and_is_kept(cache, tmp_path, monkeypatch):
     """POST /api/plan with "probe": false starts no probe; with "ladder" it gives the KV cache tokens of each stream
     count; the same request again gets the kept answer (no new plan). POST /api/probe (a user's click) starts the

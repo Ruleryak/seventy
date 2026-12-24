@@ -481,7 +481,9 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
     (count_rows): a recommended build's catalog_rows, else the estimate of fit_tokens with the drafter that the Start
     page picks once the repository is on this machine (remote_drafter; drafters: the scan's drafters), the experts on
     the GPUs. progress(step, done, total) is called as the check goes on; only: for a GGUF repository, the one
-    variant whose headers are read (check_gguf_remote)."""
+    variant whose headers are read (check_gguf_remote). A mixed repository (is_mixed_files) gives the check of its
+    safetensors model with details["gguf"]: the facts and the variants of its GGUF files, as check_gguf_remote lists
+    them; with only, the check of that GGUF variant."""
     from huggingface_hub import HfApi, HfFileSystem
 
     repo = repo.strip()
@@ -493,7 +495,8 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
                                                                              files_metadata=True)
     files = {s.rfilename: s.size or 0 for s in info.siblings or []}
     size = sum(v for k, v in files.items() if k.endswith(".safetensors"))
-    if is_gguf_files(files):
+    mixed = is_mixed_files(files)
+    if is_gguf_files(files) or (mixed and only is not None):
         out = check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, only)
         out.details["revision"] = getattr(info, "sha", None)
         return out
@@ -525,6 +528,8 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
             return ModelInfo(repo, repo, "unknown", False, size, [reason])
         family = families.for_raw(raw)
         own_mtp = family.folder_has_mtp(skeleton) if family is not None else None
+        if own_mtp is False and family is families.named("inkling2") and inkling_drafter_file(files):
+            own_mtp = bool(raw.get("mtp_config"))
         tokenizer = (family.tokenizer_file(skeleton) if family is not None else tokenizer_path(skeleton)).is_file()
         if own_mtp is not None:
             mtp = own_mtp
@@ -546,6 +551,11 @@ def check_remote(repo: str, revision: str | None = None, endpoint: str | None = 
         out.details["rows"] = catalog_rows(entry, gpu_bytes, gpu_count) or out.details["rows"]
         out.details["drafter"] = out.details["rows"][0].get("drafter") if out.details["rows"] else None
     out.details["revision"] = getattr(info, "sha", None)
+    if mixed:
+        gguf = check_gguf_remote(repo, info, files, revision, endpoint, token, gpu_bytes, gpu_count, tell, None)
+        out.details["gguf"] = {k: gguf.details.get(k) for k in ("variants", "base_model", "architecture", "vision",
+                                                                  "video", "mmproj_file", "mtp_file", "mtp_problem")}
+        out.details["gguf"]["reasons"] = list(gguf.reasons)
     return out
 
 
@@ -578,10 +588,11 @@ def remote_base_config(fs, repo: str, endpoint=None, token=None) -> dict:
 def remote_skeleton(fs, base: str, files: dict, folder: Path) -> Path:
     """A folder with the names of a Hub repository's files, for the families' folder rules (folder_config,
     folder_has_mtp, tokenizer_file) before a download: REMOTE_CONFIG_FILES with their content, every other file
-    empty."""
+    empty, except the GGUF files: the folder rules read the header of a GGUF file (an empty one cannot be read), so
+    the check finds GGUF files by their names (inkling_drafter_file, gguf_variants)."""
     for name in files:
         target = folder / name
-        if not target.resolve().is_relative_to(folder.resolve()):
+        if name.endswith(".gguf") or not target.resolve().is_relative_to(folder.resolve()):
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         if name in REMOTE_CONFIG_FILES:
@@ -655,6 +666,15 @@ def is_gguf_files(files) -> bool:
     """Whether a repository with these files is a GGUF repository: GGUF files and no config.json at its top (a
     folder of safetensors files beside the GGUF files does not count)."""
     return any(k.endswith(".gguf") for k in files) and "config.json" not in files
+
+
+def is_mixed_files(files) -> bool:
+    """Whether a repository with these files holds a safetensors model (config.json and safetensors files at its top)
+    and GGUF model variants beside it (gguf_variants): a mixed repository. Its model ID gives the safetensors model
+    (without the GGUF files); a named GGUF variant gives that GGUF build (check_gguf_remote)."""
+    files = list(files)
+    return ("config.json" in files and any(f.endswith(".safetensors") and "/" not in f for f in files)
+            and bool(gguf_variants(files)))
 
 
 OTHER_FORMATS = {".strata": "Strata", ".basalt": "Basalt", ".mlx": "MLX", ".exl2": "ExLlamaV2", ".bin": "PyTorch"}
@@ -2038,6 +2058,8 @@ class Downloads:
             d.state, d.error = "failed", f"{type(e).__name__}: {e}"
 
     def _run(self, d: Download, token: str | None, adapter: bool = False) -> None:
+        """A repository download into the Hugging Face cache: every file, except the GGUF files of a mixed
+        repository (is_mixed_files: its safetensors model); adapter: the loop adapter file and its JSON file."""
         from huggingface_hub import HfApi, snapshot_download
 
         from ..config import loop_adapter_choice
@@ -2046,9 +2068,10 @@ class Downloads:
         try:
             api = HfApi(endpoint=d.endpoint or None, token=token or None)
             info = api.model_info(d.repo, revision=d.revision, files_metadata=True)
-            files = None
+            names = [s.rfilename for s in info.siblings or []]
+            files = [f for f in names if not f.endswith(".gguf")] if is_mixed_files(names) else None
             if adapter:
-                files = loop_adapter_choice(s.rfilename for s in info.siblings or [])
+                files = loop_adapter_choice(names)
                 if files is None:
                     raise ValueError(f"{d.repo} has no loop adapter file with its JSON file")
                 files = list(files)
