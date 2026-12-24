@@ -1366,10 +1366,14 @@ class MoE:
         of a step (cpu_experts step, one row per pick, local expert ids: _host_picks) on side stream 5 while the
         current stream goes on. A layer of the expert disk tier first gets the host experts that the step uses into
         the staging bank (_stage_disk, on the current stream, which the side stream and the GPU's picks wait for);
-        the next layer's stage comes after _cpu_join."""
+        the next layer's stage comes after _cpu_join. The layer keeps the step's CPU ids (cpu_ids_live) until its next
+        step: they are made on the current stream and read by the side stream's copy, so their memory must not go back
+        to the current stream's allocator before the join (a later kernel of the step could take it and overwrite them
+        before the copy runs)."""
         if getattr(self, "disk_layer", None) is not None:
             self._stage_disk(ids.reshape(-1).to(torch.int32).contiguous())
         host, cpu_ids = MoE._host_picks(self, ids)
+        self.cpu_ids_live = cpu_ids
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 5)
         side.wait_stream(cur)
