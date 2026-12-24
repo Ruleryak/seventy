@@ -464,10 +464,11 @@ class Engine:
         config.max_num_seqs = memory.engine_streams(config.max_num_seqs, budget_min, per_slot, per_block,
                                                     config.max_model_len, config.block_size, config.prefix_cache,
                                                     config.cache_entries, has_host)
+        num_blocks, entries = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block,
+                                               config.max_model_len, config.block_size, config.prefix_cache,
+                                               config.cache_entries, has_host)
         if auto:
-            blocks, _ = memory.kv_blocks(budget_min, config.max_num_seqs, per_slot, per_block, config.max_model_len,
-                                         config.block_size, config.prefix_cache, config.cache_entries, has_host)
-            whole = (blocks * config.block_size >= config.max_model_len
+            whole = (num_blocks * config.block_size >= config.max_model_len
                      and config.max_num_seqs >= memory.AUTO_FULL_STREAMS)
             target = (f"hold one request at the full context ({config.max_model_len:,} tokens)" if whole else
                       f"leave a KV cache of at least {min(memory.SMALL_KV_TOKENS, config.max_model_len):,} tokens")
@@ -475,16 +476,12 @@ class Engine:
                             f"(--max-num-seqs sets them)")
         slots = config.max_num_seqs
         need = -(-config.max_model_len // config.block_size)
-        entries = memory.prefix_entries(config.max_num_seqs, config.prefix_cache, config.cache_entries, budget_min,
-                                        per_slot, has_host, min(need, 64) * per_block)
         total_slots = slots + entries
         state = (total_slots + 1) * per_slot
-        num_blocks = (budget_min - state) // per_block
         if num_blocks < min(need, 64):
             offload = getattr(config, "expert_offload", 0.0) < 1.0 and memory.can_offload(self.model_config,
                                                                                          config.model)
             raise RuntimeError(memory.kv_shortage(budget_min, state, slots, entries, offload))
-        num_blocks = min(num_blocks, need * total_slots)
         _stage("cache", f"{num_blocks * config.block_size} KV tokens on each GPU")
         small = memory.small_kv_warning(num_blocks * config.block_size, config.max_model_len, slots, per_slot)
         if small:
@@ -512,7 +509,10 @@ class Engine:
         """The KV cache, state slots, runner, CUDA graphs and scheduler on every rank, for num_blocks blocks and
         total_slots slots (entries of them prefix-cache entries). The graphs have the buckets of the configured
         streams (start_streams of max_num_seqs: the profile run's small cache comes before the automatic count),
-        also on a small cache. Returns the memory the graphs took on this GPU."""
+        also on a small cache. Returns the memory the graphs took on this GPU: the allocator gives its cached free
+        blocks back first, because the capture gives them back at its end (torch.cuda.empty_cache in graphs.py and
+        spec_graphs.py), which hid the graphs' growth (Inkling 2 Mini with its DSpark drafter on one GPU: 0 bytes
+        measured, 186 MiB built)."""
         config, tp = self.config, self.config.tensor_parallel
         kv_name = "int8" if self._kv_dtype == torch.int8 else "float16"
         for conn in self._peers:
@@ -533,6 +533,8 @@ class Engine:
         self._mtp_ready: dict[int, bool] = {}
         slots = start_streams(config.max_num_seqs)
         need = -(-config.max_model_len // config.block_size)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
         before_graphs = torch.cuda.memory_reserved(self.device)
         if graphs:
             _stage("graphs", "capturing CUDA graphs")
@@ -657,8 +659,12 @@ class Engine:
         routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
         the larger peak counts; and the vision tower on the largest image the server takes (_vision_peak). The CUDA
-        graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak
-        and the image embeddings plus the prompt step, plus the graphs, plus a margin of a tenth (at least
+        graphs of the configured buckets are captured once to measure them, less the memory that the profile made and
+        keeps after it (kept: buffers that the model makes once and keeps, such as Mistral 5 Nano's sparse-attention
+        selection workspace of the graphs' longest block table, 304 MiB at a context of 1,048,576 tokens, which the
+        graphs' warm-up makes; the KV budget already leaves it out). Reserve = the larger of the vision peak
+        with the image embeddings that can wait meanwhile and the prompt step with the image embeddings that it can
+        hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
         memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
         full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN)."""
         from .sampling import SamplingParams
@@ -671,9 +677,10 @@ class Engine:
         blocks = sum(-(-(n + 64) // config.block_size) for n in sizes) + 8
         free, total = torch.cuda.mem_get_info(self.device)
         cap = min(total, getattr(self, "_cap", total))
+        before = torch.cuda.memory_allocated(self.device)
         try:
             graphs = self._build(blocks, max(2, len(sizes)), 0, config.cuda_graphs)
-            vision, embeddings = self._vision_peak() if self.vision else (0, 0)
+            vision, embeddings, rows = self._vision_peak() if self.vision else (0, 0, 1)
             peaks = []
             for spread in (False, True):
                 self._peak_reset()
@@ -692,7 +699,12 @@ class Engine:
                                                           cap < total)) from None
         prompt = max(peaks)
         self._teardown()
-        activations = max(vision, embeddings + prompt)
+        torch.cuda.synchronize(self.device)
+        kept = max(0, torch.cuda.memory_allocated(self.device) - before)
+        graphs = max(0, graphs - kept)
+        held, waiting = memory.pending_image_bytes(embeddings // max(1, rows), rows, config.prefill_budget) \
+            if self.vision else (0, 0)
+        activations = max(vision + waiting, held + prompt)
         margin = max(memory.RESERVE_MARGIN, activations // 10)
         reserve = activations + graphs + margin
         gib = lambda b: f"{b / 2**30:.2f}"
@@ -700,15 +712,15 @@ class Engine:
                          f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
                          f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
-                         "margin": margin}
+                         "profile_kept": kept, "margin": margin}
 
-    def _vision_peak(self) -> tuple[int, int]:
-        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings), measured
-        on the family's probe image (Family.vision_probes: the largest image, or one with a few pixels less, whose
-        figures scale to the largest image's pixels)."""
+    def _vision_peak(self) -> tuple[int, int, int]:
+        """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings, its
+        embedding rows), measured on the family's probe image (Family.vision_probes: the largest image, or one with
+        a few pixels less, whose figures scale to the largest image's pixels)."""
         images, largest = families.of(self.model_config).vision_probes(self.model_config, self.config.model,
                                                                          self.config.max_image_pixels)
-        peak = kept = 0
+        peak = kept = rows = 0
         for pixels in images:
             self._peak_reset()
             self.runner.encode("profile", pixels)
@@ -716,8 +728,9 @@ class Engine:
             scale = max(1.0, largest / area)
             size = self.runner.images["profile"].numel() * self.runner.images["profile"].element_size()
             peak, kept = max(peak, int(self._peak() * scale)), max(kept, int(size * scale))
+            rows = max(rows, int(self.runner.images["profile"].shape[0] * scale))
             self.runner.release(["profile"])
-        return peak, kept
+        return peak, kept, rows
 
     def _watch_start(self) -> None:
         """Start the worker watch (_watch_workers) in a daemon thread."""
@@ -966,7 +979,7 @@ class Engine:
                 d = tier.stats()
                 self.stats.update(expert_disk_hits=d["hits"], expert_disk_reads=d["misses"],
                                   expert_disk_read_bytes=d["bytes"], expert_disk_read_s=round(d["read_s"], 3))
-        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS:
+        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS and hasattr(self, "memory"):
             self._recheck_cap()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits
@@ -1102,6 +1115,7 @@ class Engine:
         or PLAIN for a step without drafts) and the grammar jobs of the step (Grammars.fill: (matcher, drafts, first
         board row) of each constrained sequence, whose row j takes board row first + j: mask_base), or None when the
         work needs the step outside the graphs. The masks themselves come later (_post_masks)."""
+        from .penalties import BAN_SLOTS
         from .spec import STOP_SLOTS
         from .spec_graphs import PLAIN, not_eligible, step_rows
 
@@ -1116,8 +1130,10 @@ class Engine:
             r = w.request
             p = r.params
             stop, limit = self._stops(r)
+            early = max(0, p.min_tokens - len(r.output))
+            ban = [*self.eos, *p.stop_token_ids] if early else []
             reason = ("drafts" if len(r.draft) < k else not_eligible(p)
-                      or ("min_tokens" if len(r.output) < p.min_tokens else None)
+                      or ("min_tokens" if len(ban) > BAN_SLOTS else None)
                       or ("stop_tokens" if len(stop) > STOP_SLOTS else None))
             if reason is not None:
                 self._host_step(reason)
@@ -1126,7 +1142,7 @@ class Engine:
                    "table": r.blocks, "table_key": (r.id, r.blocks_epoch),
                    "temp": p.temperature, "top_k": p.top_k if p.temperature > 0 else 1, "top_p": p.top_p,
                    "min_p": p.min_p, "q": r.draft_q, "cand": r.draft_cand, "stop": stop, "limit": limit,
-                   "logprobs": p.logprobs is not None}
+                   "logprobs": p.logprobs is not None, "bias": p.logit_bias, "ban": ban, "ban_rows": early}
             if penalties.has_penalty(p):
                 row.update(zip(penalties.PEN_FIELDS, penalties.values(p)))
                 if r.pen_slot != r.slot or r.pen_len != len(r.output):

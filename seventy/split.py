@@ -126,5 +126,9 @@ def kv_groups(heads: int, kv: int, size: int) -> list[tuple[int, ...]] | None:
     return out
 
 
+GATHER_SUM_BYTES = 1 << 20
+"""parallel.ordered_all_reduce of up to this many bytes gathers every rank's whole tensor (one collective); a larger
+one exchanges shards (all_to_all), adds this rank's shard and gathers the sums, which moves as many bytes as a ring
+all-reduce."""
 VOCAB_ALIGN = 64
 MLP_ALIGN = 64

@@ -36,6 +36,13 @@ conversation's earlier turn; a snapshot only when a newer snapshot extends it: a
 snapshot of its own prompt, which the next turn needs when it diverges inside the output), or when it diverged: a
 request matched a shorter entry with the same tokens at the start and went on differently (agent clients send the
 next turn without the model's earlier thinking, so the final entries of their turns never match again).
+
+Priority: waiting requests start in the order of their tier (SamplingParams.tier: priority, normal, flex), then their
+priority (lower first), then their arrival. The order applies only to requests that have not started. A running
+stream is never preempted for a request of a higher priority, and it decodes in every step as before. When KV blocks
+run out, the newest running stream is preempted (whatever its tier), and it resumes before every request that has not
+started, in arrival order. So the oldest stream is never preempted, and every stream that starts also finishes.
+Requests with the default tier and priority start in arrival order, as in a FIFO queue.
 """
 
 from __future__ import annotations
@@ -295,9 +302,10 @@ class PrefixIndex:
     entries, not the sum of the entries' lengths. Entries with the same number of tokens are also kept together
     (lengths, exact), and each entry's last node (nodes), so that a removal goes up the parents without comparing
     tokens. Results come in the order in which the entries were added (the order of the list, which only appends).
-    New entries wait in pending until a call needs the tree (catch_up), so a cache whose list scans stay cheap does
-    not pay for it, and an entry that leaves before that never goes in. version counts the changes of the tree (a
-    path of an older version can name nodes that the tree no longer has)."""
+    New entries wait in pending until calls put them into the tree (catch_up, a budget of tokens at a time), so a
+    cache whose list scans stay cheap does not pay for it, an entry that leaves before that never goes in, and no
+    single call pays for many entries. version counts the changes of the tree (a path of an older version can name
+    nodes that the tree no longer has)."""
 
     def __init__(self, entries=()):
         self.root = _Node(0, [])
@@ -310,14 +318,27 @@ class PrefixIndex:
         for e in entries:
             self.add(e)
 
-    def catch_up(self) -> None:
-        """Put the pending entries into the tree, in the order they were added. The slices of the node spans that
-        their walks make are kept for all of them (spans), so that an entry costs about one slice of the tokens that
-        it shares with the tree."""
-        pending, self.pending = self.pending, {}
+    def catch_up(self, budget: int | None = None) -> int:
+        """Put the pending entries into the tree: all of them, in the order they were added; or with a budget of
+        tokens, the newest first (they stay longest: evictions take the least recently used), each when its token
+        count fits into what is left of the budget, for which it then counts the tokens that it shares with the tree
+        before plus COMMON_PREFIX_STEP. Returns the budget that is left (0 without a budget). The slices of the node
+        spans that their walks make are kept for all of them (spans), so that an entry costs about one slice of the
+        tokens that it shares with the tree."""
         spans: dict = {}
-        for e in pending.values():
-            self._insert(e, spans=spans)
+        if budget is None:
+            pending, self.pending = self.pending, {}
+            for e in pending.values():
+                self._insert(e, spans=spans)
+            return 0
+        for key in reversed(list(self.pending)):
+            e = self.pending[key]
+            if len(e.tokens) <= budget:
+                del self.pending[key]
+                budget -= self._insert(e, spans=spans) + COMMON_PREFIX_STEP
+                if budget <= 0:
+                    return 0
+        return budget
 
     def path(self, tokens: list[int]) -> list[_Node]:
         """The nodes whose whole path tokens start tokens, from the root (walk)."""
@@ -378,7 +399,9 @@ class PrefixIndex:
         self._length_add(key, e)
         self._insert(e, path if path is not None and self._attached(path) else None)
 
-    def _insert(self, e: CacheEntry, path: list[_Node] | None = None, spans: dict | None = None) -> None:
+    def _insert(self, e: CacheEntry, path: list[_Node] | None = None, spans: dict | None = None) -> int:
+        """Put e into the tree (catch_up, insert). Returns the tokens that e shares with the tree before (its walk's
+        reach; len(e.tokens) when a path was given)."""
         key, tokens = id(e), e.tokens
         n = len(tokens)
         self.version += 1
@@ -408,6 +431,7 @@ class PrefixIndex:
             node.under[key] = e
         nodes[-1].ends[key] = e
         self.nodes[key] = nodes[-1]
+        return n if reach is None else reach
 
     def remove(self, e: CacheEntry) -> None:
         key, tokens = id(e), e.tokens
@@ -588,6 +612,27 @@ INDEX_FACTOR = 8
 """PrefixCache takes its indexes instead of the list scans for a token list of n tokens when the scans would read
 more than INDEX_FACTOR * n tokens: a call through the indexes reads about n to 2 n tokens (two slices of the shared
 spans), and each pending entry about as many as it shares with the tree when it goes in."""
+CATCH_UP_SHARE = 4
+"""The calls through the indexes put pending entries into the trees with the tokens that they read less than the
+list scans would, divided by CATCH_UP_SHARE (an entry that goes in reads up to about 4 times its length: slices of
+its tokens and of the node spans, and the steps of common_prefix), so that they read no more than the list scans
+would. lookup keeps its part for the next add (_credit; the next lookup through the indexes replaces it), so that the
+walks that lookup leaves for branch_point stay valid."""
+
+
+def _starts(entries, tokens: list[int], floor: int, accept=None) -> tuple[list[CacheEntry], int]:
+    """Of entries (in their order), those whose tokens are the first m of tokens for floor <= m < len(tokens) and
+    that accept gives True for (all without accept), and the tokens that the comparisons read. An entry is compared
+    in full only when its last token is the token of tokens at that place."""
+    n, out, read = len(tokens), [], 0
+    for e in entries:
+        t = e.tokens
+        m = len(t)
+        if floor <= m < n and (accept is None or accept(e)) and (not m or t[m - 1] == tokens[m - 1]):
+            read += m
+            if tokens[:m] == t:
+                out.append(e)
+    return out, read
 
 
 class PrefixCache(_IndexedList):
@@ -604,6 +649,7 @@ class PrefixCache(_IndexedList):
         self.max_entries = max_entries
         self.host = host
         self._walked: tuple | None = None
+        self._credit = 0
         self.clock = itertools.count()
         self.pinned: CacheEntry | None = None
         self.fresh: set[int] = set()
@@ -615,10 +661,14 @@ class PrefixCache(_IndexedList):
     def _all(self) -> list[CacheEntry]:
         return self._entries + self.host._entries if self.host is not None else self._entries
 
-    def _catch_up(self) -> None:
-        """Put the pending entries of both indexes into their trees."""
+    def _catch_up(self, budget: int) -> None:
+        """Put pending entries of the GPU index, then of the host index, into their trees: those whose token counts
+        fit into budget tokens together (PrefixIndex.catch_up)."""
         for index in self._indexes():
-            index.catch_up()
+            if budget <= 0:
+                return
+            if index.pending:
+                budget = index.catch_up(budget)
 
     def _indexes(self) -> list[PrefixIndex]:
         """The index of the GPU entries, then that of the host tier's."""
@@ -629,14 +679,21 @@ class PrefixCache(_IndexedList):
         the GPU and the host index (PrefixIndex.walk). The scheduler passes the same token list to lookup and
         branch_point (and to find and add): the walks of the last list are kept while neither index changed (the
         caller does not change a list that it passed)."""
-        walked = self._walked
+        kept = self._kept(tokens)
+        if kept is not None:
+            return kept
         indexes = self._indexes()
-        if (walked is not None and walked[0] is tokens and walked[1] == len(tokens)
-                and walked[2] == [(index, index.version) for index in indexes]):
-            return walked[3]
         walks = [(index, *index.walk(tokens)) for index in indexes]
         self._walked = (tokens, len(tokens), [(index, index.version) for index in indexes], walks)
         return walks
+
+    def _kept(self, tokens: list[int]) -> list | None:
+        """The walks of _walks when they are kept for this token list (neither index changed since), else None."""
+        walked = self._walked
+        if (walked is not None and walked[0] is tokens and walked[1] == len(tokens)
+                and walked[2] == [(index, index.version) for index in self._indexes()]):
+            return walked[3]
+        return None
 
     def lookup(self, tokens: list[int], accept=None) -> CacheEntry | None:
         """The entry with the longest token prefix of `tokens` (leaving at least one token to compute), on the GPU
@@ -644,16 +701,25 @@ class PrefixCache(_IndexedList):
         True (on both paths). Entries that extend it and are not branch entries become diverged. Each of the two
         passes scans the lists while that reads at most INDEX_FACTOR times the tokens (the first slices tokens for
         every shorter entry, the second the match for every longer entry that is not diverged or a branch entry),
-        else it takes the indexes."""
+        else it takes the indexes and compares the entries that are not in the trees yet (pending) as the scans do
+        (_starts)."""
         n, entries = len(tokens), self._all()
         many = len(entries) > INDEX_FACTOR
-        if many and sum(len(e.tokens) for e in entries if len(e.tokens) < n) > INDEX_FACTOR * max(n, 1):
-            self._catch_up()
+        saved = 0
+        if many and (scans := sum(len(e.tokens) for e in entries if len(e.tokens) < n)) > INDEX_FACTOR * max(n, 1):
             best = None
             for index, path, _ in self._walks(tokens):
-                for e in index.prefixes(tokens, n - 1, path):
+                found = index.prefixes(tokens, n - 1, path)
+                if index.pending:
+                    floor = max((len(e.tokens) for e in found if accept is None or accept(e)), default=0)
+                    more, read = _starts(index.pending.values(), tokens, floor, accept)
+                    scans -= read
+                    if more:
+                        found = sorted(found + more, key=lambda e: index.order[id(e)])
+                for e in found:
                     if (best is None or len(e.tokens) > len(best.tokens)) and (accept is None or accept(e)):
                         best = e
+            saved = max(1, scans)
         else:
             best = None
             for e in entries:
@@ -662,20 +728,31 @@ class PrefixCache(_IndexedList):
                         and tokens[:m] == e.tokens):
                     best = e
         if best is None:
+            if saved:
+                self._credit = saved // CATCH_UP_SHARE
             return None
         best.used = next(self.clock)
         m = len(best.tokens)
-        if many and m * sum(
-                1 for e in entries if len(e.tokens) > m and not e.diverged and not e.branch) > INDEX_FACTOR * max(n, 1):
-            self._catch_up()
+        if many and (scans := m * sum(1 for e in entries if len(e.tokens) > m and not e.diverged
+                                      and not e.branch)) > INDEX_FACTOR * max(n, 1):
+            last = best.tokens[m - 1] if m else None
             for index, path, _ in self._walks(tokens):
                 for e in index.extending(best.tokens, path):
                     if not e.diverged and not e.branch:
                         e.diverged = True
+                for e in index.pending.values():
+                    t = e.tokens
+                    if len(t) > m and not e.diverged and not e.branch and (not m or t[m - 1] == last):
+                        scans -= m
+                        if t[:m] == best.tokens:
+                            e.diverged = True
+            saved += max(1, scans)
         else:
             for e in entries:
                 if len(e.tokens) > m and not e.diverged and not e.branch and e.tokens[:m] == best.tokens:
                     e.diverged = True
+        if saved:
+            self._credit = saved // CATCH_UP_SHARE
         return best
 
     def find(self, tokens: list[int]) -> CacheEntry | None:
@@ -695,15 +772,18 @@ class PrefixCache(_IndexedList):
         if need > end:
             return None
         host = self.host
-        if (self._index is not None and not self.index.pending
-                and (host is None or (host._index is not None and not host.index.pending))):
-            best = min(end, max(reach for _, _, reach in self._walks(tokens)))
-        else:
-            best = 0
-            for e in self._all():
-                m = max(need, best + 1)
-                if m <= end and len(e.tokens) >= m and e.tokens[m - 1] == tokens[m - 1]:
-                    best = max(best, common_prefix(tokens, e.tokens, end))
+        best, rest = 0, None
+        if self._index is not None and (host is None or host._index is not None):
+            walks = self._kept(tokens)
+            if walks is None and not any(index.pending for index in self._indexes()):
+                walks = self._walks(tokens)
+            if walks is not None:
+                best = min(end, max(reach for _, _, reach in walks))
+                rest = [e for index, _, _ in walks for e in index.pending.values()]
+        for e in self._all() if rest is None else rest:
+            m = max(need, best + 1)
+            if m <= end and len(e.tokens) >= m and e.tokens[m - 1] == tokens[m - 1]:
+                best = max(best, common_prefix(tokens, e.tokens, end))
         return best - 1 if need <= best < end else None
 
     def add(self, tokens: list[int], blocks: list[int], slot: int, snapshot: bool = False,
@@ -728,17 +808,23 @@ class PrefixCache(_IndexedList):
             self.blocks.give(blocks)
             self.slots.give(slot)
             return
-        entries, walked = self._all(), None
-        if len(entries) > INDEX_FACTOR and sum(
+        entries, walked, budget = self._all(), None, self._credit
+        if len(entries) > INDEX_FACTOR and (scans := sum(
                 len(e.tokens) for e in entries
-                if len(e.tokens) < n and not e.branch and (not e.snapshot or snapshot)) > INDEX_FACTOR * n:
-            self._catch_up()
+                if len(e.tokens) < n and not e.branch and (not e.snapshot or snapshot))) > INDEX_FACTOR * n:
             walks = self._walks(tokens)
             for index, path, _ in walks:
                 for e in index.prefixes(tokens, n - 1, path):
                     if not e.branch and (not e.snapshot or snapshot):
                         e.superseded = True
+                if index.pending:
+                    more, read = _starts((e for e in index.pending.values()
+                                          if not e.branch and (not e.snapshot or snapshot)), tokens, 0)
+                    scans -= read
+                    for e in more:
+                        e.superseded = True
             walked = walks[0]
+            budget += max(0, scans) // CATCH_UP_SHARE
         else:
             for e in entries:
                 if (not e.branch and (not e.snapshot or snapshot) and len(e.tokens) < n
@@ -757,11 +843,14 @@ class PrefixCache(_IndexedList):
         entry = CacheEntry(tokens, blocks, slot, next(self.clock), snapshot, branch=branch, owner=owner)
         if self._index is not None:
             index = self.index
-            if walked is not None and walked[0] is index:
+            if walked is not None and walked[0] is index and not index.pending:
                 index.insert(entry, walked[1])
             else:
                 index.add(entry)
         self._entries.append(entry)
+        if budget:
+            self._credit = 0
+            self._catch_up(budget)
 
     def evict(self) -> bool:
         """Free the GPU blocks and slot of one entry (spare first, then the least recently used); an entry that is
@@ -860,7 +949,28 @@ class Scheduler:
         if need > self.blocks.total:
             raise ValueError("the prompt does not fit in the KV cache")
         request.arrival = next(self._arrivals)
-        self.waiting.append(request)
+        self._queue(request)
+
+    @staticmethod
+    def _order(r: Request) -> tuple:
+        """The key of r in the waiting queue: preempted requests first by arrival, then the others by tier, priority
+        and arrival (see the module docstring, Priority)."""
+        return (0, 0, 0, r.arrival) if r.preemptions else (1, r.params.tier, r.params.priority, r.arrival)
+
+    def _queue(self, r: Request) -> None:
+        """Put r into the waiting queue after every request with a key that is not larger (_order). The search
+        starts at the end for a new request and at the front for a preempted one, so that a FIFO queue (default
+        fields) needs one comparison."""
+        key, w = self._order(r), self.waiting
+        if r.preemptions:
+            i = 0
+            while i < len(w) and self._order(w[i]) <= key:
+                i += 1
+        else:
+            i = len(w)
+            while i and self._order(w[i - 1]) > key:
+                i -= 1
+        w.insert(i, r)
 
     def abort(self, request_id: str) -> Request | None:
         for r in list(self.running):
@@ -965,7 +1075,7 @@ class Scheduler:
         r.status = Status.WAITING
         r.preemptions += 1
         self.preempted += 1
-        self.waiting.appendleft(r)
+        self._queue(r)
 
     def schedule(self) -> Plan:
         plan = Plan()

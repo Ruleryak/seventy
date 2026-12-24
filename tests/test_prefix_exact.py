@@ -215,3 +215,39 @@ def test_exact_reuse_with_many_entries():
     run(s, cache, [y])
     assert len(s.cache.entries) > 8
     assert cache.rows["y"] == alone(second)
+
+
+def test_the_setup_of_the_gpu_preemption_test_preempts_in_the_row_invariant_mode():
+    """test_identical_requests.preempt_requests (the GPU test of a preempted request) on the model of the cache, with
+    the scheduler settings of that test's engine (2 streams, 6 entries, its prefill budget, steps of 64 rows): the
+    two questions share the document past a grid point, so B reuses A's grid snapshot and needs fewer KV blocks than
+    its prompt. B must still be preempted, and give the rows of B alone."""
+    from test_identical_requests import PATH_TOKENS, PREFILL_BUDGET, preempt_requests
+
+    doc = text(11, 4150)
+    a_ids, b_ids = doc + text(12, 15), doc + text(13, 19)
+
+    def go(pressure: bool):
+        s = Scheduler(num_blocks=4000, block_size=BS, num_slots=8, max_model_len=8192, prefill_budget=PREFILL_BUDGET,
+                      max_running=2, cache_entries=6, single_prefill=True, exact_reuse=True, max_step_rows=64)
+        cache, made = HistoryCache(), {}
+
+        def add(ids):
+            r = Request(f"r{len(made)}", list(ids), SamplingParams(max_tokens=PATH_TOKENS))
+            made[r.id] = r
+            s.add(r)
+            return r.id
+
+        def advance():
+            before = {k: len(r.output) for k, r in made.items()}
+            step(s, cache)
+            return [(k, r.output[before[k]:]) for k, r in made.items() if len(r.output) > before[k]]
+
+        reply = preempt_requests(s, add, advance, a_ids, b_ids, pressure)
+        b = made[f"r{len(made) - 1}"]
+        return s, b, reply, cache.rows[b.id]
+
+    s, b, reply, rows = go(True)
+    alone_rows = go(False)[3]
+    assert s.cache.hits and b.preemptions >= 1
+    assert len(reply) == PATH_TOKENS and rows == alone_rows

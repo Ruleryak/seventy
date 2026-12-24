@@ -33,6 +33,15 @@
  * be in mapped host memory (the mask board of the speculative graphs), where one read of a word per thread would be
  * one bus transaction per word.
  *
+ * Logit bias (bias_tok, may be null): sequence b adds bias_val[b, i] to the logit of token bias_tok[b, i] (-1: an
+ * empty slot; -inf: the token never comes) before the penalties, in the order of i (the host's order), on every row
+ * that takes no forced token. Warp 0 of each block finds the slots in its chunk with one ballot; a block without
+ * such a slot reads no more.
+ *
+ * Early stops (ban, may be null; min_tokens): rows j < ban_rows[b] of sequence b give -inf to the tokens
+ * ban[b, 0 .. ban_ld) (the end and stop tokens; -1: an empty slot), after the penalties, the masks and a forced
+ * token, as the host's ban_early_stops.
+ *
  * Waits for host values (seventy_wait_host_value): the speculative graphs start before the host has computed the
  * grammar masks of the step; one thread waits until the host writes the step's number, then the penalties read the
  * masks. The wait reads the number with system-scope acquire loads: the host wrote the masks before the number, so
@@ -49,6 +58,41 @@ constexpr int kPenaltyMaxRows = 64;
 constexpr int kPenaltyThreads = 256;
 constexpr int kPenaltyChunk = 8192;
 constexpr int kMaskWords = kPenaltyChunk / 32 + 1;
+constexpr int kBiasSlots = 32;
+/*
+ * The bias slots of sequence b whose token is in [lo + v0, lo + v1), in slot order, into col (shard column) and val
+ * (shared memory). Returns their count. Every thread of the block must call it.
+ */
+__device__ __forceinline__ int stage_bias(int *col, float *val, const int64_t *bias_tok, const float *bias_val,
+                                          int bias_ld, int b, int64_t lo, int v0, int v1) {
+  __shared__ int count;
+  if (threadIdx.x < 32) {
+    const int i = threadIdx.x;
+    const int64_t t = i < bias_ld ? bias_tok[static_cast<int64_t>(b) * bias_ld + i] : -1;
+    const bool in = t >= 0 && t - lo >= v0 && t - lo < v1;
+    const unsigned ballot = __ballot_sync(0xffffffffu, in);
+    if (in) {
+      const int at = __popc(ballot & ((1u << i) - 1u));
+      col[at] = static_cast<int>(t - lo);
+      val[at] = bias_val[static_cast<int64_t>(b) * bias_ld + i];
+    }
+    if (i == 0) count = __popc(ballot);
+  }
+  __syncthreads();
+  return count;
+}
+/*
+ * min_tokens: -inf for the ban tokens of sequence b in [lo + v0, lo + v1) when row j is one of its first ban_rows[b]
+ * rows. Called after a __syncthreads that ends the block's other writes of the row.
+ */
+__device__ __forceinline__ void ban_stops(float *x_row, const int64_t *ban, int ban_ld, const int *ban_rows, int b,
+                                          int j, int64_t lo, int v0, int v1) {
+  if (ban == nullptr || j >= ban_rows[b]) return;
+  for (int i = threadIdx.x; i < ban_ld; i += blockDim.x) {
+    const int64_t t = ban[static_cast<int64_t>(b) * ban_ld + i];
+    if (t >= 0 && t - lo >= v0 && t - lo < v1) x_row[t - lo] = -INFINITY;
+  }
+}
 
 /*
  * The mask words of tokens [lo + v0, lo + v1) of a mask row into dst (shared memory), side by side: word t / 32 of
@@ -72,7 +116,9 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
                                        const float *presence, const float *frequency, const float *repetition,
                                        const int64_t *leaving, const int *force_off, const int64_t *close,
                                        int close_ld, const int *close_len, const int64_t *think_end,
-                                       const int *mask_bits, int64_t mask_ld, const int *mask_row) {
+                                       const int *mask_bits, int64_t mask_ld, const int *mask_row,
+                                       const int64_t *bias_tok, const float *bias_val, int bias_ld,
+                                       const int64_t *ban, int ban_ld, const int *ban_rows) {
   const int row = blockIdx.y;
   const int b = row / rows_per_seq, j = row % rows_per_seq;
   float *x_row = logits + static_cast<int64_t>(row) * ld;
@@ -90,6 +136,10 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
       if (!closed) {
         const int64_t forced = close[static_cast<int64_t>(b) * close_ld + idx] - vocab_lo;
         for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x) x_row[v] = v == forced ? 0.0f : -INFINITY;
+        if (ban != nullptr) {
+          __syncthreads();
+          ban_stops(x_row, ban, ban_ld, ban_rows, b, j, vocab_lo, v0, v1);
+        }
         return;
       }
     }
@@ -99,10 +149,24 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
   __shared__ int words[kMaskWords];
   const int64_t w0 = m >= 0 ? stage_mask_words(words, mask_bits + static_cast<int64_t>(m) * mask_ld, vocab_lo, v0, v1)
                             : 0;
+  __shared__ int bias_col[kBiasSlots];
+  __shared__ float bias_add[kBiasSlots];
+  const int nb = bias_tok != nullptr ? stage_bias(bias_col, bias_add, bias_tok, bias_val, bias_ld, b, vocab_lo, v0, v1)
+                                     : 0;
+  const bool banned = ban != nullptr && j < ban_rows[b];
   if (pres == 0.0f && freq == 0.0f && rep == 1.0f) {
-    if (m < 0) return;
-    for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x)
-      if (!mask_allows(words, w0, vocab_lo + v)) x_row[v] = -INFINITY;
+    if (m < 0 && nb == 0 && !banned) return;
+    if (nb > 0 && threadIdx.x == 0)
+      for (int i = 0; i < nb; ++i) x_row[bias_col[i]] += bias_add[i];
+    if (m >= 0) {
+      __syncthreads();
+      for (int v = v0 + threadIdx.x; v < v1; v += blockDim.x)
+        if (!mask_allows(words, w0, vocab_lo + v)) x_row[v] = -INFINITY;
+    }
+    if (banned) {
+      __syncthreads();
+      ban_stops(x_row, ban, ban_ld, ban_rows, b, j, vocab_lo, v0, v1);
+    }
     return;
   }
   __shared__ int64_t drafts[kPenaltyMaxRows];
@@ -122,11 +186,17 @@ __global__ void apply_penalties_kernel(float *logits, int64_t ld, int width, con
     int c = c_row[v];
     for (int i = 0; i < nd; ++i) c += (drafts[i] == v) - (gone[i] == v);
     float x = x_row[v];
+    for (int i = 0; i < nb; ++i)
+      if (bias_col[i] == v) x += bias_add[i];
     if (rep != 1.0f && (c > 0 || p_row[v])) x = x > 0.0f ? x / rep : x * rep;
     x -= freq * static_cast<float>(c);
     if (c > 0) x -= pres;
     if (m >= 0 && !mask_allows(words, w0, vocab_lo + v)) x = -INFINITY;
     x_row[v] = x;
+  }
+  if (banned) {
+    __syncthreads();
+    ban_stops(x_row, ban, ban_ld, ban_rows, b, j, vocab_lo, v0, v1);
   }
 }
 
@@ -205,19 +275,23 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
                                         const int64_t *leaving, const int *force_off, const int64_t *close,
                                         int close_ld, const int *close_len, const int64_t *think_end,
                                         const int *mask_bits, int64_t mask_ld, const int *mask_row,
-                                        cudaStream_t stream) {
+                                        const int64_t *bias_tok, const float *bias_val, int bias_ld,
+                                        const int64_t *ban, int ban_ld, const int *ban_rows, cudaStream_t stream) {
   using namespace seventy;
   if (logits == nullptr || counts == nullptr || prompt == nullptr || slots == nullptr || presence == nullptr ||
       frequency == nullptr || repetition == nullptr || rows < 0 || width < 1 || ld < width ||
       counts_ld < width || rows_per_seq < 1 || rows_per_seq > kPenaltyMaxRows || rows % rows_per_seq ||
       (force_off != nullptr && (close == nullptr || close_len == nullptr || think_end == nullptr || close_ld < 1)) ||
-      (mask_row != nullptr && (mask_bits == nullptr || mask_ld < (vocab_lo + width + 31) / 32)))
+      (mask_row != nullptr && (mask_bits == nullptr || mask_ld < (vocab_lo + width + 31) / 32)) ||
+      (bias_tok != nullptr && (bias_val == nullptr || bias_ld < 1 || bias_ld > kBiasSlots)) ||
+      (ban != nullptr && (ban_rows == nullptr || ban_ld < 1)))
     return SEVENTY_ERR_INVALID_ARGUMENT;
   if (rows == 0) return SEVENTY_OK;
   const dim3 grid((width + kPenaltyChunk - 1) / kPenaltyChunk, rows);
   apply_penalties_kernel<<<grid, kPenaltyThreads, 0, stream>>>(logits, ld, width, counts, prompt, counts_ld, slots,
                                                                tokens, rows_per_seq, vocab_lo, presence, frequency,
                                                                repetition, leaving, force_off, close, close_ld,
-                                                               close_len, think_end, mask_bits, mask_ld, mask_row);
+                                                               close_len, think_end, mask_bits, mask_ld, mask_row,
+                                                               bias_tok, bias_val, bias_ld, ban, ban_ld, ban_rows);
   return launch_status();
 }

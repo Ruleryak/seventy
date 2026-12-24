@@ -484,7 +484,11 @@ SEVENTY_API int seventy_inkling_conv_commit(const int64_t *entries, int num_entr
  * verify block that takes close[b, 0] (forced tokens of the thinking budget; close int64 [rows / rows_per_seq,
  * close_ld], close_len int32 and think_end int64 [rows / rows_per_seq]). mask_row int32 [rows] or null: the row of
  * mask_bits (int32 [*, mask_ld], bit t % 32 of word t / 32 allows token t of the whole vocabulary) that each logits
- * row takes (-1: none; grammars of constrained decoding): the tokens that it refuses get -inf.
+ * row takes (-1: none; grammars of constrained decoding): the tokens that it refuses get -inf. bias_tok int64 and
+ * bias_val FP32 [rows / rows_per_seq, bias_ld] (bias_ld <= 32) or null: logit bias slots of each sequence (-1: an
+ * empty slot), added before the penalties on the rows without a forced token. ban int64 [rows / rows_per_seq, ban_ld]
+ * and ban_rows int32 [rows / rows_per_seq] or null: min_tokens, the first ban_rows[b] rows of sequence b give -inf
+ * to the tokens of ban[b] (-1: an empty slot) after the penalties, the masks and a forced token.
  */
 SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int width, const int *counts,
                                         const uint8_t *prompt, int64_t counts_ld, const int *slots,
@@ -493,7 +497,8 @@ SEVENTY_API int seventy_apply_penalties(float *logits, int64_t ld, int rows, int
                                         const int64_t *leaving, const int *force_off, const int64_t *close,
                                         int close_ld, const int *close_len, const int64_t *think_end,
                                         const int *mask_bits, int64_t mask_ld, const int *mask_row,
-                                        cudaStream_t stream);
+                                        const int64_t *bias_tok, const float *bias_val, int bias_ld,
+                                        const int64_t *ban, int ban_ld, const int *ban_rows, cudaStream_t stream);
 
 /*
  * Grammar masks on whole FP32 logits rows [rows, width] (row stride ld), in place (csrc/penalties.cu): row r takes

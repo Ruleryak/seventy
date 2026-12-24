@@ -94,11 +94,9 @@ FP8_EXPERTS = os.environ.get("SEVENTY_FP8_EXPERTS", "1") != "0"
 for seventy_moe_fp8 (Fp8Experts: one byte per value); SEVENTY_FP8_EXPERTS=0 keeps them as FP16 copies (two bytes per
 value, the FP16 rounding of each value) on seventy_moe_gemm."""
 FP8_PREFILL = os.environ.get("SEVENTY_FP8_PREFILL", "grouped")
-"""Prompt steps of FP8 experts: "grouped" runs seventy_moe_fp8 on slots of FP8_PREFILL_ROWS pairs in plan order
-(MoE._large; each row gets the bits that a decode step gives it); "dequant" dequantizes each picked expert to its FP16
-values and multiplies on cuBLAS (MoE._loop; the bits of the FP16 copy)."""
-FP8_PREFILL_ROWS = int(os.environ.get("SEVENTY_FP8_PREFILL_ROWS", "16"))
-"""Pairs per slot of the grouped FP8 prompt steps: 16 or 32 (seventy_moe_fp8)."""
+"""Prompt steps of FP8 experts: "grouped" runs seventy_moe_fp8 on slots of 16 pairs in plan order (MoE._large; each
+row gets the bits that a decode step gives it); "dequant" dequantizes each picked expert to its FP16 values and
+multiplies on cuBLAS (MoE._loop; the bits of the FP16 copy)."""
 EXPERT_PROFILE: dict[str, list[int]] | None = None
 """Expert use per MoE layer prefix: the layer's expert ids, most used first. The most used stay in GPU memory when
 experts are offloaded (default: by index)."""
@@ -279,7 +277,7 @@ class ExpertStack:
         if stage is not None:
             per = 2 * n * k
             return stage[i * per : (i + 1) * per].view(torch.float16).view(n, k)
-        return self.host[0][i].view(torch.float16).to(self.bank.device)
+        return self.host[0][i].view(torch.float16).view(n, k).to(self.bank.device)
 
     scale_group = 16
 
@@ -2154,14 +2152,14 @@ class MoE:
 
     def _per(self, large: bool) -> int:
         """Pairs per slot of a plan: for the tensor-core kernel (experts after to_gemm) 8 (small batches, one 8-row
-        tile) or 64 (prefill); for FP8 experts (seventy_moe_fp8) 8 or FP8_PREFILL_ROWS; for moe_gemm
+        tile) or 64 (prefill); for FP8 experts (seventy_moe_fp8) 8 or 16; for moe_gemm
         MOE_ROWS_PER_SLOT or LARGE_ROWS."""
         from ..ops import kernels
 
         if self.gate_up.gemm is not None:
             return 64 if large else 8
         if self.gate_up.fp8 is not None:
-            return FP8_PREFILL_ROWS if large else 8
+            return 16 if large else 8
         return LARGE_ROWS if large else kernels.MOE_ROWS_PER_SLOT
 
     @staticmethod
@@ -2352,8 +2350,10 @@ class Inkling2MoE:
         """Whether --expert-offload can keep a share of this layer's experts in host memory: each projection is an
         NVFP4 stack (packed, or repacked for seventy_moe_mma), GGUF blocks (self.gguf: the types of
         families.inkling2.gguf_expert_offloads, the rule of the memory estimate too) or a 16-bit stack on the GPU
-        (the MXFP8 experts of the checkpoint and GGUF float experts, as FP16 values: ExpertStack.to_bank)."""
+        (the MXFP8 experts of the checkpoint and GGUF float experts, as FP16 values), also after ExpertStack.to_bank
+        moved it into a GPU bank and host memory."""
         return all(which in self.gguf or getattr(stack, "packed", None) is not None or stack.gemm is not None
+                   or getattr(stack, "bank", None) is not None
                    or (getattr(stack, "weight", None) is not None and stack.weight.is_cuda
                        and stack.weight.dtype == torch.float16)
                    for which, stack in (("gate_up", self.gate_up), ("down", self.down)))

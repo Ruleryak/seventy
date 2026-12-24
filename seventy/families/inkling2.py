@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import (ACTIVATION, CUBLAS_WORKSPACE, CUBLASLT_WORKSPACE, KV_FORMAT, VISION_CHUNK, CacheLayout, ChatSetup,
-               Family, KVSpec, LayerCache, StateSpec, allocation_bytes)
+               Family, KVSpec, LayerCache, StateSpec, allocation_bytes, ordered_reduce_bytes)
 
 def mxfp8_expert_layers(path: str | Path) -> frozenset[int]:
     """The layers of a checkpoint folder whose routed experts are MXFP8: the experts of its safetensors index with no
@@ -318,10 +318,16 @@ def vision_config(raw: dict):
 
 GRAPHS_PLAIN = 52 << 20
 """Inkling2Family.graph_bytes without a drafter: the most of the measured starts (28 to 52 MiB on 1 to 4 GPUs)."""
-GRAPHS_DRAFT = 96 << 20
-GRAPHS_DRAFT_SPLIT = 116 << 20
+GRAPHS_DRAFT = 89 << 20
+GRAPHS_DRAFT_SPLIT = 157 << 20
 """Inkling2Family.graph_bytes with a DFlash2 drafter: GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT / GPUs holds the measured
-212 (UD-IQ2_XXS), 152, 130 and 124 MiB on 1 to 4 GPUs."""
+246, 152 and 128 MiB of the official build on 1, 2 and 4 GPUs (Engine._build with the cached blocks given back
+first) and the 212 (UD-IQ2_XXS), 152, 130 and 124 MiB of the GGUF builds on 1 to 4 GPUs."""
+GRAPHS_DSPARK_ONE = 224 << 20
+GRAPHS_DSPARK = 194 << 20
+"""Inkling2Family.graph_bytes with the own DSpark drafter (--draft-model mtp), on one GPU and on more: the official
+build measured 192 MiB with 2 drafts (the default) and 224 MiB with 7 on one GPU, 160, 162 and 158 MiB with 2 drafts
+on 2, 3 and 4 GPUs; on more GPUs the most of these and the 32 MiB that 7 drafts added on one GPU."""
 LOOP_CORE_THIRDS = 355
 """Bytes per hidden value of each row of a prompt step in the loop core, times 3 (118 1/3): two mixes of 20 and 24
 bytes, the message gates (24, 24, 6 and 1/3), the block's stream and its FP32 sums (20 and 4) and the short
@@ -390,16 +396,23 @@ class Inkling2Family(Family):
         """seventy.ops.inkling's canon attention covers 32 rows per KV head."""
         return 32 // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
 
-    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False) -> int:
+    def graph_bytes(self, cfg, tp: int = 1, captures: bool = False, drafter: str | None = None) -> int:
         """Family.graph_bytes: the most that Inkling 2 Mini's CUDA graphs took in starts with 8 streams of the
         official build and 21 GGUF builds: without a drafter 28 to 52 MiB on 1 to 4 GPUs (GRAPHS_PLAIN); with DFlash2
-        (its blocks of verify rows and their logits, which split over the GPUs) up to 212, 152, 130 and 124 MiB on
-        1, 2, 3 and 4 GPUs: GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT over the GPU count."""
-        return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp if captures else GRAPHS_PLAIN
+        (its blocks of verify rows and their logits, which split over the GPUs) GRAPHS_DRAFT plus GRAPHS_DRAFT_SPLIT
+        over the GPU count; with the own DSpark drafter (drafter "DSpark") GRAPHS_DSPARK_ONE on one GPU and
+        GRAPHS_DSPARK on more."""
+        if not captures:
+            return GRAPHS_PLAIN
+        if drafter == "DSpark":
+            return GRAPHS_DSPARK_ONE if tp == 1 else GRAPHS_DSPARK
+        return GRAPHS_DRAFT + GRAPHS_DRAFT_SPLIT // tp
     mtp_tokens = 2
-    """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, 1 stream,
-    temperature 1: 2 drafts 85.4 tokens per second, 7 drafts 66.0, no drafter 71.4 (the later drafts are seldom
-    accepted, and each verify row adds experts)."""
+    """Drafts per step of the DSpark drafter by default (its pass gives 7; --mtp-tokens 1 to 7). On 1 GPU, temperature
+    1, 4 chat prompts of 384 tokens, tokens per second at 1 / 4 / 8 streams: 2 drafts 93.0 to 94.1 / 197.9 / 278.0,
+    3 drafts 88.6 / 186.7 / 262.6, 4 drafts 85.4 to 87.1 / 178.9 / 268.3, 5 drafts 86.2 to 87.9 / 181.0 / 265.4,
+    7 drafts 72.2 to 82.2 / 178.7 / 263.8 (no drafter 71.7 / 184.3 at 1 / 4 streams): each verify row reads more
+    experts, and the accepted tokens of drafts 3 to 7 do not balance that cost."""
 
     def parse(self, raw, path, generation, yarn_factor):
         """The ModelConfig: the shared TextConfig fields and the Inkling2Config in family_config. The layer types are
@@ -561,13 +574,14 @@ class Inkling2Family(Family):
         patches and the class token): the FP32 residual stream, the rotary cos and sin (FP32, head size), and the
         attention output and the next block's q, k and v of the rank's heads (FP16). For each row of the chunk: its
         attention output (FP16), the FP32 out_proj output, the FP16 LayerNorm rows, and the fc1 output and its GELU
-        (FP16, the rank's MLP columns). The FP16 patches of the last band of the patch embedding, which stay
-        referenced until the image is encoded; the bilinear taps of the position table (two integer and two FP32
-        values per patch row and per patch column); cuBLAS's workspace (CUBLAS_WORKSPACE) and cuBLASLt's
+        (FP16, the rank's MLP columns). cuBLAS's workspace (CUBLAS_WORKSPACE) and cuBLASLt's
         (CUBLASLT_WORKSPACE, for the GEMMs with a bias). On more than one GPU, the image's pixels (uint8), which rank
-        0 broadcasts. Each tensor in whole allocation blocks (allocation_bytes). The engine's allocations at the peak
-        of the 4120 x 4120 probe hold exactly these tensors, and it measured exactly this count on 1 to 4 GPUs:
-        657,393,152, 496,745,984, 441,101,824 and 390,960,640 bytes."""
+        0 broadcasts, and the sum of the fc2 output over the GPUs when it holds more: for each row of the chunk its
+        attention output and GELU (FP16), the out_proj and fc2 outputs (FP32) and the temporaries of the ordered
+        all-reduce (ordered_reduce_bytes). Each tensor in whole allocation blocks (allocation_bytes). The tower code on
+        the engine's allocator (expandable segments) measured exactly this count for the 4120 x 4120 probe on 1 to 4
+        GPUs: 653,425,664, 526,332,928, 490,242,048 and 424,741,888 bytes (the old code's peaks with this method equal
+        those of engine starts with DFlash2 on 1, 2 and 4 GPUs)."""
         from ..split import balanced
 
         v = cfg.vision
@@ -576,16 +590,17 @@ class Inkling2Family(Family):
         h, w = height // p, width // p
         total = h * w + 1
         rows = min(total, VISION_CHUNK)
-        band = max(v.spatial_merge_size, VISION_CHUNK // w // v.spatial_merge_size * v.spatial_merge_size)
-        last_band = h - (h - 1) // band * band
         h0, h1 = balanced(v.num_heads, tp, 0)
         i0, i1 = balanced(inter, tp, 0, 8 if inter % 8 == 0 else 1)
         heads, columns = (h1 - h0) * head, i1 - i0
-        tensors = [total * d * 4, total * head * 4, total * head * 4] + [total * heads * 2] * 4 + [
-            rows * heads * 2, rows * d * 4, rows * d * 2, rows * columns * 2, rows * columns * 2,
-            last_band * w * p * p * 3 * 2, CUBLAS_WORKSPACE, CUBLASLT_WORKSPACE]
-        tensors += [n * 8 for n in (h, h, w, w)] + [n * 4 for n in (h, h, w, w)]
-        return sum(allocation_bytes(n) for n in tensors) + (allocation_bytes(width * height * 3) if tp > 1 else 0)
+        base = [total * d * 4, total * head * 4, total * head * 4] + [total * heads * 2] * 4 + [
+            rows * heads * 2, CUBLAS_WORKSPACE, CUBLASLT_WORKSPACE] + ([width * height * 3] if tp > 1 else [])
+        gelu = [rows * d * 4, rows * d * 2, rows * columns * 2, rows * columns * 2]
+        peak = sum(allocation_bytes(n) for n in base + gelu)
+        if tp > 1:
+            summed = [rows * columns * 2, rows * d * 4, rows * d * 4] + ordered_reduce_bytes(rows * d, tp)
+            peak = max(peak, sum(allocation_bytes(n) for n in base + summed))
+        return peak
 
     def largest_image(self, cfg, max_image_pixels: int | None) -> tuple[int, int]:
         """Family.largest_image: the engine's probe image (largest_image_size: 4120 x 4120 pixels, 10,609 tokens by
