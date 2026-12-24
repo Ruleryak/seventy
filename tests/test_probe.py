@@ -79,7 +79,8 @@ def test_gpu_path_layers_beside_cpu_layers_keep_their_slots_on_the_gpu():
     """--expert-compute cpu at share 1: a layer that stays on the GPU path keeps expert_pool slots
     (memory.gpu_path_slots) in GPU memory of its own, and host memory keeps each of its experts once; the CPU layers
     keep no slots. probe_weights (the plan with a probe) and offload_terms (the engine's memory check and the plan
-    without one) count the same slot bytes."""
+    without one) count the same slot bytes; offload_terms also counts the pointer tables of each layer
+    (memory.OFFLOAD_TABLE_BYTES)."""
     probe_dict = {"tp": 1, "vision": 0, "base": 0, "mtp": 0, "layer": {"x": 64 << 20}, "experts": {"x": 64 << 20},
                   "experts_per_rank": 64, "count": {"x": 2}, "kinds": ["x", "x"]}
     per = 1 << 20
@@ -87,11 +88,11 @@ def test_gpu_path_layers_beside_cpu_layers_keep_their_slots_on_the_gpu():
     assert (gpu, host) == (16 * per, 128 * per)
     gpu_only, host_only = memory.probe_weights(probe_dict, 1.0, banks=False, pool=16)
     assert (gpu_only, host_only) == (0, 128 * per)
-    cfg = SimpleNamespace(text=SimpleNamespace(num_experts=64, is_moe=True))
-    total, routed = 128 * per, 128 * per
+    cfg = SimpleNamespace(text=SimpleNamespace(num_experts=64, is_moe=True, num_layers=2))
+    total, routed, tables = 128 * per, 128 * per, 2 * memory.OFFLOAD_TABLE_BYTES
     keep, held = memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16, on_cpu=64 * per)
-    assert (keep, held) == (16 * per, 128 * per)
-    assert memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16) == (0, 128 * per)
+    assert (keep, held) == (16 * per + tables, 128 * per)
+    assert memory.offload_terms(cfg, 1, 1.0, total, routed, 0, 0, 0, 16) == (tables, 128 * per)
     assert memory.extra_pool_slots(64, 1.0, 3, 16) == 0 and memory.extra_pool_slots(64, 1.0, 3, 16, True) == 32
 
 

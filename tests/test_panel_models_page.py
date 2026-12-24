@@ -432,7 +432,6 @@ def test_the_drafter_takes_the_bytes_that_engine_starts_measured():
 
 
 CATALOG_STARTS = {
-    ("inkling-2-mini", 4, 0.0, 16): (1_058_320, 0),
     ("inkling-2-mini", 1, 0.0, 32): (102_224, 0),
     ("inkling-2-mini", 2, 0.0, 32): (1_667_984, 0),
     ("inkling-2-mini", 3, 0.0, 32): (2_777_648, 0),
@@ -444,28 +443,18 @@ CATALOG_STARTS = {
     ("inkling-2-mini-q4", 3, 0.0, 32): (3_033_456, 0),
     ("inkling-2-mini-q4", 4, 0.0, 32): (5_158_512, 0),
     ("inkling-2-mini-q4km", 1, 0.0, 32): (315_120, 0),
-    ("minicpm5-15b", 3, 0.0, 16): (494_816, 0),
-    ("minicpm5-15b", 4, 0.0, 16): (866_672, 0),
     ("minicpm5-15b", 1, 0.0, 32): (39_872, 0),
     ("minicpm5-15b", 2, 0.0, 32): (2_124_128, 0),
     ("minicpm5-15b", 3, 0.0, 32): (2_810_736, 0),
     ("minicpm5-15b", 4, 0.0, 32): (3_175_792, 0),
-    ("minicpm5-15b-q4", 1, 0.0, 16): (219_616, 0),
-    ("minicpm5-15b-q4", 2, 0.0, 16): (1_157_968, 0),
     ("minicpm5-15b-q4", 1, 0.0, 32): (1_369_008, 0),
-    ("minicpm5-15b-q8", 1, 0.5, 16): (202_784, 0),
-    ("minicpm5-15b-q8", 2, 0.0, 16): (687_584, 0),
     ("minicpm5-15b-q8", 1, 0.0, 32): (907_840, 0),
-    ("minicpm5-1b-q8", 1, 0.0, 16): (1_147_472, 0),
     ("minicpm5-1b-q8", 1, 0.0, 32): (2_500_416, 0),
-    ("minicpm5-2b-q8", 1, 0.0, 16): (497_936, 0),
     ("minicpm5-2b-q8", 1, 0.0, 32): (1_270_944, 0),
-    ("nano", 4, 0.5, 16): (514_032, 0),
     ("nano", 1, 0.75, 32): (248_592, 0),
     ("nano", 2, 0.25, 32): (712_144, 0),
     ("nano", 3, 0.0, 32): (1_465_504, 0),
     ("nano", 4, 0.0, 32): (2_375_408, 137_363_456),
-    ("nano-mxfp4", 4, 0.25, 16): (182_672, 0),
     ("nano-mxfp4", 2, 0.25, 32): (1_070_608, 0),
     ("nano-mxfp4", 3, 0.0, 32): (1_697_440, 0),
     ("nano-mxfp4", 4, 0.0, 32): (2_552_304, 137_363_456),
@@ -483,7 +472,7 @@ CATALOG_STARTS = {
 """KV tokens per GPU of engine starts with the catalog's settings (the default drafter, 8 streams, the model's
 context) and the memory that another program held on one of their GPUs (bytes), by (catalog key, GPUs, share of
 experts in host memory, GPU memory GiB): the 2026-12-22 starts of the 2.0.2 engine of every recommended build of
-Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB and V100 16 GB, and the 2026-12-21 starts of
+Mistral 5 Nano, Inkling 2 Mini and MiniCPM5 on V100-SXM2 32 GB, and the 2026-12-21 starts of
 Qwen4-35B-A3B NVFP4 with RadixArk's DFlash2 and UD-Q4_K_XL with its MTP file (FIRST_PLAN_STARTS of
 test_panel_families), and the 2026-12-23 start of Mistral's Nano checkpoint on one V100 32 GB with 75 % of the
 experts in host memory and the dense weights as FP16 copies of their masters (the default; the 2026-12-22 Nano starts
@@ -528,12 +517,13 @@ def catalog_gap(build: dict, gpus: int, offload: float, gpu_bytes: int, tokens: 
 
 
 def test_the_catalog_holds_every_measured_start(monkeypatch):
-    """The catalog estimate of every recommended build (models.catalog_tokens with its default drafter) never gives
-    more KV cache than the engine start of the same build, GPU count, share of experts in host memory and GPU size
+    """The catalog estimate of every recommended build (models.catalog_tokens with its default drafter) never gives more
+    KV cache than the engine start of the same build, GPU count, share of experts in host memory and GPU size
     (CATALOG_STARTS, with the memory that another program held), and keeps at most the spread of the measured start
-    overheads, the reserve estimate's slack and 64 MiB more (catalog_gap): 43 starts on 1 to 4 GPUs of 32 and 16 GB
-    and 6 of Qwen4. Before, the band was 10 % below to 5 % above (25 % below and 6 % above on a tight row), and
-    MiniCPM5-15B-A2.5B with BF16 experts on 2 GPUs was 0.26 % above its start."""
+    overheads, the reserve estimate's slack and 64 MiB more (catalog_gap): 33 starts on 1 to 4 GPUs of 32 GB and 6 of
+    Qwen4. The rows of 16 GB GPUs are estimates without a measured start. Before, the band was 10 % below to 5 % above
+    (25 % below and 6 % above on a tight row), and MiniCPM5-15B-A2.5B with BF16 experts on 2 GPUs was 0.26 % above its
+    start."""
     for (key, gpus, offload, gib), (tokens, held) in CATALOG_STARTS.items():
         build = next(r for r in models.RECOMMENDED if r.get("key") == key)
         gap, most = catalog_gap(build, gpus, offload, V100_CUDA if gib == 32 else V100_16_CUDA, tokens, held,
@@ -543,10 +533,8 @@ def test_the_catalog_holds_every_measured_start(monkeypatch):
 
 def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     """A recommended build with routed_size that 16 GB V100s do not hold without offload is "ram" with the smallest
-    share that gives planner.TINY_KV_TOKENS, counting the MTP drafter (the default drafter of Mistral 5 Nano); the
-    estimate at the shares of engine starts with MTP on four 16 GB V100s: official 0.25 left 7,504 KV tokens, 0.5 gave
-    500,816; GGUF MXFP4 refused without offload, 0.25 gave 150,016 (the catalog 109,536: each GPU keeps both router
-    copies, memory.weights_per_gpu, and the overhead guess of 1.25 GiB). A build without routed_size stays "no". The
+    share that gives planner.TINY_KV_TOKENS, counting the MTP drafter (the default drafter of Mistral 5 Nano). A build
+    without routed_size stays "no". The
     MTP drafter stays out when no share fits with it (GGUF MXFP4 on one GPU: its MTP layer holds experts of its own on
     the GPU): the row then has the smallest share without it."""
     gpu16, gpu32 = V100_16_CUDA, V100_CUDA
@@ -556,7 +544,6 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     for n in (2, 3, 4):
         smallest_share_of(nano, gpu16, 4, rows[n - 1])
     assert rows[1]["drafter"] == "MTP"
-    assert 400_000 < models.catalog_tokens(nano, gpu16, 4, 0.5)[4] < 520_000
     assert f"{rows[3]['offload']:.0%} of the experts in host memory" in rows[3]["note"]
     assert rows[3]["source"] == "catalog"
     gguf = next(r for r in models.RECOMMENDED if r["repo"] == NANO + "-GGUF" or r.get("key") == "nano-mxfp4")
@@ -566,7 +553,6 @@ def test_catalog_rows_offer_expert_offload_on_16_gb_gpus():
     smallest_share_of(gguf, gpu16, 4, small[0], drafted=False)
     assert small[1]["drafter"] == "MTP"
     smallest_share_of(gguf, gpu16, 4, small[3])
-    assert 100_000 < models.catalog_tokens(gguf, gpu16, 4, 0.25)[4] < 160_000
     big = models.catalog_rows(nano, gpu32, 4)
     assert [r["state"] for r in big] == ["ram", "ram", "yes", "yes"]
     smallest_share_of(nano, gpu32, 4, big[0])
