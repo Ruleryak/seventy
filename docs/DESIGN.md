@@ -315,8 +315,7 @@ The planner and the engine use one memory model. Per GPU:
   GGUF files; a host cache holds the rest. Before each step a host function writes the needed experts into a shared
   pinned staging bank, from the cache or by `O_DIRECT` reads, so the kernels read the same bytes as with the experts
   in host memory.
-- Decode prefetch (`--expert-prefetch`, off by default) and prompt-step rebalancing (`--expert-rebalance`, off by
-  default; `seventy/model/rebalance.py`) keep the outputs bit for bit.
+- Decode prefetch (`--expert-prefetch`, off by default) keeps the outputs bit for bit.
 - KV split (Flash-Next on 4 GPUs): the two GPUs of a KV head keep its even and odd slots and merge the halves
   (`seventy_ar_attn_merge`).
 - MTP (`seventy/model/mtp.py`, `mtp_exp.py`): Qwen4 drafts 3 tokens by default. The drafter recognizes Qwen's first

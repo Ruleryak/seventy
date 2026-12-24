@@ -121,12 +121,6 @@ PREFETCH_STREAM = 7
 """The side stream index (layers.side_stream) of the prefetch."""
 STAGE_STAMP = -1
 """The stamp of a stage slot (0xffffffff as uint32 in csrc/moe.cu, kStageStamp)."""
-EXPERT_REBALANCE = max(0, int(os.environ.get("SEVENTY_EXPERT_REBALANCE", "0")))
-"""Expert rebalancing of prompt steps on several GPUs (seventy/model/rebalance.py): each GPU keeps gate_up copies of
-this many experts of every other GPU per MoE layer (the most used of the expert profile); 0 turns it off
-(SEVENTY_EXPERT_REBALANCE)."""
-REBALANCE_ROWS = max(1, int(os.environ.get("SEVENTY_EXPERT_REBALANCE_ROWS", "2048")))
-"""Prompt steps of at least this many tokens rebalance (SEVENTY_EXPERT_REBALANCE_ROWS)."""
 
 
 def disk_tier(device, rank: int = 0) -> "expert_disk.ExpertDisk":
@@ -882,7 +876,6 @@ class MoE:
     prefetch_next = None
     pf_pending = False
     pf_open = False
-    rebalance = None
     SHARED = "shared_expert"
     """The name of the shared expert's module under the MLP."""
 
@@ -962,41 +955,11 @@ class MoE:
             torch.cuda.empty_cache()
         if self.cache is None and EXPERT_COUNT and self.device.type == "cuda" and not p.startswith("mtp."):
             self.cache = ExpertCache.counting(self.e1 - self.e0, self.device)
-        if (EXPERT_REBALANCE and par.size > 1 and self.gguf is None and self.gate_up.gemm is not None
-                and not p.startswith("mtp.") and ckpt.is_nvfp4(f"{ep}.{self.e0}.gate_proj")):
-            self._load_replicas(ckpt, ep, device)
         self.width = cfg.moe_intermediate_size
         self.gates = None
         self.gate_scale = 1.0
         if self.device.type == "cuda" and dtype == torch.float16:
             self.use_fp16_gates()
-
-    def _load_replicas(self, ckpt: Checkpoint, ep: str, device) -> None:
-        """The gate_up copies of other GPUs' experts for rebalancing (seventy/model/rebalance.py): EXPERT_REBALANCE
-        experts of each other GPU, the first of this layer's EXPERT_PROFILE ranking, read from the checkpoint and
-        packed as the home GPU packs them (the same bytes)."""
-        def stack_of(mine: list[int]) -> ExpertStack:
-            return _stack_nvfp4(len(mine), lambda j: [ckpt.nvfp4_part(f"{ep}.{mine[j]}.{m}_proj")
-                                                      for m in ("gate", "up")], device)
-
-        self.set_replicas(stack_of, EXPERT_REBALANCE, (EXPERT_PROFILE or {}).get(self.prefix))
-
-    def set_replicas(self, stack_of, per_rank: int, ranking: list[int] | None) -> None:
-        """Rebalancing state with gate_up copies of per_rank experts of each other GPU (rebalance.choose_replicas
-        by ranking): stack_of(experts) gives their NVFP4 ExpertStack (gate and up rows, global expert ids), which is
-        repacked as their home GPUs repack them."""
-        from types import SimpleNamespace
-
-        from .rebalance import choose_replicas
-
-        n, size = self.cfg.num_experts, self.par.size
-        spans = [balanced(n, size, r) for r in range(size)]
-        everyone = [choose_replicas(spans, r, per_rank, ranking) for r in range(size)]
-        mine = everyone[self.par.rank]
-        stack = stack_of(mine)
-        stack.to_gemm(scale_group=self.gate_up.scale_group)
-        self.rebalance = SimpleNamespace(spans=spans, replicas=everyone, index={e: j for j, e in enumerate(mine)},
-                                         stack=stack, moves=0, steps=0)
 
     @property
     def offloadable(self) -> bool:
@@ -2024,89 +1987,20 @@ class MoE:
         shared = self.shared_down(ops.silu_mul(self.shared_gate_up(x)))
         ids = ids.reshape(-1)
         per = self._per(True)
-        moves = self._rebalance_plan(ids, per) if self.rebalance is not None and x.shape[0] >= REBALANCE_ROWS \
-            else None
-        if moves and moves[1] is not None:
-            up_plan, plan, rows, local = kernels.moe_plan_large_skip(ids, self.e0, self.e1, per, moves[1])
-        else:
-            plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, per)
-            up_plan = plan
+        plan, rows, local = kernels.moe_plan_large(ids, self.e0, self.e1, per)
         if self.cache is not None:
             self.cache.count_prefill(ids, self.e0)
-        m = max(1, int(local) if moves is None else moves[2])
-        exchange = self._rebalance_send(x, ids, per, moves) if moves and moves[0] else None
+        m = max(1, int(local))
         bank = MoE._prompt_bank(self, ids)
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
         h = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=x.device)
-        self._experts(x, k, self.gate_up, up_plan, per, h, compact=2, ptrs=ptrs[0])
+        self._experts(x, k, self.gate_up, plan, per, h, compact=2, ptrs=ptrs[0])
         a = ops.silu_mul(h)
-        if exchange is not None:
-            work, received, places = exchange
-            work.wait()
-            at = 0
-            for row, count in places:
-                a[row : row + count] = received[at : at + count]
-                at += count
         y = torch.empty(m, x.shape[1], dtype=torch.float32, device=x.device)
         self._experts(a, 1, self.down, plan, per, y, pair_weight=weights.reshape(-1), compact=3, ptrs=ptrs[1])
         if bank is not None:
             self.stage.release(self, bank)
         return kernels.moe_finish(y, ids, k, self.e0, self.e1, shared, gate, rows=rows, norm=norm)
-
-    def _rebalance_plan(self, ids: torch.Tensor, per: int) -> tuple | None:
-        """(moves, skip, local pairs, counts) of a prompt step with rebalancing: the pair counts of every expert,
-        gathered from every GPU (one host synchronization, which also gives the local pair count; the GPUs must
-        agree, else the step fails), and rebalance.rebalance_plan. skip: pairs each local expert leaves to helpers
-        (int64 GPU tensor, None without moves)."""
-        from .rebalance import home_skips, rebalance_plan
-
-        rb, par = self.rebalance, self.par
-        counts = torch.bincount(ids.long(), minlength=self.cfg.num_experts).int()
-        every = torch.empty(par.size, counts.numel(), dtype=torch.int32, device=counts.device)
-        torch.distributed.all_gather_into_tensor(every, counts)
-        every = every.tolist()
-        if any(c != every[0] for c in every):
-            raise RuntimeError("expert rebalancing: the GPUs routed the prompt step differently (their pair counts "
-                               "differ), so they cannot share a plan")
-        counts = every[0]
-        moves = rebalance_plan(counts, rb.spans, rb.replicas, per)
-        rb.steps += 1
-        rb.moves += len(moves)
-        local = sum(counts[self.e0 : self.e1])
-        if not moves:
-            return [], None, local, counts
-        skip = torch.tensor(home_skips(moves, par.rank, self.e0, self.e1), dtype=torch.int64, device=ids.device)
-        return moves, skip, local, counts
-
-    def _rebalance_send(self, x: torch.Tensor, ids: torch.Tensor, per: int, moves: tuple):
-        """The helper side of a rebalanced step: the gate_up products and SwiGLU of the pairs this GPU computes for
-        others (on its replicas, in slots of per pairs, as the home GPU's kernel call would), sent with one
-        all_to_all that also brings the activations of this GPU's moved pairs. Returns (the all_to_all's work, the
-        received rows, (first row, rows) of each received block in this GPU's plan order)."""
-        from ..ops import kernels
-        from .rebalance import exchange_layout, pair_order, receive_rows, send_pairs
-
-        rb, par = self.rebalance, self.par
-        plan_moves, _, _, counts = moves
-        send, send_split, recv, recv_split = exchange_layout(plan_moves, par.rank, par.size)
-        width = self.gate_up.n // 2
-        if send:
-            pairs = send_pairs(pair_order(ids), counts, send)
-            experts = [rb.index[mv.expert] for mv in send for _ in range(mv.count // per)]
-            slots = len(experts)
-            dev = x.device
-            plan = (pairs, torch.tensor(experts, dtype=torch.int32, device=dev),
-                    torch.arange(0, slots * per, per, dtype=torch.int32, device=dev),
-                    torch.full((slots,), per, dtype=torch.int32, device=dev),
-                    torch.tensor([slots], dtype=torch.int32, device=dev), slots)
-            h = torch.empty(pairs.numel(), self.gate_up.n, dtype=torch.float16, device=dev)
-            self._experts(x, self.top_k, rb.stack, plan, per, h, compact=2)
-            out = ops.silu_mul(h)
-        else:
-            out = torch.empty(0, width, dtype=torch.float16, device=x.device)
-        received = torch.empty(sum(recv_split), width, dtype=torch.float16, device=x.device)
-        work = torch.distributed.all_to_all_single(received, out, recv_split, send_split, async_op=True)
-        return work, received, receive_rows(recv, counts, self.e0, self.e1)
 
     def _route_plan(self, logits: torch.Tensor, per: int) -> tuple:
         """(ids [tokens * top_k], weights [tokens, top_k], the plan with slots of per pairs) of router logits: in one

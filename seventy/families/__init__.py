@@ -425,9 +425,6 @@ class Family:
     expert_prefetch: bool = False
     """True when the family's MoE layers (moe.MoE decode steps with the hooks of moe.link_prefetch) can copy predicted
     host experts ahead of their step (--expert-prefetch; memory.can_prefetch)."""
-    expert_rebalance: bool = False
-    """True when the family's MoE prompt steps (moe.MoE._large) can move expert products between GPUs
-    (--expert-rebalance; memory.can_rebalance checks the NVFP4 experts)."""
     expert_pool: int = 8
     """GPU slots per MoE layer and GPU for copies of offloaded experts (the expert cache, moe.EXPERT_POOL) with
     --expert-offload, taken from the GPU share of the experts (memory.expert_pool; SEVENTY_EXPERT_POOL overrides it)."""
