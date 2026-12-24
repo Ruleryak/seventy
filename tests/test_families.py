@@ -213,6 +213,49 @@ def test_folder_config_of_a_family_without_config_json(tmp_path):
         families._FAMILIES.pop()
 
 
+QWEN_TEMPLATE = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+                 "{% if add_generation_prompt %}<|im_start|>assistant\n"
+                 "{% if (enable_thinking if enable_thinking is defined else DEFAULT) %}<think>\n"
+                 "{% else %}<think>\n\n</think>\n\n{% endif %}{% endif %}")
+"""A Qwen chat template whose thinking default is DEFAULT (true or false) when the request does not set
+enable_thinking; thinking off closes the thinking block in the prompt."""
+
+
+def qwen_folder(tmp_path, default: str):
+    """A qwen3_5 folder (config.json, a small tokenizer, QWEN_TEMPLATE with thinking default `default`) and its chat
+    setup."""
+    import json
+
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=300, special_tokens=["<|im_start|>", "<|im_end|>", "<think>", "</think>"],
+                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
+    tok.train_from_iterator(["hello world, the user asks and the assistant answers"] * 20, trainer)
+    tok.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "chat_template.jinja").write_text(QWEN_TEMPLATE.replace("DEFAULT", default))
+    (tmp_path / "config.json").write_text(json.dumps(qwen_dense()))
+    cfg = load_config(tmp_path)
+    return families.of(cfg).chat(tmp_path, cfg)
+
+
+def test_a_qwen_template_that_defaults_to_thinking_off_gives_the_reply_as_content(tmp_path):
+    """Thinking is on when the rendered prompt ends in an open thinking block, not by the request's options alone: a
+    template whose default is thinking off (some fine-tunes, for example a 2B distill of Qwen3.8) closes the block when
+    the request does not set enable_thinking, so the reply is content; enable_thinking true opens it."""
+    setup = qwen_folder(tmp_path, "false")
+    hello = [{"role": "user", "content": "hello"}]
+    ids, thinking = setup.prompt(hello, None, {}, False)
+    assert not thinking
+    assert setup.tokenizer.decode(ids, skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
+    assert setup.prompt(hello, None, {"enable_thinking": True}, False)[1]
+    assert not setup.prompt(hello, None, {"enable_thinking": False}, False)[1]
+    d = setup.parser(False, None).feed("391", final=True)
+    assert d.content == "391" and not d.reasoning
+
+
 def test_qwen_chat_setup_renders_the_template_and_parses_replies(tmp_path):
     """The qwen family's chat handling for a folder with a chat template: the prompt ids are the tokens of the
     rendered template, thinking follows enable_thinking, and the parser splits reasoning, content and tool calls."""
@@ -227,9 +270,7 @@ def test_qwen_chat_setup_renders_the_template_and_parses_replies(tmp_path):
                                   initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
     tok.train_from_iterator(["hello world, the user asks and the assistant answers"] * 20, trainer)
     tok.save(str(tmp_path / "tokenizer.json"))
-    (tmp_path / "chat_template.jinja").write_text(
-        "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
-        "{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}")
+    (tmp_path / "chat_template.jinja").write_text(QWEN_TEMPLATE.replace("DEFAULT", "true"))
     (tmp_path / "config.json").write_text(json.dumps(qwen_dense()))
     cfg = load_config(tmp_path)
     setup = families.of(cfg).chat(tmp_path, cfg)

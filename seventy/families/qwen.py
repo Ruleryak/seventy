@@ -256,13 +256,14 @@ class QwenFamily(Family):
 
     def chat(self, model_path: Path, cfg) -> ChatSetup:
         """Qwen4's own chat encoding (qwen4_chat.Encoder) for a folder with encoding_qwen4.py, else the chat template
-        of the folder; the reply parser of seventy.api.parsing."""
+        of the folder: thinking is on when the rendered prompt ends in an open thinking block (a template can default
+        to thinking off); the reply parser of seventy.api.parsing."""
         from tokenizers import Tokenizer
 
         from .. import multimodal
         from ..api import qwen4_chat
         from ..api.chat import ChatTemplate, take_prompt_options
-        from ..api.parsing import OutputParser
+        from ..api.parsing import THINK_START, OutputParser
         from ..api.prefix_tokens import PrefixTokenizer
         from ..api.server import closing_tokens
 
@@ -284,7 +285,7 @@ class QwenFamily(Family):
                 return encoder.ids(segments), encoder.thinking_open(segments)
             text = template.render(multimodal.template_messages(messages) if has_media else messages, tools=tools,
                                    add_generation_prompt=gen, continue_final_message=cont, **kwargs)
-            return prompt_tokens.encode(text), gen and kwargs.get("enable_thinking", True) is not False
+            return prompt_tokens.encode(text), gen and text.rstrip().endswith(THINK_START)
 
         return ChatSetup(tokenizer=tokenizer, prompt=prompt,
                          prompt_options=template.prompt_options() if template is not None
