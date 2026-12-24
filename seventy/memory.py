@@ -2244,6 +2244,14 @@ def engine_streams(max_num_seqs: int | None, budget: int, per_slot: int, per_blo
     return auto_streams(budget, per_slot, per_block, max_model_len, block_size, prefix_cache, cache_entries, host)
 
 
+def table_bytes(streams: int, max_model_len: int, block_size: int) -> int:
+    """The GPU bytes of one step's block tables when every sequence of the step (at most streams) is at
+    max_model_len: int32, one row per sequence (StepInput.build). The engine's profile measures prompt steps of short
+    prompts, so it adds this: a 1,044,837-token prompt of Qwen4 grew 251,392 bytes past the measured prompt step, all
+    of it its table row (260,096 bytes against 3,840 in the profile)."""
+    return streams * -(-max_model_len // block_size) * 4
+
+
 def capacity(max_num_seqs: int | None, budget: int, per_slot: int, per_block: int, max_model_len: int,
              block_size: int, prefix_cache: bool, cache_entries: int = 0, host: bool = False) -> tuple[int, int]:
     """(streams, KV target) of a start with budget bytes of KV budget per GPU: engine_streams, and the first of the

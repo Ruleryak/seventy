@@ -699,8 +699,9 @@ class Engine:
         rows with logits for every token, the drafter), twice: once with one token repeated (a mixture of experts
         routes every row to the same experts, so the GPUs that hold them take all of the step's expert work) and once
         with the tokens of profile_tokens (the rows spread over the experts: every expert active, with its padding),
-        the larger peak counts; and the vision tower on the largest image the server takes (_vision_peak). The CUDA
-        graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak
+        the larger peak counts, plus the block tables of a step at the longest context (memory.table_bytes: the
+        profile's prompts are short); and the vision tower on the largest image the server takes (_vision_peak). The
+        CUDA graphs of the configured buckets are captured once to measure them. Reserve = the larger of the vision peak
         and the image embeddings plus the prompt step, plus the graphs, plus a margin of a tenth (at least
         memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
         full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN)."""
@@ -733,7 +734,8 @@ class Engine:
             raise RuntimeError(memory.activation_shortage(total - free, cap, config.prefill_budget,
                                                           self.drafter is not None, offload, self.vision,
                                                           cap < total)) from None
-        prompt = max(peaks)
+        prompt = max(peaks) + memory.table_bytes(start_streams(config.max_num_seqs), config.max_model_len,
+                                                 config.block_size)
         self._teardown()
         activations = max(vision, embeddings + prompt)
         margin = max(memory.RESERVE_MARGIN, activations // 10)

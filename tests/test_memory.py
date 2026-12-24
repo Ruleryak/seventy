@@ -1,3 +1,4 @@
+"""Start sizing rules of seventy.memory: the capacity of a KV budget and the block tables of the longest context."""
 
 
 def test_capacity_is_the_streams_and_the_kv_target():
@@ -18,3 +19,12 @@ def test_capacity_is_the_streams_and_the_kv_target():
     assert memory.capacity(4, edge, *args) == (4, 0)
     assert memory.capacity(4, 1 << 30, *args) == (4, 1)
     assert memory.capacity_text((2, 0), ctx) == "2 streams with one request at the full context (262,144 tokens)"
+
+
+def test_table_bytes_is_one_int32_row_per_stream_at_the_longest_context():
+    """The reserve adds the block tables of a step whose sequences are all at the longest context: 8 streams at
+    1,048,576 tokens in blocks of 16 take 2 MiB (a 1,044,837-token Qwen4 prompt grew 260,096 bytes for its one row)."""
+    from seventy import memory
+
+    assert memory.table_bytes(8, 1048576, 16) == 2 << 20
+    assert memory.table_bytes(1, 1044837, 16) == 65303 * 4
