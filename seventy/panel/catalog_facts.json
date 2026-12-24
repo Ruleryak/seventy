@@ -1796,7 +1796,7 @@
   },
   "flash-next": {
    "config": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
-   "gpu_size": 77361061020,
+   "gpu_size": 77932270780,
    "mtp": true,
    "routed_size": 67948314624,
    "head_fp16": true,

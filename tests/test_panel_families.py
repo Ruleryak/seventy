@@ -2048,3 +2048,28 @@ def test_the_plan_and_the_engine_size_the_default_host_tier_by_one_rule(cache, m
     p = planner.plan(Settings(model=str(cpm), gpus=[0]), inv)
     assert p["host_cache"] == memory.default_host_cache(inv.ram_available, p["host_table"] + p["host_buffers"]
                                                         + p["host_experts"])
+
+
+@pytest.mark.parametrize("variable, gpus, measured", [
+    ("SEVENTY_TEST_FLASH_NEXT", 3, 26_833_323_520), ("SEVENTY_TEST_FLASH_NEXT", 4, 20_498_073_088),
+    ("SEVENTY_TEST_QWEN4_NVFP4", 1, 24_877_007_360), ("SEVENTY_TEST_QWEN4_NVFP4", 2, 12_884_314_624),
+    ("SEVENTY_TEST_QWEN4_NVFP4", 3, 9_075_469_312), ("SEVENTY_TEST_QWEN4_NVFP4", 4, 6_982_844_928)])
+def test_the_qwen_weight_estimate_holds_the_fullest_gpu(variable, gpus, measured):
+    """The weights estimate of a first plan (memory.weights_per_gpu without the MTP layer) holds the weights that
+    starts measured on the first GPU (GET /info) and is at most 0.3 % above them, also where the split is not even
+    (QwenFamily.uneven_bytes: Qwen3.8 Flash-Next FP4 keeps 171 of 512 experts, 6 of 16 Gated DeltaNet key heads and
+    256 of 640 shared-expert columns on the first of 3 GPUs; its attention rows are FP8, one byte a value) and with
+    the vision tower in FP16 (QwenFamily.vision_growth). Starts: Flash-Next FP4-Local on 3 V100s and Qwen4-35B-A3B
+    NVFP4 on 3 (2026-12-23, MXFP8 weights with their block scales), Flash-Next on 4 (2026-12-23, MXFP8 weights then
+    with row scales: 25 MiB below the files) and Qwen4 on 1, 2 and 4 (2026-12-21). Before, the estimate was 245 and
+    39 MiB below Flash-Next on 3 and 4 GPUs and 129 MiB below Qwen4 on 3."""
+    import os
+
+    folder = os.environ.get(variable)
+    if not folder:
+        pytest.skip(f"set {variable} to the model folder")
+    cfg = load_config(folder)
+    total, _ = memory.offload_split(folder, cfg, gpus, 0.0)
+    estimate = (memory.weights_per_gpu(cfg, total, gpus, folder) - memory.unloaded_bytes(cfg, folder) // gpus
+                - memory.mtp_layer_bytes(cfg, folder) // gpus)
+    assert measured <= estimate <= measured * 1.003, (estimate - measured) / 2**20

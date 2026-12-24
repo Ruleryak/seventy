@@ -358,9 +358,9 @@ class QwenFamily(Family):
         it (vision_growth); and for Qwen4-Exp models each attention layer's indexer projection and its FP16 copy
         (qwen4_exp.QSAIndexer.proj16), the hyper-connections (packed with their injection rows padded to 8) and the
         n-gram embedding's key and value projections; with mtp the MTP layer's too. Measured weights of rank 0:
-        Qwen4-35B-A3B NVFP4 on 1 / 2 / 4 GPUs 24.877 / 12.884 / 6.983 GB, the estimate within 0.3 %; Qwen3.8
-        Flash-Next FP4 on 3 / 4 GPUs 26.798 / 20.498 GB, the estimate 0.14 % above (before these terms 0.84 % and
-        0.20 % below)."""
+        Qwen4-35B-A3B NVFP4 on 1 / 2 / 4 GPUs 24.877 / 12.884 / 6.983 GB, the estimate within 0.3 %; on 3 GPUs
+        Qwen4 9.075 GB and Qwen3.8 Flash-Next FP4 26.833 GB, the estimate 2 MiB above (before the uneven split and
+        the vision tower, 129 and 245 MiB below)."""
         t, fp16 = cfg.text, 2
         layers = t.num_layers + (1 if mtp else 0)
         attention = sum(1 for k in t.layer_types if k == "full_attention") + (1 if mtp else 0)

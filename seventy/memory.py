@@ -1196,7 +1196,7 @@ def vision_fp16_growth_of(meta: dict[str, tuple[str, tuple[int, ...], int]]) -> 
     weights in FP16 (model.vision._weight dequantizes NVFP4, FP8 and MXFP8), two bytes a value, and not their scales
     (weight_scale, weight_scale_2, input_scale): an F8_E4M3 weight holds a value per byte, a U8 weight with an
     F8_E4M3 weight_scale (NVFP4) two values per byte. Block-scaled FP8 weights (weight_scale_inv) count in
-    fp8_growth_of. Qwen3.8 Flash-Next FP4: 496 MiB more than its 312 MiB of tower in the files."""
+    fp8_growth_of. Qwen3.8 Flash-Next FP4: 545 MiB more than its 312 MiB of tower in the files."""
     from . import families
 
     prefixes = tuple(sorted({p for f in families.families() for p in f.vision_prefixes}))
