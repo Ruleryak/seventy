@@ -961,7 +961,7 @@ def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypa
     monkeypatch.setattr(planner.subprocess, "run", fake_run)
     probes = planner.Probes(tmp_path)
     for q8 in (False, True):
-        probes.run(cpm, 1, 0, q8)
+        probes.run(cpm, 1, 0, ("dense q8",) if q8 else ())
         for _ in range(100):
             if not probes.running:
                 break
@@ -1350,7 +1350,7 @@ def test_the_probe_runs_only_on_a_chosen_gpu_that_no_other_process_uses(tmp_path
     monkeypatch.setattr(hardware, "sample", lambda: [])
     monkeypatch.setattr(planner, "plan", lambda *a, **k: {"probe": "none", "errors": [], "measured": False})
     runs = []
-    monkeypatch.setattr(planner.Probes, "run", lambda self, model, tp, gpu, dense_q8=False: runs.append((tp, gpu)))
+    monkeypatch.setattr(planner.Probes, "run", lambda self, model, tp, gpu, options=(): runs.append((tp, gpu)))
     with TestClient(panel.create_app("127.0.0.1", tmp_path / "home"), base_url=LOCAL) as c:
         monkeypatch.setattr(hardware, "busy_gpus", lambda: {0, 1})
         assert c.post("/api/plan", json={"model": "/m", "gpus": [0, 1]}).json()["probe"] == "waiting" and not runs
@@ -1503,11 +1503,26 @@ DATA = Path(__file__).parent / "data"
 
 
 def _probe_data(name: str) -> dict:
-    """A probe of tests/data (seventy.probe of 2026-12-22, probe version 2) with the current memory.PROBE_VERSION:
-    version 3 changed only the experts of the FP8 and MXFP8 layers, which it counts as movable. These probes have no
-    FP8 layers; Inkling's MXFP8 layers count no movable experts here, which plans without experts in host memory do
-    not read."""
-    return {**json.loads((DATA / name).read_text()), "version": memory.PROBE_VERSION}
+    """A probe of tests/data (seventy.probe of 2026-12-22, probe version 2) with the current memory.PROBE_VERSION
+    and the version of the seventy package. Probe version 3 changed only the experts of the FP8 and MXFP8 layers,
+    which it counts as movable. These probes have no FP8 layers; Inkling's MXFP8 layers count no movable experts
+    here, which plans without experts in host memory do not read. The tests that use these probes compare the plan
+    with starts of the current engine, so the probes stand for the current loader and a version change does not make
+    them stale."""
+    return {**json.loads((DATA / name).read_text()), "version": memory.PROBE_VERSION, "seventy": seventy.__version__}
+
+
+def test_the_probe_fixtures_count_for_every_seventy_version(monkeypatch, tmp_path):
+    """Each probe of tests/data counts for the plan (Probes.get) with the seventy version of the package, also
+    after a version change: the files keep the version that measured them, and _probe_data gives the current one."""
+    monkeypatch.setattr(seventy, "__version__", "9.9.9")
+    monkeypatch.setattr(planner, "__version__", "9.9.9")
+    probes = planner.Probes(tmp_path)
+    names = sorted(p.name for p in DATA.glob("probe_*.json"))
+    assert names
+    for name in names:
+        probes.path.write_text(json.dumps({planner.Probes.key(name, 1): _probe_data(name)}))
+        assert probes.get(name, 1) is not None, name
 
 
 INKLING_PROBE_1 = _probe_data("probe_inkling_2_mini_1gpu.json")

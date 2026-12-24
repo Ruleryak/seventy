@@ -34,7 +34,8 @@ from ..hub import hub_cache
 from ..memory import (HOST_TABLE, INDEX_FILES, DrafterShape, UnreadableFile, _drafter_block, can_cpu_experts,
                       can_offload, can_prefetch, can_rebalance, catalog_bank_bytes, checkpoint_bytes, disk_problem,
                       drafter_base, drafter_for_exp, drafter_gpu_bytes, drafter_method, drafter_problems,
-                      drafter_quant_problem, expert_host_share, index_files, kv_bytes_per_block, kv_split,
+                      drafter_quant_problem, expert_host_share, has_fp8_masters, has_mxfp8_values, index_files,
+                      kv_bytes_per_block, kv_split,
                       loop_pool_share, split_problems, state_bytes_per_slot, unloaded_bytes, vision_bytes,
                       weights_per_gpu)
 
@@ -231,6 +232,8 @@ def classify(raw: dict, where: str, name: str, size: int, tokenizer: bool, mtp: 
         "family": t.family, "family_name": family.display_name, "streams": 1, "thinking": "switch",
         "preserve": True, "efforts": None, "mtp_name": "MTP layer", "mtp_tokens_fixed": False,
         **family.panel_details(cfg),
+        "repeatable": {kv: family.row_invariant_gap(cfg, kv) for kv in family.kv_dtypes},
+        "repeatable_tokens": family.row_invariant_tokens(cfg),
         "drafter_order": list(DRAFTER_ORDER.get(t.family, DEFAULT_DRAFTER_ORDER)),
         "kv_dtypes": list(family.kv_dtypes), "vision_precisions": list(family.vision_precisions),
         "gpu_counts": [n for n in GPU_COUNTS if not split_problems(cfg, n)],
@@ -322,6 +325,8 @@ def _check_folder(p: Path, gpu_bytes: int = 0, gpu_count: int = 0):
         info.details["mtp_file"] = bool(info.details.get("mtp")) and family.folder_has_mtp(p) is True
         info.details["mtp_experts_q2"] = gguf and cfg.text.is_moe and family.name in MTP_Q2_FAMILIES
         info.details["yarn_problem"] = yarn_problem(raw, p, generation)
+        info.details["fp8_masters"] = not gguf and has_fp8_masters(p)
+        info.details["mxfp8_values"] = not gguf and has_mxfp8_values(p)
     extra = [r for r in load_reasons if r not in info.reasons]
     if extra:
         info.ok = False

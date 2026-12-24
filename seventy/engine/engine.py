@@ -22,6 +22,7 @@ import torch
 import torch.multiprocessing as mp
 
 from .. import fallbacks, families, memory, upload
+from ..memory import ROW_INVARIANT_ROWS, row_invariant_scope
 from ..config import load_config, mtp_tokens_default
 from ..ops import cpu_experts, kernels
 from ..parallel import Parallel
@@ -88,29 +89,11 @@ class RequestOutput:
     output_tokens: int = 0
 
 
-ROW_INVARIANT_ROWS = 64
-"""Most rows of a decode or verify step that the row-invariant mode covers (kernels.ROW_INVARIANT_ROWS)."""
-
-
 def start_streams(max_num_seqs: int | None) -> int:
     """The streams that the start plans for before it sizes the KV cache (the profile run, its CUDA graphs, the
     host buffers of offloaded experts, the row-invariant scope): a given --max-num-seqs, else memory.AUTO_STREAMS,
     the most that the automatic count (memory.engine_streams) can take."""
     return memory.AUTO_STREAMS if max_num_seqs is None else max_num_seqs
-
-
-def row_invariant_scope(max_num_seqs: int, tokens: int | None, block: int | None) -> str | None:
-    """Why the row-invariant mode cannot cover an engine with these settings, or None: a plain step holds one row
-    per sequence (at most ROW_INVARIANT_ROWS); a verify step holds up to the drafter's block of rows per sequence,
-    which the family's row-invariant attention covers up to `tokens` (Family.row_invariant_tokens; None: no
-    limit)."""
-    if max_num_seqs > ROW_INVARIANT_ROWS:
-        return (f"it covers steps of at most {ROW_INVARIANT_ROWS} rows, and --max-num-seqs {max_num_seqs} makes "
-                "plain steps of more rows")
-    if block is not None and tokens is not None and block > tokens:
-        return (f"the drafter verifies up to {block} tokens of a sequence in one step, and the model's "
-                f"row-invariant attention covers {tokens}")
-    return None
 
 
 def profile_prompts(budget: int, max_model_len: int, max_num_seqs: int, logprobs_chunk: int,

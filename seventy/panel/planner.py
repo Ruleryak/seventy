@@ -110,6 +110,28 @@ def cpu_experts_problems(cfg, model: str, tp: int, inv: Inventory) -> list[str]:
     return out
 
 
+def repeatable_problems(s: Settings, cfg) -> list[str]:
+    """Why the engine refuses Repeatable replies (--repeatable) with the settings s, as its start does: the family's
+    gap for the KV cache format (Family.row_invariant_gap), then the scope of the mode (memory.row_invariant_scope:
+    the streams, and the rows that the drafter verifies for each stream, its drafts and one); empty when the mode
+    covers them."""
+    fam = families.of(cfg)
+    gap = fam.row_invariant_gap(cfg, s.kv_cache_dtype)
+    if gap is not None:
+        return [f"Repeatable replies do not cover this model with the {s.kv_cache_dtype.upper()} KV cache: {gap}; "
+                "turn it off"]
+    streams = s.max_num_seqs if s.max_num_seqs is not None else memory.AUTO_STREAMS
+    try:
+        block = memory.draft_tokens(cfg, s.draft_model, s.mtp_tokens) + 1 if s.draft_model else None
+    except memory.UnreadableFile as e:
+        return [str(e)]
+    why = memory.row_invariant_scope(streams, fam.row_invariant_tokens(cfg), block)
+    if why is None:
+        return []
+    return [f"Repeatable replies do not cover these settings: {why.replace('--max-num-seqs', 'Concurrent streams')}; "
+            "turn it off or change them"]
+
+
 def profile_key(s: Settings, gpu_bytes: int) -> str:
     """The key of a measured start (Profiles): every setting that changes the weights, the drafter or the memory
     outside them that the start measured. The context length changes only the family's buffers
@@ -136,9 +158,26 @@ def profile_key(s: Settings, gpu_bytes: int) -> str:
         key += ["loop", s.loop_passes]
     if s.dense_q8:
         key.append("dense q8")
+    if s.nano_fp8:
+        key.append("nano fp8")
+    if s.mxfp8_rows:
+        key.append("mxfp8 rows")
+    if s.repeatable:
+        key.append("repeatable")
     if s.expert_rebalance and len(s.gpus) > 1:
         key += ["rebalance", s.expert_rebalance]
     return json.dumps(key)
+
+
+WEIGHT_OPTIONS = (("dense_q8", "dense q8", "SEVENTY_DENSE_Q8"), ("nano_fp8", "nano fp8", "SEVENTY_NANO_FP8"),
+                  ("mxfp8_rows", "mxfp8 rows", "SEVENTY_MXFP8_ROWS"))
+"""The settings that change the weights that a start loads: (setting, its name in a probe's key, the variable that
+the probe process gets)."""
+
+
+def weight_options(s: Settings) -> tuple[str, ...]:
+    """The names of the options of s that change the loaded weights (WEIGHT_OPTIONS), for the key of a probe."""
+    return tuple(name for field, name, _ in WEIGHT_OPTIONS if getattr(s, field))
 
 
 class Profiles:
@@ -204,49 +243,50 @@ class Probes:
         self.lock = threading.Lock()
 
     @staticmethod
-    def key(model: str, tp: int, dense_q8: bool = False) -> str:
-        """The key of a measurement of model on tp GPUs, with the dense weights in Q8_0 blocks (dense_q8)."""
-        return json.dumps([str(Path(model).resolve()), tp] + (["dense q8"] if dense_q8 else []))
+    def key(model: str, tp: int, options: tuple[str, ...] = ()) -> str:
+        """The key of a measurement of model on tp GPUs with the weight options (weight_options) options."""
+        return json.dumps([str(Path(model).resolve()), tp] + list(options))
 
     def load(self) -> dict:
         return store.read_json(self.path, {}, self.problems)
 
-    def get(self, model: str, tp: int, dense_q8: bool = False) -> dict | None:
-        """The stored measurement of model on tp GPUs (with --dense-q8: dense_q8) in the current format
+    def get(self, model: str, tp: int, options: tuple[str, ...] = ()) -> dict | None:
+        """The stored measurement of model on tp GPUs with the weight options options in the current format
         (memory.PROBE_VERSION) by this version of seventy (the loader of another version can keep other bytes, as
         the vision tower that Inkling 2 Mini loads since 2.0.0), else None: the model is measured again."""
-        got = self.load().get(self.key(model, tp, dense_q8))
+        got = self.load().get(self.key(model, tp, options))
         ok = got and got.get("version") == memory.PROBE_VERSION and got.get("seventy") == __version__
         return got if ok else None
 
-    def status(self, model: str, tp: int, dense_q8: bool = False) -> str:
+    def status(self, model: str, tp: int, options: tuple[str, ...] = ()) -> str:
         """"measured", "running", "failed: why" or "none"."""
-        k = self.key(model, tp, dense_q8)
+        k = self.key(model, tp, options)
         if k in self.running:
             return "running"
         if k in self.failed:
             return "failed: " + self.failed[k]
-        return "measured" if self.get(model, tp, dense_q8) else "none"
+        return "measured" if self.get(model, tp, options) else "none"
 
-    def run(self, model: str, tp: int, gpu: int, dense_q8: bool = False, retry: bool = False) -> None:
-        """Start a probe of model for tp GPUs (with --dense-q8: dense_q8) on GPU gpu, unless one has run, runs or
-        failed; retry (a user's click) starts it again after a failure."""
-        k = self.key(model, tp, dense_q8)
+    def run(self, model: str, tp: int, gpu: int, options: tuple[str, ...] = (), retry: bool = False) -> None:
+        """Start a probe of model for tp GPUs with the weight options options on GPU gpu, unless one has run, runs
+        or failed; retry (a user's click) starts it again after a failure."""
+        k = self.key(model, tp, options)
         with self.lock:
             if retry:
                 self.failed.pop(k, None)
-            if k in self.running or k in self.failed or self.get(model, tp, dense_q8):
+            if k in self.running or k in self.failed or self.get(model, tp, options):
                 return
             self.running.add(k)
-        threading.Thread(target=self._run, args=(model, tp, gpu, k, dense_q8), daemon=True, name="probe").start()
+        threading.Thread(target=self._run, args=(model, tp, gpu, k, options), daemon=True, name="probe").start()
 
-    def _run(self, model: str, tp: int, gpu: int, k: str, dense_q8: bool = False) -> None:
+    def _run(self, model: str, tp: int, gpu: int, k: str, options: tuple[str, ...] = ()) -> None:
+        variables = [variable for _, _, variable in WEIGHT_OPTIONS]
         env = {n: v for n, v in os.environ.items()
                if n not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONPATH", "PYTHONHOME", "CUDA_VISIBLE_DEVICES",
-                            "SEVENTY_DENSE_Q8")}
+                            *variables)}
         env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(gpu),
                    PYTHONPATH=str(Path(memory.__file__).resolve().parent.parent),
-                   SEVENTY_DENSE_Q8="1" if dense_q8 else "0")
+                   **{variable: "1" if name in options else "0" for _, name, variable in WEIGHT_OPTIONS})
         try:
             r = subprocess.run([sys.executable, "-m", "seventy.probe", model, str(tp), "--mtp"], env=env,
                                capture_output=True, text=True, timeout=900)
@@ -432,6 +472,14 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     elif vision_fp32(s) and "fp32" not in families.of(cfg).vision_precisions:
         errors.append(f"the vision tower of {families.of(cfg).display_name} models has no FP32 path (Mistral 5 "
                       f"Nano's has it); choose FP16")
+    if s.nano_fp8 and not memory.has_fp8_masters(s.model):
+        errors.append("Nano's 16-bit weights in FP8 applies to Mistral's checkpoint of Mistral 5 Nano only (BF16 "
+                      "weights with FP8 scales); turn it off")
+    if s.mxfp8_rows and not memory.has_mxfp8_values(s.model):
+        errors.append("MXFP8 weights with one scale per row applies to checkpoints with MXFP8 weights only; turn it "
+                      "off")
+    if s.repeatable:
+        errors.extend(repeatable_problems(s, cfg))
     max_len = s.max_model_len or t.max_context
     if max_len > t.max_context:
         errors.append(f"the model allows at most {t.max_context} tokens of context")
@@ -484,7 +532,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     else:
         measured = None
         gpu_bytes = gpu_cuda_memory(inv, s.gpus)
-        probe = probes.get(s.model, tp, s.dense_q8) if probes else None
+        probe = probes.get(s.model, tp, weight_options(s)) if probes else None
         if probe:
             weights, host_experts = memory.probe_weights(probe, offload, s.vision, mtp, s.mtp_experts,
                                                          families.of(cfg).prefill_banks,
@@ -509,6 +557,8 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
             fam = families.of(cfg)
             weights += memory.vision_fp32_growth(s.model, fam.vision_prefixes, tp, fam.vision_whole) // tp
         weights += memory.loop_adapter_bytes(cfg)
+        if s.nano_fp8:
+            weights += memory.nano_fp8_change(s.model) // tp
         if s.expert_rebalance and tp > 1 and memory.can_rebalance(cfg, s.model):
             weights += memory.replica_bytes(cfg, tp, s.expert_rebalance)
         guess = overhead_guess(cfg, tp, s.draft_model, max_len)
@@ -529,9 +579,9 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
     out.update({
         "ok": p.blocks * 16 >= min(max_len, 1024),
         "measured": bool(measured),
-        "weights_source": "start" if measured else ("probe" if probes and probes.get(s.model, tp, s.dense_q8)
+        "weights_source": "start" if measured else ("probe" if probes and probes.get(s.model, tp, weight_options(s))
                                                     else "estimate"),
-        "probe": probes.status(s.model, tp, s.dense_q8) if probes else "none",
+        "probe": probes.status(s.model, tp, weight_options(s)) if probes else "none",
         "gpu_bytes": gpu_bytes,
         "budget": int(gpu_bytes * s.gpu_memory_utilization),
         "weights": weights,
@@ -549,7 +599,7 @@ def plan(s: Settings, inv: Inventory, profiles: Profiles | None = None, probes: 
         "nvlink_full": nvlink_full(inv, s.gpus) if tp > 1 else None,
     })
     table = memory.host_table_bytes(s.model)
-    if measured or not (probes and probes.get(s.model, tp, s.dense_q8)):
+    if measured or not (probes and probes.get(s.model, tp, weight_options(s))):
         _, host_experts = memory.offload_split(s.model, cfg, tp, offload, pool, on_cpu, on_pool)
     disk_experts = staging = 0
     if disk:

@@ -45,3 +45,28 @@ def test_every_option_default_is_the_engine_config_default(monkeypatch):
     differ = {name: (getattr(config, name), value(args)) for name, value in FROM_ARGS.items()
               if getattr(config, name) != value(args)}
     assert differ == {}
+
+
+def test_the_image_and_video_limits_of_a_request_default_to_20_and_1(monkeypatch):
+    """Without the options, a request takes up to 20 images and 1 video: the engine command, the API server's
+    configuration and the panel's settings have the same defaults."""
+    from seventy.api.server import ServerConfig
+    from seventy.panel.supervisor import Settings
+
+    got = []
+    monkeypatch.setattr(cli, "cmd_engine", lambda args: got.append(args) or 0)
+    assert cli.main(["engine", "--model", "/path/to/model"]) == 0
+    assert (got[0].max_images_per_request, got[0].max_videos_per_request) == (20, 1)
+    server = {f.name: f.default for f in dataclasses.fields(ServerConfig)}
+    assert (server["max_images_per_request"], server["max_videos_per_request"]) == (20, 1)
+    assert (Settings.max_images_per_request, Settings.max_videos_per_request) == (20, 1)
+
+
+def test_the_default_host_tier_is_a_quarter_of_the_free_host_memory():
+    """Without --host-cache-gib, the host tier of the prefix cache takes a quarter of the host memory that is free once
+    the engine keeps its tables and page-locked buffers."""
+    from seventy import memory
+
+    assert memory.HOST_CACHE_SHARE == 0.25
+    assert memory.default_host_cache(8 << 30, 1 << 30) == (7 << 30) // 4
+    assert memory.default_host_cache(1 << 30, 2 << 30) == 0

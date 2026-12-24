@@ -192,10 +192,10 @@ class MiniCPM5Family(Family):
         return None
 
     def row_invariant_tokens(self, cfg) -> int | None:
-        """attention_hd's decode path (decode_canon, decode_tokens) covers DECODE_ROWS rows per KV head."""
-        from ..ops.attention_hd import DECODE_ROWS
+        """attention_hd's decode path (decode_canon, decode_tokens) covers memory.HD_DECODE_ROWS rows per KV head."""
+        from ..memory import HD_DECODE_ROWS
 
-        return DECODE_ROWS // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
+        return HD_DECODE_ROWS // max(1, cfg.text.num_heads // cfg.text.num_kv_heads)
 
     def parse(self, raw, path, generation, yarn_factor):
         """parse_minicpm5."""
