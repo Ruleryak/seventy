@@ -84,7 +84,7 @@ def test_guided_starts_nano_ud_iq2_xxs_on_one_12_gb_gpu():
     info = models.check(folder)
     details = {**info.details, "default_drafter": models.default_drafter(info, [info])}
     assert details["default_drafter"] == "mtp"
-    profile = guided.normalize({"model": folder, "gpus": 1}, details, 1)
+    profile = guided.normalize({"model": folder, "gpus": 1}, details, inventory())
     derived = guided.derive(profile, details, inventory())
     share = derived["expert_offload"]
     assert share in planner.OFFLOAD_SHARES and derived["draft_model"] is None

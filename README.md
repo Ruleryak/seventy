@@ -18,7 +18,7 @@ More: [options and other setups](docs/ADVANCED.md), [mixture-of-experts models](
 | Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B` (BF16), `Qwen/Qwen4-35B-A3B-FP8` | 3 or 4 |
 | Qwen3.8 Flash-Next | `nvidia/Qwen3.8-Flash-Next-FP4-Local`, `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` | 3 or 4 |
 | Qwen3.8 Flash-Next Coder | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` | 1 to 4 |
-| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` and [its GGUF builds](docs/MOE.md#mistral-5-nano) | 3 or 4; 1 or 2 with experts in host memory |
+| Mistral 5 Nano | `mistralai/NemoChonk-Nano-95B-A7B-Preview` and [its GGUF builds](docs/MOE.md#mistral-5-nano) | 3 or 4; 1 or 2 with experts in host memory; 1 of 12 GB (UD-IQ2_XXS) |
 | Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` and its GGUF builds | 1 to 4 |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` (BF16) | 2 to 4 |
 | MiniCPM5-15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B-GGUF` | 1 |

@@ -77,8 +77,8 @@ With `mapped` or `stream`, keep the model on a local disk.
 
 ## Mistral 5 Nano
 
-- 3 or 4 GPUs of 32 GB; 2 with `--expert-offload 0.25`; 1 with `--expert-offload 0.8` (Mistral's checkpoint) or 0.25
-  (UD-IQ2_XXS, which also runs on 2 GPUs without offload).
+- 3 or 4 GPUs of 32 GB; 2 with `--expert-offload 0.25`; 1 with `--expert-offload 0.75` (Mistral's checkpoint,
+  ~250,000 KV tokens with MTP) or 0.25 (UD-IQ2_XXS, which also runs on 2 GPUs without offload).
 - The KV cache holds ~1.7M tokens per GPU on 3 GPUs and ~2.5M on 4 (with MTP). Tested contexts: up to ~917K tokens.
 - `--dense-q8`: ~0.9 GiB more KV cache per GPU on 3 GPUs, at the same speed with MTP.
 - `--no-vision`: 3.3 GB more for the KV cache.
@@ -114,17 +114,16 @@ GGUF builds (`--model` value; 3 GPUs):
 ### One GPU of 12 GB
 
 unsloth's UD-IQ2_XXS runs on one 12 GB GPU of compute capability 7.0 (for example a TITAN V) with 95 % of its
-experts in host memory and no drafter. The panel plans this start. Without the panel, do one of these:
+experts in host memory and no drafter. The panel plans this start. Without the panel:
 
 ```bash
 ~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
-  --expert-offload 0.95 --max-num-seqs 4 --max-model-len 204800
+  --expert-offload 0.95 --max-num-seqs 4 --max-model-len 159744
 ```
 
-```bash
-~/seventy-env/bin/seventy engine --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS --gpus 0 \
-  --expert-offload 0.95 --max-num-seqs 4 --max-model-len 204800 --expert-compute cpu
-```
+- KV cache ~300,000 tokens. One stream decodes ~29 tokens/s (~28 at ~32K tokens of context), 4 streams ~39
+  together; prompts run at ~620 to ~860 tokens/s.
+- `--expert-compute cpu` is slower here: ~24 tokens/s, prompts at less than half the speed.
 
 Limits: the builds with MXFP4 or UD-Q3_K_XL experts do not fit. GPUs of other compute capabilities are refused.
 

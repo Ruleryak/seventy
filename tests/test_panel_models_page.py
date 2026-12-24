@@ -332,7 +332,7 @@ def test_the_catalog_estimate_takes_the_planner_rules_with_the_facts():
 
 def test_the_rows_find_the_share_of_experts_in_host_memory_that_the_needs_texts_name():
     """The rows search the shares of experts in host memory from 5 % to 95 % in steps of 5 %, as the Start page's
-    slider: Mistral 5 Nano's checkpoint on one 32 GB GPU (its needs text: 1 GPU with --expert-offload 0.8) and
+    slider: Mistral 5 Nano's checkpoint on one 32 GB GPU (its needs text: 1 GPU with --expert-offload 0.75) and
     unsloth's UD-Q3_K_XL on one (1 GPU with --expert-offload 0.55) run with a share above 0.5, and the row says so
     with the smallest share that gives a KV cache of planner.TINY_KV_TOKENS."""
     gpu32 = V100_CUDA

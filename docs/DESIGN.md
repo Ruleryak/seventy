@@ -262,7 +262,8 @@ The planner and the engine use one memory model. Per GPU:
   more than the request. The trees grow a part at a time in each indexed call, so no admission pays the whole build.
 - Memory cap (`--gpu-memory`, `--gpu-memory-utilization`): `distributed.hold_cap` sets PyTorch's allocator limit to
   the cap less the memory in use outside its pool, at each start stage and again while the engine serves. A start
-  above the cap stops.
+  above the cap stops. With expandable segments the limit is 18 MiB lower: PyTorch maps 20 MiB pages but checks
+  its fraction against the requested size.
 
 ## Mixture-of-experts models
 
