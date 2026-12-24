@@ -72,9 +72,6 @@ class EngineConfig:
     expert_profile: str | None = None
     expert_compute: str | None = None
     expert_disk: float = 0.0
-    expert_prefetch: int | None = None
-    """Experts per MoE layer of the decode prefetch (--expert-prefetch; 0: off). None: SEVENTY_EXPERT_PREFETCH when it
-    is set, else memory.prefetch_default."""
     vision: bool = True
     max_image_pixels: int | None = None
     vision_precision: str = "fp16"
@@ -340,7 +337,6 @@ class Engine:
             raise ValueError(f"{family.display_name} models take only the KV cache format "
                              f"{', '.join(family.kv_dtypes)}, not {config.kv_dtype}")
         _check_expert_profile(config, self.model_config)
-        self.expert_prefetch = _prefetch_count(config, path, self.model_config)
         if config.vision_precision not in family.vision_precisions:
             raise ValueError(f"the vision tower of {family.display_name} models runs in "
                              f"{' or '.join(family.vision_precisions)}, not {config.vision_precision}")
@@ -378,7 +374,6 @@ class Engine:
                                 kwargs=dict(vision_precision=config.vision_precision,
                                             expert_compute=getattr(config, "expert_compute", None),
                                             expert_disk=config.expert_disk,
-                                            expert_prefetch=self.expert_prefetch,
                                             memory_limit=config.gpu_memory_limit))
                 p.start()
                 child.close()
@@ -399,8 +394,7 @@ class Engine:
             _, self.model = load_shard(str(path), 0, tp, self.device, torch.float16, yarn_factor=config.yarn_factor,
                                        expert_offload=config.expert_offload, expert_profile=config.expert_profile,
                                        vision=config.vision, loop=loop, expert_compute=compute,
-                                       vision_precision=config.vision_precision, expert_disk=config.expert_disk,
-                                       expert_prefetch=self.expert_prefetch)
+                                       vision_precision=config.vision_precision, expert_disk=config.expert_disk)
         torch.cuda.synchronize()
         weights = torch.cuda.memory_allocated(self.device)
         if (compute or cpu_experts.COMPUTE) == "cpu":
@@ -1449,20 +1443,6 @@ def _confidences(d, n: int) -> list:
     """Each sequence's draft confidences (host numpy [drafts]) from a Draft, or None for each without them."""
     conf = getattr(d, "confidence", None)
     return list(conf.float().cpu().numpy()) if conf is not None else [None] * n
-
-
-def _prefetch_count(config: EngineConfig, path, cfg) -> int:
-    """Experts per MoE layer of the decode prefetch of an engine: config.expert_prefetch; when it is None,
-    SEVENTY_EXPERT_PREFETCH when it is set, else memory.prefetch_default for the offload share, the expert disk tier
-    and where the host experts are computed."""
-    if config.expert_prefetch is not None:
-        return config.expert_prefetch
-    if "SEVENTY_EXPERT_PREFETCH" in os.environ:
-        from ..model import moe
-
-        return moe.EXPERT_PREFETCH
-    compute = getattr(config, "expert_compute", None) or cpu_experts.COMPUTE
-    return memory.prefetch_default(cfg, path, config.expert_offload, config.expert_disk, compute)
 
 
 def _worker_entry(*args, **kwargs):
