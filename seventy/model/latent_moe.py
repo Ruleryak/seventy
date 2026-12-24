@@ -388,6 +388,7 @@ class LatentMoE(moe.MoE):
         share = moe.EXPERT_OFFLOAD if offload is None else offload
         self.cpu = None
         self.pool = None
+        self._pool_places = None
         self.cpu_mode = cuda and cpu_experts.enabled() and share > 0 and not p.startswith("mtp")
         if gguf_expert_kinds(ckpt, p) is not None:
             self._load_gguf_experts(ckpt, device, share)
@@ -792,6 +793,8 @@ class LatentMoE(moe.MoE):
         m = ids.numel()
         bank = self.stage.acquire(self) if self.stage is not None else None
         ptrs = self.stage_ptrs[bank] if bank is not None else (None, None)
+        if bank is None and self.pool is not None:
+            ptrs = self._pool_tables()
         a = torch.empty(m, self.gate_up.n, dtype=torch.float16, device=r.device)
         latent_moe.moe_mma_act(lat, k, self.gate_up, plan, a, 64, s.clamp, compact=2, ptrs=ptrs[0])
         y = torch.empty(m, s.latent, dtype=torch.float32, device=r.device)
@@ -800,6 +803,17 @@ class LatentMoE(moe.MoE):
         if bank is not None:
             self.stage.release(self, bank)
         return y, ids, rows
+
+    def _pool_tables(self) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+        """The pointer tables (codes, scales) of gate_up and down for a prompt step without a prefill stage with the
+        GPU expert pool of the NVFP4 GEMM tiles: an expert in a valid slot at its rows in the slot, every other expert
+        at its rows in the CPU store (ExpertPool.prefill_table; the same bytes, so the same bits)."""
+        pool = self.pool
+        if self._pool_places is None:
+            self._pool_places = [pool.slot_place(s.gemm_ptrs[h]) for s in (self.gate_up, self.down) for h in range(2)]
+        none = torch.full_like(pool.slot_of, -1)
+        return tuple(tuple(pool.prefill_table(s.gemm_ptrs[h], self._pool_places[2 * j + h], none, pool.slot_of, 0, 0)
+                           for h in range(2)) for j, s in enumerate((self.gate_up, self.down)))
 
     def _gguf_pairs(self, r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """_expert_pairs with GGUF experts: up to SMALL_TOKENS tokens on the exact GGUF kernel with the plan of 8
