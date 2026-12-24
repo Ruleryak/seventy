@@ -1,6 +1,7 @@
 """SEVENTY_ROW_INVARIANT=1 covers the families whose decode and verify steps were shown to give each row the same bits
-(Inkling 2, the Qwen3.5 family with Qwen4-Exp, MiniCPM5 and Mistral 5 Nano with an INT8 KV cache); the engine refuses
-to start any other model in that mode (seventy.families.Family.row_invariant_gap)."""
+(Inkling 2, Mistral 5 Nano, the Qwen3.5 family with Qwen4-Exp, MiniCPM5 and the Llama models on MiniCPM5's text model,
+with an INT8 or an FP16 KV cache); the engine refuses to start any other model in that mode
+(seventy.families.Family.row_invariant_gap)."""
 from types import SimpleNamespace
 
 from seventy import families
@@ -10,21 +11,25 @@ def _cfg(exp=None):
     return SimpleNamespace(text=SimpleNamespace(exp=exp))
 
 
+COVERED = ("inkling2", "qwen", "minicpm5", "nemochonk", "llama")
+
+
 def test_covered_families_and_caches():
-    assert families.named("inkling2").row_invariant_gap(_cfg(), "int8") is None
-    assert families.named("inkling2").row_invariant_gap(_cfg(), "fp16") is None
-    assert families.named("qwen").row_invariant_gap(_cfg(), "int8") is None
-    assert families.named("qwen").row_invariant_gap(_cfg(exp=object()), "int8") is None
-    assert families.named("minicpm5").row_invariant_gap(_cfg(), "int8") is None
-    assert families.named("nemochonk").row_invariant_gap(_cfg(), "int8") is None
+    for name in COVERED:
+        for kv in ("int8", "fp16"):
+            assert families.named(name).row_invariant_gap(_cfg(), kv) is None, (name, kv)
+    for kv in ("int8", "fp16"):
+        assert families.named("qwen").row_invariant_gap(_cfg(exp=object()), kv) is None
 
 
-def test_other_models_and_caches_name_the_gap():
-    assert "INT8" in families.named("qwen").row_invariant_gap(_cfg(), "fp16")
-    assert "INT8" in families.named("minicpm5").row_invariant_gap(_cfg(), "fp16")
-    assert "INT8" in families.named("qwen").row_invariant_gap(_cfg(exp=object()), "fp16")
-    assert families.named("llama").row_invariant_gap(_cfg(), "int8")
-    assert "INT8" in families.named("nemochonk").row_invariant_gap(_cfg(), "fp16")
+def test_a_family_without_row_invariant_kernels_names_the_gap():
+    """Every family of seventy is covered; a family that does not say so (Family's own rule) is refused."""
+    from seventy.families import _FAMILIES
+
+    families.named("qwen")
+    assert {f.name for f in _FAMILIES} == set(COVERED)
+    other = SimpleNamespace(display_name="Other")
+    assert families.Family.row_invariant_gap(other, _cfg(), "int8") == "Other models have no row-invariant kernels"
 
 
 def test_row_variant_turns_the_mode_off_for_its_block_only(monkeypatch):
@@ -205,3 +210,71 @@ def test_the_mode_is_a_switch_that_is_off_by_default(monkeypatch):
         monkeypatch.setattr(os, "environ", env)
         assert cli.main(["engine", "--model", "/path/to/model", *options]) == 1
         assert env.get("SEVENTY_ROW_INVARIANT") == want
+
+
+def _fp16_step(starts, lens):
+    import torch
+
+    from seventy.engine.step import StepInput
+
+    n = len(lens)
+    return StepInput(token_ids=torch.zeros(starts[-1]), positions=torch.zeros(3, starts[-1]),
+                     block_tables=torch.arange(n * 4, dtype=torch.int32).view(n, 4), logit_rows=torch.zeros(1),
+                     query_start=starts, context_lens=lens, state_slots=[0] * n, block_size=16,
+                     query_start_t=torch.tensor(starts, dtype=torch.int32),
+                     context_lens_t=torch.tensor(lens, dtype=torch.int32))
+
+
+def test_fp16_caches_take_the_token_form_in_the_mode(monkeypatch):
+    """With an FP16 cache (decode_canon takes INT8 caches only) the mode runs attention_hd.decode_tokens, whatever
+    ROW_INVARIANT_ATTENTION says; outside the mode the plain decode."""
+    import torch
+
+    from seventy.ops import attention_hd, kernels
+
+    calls = []
+    monkeypatch.setattr(attention_hd, "decode_tokens", lambda *a, **k: calls.append("tokens") or a[0].new_zeros(
+        a[0].shape[0], 32 * 128))
+    monkeypatch.setattr(attention_hd, "decode", lambda *a, **k: calls.append("decode") or a[0].new_zeros(
+        a[0].shape[0], 32 * 128))
+    monkeypatch.setattr(attention_hd, "ROW_INVARIANT_ATTENTION", "ranges")
+    cache = torch.zeros(4, 16, 2, 128, dtype=torch.float16)
+    q = torch.zeros(4, 32, 128, dtype=torch.float16)
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", True)
+    attention_hd.attend(q, q, cache, cache, _fp16_step([0, 2, 4], [5, 9]), 0.1)
+    attention_hd.attend(q, q, cache, cache, _fp16_step([0, 1, 4], [5, 9]), 0.1)
+    monkeypatch.setattr(kernels, "ROW_INVARIANT", False)
+    attention_hd.attend(q, q, cache, cache, _fp16_step([0, 2, 4], [5, 9]), 0.1)
+    assert calls == ["tokens", "tokens", "tokens", "decode"]
+
+
+def test_qwen_fp16_attention_runs_each_token_as_a_decode_row(monkeypatch):
+    """Qwen3.5 attention over an FP16 cache in the mode (AttentionLayer._tokens_attention): the decode kernel on the
+    token layout (each new token a sequence of its own with the keys before it) with the split count of one
+    sequence, the same for 1 and 3 sequences; other numbers of new tokens per sequence once per number."""
+    import torch
+
+    from seventy.model.qwen3_5 import AttentionLayer
+    from seventy.ops import kernels
+
+    monkeypatch.setattr(kernels, "_sm_count", lambda device: 80)
+    seen = []
+
+    def fake(q, qkv, k, v, tables, starts, lens, max_query_len, max_blocks, scale, *a, splits=None, **kw):
+        seen.append((tables.tolist(), starts.tolist(), lens.tolist(), max_query_len, splits))
+        return q.new_zeros(q.shape[0], q.shape[1] * 256)
+
+    monkeypatch.setattr(kernels, "decode_attention", fake)
+    layer = AttentionLayer.__new__(AttentionLayer)
+    layer.scale = 0.1
+    cache = torch.zeros(4, 16, 2, 256, dtype=torch.float16)
+    one = kernels.decode_attention_splits(1, 2, None)
+    q = torch.zeros(6, 8, 256, dtype=torch.float16)
+    layer._tokens_attention(q, q, cache, cache, _fp16_step([0, 2, 4, 6], [5, 9, 20]), 2)
+    assert seen[-1] == ([[0, 1, 2, 3]] * 2 + [[4, 5, 6, 7]] * 2 + [[8, 9, 10, 11]] * 2, list(range(7)),
+                        [5, 6, 9, 10, 20, 21], 1, one)
+    layer._tokens_attention(q[:1], q[:1], cache, cache, _fp16_step([0, 1], [7]), 1)
+    assert seen[-1][2:] == ([7], 1, one)
+    seen.clear()
+    layer._tokens_attention(q[:4], q[:4], cache, cache, _fp16_step([0, 1, 4], [5, 9]), 3)
+    assert sorted((s[2], s[4]) for s in seen) == [([5], one), ([9, 10, 11], one)]

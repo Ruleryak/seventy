@@ -108,6 +108,8 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 - The engine takes plain decode steps when they are faster than verify steps (`SEVENTY_SPEC_PLAIN=0`: never).
 - MiniCPM5's DSpark drafters verify 2 to 8 rows by their confidences (`SEVENTY_SPEC_ADAPTIVE=0`: always 8).
 - Both choose by measured step times: to compare drafter counters of two runs, set both to `0`.
+- A plain step and a verify step can give a row other bits, so a token can change where two candidates are almost
+  equal. `--repeatable` gives the same tokens from any steps.
 - Requests with more than 32 `logit_bias` entries, more than 32 stop tokens, `min_tokens` with more than 32 end
   and stop tokens, or host-sampled fields step outside the CUDA graphs, which is slower
   (`seventy:spec_host_steps_total`).
@@ -125,17 +127,20 @@ The chat and completion endpoints take the request fields of vLLM's and llama.cp
 | `thinking_token_budget`, `reasoning_budget_tokens`, `cache_salt`, `cache_prompt` | Thinking budget; prefix cache. |
 | `priority` (vLLM), `service_tier` (OpenAI) | Waiting requests start by tier (`priority`, `auto`, `flex`), then `priority` (lower first). |
 
-Format fields: the engine enforces the format while it samples.
+Format fields (chat and completion requests): the engine enforces the format while it samples.
 
-- `response_format` (`json_object`, `json_schema`); llama.cpp's `json_schema` and `grammar` (GBNF or Lark); vLLM's
-  `structured_outputs` (`json`, `json_object`, `regex`, `choice`, `grammar`).
+- `response_format` (`json_object`, `json_schema`, `structural_tag`); llama.cpp's `json_schema` and `grammar` (GBNF
+  or Lark); vLLM's `structured_outputs` (`json`, `json_object`, `regex`, `choice`, `grammar`, `structural_tag`).
+- llama.cpp's lazy grammars (`grammar_lazy`, `grammar_triggers`): the format starts at the first trigger.
+- Several format fields: `response_format` replaces the format of its kind; fields with different formats get HTTP
+  400.
 - `tool_choice` (`none`, `auto`, `required`, a named function) and `parallel_tool_calls: false`: the calls match the
   tool's `parameters` schema.
 
 Limits:
 
-- HTTP 400: beam search, `best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, `structural_tag`, lazy
-  grammars, format fields in completion requests, schema keywords that the grammar cannot apply.
+- HTTP 400: beam search, `best_of`, `suffix`, LoRA, prompt embeddings, `chat_template`, the `format` form of
+  `structural_tag`, a lazy grammar with the tool calls of `auto`, schema keywords that the grammar cannot apply.
 - Qwen and MiniCPM5 XML tool calls enforce only `enum` and `const` on string arguments.
 - A finished reply that does not match its format gets HTTP 500 (a stream: an error event). Replies cut by
   `max_tokens`, `stop` or `repetition_detection` come back as they are.

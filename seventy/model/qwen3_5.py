@@ -120,6 +120,8 @@ class AttentionLayer:
                     lambda q_, qkv_, tables, starts, lens, m: kernels.canon_attention(
                         q_, qkv_, k_all, v_all, tables, starts, lens, m, self.scale, ks, vs),
                     q, qkv, step.block_tables, step.query_start, step.context_lens_t, q.shape[1] * q.shape[2])
+            elif kernels.ROW_INVARIANT and ks is None and step.num_seqs > 0 and (self.heads // self.kv_heads) * n <= 64:
+                o = self._tokens_attention(q, qkv, cache.k[layer], cache.v[layer], step, n)
             elif (kernels.VERIFY_SPLITD and ks is not None and step.num_seqs > 0
                     and step.query_start[-1] == n * step.num_seqs and (self.heads // self.kv_heads) * n <= 48):
                 o = kernels.verify_attention(q, qkv, cache.k[layer], cache.v[layer], step.block_tables,
@@ -149,6 +151,28 @@ class AttentionLayer:
                                 step.block_tables, self.scale, ks, vs)
         o = ops.sigmoid_gate(o.reshape(t, self.heads * d), gate)
         return self.o_proj(self._owned(o))
+
+    def _tokens_attention(self, q, qkv, k_cache, v_cache, step: StepInput, n: int):
+        """The attention of a decode or verify step in the row-invariant mode over an FP16 cache (the canon kernel
+        takes INT8 caches): each new token runs as a plain decode row of its own (attention_hd.token_layout) with the
+        split count of one sequence, so a row gets the bits of a plain step at its position in a step of any number
+        of rows and sequences. Steps with other numbers of new tokens per sequence run once per number
+        (kernels.by_token_count)."""
+        from ..ops import attention_hd
+
+        splits = kernels.decode_attention_splits(1, k_cache.shape[2], q.device)
+
+        def run(q_, qkv_, tables, starts, lens, m):
+            tables, starts, lens = attention_hd.token_layout(tables, starts, lens, m)
+            return kernels.decode_attention(q_, qkv_, k_cache, v_cache, tables, starts, lens, 1, 0, self.scale,
+                                            splits=splits)
+
+        if step.query_start[-1] == n * step.num_seqs:
+            tables, starts, lens = attention_hd._step_token_layout(step)
+            return kernels.decode_attention(q, qkv, k_cache, v_cache, tables, starts, lens, 1, 0, self.scale,
+                                            splits=splits)
+        return kernels.by_token_count(run, q, qkv, step.block_tables, step.query_start, step.context_lens_t,
+                                      q.shape[1] * q.shape[2])
 
     def _owned(self, o: torch.Tensor) -> torch.Tensor:
         """The output columns of this rank's own query heads (all computed heads when the heads split evenly)."""

@@ -78,9 +78,9 @@ class QwenFamily(Family):
     """model.qwen4_exp.HyperConnection keeps Q8_0 hyper-connection weights in Q8_0 (HC_Q8)."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """The Qwen3.5 family and Qwen4-Exp with an INT8 KV cache (kernels.canon_attention)."""
-        if kv_dtype != "int8":
-            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
+        """None: the Qwen3.5 family and Qwen4-Exp with an INT8 KV cache (kernels.canon_attention) or an FP16 KV cache
+        (each new token as a plain decode row with the split count of one sequence: AttentionLayer._tokens_attention;
+        Qwen4-Exp's sparse attention in fixed parts)."""
         return None
 
     def row_invariant_tokens(self, cfg) -> int | None:

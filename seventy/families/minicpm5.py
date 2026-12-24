@@ -187,9 +187,8 @@ class MiniCPM5Family(Family):
     the experts that stay on the GPU: the same GPU memory."""
 
     def row_invariant_gap(self, cfg, kv_dtype: str) -> str | None:
-        """MiniCPM5 with an INT8 KV cache (seventy.ops.attention_hd.decode_canon)."""
-        if kv_dtype != "int8":
-            return f"the row-invariant attention takes the INT8 KV cache, not {kv_dtype}"
+        """None: MiniCPM5 (and the Llama models on its text model) with an INT8 KV cache
+        (seventy.ops.attention_hd.decode_canon or decode_tokens) or an FP16 KV cache (decode_tokens)."""
         return None
 
     def row_invariant_tokens(self, cfg) -> int | None:

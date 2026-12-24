@@ -283,6 +283,26 @@ def test_a_string_argument_ends_at_its_first_end_tag(setup):
         assert not takes(value), value
 
 
+def test_text_value_steps_from_the_cache_are_those_of_the_byte_loop(setup):
+    """TextValues.feed takes the step of a token inside a free-text value from its cache (steps) after the first
+    time: random replies of the search call give the states of the byte loop at every token, also with a value
+    that closes and opens inside one token."""
+    cons = constraint(setup.fmt, forced=True, single=False, json_schema=None, tools=TOOLS, thinking=False)
+    cached = constrain.TextValues(cons.texts, setup.grammars.token_bytes)
+    ids = lambda t: setup.tok.encode(t).ids
+    rng = np.random.default_rng(4)
+    pieces = ["a", "<", "/", "param", "eter", ">", "\n", " x", "\u00e9", "</parameter>", "\n</parameter>\n"]
+    head = [setup.fmt.ids["call"]] + ids("\n<function=search>\n<parameter=q>\n")
+    for _ in range(20):
+        tokens = head + [t for _ in range(60) for t in ids(str(rng.choice(pieces)))]
+        state = ref = cached.start
+        for t in tokens:
+            plain = constrain.TextValues(cons.texts, setup.grammars.token_bytes)
+            state, ref = cached.feed(state, t), plain.feed(ref, t)
+            assert state == ref, tokens
+    assert cached.steps
+
+
 def test_text_values_follow_the_free_text_values_of_xml_calls(setup):
     """TextValues: a free-text string parameter of the called function is a TEXT value (numbered, with its automaton
     state); other parameters (JSON, enum strings) are PARAM values; a special token other than the call tag (the
@@ -384,6 +404,39 @@ def test_drafts_into_the_next_value_leave_the_cache_to_the_kept_value(setup):
     assert crossed and c.failed is None
 
 
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("drafts", [False, True])
+@pytest.mark.parametrize("mode", ["greedy", "seeded"])
+def test_a_text_trigger_starts_the_grammar(setup, mode, drafts, full):
+    """A text trigger (llama.cpp's lazy grammar; the pattern '(")', or the full pattern '(?s)[^"]*(")'): the reply is
+    free up to its first quote, and from there on it is the grammar's text (a quote, digits, "."), then the end token
+    (without the grammar the stand-in model writes letters and quotes after a quote). Steps without drafts and verify
+    steps. The step tests (step_cases) take a trigger of two tokens ("xa") across drafts."""
+    pattern = ('(?s)[^"]*(")', True) if full else ('(")', False)
+    cons = constrain.Constraint('start: "\\"" /[0-9]{1,6}/ "."', patterns=(pattern,))
+    started = 0
+    for seed in range(6):
+        out, reason = run(setup, cons, SamplingParams(max_tokens=300, **MODES[mode]), seed, drafts)
+        reply = text(setup, out)
+        at = reply.find('"')
+        if at < 0:
+            continue
+        started += 1
+        assert reason == "stop" and out[-1] in setup.eos, (seed, reply)
+        tail = reply[at:]
+        assert tail[-1] == "." and tail[1:-1].isdigit() and len(tail) <= 8, (seed, reply)
+    assert started >= 3
+
+
+def test_a_text_trigger_that_the_grammar_refuses_stops_the_masks(setup):
+    """The text from the trigger on must be the start of the grammar's text: a trigger whose text the grammar refuses
+    stops the masks of the request (the reply check of the API reports it)."""
+    cons = constrain.Constraint('start: "b" /[0-9]+/', patterns=(("x(a)", False),))
+    c = constrained(setup, cons)
+    c.advance(setup.tok.encode("so xa").ids)
+    assert c.failed is not None and "trigger" in c.failed and not c.needs([])
+
+
 def test_tool_calls_of_auto_take_a_mask_only_after_the_trigger(setup):
     """tool_choice auto: no mask before the end of the reasoning and the call tag (the matcher is not even asked),
     the call grammar after it."""
@@ -412,11 +465,12 @@ def test_tool_calls_of_auto_take_a_mask_only_after_the_trigger(setup):
 def serial_masks(c, drafts, out):
     """The masks of one request's rows one after another (the reference of constrain.fill; Constrained.masks before
     the masks of a step's requests were computed together): the matcher takes each draft that the row before allows,
-    up to an end token, and gives them back."""
+    up to an end token, and gives them back. A draft that completes a text trigger: the matcher takes the text from
+    the trigger on, and the rows after it take masks."""
     rows = [False] * (len(drafts) + 1)
     if not c.needs(drafts) or c.m is None:
         return rows
-    state, taken = c.state, 0
+    state, taken, free = c.state, 0, bytearray(c.free)
     try:
         for j in range(len(drafts) + 1):
             if state == constrain.GRAMMAR:
@@ -432,11 +486,12 @@ def serial_masks(c, drafts, out):
                     break
                 taken += 1
             else:
-                state = c._next(state, t)
+                state, prefix = c._next(state, t, free)
                 if state == constrain.GRAMMAR:
-                    if c.m.validate_tokens([t]) != 1 or not c.m.consume_token(t):
+                    took = prefix if prefix is not None else [t]
+                    if c.m.validate_tokens(took) != len(took) or not c.m.consume_tokens(took):
                         break
-                    taken += 1
+                    taken += len(took)
     finally:
         if taken:
             assert c.m.rollback(taken)
@@ -459,10 +514,20 @@ class CountingExecutor:
         return self.executor.unsafe_compute_mask_ptr_with_draft_token(jobs, *args)
 
 
+LAZY = constrain.Constraint('start: "a" /[0-9]{1,6}/ "."', patterns=(("x(a)", False),))
+"""A text trigger: the grammar starts at the "a" of the first "xa" of the reply (llama.cpp's lazy grammars)."""
+
+
+def constrained(s, cons):
+    """A Constrained of the setup's grammars, with the token texts and the tokenizer that text triggers read."""
+    return constrain.Constrained(cons, s.grammars.compile(cons.grammar), s.eos, None, s.grammars.token_text,
+                                 s.grammars.tokenize)
+
+
 def step_cases(s):
     """Constraints of a step's requests with a reply path of each: JSON without and with reasoning, a named tool call,
-    and tool_choice auto (free reasoning and text, then the call tag that starts the grammar). The paths take random
-    tokens that the grammar allows (seeded)."""
+    tool_choice auto (free reasoning and text, then the call tag that starts the grammar) and a text trigger (free
+    text, then "xa", whose "a" starts the grammar). The paths take random tokens that the grammar allows (seeded)."""
     ids = lambda t: s.tok.encode(t).ids
     rng = np.random.default_rng(7)
     cases = [(constraint(s.fmt, forced=False, single=False, json_schema=SCHEMA, tools=None, thinking=False), []),
@@ -471,10 +536,11 @@ def step_cases(s):
              (constraint(s.fmt, forced=True, single=True, json_schema=None, tools=TOOLS[:1], thinking=True),
               ids("Weather.") + [s.fmt.ids["think_end"]]),
              (constraint(s.fmt, forced=False, single=False, json_schema=None, tools=TOOLS, thinking=True),
-              ids("I may <tool_call>.") + [s.fmt.ids["think_end"]] + ids("\n\nSure.\n\n") + [s.fmt.ids["call"]])]
+              ids("I may <tool_call>.") + [s.fmt.ids["think_end"]] + ids("\n\nSure.\n\n") + [s.fmt.ids["call"]]),
+             (LAZY, ids("Free <tool_call> text, then xa"))]
     out = []
     for cons, lead in cases:
-        c = constrain.Constrained(cons, s.grammars.compile(cons.grammar), s.eos)
+        c = constrained(s, cons)
         path = []
         bits = np.zeros((1, s.grammars.words), np.int32)
         while len(path) < 40:
@@ -499,8 +565,8 @@ def test_the_masks_of_a_step_match_one_request_at_a_time(setup):
     draft, drafts past the end token and drafts before and across the trigger of tool_choice auto; the matchers end
     where they started."""
     cases = step_cases(setup)
-    ref = [constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos) for cons, _, _ in cases]
-    got = [constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos) for cons, _, _ in cases]
+    ref = [constrained(setup, cons) for cons, _, _ in cases]
+    got = [constrained(setup, cons) for cons, _, _ in cases]
     rng = np.random.default_rng(3)
     k, words, end = 5, setup.grammars.words, setup.eos[0]
     for p in range(40):
@@ -545,21 +611,21 @@ def test_a_step_computes_the_masks_of_its_requests_together(setup, monkeypatch):
         matcher at the same place."""
         reqs, refs = [], []
         for i, (cons, path, lead) in enumerate(cases):
-            at = lead - 2 if cons.triggers else min(len(path) - 4, 12)
+            at = lead - 2 if cons.triggers or cons.patterns else min(len(path) - 4, 12)
             params = SamplingParams(temperature=0.0, max_tokens=400, constraint=cons)
             r = Request(f"r{i}", [5, 6, 7], params, generator=torch.Generator(), grammar=eng._grammar(cons))
             r.output = list(path[:at])
             r.grammar.advance(path[:at])
             r.draft = path[at : at + 3]
             r.status, r.slot, r.computed = Status.RUNNING, i, r.length - 1
-            ref = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+            ref = constrained(setup, cons)
             ref.advance(path[:at])
             reqs.append(r)
             refs.append(ref)
         return reqs, refs
 
     reqs, refs = requests()
-    assert all(r.grammar.needs(r.draft) for r in reqs) and not reqs[-1].grammar.needs([])
+    assert all(r.grammar.needs(r.draft) for r in reqs) and not any(r.grammar.needs([]) for r in reqs[-2:])
     logits = model.logits(len(reqs) * 4)
     want = logits.clone()
     for i, (r, ref) in enumerate(zip(reqs, refs)):
@@ -574,7 +640,7 @@ def test_a_step_computes_the_masks_of_its_requests_together(setup, monkeypatch):
     assert counter.calls == [("drafts", computed)] and torch.equal(logits, want)
     counter.calls.clear()
     eng._sample([Work(r, r.length - 1, 1, "last") for r in reqs], model.logits(len(reqs)), {})
-    assert counter.calls == [("plain", len(reqs) - 1)]
+    assert counter.calls == [("plain", len(reqs) - 2)]
     from seventy.engine.spec_graphs import PLAIN
 
     eng.runner.spec_graphs = SimpleNamespace(bucket=lambda n: n, choose=lambda n, conf, most: 4, block=4, top=2)
@@ -582,7 +648,7 @@ def test_a_step_computes_the_masks_of_its_requests_together(setup, monkeypatch):
     reqs, refs = requests()
     work = [Work(r, r.length - 1, 4, "all", [r.last_token] + r.draft) for r in reqs]
     rows, verify, jobs = eng._spec_rows(work)
-    assert verify != PLAIN and counter.calls == [] and [row["mask_base"] for row in rows] == [0, 4, 8, 12]
+    assert verify != PLAIN and counter.calls == [] and [row["mask_base"] for row in rows] == [0, 4, 8, 12, 16]
     board = constrain.MaskBoard(len(reqs) * 4, setup.grammars.words, register=False)
     board.rows[:] = 0
     eng._post_masks(board, jobs, 9)
@@ -645,16 +711,16 @@ def step_requests(setup, at_most: int = 12):
     (serial_masks) [4, words] and rows."""
     reqs, want = [], []
     for i, (cons, path, lead) in enumerate(step_cases(setup)):
-        at = lead - 2 if cons.triggers else min(len(path) - 4, at_most)
+        at = lead - 2 if cons.triggers or cons.patterns else min(len(path) - 4, at_most)
         params = SamplingParams(temperature=0.0, max_tokens=400, constraint=cons)
-        c = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+        c = constrained(setup, cons)
         assert c.m is not None
         r = Request(f"r{i}", [5, 6, 7], params, generator=torch.Generator(), grammar=c)
         r.output = list(path[:at])
         c.advance(path[:at])
         r.draft = path[at : at + 3]
         r.status, r.slot, r.computed = Status.RUNNING, i, r.length - 1
-        ref = constrain.Constrained(cons, setup.grammars.compile(cons.grammar), setup.eos)
+        ref = constrained(setup, cons)
         ref.advance(path[:at])
         bits = np.zeros((4, setup.grammars.words), np.int32)
         has = serial_masks(ref, r.draft, bits)
@@ -679,7 +745,7 @@ def test_graph_steps_compute_their_masks_while_the_step_runs(setup, monkeypatch)
             assert np.array_equal(board.rows[i * 4 : i * 4 + 4], bits)
 
     g = graph_step(setup, monkeypatch, reqs, check)
-    assert g.launches == [(0, 1, [0, 4, 8, 12])] and seen == [1]
+    assert g.launches == [(0, 1, [0, 4, 8, 12, 16])] and seen == [1]
     assert [r.output[-1] for r in reqs] == kept and all(r.grammar.failed is None for r in reqs)
 
 
@@ -701,7 +767,7 @@ def test_a_graph_step_of_a_matcher_still_compiling_gets_its_masks_before_it_star
             assert np.array_equal(board.rows[i * 4 : i * 4 + 4], bits)
 
     g = graph_step(setup, monkeypatch, reqs, check)
-    assert g.launches == [(1, 1, [0, 4, 8, 12])]
+    assert g.launches == [(1, 1, [0, 4, 8, 12, 16])]
 
 
 def test_a_failed_mask_computation_still_releases_the_step(setup, monkeypatch):
@@ -721,7 +787,7 @@ def test_a_failed_mask_computation_still_releases_the_step(setup, monkeypatch):
     work = [Work(r, r.length - 1, 4, "all", [r.last_token] + r.draft) for r in reqs]
     with pytest.raises(RuntimeError, match="mask failure"):
         eng._spec_decode(work, {})
-    assert g.launches == [(0, 1, [0, 4, 8, 12])] and int(g.board.value[0]) == 1
+    assert g.launches == [(0, 1, [0, 4, 8, 12, 16])] and int(g.board.value[0]) == 1
     assert bool((g.board.rows[:16] == -1).all())
 
 
@@ -1149,3 +1215,37 @@ def test_the_request_grammar_fields_constrain_the_content(setup, request_fields,
         assert reason == "stop", (request_fields, seed, reply)
         got = OutputParser(reasoning=True, tools=None).feed(reply, final=True).content
         assert re.fullmatch(r"(yes|no) [0-9]{2}", got), (request_fields, seed, reply)
+
+
+@pytest.mark.parametrize("drafts", [False, True])
+@pytest.mark.parametrize("request_fields", [
+    {"grammar": 'root ::= ("yes" | "no") " " [0-9] [0-9]'},
+    {"structured_outputs": {"regex": "(yes|no) [0-9]{2}"}},
+    {"json_schema": SCHEMA},
+    {"response_format": {"type": "json_object"}},
+    {"grammar": 'root ::= "\\"" [0-9]+ "."', "grammar_lazy": True, "grammar_triggers": [{"type": 2, "value": '(")'}]},
+])
+def test_completion_requests_follow_their_format(setup, request_fields, drafts):
+    """Completion requests (seventy.api.fields._formats, ReplyRules.text_constraint): the reply text is the grammar's
+    text, the JSON value (of the schema), or free text up to the trigger of a lazy grammar and the grammar's text
+    from there; with and without drafts."""
+    import re
+
+    from seventy.api import fields
+    from seventy.api.reply_rules import ReplyRules
+
+    body = fields.normalize({"prompt": "x", **request_fields}, fields.COMPLETIONS)
+    cons = ReplyRules(body).text_constraint(setup.tok)
+    for seed in range(3):
+        out, reason = run(setup, cons, SamplingParams(max_tokens=300, temperature=1.0), seed, drafts)
+        reply = text(setup, out)
+        assert reason == "stop", (request_fields, seed, reply)
+        if "grammar_lazy" in request_fields:
+            at = reply.find('"')
+            assert at < 0 or re.fullmatch(r'"[0-9]+\.', reply[at:]), (seed, reply)
+        elif "json_schema" in request_fields:
+            assert mismatch(json.loads(reply), SCHEMA) is None, reply
+        elif "response_format" in request_fields:
+            assert isinstance(json.loads(reply), (dict, list)), reply
+        else:
+            assert re.fullmatch(r"(yes|no) [0-9]{2}", reply), (request_fields, seed, reply)

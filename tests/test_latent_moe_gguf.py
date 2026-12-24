@@ -1,14 +1,17 @@
 """The latent MoE layer of Mistral 5 Nano with routed experts in GGUF blocks (seventy/model/latent_moe.py, the
 requantized GGUF builds such as unsloth's UD files) against the FP32 reference of the dequantized blocks: every type
-of the exact GGUF kernel, one of the FP32 GGUF kernel and the float types (FP16 values on the GPU), decode and
-prefill, a different type per projection, expert-parallel ranks, experts in host memory (float experts stay on the
-GPU) and CUDA graphs. MXFP4 blocks in both projections take the MXFP4 path of the release's experts."""
+of the exact GGUF kernel, rows that the exact kernel does not take (ODD: not a multiple of 64 values, on the FP32 GGUF
+kernel) and the float types (FP16 values on the GPU), decode and prefill, a different type per projection,
+expert-parallel ranks, experts in host memory (float experts stay on the GPU) and CUDA graphs. MXFP4 blocks in both
+projections take the MXFP4 path of the release's experts."""
+
+import dataclasses
 
 import numpy as np
 import pytest
 import torch
 
-from seventy import gguf
+from seventy import fallbacks, gguf
 from seventy.model import latent_moe as lm
 from seventy.model import moe
 from seventy.ops import kernels_available
@@ -23,8 +26,11 @@ if not (torch.cuda.is_available() and kernels_available()):
 
 SPEC = lm.LatentMoESpec(hidden=256, latent=256, experts=16, top_k=4, expert_hidden=512, shared_hidden=256,
                         routed_scale=3.16, clamp=16.0, eps=1e-5)
+ODD = dataclasses.replace(SPEC, expert_hidden=480)
+"""SPEC with down rows of 480 values: not a multiple of 64, so that the exact kernel does not take them (types of 32
+values per block only)."""
 EXACT = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS",
-         "IQ3_S", "IQ4_XS", "IQ4_NL", "MXFP4"]
+         "IQ3_S", "IQ4_XS", "IQ4_NL", "MXFP4", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_0"]
 FLOAT = ["BF16", "F16", "F32"]
 
 
@@ -32,14 +38,14 @@ class GGUFExpertCheckpoint(DictCheckpoint):
     """DictCheckpoint with the routed experts of one layer in random GGUF blocks (the expert reading methods of
     seventy.gguf_nemochonk.NemoChonkGGUF)."""
 
-    def __init__(self, tensors, kinds: dict[str, str], seed: int):
+    def __init__(self, tensors, kinds: dict[str, str], seed: int, spec: lm.LatentMoESpec = SPEC):
         super().__init__(tensors)
         self.blocks = {}
-        for i, (proj, (n, k)) in enumerate((("w1", (SPEC.expert_hidden, SPEC.latent)),
-                                            ("w2", (SPEC.latent, SPEC.expert_hidden)))):
+        for i, (proj, (n, k)) in enumerate((("w1", (spec.expert_hidden, spec.latent)),
+                                            ("w2", (spec.latent, spec.expert_hidden)))):
             kind = kinds[proj]
             values, _ = gguf.BLOCKS[kind]
-            raw = random_blocks(kind, SPEC.experts * n * (k // values), seed + i).reshape(SPEC.experts, n, -1)
+            raw = random_blocks(kind, spec.experts * n * (k // values), seed + i).reshape(spec.experts, n, -1)
             self.blocks[proj] = (raw, kind, k)
 
     def expert_kind(self, prefix, proj):
@@ -64,9 +70,9 @@ class GGUFExpertCheckpoint(DictCheckpoint):
         return torch.from_numpy(gguf.dequantize(raw[e], kind).reshape(raw.shape[1], k))
 
 
-def _layer(kinds: dict[str, str], seed: int) -> tuple[dict, GGUFExpertCheckpoint]:
-    t = {n: v for n, v in random_layer(SPEC, seed).items() if ".experts." not in n}
-    return t, GGUFExpertCheckpoint(t, kinds, seed)
+def _layer(kinds: dict[str, str], seed: int, spec: lm.LatentMoESpec = SPEC) -> tuple[dict, GGUFExpertCheckpoint]:
+    t = {n: v for n, v in random_layer(spec, seed).items() if ".experts." not in n}
+    return t, GGUFExpertCheckpoint(t, kinds, seed, spec)
 
 
 def _inputs(tokens: int, seed: int):
@@ -74,8 +80,8 @@ def _inputs(tokens: int, seed: int):
     return torch.randn(tokens, SPEC.hidden, generator=g).half(), torch.randn(tokens, SPEC.hidden, generator=g).half()
 
 
-def _reference(t: dict, ckpt: GGUFExpertCheckpoint, r, f) -> torch.Tensor:
-    return lm.reference(SPEC, lambda n: t[f"layers.0.{n}"], r, f, expert_weight=ckpt.dense)
+def _reference(t: dict, ckpt: GGUFExpertCheckpoint, r, f, spec: lm.LatentMoESpec = SPEC) -> torch.Tensor:
+    return lm.reference(spec, lambda n: t[f"layers.0.{n}"], r, f, expert_weight=ckpt.dense)
 
 
 def _close(got, ref, rel=4e-3):
@@ -83,7 +89,7 @@ def _close(got, ref, rel=4e-3):
     assert err <= rel * ref.abs().max().item(), (err, ref.abs().max().item())
 
 
-@pytest.mark.parametrize("kind", EXACT + ["Q4_0"] + FLOAT)
+@pytest.mark.parametrize("kind", EXACT + FLOAT)
 @pytest.mark.parametrize("tokens", [1, 7, 100])
 def test_layer_with_gguf_experts_matches_reference(kind, tokens):
     t, ckpt = _layer({"w1": kind, "w2": kind}, 11)
@@ -93,6 +99,21 @@ def test_layer_with_gguf_experts_matches_reference(kind, tokens):
     assert layer.gguf_float == (kind in FLOAT)
     r, f = _inputs(tokens, tokens)
     _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f))
+
+
+@pytest.mark.parametrize("kind", ["Q4_0", "Q5_1"])
+@pytest.mark.parametrize("tokens", [1, 7, 100])
+def test_rows_off_the_exact_kernel_take_the_fp32_kernel(kind, tokens):
+    """Down rows of 480 values (ODD): the exact kernel does not take them, so the layer runs on the FP32 GGUF kernel
+    in decode steps and one expert at a time with FP16 weights in prompt steps (moe.EXPERT_PATH), reported once."""
+    t, ckpt = _layer({"w1": kind, "w2": kind}, 11, ODD)
+    fallbacks.taken()
+    layer = lm.LatentMoE(ODD, ckpt, "layers.0", Parallel(), "cuda")
+    assert layer.gguf is not None and not layer.gguf_exact and not layer.gguf_float
+    assert fallbacks.taken() == [f"routed experts in GGUF {kind}: rows of 480 values (the exact kernel takes multiples "
+                                 f"of 64); {moe.EXPERT_PATH}"]
+    r, f = _inputs(tokens, tokens)
+    _close(layer(r.cuda(), f.cuda()), _reference(t, ckpt, r, f, ODD))
 
 
 @pytest.mark.parametrize("kinds", [("MXFP4", "IQ3_S"), ("IQ2_XXS", "IQ1_S"), ("Q4_K", "Q6_K"), ("MXFP4", "MXFP4"),
@@ -163,9 +184,9 @@ def test_float_experts_move_to_host_memory_with_the_bits_of_the_gpu_layer(pool, 
 
 
 def test_host_memory_needs_the_exact_kernel():
-    _, ckpt = _layer({"w1": "Q4_0", "w2": "Q4_0"}, 15)
+    _, ckpt = _layer({"w1": "Q4_0", "w2": "Q4_0"}, 15, ODD)
     with pytest.raises(ValueError, match="host memory"):
-        lm.LatentMoE(SPEC, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+        lm.LatentMoE(ODD, ckpt, "layers.0", Parallel(), "cuda", offload=0.5)
 
 
 @pytest.mark.parametrize("kinds", [("IQ2_XS", "IQ1_M"), ("BF16", "BF16")])

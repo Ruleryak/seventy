@@ -9,7 +9,13 @@ is never returned as a success.
 - parallel_tool_calls false: the reply has at most one call; generation stops after the first call.
 - response_format {"type": "json_object"}: the content must be one JSON object or array. {"type": "json_schema"}:
   the content must be JSON that matches the schema. A schema keyword that this check cannot apply is refused (400). A
-  reply that does not match ends with an error.
+  reply that does not match ends with an error. {"type": "structural_tag"} (vLLM): structures that start at their
+  triggers in the content (seventy.api.grammars.structural_tag).
+- grammar (llama.cpp's GBNF or Lark text): the content follows it. With grammar_lazy, grammar_triggers and
+  preserved_tokens (llama.cpp's lazy grammars): the content is free up to the first trigger; a trigger word that is
+  one token must be in preserved_tokens, and in completion text the preserved tokens show as text.
+
+Completion requests take response_format, the grammar and the lazy grammars for the reply text (text_constraint).
 
 The engine enforces these fields while it samples (constrained decoding: seventy.api.grammars and
 seventy.engine.constrain), so a reply matches them by construction; the check of the finished reply stays as the last
@@ -144,20 +150,117 @@ def mismatch(value, schema, root=None, where: str = "$") -> str | None:
     return None
 
 
-def user_grammar(text) -> str:
+TRIGGER_TOKEN, TRIGGER_WORD, TRIGGER_PATTERN, TRIGGER_FULL = range(4)
+"""llama.cpp's grammar trigger types (common_grammar_trigger_type, common/common.h)."""
+
+
+def user_grammar(text, specials: dict[str, int] | None = None) -> str:
     """The Lark text of a request's reply grammar (grammar: llama.cpp's GBNF or Lark text; vLLM's structured_outputs
     grammar, regex and choice, which seventy.api.fields gives as Lark text), converted by llguidance
-    (gbnf_to_lark.any_to_lark) and checked. ValueError when it is not a grammar or llguidance is not installed."""
+    (gbnf_to_lark.any_to_lark) and checked. specials: the control tokens of the tokenizer by text; in a GBNF grammar a
+    string literal then also takes the control tokens of its text (token_literals). ValueError when it is not a
+    grammar or llguidance is not installed."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("grammar must be a grammar text (GBNF or Lark)")
     try:
-        from llguidance.gbnf_to_lark import any_to_lark
+        from llguidance.gbnf_to_lark import any_to_lark, is_lark_syntax
     except ImportError:
         raise ValueError("a reply grammar needs the llguidance package (constrained decoding)") from None
     try:
-        return any_to_lark(text)
+        lark = any_to_lark(text)
     except Exception as e:
         raise ValueError(f"the grammar cannot be read ({e})") from None
+    return token_literals(lark, specials) if specials and not is_lark_syntax(text) else lark
+
+
+def token_literals(lark: str, specials: dict[str, int]) -> str:
+    """Lark text from llguidance's conversion of a GBNF grammar in which each string literal that holds the text of a
+    control token also takes that token there: llama.cpp's grammars match a control token by its text, llguidance's
+    only by a token reference (<[id]>). The literal's text stays allowed as plain text too. Regular expressions
+    (/.../) stay as they are."""
+    names = sorted((t for t in specials if t), key=len, reverse=True)
+    out, i, n = [], 0, len(lark)
+    while i < n:
+        c = lark[i]
+        if c in "/\"":
+            j = i + 1
+            while j < n and lark[j] != c:
+                j += 2 if lark[j] == "\\" else 1
+            body = lark[i + 1 : j]
+            out.append(_split_literal(body, names, specials) if c == '"' else lark[i : j + 1])
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _split_literal(body: str, names: list[str], specials: dict[str, int]) -> str:
+    """A Lark string literal (body: its text between the quotes, escapes kept) whose control-token texts become
+    (<[id]> | "text")."""
+    if not any(t in body for t in names):
+        return f'"{body}"'
+    parts, plain, k = [], [], 0
+    while k < len(body):
+        if body[k] == "\\":
+            plain.append(body[k : k + 2])
+            k += 2
+            continue
+        hit = next((t for t in names if body.startswith(t, k)), None)
+        if hit is None:
+            plain.append(body[k])
+            k += 1
+            continue
+        if plain:
+            parts.append('"' + "".join(plain) + '"')
+            plain = []
+        parts.append(f"(<[{specials[hit]}]> | {json.dumps(hit, ensure_ascii=False)})")
+        k += len(hit)
+    if plain:
+        parts.append('"' + "".join(plain) + '"')
+    return "(" + " ".join(parts) + ")"
+
+
+def special_tokens(tokenizer) -> dict[str, int]:
+    """The control tokens of a tokenizer by text: the added tokens of a tokenizers.Tokenizer, the control tokens of
+    Tekken (seventy.api.tekken); empty for other tokenizers."""
+    if hasattr(tokenizer, "get_added_tokens_decoder"):
+        return {t.content: int(i) for i, t in tokenizer.get_added_tokens_decoder().items()}
+    texts = getattr(tokenizer, "special_texts", None)
+    if texts is not None:
+        return {t: i for i, t in enumerate(texts[: tokenizer.num_special])}
+    return {}
+
+
+def one_token(tokenizer, text: str) -> int | None:
+    """The token id of a text that is one token (a control token's text included), else None."""
+    t = tokenizer.token_to_id(text)
+    if t is not None:
+        return int(t)
+    ids = tokenizer.encode(text, add_special_tokens=False).ids
+    return int(ids[0]) if len(ids) == 1 else None
+
+
+def _triggers(value) -> list[dict]:
+    """llama.cpp's grammar_triggers, checked: [{"type": 0 .. 3, "value": text, "token": id for type 0}]."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("grammar_triggers must be a list")
+    for t in value:
+        kind = t.get("type") if isinstance(t, dict) else None
+        if (isinstance(kind, bool) or not isinstance(kind, int) or not TRIGGER_TOKEN <= kind <= TRIGGER_FULL
+                or not isinstance(t.get("value"), str)):
+            raise ValueError('each grammar trigger needs a type (0 token, 1 word, 2 pattern, 3 full pattern) and a '
+                             'value (text)')
+        if kind == TRIGGER_TOKEN and (isinstance(t.get("token"), bool) or not isinstance(t.get("token"), int)):
+            raise ValueError("a grammar trigger of type 0 (token) needs its token id")
+        if kind in (TRIGGER_PATTERN, TRIGGER_FULL):
+            try:
+                re.compile(t["value"].encode("utf-8"))
+            except re.error as e:
+                raise ValueError(f"the grammar trigger pattern {t['value']!r} cannot be used: {e}") from None
+    return value
 
 
 class ReplyRules:
@@ -207,27 +310,105 @@ class ReplyRules:
                     raise ValueError("response_format json_schema needs a schema")
                 _check_schema(schema)
                 self.json, self.schema = "schema", schema
-            elif kind != "text":
-                raise ValueError(f"response_format type {kind!r} is not supported (text, json_object, json_schema)")
+            elif kind not in ("text", "structural_tag"):
+                raise ValueError(f"response_format type {kind!r} is not supported (text, json_object, json_schema, "
+                                 "structural_tag)")
         self.grammar: str | None = None
-        text = body.get("grammar")
-        if text is not None:
-            self.grammar = user_grammar(text)
+        self.grammar_text = body.get("grammar")
+        if self.grammar_text is not None:
+            self.grammar = user_grammar(self.grammar_text)
+        self.structural = fmt if isinstance(fmt, dict) and fmt.get("type") == "structural_tag" else None
+        if self.structural is not None:
+            self.grammar = self._structural({})
+        self.lazy = body.get("grammar_lazy") or False
+        if not isinstance(self.lazy, bool):
+            raise ValueError("grammar_lazy must be true or false")
+        self.triggers = _triggers(body.get("grammar_triggers"))
+        self.preserved = body.get("preserved_tokens") or []
+        if not isinstance(self.preserved, list) or not all(isinstance(t, str) for t in self.preserved):
+            raise ValueError("preserved_tokens must be a list of strings")
+        if self.lazy and not self.triggers:
+            raise ValueError("grammar_lazy needs grammar_triggers (no trigger starts the grammar)")
         self.calls = 0
         self.enforced = False
 
-    def constraint(self, fmt, tools: list | None, thinking: bool, lazy: bool = True):
+    def _structural(self, specials: dict[str, int]) -> str:
+        """The grammar of the structural_tag format (seventy.api.grammars.structural_tag)."""
+        from .grammars import structural_tag
+
+        try:
+            return structural_tag(self.structural, specials)
+        except ImportError:
+            raise ValueError("structural_tag needs the llguidance package (constrained decoding)") from None
+
+    def _grammar(self, tokenizer) -> str | None:
+        """The request's own grammar (Lark text) for a tokenizer: the grammar with its GBNF literals of control-token
+        texts (user_grammar), or the structural_tag grammar."""
+        specials = special_tokens(tokenizer) if tokenizer is not None else {}
+        if self.structural is not None:
+            return self._structural(specials)
+        if self.grammar_text is not None:
+            return user_grammar(self.grammar_text, specials)
+        return None
+
+    def preserved_ids(self, tokenizer) -> frozenset[int]:
+        """The token ids of preserved_tokens (each text that is one token; others count for nothing, as in
+        llama.cpp)."""
+        return frozenset(t for t in (one_token(tokenizer, x) for x in self.preserved) if t is not None)
+
+    def lazy_triggers(self, tokenizer):
+        """The triggers of the lazy grammar (seventy.api.grammars.Lazy), or None when the grammar is not lazy. A
+        trigger word that is one token becomes a token trigger and must be in preserved_tokens (ValueError
+        otherwise), as llama.cpp; a full pattern must match all the text from the start."""
+        from .grammars import Lazy
+
+        if not self.lazy:
+            return None
+        preserved = self.preserved_ids(tokenizer)
+        tokens, patterns = [], []
+        for t in self.triggers:
+            kind, value = t["type"], t["value"]
+            if kind == TRIGGER_TOKEN:
+                tokens.append(int(t["token"]))
+            elif kind == TRIGGER_WORD:
+                one = one_token(tokenizer, value)
+                if one is None:
+                    patterns.append((re.escape(value), False))
+                elif one in preserved:
+                    tokens.append(one)
+                else:
+                    raise ValueError(f"the grammar trigger word {value!r} is one token: name it in preserved_tokens "
+                                     "(as llama.cpp requires)")
+            else:
+                full = kind == TRIGGER_FULL or (value.startswith("^") and value.endswith("$"))
+                patterns.append((value, full))
+        return Lazy(tuple(tokens), tuple(patterns))
+
+    def constraint(self, fmt, tools: list | None, thinking: bool, lazy: bool = True, tokenizer=None):
         """The grammar that the engine enforces for the reply (seventy.api.grammars.constraint), or None. fmt: the
         model's ReplyFormat (None: no grammar); tools: the tools of the prompt; thinking: the prompt ends inside the
-        reasoning; lazy: also the grammar of the calls of tool_choice "auto"."""
+        reasoning; lazy: also the grammar of the calls of tool_choice "auto"; tokenizer: the model's tokenizer (the
+        control tokens of GBNF literals, the triggers of a lazy grammar)."""
         from .grammars import constraint
 
-        if self.grammar is not None and fmt is None:
-            raise ValueError("a reply grammar (grammar, structured_outputs) needs constrained decoding, which this "
-                             "server does not have for this model")
+        if (self.grammar is not None or self.lazy) and fmt is None:
+            raise ValueError("a reply grammar (grammar, structured_outputs, structural_tag, grammar_lazy) needs "
+                             "constrained decoding, which this server does not have for this model")
         schema = {"type": ["object", "array"]} if self.json == "object" else self.schema
         out = constraint(fmt, forced=self.forced is not None, single=self.single, json_schema=schema, tools=tools,
-                         thinking=thinking, lazy=lazy, grammar=self.grammar)
+                         thinking=thinking, lazy=lazy, grammar=self._grammar(tokenizer),
+                         triggers=self.lazy_triggers(tokenizer) if tokenizer is not None else None)
+        self.enforced = out is not None
+        return out
+
+    def text_constraint(self, tokenizer):
+        """The grammar of a completion request's reply text (seventy.api.grammars.text_constraint), or None without a
+        format."""
+        from .grammars import text_constraint
+
+        schema = {"type": ["object", "array"]} if self.json == "object" else self.schema
+        out = text_constraint(json_schema=schema, grammar=self._grammar(tokenizer),
+                              triggers=self.lazy_triggers(tokenizer))
         self.enforced = out is not None
         return out
 

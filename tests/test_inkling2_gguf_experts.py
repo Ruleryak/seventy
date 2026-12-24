@@ -130,16 +130,17 @@ def test_gguf_experts_of_any_type_take_their_scale_factor():
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("scaled", [False, True])
-@pytest.mark.parametrize("gate_up,down", [("Q5_0", "Q8_0"), ("IQ2_XXS", "IQ1_S"), ("Q8_0", "IQ2_XS"), ("Q4_0", "Q5_0")])
-def test_gguf_experts_of_any_type_stay_in_their_blocks(gate_up, down, scaled):
+@pytest.mark.parametrize("gate_up,down,width", [("Q5_0", "Q8_0", 256), ("IQ2_XXS", "IQ1_S", 256),
+                                               ("Q8_0", "IQ2_XS", 256), ("Q4_0", "Q5_0", 224)])
+def test_gguf_experts_of_any_type_stay_in_their_blocks(gate_up, down, width, scaled):
     """GGUF experts stay in their blocks on the GPU, not FP16 (which did not fit one GPU for lmstudio-community's
-    Q4_K_M with Q5_0, unsloth's UD-IQ2_XXS and ISTA-DASLab's IQ3_S): Q5_0, IQ2_XXS, IQ2_XS and IQ1_S on the exact
-    kernels (decode, and prefill in slots of 64 pairs), Q4_0 on kernels.gguf_moe (decode) and one expert at a time
-    (prefill). Both steps match the MoE of the dequantized weights. scaled: block values about 2000 times the
-    model's with a .scale factor of about 1/2000 per expert, as unsloth's UD files store them (unscaled FP16 products
-    overflow)."""
+    Q4_K_M with Q5_0, unsloth's UD-IQ2_XXS and ISTA-DASLab's IQ3_S): every type on the exact kernels (decode, and
+    prefill in slots of 64 pairs); down rows of 224 values (not a multiple of 64, which the exact kernel does not take)
+    on kernels.gguf_moe (decode) and one expert at a time (prefill). Both steps match the MoE of the dequantized
+    weights. scaled: block values about 2000 times the model's with a .scale factor of about 1/2000 per expert, as
+    unsloth's UD files store them (unscaled FP16 products overflow)."""
     rng = np.random.default_rng(5)
-    hidden, width = 256, 256
+    hidden = 256
     cfg = SimpleNamespace(experts_per_token=TOP_K, num_experts=EXPERTS, route_scale=8.0, gate_softcap=4.0,
                           up_softcap=25.0, moe_intermediate_size=width)
     router = torch.from_numpy(rng.standard_normal((EXPERTS, hidden)).astype(np.float32)) * 0.1
@@ -157,6 +158,7 @@ def test_gguf_experts_of_any_type_stay_in_their_blocks(gate_up, down, scaled):
     ref = Inkling2MoE(cfg, _Checkpoint(_dense(experts), router, bias), PREFIX, torch.float32, "cpu", False)
     assert set(moe.gguf) == {"gate_up", "down"}
     assert all(w.dtype == torch.uint8 for w, _, _ in moe.gguf.values())
+    assert moe.exact_kernel == {"gate_up": True, "down": width % 64 == 0}
     for t in (3, 80):
         x = torch.from_numpy(rng.standard_normal((t, hidden)).astype(np.float32))
         got, want = moe(x.cuda().half()).float().cpu(), ref(x)

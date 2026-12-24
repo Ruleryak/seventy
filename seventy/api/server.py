@@ -29,7 +29,7 @@ from ..engine.sampling import SamplingParams
 from . import fields, qwen4_chat
 from .chat import PROMPT_OPTIONS, TemplateError
 from .core import EngineClient
-from .detok import IncrementalDecoder
+from .detok import IncrementalDecoder, KeptTokens
 from .parsing import THINK_END, THINK_START, Delta
 from .prefix_tokens import encode_text
 from .grammars import ReplyFormat
@@ -885,7 +885,7 @@ def create_app(config: ServerConfig) -> FastAPI:
             await warm(body)
             params = sampling(body, len(prompt), open_thinking)
             params.constraint = await asyncio.to_thread(rules.constraint, reply_format, tools, open_thinking,
-                                                        not (params.min_tokens or params.ignore_eos))
+                                                        not (params.min_tokens or params.ignore_eos), tokenizer)
             params.check()
         except (ValueError, TemplateError) as e:
             return error(400, str(e))
@@ -1103,6 +1103,15 @@ def create_app(config: ServerConfig) -> FastAPI:
             limits = Limits.of(body)
             await warm(body)
             params = sampling(body, len(prompt))
+            rules = ReplyRules(body)
+            if rules.json or rules.grammar or rules.lazy:
+                if not constrain.available():
+                    raise ValueError("a reply format (response_format, json_schema, grammar, structured_outputs) "
+                                     "needs constrained decoding (the llguidance package), which this server does "
+                                     "not have")
+                params.constraint = await asyncio.to_thread(rules.text_constraint, tokenizer)
+                params.check()
+            keep = rules.preserved_ids(tokenizer)
         except ValueError as e:
             return error(400, str(e))
         if not prompt or len(prompt) >= max_len:
@@ -1121,10 +1130,12 @@ def create_app(config: ServerConfig) -> FastAPI:
         if echo_lp and not own_prompt_lp:
             params.prompt_logprobs = params.logprobs
 
+        text_tokenizer = KeptTokens(tokenizer, keep) if keep and skip_special else tokenizer
+
         async def run(i: int):
             sub = rids[i]
             stops = StopFilter(stop_list, keep_stop)
-            dec = IncrementalDecoder(tokenizer, skip_special_tokens=skip_special)
+            dec = IncrementalDecoder(text_tokenizer, skip_special_tokens=skip_special)
             indent, clock = IndentLimit(limits.indent), limits.clock()
             async for out in client.generate(prompt, choice_params(params, i), sub, arrival=arrival):
                 tokens = output_tokens(out, keep_stop, stop_ids)
@@ -1212,9 +1223,15 @@ def create_app(config: ServerConfig) -> FastAPI:
                     "model": config.served_model_name, **tier, "choices": choices,
                     "usage": usage(len(prompt), sum(g["tokens"] for g in got))}
 
-        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        stream_options = body.get("stream_options") or {}
+        include_usage = bool(stream_options.get("include_usage"))
+        every_event = include_usage and bool(stream_options.get("continuous_usage_stats"))
 
         async def events():
+            """The stream. With stream_options include_usage and continuous_usage_stats, every chunk has the usage
+            counts at that moment, and each engine step sends at least one chunk (with empty text when the step gave
+            no text), as in chat replies."""
+
             def chunk(i: int, text: str, reason=None, lp=None, plp=None, toks=None):
                 ch = {"index": i, "text": text, "logprobs": lp, "finish_reason": reason}
                 if plp is not None:
@@ -1224,9 +1241,11 @@ def create_app(config: ServerConfig) -> FastAPI:
                         ch["prompt_token_ids"] = prompt
                     ch["token_ids"] = toks or []
                 started[i] = True
-                return "data: " + json.dumps({"id": rid, "object": "text_completion", "created": created,
-                                              "model": config.served_model_name, **tier, "choices": [ch]},
-                                             ensure_ascii=False) + "\n\n"
+                data = {"id": rid, "object": "text_completion", "created": created,
+                        "model": config.served_model_name, **tier, "choices": [ch]}
+                if every_event:
+                    data["usage"] = usage(len(prompt), sum(ctok))
+                return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
 
             offsets, ctok, started, echoed = [len(echo)] * n, [0] * n, [False] * n, [not echo_lp] * n
             if echo and not echo_lp:
@@ -1243,7 +1262,7 @@ def create_app(config: ServerConfig) -> FastAPI:
                     if params.logprobs is not None:
                         block, offsets[i] = token_logprobs(lp, offsets[i])
                     prompt_lp = prompt_entries(plp) if own_prompt_lp and plp else None
-                    if text or done or lp or (ids_on and toks):
+                    if text or done or lp or (ids_on and toks) or every_event:
                         yield chunk(i, text, why if done else None, block, prompt_lp, toks)
             except (ValueError, RuntimeError) as e:
                 await abort_all(rids)

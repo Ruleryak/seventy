@@ -813,7 +813,7 @@ class Engine:
             grammars = self._grammars = constrain.Grammars(path, tokenizer, self.model_config.text.vocab_size,
                                                            self.eos)
         return constrain.Constrained(constraint, grammars.compile(constraint.grammar), grammars.eos,
-                                     grammars.token_bytes)
+                                     grammars.token_bytes, grammars.token_text, grammars.tokenize)
 
     def _masks(self, logits: torch.Tensor, rows: list[int], requests: list[Request],
                drafts: list[list[int]] | None = None) -> None:

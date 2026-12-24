@@ -1,7 +1,10 @@
 #include "common.cuh"
 
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -10,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -38,6 +42,12 @@
  * discard the step, because the staging row holds zeros. A stager with seventy_ple_stager_exit_on_failure set writes
  * the reason to stderr and ends the process with code 70 at the failure, before a kernel reads the staging rows (for
  * tensor-parallel workers, which have no other way to stop the step on all ranks).
+ *
+ * Mode 1 reads through the mappings, where the kernel reports a failed read with SIGBUS (an error of the file system,
+ * or a file that is now shorter than its mapping). The first mapped stager installs a SIGBUS handler (SA_NODEFER) for
+ * the process: during a row copy of a stage job, the handler jumps back to the job (siglongjmp), which then gives the
+ * failure its reason (the file size tells the two causes apart). A SIGBUS at another place goes to the handler that
+ * was installed before (default: the process ends).
  */
 
 namespace seventy {
@@ -91,6 +101,42 @@ void ple_fail(PleStager &s, const char *what, int64_t row, int seg, int err) {
   }
 }
 
+thread_local sigjmp_buf *t_ple_copy = nullptr;
+struct sigaction g_ple_prev_bus;
+std::once_flag g_ple_bus_once;
+
+void ple_bus(int sig, siginfo_t *info, void *) {
+  sigjmp_buf *copy = t_ple_copy;
+  if (copy != nullptr) {
+    t_ple_copy = nullptr;
+    siglongjmp(*copy, 1);
+  }
+  sigaction(SIGBUS, &g_ple_prev_bus, nullptr);
+  if (info == nullptr || info->si_code <= 0) raise(sig);
+}
+
+void ple_install_bus_handler() {
+  std::call_once(g_ple_bus_once, [] {
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ple_bus;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, &g_ple_prev_bus);
+  });
+}
+
+/* The reason of a SIGBUS in the copy of row local of segment g: the end of the file when the file is now shorter than
+   the row's end, else a failed read. */
+const char *ple_bus_reason(const PleStager &s, const PleSegment &g, int64_t local) {
+  const int seg = static_cast<int>(&g - s.segs.data());
+  struct stat st;
+  if (seg < static_cast<int>(s.paths.size()) && !s.paths[seg].empty() && stat(s.paths[seg].c_str(), &st) == 0 &&
+      st.st_size < g.offset + (local + 1) * s.row_bytes)
+    return "the file ends before the row (it is shorter than its mapping)";
+  return "the read of its mapping failed (an error of the file system or the device)";
+}
+
 const PleSegment *ple_segment(const PleStager &s, int64_t row) {
   size_t lo = 0, hi = s.segs.size();
   while (hi - lo > 1) {
@@ -129,7 +175,17 @@ void ple_job_run(void *data) {
       madvise(reinterpret_cast<void *>(start), a + s.row_bytes - start, MADV_WILLNEED);
     }
   }
-  for (int64_t i = 0; i < n; ++i) {
+  sigjmp_buf copy;
+  volatile int64_t at = 0;
+  if (s.mode == 1 && sigsetjmp(copy, 0) != 0) {
+    t_ple_copy = nullptr;
+    const int64_t row = row_of(at);
+    const PleSegment *g = ple_segment(s, row);
+    std::memset(job->staging + at * s.row_bytes, 0, s.row_bytes);
+    ple_fail(s, ple_bus_reason(s, *g, row - g->first), row, static_cast<int>(g - s.segs.data()), 0);
+    at = at + 1;
+  }
+  for (int64_t i = at; i < n; ++i) {
     const int64_t row = row_of(i);
     uint8_t *dst = job->staging + i * s.row_bytes;
     const PleSegment *g = ple_segment(s, row);
@@ -140,7 +196,10 @@ void ple_job_run(void *data) {
     }
     const int64_t local = row - g->first;
     if (s.mode == 1) {
+      at = i;
+      t_ple_copy = &copy;
       std::memcpy(dst, g->map + local * s.row_bytes, s.row_bytes);
+      t_ple_copy = nullptr;
       continue;
     }
     int64_t done = 0;
@@ -187,6 +246,7 @@ SEVENTY_API void *seventy_ple_stager_new(int mode, int nseg, const int64_t *firs
                  maps != nullptr ? reinterpret_cast<const uint8_t *>(maps[i]) : nullptr, -1};
     if (mode == 1) {
       if (g.map == nullptr) return nullptr;
+      ple_install_bus_handler();
       const uintptr_t a = reinterpret_cast<uintptr_t>(g.map) & ~static_cast<uintptr_t>(s->page - 1);
       madvise(reinterpret_cast<void *>(a), reinterpret_cast<uintptr_t>(g.map) + g.rows * row_bytes - a,
               MADV_RANDOM);
