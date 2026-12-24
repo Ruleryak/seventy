@@ -116,12 +116,13 @@ class _Q8Checkpoint:
 @pytest.mark.parametrize("hidden,rank", [(HIDDEN, RANK), (2048, 256)])
 def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
     """model.qwen4_exp.HyperConnection on GGUF Q8_0 weights (HC_Q8: Q8_0P rows, no FP16 copy) at 1 to 8 rows (fused
-    kernels, FP32 activations), 9 to 128 rows (hc_norm, then the tensor-core kernels in launches of up to 64 rows:
-    33 and 100 rows test one and two launches) and 200 rows (FP16 weights dequantized for the step): against FP64
-    from the exact weights d q, the block input x and the injection weights; and against the same streams through the
-    FP16 copy of the weights (the path without HC_Q8): the injection weights of the Q8_0 path are closer to FP64 at
-    every row count of its own kernels (1 to HC_Q8_ROWS; above, the weights are the FP16 copy). The tensor-core rows do not depend on the other rows of the launch (bits of 16 rows alone = the
-    same rows in a launch of 64). The dequantized weights are the FP16 copy bit for bit."""
+    kernels, FP32 activations), 9 to HC_Q8_ROWS rows (hc_norm, then the tensor-core kernels; 33 and 100 rows: one
+    and several row blocks) and 200 rows (the first product on FP16 values dequantized for the step): against FP64
+    from the exact weights d q, the block input x and the injection weights; and against the same streams through
+    the FP16 copy of the weights (the path without HC_Q8): the injection weights of the Q8_0 path are closer to FP64
+    at every row count of its own first-product kernels (1 to HC_Q8_ROWS). The tensor-core rows do not depend on the
+    other rows of the launch (bits of rows 5 to 30 alone = the same rows in a launch of 64). The dequantized weights
+    are the FP16 copy bit for bit."""
     from seventy.model import qwen4_exp
     from seventy.ops import kernels
 
@@ -167,14 +168,14 @@ def test_q8_hyper_connection_is_closer_to_fp64_than_fp16_weights(hidden, rank):
         assert err_q8 < err_16, (rows, err_q8, err_16)
     n64 = kernels.hc_norm((torch.randn(64, d, generator=g) * 3).cuda(), hc.norm, HC, 1e-6)
     s_all = torch.full((64, rank), float("nan"), dtype=torch.float16, device="cuda")
-    s_one = torch.full((16, rank), float("nan"), dtype=torch.float16, device="cuda")
+    s_one = torch.full((26, rank), float("nan"), dtype=torch.float16, device="cuda")
     w_all = torch.full((64, HC), float("nan"), device="cuda")
-    w_one = torch.full((16, HC), float("nan"), device="cuda")
+    w_one = torch.full((26, HC), float("nan"), device="cuda")
     kernels.hc_down_q8_mma(n64, hc.q8[0], rank + HC, rank, HC, hc.work, s_all, w_all)
-    kernels.hc_down_q8_mma(n64[16:32].contiguous(), hc.q8[0], rank + HC, rank, HC, hc.work, s_one, w_one)
-    assert torch.equal(s_all[16:32], s_one) and torch.equal(w_all[16:32], w_one)
+    kernels.hc_down_q8_mma(n64[5:31].contiguous(), hc.q8[0], rank + HC, rank, HC, hc.work, s_one, w_one)
+    assert torch.equal(s_all[5:31], s_one) and torch.equal(w_all[5:31], w_one)
     x_all = torch.full((64, hidden), float("nan"), dtype=torch.float16, device="cuda")
-    x_one = torch.full((16, hidden), float("nan"), dtype=torch.float16, device="cuda")
+    x_one = torch.full((26, hidden), float("nan"), dtype=torch.float16, device="cuda")
     kernels.hc_up_q8_mma(s_all, hc.q8[1], n64, HC, x_all)
-    kernels.hc_up_q8_mma(s_all[16:32].contiguous(), hc.q8[1], n64[16:32].contiguous(), HC, x_one)
-    assert torch.equal(x_all[16:32], x_one)
+    kernels.hc_up_q8_mma(s_all[5:31].contiguous(), hc.q8[1], n64[5:31].contiguous(), HC, x_one)
+    assert torch.equal(x_all[5:31], x_one)

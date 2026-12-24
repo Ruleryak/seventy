@@ -427,7 +427,9 @@ __global__ void __launch_bounds__(128) hc_up_combine_kernel(half *x, const float
  * values, the row padded to 16 bytes; row_bytes apart). A weight is d q in FP32, which is exact (an integer of at most
  * 7 bits times an FP16 value): the products use the values of the checkpoint, not the FP16 rounding of them. A lane
  * reads 8 int8 values (one 8-byte load) where the FP16 kernels read 8 FP16 values, so the weight bytes are half. An
- * int8 value q becomes FP32 as the bits 0x4B000000 + (q + 128) less 2^23 + 128 (exact, without I2F).
+ * int8 value q becomes FP32 as the bits 0x4B000000 + (q + 128) less 2^23 + 128 (exact, without I2F). At a tile of
+ * kHcTileWide values the down kernel keeps 5 blocks per SM (410 blocks at a hidden size of 2560: 2 waves, as the FP16
+ * kernel; 4 blocks without the bound).
  */
 __device__ __forceinline__ void q8_values(uint2 q, float d, float (&w)[8]) {
   const uint32_t x = q.x ^ 0x80808080u, y = q.y ^ 0x80808080u;
@@ -443,7 +445,7 @@ __device__ __forceinline__ float q8_scale(const uint8_t *row, int k, int c) {
 }
 
 template <int R, int T>
-__global__ void __launch_bounds__(128) hc_down_split_q8_kernel(float *rs_out, float *s, float *inject, const float *h,
+__global__ void __launch_bounds__(128, T == kHcTileWide ? 5 : 1) hc_down_split_q8_kernel(float *rs_out, float *s, float *inject, const float *h,
                                                                const float *norm, const uint8_t *first,
                                                                int64_t row_bytes, int k, int hidden, int c_used,
                                                                int rank, int hc, float eps, float *dot_part,
@@ -632,9 +634,10 @@ __global__ void __launch_bounds__(128) hc_up_combine_q8_kernel(half *x, const fl
  * of the slice, the block adds its warps' sums in warp order and writes them to part [tile][slice][block][NT x 256];
  * hc_down_q8_finish_kernel adds the slices in order and writes s = silu(d / hc) FP16 [rows, rank] and inject =
  * 2 sigmoid(d / hc) FP32 [rows, hc] (seventy_hc_act).
- * hc_up_q8_mma_kernel: block (j, b) takes the columns 32 j .. 32 j + 31 of the block input for row block b; it stages
- * s in shared memory, warp g + 4 h the tile of rows g hidden + 32 j of the weight (all steps) for n-tile h, and x =
- * mean over streams of sigmoid(u) n (seventy_hc_combine), the streams added in order.
+ * hc_up_q8_mma_kernel: block (j, b) takes the columns 32 j .. 32 j + 31 of the block input for row block b (16 rows
+ * up to 32 rows, else 64: each decoded weight step serves 4 n-tiles); it stages s in shared memory, warp g + 4 h the
+ * tile of rows g hidden + 32 j of the weight (all steps) for half h of the n-tiles, and x = mean over streams of
+ * sigmoid(u) n (seventy_hc_combine), the streams added in order.
  */
 constexpr int kHcMmaRows = 128;
 constexpr int kHcMmaTiles = 2;
@@ -1155,12 +1158,16 @@ SEVENTY_API int seventy_hc_up_q8_mma(void *x, const void *s, const void *up, int
       rank % 64 || rank < 64 || rank > kHcUpStride - 8 || hc < 1 || hc > kUpStreams || hidden % 32 || hidden < 32 ||
       row_bytes < rank + rank / 16 || row_bytes % 16 || !aligned(up, 16) || !aligned(s, 16))
     return SEVENTY_ERR_INVALID_ARGUMENT;
-  {
-    constexpr int NT = kHcMmaTiles;
+  auto launch = [&](auto nt) {
+    constexpr int NT = decltype(nt)::value;
     hc_up_q8_mma_kernel<NT><<<dim3(hidden / 32, (rows + 8 * NT - 1) / (8 * NT)), 2 * kUpStreams * 32, 0, stream>>>(
         static_cast<half *>(x), static_cast<const half *>(s), rows, static_cast<const uint8_t *>(up), row_bytes,
         rank, static_cast<const half *>(n), hc, hidden);
-  }
+  };
+  if (rows <= 8 * kHcMmaTiles * 2)
+    launch(std::integral_constant<int, kHcMmaTiles>{});
+  else
+    launch(std::integral_constant<int, 8>{});
   return launch_status();
 }
 
