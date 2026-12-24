@@ -185,7 +185,6 @@ function cpuExpertsBlock(s, d) {
 /* Why GGUF products with 8-bit activations do not apply to settings s of the model with details d, or null. */
 function int8Block(s, d) {
   if (d.weights !== "gguf") return "Only GGUF models have this option.";
-  if (s.expert_offload > 0 && d.offload) return "Off with experts in host memory: they use the exact GGUF products.";
   return null;
 }
 /* Why Draft tokens per step does not apply to settings s of the model with details d, or null. */

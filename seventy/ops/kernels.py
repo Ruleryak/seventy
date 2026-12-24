@@ -2084,6 +2084,7 @@ GGUF_INT8_SWIGLU_TABLE. A layout and shape that is not in the table keeps the ex
 GGUF_SWIGLU_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {
     ('IQ1_MT', 512, 2048): (0, 0, 0, 2, 2, 2, 2),
     ('IQ1_ST', 640, 2560): (0, 0, 3, 0, 3, 0, 0),
+    ('IQ2_XST', 640, 2560): (0, 0, 3, 3, 3, 3, 3),
     ('IQ2_XXST', 640, 2560): (0, 0, 3, 0, 0, 0, 3),
 }
 """The kernel of gguf_gemv_swiglu (its variant argument) per i-quant tile layout, rows n and values per row k, one per
@@ -2092,7 +2093,8 @@ gguf_iq_kernel with all steps staged; 3 gguf_iq_kernel with the steps staged in 
 same sums as the general kernel (the same bits in any step). Entries where a variant measured at least 2 % faster
 than the default in two benchmark runs: one V100, CUDA graphs of 16 routings, median of 3 rounds, synthetic weights,
 the gate and up of Qwen4 35B-A3B (512 x 2048: IQ1_M -5.1 to -5.8 % from 8 tokens) and Qwen3.8 Flash-Next (640 x
-2560: IQ1_S -4.4 % at 4 tokens and -3.1 % at 16, IQ2_XXS -4.5 % at 4 and -2.0 % at 64)."""
+2560: IQ1_S -4.4 % at 4 tokens and -3.1 % at 16, IQ2_XXS -4.5 % at 4 and -2.0 % at 64, IQ2_XS -4.2 to -11.1 % from
+4 tokens)."""
 
 
 GGUF_INT8_SWIGLU_TABLE: dict[tuple[str, int, int], tuple[int, ...]] = {

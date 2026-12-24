@@ -212,3 +212,43 @@ def test_dense_gguf_layers_keep_their_products_with_gguf_int8(tmp_path):
         runs.append(subprocess.run([sys.executable, "-c", DENSE_SCRIPT], env=env, capture_output=True, text=True,
                                    check=True).stdout)
     assert runs[0] == runs[1] and "Q8_0T" in runs[0], runs
+
+
+@pytest.mark.parametrize("kinds", [("IQ2_XXS", "IQ2_XXS", "IQ3_S"), ("Q4_K", "Q4_K", "Q6_K")])
+def test_int8_products_read_experts_in_host_memory(kinds, monkeypatch):
+    """--gguf-int8 with --expert-offload: the int8 configs read the experts that stay in host memory through the
+    pointer tables of the exact layouts. Decode steps of moe.MoE (the Qwen family) and of the latent MoE of Mistral 5
+    Nano with half of the experts in host memory give the bits of the same layer with every expert on the GPU, and
+    the int8 products (not the exact bits)."""
+    from seventy.model import latent_moe as lm
+    from seventy.model import moe
+    from seventy.ops import cpu_experts, kernels
+    from seventy.parallel import Parallel
+    from test_latent_moe_gguf import SPEC, _inputs, _layer
+    from test_moe_host_tiles import CFG, EXPERTS, PREFIX, _Checkpoint
+
+    monkeypatch.setattr(cpu_experts, "COMPUTE", "gpu")
+    monkeypatch.setattr(moe, "EXPERT_POOL", 4)
+    ckpt = _Checkpoint(dict(zip(("gate", "up", "down"), kinds)), 11)
+    _, lckpt = _layer({"w1": kinds[0], "w2": kinds[2]}, 12)
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.0)
+    exact = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    lexact = lm.LatentMoE(SPEC, lckpt, "layers.0", Parallel(), "cuda", offload=0.0)
+    monkeypatch.setattr(moe, "GGUF_INT8", True)
+    gpu = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    lgpu = lm.LatentMoE(SPEC, lckpt, "layers.0", Parallel(), "cuda", offload=0.0)
+    table = {(kind, w.shape[-2], k): (1, 9, 3, 13, 21, 5, 1)
+             for layer in (gpu, lgpu) for w, kind, k in layer.gguf.values()}
+    monkeypatch.setattr(kernels, "GGUF_INT8_TABLE", table)
+    monkeypatch.setattr(moe, "EXPERT_OFFLOAD", 0.5)
+    host = moe.MoE(CFG, ckpt, PREFIX, Parallel(), torch.float16, "cuda", False)
+    lhost = lm.LatentMoE(SPEC, lckpt, "layers.0", Parallel(), "cuda", offload=0.5)
+    assert host.gate_up.host[0].numel() and host.gate_up.on_gpu < EXPERTS and host.int8_configs
+    assert lhost.gate_up.host is not None and lhost.gguf_int8
+    for t in (1, 7):
+        x = (torch.randn(t, CFG.hidden_size, generator=torch.Generator().manual_seed(t)) * 0.05).half().cuda()
+        got = host(x)
+        assert torch.isfinite(got).all() and torch.equal(got, gpu(x)) and not torch.equal(got, exact(x)), t
+        r, f = (v.cuda() for v in _inputs(t, 30 + t))
+        got = lhost(r, f)
+        assert torch.isfinite(got).all() and torch.equal(got, lgpu(r, f)) and not torch.equal(got, lexact(r, f)), t
