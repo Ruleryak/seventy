@@ -3,10 +3,9 @@ over the ranks) against the replicated path, on the first 4 layers of a real che
 DeltaNet layers, the PLE layer, a QSA attention layer, the experts; with the KV split of 4 GPUs). Sequence A
 prefills 1500 tokens with the split, sequence B the same tokens without it. Each layer's streams must agree in every
 row to 0.05; the last row's logits, and those of four decode steps after it (the caches, the Gated DeltaNet and PLE
-states of both prefills), must pick the same token and agree to 0.05. The split path adds the partial sums as the
-all-reduce does (parallel.ordered_reduce_scatter), runs the hyper-connection products in launches of one row count
-(qwen4_exp.mm_rows) and takes the PLE gates of ple_gate (kernels.ple_gate_scales), so the streams and the logits
-are the same bits. With the taps of a DFlash2 drafter
+states of both prefills), must pick the same token and agree to 0.05. In the row-invariant mode (the
+hyper-connection products in launches of one row count, qwen4_exp.mm_rows) the streams and the logits must be the
+same bits. With the taps of a DFlash2 drafter
 (Qwen4ExpTextModel.tap), both paths give each layer's hidden_size values per row, the same to 3 % (the norm of
 the difference over the norm of the values)."""
 
@@ -23,15 +22,17 @@ pytestmark = [pytest.mark.gpu, pytest.mark.model,
                                  reason="needs 4 CUDA GPUs and the kernel library")]
 
 
-def run_rank(rank, port, path, queue):
+def run_rank(rank, port, path, queue, row_invariant=False):
     from seventy import memory
     from seventy.engine import distributed
     from seventy.engine.cache import ModelCache
     from seventy.engine.step import SequenceChunk, StepInput
     from seventy.engine.worker import load_shard
     from seventy.model import qwen4_exp
+    from seventy.ops import kernels
     from seventy.parallel import Parallel
 
+    kernels.ROW_INVARIANT = row_invariant
     distributed.share_cpus(4)
     torch.cuda.set_device(rank)
     distributed.init(rank, 4, port, "nccl")
@@ -73,21 +74,33 @@ def run_rank(rank, port, path, queue):
     distributed.shutdown()
 
 
-def test_sequence_parallel_prefill_matches_the_replicated_path(flash_next_path):
+def compare(path, row_invariant):
+    """(streams, logits, widths, taps) of rank 0 (run_rank)."""
     from seventy.engine import distributed
 
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     port = distributed.free_port()
-    procs = [ctx.Process(target=run_rank, args=(r, port, flash_next_path, queue)) for r in range(4)]
+    procs = [ctx.Process(target=run_rank, args=(r, port, path, queue, row_invariant)) for r in range(4)]
     for p in procs:
         p.start()
     results = dict(from_ranks(queue, procs, 900) for _ in range(4))
     for p in procs:
         p.join(timeout=60)
-    streams, logits, widths, taps = results[0]
-    assert streams < 0.05, results[0]
-    assert streams == 0.0 and all(diff == 0.0 for diff, _, _ in logits), results[0]
-    assert len(widths) == 1 and max(taps) < 0.03, results[0]
+    return results[0]
+
+
+def test_sequence_parallel_prefill_matches_the_replicated_path(flash_next_path):
+    result = compare(flash_next_path, False)
+    streams, logits, widths, taps = result
+    assert streams < 0.05, result
+    assert len(widths) == 1 and max(taps) < 0.03, result
     for diff, top_a, top_b in logits:
-        assert top_a == top_b and diff < 0.05, results[0]
+        assert top_a == top_b and diff < 0.05, result
+
+
+def test_sequence_parallel_prefill_is_the_replicated_path_in_row_invariant_mode(flash_next_path):
+    result = compare(flash_next_path, True)
+    streams, logits, widths, taps = result
+    assert streams == 0.0 and all(diff == 0.0 and top_a == top_b for diff, top_a, top_b in logits), result
+    assert len(widths) == 1 and max(taps) == 0.0, result

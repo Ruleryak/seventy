@@ -298,7 +298,7 @@ measured step times, so without these settings the counters of two identical run
 | `SEVENTY_PARALLEL_PARTS` | `0` | The parts of a GGUF projection one after the other (not side by side) |
 | `SEVENTY_GGUF_SPLIT_ROWS` | `0` | Q2_K and Q3_K dense products of 17 to 32 activation rows in one launch (not in launches of 16 rows) |
 | `SEVENTY_EMBED_HOST` | `0` | A GGUF model's block-quantized embedding table in GPU memory (not in host memory) |
-| `SEVENTY_SP_ROWS` | a number of rows | Prefill steps of Qwen4-Exp models (Flash-Next, Qwen4-35B-A3B) on several GPUs split the streams by rows from this many rows (default 256; more than 64 rows on each GPU; `0`: off) |
+| `SEVENTY_SP_ROWS` | a number of rows | Prefill steps of Qwen4-Exp models (Flash-Next, Qwen4-35B-A3B) on several GPUs split the streams by rows from this many rows (default 256; `0`: off) |
 | `SEVENTY_NANO_GDP` | `0` | Mistral 5 Nano: the Gated DeltaProduct layers in PyTorch (not the kernels of `csrc/gdp.cu`) |
 | `SEVENTY_NANO_DSA` | `0` | Mistral 5 Nano: the sparse attention in PyTorch (not the kernels of `csrc/dsa.cu`) |
 | `SEVENTY_NANO_FP8` | `1` | Mistral 5 Nano: the BF16 masters of the FP8 projections and shared experts rounded to FP8 with block-32 scales, as Mistral's reference serves them (lossy, half the memory of these layers; the engine option `--nano-fp8`) |

@@ -510,8 +510,8 @@ step of 1 to 64 rows and any number of sequences, as a graph step or as a host s
   only the experts, a router without FP16 gates) get 64 rows (`kernels.pad_rows`): cuBLAS chooses its kernel from
   the shape.
 - Inkling 2: the row RMS norm kernel, the fused message gates up to 64 tokens (token groups of 8 per block).
-  Qwen4: hyper-connections in groups of 8 rows, sparse attention in fixed parts. Mistral 5 Nano: a fixed GDP split
-  count.
+  Qwen4: hyper-connections in groups of 8 rows (prompt steps: products in launches of 256 rows, `mm_rows`), sparse
+  attention in fixed parts. Mistral 5 Nano: a fixed GDP split count.
 - A prefill step holds the prompt of one request. Its steps start at multiples of the prefill budget (the grid) or
   at the prompt snapshot, because the bits of a prompt row depend on the step that computes it (its first row and
   its number of rows). A request reuses a prefix-cache entry only when the entry holds the rows that the request
@@ -775,13 +775,15 @@ The planner and the engine use one memory model. Per GPU:
     kernel and a top-k kernel; prefill scores the blocks with one tensor-core kernel (`seventy_qsa_prefill_scores`).
     The sparse attention kernel reads each query's selected positions in chunks from the paged cache.
   - Speculative verify: the Gated DeltaNet and PLE states wait for the accepted rows (`commit`).
-  - Prefill on several GPUs (steps of at least 256 rows, `SEVENTY_SP_ROWS`, and more than 64 rows on each GPU)
-    splits the hyper-connection streams by rows over the GPUs (sequence parallel, `_forward_sp`). A block's input is
-    all-gathered and its partial sums reduce-scattered with the sums of the all-reduce (FP32 in rank order, rounded
-    once: `parallel.ordered_reduce_scatter`). The hyper-connection products of steps of more than 64 rows run in
-    launches of 256 rows (`mm_rows`: cuBLAS selects its kernel by the row count), and the PLE layer gathers the
-    factors of its gate kernel (`seventy_ple_gate_parts`). So the split prefill gives the streams and logits of the
-    replicated path bit for bit.
+  - Prefill on several GPUs (steps of at least 256 rows, `SEVENTY_SP_ROWS`) splits the hyper-connection streams by
+    rows over the GPUs (sequence parallel, `_forward_sp`). A block's input is all-gathered and its partial sums
+    reduce-scattered with the sums of the all-reduce (FP32 in rank order, rounded once:
+    `parallel.ordered_reduce_scatter`); the PLE layer gathers the factors of its gate kernel
+    (`seventy_ple_gate_parts`). The hyper-connection products of a GPU's share of rows use another cuBLAS kernel
+    than those of all rows (cuBLAS selects it by the row count): the streams differ from the replicated path's by
+    sum order (up to 0.02 in the first 4 layers of Flash-Next). In the row-invariant mode the products run in
+    launches of 256 rows (`mm_rows`) and the split path runs only with more than 64 rows on each GPU: the split
+    prefill then gives the replicated path's streams and logits bit for bit.
   - The DFlash2 drafter of Qwen4 reads the target layers 19, 23, 27, 31 and 35 as the mixed input that the attention
     of the next layer reads (one hidden-size vector per token, not the four streams).
 - GGUF files of `qwen4exp`: the loader undoes llama.cpp's converter (norm weights stored as 1 + w, A_log as

@@ -66,28 +66,32 @@ def _row_invariant() -> bool:
 
 
 HC_LAUNCH_ROWS = 256
-"""Rows of each cuBLAS launch of the hyper-connection products in steps of more than kernels.ROW_INVARIANT_ROWS rows
-(mm_rows). cuBLAS selects its kernel, and so the order of its sums, by the number of rows: with launches of one row
-count, each row of such a step gets the same bits in a step of any size, and the sequence-parallel prefill (each GPU
-its share of the rows, more than kernels.ROW_INVARIANT_ROWS) gives the replicated path's streams."""
+"""Rows of each cuBLAS launch of the hyper-connection products in the row-invariant mode (kernels.ROW_INVARIANT), in
+steps of more than kernels.ROW_INVARIANT_ROWS rows (mm_rows). cuBLAS selects its kernel, and so the order of its
+sums, by the number of rows: with launches of one row count, each row of such a step gets the same bits in a step of
+any size, and the sequence-parallel prefill (each GPU its share of the rows) gives the replicated path's streams bit
+for bit. Without the mode, one launch (measured on Flash-Next, 4 layers, 4 V100s: these launches cost 0.6 to 3.3 %
+of a prefill step of 1,024 to 32,768 tokens)."""
 
 
 def mm_rows(a: torch.Tensor, b_t: torch.Tensor) -> torch.Tensor:
-    """a @ b_t in FP32 (FP16 a [m, k] and b_t [k, n], FP32 sums): one launch up to kernels.ROW_INVARIANT_ROWS rows
-    (decode and verify steps), else launches of HC_LAUNCH_ROWS rows of a, zero rows filling the last one."""
+    """a @ b_t in FP32 (FP16 a [m, k] and b_t [k, n], FP32 sums): one launch, or in the row-invariant mode for more
+    than kernels.ROW_INVARIANT_ROWS rows, launches of HC_LAUNCH_ROWS rows of a that write into the output (zero rows
+    fill the last one)."""
     from ..ops import kernels
 
     m = a.shape[0]
-    if m <= kernels.ROW_INVARIANT_ROWS or m == HC_LAUNCH_ROWS:
+    if not kernels.ROW_INVARIANT or m <= kernels.ROW_INVARIANT_ROWS or m == HC_LAUNCH_ROWS:
         return torch.mm(a, b_t, out_dtype=torch.float32)
     out = torch.empty(m, b_t.shape[1], dtype=torch.float32, device=a.device)
-    for r in range(0, m, HC_LAUNCH_ROWS):
-        part = a[r : r + HC_LAUNCH_ROWS]
-        rows = part.shape[0]
-        if rows < HC_LAUNCH_ROWS:
-            part = torch.cat((part, part.new_zeros(HC_LAUNCH_ROWS - rows, part.shape[1])))
-        out[r : r + rows] = torch.mm(part, b_t, out_dtype=torch.float32)[:rows]
+    full = m - m % HC_LAUNCH_ROWS
+    for r in range(0, full, HC_LAUNCH_ROWS):
+        torch.mm(a[r : r + HC_LAUNCH_ROWS], b_t, out_dtype=torch.float32, out=out[r : r + HC_LAUNCH_ROWS])
+    if full < m:
+        part = torch.cat((a[full:], a.new_zeros(HC_LAUNCH_ROWS - (m - full), a.shape[1])))
+        out[full:] = torch.mm(part, b_t, out_dtype=torch.float32)[: m - full]
     return out
+
 
 def grouped_rms_norm(x: torch.Tensor, weight: torch.Tensor, group: int, eps: float) -> torch.Tensor:
     """RMS norm of each group of `group` values of x [T, n], times weight [n] (already 1 + w), in FP32."""
@@ -139,10 +143,10 @@ class HyperConnection:
         streams h [T, hc x hidden] FP32. On the GPU (FP16 row-major weights, FP32 sums): for 1 to 8 rows (HC_SPLIT;
         else kernels.HC_ROWS) all of it in two launches with FP32 activations (seventy_hc_down_split or seventy_hc_down,
         seventy_hc_up_combine, the up weight in lane order at ranks 256 and 320: kernels.hc_up_lanes, taken back
-        in rank order for cuBLAS); else seventy_hc_norm,
-        then cuBLAS tensor cores between seventy_hc_act and seventy_hc_combine, in launches of HC_LAUNCH_ROWS rows
-        (mm_rows). The first product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so
-        that cuBLAS takes its aligned kernels."""
+        in rank order for cuBLAS); else seventy_hc_norm, then cuBLAS tensor cores between seventy_hc_act and
+        seventy_hc_combine (mm_rows: in the row-invariant mode, launches of HC_LAUNCH_ROWS rows). The first
+        product's weight (the mix and injection rows) has zero rows up to a multiple of 8, so that cuBLAS takes its
+        aligned kernels."""
         fused = 8 if self.work is not None else kernels_hc_rows()
         if self.packed is not None and fused < h.shape[0] <= 64 and _row_invariant():
             parts = [self(h[r : r + fused]) for r in range(0, h.shape[0], fused)]
@@ -1035,7 +1039,7 @@ class Qwen4ExpTextModel(Qwen35TextModel):
             slots = ops.kv_slots(step.query_start, step.context_lens, step.block_tables, step.block_size)
         cache.positions.view(-1, 3)[slots] = step.positions.T.to(cache.positions.dtype)
         if (x0.is_cuda and stash is None and self.loop is None and self.par.size > 1 and 0 < SP_ROWS <= x0.shape[0]
-                and -(-x0.shape[0] // self.par.size) > kernels.ROW_INVARIANT_ROWS
+                and (not kernels.ROW_INVARIANT or -(-x0.shape[0] // self.par.size) > kernels.ROW_INVARIANT_ROWS)
                 and all(layer.ple is None or layer.ple.gpu is not None for layer in self.layers)):
             return self._forward_sp(step, cache, capture, top, x0, rope, slots)
         h = x0.repeat(1, e.hc_count)
