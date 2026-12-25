@@ -289,7 +289,7 @@ function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
 const KV_NOTES = ["The exact values; half the conversation memory of INT8.",
   "Twice the conversation memory of FP16; a very small effect on answers.",
   "Twice the conversation memory of FP16; each attention layer's output moves by about 1.4 %.",
-  "About twice the conversation memory of FP16 (4 % less than INT8); one scale per 32 values."];
+  "About 1.9 times the tokens of FP16 (4 % fewer than INT8); one scale per 32 values, so a few large values coarsen only their own group."];
 /* The pill labels of the KV cache formats. */
 const KV_LABELS = { int8: "INT8", int8g32: "INT8 per 32", fp16: "FP16" };
 
