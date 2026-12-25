@@ -1245,8 +1245,8 @@ RECOMMENDED_DRAFTERS = (
      "repo": "incoai/Inkling-2-Mini-DFlash2", "variant": None, "size": 0.99e9,
      "needs": "about 1.2 GB of GPU memory on one GPU, split over the GPUs",
      "about": "drafts 7 tokens per step (a block of 8); the default drafter of Inkling 2 Mini: 1 stream on 1 GPU "
-              "1.37 times the tokens per second of no drafter (the model's own DSpark drafter: 1.2 times), on 2 or 4 "
-              "GPUs about 1.6 times; with 4 or 8 streams on 1 GPU, about the speed of no drafter"},
+              "about 1.25 times the tokens per second of no drafter (the model's own DSpark drafter: 1.2 times), on 2 "
+              "or 4 GPUs about 1.5 times; with 4 or 8 streams on 1 GPU, about the speed of no drafter"},
     {"key": "dspark-minicpm5-15b", "tab": "minicpm5", "model": "MiniCPM5-15B-A2.5B", "label": "DSpark drafter",
      "flavor": "DSpark drafter", "kind": "for MiniCPM5-15B-A2.5B",
      "repo": "openbmb/MiniCPM5-15B-A2.5B-DSpark", "variant": None, "size": 0.86e9,
