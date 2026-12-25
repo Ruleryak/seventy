@@ -2,7 +2,7 @@
 # NVIDIA Container Toolkit brings the driver. PyTorch is a layer of its own, so a new seventy release changes only the
 # small last layers.
 #   docker build --build-arg SEVENTY_VERSION=2.1.0 -t cr.hf.co/ruleryak/seventy:2.1.0 .
-#   docker run --gpus all --ipc host -p 8270:8270 -p 8000:8000 \
+#   docker run --gpus all --ipc host -p 8270:8270 -p 127.0.0.1:8000:8000 \
 #     -v ~/.cache/huggingface:/root/.cache/huggingface -v seventy-state:/state cr.hf.co/ruleryak/seventy:2.1.0
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1
