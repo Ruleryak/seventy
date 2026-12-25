@@ -537,7 +537,8 @@ def _nano_gguf(path, layers: dict[int, tuple[str, str]]) -> None:
 def test_engine_option_checks(tmp_path, monkeypatch):
     """--expert-compute cpu: the refusals of seventy/__main__.py (offload, GPUs, family, checkpoint format, a build
     whose MoE layers all stay on the GPU path, a library that does not load) and the layers of a build that the CPU
-    computes (memory.cpu_expert_layers, without the MTP layer)."""
+    computes (memory.cpu_expert_layers, without the MTP layer): layers with F16, BF16 or F32 experts stay on the GPU
+    path (docs/MOE.md, The CPU computes the experts in host memory)."""
     import argparse
     from types import SimpleNamespace
 
@@ -549,10 +550,12 @@ def test_engine_option_checks(tmp_path, monkeypatch):
     nvfp4 = SimpleNamespace(cpu_experts=True, title="Qwen", cpu_experts_model=lambda cfg: True,
                             quant=SimpleNamespace(method="modelopt"))
     monkeypatch.setattr(families, "of", lambda cfg: cfg)
-    for name in ("gguf", "q3_k_m", "st"):
+    for name in ("gguf", "q3_k_m", "st", "f32"):
         (tmp_path / name).mkdir()
     _nano_gguf(tmp_path / "gguf" / "m.gguf", {1: ("F16", "Q4_K"), 2: ("IQ3_S", "Q6_K"), 3: ("MXFP4", "IQ1_S")})
     _nano_gguf(tmp_path / "q3_k_m" / "m.gguf", {1: ("F16", "Q4_K"), 2: ("BF16", "Q4_K")})
+    _nano_gguf(tmp_path / "f32" / "m.gguf", {1: ("F32", "Q4_K"), 2: ("IQ3_S", "Q6_K")})
+    assert memory.cpu_expert_layers(tmp_path / "f32")[:3] == (frozenset({2}), frozenset({1, 2}), ("F32",))
     (tmp_path / "st" / "consolidated-00001.safetensors").write_bytes(b"")
     assert memory.cpu_expert_layers(tmp_path / "gguf")[:3] == (frozenset({2, 3}), frozenset({1, 2, 3}), ("F16",))
     assert memory.cpu_expert_layers(tmp_path / "st")[:3] == (frozenset(), frozenset(), ())
