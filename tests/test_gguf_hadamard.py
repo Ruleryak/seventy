@@ -10,6 +10,8 @@ from its definition (entry (r, c) = (-1)^popcount(r & c) / sqrt(block)), not fro
   projection of rotated blocks and plain F32 rows, the output head, the embedding rows after the gather;
 - the metadata that seventy refuses, the names that a header read without strings keeps, and 1 GPU only."""
 
+import functools
+
 import numpy as np
 import pytest
 import torch
@@ -25,11 +27,14 @@ G, R, KD, VD, HID, INTER, VOCAB, BLOCK = 2, 2, 64, 64, 512, 768, 320, 256
 """Key groups, value heads per group, key and value head size, hidden size, MLP size, vocabulary, Hadamard block."""
 
 
+@functools.lru_cache(maxsize=4)
 def hadamard_matrix(block: int) -> np.ndarray:
-    """H by its definition (FP64)."""
-    r = np.arange(block)
-    bits = np.vectorize(lambda v: bin(v).count("1"))(r[:, None] & r[None, :])
-    return np.where(bits % 2, -1.0, 1.0) / np.sqrt(block)
+    """H by its definition (FP64): the parity of popcount(r & c) by folding the bits of r & c with XOR."""
+    r = np.arange(block, dtype=np.int64)
+    p = r[:, None] & r[None, :]
+    for shift in (16, 8, 4, 2, 1):
+        p ^= p >> shift
+    return np.where(p & 1, -1.0, 1.0) / np.sqrt(block)
 
 
 def by_blocks(x: np.ndarray, block: int) -> np.ndarray:
@@ -216,13 +221,14 @@ def test_rotated_blocks_on_the_gpu_give_the_products_of_the_weights(tmp_path, gr
     """On the GPU the rotated weights stay in their GGUF blocks (no FP16 part) and the Linear rotates its input: the
     products of 1 to 200 rows equal x W^T of the checkpoint's weights (the MLP down projection, the Gated DeltaNet input
     projection that fuses rotated blocks with plain F32 rows, the output projection with its input in the order that
-    the layer gives it, the output head); the embedding rows after the gather and the inverse rotation equal the
-    checkpoint's rows."""
+    the layer gives it, the output head); the embedding rows after the gather and the inverse rotation equal D (H z)
+    of the latent rows z by the definition, and so do the checkpoint's rows (on the GPU: FP16 rows of the GPU
+    decoder)."""
     from seventy.model.layers import HadamardInput, Linear, Source
     from seventy.model.qwen3_5 import gguf_head, load_embedding
     from seventy.ops import kernels
 
-    path, _, _ = rotated_model(tmp_path, grouped)
+    path, stored, signs = rotated_model(tmp_path, grouped)
     ckpt = gguf.GGUFCheckpoint(path)
     p = "model.language_model."
     a = PREFIX + "linear_attn."
@@ -251,5 +257,7 @@ def test_rotated_blocks_on_the_gpu_give_the_products_of_the_weights(tmp_path, gr
     ids = torch.tensor([0, 7, 319, 7], device="cuda")
     got = HadamardInput(ckpt.embedding_rotation(), "cuda", after=True)(
         kernels.gguf_gather(ids.reshape(-1, 1), 0, 1, rows, 0, dim, kind)).double().cpu()
-    want = ckpt.rows(p + "embed_tokens.weight", 0, VOCAB)[ids.cpu()].double()
+    want = torch.from_numpy(by_blocks(stored["token_embd.weight"], BLOCK) * signs[HID])[ids.cpu()]
     assert float((got - want).norm() / want.norm()) < 2e-3
+    rows = ckpt.rows(p + "embed_tokens.weight", 0, VOCAB)[ids].double().cpu()
+    assert float((rows - want).norm() / want.norm()) < 2e-3
