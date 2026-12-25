@@ -1659,10 +1659,15 @@ class MoE:
         goes back to the current stream's cache at once, and the current stream can write the memory before the side
         stream reads it (wrong or NaN rows of the host picks). A layer of the expert disk tier first gets the host
         experts that the step uses into the staging bank (_stage_disk, on the current stream, which the side stream
-        and the GPU's picks wait for); the next layer's stage comes after _cpu_join."""
+        and the GPU's picks wait for); the next layer's stage comes after _cpu_join. Without GPU picks (gpu_any False:
+        the CPU holds every local expert) host is None and the CPU takes the local ids as they are: the library skips
+        the ids of other ranks' experts (below 0 or above its experts)."""
         if getattr(self, "disk_layer", None) is not None:
             self._stage_disk(ids.reshape(-1).to(torch.int32).contiguous())
-        host, cpu_ids = MoE._host_picks(self, ids)
+        if self.gpu_any:
+            host, cpu_ids = MoE._host_picks(self, ids)
+        else:
+            host, cpu_ids = None, ids if self.e0 == 0 else ids - self.e0
         cur = torch.cuda.current_stream(x.device)
         side = side_stream(x.device, 5)
         side.wait_stream(cur)
