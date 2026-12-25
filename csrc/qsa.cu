@@ -583,6 +583,11 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_kernel(
  *   cores in FP16.
  * - Each thread loads the next chunk's keys, values and scales into registers while the block computes the current
  *   one. The values load one position per lane, so that their transposed stores do not conflict.
+ * - kGrouped (INT8 with one scale per kKvGroup = 32 values, seventy_attn_prep_grouped): a warp's 64 key dims are two
+ *   groups, summed apart and scaled before the warps' sum; each 32-dim output tile is one group, and its probabilities
+ *   take that group's value scale (p16 per group, one FP16 rounding). The per-group p16 takes the memory of the
+ *   partial scores once every warp has read them (one more barrier per chunk), so that the block needs no more shared
+ *   memory than three blocks per SM leave.
  */
 constexpr int kMmaChunk = 32;
 constexpr int kMmaKStride = 260;
@@ -613,8 +618,12 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
   __shared__ __align__(16) half qs[kR][kMmaQStride];
   __shared__ __align__(16) int8_t ks[kMmaChunk][kMmaKStride];
   __shared__ __align__(16) int8_t vt[kHeadD][kMmaVStride];
-  __shared__ float spart[4][kR][kMmaChunk + 1];
-  __shared__ __align__(16) half p16[kG][kR][kMmaPStride];
+  constexpr int kSpartBytes = 4 * kR * (kMmaChunk + 1) * 4;
+  constexpr int kP16Bytes = kG * kR * kMmaPStride * 2;
+  constexpr int kBufBytes = kGrouped ? (kSpartBytes > kP16Bytes ? kSpartBytes : kP16Bytes) : kSpartBytes + kP16Bytes;
+  __shared__ __align__(16) unsigned char sbuf[kBufBytes];
+  float(*spart)[kR][kMmaChunk + 1] = reinterpret_cast<float(*)[kR][kMmaChunk + 1]>(sbuf);
+  half(*p16)[kR][kMmaPStride] = reinterpret_cast<half(*)[kR][kMmaPStride]>(sbuf + (kGrouped ? 0 : kSpartBytes));
   __shared__ float kscl[kG][kMmaChunk], vscl[kG][kMmaChunk];
   __shared__ float row_m[kR], row_l[kR], row_scale[kR];
   __shared__ int pos_list[2][kMmaChunk];
@@ -760,32 +769,43 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_attention_mma_kernel(
     }
     __syncthreads();
     const int *pos_now = pos_list[buf];
-    for (int r = warp; r < rows; r += 4) {
-      const float raw = spart[0][r][lane] + spart[1][r][lane] + spart[2][r][lane] + spart[3][r][lane];
-      const bool ok = pos_now[lane] >= 0;
-      const float sv = ok ? (kGrouped ? raw : raw * kscl[0][lane]) * scale : -FLT_MAX;
-      float m = sv;
+    float ev[kR / 4];
 #pragma unroll
-      for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-      const float m_old = row_m[r];
-      const float m_new = fmaxf(m_old, m);
-      const float e = ok ? expf(sv - m_new) : 0.0f;
-      float l = e;
+    for (int i = 0; i < kR / 4; ++i) {
+      const int r = warp + 4 * i;
+      ev[i] = 0.0f;
+      if (r < rows) {
+        const float raw = spart[0][r][lane] + spart[1][r][lane] + spart[2][r][lane] + spart[3][r][lane];
+        const bool ok = pos_now[lane] >= 0;
+        const float sv = ok ? (kGrouped ? raw : raw * kscl[0][lane]) * scale : -FLT_MAX;
+        float m = sv;
 #pragma unroll
-      for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float m_old = row_m[r];
+        const float m_new = fmaxf(m_old, m);
+        const float e = ok ? expf(sv - m_new) : 0.0f;
+        float l = e;
 #pragma unroll
-      for (int g = 0; g < kG; ++g) p16[g][r][lane] = __float2half_rn(e * vscl[g][lane]);
-      if (lane == 0) {
-        const float corr = m_old == -FLT_MAX ? 0.0f : expf(m_old - m_new);
-        row_scale[r] = corr;
-        row_l[r] = row_l[r] * corr + l;
-        row_m[r] = m_new;
+        for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
+        ev[i] = e;
+        if constexpr (!kGrouped) p16[0][r][lane] = __float2half_rn(e * vscl[0][lane]);
+        if (lane == 0) {
+          const float corr = m_old == -FLT_MAX ? 0.0f : expf(m_old - m_new);
+          row_scale[r] = corr;
+          row_l[r] = row_l[r] * corr + l;
+          row_m[r] = m_new;
+        }
+      } else {
+        if constexpr (!kGrouped) p16[0][r][lane] = __float2half_rn(0.0f);
+        if (lane == 0) row_scale[r] = 0.0f;
       }
     }
-    for (int r = rows + warp; r < kR; r += 4) {
+    if constexpr (kGrouped) {
+      __syncthreads();
 #pragma unroll
-      for (int g = 0; g < kG; ++g) p16[g][r][lane] = __float2half_rn(0.0f);
-      if (lane == 0) row_scale[r] = 0.0f;
+      for (int i = 0; i < kR / 4; ++i)
+#pragma unroll
+        for (int g = 0; g < kG; ++g) p16[g][warp + 4 * i][lane] = __float2half_rn(ev[i] * vscl[g][lane]);
     }
     __syncthreads();
 #pragma unroll
