@@ -247,11 +247,43 @@ def _header(path: str, size: int, mtime: int) -> Header:
     return Header(meta, tuple((n, t.dims, t.type, t.data.nbytes) for n, t in g.tensors.items()))
 
 
+PROJECTOR_WORD = "mmproj"
+"""The word that names a vision projector file (llama.cpp's mmproj-F16.gguf; Model-mmproj-BF16.gguf in other
+repositories)."""
+
+
+def is_projector_name(name: str | Path) -> bool:
+    """Whether a GGUF file name names a vision projector file: PROJECTOR_WORD (any case) is a part of the file name
+    between separators (characters other than letters and digits), at its start or after the model's name. This is
+    the rule of each place that sorts files by name only: the panel's GGUF variants and the projector file of its
+    Download (and so of --model OWNER/NAME:VARIANT). On local disk, is_projector also reads the header."""
+    return PROJECTOR_WORD in re.split(r"[^0-9a-z]+", Path(name).name.lower())
+
+
+def is_projector_header(metadata: dict) -> bool:
+    """Whether the metadata of a GGUF header is that of a vision projector file: GGUF architecture "clip", file type
+    "mmproj" or the projector's clip.* keys (llama.cpp writes all three)."""
+    return (metadata.get("general.architecture") == "clip" or metadata.get("general.type") == PROJECTOR_WORD
+            or any(str(k).startswith("clip.") for k in metadata))
+
+
+def is_projector(path: str | Path) -> bool:
+    """Whether a local GGUF file is a vision projector file: its name (is_projector_name) and its header
+    (is_projector_header) agree. A model file whose name holds PROJECTOR_WORD stays a model file. When the header
+    cannot be read, the name decides (the read of the file reports the damage)."""
+    if not is_projector_name(path):
+        return False
+    try:
+        return is_projector_header(header(path).metadata)
+    except (OSError, ValueError):
+        return True
+
+
 def vision_file(path: str | Path) -> Path | None:
-    """The vision projector file of a GGUF folder (llama.cpp's mmproj-*.gguf: the vision tower and its merger), the
-    first in name order, or None."""
+    """The vision projector file of a GGUF folder (is_projector; the vision tower and its merger), the first in name
+    order, or None."""
     p = Path(path)
-    found = sorted(p.glob("mmproj*.gguf")) if p.is_dir() else []
+    found = [f for f in sorted(p.glob("*.gguf")) if is_projector(f)] if p.is_dir() else []
     return found[0] if found else None
 
 
@@ -272,11 +304,10 @@ model file, as llama.cpp's repositories keep it."""
 def model_files(path: str | Path) -> tuple[list[Path], list[Path]]:
     """(the model's GGUF files, the MTP files) in a GGUF folder (or a single GGUF file), the first file of a split
     model first (folder_files). An MTP file is a single file with llama.cpp's nextn layer and few tensors. Vision
-    projector files (vision_file) and drafter files (DRAFTER_ARCHITECTURES) are neither. A folder with the files of
+    projector files (is_projector) and drafter files (DRAFTER_ARCHITECTURES) are neither. A folder with the files of
     more than one model (names that differ beyond the split suffix -0000k-of-0000n) raises ValueError with their names:
     seventy reads one model per folder and never picks one of them."""
-    files = ([f for f in folder_files(path) if not f.name.startswith("mmproj")]
-             if Path(path).is_dir() else [Path(path)])
+    files = [f for f in folder_files(path) if not is_projector(f)] if Path(path).is_dir() else [Path(path)]
     heads = {f: header(f) for f in files}
     if Path(path).is_dir():
         heads = {f: g for f, g in heads.items()

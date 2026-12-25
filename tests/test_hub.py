@@ -155,6 +155,41 @@ def test_a_gguf_folder_with_two_models_is_refused(tmp_path):
         gguf.model_files(one)
 
 
+def test_the_hub_check_the_download_and_the_engine_agree_on_a_projector_named_after_the_model(gguf_hub):
+    """A repository whose projector files are named after the model (Model-mmproj-BF16.gguf, Model-mmproj-Q8_0.gguf):
+    the Hub check lists the model files only as variants (a projector is no variant to give) and takes the BF16
+    projector; a variant's download holds the model file and that projector; in the folder that it makes, the engine
+    and the panel's folder check read one model with that projector as its vision tower."""
+    import json
+
+    from test_config import small_config
+    from test_gguf import PROJECTOR_HEADER
+
+    from seventy import gguf
+    from seventy.panel import models as pm
+
+    raw = small_config()
+    raw["text_config"].update(head_dim=256, linear_key_head_dim=128, linear_value_head_dim=128)
+    raw["text_config"]["rope_parameters"]["mrope_section"] = [11, 11, 10]
+    gguf_hub.repos["owner/Big"] = {"files": dict(BASE, **{"config.json": json.dumps(raw)})}
+    qwen = {"general.architecture": "qwen4exp"}
+    files = {"README.md": "", "Tern-27B-Q2_0.gguf": qwen, "Tern-27B-Q2_0-mtp.gguf": qwen,
+             "Tern-27B-PQ2_0-mtp.gguf": qwen, "Tern-27B-mmproj-BF16.gguf": PROJECTOR_HEADER,
+             "Tern-27B-mmproj-Q8_0.gguf": PROJECTOR_HEADER}
+    gguf_hub.repos["owner/Tern-GGUF"] = {"base": ["owner/Big"], "arch": "qwen4exp", "files": files}
+    assert sorted(pm.gguf_variants(files)) == ["PQ2_0-mtp", "Q2_0", "Q2_0-mtp"]
+    folder = Path(hub.resolve("owner/Tern-GGUF:Q2_0-mtp"))
+    assert ("file", "owner/Tern-GGUF", "Tern-27B-mmproj-BF16.gguf") in gguf_hub.calls
+    assert sorted(p.name for p in folder.glob("*.gguf")) == ["Tern-27B-Q2_0-mtp.gguf", "Tern-27B-mmproj-BF16.gguf"]
+    assert [f.name for f in gguf.model_files(folder)[0]] == ["Tern-27B-Q2_0-mtp.gguf"]
+    assert gguf.vision_file(folder).name == "Tern-27B-mmproj-BF16.gguf"
+    info = pm.check(folder)
+    assert not [r for r in info.reasons if "GGUF models" in r], info.reasons
+    assert info.details["weights"] == "gguf" and info.details["vision"] is True
+    with pytest.raises(hub.ModelNotFound, match=r"has no GGUF model 'BF16'"):
+        hub.resolve("owner/Tern-GGUF:BF16")
+
+
 def test_gguf_name():
     """A GGUF model on the Hub: owner/name:VARIANT, owner/name/SUBFOLDER or owner/name/PATH.gguf; other names are not
     GGUF names."""

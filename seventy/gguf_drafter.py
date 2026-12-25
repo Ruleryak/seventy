@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .gguf import DRAFTER_ARCHITECTURES, GGUFFile, header
+from .gguf import DRAFTER_ARCHITECTURES, GGUFFile, header, is_projector
 
 TOP = {"fc.weight": "fc.weight", "hidden_norm.weight": "enc.output_norm.weight", "norm.weight": "output_norm.weight",
        "markov_head.markov_w1.weight": "markov_w1.weight", "markov_head.markov_w2.weight": "markov_w2.weight",
@@ -58,11 +58,11 @@ def drafter_file(path: str | Path) -> Path | None:
 
 
 def drafters_only(path: str | Path) -> bool:
-    """Whether a folder holds GGUF files and each of them, other than vision projector files (mmproj-*.gguf), is a
-    drafter file (DRAFTER_ARCHITECTURES): the folder of a GGUF drafter, not of a GGUF model with its drafter beside
+    """Whether a folder holds GGUF files and each of them, other than vision projector files (gguf.is_projector), is
+    a drafter file (DRAFTER_ARCHITECTURES): the folder of a GGUF drafter, not of a GGUF model with its drafter beside
     it. A file whose header cannot be read raises ValueError (readable_header)."""
     p = Path(path)
-    files = [f for f in sorted(p.glob("*.gguf")) if not f.name.startswith("mmproj")] if p.is_dir() else []
+    files = [f for f in sorted(p.glob("*.gguf")) if not is_projector(f)] if p.is_dir() else []
     for f in files:
         if readable_header(f).metadata.get("general.architecture") not in DRAFTER_ARCHITECTURES:
             return False

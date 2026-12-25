@@ -447,7 +447,7 @@ def load_config(path: str | Path, yarn_factor: float | None = None,
     context with YaRN by this factor over the checkpoint's original length (see parse_config). In a GGUF folder
     (GGUF files and no safetensors) the config.json comes from the Hugging Face model, so its quantization_config
     (of that model's files) does not apply, the GGUF metadata sets the expert counts (gguf.config_overrides), and the
-    vision tower comes from the folder's vision projector file (mmproj-*.gguf; without one, the model has none). A
+    vision tower comes from the folder's vision projector file (gguf.vision_file; without one, the model has none). A
     GGUF model file that the config.json's family does not read (Family.gguf_problem: another architecture, or
     llama.cpp's inkling2 architecture without a looped core) raises UnsupportedModel, and so do packed integer weights
     in the safetensors index (folder_packed_integer_reason), whatever the configuration says.

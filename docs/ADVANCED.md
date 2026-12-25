@@ -175,7 +175,7 @@ Limits:
 - Up to 64 MiB per file. The engine makes larger images smaller and keeps the aspect ratio.
 - Transparent pixels become white (Inkling 2 Mini: a grey checkerboard). The EXIF orientation applies.
 - Only Qwen models read videos.
-- A GGUF model needs its vision projector file (`mmproj-*.gguf`) in the model folder.
+- A GGUF model needs its vision projector file (a GGUF file with `mmproj` in its name) in the model folder.
 
 ## Loop adapters
 

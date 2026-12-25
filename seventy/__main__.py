@@ -79,7 +79,8 @@ def cmd_check_model(args: argparse.Namespace) -> int:
             for _, _, kind, nbytes in header(f).tensors:
                 kinds[kind] += nbytes
         weights = "GGUF (most bytes in " + ", ".join(k for k, _ in kinds.most_common(3)) + ")"
-        vision = "yes (the vision projector file)" if cfg.vision else "no (no vision projector file, mmproj-*.gguf)"
+        vision = ("yes (the vision projector file)" if cfg.vision
+                  else "no (no vision projector file: a GGUF file with mmproj in its name)")
     if t.family == "qwen":
         kinds_text = f"{len(t.linear_layers)} Gated DeltaNet, {len(t.attention_layers)} attention"
     else:

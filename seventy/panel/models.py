@@ -614,10 +614,11 @@ Mistral's format have params.json and tekken.json). The engine reads the tokeniz
 tekken.json), so vocab.json and merges.txt are not taken."""
 
 
-GGUF_NOT_MODELS = (("mtp-", "dflash", "mmproj", "imatrix"), ("lora", "engram", "dflash", "dspark"))
+GGUF_NOT_MODELS = (("mtp-", "dflash", "imatrix"), ("lora", "engram", "dflash", "dspark"))
 """GGUF files of a repository that are not model variants: (name starts, words anywhere in the path, any case).
 MTP layers, drafters (DFlash and DSpark, for example dspark-Inkling-2-Mini-Q8_0.gguf beside Q8_0 model files),
-vision projectors, importance matrices, LoRA adapters and separate n-gram (engram) tables."""
+importance matrices, LoRA adapters and separate n-gram (engram) tables. Vision projector files are not model variants
+either (gguf.is_projector_name, the rule that the engine also uses)."""
 
 
 def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
@@ -630,12 +631,15 @@ def gguf_variants(files, sizes: dict | None = None) -> dict[str, list[str]]:
     of the largest one (single small parts of a model) are left out."""
     import re
 
+    from ..gguf import is_projector_name
+
     out: dict[str, list[str]] = {}
     stems: dict[str, dict[str, str]] = {}
     for name in sorted(files):
         p = Path(name)
         starts, words = GGUF_NOT_MODELS
-        if p.suffix != ".gguf" or p.name.lower().startswith(starts) or any(w in name.lower() for w in words):
+        if (p.suffix != ".gguf" or p.name.lower().startswith(starts) or any(w in name.lower() for w in words)
+                or is_projector_name(p.name)):
             continue
         stem = re.sub(r"-\d{5}-of-\d{5}$", "", p.stem)
         quant = stem.rsplit("-", 1)[-1]
@@ -990,7 +994,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     without the GGUF ending, gguf_twin), and for Flash-Next a separate MTP file (in the repository, or ggml-org's of
     the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES (gguf_header_reasons). With only, the
     reasons of that variant are the check's reasons: the check refuses a variant that the engine cannot load."""
-    from ..gguf import ARCHITECTURES
+    from ..gguf import ARCHITECTURES, is_projector_name
 
     from huggingface_hub import HfApi, HfFileSystem
 
@@ -1082,7 +1086,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     reasons = [] if base else [f"the model card names no base model with a config.json (for the configuration and "
                                f"the tokenizer){f', and {twin} has none' if twin else ''}"
                                + (f" (tried {'; '.join(base_errors)})" if base_errors else "")]
-    projectors = sorted(f for f in files if Path(f).name.startswith("mmproj") and f.endswith(".gguf"))
+    projectors = sorted(f for f in files if f.endswith(".gguf") and is_projector_name(f))
     projector = next((f for end in ("-F16.gguf", "-BF16.gguf", "-F32.gguf") for f in projectors if f.endswith(end)),
                      projectors[0] if projectors else None)
     details = {"format": "gguf", "base_model": base, "variants": variants, "mtp_file": mtp,

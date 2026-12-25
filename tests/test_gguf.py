@@ -553,6 +553,88 @@ def test_gguf_folder_in_check_model_and_the_panel(tmp_path, capsys):
     assert info.details["weights"] == "gguf" and info.details["vision"] is False
 
 
+PROJECTOR_HEADER = {"general.architecture": "clip", "general.type": "mmproj", "clip.projector_type": "qwen3vl_merger"}
+"""The header of a llama.cpp vision projector file (architecture, file type and projector type)."""
+
+
+@pytest.mark.parametrize("name, projector", [
+    ("mmproj-F16.gguf", True), ("mmproj-Qwen3.8-27B-bf16.gguf", True),
+    ("Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf", True), ("mmproj-thinkingmachines.Inkling-2-Mini.f16.gguf", True),
+    ("vision/MMPROJ_model_f16.gguf", True),
+    ("RVN-Q4_K_M-vision.gguf", False), ("mtp-Q8_0.gguf", False), ("Model-Q4_K_M.gguf", False),
+    ("mmprojector-Q8_0.gguf", False)])
+def test_a_projector_file_is_known_by_the_word_mmproj_in_its_name(name, projector):
+    """gguf.is_projector_name: the word mmproj (any case) is a part of the file name between separators, at its start
+    (llama.cpp's mmproj-*.gguf) or after the model's name (Model-mmproj-BF16.gguf). A model file with vision in its
+    name, an MTP file and a word that only starts with mmproj are not projector files."""
+    assert gguf.is_projector_name(name) is projector
+
+
+def _gguf_folder(path, model: str):
+    """A GGUF folder that check-model and the panel accept: a config.json with a vision config, tokenizer.json and
+    one Q8_0 model file of the given name."""
+    import json
+
+    from test_config import small_config
+
+    raw = small_config()
+    raw["text_config"].update(head_dim=256, linear_key_head_dim=128, linear_value_head_dim=128)
+    raw["text_config"]["rope_parameters"]["mrope_section"] = [11, 11, 10]
+    path.mkdir(exist_ok=True)
+    (path / "config.json").write_text(json.dumps(raw))
+    (path / "tokenizer.json").write_text("{}")
+    write_gguf(path / model, {"general.architecture": "qwen4exp"},
+               [("a.weight", (32, 4), "Q8_0", random_blocks("Q8_0", 4, 1).tobytes()),
+                ("b.weight", (4,), "F32", np.zeros(4, np.float32).tobytes())])
+
+
+def test_a_projector_named_after_the_model_is_not_a_second_model(tmp_path, capsys):
+    """A GGUF folder with the model file and its vision projector file named after the model (Model-mmproj-BF16.gguf):
+    the engine reads one model file with that projector as its vision tower, and check-model and the panel's folder
+    check agree (vision yes, no refusal as two models). Without the projector the model has no vision tower."""
+    import argparse
+
+    from seventy.__main__ import cmd_check_model
+    from seventy.panel import models
+
+    _gguf_folder(tmp_path, "Model-Q2_0.gguf")
+    write_gguf(tmp_path / "Model-mmproj-BF16.gguf", PROJECTOR_HEADER,
+               [("v.post_ln.weight", (8,), "F32", np.ones(8, np.float32).tobytes())])
+    assert [f.name for f in gguf.model_files(tmp_path)[0]] == ["Model-Q2_0.gguf"]
+    assert gguf.vision_file(tmp_path).name == "Model-mmproj-BF16.gguf"
+    assert cmd_check_model(argparse.Namespace(path=str(tmp_path))) == 0
+    assert "vision yes" in capsys.readouterr().out
+    info = models.check(tmp_path)
+    assert not [r for r in info.reasons if "GGUF models" in r], info.reasons
+    assert info.details["weights"] == "gguf" and info.details["vision"] is True
+
+
+def test_a_model_file_with_mmproj_in_its_name_stays_a_model(tmp_path):
+    """On local disk the header confirms the name: a model file whose name holds the word mmproj is a model file, not a
+    projector (it is never dropped); beside a projector file it is the model, and beside a second model file the folder
+    is refused as two models. A drafter folder with a projector named after the model holds drafters only."""
+    from seventy.gguf_drafter import drafters_only
+
+    _gguf_folder(tmp_path, "mmproj-Distill-Q8_0.gguf")
+    assert [f.name for f in gguf.model_files(tmp_path)[0]] == ["mmproj-Distill-Q8_0.gguf"]
+    assert gguf.vision_file(tmp_path) is None
+    write_gguf(tmp_path / "mmproj-F16.gguf", PROJECTOR_HEADER,
+               [("v.post_ln.weight", (8,), "F32", np.ones(8, np.float32).tobytes())])
+    assert [f.name for f in gguf.model_files(tmp_path)[0]] == ["mmproj-Distill-Q8_0.gguf"]
+    assert gguf.vision_file(tmp_path).name == "mmproj-F16.gguf"
+    write_gguf(tmp_path / "Other-Q8_0.gguf", {"general.architecture": "qwen4exp"},
+               [("b.weight", (4,), "F32", np.zeros(4, np.float32).tobytes())])
+    with pytest.raises(ValueError, match=r"holds 2 GGUF models \(Other-Q8_0, mmproj-Distill-Q8_0\)"):
+        gguf.model_files(tmp_path)
+    drafter = tmp_path / "drafter"
+    drafter.mkdir()
+    write_gguf(drafter / "dspark-Model-Q8_0.gguf", {"general.architecture": "dflash"},
+               [("b.weight", (4,), "F32", np.zeros(4, np.float32).tobytes())])
+    write_gguf(drafter / "Model-mmproj-F16.gguf", PROJECTOR_HEADER,
+               [("v.post_ln.weight", (8,), "F32", np.ones(8, np.float32).tobytes())])
+    assert drafters_only(drafter)
+
+
 def test_header_of_the_first_bytes_and_the_repository_accounting(tmp_path):
     """gguf.read_header reads the metadata and the tensor list from the first bytes of a file (TruncatedHeader when
     they are cut off); the panel groups a repository's files by variant and counts a variant's bytes like
