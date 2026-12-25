@@ -2474,9 +2474,11 @@ the pool's cached blocks, and without a limit the pool maps every free page unde
 (tests/test_reserve_margin.py on CLI starts, 2026-12-23: 0.8 MiB free at the least for Inkling 2 Mini with DFlash2 on
 one GPU, 10.8 MiB for Mistral 5 Nano UD-IQ2_XXS with MTP). Measured under that load, the memory outside the pool grew
 after the start by 4 MiB for Mistral 5 Nano UD-IQ2_XXS with MTP and for Qwen4-35B-A3B UD-Q4_K_XL with MTP on one GPU,
-and by 0 for Inkling 2 Mini with DFlash2 on one GPU and Qwen4-35B-A3B NVFP4 with DFlash2 on four GPUs. 22 MiB is
-that 4 MiB plus EXPANDABLE_PASS (18 MiB), which one allocation in an expandable segment can take above the pool's
-limit."""
+and by 0 for Qwen4-35B-A3B NVFP4 with DFlash2 on four GPUs. Inkling 2 Mini with DFlash2 on one GPU and 4 streams
+(2026-12-25, 38,432 and 65,120 KV tokens) loaded 2 MiB of kernel code outside the pool in the load's round of mixed
+prompts and images (seventy:gpu_outside_pool_growth_bytes); with no keep, that load failed inside cuBLAS
+(CUBLAS_STATUS_INTERNAL_ERROR in the vision tower's FP32-output product) and stopped the engine. 22 MiB is the 4 MiB
+plus EXPANDABLE_PASS (18 MiB), which one allocation in an expandable segment can take above the pool's limit."""
 
 
 def start_minimum(reserve: int | None = None) -> int:
