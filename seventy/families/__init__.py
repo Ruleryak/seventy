@@ -367,12 +367,15 @@ class Family:
 
     def gguf_problem(self, metadata: dict) -> str | None:
         """Why the family's reader (gguf_checkpoint) cannot read a GGUF model file by the metadata of its header, or
-        None: an architecture that is not one of gguf_architectures. The engine's check before loading
-        (config.load_config) and the panel's Hub check of a GGUF variant (panel.models.gguf_header_reasons) give this
-        reason, so that both refuse the same files."""
+        None: an architecture that is not one of gguf_architectures, or a Hadamard rotation of its weights that seventy
+        does not read (gguf.hadamard_problem). The engine's check before loading (config.load_config) and the panel's
+        Hub check of a GGUF variant (panel.models.gguf_header_reasons) give this reason, so that both refuse the same
+        files."""
+        from ..gguf import hadamard_problem
+
         arch = metadata.get("general.architecture")
         if arch in self.gguf_architectures:
-            return None
+            return hadamard_problem(metadata)
         return (f"the GGUF file's architecture {arch!r} is not one that seventy reads for {self.display_name} models "
                 f"({', '.join(self.gguf_architectures) or 'none'})")
 

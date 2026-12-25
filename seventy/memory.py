@@ -506,10 +506,16 @@ def drafter_problems(cfg: ModelConfig, path: str | Path) -> list[str]:
     return out
 
 
+HADAMARD_ONE_GPU = ("the GGUF weights hold a Hadamard rotation (prism.hadamard), which seventy applies on 1 GPU: the "
+                    "rotated inputs of the row-parallel projections do not split over GPUs")
+"""The reason of memory.split_problems for more than 1 GPU and a GGUF model with a Hadamard rotation."""
+
+
 def split_problems(cfg: ModelConfig, tp: int, drafter: DrafterShape | None = None) -> list[str]:
     """Why the model (and its drafter) cannot be split over tp GPUs (empty when it can). On up to UNEVEN_MAX_GPUS
     GPUs, counts that do not split evenly split into parts of whole units (split.balanced): each GPU needs at least
-    one query head, and the MLP and the vocabulary need sizes that are multiples of their units."""
+    one query head, and the MLP and the vocabulary need sizes that are multiples of their units. A GGUF model with a
+    Hadamard rotation (gguf.hadamard_folder) runs on 1 GPU (HADAMARD_ONE_GPU)."""
     from . import families
 
     t = cfg.text
@@ -517,6 +523,12 @@ def split_problems(cfg: ModelConfig, tp: int, drafter: DrafterShape | None = Non
     if family.max_gpus is not None and tp > family.max_gpus:
         return [f"{family.display_name} models run on at most {family.max_gpus} GPU"
                 f"{'s' if family.max_gpus > 1 else ''} in this version of seventy"]
+    if tp > 1 and cfg.path is not None:
+        from .config import is_gguf_folder
+        from .gguf import hadamard_folder
+
+        if is_gguf_folder(cfg.path) and hadamard_folder(cfg.path):
+            return [HADAMARD_ONE_GPU]
     own = family.split_problems(cfg, tp)
     if tp > UNEVEN_MAX_GPUS:
         return own + _even_split_problems(cfg, tp, drafter)

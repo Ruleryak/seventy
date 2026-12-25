@@ -41,7 +41,7 @@ HEAD_ARGMAX = os.environ.get("SEVENTY_HEAD_ARGMAX", "1") != "0"
 EMBED_KERNEL = os.environ.get("SEVENTY_EMBED_KERNEL", "1") != "0"
 """FP16 embedding tables on the GPU gather the rows of int64 token ids in one launch (kernels.embed_rows: the same
 bits as the indexing and mask steps); SEVENTY_EMBED_KERNEL=0: PyTorch indexing."""
-from .layers import ACTIVE_LORA, Linear, Source, _to_dtype
+from .layers import ACTIVE_LORA, HadamardInput, Linear, Source, _to_dtype
 from .loop import loop_cd
 from .moe import join_prefetch
 
@@ -206,7 +206,8 @@ class GatedDeltaNetLayer:
         )
         self.out_proj = Linear(ckpt, [Source(f"{p}.out_proj")], dtype, device, cols=(o0 * dv, o1 * dv),
                                keep_dense=keep_dense)
-        self.tiled_out = cfg.gdn_v_heads // cfg.gdn_k_heads if self.out_proj.gguf_native else 0
+        grouped = self.out_proj.rot_input is not None and self.out_proj.rot_input.grouped
+        self.tiled_out = cfg.gdn_v_heads // cfg.gdn_k_heads if self.out_proj.gguf_native and not grouped else 0
         if self.tiled_out:
             self.out_proj.tiled = (self.tiled_out, (o1 - o0) // self.tiled_out, dv)
         conv = ckpt.tensor(f"{p}.conv1d.weight").squeeze(1)
@@ -339,6 +340,8 @@ def load_embedding(ckpt, module: str, v0: int, v1: int, dtype: torch.dtype, devi
 class Qwen35TextModel:
     NORM_OFFSET = 1.0
     """The offset of the RMS norm weights (1.0: zero-centered norms, weight 1 + w; 0.0: weight w)."""
+    embed_rot: HadamardInput | None = None
+    """The rotation of the latent rows of a GGUF token table in its blocks (prism.hadamard; None: none)."""
 
     def __init__(
         self,
@@ -357,6 +360,8 @@ class Qwen35TextModel:
         self.vocab_span = (v0, v1)
         self.vocab_parts = [Parallel(r, par.size).span(t.vocab_size, VOCAB_ALIGN) for r in range(par.size)]
         self.embed, self.embed_gguf = load_embedding(ckpt, f"{p}embed_tokens", v0, v1, dtype, device)
+        rot = ckpt.embedding_rotation() if self.embed_gguf is not None and hasattr(ckpt, "embedding_rotation") else None
+        self.embed_rot = HadamardInput(rot, device, after=True) if rot is not None else None
         count = t.num_layers if layers is None else layers
         self.layers = [self.make_layer(t, ckpt, i, par, dtype, device, keep_dense) for i in range(count)]
         from .moe import link_prefetch, link_prefill_stage
@@ -403,6 +408,8 @@ class Qwen35TextModel:
             rows, kind, dim = self.embed_gguf
             local = (ids - v0).clamp(0, v1 - v0 - 1).long().reshape(-1, 1)
             out = kernels.gguf_gather(local, 0, 1, rows, 0, dim, kind)
+            if self.embed_rot is not None:
+                out = self.embed_rot(out)
             if self.par.size == 1:
                 return out
             return self.par.all_reduce(out * ((ids >= v0) & (ids < v1))[:, None].to(self.dtype))

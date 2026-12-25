@@ -82,6 +82,22 @@ class Source:
     rows: tuple[tuple[int, int], ...] | None = None
 
 
+class HadamardInput:
+    """The rotation of the input of GGUF weights that hold a Hadamard rotation (gguf.Rotation, prism.hadamard), on the
+    device of the weights: x -> H (D x) (kernels.hadamard_rows); with after, D (H x), the latent rows of a token
+    embedding table. grouped: the rotation of a Gated DeltaNet output projection reads the value heads in the grouped
+    order."""
+
+    def __init__(self, rot, device, after: bool = False):
+        import numpy as np
+
+        self.block, self.grouped, self.after = rot.block, rot.grouped, after
+        self.signs = None if rot.signs is None else to_device(torch.from_numpy(rot.signs.astype(np.float16)), device)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return kernels.hadamard_rows(x, self.block, self.signs, after=self.after)
+
+
 class Linear:
     """y = x W^T, where W stacks the row ranges of all sources (so fused projections are one product).
 
@@ -96,6 +112,9 @@ class Linear:
     (nvfp4.from_gguf_blocks), also with quantize: a weight of NVFP4 blocks only takes the NVFP4 path above, NVFP4
     blocks beside other GGUF types are a part of their own on the NVFP4 GEMM.
     """
+
+    rot_input: HadamardInput | None = None
+    """The rotation of the input of weights kept in GGUF blocks that hold a Hadamard rotation (None: no rotation)."""
 
     def __init__(
         self,
@@ -143,7 +162,8 @@ class Linear:
                 if quantized[0]:
                     self.parts.append(ckpt.nvfp4_part(s.module, rows=r, cols=cols).to(device))
                     continue
-                part = ckpt.gguf_part(s.module, rows=r, cols=cols) if stored else None
+                rotated = stored and hasattr(ckpt, "rotation") and ckpt.rotation(s.module) is not None
+                part = ckpt.gguf_part(s.module, rows=r, cols=cols) if stored and not rotated else None
                 if part is not None and part[1] == "NVFP4":
                     pieces.append(nvfp4.from_gguf_blocks(torch.from_numpy(part[0]), device=device))
                     self.gguf_native = True
@@ -193,20 +213,34 @@ class Linear:
         same type; a row range that is not block-quantized (such as the BF16 gate rows a and b of the Flash-Next Gated
         DeltaNet projection) is an FP16 part (type "F16"). NVFP4 blocks become an NVFP4 GemmWeight as stored (type
         "NVFP4", nvfp4.from_gguf_blocks); when that is the only part, it is self.gemm (the NVFP4 path) and self.gguf
-        stays None. False, and nothing kept, when no part is block-quantized."""
+        stays None. False, and nothing kept, when no part is block-quantized. Weights with a Hadamard rotation
+        (GGUFCheckpoint.rotation) keep their blocks and the Linear rotates its input (rot_input); the other parts of
+        such a projection are FP16 values of the rotated input (gguf.fold_rows)."""
         from ..ops.kernels import GGUF_TYPE_IDS
 
+        rotations = [ckpt.rotation(s.module) if hasattr(ckpt, "rotation") else None for s in sources]
+        rot = next((r for r in rotations if r is not None), None)
+        if rot is not None and any(r is not None and not r.same(rot) for r in rotations):
+            raise ValueError(f"{[s.module for s in sources]}: one projection reads inputs of different Hadamard "
+                             f"rotations (prism.hadamard)")
         parts = []
-        for s in sources:
+        for s, own in zip(sources, rotations):
             n = ckpt.out_rows(s.module)
             for r in s.rows or ((0, n),):
                 part = ckpt.gguf_part(s.module, rows=r, cols=cols)
-                if part is None or (part[1] not in GGUF_TYPE_IDS and part[1] != "NVFP4") or part[2] % 32:
-                    part = (ckpt.linear_part(s.module, rows=r, cols=cols), "F16", None)
+                if (part is None or (part[1] not in GGUF_TYPE_IDS and part[1] != "NVFP4") or part[2] % 32
+                        or (rot is not None and own is None)):
+                    dense = ckpt.linear_part(s.module, rows=r, cols=cols)
+                    if rot is not None:
+                        from ..gguf import fold_rows
+
+                        dense = torch.from_numpy(fold_rows(dense.float().numpy(), rot))
+                    part = (dense, "F16", None)
                 parts.append(part)
         if all(kind == "F16" for _, kind, _ in parts):
             return False
         self.gguf_native = True
+        self.rot_input = HadamardInput(rot, device) if rot is not None else None
         merged: list[list] = []
         for data, kind, k in parts:
             if merged and merged[-1][1] == kind:
@@ -329,7 +363,7 @@ class Linear:
     def gguf_logits(self, x: torch.Tensor) -> torch.Tensor:
         """FP32 x W^T of a GGUF weight on the exact kernel, GGUF_ROWS rows per launch (the LM head: its weight is
         never dequantized)."""
-        x = x.contiguous()
+        x = x.contiguous() if self.rot_input is None else self.rot_input(x.contiguous())
         y = torch.empty(x.shape[0], self.out_features, dtype=torch.float32, device=x.device)
         for r in range(0, x.shape[0], GGUF_ROWS):
             col = 0
@@ -435,7 +469,9 @@ class Linear:
         return GGUF_Q8_ROWS if q8 else GGUF_ROWS
 
     def _product(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        """x W^T, written to out when given."""
+        """x W^T, written to out when given (weights with a Hadamard rotation: of the rotated x, rot_input)."""
+        if self.rot_input is not None:
+            x = self.rot_input(x)
         rows = self._gguf_rows() if self.gguf is not None else GGUF_ROWS
         if self.gguf is not None and 0 < x.shape[0] <= rows:
             return self._gguf_call(x, out)

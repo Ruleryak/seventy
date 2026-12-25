@@ -1431,6 +1431,54 @@ def embed_rows(ids: torch.Tensor, table: torch.Tensor, v0: int = 0, v1: int | No
     return out
 
 
+HADAMARD_BLOCKS = (256, 8192)
+"""The block sizes (powers of two) that seventy_hadamard_rows takes; hadamard_rows computes other sizes, rows on the
+CPU and other dtypes in PyTorch."""
+
+
+def hadamard_rows(x: torch.Tensor, block: int, signs: torch.Tensor | None = None, after: bool = False,
+                  out: torch.Tensor | None = None) -> torch.Tensor:
+    """The block Walsh-Hadamard transform of the rows of x [..., width] (width a multiple of block, a power of two):
+    on each run of block values v, H (s v), or with after s (H v); H the normalized Sylvester-Walsh-Hadamard matrix
+    (entry (r, c) = (-1)^popcount(r & c) / sqrt(block)), s the signs [width] (+1 or -1; None: all +1). The input of a
+    weight with a Hadamard rotation (gguf.Rotation, prism.hadamard) and, with after, the rows of its latent embedding
+    table. FP16 rows on the GPU: seventy_hadamard_rows (FP32 sums), into out when given (out may be x); else PyTorch in
+    FP32, the result in x's dtype."""
+    width = x.shape[-1]
+    if block < 2 or block & (block - 1) or width % block:
+        raise ValueError(f"hadamard_rows: block {block} must be a power of two that divides the width {width}")
+    lo, hi = HADAMARD_BLOCKS
+    rows = x.reshape(-1, width) if x.dim() != 2 else x
+    fast = (rows.is_cuda and rows.dtype == torch.float16 and lo <= block <= hi and rows.stride(-1) == 1
+            and rows.stride(0) % 8 == 0 and rows.data_ptr() % 16 == 0
+            and (signs is None or (signs.dtype == torch.float16 and signs.is_contiguous()
+                                   and signs.data_ptr() % 16 == 0)))
+    if fast:
+        dst = (out.reshape(-1, width) if out is not None
+               else torch.empty_like(rows, memory_format=torch.contiguous_format))
+        if dst.stride(-1) != 1 or dst.stride(0) % 8 or dst.data_ptr() % 16:
+            fast = False
+    if not fast:
+        y = rows.float()
+        if signs is not None and not after:
+            y = y * signs.float()
+        n = y.shape[0]
+        h = 1
+        while h < block:
+            v = y.reshape(n, width // (2 * h), 2, h)
+            y = torch.stack((v[:, :, 0] + v[:, :, 1], v[:, :, 0] - v[:, :, 1]), dim=2).reshape(n, width)
+            h *= 2
+        y = y * (1.0 / math.sqrt(block))
+        if signs is not None and after:
+            y = y * signs.float()
+        y = y.to(x.dtype).reshape(x.shape)
+        return out.copy_(y) if out is not None else y
+    check("hadamard_rows", lib().seventy_hadamard_rows(
+        dst.data_ptr(), dst.stride(0), rows.data_ptr(), rows.stride(0),
+        signs.data_ptr() if signs is not None else None, rows.shape[0], width, block, int(after), _stream(rows)))
+    return out if out is not None else dst.reshape(x.shape)
+
+
 def step_rows(starts: torch.Tensor, delta: torch.Tensor, tables: torch.Tensor, block_size: int, rows: int,
               slots: torch.Tensor, scratch_block: int) -> tuple[torch.Tensor, ...]:
     """The device inputs of a step of `rows` consecutive rows per sequence from int64 starts [b] in one launch

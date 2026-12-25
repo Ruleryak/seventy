@@ -783,6 +783,16 @@ SEVENTY_API int seventy_embed_rows(void *out, const int64_t *ids, const void *ta
                                    int dim, cudaStream_t stream);
 
 /*
+ * The block Walsh-Hadamard transform of FP16 rows x [rows, width] (csrc/hadamard.cu), for GGUF weights that hold a
+ * Hadamard rotation (prism.hadamard): on each run of block values v, out = H (s v) (after 0) or s (H v) (after 1), H
+ * the normalized Sylvester-Walsh-Hadamard matrix of block values, s the FP16 signs [width] (null: all +1). block a
+ * power of two from 256 to 8192, width a multiple of block; row strides x_ld and out_ld multiples of 8 (16-byte
+ * aligned rows); out may be x.
+ */
+SEVENTY_API int seventy_hadamard_rows(void *out, int64_t out_ld, const void *x, int64_t x_ld, const void *signs,
+                                      int64_t rows, int width, int block, int after, cudaStream_t stream);
+
+/*
  * seventy_dense_gemm with rows of x that are x_ld values apart (x_ld >= k, a multiple of 8; rows 16-byte aligned):
  * for example a column slice of a wider activation, without a copy. The same bits as seventy_dense_gemm on the
  * contiguous rows.

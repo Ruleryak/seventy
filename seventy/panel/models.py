@@ -988,13 +988,14 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     sizes (the Hub's GGUF facts give the architecture; the GPU columns of a variant, "rows", are its catalog_rows when
     it is a recommended build, else "unknown": the bytes on the GPUs need the headers), and for the variant only (the
     one that the user downloads) the headers of its files
-    (architecture, block formats, MTP layer, bytes on the GPUs); the Hugging Face base model of its model card
+    (architecture, block formats, MTP layer, a Hadamard rotation: 1 GPU, memory.HADAMARD_ONE_GPU; bytes on the GPUs);
+    the Hugging Face base model of its model card
     for the configuration and the tokenizer (when that model has no config.json, as a GGUF repository, its own base
     model, and so on; then the base of the repository's RECOMMENDED entry; last, the repository of the same name
     without the GGUF ending, gguf_twin), and for Flash-Next a separate MTP file (in the repository, or ggml-org's of
     the base model). seventy reads the GGUF architectures of gguf.ARCHITECTURES (gguf_header_reasons). With only, the
     reasons of that variant are the check's reasons: the check refuses a variant that the engine cannot load."""
-    from ..gguf import ARCHITECTURES, is_projector_name
+    from ..gguf import ARCHITECTURES, HADAMARD_KEY, is_projector_name
 
     from huggingface_hub import HfApi, HfFileSystem
 
@@ -1064,6 +1065,7 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
             if unknown:
                 v["reasons"].append(f"{len(unknown)} tensors in block formats that seventy does not read yet")
             v["mtp"] = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0) > 0
+            v["hadamard"] = f"{HADAMARD_KEY}version" in meta
         except hub_errors() as e:
             v["reasons"].append(f"the header cannot be read: {header_problem(e)}")
         variants.append(v)
@@ -1109,7 +1111,8 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
                 entry = next((r for r in RECOMMENDED if r["repo"] == repo and r["variant"] == v["name"]), None)
                 v["rows"] = catalog_rows(entry, gpu_bytes, gpu_count) if entry is not None else None
                 if v["rows"] is None:
-                    v["rows"] = count_rows(None, split_ok, cfg.text.max_context, [], gpu_count, unknown=(
+                    counts = [n for n in split_ok if n == 1] if v.get("hadamard") else split_ok
+                    v["rows"] = count_rows(None, counts, cfg.text.max_context, [], gpu_count, unknown=(
                         f"the GPU bytes of this variant are not known before Download reads the headers of its files "
                         f"(the files hold {v['size'] / 1e9:.1f} GB; the GPUs can need more or less than that); then "
                         f"the Installed tab plans it with its drafter"))
@@ -1118,6 +1121,8 @@ def check_gguf_remote(repo: str, info, files: dict, revision, endpoint, token, g
     asked = next((v for v in variants if v["name"] == only), None) if only is not None else None
     if asked is not None:
         reasons += [f"variant {asked['name']}: {r}" for r in asked["reasons"]]
+        if asked.get("hadamard") and details.get("gpu_counts"):
+            details["gpu_counts"] = [n for n in details["gpu_counts"] if n == 1]
     ok = not reasons and any(not v["reasons"] for v in variants)
     if not any(not v["reasons"] for v in variants) and variants:
         reasons.append("no variant of this repository can be read")

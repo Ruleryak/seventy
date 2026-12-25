@@ -133,7 +133,8 @@ class _Header:
 def read_header(head: bytes, strings: bool = True) -> tuple[dict, list[tuple[str, tuple[int, ...], str | None]]]:
     """(metadata, [(tensor name, dims, type name or None)]) from the first bytes of a GGUF file (enough of it for
     the header; TruncatedHeader when it is cut off): for files that are not on this machine, such as a repository's
-    files before a download. Without strings, string arrays (the tokenizer) are skipped and read as None."""
+    files before a download. Without strings, string arrays (the tokenizer) are skipped and read as None, except
+    those of the Hadamard rotation (HADAMARD_KEY: the names of its weights, which hadamard_problem reads)."""
     h = _Header(memoryview(head), strings)
     if h.take("4s") != b"GGUF":
         raise ValueError("not a GGUF file")
@@ -143,6 +144,7 @@ def read_header(head: bytes, strings: bool = True) -> tuple[dict, list[tuple[str
     metadata = {}
     for _ in range(n_kv):
         key = h.string()
+        h.keep = strings or key.startswith(HADAMARD_KEY)
         metadata[key] = h.value(h.take("I"))
     tensors = []
     for _ in range(n_tensors):
@@ -352,6 +354,160 @@ def config_overrides(path: str | Path) -> dict:
         if f"{arch}.{key}" in m:
             out[name] = int(m[f"{arch}.{key}"])
     return out
+
+
+HADAMARD_KEY = "prism.hadamard."
+"""The metadata of GGUF weights that hold a Hadamard rotation (PrismML's format, as llama.cpp reads it:
+llama_model_base::load_hparams_hadamard): version, block_size, transform, axis, sign_mode, sign_widths, sign_values,
+weight_names, inverse_weight_names, gdn_v_grouped, tied_output."""
+
+HADAMARD_FOLDED = ("attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_qkv_gate", "attn_output", "ffn_gate",
+                   "ffn_up", "ffn_down", "ssm_out")
+"""The weights blk.N.KIND.weight that seventy reads with a Hadamard rotation (the projections of the layers of the Qwen
+models that seventy keeps as Linear modules), and output.weight. llama.cpp also reads routed and shared experts and
+other architectures so: seventy refuses those files (hadamard_problem)."""
+
+HADAMARD_ARCHITECTURES = ("qwen35", "qwen35moe")
+"""The GGUF architectures whose weights seventy reads with a Hadamard rotation."""
+
+
+@dataclass(frozen=True, eq=False)
+class Rotation:
+    """The Hadamard rotation of a GGUF weight (prism.hadamard): a weight W_f = W D H holds the weight W, so that
+    W x = W_f (H (D x)); a latent table row z (token_embd) holds the row D (H z). H: the normalized
+    Sylvester-Walsh-Hadamard matrix of block values (entry (r, c) = (-1)^popcount(r & c) / sqrt(block)) on each run of
+    block values of the input; D: the signs of the input width (None: all +1). grouped: a Gated DeltaNet output
+    projection whose rotation reads the value heads in the grouped order (key group by key group, as the Hugging Face
+    checkpoint) instead of llama.cpp's tile-major order (prism.hadamard.gdn_v_grouped)."""
+
+    block: int
+    signs: np.ndarray | None
+    grouped: bool = False
+
+    def same(self, other: "Rotation") -> bool:
+        """Whether other rotates the same input (the projections that read one input share their rotation)."""
+        return (self.block == other.block and self.grouped == other.grouped
+                and (self.signs is None) == (other.signs is None)
+                and (self.signs is None or np.array_equal(self.signs, other.signs)))
+
+
+def walsh_hadamard(x: np.ndarray, block: int) -> np.ndarray:
+    """H x on each run of block values of the last dimension of x (H of Rotation), in FP32."""
+    shape = x.shape
+    y = np.array(x, dtype=np.float32).reshape(-1, block)
+    h = 1
+    while h < block:
+        v = y.reshape(y.shape[0], block // (2 * h), 2, h)
+        a = v[:, :, 0, :].copy()
+        v[:, :, 0, :] += v[:, :, 1, :]
+        v[:, :, 1, :] = a - v[:, :, 1, :]
+        h *= 2
+    y *= np.float32(1.0 / np.sqrt(block))
+    return y.reshape(shape)
+
+
+def fold_rows(x: np.ndarray, rot: Rotation) -> np.ndarray:
+    """The rows of a weight W (the last dimension its input) as the rows of W D H, the weight that reads the rotated
+    input H (D x): H (D w) for each row w."""
+    return walsh_hadamard(x * rot.signs if rot.signs is not None else x, rot.block)
+
+
+def unfold_rows(x: np.ndarray, rot: Rotation) -> np.ndarray:
+    """The rows of a weight W_f = W D H as the rows of W (D (H w) for each row w); also the rows of a latent table
+    (token_embd) as embedding rows."""
+    y = walsh_hadamard(x, rot.block)
+    return y * rot.signs if rot.signs is not None else y
+
+
+def hadamard_problem(metadata: dict) -> str | None:
+    """Why seventy cannot read the Hadamard rotation of a GGUF model file by the metadata of its header, or None (no
+    rotation, or one that seventy reads): version 1 (version 2 ties the output head to the latent token table), the
+    normalized Sylvester-Walsh-Hadamard transform of power-of-two blocks on the input (last) dimension, identity or
+    explicit signs, an architecture of HADAMARD_ARCHITECTURES, rotated weights of HADAMARD_FOLDED and output.weight,
+    and at most the latent token table token_embd.weight. The engine's check before loading and the panel's Hub check
+    of a variant give this reason (families.Family.gguf_problem)."""
+    if f"{HADAMARD_KEY}version" not in metadata:
+        return None
+    m = {k[len(HADAMARD_KEY):]: v for k, v in metadata.items() if k.startswith(HADAMARD_KEY)}
+    version = int(m["version"])
+    if version != 1:
+        return (f"prism.hadamard version {version}: seventy reads version 1 of the Hadamard rotation (version 2 ties "
+                f"the output head to the token table)")
+    if m.get("tied_output"):
+        return "prism.hadamard.tied_output: seventy does not read a Hadamard rotation with a tied output head"
+    block = int(m.get("block_size", 0) or 0)
+    if block < 2 or block & (block - 1):
+        return f"prism.hadamard.block_size {block}: the Hadamard block must be a power of two"
+    for key, want in (("transform", "normalized-sylvester-walsh-hadamard"), ("axis", "input-last-dimension")):
+        if m.get(key) != want:
+            return f"prism.hadamard.{key} {m.get(key)!r}: seventy reads {want!r}"
+    mode = m.get("sign_mode")
+    if mode not in ("identity", "explicit"):
+        return f"prism.hadamard.sign_mode {mode!r}: seventy reads 'identity' and 'explicit'"
+    if mode == "explicit":
+        widths = [int(w) for w in np.asarray(m.get("sign_widths", []), dtype=np.int64)]
+        values = np.asarray(m.get("sign_values", []), dtype=np.int64)
+        if not widths or any(w <= 0 or w % block for w in widths) or len(set(widths)) != len(widths):
+            return f"prism.hadamard.sign_widths {widths}: each must be a positive multiple of the block, once"
+        if sum(widths) != len(values) or not np.isin(values, (-1, 1)).all():
+            return "prism.hadamard.sign_values: the values must be +1 or -1, as many as the sign widths together"
+    arch = metadata.get("general.architecture")
+    if arch not in HADAMARD_ARCHITECTURES:
+        return (f"a Hadamard rotation (prism.hadamard) of the GGUF architecture {arch!r}: seventy reads it for "
+                f"{', '.join(HADAMARD_ARCHITECTURES)}")
+    names = m.get("weight_names")
+    if not names:
+        return "prism.hadamard.weight_names is empty"
+    for name in names:
+        kind = re.fullmatch(r"blk\.\d+\.(.+)\.weight", str(name))
+        if str(name) != "output.weight" and (kind is None or kind.group(1) not in HADAMARD_FOLDED):
+            return (f"the weight {name} holds a Hadamard rotation (prism.hadamard): seventy reads it for the "
+                    f"projections of the layers ({', '.join(HADAMARD_FOLDED)}) and output.weight only")
+    for name in m.get("inverse_weight_names") or ():
+        if str(name) != "token_embd.weight":
+            return f"prism.hadamard.inverse_weight_names {name}: seventy reads token_embd.weight only"
+    return None
+
+
+def hadamard_folder(path: str | Path) -> bool:
+    """Whether the GGUF model of a folder holds a Hadamard rotation (prism.hadamard metadata in its first model file);
+    False for a file that cannot be read (the reader reports it)."""
+    try:
+        meta = model_metadata(path)
+    except (OSError, ValueError):
+        return False
+    return meta is not None and f"{HADAMARD_KEY}version" in meta
+
+
+def hadamard_rotations(metadata: dict, dims: dict[str, tuple[int, ...]]) -> tuple[dict, dict]:
+    """({weight name: Rotation} of the rotated weights, {table name: Rotation} of the latent tables) of a GGUF model
+    file by its metadata (hadamard_problem must be None) and its tensors' dims (GGUF order, the input first). Raises
+    ValueError for a named weight that the file does not hold, or an input width without its signs or not a multiple
+    of the block."""
+    if f"{HADAMARD_KEY}version" not in metadata:
+        return {}, {}
+    m = {k[len(HADAMARD_KEY):]: v for k, v in metadata.items() if k.startswith(HADAMARD_KEY)}
+    block = int(m["block_size"])
+    signs: dict[int, np.ndarray] = {}
+    if m.get("sign_mode") == "explicit":
+        values = np.asarray(m["sign_values"], dtype=np.float32)
+        off = 0
+        for w in np.asarray(m["sign_widths"], dtype=np.int64).tolist():
+            signs[w] = values[off : off + w]
+            off += w
+    grouped = bool(m.get("gdn_v_grouped", False))
+
+    def rotation(name: str) -> Rotation:
+        if name not in dims:
+            raise ValueError(f"the Hadamard rotation (prism.hadamard) names {name}, which the GGUF file does not hold")
+        width = int(dims[name][0])
+        if width % block or (signs and width not in signs):
+            raise ValueError(f"the Hadamard rotation (prism.hadamard) of {name}: its input of {width} values has no "
+                             f"signs or is not a multiple of the block {block}")
+        return Rotation(block, signs.get(width), grouped and ".ssm_out." in name)
+
+    return ({str(n): rotation(str(n)) for n in m.get("weight_names") or ()},
+            {str(n): rotation(str(n)) for n in m.get("inverse_weight_names") or ()})
 
 
 def open_model(path: str | Path) -> tuple[dict, dict[str, Tensor]]:
@@ -736,9 +892,15 @@ class GGUFCheckpoint:
     Newer converters write projections that read the same input as one tensor of their rows one after the other
     (attn_qkv_gate: in_proj_qkv, then in_proj_z; ssm_beta_alpha: in_proj_b, then in_proj_a; hc_*_down_inject: the
     hyper-connection's mix rows, then its injection rows): each part is a row view of that tensor (row_views), read
-    like a tensor of its own."""
+    like a tensor of its own. A file with a Hadamard rotation (prism.hadamard, hadamard_problem) gives its rotated
+    weights and its latent token table unfolded (unfold_rows) as checkpoint tensors; in their GGUF blocks (gguf_part)
+    they stay as stored, and rotation and embedding_rotation give the rotation of their input."""
 
     pack_dense = True
+    rotations: dict = {}
+    """{GGUF tensor name: Rotation} of the rotated weights (hadamard_rotations; empty for readers of other formats)."""
+    inverses: dict = {}
+    """{GGUF tensor name: Rotation} of the latent tables (token_embd.weight)."""
 
     def __init__(self, path: str | Path, text_prefix: str = "model.language_model."):
         if not (sorted(Path(path).glob("*.gguf")) if Path(path).is_dir() else [Path(path)]):
@@ -807,6 +969,10 @@ class GGUFCheckpoint:
                 branch = "attn_hyper_connection" if suffix.startswith("hc_attn") else "mlp_hyper_connection"
                 self.row_views[f"{base}{branch}.input_mix_weight_down.weight"] = (raw, 0, rank)
                 self.row_views[f"{base}{branch}.block_inject_weight.weight"] = (raw, rank, self.raw[raw].shape[0])
+        problem = hadamard_problem(m)
+        if problem is not None:
+            raise ValueError(f"{main[0]}: {problem}")
+        self.rotations, self.inverses = hadamard_rotations(m, {r: t.dims for r, t in self.raw.items()})
         self.stacks: dict[str, tuple[str, str]] = {}
         vision = vision_file(path)
         if vision is not None:
@@ -913,6 +1079,34 @@ class GGUFCheckpoint:
     def text_prefix(self) -> str:
         return self.prefix
 
+    def rotation(self, module: str) -> Rotation | None:
+        """The Hadamard rotation of the input of a linear module's weight in its GGUF blocks (gguf_part), or None.
+        Raises ValueError for a module of rotated and other GGUF tensors."""
+        name = f"{module}.weight"
+        raws = (self.row_views[name][0],) if name in self.row_views else self.names_map.get(name, ())
+        rots = [self.rotations.get(r) for r in raws]
+        if all(r is None for r in rots):
+            return None
+        if any(r is None or not r.same(rots[0]) for r in rots):
+            raise ValueError(f"{name}: its GGUF tensors mix rotated and other inputs (prism.hadamard)")
+        return rots[0]
+
+    def embedding_rotation(self) -> Rotation | None:
+        """The rotation of the latent rows of the token embedding table in its GGUF blocks (load_embedding), or
+        None: an embedding row is D (H z) of the table row z (unfold_rows)."""
+        return self.inverses.get("token_embd.weight")
+
+    def _primal(self, raw: str, x: np.ndarray) -> np.ndarray:
+        """Rows x of the GGUF tensor raw as the rows of the checkpoint's weight: a rotated weight or latent table
+        unfolded (unfold_rows), other tensors as they are."""
+        rot = self.rotations.get(raw) or self.inverses.get(raw)
+        return x if rot is None else unfold_rows(x, rot)
+
+    def _grouped(self, name: str) -> bool:
+        """Whether the weight of name is rotated in the grouped order of the Gated DeltaNet value heads (its
+        unfolded input columns are in the checkpoint's order already)."""
+        return any(getattr(self.rotations.get(r), "grouped", False) for r in self.names_map.get(name, ()))
+
     def _untile(self, x: np.ndarray, axis: int, head: int) -> np.ndarray:
         """Undo the tile-major order of the value heads along axis (head values per head)."""
         g, r = self.key_heads, self.value_heads // self.key_heads
@@ -960,9 +1154,9 @@ class GGUFCheckpoint:
             return np.ascontiguousarray(x[:, a:b] if axis == 1 else x[a:b])
         if name in self.row_views:
             raw, a, b = self.row_views[name]
-            x = self._dequantize(self.raw[raw])[a:b]
+            x = self._primal(raw, self._dequantize(self.raw[raw])[a:b])
         else:
-            x = np.concatenate([self._dequantize(self.raw[r]) for r in self.names_map[name]], axis=0)
+            x = np.concatenate([self._primal(r, self._dequantize(self.raw[r])) for r in self.names_map[name]], axis=0)
         if name.endswith("A_log"):
             x = np.log(-x.astype(np.float64)).astype(np.float32)
         qk = 2 * self.key_heads * self.key_dim
@@ -972,7 +1166,7 @@ class GGUFCheckpoint:
             x = self._untile(x, 0, 1)
         elif name.endswith(("in_proj_qkv.weight", "linear_attn.conv1d.weight")):
             x = np.concatenate((x[:qk], self._untile(x[qk:], 0, self.value_dim)))
-        elif name.endswith("out_proj.weight") and ".linear_attn." in name:
+        elif name.endswith("out_proj.weight") and ".linear_attn." in name and not self._grouped(name):
             x = self._untile(x, 1, self.value_dim)
         if (name.endswith(("norm.weight", "ple.norm_key.weight", "ple.norm_query.weight", "ple.norm_conv.weight",
                            "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight"))
@@ -1022,9 +1216,15 @@ class GGUFCheckpoint:
                     from .upload import to_device
 
                     raw = to_device(torch.from_numpy(np.ascontiguousarray(t.data[start:stop])), "cuda")
-                    return kernels.gguf_dequant(raw, t.type, t.dims[0]).reshape(stop - start, *t.shape[1:])
+                    x = kernels.gguf_dequant(raw, t.type, t.dims[0])
+                    rot = self.rotations.get(raws[0]) or self.inverses.get(raws[0])
+                    if rot is not None:
+                        signs = None if rot.signs is None else torch.from_numpy(rot.signs.astype(np.float16)).cuda()
+                        x = kernels.hadamard_rows(x, rot.block, signs, after=True)
+                    return x.reshape(stop - start, *t.shape[1:])
             mapped.prefetch(t.data[start:stop])
-            return torch.from_numpy(dequantize(t.data[start:stop], t.type).reshape(stop - start, *t.shape[1:]))
+            x = self._primal(raws[0], dequantize(t.data[start:stop], t.type))
+            return torch.from_numpy(x.reshape(stop - start, *t.shape[1:]))
         return torch.from_numpy(np.array(self._value(name)[start:stop]))
 
     def _row_order(self, name: str, rows: int) -> np.ndarray | None:
@@ -1054,7 +1254,9 @@ class GGUFCheckpoint:
         row], type, columns), or None when the weight is not block-quantized, is several GGUF tensors or the columns
         do not start and end on blocks. The Gated DeltaNet output projection keeps the GGUF's order of its input
         columns (value head r of key group g at r * groups + g): its columns must be whole key groups g0 .. g1, and the
-        part holds, for each r, the columns of groups g0 .. g1 (the caller orders the projection's input so)."""
+        part holds, for each r, the columns of groups g0 .. g1 (the caller orders the projection's input so). A weight
+        with a Hadamard rotation (rotation) keeps its blocks and columns as stored (the caller rotates the input) and
+        takes its whole input (ValueError for other columns)."""
         name = f"{module}.weight"
         view = self.row_views.get(name)
         raws = (view[0],) if view is not None else self.names_map.get(name)
@@ -1070,7 +1272,10 @@ class GGUFCheckpoint:
             base, n = view[1], view[2] - view[1]
         c0, c1 = cols or (0, k)
         r0, r1 = rows or (0, n)
-        if name.endswith("out_proj.weight") and ".linear_attn." in name:
+        if raws[0] in self.rotations and (c0, c1) != (0, k):
+            raise ValueError(f"{name}: a weight with a Hadamard rotation (prism.hadamard) takes its whole input on one "
+                             f"GPU, not the columns {c0}..{c1} of {k}")
+        if name.endswith("out_proj.weight") and ".linear_attn." in name and raws[0] not in self.rotations:
             groups, per, dv = self.key_heads, self.value_heads // self.key_heads, self.value_dim
             if c0 % (per * dv) or c1 % (per * dv):
                 return None

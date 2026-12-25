@@ -235,12 +235,14 @@ def test_int8_expert_product_matches_dense(kind, tokens):
 
 
 def _write_meta(path, metadata: dict, tensors):
-    """write_gguf with int arrays and uint32 values in the metadata."""
+    """write_gguf with int arrays, string arrays and uint32 values in the metadata."""
     head = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(metadata))
     for k, v in metadata.items():
         head += _string(k)
         if isinstance(v, str):
             head += struct.pack("<I", 8) + _string(v)
+        elif isinstance(v, list) and v and isinstance(v[0], str):
+            head += struct.pack("<IIQ", 9, 8, len(v)) + b"".join(_string(x) for x in v)
         elif isinstance(v, list):
             head += struct.pack("<IIQ", 9, 11, len(v)) + b"".join(struct.pack("<q", x) for x in v)
         else:
