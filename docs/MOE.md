@@ -257,7 +257,7 @@ Do one of these:
 
   ```bash
   ~/seventy-env/bin/seventy engine --model mistralai/NemoChonk-Nano-95B-A7B-Preview --gpus 0 \
-    --expert-offload 0.6 --expert-compute cpu
+    --expert-offload 0.7 --expert-compute cpu
   ```
 
 - Qwen4-35B-A3B GGUF, 1 GPU:
