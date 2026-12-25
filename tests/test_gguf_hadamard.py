@@ -114,25 +114,26 @@ def test_the_checkpoint_gives_the_weights_without_their_rotation(tmp_path, group
     """The checkpoint's tensors of a file with a Hadamard rotation are the weights W of the stored W_f = W D H (the
     dense and reference paths read them so) and the embedding rows D (H z) of the latent table; the Gated DeltaNet
     output projection's input columns are in the checkpoint's grouped order with and without gdn_v_grouped (without
-    it, the rotation read llama.cpp's tile-major order); the plain F32 rows stay as stored."""
+    it, the rotation read llama.cpp's tile-major order); the plain F32 rows stay as stored. FP32 sums: 1e-5 on values
+    up to about 5 (relative 1e-5 on the products)."""
     path, stored, signs = rotated_model(tmp_path, grouped)
     ckpt = gguf.GGUFCheckpoint(path)
     p = "model.language_model."
     down = ckpt.tensor(PREFIX + "mlp.down_proj.weight").double().numpy()
-    np.testing.assert_allclose(down, primal(stored["blk.0.ffn_down.weight"], signs[INTER]), rtol=0, atol=2e-6)
+    np.testing.assert_allclose(down, primal(stored["blk.0.ffn_down.weight"], signs[INTER]), rtol=0, atol=1e-5)
     head = ckpt.tensor("lm_head.weight").double().numpy()
-    np.testing.assert_allclose(head, primal(stored["output.weight"], signs[HID]), rtol=0, atol=2e-6)
+    np.testing.assert_allclose(head, primal(stored["output.weight"], signs[HID]), rtol=0, atol=1e-5)
     rows = ckpt.rows(p + "embed_tokens.weight", 10, 20).double().numpy()
     np.testing.assert_allclose(rows, by_blocks(stored["token_embd.weight"][10:20], BLOCK) * signs[HID], rtol=0,
-                               atol=2e-6)
+                               atol=1e-5)
     z = ckpt.tensor(PREFIX + "linear_attn.in_proj_z.weight").double().numpy()
     np.testing.assert_allclose(z, untile(primal(stored["blk.0.attn_gate.weight"], signs[HID]), 0, VD), rtol=0,
-                               atol=2e-6)
+                               atol=1e-5)
     out = ckpt.tensor(PREFIX + "linear_attn.out_proj.weight").double().numpy()
     x = np.random.default_rng(1).standard_normal((3, G * R * VD))
     w = primal(stored["blk.0.ssm_out.weight"], signs[G * R * VD])
     want = x @ w.T if grouped else tile_cols(x) @ w.T
-    np.testing.assert_allclose(x @ out.T, want, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(x @ out.T, want, rtol=1e-5, atol=1e-5)
     b = ckpt.tensor(PREFIX + "linear_attn.in_proj_b.weight").numpy()
     np.testing.assert_array_equal(b, untile(stored["blk.0.ssm_beta.weight"], 0, 1))
     assert ckpt.rotation(PREFIX + "linear_attn.in_proj_b") is None
