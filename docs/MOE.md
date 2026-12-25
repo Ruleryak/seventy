@@ -234,8 +234,8 @@ Limits:
 
 `--expert-compute cpu` makes the CPU compute the experts in host memory in decode steps, while the GPU computes its
 own. Panel: **CPU computes the host experts** (**Advanced**, **GPUs and memory**). It works with GGUF builds of
-Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 Mini, NVFP4 checkpoints of Qwen and Inkling 2 Mini, and
-Mistral's Nano checkpoint, on one or more GPUs.
+Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2 Mini, NVFP4 checkpoints of Qwen4-35B-A3B and Inkling 2 Mini,
+and Mistral's Nano checkpoint, on one or more GPUs.
 
 Do one of these:
 
@@ -281,7 +281,8 @@ Limits:
 - A drafter's verify step makes the CPU read ~2.3 times the experts of a plain step, so decoding can be slower.
 - The replies repeat from run to run at one setting. Against the GPU path they can differ where two tokens are
   almost tied.
-- Layers with expert types that the CPU does not compute (for example Q4_0) stay on the GPU path; the log says so.
+- Layers with expert types that the CPU does not compute (F16, BF16 and F32 experts) stay on the GPU path; the log
+  says so.
 - Other checkpoints (for example BF16), and builds in which no layer can use the CPU, are refused before the load.
 
 #### The GPU expert cache

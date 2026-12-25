@@ -1621,8 +1621,8 @@ def cpu_expert_quant(cfg: ModelConfig) -> bool:
     return cfg.quant.method in ("nvfp4", "modelopt", "mxfp4")
 
 
-CPU_EXPERT_MODELS = ("GGUF builds of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 "
-                     "checkpoints of the Qwen and Inkling 2 models, and Mistral's checkpoint of Mistral 5 Nano")
+CPU_EXPERT_MODELS = ("GGUF builds of Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 and Inkling 2, NVFP4 checkpoints of "
+                     "Qwen4-35B-A3B and Inkling 2, and Mistral's checkpoint of Mistral 5 Nano")
 """The models whose experts in host memory the CPU computes (--expert-compute cpu; can_cpu_experts), for messages."""
 
 

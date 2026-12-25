@@ -497,9 +497,9 @@ def build_parser() -> argparse.ArgumentParser:
     eng.add_argument("--expert-compute", choices=("gpu", "cpu"), default=None,
                      help="where decode steps compute the experts that --expert-offload keeps in host memory: gpu "
                           "(the default: the GPU reads them over PCIe) or cpu (the CPU computes them in place, "
-                          "with the GPU's numerics; a GGUF build of Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen4-35B-A3B, "
-                          "MiniCPM5 or Inkling 2, or an NVFP4 checkpoint of the Qwen and Inkling 2 models, on one or "
-                          "more GPUs, a CPU with "
+                          "with the GPU's numerics; a GGUF build of Mistral 5 Nano, Qwen4-35B-A3B, MiniCPM5 or "
+                          "Inkling 2, an NVFP4 checkpoint of Qwen4-35B-A3B or Inkling 2, or Mistral's checkpoint of "
+                          "Mistral 5 Nano, on one or more GPUs, a CPU with "
                           f"{', '.join(f.upper() for f in CPU_EXPERT_FLAGS)}; MoE layers with experts of GGUF types "
                           f"other than {', '.join(CPU_EXPERT_TYPES)} stay on the gpu path)")
     eng.add_argument("--expert-cache", choices=EXPERT_CACHES, default="auto",
