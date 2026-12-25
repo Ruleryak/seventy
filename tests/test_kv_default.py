@@ -1,20 +1,23 @@
 """The KV cache format of a start that does not choose one (--kv-cache-dtype) is the model's: int8g32 (one scale per
-32 values) for the Qwen4 MoE models (families.qwen.QwenFamily.kv_dtype_default: with one scale per token and head
-their attention output moves by about 1.4 %), int8 for the others. The command line, EngineConfig, the panel's
-settings, its plan, the Models page and Guided all take it."""
+32 values) for the Qwen4-Exp models, Qwen4 MoE and Flash-Next (families.qwen.QwenFamily.kv_dtype_default: with one
+scale per token and head their attention output moves by about 1.4 % and 1.7 %), int8 for the others. The command
+line, EngineConfig, the engine's config of a checkpoint or GGUF folder, the panel's settings, its plan, the Models page
+and Guided all take it."""
 
 import copy
+import dataclasses
+import json
 
 import pytest
 
 from seventy import families
 from seventy import __main__ as cli
-from seventy.config import parse_config
+from seventy.config import LoopSpec, load_config, parse_config
 from seventy.engine.engine import EngineConfig
 from seventy.panel import guided, models, planner
 from seventy.panel.supervisor import Settings
 from test_families import qwen_dense, qwen_exp
-from test_panel_families import MINICPM5, V100_CUDA, fake_inventory, skeleton
+from test_panel_families import MINICPM5, V100_CUDA, fake_inventory, skeleton, sparse_gguf
 
 
 def qwen4_moe() -> dict:
@@ -25,10 +28,10 @@ def qwen4_moe() -> dict:
     return raw
 
 
-def test_qwen4_moe_models_start_with_int8g32_kv_and_the_others_with_int8():
+def test_qwen4_exp_models_start_with_int8g32_kv_and_the_others_with_int8():
     q4, flash_next, dense = parse_config(qwen4_moe()), parse_config(qwen_exp()), parse_config(qwen_dense())
     assert families.of(q4).kv_dtype_default(q4) == "int8g32"
-    assert families.of(flash_next).kv_dtype_default(flash_next) == "int8"
+    assert families.of(flash_next).kv_dtype_default(flash_next) == "int8g32"
     assert families.of(dense).kv_dtype_default(dense) == "int8"
     assert families.Family.kv_dtype_default(families.of(dense), dense) == "int8"
     for cfg in (q4, flash_next, dense):
@@ -56,7 +59,7 @@ def test_panel_settings_pass_the_format_only_when_chosen():
 def test_the_plan_takes_the_model_default():
     q4, flash_next = parse_config(qwen4_moe()), parse_config(qwen_exp())
     assert planner.with_kv(Settings(model="/m", gpus=[0]), q4).kv_cache_dtype == "int8g32"
-    assert planner.with_kv(Settings(model="/m", gpus=[0]), flash_next).kv_cache_dtype == "int8"
+    assert planner.with_kv(Settings(model="/m", gpus=[0]), flash_next).kv_cache_dtype == "int8g32"
     assert planner.with_kv(Settings(model="/m", gpus=[0], kv_cache_dtype="int8"), q4).kv_cache_dtype == "int8"
 
 
@@ -92,3 +95,38 @@ def test_models_page_and_guided_take_the_model_default(cache):
     g32 = {**d, "kv_dtypes": ["int8", "int8g32", "fp16"], "kv_default": "int8g32"}
     assert [guided.derive({**profile, "priority": p}, g32, inv)["kv_cache_dtype"] for p in ("balanced", "exact")] == \
         ["int8g32", "fp16"]
+
+
+def flash_next_folders(root) -> list:
+    """Flash-Next folders as the engine reads them: a checkpoint (config.json), a GGUF build (the base model's
+    config.json and a GGUF file of llama.cpp's qwen4exp architecture with half the experts, as ISTA-DASLab's Coder
+    build) and the checkpoint with a loop adapter of 3 passes."""
+    raw = qwen_exp()
+    raw["text_config"].update(num_experts=8, num_experts_per_tok=2, moe_intermediate_size=32,
+                              shared_expert_intermediate_size=32)
+    ckpt, ggml = root / "fn", root / "fn-gguf"
+    for folder in (ckpt, ggml):
+        folder.mkdir()
+        (folder / "config.json").write_text(json.dumps(raw))
+    sparse_gguf(ggml / "Flash-Next-IQ1_M.gguf", {"general.architecture": "qwen4exp", "qwen4exp.expert_count": 4},
+                [("token_embd.weight", (64, 128), "Q8_0")])
+    cfg = load_config(ckpt)
+    looped = dataclasses.replace(cfg, text=dataclasses.replace(cfg.text, loop=LoopSpec(1, 5, 3, "adapter")))
+    return [(ckpt, cfg), (ggml, load_config(ggml)), (ckpt, looped)]
+
+
+def test_a_flash_next_start_and_the_panel_take_int8g32(tmp_path):
+    """Every Flash-Next start that does not choose a format (checkpoint, GGUF build, loop adapter) takes int8g32 in
+    the engine (Engine._build: Family.kv_dtype_default of the loaded config), and the panel shows and plans the same
+    format: the model check's kv_default (the Start page's default pill), the plan (planner.with_kv) and Guided. int8
+    and fp16 stay choices."""
+    for folder, cfg in flash_next_folders(tmp_path):
+        family = families.of(cfg)
+        assert cfg.text.exp is not None and not cfg.text.exp.mtp_full_norm
+        assert family.kv_dtype_default(cfg) == "int8g32"
+        assert family.kv_formats(cfg) == ("int8", "int8g32", "fp16")
+        d = models.classify(json.loads((folder / "config.json").read_text()), "local", str(folder), 1 << 30, True,
+                            path=folder).details
+        assert d["kv_default"] == "int8g32" and d["kv_dtypes"] == ["int8", "int8g32", "fp16"]
+        assert planner.with_kv(Settings(model=str(folder), gpus=[0]), cfg).kv_cache_dtype == "int8g32"
+        assert [guided.kv_format(p, d) for p in ("balanced", "fast", "exact")] == ["int8g32", "int8g32", "fp16"]

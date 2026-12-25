@@ -162,7 +162,7 @@ KV cache formats (`--kv-cache-dtype`, `Family.kv_formats`, `Family.kv_dtype_defa
 
 - `int8` (the default of most models): one FP32 scale per token and KV head, `max |x| / 127`. A few large channels of a
   head set the step for all of its values.
-- `int8g32` (Qwen4-Exp models; the default of the Qwen4 MoE models): one BF16 scale per 32 values of each head.
+- `int8g32` (Qwen4-Exp models, Qwen4 MoE and Flash-Next, and their default): one BF16 scale per 32 values of each head.
   `scale = max |x| / 127` of the group, rounded to BF16 (nearest even); `value = round(x / scale)` with the rounded
   scale, clamped to +-127 (`seventy_attn_prep_grouped`: one warp per group). The rounded scale is the one that the
   values use, so its precision costs nothing; BF16 has no subnormal scales. Scales `[.., hkv, 256 / 32]` beside the
@@ -172,7 +172,8 @@ KV cache formats (`--kv-cache-dtype`, `Family.kv_formats`, `Family.kv_dtype_defa
   their group's scale with the probabilities (one FP16 rounding). Measured on Qwen4-35B-A3B NVFP4 (attention output
   against FP16 keys and values, 48 multiple-choice prompts, median layer; bytes per token and KV head): one scale per
   head 1.35 % (520), per 64 values 0.76 % (528), per 32 values 0.58 % (544), per 16 values 0.44 % (576); one FP16
-  rounding of the output 0.02 %.
+  rounding of the output 0.02 %. Flash-Next (a GGUF IQ4_XS build, median of its 12 attention layers, one GPU): one
+  scale per head 1.65 %, per 32 values 0.94 %, per 16 values 0.76 %; the values carry most of the error.
 - `fp16`.
 
 ## Sampling in the graphs
@@ -190,9 +191,9 @@ KV cache formats (`--kv-cache-dtype`, `Family.kv_formats`, `Family.kv_dtype_defa
   ranks, a second graph without this work runs when no row needs it (0.10 to 0.20 ms less per step on 2 and 4 GPUs);
   one GPU keeps one graph. CUDA keeps the memory of a graph's nodes after the graph is freed and gives it to later
   graphs, so the profile run captures one graph per key and measures it, and the start captures the second set only
-  when its memory leaves the same streams and KV target (`Engine._narrow_set`; Flash-Next with MTP on three 32 GB
-  GPUs: 278 MiB, 2 streams at the full context instead of 8). Logprobs come from a logprob graph that computes the
-  raw logits again.
+  when its memory leaves the same streams and KV target (`Engine._narrow_set`; Flash-Next with MTP and an `int8` KV
+  cache on three 32 GB GPUs: 278 MiB, 2 streams at the full context instead of 8). Logprobs come from a logprob
+  graph that computes the raw logits again.
 - Host-path requests (`sampling.host_only`: llama.cpp's samplers, `repeat_last_n`, `allowed_token_ids`, `bad_words`,
   `logprob_token_ids`) take the host sampler and the host verify path. `seventy/engine/chain.py` ports llama.cpp's
   sampler chain; mirostat and adaptive_p state lives in `Request.sampler_state`.

@@ -298,15 +298,16 @@ class QwenFamily(Family):
                          close_with=lambda text: closing_tokens(encoder, tokenizer, text))
 
     def kv_dtype_default(self, cfg) -> str:
-        """int8g32 for the Qwen4 MoE models (model_type qwen4_moe: ExpConfig.mtp_full_norm), int8 for the others.
-        Qwen4-35B-A3B NVFP4 with int8 (one scale per token and KV head): the attention output moves by 1.4 % from
-        the fp16 one (median layer, 48 multiple-choice prompts; one FP16 rounding of the output: 0.02 %), mostly
-        from a few large value channels that coarsen the steps of all the others; the log probabilities of the
-        answer letters are then 0.26 to 0.34 nats from an FP32 run of the same weights on 1, 2 and 4 GPUs (fp16:
-        0.18 to 0.26; median per letter). int8g32 gives each group of 32 values its own scale: on the same prompts the
-        attention output moves by 0.58 % (median layer; worst layer 0.88 %, int8 1.94 %) for 4.3 % more KV cache
-        memory per token than int8 (one GPU, with the MTP layer)."""
-        return "int8g32" if cfg.text.exp is not None and cfg.text.exp.mtp_full_norm else "int8"
+        """int8g32 for the Qwen4-Exp models (Qwen4 MoE and Flash-Next: ExpConfig), int8 for the others. With int8
+        (one scale per token and KV head) a few large value channels coarsen the steps of all the others: the
+        attention output moves from the fp16 one by 1.4 % on Qwen4-35B-A3B NVFP4 (median layer, 48 multiple-choice
+        prompts; one FP16 rounding of the output: 0.02 %) and by 1.65 % on a Flash-Next GGUF build (IQ4_XS, median of
+        its 12 attention layers), and the log probabilities of Qwen4's answer letters are 0.26 to 0.34 nats from an
+        FP32 run of the same weights on 1, 2 and 4 GPUs (fp16: 0.18 to 0.26; median per letter). int8g32 gives each
+        group of 32 values its own scale: the attention output then moves by 0.58 % on Qwen4 (worst layer 0.88 %, int8
+        1.94 %) and 0.94 % on Flash-Next (worst layer 1.17 %, int8 2.39 %), for 4.3 % more KV cache memory per token
+        than int8 (Qwen4, one GPU, with the MTP layer; 544 instead of 520 bytes per token and KV head)."""
+        return "int8g32" if cfg.text.exp is not None else "int8"
 
     def kv_formats(self, cfg) -> tuple[str, ...]:
         """int8, int8g32 and fp16 for the Qwen4-Exp models (their sparse attention kernels, csrc/qsa.cu, and the

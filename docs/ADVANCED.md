@@ -63,7 +63,7 @@ Tested on four Tesla V100-PCIE-16GB GPUs (no NVLink):
 | `--max-num-seqs` | up to `8` | Requests that run at the same time (streams). Fewer streams give a larger KV cache. Above 64, each decode step runs 64 streams in turn on the CUDA graphs, without drafts. |
 | `--max-model-len` | the model's limit | The longest request, prompt and output together. |
 | `--yarn-factor` | off | Extends the context by this factor with YaRN. Short replies can change a little. |
-| `--kv-cache-dtype` | `int8g32` for Qwen4 MoE models, else `int8` | `int8`: one scale per token and head, about half the memory of `fp16`. `int8g32` (Qwen4 and Flash-Next models): one scale per 32 values, 4 % more memory than `int8`. On Qwen4-35B-A3B, `int8` moves each attention layer's output by about 1.4 %, `int8g32` by about 0.6 % (`fp16`: 0.02 %). |
+| `--kv-cache-dtype` | `int8g32` for Qwen4 and Flash-Next models, else `int8` | `int8`: one scale per token and head, about half the memory of `fp16`. `int8g32` (Qwen4 and Flash-Next models): one scale per 32 values, 4 % more memory than `int8`. `int8` moves each attention layer's output by about 1.4 % on Qwen4-35B-A3B and 1.7 % on Flash-Next, `int8g32` by about 0.6 % and 0.9 % (`fp16`: 0.02 %). |
 | `--gpu-memory` | the GPU's memory | The most memory in use on each GPU, in GiB as CUDA counts it (~0.27 GiB less than `nvidia-smi`). |
 | `--gpu-memory-utilization` | `1.0` | The share of each GPU's memory that seventy uses. |
 | `--activation-reserve` | measured | GPU memory (GiB) kept free for activations and CUDA graphs. |

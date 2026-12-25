@@ -40,7 +40,7 @@ Object.assign(TIPS, {
     "Qwen4 models look up rows of a large n-gram table (11 to 41 GB) for every token. The GPUs never hold it. Copy in host memory reads the table once when the model loads and keeps it in pinned memory: the fastest, but it needs that much free memory. Read from the file as used reads only the rows that requests need; the system keeps them in its cache while memory is free. Stream from the file reads the rows for each step and keeps almost nothing in memory: the slowest, for machines with little memory; a fast NVMe disk helps. Automatic copies the table when it takes at most half of the free memory, else reads it from the file as used."],
   kv: ["KV cache format",
     "The KV cache is the model's memory of each conversation. The 8-bit formats store it in about half the memory of FP16, so it holds about twice as many tokens (longer contexts or more streams). INT8 keeps one scale per token and head; INT8 per 32 keeps one scale per 32 values (4 % more memory than INT8), so a few large values coarsen only their own group (Qwen4 and Flash-Next models).",
-    "Qwen4 MoE models start with INT8 per 32: their attention output moves by about 0.6 % (INT8: 1.4 %, FP16: 0.02 %). The other models start with INT8: choose FP16 if you need the exact values and have memory to spare."],
+    "Qwen4 and Flash-Next models start with INT8 per 32: their attention output moves by about 0.6 % (Qwen4-35B-A3B) and 0.9 % (Flash-Next); INT8: 1.4 % and 1.7 %, FP16: 0.02 %. The other models start with INT8: choose FP16 if you need the exact values and have memory to spare."],
   think: ["Thinking by default",
     "When it is on, the model writes out its reasoning before the answer. This gives better answers to hard questions, but uses more tokens and time.",
     "Each request can still turn it on or off (chat_template_kwargs: enable_thinking)."],
@@ -288,7 +288,7 @@ function mxfp8Block(s, d) { return d.mxfp8_values ? null : MXFP8_NA; }
    effect); INT8 per 32. */
 const KV_NOTES = ["The exact values; half the conversation memory of INT8.",
   "Twice the conversation memory of FP16; a very small effect on answers.",
-  "Twice the conversation memory of FP16; each attention layer's output moves by about 1.4 %.",
+  "Twice the conversation memory of FP16; each attention layer's output moves by about 1.4 to 1.7 %.",
   "About 1.9 times the tokens of FP16 (4 % fewer than INT8); one scale per 32 values, so a few large values coarsen only their own group."];
 /* The pill labels of the KV cache formats. */
 const KV_LABELS = { int8: "INT8", int8g32: "INT8 per 32", fp16: "FP16" };
