@@ -474,8 +474,8 @@ def sample_start(logits: torch.Tensor, rows: list[RowState], eos_ids: tuple[int,
     got = exact = event = whole_tokens = None
     copied = bool(whole)
     if whole:
-        index = torch.tensor(whole, device=logits.device)
-        whole_tokens = keyed_whole_vocab(logits[index], [rows[i] for i in whole])
+        sel = logits if len(whole) == len(rows) else logits[torch.tensor(whole, device=logits.device)]
+        whole_tokens = keyed_whole_vocab(sel, [rows[i] for i in whole])
         whole_tokens = torch.empty(whole_tokens.shape, dtype=whole_tokens.dtype,
                                    pin_memory=True).copy_(whole_tokens, non_blocking=True)
     if fast:

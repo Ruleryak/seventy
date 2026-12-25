@@ -148,7 +148,7 @@ def test_verify_steps_give_the_tokens_of_plain_steps_for_seeded_rows():
 def test_whole_vocabulary_keyed_rows_take_one_launch_with_the_host_tokens(monkeypatch):
     """Seeded rows with a temperature and no filter (whole_vocab_keyed) get the keyed token of the host path
     (noise.pick_vocab over every finite logit) from one kernel launch for all of them, beside greedy, top_k and
-    unseeded rows, with logits far below the top and -inf logits. The host path does not run for them."""
+    unseeded rows and alone, with logits far below the top and -inf logits. The host path does not run for them."""
     from seventy.engine import sampling
     from seventy.ops import kernels_available
 
@@ -171,4 +171,5 @@ def test_whole_vocabulary_keyed_rows_take_one_launch_with_the_host_tokens(monkey
     monkeypatch.setattr(sampling, "pick_vocab", lambda *a: calls.append(1) or real(*a))
     tokens = sample(logits, rows)[0]
     assert [tokens[i] for i in whole] == want
+    assert sample(logits[whole].contiguous(), [rows[i] for i in whole])[0] == want
     assert not calls
