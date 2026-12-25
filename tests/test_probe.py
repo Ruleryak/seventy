@@ -179,3 +179,37 @@ def test_the_expert_slots_have_no_default_other_than_the_engines():
     with pytest.raises(TypeError):
         memory.probe_weights(FLASH_NEXT_TP4, 0.6)
     assert memory.extra_pool_slots(128, 0.5, 3, 16) == 32 and memory.extra_pool_slots(128, 0.5, 3, 8) == 16
+
+
+def test_a_gpu_expert_pool_of_nvfp4_experts_keeps_a_second_copy_of_their_row_factors():
+    """--expert-compute cpu with the GPU expert cache: the pool of a layer of NVFP4 experts keeps the FP32 row factors
+    of all the layer's experts a second time (expert_pool.Gated), beside the stack's own factors. probe_weights (the
+    probe's alpha of the layer) and offload_terms (pool_factors: memory.pool_factor_bytes) add them only for a layer
+    with pool slots: not at share 1 (no GPU share, no slots), not with SEVENTY_CPU_EXPERT_POOL=off, not for a layer
+    without a pool, and not for a probe without alpha (GGUF experts)."""
+    alpha = 3 << 20
+    probe_dict = {"tp": 1, "vision": 0, "base": 0, "mtp": 0, "layer": {"x": 64 << 20}, "experts": {"x": 64 << 20},
+                  "alpha": {"x": alpha}, "experts_per_rank": 64, "count": {"x": 2}, "kinds": ["x", "x"]}
+    cpu = frozenset({0, 1})
+
+    def gpu(offload, pool_layers, probe=probe_dict):
+        return memory.probe_weights(probe, offload, banks=False, pool=16, cpu_layers=cpu, pool_layers=pool_layers)[0]
+
+    assert gpu(0.5, cpu) - gpu(0.5, frozenset()) == 2 * alpha
+    assert gpu(0.5, frozenset({1})) - gpu(0.5, frozenset()) == alpha
+    assert gpu(1.0, cpu) == gpu(1.0, frozenset())
+    no_alpha = {k: v for k, v in probe_dict.items() if k != "alpha"}
+    assert gpu(0.5, cpu, no_alpha) == gpu(0.5, frozenset(), no_alpha)
+    cfg = SimpleNamespace(text=SimpleNamespace(num_experts=64, is_moe=True, num_layers=2))
+    per = 1 << 20
+    total = routed = 128 * per
+
+    def terms(offload, on_pool, factors=2 * alpha):
+        return memory.offload_terms(cfg, 1, offload, total, routed, 0, 0, 0, 16, routed, on_pool, factors)[0]
+
+    assert terms(0.5, routed) - terms(0.5, 0) == 2 * alpha
+    assert terms(1.0, routed) == terms(1.0, 0)
+    assert terms(0.5, routed, 0) == terms(0.5, 0)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(memory, "CPU_EXPERT_POOL", "off")
+        assert gpu(0.5, cpu) == gpu(0.5, frozenset()) and terms(0.5, routed) == terms(0.5, 0)
