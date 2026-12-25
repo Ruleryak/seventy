@@ -53,7 +53,7 @@ def blocks(kind: str, rows: int, k: int, seed: int) -> np.ndarray:
 def model(tmp_path_factory):
     """A qwen35 GGUF folder: layer i has ffn_down of BLOCK_TYPES[i] ([N, K]); layer L = len(BLOCK_TYPES) has the Gated
     DeltaNet input projection of the cdiamond NVFP4 build (attn_qkv and attn_gate Q5_K, ssm_beta and ssm_alpha
-    NVFP4), the MTP layer's eh_proj in NVFP4 and the output head and embedding table in NVFP4."""
+    NVFP4); the output head and embedding table are NVFP4; an MTP file holds the MTP layer's eh_proj in NVFP4."""
     path = tmp_path_factory.mktemp("gguf-block-paths")
     G, R, kd, vd, h = 2, 2, 64, 64, 256
     L = len(BLOCK_TYPES)
@@ -66,15 +66,18 @@ def model(tmp_path_factory):
         weights[f"blk.{L}.{name}.weight"] = (kind, blocks(kind, rows, h, 100 + rows))
     weights["token_embd.weight"] = ("NVFP4", blocks("NVFP4", 320, h, 7))
     weights["output.weight"] = ("NVFP4", blocks("NVFP4", 320, h, 8))
-    weights[f"blk.{L + 1}.nextn.eh_proj.weight"] = ("NVFP4", blocks("NVFP4", h, 2 * h, 9))
+    mtp = f"blk.{L + 1}.nextn.eh_proj.weight"
+    weights[mtp] = ("NVFP4", blocks("NVFP4", h, 2 * h, 9))
     for name, (kind, data) in weights.items():
         rows = data.shape[0]
         k = data.shape[1] // gguf.BLOCKS[kind][1] * gguf.BLOCKS[kind][0]
         tensors.append((name, (k, rows), kind, data.tobytes()))
     meta = {"general.architecture": "qwen35", "qwen35.ssm.group_count": G, "qwen35.ssm.time_step_rank": G * R,
-            "qwen35.ssm.state_size": kd, "qwen35.ssm.inner_size": G * R * vd, "qwen35.block_count": L + 2,
-            "qwen35.nextn_predict_layers": 1, "qwen35.embedding_length": h}
-    _write_meta(path / "m.gguf", meta, tensors)
+            "qwen35.ssm.state_size": kd, "qwen35.ssm.inner_size": G * R * vd, "qwen35.block_count": L + 1,
+            "qwen35.embedding_length": h}
+    _write_meta(path / "m.gguf", meta, [t for t in tensors if t[0] != mtp])
+    _write_meta(path / "mtp-m.gguf", dict(meta, **{"qwen35.block_count": L + 2, "qwen35.nextn_predict_layers": 1}),
+                [t for t in tensors if t[0] == mtp])
     return gguf.GGUFCheckpoint(path), weights, L, h
 
 
