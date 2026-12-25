@@ -502,24 +502,24 @@ def _stack_nvfp4(experts: int, pieces, device) -> ExpertStack:
 def _gguf_nvfp4_stacks(experts: dict, scales: dict, e0: int, e1: int, device) -> tuple[ExpertStack, ExpertStack]:
     """The NVFP4 stacks (gate_up: gate rows, then up rows; down) of experts e0 .. e1 - 1 of GGUF NVFP4 experts
     (gguf.GGUFCheckpoint.experts: gate, up, down [k, n, experts]), as _stack_nvfp4 makes them of an NVFP4 checkpoint:
-    the blocks as ModelOpt values and E4M3 scales (gguf.nvfp4_blocks_to_modelopt: exact) and alpha = the expert's
-    factor (scales: FP32 [experts] per projection, gguf.GGUFCheckpoint.expert_scales; 1 without one), which llama.cpp
-    multiplies the expert's product by."""
+    the blocks as ModelOpt values and E4M3 scales, converted on the device rows at a time (nvfp4.from_gguf_blocks:
+    exact), and alpha = the expert's factor (scales: FP32 [experts] per projection, gguf.GGUFCheckpoint.expert_scales;
+    1 without one), which llama.cpp multiplies the expert's product by."""
     out = []
+    local = e1 - e0
     for names in (("gate", "up"), ("down",)):
         packed, block_scales, alpha = [], [], []
         for which in names:
             t = experts[which]
-            k, n, total = t.dims
-            rows = t.data.reshape(total, n, -1)[e0:e1]
-            parts = [gguf.nvfp4_blocks_to_modelopt(rows[e]) for e in range(e1 - e0)]
-            packed.append(np.stack([a for a, _ in parts]))
-            block_scales.append(np.stack([b for _, b in parts]))
-            factor = scales.get(which, np.ones(total, dtype=np.float32))[e0:e1]
-            alpha.append(np.repeat(np.asarray(factor, dtype=np.float32)[:, None], n, axis=1))
-        out.append(ExpertStack(packed=to_device(torch.from_numpy(np.concatenate(packed, axis=1)), device),
-                               scales=to_device(torch.from_numpy(np.concatenate(block_scales, axis=1)), device),
-                               alpha=to_device(torch.from_numpy(np.concatenate(alpha, axis=1)), device)))
+            _, n, total = t.dims
+            rows = np.ascontiguousarray(t.data.reshape(total, n, -1)[e0:e1]).reshape(local * n, -1)
+            w = nvfp4.from_gguf_blocks(torch.from_numpy(rows), device=device, rows=1 << 15)
+            packed.append(w.packed.view(local, n, -1))
+            block_scales.append(w.scales.view(local, n, -1))
+            factor = np.asarray(scales.get(which, np.ones(total, dtype=np.float32)), dtype=np.float32)[e0:e1]
+            alpha.append(to_device(torch.from_numpy(factor.copy()), device)[:, None].expand(local, n))
+        out.append(ExpertStack(packed=torch.cat(packed, dim=1), scales=torch.cat(block_scales, dim=1),
+                               alpha=torch.cat(alpha, dim=1).contiguous()))
     return out[0], out[1]
 
 
