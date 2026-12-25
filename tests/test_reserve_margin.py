@@ -3,11 +3,14 @@ up to the prefill budget and beyond, prompt log probabilities, one long prompt b
 mixed sizes (vision models), three times over, so that the allocator's cached blocks are freed and taken again in
 other sizes. Every request succeeds, the allocator of the first GPU has no failed allocation
 (seventy:gpu_alloc_ooms_total), the steps allocate on the first GPU at most the activations that the engine
-measured at its start (seventy:gpu_activation_peak_bytes against /info memory: the reserve less the CUDA graphs
-and the margin), and on every GPU the device memory used during the load (NVML) stays within the reserve above the
-memory used at ready. The long prompt follows the start that ran out of memory with a margin of 256 MiB (a
-32K-token prompt after a few requests, 406 MiB free in pieces of 18 MiB at most); this load took Inkling 2 Mini with
-DFlash2 on one GPU out of memory while a prompt step kept the drafter features of the step before.
+measured at its start (seventy:gpu_activation_peak_bytes against /info memory: the reserve less the CUDA graphs,
+the margin and the memory kept outside PyTorch's pool), the memory in use outside the pool grows at most by what the
+pool keeps free for it (seventy:gpu_outside_pool_growth_bytes against memory.outside_keep, less the most that an
+expandable segment takes above the pool's limit), and on every GPU the device memory used during the load (NVML)
+stays within the reserve above the memory used at ready. The long prompt follows the start that ran out of memory
+with a margin of 256 MiB (a 32K-token prompt after a few requests, 406 MiB free in pieces of 18 MiB at most); this
+load took Inkling 2 Mini with DFlash2 on one GPU out of memory while a prompt step kept the drafter features of the
+step before.
 
 Needs the model (SEVENTY_TEST_RESERVE_MODEL: a folder or a model ID in the Hugging Face cache) and its GPUs
 (CUDA_VISIBLE_DEVICES, physical ids); SEVENTY_TEST_RESERVE_ARGS adds engine arguments, for example
@@ -32,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import torch
 
+from seventy.engine.distributed import EXPANDABLE_PASS
 from seventy.ops import kernels_available
 
 pytestmark = [pytest.mark.gpu, pytest.mark.model, pytest.mark.slow,
@@ -214,15 +218,21 @@ def test_a_long_mixed_load_stays_within_the_activation_reserve(tmp_path):
         _stop(proc)
         log.close()
     memory = info["memory"]
-    activations = memory["reserve"] - memory["graphs_measured"] - memory["margin"]
+    keep = memory["outside_keep"]
+    activations = memory["reserve"] - memory["graphs_measured"] - memory["margin"] - keep
     peak = _metric(metrics, "gpu_activation_peak_bytes")
+    outside = _metric(metrics, "gpu_outside_pool_growth_bytes")
     growth = [m - r for m, r in zip(most, ready)]
     print(json.dumps({"reserve": memory["reserve"], "activations": activations, "margin": memory["margin"],
-                      "activation_peak": peak, "retries": _metric(metrics, "gpu_alloc_retries_total"),
+                      "outside_keep": keep, "activation_peak": peak, "outside_growth": outside,
+                      "retries": _metric(metrics, "gpu_alloc_retries_total"),
                       "ooms": _metric(metrics, "gpu_alloc_ooms_total"), "nvml_growth": growth,
                       "failed": failed[:8]}))
     assert not failed, f"requests that failed (round, words, image, status): {failed[:8]}"
     assert _metric(metrics, "gpu_alloc_ooms_total") == 0
     assert peak <= activations, f"steps allocated {peak / 2**20:.1f} MiB, measured activations {activations >> 20} MiB"
+    assert outside <= keep - EXPANDABLE_PASS, (f"memory outside the pool grew {outside / 2**20:.1f} MiB; the pool "
+                                               f"keeps {keep >> 20} MiB free, less {EXPANDABLE_PASS >> 20} MiB that "
+                                               f"an expandable segment can take above its limit")
     assert max(growth) <= reserve, (f"device memory used beyond the ready state {[g >> 20 for g in growth]} MiB, "
                                     f"reserve {reserve >> 20} MiB")

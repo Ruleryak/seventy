@@ -129,7 +129,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
     """A tensor-parallel worker: rank of size, on device_name. utilization and memory_limit
     (--gpu-memory-utilization, --gpu-memory) set the memory cap of its GPU (distributed.memory_cap), which it holds
     from the start (distributed.hold_cap) and again before the KV cache and after the CUDA graphs (the "budget" and
-    "cap" messages)."""
+    "cap" messages; "cap" also gives the memory that the pool keeps free while the engine serves)."""
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _watch_parent()
@@ -174,7 +174,7 @@ def worker_main(rank: int, size: int, port: int, backend: str, device_name: str,
                 continue
             if msg[0] == "cap":
                 if device.type == "cuda":
-                    distributed.hold_cap(device, cap)
+                    distributed.hold_cap(device, cap, msg[1])
                 conn.send(("cap", (distributed.memory_in_use(device), distributed.start_peak(device, pool_peak))
                            if device.type == "cuda" else (0, 0)))
                 continue

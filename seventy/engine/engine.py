@@ -38,7 +38,7 @@ from .scheduler import Plan, Request, Scheduler, Status, Work
 
 
 CAP_CHECK_SECONDS = 10.0
-"""While the engine serves under a memory cap below the GPU's memory, the period of the cap's check
+"""While the engine serves, the period of the check of its memory cap and of the memory that its pool keeps free
 (Engine._recheck_cap, after a step)."""
 
 
@@ -434,6 +434,7 @@ class Engine:
         self._capped = self.device.type == "cuda" and self._cap < torch.cuda.get_device_properties(
             self.device).total_memory
         self._cap_checked = time.monotonic()
+        self._keep = 0
         self._pool_peak = 0
         kv_dtype = torch.float16 if config.kv_dtype == "fp16" else torch.int8
         self.workers, peers = [], []
@@ -560,6 +561,7 @@ class Engine:
                             f"({(host[0] * per_block + host[1] * per_slot) * tp / 2**30:.1f} GiB, all GPUs)")
         graphs = self._build(num_blocks, total_slots, entries, config.cuda_graphs, host, narrow)
         self.fallbacks = self._fallbacks()
+        self._keep = memory.SERVE_KEEP if self.device.type == "cuda" else 0
         in_use = self._hold_cap()
         self.memory = {"gpu_total": tightest_total, "cap": self._cap, "in_use": in_use,
                        "start_peak": getattr(self, "_start_peak", 0),
@@ -673,18 +675,19 @@ class Engine:
 
     def _hold_cap(self) -> int:
         """Hold the memory cap again on every rank once the KV cache and the CUDA graphs are in place (the memory
-        outside PyTorch's pool can grow during the start: distributed.hold_cap) and return the memory in use on the
-        fullest GPU. With a cap below the GPU's memory, a GPU whose memory in use is above the cap stops the start:
-        the cap holds for every allocation, also those outside PyTorch (the CUDA context, NCCL, the libraries), also
-        for the peak of the start (distributed.start_peak: NCCL makes its buffers in the profile run, after the limit
-        of that stage was set)."""
+        outside PyTorch's pool can grow during the start: distributed.hold_cap), from now on with the memory that the
+        pool keeps free for the allocations outside it (self._keep: memory.SERVE_KEEP, also below a cap of the whole
+        GPU), and return the memory in use on the fullest GPU. With a cap below the GPU's memory, a GPU whose memory
+        in use is above the cap stops the start: the cap holds for every allocation, also those outside PyTorch (the
+        CUDA context, NCCL, the libraries), also for the peak of the start (distributed.start_peak: NCCL makes its
+        buffers in the profile run, after the limit of that stage was set)."""
         if self.device.type != "cuda":
             return 0
         self._cap_checked = time.monotonic()
-        distributed.hold_cap(self.device, self._cap)
+        distributed.hold_cap(self.device, self._cap, self._keep)
         used = [(distributed.memory_in_use(self.device), distributed.start_peak(self.device, self._pool_peak))]
         for conn in self._peers:
-            conn.send_bytes(pickle.dumps(("cap",)))
+            conn.send_bytes(pickle.dumps(("cap", self._keep)))
         for conn, proc in zip(self._peers, self.workers):
             used.append(tuple(_expect(conn, "cap", proc)))
         top, peak = max(u for u, _ in used), max(p for _, p in used)
@@ -699,21 +702,21 @@ class Engine:
         return top
 
     def _recheck_cap(self) -> None:
-        """Hold the memory cap again on every rank while the engine serves (step calls it every CAP_CHECK_SECONDS
-        when the cap is below the GPU's memory): the memory outside PyTorch's pool can grow after the start (CUDA
+        """Hold the memory cap and the pool's free memory (self._keep) again on every rank while the engine serves
+        (step calls it every CAP_CHECK_SECONDS): the memory outside PyTorch's pool can grow after the start (CUDA
         loads the code of a kernel when it first runs; NCCL and libraries make buffers at first use), and the pool's
-        limit must count it. memory["in_use"] becomes the memory in use on the fullest GPU now. A GPU above the cap
-        gives one line with the numbers for each new highest."""
+        limit must count it. memory["in_use"] becomes the memory in use on the fullest GPU now. Under a cap below the
+        GPU's memory, a GPU above the cap gives one line with the numbers for each new highest."""
         self._cap_checked = time.monotonic()
-        distributed.hold_cap(self.device, self._cap)
+        distributed.hold_cap(self.device, self._cap, self._keep)
         used = [distributed.memory_in_use(self.device)]
         for conn in self._peers:
-            conn.send_bytes(pickle.dumps(("cap",)))
+            conn.send_bytes(pickle.dumps(("cap", self._keep)))
         for conn, proc in zip(self._peers, self.workers):
             used.append(_expect(conn, "cap", proc)[0])
         top = max(used)
         self.memory["in_use"] = top
-        if top > max(self._cap, getattr(self, "_over_cap", 0)):
+        if self._capped and top > max(self._cap, getattr(self, "_over_cap", 0)):
             self._over_cap = top
             print(f"seventy: GPU memory cap of {self._cap / 2**30:.2f} GiB: a GPU has {top / 2**30:.2f} GiB in use "
                   f"while serving (memory outside seventy's tensors grew after the start)", flush=True)
@@ -773,7 +776,9 @@ class Engine:
         vision peak with the image embeddings that can wait meanwhile and the prompt step with the image embeddings
         that it can hold (memory.pending_image_bytes), plus the graphs, plus a margin of a tenth (at least
         memory.RESERVE_MARGIN, 512 MiB) for the cached memory that the allocator cannot give back when the GPU is
-        full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN)."""
+        full (485 MiB measured at a failed allocation under a long mixed load: memory.RESERVE_MARGIN), plus the
+        memory that the pool keeps free for the allocations outside it while the engine serves (memory.SERVE_KEEP,
+        distributed.hold_cap)."""
         from .sampling import SamplingParams
         from .scheduler import PROMPT_LOGPROBS_CHUNK
 
@@ -814,13 +819,15 @@ class Engine:
             if self.vision else (0, 0)
         activations = max(vision + waiting, held + prompt)
         margin = max(memory.RESERVE_MARGIN, activations // 10)
-        reserve = activations + graphs + margin
+        keep = memory.SERVE_KEEP
+        reserve = activations + graphs + margin + keep
         gib = lambda b: f"{b / 2**30:.2f}"
         _stage("memory", f"keeping {gib(reserve)} GiB free on each GPU: prompt step {gib(prompt)} GiB (one token "
                          f"repeated {gib(peaks[0])}, spread tokens {gib(peaks[1])}), largest image {gib(vision)} GiB, "
-                         f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB")
+                         f"CUDA graphs {gib(graphs)} GiB, margin {gib(margin)} GiB, outside PyTorch's pool "
+                         f"{gib(keep)} GiB")
         return reserve, {"activations_prompt": prompt, "activations_vision": vision, "graphs_measured": graphs,
-                         "profile_kept": kept, "margin": margin}
+                         "profile_kept": kept, "margin": margin, "outside_keep": keep}
 
     def _vision_peak(self) -> tuple[int, int, int]:
         """(peak bytes of the vision tower for the largest image the server takes, bytes of its embeddings, its
@@ -1099,7 +1106,7 @@ class Engine:
                 d = tier.stats()
                 self.stats.update(expert_disk_hits=d["hits"], expert_disk_reads=d["misses"],
                                   expert_disk_read_bytes=d["bytes"], expert_disk_read_s=round(d["read_s"], 3))
-        if self._capped and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS and hasattr(self, "memory"):
+        if self._keep and time.monotonic() - self._cap_checked >= CAP_CHECK_SECONDS and hasattr(self, "memory"):
             self._recheck_cap()
         self.stats["steps"] += 1
         self.stats["cache_hits"] = self.scheduler.cache.hits

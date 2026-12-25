@@ -998,6 +998,12 @@ def test_dense_q8_has_a_probe_and_a_profile_of_its_own(cache, tmp_path, monkeypa
         planner.profile_key(Settings(model=cpm, gpus=[0]), 1)
 
 
+def kept(reserve: int) -> int:
+    """A reserve that an engine start measured before the reserve kept memory.SERVE_KEEP free outside PyTorch's pool,
+    as a start measures it now: the same measured parts and that term."""
+    return reserve + memory.SERVE_KEEP
+
+
 INKLING_RESERVES = [
     (1, "none", False, False, 3_154_724_864), (1, "none", True, False, 3_154_724_864),
     (1, "dflash2", False, False, 3_511_240_704), (1, "dflash2", True, False, 3_498_658_304),
@@ -1039,6 +1045,7 @@ def test_the_inkling_estimate_holds_every_measured_reserve(tp, drafter, gguf, sc
     estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf, scaled=scaled,
                                           drafter="DSpark" if drafter == "mtp" else None)
     slack = 0.26 if drafter == "mtp" else 0.07
+    measured = kept(measured)
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
 
 
@@ -1193,22 +1200,26 @@ def test_the_minicpm5_estimate_holds_every_measured_reserve(config, tp, drafter,
     cfg = models.parse_config(models.catalog_facts()["configs"][config])
     estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=drafter != "none", gguf=gguf)
     slack = 0.11 if config.endswith("2B") else 0.04
+    measured = kept(measured)
     assert measured <= estimate <= measured + slack * 2**30, (estimate - measured) / 2**20
 
 
 @pytest.mark.parametrize("tp, gguf, measured, pinned", [
-    (1, True, 2.42 * 2**30, 2_616_721_408), (2, True, 1.92 * 2**30, 2_076_068_864),
-    (3, True, 1.62 * 2**30, 1_871_247_018), (4, True, 1.57 * 2**30, 1_768_836_096),
-    (1, False, 1_336_323_072, 1_358_954_496), (2, False, 1_286_319_104, 1_298_137_088),
-    (3, False, 1_247_652_864, 1_277_864_618), (4, False, 1_245_787_136, 1_267_728_384)])
+    (1, True, 2.42 * 2**30, 2_639_790_080), (2, True, 1.92 * 2**30, 2_099_137_536),
+    (3, True, 1.62 * 2**30, 1_894_315_690), (4, True, 1.57 * 2**30, 1_791_904_768),
+    (1, False, 1_336_323_072, 1_382_023_168), (2, False, 1_286_319_104, 1_321_205_760),
+    (3, False, 1_247_652_864, 1_300_933_290), (4, False, 1_245_787_136, 1_290_797_056)])
 def test_the_minicpm5_estimate_holds_its_measured_reserve(tp, gguf, measured, pinned):
     """Before a first start, MiniCPM5-15B-A2.5B's activation reserve with the DSpark drafter is the pinned value (the
     planner's estimate, in bytes) and holds what the engine measured, at most 0.3 GiB more: GGUF Q4_K_M and Q8_0 on
     16 GB V100s (engine logs; the tiled GGUF expert kernel keeps a buffer per token and expert), BF16 on V100-SXM2 32
-    GB (the largest reserve of the 2026-12-22 starts with DSpark on each GPU count, 16 GB starts included)."""
+    GB (the largest reserve of the 2026-12-22 starts with DSpark on each GPU count, 16 GB starts included). The pinned
+    values grew by memory.SERVE_KEEP (23,068,672 bytes) when the reserve began to keep it free outside PyTorch's pool;
+    the measured reserves are those of starts before it (kept)."""
     cfg = models.parse_config(models.catalog_facts()["configs"][MINICPM5])
     reserve = memory.activation_estimate(cfg, tp, 8192, dflash2=True, gguf=gguf)
     assert reserve == pinned
+    measured = kept(measured)
     assert measured <= pinned <= measured + 0.3 * 2**30
 
 
@@ -1240,6 +1251,7 @@ def test_the_qwen4_estimate_holds_its_measured_reserve(key, dflash2, gguf, tp, p
     else:
         assert memory.moe_gguf_pair_bytes(cfg, 8192, 1) == (512 + 128 + 64) << 20
     estimate = memory.activation_estimate(cfg, tp, 8192, dflash2=dflash2, gguf=gguf)
+    reserve = kept(reserve)
     assert reserve <= estimate <= reserve + 0.1 * 2**30
 
 
@@ -1271,6 +1283,7 @@ def test_the_nano_estimate_holds_its_measured_reserve_with_experts_in_host_memor
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     workspace = families.of(cfg).workspace_bytes(cfg, cfg.text.max_context, tp)
     estimate = memory.activation_estimate(cfg, tp, 8192, gguf=gguf, drafter="MTP")
+    reserve = kept(reserve)
     assert reserve <= estimate + workspace <= reserve + 0.2 * 2**30
 
 
@@ -1303,12 +1316,13 @@ def test_the_nano_tower_peak_is_counted_from_its_tensors(monkeypatch, tp, defaul
 def test_the_nano_image_term_binds_at_a_small_prefill_budget():
     """With a small prefill budget, the largest image is the reserve's largest activation: the estimate keeps the
     tower's peak on one GPU (471,633,920 bytes measured) with the embeddings that can wait meanwhile
-    (memory.pending_image_bytes), its CUDA graphs and the least margin."""
+    (memory.pending_image_bytes), its CUDA graphs, the least margin and the memory kept outside PyTorch's pool."""
     cfg = models.parse_config(models.catalog_facts()["configs"][NANO])
     family = families.of(cfg)
     graphs = family.graph_bytes(cfg, 1, False)
     waiting = memory.pending_image_bytes(2 * cfg.text.hidden_size, family.largest_image(cfg, None)[1], 1024)[1]
-    assert memory.activation_estimate(cfg, 1, 1024) == 471_633_920 + waiting + graphs + memory.RESERVE_MARGIN
+    assert memory.activation_estimate(cfg, 1, 1024) == (471_633_920 + waiting + graphs + memory.RESERVE_MARGIN
+                                                        + memory.SERVE_KEEP)
 
 
 @pytest.mark.parametrize("limit", [None, 4_000_000, 1_000_000, 250_000, 500])
@@ -1929,7 +1943,7 @@ def test_the_overhead_before_a_start_is_the_most_of_the_measured_starts_with_nan
     nano, cpm = skeleton(NANO, cache), skeleton(MINICPM5, cache)
     cfg = load_config(nano)
     family = families.of(cfg)
-    for tp, reserve in ((2, 2_158_546_432), (3, 2_160_643_584), (4, 2_162_739_200)):
+    for tp, reserve in ((2, kept(2_158_546_432)), (3, kept(2_160_643_584)), (4, kept(2_162_739_200))):
         assert reserve <= memory.activation_estimate(cfg, tp, gguf=True, drafter="MTP") <= reserve + 0.2 * 2**30
     for tokens in (1000, 100_000):
         assert family.workspace_bytes(cfg, tokens) == SelectWorkspace(SELECT_ROWS, tokens + SELECT_ROWS, "cpu").nbytes()

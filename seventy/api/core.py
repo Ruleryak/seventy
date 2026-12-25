@@ -26,22 +26,32 @@ from ..engine.sampling import SamplingParams
 class AllocatorCounters:
     """The PyTorch allocator counters of one GPU for the engine's stats: allocations that the allocator retried after
     it gave its cached free memory back to CUDA (memory too full or in pieces too small), allocations that failed
-    (out of memory), and the most memory allocated beyond what was allocated when the engine was ready (the steps'
-    activations, which the activation reserve's measured activations hold). The engine builds its stats after every
+    (out of memory), the most memory allocated beyond what was allocated when the engine was ready (the steps'
+    activations, which the activation reserve's measured activations hold), and the most growth of the memory in use
+    outside PyTorch's pool since then (kernel code that CUDA loads at a kernel's first run, library buffers, other
+    programs on the GPU: the pool keeps memory.SERVE_KEEP free for it). The engine builds its stats after every
     step; torch.cuda.memory_stats, which reads all of the allocator's statistics, runs at most once per `period`
     seconds."""
 
     def __init__(self, device, period: float = 1.0):
         self.device, self.period = device, period
-        self.at, self.values = None, {"alloc_retries": 0, "alloc_ooms": 0, "activation_peak": 0}
+        self.at, self.values = None, {"alloc_retries": 0, "alloc_ooms": 0, "activation_peak": 0, "outside_growth": 0}
         self.ready = None
+        self.outside = 0
+
+    def _outside(self) -> int:
+        import torch
+
+        free, total = torch.cuda.mem_get_info(self.device)
+        return total - free - torch.cuda.memory_reserved(self.device)
 
     def mark_ready(self) -> None:
-        """The engine is ready: the activation peak counts from the memory allocated now."""
+        """The engine is ready: the activation peak and the growth outside the pool count from now."""
         import torch
 
         torch.cuda.synchronize(self.device)
         self.ready = torch.cuda.memory_allocated(self.device)
+        self.outside = self._outside()
         torch.cuda.reset_peak_memory_stats(self.device)
 
     def read(self, now: float) -> dict:
@@ -52,8 +62,10 @@ class AllocatorCounters:
             s = torch.cuda.memory_stats(self.device)
             self.at = now
             peak = s.get("allocated_bytes.all.peak", 0) - self.ready if self.ready is not None else 0
+            grown = self._outside() - self.outside if self.ready is not None else 0
             self.values = {"alloc_retries": int(s.get("num_alloc_retries", 0)), "alloc_ooms": int(s.get("num_ooms", 0)),
-                           "activation_peak": max(0, int(peak))}
+                           "activation_peak": max(0, int(peak)),
+                           "outside_growth": max(self.values["outside_growth"], int(grown))}
         return self.values
 
 

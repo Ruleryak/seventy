@@ -382,18 +382,24 @@ the experts had 5.3 MiB more in use than the cap in the first step of a 31,701-t
 MiB with a limit of 11,478.7 MiB, while the memory outside the pool stayed at 521.4 MiB."""
 
 
-def hold_cap(device: torch.device, cap: int) -> None:
+def hold_cap(device: torch.device, cap: int, keep: int = 0) -> None:
     """Keep the memory in use on device at cap bytes or less: PyTorch's allocator may then hold cap less the memory
     in use outside its pool (the CUDA context, NCCL and library buffers, other programs on the GPU), less
     EXPANDABLE_PASS with expandable segments, and a request for more raises a CUDA out-of-memory error (as on a GPU
     of that size, which has no page to map). The pool holds the weights, the KV cache, the activations and the CUDA
     graphs' memory. The memory outside the pool can grow (NCCL connections, library workspaces): call it again after
-    each start stage. No limit when cap is the GPU's total memory or more."""
+    each start stage. No limit when cap is the GPU's total memory or more and keep is 0.
+
+    keep (memory.SERVE_KEEP while the engine serves): bytes below the cap that the pool leaves free for the
+    allocations outside it (CUDA loads the code of a kernel when it first runs; libraries make buffers at first
+    use). PyTorch's allocator gives its cached blocks back only to its own allocations: without a limit, its cache
+    takes every free byte under a long mixed load, and such an allocation then fails. The pass of an expandable
+    segment takes part of keep (it replaces EXPANDABLE_PASS when it is larger)."""
     free, total = torch.cuda.mem_get_info(device)
-    if cap >= total:
+    if cap >= total and not keep:
         return
     outside = total - free - torch.cuda.memory_reserved(device)
-    limit = cap - outside - (EXPANDABLE_PASS if expandable_segments() else 0)
+    limit = min(cap, total) - outside - max(keep, EXPANDABLE_PASS if expandable_segments() else 0)
     if limit <= 0:
         raise RuntimeError(f"GPU memory cap of {cap / 2**30:.2f} GiB: {outside / 2**30:.2f} GiB of the GPU is already "
                            f"in use outside seventy's tensors (the CUDA context, other programs); use a larger cap")

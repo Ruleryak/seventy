@@ -1352,6 +1352,10 @@ def create_app(config: ServerConfig) -> FastAPI:
         m("gpu_activation_peak_bytes", "gauge", s.get("activation_peak", 0),
           "The most memory that the steps allocated on the first GPU beyond the memory allocated at ready (the "
           "activation reserve's measured activations hold it).")
+        m("gpu_outside_pool_growth_bytes", "gauge", s.get("outside_growth", 0),
+          "The most growth since ready of the memory in use on the first GPU outside PyTorch's pool (kernel code "
+          "that CUDA loads at a kernel's first run, library buffers, other programs): the pool keeps memory free "
+          "for it (/info memory.outside_keep).")
         m("uptime_seconds", "gauge", round(s.get("uptime_s", 0.0), 1), "Seconds since the engine started.")
         lines.extend(client.ttft.lines("seventy:time_to_first_token_seconds",
                                        "Time from the HTTP request to its first token."))

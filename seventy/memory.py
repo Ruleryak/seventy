@@ -766,7 +766,8 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
     wait meanwhile, or the prompt step with the embeddings that it can hold (pending_image_bytes), when that is
     more (repeatable: the engine's mode, which sets the tower's all-reduce temporaries; None: the mode of this
     process); the CUDA graphs take the family's Family.graph_bytes (drafter: the method of the drafter,
-    drafter_method); and a tenth (at least 512 MiB) is kept for the allocator."""
+    drafter_method); a tenth (at least 512 MiB) is kept for the allocator; and SERVE_KEEP stays free outside
+    PyTorch's pool."""
     t = cfg.text
     from .model.qwen3_5 import LOGIT_ROWS
 
@@ -790,7 +791,7 @@ def activation_estimate(cfg: ModelConfig, tp: int, prefill_budget: int = 8192, m
         image = max(image, prompt + held)
     activations = max(prompt, image)
     graph = families.of(cfg).graph_bytes(cfg, tp, dflash2, drafter) if graphs else 0
-    return activations + graph + max(RESERVE_MARGIN, activations // 10)
+    return activations + graph + max(RESERVE_MARGIN, activations // 10) + SERVE_KEEP
 
 
 def pending_image_bytes(row_bytes: int, image_rows: int, prefill_budget: int) -> tuple[int, int]:
@@ -2465,13 +2466,26 @@ each) and of Qwen4-35B-A3B NVFP4 with DFlash2 (four GPUs) allocated at most thei
 every 20 ms), no allocation failed, and the allocator gave back its cached blocks 144, 0, 254 and 0 times."""
 
 
+SERVE_KEEP = 22 << 20
+"""Memory below the cap that PyTorch's pool leaves free while the engine serves (distributed.hold_cap's keep, held
+again every engine.CAP_CHECK_SECONDS), a part of the activation reserve. Allocations outside the pool after the start
+(CUDA loads the code of a kernel at its first run, 2 MiB at a time; libraries make buffers at first use) cannot take
+the pool's cached blocks, and without a limit the pool maps every free page under a long mixed load
+(tests/test_reserve_margin.py on CLI starts, 2026-12-23: 0.8 MiB free at the least for Inkling 2 Mini with DFlash2 on
+one GPU, 10.8 MiB for Mistral 5 Nano UD-IQ2_XXS with MTP). Measured under that load, the memory outside the pool grew
+after the start by 4 MiB for Mistral 5 Nano UD-IQ2_XXS with MTP and for Qwen4-35B-A3B UD-Q4_K_XL with MTP on one GPU,
+and by 0 for Inkling 2 Mini with DFlash2 on one GPU and Qwen4-35B-A3B NVFP4 with DFlash2 on four GPUs. 22 MiB is
+that 4 MiB plus EXPANDABLE_PASS (18 MiB), which one allocation in an expandable segment can take above the pool's
+limit."""
+
+
 def start_minimum(reserve: int | None = None) -> int:
     """GPU memory that every start needs besides the weights and the drafter: the least memory outside the weights
     of all measured starts (START_OVERHEADS; MiniCPM5-1B on one V100 without a drafter: 438 MiB) and the least
-    activation reserve (RESERVE_MARGIN, or reserve: a reserve set by hand). A GPU that cannot hold the weights with
-    this much more cannot start the model."""
+    activation reserve (RESERVE_MARGIN and SERVE_KEEP, or reserve: a reserve set by hand). A GPU that cannot hold the
+    weights with this much more cannot start the model."""
     least = min(e["least"] for e in _start_overheads().values())
-    return least + (RESERVE_MARGIN if reserve is None else reserve)
+    return least + (RESERVE_MARGIN + SERVE_KEEP if reserve is None else reserve)
 
 
 def weights_shortage(per_gpu: int, total: int, gpus: int, drafter: bool, offload: bool,
