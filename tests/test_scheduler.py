@@ -565,3 +565,45 @@ def test_a_plan_names_the_requests_it_preempted():
         named += [r.id for r in plan.preempted]
         run_step(s, plan)
     assert named and set(named) == {"b"} and len(named) == b.preemptions
+
+
+def test_a_request_that_resumes_inside_an_image_does_not_stop_the_holder():
+    """A request that was stopped inside its image left a cache entry there (an abort; also a preemption with the
+    host tier), and the same prompt comes again: it resumes inside its image, without the image's embeddings (the
+    engine encodes an image when a chunk first reaches its rows). It must not count as the sequence that holds an
+    image across steps: a's chunks end inside its own image and b's next chunk would too, so b waits for a, and both
+    go on beside a decoding request c (before, each stopped the other for as long as c ran)."""
+    from types import SimpleNamespace
+
+    s = Scheduler(num_blocks=2048, block_size=16, num_slots=8, max_model_len=16384, prefill_budget=2048,
+                  cache_entries=4)
+    image = [(100, 5000)]
+    prompt = list(range(20000, 26000))
+    x = Request("x", prompt, SamplingParams(max_tokens=4))
+    x.images = SimpleNamespace(spans=image, delta=0)
+    s.add(x)
+    run_step(s, s.schedule())
+    assert 100 < x.computed < 5100
+    s.abort("x")
+    c = Request("c", list(range(90000, 90010)), SamplingParams(max_tokens=60))
+    a = Request("a", list(range(40000, 46000)), SamplingParams(max_tokens=4, prompt_logprobs=1))
+    a.images = SimpleNamespace(spans=image, delta=0)
+    s.add(c)
+    s.add(a)
+    run_step(s, s.schedule())
+    b = Request("b", prompt, SamplingParams(max_tokens=4))
+    b.images = SimpleNamespace(spans=image, delta=0)
+    s.add(b)
+    plan = s.schedule()
+    assert b.computed == x.computed and [w.request.id for w in plan.prefill] == ["a"]
+    held = {"a"}
+    for _ in range(40):
+        run_step(s, plan)
+        plan = s.schedule()
+        for w in plan.prefill:
+            inside = any(off < w.start + w.count < off + n for off, n in w.request.images.spans)
+            (held.add if inside else held.discard)(w.request.id)
+        assert len(held) <= 1
+        mine = [w for w in plan.prefill + plan.decode if w.request is a or w.request is b]
+        assert mine or not any(r is a or r is b for r in s.running), "a and b stopped each other"
+    assert a.status is Status.FINISHED and b.status is Status.FINISHED and c.status is Status.RUNNING

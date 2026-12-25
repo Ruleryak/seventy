@@ -110,6 +110,11 @@ class Request:
     ran: int = 0
     """engine.RUNS when a part of a decode step last held this sequence (engine.step_parts: in steps of more rows
     than one part, the sequences that ran longest ago go first; 0: never)."""
+    image_held: bool = False
+    """Whether the last prompt chunk that the scheduler gave this sequence ends inside one of its images: the engine
+    then keeps that image's embeddings until a later chunk passes it (Scheduler._image_cut). False again when the
+    sequence is preempted (the engine gives its images back). A sequence that resumes inside an image from a cache
+    entry holds no embeddings until a chunk of its own ends inside an image."""
 
     def __setattr__(self, name, value):
         """A new blocks list (not an append to the current one) bumps blocks_epoch, so that the spec graphs know
@@ -1093,6 +1098,7 @@ class Scheduler:
         if not self._keep_as_entry(r):
             self._release(r)
         r.draft, r.draft_q, r.draft_cand = [], None, None
+        r.image_held = False
         self.running.remove(r)
         r.computed = 0
         r.status = Status.WAITING
@@ -1295,9 +1301,10 @@ class Scheduler:
         count = min(remaining, budget)
         if r.params.prompt_logprobs is not None:
             count = min(count, PROMPT_LOGPROBS_CHUNK - sum(w.count for w in plan.prefill if w.logits == "all"))
-        count = self._image_cut(plan, r, count)
+        count = self._image_cut(r, count)
         if count <= 0 or not self._grow(r, r.computed + count):
             return budget
+        r.image_held = self._held_image(r, r.computed + count) is not None
         last = r.computed + count == r.length
         want = "all" if r.params.prompt_logprobs is not None else ("last" if last else "none")
         plan.prefill.append(Work(r, r.computed, count, want))
@@ -1311,19 +1318,19 @@ class Scheduler:
             return None
         return next(((off, n) for off, n in r.images.spans if off < end < off + n), None)
 
-    def _image_cut(self, plan: Plan, r: Request, count: int) -> int:
+    def _image_cut(self, r: Request, count: int) -> int:
         """count, or fewer tokens so that at most one sequence holds an image across steps: a chunk that would end
-        inside an image while another running sequence holds one (after its chunk of this plan) stops before that
-        image (with exact_reuse, whose chunks keep their grid, the request waits instead). The images of a prompt
-        step are then those inside its chunks (at most prefill_budget rows), the one held from the step before and
-        the one held after it, as the activation reserve counts them (memory.pending_image_bytes)."""
+        inside an image while another running sequence holds one (Request.image_held, after its chunk of this pass)
+        stops before that image (with exact_reuse, whose chunks keep their grid, the request waits instead). The
+        images of a prompt step are then those inside its chunks (at most prefill_budget rows), the one held from the
+        step before and the one held after it, as the activation reserve counts them (memory.pending_image_bytes).
+        A sequence that resumed inside an image from a cache entry holds no embeddings: it does not stop the holder,
+        and it waits while the holder holds its image."""
         span = self._held_image(r, r.computed + count)
         if span is None:
             return count
-        ends = {id(w.request): w.start + w.count for w in plan.prefill}
-        for x in self.running:
-            if x is not r and self._held_image(x, ends.get(id(x), x.computed)) is not None:
-                return 0 if self.exact_reuse else max(0, span[0] - r.computed)
+        if any(x is not r and x.image_held for x in self.running):
+            return 0 if self.exact_reuse else max(0, span[0] - r.computed)
         return count
 
     def finish(self, r: Request, reason: str) -> None:
