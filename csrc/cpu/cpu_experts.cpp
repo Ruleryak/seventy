@@ -58,6 +58,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -291,6 +292,7 @@ struct Layer {
     size_t region_expert[kRegions] = {0, 0, 0};
     std::vector<int> slot_of;
     bool external = false;
+    const uint16_t *relu2_table = nullptr;
 
     bool gated() const { return act != kActRelu2; }
     bool has_gate() const { return gated() && !interleaved; }
@@ -376,6 +378,24 @@ float hidden_value(float v, const Layer &L) {
     return round_half(seventy_act::relu2_clamp(v, L.clamp, L.inv_clamp));
 }
 
+/* The hidden values of the clamped squared ReLU in mode 0 for clamp: the FP16 bits of hidden_value for every FP16
+   up product (bits b = 0 .. 65535). Mode 0 rounds the up product to FP16 first, so that one load from the table gives
+   the bits of hidden_value without its exp and division. One table per clamp value, shared by the layers (made when
+   a layer is added, on the thread that adds the layers). */
+const uint16_t *relu2_table(float clamp) {
+    static std::map<float, std::vector<uint16_t>> tables;
+    std::vector<uint16_t> &table = tables[clamp];
+    if (table.empty()) {
+        Layer L;
+        L.clamp = clamp;
+        L.inv_clamp = clamp > 0.0f ? 1.0f / clamp : 0.0f;
+        table.resize(65536);
+        for (int b = 0; b < 65536; b++)
+            table[b] = _cvtss_sh(hidden_value(_cvtsh_ss(static_cast<uint16_t>(b)), L), _MM_FROUND_TO_NEAREST_INT);
+    }
+    return table.data();
+}
+
 /* The FP16-rounded hidden value of a gated form from the gate and up products g and u (each times scale first),
    rounded to FP16 first (mode 0: the GGUF kernels and the NVFP4 products of separate gate and up rows) or not (mode
    1: the SiTU epilogue of the NVFP4 kernel with interleaved rows). */
@@ -432,6 +452,13 @@ void up_item(const Job &job, const Layer &L, int node, int item, const float **x
     }
     for (int a = r0; a < r0 + kUpChunk; a += kTileRows) {
         proj_rows(L, L.up, g.slot, a, kTileRows, xs, g.count, out, buf);
+        if (L.relu2_table) {
+            for (int r = 0; r < kTileRows; r++)
+                for (int t = 0; t < g.count; t++)
+                    h[static_cast<size_t>(t) * L.width + a + r] =
+                        _cvtsh_ss(L.relu2_table[_cvtss_sh(out[r * g.count + t], _MM_FROUND_TO_NEAREST_INT)]);
+            continue;
+        }
         if (!L.gated()) {
             for (int r = 0; r < kTileRows; r++)
                 for (int t = 0; t < g.count; t++)
@@ -719,6 +746,7 @@ __attribute__((visibility("default"))) int seventy_cpu_experts_add_layer2(int ac
     L->half = width / 2;
     L->clamp = params[0];
     L->inv_clamp = params[0] > 0.0f ? 1.0f / params[0] : 0.0f;
+    if (act == kActRelu2 && mode == 0) L->relu2_table = relu2_table(L->clamp);
     L->gate_cap = params[1];
     L->up_cap = params[2];
     L->down_chunk = L->down.type->layout != kLayoutRows || L->down.node_rows % kTileRows == 0 ? kTileRows : kDownChunk;
