@@ -1239,7 +1239,8 @@ RECOMMENDED_DRAFTERS = (
     {"key": "dflash2-27b", "tab": "qwen", "model": "Qwen3.8-27B", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Qwen3.8-27B", "repo": "incoai/Qwen3.8-27B-DFlash2",
      "variant": None, "size": 3.8e9, "needs": "about 3.8 GB of GPU memory on one GPU, split over the GPUs",
-     "about": "drafts a block of tokens at a time; on 4 GPUs about as fast as the MTP layer of the model"},
+     "about": "drafts a block of tokens at a time; one stream on 4 GPUs about 1.3 times the tokens per second of the "
+              "model's MTP layer"},
     {"key": "dflash2-inkling-2-mini", "tab": "inkling", "model": "Inkling 2 Mini", "label": "DFlash2 drafter",
      "flavor": "DFlash2 drafter", "kind": "for Inkling 2 Mini",
      "repo": "incoai/Inkling-2-Mini-DFlash2", "variant": None, "size": 0.99e9,
